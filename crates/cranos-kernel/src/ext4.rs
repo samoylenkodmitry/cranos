@@ -74,6 +74,10 @@ impl Inode {
     fn is_regular(&self) -> bool {
         (self.mode & 0xF000) == 0x8000
     }
+
+    fn is_symlink(&self) -> bool {
+        (self.mode & 0xF000) == 0xA000
+    }
 }
 
 #[inline]
@@ -389,12 +393,74 @@ impl Ext4Volume {
         Err("path not found")
     }
 
-    fn resolve_path(&self, path: &str) -> Result<u32, &'static str> {
+    fn read_symlink_target(&self, inode: &Inode) -> Result<String, &'static str> {
+        let sz = inode.size as usize;
+        if sz == 0 || sz > 4096 {
+            return Err("invalid symlink length");
+        }
+        // Fast symlink (< 60 bytes) is stored inline inside i_block[0..60].
+        if sz <= 60 && (inode.flags & EXT4_EXTENTS_FL) == 0 {
+            let s = core::str::from_utf8(&inode.block_data[..sz])
+                .map_err(|_| "non-UTF8 symlink target")?;
+            return Ok(String::from(s));
+        }
+        let bytes = self.read_inode_prefix(inode, sz)?;
+        let s = core::str::from_utf8(&bytes).map_err(|_| "non-UTF8 symlink target")?;
+        Ok(String::from(s))
+    }
+
+    fn resolve_path_depth(&self, path: &str, depth: usize) -> Result<u32, &'static str> {
+        if depth > 8 {
+            return Err("symlink loop");
+        }
+        let mut stack: Vec<String> = Vec::new();
+        for part in path.split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                stack.pop();
+            } else {
+                stack.push(String::from(part));
+            }
+        }
         let mut cur_ino = ROOT_INO;
-        for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
-            cur_ino = self.find_child_inode(cur_ino, part)?;
+        let mut walked: Vec<String> = Vec::new();
+        let mut idx = 0usize;
+        while idx < stack.len() {
+            let part = &stack[idx];
+            let next_ino = self.find_child_inode(cur_ino, part)?;
+            let inode = self.read_inode(next_ino)?;
+            if inode.is_symlink() {
+                let target = self.read_symlink_target(&inode)?;
+                let mut rebuilt = if target.starts_with('/') {
+                    target
+                } else {
+                    let mut prefix = String::from("/");
+                    for w in &walked {
+                        prefix.push_str(w);
+                        prefix.push('/');
+                    }
+                    prefix.push_str(&target);
+                    prefix
+                };
+                for rem in &stack[idx + 1..] {
+                    if !rebuilt.ends_with('/') {
+                        rebuilt.push('/');
+                    }
+                    rebuilt.push_str(rem);
+                }
+                return self.resolve_path_depth(&rebuilt, depth + 1);
+            }
+            walked.push(part.clone());
+            cur_ino = next_ino;
+            idx += 1;
         }
         Ok(cur_ino)
+    }
+
+    fn resolve_path(&self, path: &str) -> Result<u32, &'static str> {
+        self.resolve_path_depth(path, 0)
     }
 }
 

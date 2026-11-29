@@ -187,6 +187,8 @@ def main() -> None:
 
         full = "\n".join(output)
         assert "[nvme] PCI scan:" in full, "kernel bare-metal NVMe driver did not initialize"
+        assert "[ring0] Fault-trapping JIT trampoline verified" in full, "Ring-0 fault trampoline self-test failed"
+        assert "[selftest] CranScript + list_files(/cranos)=" in full, "CranScript or list_files self-test failed"
         assert "[ext4] Discovered 1 .gguf model(s)" in full, "kernel ext4 did not discover GGUF model"
         assert "[CRANOS_READY]" in full and "model_loaded=false" in full, "CranOS did not fast-boot into Model Chooser"
         assert saw_loaded, "selecting model '1' via serial did not complete NVMe DMA load + GGUF parse"

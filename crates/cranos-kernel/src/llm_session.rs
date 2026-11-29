@@ -40,7 +40,12 @@ impl ParallelRunner for SmpRunner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionPhase {
     Idle,
-    Prefilling { done: usize, total: usize },
+    Prefilling {
+        done: usize,
+        total: usize,
+        kv_base: usize,
+        is_tool: bool,
+    },
     Generating,
 }
 
@@ -72,9 +77,26 @@ pub struct StepResult {
     pub finished: bool,
     pub power_changed: bool,
     pub loopcd_changed: Option<LoopCdMode>,
+    pub accent_rgb_changed: Option<(u8, u8, u8)>,
+    pub max_tokens_changed: Option<usize>,
+    pub canvas_dirty: bool,
 }
 
-const MAX_TOOL_HOPS_PER_TURN: u8 = 4;
+impl StepResult {
+    fn empty() -> Self {
+        Self {
+            piece: None,
+            finished: false,
+            power_changed: false,
+            loopcd_changed: None,
+            accent_rgb_changed: None,
+            max_tokens_changed: None,
+            canvas_dirty: false,
+        }
+    }
+}
+
+const MAX_TOOL_HOPS_PER_TURN: u8 = 8;
 
 pub struct LlmSession {
     model: Model<'static>,
@@ -89,6 +111,9 @@ pub struct LlmSession {
     active_thinking: bool,
     active_loopcd: LoopCdMode,
     active_tools: bool,
+    active_tools_rev: u64,
+    prefill_kv_base: usize,
+    prefill_is_tool: bool,
     stream_mode: InklingStreamMode,
     header_buf: String,
     tool_name: String,
@@ -126,15 +151,11 @@ impl LlmSession {
         let state = model.new_state();
         let parse_ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
 
-        // On dual-CCD >8-core CPUs (e.g. Ryzen 9 3950X 16-core), memory-bandwidth-bound
-        // MoE matmul saturates dual-channel DDR4 on 8 physical cores (1 CCD) while keeping
-        // the second CCD parked in MWAIT C1 (~50% lower power/heat, higher sustained P0 clock!).
+        // Batched 32-token prefill is compute-bound (benefits from all physical cores across
+        // both CCDs); single-token MoE decode saturates dual-channel DDR4 on 8 cores (1 CCD)
+        // while parking the second CCD in MWAIT C1 for cool sustained P0 clocks.
         let all_phys = smp::physical_cores().min(smp::online_cores()).max(1);
-        let prefill_workers = if model.config.is_moe && all_phys > 8 {
-            8
-        } else {
-            all_phys
-        };
+        let prefill_workers = all_phys;
         let decode_workers = if model.config.is_moe && all_phys > 8 {
             8
         } else {
@@ -182,6 +203,9 @@ impl LlmSession {
             active_thinking: false,
             active_loopcd: LoopCdMode::Off,
             active_tools: false,
+            active_tools_rev: 0,
+            prefill_kv_base: 0,
+            prefill_is_tool: false,
             stream_mode: InklingStreamMode::Text,
             header_buf: String::new(),
             tool_name: String::new(),
@@ -323,6 +347,7 @@ impl LlmSession {
         };
 
         let use_tools = enable_tools && self.supports_tools() && !greedy;
+        let tools_rev = crate::cranscript::custom_tools_rev();
         let cur_loopcd = self.state.loopcd_mode();
         let max_ctx = self.model.config.max_seq_len;
         let reserve_gen = max_tokens.min(160);
@@ -335,6 +360,7 @@ impl LlmSession {
             && self.active_thinking == enable_thinking
             && self.active_loopcd == cur_loopcd
             && self.active_tools == use_tools
+            && (!use_tools || self.active_tools_rev == tools_rev)
             && let Some(&(true, latest_user)) = turns.last()
         {
             let delta = self.model.tokenizer.encode_next_user_turn_delta(
@@ -361,17 +387,18 @@ impl LlmSession {
                 rc.clear();
             }
             let system = if use_tools {
-                "You are CranOS, a bare-metal Rust AI operating system running directly on x86_64 hardware with Cranpose UI and zero Linux overhead. Use your declared bare-metal tools whenever the user asks about live hardware status, PCIe devices, RAM, SSD files, discovered GGUF models, time, math calculations, session notes, cooling/temperature limits, or LoopCD mode. Be clear, technical, and concise."
+                "You are CranOS, a first-of-its-class bare-metal Ring-0 Rust AI operating system with zero Linux layer. You have direct hardware tools (`sys_info`, `gpu_info`, `pci_list`, `list_files`, `read_file`, `write_file` in `/ram`, `run_script` in CranScript with GPU BAR0 MMIO and GOP framebuffer graphics, `exec_x86` native Ring-0 assembler/JIT with fault trapping, `register_tool` to add your own tools, and `os_tune` to modify live OS settings). Be direct, technical, and concise."
             } else {
                 "You are CranOS, a bare-metal Rust AI operating system running directly on x86_64 hardware with Cranpose UI and zero Linux overhead. Be clear, technical, and concise."
             };
-            let tools_opt = if use_tools {
-                Some(tools::TOOLS_DECLARE_JSON)
+            let tools_json_owned = if use_tools {
+                Some(tools::build_tools_declare_json())
             } else {
                 None
             };
+            let tools_opt = tools_json_owned.as_deref();
 
-            // Fit within half of context window on fresh/compacted rebuilds.
+            // Fit within context window on fresh/compacted rebuilds.
             let mut start_idx = 0usize;
             loop {
                 tokens = self.model.tokenizer.encode_chat_turns_with_tools(
@@ -388,6 +415,7 @@ impl LlmSession {
             self.active_thinking = enable_thinking;
             self.active_loopcd = cur_loopcd;
             self.active_tools = use_tools;
+            self.active_tools_rev = tools_rev;
         }
 
         if let Some(rc) = &mut self.routecrack {
@@ -408,6 +436,8 @@ impl LlmSession {
         self.metrics.spec_drafted = 0;
         self.metrics.spec_accepted = 0;
         self.metrics.spec_accept_pct = 0;
+        self.prefill_kv_base = self.state.pos();
+        self.prefill_is_tool = false;
         self.pending_prompt = tokens;
         self.prompt_cursor = 0;
         self.max_gen_tokens = max_tokens;
@@ -419,6 +449,8 @@ impl LlmSession {
             SessionPhase::Prefilling {
                 done: 0,
                 total: self.pending_prompt.len(),
+                kv_base: self.prefill_kv_base,
+                is_tool: false,
             }
         };
     }
@@ -499,10 +531,7 @@ impl LlmSession {
         false
     }
 
-    fn dispatch_pending_tool(
-        &mut self,
-        piece: &mut String,
-    ) -> Option<(bool, Option<LoopCdMode>)> {
+    fn dispatch_pending_tool(&mut self, piece: &mut String) -> Option<StepResult> {
         if self.tool_hops >= MAX_TOOL_HOPS_PER_TURN {
             self.pending_tool_call = None;
             return None;
@@ -515,6 +544,8 @@ impl LlmSession {
             max_seq_len: self.model.config.max_seq_len,
             is_looped: self.is_looped(),
             loopcd_label: self.state.loopcd_mode().label(),
+            prefill_cores: self.prefill_runner.worker_count(),
+            decode_cores: self.decode_runner.worker_count(),
         };
         let outcome = tools::execute_tool(&name, &json, &ctx);
         kprintln!("[tool] {}({}) -> {}", outcome.resolved_name, json, outcome.result_text);
@@ -522,6 +553,15 @@ impl LlmSession {
         if let Some(new_lcd) = outcome.loopcd_changed {
             self.state.set_loopcd_mode(new_lcd);
             self.active_loopcd = new_lcd;
+        }
+        if let Some(pc) = outcome.prefill_cores_changed {
+            self.prefill_runner = SmpRunner::new(pc);
+        }
+        if let Some(dc) = outcome.decode_cores_changed {
+            self.decode_runner = SmpRunner::new(dc);
+        }
+        if let Some(mt) = outcome.max_tokens_changed {
+            self.max_gen_tokens = mt;
         }
 
         if !piece.is_empty() && !piece.ends_with('\n') {
@@ -546,13 +586,29 @@ impl LlmSession {
         self.metrics.tool_calls += 1;
         self.stream_mode = InklingStreamMode::Header;
         self.header_buf.clear();
+        self.prefill_kv_base = self.state.pos();
+        self.prefill_is_tool = true;
         self.pending_prompt = delta;
         self.prompt_cursor = 0;
         self.phase = SessionPhase::Prefilling {
             done: 0,
             total: self.pending_prompt.len(),
+            kv_base: self.prefill_kv_base,
+            is_tool: true,
         };
-        Some((outcome.power_changed, outcome.loopcd_changed))
+        Some(StepResult {
+            piece: if piece.is_empty() {
+                None
+            } else {
+                Some(core::mem::take(piece))
+            },
+            finished: false,
+            power_changed: outcome.power_changed,
+            loopcd_changed: outcome.loopcd_changed,
+            accent_rgb_changed: outcome.accent_rgb_changed,
+            max_tokens_changed: outcome.max_tokens_changed,
+            canvas_dirty: outcome.canvas_dirty,
+        })
     }
 
     /// Advances inference by one cooperative step (a batched prefill slice or one
@@ -560,13 +616,13 @@ impl LlmSession {
     /// and Cranpose UI rendering live and responsive at all times.
     pub fn step(&mut self) -> StepResult {
         match self.phase {
-            SessionPhase::Idle => StepResult {
-                piece: None,
-                finished: false,
-                power_changed: false,
-                loopcd_changed: None,
-            },
-            SessionPhase::Prefilling { total, .. } => {
+            SessionPhase::Idle => StepResult::empty(),
+            SessionPhase::Prefilling {
+                total,
+                kv_base,
+                is_tool,
+                ..
+            } => {
                 let batch_limit = if self.model.supports_batched_spec() {
                     INKLING2_MAX_BATCH
                 } else {
@@ -587,12 +643,10 @@ impl LlmSession {
                     .is_err()
                 {
                     self.phase = SessionPhase::Idle;
-                    return StepResult {
-                        piece: Some(String::from("\n[context limit reached]")),
-                        finished: true,
-                        power_changed: false,
-                        loopcd_changed: None,
-                    };
+                    let mut r = StepResult::empty();
+                    r.piece = Some(String::from("\n[context limit reached]"));
+                    r.finished = true;
+                    return r;
                 }
                 self.kv_tokens.extend_from_slice(slice);
                 self.metrics.kv_pos = self.state.pos();
@@ -612,14 +666,11 @@ impl LlmSession {
                     self.phase = SessionPhase::Prefilling {
                         done: self.prompt_cursor,
                         total,
+                        kv_base,
+                        is_tool,
                     };
                 }
-                StepResult {
-                    piece: None,
-                    finished: false,
-                    power_changed: false,
-                    loopcd_changed: None,
-                }
+                StepResult::empty()
             }
             SessionPhase::Generating => {
                 let tok = self.next_token;
@@ -628,22 +679,14 @@ impl LlmSession {
                 {
                     let mut piece = String::new();
                     if self.pending_tool_call.is_some()
-                        && let Some((pwr, lcd)) = self.dispatch_pending_tool(&mut piece)
+                        && let Some(res) = self.dispatch_pending_tool(&mut piece)
                     {
-                        return StepResult {
-                            piece: if piece.is_empty() { None } else { Some(piece) },
-                            finished: false,
-                            power_changed: pwr,
-                            loopcd_changed: lcd,
-                        };
+                        return res;
                     }
                     self.finish_generation();
-                    return StepResult {
-                        piece: None,
-                        finished: true,
-                        power_changed: false,
-                        loopcd_changed: None,
-                    };
+                    let mut r = StepResult::empty();
+                    r.finished = true;
+                    return r;
                 }
 
                 self.generated_tokens.push(tok);
@@ -655,37 +698,45 @@ impl LlmSession {
 
                 if self.generated_tokens.len() >= self.max_gen_tokens {
                     self.finish_generation();
-                    return StepResult {
-                        piece: if piece.is_empty() { None } else { Some(piece) },
-                        finished: true,
-                        power_changed: false,
-                        loopcd_changed: None,
-                    };
+                    let mut r = StepResult::empty();
+                    r.piece = if piece.is_empty() { None } else { Some(piece) };
+                    r.finished = true;
+                    return r;
                 }
 
                 // If a tool call just closed on `<|end_message|>`, forward `tok` into KV
-                // and immediately execute the native tool without speculative drafting!
+                // and immediately execute the native tool without speculative drafting.
                 if tool_ready {
-                    let _ = self
+                    if self
                         .model
-                        .forward_token(tok, &mut self.state, &self.decode_runner, false);
+                        .forward_token(tok, &mut self.state, &self.decode_runner, true)
+                        .is_err()
+                    {
+                        self.finish_generation();
+                        let mut r = StepResult::empty();
+                        r.piece = if piece.is_empty() { None } else { Some(piece) };
+                        r.finished = true;
+                        return r;
+                    }
                     self.kv_tokens.push(tok);
                     self.metrics.kv_pos = self.state.pos();
-                    if let Some((pwr, lcd)) = self.dispatch_pending_tool(&mut piece) {
-                        return StepResult {
-                            piece: if piece.is_empty() { None } else { Some(piece) },
-                            finished: false,
-                            power_changed: pwr,
-                            loopcd_changed: lcd,
-                        };
+                    if let Some(res) = self.dispatch_pending_tool(&mut piece) {
+                        return res;
                     }
+                    // Tool hop limit or context limit reached: continue cleanly from sampled token
+                    // without ever double-forwarding `tok`.
+                    self.next_token = self
+                        .sampler
+                        .sample(&mut self.state.logits, &self.generated_tokens);
+                    let mut r = StepResult::empty();
+                    r.piece = if piece.is_empty() { None } else { Some(piece) };
+                    return r;
                 }
 
                 // RouteCrack 2.0 draftless speculative decode when supported
                 self.draft_buf.clear();
                 if let Some(rc) = &mut self.routecrack {
                     rc.observe_tokens(&[tok]);
-                    // Skip speculative drafting while collecting tool JSON so control boundaries stay crisp.
                     if self.stream_mode != InklingStreamMode::ToolJson {
                         rc.propose_draft(&mut self.draft_buf);
                         let remaining =
@@ -709,12 +760,10 @@ impl LlmSession {
                         .is_err()
                     {
                         self.finish_generation();
-                        return StepResult {
-                            piece: if piece.is_empty() { None } else { Some(piece) },
-                            finished: true,
-                            power_changed: false,
-                            loopcd_changed: None,
-                        };
+                        let mut r = StepResult::empty();
+                        r.piece = if piece.is_empty() { None } else { Some(piece) };
+                        r.finished = true;
+                        return r;
                     }
                     self.kv_tokens.push(tok);
                     self.metrics.kv_pos = self.state.pos();
@@ -729,25 +778,23 @@ impl LlmSession {
                     self.verify_batch.push(tok);
                     self.verify_batch.extend_from_slice(&self.draft_buf);
                     let base_pos = self.state.pos();
-                    // Multi-token verification benefits from full physical core count.
+                    // Keep short speculative verification (<=6 tokens) on the cool single-CCD decode runner.
                     if self
                         .model
                         .forward_batch(
                             &self.verify_batch,
                             &mut self.state,
-                            &self.prefill_runner,
+                            &self.decode_runner,
                             LogitsMode::All,
                             true,
                         )
                         .is_err()
                     {
                         self.finish_generation();
-                        return StepResult {
-                            piece: if piece.is_empty() { None } else { Some(piece) },
-                            finished: true,
-                            power_changed: false,
-                            loopcd_changed: None,
-                        };
+                        let mut r = StepResult::empty();
+                        r.piece = if piece.is_empty() { None } else { Some(piece) };
+                        r.finished = true;
+                        return r;
                     }
 
                     self.committed_buf.clear();
@@ -802,45 +849,30 @@ impl LlmSession {
                     }
 
                     if hit_tool {
-                        if let Some((pwr, lcd)) = self.dispatch_pending_tool(&mut piece) {
-                            return StepResult {
-                                piece: if piece.is_empty() { None } else { Some(piece) },
-                                finished: false,
-                                power_changed: pwr,
-                                loopcd_changed: lcd,
-                            };
+                        if let Some(res) = self.dispatch_pending_tool(&mut piece) {
+                            return res;
                         }
                     }
 
                     self.next_token = final_next;
                     if hit_stop {
                         if self.pending_tool_call.is_some()
-                            && let Some((pwr, lcd)) = self.dispatch_pending_tool(&mut piece)
+                            && let Some(res) = self.dispatch_pending_tool(&mut piece)
                         {
-                            return StepResult {
-                                piece: if piece.is_empty() { None } else { Some(piece) },
-                                finished: false,
-                                power_changed: pwr,
-                                loopcd_changed: lcd,
-                            };
+                            return res;
                         }
                         self.finish_generation();
-                        return StepResult {
-                            piece: if piece.is_empty() { None } else { Some(piece) },
-                            finished: true,
-                            power_changed: false,
-                            loopcd_changed: None,
-                        };
+                        let mut r = StepResult::empty();
+                        r.piece = if piece.is_empty() { None } else { Some(piece) };
+                        r.finished = true;
+                        return r;
                     }
                 }
 
                 self.update_live_metrics();
-                StepResult {
-                    piece: if piece.is_empty() { None } else { Some(piece) },
-                    finished: false,
-                    power_changed: false,
-                    loopcd_changed: None,
-                }
+                let mut r = StepResult::empty();
+                r.piece = if piece.is_empty() { None } else { Some(piece) };
+                r
             }
         }
     }

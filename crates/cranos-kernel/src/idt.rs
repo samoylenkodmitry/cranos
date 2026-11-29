@@ -1,4 +1,7 @@
+use alloc::format;
+use alloc::string::String;
 use core::arch::{asm, naked_asm};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::gdt::KERNEL_CS;
 use crate::kprintln;
@@ -73,12 +76,44 @@ pub struct ExceptionFrame {
     pub ss: u64,
 }
 
-static mut IDT: [IdtEntry; 256] = [IdtEntry::missing(); 256];
+/// Captured CPU exception state returned cleanly to Ring-0 sandbox callers instead of rebooting.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FaultInfo {
+    pub vector: u64,
+    pub error_code: u64,
+    pub rip: u64,
+    pub cr2: u64,
+    pub rsp: u64,
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+}
 
-extern "C" fn exception_dispatch(frame: &ExceptionFrame) -> ! {
-    let cr2: u64;
-    unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
-    let name = match frame.vector {
+impl FaultInfo {
+    pub fn vector_name(&self) -> &'static str {
+        exception_name(self.vector)
+    }
+
+    pub fn format_short(&self) -> String {
+        format!(
+            "{} (vec={} err={:#x}) RIP={:#018x} CR2={:#018x} RAX={:#x} RDI={:#x} RSI={:#x}",
+            self.vector_name(),
+            self.vector,
+            self.error_code,
+            self.rip,
+            self.cr2,
+            self.rax,
+            self.rdi,
+            self.rsi
+        )
+    }
+}
+
+fn exception_name(vec: u64) -> &'static str {
+    match vec {
         0 => "#DE Divide Error",
         1 => "#DB Debug",
         2 => "NMI",
@@ -94,7 +129,143 @@ extern "C" fn exception_dispatch(frame: &ExceptionFrame) -> ! {
         16 => "#MF x87 FPU Error",
         19 => "#XM SIMD Floating-Point",
         _ => "Exception",
+    }
+}
+
+static mut IDT: [IdtEntry; 256] = [IdtEntry::missing(); 256];
+
+// Core-0-only Ring-0 fault recovery trampoline state (accessed by naked asm via RIP-relative symbols).
+#[unsafe(no_mangle)]
+static FAULT_RECOVERY_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[unsafe(no_mangle)]
+static mut FAULT_RESUME_RIP: u64 = 0;
+#[unsafe(no_mangle)]
+static mut FAULT_RESUME_RSP: u64 = 0;
+#[unsafe(no_mangle)]
+static mut FAULT_RESUME_RBP: u64 = 0;
+static mut LAST_FAULT: FaultInfo = FaultInfo {
+    vector: 0,
+    error_code: 0,
+    rip: 0,
+    cr2: 0,
+    rsp: 0,
+    rax: 0,
+    rbx: 0,
+    rcx: 0,
+    rdx: 0,
+    rsi: 0,
+    rdi: 0,
+};
+
+/// Executes a native Ring-0 function pointer under hardware exception trapping.
+/// If the callee triggers `#DE`, `#UD`, `#GP`, `#PF`, `#SS`, `#NM`, `#BP`, `#MF`, or `#XM`,
+/// the IDT captures full CPU register state and unwinds cleanly back here with `Err(FaultInfo)`
+/// instead of halting or rebooting the machine.
+pub unsafe fn try_call_u64(
+    func: extern "sysv64" fn(u64, u64, u64, u64) -> u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> Result<u64, FaultInfo> {
+    let mut out_val = 0u64;
+    let faulted = unsafe {
+        try_call_trampoline(func as usize as u64, a0, a1, a2, a3, &mut out_val as *mut u64)
     };
+    if faulted == 0 {
+        Ok(out_val)
+    } else {
+        Err(unsafe { *(&raw const LAST_FAULT) })
+    }
+}
+
+#[unsafe(naked)]
+unsafe extern "sysv64" fn try_call_trampoline(
+    func: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    out_val: *mut u64,
+) -> u64 {
+    naked_asm!(
+        "push rbx",
+        "push rbp",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "push r9",
+        "mov rbp, rsp",
+        "lea rax, [rip + 2f]",
+        "mov [rip + {resume_rip}], rax",
+        "mov [rip + {resume_rsp}], rsp",
+        "mov [rip + {resume_rbp}], rbp",
+        "mov byte ptr [rip + {active}], 1",
+        "mov rax, rdi",
+        "mov rdi, rsi",
+        "mov rsi, rdx",
+        "mov rdx, rcx",
+        "mov rcx, r8",
+        "call rax",
+        "mov byte ptr [rip + {active}], 0",
+        "pop r9",
+        "mov [r9], rax",
+        "xor eax, eax",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+        "ret",
+        "2:",
+        "pop r9",
+        "mov eax, 1",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+        "ret",
+        resume_rip = sym FAULT_RESUME_RIP,
+        resume_rsp = sym FAULT_RESUME_RSP,
+        resume_rbp = sym FAULT_RESUME_RBP,
+        active = sym FAULT_RECOVERY_ACTIVE,
+    );
+}
+
+extern "C" fn exception_dispatch(frame: &mut ExceptionFrame) -> u64 {
+    let cr2: u64;
+    unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
+
+    // Recoverable Ring-0 sandbox fault: capture diagnostics and redirect iretq to recovery pad!
+    if frame.vector != 8 && FAULT_RECOVERY_ACTIVE.swap(false, Ordering::AcqRel) {
+        unsafe {
+            *(&raw mut LAST_FAULT) = FaultInfo {
+                vector: frame.vector,
+                error_code: frame.error_code,
+                rip: frame.rip,
+                cr2,
+                rsp: frame.rsp,
+                rax: frame.rax,
+                rbx: frame.rbx,
+                rcx: frame.rcx,
+                rdx: frame.rdx,
+                rsi: frame.rsi,
+                rdi: frame.rdi,
+            };
+            frame.rip = *(&raw const FAULT_RESUME_RIP);
+            frame.rsp = *(&raw const FAULT_RESUME_RSP);
+            frame.rbp = *(&raw const FAULT_RESUME_RBP);
+            // Guarantee IF=0 and DF=0 on resume even if sandboxed code modified flags.
+            frame.rflags = (frame.rflags & !((1 << 9) | (1 << 10))) | 0x002;
+        }
+        return 1;
+    }
+
+    let name = exception_name(frame.vector);
     kprintln!("\n=== CPU EXCEPTION: {} (vec={}) ===", name, frame.vector);
     kprintln!(
         "  RIP={:#018x} CS={:#x} RFLAGS={:#018x} ERR={:#x}",
@@ -118,13 +289,23 @@ extern "C" fn exception_dispatch(frame: &ExceptionFrame) -> ! {
         frame.r8,
         frame.r9
     );
-    // Paint red banner across top of GOP framebuffer (with vector code stripes),
-    // restore Clevo EC fans to auto immediately, and auto-reboot after 10 seconds.
     crate::power::restore_auto_fans();
-    crate::fb::diag_strip(8, 0x00E1_1D48, 24);
-    crate::fb::diag_strip((frame.vector as u32 & 7).max(1), 0x00FA_CC15, 8);
-    kprintln!("Auto-rebooting in 10s...");
-    crate::cpu::busy_wait_us(10_000_000);
+    let msg = format!(
+        "CPU EXCEPTION: {} (VEC={})\nRIP={:#018x} ERR={:#x}\nCR2={:#018x} RSP={:#018x}\nRAX={:#x} RBX={:#x} RCX={:#x} RDX={:#x}",
+        name,
+        frame.vector,
+        frame.rip,
+        frame.error_code,
+        cr2,
+        frame.rsp,
+        frame.rax,
+        frame.rbx,
+        frame.rcx,
+        frame.rdx
+    );
+    crate::fb::diag_panic_banner(&msg);
+    kprintln!("Auto-rebooting in 12s...");
+    crate::cpu::busy_wait_us(12_000_000);
     crate::cpu::reboot();
 }
 
@@ -146,9 +327,28 @@ extern "C" fn common_exception_stub() {
         "push r13",
         "push r14",
         "push r15",
+        "mov rbx, rsp",
         "mov rdi, rsp",
         "and rsp, -16",
         "call {handler}",
+        "mov rsp, rbx",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rbp",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rbx",
+        "pop rax",
+        "add rsp, 16",
+        "iretq",
         handler = sym exception_dispatch,
     );
 }

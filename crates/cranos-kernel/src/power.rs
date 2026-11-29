@@ -52,12 +52,17 @@ const CLEVO_EC_FBF1: u8 = 0xFB;
 const CLEVO_EC_CMD_READ_INFO: u8 = 0xC0;
 const CLEVO_EC_CMD_SET_FAN: u8 = 0xC1;
 
-// Exact samarch (`clevo-thermald` / `QUIET-90-84`) quiet fan curves (base target = 95 C)
+// Exact samarch (`clevo-thermald` / `QUIET-90-84`) silent idle fan curves (base target = 95 C)
 const QUIET95_CPU_T: [u8; 7] = [55, 85, 90, 93, 96, 98, 99];
 const QUIET95_CPU_D: [u8; 7] = [42, 48, 55, 75, 190, 235, 255];
 
 const QUIET95_GPU_T: [u8; 7] = [60, 78, 84, 85, 87, 89, 90];
 const QUIET95_GPU_D: [u8; 7] = [38, 45, 50, 55, 85, 130, 255];
+
+// Active LLM cooling curve for Auto mode while busy: proactively cools the Ryzen 9 3950X
+// between 68..88 C so sustained prefill/decode stays locked in P0 (3500 MHz) without hitting 95 C.
+const LLM_ACTIVE_CPU_T: [u8; 7] = [55, 68, 76, 82, 87, 91, 95];
+const LLM_ACTIVE_CPU_D: [u8; 7] = [85, 130, 175, 210, 235, 250, 255];
 
 const TURBO_CPU_T: [u8; 7] = [50, 65, 74, 80, 85, 90, 94];
 const TURBO_CPU_D: [u8; 7] = [55, 120, 165, 205, 235, 255, 255];
@@ -162,6 +167,8 @@ static LAST_CPU_DUTY: AtomicU8 = AtomicU8::new(0);
 static LAST_GPU_DUTY: AtomicU8 = AtomicU8::new(0);
 static LAST_WRITTEN_CPU: AtomicU8 = AtomicU8::new(0);
 static LAST_WRITTEN_GPU: AtomicU8 = AtomicU8::new(0);
+static MANUAL_CPU_FAN: AtomicU8 = AtomicU8::new(0); // 0 = curve control, 35..=255 = os_tune manual duty
+static MANUAL_GPU_FAN: AtomicU8 = AtomicU8::new(0);
 static CPU_EMERG_STREAK: AtomicU8 = AtomicU8::new(0);
 static LAST_TICK_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_BUSY_NS: AtomicU64 = AtomicU64::new(0);
@@ -531,6 +538,20 @@ pub fn set_temp_target(target_c: u8) -> u8 {
     clamped
 }
 
+/// Optional live fan override for `os_tune`: pass `Some(0)` or `None` to return to automatic curves.
+/// Safety emergency overrides (>= 96 C CPU or >= 89 C GPU) always remain enforced.
+pub fn set_manual_fan_override(cpu_duty: Option<u8>, gpu_duty: Option<u8>) {
+    if let Some(d) = cpu_duty {
+        let v = if d == 0 { 0 } else { d.clamp(35, 255) };
+        MANUAL_CPU_FAN.store(v, Ordering::Release);
+    }
+    if let Some(d) = gpu_duty {
+        let v = if d == 0 { 0 } else { d.clamp(35, 255) };
+        MANUAL_GPU_FAN.store(v, Ordering::Release);
+    }
+    LAST_TICK_NS.store(0, Ordering::Relaxed);
+}
+
 pub fn cycle_profile() -> PowerProfile {
     let next = PowerProfile::from_u8(PROFILE.load(Ordering::Acquire)).next();
     set_profile(next);
@@ -617,26 +638,26 @@ pub fn tick(busy: bool) -> bool {
     let shift_down = 95u8.saturating_sub(target_c);
 
     // Load-aware P-state thresholds aligned to target_c (default 95 C):
-    //   tier 0 (< 84 C): P0 (3.5 GHz) + CPB boost ON
-    //   tier 1 (84..90 C): P0 (3.5 GHz) + CPB boost OFF (full 3.5 GHz speed, ~40% less heat!)
-    //   tier 2 (90..94 C): P1 (2.8 GHz) + CPB boost OFF
-    //   tier 3 (>= 95 C): P2 (2.2 GHz) + CPB boost OFF
+    //   tier 0 (< 82 C): P0 (3.5 GHz) + CPB boost ON
+    //   tier 1 (82..91 C): P0 (3.5 GHz) + CPB boost OFF (full 3.5 GHz sustained speed!)
+    //   tier 2 (91..95 C): P1 (2.8 GHz) + CPB boost OFF
+    //   tier 3 (>= 96 C): P2 (2.2 GHz) + CPB boost OFF
     let eff_cpu = cpu_t.saturating_add(shift_down);
     let mut tier = THERMAL_TIER.load(Ordering::Relaxed);
-    if eff_cpu >= 95 {
+    if eff_cpu >= 96 {
         tier = 3;
-    } else if eff_cpu >= 90 {
+    } else if eff_cpu >= 91 {
         tier = tier.max(2);
-    } else if eff_cpu >= 84 {
+    } else if eff_cpu >= 82 {
         tier = tier.max(1);
     }
-    if tier == 3 && eff_cpu <= 90 {
+    if tier == 3 && eff_cpu <= 91 {
         tier = 2;
     }
-    if tier == 2 && eff_cpu <= 85 {
+    if tier == 2 && eff_cpu <= 86 {
         tier = 1;
     }
-    if tier == 1 && eff_cpu <= 79 {
+    if tier == 1 && eff_cpu <= 77 {
         tier = 0;
     }
     THERMAL_TIER.store(tier, Ordering::Relaxed);
@@ -672,17 +693,28 @@ pub fn tick(busy: bool) -> bool {
         apply_policy_all_cores(want_p, want_boost);
     }
 
-    // Dual-sensor Clevo EC fan control matching samarch clevo-thermald / QUIET-90-84
+    // Dual-sensor Clevo EC fan control:
+    // - Idle (or explicit Quiet mode): exact samarch QUIET-95 silent curve up to 95 C!
+    // - Active LLM Auto mode: proactive cooling curve so the Ryzen stays in P0 (3500 MHz).
     if HAS_CLEVO_EC.load(Ordering::Acquire) {
-        let (cpu_ts, cpu_ds, gpu_ts, gpu_ds) = match prof {
-            PowerProfile::Turbo => (&TURBO_CPU_T, &TURBO_CPU_D, &TURBO_GPU_T, &TURBO_GPU_D),
-            PowerProfile::Auto | PowerProfile::Quiet => {
-                (&QUIET95_CPU_T, &QUIET95_CPU_D, &QUIET95_GPU_T, &QUIET95_GPU_D)
+        let (cpu_ts, cpu_ds, gpu_ts, gpu_ds) = match (prof, is_active) {
+            (PowerProfile::Turbo, _) => (&TURBO_CPU_T, &TURBO_CPU_D, &TURBO_GPU_T, &TURBO_GPU_D),
+            (PowerProfile::Auto, true) => {
+                (&LLM_ACTIVE_CPU_T, &LLM_ACTIVE_CPU_D, &QUIET95_GPU_T, &QUIET95_GPU_D)
             }
+            _ => (&QUIET95_CPU_T, &QUIET95_CPU_D, &QUIET95_GPU_T, &QUIET95_GPU_D),
         };
 
-        let target_cpu = interpolate_curve_shifted(cpu_t.max(40), cpu_ts, cpu_ds, shift_down);
-        let target_gpu = if gpu_t >= 25 {
+        let m_cpu = MANUAL_CPU_FAN.load(Ordering::Acquire);
+        let m_gpu = MANUAL_GPU_FAN.load(Ordering::Acquire);
+        let target_cpu = if m_cpu > 0 {
+            m_cpu
+        } else {
+            interpolate_curve_shifted(cpu_t.max(40), cpu_ts, cpu_ds, shift_down)
+        };
+        let target_gpu = if m_gpu > 0 {
+            m_gpu
+        } else if gpu_t >= 25 {
             interpolate_curve_shifted(gpu_t, gpu_ts, gpu_ds, 0)
         } else if is_active || cpu_t >= 90 {
             GPU_FAIL_DUTY_ACTIVE
@@ -693,10 +725,15 @@ pub fn tick(busy: bool) -> bool {
         let cur_cpu = LAST_CPU_DUTY.load(Ordering::Relaxed);
         let cur_gpu = LAST_GPU_DUTY.load(Ordering::Relaxed);
 
-        // Smooth slew limiting (+20/s up, -7/s down, matching clevo-thermald)
+        // Fast ramp-up (+55/s) under active LLM load; gentle silent ramp (+20/s up, -7/s down) at idle.
+        let up_rate: u64 = if is_active && prof != PowerProfile::Quiet {
+            55
+        } else {
+            20
+        };
         let slew = |cur: u8, target: u8| -> u8 {
             if target > cur {
-                let step = ((20u64 * dt_ms) / 1000).max(2) as u8;
+                let step = ((up_rate * dt_ms) / 1000).max(2) as u8;
                 cur.saturating_add(step).min(target)
             } else if target < cur {
                 let step = ((7u64 * dt_ms) / 1000).max(1) as u8;

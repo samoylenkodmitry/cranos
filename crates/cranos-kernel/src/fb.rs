@@ -11,6 +11,7 @@ static LIVE_FB_PTR: AtomicPtr<Framebuffer> = AtomicPtr::new(core::ptr::null_mut(
 static LIVE_CURSOR_X: AtomicU32 = AtomicU32::new(0);
 static LIVE_CURSOR_Y: AtomicU32 = AtomicU32::new(0);
 static LIVE_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CANVAS_DIRTY: AtomicBool = AtomicBool::new(false);
 
 pub fn register_live_fb(fb: &mut Framebuffer, cx: u32, cy: u32) {
     LIVE_CURSOR_X.store(cx, Ordering::Relaxed);
@@ -186,6 +187,146 @@ pub fn diag_panic_banner(msg: &str) {
         }
         cx += char_w;
     }
+}
+
+pub fn take_canvas_dirty() -> bool {
+    CANVAS_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+pub fn canvas_dims() -> (u32, u32) {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        (0, 0)
+    } else {
+        let fb = unsafe { &*ptr };
+        (fb.width, fb.height)
+    }
+}
+
+pub fn canvas_clear(rgb: u32) {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &mut *ptr };
+    fb.hide_cursor();
+    let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
+    for y in 0..fb.height as usize {
+        let row = unsafe { fb.ptr.add(y * fb.stride as usize) };
+        for x in 0..fb.width as usize {
+            unsafe { row.add(x).write(px) };
+        }
+    }
+    CANVAS_DIRTY.store(true, Ordering::Release);
+}
+
+pub fn canvas_pixel(x: i64, y: i64, rgb: u32) {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() || x < 0 || y < 0 {
+        return;
+    }
+    let fb = unsafe { &mut *ptr };
+    if (x as u32) >= fb.width || (y as u32) >= fb.height {
+        return;
+    }
+    if fb.cursor_drawn {
+        fb.hide_cursor();
+    }
+    let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
+    unsafe { fb.ptr.add((y as usize) * fb.stride as usize + x as usize).write(px) };
+    CANVAS_DIRTY.store(true, Ordering::Release);
+}
+
+pub fn canvas_rect(x: i64, y: i64, w: i64, h: i64, rgb: u32) {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let fb = unsafe { &mut *ptr };
+    fb.hide_cursor();
+    let x0 = x.max(0).min(fb.width as i64) as usize;
+    let y0 = y.max(0).min(fb.height as i64) as usize;
+    let x1 = (x + w).max(0).min(fb.width as i64) as usize;
+    let y1 = (y + h).max(0).min(fb.height as i64) as usize;
+    let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
+    for py in y0..y1 {
+        let row = unsafe { fb.ptr.add(py * fb.stride as usize) };
+        for px_i in x0..x1 {
+            unsafe { row.add(px_i).write(px) };
+        }
+    }
+    CANVAS_DIRTY.store(true, Ordering::Release);
+}
+
+pub fn canvas_line(mut x0: i64, mut y0: i64, x1: i64, y1: i64, rgb: u32) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let mut steps = 0usize;
+    loop {
+        canvas_pixel(x0, y0, rgb);
+        if (x0 == x1 && y0 == y1) || steps > 4096 {
+            break;
+        }
+        steps += 1;
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+pub fn canvas_text(x: i64, y: i64, text: &str, rgb: u32, scale: i64) {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &mut *ptr };
+    fb.hide_cursor();
+    let sc = scale.clamp(1, 8) as usize;
+    let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
+    let mut cx = x;
+    let mut cy = y;
+    for b in text.bytes() {
+        if b == b'\n' {
+            cx = x;
+            cy += (9 * sc) as i64;
+            continue;
+        }
+        let rows = glyph_5x7(b);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5usize {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    for sy in 0..sc {
+                        for sx in 0..sc {
+                            let gx = cx + (rx * sc + sx) as i64;
+                            let gy = cy + (ry * sc + sy) as i64;
+                            if gx >= 0
+                                && gy >= 0
+                                && (gx as u32) < fb.width
+                                && (gy as u32) < fb.height
+                            {
+                                unsafe {
+                                    fb.ptr
+                                        .add((gy as usize) * fb.stride as usize + gx as usize)
+                                        .write(px);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += (6 * sc) as i64;
+    }
+    CANVAS_DIRTY.store(true, Ordering::Release);
 }
 
 /// Draws a thin colored strip at the top of the GOP framebuffer for early boot

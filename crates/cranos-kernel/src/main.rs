@@ -4,6 +4,7 @@ extern crate alloc;
 
 mod acpi;
 mod cpu;
+mod cranscript;
 mod ext4;
 mod fb;
 mod gdt;
@@ -15,6 +16,7 @@ mod nvme;
 mod pal;
 mod power;
 mod ps2;
+mod ring0;
 mod serial;
 mod smp;
 mod tools;
@@ -71,6 +73,32 @@ fn render_cranpose_frame(
                 hw_fb.draw_cursor(cx, cy);
             }
         }
+    }
+}
+
+fn repaint_full_cranpose(
+    ui: &mut CranposeFramebuffer,
+    hw_fb: &mut fb::Framebuffer,
+    rgba_scratch: &mut Vec<u8>,
+    show_cursor: bool,
+) {
+    let _ = ui.tick(cpu::now_nanos());
+    let full = PixelRect {
+        x: 0,
+        y: 0,
+        width: hw_fb.width,
+        height: hw_fb.height,
+    };
+    let need = full.width as usize * full.height as usize * 4;
+    if rgba_scratch.len() < need {
+        rgba_scratch.resize(need, 0);
+    }
+    hw_fb.hide_cursor();
+    ui.draw_area(full, &mut rgba_scratch[..need]);
+    hw_fb.blit_rgba_rect(0, 0, full.width, full.height, &rgba_scratch[..need]);
+    if show_cursor || fb::is_live_cursor_active() {
+        let (cx, cy) = fb::live_cursor_pos();
+        hw_fb.draw_cursor(cx, cy);
     }
 }
 
@@ -346,7 +374,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n==========================================");
-    kprintln!("  CranOS v0.3 — Bare-Metal Rust LLM OS");
+    kprintln!("  CranOS v0.4 — Bare-Metal Ring-0 AI OS");
     kprintln!("==========================================");
 
     gdt::init();
@@ -429,13 +457,35 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     ps2::init();
     let (xhci_ctrls, xhci_hids) = xhci::init(boot_info.pml4_phys_addr);
     let nvme_disks = nvme::init(boot_info.pml4_phys_addr);
+    ring0::init(boot_info.pml4_phys_addr);
     let ext4_vols = ext4::init();
     let discovered_models = ext4::discover_models();
+    if ext4_vols > 0 {
+        let list_ok = ext4::list_dir("/cranos").map(|v| v.len()).unwrap_or(0);
+        let script_ok = cranscript::run_script(
+            "fn sq(x) { return x * x; } let s = 0; for i in 1..5 { s = s + sq(i); } file_write('/ram/boot.txt', 'ok'); return s;",
+            None,
+        )
+        .map(|r| r.return_val == "30")
+        .unwrap_or(false);
+        if list_ok > 0 && script_ok {
+            kprintln!(
+                "[selftest] CranScript + list_files(/cranos)={} verified",
+                list_ok
+            );
+        }
+    }
     fb::diag_strip(6, 0x0038_BDF8, 6);
 
     let ram_mib = mem_stats.total_bytes / (1024 * 1024);
     let arena_mib = mem_stats.model_arena_cap / (1024 * 1024);
-    let max_seq_len = if ram_mib >= 8192 { 4096 } else { 2048 };
+    let max_seq_len = if ram_mib >= 32768 {
+        8192
+    } else if ram_mib >= 8192 {
+        4096
+    } else {
+        2048
+    };
 
     // Optional FAT32 USB preloaded model; NVMe SSD models load on demand from the Model Chooser.
     let mut session: Option<LlmSession> =
@@ -632,6 +682,9 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                                 s.actions.push(UiAction::OpenModelChooser);
                             }
                         }
+                        KeyCode::F8 => {
+                            shared.borrow_mut().actions.push(UiAction::ToggleRing0);
+                        }
                         KeyCode::PageUp => {
                             shared.borrow_mut().scroll_by(-260.0);
                         }
@@ -737,12 +790,14 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             match action {
                 UiAction::SendPrompt(text) => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) {
-                        start_prompt(&shared, &mut session, text, false, false, 512);
+                        let max_tok = shared.borrow().max_gen_tokens;
+                        start_prompt(&shared, &mut session, text, false, false, max_tok);
                     }
                 }
                 UiAction::SendToolPrompt(text) => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) {
-                        start_prompt(&shared, &mut session, text, true, false, 512);
+                        let max_tok = shared.borrow().max_gen_tokens;
+                        start_prompt(&shared, &mut session, text, true, false, max_tok);
                     }
                 }
                 UiAction::StopGeneration => {
@@ -783,6 +838,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     let mut s = shared.borrow_mut();
                     s.power_label = String::from(prof.label());
                     s.thermal_pill = power::format_header_pill();
+                    s.notify();
+                }
+                UiAction::ToggleRing0 => {
+                    let unlocked = ring0::toggle_write_unlock();
+                    let mut s = shared.borrow_mut();
+                    s.ring0_unlocked = unlocked;
                     s.notify();
                 }
                 UiAction::RunBenchmark => {
@@ -882,6 +943,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
 
         // 3. Cooperative bare-metal LLM inference step across physical P-cores
         let mut force_render = input_triggered_render;
+        let mut need_full_repaint = false;
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {
@@ -896,6 +958,19 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             }
             if let Some(lcd) = step.loopcd_changed {
                 s.loopcd_label = lcd.label();
+            }
+            if let Some(rgb) = step.accent_rgb_changed {
+                s.accent_rgb = rgb;
+                s.notify();
+                force_render = true;
+            }
+            if let Some(mt) = step.max_tokens_changed {
+                s.max_gen_tokens = mt;
+            }
+            if step.canvas_dirty {
+                need_full_repaint = true;
+                s.notify();
+                force_render = true;
             }
             if let Some(text) = step.piece {
                 kprint!("{}", text);
@@ -974,7 +1049,9 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         }
 
         // 5. Tick Cranpose and blit dirty rects to the PAT WC GOP framebuffer
-        if !busy_streaming || force_render {
+        if need_full_repaint {
+            repaint_full_cranpose(&mut ui, &mut hw_fb, &mut rgba_scratch, cursor_moved);
+        } else if !busy_streaming || force_render {
             render_cranpose_frame(&mut ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
             let need_scroll = {
                 let mut s = shared.borrow_mut();

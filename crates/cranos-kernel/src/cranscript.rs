@@ -1,0 +1,1479 @@
+//! CranScript: in-kernel bare-metal systems scripting engine, `/ram` virtual filesystem,
+//! and self-registered dynamic tool registry for CranOS.
+//!
+//! Gives the bare-metal LLM a real, expressive C/Rust-style language with direct fault-trapped
+//! Ring-0 hardware bindings (PCIe, MMIO, GPU BAR0/1, MSR, I/O ports, x86_64 JIT) and live GOP
+//! framebuffer drawing so it can write, run, debug, and register its own OS programs live.
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::cpu;
+use crate::ext4;
+use crate::fb;
+use crate::input::{self, InputEvent, KeyCode};
+use crate::ps2;
+use crate::ring0;
+use crate::xhci;
+
+// ============================================================================
+// In-RAM Virtual Filesystem (`/ram/...`) & Self-Registered Dynamic Tools
+// ============================================================================
+
+const MAX_RAM_FILES: usize = 64;
+const MAX_RAM_FILE_BYTES: usize = 64 * 1024;
+const MAX_CUSTOM_TOOLS: usize = 16;
+
+#[derive(Clone, Debug)]
+pub struct CustomTool {
+    pub name: String,
+    pub description: String,
+    pub script: String,
+}
+
+static mut RAM_FILES: Vec<(String, String)> = Vec::new();
+static mut CUSTOM_TOOLS: Vec<CustomTool> = Vec::new();
+static CUSTOM_TOOLS_REV: AtomicU64 = AtomicU64::new(0);
+
+fn norm_ram_path(raw: &str) -> String {
+    let t = raw.trim();
+    let stripped = t
+        .strip_prefix("/ram/")
+        .or_else(|| t.strip_prefix("ram/"))
+        .or_else(|| t.strip_prefix('/'))
+        .unwrap_or(t);
+    format!("/ram/{}", stripped)
+}
+
+pub fn ram_write(path: &str, content: &str) -> Result<usize, &'static str> {
+    let norm = norm_ram_path(path);
+    if norm == "/ram/" {
+        return Err("filename cannot be empty");
+    }
+    if content.len() > MAX_RAM_FILE_BYTES {
+        return Err("file exceeds 64 KiB /ram limit");
+    }
+    unsafe {
+        let files = &mut *(&raw mut RAM_FILES);
+        if let Some((_, body)) = files.iter_mut().find(|(p, _)| p == &norm) {
+            *body = String::from(content);
+            return Ok(body.len());
+        }
+        if files.len() >= MAX_RAM_FILES {
+            return Err("/ram directory full (max 64 files)");
+        }
+        files.push((norm, String::from(content)));
+    }
+    Ok(content.len())
+}
+
+pub fn ram_read(path: &str) -> Option<String> {
+    let norm = norm_ram_path(path);
+    unsafe {
+        let files = &*(&raw const RAM_FILES);
+        files.iter().find(|(p, _)| p == &norm).map(|(_, c)| c.clone())
+    }
+}
+
+pub fn ram_list() -> Vec<(String, usize)> {
+    unsafe {
+        let files = &*(&raw const RAM_FILES);
+        files.iter().map(|(p, c)| (p.clone(), c.len())).collect()
+    }
+}
+
+pub fn register_custom_tool(name: &str, description: &str, script: &str) -> Result<(), &'static str> {
+    let clean_name = name.trim();
+    if clean_name.is_empty()
+        || clean_name.len() > 32
+        || !clean_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("tool name must be 1..32 ASCII alphanumeric/underscore chars");
+    }
+    if script.trim().is_empty() || script.len() > MAX_RAM_FILE_BYTES {
+        return Err("script must be non-empty and <= 64 KiB");
+    }
+    let clean_desc = if description.trim().is_empty() {
+        "Custom CranScript tool"
+    } else {
+        description.trim()
+    };
+    unsafe {
+        let list = &mut *(&raw mut CUSTOM_TOOLS);
+        if let Some(existing) = list.iter_mut().find(|t| t.name == clean_name) {
+            existing.description = String::from(clean_desc);
+            existing.script = String::from(script);
+        } else {
+            if list.len() >= MAX_CUSTOM_TOOLS {
+                return Err("max 16 custom tools registered");
+            }
+            list.push(CustomTool {
+                name: String::from(clean_name),
+                description: String::from(clean_desc),
+                script: String::from(script),
+            });
+        }
+    }
+    CUSTOM_TOOLS_REV.fetch_add(1, Ordering::AcqRel);
+    Ok(())
+}
+
+pub fn custom_tools() -> Vec<CustomTool> {
+    unsafe { (*(&raw const CUSTOM_TOOLS)).clone() }
+}
+
+pub fn custom_tools_rev() -> u64 {
+    CUSTOM_TOOLS_REV.load(Ordering::Acquire)
+}
+
+pub fn find_custom_tool(name: &str) -> Option<CustomTool> {
+    unsafe {
+        let list = &*(&raw const CUSTOM_TOOLS);
+        list.iter().find(|t| t.name == name).cloned()
+    }
+}
+
+// ============================================================================
+// CranScript Lexer & AST
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Ident(String),
+    KwLet,
+    KwFn,
+    KwIf,
+    KwElse,
+    KwWhile,
+    KwFor,
+    KwIn,
+    KwReturn,
+    KwBreak,
+    KwContinue,
+    KwTrue,
+    KwFalse,
+    KwNull,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Semi,
+    DotDot,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Amp,
+    Pipe,
+    Caret,
+    Shl,
+    Shr,
+    AndAnd,
+    OrOr,
+    Bang,
+    Eq,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eof,
+}
+
+fn lex(src: &str) -> Result<Vec<Tok>, String> {
+    let b = src.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'#' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            let q = c;
+            i += 1;
+            let mut s = String::new();
+            while i < b.len() && b[i] != q {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                    match b[i] {
+                        b'n' => s.push('\n'),
+                        b'r' => s.push('\r'),
+                        b't' => s.push('\t'),
+                        b'\\' => s.push('\\'),
+                        b'"' => s.push('"'),
+                        b'\'' => s.push('\''),
+                        other => s.push(other as char),
+                    }
+                    i += 1;
+                } else if let Some(ch) = src[i..].chars().next() {
+                    s.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if i >= b.len() {
+                return Err(String::from("unterminated string literal"));
+            }
+            i += 1;
+            out.push(Tok::Str(s));
+            continue;
+        }
+        if c == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X' | b'b' | b'B')) {
+            let radix = if matches!(b[i + 1], b'x' | b'X') { 16 } else { 2 };
+            i += 2;
+            let start = i;
+            while i < b.len()
+                && (b[i] == b'_'
+                    || (radix == 16 && b[i].is_ascii_hexdigit())
+                    || (radix == 2 && (b[i] == b'0' || b[i] == b'1')))
+            {
+                i += 1;
+            }
+            let clean: String = src[start..i].chars().filter(|&ch| ch != '_').collect();
+            let v = u64::from_str_radix(&clean, radix)
+                .map_err(|_| String::from("invalid hex/bin literal"))?;
+            out.push(Tok::Int(v as i64));
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let start = i;
+            let mut is_float = false;
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'.' && b.get(i + 1).is_some_and(|n| n.is_ascii_digit()) {
+                is_float = true;
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+                    i += 1;
+                }
+            }
+            let clean: String = src[start..i].chars().filter(|&ch| ch != '_').collect();
+            if is_float {
+                let v = clean.parse::<f64>().map_err(|_| String::from("bad float"))?;
+                out.push(Tok::Float(v));
+            } else {
+                let v = clean
+                    .parse::<i64>()
+                    .or_else(|_| clean.parse::<u64>().map(|u| u as i64))
+                    .map_err(|_| String::from("bad integer"))?;
+                out.push(Tok::Int(v));
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let ident = &src[start..i];
+            let tok = match ident {
+                "let" | "var" => Tok::KwLet,
+                "fn" | "def" | "function" => Tok::KwFn,
+                "if" => Tok::KwIf,
+                "else" => Tok::KwElse,
+                "while" => Tok::KwWhile,
+                "for" => Tok::KwFor,
+                "in" => Tok::KwIn,
+                "return" => Tok::KwReturn,
+                "break" => Tok::KwBreak,
+                "continue" => Tok::KwContinue,
+                "true" => Tok::KwTrue,
+                "false" => Tok::KwFalse,
+                "null" | "none" => Tok::KwNull,
+                _ => Tok::Ident(String::from(ident)),
+            };
+            out.push(tok);
+            continue;
+        }
+        let next = b.get(i + 1).copied();
+        let (tok, adv) = match (c, next) {
+            (b'.', Some(b'.')) => (Tok::DotDot, 2),
+            (b'=', Some(b'=')) => (Tok::EqEq, 2),
+            (b'!', Some(b'=')) => (Tok::BangEq, 2),
+            (b'<', Some(b'=')) => (Tok::Le, 2),
+            (b'>', Some(b'=')) => (Tok::Ge, 2),
+            (b'<', Some(b'<')) => (Tok::Shl, 2),
+            (b'>', Some(b'>')) => (Tok::Shr, 2),
+            (b'&', Some(b'&')) => (Tok::AndAnd, 2),
+            (b'|', Some(b'|')) => (Tok::OrOr, 2),
+            (b'(', _) => (Tok::LParen, 1),
+            (b')', _) => (Tok::RParen, 1),
+            (b'{', _) => (Tok::LBrace, 1),
+            (b'}', _) => (Tok::RBrace, 1),
+            (b'[', _) => (Tok::LBracket, 1),
+            (b']', _) => (Tok::RBracket, 1),
+            (b',', _) => (Tok::Comma, 1),
+            (b';', _) => (Tok::Semi, 1),
+            (b'+', _) => (Tok::Plus, 1),
+            (b'-', _) => (Tok::Minus, 1),
+            (b'*', _) => (Tok::Star, 1),
+            (b'/', _) => (Tok::Slash, 1),
+            (b'%', _) => (Tok::Percent, 1),
+            (b'&', _) => (Tok::Amp, 1),
+            (b'|', _) => (Tok::Pipe, 1),
+            (b'^', _) => (Tok::Caret, 1),
+            (b'!', _) => (Tok::Bang, 1),
+            (b'=', _) => (Tok::Eq, 1),
+            (b'<', _) => (Tok::Lt, 1),
+            (b'>', _) => (Tok::Gt, 1),
+            _ => return Err(format!("unexpected character '{}'", c as char)),
+        };
+        out.push(tok);
+        i += adv;
+    }
+    out.push(Tok::Eof);
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Clone, Debug)]
+enum Expr {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+    Null,
+    Var(String),
+    List(Vec<Expr>),
+    Index(Box<Expr>, Box<Expr>),
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Call(String, Vec<Expr>),
+}
+
+#[derive(Clone, Debug)]
+enum Stmt {
+    Let(String, Expr),
+    Assign(String, Expr),
+    IndexAssign(String, Expr, Expr),
+    Expr(Expr),
+    If(Expr, Vec<Stmt>, Vec<Stmt>),
+    While(Expr, Vec<Stmt>),
+    ForRange(String, Expr, Expr, Vec<Stmt>),
+    FnDef(String, Vec<String>, Vec<Stmt>),
+    Return(Option<Expr>),
+    Break,
+    Continue,
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> &Tok {
+        self.toks.get(self.pos).unwrap_or(&Tok::Eof)
+    }
+
+    fn next(&mut self) -> Tok {
+        let t = self.peek().clone();
+        if self.pos < self.toks.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn eat(&mut self, want: &Tok) -> bool {
+        if self.peek() == want {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, want: &Tok) -> Result<(), String> {
+        if self.eat(want) {
+            Ok(())
+        } else {
+            Err(format!("expected {:?}, got {:?}", want, self.peek()))
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String, String> {
+        match self.next() {
+            Tok::Ident(s) => Ok(s),
+            other => Err(format!("expected identifier, got {:?}", other)),
+        }
+    }
+
+    fn parse_program(&mut self) -> Result<Vec<Stmt>, String> {
+        let mut stmts = Vec::new();
+        while *self.peek() != Tok::Eof {
+            while self.eat(&Tok::Semi) {}
+            if *self.peek() == Tok::Eof {
+                break;
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        Ok(stmts)
+    }
+
+    fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.expect(&Tok::LBrace)?;
+        let mut stmts = Vec::new();
+        while *self.peek() != Tok::RBrace && *self.peek() != Tok::Eof {
+            while self.eat(&Tok::Semi) {}
+            if *self.peek() == Tok::RBrace {
+                break;
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        self.expect(&Tok::RBrace)?;
+        Ok(stmts)
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        match self.peek().clone() {
+            Tok::KwLet => {
+                self.next();
+                let name = self.expect_ident()?;
+                self.expect(&Tok::Eq)?;
+                let e = self.parse_expr()?;
+                self.eat(&Tok::Semi);
+                Ok(Stmt::Let(name, e))
+            }
+            Tok::KwFn => {
+                self.next();
+                let name = self.expect_ident()?;
+                self.expect(&Tok::LParen)?;
+                let mut params = Vec::new();
+                while *self.peek() != Tok::RParen && *self.peek() != Tok::Eof {
+                    params.push(self.expect_ident()?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RParen)?;
+                let body = self.parse_block()?;
+                Ok(Stmt::FnDef(name, params, body))
+            }
+            Tok::KwIf => {
+                self.next();
+                let cond = self.parse_expr()?;
+                let then_b = self.parse_block()?;
+                let else_b = if self.eat(&Tok::KwElse) {
+                    if *self.peek() == Tok::KwIf {
+                        vec![self.parse_stmt()?]
+                    } else {
+                        self.parse_block()?
+                    }
+                } else {
+                    Vec::new()
+                };
+                Ok(Stmt::If(cond, then_b, else_b))
+            }
+            Tok::KwWhile => {
+                self.next();
+                let cond = self.parse_expr()?;
+                let body = self.parse_block()?;
+                Ok(Stmt::While(cond, body))
+            }
+            Tok::KwFor => {
+                self.next();
+                let var = self.expect_ident()?;
+                self.expect(&Tok::KwIn)?;
+                let start = self.parse_expr()?;
+                self.expect(&Tok::DotDot)?;
+                let end = self.parse_expr()?;
+                let body = self.parse_block()?;
+                Ok(Stmt::ForRange(var, start, end, body))
+            }
+            Tok::KwReturn => {
+                self.next();
+                if matches!(self.peek(), Tok::Semi | Tok::RBrace | Tok::Eof) {
+                    self.eat(&Tok::Semi);
+                    Ok(Stmt::Return(None))
+                } else {
+                    let e = self.parse_expr()?;
+                    self.eat(&Tok::Semi);
+                    Ok(Stmt::Return(Some(e)))
+                }
+            }
+            Tok::KwBreak => {
+                self.next();
+                self.eat(&Tok::Semi);
+                Ok(Stmt::Break)
+            }
+            Tok::KwContinue => {
+                self.next();
+                self.eat(&Tok::Semi);
+                Ok(Stmt::Continue)
+            }
+            Tok::Ident(name) => {
+                // Check assignment `x = expr` or `x[i] = expr`
+                if self.toks.get(self.pos + 1) == Some(&Tok::Eq) {
+                    self.pos += 2;
+                    let e = self.parse_expr()?;
+                    self.eat(&Tok::Semi);
+                    return Ok(Stmt::Assign(name, e));
+                }
+                if self.toks.get(self.pos + 1) == Some(&Tok::LBracket) {
+                    let save = self.pos;
+                    self.pos += 2;
+                    let idx_e = self.parse_expr()?;
+                    if self.eat(&Tok::RBracket) && self.eat(&Tok::Eq) {
+                        let val_e = self.parse_expr()?;
+                        self.eat(&Tok::Semi);
+                        return Ok(Stmt::IndexAssign(name, idx_e, val_e));
+                    }
+                    self.pos = save;
+                }
+                let e = self.parse_expr()?;
+                self.eat(&Tok::Semi);
+                Ok(Stmt::Expr(e))
+            }
+            _ => {
+                let e = self.parse_expr()?;
+                self.eat(&Tok::Semi);
+                Ok(Stmt::Expr(e))
+            }
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_and()?;
+        while self.eat(&Tok::OrOr) {
+            lhs = Expr::Binary(BinOp::Or, Box::new(lhs), Box::new(self.parse_and()?));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_bitor()?;
+        while self.eat(&Tok::AndAnd) {
+            lhs = Expr::Binary(BinOp::And, Box::new(lhs), Box::new(self.parse_bitor()?));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitor(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_bitxor()?;
+        while self.eat(&Tok::Pipe) {
+            lhs = Expr::Binary(BinOp::BitOr, Box::new(lhs), Box::new(self.parse_bitxor()?));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_bitand()?;
+        while self.eat(&Tok::Caret) {
+            lhs = Expr::Binary(BinOp::BitXor, Box::new(lhs), Box::new(self.parse_bitand()?));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_eq()?;
+        while self.eat(&Tok::Amp) {
+            lhs = Expr::Binary(BinOp::BitAnd, Box::new(lhs), Box::new(self.parse_eq()?));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_eq(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_cmp()?;
+        loop {
+            let op = match self.peek() {
+                Tok::EqEq => BinOp::Eq,
+                Tok::BangEq => BinOp::Ne,
+                _ => break,
+            };
+            self.next();
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.parse_cmp()?));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cmp(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_shift()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Lt => BinOp::Lt,
+                Tok::Le => BinOp::Le,
+                Tok::Gt => BinOp::Gt,
+                Tok::Ge => BinOp::Ge,
+                _ => break,
+            };
+            self.next();
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.parse_shift()?));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Shl => BinOp::Shl,
+                Tok::Shr => BinOp::Shr,
+                _ => break,
+            };
+            self.next();
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.parse_add()?));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_add(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Plus => BinOp::Add,
+                Tok::Minus => BinOp::Sub,
+                _ => break,
+            };
+            self.next();
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.parse_mul()?));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Star => BinOp::Mul,
+                Tok::Slash => BinOp::Div,
+                Tok::Percent => BinOp::Mod,
+                _ => break,
+            };
+            self.next();
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(self.parse_unary()?));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        if self.eat(&Tok::Minus) {
+            return Ok(Expr::Unary(UnOp::Neg, Box::new(self.parse_unary()?)));
+        }
+        if self.eat(&Tok::Bang) {
+            return Ok(Expr::Unary(UnOp::Not, Box::new(self.parse_unary()?)));
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_primary()?;
+        while self.eat(&Tok::LBracket) {
+            let idx = self.parse_expr()?;
+            self.expect(&Tok::RBracket)?;
+            expr = Expr::Index(Box::new(expr), Box::new(idx));
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        match self.next() {
+            Tok::Int(v) => Ok(Expr::Int(v)),
+            Tok::Float(v) => Ok(Expr::Float(v)),
+            Tok::Str(s) => Ok(Expr::Str(s)),
+            Tok::KwTrue => Ok(Expr::Bool(true)),
+            Tok::KwFalse => Ok(Expr::Bool(false)),
+            Tok::KwNull => Ok(Expr::Null),
+            Tok::LParen => {
+                let e = self.parse_expr()?;
+                self.expect(&Tok::RParen)?;
+                Ok(e)
+            }
+            Tok::LBracket => {
+                let mut items = Vec::new();
+                while *self.peek() != Tok::RBracket && *self.peek() != Tok::Eof {
+                    items.push(self.parse_expr()?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RBracket)?;
+                Ok(Expr::List(items))
+            }
+            Tok::Ident(name) => {
+                if self.eat(&Tok::LParen) {
+                    let mut args = Vec::new();
+                    while *self.peek() != Tok::RParen && *self.peek() != Tok::Eof {
+                        args.push(self.parse_expr()?);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::RParen)?;
+                    Ok(Expr::Call(name, args))
+                } else {
+                    Ok(Expr::Var(name))
+                }
+            }
+            other => Err(format!("unexpected token {:?}", other)),
+        }
+    }
+}
+
+// ============================================================================
+// CranScript Runtime Values & Evaluator
+// ============================================================================
+
+#[derive(Clone, Debug)]
+enum Val {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    List(Vec<Val>),
+    Null,
+}
+
+impl Val {
+    fn as_i64(&self) -> Result<i64, String> {
+        match self {
+            Val::Int(v) => Ok(*v),
+            Val::Float(v) => Ok(*v as i64),
+            Val::Bool(b) => Ok(if *b { 1 } else { 0 }),
+            _ => Err(format!("expected int, got {}", self.to_display())),
+        }
+    }
+
+    fn as_f64(&self) -> Result<f64, String> {
+        match self {
+            Val::Float(v) => Ok(*v),
+            Val::Int(v) => Ok(*v as f64),
+            _ => Err(format!("expected number, got {}", self.to_display())),
+        }
+    }
+
+    fn is_truthy(&self) -> bool {
+        match self {
+            Val::Bool(b) => *b,
+            Val::Int(v) => *v != 0,
+            Val::Float(v) => *v != 0.0,
+            Val::Str(s) => !s.is_empty(),
+            Val::List(v) => !v.is_empty(),
+            Val::Null => false,
+        }
+    }
+
+    fn to_display(&self) -> String {
+        match self {
+            Val::Int(v) => format!("{}", v),
+            Val::Float(v) => format!("{:.6}", v)
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .into(),
+            Val::Bool(b) => String::from(if *b { "true" } else { "false" }),
+            Val::Str(s) => s.clone(),
+            Val::List(items) => {
+                let parts: Vec<String> = items.iter().map(Val::to_display).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            Val::Null => String::from("null"),
+        }
+    }
+}
+
+enum Flow {
+    Normal(Val),
+    Return(Val),
+    Break,
+    Continue,
+}
+
+struct Vm {
+    scopes: Vec<Vec<(String, Val)>>,
+    funcs: Vec<(String, Vec<String>, Vec<Stmt>)>,
+    output: String,
+    steps: usize,
+    max_steps: usize,
+    depth: usize,
+}
+
+impl Vm {
+    fn new(max_steps: usize) -> Self {
+        Self {
+            scopes: vec![Vec::new()],
+            funcs: Vec::new(),
+            output: String::new(),
+            steps: 0,
+            max_steps,
+            depth: 0,
+        }
+    }
+
+    fn tick(&mut self) -> Result<(), String> {
+        self.steps += 1;
+        if (self.steps & 0x1FFF) == 0 {
+            fb::pump_live_mid_inference();
+        }
+        if self.steps > self.max_steps {
+            return Err(format!("step limit exceeded ({} steps)", self.max_steps));
+        }
+        Ok(())
+    }
+
+    fn set_local(&mut self, name: String, val: Val) {
+        if let Some(top) = self.scopes.last_mut() {
+            if let Some((_, slot)) = top.iter_mut().find(|(n, _)| n == &name) {
+                *slot = val;
+            } else {
+                top.push((name, val));
+            }
+        }
+    }
+
+    fn assign_var(&mut self, name: &str, val: Val) {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some((_, slot)) = scope.iter_mut().find(|(n, _)| n == name) {
+                *slot = val;
+                return;
+            }
+        }
+        self.set_local(String::from(name), val);
+    }
+
+    fn get_var(&self, name: &str) -> Result<Val, String> {
+        for scope in self.scopes.iter().rev() {
+            if let Some((_, v)) = scope.iter().find(|(n, _)| n == name) {
+                return Ok(v.clone());
+            }
+        }
+        Err(format!("undefined variable '{}'", name))
+    }
+
+    fn exec_block(&mut self, stmts: &[Stmt], new_scope: bool) -> Result<Flow, String> {
+        if new_scope {
+            self.scopes.push(Vec::new());
+        }
+        let mut last = Val::Null;
+        for st in stmts {
+            match self.exec_stmt(st)? {
+                Flow::Normal(v) => last = v,
+                other => {
+                    if new_scope {
+                        self.scopes.pop();
+                    }
+                    return Ok(other);
+                }
+            }
+        }
+        if new_scope {
+            self.scopes.pop();
+        }
+        Ok(Flow::Normal(last))
+    }
+
+    fn exec_stmt(&mut self, st: &Stmt) -> Result<Flow, String> {
+        self.tick()?;
+        match st {
+            Stmt::Let(name, expr) => {
+                let v = self.eval(expr)?;
+                self.set_local(name.clone(), v);
+                Ok(Flow::Normal(Val::Null))
+            }
+            Stmt::Assign(name, expr) => {
+                let v = self.eval(expr)?;
+                self.assign_var(name, v);
+                Ok(Flow::Normal(Val::Null))
+            }
+            Stmt::IndexAssign(name, idx_e, val_e) => {
+                let idx = self.eval(idx_e)?.as_i64()?;
+                let val = self.eval(val_e)?;
+                for scope in self.scopes.iter_mut().rev() {
+                    if let Some((_, Val::List(items))) = scope.iter_mut().find(|(n, _)| n == name) {
+                        if idx < 0 || (idx as usize) >= items.len() {
+                            return Err(format!("index {} out of bounds", idx));
+                        }
+                        items[idx as usize] = val;
+                        return Ok(Flow::Normal(Val::Null));
+                    }
+                }
+                Err(format!("'{}' is not a list", name))
+            }
+            Stmt::Expr(expr) => Ok(Flow::Normal(self.eval(expr)?)),
+            Stmt::If(cond, then_b, else_b) => {
+                if self.eval(cond)?.is_truthy() {
+                    self.exec_block(then_b, true)
+                } else if !else_b.is_empty() {
+                    self.exec_block(else_b, true)
+                } else {
+                    Ok(Flow::Normal(Val::Null))
+                }
+            }
+            Stmt::While(cond, body) => {
+                while self.eval(cond)?.is_truthy() {
+                    self.tick()?;
+                    match self.exec_block(body, true)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        Flow::Continue | Flow::Normal(_) => {}
+                    }
+                }
+                Ok(Flow::Normal(Val::Null))
+            }
+            Stmt::ForRange(var, start_e, end_e, body) => {
+                let start = self.eval(start_e)?.as_i64()?;
+                let end = self.eval(end_e)?.as_i64()?;
+                let mut cur = start;
+                while cur < end {
+                    self.tick()?;
+                    self.scopes.push(vec![(var.clone(), Val::Int(cur))]);
+                    let res = self.exec_block(body, false);
+                    self.scopes.pop();
+                    match res? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        Flow::Continue | Flow::Normal(_) => {}
+                    }
+                    cur += 1;
+                }
+                Ok(Flow::Normal(Val::Null))
+            }
+            Stmt::FnDef(name, params, body) => {
+                if let Some(slot) = self.funcs.iter_mut().find(|(n, _, _)| n == name) {
+                    slot.1 = params.clone();
+                    slot.2 = body.clone();
+                } else {
+                    self.funcs.push((name.clone(), params.clone(), body.clone()));
+                }
+                Ok(Flow::Normal(Val::Null))
+            }
+            Stmt::Return(opt) => {
+                let v = match opt {
+                    Some(e) => self.eval(e)?,
+                    None => Val::Null,
+                };
+                Ok(Flow::Return(v))
+            }
+            Stmt::Break => Ok(Flow::Break),
+            Stmt::Continue => Ok(Flow::Continue),
+        }
+    }
+
+    fn eval(&mut self, expr: &Expr) -> Result<Val, String> {
+        self.tick()?;
+        match expr {
+            Expr::Int(v) => Ok(Val::Int(*v)),
+            Expr::Float(v) => Ok(Val::Float(*v)),
+            Expr::Str(s) => Ok(Val::Str(s.clone())),
+            Expr::Bool(b) => Ok(Val::Bool(*b)),
+            Expr::Null => Ok(Val::Null),
+            Expr::Var(n) => self.get_var(n),
+            Expr::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for it in items {
+                    out.push(self.eval(it)?);
+                }
+                Ok(Val::List(out))
+            }
+            Expr::Index(base_e, idx_e) => {
+                let base = self.eval(base_e)?;
+                let idx = self.eval(idx_e)?.as_i64()?;
+                match base {
+                    Val::List(v) => {
+                        if idx < 0 || (idx as usize) >= v.len() {
+                            return Err(format!("list index {} out of bounds", idx));
+                        }
+                        Ok(v[idx as usize].clone())
+                    }
+                    Val::Str(s) => {
+                        if idx < 0 || (idx as usize) >= s.len() {
+                            return Err(format!("string index {} out of bounds", idx));
+                        }
+                        Ok(Val::Int(s.as_bytes()[idx as usize] as i64))
+                    }
+                    _ => Err(String::from("cannot index non-list/string")),
+                }
+            }
+            Expr::Unary(op, inner) => {
+                let v = self.eval(inner)?;
+                match op {
+                    UnOp::Neg => match v {
+                        Val::Int(x) => Ok(Val::Int(x.wrapping_neg())),
+                        Val::Float(x) => Ok(Val::Float(-x)),
+                        _ => Err(String::from("cannot negate non-number")),
+                    },
+                    UnOp::Not => Ok(Val::Bool(!v.is_truthy())),
+                }
+            }
+            Expr::Binary(op, l_e, r_e) => {
+                if matches!(op, BinOp::And) {
+                    let l = self.eval(l_e)?;
+                    return Ok(Val::Bool(l.is_truthy() && self.eval(r_e)?.is_truthy()));
+                }
+                if matches!(op, BinOp::Or) {
+                    let l = self.eval(l_e)?;
+                    return Ok(Val::Bool(l.is_truthy() || self.eval(r_e)?.is_truthy()));
+                }
+                let l = self.eval(l_e)?;
+                let r = self.eval(r_e)?;
+                self.eval_binary(*op, l, r)
+            }
+            Expr::Call(name, arg_exprs) => {
+                let mut args = Vec::with_capacity(arg_exprs.len());
+                for a in arg_exprs {
+                    args.push(self.eval(a)?);
+                }
+                self.eval_call(name, args)
+            }
+        }
+    }
+
+    fn eval_binary(&self, op: BinOp, l: Val, r: Val) -> Result<Val, String> {
+        match (op, l, r) {
+            (BinOp::Add, Val::Str(a), b) => Ok(Val::Str(format!("{}{}", a, b.to_display()))),
+            (BinOp::Add, a, Val::Str(b)) => Ok(Val::Str(format!("{}{}", a.to_display(), b))),
+            (BinOp::Add, Val::Int(a), Val::Int(b)) => Ok(Val::Int(a.wrapping_add(b))),
+            (BinOp::Sub, Val::Int(a), Val::Int(b)) => Ok(Val::Int(a.wrapping_sub(b))),
+            (BinOp::Mul, Val::Int(a), Val::Int(b)) => Ok(Val::Int(a.wrapping_mul(b))),
+            (BinOp::Div, Val::Int(a), Val::Int(b)) => {
+                if b == 0 {
+                    Err(String::from("division by zero"))
+                } else {
+                    Ok(Val::Int(a / b))
+                }
+            }
+            (BinOp::Mod, Val::Int(a), Val::Int(b)) => {
+                if b == 0 {
+                    Err(String::from("modulo by zero"))
+                } else {
+                    Ok(Val::Int(a % b))
+                }
+            }
+            (BinOp::BitAnd, a, b) => Ok(Val::Int(a.as_i64()? & b.as_i64()?)),
+            (BinOp::BitOr, a, b) => Ok(Val::Int(a.as_i64()? | b.as_i64()?)),
+            (BinOp::BitXor, a, b) => Ok(Val::Int(a.as_i64()? ^ b.as_i64()?)),
+            (BinOp::Shl, a, b) => Ok(Val::Int(a.as_i64()?.wrapping_shl(b.as_i64()? as u32))),
+            (BinOp::Shr, a, b) => Ok(Val::Int(
+                ((a.as_i64()? as u64).wrapping_shr(b.as_i64()? as u32)) as i64,
+            )),
+            (BinOp::Eq, Val::Int(a), Val::Int(b)) => Ok(Val::Bool(a == b)),
+            (BinOp::Ne, Val::Int(a), Val::Int(b)) => Ok(Val::Bool(a != b)),
+            (BinOp::Eq, Val::Str(a), Val::Str(b)) => Ok(Val::Bool(a == b)),
+            (BinOp::Ne, Val::Str(a), Val::Str(b)) => Ok(Val::Bool(a != b)),
+            (BinOp::Eq, Val::Bool(a), Val::Bool(b)) => Ok(Val::Bool(a == b)),
+            (BinOp::Ne, Val::Bool(a), Val::Bool(b)) => Ok(Val::Bool(a != b)),
+            (BinOp::Lt, Val::Int(a), Val::Int(b)) => Ok(Val::Bool(a < b)),
+            (BinOp::Le, Val::Int(a), Val::Int(b)) => Ok(Val::Bool(a <= b)),
+            (BinOp::Gt, Val::Int(a), Val::Int(b)) => Ok(Val::Bool(a > b)),
+            (BinOp::Ge, Val::Int(a), Val::Int(b)) => Ok(Val::Bool(a >= b)),
+            (op, a, b) => {
+                let fa = a.as_f64()?;
+                let fb = b.as_f64()?;
+                match op {
+                    BinOp::Add => Ok(Val::Float(fa + fb)),
+                    BinOp::Sub => Ok(Val::Float(fa - fb)),
+                    BinOp::Mul => Ok(Val::Float(fa * fb)),
+                    BinOp::Div => {
+                        if fb == 0.0 {
+                            Err(String::from("division by zero"))
+                        } else {
+                            Ok(Val::Float(fa / fb))
+                        }
+                    }
+                    BinOp::Mod => Ok(Val::Float(fa % fb)),
+                    BinOp::Eq => Ok(Val::Bool(libm::fabs(fa - fb) < 1e-12)),
+                    BinOp::Ne => Ok(Val::Bool(libm::fabs(fa - fb) >= 1e-12)),
+                    BinOp::Lt => Ok(Val::Bool(fa < fb)),
+                    BinOp::Le => Ok(Val::Bool(fa <= fb)),
+                    BinOp::Gt => Ok(Val::Bool(fa > fb)),
+                    BinOp::Ge => Ok(Val::Bool(fa >= fb)),
+                    _ => Err(String::from("unsupported binary op")),
+                }
+            }
+        }
+    }
+
+    fn poll_key_string() -> String {
+        ps2::poll();
+        xhci::poll_transfers_only();
+        input::poll_serial();
+        while let Some(ev) = input::pop() {
+            if let InputEvent::KeyDown { key, .. } = ev {
+                return match key {
+                    KeyCode::Escape => String::from("ESC"),
+                    KeyCode::Enter => String::from("ENTER"),
+                    KeyCode::Up => String::from("UP"),
+                    KeyCode::Down => String::from("DOWN"),
+                    KeyCode::Left => String::from("LEFT"),
+                    KeyCode::Right => String::from("RIGHT"),
+                    KeyCode::Char(' ') => String::from("SPACE"),
+                    KeyCode::Char(c) => format!("{}", c),
+                    _ => String::new(),
+                };
+            }
+        }
+        String::new()
+    }
+
+    fn eval_call(&mut self, name: &str, args: Vec<Val>) -> Result<Val, String> {
+        // 1. User-defined functions
+        if let Some((_, params, body)) = self.funcs.iter().find(|(n, _, _)| n == name).cloned() {
+            if self.depth >= 32 {
+                return Err(String::from("recursion depth exceeded"));
+            }
+            self.depth += 1;
+            let mut frame = Vec::new();
+            for (i, p) in params.iter().enumerate() {
+                frame.push((p.clone(), args.get(i).cloned().unwrap_or(Val::Null)));
+            }
+            self.scopes.push(frame);
+            let res = self.exec_block(&body, false);
+            self.scopes.pop();
+            self.depth -= 1;
+            return match res? {
+                Flow::Return(v) | Flow::Normal(v) => Ok(v),
+                Flow::Break | Flow::Continue => Ok(Val::Null),
+            };
+        }
+
+        // 2. Built-in bare-metal kernel intrinsics
+        match name {
+            "print" | "println" => {
+                let line: Vec<String> = args.iter().map(Val::to_display).collect();
+                if self.output.len() < 3200 {
+                    self.output.push_str(&line.join(" "));
+                    self.output.push('\n');
+                }
+                Ok(Val::Null)
+            }
+            "hex" => {
+                let v = args.first().ok_or("hex(n)")?.as_i64()? as u64;
+                Ok(Val::Str(format!("{:#x}", v)))
+            }
+            "str" => Ok(Val::Str(
+                args.first().map(Val::to_display).unwrap_or_default(),
+            )),
+            "int" => Ok(Val::Int(args.first().ok_or("int(x)")?.as_i64()?)),
+            "float" => Ok(Val::Float(args.first().ok_or("float(x)")?.as_f64()?)),
+            "len" => match args.first() {
+                Some(Val::List(v)) => Ok(Val::Int(v.len() as i64)),
+                Some(Val::Str(s)) => Ok(Val::Int(s.len() as i64)),
+                _ => Ok(Val::Int(0)),
+            },
+            "sqrt" => Ok(Val::Float(libm::sqrt(args.first().ok_or("sqrt(x)")?.as_f64()?))),
+            "abs" => match args.first() {
+                Some(Val::Int(v)) => Ok(Val::Int(v.abs())),
+                Some(v) => Ok(Val::Float(libm::fabs(v.as_f64()?))),
+                None => Err(String::from("abs(x)")),
+            },
+            "sin" => Ok(Val::Float(libm::sin(args.first().ok_or("sin(x)")?.as_f64()?))),
+            "cos" => Ok(Val::Float(libm::cos(args.first().ok_or("cos(x)")?.as_f64()?))),
+            "tan" => Ok(Val::Float(libm::tan(args.first().ok_or("tan(x)")?.as_f64()?))),
+            "ln" => Ok(Val::Float(libm::log(args.first().ok_or("ln(x)")?.as_f64()?))),
+            "floor" => Ok(Val::Int(
+                libm::floor(args.first().ok_or("floor(x)")?.as_f64()?) as i64,
+            )),
+            "ceil" => Ok(Val::Int(
+                libm::ceil(args.first().ok_or("ceil(x)")?.as_f64()?) as i64,
+            )),
+            "min" => {
+                let a = args.first().ok_or("min(a,b)")?;
+                let b = args.get(1).ok_or("min(a,b)")?;
+                match (a, b) {
+                    (Val::Int(x), Val::Int(y)) => Ok(Val::Int((*x).min(*y))),
+                    _ => Ok(Val::Float(a.as_f64()?.min(b.as_f64()?))),
+                }
+            }
+            "max" => {
+                let a = args.first().ok_or("max(a,b)")?;
+                let b = args.get(1).ok_or("max(a,b)")?;
+                match (a, b) {
+                    (Val::Int(x), Val::Int(y)) => Ok(Val::Int((*x).max(*y))),
+                    _ => Ok(Val::Float(a.as_f64()?.max(b.as_f64()?))),
+                }
+            }
+            "now_us" => Ok(Val::Int((cpu::now_nanos() / 1_000) as i64)),
+            "now_ms" => Ok(Val::Int((cpu::now_nanos() / 1_000_000) as i64)),
+            "sleep_ms" => {
+                let ms = args.first().ok_or("sleep_ms(ms)")?.as_i64()?.clamp(0, 5000) as u64;
+                let until = cpu::now_nanos() + ms * 1_000_000;
+                while cpu::now_nanos() < until {
+                    fb::pump_live_mid_inference();
+                    cpu::busy_wait_us(500);
+                }
+                Ok(Val::Null)
+            }
+            // /ram virtual filesystem & read-only ext4 SSD
+            "file_write" => {
+                let p = args.first().ok_or("file_write(path, text)")?.to_display();
+                let c = args.get(1).ok_or("file_write(path, text)")?.to_display();
+                let n = ram_write(&p, &c).map_err(String::from)?;
+                Ok(Val::Int(n as i64))
+            }
+            "file_read" => {
+                let p = args.first().ok_or("file_read(path)")?.to_display();
+                Ok(Val::Str(ram_read(&p).ok_or("file not found in /ram")?))
+            }
+            "file_list" => {
+                let items = ram_list()
+                    .into_iter()
+                    .map(|(p, _)| Val::Str(p))
+                    .collect();
+                Ok(Val::List(items))
+            }
+            "ssd_list" => {
+                let p = args.first().map(Val::to_display).unwrap_or_else(|| String::from("/"));
+                let entries = ext4::list_dir(&p).map_err(String::from)?;
+                Ok(Val::List(
+                    entries.into_iter().take(64).map(|e| Val::Str(e.name)).collect(),
+                ))
+            }
+            "ssd_read" => {
+                let p = args.first().ok_or("ssd_read(path)")?.to_display();
+                let start = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(1).max(1) as usize;
+                let max_l = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(40).clamp(1, 120) as usize;
+                let text = ext4::read_text_file(&p, start, max_l, 2400).map_err(String::from)?;
+                Ok(Val::Str(text))
+            }
+            // Direct Ring-0 hardware & GPU bring-up bindings (all fault-trapped!)
+            "gpu_bar0" => Ok(Val::Int(ring0::primary_gpu_bars().map(|b| b.0).unwrap_or(0) as i64)),
+            "gpu_bar1" => Ok(Val::Int(ring0::primary_gpu_bars().map(|b| b.1).unwrap_or(0) as i64)),
+            "gpu_bar3" => Ok(Val::Int(ring0::primary_gpu_bars().map(|b| b.2).unwrap_or(0) as i64)),
+            "jit_arena" => Ok(Val::Int(ring0::jit_arena_phys() as i64)),
+            "pci_read32" => {
+                let b = args.first().ok_or("pci_read32(b,d,f,off)")?.as_i64()? as u8;
+                let d = args.get(1).ok_or("pci_read32(b,d,f,off)")?.as_i64()? as u8;
+                let f = args.get(2).ok_or("pci_read32(b,d,f,off)")?.as_i64()? as u8;
+                let o = args.get(3).ok_or("pci_read32(b,d,f,off)")?.as_i64()? as u8;
+                Ok(Val::Int(ring0::pci_read32(b, d, f, o) as i64))
+            }
+            "pci_write32" => {
+                let b = args.first().ok_or("pci_write32(b,d,f,off,val)")?.as_i64()? as u8;
+                let d = args.get(1).ok_or("pci_write32")?.as_i64()? as u8;
+                let f = args.get(2).ok_or("pci_write32")?.as_i64()? as u8;
+                let o = args.get(3).ok_or("pci_write32")?.as_i64()? as u8;
+                let v = args.get(4).ok_or("pci_write32")?.as_i64()? as u32;
+                ring0::pci_write32(b, d, f, o, v).map_err(String::from)?;
+                Ok(Val::Bool(true))
+            }
+            "mmio_map_uc" => {
+                let p = args.first().ok_or("mmio_map_uc(phys,size)")?.as_i64()? as u64;
+                let s = args.get(1).ok_or("mmio_map_uc(phys,size)")?.as_i64()? as u64;
+                ring0::map_mmio_uc(p, s).map_err(String::from)?;
+                Ok(Val::Bool(true))
+            }
+            "mmio_read32" => {
+                let p = args.first().ok_or("mmio_read32(phys)")?.as_i64()? as u64;
+                Ok(Val::Int(ring0::safe_mmio_read32(p)? as i64))
+            }
+            "mmio_write32" => {
+                let p = args.first().ok_or("mmio_write32(phys,val)")?.as_i64()? as u64;
+                let v = args.get(1).ok_or("mmio_write32(phys,val)")?.as_i64()? as u32;
+                ring0::safe_mmio_write32(p, v)?;
+                Ok(Val::Bool(true))
+            }
+            "mem_read64" => {
+                let p = args.first().ok_or("mem_read64(phys)")?.as_i64()? as u64;
+                Ok(Val::Int(ring0::safe_mem_read64(p)? as i64))
+            }
+            "mem_write64" => {
+                let p = args.first().ok_or("mem_write64(phys,val)")?.as_i64()? as u64;
+                let v = args.get(1).ok_or("mem_write64(phys,val)")?.as_i64()? as u64;
+                ring0::safe_mem_write64(p, v)?;
+                Ok(Val::Bool(true))
+            }
+            "rdmsr" => {
+                let m = args.first().ok_or("rdmsr(msr)")?.as_i64()? as u32;
+                Ok(Val::Int(ring0::safe_rdmsr(m)? as i64))
+            }
+            "wrmsr" => {
+                let m = args.first().ok_or("wrmsr(msr,val)")?.as_i64()? as u32;
+                let v = args.get(1).ok_or("wrmsr(msr,val)")?.as_i64()? as u64;
+                ring0::safe_wrmsr(m, v)?;
+                Ok(Val::Bool(true))
+            }
+            "io_in8" => {
+                let p = args.first().ok_or("io_in8(port)")?.as_i64()? as u16;
+                Ok(Val::Int(ring0::safe_io_in(p, 1)? as i64))
+            }
+            "io_in32" => {
+                let p = args.first().ok_or("io_in32(port)")?.as_i64()? as u16;
+                Ok(Val::Int(ring0::safe_io_in(p, 4)? as i64))
+            }
+            "io_out8" => {
+                let p = args.first().ok_or("io_out8(port,val)")?.as_i64()? as u16;
+                let v = args.get(1).ok_or("io_out8(port,val)")?.as_i64()? as u32;
+                ring0::safe_io_out(p, 1, v)?;
+                Ok(Val::Bool(true))
+            }
+            "io_out32" => {
+                let p = args.first().ok_or("io_out32(port,val)")?.as_i64()? as u16;
+                let v = args.get(1).ok_or("io_out32(port,val)")?.as_i64()? as u32;
+                ring0::safe_io_out(p, 4, v)?;
+                Ok(Val::Bool(true))
+            }
+            "cpuid" => {
+                let leaf = args.first().ok_or("cpuid(leaf)")?.as_i64()? as u32;
+                let sub = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u32;
+                let (a, b, c, d) = ring0::cpuid_read(leaf, sub);
+                Ok(Val::List(vec![
+                    Val::Int(a as i64),
+                    Val::Int(b as i64),
+                    Val::Int(c as i64),
+                    Val::Int(d as i64),
+                ]))
+            }
+            "exec_x86" => {
+                let code = args.first().ok_or("exec_x86(code, ...)")?.to_display();
+                let a0 = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let a1 = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let a2 = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let a3 = args.get(4).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let (rax, _, _) = ring0::exec_x86(&code, a0, a1, a2, a3)?;
+                Ok(Val::Int(rax as i64))
+            }
+            // Live GOP Framebuffer Canvas primitives (press ESC to exit interactive loops!)
+            "fb_width" => Ok(Val::Int(fb::canvas_dims().0 as i64)),
+            "fb_height" => Ok(Val::Int(fb::canvas_dims().1 as i64)),
+            "fb_clear" => {
+                let rgb = args.first().and_then(|v| v.as_i64().ok()).unwrap_or(0x0A0E17) as u32;
+                fb::canvas_clear(rgb);
+                Ok(Val::Null)
+            }
+            "fb_pixel" => {
+                let x = args.first().ok_or("fb_pixel(x,y,rgb)")?.as_i64()?;
+                let y = args.get(1).ok_or("fb_pixel(x,y,rgb)")?.as_i64()?;
+                let rgb = args.get(2).ok_or("fb_pixel(x,y,rgb)")?.as_i64()? as u32;
+                fb::canvas_pixel(x, y, rgb);
+                Ok(Val::Null)
+            }
+            "fb_rect" => {
+                let x = args.first().ok_or("fb_rect(x,y,w,h,rgb)")?.as_i64()?;
+                let y = args.get(1).ok_or("fb_rect")?.as_i64()?;
+                let w = args.get(2).ok_or("fb_rect")?.as_i64()?;
+                let h = args.get(3).ok_or("fb_rect")?.as_i64()?;
+                let rgb = args.get(4).ok_or("fb_rect")?.as_i64()? as u32;
+                fb::canvas_rect(x, y, w, h, rgb);
+                Ok(Val::Null)
+            }
+            "fb_line" => {
+                let x0 = args.first().ok_or("fb_line(x0,y0,x1,y1,rgb)")?.as_i64()?;
+                let y0 = args.get(1).ok_or("fb_line")?.as_i64()?;
+                let x1 = args.get(2).ok_or("fb_line")?.as_i64()?;
+                let y1 = args.get(3).ok_or("fb_line")?.as_i64()?;
+                let rgb = args.get(4).ok_or("fb_line")?.as_i64()? as u32;
+                fb::canvas_line(x0, y0, x1, y1, rgb);
+                Ok(Val::Null)
+            }
+            "fb_text" => {
+                let x = args.first().ok_or("fb_text(x,y,text,rgb,scale)")?.as_i64()?;
+                let y = args.get(1).ok_or("fb_text")?.as_i64()?;
+                let text = args.get(2).ok_or("fb_text")?.to_display();
+                let rgb = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0xF8FAFC) as u32;
+                let sc = args.get(4).and_then(|v| v.as_i64().ok()).unwrap_or(2);
+                fb::canvas_text(x, y, &text, rgb, sc);
+                Ok(Val::Null)
+            }
+            "key_poll" => Ok(Val::Str(Self::poll_key_string())),
+            "wait_key" => {
+                let ms = args.first().and_then(|v| v.as_i64().ok()).unwrap_or(3000).clamp(0, 15000) as u64;
+                let until = cpu::now_nanos() + ms * 1_000_000;
+                loop {
+                    let k = Self::poll_key_string();
+                    if !k.is_empty() || cpu::now_nanos() >= until {
+                        return Ok(Val::Str(k));
+                    }
+                    fb::pump_live_mid_inference();
+                    cpu::busy_wait_us(2_000);
+                }
+            }
+            "mouse_x" => Ok(Val::Int(fb::live_cursor_pos().0 as i64)),
+            "mouse_y" => Ok(Val::Int(fb::live_cursor_pos().1 as i64)),
+            _ => Err(format!("unknown function '{}'", name)),
+        }
+    }
+}
+
+pub struct ScriptRunResult {
+    pub output: String,
+    pub return_val: String,
+    pub steps: usize,
+    pub elapsed_us: u64,
+    pub drew_canvas: bool,
+}
+
+/// Runs a CranScript program with an optional `arg` variable pre-bound in global scope.
+pub fn run_script(code: &str, arg_str: Option<&str>) -> Result<ScriptRunResult, String> {
+    let toks = lex(code)?;
+    let mut parser = Parser { toks, pos: 0 };
+    let stmts = parser.parse_program()?;
+    let mut vm = Vm::new(1_000_000);
+    if let Some(a) = arg_str {
+        vm.set_local(String::from("arg"), Val::Str(String::from(a)));
+    }
+    let _ = fb::take_canvas_dirty();
+    let t0 = cpu::now_nanos();
+    let flow = vm.exec_block(&stmts, false)?;
+    let elapsed_us = cpu::now_nanos().saturating_sub(t0) / 1_000;
+    let drew_canvas = fb::take_canvas_dirty();
+    let ret = match flow {
+        Flow::Normal(v) | Flow::Return(v) => v.to_display(),
+        Flow::Break | Flow::Continue => String::from("null"),
+    };
+    Ok(ScriptRunResult {
+        output: vm.output,
+        return_val: ret,
+        steps: vm.steps,
+        elapsed_us,
+        drew_canvas,
+    })
+}

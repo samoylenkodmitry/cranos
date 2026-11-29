@@ -15,7 +15,7 @@ use crate::quant::{
     f32_to_f16_slice, matmul_batch_row_range_ptr, matvec_row_range, needs_q8_0, needs_q8_k,
 };
 
-pub const INKLING2_MAX_BATCH: usize = 8;
+pub const INKLING2_MAX_BATCH: usize = 32;
 pub const INKLING2_MAX_SPEC_BATCH: usize = 6;
 const MAX_BLOCKS: usize = 8;
 
@@ -1196,7 +1196,7 @@ impl<'a> Inkling2Model<'a> {
         save_conv_snaps: bool,
         runner: &dyn ParallelRunner,
     ) {
-        if (il & 1) == 0 {
+        if b > 1 || (il & 1) == 0 {
             runner.poll_progress();
         }
         let layer = &self.layers[ip];
@@ -1601,6 +1601,9 @@ impl<'a> Inkling2Model<'a> {
         }
 
         // MoE routing + expert execution -> state.proj_out
+        if b >= 8 {
+            runner.poll_progress();
+        }
         self.run_moe_ffn(layer, b, state, runner);
 
         // FFN post-conv + residual add
@@ -1989,11 +1992,11 @@ impl<'a> Inkling2Model<'a> {
         // 2b. Batched multi-token path (prefill & RouteCrack 2.0):
         // Group tokens by active expert so each expert's weights load ONCE per batch,
         // and fuse all active experts into 2 total SMP barriers (gate+up+SiTU, then down)!
-        const MAX_ACTIVE_EXPS: usize = INKLING2_MAX_BATCH * 16;
+        const MAX_ACTIVE_EXPS: usize = 256;
         let mut active_experts = [0usize; MAX_ACTIVE_EXPS];
         let mut exp_tok_count = [0usize; MAX_ACTIVE_EXPS];
-        let mut exp_toks = [[0usize; INKLING2_MAX_BATCH]; MAX_ACTIVE_EXPS];
-        let mut exp_slots = [[0usize; INKLING2_MAX_BATCH]; MAX_ACTIVE_EXPS];
+        let mut exp_toks = [[0u8; INKLING2_MAX_BATCH]; MAX_ACTIVE_EXPS];
+        let mut exp_slots = [[0u16; INKLING2_MAX_BATCH]; MAX_ACTIVE_EXPS];
         let mut exp_weights = [[0.0f32; INKLING2_MAX_BATCH]; MAX_ACTIVE_EXPS];
         let mut n_active = 0usize;
         let mut exp_to_group = [u16::MAX; 256];
@@ -2011,8 +2014,8 @@ impl<'a> Inkling2Model<'a> {
                     exp_to_group[e] as usize
                 };
                 let m = exp_tok_count[g];
-                exp_toks[g][m] = t;
-                exp_slots[g][m] = t * k_used + k;
+                exp_toks[g][m] = t as u8;
+                exp_slots[g][m] = (t * k_used + k) as u16;
                 exp_weights[g][m] = top_ws[t][k];
                 exp_tok_count[g] = m + 1;
             }
@@ -2050,7 +2053,7 @@ impl<'a> Inkling2Model<'a> {
                 let mut xf: [&[f32]; INKLING2_MAX_BATCH] = [&[]; INKLING2_MAX_BATCH];
                 let mut xq: [&QuantInput; INKLING2_MAX_BATCH] = [&all_q[0]; INKLING2_MAX_BATCH];
                 for i in 0..m {
-                    let t = exp_toks_s[g][i];
+                    let t = exp_toks_s[g][i] as usize;
                     xf[i] = &all_x[t * embed_dim..(t + 1) * embed_dim];
                     xq[i] = &all_q[t];
                 }
@@ -2091,7 +2094,7 @@ impl<'a> Inkling2Model<'a> {
                         );
                     }
                     for i in 0..m {
-                        let slot = exp_slots_s[g][i];
+                        let slot = exp_slots_s[g][i] as usize;
                         let dst = unsafe {
                             core::slice::from_raw_parts_mut(
                                 (hidden_addr as *mut f32).add(slot * n_ff + r),
@@ -2158,7 +2161,7 @@ impl<'a> Inkling2Model<'a> {
                 let mut hf: [&[f32]; INKLING2_MAX_BATCH] = [&[]; INKLING2_MAX_BATCH];
                 let mut hq: [&QuantInput; INKLING2_MAX_BATCH] = [&exp_qs[0]; INKLING2_MAX_BATCH];
                 for i in 0..m {
-                    let slot = exp_slots_s[g][i];
+                    let slot = exp_slots_s[g][i] as usize;
                     hf[i] = &hidden_all[slot * n_ff..(slot + 1) * n_ff];
                     hq[i] = &exp_qs[slot];
                 }
@@ -2185,7 +2188,7 @@ impl<'a> Inkling2Model<'a> {
                         );
                     }
                     for i in 0..m {
-                        let t = exp_toks_s[g][i];
+                        let t = exp_toks_s[g][i] as usize;
                         let wt = exp_wts_s[g][i];
                         let dst = unsafe {
                             core::slice::from_raw_parts_mut(

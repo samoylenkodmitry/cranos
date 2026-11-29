@@ -56,6 +56,7 @@ pub enum UiAction {
     ToggleTools,
     CycleLoopCd,
     CyclePowerProfile,
+    ToggleRing0,
     RunBenchmark,
     ClearChat,
     OpenModelChooser,
@@ -78,6 +79,9 @@ pub struct UiShared {
     pub phase: SessionPhase,
     pub thinking: bool,
     pub tools_enabled: bool,
+    pub ring0_unlocked: bool,
+    pub accent_rgb: (u8, u8, u8),
+    pub max_gen_tokens: usize,
     pub loopcd_label: &'static str,
     pub power_label: String,
     pub thermal_pill: String,
@@ -112,6 +116,9 @@ impl UiShared {
             phase: SessionPhase::Idle,
             thinking: false,
             tools_enabled: default_tools,
+            ring0_unlocked: false,
+            accent_rgb: (56, 189, 248),
+            max_gen_tokens: 512,
             loopcd_label: "OFF",
             power_label: String::from("Auto"),
             thermal_pill: String::new(),
@@ -271,6 +278,8 @@ pub fn CranosApp(handle: UiHandle) {
         phase,
         thinking,
         tools_enabled,
+        ring0_unlocked,
+        accent_rgb,
         loopcd_label,
         power_label,
         thermal_pill,
@@ -290,6 +299,8 @@ pub fn CranosApp(handle: UiHandle) {
             s.phase,
             s.thinking,
             s.tools_enabled,
+            s.ring0_unlocked,
+            s.accent_rgb,
             s.loopcd_label,
             s.power_label.clone(),
             s.thermal_pill.clone(),
@@ -303,7 +314,7 @@ pub fn CranosApp(handle: UiHandle) {
     let bg_card = Color::from_rgb_u8(17, 24, 39);
     let bg_user = Color::from_rgb_u8(28, 39, 64);
     let border_subtle = Color::from_rgb_u8(34, 46, 70);
-    let accent_cyan = Color::from_rgb_u8(56, 189, 248);
+    let accent_cyan = Color::from_rgb_u8(accent_rgb.0, accent_rgb.1, accent_rgb.2);
     let accent_green = Color::from_rgb_u8(34, 197, 94);
     let accent_amber = Color::from_rgb_u8(251, 191, 36);
     let accent_rose = Color::from_rgb_u8(244, 63, 94);
@@ -340,8 +351,19 @@ pub fn CranosApp(handle: UiHandle) {
                 Color::from_rgb_u8(16, 56, 36),
                 accent_green,
             ),
-            SessionPhase::Prefilling { done, total } => (
-                format!("PREFILL {}/{}", done, total),
+            SessionPhase::Prefilling {
+                done,
+                total,
+                kv_base,
+                is_tool,
+            } => (
+                if is_tool {
+                    format!("TOOL {}/{} (KV {})", done, total, kv_base + done)
+                } else if kv_base > 0 {
+                    format!("PREFILL +{}/{} (KV {})", done, total, kv_base + done)
+                } else {
+                    format!("PREFILL {}/{}", done, total)
+                },
                 Color::from_rgb_u8(68, 48, 12),
                 accent_amber,
             ),
@@ -804,7 +826,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     );
                                     if sys_c.has_tools {
                                         Text(
-                                            "Bare-metal tools: sys_info, get_time, calc, list_files, read_file, search_files, pci_list, mem_info, note_save/read, set_power_mode, set_temp_target, set_loopcd",
+                                            "Ring-0 tools: run_script (CranScript + GPU MMIO + GOP canvas), exec_x86 (fault-trapped JIT), gpu_info, os_tune, register_tool, write_file (/ram), list_files, read_file, pci_list, sys_info, calc, get_time",
                                             Modifier::empty(),
                                             txt(accent_green, 13.0),
                                         );
@@ -830,13 +852,13 @@ pub fn CranosApp(handle: UiHandle) {
                                 let has_tools_btn = sys_body.has_tools;
                                 move || {
                                     let p1 = String::from(
-                                        "Inspect my live hardware (CPU/GPU temp, fans, PCIe devices, RAM) and list files in /cranos using your tools.",
+                                        "Use gpu_info, sys_info, and list_files on /cranos to inspect my bare-metal GPU registers, temperatures, and models.",
                                     );
                                     let p2 = String::from(
-                                        "Write a concise Rust function that implements binary search on a sorted slice.",
+                                        "Use run_script to draw a colorful bare-metal plasma/grid graphic with text onto the GOP framebuffer and hold it for 4000ms via wait_key(4000).",
                                     );
                                     let p3 = String::from(
-                                        "Explain why running an LLM directly on bare metal without Linux reduces tail latency.",
+                                        "Write a CranScript program to read my RTX 2070 BAR0 NV_PMC_BOOT_0 register via mmio_read32(gpu_bar0()) and explain what chip architecture it reports.",
                                     );
                                     let s1c = Rc::clone(&s1);
                                     let s2c = Rc::clone(&s2);
@@ -844,7 +866,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     let s4c = Rc::clone(&s4);
                                     if has_tools_btn {
                                         ActionBtn(
-                                            String::from("Hardware & SSD (Tool)"),
+                                            String::from("Probe GPU & SSD (Tool)"),
                                             Color::from_rgb_u8(16, 54, 44),
                                             accent_green,
                                             move || {
@@ -853,27 +875,38 @@ pub fn CranosApp(handle: UiHandle) {
                                                     .push(UiAction::SendToolPrompt(p1.clone()));
                                             },
                                         );
+                                        ActionBtn(
+                                            String::from("Draw Canvas (CranScript)"),
+                                            Color::from_rgb_u8(28, 36, 72),
+                                            accent_cyan,
+                                            move || {
+                                                s2c.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SendToolPrompt(p2.clone()));
+                                            },
+                                        );
+                                        ActionBtn(
+                                            String::from("Read GPU MMIO (Script)"),
+                                            Color::from_rgb_u8(48, 32, 68),
+                                            accent_amber,
+                                            move || {
+                                                s3c.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SendToolPrompt(p3.clone()));
+                                            },
+                                        );
+                                    } else {
+                                        ActionBtn(
+                                            String::from("Rust binary search"),
+                                            Color::from_rgb_u8(22, 34, 54),
+                                            text_primary,
+                                            move || {
+                                                s2c.borrow_mut().actions.push(UiAction::SendPrompt(
+                                                    String::from("Write a concise Rust binary search function."),
+                                                ));
+                                            },
+                                        );
                                     }
-                                    ActionBtn(
-                                        String::from("Why bare-metal LLM?"),
-                                        Color::from_rgb_u8(22, 34, 54),
-                                        text_primary,
-                                        move || {
-                                            s3c.borrow_mut()
-                                                .actions
-                                                .push(UiAction::SendPrompt(p3.clone()));
-                                        },
-                                    );
-                                    ActionBtn(
-                                        String::from("Rust binary search"),
-                                        Color::from_rgb_u8(22, 34, 54),
-                                        text_primary,
-                                        move || {
-                                            s2c.borrow_mut()
-                                                .actions
-                                                .push(UiAction::SendPrompt(p2.clone()));
-                                        },
-                                    );
                                     ActionBtn(
                                         String::from("Run Speed Benchmark (F2)"),
                                         Color::from_rgb_u8(14, 50, 72),
@@ -1034,9 +1067,9 @@ pub fn CranosApp(handle: UiHandle) {
 
                     let display_input = if draft_bar.is_empty() {
                         if caret {
-                            String::from("| Type a prompt and press Enter... (F1 Think | F2 Bench | F3 Clear | F5 Pwr | F6 Tools | F7 Models | F10 Reboot)")
+                            String::from("| Type a prompt... (F1 Think | F2 Bench | F3 Clear | F5 Pwr | F6 Tools | F7 Models | F8 Ring-0 | F10 Reboot)")
                         } else {
-                            String::from("  Type a prompt and press Enter... (F1 Think | F2 Bench | F3 Clear | F5 Pwr | F6 Tools | F7 Models | F10 Reboot)")
+                            String::from("  Type a prompt... (F1 Think | F2 Bench | F3 Clear | F5 Pwr | F6 Tools | F7 Models | F8 Ring-0 | F10 Reboot)")
                         }
                     } else if caret {
                         format!("{}|", draft_bar)
@@ -1067,6 +1100,7 @@ pub fn CranosApp(handle: UiHandle) {
                     let s_tools = Rc::clone(&shared_bar);
                     let s_loopcd = Rc::clone(&shared_bar);
                     let s_power = Rc::clone(&shared_bar);
+                    let s_ring0 = Rc::clone(&shared_bar);
                     let s_models = Rc::clone(&shared_bar);
                     let s_clear = Rc::clone(&shared_bar);
                     let s_reboot = Rc::clone(&shared_bar);
@@ -1163,6 +1197,27 @@ pub fn CranosApp(handle: UiHandle) {
                                 .borrow_mut()
                                 .actions
                                 .push(UiAction::CyclePowerProfile);
+                        },
+                    );
+
+                    ActionBtn(
+                        if ring0_unlocked {
+                            String::from("Ring-0: ON")
+                        } else {
+                            String::from("Ring-0: LOCK")
+                        },
+                        if ring0_unlocked {
+                            Color::from_rgb_u8(110, 26, 42)
+                        } else {
+                            Color::from_rgb_u8(24, 34, 52)
+                        },
+                        if ring0_unlocked {
+                            accent_amber
+                        } else {
+                            text_muted
+                        },
+                        move || {
+                            s_ring0.borrow_mut().actions.push(UiAction::ToggleRing0);
                         },
                     );
 

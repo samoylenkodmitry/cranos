@@ -306,6 +306,14 @@ impl Ext4Volume {
     }
 
     fn list_dir_inode(&self, dir_ino: u32) -> Result<Vec<FsDirEntry>, &'static str> {
+        self.list_dir_inode_opts(dir_ino, true)
+    }
+
+    fn list_dir_inode_opts(
+        &self,
+        dir_ino: u32,
+        fetch_sizes: bool,
+    ) -> Result<Vec<FsDirEntry>, &'static str> {
         let inode = self.read_inode(dir_ino)?;
         if !inode.is_dir() {
             return Err("not a directory");
@@ -328,13 +336,19 @@ impl Ext4Volume {
                         let (is_dir, file_size) = if ftype == 2 {
                             (true, 0)
                         } else if ftype == 1 {
-                            let sz = self.read_inode(entry_ino).map(|i| i.size).unwrap_or(0);
+                            let sz = if fetch_sizes {
+                                self.read_inode(entry_ino).map(|i| i.size).unwrap_or(0)
+                            } else {
+                                0
+                            };
                             (false, sz)
-                        } else {
+                        } else if fetch_sizes {
                             match self.read_inode(entry_ino) {
                                 Ok(ci) => (ci.is_dir(), if ci.is_dir() { 0 } else { ci.size }),
                                 Err(_) => (false, 0),
                             }
+                        } else {
+                            (false, 0)
                         };
                         entries.push(FsDirEntry {
                             name: String::from(name),
@@ -565,16 +579,23 @@ fn scan_dir_for_gguf(vol: &Ext4Volume, dir_path: &str, out: &mut Vec<DiscoveredM
     let Ok(dir_ino) = vol.resolve_path(dir_path) else {
         return;
     };
-    let Ok(entries) = vol.list_dir_inode(dir_ino) else {
+    let Ok(entries) = vol.list_dir_inode_opts(dir_ino, false) else {
         return;
     };
     for e in entries {
-        if e.is_dir || e.size < 1024 * 1024 {
+        if e.is_dir {
             continue;
         }
-        let lower_match = e.name.len() > 5
-            && e.name[e.name.len() - 5..].eq_ignore_ascii_case(".gguf");
+        // Check `.gguf` suffix on raw UTF-8 bytes so multi-byte filenames never hit a char-boundary panic.
+        let nb = e.name.as_bytes();
+        let lower_match = nb.len() > 5 && nb[nb.len() - 5..].eq_ignore_ascii_case(b".gguf");
         if !lower_match {
+            continue;
+        }
+        let Ok(inode) = vol.read_inode(e.inode) else {
+            continue;
+        };
+        if !inode.is_regular() || inode.size < 1024 * 1024 {
             continue;
         }
         let full_path = if dir_path == "/" {
@@ -594,16 +615,13 @@ fn scan_dir_for_gguf(vol: &Ext4Volume, dir_path: &str, out: &mut Vec<DiscoveredM
             }
             continue;
         }
-        let (title, arch) = match vol.read_inode(e.inode) {
-            Ok(inode) => peek_gguf_metadata(vol, &inode),
-            Err(_) => (String::new(), String::new()),
-        };
+        let (title, arch) = peek_gguf_metadata(vol, &inode);
         out.push(DiscoveredModel {
             vol_idx: vol.vol_idx,
             inode: e.inode,
             path: full_path,
             filename: e.name,
-            size_bytes: e.size,
+            size_bytes: inode.size,
             arch,
             title,
         });
@@ -620,7 +638,7 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
             scan_dir_for_gguf(vol, base, &mut found);
         }
         if let Ok(home_ino) = vol.resolve_path("/home")
-            && let Ok(users) = vol.list_dir_inode(home_ino)
+            && let Ok(users) = vol.list_dir_inode_opts(home_ino, false)
         {
             for u in users {
                 if !u.is_dir {

@@ -20,6 +20,17 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str) -> None
     if os.path.exists(stage_root):
         shutil.rmtree(stage_root)
     os.makedirs(os.path.join(stage_root, "cranos"))
+    os.makedirs(os.path.join(stage_root, "home", "s", "Downloads"))
+    # Regression guard: multi-byte UTF-8 filenames whose len-5 falls mid-codepoint must never panic ext4 scan.
+    for utf8_name in (
+        "Запросы для шедулера на АндройдТВ обновление.sql",
+        "Нефариус.mp4",
+        "Без названия.mov",
+    ):
+        with open(os.path.join(stage_root, "home", "s", utf8_name), "wb") as uf:
+            uf.write(b"utf8-test")
+        with open(os.path.join(stage_root, "home", "s", "Downloads", utf8_name), "wb") as uf:
+            uf.write(b"utf8-test")
     dst_model = os.path.join(stage_root, "cranos", os.path.basename(model_path))
     try:
         os.link(model_path, dst_model)

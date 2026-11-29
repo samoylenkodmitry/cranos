@@ -372,9 +372,10 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
 
     std::panic::set_hook(std::boxed::Box::new(|info| {
         power::restore_auto_fans();
-        kprintln!("\n=== CRANOS RUST PANIC ===\n{}", info);
-        fb::diag_strip(8, 0x00F9_7316, 24);
-        cpu::busy_wait_us(10_000_000);
+        let msg = format!("CRANOS RUST PANIC\n{}", info);
+        kprintln!("\n=== {} ===", msg);
+        fb::diag_panic_banner(&msg);
+        cpu::busy_wait_us(12_000_000);
         cpu::reboot();
     }));
 

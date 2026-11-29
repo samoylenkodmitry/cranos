@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use cranos_boot_info::{FramebufferInfo, PixelFormat};
 
@@ -9,6 +9,7 @@ static DIAG_FB_WIDTH: AtomicU32 = AtomicU32::new(0);
 static LIVE_FB_PTR: AtomicPtr<Framebuffer> = AtomicPtr::new(core::ptr::null_mut());
 static LIVE_CURSOR_X: AtomicU32 = AtomicU32::new(0);
 static LIVE_CURSOR_Y: AtomicU32 = AtomicU32::new(0);
+static LIVE_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn register_live_fb(fb: &mut Framebuffer, cx: u32, cy: u32) {
     LIVE_CURSOR_X.store(cx, Ordering::Relaxed);
@@ -21,9 +22,22 @@ pub fn sync_live_cursor(cx: u32, cy: u32) {
     LIVE_CURSOR_Y.store(cy, Ordering::Relaxed);
 }
 
+/// Returns the most up-to-date hardware cursor position (including mid-inference moves),
+/// preventing `render_cranpose_frame` from redrawing the cursor back at a stale coordinate.
+pub fn live_cursor_pos() -> (u32, u32) {
+    (
+        LIVE_CURSOR_X.load(Ordering::Relaxed),
+        LIVE_CURSOR_Y.load(Ordering::Relaxed),
+    )
+}
+
+pub fn is_live_cursor_active() -> bool {
+    LIVE_CURSOR_ACTIVE.load(Ordering::Relaxed)
+}
+
 /// Called periodically on Core 0 right between transformer layers so USB mouse motion
 /// updates the GOP hardware cursor smoothly (~60-120 Hz) and thermal/fan control tracks
-/// die temperature every 150 ms even during long prefill or speculative verify batches.
+/// die temperature every 200 ms even during long prefill or NVMe model loading.
 pub fn pump_live_mid_inference() {
     crate::xhci::poll_transfers_only();
     crate::ps2::poll();
@@ -49,6 +63,7 @@ pub fn pump_live_mid_inference() {
             };
             LIVE_CURSOR_X.store(nx, Ordering::Relaxed);
             LIVE_CURSOR_Y.store(ny, Ordering::Relaxed);
+            LIVE_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
             fb.draw_cursor(nx, ny);
         }
     }
@@ -165,9 +180,14 @@ impl Framebuffer {
     }
 
     pub fn draw_cursor(&mut self, x: u32, y: u32) {
+        let clamped_x = x.min(self.width.saturating_sub(1));
+        let clamped_y = y.min(self.height.saturating_sub(1));
+        if self.cursor_drawn && self.cursor_x == clamped_x && self.cursor_y == clamped_y {
+            return;
+        }
         self.hide_cursor();
-        self.cursor_x = x.min(self.width.saturating_sub(1));
-        self.cursor_y = y.min(self.height.saturating_sub(1));
+        self.cursor_x = clamped_x;
+        self.cursor_y = clamped_y;
         let cx = self.cursor_x as usize;
         let cy = self.cursor_y as usize;
         let black = self.pack_rgb(8, 12, 20);

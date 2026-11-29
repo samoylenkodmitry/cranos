@@ -5,6 +5,7 @@ use core::cell::RefCell;
 
 use cranpose::{prelude::*, text::TextUnit};
 
+use crate::ext4::DiscoveredModel;
 use crate::llm_session::{PerfMetrics, SessionPhase};
 
 #[derive(Clone, Debug)]
@@ -15,16 +16,28 @@ pub struct ChatMessage {
 }
 
 #[derive(Clone, Debug)]
+pub struct ModelLoadProgress {
+    pub title: String,
+    pub path: String,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub mb_per_sec: u64,
+    pub stage: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct SystemSummary {
     pub cpu_brand: String,
     pub logical_cores: usize,
     pub physical_cores: usize,
     pub ram_mib: usize,
+    pub arena_mib: usize,
     pub simd_label: String,
     pub huge_pages_1g: bool,
     pub barrier_ns: u64,
     pub gop_res: String,
     pub input_summary: String,
+    pub storage_summary: String,
     pub model_name: String,
     pub model_detail: String,
     pub has_model: bool,
@@ -45,11 +58,21 @@ pub enum UiAction {
     CyclePowerProfile,
     RunBenchmark,
     ClearChat,
+    OpenModelChooser,
+    CloseModelChooser,
+    RescanModels,
+    LoadModel(usize),
+    UnloadModel,
     Reboot,
 }
 
 pub struct UiShared {
     pub sys: SystemSummary,
+    pub discovered_models: Vec<DiscoveredModel>,
+    pub active_model_idx: Option<usize>,
+    pub show_model_chooser: bool,
+    pub loading_progress: Option<ModelLoadProgress>,
+    pub load_error: Option<String>,
     pub messages: Vec<ChatMessage>,
     pub draft: String,
     pub phase: SessionPhase,
@@ -70,10 +93,20 @@ pub struct UiShared {
 }
 
 impl UiShared {
-    pub fn new(sys: SystemSummary, usb_hid_count: usize) -> Rc<RefCell<Self>> {
+    pub fn new(
+        sys: SystemSummary,
+        discovered_models: Vec<DiscoveredModel>,
+        usb_hid_count: usize,
+    ) -> Rc<RefCell<Self>> {
         let default_tools = sys.has_tools;
+        let show_chooser = !sys.has_model;
         Rc::new(RefCell::new(Self {
             sys,
+            discovered_models,
+            active_model_idx: None,
+            show_model_chooser: show_chooser,
+            loading_progress: None,
+            load_error: None,
             messages: Vec::new(),
             draft: String::new(),
             phase: SessionPhase::Idle,
@@ -162,6 +195,16 @@ fn fmt_tenths(x10: u64) -> String {
     format!("{}.{}", x10 / 10, x10 % 10)
 }
 
+fn fmt_size_gib(bytes: u64) -> String {
+    let mib = bytes / (1024 * 1024);
+    if mib >= 1024 {
+        let gib_x100 = (bytes * 100) / (1024 * 1024 * 1024);
+        format!("{}.{:02} GiB", gib_x100 / 100, gib_x100 % 100)
+    } else {
+        format!("{} MiB", mib)
+    }
+}
+
 #[composable]
 fn Pill(label: String, bg: Color, fg: Color) {
     Box(
@@ -214,11 +257,15 @@ pub fn CranosApp(handle: UiHandle) {
             s.scroll_state = Some(scroll_state);
         }
     }
-    // Subscribe this root composition to external updates from the kernel loop.
     let _tick = rev.get();
 
     let (
         sys,
+        models,
+        active_model_idx,
+        show_chooser,
+        loading_progress,
+        load_error,
         messages,
         draft,
         phase,
@@ -233,6 +280,11 @@ pub fn CranosApp(handle: UiHandle) {
         let s = shared.borrow();
         (
             s.sys.clone(),
+            s.discovered_models.clone(),
+            s.active_model_idx,
+            s.show_model_chooser,
+            s.loading_progress.clone(),
+            s.load_error.clone(),
             s.messages.clone(),
             s.draft.clone(),
             s.phase,
@@ -258,7 +310,24 @@ pub fn CranosApp(handle: UiHandle) {
     let text_primary = Color::from_rgb_u8(241, 245, 249);
     let text_muted = Color::from_rgb_u8(148, 163, 184);
 
-    let (status_label, status_bg, status_fg) = if !sys.has_model {
+    let (status_label, status_bg, status_fg) = if let Some(ref lp) = loading_progress {
+        let pct = if lp.total_bytes > 0 {
+            ((lp.done_bytes * 100) / lp.total_bytes).min(100)
+        } else {
+            0
+        };
+        (
+            format!("LOADING {}%", pct),
+            Color::from_rgb_u8(68, 48, 12),
+            accent_amber,
+        )
+    } else if show_chooser && !sys.has_model {
+        (
+            String::from("MODEL CHOOSER"),
+            Color::from_rgb_u8(22, 42, 68),
+            accent_cyan,
+        )
+    } else if !sys.has_model {
         (
             String::from("NO MODEL"),
             Color::from_rgb_u8(69, 18, 30),
@@ -382,7 +451,6 @@ pub fn CranosApp(handle: UiHandle) {
                 },
             );
 
-            // Thin divider
             Box(
                 Modifier::empty()
                     .fill_max_width()
@@ -392,10 +460,13 @@ pub fn CranosApp(handle: UiHandle) {
                 || {},
             );
 
-            // 2. Scrollable Main Chat Area (takes remaining height; never collapses bottom cards)
+            // 2. Main Scrollable Viewport (Model Chooser OR Chat)
             let shared_body = Rc::clone(&shared);
             let sys_body = sys.clone();
             let msgs_body = messages.clone();
+            let models_body = models.clone();
+            let lp_body = loading_progress.clone();
+            let err_body = load_error.clone();
             Column(
                 Modifier::empty()
                     .fill_max_width()
@@ -404,8 +475,288 @@ pub fn CranosApp(handle: UiHandle) {
                     .padding_symmetric(28.0, 18.0),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(14.0)),
                 move || {
-                    if msgs_body.is_empty() {
-                        // Welcome + Hardware Diagnostics Card
+                    if show_chooser || lp_body.is_some() {
+                        // Bare-Metal Hardware Diagnostics Card
+                        Column(
+                            Modifier::empty()
+                                .fill_max_width()
+                                .background(bg_card)
+                                .rounded_corners(12.0)
+                                .border(1.0, border_subtle, RoundedCornerShape::uniform(12.0))
+                                .padding(20.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+                            {
+                                let sys_c = sys_body.clone();
+                                move || {
+                                    Text(
+                                        "CranOS Model Chooser — Bare-Metal NVMe SSD Loader (Zero Linux)",
+                                        Modifier::empty(),
+                                        txt(text_primary, 20.0),
+                                    );
+                                    Text(
+                                        format!(
+                                            "CPU: {}  |  {} logical / {} physical  |  SMP barrier: {} ns  |  Boot: {} ms",
+                                            sys_c.cpu_brand,
+                                            sys_c.logical_cores,
+                                            sys_c.physical_cores,
+                                            sys_c.barrier_ns,
+                                            sys_c.boot_ms
+                                        ),
+                                        Modifier::empty(),
+                                        txt(text_muted, 13.0),
+                                    );
+                                    Text(
+                                        format!(
+                                            "RAM: {} MiB{} (Model Arena: {} MiB)  |  Storage: {}  |  Input: {}",
+                                            sys_c.ram_mib,
+                                            if sys_c.huge_pages_1g { " 1GiB" } else { "" },
+                                            sys_c.arena_mib,
+                                            sys_c.storage_summary,
+                                            sys_c.input_summary,
+                                        ),
+                                        Modifier::empty(),
+                                        txt(text_muted, 13.0),
+                                    );
+                                }
+                            },
+                        );
+
+                        if let Some(ref lp) = lp_body {
+                            let pct = if lp.total_bytes > 0 {
+                                ((lp.done_bytes as f32) / (lp.total_bytes as f32)).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let pct_int = (pct * 100.0) as u32;
+                            let lp_c = lp.clone();
+                            Column(
+                                Modifier::empty()
+                                    .fill_max_width()
+                                    .background(Color::from_rgb_u8(15, 29, 48))
+                                    .rounded_corners(12.0)
+                                    .border(1.0, accent_cyan, RoundedCornerShape::uniform(12.0))
+                                    .padding(20.0),
+                                ColumnSpec::default()
+                                    .vertical_arrangement(LinearArrangement::spaced_by(10.0)),
+                                move || {
+                                    Text(
+                                        format!("Loading {} ({}%)", lp_c.title, pct_int),
+                                        Modifier::empty(),
+                                        txt(text_primary, 18.0),
+                                    );
+                                    Text(
+                                        format!(
+                                            "{}  |  {} / {}  |  {} MB/s  |  {}",
+                                            lp_c.path,
+                                            fmt_size_gib(lp_c.done_bytes),
+                                            fmt_size_gib(lp_c.total_bytes),
+                                            lp_c.mb_per_sec,
+                                            lp_c.stage
+                                        ),
+                                        Modifier::empty(),
+                                        txt(accent_cyan, 14.0),
+                                    );
+                                    // Graphical NVMe DMA progress bar
+                                    Row(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .height(14.0)
+                                            .background(Color::from_rgb_u8(20, 30, 48))
+                                            .rounded_corners(7.0),
+                                        RowSpec::default(),
+                                        move || {
+                                            let filled_w = (pct.max(0.01)) * 100.0;
+                                            let rest_w = ((1.0 - pct).max(0.001)) * 100.0;
+                                            Box(
+                                                Modifier::empty()
+                                                    .weight(filled_w)
+                                                    .height(14.0)
+                                                    .background(accent_cyan)
+                                                    .rounded_corners(7.0),
+                                                BoxSpec::default(),
+                                                || {},
+                                            );
+                                            if pct < 0.999 {
+                                                Box(
+                                                    Modifier::empty()
+                                                        .weight(rest_w)
+                                                        .height(14.0),
+                                                    BoxSpec::default(),
+                                                    || {},
+                                                );
+                                            }
+                                        },
+                                    );
+                                },
+                            );
+                        }
+
+                        if let Some(ref err) = err_body {
+                            let err_s = err.clone();
+                            Box(
+                                Modifier::empty()
+                                    .fill_max_width()
+                                    .background(Color::from_rgb_u8(69, 18, 30))
+                                    .rounded_corners(10.0)
+                                    .padding(14.0),
+                                BoxSpec::default(),
+                                move || {
+                                    Text(
+                                        format!("Load error: {}", err_s),
+                                        Modifier::empty(),
+                                        txt(accent_rose, 14.0),
+                                    );
+                                },
+                            );
+                        }
+
+                        Text(
+                            if models_body.is_empty() {
+                                String::from("No .gguf models found on NVMe ext4 volumes (/cranos, /models, /home/*).")
+                            } else {
+                                format!(
+                                    "Discovered {} GGUF model(s) on SSD (click Load or press 1..{}):",
+                                    models_body.len(),
+                                    models_body.len().min(9)
+                                )
+                            },
+                            Modifier::empty(),
+                            txt(text_muted, 14.0),
+                        );
+
+                        for (idx, m) in models_body.iter().enumerate() {
+                            let is_active = active_model_idx == Some(idx) && sys_body.has_model;
+                            let fits_ram =
+                                (m.size_bytes / (1024 * 1024)) as usize <= sys_body.arena_mib;
+                            let title = if m.title.is_empty() {
+                                m.filename.clone()
+                            } else {
+                                m.title.clone()
+                            };
+                            let arch_badge = if m.arch.is_empty() {
+                                String::from("gguf")
+                            } else {
+                                m.arch.clone()
+                            };
+                            let size_label = fmt_size_gib(m.size_bytes);
+                            let path_label = format!("vol{}:{}", m.vol_idx, m.path);
+                            let s_load = Rc::clone(&shared_body);
+                            let s_chat = Rc::clone(&shared_body);
+                            let busy_loading = lp_body.is_some();
+
+                            Row(
+                                Modifier::empty()
+                                    .fill_max_width()
+                                    .background(if is_active {
+                                        Color::from_rgb_u8(16, 40, 56)
+                                    } else {
+                                        bg_card
+                                    })
+                                    .rounded_corners(10.0)
+                                    .border(
+                                        1.0,
+                                        if is_active { accent_cyan } else { border_subtle },
+                                        RoundedCornerShape::uniform(10.0),
+                                    )
+                                    .padding_symmetric(18.0, 14.0),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    Column(
+                                        Modifier::empty().weight(1.0),
+                                        ColumnSpec::default()
+                                            .vertical_arrangement(LinearArrangement::spaced_by(4.0)),
+                                        {
+                                            let title = title.clone();
+                                            let arch_badge = arch_badge.clone();
+                                            let size_label = size_label.clone();
+                                            let path_label = path_label.clone();
+                                            move || {
+                                                Row(
+                                                    Modifier::empty(),
+                                                    RowSpec::default()
+                                                        .horizontal_arrangement(
+                                                            LinearArrangement::spaced_by(8.0),
+                                                        )
+                                                        .vertical_alignment(
+                                                            VerticalAlignment::CenterVertically,
+                                                        ),
+                                                    {
+                                                        let title = title.clone();
+                                                        let arch_badge = arch_badge.clone();
+                                                        let size_label = size_label.clone();
+                                                        move || {
+                                                            Text(
+                                                                format!("[{}] {}", idx + 1, title),
+                                                                Modifier::empty(),
+                                                                txt(text_primary, 16.0),
+                                                            );
+                                                            Pill(
+                                                                arch_badge.clone(),
+                                                                Color::from_rgb_u8(24, 38, 60),
+                                                                accent_cyan,
+                                                            );
+                                                            Pill(
+                                                                size_label.clone(),
+                                                                Color::from_rgb_u8(24, 34, 52),
+                                                                if fits_ram {
+                                                                    accent_green
+                                                                } else {
+                                                                    accent_rose
+                                                                },
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                                Text(
+                                                    path_label.clone(),
+                                                    Modifier::empty(),
+                                                    txt(text_muted, 13.0),
+                                                );
+                                            }
+                                        },
+                                    );
+
+                                    if is_active {
+                                        let s_chat_btn = Rc::clone(&s_chat);
+                                        ActionBtn(
+                                            String::from("Open Chat"),
+                                            Color::from_rgb_u8(16, 94, 62),
+                                            text_primary,
+                                            move || {
+                                                s_chat_btn
+                                                    .borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::CloseModelChooser);
+                                            },
+                                        );
+                                    } else if !busy_loading && fits_ram {
+                                        let s_load_btn = Rc::clone(&s_load);
+                                        ActionBtn(
+                                            String::from("Load Model"),
+                                            Color::from_rgb_u8(14, 116, 144),
+                                            text_primary,
+                                            move || {
+                                                s_load_btn
+                                                    .borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::LoadModel(idx));
+                                            },
+                                        );
+                                    } else if !fits_ram {
+                                        Pill(
+                                            String::from("Too large for RAM"),
+                                            Color::from_rgb_u8(69, 18, 30),
+                                            accent_rose,
+                                        );
+                                    }
+                                },
+                            );
+                        }
+                    } else if msgs_body.is_empty() {
+                        // Welcome + Hardware Diagnostics Card (when model loaded)
                         Column(
                             Modifier::empty()
                                 .fill_max_width()
@@ -436,10 +787,10 @@ pub fn CranosApp(handle: UiHandle) {
                                     );
                                     Text(
                                         format!(
-                                            "RAM: {} MiB{}  |  Display: {} (PAT WC)  |  Input: {}  |  Boot: {} ms",
+                                            "RAM: {} MiB{}  |  Storage: {}  |  Input: {}  |  Boot: {} ms",
                                             sys_c.ram_mib,
                                             if sys_c.huge_pages_1g { " (1GiB pages)" } else { "" },
-                                            sys_c.gop_res,
+                                            sys_c.storage_summary,
                                             sys_c.input_summary,
                                             sys_c.boot_ms
                                         ),
@@ -453,7 +804,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     );
                                     if sys_c.has_tools {
                                         Text(
-                                            "Native tools: sys_info, calc, get_time, set_power_mode, set_loopcd  |  Scroll: Mouse wheel / PgUp / PgDn",
+                                            "Bare-metal tools: sys_info, get_time, calc, list_files, read_file, search_files, pci_list, mem_info, note_save/read, set_power_mode, set_temp_target, set_loopcd",
                                             Modifier::empty(),
                                             txt(accent_green, 13.0),
                                         );
@@ -462,7 +813,6 @@ pub fn CranosApp(handle: UiHandle) {
                             },
                         );
 
-                        // Quick Prompt Buttons
                         Text(
                             "Quick prompts (click or type below and press Enter):",
                             Modifier::empty(),
@@ -480,7 +830,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 let has_tools_btn = sys_body.has_tools;
                                 move || {
                                     let p1 = String::from(
-                                        "Check system temperature, CPU P-state, fans, and clock using your tools.",
+                                        "Inspect my live hardware (CPU/GPU temp, fans, PCIe devices, RAM) and list files in /cranos using your tools.",
                                     );
                                     let p2 = String::from(
                                         "Write a concise Rust function that implements binary search on a sorted slice.",
@@ -494,7 +844,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     let s4c = Rc::clone(&s4);
                                     if has_tools_btn {
                                         ActionBtn(
-                                            String::from("Hardware Status (Tool)"),
+                                            String::from("Hardware & SSD (Tool)"),
                                             Color::from_rgb_u8(16, 54, 44),
                                             accent_green,
                                             move || {
@@ -589,7 +939,6 @@ pub fn CranosApp(handle: UiHandle) {
                 },
             );
 
-            // Thin divider above composer
             Box(
                 Modifier::empty()
                     .fill_max_width()
@@ -599,10 +948,11 @@ pub fn CranosApp(handle: UiHandle) {
                 || {},
             );
 
-            // 3. Bottom Input Composer + Controls
+            // 3. Bottom Bar (Chooser Controls OR Chat Input Composer)
             let shared_bar = Rc::clone(&shared);
             let draft_bar = draft.clone();
             let power_bar = power_label.clone();
+            let has_model_bar = sys.has_model;
             Row(
                 Modifier::empty()
                     .fill_max_width()
@@ -612,11 +962,81 @@ pub fn CranosApp(handle: UiHandle) {
                     .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
+                    if show_chooser {
+                        Box(
+                            Modifier::empty().weight(1.0),
+                            BoxSpec::default(),
+                            move || {
+                                Text(
+                                    "Pick a discovered GGUF model above to stream from NVMe SSD (keys 1..9 | F5 Power | F10 Reboot)",
+                                    Modifier::empty(),
+                                    txt(text_muted, 14.0),
+                                );
+                            },
+                        );
+
+                        let s_rescan = Rc::clone(&shared_bar);
+                        let s_unload = Rc::clone(&shared_bar);
+                        let s_back = Rc::clone(&shared_bar);
+                        let s_power = Rc::clone(&shared_bar);
+                        let s_reboot = Rc::clone(&shared_bar);
+
+                        ActionBtn(
+                            String::from("Rescan SSD"),
+                            Color::from_rgb_u8(24, 34, 52),
+                            accent_cyan,
+                            move || {
+                                s_rescan.borrow_mut().actions.push(UiAction::RescanModels);
+                            },
+                        );
+                        if has_model_bar {
+                            ActionBtn(
+                                String::from("Unload"),
+                                Color::from_rgb_u8(54, 34, 24),
+                                accent_amber,
+                                move || {
+                                    s_unload.borrow_mut().actions.push(UiAction::UnloadModel);
+                                },
+                            );
+                            ActionBtn(
+                                String::from("Back to Chat"),
+                                Color::from_rgb_u8(16, 94, 62),
+                                text_primary,
+                                move || {
+                                    s_back
+                                        .borrow_mut()
+                                        .actions
+                                        .push(UiAction::CloseModelChooser);
+                                },
+                            );
+                        }
+                        ActionBtn(
+                            format!("Pwr: {}", power_bar),
+                            Color::from_rgb_u8(24, 34, 52),
+                            accent_amber,
+                            move || {
+                                s_power
+                                    .borrow_mut()
+                                    .actions
+                                    .push(UiAction::CyclePowerProfile);
+                            },
+                        );
+                        ActionBtn(
+                            String::from("Reboot"),
+                            Color::from_rgb_u8(54, 24, 34),
+                            accent_rose,
+                            move || {
+                                s_reboot.borrow_mut().actions.push(UiAction::Reboot);
+                            },
+                        );
+                        return;
+                    }
+
                     let display_input = if draft_bar.is_empty() {
                         if caret {
-                            String::from("| Type a prompt and press Enter... (F1 Think | F2 Bench | F3 Clear | F5 Power | F10 Reboot)")
+                            String::from("| Type a prompt and press Enter... (F1 Think | F2 Bench | F3 Clear | F5 Pwr | F6 Tools | F7 Models | F10 Reboot)")
                         } else {
-                            String::from("  Type a prompt and press Enter... (F1 Think | F2 Bench | F3 Clear | F5 Power | F10 Reboot)")
+                            String::from("  Type a prompt and press Enter... (F1 Think | F2 Bench | F3 Clear | F5 Pwr | F6 Tools | F7 Models | F10 Reboot)")
                         }
                     } else if caret {
                         format!("{}|", draft_bar)
@@ -647,7 +1067,7 @@ pub fn CranosApp(handle: UiHandle) {
                     let s_tools = Rc::clone(&shared_bar);
                     let s_loopcd = Rc::clone(&shared_bar);
                     let s_power = Rc::clone(&shared_bar);
-                    let s_bench = Rc::clone(&shared_bar);
+                    let s_models = Rc::clone(&shared_bar);
                     let s_clear = Rc::clone(&shared_bar);
                     let s_reboot = Rc::clone(&shared_bar);
                     let is_looped_bar = sys.is_looped;
@@ -747,11 +1167,14 @@ pub fn CranosApp(handle: UiHandle) {
                     );
 
                     ActionBtn(
-                        String::from("Bench"),
+                        String::from("Models"),
                         Color::from_rgb_u8(24, 34, 52),
                         accent_cyan,
                         move || {
-                            s_bench.borrow_mut().actions.push(UiAction::RunBenchmark);
+                            s_models
+                                .borrow_mut()
+                                .actions
+                                .push(UiAction::OpenModelChooser);
                         },
                     );
 

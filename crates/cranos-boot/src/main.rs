@@ -2,7 +2,6 @@
 #![no_main]
 
 mod elf;
-mod ext4;
 mod paging;
 mod uefi;
 
@@ -16,13 +15,12 @@ use cranos_boot_info::{
 };
 
 use uefi::{
-    ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, ALLOCATE_ANY_PAGES, BLOCK_IO_PROTOCOL_GUID,
-    BY_PROTOCOL, BlockIoProtocol, BootServices, EFI_ACPI_RECLAIM_MEMORY, EFI_BOOT_SERVICES_CODE,
-    EFI_BOOT_SERVICES_DATA, EFI_BUFFER_TOO_SMALL, EFI_CONVENTIONAL_MEMORY, EFI_LOADER_CODE,
-    EFI_LOADER_DATA, EFI_MEMORY_MAPPED_IO, EFI_SUCCESS, FILE_INFO_ID, FILE_MODE_READ,
-    FileInfoHeader, FileProtocol, GRAPHICS_OUTPUT_PROTOCOL_GUID, GraphicsOutputProtocol, Handle,
-    MemoryDescriptor, SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, SimpleFileSystemProtocol, Status,
-    SystemTable, print_ascii, print_hex, print_u64,
+    ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, ALLOCATE_ANY_PAGES, BY_PROTOCOL, BootServices,
+    EFI_ACPI_RECLAIM_MEMORY, EFI_BOOT_SERVICES_CODE, EFI_BOOT_SERVICES_DATA, EFI_BUFFER_TOO_SMALL,
+    EFI_CONVENTIONAL_MEMORY, EFI_LOADER_CODE, EFI_LOADER_DATA, EFI_MEMORY_MAPPED_IO, EFI_SUCCESS,
+    FILE_INFO_ID, FILE_MODE_READ, FileInfoHeader, FileProtocol, GRAPHICS_OUTPUT_PROTOCOL_GUID,
+    GraphicsOutputProtocol, Handle, MemoryDescriptor, SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
+    SimpleFileSystemProtocol, Status, SystemTable, print_ascii, print_hex, print_u64,
 };
 
 // Embedded higher-half bare-metal kernel ELF (set by scripts/build.sh).
@@ -280,63 +278,6 @@ fn try_load_fat_model(bs: &BootServices, st: &SystemTable) -> Option<LoadedModel
     loaded
 }
 
-fn try_load_ext4_model(bs: &BootServices, st: &SystemTable) -> Option<LoadedModel> {
-    let mut handle_count = 0usize;
-    let mut handles: *mut Handle = core::ptr::null_mut();
-    let status = (bs.locate_handle_buffer)(
-        BY_PROTOCOL,
-        &BLOCK_IO_PROTOCOL_GUID,
-        core::ptr::null(),
-        &mut handle_count,
-        &mut handles,
-    );
-    if status != EFI_SUCCESS || handles.is_null() || handle_count == 0 {
-        return None;
-    }
-
-    const EXT4_PATHS: &[(&[&str], &str)] = &[
-        (&["cranos", "model.gguf"], "ext4:/cranos/model.gguf"),
-        (
-            &["cranos", "Inkling-2-Mini-Monza-RS-v3-Ultimate.gguf"],
-            "ext4:/cranos/Inkling-2-Mini.gguf",
-        ),
-        (&["models", "model.gguf"], "ext4:/models/model.gguf"),
-        (&["model.gguf"], "ext4:/model.gguf"),
-    ];
-
-    let mut loaded = None;
-    let handle_slice = unsafe { core::slice::from_raw_parts(handles, handle_count) };
-    'outer: for &h in handle_slice {
-        let mut bio_ptr: *mut c_void = core::ptr::null_mut();
-        if (bs.handle_protocol)(h, &BLOCK_IO_PROTOCOL_GUID, &mut bio_ptr) != EFI_SUCCESS {
-            continue;
-        }
-        let bio = bio_ptr as *mut BlockIoProtocol;
-        for &(parts, label) in EXT4_PATHS {
-            if let Some(file) = ext4::try_load_ext4_file(bs, st, bio, parts, label) {
-                print_ascii(st, "[cranos-boot] Loaded ");
-                print_ascii(st, label);
-                print_ascii(st, " (");
-                print_u64(st, file.size / (1024 * 1024));
-                print_ascii(st, " MiB)\n");
-                let mut name = [0u8; 64];
-                let len = label.len().min(64);
-                name[..len].copy_from_slice(&label.as_bytes()[..len]);
-                loaded = Some(LoadedModel {
-                    phys_addr: file.phys_addr,
-                    size: file.size,
-                    name,
-                    name_len: len as u32,
-                });
-                break 'outer;
-            }
-        }
-    }
-
-    let _ = (bs.free_pool)(handles as *mut c_void);
-    loaded
-}
-
 fn enable_sse_avx() {
     unsafe {
         let mut cr0: u64;
@@ -416,9 +357,15 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     print_hex(st, acpi_rsdp);
     print_ascii(st, "\n");
 
-    let model = try_load_fat_model(bs, st).or_else(|| try_load_ext4_model(bs, st));
+    // Keep FAT32 USB `/model.gguf` support for standalone USB boot sticks;
+    // NVMe ext4 models are discovered & loaded on demand by cranos-kernel's
+    // bare-metal PCIe NVMe driver and Model Chooser UI so boot completes in < 1s!
+    let model = try_load_fat_model(bs, st);
     if model.is_none() {
-        print_ascii(st, "[cranos-boot] No model.gguf found on FAT32/ext4; booting UI only\n");
+        print_ascii(
+            st,
+            "[cranos-boot] Fast boot: deferring SSD model discovery to kernel Model Chooser\n",
+        );
     }
 
     let kernel = match elf::load_kernel_elf(bs, KERNEL_ELF) {

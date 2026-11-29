@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Integration test verifying CranOS UEFI boot from an ESP-only disk while
-loading /cranos/model.gguf from a separate ext4 GPT NVMe disk via cranos-boot's
-ext4-over-BlockIo extent reader (the exact layout used on samarch-1)."""
+"""Integration test verifying CranOS fast UEFI boot into the Model Chooser,
+kernel bare-metal PCIe NVMe + GPT + ext4 discovery of /cranos/model.gguf,
+and interactive on-demand DMA streaming into the reclaimable Model Arena via key '1'."""
 
 import os
+import select
 import shutil
 import struct
 import subprocess
 import sys
+import time
 import uuid
 import zlib
 
@@ -18,7 +20,7 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str) -> None
     if os.path.exists(stage_root):
         shutil.rmtree(stage_root)
     os.makedirs(os.path.join(stage_root, "cranos"))
-    dst_model = os.path.join(stage_root, "cranos", "model.gguf")
+    dst_model = os.path.join(stage_root, "cranos", os.path.basename(model_path))
     try:
         os.link(model_path, dst_model)
     except OSError:
@@ -120,11 +122,10 @@ def main() -> None:
     build_gpt_ext4_disk(model_path, ext4_disk, stage_root)
 
     ram_mb = int(os.environ.get("CRANOS_QEMU_RAM", str(max(4096, file_mb + 4096))))
-    timeout_s = int(os.environ.get("CRANOS_QEMU_TIMEOUT", str(max(20, 20 + file_mb // 200))))
+    timeout_s = int(os.environ.get("CRANOS_QEMU_TIMEOUT", str(max(25, 25 + file_mb // 200))))
 
     shutil.copyfile("/usr/share/edk2/x64/OVMF_VARS.4m.fd", ovmf_vars)
     cmd = [
-        "timeout", f"{timeout_s}s",
         "qemu-system-x86_64", "-machine", "q35", "-enable-kvm", "-cpu", "host",
         "-smp", "6", "-m", str(ram_mb),
         "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd",
@@ -135,13 +136,56 @@ def main() -> None:
         "-device", "nvme,drive=ext4d,serial=DATA01",
         "-vga", "std", "-display", "none", "-serial", "stdio", "-no-reboot",
     ]
+
+    output = []
+    sent_key = False
+    saw_loaded = False
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        print(res.stdout)
-        assert "Loaded ext4:/cranos/model.gguf" in res.stdout, "ext4 model load did not occur"
-        assert "[CRANOS_READY]" in res.stdout and "model_loaded=true" in res.stdout, "CranOS did not load ext4 model"
+        deadline = time.monotonic() + timeout_s
+        buf = b""
+        while time.monotonic() < deadline:
+            rlist, _, _ = select.select([proc.stdout], [], [], 0.25)
+            if rlist:
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line_b, buf = buf.split(b"\n", 1)
+                    line = line_b.decode("utf-8", errors="replace")
+                    output.append(line)
+                    print(line, flush=True)
+                    if "[CRANOS_READY]" in line and not sent_key:
+                        sent_key = True
+                        assert proc.stdin is not None
+                        proc.stdin.write(b"1")
+                        proc.stdin.flush()
+                    if "[MODEL_LOADED]" in line:
+                        saw_loaded = True
+                        break
+                if saw_loaded:
+                    break
+            elif proc.poll() is not None:
+                break
+
+        full = "\n".join(output)
+        assert "[nvme] PCI scan:" in full, "kernel bare-metal NVMe driver did not initialize"
+        assert "[ext4] Discovered 1 .gguf model(s)" in full, "kernel ext4 did not discover GGUF model"
+        assert "[CRANOS_READY]" in full and "model_loaded=false" in full, "CranOS did not fast-boot into Model Chooser"
+        assert saw_loaded, "selecting model '1' via serial did not complete NVMe DMA load + GGUF parse"
         print("EXT4_NVME_BOOT_VERIFIED_OK")
     finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
         for p in (esp_img, ext4_disk, ovmf_vars):
             if os.path.exists(p):
                 os.remove(p)

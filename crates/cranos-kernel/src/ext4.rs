@@ -1,0 +1,782 @@
+//! Read-only GPT + ext4 (64-bit extents) filesystem driver over bare-metal NVMe.
+//!
+//! Powers:
+//! - Instant SSD discovery of `.gguf` models (with fast header metadata peeking)
+//!   and high-speed DMA streaming directly into the 2 MiB-aligned Model Arena.
+//! - Read-only LLM file exploration tools (`list_files`, `read_file`, `search_files`).
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::kprintln;
+use crate::nvme;
+
+const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
+const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
+const EXT4_EXT_MAGIC: u16 = 0xF30A;
+const ROOT_INO: u32 = 2;
+
+#[derive(Clone, Copy)]
+struct Ext4Super {
+    block_size: u64,
+    inodes_per_group: u32,
+    inode_size: u16,
+    desc_size: u16,
+    is_64bit: bool,
+}
+
+#[derive(Clone)]
+pub struct Ext4Volume {
+    pub vol_idx: usize,
+    pub disk_idx: usize,
+    pub part_num: usize,
+    pub part_byte_start: u64,
+    pub part_bytes: u64,
+    pub label: String,
+    sb: Ext4Super,
+}
+
+#[derive(Clone, Debug)]
+pub struct FsDirEntry {
+    pub name: String,
+    pub inode: u32,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiscoveredModel {
+    pub vol_idx: usize,
+    pub inode: u32,
+    pub path: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub arch: String,
+    pub title: String,
+}
+
+#[derive(Clone, Copy)]
+struct Inode {
+    mode: u16,
+    size: u64,
+    flags: u32,
+    block_data: [u8; 60],
+}
+
+impl Inode {
+    fn is_dir(&self) -> bool {
+        (self.mode & 0xF000) == 0x4000
+    }
+
+    fn is_regular(&self) -> bool {
+        (self.mode & 0xF000) == 0x8000
+    }
+}
+
+#[inline]
+fn le16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+fn le32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+fn le64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+impl Ext4Volume {
+    fn read_bytes(&self, rel_off: u64, dst: &mut [u8]) -> Result<(), &'static str> {
+        nvme::read_bytes(self.disk_idx, self.part_byte_start + rel_off, dst)
+    }
+
+    fn read_bytes_phys(&self, rel_off: u64, dst_phys: u64, len: usize) -> Result<(), &'static str> {
+        nvme::read_bytes_phys(self.disk_idx, self.part_byte_start + rel_off, dst_phys, len)
+    }
+
+    fn read_inode(&self, ino: u32) -> Result<Inode, &'static str> {
+        if ino == 0 {
+            return Err("invalid inode 0");
+        }
+        let group = (ino - 1) / self.sb.inodes_per_group;
+        let index = (ino - 1) % self.sb.inodes_per_group;
+
+        let bgdt_block = if self.sb.block_size == 1024 { 2u64 } else { 1u64 };
+        let desc_off = bgdt_block * self.sb.block_size + (group as u64) * (self.sb.desc_size as u64);
+        let mut desc = [0u8; 64];
+        self.read_bytes(desc_off, &mut desc[..self.sb.desc_size.min(64) as usize])?;
+
+        let mut inode_table_blk = le32(&desc, 8) as u64;
+        if self.sb.is_64bit && self.sb.desc_size >= 64 {
+            inode_table_blk |= (le32(&desc, 40) as u64) << 32;
+        }
+
+        let inode_off =
+            inode_table_blk * self.sb.block_size + (index as u64) * (self.sb.inode_size as u64);
+        let mut raw = [0u8; 256];
+        let to_read = (self.sb.inode_size as usize).min(256);
+        self.read_bytes(inode_off, &mut raw[..to_read])?;
+
+        let mode = le16(&raw, 0x00);
+        let size_lo = le32(&raw, 0x04) as u64;
+        let size_hi = if (mode & 0xF000) == 0x8000 {
+            le32(&raw, 0x6C) as u64
+        } else {
+            0
+        };
+        let flags = le32(&raw, 0x20);
+        let mut block_data = [0u8; 60];
+        block_data.copy_from_slice(&raw[0x28..0x64]);
+
+        Ok(Inode {
+            mode,
+            size: size_lo | (size_hi << 32),
+            flags,
+            block_data,
+        })
+    }
+
+    fn read_extent_node_range(
+        &self,
+        node: &[u8],
+        range_start: u64,
+        range_end: u64,
+        dst_phys: u64,
+        done: &mut u64,
+        total: u64,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), &'static str> {
+        if node.len() < 12 || le16(node, 0) != EXT4_EXT_MAGIC {
+            return Err("bad ext4 extent header");
+        }
+        let entries = le16(node, 2) as usize;
+        let depth = le16(node, 6);
+        let bs = self.sb.block_size;
+
+        if depth == 0 {
+            for i in 0..entries {
+                let off = 12 + i * 12;
+                if off + 12 > node.len() {
+                    break;
+                }
+                let ee_block = le32(node, off) as u64;
+                let raw_len = le16(node, off + 4);
+                let is_unwritten = raw_len > 32768;
+                let ee_len = if is_unwritten { raw_len - 32768 } else { raw_len } as u64;
+                let start_hi = le16(node, off + 6) as u64;
+                let start_lo = le32(node, off + 8) as u64;
+                let phys_blk = start_lo | (start_hi << 32);
+
+                let ext_start = ee_block * bs;
+                let ext_end = ext_start.saturating_add(ee_len * bs);
+                let ov_start = ext_start.max(range_start);
+                let ov_end = ext_end.min(range_end);
+                if ov_start >= ov_end {
+                    continue;
+                }
+
+                let mut cur = ov_start;
+                while cur < ov_end {
+                    let step = (ov_end - cur).min(8 * 1024 * 1024) as usize;
+                    let dst_off = (cur - range_start) as u64;
+                    let target_phys = dst_phys + dst_off;
+                    if is_unwritten {
+                        unsafe {
+                            core::ptr::write_bytes(target_phys as *mut u8, 0, step);
+                        }
+                    } else {
+                        let disk_rel = phys_blk * bs + (cur - ext_start);
+                        self.read_bytes_phys(disk_rel, target_phys, step)?;
+                    }
+                    cur += step as u64;
+                    *done = done.saturating_add(step as u64);
+                    on_progress(*done, total);
+                }
+            }
+            return Ok(());
+        }
+
+        let mut child_buf = vec![0u8; bs as usize];
+        for i in 0..entries {
+            let off = 12 + i * 12;
+            if off + 12 > node.len() {
+                break;
+            }
+            let ei_block = le32(node, off) as u64;
+            let next_ei_block = if i + 1 < entries && off + 24 <= node.len() {
+                le32(node, off + 12) as u64
+            } else {
+                u64::MAX
+            };
+            if ei_block * bs >= range_end {
+                break;
+            }
+            if next_ei_block != u64::MAX && next_ei_block * bs <= range_start {
+                continue;
+            }
+            let leaf_lo = le32(node, off + 4) as u64;
+            let leaf_hi = le16(node, off + 8) as u64;
+            let child_blk = leaf_lo | (leaf_hi << 32);
+            self.read_bytes(child_blk * bs, &mut child_buf)?;
+            self.read_extent_node_range(
+                &child_buf,
+                range_start,
+                range_end,
+                dst_phys,
+                done,
+                total,
+                on_progress,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn read_inode_range_phys(
+        &self,
+        inode: &Inode,
+        offset: u64,
+        len: usize,
+        dst_phys: u64,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<usize, &'static str> {
+        if offset >= inode.size || len == 0 {
+            return Ok(0);
+        }
+        let actual_len = (len as u64).min(inode.size - offset) as usize;
+        if (inode.flags & EXT4_EXTENTS_FL) == 0 {
+            // Classic ext2/ext3 direct blocks fallback (first 12 blocks) for tiny files
+            let bs = self.sb.block_size;
+            let mut copied = 0usize;
+            while copied < actual_len {
+                let pos = offset + copied as u64;
+                let blk_idx = (pos / bs) as usize;
+                let in_blk = (pos % bs) as usize;
+                if blk_idx >= 12 {
+                    return Err("indirect non-extent ext4 blocks unsupported");
+                }
+                let phys_blk = le32(&inode.block_data, blk_idx * 4) as u64;
+                let take = (actual_len - copied).min(bs as usize - in_blk);
+                let target = dst_phys + copied as u64;
+                if phys_blk == 0 {
+                    unsafe { core::ptr::write_bytes(target as *mut u8, 0, take) };
+                } else {
+                    self.read_bytes_phys(phys_blk * bs + in_blk as u64, target, take)?;
+                }
+                copied += take;
+            }
+            on_progress(actual_len as u64, actual_len as u64);
+            return Ok(actual_len);
+        }
+
+        // Zero destination tail/holes before reading extents
+        let mut done = 0u64;
+        self.read_extent_node_range(
+            &inode.block_data,
+            offset,
+            offset + actual_len as u64,
+            dst_phys,
+            &mut done,
+            actual_len as u64,
+            on_progress,
+        )?;
+        Ok(actual_len)
+    }
+
+    fn read_inode_prefix(&self, inode: &Inode, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+        let len = (inode.size as usize).min(max_bytes);
+        let mut buf = vec![0u8; len];
+        let mut noop = |_, _| {};
+        self.read_inode_range_phys(inode, 0, len, buf.as_mut_ptr() as u64, &mut noop)?;
+        Ok(buf)
+    }
+
+    fn list_dir_inode(&self, dir_ino: u32) -> Result<Vec<FsDirEntry>, &'static str> {
+        let inode = self.read_inode(dir_ino)?;
+        if !inode.is_dir() {
+            return Err("not a directory");
+        }
+        let size = (inode.size as usize).min(4 * 1024 * 1024);
+        let data = self.read_inode_prefix(&inode, size)?;
+        let mut entries = Vec::new();
+        let mut pos = 0usize;
+        while pos + 8 <= data.len() {
+            let entry_ino = le32(&data, pos);
+            let rec_len = le16(&data, pos + 4) as usize;
+            let name_len = data[pos + 6] as usize;
+            let ftype = data[pos + 7];
+            if rec_len < 8 || pos + rec_len > data.len() {
+                break;
+            }
+            if entry_ino != 0 && name_len > 0 && pos + 8 + name_len <= data.len() {
+                if let Ok(name) = core::str::from_utf8(&data[pos + 8..pos + 8 + name_len]) {
+                    if name != "." && name != ".." {
+                        let (is_dir, file_size) = if ftype == 2 {
+                            (true, 0)
+                        } else if ftype == 1 {
+                            let sz = self.read_inode(entry_ino).map(|i| i.size).unwrap_or(0);
+                            (false, sz)
+                        } else {
+                            match self.read_inode(entry_ino) {
+                                Ok(ci) => (ci.is_dir(), if ci.is_dir() { 0 } else { ci.size }),
+                                Err(_) => (false, 0),
+                            }
+                        };
+                        entries.push(FsDirEntry {
+                            name: String::from(name),
+                            inode: entry_ino,
+                            is_dir,
+                            size: file_size,
+                        });
+                    }
+                }
+            }
+            pos += rec_len;
+        }
+        Ok(entries)
+    }
+
+    fn find_child_inode(&self, dir_ino: u32, target: &str) -> Result<u32, &'static str> {
+        let inode = self.read_inode(dir_ino)?;
+        if !inode.is_dir() {
+            return Err("not a directory");
+        }
+        let size = (inode.size as usize).min(4 * 1024 * 1024);
+        let data = self.read_inode_prefix(&inode, size)?;
+        let mut pos = 0usize;
+        while pos + 8 <= data.len() {
+            let entry_ino = le32(&data, pos);
+            let rec_len = le16(&data, pos + 4) as usize;
+            let name_len = data[pos + 6] as usize;
+            if rec_len < 8 || pos + rec_len > data.len() {
+                break;
+            }
+            if entry_ino != 0 && name_len == target.len() && pos + 8 + name_len <= data.len() {
+                if &data[pos + 8..pos + 8 + name_len] == target.as_bytes() {
+                    return Ok(entry_ino);
+                }
+            }
+            pos += rec_len;
+        }
+        Err("path not found")
+    }
+
+    fn resolve_path(&self, path: &str) -> Result<u32, &'static str> {
+        let mut cur_ino = ROOT_INO;
+        for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+            cur_ino = self.find_child_inode(cur_ino, part)?;
+        }
+        Ok(cur_ino)
+    }
+}
+
+fn probe_ext4_super(disk_idx: usize, part_byte_start: u64) -> Option<(Ext4Super, String)> {
+    let mut sb = [0u8; 1024];
+    nvme::read_bytes(disk_idx, part_byte_start + 1024, &mut sb).ok()?;
+    if le16(&sb, 0x38) != EXT4_SUPER_MAGIC {
+        return None;
+    }
+    let log_bs = le32(&sb, 0x18);
+    if log_bs > 6 {
+        return None;
+    }
+    let block_size = 1024u64 << log_bs;
+    let inodes_per_group = le32(&sb, 0x28);
+    if inodes_per_group == 0 {
+        return None;
+    }
+    let rev = le32(&sb, 0x4C);
+    let inode_size = if rev >= 1 { le16(&sb, 0x58) } else { 128 };
+    let incompat = le32(&sb, 0x60);
+    let is_64bit = (incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0;
+    let desc_size = if is_64bit {
+        let d = le16(&sb, 0xFE);
+        if d >= 64 { d } else { 64 }
+    } else {
+        32
+    };
+    let label_raw = &sb[0x78..0x88];
+    let label_end = label_raw.iter().position(|&b| b == 0).unwrap_or(label_raw.len());
+    let label = core::str::from_utf8(&label_raw[..label_end])
+        .unwrap_or("")
+        .trim();
+
+    Some((
+        Ext4Super {
+            block_size,
+            inodes_per_group,
+            inode_size,
+            desc_size,
+            is_64bit,
+        },
+        String::from(label),
+    ))
+}
+
+/// Peeks just the first 32 KiB of a `.gguf` file to read `general.name` and `general.architecture`
+/// without loading the multi-gigabyte weights!
+fn peek_gguf_metadata(vol: &Ext4Volume, inode: &Inode) -> (String, String) {
+    let Ok(hdr) = vol.read_inode_prefix(inode, 32 * 1024) else {
+        return (String::new(), String::new());
+    };
+    if hdr.len() < 24 || &hdr[0..4] != b"GGUF" {
+        return (String::new(), String::new());
+    }
+    let extract_str = |key: &[u8]| -> Option<String> {
+        // Search for `<u64 len><key><u32 type=8><u64 vlen><vbytes>` inside header
+        let klen = (key.len() as u64).to_le_bytes();
+        let mut i = 24usize;
+        while i + 8 + key.len() + 12 <= hdr.len() {
+            if hdr[i..i + 8] == klen && &hdr[i + 8..i + 8 + key.len()] == key {
+                let off = i + 8 + key.len();
+                let vtype = le32(&hdr, off);
+                if vtype == 8 {
+                    let vlen = le64(&hdr, off + 4) as usize;
+                    if vlen <= 128 && off + 12 + vlen <= hdr.len() {
+                        if let Ok(s) = core::str::from_utf8(&hdr[off + 12..off + 12 + vlen]) {
+                            return Some(String::from(s.trim()));
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        None
+    };
+    let name = extract_str(b"general.name").unwrap_or_default();
+    let arch = extract_str(b"general.architecture").unwrap_or_default();
+    (name, arch)
+}
+
+static mut EXT4_VOLUMES: Vec<Ext4Volume> = Vec::new();
+
+/// Scans all NVMe disks for GPT partitions (and raw ext4 filesystems) and mounts every ext4 volume read-only.
+pub fn init() -> usize {
+    let mut vols = Vec::new();
+    let disk_n = nvme::disk_count();
+
+    for disk_idx in 0..disk_n {
+        let Some(info) = nvme::disk_info(disk_idx) else {
+            continue;
+        };
+        let ss = info.sector_size as u64;
+        let mut gpt_hdr = vec![0u8; info.sector_size.max(512)];
+        let mut found_gpt = false;
+
+        if nvme::read_bytes(disk_idx, ss, &mut gpt_hdr).is_ok() && &gpt_hdr[0..8] == b"EFI PART" {
+            found_gpt = true;
+            let entries_lba = le64(&gpt_hdr, 72);
+            let num_entries = (le32(&gpt_hdr, 80) as usize).min(128);
+            let entry_size = (le32(&gpt_hdr, 84) as usize).max(128).min(512);
+            let table_bytes = num_entries * entry_size;
+            let mut table = vec![0u8; table_bytes];
+            if nvme::read_bytes(disk_idx, entries_lba * ss, &mut table).is_ok() {
+                for p in 0..num_entries {
+                    let off = p * entry_size;
+                    if off + 56 > table.len() {
+                        break;
+                    }
+                    let type_guid = &table[off..off + 16];
+                    if type_guid.iter().all(|&b| b == 0) {
+                        continue;
+                    }
+                    let first_lba = le64(&table, off + 32);
+                    let last_lba = le64(&table, off + 40);
+                    if first_lba == 0 || last_lba <= first_lba {
+                        continue;
+                    }
+                    let byte_start = first_lba * ss;
+                    let byte_len = (last_lba - first_lba + 1) * ss;
+                    if let Some((sb, label)) = probe_ext4_super(disk_idx, byte_start) {
+                        let vol_idx = vols.len();
+                        kprintln!(
+                            "[ext4] Mounted vol{} (nvme{}p{}, {} GiB, bs={}, label='{}')",
+                            vol_idx,
+                            disk_idx,
+                            p + 1,
+                            byte_len / (1024 * 1024 * 1024),
+                            sb.block_size,
+                            label
+                        );
+                        vols.push(Ext4Volume {
+                            vol_idx,
+                            disk_idx,
+                            part_num: p + 1,
+                            part_byte_start: byte_start,
+                            part_bytes: byte_len,
+                            label,
+                            sb,
+                        });
+                    }
+                }
+            }
+        }
+
+        if !found_gpt {
+            let total_bytes = info.total_sectors.saturating_mul(ss);
+            if let Some((sb, label)) = probe_ext4_super(disk_idx, 0) {
+                let vol_idx = vols.len();
+                kprintln!(
+                    "[ext4] Mounted raw vol{} (nvme{}, {} GiB, label='{}')",
+                    vol_idx,
+                    disk_idx,
+                    total_bytes / (1024 * 1024 * 1024),
+                    label
+                );
+                vols.push(Ext4Volume {
+                    vol_idx,
+                    disk_idx,
+                    part_num: 0,
+                    part_byte_start: 0,
+                    part_bytes: total_bytes,
+                    label,
+                    sb,
+                });
+            }
+        }
+    }
+
+    let count = vols.len();
+    unsafe {
+        EXT4_VOLUMES = vols;
+    }
+    count
+}
+
+pub fn volume_count() -> usize {
+    unsafe { (*(&raw const EXT4_VOLUMES)).len() }
+}
+
+fn scan_dir_for_gguf(vol: &Ext4Volume, dir_path: &str, out: &mut Vec<DiscoveredModel>) {
+    let Ok(dir_ino) = vol.resolve_path(dir_path) else {
+        return;
+    };
+    let Ok(entries) = vol.list_dir_inode(dir_ino) else {
+        return;
+    };
+    for e in entries {
+        if e.is_dir || e.size < 1024 * 1024 {
+            continue;
+        }
+        let lower_match = e.name.len() > 5
+            && e.name[e.name.len() - 5..].eq_ignore_ascii_case(".gguf");
+        if !lower_match {
+            continue;
+        }
+        let full_path = if dir_path == "/" {
+            format!("/{}", e.name)
+        } else {
+            format!("{}/{}", dir_path, e.name)
+        };
+        // Deduplicate hardlinks pointing to the same (vol_idx, inode), keeping the more
+        // descriptive filename over generic `model.gguf`.
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|m| m.vol_idx == vol.vol_idx && m.inode == e.inode)
+        {
+            if existing.filename == "model.gguf" && e.name != "model.gguf" {
+                existing.filename = e.name;
+                existing.path = full_path;
+            }
+            continue;
+        }
+        let (title, arch) = match vol.read_inode(e.inode) {
+            Ok(inode) => peek_gguf_metadata(vol, &inode),
+            Err(_) => (String::new(), String::new()),
+        };
+        out.push(DiscoveredModel {
+            vol_idx: vol.vol_idx,
+            inode: e.inode,
+            path: full_path,
+            filename: e.name,
+            size_bytes: e.size,
+            arch,
+            title,
+        });
+    }
+}
+
+/// Discovers `.gguf` models across all mounted ext4 NVMe volumes (scanning `/cranos`,
+/// `/models`, `/`, and `/home/*/{models,Downloads,cranos}`).
+pub fn discover_models() -> Vec<DiscoveredModel> {
+    let mut found = Vec::new();
+    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+    for vol in vols {
+        for base in ["/cranos", "/models", "/"] {
+            scan_dir_for_gguf(vol, base, &mut found);
+        }
+        if let Ok(home_ino) = vol.resolve_path("/home")
+            && let Ok(users) = vol.list_dir_inode(home_ino)
+        {
+            for u in users {
+                if !u.is_dir {
+                    continue;
+                }
+                for sub in ["", "/models", "/Downloads", "/cranos", "/cranos-stage"] {
+                    let p = format!("/home/{}{}", u.name, sub);
+                    scan_dir_for_gguf(vol, &p, &mut found);
+                }
+            }
+        }
+    }
+    // Sort `/cranos/` models first, then larger models first.
+    found.sort_by(|a, b| {
+        let a_cranos = a.path.starts_with("/cranos/");
+        let b_cranos = b.path.starts_with("/cranos/");
+        b_cranos
+            .cmp(&a_cranos)
+            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+    });
+    kprintln!("[ext4] Discovered {} .gguf model(s) across {} volume(s)", found.len(), vols.len());
+    for m in &found {
+        kprintln!(
+            "[ext4]   vol{}:{} ({} MiB, arch='{}', title='{}')",
+            m.vol_idx,
+            m.path,
+            m.size_bytes / (1024 * 1024),
+            m.arch,
+            m.title
+        );
+    }
+    found
+}
+
+/// Streams a discovered `.gguf` model directly into a 2 MiB-aligned physical address
+/// via zero-copy NVMe DMA, calling `on_progress(bytes_done, total_bytes)` every 8 MiB.
+pub fn load_model_to_phys(
+    model: &DiscoveredModel,
+    dst_phys: u64,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), &'static str> {
+    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+    let vol = vols.get(model.vol_idx).ok_or("invalid ext4 volume")?;
+    let inode = vol.read_inode(model.inode)?;
+    if inode.size != model.size_bytes {
+        return Err("model file size changed");
+    }
+    vol.read_inode_range_phys(&inode, 0, model.size_bytes as usize, dst_phys, on_progress)?;
+    Ok(())
+}
+
+/// Parses optional `volN:/path` prefix or searches mounted ext4 volumes for `path`.
+fn resolve_vol_and_path(raw_path: &str) -> Result<(&'static Ext4Volume, String), &'static str> {
+    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+    if vols.is_empty() {
+        return Err("no ext4 NVMe volumes mounted");
+    }
+    let trimmed = raw_path.trim();
+    if let Some(rest) = trimmed.strip_prefix("vol")
+        && let Some((num_s, p)) = rest.split_once(':')
+        && let Ok(idx) = num_s.parse::<usize>()
+        && let Some(v) = vols.get(idx)
+    {
+        return Ok((v, String::from(if p.is_empty() { "/" } else { p })));
+    }
+    let norm = if trimmed.is_empty() { "/" } else { trimmed };
+    for v in vols {
+        if v.resolve_path(norm).is_ok() {
+            return Ok((v, String::from(norm)));
+        }
+    }
+    Err("path not found on any mounted ext4 volume")
+}
+
+pub fn list_dir(path: &str) -> Result<Vec<FsDirEntry>, &'static str> {
+    let (vol, rel) = resolve_vol_and_path(path)?;
+    let ino = vol.resolve_path(&rel)?;
+    let mut entries = vol.list_dir_inode(ino)?;
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(entries)
+}
+
+pub fn read_text_file(
+    path: &str,
+    start_line: usize,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Result<String, &'static str> {
+    let (vol, rel) = resolve_vol_and_path(path)?;
+    let ino = vol.resolve_path(&rel)?;
+    let inode = vol.read_inode(ino)?;
+    if !inode.is_regular() {
+        return Err("not a regular file");
+    }
+    let cap = (inode.size as usize).min(256 * 1024);
+    let data = vol.read_inode_prefix(&inode, cap)?;
+    let text = core::str::from_utf8(&data).map_err(|_| "file is binary or invalid UTF-8")?;
+    let mut out = String::new();
+    let skip = start_line.saturating_sub(1);
+    let limit = max_lines.clamp(1, 200);
+    for (idx, line) in text.lines().skip(skip).take(limit).enumerate() {
+        let entry = format!("{}: {}\n", skip + idx + 1, line);
+        if out.len() + entry.len() > max_bytes {
+            out.push_str("...[truncated]\n");
+            break;
+        }
+        out.push_str(&entry);
+    }
+    if out.is_empty() {
+        out.push_str("(empty or past end of file)");
+    }
+    Ok(out)
+}
+
+pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<String>, &'static str> {
+    let (vol, rel) = resolve_vol_and_path(dir)?;
+    let start_ino = vol.resolve_path(&rel)?;
+    let q_lower = query.to_ascii_lowercase();
+    if q_lower.is_empty() {
+        return Err("empty search query");
+    }
+    let mut results = Vec::new();
+    let mut stack: Vec<(String, u32, usize)> = vec![(rel, start_ino, 0)];
+    let mut visited_dirs = 0usize;
+
+    while let Some((cur_path, ino, depth)) = stack.pop() {
+        if results.len() >= max_results || visited_dirs >= 64 {
+            break;
+        }
+        visited_dirs += 1;
+        let Ok(entries) = vol.list_dir_inode(ino) else {
+            continue;
+        };
+        for e in entries {
+            if results.len() >= max_results {
+                break;
+            }
+            if e.name.starts_with('.') || e.name == "target" || e.name == "node_modules" {
+                continue;
+            }
+            let full = if cur_path == "/" {
+                format!("/{}", e.name)
+            } else {
+                format!("{}/{}", cur_path, e.name)
+            };
+            if e.name.to_ascii_lowercase().contains(&q_lower) {
+                results.push(format!(
+                    "{}{}",
+                    full,
+                    if e.is_dir { "/" } else { "" }
+                ));
+            }
+            if e.is_dir && depth < 3 {
+                stack.push((full, e.inode, depth + 1));
+            }
+        }
+    }
+    Ok(results)
+}

@@ -22,6 +22,7 @@ pub enum KeyCode {
     F4,
     F5,
     F6,
+    F7,
     F10,
 }
 
@@ -71,6 +72,22 @@ impl RingQueue {
     }
 
     fn push(&mut self, ev: InputEvent) {
+        // Coalesce consecutive relative MouseMove deltas so 1000 Hz mice never overflow
+        // the input ring during long prefill batches or cause backward cursor replays.
+        if let InputEvent::MouseMove { dx, dy } = ev
+            && self.head != self.tail
+        {
+            let prev = (self.tail + QUEUE_CAP - 1) % QUEUE_CAP;
+            if let Some(InputEvent::MouseMove {
+                dx: ref mut pdx,
+                dy: ref mut pdy,
+            }) = self.buf[prev]
+            {
+                *pdx = pdx.saturating_add(dx);
+                *pdy = pdy.saturating_add(dy);
+                return;
+            }
+        }
         let next = (self.tail + 1) % QUEUE_CAP;
         if next == self.head {
             self.head = (self.head + 1) % QUEUE_CAP;
@@ -185,6 +202,7 @@ pub fn hid_usage_to_keycode(usage: u8, shift: bool) -> Option<KeyCode> {
         0x3D => Some(KeyCode::F4),
         0x3E => Some(KeyCode::F5),
         0x3F => Some(KeyCode::F6),
+        0x40 => Some(KeyCode::F7),
         0x43 => Some(KeyCode::F10),
         0x4A => Some(KeyCode::Home),
         0x4B => Some(KeyCode::PageUp),

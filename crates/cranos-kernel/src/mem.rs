@@ -236,7 +236,13 @@ pub struct MemoryStats {
     pub total_bytes: usize,
     pub allocated_bytes: usize,
     pub region_count: usize,
+    pub model_arena_cap: usize,
+    pub model_arena_used: usize,
 }
+
+static MODEL_ARENA_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static MODEL_ARENA_CAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static MODEL_ARENA_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 pub fn init(boot_info: &BootInfo) -> MemoryStats {
     let regions = unsafe { boot_info.memory_regions() };
@@ -267,10 +273,41 @@ pub fn init(boot_info: &BootInfo) -> MemoryStats {
         }
     }
 
+    // Carve a dedicated 2 MiB-aligned reclaimable Model Arena from the top of the largest
+    // usable RAM region so users can load, unload, and switch multi-GiB GGUF models freely
+    // with zero memory leaks while keeping generous headroom for kernel/Cranpose/KV heap.
+    let mut arena_cap = 0usize;
+    if inner.region_count > 0 {
+        const ALIGN_2M: usize = 2 * 1024 * 1024;
+        let largest_len = inner.regions[0].end - inner.regions[0].cur;
+        let heap_reserve: usize = if inner.total_bytes >= 16usize << 30 {
+            4usize << 30 // keep 4 GiB for heap + KV caches on >= 16 GiB hosts
+        } else if inner.total_bytes >= 6usize << 30 {
+            1536usize << 20 // keep 1.5 GiB on 6-15 GiB hosts
+        } else if inner.total_bytes >= 2usize << 30 {
+            768usize << 20 // keep 768 MiB on 2-5 GiB hosts (e.g. 4 GiB QEMU)
+        } else {
+            largest_len
+        };
+        if largest_len > heap_reserve + (64 << 20) {
+            let arena_start = (inner.regions[0].cur + heap_reserve + ALIGN_2M - 1) & !(ALIGN_2M - 1);
+            let arena_end = inner.regions[0].end & !(ALIGN_2M - 1);
+            if arena_end > arena_start + (64 << 20) {
+                inner.regions[0].end = arena_start;
+                arena_cap = arena_end - arena_start;
+                MODEL_ARENA_BASE.store(arena_start as u64, Ordering::Release);
+                MODEL_ARENA_CAP.store(arena_cap, Ordering::Release);
+                MODEL_ARENA_USED.store(0, Ordering::Release);
+            }
+        }
+    }
+
     let stats = MemoryStats {
         total_bytes: inner.total_bytes,
         allocated_bytes: inner.allocated_bytes,
         region_count: inner.region_count,
+        model_arena_cap: arena_cap,
+        model_arena_used: 0,
     };
     ALLOCATOR.lock.unlock();
     stats
@@ -283,9 +320,30 @@ pub fn stats() -> MemoryStats {
         total_bytes: inner.total_bytes,
         allocated_bytes: inner.allocated_bytes,
         region_count: inner.region_count,
+        model_arena_cap: MODEL_ARENA_CAP.load(Ordering::Acquire),
+        model_arena_used: MODEL_ARENA_USED.load(Ordering::Acquire),
     };
     ALLOCATOR.lock.unlock();
     stats
+}
+
+/// Reserves the reclaimable 2 MiB-aligned physical Model Arena for loading a `.gguf` file.
+pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
+    let base = MODEL_ARENA_BASE.load(Ordering::Acquire);
+    let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
+    if base == 0 || cap == 0 {
+        return Err("no model arena reserved (insufficient RAM)");
+    }
+    if size_bytes > cap {
+        return Err("model exceeds available physical RAM arena");
+    }
+    MODEL_ARENA_USED.store(size_bytes, Ordering::Release);
+    Ok(base)
+}
+
+/// Releases the active model arena reservation after dropping `LlmSession`.
+pub fn release_model_arena() {
+    MODEL_ARENA_USED.store(0, Ordering::Release);
 }
 
 /// Allocates a single zeroed 4 KiB-aligned physical page (identity-mapped).

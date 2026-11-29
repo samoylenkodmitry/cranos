@@ -1,14 +1,16 @@
-//! Bare-metal power, thermal, fan, and CMOS RTC management for CranOS.
+//! Bare-metal power, thermal, dual-sensor Clevo EC fan, and CMOS RTC management for CranOS.
 //!
 //! - AMD Zen (Family 0x17/0x19/0x1A): dynamic hardware P-states (`MSR 0xC001_0062`),
 //!   Core Performance Boost gating (`MSR 0xC001_0015` bit 25), and live SMN `Tctl`
 //!   temperature polling via PCI `00:00.0` (`0x0005_9800`).
-//! - Clevo NH5xAx laptops (PCI subsystem vendor `0x1558`): direct ACPI EC (`0x62`/`0x66`)
-//!   cooling curves for BOTH CPU fan (ch1) and shared-heatpipe GPU/chassis fans (ch2..4)
-//!   via EC command `0xC1`, staying dead silent at idle and ramping immediately under LLM
-//!   load, with guaranteed rollback to EC auto duty (`0x69`) on reboot, panic, or exception.
-//! - Hard thermal ceiling (`>= 91 C`): forces 100% fans, lowest P-state, and cooperative
-//!   inter-token cool-down yields so the laptop can never approach 95 C PROCHOT or 105 C shutoff.
+//! - Clevo NH5xAx laptops (PCI subsystem vendor `0x1558`): ports `clevo-thermald` /
+//!   `QUIET-90-84` policy directly to bare metal via ACPI EC (`0x62`/`0x66`):
+//!   - Quiet CPU curve up to configurable target (default 95 C) with 96 C firm clamp
+//!     and 98 C emergency 100% override.
+//!   - Live EC GPU temperature readback (`FDAT=0x00, FCMD=0xC0`) driving the exact
+//!     GPU fan curve (60..90 C, 89 C firm clamp, 90 C immediate 100% override) so the
+//!     display-driving RTX 2070 stays quiet at idle and never reaches its 98 C shutoff.
+//!   - Guaranteed rollback to EC auto duty (`0x69`) on reboot, panic, or CPU exception.
 
 use alloc::format;
 use alloc::string::String;
@@ -46,30 +48,26 @@ const EC_STAT_IBF: u8 = 0x02;
 const CLEVO_EC_FCMD: u8 = 0xF8;
 const CLEVO_EC_FDAT: u8 = 0xF9;
 const CLEVO_EC_FBUF: u8 = 0xFA;
-const CLEVO_EC_CMD_FAN: u8 = 0xC1;
+const CLEVO_EC_FBF1: u8 = 0xFB;
+const CLEVO_EC_CMD_READ_INFO: u8 = 0xC0;
+const CLEVO_EC_CMD_SET_FAN: u8 = 0xC1;
 
-// Laptop-safe curves: whisper-silent at idle (< 65 C), aggressive dual-fan cooling
-// well below Ryzen 9 3950X TjMax (95 C), including shared-heatpipe GPU fan cooling
-// (in CranOS the dGPU stays in D0 without runtime-PM suspend).
-const AUTO_T: [u8; 7] = [55, 66, 73, 79, 83, 86, 89];
-const AUTO_CPU_D: [u8; 7] = [42, 105, 155, 200, 235, 255, 255];
-const AUTO_GPU_D: [u8; 7] = [44, 85, 125, 165, 205, 240, 255];
+// Exact samarch (`clevo-thermald` / `QUIET-90-84`) quiet fan curves (base target = 95 C)
+const QUIET95_CPU_T: [u8; 7] = [55, 85, 90, 93, 96, 98, 99];
+const QUIET95_CPU_D: [u8; 7] = [42, 48, 55, 75, 190, 235, 255];
 
-const QUIET_T: [u8; 7] = [55, 68, 76, 82, 85, 88, 90];
-const QUIET_CPU_D: [u8; 7] = [38, 85, 125, 175, 215, 255, 255];
-const QUIET_GPU_D: [u8; 7] = [40, 70, 105, 145, 185, 235, 255];
+const QUIET95_GPU_T: [u8; 7] = [60, 78, 84, 85, 87, 89, 90];
+const QUIET95_GPU_D: [u8; 7] = [38, 45, 50, 55, 85, 130, 255];
 
-const TURBO_T: [u8; 7] = [50, 62, 70, 76, 81, 85, 88];
-const TURBO_CPU_D: [u8; 7] = [55, 145, 195, 230, 255, 255, 255];
-const TURBO_GPU_D: [u8; 7] = [55, 125, 175, 215, 245, 255, 255];
+const TURBO_CPU_T: [u8; 7] = [50, 65, 74, 80, 85, 90, 94];
+const TURBO_CPU_D: [u8; 7] = [55, 120, 165, 205, 235, 255, 255];
 
-// Active LLM minimum pre-spin floors so heatsink never heat-soaks before Tctl catches up.
-const ACTIVE_CPU_FLOOR_AUTO: u8 = 125;
-const ACTIVE_GPU_FLOOR_AUTO: u8 = 95;
-const ACTIVE_CPU_FLOOR_QUIET: u8 = 95;
-const ACTIVE_GPU_FLOOR_QUIET: u8 = 75;
-const ACTIVE_CPU_FLOOR_TURBO: u8 = 175;
-const ACTIVE_GPU_FLOOR_TURBO: u8 = 140;
+const TURBO_GPU_T: [u8; 7] = [55, 70, 78, 82, 85, 88, 90];
+const TURBO_GPU_D: [u8; 7] = [50, 95, 140, 175, 210, 240, 255];
+
+// Safe GPU fan fallback if EC GPU temperature ever fails to read
+const GPU_FAIL_DUTY_IDLE: u8 = 64;
+const GPU_FAIL_DUTY_ACTIVE: u8 = 165;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -122,10 +120,13 @@ impl PowerProfile {
 pub struct PowerSnapshot {
     pub profile: PowerProfile,
     pub temp_c: Option<u8>,
+    pub gpu_temp_c: Option<u8>,
+    pub target_temp_c: u8,
     pub pstate: u8,
     pub pstate_mhz: u32,
     pub boost_enabled: bool,
     pub fan_duty: Option<u8>,
+    pub gpu_fan_duty: Option<u8>,
     pub has_pstate: bool,
     pub has_clevo_ec: bool,
     pub is_hypervisor: bool,
@@ -151,16 +152,21 @@ static MAX_PSTATE: AtomicU8 = AtomicU8::new(0);
 static PSTATE_MHZ: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
 static PROFILE: AtomicU8 = AtomicU8::new(PowerProfile::Auto as u8);
+// Default 95 C quiet ceiling matching samarch clevo-thermald / QUIET-90-84 policy
+static TARGET_TEMP_C: AtomicU8 = AtomicU8::new(95);
 static TARGET_PSTATE: AtomicU8 = AtomicU8::new(0);
 static TARGET_BOOST: AtomicBool = AtomicBool::new(false);
 static LAST_TEMP_C: AtomicU8 = AtomicU8::new(0);
+static LAST_GPU_TEMP_C: AtomicU8 = AtomicU8::new(0);
 static LAST_CPU_DUTY: AtomicU8 = AtomicU8::new(0);
 static LAST_GPU_DUTY: AtomicU8 = AtomicU8::new(0);
 static LAST_WRITTEN_CPU: AtomicU8 = AtomicU8::new(0);
 static LAST_WRITTEN_GPU: AtomicU8 = AtomicU8::new(0);
+static CPU_EMERG_STREAK: AtomicU8 = AtomicU8::new(0);
 static LAST_TICK_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_BUSY_NS: AtomicU64 = AtomicU64::new(0);
-// 0 = P0+boost (<75C), 1 = P0 no-boost (75..83C), 2 = P1 no-boost (83..88C), 3 = P2 no-boost (>=88C)
+static LAST_GPU_POLL_NS: AtomicU64 = AtomicU64::new(0);
+// 0 = P0+boost, 1 = P0 no-boost, 2 = P1 no-boost, 3 = P2 no-boost
 static THERMAL_TIER: AtomicU8 = AtomicU8::new(0);
 
 #[inline]
@@ -209,7 +215,6 @@ fn ec_wait_ibf_clear() -> bool {
     false
 }
 
-#[allow(dead_code)]
 fn ec_wait_obf_set() -> bool {
     for _ in 0..40_000 {
         if (unsafe { inb(EC_CMD_PORT) } & EC_STAT_OBF) != 0 {
@@ -236,7 +241,6 @@ fn ec_write_ram(offset: u8, val: u8) -> bool {
     ec_wait_ibf_clear()
 }
 
-#[allow(dead_code)]
 fn ec_read_ram(offset: u8) -> Option<u8> {
     if !ec_wait_ibf_clear() {
         return None;
@@ -252,12 +256,47 @@ fn ec_read_ram(offset: u8) -> Option<u8> {
     Some(unsafe { inb(EC_DATA_PORT) })
 }
 
+/// Reads live GPU1 temperature from Clevo NH5xAx EC via ACPI `0x64` (`Fan2Info`) sequence:
+/// `FDAT = 0x00; FCMD = 0xC0 -> read (FDAT, FBUF, FBF1); FCMD = 0x00`.
+fn read_clevo_ec_gpu_temp_c() -> Option<u8> {
+    if !HAS_CLEVO_EC.load(Ordering::Acquire) {
+        return None;
+    }
+    if !ec_write_ram(CLEVO_EC_FDAT, 0x00) || !ec_write_ram(CLEVO_EC_FCMD, CLEVO_EC_CMD_READ_INFO) {
+        return None;
+    }
+    cpu::busy_wait_us(150);
+    let b0 = ec_read_ram(CLEVO_EC_FDAT);
+    let b1 = ec_read_ram(CLEVO_EC_FBUF);
+    let b2 = ec_read_ram(CLEVO_EC_FBF1);
+    let _ = ec_write_ram(CLEVO_EC_FCMD, 0x00);
+
+    // In Clevo NH5xAx `0x64` (`Fan2Info`), (FDAT, FBUF) carry GPU remote/local temperatures
+    // and FBF1 carries the duty byte. Taking the max plausible temperature across (b0, b1)
+    // is order-independent and fail-safe if remote/local positions vary across EC revisions.
+    let mut best = 0u8;
+    for opt in [b0, b1] {
+        if let Some(v) = opt
+            && (25..=110).contains(&v)
+            && v > best
+        {
+            best = v;
+        }
+    }
+    if best == 0
+        && let Some(v) = b2
+        && (35..=105).contains(&v)
+        && v.abs_diff(LAST_WRITTEN_GPU.load(Ordering::Relaxed)) > 3
+    {
+        best = v;
+    }
+    if best >= 25 { Some(best) } else { None }
+}
+
 fn clevo_write_fan_duties(cpu_duty: u8, gpu_duty: u8) -> bool {
     if !HAS_CLEVO_EC.load(Ordering::Acquire) {
         return false;
     }
-    // Exact Clevo NH5xAx ACPI WMBB 0x68 (SetFanDuty) EC sequence from ssdt4.dsl:
-    // Channel 1 = CPU fan, Channels 2..4 = GPU/shared-heatpipe fans.
     let duties = [
         (1u8, cpu_duty),
         (2u8, gpu_duty),
@@ -267,7 +306,7 @@ fn clevo_write_fan_duties(cpu_duty: u8, gpu_duty: u8) -> bool {
     for (ch, duty) in duties {
         if !ec_write_ram(CLEVO_EC_FDAT, ch)
             || !ec_write_ram(CLEVO_EC_FBUF, duty)
-            || !ec_write_ram(CLEVO_EC_FCMD, CLEVO_EC_CMD_FAN)
+            || !ec_write_ram(CLEVO_EC_FCMD, CLEVO_EC_CMD_SET_FAN)
         {
             return false;
         }
@@ -288,7 +327,7 @@ pub fn restore_auto_fans() {
     for ch in 1..=4u8 {
         let _ = ec_write_ram(CLEVO_EC_FDAT, 0xFF);
         let _ = ec_write_ram(CLEVO_EC_FBUF, ch);
-        let _ = ec_write_ram(CLEVO_EC_FCMD, CLEVO_EC_CMD_FAN);
+        let _ = ec_write_ram(CLEVO_EC_FCMD, CLEVO_EC_CMD_SET_FAN);
         cpu::busy_wait_us(200);
     }
 }
@@ -354,17 +393,18 @@ fn apply_policy_all_cores(pstate: u8, boost: bool) {
     });
 }
 
-fn interpolate_curve(temp_c: u8, ts: &[u8; 7], ds: &[u8; 7]) -> u8 {
-    if temp_c <= ts[0] {
+fn interpolate_curve_shifted(temp_c: u8, ts: &[u8; 7], ds: &[u8; 7], shift_down: u8) -> u8 {
+    let eff = temp_c.saturating_add(shift_down);
+    if eff <= ts[0] {
         return ds[0];
     }
     for i in 1..ts.len() {
-        if temp_c <= ts[i] {
+        if eff <= ts[i] {
             let t0 = ts[i - 1] as i32;
             let t1 = ts[i] as i32;
             let d0 = ds[i - 1] as i32;
             let d1 = ds[i] as i32;
-            let num = (temp_c as i32 - t0) * (d1 - d0);
+            let num = (eff as i32 - t0) * (d1 - d0);
             let den = (t1 - t0).max(1);
             return (d0 + num / den).clamp(0, 255) as u8;
         }
@@ -414,7 +454,7 @@ pub fn init() {
         if PSTATE_MHZ[0].load(Ordering::Relaxed) > 0 {
             MAX_PSTATE.store(valid_max, Ordering::Release);
             HAS_AMD_PSTATES.store(true, Ordering::Release);
-            // Start cool & quiet at lowest P-state + boost OFF until inference begins!
+            // Idle starts immediately at lowest P-state + boost OFF for silence.
             TARGET_PSTATE.store(valid_max, Ordering::Release);
             TARGET_BOOST.store(false, Ordering::Release);
             let cores = smp::physical_cores();
@@ -449,15 +489,24 @@ pub fn init() {
     let is_clevo = (sub0 & 0xFFFF) == 0x1558 || (sub_lpc & 0xFFFF) == 0x1558;
     if is_clevo && unsafe { inb(EC_CMD_PORT) } != 0xFF {
         HAS_CLEVO_EC.store(true, Ordering::Release);
-        let init_temp = LAST_TEMP_C.load(Ordering::Acquire).max(45);
-        let init_cpu = interpolate_curve(init_temp, &AUTO_T, &AUTO_CPU_D);
-        let init_gpu = interpolate_curve(init_temp, &AUTO_T, &AUTO_GPU_D);
+        let init_cpu_t = LAST_TEMP_C.load(Ordering::Acquire).max(45);
+        let init_gpu_t = read_clevo_ec_gpu_temp_c();
+        if let Some(gt) = init_gpu_t {
+            LAST_GPU_TEMP_C.store(gt, Ordering::Release);
+        }
+        let init_cpu = interpolate_curve_shifted(init_cpu_t, &QUIET95_CPU_T, &QUIET95_CPU_D, 0);
+        let init_gpu = match init_gpu_t {
+            Some(gt) => interpolate_curve_shifted(gt, &QUIET95_GPU_T, &QUIET95_GPU_D, 0),
+            None => GPU_FAIL_DUTY_IDLE,
+        };
         LAST_CPU_DUTY.store(init_cpu, Ordering::Release);
         LAST_GPU_DUTY.store(init_gpu, Ordering::Release);
         let ok = clevo_write_fan_duties(init_cpu, init_gpu);
         kprintln!(
-            "[power] Clevo EC dual-fan control enabled (subsys={:#010x} cpu={} gpu={} ok={})",
+            "[power] Clevo EC QUIET-95 control enabled (subsys={:#010x} cpu_t={}C gpu_t={:?}C cpu_d={} gpu_d={} ok={})",
             sub0,
+            init_cpu_t,
+            init_gpu_t,
             init_cpu,
             init_gpu,
             ok
@@ -467,11 +516,19 @@ pub fn init() {
     let now = cpu::now_nanos();
     LAST_TICK_NS.store(now, Ordering::Relaxed);
     LAST_BUSY_NS.store(0, Ordering::Relaxed);
+    LAST_GPU_POLL_NS.store(now, Ordering::Relaxed);
 }
 
 pub fn set_profile(profile: PowerProfile) {
     PROFILE.store(profile as u8, Ordering::Release);
     LAST_TICK_NS.store(0, Ordering::Relaxed);
+}
+
+pub fn set_temp_target(target_c: u8) -> u8 {
+    let clamped = target_c.clamp(80, 96);
+    TARGET_TEMP_C.store(clamped, Ordering::Release);
+    LAST_TICK_NS.store(0, Ordering::Relaxed);
+    clamped
 }
 
 pub fn cycle_profile() -> PowerProfile {
@@ -484,77 +541,102 @@ pub fn profile() -> PowerProfile {
     PowerProfile::from_u8(PROFILE.load(Ordering::Acquire))
 }
 
-/// Returns recommended cooperative cool-down duration in milliseconds when die
-/// temperature crosses the hard thermal guard (`>= 90 C`), keeping the laptop safely
-/// below Ryzen 9 3950X TjMax (95 C) and far away from 105 C thermal shutoff.
+/// Hard thermal safety yield only above genuine emergency limits (CPU >= 97 C or GPU >= 92 C)
+/// so normal quiet operation up to 95 C stays completely unthrottled while preventing shutoffs.
 pub fn thermal_cooldown_ms() -> u64 {
-    if !HAS_AMD_SMN_TEMP.load(Ordering::Acquire) {
-        return 0;
-    }
-    let t = LAST_TEMP_C.load(Ordering::Acquire);
-    if t >= 93 {
-        160
-    } else if t >= 90 {
-        60
+    let cpu_t = if HAS_AMD_SMN_TEMP.load(Ordering::Acquire) {
+        LAST_TEMP_C.load(Ordering::Acquire)
+    } else {
+        0
+    };
+    let gpu_t = if HAS_CLEVO_EC.load(Ordering::Acquire) {
+        LAST_GPU_TEMP_C.load(Ordering::Acquire)
+    } else {
+        0
+    };
+    if cpu_t >= 98 || gpu_t >= 93 {
+        120
+    } else if cpu_t >= 97 || gpu_t >= 91 {
+        40
     } else {
         0
     }
 }
 
-/// Periodic bare-metal thermal, P-state, and Clevo EC dual-fan tick.
-/// Safe to invoke frequently (including mid-inference between transformer layers):
-/// rate-limited internally to 150 ms while busy and 400 ms while idle.
-/// Returns `true` when telemetry changed enough to refresh the UI pill.
+/// Periodic bare-metal thermal, P-state, and dual-sensor Clevo EC fan tick.
+/// Rate-limited internally to 200 ms while busy and 500 ms while idle.
 pub fn tick(busy: bool) -> bool {
     let now = cpu::now_nanos();
     if busy {
         LAST_BUSY_NS.store(now, Ordering::Relaxed);
     }
 
-    let interval_ns: u64 = if busy { 150_000_000 } else { 400_000_000 };
+    let interval_ns: u64 = if busy { 200_000_000 } else { 500_000_000 };
     let last = LAST_TICK_NS.load(Ordering::Relaxed);
     if last != 0 && now.saturating_sub(last) < interval_ns {
         return false;
     }
     let dt_ms = if last == 0 {
-        250
+        300
     } else {
-        (now.saturating_sub(last) / 1_000_000).clamp(50, 2000)
+        (now.saturating_sub(last) / 1_000_000).clamp(100, 2000)
     };
     LAST_TICK_NS.store(now, Ordering::Relaxed);
 
     let prev_temp = LAST_TEMP_C.load(Ordering::Relaxed);
+    let prev_pstate = TARGET_PSTATE.load(Ordering::Relaxed);
+    let prev_boost = TARGET_BOOST.load(Ordering::Relaxed);
+    let prev_cpu_duty = LAST_CPU_DUTY.load(Ordering::Relaxed);
     let temp_opt = read_amd_smn_tctl_c();
     if let Some(t) = temp_opt {
         LAST_TEMP_C.store(t, Ordering::Release);
     } else if HAS_AMD_SMN_TEMP.load(Ordering::Acquire) && HAS_CLEVO_EC.load(Ordering::Acquire) {
-        // Sensor read failure fails safe to EC automatic fan control.
         restore_auto_fans();
         return false;
     }
-    let temp = temp_opt.unwrap_or(prev_temp);
+    let cpu_t = temp_opt.unwrap_or(prev_temp);
 
-    // 4-tier thermal hysteresis tuned for Ryzen 9 3950X (TjMax 95 C):
-    //   tier 0 (< 75 C): P0 (3.5 GHz) + CPB boost ON
-    //   tier 1 (75..83 C): P0 (3.5 GHz) + CPB boost OFF (~45% lower power, ~92% mem-bound speed!)
-    //   tier 2 (83..88 C): P1 (2.8 GHz) + CPB boost OFF
-    //   tier 3 (>= 88 C): P2 (2.2 GHz) + CPB boost OFF + 100% dual fans
+    // Poll live EC GPU temp every 1.0 s (every 400 ms when warm >= 80 C)
+    let prev_gpu_t = LAST_GPU_TEMP_C.load(Ordering::Relaxed);
+    if HAS_CLEVO_EC.load(Ordering::Acquire) {
+        let gpu_iv = if prev_gpu_t >= 80 {
+            400_000_000
+        } else {
+            1_000_000_000
+        };
+        if now.saturating_sub(LAST_GPU_POLL_NS.load(Ordering::Relaxed)) >= gpu_iv {
+            LAST_GPU_POLL_NS.store(now, Ordering::Relaxed);
+            if let Some(gt) = read_clevo_ec_gpu_temp_c() {
+                LAST_GPU_TEMP_C.store(gt, Ordering::Release);
+            }
+        }
+    }
+    let gpu_t = LAST_GPU_TEMP_C.load(Ordering::Acquire);
+
+    let target_c = TARGET_TEMP_C.load(Ordering::Acquire);
+    let shift_down = 95u8.saturating_sub(target_c);
+
+    // Load-aware P-state thresholds aligned to target_c (default 95 C):
+    //   tier 0 (< 84 C): P0 (3.5 GHz) + CPB boost ON
+    //   tier 1 (84..90 C): P0 (3.5 GHz) + CPB boost OFF (full 3.5 GHz speed, ~40% less heat!)
+    //   tier 2 (90..94 C): P1 (2.8 GHz) + CPB boost OFF
+    //   tier 3 (>= 95 C): P2 (2.2 GHz) + CPB boost OFF
+    let eff_cpu = cpu_t.saturating_add(shift_down);
     let mut tier = THERMAL_TIER.load(Ordering::Relaxed);
-    if temp >= 88 {
+    if eff_cpu >= 95 {
         tier = 3;
-    } else if temp >= 83 {
+    } else if eff_cpu >= 90 {
         tier = tier.max(2);
-    } else if temp >= 75 {
+    } else if eff_cpu >= 84 {
         tier = tier.max(1);
     }
-    // Hysteresis downward (5 C below each threshold)
-    if tier == 3 && temp <= 83 {
+    if tier == 3 && eff_cpu <= 90 {
         tier = 2;
     }
-    if tier == 2 && temp <= 78 {
+    if tier == 2 && eff_cpu <= 85 {
         tier = 1;
     }
-    if tier == 1 && temp <= 70 {
+    if tier == 1 && eff_cpu <= 79 {
         tier = 0;
     }
     THERMAL_TIER.store(tier, Ordering::Relaxed);
@@ -566,18 +648,18 @@ pub fn tick(busy: bool) -> bool {
 
     if HAS_AMD_PSTATES.load(Ordering::Acquire) {
         let (want_p, want_boost) = if !is_active {
-            // Silent idle: lowest P-state + boost OFF
+            // Silent idle: lowest P-state (2200 MHz) + boost OFF on all cores
             (max_p, false)
         } else {
             match prof {
                 PowerProfile::Quiet => match tier {
                     3 => (max_p, false),
-                    _ => (1u8.min(max_p), false), // cool 2.8 GHz no-boost ceiling
+                    _ => (1u8.min(max_p), false),
                 },
                 PowerProfile::Auto => match tier {
                     3 => (max_p, false),
                     2 => (1u8.min(max_p), false),
-                    1 => (0, false), // P0 3.5 GHz without 1.45V boost heat spikes!
+                    1 => (0, false),
                     _ => (0, true),
                 },
                 PowerProfile::Turbo => match tier {
@@ -590,85 +672,99 @@ pub fn tick(busy: bool) -> bool {
         apply_policy_all_cores(want_p, want_boost);
     }
 
-    // Proactive dual-fan Clevo NH5xAx EC cooling (CPU ch1 + shared-heatpipe GPU ch2..4)
+    // Dual-sensor Clevo EC fan control matching samarch clevo-thermald / QUIET-90-84
     if HAS_CLEVO_EC.load(Ordering::Acquire) {
-        let (ts, cpu_ds, gpu_ds, cpu_floor, gpu_floor) = match prof {
-            PowerProfile::Auto => (
-                &AUTO_T,
-                &AUTO_CPU_D,
-                &AUTO_GPU_D,
-                ACTIVE_CPU_FLOOR_AUTO,
-                ACTIVE_GPU_FLOOR_AUTO,
-            ),
-            PowerProfile::Quiet => (
-                &QUIET_T,
-                &QUIET_CPU_D,
-                &QUIET_GPU_D,
-                ACTIVE_CPU_FLOOR_QUIET,
-                ACTIVE_GPU_FLOOR_QUIET,
-            ),
-            PowerProfile::Turbo => (
-                &TURBO_T,
-                &TURBO_CPU_D,
-                &TURBO_GPU_D,
-                ACTIVE_CPU_FLOOR_TURBO,
-                ACTIVE_GPU_FLOOR_TURBO,
-            ),
+        let (cpu_ts, cpu_ds, gpu_ts, gpu_ds) = match prof {
+            PowerProfile::Turbo => (&TURBO_CPU_T, &TURBO_CPU_D, &TURBO_GPU_T, &TURBO_GPU_D),
+            PowerProfile::Auto | PowerProfile::Quiet => {
+                (&QUIET95_CPU_T, &QUIET95_CPU_D, &QUIET95_GPU_T, &QUIET95_GPU_D)
+            }
         };
 
-        let mut target_cpu = interpolate_curve(temp.max(40), ts, cpu_ds);
-        let mut target_gpu = interpolate_curve(temp.max(40), ts, gpu_ds);
-
-        // Pre-spin both fans as soon as LLM inference begins so heatsink never heat-soaks!
-        if is_active {
-            target_cpu = target_cpu.max(cpu_floor);
-            target_gpu = target_gpu.max(gpu_floor);
-        }
+        let target_cpu = interpolate_curve_shifted(cpu_t.max(40), cpu_ts, cpu_ds, shift_down);
+        let target_gpu = if gpu_t >= 25 {
+            interpolate_curve_shifted(gpu_t, gpu_ts, gpu_ds, 0)
+        } else if is_active || cpu_t >= 90 {
+            GPU_FAIL_DUTY_ACTIVE
+        } else {
+            GPU_FAIL_DUTY_IDLE
+        };
 
         let cur_cpu = LAST_CPU_DUTY.load(Ordering::Relaxed);
         let cur_gpu = LAST_GPU_DUTY.load(Ordering::Relaxed);
 
-        // Fast ramp-up (+90/s, instant above 80 C or on active pre-spin), gentle cool-down (-12/s).
+        // Smooth slew limiting (+20/s up, -7/s down, matching clevo-thermald)
         let slew = |cur: u8, target: u8| -> u8 {
-            if temp >= 80 || (is_active && target > cur && cur < cpu_floor) {
-                target
-            } else if target > cur {
-                let step = ((90u64 * dt_ms) / 1000).max(4) as u8;
+            if target > cur {
+                let step = ((20u64 * dt_ms) / 1000).max(2) as u8;
                 cur.saturating_add(step).min(target)
             } else if target < cur {
-                let step = ((12u64 * dt_ms) / 1000).max(1) as u8;
+                let step = ((7u64 * dt_ms) / 1000).max(1) as u8;
                 cur.saturating_sub(step).max(target)
             } else {
                 cur
             }
         };
 
-        let next_cpu = if temp >= 86 { 255 } else { slew(cur_cpu, target_cpu) };
-        let next_gpu = if temp >= 88 { 255 } else { slew(cur_gpu, target_gpu) };
+        let mut next_cpu = slew(cur_cpu, target_cpu);
+        let mut next_gpu = slew(cur_gpu, target_gpu);
+
+        // Fast firm clamps (bypass gentle up-slew): CPU >= 96 C -> 190, GPU >= 89 C -> 185
+        let cpu_high_t = 96u8.saturating_sub(shift_down);
+        let cpu_emerg_t = 98u8.saturating_sub(shift_down);
+        if cpu_t >= cpu_high_t && next_cpu < 190 {
+            next_cpu = 190;
+        }
+        if gpu_t >= 89 && next_gpu < 185 {
+            next_gpu = 185;
+        }
+
+        // Two-sample CPU emergency (>= 98 C) and immediate GPU emergency (>= 90 C)
+        if cpu_t >= cpu_emerg_t {
+            let streak = CPU_EMERG_STREAK.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            if streak >= 2 || cpu_t >= 99 {
+                next_cpu = 255;
+            }
+        } else {
+            CPU_EMERG_STREAK.store(0, Ordering::Relaxed);
+        }
+        if gpu_t >= 90 {
+            next_gpu = 255;
+        }
 
         LAST_CPU_DUTY.store(next_cpu, Ordering::Release);
         LAST_GPU_DUTY.store(next_gpu, Ordering::Release);
 
         let w_cpu = LAST_WRITTEN_CPU.load(Ordering::Relaxed);
         let w_gpu = LAST_WRITTEN_GPU.load(Ordering::Relaxed);
-        let urgent = temp >= 82 && (next_cpu != w_cpu || next_gpu != w_gpu);
-        if urgent
-            || next_cpu.abs_diff(w_cpu) >= 6
-            || next_gpu.abs_diff(w_gpu) >= 6
+        let emerg = next_cpu == 255 || next_gpu == 255 || cpu_t >= cpu_high_t || gpu_t >= 89;
+        if (emerg && (next_cpu != w_cpu || next_gpu != w_gpu))
+            || next_cpu.abs_diff(w_cpu) >= 8
+            || next_gpu.abs_diff(w_gpu) >= 8
             || w_cpu == 0
         {
             let _ = clevo_write_fan_duties(next_cpu, next_gpu);
         }
     }
 
-    prev_temp != temp || last == 0
+    let cur_pstate = TARGET_PSTATE.load(Ordering::Relaxed);
+    let cur_boost = TARGET_BOOST.load(Ordering::Relaxed);
+    let cur_cpu_duty = LAST_CPU_DUTY.load(Ordering::Relaxed);
+    prev_temp != cpu_t
+        || prev_gpu_t != gpu_t
+        || prev_pstate != cur_pstate
+        || prev_boost != cur_boost
+        || prev_cpu_duty != cur_cpu_duty
+        || last == 0
 }
 
 pub fn snapshot() -> PowerSnapshot {
     let p = TARGET_PSTATE.load(Ordering::Acquire);
     let mhz = PSTATE_MHZ[(p as usize).min(7)].load(Ordering::Relaxed);
     let temp = LAST_TEMP_C.load(Ordering::Acquire);
+    let gpu_t = LAST_GPU_TEMP_C.load(Ordering::Acquire);
     let fan = LAST_CPU_DUTY.load(Ordering::Acquire);
+    let gfan = LAST_GPU_DUTY.load(Ordering::Acquire);
     PowerSnapshot {
         profile: profile(),
         temp_c: if HAS_AMD_SMN_TEMP.load(Ordering::Acquire) && temp > 0 {
@@ -676,11 +772,22 @@ pub fn snapshot() -> PowerSnapshot {
         } else {
             None
         },
+        gpu_temp_c: if HAS_CLEVO_EC.load(Ordering::Acquire) && gpu_t >= 25 {
+            Some(gpu_t)
+        } else {
+            None
+        },
+        target_temp_c: TARGET_TEMP_C.load(Ordering::Acquire),
         pstate: p,
         pstate_mhz: mhz,
         boost_enabled: TARGET_BOOST.load(Ordering::Acquire),
         fan_duty: if HAS_CLEVO_EC.load(Ordering::Acquire) && fan > 0 {
             Some(fan)
+        } else {
+            None
+        },
+        gpu_fan_duty: if HAS_CLEVO_EC.load(Ordering::Acquire) && gfan > 0 {
+            Some(gfan)
         } else {
             None
         },
@@ -693,6 +800,11 @@ pub fn snapshot() -> PowerSnapshot {
 pub fn format_header_pill() -> String {
     let s = snapshot();
     if let Some(t) = s.temp_c {
+        let gpu_part = if let Some(gt) = s.gpu_temp_c {
+            format!(" GPU {}C", gt)
+        } else {
+            String::new()
+        };
         let fan_part = if let Some(d) = s.fan_duty {
             let pct = ((d as u32) * 100) / 255;
             format!(" | Fan {}%", pct)
@@ -701,9 +813,12 @@ pub fn format_header_pill() -> String {
         };
         if s.has_pstate {
             let b = if s.boost_enabled { "+" } else { "" };
-            format!("{}C | P{}{} ({}MHz){}", t, s.pstate, b, s.pstate_mhz, fan_part)
+            format!(
+                "CPU {}C{} | P{}{} ({}MHz){}",
+                t, gpu_part, s.pstate, b, s.pstate_mhz, fan_part
+            )
         } else {
-            format!("{}C{}", t, fan_part)
+            format!("CPU {}C{}{}", t, gpu_part, fan_part)
         }
     } else if s.is_hypervisor {
         String::from("VM Idle HLT")

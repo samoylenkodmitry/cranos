@@ -4,12 +4,14 @@ extern crate alloc;
 
 mod acpi;
 mod cpu;
+mod ext4;
 mod fb;
 mod gdt;
 mod idt;
 mod input;
 mod llm_session;
 mod mem;
+mod nvme;
 mod pal;
 mod power;
 mod ps2;
@@ -28,8 +30,10 @@ use cranpose::framebuffer::{Framebuffer as CranposeFramebuffer, PixelRect, Point
 use cranpose::prelude::SystemTheme;
 
 use crate::input::{InputEvent, KeyCode};
-use crate::llm_session::{LlmSession, SessionPhase};
-use crate::ui::{ChatMessage, CranosApp, SystemSummary, UiAction, UiHandle, UiShared};
+use crate::llm_session::{LlmSession, PerfMetrics, SessionPhase};
+use crate::ui::{
+    ChatMessage, CranosApp, ModelLoadProgress, SystemSummary, UiAction, UiHandle, UiShared,
+};
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.boot")]
@@ -42,7 +46,6 @@ fn render_cranpose_frame(
     hw_fb: &mut fb::Framebuffer,
     dirty: &mut Vec<PixelRect>,
     rgba_scratch: &mut Vec<u8>,
-    cursor_pos: (f32, f32),
     show_cursor: bool,
 ) {
     if ui.tick(cpu::now_nanos()) {
@@ -63,9 +66,211 @@ fn render_cranpose_frame(
                     &rgba_scratch[..need],
                 );
             }
-            if show_cursor {
-                hw_fb.draw_cursor(cursor_pos.0 as u32, cursor_pos.1 as u32);
+            if show_cursor || fb::is_live_cursor_active() {
+                let (cx, cy) = fb::live_cursor_pos();
+                hw_fb.draw_cursor(cx, cy);
             }
+        }
+    }
+}
+
+fn apply_session_summary(sys: &mut SystemSummary, session: Option<&LlmSession>) {
+    match session {
+        Some(s) => {
+            sys.model_detail = if s.is_moe() {
+                let (used, total) = s.experts_info();
+                format!(
+                    "{} [{}]  |  {}P/{}L MoE {}/{}  |  {} MiB in 1GiB pages  |  {} ms  |  {}c prefill / {}c decode  |  RouteCrack 2.0",
+                    s.model_name(),
+                    s.model_arch(),
+                    s.physical_layers(),
+                    s.logical_layers(),
+                    used,
+                    total,
+                    s.model_size_mib(),
+                    s.parse_ms,
+                    s.worker_count(),
+                    s.decode_worker_count(),
+                )
+            } else {
+                format!(
+                    "{} [{}]  |  {} MiB resident in 1GiB pages  |  parsed in {} ms  |  {} inference P-cores",
+                    s.model_name(),
+                    s.model_arch(),
+                    s.model_size_mib(),
+                    s.parse_ms,
+                    s.worker_count()
+                )
+            };
+            sys.model_name = format!("{} ({} MiB)", s.model_name(), s.model_size_mib());
+            sys.has_model = true;
+            sys.is_looped = s.is_looped();
+            sys.has_routecrack = s.has_routecrack();
+            sys.has_tools = s.supports_tools();
+        }
+        None => {
+            sys.model_name = String::from("No Model Loaded");
+            sys.model_detail = String::from(
+                "Choose a discovered GGUF model from NVMe SSD or place /model.gguf on a FAT32 USB drive",
+            );
+            sys.has_model = false;
+            sys.is_looped = false;
+            sys.has_routecrack = false;
+            sys.has_tools = false;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_discovered_model(
+    idx: usize,
+    max_seq_len: usize,
+    shared: &Rc<std::cell::RefCell<UiShared>>,
+    session: &mut Option<LlmSession>,
+    ui: &mut CranposeFramebuffer,
+    hw_fb: &mut fb::Framebuffer,
+    dirty: &mut Vec<PixelRect>,
+    rgba_scratch: &mut Vec<u8>,
+    show_cursor: bool,
+) {
+    let Some(model) = shared.borrow().discovered_models.get(idx).cloned() else {
+        return;
+    };
+
+    // Drop previous session and reclaim the 2 MiB-aligned physical Model Arena first.
+    if session.is_some() {
+        *session = None;
+        mem::release_model_arena();
+        let mut s = shared.borrow_mut();
+        apply_session_summary(&mut s.sys, None);
+        s.active_model_idx = None;
+        s.messages.clear();
+        s.perf = PerfMetrics::default();
+        s.phase = SessionPhase::Idle;
+    }
+
+    let title = if model.title.is_empty() {
+        model.filename.clone()
+    } else {
+        model.title.clone()
+    };
+
+    let arena_phys = match mem::acquire_model_arena(model.size_bytes as usize) {
+        Ok(p) => p,
+        Err(err) => {
+            kprintln!("[llm] Model arena error for {}: {}", model.path, err);
+            let mut s = shared.borrow_mut();
+            s.load_error = Some(String::from(err));
+            s.loading_progress = None;
+            s.notify();
+            return;
+        }
+    };
+
+    {
+        let mut s = shared.borrow_mut();
+        s.load_error = None;
+        s.loading_progress = Some(ModelLoadProgress {
+            title: title.clone(),
+            path: format!("vol{}:{}", model.vol_idx, model.path),
+            done_bytes: 0,
+            total_bytes: model.size_bytes,
+            mb_per_sec: 0,
+            stage: String::from("Streaming from NVMe SSD via DMA..."),
+        });
+        s.notify();
+    }
+    render_cranpose_frame(ui, hw_fb, dirty, rgba_scratch, show_cursor);
+
+    kprintln!(
+        "[llm] Streaming vol{}:{} ({} MiB) -> arena {:#x}...",
+        model.vol_idx,
+        model.path,
+        model.size_bytes / (1024 * 1024),
+        arena_phys
+    );
+
+    power::tick(true);
+    let t_start = cpu::now_nanos();
+    let mut last_ui_ns = t_start;
+    let load_res = ext4::load_model_to_phys(&model, arena_phys, &mut |done, total| {
+        fb::pump_live_mid_inference();
+        let now = cpu::now_nanos();
+        if now.saturating_sub(last_ui_ns) >= 50_000_000 || done == total {
+            last_ui_ns = now;
+            let elapsed_ms = (now.saturating_sub(t_start) / 1_000_000).max(1);
+            let mb_per_sec = (done.saturating_mul(1000)) / (elapsed_ms.saturating_mul(1024 * 1024));
+            {
+                let mut s = shared.borrow_mut();
+                if let Some(lp) = s.loading_progress.as_mut() {
+                    lp.done_bytes = done;
+                    lp.total_bytes = total;
+                    lp.mb_per_sec = mb_per_sec;
+                }
+                s.thermal_pill = power::format_header_pill();
+                s.notify();
+            }
+            render_cranpose_frame(ui, hw_fb, dirty, rgba_scratch, show_cursor);
+        }
+    });
+
+    if let Err(err) = load_res {
+        mem::release_model_arena();
+        kprintln!("[llm] NVMe/ext4 stream failed for {}: {}", model.path, err);
+        let mut s = shared.borrow_mut();
+        s.load_error = Some(format!("NVMe/ext4 read failed: {}", err));
+        s.loading_progress = None;
+        s.notify();
+        return;
+    }
+
+    let load_ms = cpu::now_nanos().saturating_sub(t_start) / 1_000_000;
+    {
+        let mut s = shared.borrow_mut();
+        if let Some(lp) = s.loading_progress.as_mut() {
+            lp.done_bytes = model.size_bytes;
+            lp.stage = String::from("Parsing GGUF weights and KV buffers...");
+        }
+        s.notify();
+    }
+    render_cranpose_frame(ui, hw_fb, dirty, rgba_scratch, show_cursor);
+
+    match unsafe { LlmSession::load_from_phys(arena_phys, model.size_bytes, max_seq_len) } {
+        Ok(sess) => {
+            kprintln!(
+                "[MODEL_LOADED] name='{}' size_mib={} load_ms={} parse_ms={}",
+                sess.model_name(),
+                sess.model_size_mib(),
+                load_ms,
+                sess.parse_ms
+            );
+            {
+                let mut s = shared.borrow_mut();
+                apply_session_summary(&mut s.sys, Some(&sess));
+                s.active_model_idx = Some(idx);
+                s.show_model_chooser = false;
+                s.loading_progress = None;
+                s.load_error = None;
+                s.tools_enabled = sess.supports_tools();
+                s.loopcd_label = "OFF";
+                s.messages.clear();
+                s.draft.clear();
+                s.perf = PerfMetrics::default();
+                s.phase = SessionPhase::Idle;
+                s.scroll_to_top();
+                s.pin_to_bottom = true;
+                s.thermal_pill = power::format_header_pill();
+                s.notify();
+            }
+            *session = Some(sess);
+        }
+        Err(err) => {
+            mem::release_model_arena();
+            kprintln!("[llm] GGUF parse failed for {}: {}", model.path, err);
+            let mut s = shared.borrow_mut();
+            s.load_error = Some(format!("GGUF parse failed: {}", err));
+            s.loading_progress = None;
+            s.notify();
         }
     }
 }
@@ -98,7 +303,7 @@ fn start_prompt(
             s.messages.push(ChatMessage {
                 is_user: false,
                 text: String::from(
-                    "No model.gguf was found at boot. Place a GGUF model at /model.gguf on a FAT32 USB drive or /cranos/model.gguf on an ext4 NVMe partition.",
+                    "No model is currently loaded. Click Models (F7) to pick a GGUF file from SSD.",
                 ),
                 meta: String::from("offline"),
             });
@@ -117,11 +322,10 @@ fn start_prompt(
     };
 
     if let Some(sess) = session.as_mut() {
-        // Wake CPU P-state & pre-spin dual fans before starting prefill for cool low TTFT!
+        // Wake CPU P-state & refresh thermal policy before starting prefill.
         power::tick(true);
         let history: Vec<(bool, String)> = {
             let s = shared.borrow();
-            // Exclude the empty assistant placeholder we just appended.
             let end = s.messages.len().saturating_sub(1);
             let start = end.saturating_sub(16);
             s.messages[start..end]
@@ -142,7 +346,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n==========================================");
-    kprintln!("  CranOS v0.2 — Bare-Metal Rust LLM OS");
+    kprintln!("  CranOS v0.3 — Bare-Metal Rust LLM OS");
     kprintln!("==========================================");
 
     gdt::init();
@@ -192,9 +396,10 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         feats.pat
     );
     kprintln!(
-        "TSC: {} MHz | RAM: {} MiB | GOP: {}x{} @ {:#x}",
+        "TSC: {} MHz | RAM: {} MiB (Arena: {} MiB) | GOP: {}x{} @ {:#x}",
         tsc_hz / 1_000_000,
         mem_stats.total_bytes / (1024 * 1024),
+        mem_stats.model_arena_cap / (1024 * 1024),
         boot_info.fb.width,
         boot_info.fb.height,
         boot_info.fb.phys_addr
@@ -222,15 +427,20 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
 
     ps2::init();
     let (xhci_ctrls, xhci_hids) = xhci::init(boot_info.pml4_phys_addr);
+    let nvme_disks = nvme::init(boot_info.pml4_phys_addr);
+    let ext4_vols = ext4::init();
+    let discovered_models = ext4::discover_models();
     fb::diag_strip(6, 0x0038_BDF8, 6);
 
     let ram_mib = mem_stats.total_bytes / (1024 * 1024);
+    let arena_mib = mem_stats.model_arena_cap / (1024 * 1024);
     let max_seq_len = if ram_mib >= 8192 { 4096 } else { 2048 };
 
+    // Optional FAT32 USB preloaded model; NVMe SSD models load on demand from the Model Chooser.
     let mut session: Option<LlmSession> =
         if boot_info.model_phys_addr != 0 && boot_info.model_size > 0 {
             kprintln!(
-                "[llm] Parsing GGUF '{}' ({} MiB) @ {:#x}...",
+                "[llm] Parsing preloaded USB GGUF '{}' ({} MiB) @ {:#x}...",
                 boot_info.model_name_str(),
                 boot_info.model_size / (1024 * 1024),
                 boot_info.model_phys_addr
@@ -244,12 +454,11 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             } {
                 Ok(s) => Some(s),
                 Err(err) => {
-                    kprintln!("[llm] Failed to parse GGUF: {}", err);
+                    kprintln!("[llm] Failed to parse preloaded GGUF: {}", err);
                     None
                 }
             }
         } else {
-            kprintln!("[llm] No model.gguf loaded by UEFI stage");
             None
         };
 
@@ -261,76 +470,31 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         String::from("SSE2")
     };
 
-    let (model_name, model_detail, has_model, is_looped, has_routecrack, has_tools) = match &session
-    {
-        Some(s) => {
-            let detail = if s.is_moe() {
-                let (used, total) = s.experts_info();
-                format!(
-                    "{} [{}]  |  {}P/{}L MoE {}/{}  |  {} MiB in 1GiB pages  |  {} ms  |  {}c prefill / {}c decode  |  RouteCrack 2.0",
-                    s.model_name(),
-                    s.model_arch(),
-                    s.physical_layers(),
-                    s.logical_layers(),
-                    used,
-                    total,
-                    s.model_size_mib(),
-                    s.parse_ms,
-                    s.worker_count(),
-                    s.decode_worker_count(),
-                )
-            } else {
-                format!(
-                    "{} [{}]  |  {} MiB resident in 1GiB pages  |  parsed in {} ms  |  {} inference P-cores",
-                    s.model_name(),
-                    s.model_arch(),
-                    s.model_size_mib(),
-                    s.parse_ms,
-                    s.worker_count()
-                )
-            };
-            (
-                format!("{} ({} MiB)", s.model_name(), s.model_size_mib()),
-                detail,
-                true,
-                s.is_looped(),
-                s.has_routecrack(),
-                s.supports_tools(),
-            )
-        }
-        None => (
-            String::from("No Model Loaded"),
-            String::from(
-                "Place model.gguf on FAT32 USB (/model.gguf) or ext4 NVMe (/cranos/model.gguf)",
-            ),
-            false,
-            false,
-            false,
-            false,
-        ),
-    };
-
     let boot_ms = cpu::now_nanos() / 1_000_000;
-    let sys = SystemSummary {
+    let mut sys = SystemSummary {
         cpu_brand: String::from(feats.brand_str()),
         logical_cores: smp::online_cores(),
         physical_cores: smp::physical_cores(),
         ram_mib,
+        arena_mib,
         simd_label,
         huge_pages_1g: boot_info.has_1gib_pages != 0,
         barrier_ns,
         gop_res: format!("{}x{}", boot_info.fb.width, boot_info.fb.height),
         input_summary: format!("{} xHCI ctrl / {} USB HID + PS/2", xhci_ctrls, xhci_hids),
-        model_name,
-        model_detail,
-        has_model,
-        is_looped,
-        has_routecrack,
-        has_tools,
+        storage_summary: format!("{} NVMe disk(s) / {} ext4 vol(s)", nvme_disks, ext4_vols),
+        model_name: String::new(),
+        model_detail: String::new(),
+        has_model: false,
+        is_looped: false,
+        has_routecrack: false,
+        has_tools: false,
         boot_ms,
     };
+    apply_session_summary(&mut sys, session.as_ref());
+    let has_model = sys.has_model;
 
-    let shared = UiShared::new(sys, xhci_hids);
+    let shared = UiShared::new(sys, discovered_models, xhci_hids);
     shared.borrow_mut().thermal_pill = power::format_header_pill();
     let shared_for_ui = Rc::clone(&shared);
 
@@ -361,14 +525,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let mut last_usb_hids = xhci_hids;
     fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
 
-    render_cranpose_frame(
-        &mut ui,
-        &mut hw_fb,
-        &mut dirty,
-        &mut rgba_scratch,
-        (cursor_x, cursor_y),
-        cursor_moved,
-    );
+    render_cranpose_frame(&mut ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
     kprintln!(
         "[CRANOS_READY] boot={}ms model_loaded={}",
         cpu::now_nanos() / 1_000_000,
@@ -383,7 +540,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         xhci::poll();
         input::poll_serial();
 
-        // Detect hot-plugged / unplugged USB HID devices and show cursor immediately!
+        // Detect hot-plugged / unplugged USB HID devices and show cursor immediately.
         let cur_usb_hids = xhci::hid_device_count();
         if cur_usb_hids != last_usb_hids {
             if cur_usb_hids > last_usb_hids {
@@ -403,21 +560,20 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
 
         // 1. Process hardware input events (USB xHCI, PS/2, COM1 serial)
         let mut input_triggered_render = false;
+        let mut pointer_dirty = false;
         while let Some(ev) = input::pop() {
             match ev {
                 InputEvent::MouseMove { dx, dy } => {
                     cursor_x = (cursor_x + dx as f32).clamp(0.0, (boot_info.fb.width - 1) as f32);
                     cursor_y = (cursor_y + dy as f32).clamp(0.0, (boot_info.fb.height - 1) as f32);
                     cursor_moved = true;
-                    ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
-                    hw_fb.draw_cursor(cursor_x as u32, cursor_y as u32);
+                    pointer_dirty = true;
                 }
                 InputEvent::MouseAbs { x, y } => {
                     cursor_x = ((x as f32) / 32767.0) * (boot_info.fb.width - 1) as f32;
                     cursor_y = ((y as f32) / 32767.0) * (boot_info.fb.height - 1) as f32;
                     cursor_moved = true;
-                    ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
-                    hw_fb.draw_cursor(cursor_x as u32, cursor_y as u32);
+                    pointer_dirty = true;
                 }
                 InputEvent::MouseButton { button, pressed } => {
                     cursor_moved = true;
@@ -427,7 +583,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         1 => PointerButton::Secondary,
                         _ => continue,
                     };
-                    ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
+                    if pointer_dirty {
+                        ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
+                        pointer_dirty = false;
+                    } else {
+                        ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
+                    }
                     if pressed {
                         ui.mouse_button_pressed(btn);
                     } else {
@@ -436,7 +597,6 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 }
                 InputEvent::MouseWheel { delta } => {
                     input_triggered_render = true;
-                    // Always scroll chat smoothly even if pointer hovers over header/composer.
                     let dy = (delta as f32) * 48.0;
                     let consumed = ui.mouse_scroll(0.0, dy);
                     if !consumed {
@@ -449,6 +609,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 }
                 InputEvent::KeyDown { key, ctrl, alt, .. } => {
                     input_triggered_render = true;
+                    let in_chooser = shared.borrow().show_model_chooser;
                     match key {
                         KeyCode::Delete if ctrl && alt => {
                             shared.borrow_mut().actions.push(UiAction::Reboot);
@@ -456,17 +617,48 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         KeyCode::F10 => {
                             shared.borrow_mut().actions.push(UiAction::Reboot);
                         }
-                        KeyCode::Char(c) if ctrl && (c == 'c' || c == 'C') => {
-                            shared.borrow_mut().actions.push(UiAction::StopGeneration);
+                        KeyCode::F5 => {
+                            shared
+                                .borrow_mut()
+                                .actions
+                                .push(UiAction::CyclePowerProfile);
                         }
-                        KeyCode::Char(c) if ctrl && (c == 'l' || c == 'L') => {
-                            shared.borrow_mut().actions.push(UiAction::ClearChat);
+                        KeyCode::F7 => {
+                            let mut s = shared.borrow_mut();
+                            if s.show_model_chooser && s.sys.has_model {
+                                s.actions.push(UiAction::CloseModelChooser);
+                            } else {
+                                s.actions.push(UiAction::OpenModelChooser);
+                            }
                         }
                         KeyCode::PageUp => {
                             shared.borrow_mut().scroll_by(-260.0);
                         }
                         KeyCode::PageDown => {
                             shared.borrow_mut().scroll_by(260.0);
+                        }
+                        KeyCode::Char(c @ '1'..='9') if in_chooser && !ctrl && !alt => {
+                            let idx = (c as usize) - ('1' as usize);
+                            let mut s = shared.borrow_mut();
+                            if idx < s.discovered_models.len() {
+                                s.actions.push(UiAction::LoadModel(idx));
+                            }
+                        }
+                        KeyCode::Char('r' | 'R') if in_chooser && !ctrl && !alt => {
+                            shared.borrow_mut().actions.push(UiAction::RescanModels);
+                        }
+                        KeyCode::Escape if in_chooser => {
+                            let mut s = shared.borrow_mut();
+                            if s.sys.has_model {
+                                s.actions.push(UiAction::CloseModelChooser);
+                            }
+                        }
+                        _ if in_chooser => {}
+                        KeyCode::Char(c) if ctrl && (c == 'c' || c == 'C') => {
+                            shared.borrow_mut().actions.push(UiAction::StopGeneration);
+                        }
+                        KeyCode::Char(c) if ctrl && (c == 'l' || c == 'L') => {
+                            shared.borrow_mut().actions.push(UiAction::ClearChat);
                         }
                         KeyCode::Up if shared.borrow().draft.is_empty() => {
                             shared.borrow_mut().scroll_by(-90.0);
@@ -516,12 +708,6 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         KeyCode::F4 => {
                             shared.borrow_mut().actions.push(UiAction::CycleLoopCd);
                         }
-                        KeyCode::F5 => {
-                            shared
-                                .borrow_mut()
-                                .actions
-                                .push(UiAction::CyclePowerProfile);
-                        }
                         KeyCode::F6 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTools);
                         }
@@ -531,9 +717,17 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 InputEvent::KeyUp { .. } => {}
             }
         }
-        // Keep mid-inference live cursor synchronized with main-loop pointer state.
+        // Coalesce cursor draw once after draining all queued pointer deltas so mid-inference
+        // hardware cursor motion never replays stale positions or blinks backward.
         let _ = input::take_live_pointer_delta();
+        if pointer_dirty {
+            ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
+        }
         fb::sync_live_cursor(cursor_x as u32, cursor_y as u32);
+        if cursor_moved || fb::is_live_cursor_active() {
+            cursor_moved = true;
+            hw_fb.draw_cursor(cursor_x as u32, cursor_y as u32);
+        }
 
         // 2. Drain UI actions queued by Cranpose button clicks or keyboard shortcuts
         let pending_actions: Vec<UiAction> = core::mem::take(&mut shared.borrow_mut().actions);
@@ -616,6 +810,68 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     s.pin_to_bottom = true;
                     s.notify();
                 }
+                UiAction::OpenModelChooser => {
+                    if let Some(sess) = session.as_mut()
+                        && sess.is_busy()
+                    {
+                        sess.stop();
+                    }
+                    let mut s = shared.borrow_mut();
+                    s.phase = SessionPhase::Idle;
+                    s.show_model_chooser = true;
+                    s.load_error = None;
+                    s.scroll_to_top();
+                    s.notify();
+                }
+                UiAction::CloseModelChooser => {
+                    let mut s = shared.borrow_mut();
+                    if s.sys.has_model {
+                        s.show_model_chooser = false;
+                        s.load_error = None;
+                        s.notify();
+                    }
+                }
+                UiAction::RescanModels => {
+                    let refreshed = ext4::discover_models();
+                    let mut s = shared.borrow_mut();
+                    s.discovered_models = refreshed;
+                    s.load_error = None;
+                    s.notify();
+                }
+                UiAction::LoadModel(idx) => {
+                    if let Some(sess) = session.as_mut()
+                        && sess.is_busy()
+                    {
+                        sess.stop();
+                    }
+                    load_discovered_model(
+                        idx,
+                        max_seq_len,
+                        &shared,
+                        &mut session,
+                        &mut ui,
+                        &mut hw_fb,
+                        &mut dirty,
+                        &mut rgba_scratch,
+                        cursor_moved,
+                    );
+                }
+                UiAction::UnloadModel => {
+                    if session.is_some() {
+                        session = None;
+                        mem::release_model_arena();
+                        kprintln!("[llm] Unloaded active model and released Model Arena");
+                    }
+                    let mut s = shared.borrow_mut();
+                    apply_session_summary(&mut s.sys, None);
+                    s.active_model_idx = None;
+                    s.messages.clear();
+                    s.draft.clear();
+                    s.perf = PerfMetrics::default();
+                    s.phase = SessionPhase::Idle;
+                    s.show_model_chooser = true;
+                    s.notify();
+                }
                 UiAction::Reboot => {
                     kprintln!("[cranos] Rebooting via hardware reset...");
                     cpu::reboot();
@@ -679,24 +935,27 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     );
                 }
                 s.request_scroll_to_bottom(false);
+                s.thermal_pill = power::format_header_pill();
                 s.notify();
                 force_render = true;
             } else if now.saturating_sub(last_stream_render_ns) >= 33_000_000 {
                 // Cap streaming UI redraws to ~30 Hz so Cranpose CPU drawing
-                // consumes < 2% of inference time on fast 50+ tok/s models!
+                // consumes < 2% of inference time on fast 50+ tok/s models.
                 last_stream_render_ns = now;
                 s.thermal_pill = power::format_header_pill();
                 s.notify();
                 force_render = true;
             }
         } else {
-            // Caret blink every 550ms while idle
+            // Caret blink every 550ms while idle in chat view
             let now = cpu::now_nanos();
             if now.saturating_sub(last_blink_ns) >= 550_000_000 {
                 last_blink_ns = now;
                 let mut s = shared.borrow_mut();
-                s.caret_visible = !s.caret_visible;
-                s.notify();
+                if !s.show_model_chooser {
+                    s.caret_visible = !s.caret_visible;
+                    s.notify();
+                }
             }
         }
 
@@ -715,15 +974,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
 
         // 5. Tick Cranpose and blit dirty rects to the PAT WC GOP framebuffer
         if !busy_streaming || force_render {
-            render_cranpose_frame(
-                &mut ui,
-                &mut hw_fb,
-                &mut dirty,
-                &mut rgba_scratch,
-                (cursor_x, cursor_y),
-                cursor_moved,
-            );
-            // Auto-scroll right after layout updated ScrollState::max_value!
+            render_cranpose_frame(&mut ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
             let need_scroll = {
                 let mut s = shared.borrow_mut();
                 if s.auto_scroll_requested {
@@ -739,15 +990,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     &mut hw_fb,
                     &mut dirty,
                     &mut rgba_scratch,
-                    (cursor_x, cursor_y),
                     cursor_moved,
                 );
             }
         }
 
-        // Hard thermal safety yield: if Tctl >= 90 C during sustained inference, pause
-        // cooperatively in HLT slices while keeping mouse and fans active so die temp
-        // can never approach 95 C PROCHOT or 105 C shutoff.
+        // Hard thermal safety yield only above emergency limits (CPU >= 97 C or GPU >= 91 C).
         if busy_streaming {
             let cool_ms = power::thermal_cooldown_ms();
             if cool_ms > 0 {

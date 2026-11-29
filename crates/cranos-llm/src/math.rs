@@ -217,3 +217,55 @@ pub fn f64_sin_cos(x: f64) -> (f64, f64) {
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + f32_exp(-x))
 }
+
+#[inline]
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + f32_exp(-x))
+}
+
+/// Fast accurate tanh(x) for f32 (max error < 2e-7 across all finite inputs).
+#[inline]
+pub fn f32_tanh(x: f32) -> f32 {
+    if x >= 10.0 {
+        return 1.0;
+    }
+    if x <= -10.0 {
+        return -1.0;
+    }
+    if x >= 0.0 {
+        let e = f32_exp(-2.0 * x);
+        (1.0 - e) / (1.0 + e)
+    } else {
+        let e = f32_exp(2.0 * x);
+        (e - 1.0) / (e + 1.0)
+    }
+}
+
+/// Natural logarithm ln(x) for f32 (used for full-attention log-position scaling).
+#[inline]
+pub fn f32_ln(x: f32) -> f32 {
+    f64_ln(x as f64) as f32
+}
+
+/// OCP MXFP4 E8M0 shared exponent divided by 2 (matches `ggml_e8m0_to_fp32_half`).
+#[inline]
+pub fn e8m0_to_fp32_half(x: u8) -> f32 {
+    let bits = if x < 2 {
+        0x0020_0000u32 << x
+    } else {
+        ((x - 1) as u32) << 23
+    };
+    f32::from_bits(bits)
+}
+
+/// Inkling-2 SiTU activation: `beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up / lb)`.
+#[inline]
+pub fn situ(gate: f32, up: f32, beta: f32, linear_beta: f32) -> f32 {
+    let act = beta * f32_tanh(gate / beta) * sigmoid(gate);
+    let up_v = if linear_beta > 0.0 {
+        linear_beta * f32_tanh(up / linear_beta)
+    } else {
+        up
+    };
+    act * up_v
+}

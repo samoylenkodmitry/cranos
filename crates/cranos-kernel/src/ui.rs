@@ -28,6 +28,8 @@ pub struct SystemSummary {
     pub model_name: String,
     pub model_detail: String,
     pub has_model: bool,
+    pub is_looped: bool,
+    pub has_routecrack: bool,
     pub boot_ms: u64,
 }
 
@@ -36,6 +38,7 @@ pub enum UiAction {
     SendPrompt(String),
     StopGeneration,
     ToggleThinking,
+    CycleLoopCd,
     RunBenchmark,
     ClearChat,
     Reboot,
@@ -47,6 +50,7 @@ pub struct UiShared {
     pub draft: String,
     pub phase: SessionPhase,
     pub thinking: bool,
+    pub loopcd_label: &'static str,
     pub perf: PerfMetrics,
     pub caret_visible: bool,
     pub actions: Vec<UiAction>,
@@ -62,6 +66,7 @@ impl UiShared {
             draft: String::new(),
             phase: SessionPhase::Idle,
             thinking: false,
+            loopcd_label: "OFF",
             perf: PerfMetrics::default(),
             caret_visible: true,
             actions: Vec::new(),
@@ -144,7 +149,7 @@ pub fn CranosApp(handle: UiHandle) {
     // Subscribe this root composition to external updates from the kernel loop.
     let _tick = rev.get();
 
-    let (sys, messages, draft, phase, thinking, perf, caret) = {
+    let (sys, messages, draft, phase, thinking, loopcd_label, perf, caret) = {
         let s = shared.borrow();
         (
             s.sys.clone(),
@@ -152,6 +157,7 @@ pub fn CranosApp(handle: UiHandle) {
             s.draft.clone(),
             s.phase,
             s.thinking,
+            s.loopcd_label,
             s.perf,
             s.caret_visible,
         )
@@ -237,14 +243,21 @@ pub fn CranosApp(handle: UiHandle) {
                                 let simd = sys.simd_label.clone();
                                 let cores = sys.physical_cores;
                                 let huge = sys.huge_pages_1g;
+                                let has_rc2 = sys.has_routecrack;
                                 move || {
                                     if perf.last_tok_per_sec_x10 > 0 {
+                                        let rc_suffix = if has_rc2 && perf.spec_drafted > 0 {
+                                            format!("  |  RC2 {}%", perf.spec_accept_pct)
+                                        } else {
+                                            String::new()
+                                        };
                                         Pill(
                                             format!(
-                                                "{} tok/s  |  {} GB/s  |  TTFT {}ms",
+                                                "{} tok/s  |  {} GB/s  |  TTFT {}ms{}",
                                                 fmt_tenths(perf.last_tok_per_sec_x10),
                                                 fmt_tenths(perf.last_gb_per_sec_x10),
-                                                perf.last_ttft_ms
+                                                perf.last_ttft_ms,
+                                                rc_suffix
                                             ),
                                             Color::from_rgb_u8(14, 44, 62),
                                             accent_cyan,
@@ -500,9 +513,11 @@ pub fn CranosApp(handle: UiHandle) {
 
                     let s_send = Rc::clone(&shared_bar);
                     let s_think = Rc::clone(&shared_bar);
+                    let s_loopcd = Rc::clone(&shared_bar);
                     let s_bench = Rc::clone(&shared_bar);
                     let s_clear = Rc::clone(&shared_bar);
                     let s_reboot = Rc::clone(&shared_bar);
+                    let is_looped_bar = sys.is_looped;
 
                     if phase != SessionPhase::Idle {
                         ActionBtn(
@@ -546,6 +561,21 @@ pub fn CranosApp(handle: UiHandle) {
                             s_think.borrow_mut().actions.push(UiAction::ToggleThinking);
                         },
                     );
+
+                    if is_looped_bar {
+                        ActionBtn(
+                            format!("LoopCD: {}", loopcd_label),
+                            if loopcd_label == "OFF" {
+                                Color::from_rgb_u8(24, 34, 52)
+                            } else {
+                                Color::from_rgb_u8(22, 62, 52)
+                            },
+                            text_primary,
+                            move || {
+                                s_loopcd.borrow_mut().actions.push(UiAction::CycleLoopCd);
+                            },
+                        );
+                    }
 
                     ActionBtn(
                         String::from("Bench"),

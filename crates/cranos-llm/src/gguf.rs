@@ -21,7 +21,10 @@ pub enum GgmlType {
     Q5K = 13,
     Q6K = 14,
     Q8K = 15,
+    Iq4Nl = 20,
+    Iq4Xs = 23,
     Bf16 = 30,
+    Mxfp4 = 39,
 }
 
 impl GgmlType {
@@ -41,7 +44,10 @@ impl GgmlType {
             13 => Some(Self::Q5K),
             14 => Some(Self::Q6K),
             15 => Some(Self::Q8K),
+            20 => Some(Self::Iq4Nl),
+            23 => Some(Self::Iq4Xs),
             30 => Some(Self::Bf16),
+            39 => Some(Self::Mxfp4),
             _ => None,
         }
     }
@@ -49,8 +55,21 @@ impl GgmlType {
     pub fn block_size(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 => 32,
-            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => 256,
+            Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q8_0
+            | Self::Q8_1
+            | Self::Iq4Nl
+            | Self::Mxfp4 => 32,
+            Self::Q2K
+            | Self::Q3K
+            | Self::Q4K
+            | Self::Q5K
+            | Self::Q6K
+            | Self::Q8K
+            | Self::Iq4Xs => 256,
         }
     }
 
@@ -58,7 +77,8 @@ impl GgmlType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::Bf16 => 2,
-            Self::Q4_0 => 18,
+            Self::Mxfp4 => 17,
+            Self::Q4_0 | Self::Iq4Nl => 18,
             Self::Q4_1 => 20,
             Self::Q5_0 => 22,
             Self::Q5_1 => 24,
@@ -66,6 +86,7 @@ impl GgmlType {
             Self::Q8_1 => 36,
             Self::Q2K => 84,
             Self::Q3K => 110,
+            Self::Iq4Xs => 136,
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
@@ -96,10 +117,21 @@ pub enum GgufValue<'a> {
     I32Array(Vec<i32>),
     U32Array(Vec<u32>),
     F32Array(Vec<f32>),
+    BoolArray(Vec<bool>),
     SkippedArray,
 }
 
 impl<'a> GgufValue<'a> {
+    pub fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Self::Bool(v) => Some(v),
+            Self::U8(v) => Some(v != 0),
+            Self::U32(v) => Some(v != 0),
+            Self::I32(v) => Some(v != 0),
+            _ => None,
+        }
+    }
+
     pub fn as_u64(&self) -> Option<u64> {
         match *self {
             Self::U8(v) => Some(v as u64),
@@ -210,34 +242,42 @@ impl<'a> Cursor<'a> {
             9 => {
                 let elem_ty = self.u32()?;
                 let count = self.u64()? as usize;
+                let keep = keep_arrays || count <= 512;
                 match elem_ty {
-                    8 if keep_arrays => {
+                    8 if keep => {
                         let mut v = Vec::with_capacity(count);
                         for _ in 0..count {
                             v.push(self.str()?);
                         }
                         Ok(GgufValue::StrArray(v))
                     }
-                    5 if keep_arrays => {
+                    5 if keep => {
                         let mut v = Vec::with_capacity(count);
                         for _ in 0..count {
                             v.push(self.u32()? as i32);
                         }
                         Ok(GgufValue::I32Array(v))
                     }
-                    4 if keep_arrays => {
+                    4 if keep => {
                         let mut v = Vec::with_capacity(count);
                         for _ in 0..count {
                             v.push(self.u32()?);
                         }
                         Ok(GgufValue::U32Array(v))
                     }
-                    6 if keep_arrays => {
+                    6 if keep => {
                         let mut v = Vec::with_capacity(count);
                         for _ in 0..count {
                             v.push(f32::from_bits(self.u32()?));
                         }
                         Ok(GgufValue::F32Array(v))
+                    }
+                    7 if keep => {
+                        let mut v = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            v.push(self.u8()? != 0);
+                        }
+                        Ok(GgufValue::BoolArray(v))
                     }
                     _ => {
                         self.skip_array_elements(elem_ty, count)?;
@@ -372,5 +412,26 @@ impl<'a> GgufFile<'a> {
 
     pub fn get_str(&self, key: &str) -> Option<&'a str> {
         self.kv.get(key).and_then(|v| v.as_str())
+    }
+
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.kv.get(key).and_then(|v| v.as_bool())
+    }
+
+    pub fn get_u32_or_array(&self, key: &str, len: usize) -> Option<Vec<u32>> {
+        match self.kv.get(key)? {
+            GgufValue::U32Array(v) => Some(v.clone()),
+            GgufValue::I32Array(v) => Some(v.iter().map(|&x| x as u32).collect()),
+            other => other.as_u64().map(|x| alloc::vec![x as u32; len]),
+        }
+    }
+
+    pub fn get_bool_array(&self, key: &str) -> Option<Vec<bool>> {
+        match self.kv.get(key)? {
+            GgufValue::BoolArray(v) => Some(v.clone()),
+            GgufValue::U32Array(v) => Some(v.iter().map(|&x| x != 0).collect()),
+            GgufValue::I32Array(v) => Some(v.iter().map(|&x| x != 0).collect()),
+            _ => None,
+        }
     }
 }

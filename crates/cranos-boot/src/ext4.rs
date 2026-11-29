@@ -170,8 +170,13 @@ fn read_inode(reader: &BlockReader, sb: &Ext4Super, ino: u32) -> Result<Inode, &
     let to_read = (sb.inode_size as usize).min(256);
     reader.read_bytes(inode_off, &mut raw[..to_read])?;
 
+    let mode = le16(&raw, 0x00);
     let size_lo = le32(&raw, 0x04) as u64;
-    let size_hi = le32(&raw, 0x6C) as u64;
+    let size_hi = if (mode & 0xF000) == 0x8000 {
+        le32(&raw, 0x6C) as u64
+    } else {
+        0
+    };
     let flags = le32(&raw, 0x20);
     let mut block_data = [0u8; 60];
     block_data.copy_from_slice(&raw[0x28..0x64]);
@@ -183,12 +188,36 @@ fn read_inode(reader: &BlockReader, sb: &Ext4Super, ino: u32) -> Result<Inode, &
     })
 }
 
+struct ReadProgress<'a> {
+    st: Option<&'a SystemTable>,
+    total: u64,
+    done: u64,
+    next_mark: u64,
+}
+
+impl<'a> ReadProgress<'a> {
+    fn advance(&mut self, bytes: u64) {
+        self.done = self.done.saturating_add(bytes);
+        if let Some(st) = self.st {
+            while self.next_mark > 0 && self.done >= self.next_mark {
+                print_ascii(st, "[cranos-boot]   ");
+                print_u64(st, self.next_mark / (1024 * 1024));
+                print_ascii(st, " / ");
+                print_u64(st, self.total / (1024 * 1024));
+                print_ascii(st, " MiB\n");
+                self.next_mark = self.next_mark.saturating_add(1024 * 1024 * 1024);
+            }
+        }
+    }
+}
+
 fn read_extent_node(
     reader: &BlockReader,
     sb: &Ext4Super,
     node: &[u8],
     file_size: u64,
     dst: *mut u8,
+    prog: &mut ReadProgress<'_>,
 ) -> Result<(), &'static str> {
     if node.len() < 12 || le16(node, 0) != EXT4_EXT_MAGIC {
         return Err("bad extent header");
@@ -223,6 +252,7 @@ fn read_extent_node(
             } else {
                 reader.read_bytes(phys_blk * sb.block_size, dst_slice)?;
             }
+            prog.advance(max_bytes);
         }
         return Ok(());
     }
@@ -238,7 +268,7 @@ fn read_extent_node(
         let leaf_hi = le16(node, off + 8) as u64;
         let child_blk = leaf_lo | (leaf_hi << 32);
         reader.read_bytes(child_blk * sb.block_size, &mut child_buf[..bs])?;
-        read_extent_node(reader, sb, &child_buf[..bs], file_size, dst)?;
+        read_extent_node(reader, sb, &child_buf[..bs], file_size, dst, prog)?;
     }
     Ok(())
 }
@@ -248,11 +278,22 @@ fn read_inode_data(
     sb: &Ext4Super,
     inode: &Inode,
     dst: *mut u8,
+    st_progress: Option<&SystemTable>,
 ) -> Result<(), &'static str> {
     if (inode.flags & EXT4_EXTENTS_FL) == 0 {
         return Err("non-extent ext4 inode unsupported");
     }
-    read_extent_node(reader, sb, &inode.block_data, inode.size, dst)
+    let mut prog = ReadProgress {
+        st: st_progress,
+        total: inode.size,
+        done: 0,
+        next_mark: if inode.size >= 1024 * 1024 * 1024 {
+            1024 * 1024 * 1024
+        } else {
+            0
+        },
+    };
+    read_extent_node(reader, sb, &inode.block_data, inode.size, dst, &mut prog)
 }
 
 fn find_in_dir(
@@ -275,7 +316,7 @@ fn find_in_dir(
     unsafe {
         core::ptr::write_bytes(buf_addr as *mut u8, 0, pages * 4096);
     }
-    let res = read_inode_data(reader, sb, &inode, buf_addr as *mut u8);
+    let res = read_inode_data(reader, sb, &inode, buf_addr as *mut u8, None);
     let mut found = None;
     if res.is_ok() {
         let data = unsafe { core::slice::from_raw_parts(buf_addr as *const u8, size) };
@@ -364,7 +405,7 @@ pub fn try_load_ext4_file(
             return None;
         }
         let aligned = (raw_addr + extra - 1) & !(extra - 1);
-        read_inode_data(&reader, &sb, &file_inode, aligned as *mut u8).ok()?;
+        read_inode_data(&reader, &sb, &file_inode, aligned as *mut u8, Some(st)).ok()?;
         Some(LoadedExt4File {
             phys_addr: aligned,
             size: file_inode.size,

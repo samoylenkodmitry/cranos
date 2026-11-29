@@ -296,6 +296,10 @@ fn try_load_ext4_model(bs: &BootServices, st: &SystemTable) -> Option<LoadedMode
 
     const EXT4_PATHS: &[(&[&str], &str)] = &[
         (&["cranos", "model.gguf"], "ext4:/cranos/model.gguf"),
+        (
+            &["cranos", "Inkling-2-Mini-Monza-RS-v3-Ultimate.gguf"],
+            "ext4:/cranos/Inkling-2-Mini.gguf",
+        ),
         (&["models", "model.gguf"], "ext4:/models/model.gguf"),
         (&["model.gguf"], "ext4:/model.gguf"),
     ];

@@ -29,9 +29,11 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str) -> None
         if os.path.exists(p):
             os.remove(p)
 
-    model_mb = (os.path.getsize(model_path) // (1024 * 1024)) + 96
+    file_mb = os.path.getsize(model_path) // (1024 * 1024)
+    overhead_mb = max(128, (file_mb // 12) + 128)
+    model_mb = file_mb + overhead_mb
     subprocess.check_call(["truncate", "-s", f"{model_mb}M", part_img])
-    subprocess.check_call(["mkfs.ext4", "-q", "-F", "-d", stage_root, part_img])
+    subprocess.check_call(["mkfs.ext4", "-q", "-F", "-m", "0", "-d", stage_root, part_img])
 
     part_sectors = (model_mb * 1024 * 1024) // SECTOR
     start_lba = 2048
@@ -40,7 +42,7 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str) -> None
 
     mbr = bytearray(SECTOR)
     mbr[446:462] = struct.pack(
-        "<BBBBBBBBII", 0, 0, 2, 0, 0xEE, 0xFF, 0xFF, 0xFF, 1, total_lbas - 1
+        "<BBBBBBBBII", 0, 0, 2, 0, 0xEE, 0xFF, 0xFF, 0xFF, 1, min(0xFFFF_FFFF, total_lbas - 1)
     )
     mbr[510:512] = b"\x55\xAA"
 
@@ -104,19 +106,27 @@ def main() -> None:
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     efi_bin = os.path.join(root, "dist", "cranos.efi")
     model_path = sys.argv[1] if len(sys.argv) > 1 else "/media/data/cranos/Qwen3-0.6B-Q8_0.gguf"
-    esp_img = os.path.join(root, "dist", "test-esp-only.img")
-    ext4_disk = os.path.join(root, "dist", "test-ext4-disk.img")
-    ovmf_vars = os.path.join(root, "dist", "OVMF_VARS_ext4.fd")
+    file_mb = os.path.getsize(model_path) // (1024 * 1024)
+    work_dir = os.environ.get(
+        "CRANOS_TEST_WORKDIR",
+        os.path.dirname(model_path) if file_mb > 4096 else os.path.join(root, "dist"),
+    )
+    esp_img = os.path.join(work_dir, "test-esp-only.img")
+    ext4_disk = os.path.join(work_dir, "test-ext4-disk.img")
+    ovmf_vars = os.path.join(work_dir, "OVMF_VARS_ext4.fd")
     stage_root = os.path.join(os.path.dirname(model_path), ".cranos-ext4-stage")
 
     subprocess.check_call(["python3", os.path.join(root, "scripts", "make_usb_image.py"), efi_bin, esp_img])
     build_gpt_ext4_disk(model_path, ext4_disk, stage_root)
 
+    ram_mb = int(os.environ.get("CRANOS_QEMU_RAM", str(max(4096, file_mb + 4096))))
+    timeout_s = int(os.environ.get("CRANOS_QEMU_TIMEOUT", str(max(20, 20 + file_mb // 200))))
+
     shutil.copyfile("/usr/share/edk2/x64/OVMF_VARS.4m.fd", ovmf_vars)
     cmd = [
-        "timeout", "15s",
+        "timeout", f"{timeout_s}s",
         "qemu-system-x86_64", "-machine", "q35", "-enable-kvm", "-cpu", "host",
-        "-smp", "6", "-m", "4096",
+        "-smp", "6", "-m", str(ram_mb),
         "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd",
         "-drive", f"if=pflash,format=raw,file={ovmf_vars}",
         "-drive", f"id=esp,if=none,format=raw,file={esp_img}",

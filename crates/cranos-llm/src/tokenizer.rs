@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::gguf::{GgufFile, GgufValue};
 
-/// GPT-2 / Qwen byte-level BPE tokenizer loaded directly from GGUF metadata.
+/// GPT-2 / Qwen / Inkling-2 byte-level BPE tokenizer loaded directly from GGUF metadata.
 pub struct Tokenizer {
     vocab: Vec<String>,
     token_to_id: BTreeMap<String, u32>,
@@ -12,12 +12,17 @@ pub struct Tokenizer {
     special_tokens: Vec<(String, u32)>,
     byte_to_char: [char; 256],
     char_to_byte: BTreeMap<char, u8>,
+    ignore_merges: bool,
+    gpt4o_digits: bool,
     pub bos_id: Option<u32>,
     pub eos_id: u32,
     pub im_start_id: Option<u32>,
     pub im_end_id: Option<u32>,
     pub think_start_id: Option<u32>,
     pub think_end_id: Option<u32>,
+    pub inkling2_user_id: Option<u32>,
+    pub inkling2_end_sampling_id: Option<u32>,
+    pub endoftext_id: Option<u32>,
 }
 
 fn build_gpt2_byte_tables() -> ([char; 256], BTreeMap<char, u8>) {
@@ -106,18 +111,36 @@ impl Tokenizer {
         // Longest-first matching for special tokens.
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
-        let bos_id = gguf.get_u64("tokenizer.ggml.bos_token_id").map(|v| v as u32);
+        let pre = gguf.get_str("tokenizer.ggml.pre").unwrap_or("");
+        let ignore_merges = pre == "inkling2";
+        let gpt4o_digits = matches!(pre, "inkling2" | "gpt-4o" | "llama4" | "llama-bpe");
+
+        let bos_id = if pre == "inkling2" {
+            None
+        } else {
+            gguf.get_u64("tokenizer.ggml.bos_token_id").map(|v| v as u32)
+        };
         let eos_id = gguf
             .get_u64("tokenizer.ggml.eos_token_id")
             .map(|v| v as u32)
+            .or_else(|| token_to_id.get("<|content_model_end_sampling|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
             .or_else(|| token_to_id.get("<|endoftext|>").copied())
             .unwrap_or(0);
 
         let im_start_id = token_to_id.get("<|im_start|>").copied();
         let im_end_id = token_to_id.get("<|im_end|>").copied();
-        let think_start_id = token_to_id.get("<think>").copied();
-        let think_end_id = token_to_id.get("</think>").copied();
+        let inkling2_user_id = token_to_id.get("<|message_user|>").copied();
+        let inkling2_end_sampling_id = token_to_id.get("<|content_model_end_sampling|>").copied();
+        let endoftext_id = token_to_id.get("<|endoftext|>").copied();
+        let think_start_id = token_to_id
+            .get("<think>")
+            .or_else(|| token_to_id.get("<|content_thinking|>"))
+            .copied();
+        let think_end_id = token_to_id
+            .get("</think>")
+            .or_else(|| token_to_id.get("<|content_text|>"))
+            .copied();
 
         let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
 
@@ -128,12 +151,17 @@ impl Tokenizer {
             special_tokens,
             byte_to_char,
             char_to_byte,
+            ignore_merges,
+            gpt4o_digits,
             bos_id,
             eos_id,
             im_start_id,
             im_end_id,
             think_start_id,
             think_end_id,
+            inkling2_user_id,
+            inkling2_end_sampling_id,
+            endoftext_id,
         })
     }
 
@@ -142,12 +170,27 @@ impl Tokenizer {
     }
 
     pub fn is_stop_token(&self, id: u32) -> bool {
-        id == self.eos_id || self.im_end_id == Some(id)
+        id == self.eos_id
+            || self.im_end_id == Some(id)
+            || self.inkling2_end_sampling_id == Some(id)
+            || self.endoftext_id == Some(id)
     }
 
     fn bpe_encode_chunk(&self, text: &str, out: &mut Vec<u32>) {
         if text.is_empty() {
             return;
+        }
+        // When `ignore_merges` is enabled (Inkling-2 / o200k), emit exact whole-piece
+        // vocabulary matches directly before falling back to BPE merges.
+        if self.ignore_merges {
+            let mut mapped = String::with_capacity(text.len() * 2);
+            for b in text.bytes() {
+                mapped.push(self.byte_to_char[b as usize]);
+            }
+            if let Some(&id) = self.token_to_id.get(&mapped) {
+                out.push(id);
+                return;
+            }
         }
         // Map raw UTF-8 bytes to GPT-2 byte-level unicode characters, then look up single-char IDs.
         let mut ids: Vec<u32> = Vec::with_capacity(text.len());
@@ -224,8 +267,16 @@ impl Tokenizer {
                     i += 1;
                 }
             } else if b.is_ascii_digit() {
-                // Qwen3 splits digits individually
-                i += 1;
+                if self.gpt4o_digits {
+                    let mut n = 0usize;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() && n < 3 {
+                        i += 1;
+                        n += 1;
+                    }
+                } else {
+                    // Qwen3 splits digits individually
+                    i += 1;
+                }
             } else {
                 i += 1;
             }
@@ -272,9 +323,8 @@ impl Tokenizer {
         out
     }
 
-    /// Formats a multi-turn conversation in Qwen3 ChatML format.
-    /// When `enable_thinking` is false, appends `<think>\n\n</think>\n\n` so Qwen3
-    /// responds directly without burning tokens on internal monologue.
+    /// Formats a multi-turn conversation in Inkling-2 or Qwen3 ChatML format.
+    /// When `enable_thinking` is false, requests direct answers without internal monologue.
     pub fn encode_chat_turns(
         &self,
         system_prompt: &str,
@@ -282,7 +332,34 @@ impl Tokenizer {
         enable_thinking: bool,
     ) -> Vec<u32> {
         let mut prompt = String::new();
-        if self.im_start_id.is_some() {
+        if self.inkling2_user_id.is_some() {
+            if !system_prompt.is_empty() {
+                prompt.push_str("<|message_system|><|content_text|>");
+                prompt.push_str(system_prompt);
+                prompt.push_str("<|end_message|>");
+            }
+            prompt.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+            if enable_thinking {
+                prompt.push_str("0.7");
+            } else {
+                prompt.push('0');
+            }
+            prompt.push_str("<|end_message|>");
+            for &(is_user, text) in turns {
+                if is_user {
+                    prompt.push_str("<|message_user|><|content_text|>");
+                    prompt.push_str(text);
+                    prompt.push_str("<|end_message|>");
+                } else {
+                    prompt.push_str("<|message_model|><|content_text|>");
+                    prompt.push_str(text);
+                    prompt.push_str("<|end_message|><|content_model_end_sampling|>");
+                }
+            }
+            if !enable_thinking {
+                prompt.push_str("<|message_model|><|content_text|>");
+            }
+        } else if self.im_start_id.is_some() {
             prompt.push_str("<|im_start|>system\n");
             prompt.push_str(system_prompt);
             prompt.push_str("<|im_end|>\n");

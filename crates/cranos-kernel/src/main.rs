@@ -238,22 +238,46 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         String::from("SSE2")
     };
 
-    let (model_name, model_detail, has_model) = match &session {
-        Some(s) => (
-            format!("{} ({} MiB)", s.model_name(), s.model_size_mib()),
-            format!(
-                "{} [{}]  |  {} MiB resident in 1GiB pages  |  parsed in {} ms  |  {} inference P-cores",
-                s.model_name(),
-                s.model_arch(),
-                s.model_size_mib(),
-                s.parse_ms,
-                s.worker_count()
-            ),
-            true,
-        ),
+    let (model_name, model_detail, has_model, is_looped, has_routecrack) = match &session {
+        Some(s) => {
+            let detail = if s.is_moe() {
+                let (used, total) = s.experts_info();
+                format!(
+                    "{} [{}]  |  {}P/{}L MoE {}/{}  |  {} MiB in 1GiB pages  |  {} ms  |  {}c prefill / {}c decode  |  RouteCrack 2.0",
+                    s.model_name(),
+                    s.model_arch(),
+                    s.physical_layers(),
+                    s.logical_layers(),
+                    used,
+                    total,
+                    s.model_size_mib(),
+                    s.parse_ms,
+                    s.worker_count(),
+                    s.decode_worker_count(),
+                )
+            } else {
+                format!(
+                    "{} [{}]  |  {} MiB resident in 1GiB pages  |  parsed in {} ms  |  {} inference P-cores",
+                    s.model_name(),
+                    s.model_arch(),
+                    s.model_size_mib(),
+                    s.parse_ms,
+                    s.worker_count()
+                )
+            };
+            (
+                format!("{} ({} MiB)", s.model_name(), s.model_size_mib()),
+                detail,
+                true,
+                s.is_looped(),
+                s.has_routecrack(),
+            )
+        }
         None => (
             String::from("No Model Loaded"),
             String::from("Place model.gguf on FAT32 USB (/model.gguf) or ext4 NVMe (/cranos/model.gguf)"),
+            false,
+            false,
             false,
         ),
     };
@@ -272,6 +296,8 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         model_name,
         model_detail,
         has_model,
+        is_looped,
+        has_routecrack,
         boot_ms,
     };
 
@@ -405,6 +431,9 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     KeyCode::F3 => {
                         shared.borrow_mut().actions.push(UiAction::ClearChat);
                     }
+                    KeyCode::F4 => {
+                        shared.borrow_mut().actions.push(UiAction::CycleLoopCd);
+                    }
                     _ => {}
                 },
                 InputEvent::KeyUp { .. } => {}
@@ -432,6 +461,17 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     let mut s = shared.borrow_mut();
                     s.thinking = !s.thinking;
                     s.notify();
+                }
+                UiAction::CycleLoopCd => {
+                    if let Some(sess) = session.as_mut()
+                        && sess.is_looped()
+                    {
+                        let mode = sess.cycle_loopcd_mode();
+                        kprintln!("[llm] LoopCD mode -> {}", mode.label());
+                        let mut s = shared.borrow_mut();
+                        s.loopcd_label = mode.label();
+                        s.notify();
+                    }
                 }
                 UiAction::RunBenchmark => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) {

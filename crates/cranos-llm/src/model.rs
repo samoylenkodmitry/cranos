@@ -4,6 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::gguf::{GgmlType, GgufFile};
+use crate::inkling2::{Inkling2Model, Inkling2State, LogitsMode, LoopCdMode};
 use crate::math::{f32_exp, f32_sqrt, f64_pow, f64_sin_cos, silu};
 use crate::quant::{
     QuantInput, SimdCaps, axpy_f16_vec, dequantize_row, dot_f16_vec, f32_to_f16_slice,
@@ -43,6 +44,7 @@ pub struct ModelConfig {
     pub arch: String,
     pub name: String,
     pub n_layers: usize,
+    pub n_logical_layers: usize,
     pub embed_dim: usize,
     pub ffn_dim: usize,
     pub n_heads: usize,
@@ -53,6 +55,10 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32,
     pub rope_freq_base: f32,
     pub rope_neox: bool,
+    pub is_moe: bool,
+    pub is_looped: bool,
+    pub n_experts: usize,
+    pub n_experts_used: usize,
     pub total_weight_bytes: u64,
 }
 
@@ -73,16 +79,25 @@ struct LayerWeights<'a> {
     ffn_down: WeightMatrix<'a>,
 }
 
-pub struct Model<'a> {
-    pub config: ModelConfig,
-    pub tokenizer: Tokenizer,
-    pub caps: SimdCaps,
+struct DenseWeights<'a> {
     token_embd: WeightMatrix<'a>,
     output_norm: Vec<f32>,
     output: WeightMatrix<'a>,
     layers: Vec<LayerWeights<'a>>,
     rope_cos: Vec<f32>, // [max_seq_len * (head_dim / 2)]
     rope_sin: Vec<f32>,
+}
+
+enum ModelBackend<'a> {
+    Dense(DenseWeights<'a>),
+    Inkling2(Inkling2Model<'a>),
+}
+
+pub struct Model<'a> {
+    pub config: ModelConfig,
+    pub tokenizer: Tokenizer,
+    pub caps: SimdCaps,
+    backend: ModelBackend<'a>,
 }
 
 pub struct KvCache {
@@ -103,6 +118,16 @@ impl KvCache {
             kv_dim,
             k_cache: vec![0u16; total],
             v_cache: vec![0u16; total],
+            pos: 0,
+        }
+    }
+
+    pub fn empty(max_seq_len: usize) -> Self {
+        Self {
+            max_seq_len,
+            kv_dim: 0,
+            k_cache: Vec::new(),
+            v_cache: Vec::new(),
             pos: 0,
         }
     }
@@ -132,6 +157,8 @@ pub struct InferenceState {
     pub logits: Vec<f32>,
     scores: Vec<f32>,
     quant_in: QuantInput,
+    inkling2: Option<Inkling2State>,
+    vocab_size: usize,
 }
 
 impl InferenceState {
@@ -153,11 +180,78 @@ impl InferenceState {
             logits: vec![0.0; cfg.vocab_size],
             scores: vec![0.0; cfg.n_heads * cfg.max_seq_len],
             quant_in: QuantInput::with_max_dim(max_dim),
+            inkling2: None,
+            vocab_size: cfg.vocab_size,
+        }
+    }
+
+    pub fn new_for_model(model: &Model<'_>) -> Self {
+        match &model.backend {
+            ModelBackend::Dense(_) => Self::new(&model.config),
+            ModelBackend::Inkling2(ink) => Self {
+                kv: KvCache::empty(ink.config.max_seq_len),
+                x: Vec::new(),
+                xb: Vec::new(),
+                q: Vec::new(),
+                k: Vec::new(),
+                v: Vec::new(),
+                attn_out: Vec::new(),
+                proj_out: Vec::new(),
+                gate: Vec::new(),
+                up: Vec::new(),
+                logits: vec![0.0; ink.config.vocab_size_unpadded],
+                scores: Vec::new(),
+                quant_in: QuantInput::with_max_dim(0),
+                inkling2: Some(Inkling2State::new(&ink.config)),
+                vocab_size: ink.config.vocab_size_unpadded,
+            },
         }
     }
 
     pub fn reset(&mut self) {
         self.kv.clear();
+        if let Some(ink) = &mut self.inkling2 {
+            ink.reset();
+        }
+    }
+
+    pub fn pos(&self) -> usize {
+        if let Some(ink) = &self.inkling2 {
+            ink.pos
+        } else {
+            self.kv.pos
+        }
+    }
+
+    pub fn set_loopcd_mode(&mut self, mode: LoopCdMode) {
+        if let Some(ink) = &mut self.inkling2 {
+            ink.loopcd_mode = mode;
+        }
+    }
+
+    pub fn loopcd_mode(&self) -> LoopCdMode {
+        self.inkling2
+            .as_ref()
+            .map(|i| i.loopcd_mode)
+            .unwrap_or(LoopCdMode::Off)
+    }
+
+    /// Rolls back speculative state after accepting `step_idx + 1` tokens in a verification batch.
+    pub fn rollback_to_batch_step(&mut self, step_idx: usize, new_pos: usize) {
+        self.kv.pos = new_pos;
+        if let Some(ink) = &mut self.inkling2 {
+            ink.rollback_to_batch_step(step_idx, new_pos);
+        }
+    }
+
+    /// Mutable logits slice for token `idx` of the most recent `forward_batch(..., LogitsMode::All, ...)`.
+    pub fn batch_logits_mut(&mut self, idx: usize) -> &mut [f32] {
+        if let Some(ink) = &mut self.inkling2 {
+            let s = idx * self.vocab_size;
+            &mut ink.logits_batch[s..s + self.vocab_size]
+        } else {
+            &mut self.logits
+        }
     }
 }
 
@@ -196,6 +290,39 @@ impl<'a> Model<'a> {
 
         let arch = String::from(gguf.get_str("general.architecture").unwrap_or("qwen3"));
         let name = String::from(gguf.get_str("general.name").unwrap_or("Qwen3"));
+
+        if arch == "inkling2" || arch == "inkling2_loop" {
+            let ink = Inkling2Model::load(&gguf, arch.clone(), name.clone(), max_seq_len)?;
+            let c = &ink.config;
+            let config = ModelConfig {
+                arch,
+                name,
+                n_layers: c.n_phys,
+                n_logical_layers: c.n_slots,
+                embed_dim: c.embed_dim,
+                ffn_dim: c.max_ff_exp(),
+                n_heads: c.n_heads[0],
+                n_kv_heads: c.n_kv_heads[0],
+                head_dim: c.head_dim,
+                vocab_size: c.vocab_size_unpadded,
+                max_seq_len: c.max_seq_len,
+                rms_norm_eps: c.rms_norm_eps,
+                rope_freq_base: 0.0,
+                rope_neox: false,
+                is_moe: true,
+                is_looped: c.is_loop,
+                n_experts: c.n_expert,
+                n_experts_used: c.max_expert_used(),
+                total_weight_bytes: c.total_weight_bytes,
+            };
+            let caps = ink.caps;
+            return Ok(Self {
+                config,
+                tokenizer,
+                caps,
+                backend: ModelBackend::Inkling2(ink),
+            });
+        }
 
         let get_arch_u64 = |suffix: &str| -> Option<u64> {
             let key = format!("{}.{}", arch, suffix);
@@ -305,6 +432,7 @@ impl<'a> Model<'a> {
                 arch,
                 name,
                 n_layers,
+                n_logical_layers: n_layers,
                 embed_dim,
                 ffn_dim,
                 n_heads,
@@ -315,32 +443,51 @@ impl<'a> Model<'a> {
                 rms_norm_eps,
                 rope_freq_base,
                 rope_neox,
+                is_moe: false,
+                is_looped: false,
+                n_experts: 0,
+                n_experts_used: 0,
                 total_weight_bytes,
             },
             tokenizer,
             caps: SimdCaps::detect(),
-            token_embd,
-            output_norm,
-            output,
-            layers,
-            rope_cos,
-            rope_sin,
+            backend: ModelBackend::Dense(DenseWeights {
+                token_embd,
+                output_norm,
+                output,
+                layers,
+                rope_cos,
+                rope_sin,
+            }),
         })
+    }
+
+    pub fn new_state(&self) -> InferenceState {
+        InferenceState::new_for_model(self)
+    }
+
+    pub fn supports_batched_spec(&self) -> bool {
+        matches!(self.backend, ModelBackend::Inkling2(_))
     }
 
     /// Bytes read from weight matrices per generated token (for memory bandwidth telemetry).
     pub fn bytes_per_token(&self) -> u64 {
-        let mut bytes = self.output.data.len() as u64;
-        for l in &self.layers {
-            bytes += (l.attn_q.data.len()
-                + l.attn_k.data.len()
-                + l.attn_v.data.len()
-                + l.attn_output.data.len()
-                + l.ffn_gate.data.len()
-                + l.ffn_up.data.len()
-                + l.ffn_down.data.len()) as u64;
+        match &self.backend {
+            ModelBackend::Inkling2(ink) => ink.bytes_per_token(),
+            ModelBackend::Dense(d) => {
+                let mut bytes = d.output.data.len() as u64;
+                for l in &d.layers {
+                    bytes += (l.attn_q.data.len()
+                        + l.attn_k.data.len()
+                        + l.attn_v.data.len()
+                        + l.attn_output.data.len()
+                        + l.ffn_gate.data.len()
+                        + l.ffn_up.data.len()
+                        + l.ffn_down.data.len()) as u64;
+                }
+                bytes
+            }
         }
-        bytes
     }
 
     fn prepare_input(x: &[f32], q_in: &mut QuantInput, types: &[GgmlType]) {
@@ -497,9 +644,49 @@ impl<'a> Model<'a> {
         });
     }
 
+    /// Runs a batch of sequential tokens (`1..=INKLING2_MAX_BATCH`).
+    /// On Inkling-2-Loop this uses weight-reusing batched GEMM + grouped MoE;
+    /// on dense models it evaluates tokens sequentially.
+    pub fn forward_batch(
+        &self,
+        tokens: &[u32],
+        state: &mut InferenceState,
+        runner: &dyn ParallelRunner,
+        logits_mode: LogitsMode,
+        save_conv_snaps: bool,
+    ) -> Result<(), &'static str> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        match &self.backend {
+            ModelBackend::Inkling2(ink) => {
+                let ink_state = state.inkling2.as_mut().ok_or("missing inkling2 state")?;
+                ink.forward_batch(tokens, ink_state, runner, logits_mode, save_conv_snaps)?;
+                state.kv.pos = ink_state.pos;
+                if logits_mode != LogitsMode::None {
+                    let vocab = ink.config.vocab_size_unpadded;
+                    let last = tokens.len() - 1;
+                    state.logits[..vocab].copy_from_slice(ink_state.logits_for(last, vocab));
+                }
+                Ok(())
+            }
+            ModelBackend::Dense(_) => {
+                for (i, &tok) in tokens.iter().enumerate() {
+                    let want = match logits_mode {
+                        LogitsMode::None => false,
+                        LogitsMode::Last => i + 1 == tokens.len(),
+                        LogitsMode::All => true,
+                    };
+                    self.forward_token(tok, state, runner, want)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Runs one token through all transformer layers and optionally computes LM head logits.
     /// Pass `compute_logits = false` for intermediate prefill tokens to skip the large
-    /// 151,936-row vocab projection!
+    /// vocab projection!
     pub fn forward_token(
         &self,
         token: u32,
@@ -507,6 +694,17 @@ impl<'a> Model<'a> {
         runner: &dyn ParallelRunner,
         compute_logits: bool,
     ) -> Result<(), &'static str> {
+        let dense = match &self.backend {
+            ModelBackend::Inkling2(_) => {
+                let mode = if compute_logits {
+                    LogitsMode::Last
+                } else {
+                    LogitsMode::None
+                };
+                return self.forward_batch(&[token], state, runner, mode, false);
+            }
+            ModelBackend::Dense(d) => d,
+        };
         let pos = state.kv.pos;
         if pos >= self.config.max_seq_len {
             return Err("KV cache context window full");
@@ -514,9 +712,9 @@ impl<'a> Model<'a> {
         let tok = (token as usize).min(self.config.vocab_size - 1);
 
         // 1. Lookup and dequantize token embedding into state.x.
-        let emb_stride = self.token_embd.ty.row_bytes(self.token_embd.cols);
-        let emb_row = &self.token_embd.data[tok * emb_stride..(tok + 1) * emb_stride];
-        dequantize_row(self.token_embd.ty, emb_row, &mut state.x);
+        let emb_stride = dense.token_embd.ty.row_bytes(dense.token_embd.cols);
+        let emb_row = &dense.token_embd.data[tok * emb_stride..(tok + 1) * emb_stride];
+        dequantize_row(dense.token_embd.ty, emb_row, &mut state.x);
 
         let n_heads = self.config.n_heads;
         let n_kv_heads = self.config.n_kv_heads;
@@ -525,12 +723,12 @@ impl<'a> Model<'a> {
         let kv_group = n_heads / n_kv_heads;
         let attn_scale = 1.0 / f32_sqrt(head_dim as f32);
         let eps = self.config.rms_norm_eps;
-        let rope_c = &self.rope_cos[pos * half..(pos + 1) * half];
-        let rope_s = &self.rope_sin[pos * half..(pos + 1) * half];
+        let rope_c = &dense.rope_cos[pos * half..(pos + 1) * half];
+        let rope_s = &dense.rope_sin[pos * half..(pos + 1) * half];
         let rope_neox = self.config.rope_neox;
 
         // 2. Transformer layers
-        for (l, layer) in self.layers.iter().enumerate() {
+        for (l, layer) in dense.layers.iter().enumerate() {
             // Pre-attention RMSNorm
             rms_norm(&state.x, &layer.attn_norm, eps, &mut state.xb);
 
@@ -715,10 +913,10 @@ impl<'a> Model<'a> {
 
         // 3. Final RMSNorm + LM Head logits (only when predicting next token)
         if compute_logits {
-            rms_norm(&state.x, &self.output_norm, eps, &mut state.xb);
-            Self::prepare_input(&state.xb, &mut state.quant_in, &[self.output.ty]);
+            rms_norm(&state.x, &dense.output_norm, eps, &mut state.xb);
+            Self::prepare_input(&state.xb, &mut state.quant_in, &[dense.output.ty]);
             self.matvec_parallel(
-                self.output,
+                dense.output,
                 &state.xb,
                 &state.quant_in,
                 &mut state.logits,

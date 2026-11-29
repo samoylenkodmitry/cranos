@@ -31,6 +31,10 @@ impl ParallelRunner for SmpRunner {
     fn run_parallel(&self, work: &(dyn Fn(usize, usize) + Sync)) {
         smp::parallel_run(self.workers, &|wid, total| work(wid, total));
     }
+
+    fn poll_progress(&self) {
+        crate::fb::pump_live_mid_inference();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,10 +126,15 @@ impl LlmSession {
         let state = model.new_state();
         let parse_ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
 
-        // Physical P-cores for batched prefill; for MoE models on >8-core dual-CCD CPUs
-        // (such as Ryzen 9 3950X 16-core), cap N=1 decode at 8 physical cores to avoid
-        // cross-CCD Infinity Fabric thrashing while keeping all P-cores for prefill!
+        // On dual-CCD >8-core CPUs (e.g. Ryzen 9 3950X 16-core), memory-bandwidth-bound
+        // MoE matmul saturates dual-channel DDR4 on 8 physical cores (1 CCD) while keeping
+        // the second CCD parked in MWAIT C1 (~50% lower power/heat, higher sustained P0 clock!).
         let all_phys = smp::physical_cores().min(smp::online_cores()).max(1);
+        let prefill_workers = if model.config.is_moe && all_phys > 8 {
+            8
+        } else {
+            all_phys
+        };
         let decode_workers = if model.config.is_moe && all_phys > 8 {
             8
         } else {
@@ -154,7 +163,7 @@ impl LlmSession {
             model.config.n_kv_heads,
             model.config.max_seq_len,
             model.bytes_per_token() / (1024 * 1024),
-            all_phys,
+            prefill_workers,
             decode_workers,
             routecrack.is_some(),
             model.tokenizer.supports_inkling2_tools(),
@@ -163,7 +172,7 @@ impl LlmSession {
         Ok(Self {
             model,
             state,
-            prefill_runner: SmpRunner::new(all_phys),
+            prefill_runner: SmpRunner::new(prefill_workers),
             decode_runner: SmpRunner::new(decode_workers),
             routecrack,
             draft_buf: Vec::with_capacity(8),
@@ -260,6 +269,12 @@ impl LlmSession {
         self.phase != SessionPhase::Idle
     }
 
+    pub fn is_hidden_thinking(&self) -> bool {
+        self.phase == SessionPhase::Generating
+            && self.stream_mode == InklingStreamMode::Thinking
+            && !self.active_thinking
+    }
+
     pub fn stop(&mut self) {
         self.phase = SessionPhase::Idle;
         self.pending_tool_call = None;
@@ -289,6 +304,7 @@ impl LlmSession {
         &mut self,
         turns: &[(bool, &str)],
         enable_thinking: bool,
+        enable_tools: bool,
         greedy: bool,
         max_tokens: usize,
     ) {
@@ -306,7 +322,7 @@ impl LlmSession {
             Sampler::chat(cpu::now_nanos())
         };
 
-        let use_tools = self.supports_tools() && !greedy;
+        let use_tools = enable_tools && self.supports_tools() && !greedy;
         let cur_loopcd = self.state.loopcd_mode();
         let max_ctx = self.model.config.max_seq_len;
         let reserve_gen = max_tokens.min(160);

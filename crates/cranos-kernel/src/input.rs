@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyCode {
@@ -21,6 +21,7 @@ pub enum KeyCode {
     F3,
     F4,
     F5,
+    F6,
     F10,
 }
 
@@ -90,6 +91,9 @@ impl RingQueue {
 
 static LOCK: AtomicBool = AtomicBool::new(false);
 static mut QUEUE: RingQueue = RingQueue::new();
+static LIVE_DX: AtomicI32 = AtomicI32::new(0);
+static LIVE_DY: AtomicI32 = AtomicI32::new(0);
+static LIVE_ABS: AtomicU32 = AtomicU32::new(0);
 
 fn lock() {
     while LOCK
@@ -105,11 +109,36 @@ fn unlock() {
 }
 
 pub fn push(ev: InputEvent) {
+    match ev {
+        InputEvent::MouseMove { dx, dy } => {
+            LIVE_DX.fetch_add(dx, Ordering::Relaxed);
+            LIVE_DY.fetch_add(dy, Ordering::Relaxed);
+        }
+        InputEvent::MouseAbs { x, y } => {
+            let packed = (1u32 << 31) | (((x & 0x7FFF) as u32) << 15) | ((y & 0x7FFF) as u32);
+            LIVE_ABS.store(packed, Ordering::Relaxed);
+        }
+        _ => {}
+    }
     lock();
     unsafe {
         (*(&raw mut QUEUE)).push(ev);
     }
     unlock();
+}
+
+/// Drains accumulated pointer deltas for immediate mid-inference hardware cursor updates
+/// while keeping the full event queue intact for Cranpose hit-testing and clicks.
+pub fn take_live_pointer_delta() -> (i32, i32, Option<(u16, u16)>) {
+    let dx = LIVE_DX.swap(0, Ordering::Relaxed);
+    let dy = LIVE_DY.swap(0, Ordering::Relaxed);
+    let abs_raw = LIVE_ABS.swap(0, Ordering::Relaxed);
+    let abs = if (abs_raw & (1u32 << 31)) != 0 {
+        Some((((abs_raw >> 15) & 0x7FFF) as u16, (abs_raw & 0x7FFF) as u16))
+    } else {
+        None
+    };
+    (dx, dy, abs)
 }
 
 pub fn pop() -> Option<InputEvent> {
@@ -155,6 +184,7 @@ pub fn hid_usage_to_keycode(usage: u8, shift: bool) -> Option<KeyCode> {
         0x3C => Some(KeyCode::F3),
         0x3D => Some(KeyCode::F4),
         0x3E => Some(KeyCode::F5),
+        0x3F => Some(KeyCode::F6),
         0x43 => Some(KeyCode::F10),
         0x4A => Some(KeyCode::Home),
         0x4B => Some(KeyCode::PageUp),

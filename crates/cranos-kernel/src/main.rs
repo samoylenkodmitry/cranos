@@ -74,6 +74,7 @@ fn start_prompt(
     shared: &Rc<std::cell::RefCell<UiShared>>,
     session: &mut Option<LlmSession>,
     prompt: String,
+    force_tools: bool,
     greedy: bool,
     max_tokens: usize,
 ) {
@@ -82,8 +83,11 @@ fn start_prompt(
         return;
     }
 
-    let thinking = {
+    let (thinking, tools_enabled) = {
         let mut s = shared.borrow_mut();
+        if force_tools && s.sys.has_tools {
+            s.tools_enabled = true;
+        }
         s.draft.clear();
         s.messages.push(ChatMessage {
             is_user: true,
@@ -109,11 +113,11 @@ fn start_prompt(
         });
         s.request_scroll_to_bottom(true);
         s.notify();
-        s.thinking
+        (s.thinking, s.tools_enabled)
     };
 
     if let Some(sess) = session.as_mut() {
-        // Wake CPU P-state & boost before starting prefill for minimum TTFT!
+        // Wake CPU P-state & pre-spin dual fans before starting prefill for cool low TTFT!
         power::tick(true);
         let history: Vec<(bool, String)> = {
             let s = shared.borrow();
@@ -127,7 +131,7 @@ fn start_prompt(
         };
         let turn_refs: Vec<(bool, &str)> = history.iter().map(|(u, t)| (*u, t.as_str())).collect();
         kprintln!("[chat] User: {}", prompt_trimmed);
-        sess.start_chat(&turn_refs, thinking, greedy, max_tokens);
+        sess.start_chat(&turn_refs, thinking, tools_enabled, greedy, max_tokens);
         let mut s = shared.borrow_mut();
         s.phase = sess.phase();
         s.thermal_pill = power::format_header_pill();
@@ -355,6 +359,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let mut cursor_y = (boot_info.fb.height as f32) * 0.5;
     let mut cursor_moved = xhci_hids > 0;
     let mut last_usb_hids = xhci_hids;
+    fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
 
     render_cranpose_frame(
         &mut ui,
@@ -397,6 +402,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         }
 
         // 1. Process hardware input events (USB xHCI, PS/2, COM1 serial)
+        let mut input_triggered_render = false;
         while let Some(ev) = input::pop() {
             match ev {
                 InputEvent::MouseMove { dx, dy } => {
@@ -415,6 +421,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 }
                 InputEvent::MouseButton { button, pressed } => {
                     cursor_moved = true;
+                    input_triggered_render = true;
                     let btn = match button {
                         0 => PointerButton::Primary,
                         1 => PointerButton::Secondary,
@@ -428,6 +435,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                 }
                 InputEvent::MouseWheel { delta } => {
+                    input_triggered_render = true;
                     // Always scroll chat smoothly even if pointer hovers over header/composer.
                     let dy = (delta as f32) * 48.0;
                     let consumed = ui.mouse_scroll(0.0, dy);
@@ -439,92 +447,107 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         shared.borrow_mut().pin_to_bottom = (max - val) <= 36.0;
                     }
                 }
-                InputEvent::KeyDown { key, ctrl, alt, .. } => match key {
-                    KeyCode::Delete if ctrl && alt => {
-                        shared.borrow_mut().actions.push(UiAction::Reboot);
-                    }
-                    KeyCode::F10 => {
-                        shared.borrow_mut().actions.push(UiAction::Reboot);
-                    }
-                    KeyCode::Char(c) if ctrl && (c == 'c' || c == 'C') => {
-                        shared.borrow_mut().actions.push(UiAction::StopGeneration);
-                    }
-                    KeyCode::Char(c) if ctrl && (c == 'l' || c == 'L') => {
-                        shared.borrow_mut().actions.push(UiAction::ClearChat);
-                    }
-                    KeyCode::PageUp => {
-                        shared.borrow_mut().scroll_by(-260.0);
-                    }
-                    KeyCode::PageDown => {
-                        shared.borrow_mut().scroll_by(260.0);
-                    }
-                    KeyCode::Up if shared.borrow().draft.is_empty() => {
-                        shared.borrow_mut().scroll_by(-90.0);
-                    }
-                    KeyCode::Down if shared.borrow().draft.is_empty() => {
-                        shared.borrow_mut().scroll_by(90.0);
-                    }
-                    KeyCode::Home if shared.borrow().draft.is_empty() => {
-                        shared.borrow_mut().scroll_to_top();
-                    }
-                    KeyCode::End if shared.borrow().draft.is_empty() => {
-                        shared.borrow_mut().scroll_to_end();
-                    }
-                    KeyCode::Char(c) => {
-                        let mut s = shared.borrow_mut();
-                        if s.draft.len() < 512 {
-                            s.draft.push(c);
-                            s.caret_visible = true;
-                            s.notify();
+                InputEvent::KeyDown { key, ctrl, alt, .. } => {
+                    input_triggered_render = true;
+                    match key {
+                        KeyCode::Delete if ctrl && alt => {
+                            shared.borrow_mut().actions.push(UiAction::Reboot);
                         }
-                    }
-                    KeyCode::Backspace => {
-                        let mut s = shared.borrow_mut();
-                        if s.draft.pop().is_some() {
-                            s.caret_visible = true;
-                            s.notify();
+                        KeyCode::F10 => {
+                            shared.borrow_mut().actions.push(UiAction::Reboot);
                         }
-                    }
-                    KeyCode::Enter => {
-                        let draft = shared.borrow().draft.clone();
-                        if !draft.trim().is_empty() {
-                            shared.borrow_mut().actions.push(UiAction::SendPrompt(draft));
+                        KeyCode::Char(c) if ctrl && (c == 'c' || c == 'C') => {
+                            shared.borrow_mut().actions.push(UiAction::StopGeneration);
                         }
+                        KeyCode::Char(c) if ctrl && (c == 'l' || c == 'L') => {
+                            shared.borrow_mut().actions.push(UiAction::ClearChat);
+                        }
+                        KeyCode::PageUp => {
+                            shared.borrow_mut().scroll_by(-260.0);
+                        }
+                        KeyCode::PageDown => {
+                            shared.borrow_mut().scroll_by(260.0);
+                        }
+                        KeyCode::Up if shared.borrow().draft.is_empty() => {
+                            shared.borrow_mut().scroll_by(-90.0);
+                        }
+                        KeyCode::Down if shared.borrow().draft.is_empty() => {
+                            shared.borrow_mut().scroll_by(90.0);
+                        }
+                        KeyCode::Home if shared.borrow().draft.is_empty() => {
+                            shared.borrow_mut().scroll_to_top();
+                        }
+                        KeyCode::End if shared.borrow().draft.is_empty() => {
+                            shared.borrow_mut().scroll_to_end();
+                        }
+                        KeyCode::Char(c) => {
+                            let mut s = shared.borrow_mut();
+                            if s.draft.len() < 512 {
+                                s.draft.push(c);
+                                s.caret_visible = true;
+                                s.notify();
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            let mut s = shared.borrow_mut();
+                            if s.draft.pop().is_some() {
+                                s.caret_visible = true;
+                                s.notify();
+                            }
+                        }
+                        KeyCode::Enter => {
+                            let draft = shared.borrow().draft.clone();
+                            if !draft.trim().is_empty() {
+                                shared.borrow_mut().actions.push(UiAction::SendPrompt(draft));
+                            }
+                        }
+                        KeyCode::Escape => {
+                            shared.borrow_mut().actions.push(UiAction::StopGeneration);
+                        }
+                        KeyCode::F1 => {
+                            shared.borrow_mut().actions.push(UiAction::ToggleThinking);
+                        }
+                        KeyCode::F2 => {
+                            shared.borrow_mut().actions.push(UiAction::RunBenchmark);
+                        }
+                        KeyCode::F3 => {
+                            shared.borrow_mut().actions.push(UiAction::ClearChat);
+                        }
+                        KeyCode::F4 => {
+                            shared.borrow_mut().actions.push(UiAction::CycleLoopCd);
+                        }
+                        KeyCode::F5 => {
+                            shared
+                                .borrow_mut()
+                                .actions
+                                .push(UiAction::CyclePowerProfile);
+                        }
+                        KeyCode::F6 => {
+                            shared.borrow_mut().actions.push(UiAction::ToggleTools);
+                        }
+                        _ => {}
                     }
-                    KeyCode::Escape => {
-                        shared.borrow_mut().actions.push(UiAction::StopGeneration);
-                    }
-                    KeyCode::F1 => {
-                        shared.borrow_mut().actions.push(UiAction::ToggleThinking);
-                    }
-                    KeyCode::F2 => {
-                        shared.borrow_mut().actions.push(UiAction::RunBenchmark);
-                    }
-                    KeyCode::F3 => {
-                        shared.borrow_mut().actions.push(UiAction::ClearChat);
-                    }
-                    KeyCode::F4 => {
-                        shared.borrow_mut().actions.push(UiAction::CycleLoopCd);
-                    }
-                    KeyCode::F5 => {
-                        shared
-                            .borrow_mut()
-                            .actions
-                            .push(UiAction::CyclePowerProfile);
-                    }
-                    _ => {}
-                },
+                }
                 InputEvent::KeyUp { .. } => {}
             }
         }
+        // Keep mid-inference live cursor synchronized with main-loop pointer state.
+        let _ = input::take_live_pointer_delta();
+        fb::sync_live_cursor(cursor_x as u32, cursor_y as u32);
 
         // 2. Drain UI actions queued by Cranpose button clicks or keyboard shortcuts
         let pending_actions: Vec<UiAction> = core::mem::take(&mut shared.borrow_mut().actions);
         for action in pending_actions {
+            input_triggered_render = true;
             match action {
                 UiAction::SendPrompt(text) => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) {
-                        start_prompt(&shared, &mut session, text, false, 512);
+                        start_prompt(&shared, &mut session, text, false, false, 512);
+                    }
+                }
+                UiAction::SendToolPrompt(text) => {
+                    if !session.as_ref().is_some_and(LlmSession::is_busy) {
+                        start_prompt(&shared, &mut session, text, true, false, 512);
                     }
                 }
                 UiAction::StopGeneration => {
@@ -539,6 +562,13 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     let mut s = shared.borrow_mut();
                     s.thinking = !s.thinking;
                     s.notify();
+                }
+                UiAction::ToggleTools => {
+                    let mut s = shared.borrow_mut();
+                    if s.sys.has_tools {
+                        s.tools_enabled = !s.tools_enabled;
+                        s.notify();
+                    }
                 }
                 UiAction::CycleLoopCd => {
                     if let Some(sess) = session.as_mut()
@@ -568,6 +598,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                             String::from(
                                 "What is 2 + 2, and why is bare-metal OS programming in Rust fast?",
                             ),
+                            false,
                             true,
                             48,
                         );
@@ -592,8 +623,8 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
 
-        // 3. Cooperative bare-metal LLM inference step across all P-cores
-        let mut force_render = false;
+        // 3. Cooperative bare-metal LLM inference step across physical P-cores
+        let mut force_render = input_triggered_render;
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {
@@ -625,6 +656,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     );
                 }
                 s.request_scroll_to_bottom(false);
+            } else if sess.is_hidden_thinking()
+                && let Some(last) = s.messages.last_mut()
+                && !last.is_user
+                && last.text.is_empty()
+            {
+                last.meta = format!("checking tools... ({} tok)", sess.metrics.tokens_generated);
             }
             if step.finished {
                 kprintln!("");
@@ -648,6 +685,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 // Cap streaming UI redraws to ~30 Hz so Cranpose CPU drawing
                 // consumes < 2% of inference time on fast 50+ tok/s models!
                 last_stream_render_ns = now;
+                s.thermal_pill = power::format_header_pill();
                 s.notify();
                 force_render = true;
             }
@@ -662,7 +700,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
 
-        // 4. Thermal, P-state, and Clevo EC fan curve tick
+        // 4. Thermal, P-state, and Clevo EC dual-fan curve tick
         let busy_streaming = session.as_ref().is_some_and(LlmSession::is_busy);
         if power::tick(busy_streaming) {
             let pill = power::format_header_pill();
@@ -707,7 +745,19 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
 
-        if !busy_streaming {
+        // Hard thermal safety yield: if Tctl >= 90 C during sustained inference, pause
+        // cooperatively in HLT slices while keeping mouse and fans active so die temp
+        // can never approach 95 C PROCHOT or 105 C shutoff.
+        if busy_streaming {
+            let cool_ms = power::thermal_cooldown_ms();
+            if cool_ms > 0 {
+                let until = cpu::now_nanos() + cool_ms * 1_000_000;
+                while cpu::now_nanos() < until {
+                    fb::pump_live_mid_inference();
+                    smp::idle_wait_tick();
+                }
+            }
+        } else {
             smp::idle_wait_tick();
         }
     }

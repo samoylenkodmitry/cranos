@@ -1,10 +1,59 @@
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use cranos_boot_info::{FramebufferInfo, PixelFormat};
 
 static DIAG_FB_ADDR: AtomicU64 = AtomicU64::new(0);
 static DIAG_FB_STRIDE: AtomicU32 = AtomicU32::new(0);
 static DIAG_FB_WIDTH: AtomicU32 = AtomicU32::new(0);
+
+static LIVE_FB_PTR: AtomicPtr<Framebuffer> = AtomicPtr::new(core::ptr::null_mut());
+static LIVE_CURSOR_X: AtomicU32 = AtomicU32::new(0);
+static LIVE_CURSOR_Y: AtomicU32 = AtomicU32::new(0);
+
+pub fn register_live_fb(fb: &mut Framebuffer, cx: u32, cy: u32) {
+    LIVE_CURSOR_X.store(cx, Ordering::Relaxed);
+    LIVE_CURSOR_Y.store(cy, Ordering::Relaxed);
+    LIVE_FB_PTR.store(fb as *mut Framebuffer, Ordering::Release);
+}
+
+pub fn sync_live_cursor(cx: u32, cy: u32) {
+    LIVE_CURSOR_X.store(cx, Ordering::Relaxed);
+    LIVE_CURSOR_Y.store(cy, Ordering::Relaxed);
+}
+
+/// Called periodically on Core 0 right between transformer layers so USB mouse motion
+/// updates the GOP hardware cursor smoothly (~60-120 Hz) and thermal/fan control tracks
+/// die temperature every 150 ms even during long prefill or speculative verify batches.
+pub fn pump_live_mid_inference() {
+    crate::xhci::poll_transfers_only();
+    crate::ps2::poll();
+    let (dx, dy, abs) = crate::input::take_live_pointer_delta();
+    if dx != 0 || dy != 0 || abs.is_some() {
+        let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let fb = unsafe { &mut *ptr };
+            let max_x = fb.width.saturating_sub(1);
+            let max_y = fb.height.saturating_sub(1);
+            let (nx, ny) = if let Some((ax, ay)) = abs {
+                (
+                    ((ax as u64 * max_x as u64) / 32767) as u32,
+                    ((ay as u64 * max_y as u64) / 32767) as u32,
+                )
+            } else {
+                let cx = LIVE_CURSOR_X.load(Ordering::Relaxed) as i32;
+                let cy = LIVE_CURSOR_Y.load(Ordering::Relaxed) as i32;
+                (
+                    (cx + dx).clamp(0, max_x as i32) as u32,
+                    (cy + dy).clamp(0, max_y as i32) as u32,
+                )
+            };
+            LIVE_CURSOR_X.store(nx, Ordering::Relaxed);
+            LIVE_CURSOR_Y.store(ny, Ordering::Relaxed);
+            fb.draw_cursor(nx, ny);
+        }
+    }
+    crate::power::tick(true);
+}
 
 pub fn register_diag_fb(info: &FramebufferInfo) {
     DIAG_FB_ADDR.store(info.phys_addr, Ordering::Relaxed);

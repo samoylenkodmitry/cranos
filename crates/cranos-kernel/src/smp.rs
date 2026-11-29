@@ -278,10 +278,10 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
             }
             continue;
         }
-        idle_spins = 0;
         last_epoch = cur;
         let total = DISPATCH.active_workers.load(Ordering::Relaxed);
         if primary_slot < total {
+            idle_spins = 0;
             let f_raw = DISPATCH.fn_ptr.load(Ordering::Relaxed);
             if f_raw != 0 {
                 let f: WorkFn = unsafe { core::mem::transmute(f_raw) };
@@ -289,6 +289,10 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 f(primary_slot, total, ctx);
             }
             DONE.count.fetch_add(1, Ordering::Release);
+        } else if use_mwait {
+            // Unused core for this dispatch (e.g. cores 8..15 during 8-core decode):
+            // return straight to MWAIT C1 sleep so it burns ~0 W instead of spinning!
+            idle_spins = 80_000;
         }
     }
 }

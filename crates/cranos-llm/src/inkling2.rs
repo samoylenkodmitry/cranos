@@ -1196,6 +1196,9 @@ impl<'a> Inkling2Model<'a> {
         save_conv_snaps: bool,
         runner: &dyn ParallelRunner,
     ) {
+        if (il & 1) == 0 {
+            runner.poll_progress();
+        }
         let layer = &self.layers[ip];
         let embed_dim = self.config.embed_dim;
         let head_dim = self.config.head_dim;

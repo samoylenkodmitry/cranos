@@ -37,8 +37,10 @@ pub struct SystemSummary {
 #[derive(Clone, Debug)]
 pub enum UiAction {
     SendPrompt(String),
+    SendToolPrompt(String),
     StopGeneration,
     ToggleThinking,
+    ToggleTools,
     CycleLoopCd,
     CyclePowerProfile,
     RunBenchmark,
@@ -52,6 +54,7 @@ pub struct UiShared {
     pub draft: String,
     pub phase: SessionPhase,
     pub thinking: bool,
+    pub tools_enabled: bool,
     pub loopcd_label: &'static str,
     pub power_label: String,
     pub thermal_pill: String,
@@ -68,12 +71,14 @@ pub struct UiShared {
 
 impl UiShared {
     pub fn new(sys: SystemSummary, usb_hid_count: usize) -> Rc<RefCell<Self>> {
+        let default_tools = sys.has_tools;
         Rc::new(RefCell::new(Self {
             sys,
             messages: Vec::new(),
             draft: String::new(),
             phase: SessionPhase::Idle,
             thinking: false,
+            tools_enabled: default_tools,
             loopcd_label: "OFF",
             power_label: String::from("Auto"),
             thermal_pill: String::new(),
@@ -218,6 +223,7 @@ pub fn CranosApp(handle: UiHandle) {
         draft,
         phase,
         thinking,
+        tools_enabled,
         loopcd_label,
         power_label,
         thermal_pill,
@@ -231,6 +237,7 @@ pub fn CranosApp(handle: UiHandle) {
             s.draft.clone(),
             s.phase,
             s.thinking,
+            s.tools_enabled,
             s.loopcd_label,
             s.power_label.clone(),
             s.thermal_pill.clone(),
@@ -493,7 +500,7 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 s1c.borrow_mut()
                                                     .actions
-                                                    .push(UiAction::SendPrompt(p1.clone()));
+                                                    .push(UiAction::SendToolPrompt(p1.clone()));
                                             },
                                         );
                                     }
@@ -637,12 +644,14 @@ pub fn CranosApp(handle: UiHandle) {
 
                     let s_send = Rc::clone(&shared_bar);
                     let s_think = Rc::clone(&shared_bar);
+                    let s_tools = Rc::clone(&shared_bar);
                     let s_loopcd = Rc::clone(&shared_bar);
                     let s_power = Rc::clone(&shared_bar);
                     let s_bench = Rc::clone(&shared_bar);
                     let s_clear = Rc::clone(&shared_bar);
                     let s_reboot = Rc::clone(&shared_bar);
                     let is_looped_bar = sys.is_looped;
+                    let has_tools_bar = sys.has_tools;
 
                     if phase != SessionPhase::Idle {
                         ActionBtn(
@@ -686,6 +695,29 @@ pub fn CranosApp(handle: UiHandle) {
                             s_think.borrow_mut().actions.push(UiAction::ToggleThinking);
                         },
                     );
+
+                    if has_tools_bar {
+                        ActionBtn(
+                            if tools_enabled {
+                                String::from("Tools: ON")
+                            } else {
+                                String::from("Tools: OFF")
+                            },
+                            if tools_enabled {
+                                Color::from_rgb_u8(16, 54, 44)
+                            } else {
+                                Color::from_rgb_u8(24, 34, 52)
+                            },
+                            if tools_enabled {
+                                accent_green
+                            } else {
+                                text_muted
+                            },
+                            move || {
+                                s_tools.borrow_mut().actions.push(UiAction::ToggleTools);
+                            },
+                        );
+                    }
 
                     if is_looped_bar {
                         ActionBtn(

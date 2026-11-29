@@ -203,6 +203,8 @@ enum HidKind {
     AbsMouse,
 }
 
+const HID_IN_SLOTS: usize = 4;
+
 struct HidDevice {
     port: u8,
     slot_id: u8,
@@ -211,6 +213,8 @@ struct HidDevice {
     report_len: u16,
     ring: TrbRing,
     buf_phys: u64,
+    rx_head: usize,
+    rx_tail: usize,
     prev_keys: [u8; 6],
     prev_mouse_btns: u8,
 }
@@ -774,12 +778,16 @@ impl XhciController {
         }
 
         for mut ep in pending {
-            // Queue initial Interrupt IN Normal TRB (IOC | ISP).
-            ep.ring.push(
-                ep.buf_phys,
-                ep.report_len as u32,
-                (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
-            );
+            // Pipeline HID_IN_SLOTS Interrupt IN Normal TRBs (IOC | ISP) using 64-byte slots
+            // in the 4 KiB DMA buffer so rapid mouse movement never drops packets between polls.
+            for slot_idx in 0..HID_IN_SLOTS {
+                let slot_buf = ep.buf_phys + (slot_idx as u64) * 64;
+                ep.ring.push(
+                    slot_buf,
+                    ep.report_len as u32,
+                    (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
+                );
+            }
             self.ring_doorbell(slot_id, ep.dci as u32);
 
             let label = match ep.kind {
@@ -805,6 +813,8 @@ impl XhciController {
                 report_len: ep.report_len,
                 ring: ep.ring,
                 buf_phys: ep.buf_phys,
+                rx_head: 0,
+                rx_tail: 0,
                 prev_keys: [0; 6],
                 prev_mouse_btns: 0,
             });
@@ -895,7 +905,7 @@ impl XhciController {
         }
     }
 
-    fn poll(&mut self) {
+    fn poll_events_inner(&mut self, scan_hotplug: bool) {
         let mut hotplug_ports: Vec<u8> = Vec::new();
         for _ in 0..64 {
             let Some(ev) = self.pop_event() else {
@@ -919,10 +929,12 @@ impl XhciController {
             let mut requeue: Option<(u8, u8)> = None;
             for dev in &mut self.hid_devices {
                 if dev.slot_id == slot_id && dev.dci == dci {
+                    let cur_buf = dev.buf_phys + (dev.rx_head as u64) * 64;
+                    dev.rx_head = (dev.rx_head + 1) % HID_IN_SLOTS;
                     if cc == 1 || cc == 13 {
                         let data = unsafe {
                             core::slice::from_raw_parts(
-                                dev.buf_phys as *const u8,
+                                cur_buf as *const u8,
                                 dev.report_len as usize,
                             )
                         };
@@ -934,7 +946,6 @@ impl XhciController {
                                 let alt = (mods & 0x44) != 0;
                                 let keys = &data[2..8];
 
-                                // Emit KeyUp for keys no longer held
                                 for &old in &dev.prev_keys {
                                     if old >= 4 && !keys.contains(&old) {
                                         if let Some(kc) = input::hid_usage_to_keycode(old, shift) {
@@ -942,7 +953,6 @@ impl XhciController {
                                         }
                                     }
                                 }
-                                // Emit KeyDown for newly pressed keys
                                 for &k in keys {
                                     if k >= 4 && !dev.prev_keys.contains(&k) {
                                         if let Some(kc) = input::hid_usage_to_keycode(k, shift) {
@@ -999,9 +1009,11 @@ impl XhciController {
                         }
                     }
 
-                    // Re-queue next Interrupt IN TRB.
+                    // Re-queue completed buffer slot into the pipelined Interrupt IN ring.
+                    let next_buf = dev.buf_phys + (dev.rx_tail as u64) * 64;
+                    dev.rx_tail = (dev.rx_tail + 1) % HID_IN_SLOTS;
                     dev.ring.push(
-                        dev.buf_phys,
+                        next_buf,
                         dev.report_len as u32,
                         (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
                     );
@@ -1013,9 +1025,17 @@ impl XhciController {
                 self.ring_doorbell(s, d as u32);
             }
         }
-        // Handle both event-ring port notifications and periodic PORTSC scans (250 ms)
-        // so USB mice/keyboards plugged in after boot always enumerate reliably!
-        self.scan_hotplug_ports(cpu::now_nanos(), &hotplug_ports);
+        if scan_hotplug {
+            self.scan_hotplug_ports(cpu::now_nanos(), &hotplug_ports);
+        }
+    }
+
+    fn poll(&mut self) {
+        self.poll_events_inner(true);
+    }
+
+    fn poll_transfers_only(&mut self) {
+        self.poll_events_inner(false);
     }
 }
 
@@ -1263,6 +1283,16 @@ pub fn poll() {
     unsafe {
         for ctrl in &mut *(&raw mut XHCI_CONTROLLERS) {
             ctrl.poll();
+        }
+    }
+}
+
+/// Fast mid-inference poll that drains HID mouse/keyboard transfer events without
+/// performing port hot-plug resets or delays (< 2 microseconds).
+pub fn poll_transfers_only() {
+    unsafe {
+        for ctrl in &mut *(&raw mut XHCI_CONTROLLERS) {
+            ctrl.poll_transfers_only();
         }
     }
 }

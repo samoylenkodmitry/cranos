@@ -17,6 +17,10 @@ use crate::tokenizer::Tokenizer;
 pub trait ParallelRunner {
     fn worker_count(&self) -> usize;
     fn run_parallel(&self, work: &(dyn Fn(usize, usize) + Sync));
+    /// Optional cooperative hook called between transformer layers on Core 0
+    /// so bare-metal hosts keep pointer motion and thermal/fan updates live
+    /// during long prefill or speculative verification batches.
+    fn poll_progress(&self) {}
 }
 
 pub struct SerialRunner;
@@ -729,6 +733,9 @@ impl<'a> Model<'a> {
 
         // 2. Transformer layers
         for (l, layer) in dense.layers.iter().enumerate() {
+            if (l & 3) == 0 {
+                runner.poll_progress();
+            }
             // Pre-attention RMSNorm
             rms_norm(&state.x, &layer.attn_norm, eps, &mut state.xb);
 

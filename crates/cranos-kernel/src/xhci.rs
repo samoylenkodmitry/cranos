@@ -137,11 +137,14 @@ const TRB_TYPE_DATA: u32 = 3;
 const TRB_TYPE_STATUS: u32 = 4;
 const TRB_TYPE_LINK: u32 = 6;
 const TRB_TYPE_ENABLE_SLOT: u32 = 9;
+const TRB_TYPE_DISABLE_SLOT: u32 = 10;
 const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
 const TRB_TYPE_CONFIGURE_EP: u32 = 12;
 const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
 const TRB_TYPE_CMD_COMPLETION: u32 = 33;
 const TRB_TYPE_PORT_STATUS_CHANGE: u32 = 34;
+
+const MAX_PORTS_TRACKED: usize = 64;
 
 const RING_LEN: usize = 64;
 const EVENT_RING_LEN: usize = 256;
@@ -212,6 +215,14 @@ struct HidDevice {
     prev_mouse_btns: u8,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    Bound(u8),   // bound slot_id
+    NonHid,      // enumerated successfully, not a HID keyboard/mouse
+    Retryable,   // transient USB/power-up failure; retry after debounce
+    Empty,       // port disconnected
+}
+
 struct XhciController {
     cap_base: u64,
     op_base: u64,
@@ -225,6 +236,10 @@ struct XhciController {
     evt_deq: usize,
     evt_cycle: bool,
     hid_devices: Vec<HidDevice>,
+    port_bound_slot: [u8; MAX_PORTS_TRACKED],
+    port_probe_attempts: [u8; MAX_PORTS_TRACKED],
+    port_next_retry_ns: [u64; MAX_PORTS_TRACKED],
+    last_port_scan_ns: u64,
 }
 
 impl XhciController {
@@ -384,11 +399,38 @@ impl XhciController {
         (base + (index * self.ctx_size) as u64) as *mut u32
     }
 
-    fn probe_port(&mut self, port: u8) {
+    fn disable_slot(&mut self, slot_id: u8) {
+        if slot_id == 0 {
+            return;
+        }
+        let _ = self.send_command(
+            0,
+            (TRB_TYPE_DISABLE_SLOT << 10) | ((slot_id as u32) << 24),
+        );
+        unsafe {
+            ((self.dcbaa + (slot_id as u64) * 8) as *mut u64).write_volatile(0);
+        }
+    }
+
+    fn detach_port(&mut self, port: u8) {
+        let idx = (port as usize).min(MAX_PORTS_TRACKED - 1);
+        let prev_count = self.hid_devices.len();
+        self.hid_devices.retain(|d| d.port != port);
+        let slot = self.port_bound_slot[idx];
+        if slot != 0 {
+            self.disable_slot(slot);
+            self.port_bound_slot[idx] = 0;
+        }
+        if self.hid_devices.len() != prev_count {
+            kprintln!("[xhci] Unplugged USB HID device(s) on port {}", port);
+        }
+    }
+
+    fn probe_port(&mut self, port: u8) -> ProbeOutcome {
         let paddr = self.portsc_addr(port);
         let sc = self.rd32(paddr);
         if (sc & 1) == 0 {
-            return; // Not connected
+            return ProbeOutcome::Empty; // Not connected
         }
 
         // Preserve PP (bit 9), clear RW1C status bits, assert PR (bit 4) for USB2 ports
@@ -396,7 +438,7 @@ impl XhciController {
         if (sc & (1 << 1)) == 0 {
             let reset_val = (sc & 0x0E01_C3E0) | (1 << 4);
             self.wr32(paddr, reset_val);
-            let deadline = cpu::now_nanos() + 150_000_000;
+            let deadline = cpu::now_nanos() + 200_000_000;
             while cpu::now_nanos() < deadline {
                 let cur = self.rd32(paddr);
                 if (cur & (1 << 4)) == 0 && (cur & (1 << 1)) != 0 {
@@ -406,12 +448,15 @@ impl XhciController {
             }
         }
         let sc = self.rd32(paddr);
-        if (sc & (1 << 1)) == 0 {
-            return; // Port not enabled
+        if (sc & 1) == 0 {
+            return ProbeOutcome::Empty;
         }
-        // Clear any change bits (RW1C bits 17..23).
+        if (sc & (1 << 1)) == 0 {
+            return ProbeOutcome::Retryable; // Port not yet enabled
+        }
+        // Clear any change bits (RW1C bits 17..23) and wait USB 2.0 TRSTRCY recovery window.
         self.wr32(paddr, (sc & 0x0E01_C3E0) | (sc & 0x00FE_0000));
-        cpu::busy_wait_us(10_000);
+        cpu::busy_wait_us(20_000);
 
         let speed = (sc >> 10) & 0xF;
         let ep0_mps: u32 = match speed {
@@ -423,22 +468,25 @@ impl XhciController {
 
         // 1. Enable Slot
         let Some(ev) = self.send_command(0, TRB_TYPE_ENABLE_SLOT << 10) else {
-            return;
+            return ProbeOutcome::Retryable;
         };
         let slot_id = ((ev.control >> 24) & 0xFF) as u8;
         if slot_id == 0 {
-            return;
+            return ProbeOutcome::Retryable;
         }
 
         // 2. Allocate Device Context, Input Context, EP0 Transfer Ring
         let Some(dev_ctx) = mem::alloc_dma_zeroed(32 * self.ctx_size, 4096) else {
-            return;
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
         };
         let Some(in_ctx) = mem::alloc_dma_zeroed(33 * self.ctx_size, 4096) else {
-            return;
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
         };
         let Some(mut ep0_ring) = TrbRing::new() else {
-            return;
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
         };
         unsafe {
             ((self.dcbaa + (slot_id as u64) * 8) as *mut u64).write_volatile(dev_ctx);
@@ -471,13 +519,15 @@ impl XhciController {
             )
             .is_none()
         {
-            return;
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
         }
-        cpu::busy_wait_us(5_000);
+        cpu::busy_wait_us(10_000);
 
-        // 4. Read Configuration Descriptor (first 9 bytes, then full config up to 512 bytes)
+        // 4. Read Configuration Descriptor (first 9 bytes, then full config up to 1024 bytes)
         let Some(desc_buf) = mem::alloc_dma_zeroed(4096, 4096) else {
-            return;
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
         };
         let make_setup = |bm_req: u8, b_req: u8, w_val: u16, w_idx: u16, w_len: u16| -> u64 {
             (bm_req as u64)
@@ -488,14 +538,21 @@ impl XhciController {
         };
 
         // GET_DESCRIPTOR(Configuration=2, index=0), 9 bytes
-        if !self.control_transfer(slot_id, &mut ep0_ring, make_setup(0x80, 6, 0x0200, 0, 9), Some((desc_buf, 9, true))) {
-            return;
+        if !self.control_transfer(
+            slot_id,
+            &mut ep0_ring,
+            make_setup(0x80, 6, 0x0200, 0, 9),
+            Some((desc_buf, 9, true)),
+        ) {
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
         }
         let cfg_hdr = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, 9) };
         let total_len = u16::from_le_bytes([cfg_hdr[2], cfg_hdr[3]]).min(1024);
         let cfg_val = cfg_hdr[5];
         if total_len < 9 {
-            return;
+            self.disable_slot(slot_id);
+            return ProbeOutcome::NonHid;
         }
         if !self.control_transfer(
             slot_id,
@@ -503,19 +560,22 @@ impl XhciController {
             make_setup(0x80, 6, 0x0200, 0, total_len),
             Some((desc_buf, total_len, true)),
         ) {
-            return;
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
         }
 
         let cfg = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, total_len as usize) };
         struct FoundHid {
             kind: HidKind,
             iface_num: u8,
+            boot_proto: bool,
             ep_addr: u8,
             mps: u16,
             interval: u8,
         }
         let mut found: Vec<FoundHid> = Vec::new();
-        let mut cur_hid: Option<(HidKind, u8)> = None;
+        let mut cur_hid: Option<(HidKind, u8, bool)> = None;
+        let mut is_hub = false;
         let mut pos = 0usize;
         while pos + 2 <= cfg.len() {
             let len = cfg[pos] as usize;
@@ -529,16 +589,19 @@ impl XhciController {
                 let cls = cfg[pos + 5];
                 let sub = cfg[pos + 6];
                 let proto = cfg[pos + 7];
-                if cls == 3 && sub == 1 && proto == 1 {
-                    cur_hid = Some((HidKind::Keyboard, iface_num));
-                } else if cls == 3 && sub == 1 && proto == 2 {
-                    cur_hid = Some((HidKind::Mouse, iface_num));
+                if cls == 9 {
+                    is_hub = true;
+                    cur_hid = None;
+                } else if cls == 3 && sub == 1 && proto == 1 {
+                    cur_hid = Some((HidKind::Keyboard, iface_num, true));
+                } else if cls == 3 && (sub == 1 || sub == 0) && proto == 2 {
+                    cur_hid = Some((HidKind::Mouse, iface_num, sub == 1));
                 } else {
                     cur_hid = None;
                 }
             } else if dtype == 5 && len >= 7 {
                 // Endpoint Descriptor
-                if let Some((kind, iface_num)) = cur_hid {
+                if let Some((kind, iface_num, boot_proto)) = cur_hid {
                     let ep_addr = cfg[pos + 2];
                     let attrs = cfg[pos + 3];
                     let mps = u16::from_le_bytes([cfg[pos + 4], cfg[pos + 5]]) & 0x7FF;
@@ -555,6 +618,7 @@ impl XhciController {
                         found.push(FoundHid {
                             kind: resolved_kind,
                             iface_num,
+                            boot_proto,
                             ep_addr,
                             mps: mps.max(4),
                             interval,
@@ -567,12 +631,25 @@ impl XhciController {
         }
 
         if found.is_empty() {
-            return;
+            if is_hub {
+                kprintln!(
+                    "[xhci] External USB hub on port {} (plug mouse/keyboard into a direct port)",
+                    port
+                );
+            }
+            self.disable_slot(slot_id);
+            return ProbeOutcome::NonHid;
         }
 
         // 5. SET_CONFIGURATION
-        if !self.control_transfer(slot_id, &mut ep0_ring, make_setup(0x00, 9, cfg_val as u16, 0, 0), None) {
-            return;
+        if !self.control_transfer(
+            slot_id,
+            &mut ep0_ring,
+            make_setup(0x00, 9, cfg_val as u16, 0, 0),
+            None,
+        ) {
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
         }
 
         // 6. Configure ALL HID Interrupt IN endpoints of this (possibly composite)
@@ -590,8 +667,8 @@ impl XhciController {
 
         for hid in found {
             // Switch Boot Keyboard / Relative Mouse to Boot Protocol (0), but keep
-            // 5-byte Absolute Pointer on its native Report Protocol.
-            if hid.kind != HidKind::AbsMouse {
+            // 5-byte Absolute Pointer or non-boot HID mice on their native Report Protocol.
+            if hid.kind != HidKind::AbsMouse && hid.boot_proto {
                 let _ = self.control_transfer(
                     slot_id,
                     &mut ep0_ring,
@@ -645,7 +722,8 @@ impl XhciController {
         }
 
         if pending.is_empty() {
-            return;
+            self.disable_slot(slot_id);
+            return ProbeOutcome::NonHid;
         }
 
         unsafe {
@@ -691,7 +769,8 @@ impl XhciController {
             )
             .is_none()
         {
-            return;
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
         }
 
         for mut ep in pending {
@@ -729,6 +808,90 @@ impl XhciController {
                 prev_keys: [0; 6],
                 prev_mouse_btns: 0,
             });
+        }
+
+        let idx = (port as usize).min(MAX_PORTS_TRACKED - 1);
+        self.port_bound_slot[idx] = slot_id;
+        self.port_probe_attempts[idx] = 0;
+        self.port_next_retry_ns[idx] = 0;
+        ProbeOutcome::Bound(slot_id)
+    }
+
+    fn scan_hotplug_ports(&mut self, now_ns: u64, force_ports: &[u8]) {
+        let do_full_scan = now_ns.saturating_sub(self.last_port_scan_ns) >= 250_000_000;
+        if !do_full_scan && force_ports.is_empty() {
+            return;
+        }
+        if do_full_scan {
+            self.last_port_scan_ns = now_ns;
+        }
+        let max_p = self.max_ports.min((MAX_PORTS_TRACKED - 1) as u8);
+        for port in 1..=max_p {
+            if !do_full_scan && !force_ports.contains(&port) {
+                continue;
+            }
+            let idx = port as usize;
+            let paddr = self.portsc_addr(port);
+            let sc = self.rd32(paddr);
+            let connected = (sc & 1) != 0;
+            let csc = (sc & (1 << 17)) != 0;
+
+            if !connected {
+                if csc {
+                    self.wr32(paddr, (sc & 0x0E01_C3E0) | (sc & 0x00FE_0000));
+                }
+                if self.port_bound_slot[idx] != 0
+                    || self.hid_devices.iter().any(|d| d.port == port)
+                {
+                    self.detach_port(port);
+                }
+                self.port_probe_attempts[idx] = 0;
+                self.port_next_retry_ns[idx] = 0;
+                continue;
+            }
+
+            // Connected: if CSC fired on an already-bound port, detach stale device first.
+            if csc {
+                self.wr32(paddr, (sc & 0x0E01_C3E0) | (sc & 0x00FE_0000));
+                if self.port_bound_slot[idx] != 0 {
+                    self.detach_port(port);
+                    self.port_probe_attempts[idx] = 0;
+                    self.port_next_retry_ns[idx] = now_ns + 150_000_000;
+                    continue;
+                }
+            }
+
+            if self.port_bound_slot[idx] != 0 {
+                continue;
+            }
+            let attempts = self.port_probe_attempts[idx];
+            if attempts == 255 || attempts >= 4 {
+                continue;
+            }
+            if attempts == 0 {
+                // Non-blocking 150ms physical contact debounce on newly inserted device.
+                self.port_probe_attempts[idx] = 1;
+                self.port_next_retry_ns[idx] = now_ns + 150_000_000;
+                continue;
+            }
+            if now_ns < self.port_next_retry_ns[idx] {
+                continue;
+            }
+
+            match self.probe_port(port) {
+                ProbeOutcome::Bound(_) => {}
+                ProbeOutcome::NonHid => {
+                    self.port_probe_attempts[idx] = 255;
+                }
+                ProbeOutcome::Retryable => {
+                    self.port_probe_attempts[idx] = attempts.saturating_add(1);
+                    self.port_next_retry_ns[idx] = now_ns + 350_000_000;
+                }
+                ProbeOutcome::Empty => {
+                    self.port_probe_attempts[idx] = 0;
+                    self.port_next_retry_ns[idx] = 0;
+                }
+            }
         }
     }
 
@@ -850,18 +1013,9 @@ impl XhciController {
                 self.ring_doorbell(s, d as u32);
             }
         }
-        // Handle USB hot-plug / unplug events detected on root hub ports.
-        for port in hotplug_ports {
-            let sc = self.rd32(self.portsc_addr(port));
-            // Clear RW1C change bits first.
-            self.wr32(self.portsc_addr(port), (sc & 0x0E01_C3E0) | (sc & 0x00FE_0000));
-            if (sc & 1) == 0 {
-                self.hid_devices.retain(|d| d.port != port);
-            } else if !self.hid_devices.iter().any(|d| d.port == port) {
-                cpu::busy_wait_us(50_000);
-                self.probe_port(port);
-            }
-        }
+        // Handle both event-ring port notifications and periodic PORTSC scans (250 ms)
+        // so USB mice/keyboards plugged in after boot always enumerate reliably!
+        self.scan_hotplug_ports(cpu::now_nanos(), &hotplug_ports);
     }
 }
 
@@ -944,6 +1098,10 @@ fn init_one(pci: PciXhci, pml4_phys: u64) -> Option<XhciController> {
         evt_deq: 0,
         evt_cycle: true,
         hid_devices: Vec::new(),
+        port_bound_slot: [0; MAX_PORTS_TRACKED],
+        port_probe_attempts: [0; MAX_PORTS_TRACKED],
+        port_next_retry_ns: [0; MAX_PORTS_TRACKED],
+        last_port_scan_ns: cpu::now_nanos(),
     };
 
     ctrl.bios_handoff(xecp);
@@ -1061,8 +1219,10 @@ fn init_one(pci: PciXhci, pml4_phys: u64) -> Option<XhciController> {
 
     // Give connected root hub devices a short settle window, then probe all ports.
     cpu::busy_wait_us(30_000);
-    for port in 1..=max_ports {
-        ctrl.probe_port(port);
+    for port in 1..=max_ports.min((MAX_PORTS_TRACKED - 1) as u8) {
+        if ctrl.probe_port(port) == ProbeOutcome::NonHid {
+            ctrl.port_probe_attempts[port as usize] = 255;
+        }
     }
     kprintln!(
         "[xhci] {:02x}:{:02x}.{} bound {} HID device(s)",
@@ -1104,5 +1264,18 @@ pub fn poll() {
         for ctrl in &mut *(&raw mut XHCI_CONTROLLERS) {
             ctrl.poll();
         }
+    }
+}
+
+pub fn controller_count() -> usize {
+    unsafe { (*(&raw const XHCI_CONTROLLERS)).len() }
+}
+
+pub fn hid_device_count() -> usize {
+    unsafe {
+        (*(&raw const XHCI_CONTROLLERS))
+            .iter()
+            .map(|c| c.hid_devices.len())
+            .sum()
     }
 }

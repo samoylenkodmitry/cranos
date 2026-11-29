@@ -20,6 +20,7 @@ pub enum KeyCode {
     F2,
     F3,
     F4,
+    F5,
     F10,
 }
 
@@ -153,6 +154,7 @@ pub fn hid_usage_to_keycode(usage: u8, shift: bool) -> Option<KeyCode> {
         0x3B => Some(KeyCode::F2),
         0x3C => Some(KeyCode::F3),
         0x3D => Some(KeyCode::F4),
+        0x3E => Some(KeyCode::F5),
         0x43 => Some(KeyCode::F10),
         0x4A => Some(KeyCode::Home),
         0x4B => Some(KeyCode::PageUp),

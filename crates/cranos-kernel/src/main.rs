@@ -11,9 +11,11 @@ mod input;
 mod llm_session;
 mod mem;
 mod pal;
+mod power;
 mod ps2;
 mod serial;
 mod smp;
+mod tools;
 mod ui;
 mod xhci;
 
@@ -92,10 +94,11 @@ fn start_prompt(
             s.messages.push(ChatMessage {
                 is_user: false,
                 text: String::from(
-                    "No model.gguf was found at boot. Place a Qwen3 GGUF at /model.gguf on a FAT32 USB drive or /cranos/model.gguf on an ext4 NVMe partition.",
+                    "No model.gguf was found at boot. Place a GGUF model at /model.gguf on a FAT32 USB drive or /cranos/model.gguf on an ext4 NVMe partition.",
                 ),
                 meta: String::from("offline"),
             });
+            s.request_scroll_to_bottom(true);
             s.notify();
             return;
         }
@@ -104,16 +107,19 @@ fn start_prompt(
             text: String::new(),
             meta: String::from("starting..."),
         });
+        s.request_scroll_to_bottom(true);
         s.notify();
         s.thinking
     };
 
     if let Some(sess) = session.as_mut() {
+        // Wake CPU P-state & boost before starting prefill for minimum TTFT!
+        power::tick(true);
         let history: Vec<(bool, String)> = {
             let s = shared.borrow();
             // Exclude the empty assistant placeholder we just appended.
             let end = s.messages.len().saturating_sub(1);
-            let start = end.saturating_sub(6);
+            let start = end.saturating_sub(16);
             s.messages[start..end]
                 .iter()
                 .map(|m| (m.is_user, m.text.clone()))
@@ -124,6 +130,7 @@ fn start_prompt(
         sess.start_chat(&turn_refs, thinking, greedy, max_tokens);
         let mut s = shared.borrow_mut();
         s.phase = sess.phase();
+        s.thermal_pill = power::format_header_pill();
         s.notify();
     }
 }
@@ -131,7 +138,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n==========================================");
-    kprintln!("  CranOS v0.1 — Bare-Metal Rust LLM OS");
+    kprintln!("  CranOS v0.2 — Bare-Metal Rust LLM OS");
     kprintln!("==========================================");
 
     gdt::init();
@@ -156,6 +163,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     fb::diag_strip(2, 0x0038_BDF8, 6);
 
     std::panic::set_hook(std::boxed::Box::new(|info| {
+        power::restore_auto_fans();
         kprintln!("\n=== CRANOS RUST PANIC ===\n{}", info);
         fb::diag_strip(8, 0x00F9_7316, 24);
         cpu::busy_wait_us(10_000_000);
@@ -189,6 +197,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     );
 
     smp::init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
+    power::init();
     fb::diag_strip(4, 0x0038_BDF8, 6);
 
     let worker_mask = AtomicU64::new(0);
@@ -211,24 +220,34 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let (xhci_ctrls, xhci_hids) = xhci::init(boot_info.pml4_phys_addr);
     fb::diag_strip(6, 0x0038_BDF8, 6);
 
-    let mut session: Option<LlmSession> = if boot_info.model_phys_addr != 0 && boot_info.model_size > 0 {
-        kprintln!(
-            "[llm] Parsing GGUF '{}' ({} MiB) @ {:#x}...",
-            boot_info.model_name_str(),
-            boot_info.model_size / (1024 * 1024),
-            boot_info.model_phys_addr
-        );
-        match unsafe { LlmSession::load_from_phys(boot_info.model_phys_addr, boot_info.model_size, 2048) } {
-            Ok(s) => Some(s),
-            Err(err) => {
-                kprintln!("[llm] Failed to parse GGUF: {}", err);
-                None
+    let ram_mib = mem_stats.total_bytes / (1024 * 1024);
+    let max_seq_len = if ram_mib >= 8192 { 4096 } else { 2048 };
+
+    let mut session: Option<LlmSession> =
+        if boot_info.model_phys_addr != 0 && boot_info.model_size > 0 {
+            kprintln!(
+                "[llm] Parsing GGUF '{}' ({} MiB) @ {:#x}...",
+                boot_info.model_name_str(),
+                boot_info.model_size / (1024 * 1024),
+                boot_info.model_phys_addr
+            );
+            match unsafe {
+                LlmSession::load_from_phys(
+                    boot_info.model_phys_addr,
+                    boot_info.model_size,
+                    max_seq_len,
+                )
+            } {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    kprintln!("[llm] Failed to parse GGUF: {}", err);
+                    None
+                }
             }
-        }
-    } else {
-        kprintln!("[llm] No model.gguf loaded by UEFI stage");
-        None
-    };
+        } else {
+            kprintln!("[llm] No model.gguf loaded by UEFI stage");
+            None
+        };
 
     let simd_label = if feats.avx_vnni {
         String::from("AVX-VNNI + AVX2")
@@ -238,7 +257,8 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         String::from("SSE2")
     };
 
-    let (model_name, model_detail, has_model, is_looped, has_routecrack) = match &session {
+    let (model_name, model_detail, has_model, is_looped, has_routecrack, has_tools) = match &session
+    {
         Some(s) => {
             let detail = if s.is_moe() {
                 let (used, total) = s.experts_info();
@@ -271,11 +291,15 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 true,
                 s.is_looped(),
                 s.has_routecrack(),
+                s.supports_tools(),
             )
         }
         None => (
             String::from("No Model Loaded"),
-            String::from("Place model.gguf on FAT32 USB (/model.gguf) or ext4 NVMe (/cranos/model.gguf)"),
+            String::from(
+                "Place model.gguf on FAT32 USB (/model.gguf) or ext4 NVMe (/cranos/model.gguf)",
+            ),
+            false,
             false,
             false,
             false,
@@ -287,7 +311,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         cpu_brand: String::from(feats.brand_str()),
         logical_cores: smp::online_cores(),
         physical_cores: smp::physical_cores(),
-        ram_mib: mem_stats.total_bytes / (1024 * 1024),
+        ram_mib,
         simd_label,
         huge_pages_1g: boot_info.has_1gib_pages != 0,
         barrier_ns,
@@ -298,10 +322,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         has_model,
         is_looped,
         has_routecrack,
+        has_tools,
         boot_ms,
     };
 
-    let shared = UiShared::new(sys);
+    let shared = UiShared::new(sys, xhci_hids);
+    shared.borrow_mut().thermal_pill = power::format_header_pill();
     let shared_for_ui = Rc::clone(&shared);
 
     let ui_scale: f32 = if boot_info.fb.width >= 3000 {
@@ -328,6 +354,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let mut cursor_x = (boot_info.fb.width as f32) * 0.5;
     let mut cursor_y = (boot_info.fb.height as f32) * 0.5;
     let mut cursor_moved = xhci_hids > 0;
+    let mut last_usb_hids = xhci_hids;
 
     render_cranpose_frame(
         &mut ui,
@@ -350,6 +377,24 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         ps2::poll();
         xhci::poll();
         input::poll_serial();
+
+        // Detect hot-plugged / unplugged USB HID devices and show cursor immediately!
+        let cur_usb_hids = xhci::hid_device_count();
+        if cur_usb_hids != last_usb_hids {
+            if cur_usb_hids > last_usb_hids {
+                cursor_moved = true;
+                hw_fb.draw_cursor(cursor_x as u32, cursor_y as u32);
+            }
+            last_usb_hids = cur_usb_hids;
+            let mut s = shared.borrow_mut();
+            s.usb_hid_count = cur_usb_hids;
+            s.sys.input_summary = format!(
+                "{} xHCI ctrl / {} USB HID + PS/2",
+                xhci::controller_count(),
+                cur_usb_hids
+            );
+            s.notify();
+        }
 
         // 1. Process hardware input events (USB xHCI, PS/2, COM1 serial)
         while let Some(ev) = input::pop() {
@@ -383,7 +428,16 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                 }
                 InputEvent::MouseWheel { delta } => {
-                    ui.mouse_scroll(0.0, (delta as f32) * 32.0);
+                    // Always scroll chat smoothly even if pointer hovers over header/composer.
+                    let dy = (delta as f32) * 48.0;
+                    let consumed = ui.mouse_scroll(0.0, dy);
+                    if !consumed {
+                        shared.borrow_mut().scroll_by(-dy);
+                    } else if let Some(st) = shared.borrow().scroll_state {
+                        let max = st.max_value();
+                        let val = st.value_non_reactive();
+                        shared.borrow_mut().pin_to_bottom = (max - val) <= 36.0;
+                    }
                 }
                 InputEvent::KeyDown { key, ctrl, alt, .. } => match key {
                     KeyCode::Delete if ctrl && alt => {
@@ -397,6 +451,24 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                     KeyCode::Char(c) if ctrl && (c == 'l' || c == 'L') => {
                         shared.borrow_mut().actions.push(UiAction::ClearChat);
+                    }
+                    KeyCode::PageUp => {
+                        shared.borrow_mut().scroll_by(-260.0);
+                    }
+                    KeyCode::PageDown => {
+                        shared.borrow_mut().scroll_by(260.0);
+                    }
+                    KeyCode::Up if shared.borrow().draft.is_empty() => {
+                        shared.borrow_mut().scroll_by(-90.0);
+                    }
+                    KeyCode::Down if shared.borrow().draft.is_empty() => {
+                        shared.borrow_mut().scroll_by(90.0);
+                    }
+                    KeyCode::Home if shared.borrow().draft.is_empty() => {
+                        shared.borrow_mut().scroll_to_top();
+                    }
+                    KeyCode::End if shared.borrow().draft.is_empty() => {
+                        shared.borrow_mut().scroll_to_end();
                     }
                     KeyCode::Char(c) => {
                         let mut s = shared.borrow_mut();
@@ -434,6 +506,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     KeyCode::F4 => {
                         shared.borrow_mut().actions.push(UiAction::CycleLoopCd);
                     }
+                    KeyCode::F5 => {
+                        shared
+                            .borrow_mut()
+                            .actions
+                            .push(UiAction::CyclePowerProfile);
+                    }
                     _ => {}
                 },
                 InputEvent::KeyUp { .. } => {}
@@ -446,7 +524,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             match action {
                 UiAction::SendPrompt(text) => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) {
-                        start_prompt(&shared, &mut session, text, false, 256);
+                        start_prompt(&shared, &mut session, text, false, 512);
                     }
                 }
                 UiAction::StopGeneration => {
@@ -473,6 +551,15 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         s.notify();
                     }
                 }
+                UiAction::CyclePowerProfile => {
+                    let prof = power::cycle_profile();
+                    power::tick(session.as_ref().is_some_and(LlmSession::is_busy));
+                    kprintln!("[power] Profile -> {}", prof.label());
+                    let mut s = shared.borrow_mut();
+                    s.power_label = String::from(prof.label());
+                    s.thermal_pill = power::format_header_pill();
+                    s.notify();
+                }
                 UiAction::RunBenchmark => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) {
                         start_prompt(
@@ -493,6 +580,9 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     let mut s = shared.borrow_mut();
                     s.messages.clear();
                     s.phase = SessionPhase::Idle;
+                    s.perf.kv_pos = 0;
+                    s.scroll_to_top();
+                    s.pin_to_bottom = true;
                     s.notify();
                 }
                 UiAction::Reboot => {
@@ -507,12 +597,19 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {
-            let (piece, finished) = sess.step();
+            let step = sess.step();
             let now = cpu::now_nanos();
             let mut s = shared.borrow_mut();
             s.phase = sess.phase();
             s.perf = sess.metrics;
-            if let Some(text) = piece {
+            if step.power_changed {
+                s.power_label = String::from(power::profile().label());
+                s.thermal_pill = power::format_header_pill();
+            }
+            if let Some(lcd) = step.loopcd_changed {
+                s.loopcd_label = lcd.label();
+            }
+            if let Some(text) = step.piece {
                 kprint!("{}", text);
                 if let Some(last) = s.messages.last_mut()
                     && !last.is_user
@@ -527,8 +624,9 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         sess.metrics.last_gb_per_sec_x10 % 10,
                     );
                 }
+                s.request_scroll_to_bottom(false);
             }
-            if finished {
+            if step.finished {
                 kprintln!("");
                 if let Some(last) = s.messages.last_mut()
                     && !last.is_user
@@ -543,6 +641,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         sess.metrics.last_ttft_ms
                     );
                 }
+                s.request_scroll_to_bottom(false);
                 s.notify();
                 force_render = true;
             } else if now.saturating_sub(last_stream_render_ns) >= 33_000_000 {
@@ -563,8 +662,20 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
 
-        // 4. Tick Cranpose and blit dirty rects to the PAT WC GOP framebuffer
+        // 4. Thermal, P-state, and Clevo EC fan curve tick
         let busy_streaming = session.as_ref().is_some_and(LlmSession::is_busy);
+        if power::tick(busy_streaming) {
+            let pill = power::format_header_pill();
+            let mut s = shared.borrow_mut();
+            if s.thermal_pill != pill {
+                s.thermal_pill = pill;
+                if !busy_streaming {
+                    s.notify();
+                }
+            }
+        }
+
+        // 5. Tick Cranpose and blit dirty rects to the PAT WC GOP framebuffer
         if !busy_streaming || force_render {
             render_cranpose_frame(
                 &mut ui,
@@ -574,10 +685,30 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 (cursor_x, cursor_y),
                 cursor_moved,
             );
+            // Auto-scroll right after layout updated ScrollState::max_value!
+            let need_scroll = {
+                let mut s = shared.borrow_mut();
+                if s.auto_scroll_requested {
+                    s.auto_scroll_requested = false;
+                    s.pin_to_bottom && s.scroll_to_end()
+                } else {
+                    false
+                }
+            };
+            if need_scroll {
+                render_cranpose_frame(
+                    &mut ui,
+                    &mut hw_fb,
+                    &mut dirty,
+                    &mut rgba_scratch,
+                    (cursor_x, cursor_y),
+                    cursor_moved,
+                );
+            }
         }
 
         if !busy_streaming {
-            smp::cpu_relax();
+            smp::idle_wait_tick();
         }
     }
 }

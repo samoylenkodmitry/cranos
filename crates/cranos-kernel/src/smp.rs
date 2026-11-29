@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
-use core::arch::x86_64::__cpuid_count;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::arch::x86_64::{__cpuid, __cpuid_count};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::acpi;
 use crate::cpu;
@@ -11,14 +11,41 @@ use crate::kprintln;
 use crate::mem;
 
 const IA32_APIC_BASE_MSR: u32 = 0x1B;
-const IA32_X2APIC_ICR_MSR: u32 = 0x830;
 const IA32_X2APIC_ID_MSR: u32 = 0x802;
+const IA32_X2APIC_EOI_MSR: u32 = 0x80B;
 const IA32_X2APIC_SIVR_MSR: u32 = 0x80F;
+const IA32_X2APIC_ICR_MSR: u32 = 0x830;
+const IA32_X2APIC_LVT_TIMER_MSR: u32 = 0x832;
+const IA32_X2APIC_LVT_THERMAL_MSR: u32 = 0x833;
+const IA32_X2APIC_LVT_PERF_MSR: u32 = 0x834;
+const IA32_X2APIC_LVT_LINT0_MSR: u32 = 0x835;
+const IA32_X2APIC_LVT_LINT1_MSR: u32 = 0x836;
+const IA32_X2APIC_LVT_ERR_MSR: u32 = 0x837;
+const IA32_X2APIC_TIMER_INIT_MSR: u32 = 0x838;
+const IA32_X2APIC_TIMER_CUR_MSR: u32 = 0x839;
+const IA32_X2APIC_TIMER_DCR_MSR: u32 = 0x83E;
 
 const LAPIC_ID: usize = 0x020;
+const LAPIC_EOI: usize = 0x0B0;
 const LAPIC_SVR: usize = 0x0F0;
 const LAPIC_ICR_LO: usize = 0x300;
 const LAPIC_ICR_HI: usize = 0x310;
+const LAPIC_LVT_TIMER: usize = 0x320;
+const LAPIC_LVT_THERMAL: usize = 0x330;
+const LAPIC_LVT_PERF: usize = 0x340;
+const LAPIC_LVT_LINT0: usize = 0x350;
+const LAPIC_LVT_LINT1: usize = 0x360;
+const LAPIC_LVT_ERR: usize = 0x370;
+const LAPIC_TIMER_INIT: usize = 0x380;
+const LAPIC_TIMER_CUR: usize = 0x390;
+const LAPIC_TIMER_DCR: usize = 0x3E0;
+const LAPIC_TIMER_VECTOR: u32 = 0x40;
+
+static LAPIC_READY: AtomicBool = AtomicBool::new(false);
+static LAPIC_X2APIC: AtomicBool = AtomicBool::new(false);
+static LAPIC_MMIO: AtomicU64 = AtomicU64::new(0);
+static LAPIC_TIMER_READY: AtomicBool = AtomicBool::new(false);
+static USE_MWAIT_IDLE: AtomicBool = AtomicBool::new(false);
 
 // Fixed physical addresses in conventional low memory (< 1 MiB) for real-mode SIPI startup.
 const TRAMPOLINE_PHYS: u64 = 0x8000; // SIPI vector 0x08
@@ -211,16 +238,39 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     let primary_slot = PHYSICAL_CORES.fetch_add(1, Ordering::AcqRel);
     mailbox.ready.store(1, Ordering::Release);
 
-    // Tight zero-jitter spin-barrier loop during active inference, with gentle
-    // PAUSE backoff when idle between prompts to keep laptop thermals cool.
+    // Tight zero-jitter spin-barrier loop during active inference, transitioning
+    // into hardware MONITOR/MWAIT C1 sleep on bare metal once idle so unused cores
+    // stay silent and near 0 W between prompts (waking in < 1 us on epoch write!).
+    let use_mwait = USE_MWAIT_IDLE.load(Ordering::Acquire);
     let mut last_epoch = DISPATCH.epoch.load(Ordering::Acquire);
     let mut idle_spins: u32 = 0;
     loop {
         let cur = DISPATCH.epoch.load(Ordering::Acquire);
         if cur == last_epoch {
-            if idle_spins < 200_000 {
+            if idle_spins < 80_000 {
                 idle_spins += 1;
                 core::hint::spin_loop();
+            } else if use_mwait {
+                let addr = &DISPATCH.epoch as *const AtomicU64 as u64;
+                unsafe {
+                    asm!(
+                        "monitor",
+                        in("rax") addr,
+                        in("ecx") 0u32,
+                        in("edx") 0u32,
+                        options(nostack, preserves_flags),
+                    );
+                }
+                if DISPATCH.epoch.load(Ordering::Acquire) == last_epoch {
+                    unsafe {
+                        asm!(
+                            "mwait",
+                            in("eax") 0u32,
+                            in("ecx") 0u32,
+                            options(nostack, preserves_flags),
+                        );
+                    }
+                }
             } else {
                 for _ in 0..64 {
                     core::hint::spin_loop();
@@ -306,10 +356,108 @@ impl Lapic {
             }
         }
     }
+    fn write_reg(&self, mmio_off: usize, x2_msr: u32, val: u32) {
+        unsafe {
+            if self.x2apic {
+                cpu::wrmsr(x2_msr, val as u64);
+            } else {
+                let ptr = (self.mmio as usize + mmio_off) as *mut u32;
+                ptr.write_volatile(val);
+            }
+        }
+    }
+
+    fn read_reg(&self, mmio_off: usize, x2_msr: u32) -> u32 {
+        unsafe {
+            if self.x2apic {
+                cpu::rdmsr(x2_msr) as u32
+            } else {
+                let ptr = (self.mmio as usize + mmio_off) as *const u32;
+                ptr.read_volatile()
+            }
+        }
+    }
+
+    fn mask_non_timer_lvts(&self) {
+        const MASKED: u32 = 1 << 16;
+        self.write_reg(LAPIC_LVT_THERMAL, IA32_X2APIC_LVT_THERMAL_MSR, MASKED);
+        self.write_reg(LAPIC_LVT_PERF, IA32_X2APIC_LVT_PERF_MSR, MASKED);
+        self.write_reg(LAPIC_LVT_LINT0, IA32_X2APIC_LVT_LINT0_MSR, MASKED);
+        self.write_reg(LAPIC_LVT_LINT1, IA32_X2APIC_LVT_LINT1_MSR, MASKED);
+        self.write_reg(LAPIC_LVT_ERR, IA32_X2APIC_LVT_ERR_MSR, MASKED);
+    }
+
+    fn start_periodic_timer_hz(&self, hz: u32) -> bool {
+        if hz == 0 {
+            return false;
+        }
+        self.mask_non_timer_lvts();
+        // Divide by 16
+        self.write_reg(LAPIC_TIMER_DCR, IA32_X2APIC_TIMER_DCR_MSR, 0x3);
+        // Masked one-shot for 5ms calibration against calibrated TSC
+        self.write_reg(
+            LAPIC_LVT_TIMER,
+            IA32_X2APIC_LVT_TIMER_MSR,
+            (1 << 16) | LAPIC_TIMER_VECTOR,
+        );
+        self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0xFFFF_FFFF);
+        cpu::busy_wait_us(5_000);
+        let cur = self.read_reg(LAPIC_TIMER_CUR, IA32_X2APIC_TIMER_CUR_MSR);
+        self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0);
+
+        let elapsed = 0xFFFF_FFFFu32.saturating_sub(cur) as u64;
+        if elapsed < 100 {
+            return false;
+        }
+        let ticks_per_sec = elapsed * 200;
+        let period_ticks = (ticks_per_sec / (hz as u64)).clamp(500, u32::MAX as u64) as u32;
+        // Periodic mode (bit 17 = 1), unmasked (bit 16 = 0), vector 0x40
+        self.write_reg(
+            LAPIC_LVT_TIMER,
+            IA32_X2APIC_LVT_TIMER_MSR,
+            (1 << 17) | LAPIC_TIMER_VECTOR,
+        );
+        self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, period_ticks);
+        true
+    }
+}
+
+/// Sends End-Of-Interrupt to the calling core's Local APIC (invoked from `idt::isr_lapic_eoi`).
+pub extern "C" fn lapic_eoi() {
+    if !LAPIC_READY.load(Ordering::Acquire) {
+        return;
+    }
+    unsafe {
+        if LAPIC_X2APIC.load(Ordering::Relaxed) {
+            cpu::wrmsr(IA32_X2APIC_EOI_MSR, 0);
+        } else {
+            let mmio = LAPIC_MMIO.load(Ordering::Relaxed);
+            if mmio != 0 {
+                ((mmio as usize + LAPIC_EOI) as *mut u32).write_volatile(0);
+            }
+        }
+    }
+}
+
+/// Puts Core 0 (BSP) into low-power C1/C1E HLT until the next 4 ms LAPIC timer tick
+/// when idle between prompts. Falls back to `pause` if the LAPIC timer is unavailable.
+#[inline]
+pub fn idle_wait_tick() {
+    if LAPIC_TIMER_READY.load(Ordering::Acquire) {
+        unsafe { asm!("sti; hlt; cli", options(nomem, nostack)) };
+    } else {
+        cpu_relax();
+    }
 }
 
 pub fn init(rsdp_addr: u64, pml4_phys: u64) {
     WORKER_IS_PRIMARY[0].store(1, Ordering::Relaxed);
+
+    // Enable hardware MONITOR/MWAIT C1 idle for APs on bare metal (skip in hypervisors).
+    let leaf1 = __cpuid(1);
+    let has_monitor = (leaf1.ecx & (1 << 3)) != 0;
+    let is_hypervisor = (leaf1.ecx & (1 << 31)) != 0;
+    USE_MWAIT_IDLE.store(has_monitor && !is_hypervisor, Ordering::Release);
 
     let Some(madt) = acpi::parse_madt(rsdp_addr) else {
         kprintln!("[smp] ACPI MADT not found; running single-core");
@@ -318,6 +466,13 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
 
     let lapic = Lapic::new(madt.lapic_addr, pml4_phys);
     lapic.enable();
+    LAPIC_MMIO.store(lapic.mmio, Ordering::Relaxed);
+    LAPIC_X2APIC.store(lapic.x2apic, Ordering::Relaxed);
+    LAPIC_READY.store(true, Ordering::Release);
+
+    let timer_ok = lapic.start_periodic_timer_hz(250);
+    LAPIC_TIMER_READY.store(timer_ok, Ordering::Release);
+
     let bsp_id = lapic.current_id();
 
     let mut target_aps: Vec<u32> = madt
@@ -388,11 +543,13 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
     }
 
     kprintln!(
-        "[smp] Online: {} logical cores ({} physical cores), BSP apic_id={}, x2apic={}",
+        "[smp] Online: {} logical cores ({} physical cores), BSP apic_id={}, x2apic={}, mwait={}, bsp_hlt_timer={}",
         online_cores(),
         physical_cores(),
         bsp_id,
-        lapic.x2apic
+        lapic.x2apic,
+        USE_MWAIT_IDLE.load(Ordering::Relaxed),
+        LAPIC_TIMER_READY.load(Ordering::Relaxed)
     );
 }
 

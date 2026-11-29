@@ -21,6 +21,12 @@ pub struct Tokenizer {
     pub think_start_id: Option<u32>,
     pub think_end_id: Option<u32>,
     pub inkling2_user_id: Option<u32>,
+    pub inkling2_model_id: Option<u32>,
+    pub inkling2_tool_id: Option<u32>,
+    pub inkling2_content_text_id: Option<u32>,
+    pub inkling2_content_thinking_id: Option<u32>,
+    pub inkling2_invoke_tool_json_id: Option<u32>,
+    pub inkling2_end_message_id: Option<u32>,
     pub inkling2_end_sampling_id: Option<u32>,
     pub endoftext_id: Option<u32>,
 }
@@ -131,6 +137,12 @@ impl Tokenizer {
         let im_start_id = token_to_id.get("<|im_start|>").copied();
         let im_end_id = token_to_id.get("<|im_end|>").copied();
         let inkling2_user_id = token_to_id.get("<|message_user|>").copied();
+        let inkling2_model_id = token_to_id.get("<|message_model|>").copied();
+        let inkling2_tool_id = token_to_id.get("<|message_tool|>").copied();
+        let inkling2_content_text_id = token_to_id.get("<|content_text|>").copied();
+        let inkling2_content_thinking_id = token_to_id.get("<|content_thinking|>").copied();
+        let inkling2_invoke_tool_json_id = token_to_id.get("<|content_invoke_tool_json|>").copied();
+        let inkling2_end_message_id = token_to_id.get("<|end_message|>").copied();
         let inkling2_end_sampling_id = token_to_id.get("<|content_model_end_sampling|>").copied();
         let endoftext_id = token_to_id.get("<|endoftext|>").copied();
         let think_start_id = token_to_id
@@ -160,6 +172,12 @@ impl Tokenizer {
             think_start_id,
             think_end_id,
             inkling2_user_id,
+            inkling2_model_id,
+            inkling2_tool_id,
+            inkling2_content_text_id,
+            inkling2_content_thinking_id,
+            inkling2_invoke_tool_json_id,
+            inkling2_end_message_id,
             inkling2_end_sampling_id,
             endoftext_id,
         })
@@ -167,6 +185,14 @@ impl Tokenizer {
 
     pub fn vocab_size(&self) -> usize {
         self.vocab.len()
+    }
+
+    pub fn supports_inkling2_tools(&self) -> bool {
+        self.inkling2_user_id.is_some()
+            && self.inkling2_model_id.is_some()
+            && self.inkling2_tool_id.is_some()
+            && self.inkling2_invoke_tool_json_id.is_some()
+            && self.inkling2_end_message_id.is_some()
     }
 
     pub fn is_stop_token(&self, id: u32) -> bool {
@@ -331,8 +357,29 @@ impl Tokenizer {
         turns: &[(bool, &str)], // (is_user, text)
         enable_thinking: bool,
     ) -> Vec<u32> {
+        self.encode_chat_turns_with_tools(system_prompt, None, turns, enable_thinking)
+    }
+
+    /// Formats a multi-turn conversation with optional Inkling-2 JSON tool declarations.
+    /// When `tools_json` is `Some` on an Inkling-2 model, omits any forced `<|content_text|>`
+    /// prefix so the model can freely emit `<|content_invoke_tool_json|>` or `<|content_text|>`.
+    pub fn encode_chat_turns_with_tools(
+        &self,
+        system_prompt: &str,
+        tools_json: Option<&str>,
+        turns: &[(bool, &str)],
+        enable_thinking: bool,
+    ) -> Vec<u32> {
         let mut prompt = String::new();
         if self.inkling2_user_id.is_some() {
+            let has_tools = tools_json.is_some_and(|s| !s.is_empty());
+            if let Some(tools) = tools_json
+                && !tools.is_empty()
+            {
+                prompt.push_str("<|message_system|>tool_declare<|content_xml|>");
+                prompt.push_str(tools);
+                prompt.push_str("<|end_message|>");
+            }
             if !system_prompt.is_empty() {
                 prompt.push_str("<|message_system|><|content_text|>");
                 prompt.push_str(system_prompt);
@@ -356,7 +403,7 @@ impl Tokenizer {
                     prompt.push_str("<|end_message|><|content_model_end_sampling|>");
                 }
             }
-            if !enable_thinking {
+            if !enable_thinking && !has_tools {
                 prompt.push_str("<|message_model|><|content_text|>");
             }
         } else if self.im_start_id.is_some() {
@@ -390,6 +437,70 @@ impl Tokenizer {
             prompt.push_str("Assistant:");
         }
         self.encode(&prompt)
+    }
+
+    /// Encodes only the incremental suffix needed to append a new user turn directly onto an
+    /// active KV cache without re-prefilling earlier conversation history.
+    pub fn encode_next_user_turn_delta(
+        &self,
+        last_kv_token: Option<u32>,
+        user_text: &str,
+        enable_thinking: bool,
+        has_tools: bool,
+    ) -> Vec<u32> {
+        let mut s = String::new();
+        if self.inkling2_user_id.is_some() {
+            if last_kv_token != self.inkling2_end_sampling_id {
+                if last_kv_token != self.inkling2_end_message_id {
+                    s.push_str("<|end_message|>");
+                }
+                s.push_str("<|content_model_end_sampling|>");
+            }
+            s.push_str("<|message_user|><|content_text|>");
+            s.push_str(user_text);
+            s.push_str("<|end_message|>");
+            if !enable_thinking && !has_tools {
+                s.push_str("<|message_model|><|content_text|>");
+            }
+        } else if self.im_start_id.is_some() {
+            if last_kv_token != self.im_end_id {
+                s.push_str("<|im_end|>");
+            }
+            s.push_str("\n<|im_start|>user\n");
+            s.push_str(user_text);
+            s.push_str("<|im_end|>\n<|im_start|>assistant\n");
+            if !enable_thinking && self.think_start_id.is_some() && self.think_end_id.is_some() {
+                s.push_str("<think>\n\n</think>\n\n");
+            }
+        } else {
+            s.push_str("\nUser: ");
+            s.push_str(user_text);
+            s.push_str("\nAssistant:");
+        }
+        self.encode(&s)
+    }
+
+    /// Encodes an Inkling-2 `<|message_tool|>` response to append directly onto the live KV cache
+    /// right after a model tool invocation.
+    pub fn encode_tool_result_delta(
+        &self,
+        last_kv_token: Option<u32>,
+        tool_name: &str,
+        result_text: &str,
+    ) -> Vec<u32> {
+        let mut s = String::new();
+        if last_kv_token != self.inkling2_end_sampling_id {
+            if last_kv_token != self.inkling2_end_message_id {
+                s.push_str("<|end_message|>");
+            }
+            s.push_str("<|content_model_end_sampling|>");
+        }
+        s.push_str("<|message_tool|>");
+        s.push_str(tool_name);
+        s.push_str("<|content_text|>");
+        s.push_str(result_text);
+        s.push_str("<|end_message|>");
+        self.encode(&s)
     }
 
     /// Decodes a single token ID to raw UTF-8 bytes.

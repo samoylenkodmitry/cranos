@@ -634,4 +634,205 @@ fn inkling2_mini_inference_parity_and_bench() {
         "expected LoopCD=Adaptive answer to contain '4', got {:?}",
         ad_text
     );
+
+    // 7. Verify incremental multi-turn KV + short-conv prefix reuse produces 100% IDENTICAL
+    //    greedy tokens compared to resetting and re-prefilling the entire conversation!
+    state.reset();
+    state.set_loopcd_mode(LoopCdMode::Off);
+    let turn1_tokens = model.tokenizer.encode_chat_turns(
+        "Be brief.",
+        &[(true, "My favorite number is 42. Reply OK.")],
+        false,
+    );
+    let mut kv_history = turn1_tokens.clone();
+    cur = 0;
+    while cur < turn1_tokens.len() {
+        let end = (cur + INKLING2_MAX_BATCH).min(turn1_tokens.len());
+        let mode = if end == turn1_tokens.len() {
+            LogitsMode::Last
+        } else {
+            LogitsMode::None
+        };
+        model
+            .forward_batch(&turn1_tokens[cur..end], &mut state, &runner, mode, false)
+            .expect("turn1 prefill");
+        cur = end;
+    }
+    decoder.clear();
+    let mut t1_reply = String::new();
+    let mut t1_tok = sampler.sample(&mut state.logits, &[]);
+    for _ in 0..16 {
+        if model.tokenizer.is_stop_token(t1_tok) {
+            break;
+        }
+        t1_reply.push_str(&decoder.push_bytes(&model.tokenizer.decode_token_bytes(t1_tok)));
+        model.forward_token(t1_tok, &mut state, &runner, true).expect("turn1 dec");
+        kv_history.push(t1_tok);
+        t1_tok = sampler.sample(&mut state.logits, &[]);
+    }
+    // Incremental Turn 2 appended directly onto the live KV + short-conv state!
+    let turn2_delta = model.tokenizer.encode_next_user_turn_delta(
+        kv_history.last().copied(),
+        "What is my favorite number?",
+        false,
+        false,
+    );
+    cur = 0;
+    while cur < turn2_delta.len() {
+        let end = (cur + INKLING2_MAX_BATCH).min(turn2_delta.len());
+        let mode = if end == turn2_delta.len() {
+            LogitsMode::Last
+        } else {
+            LogitsMode::None
+        };
+        model
+            .forward_batch(&turn2_delta[cur..end], &mut state, &runner, mode, false)
+            .expect("turn2 incremental prefill");
+        cur = end;
+    }
+    decoder.clear();
+    let mut inc_toks = Vec::new();
+    let mut inc_text = String::new();
+    let mut nt2 = sampler.sample(&mut state.logits, &inc_toks);
+    for _ in 0..12 {
+        if model.tokenizer.is_stop_token(nt2) {
+            break;
+        }
+        inc_toks.push(nt2);
+        inc_text.push_str(&decoder.push_bytes(&model.tokenizer.decode_token_bytes(nt2)));
+        model.forward_token(nt2, &mut state, &runner, true).expect("turn2 inc dec");
+        nt2 = sampler.sample(&mut state.logits, &inc_toks);
+    }
+    // Full recompute from token 0 with exact same token sequence:
+    let mut full_seq = kv_history;
+    full_seq.extend_from_slice(&turn2_delta);
+    state.reset();
+    cur = 0;
+    while cur < full_seq.len() {
+        let end = (cur + INKLING2_MAX_BATCH).min(full_seq.len());
+        let mode = if end == full_seq.len() {
+            LogitsMode::Last
+        } else {
+            LogitsMode::None
+        };
+        model
+            .forward_batch(&full_seq[cur..end], &mut state, &runner, mode, false)
+            .expect("turn2 full prefill");
+        cur = end;
+    }
+    let mut full_toks = Vec::new();
+    let mut ft2 = sampler.sample(&mut state.logits, &full_toks);
+    for _ in 0..12 {
+        if model.tokenizer.is_stop_token(ft2) {
+            break;
+        }
+        full_toks.push(ft2);
+        model.forward_token(ft2, &mut state, &runner, true).expect("turn2 full dec");
+        ft2 = sampler.sample(&mut state.logits, &full_toks);
+    }
+    println!(
+        "[Incremental KV Reuse] turn1={:?} delta_toks={} inc_text={:?} inc_toks={:?}",
+        t1_reply,
+        turn2_delta.len(),
+        inc_text,
+        inc_toks
+    );
+    assert_eq!(
+        inc_toks, full_toks,
+        "incremental multi-turn KV + short-conv reuse must match full recompute bit-for-bit!"
+    );
+    assert!(
+        inc_text.contains("42"),
+        "expected turn 2 to remember 42, got {:?}",
+        inc_text
+    );
+
+    // 8. Verify real Inkling-2-Mini native tool calling (`<|message_system|>tool_declare<|content_xml|>`,
+    //    `<|content_invoke_tool_json|>`, and incremental `<|message_tool|>` continuation)!
+    assert!(model.tokenizer.supports_inkling2_tools());
+    state.reset();
+    let tools_json = r#"[{"description":"Read live bare-metal CranOS hardware telemetry: CPU cores, temperature, P-state frequency, fan duty.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}]"#;
+    let tool_prompt = model.tokenizer.encode_chat_turns_with_tools(
+        "You are CranOS. Use your declared bare-metal tools when asked about hardware telemetry.",
+        Some(tools_json),
+        &[(true, "Check the live CPU temperature and fan duty using your tool.")],
+        false,
+    );
+    cur = 0;
+    while cur < tool_prompt.len() {
+        let end = (cur + INKLING2_MAX_BATCH).min(tool_prompt.len());
+        let mode = if end == tool_prompt.len() {
+            LogitsMode::Last
+        } else {
+            LogitsMode::None
+        };
+        model
+            .forward_batch(&tool_prompt[cur..end], &mut state, &runner, mode, false)
+            .expect("tool prefill");
+        cur = end;
+    }
+    let mut tool_gen = Vec::new();
+    let mut saw_invoke = false;
+    let mut raw_pieces = String::new();
+    let mut tt = sampler.sample(&mut state.logits, &tool_gen);
+    let mut kv_last = tool_prompt.last().copied();
+    for _ in 0..64 {
+        if model.tokenizer.is_stop_token(tt) {
+            break;
+        }
+        if model.tokenizer.inkling2_invoke_tool_json_id == Some(tt) {
+            saw_invoke = true;
+        }
+        raw_pieces.push_str(model.tokenizer.token_str_raw(tt));
+        tool_gen.push(tt);
+        model.forward_token(tt, &mut state, &runner, true).expect("tool dec");
+        kv_last = Some(tt);
+        if saw_invoke && model.tokenizer.inkling2_end_message_id == Some(tt) {
+            break;
+        }
+        tt = sampler.sample(&mut state.logits, &tool_gen);
+    }
+    println!("[Inkling-2 Tool Call] saw_invoke={} raw={:?}", saw_invoke, raw_pieces);
+    assert!(
+        saw_invoke && raw_pieces.contains("sys_info") && raw_pieces.contains("<|end_message|>"),
+        "expected Inkling-2-Mini to emit complete sys_info tool call, got {:?}",
+        raw_pieces
+    );
+
+    // Feed tool response incrementally onto the same KV cache and verify final answer!
+    let tool_resp_delta = model.tokenizer.encode_tool_result_delta(
+        kv_last,
+        "sys_info",
+        "temp_tctl=53C; pstate=P0 (3500 MHz); fan=18% (duty 46/255)",
+    );
+    cur = 0;
+    while cur < tool_resp_delta.len() {
+        let end = (cur + INKLING2_MAX_BATCH).min(tool_resp_delta.len());
+        let mode = if end == tool_resp_delta.len() {
+            LogitsMode::Last
+        } else {
+            LogitsMode::None
+        };
+        model
+            .forward_batch(&tool_resp_delta[cur..end], &mut state, &runner, mode, false)
+            .expect("tool resp prefill");
+        cur = end;
+    }
+    decoder.clear();
+    let mut final_ans = String::new();
+    let mut ft = sampler.sample(&mut state.logits, &[]);
+    for _ in 0..40 {
+        if model.tokenizer.is_stop_token(ft) {
+            break;
+        }
+        final_ans.push_str(&decoder.push_bytes(&model.tokenizer.decode_token_bytes(ft)));
+        model.forward_token(ft, &mut state, &runner, true).expect("tool final dec");
+        ft = sampler.sample(&mut state.logits, &[]);
+    }
+    println!("[Inkling-2 Tool Answer] {:?}", final_ans);
+    assert!(
+        final_ans.contains("53"),
+        "expected final answer after sys_info tool to cite 53C, got {:?}",
+        final_ans
+    );
 }

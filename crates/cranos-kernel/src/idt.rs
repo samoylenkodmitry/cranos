@@ -118,8 +118,9 @@ extern "C" fn exception_dispatch(frame: &ExceptionFrame) -> ! {
         frame.r8,
         frame.r9
     );
-    // Paint red banner across top of GOP framebuffer (with vector code stripes)
-    // and auto-reboot after 10 seconds so headless/KVM hardware always recovers.
+    // Paint red banner across top of GOP framebuffer (with vector code stripes),
+    // restore Clevo EC fans to auto immediately, and auto-reboot after 10 seconds.
+    crate::power::restore_auto_fans();
     crate::fb::diag_strip(8, 0x00E1_1D48, 24);
     crate::fb::diag_strip((frame.vector as u32 & 7).max(1), 0x00FA_CC15, 8);
     kprintln!("Auto-rebooting in 10s...");
@@ -201,8 +202,46 @@ extern "C" fn isr_spurious() {
     naked_asm!("iretq");
 }
 
+/// Safe LAPIC interrupt handler (timer tick vector 0x40 + stray external vectors):
+/// preserves all caller-saved registers, acknowledges LAPIC EOI, and returns cleanly.
+#[unsafe(naked)]
+extern "C" fn isr_lapic_eoi() {
+    naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "and rsp, -16",
+        "call {eoi}",
+        "lea rsp, [rbp - 72]",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "pop rbp",
+        "iretq",
+        eoi = sym crate::smp::lapic_eoi,
+    );
+}
+
 pub fn init() {
     unsafe {
+        // Mask all legacy 8259A PIC IRQs before ever enabling interrupts for HLT idle.
+        crate::serial::outb(0x21, 0xFF);
+        crate::serial::outb(0xA1, 0xFF);
+
         IDT[0] = IdtEntry::interrupt_gate(isr_de as *const () as u64, 0);
         IDT[1] = IdtEntry::interrupt_gate(isr_db as *const () as u64, 0);
         IDT[2] = IdtEntry::interrupt_gate(isr_nmi as *const () as u64, 0);
@@ -217,6 +256,11 @@ pub fn init() {
         IDT[14] = IdtEntry::interrupt_gate(isr_pf as *const () as u64, 0);
         IDT[16] = IdtEntry::interrupt_gate(isr_mf as *const () as u64, 0);
         IDT[19] = IdtEntry::interrupt_gate(isr_xm as *const () as u64, 0);
+
+        let eoi_addr = isr_lapic_eoi as *const () as u64;
+        for vec in 32..=254usize {
+            IDT[vec] = IdtEntry::interrupt_gate(eoi_addr, 0);
+        }
         IDT[0xFF] = IdtEntry::interrupt_gate(isr_spurious as *const () as u64, 0);
         load();
     }

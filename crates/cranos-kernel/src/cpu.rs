@@ -313,6 +313,8 @@ pub fn calibrate_tsc() -> u64 {
 
 /// Triggers a clean hardware reboot (AMD FCH / Intel PCI 0xCF9, i8042, triple fault).
 pub fn reboot() -> ! {
+    // Always hand Clevo EC fans back to firmware auto mode before resetting hardware.
+    crate::power::restore_auto_fans();
     unsafe {
         asm!("cli", options(nomem, nostack));
         // PCI Reset Control Register (0xCF9): full cold/warm platform reset.

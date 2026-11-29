@@ -30,6 +30,7 @@ pub struct SystemSummary {
     pub has_model: bool,
     pub is_looped: bool,
     pub has_routecrack: bool,
+    pub has_tools: bool,
     pub boot_ms: u64,
 }
 
@@ -39,6 +40,7 @@ pub enum UiAction {
     StopGeneration,
     ToggleThinking,
     CycleLoopCd,
+    CyclePowerProfile,
     RunBenchmark,
     ClearChat,
     Reboot,
@@ -51,15 +53,21 @@ pub struct UiShared {
     pub phase: SessionPhase,
     pub thinking: bool,
     pub loopcd_label: &'static str,
+    pub power_label: String,
+    pub thermal_pill: String,
+    pub usb_hid_count: usize,
     pub perf: PerfMetrics,
     pub caret_visible: bool,
     pub actions: Vec<UiAction>,
     pub rev_state: Option<MutableState<u64>>,
+    pub scroll_state: Option<ScrollState>,
+    pub auto_scroll_requested: bool,
+    pub pin_to_bottom: bool,
     pub rev_counter: u64,
 }
 
 impl UiShared {
-    pub fn new(sys: SystemSummary) -> Rc<RefCell<Self>> {
+    pub fn new(sys: SystemSummary, usb_hid_count: usize) -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
             sys,
             messages: Vec::new(),
@@ -67,10 +75,16 @@ impl UiShared {
             phase: SessionPhase::Idle,
             thinking: false,
             loopcd_label: "OFF",
+            power_label: String::from("Auto"),
+            thermal_pill: String::new(),
+            usb_hid_count,
             perf: PerfMetrics::default(),
             caret_visible: true,
             actions: Vec::new(),
             rev_state: None,
+            scroll_state: None,
+            auto_scroll_requested: false,
+            pin_to_bottom: true,
             rev_counter: 0,
         }))
     }
@@ -80,6 +94,51 @@ impl UiShared {
         if let Some(state) = self.rev_state {
             state.set(self.rev_counter);
         }
+    }
+
+    pub fn request_scroll_to_bottom(&mut self, force: bool) {
+        if force {
+            self.pin_to_bottom = true;
+            self.auto_scroll_requested = true;
+        } else if self.pin_to_bottom {
+            self.auto_scroll_requested = true;
+        }
+    }
+
+    pub fn scroll_by(&mut self, delta: f32) -> bool {
+        if let Some(st) = self.scroll_state {
+            let moved = st.dispatch_raw_delta(delta).abs() > 0.1;
+            let val = st.value_non_reactive();
+            let max = st.max_value();
+            self.pin_to_bottom = (max - val) <= 36.0;
+            return moved;
+        }
+        false
+    }
+
+    pub fn scroll_to_end(&mut self) -> bool {
+        if let Some(st) = self.scroll_state {
+            let max = st.max_value();
+            let cur = st.value_non_reactive();
+            self.pin_to_bottom = true;
+            if (max - cur).abs() > 0.5 {
+                st.scroll_to(max);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn scroll_to_top(&mut self) -> bool {
+        if let Some(st) = self.scroll_state {
+            let cur = st.value_non_reactive();
+            self.pin_to_bottom = false;
+            if cur > 0.5 {
+                st.scroll_to(0.0);
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -118,7 +177,7 @@ fn ActionBtn(label: String, bg: Color, fg: Color, on_click: impl FnMut() + 'stat
         Modifier::empty()
             .background(bg)
             .rounded_corners(8.0)
-            .padding_symmetric(14.0, 9.0),
+            .padding_symmetric(12.0, 9.0),
         ButtonSpec::default(),
         on_click,
         move || {
@@ -140,16 +199,31 @@ impl PartialEq for UiHandle {
 pub fn CranosApp(handle: UiHandle) {
     let shared = handle.0;
     let rev = rememberMutableStateOf(|| 0u64);
+    let scroll_state = remember(|| ScrollState::new(0.0)).with(|s| *s);
     {
         let mut s = shared.borrow_mut();
         if s.rev_state.is_none() {
             s.rev_state = Some(rev);
         }
+        if s.scroll_state.is_none() {
+            s.scroll_state = Some(scroll_state);
+        }
     }
     // Subscribe this root composition to external updates from the kernel loop.
     let _tick = rev.get();
 
-    let (sys, messages, draft, phase, thinking, loopcd_label, perf, caret) = {
+    let (
+        sys,
+        messages,
+        draft,
+        phase,
+        thinking,
+        loopcd_label,
+        power_label,
+        thermal_pill,
+        perf,
+        caret,
+    ) = {
         let s = shared.borrow();
         (
             s.sys.clone(),
@@ -158,6 +232,8 @@ pub fn CranosApp(handle: UiHandle) {
             s.phase,
             s.thinking,
             s.loopcd_label,
+            s.power_label.clone(),
+            s.thermal_pill.clone(),
             s.perf,
             s.caret_visible,
         )
@@ -217,6 +293,7 @@ pub fn CranosApp(handle: UiHandle) {
                 {
                     let status_label = status_label.clone();
                     let sys = sys.clone();
+                    let thermal_pill = thermal_pill.clone();
                     move || {
                         Row(
                             Modifier::empty(),
@@ -229,7 +306,11 @@ pub fn CranosApp(handle: UiHandle) {
                                 move || {
                                     Text("CranOS", Modifier::empty(), txt(text_primary, 20.0));
                                     Pill(status_label.clone(), status_bg, status_fg);
-                                    Text(model_name.clone(), Modifier::empty(), txt(accent_cyan, 14.0));
+                                    Text(
+                                        model_name.clone(),
+                                        Modifier::empty(),
+                                        txt(accent_cyan, 14.0),
+                                    );
                                 }
                             },
                         );
@@ -242,8 +323,8 @@ pub fn CranosApp(handle: UiHandle) {
                             {
                                 let simd = sys.simd_label.clone();
                                 let cores = sys.physical_cores;
-                                let huge = sys.huge_pages_1g;
                                 let has_rc2 = sys.has_routecrack;
+                                let thermal_pill = thermal_pill.clone();
                                 move || {
                                     if perf.last_tok_per_sec_x10 > 0 {
                                         let rc_suffix = if has_rc2 && perf.spec_drafted > 0 {
@@ -263,6 +344,20 @@ pub fn CranosApp(handle: UiHandle) {
                                             accent_cyan,
                                         );
                                     }
+                                    if perf.kv_pos > 0 {
+                                        Pill(
+                                            format!("CTX {}", perf.kv_pos),
+                                            Color::from_rgb_u8(24, 34, 52),
+                                            accent_green,
+                                        );
+                                    }
+                                    if !thermal_pill.is_empty() {
+                                        Pill(
+                                            thermal_pill.clone(),
+                                            Color::from_rgb_u8(24, 34, 52),
+                                            accent_amber,
+                                        );
+                                    }
                                     Pill(
                                         format!("{} P-Cores", cores),
                                         Color::from_rgb_u8(24, 34, 52),
@@ -273,13 +368,6 @@ pub fn CranosApp(handle: UiHandle) {
                                         Color::from_rgb_u8(24, 34, 52),
                                         text_muted,
                                     );
-                                    if huge {
-                                        Pill(
-                                            String::from("1GiB Pages"),
-                                            Color::from_rgb_u8(24, 34, 52),
-                                            accent_green,
-                                        );
-                                    }
                                 }
                             },
                         );
@@ -297,7 +385,7 @@ pub fn CranosApp(handle: UiHandle) {
                 || {},
             );
 
-            // 2. Main Chat Area (takes remaining height)
+            // 2. Scrollable Main Chat Area (takes remaining height; never collapses bottom cards)
             let shared_body = Rc::clone(&shared);
             let sys_body = sys.clone();
             let msgs_body = messages.clone();
@@ -305,6 +393,7 @@ pub fn CranosApp(handle: UiHandle) {
                 Modifier::empty()
                     .fill_max_width()
                     .weight(1.0)
+                    .vertical_scroll(scroll_state, false)
                     .padding_symmetric(28.0, 18.0),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(14.0)),
                 move || {
@@ -340,8 +429,12 @@ pub fn CranosApp(handle: UiHandle) {
                                     );
                                     Text(
                                         format!(
-                                            "RAM: {} MiB usable  |  Display: {} (PAT WC)  |  Input: {}  |  Boot: {} ms",
-                                            sys_c.ram_mib, sys_c.gop_res, sys_c.input_summary, sys_c.boot_ms
+                                            "RAM: {} MiB{}  |  Display: {} (PAT WC)  |  Input: {}  |  Boot: {} ms",
+                                            sys_c.ram_mib,
+                                            if sys_c.huge_pages_1g { " (1GiB pages)" } else { "" },
+                                            sys_c.gop_res,
+                                            sys_c.input_summary,
+                                            sys_c.boot_ms
                                         ),
                                         Modifier::empty(),
                                         txt(text_muted, 14.0),
@@ -351,6 +444,13 @@ pub fn CranosApp(handle: UiHandle) {
                                         Modifier::empty(),
                                         txt(accent_cyan, 14.0),
                                     );
+                                    if sys_c.has_tools {
+                                        Text(
+                                            "Native tools: sys_info, calc, get_time, set_power_mode, set_loopcd  |  Scroll: Mouse wheel / PgUp / PgDn",
+                                            Modifier::empty(),
+                                            txt(accent_green, 13.0),
+                                        );
+                                    }
                                 }
                             },
                         );
@@ -369,24 +469,42 @@ pub fn CranosApp(handle: UiHandle) {
                                 let s1 = Rc::clone(&shared_body);
                                 let s2 = Rc::clone(&shared_body);
                                 let s3 = Rc::clone(&shared_body);
+                                let s4 = Rc::clone(&shared_body);
+                                let has_tools_btn = sys_body.has_tools;
                                 move || {
                                     let p1 = String::from(
-                                        "Explain why running an LLM directly on bare metal without Linux reduces tail latency.",
+                                        "Check system temperature, CPU P-state, fans, and clock using your tools.",
                                     );
                                     let p2 = String::from(
                                         "Write a concise Rust function that implements binary search on a sorted slice.",
                                     );
+                                    let p3 = String::from(
+                                        "Explain why running an LLM directly on bare metal without Linux reduces tail latency.",
+                                    );
                                     let s1c = Rc::clone(&s1);
                                     let s2c = Rc::clone(&s2);
                                     let s3c = Rc::clone(&s3);
+                                    let s4c = Rc::clone(&s4);
+                                    if has_tools_btn {
+                                        ActionBtn(
+                                            String::from("Hardware Status (Tool)"),
+                                            Color::from_rgb_u8(16, 54, 44),
+                                            accent_green,
+                                            move || {
+                                                s1c.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SendPrompt(p1.clone()));
+                                            },
+                                        );
+                                    }
                                     ActionBtn(
                                         String::from("Why bare-metal LLM?"),
                                         Color::from_rgb_u8(22, 34, 54),
                                         text_primary,
                                         move || {
-                                            s1c.borrow_mut()
+                                            s3c.borrow_mut()
                                                 .actions
-                                                .push(UiAction::SendPrompt(p1.clone()));
+                                                .push(UiAction::SendPrompt(p3.clone()));
                                         },
                                     );
                                     ActionBtn(
@@ -404,25 +522,26 @@ pub fn CranosApp(handle: UiHandle) {
                                         Color::from_rgb_u8(14, 50, 72),
                                         accent_cyan,
                                         move || {
-                                            s3c.borrow_mut().actions.push(UiAction::RunBenchmark);
+                                            s4c.borrow_mut().actions.push(UiAction::RunBenchmark);
                                         },
                                     );
                                 }
                             },
                         );
                     } else {
-                        // Show the most recent messages so the latest output stays clearly in view.
-                        let start = msgs_body.len().saturating_sub(6);
-                        let visible = &msgs_body[start..];
-                        for (idx, msg) in visible.iter().enumerate() {
-                            let is_last = idx + 1 == visible.len();
+                        for (idx, msg) in msgs_body.iter().enumerate() {
+                            let is_last = idx + 1 == msgs_body.len();
                             let card_bg = if msg.is_user { bg_user } else { bg_card };
                             let role = if msg.is_user { "YOU" } else { "CRANOS" };
                             let role_color = if msg.is_user { accent_amber } else { accent_cyan };
                             let mut body = msg.text.clone();
                             if !msg.is_user && is_last && phase == SessionPhase::Generating {
                                 body.push_str(" |");
-                            } else if !msg.is_user && is_last && matches!(phase, SessionPhase::Prefilling { .. }) && body.is_empty() {
+                            } else if !msg.is_user
+                                && is_last
+                                && matches!(phase, SessionPhase::Prefilling { .. })
+                                && body.is_empty()
+                            {
                                 body.push_str("Prefilling prompt across bare-metal P-cores...");
                             }
                             let meta = msg.meta.clone();
@@ -446,7 +565,11 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 Text(role, Modifier::empty(), txt(role_color, 12.0));
                                                 if !meta.is_empty() {
-                                                    Text(meta.clone(), Modifier::empty(), txt(text_muted, 12.0));
+                                                    Text(
+                                                        meta.clone(),
+                                                        Modifier::empty(),
+                                                        txt(text_muted, 12.0),
+                                                    );
                                                 }
                                             }
                                         },
@@ -472,20 +595,21 @@ pub fn CranosApp(handle: UiHandle) {
             // 3. Bottom Input Composer + Controls
             let shared_bar = Rc::clone(&shared);
             let draft_bar = draft.clone();
+            let power_bar = power_label.clone();
             Row(
                 Modifier::empty()
                     .fill_max_width()
                     .background(bg_bar)
                     .padding_symmetric(20.0, 14.0),
                 RowSpec::default()
-                    .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
+                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
                     let display_input = if draft_bar.is_empty() {
                         if caret {
-                            String::from("| Type a prompt and press Enter... (F1 Think | F2 Bench | F3 Clear | F10 Reboot)")
+                            String::from("| Type a prompt and press Enter... (F1 Think | F2 Bench | F3 Clear | F5 Power | F10 Reboot)")
                         } else {
-                            String::from("  Type a prompt and press Enter... (F1 Think | F2 Bench | F3 Clear | F10 Reboot)")
+                            String::from("  Type a prompt and press Enter... (F1 Think | F2 Bench | F3 Clear | F5 Power | F10 Reboot)")
                         }
                     } else if caret {
                         format!("{}|", draft_bar)
@@ -514,6 +638,7 @@ pub fn CranosApp(handle: UiHandle) {
                     let s_send = Rc::clone(&shared_bar);
                     let s_think = Rc::clone(&shared_bar);
                     let s_loopcd = Rc::clone(&shared_bar);
+                    let s_power = Rc::clone(&shared_bar);
                     let s_bench = Rc::clone(&shared_bar);
                     let s_clear = Rc::clone(&shared_bar);
                     let s_reboot = Rc::clone(&shared_bar);
@@ -521,7 +646,7 @@ pub fn CranosApp(handle: UiHandle) {
 
                     if phase != SessionPhase::Idle {
                         ActionBtn(
-                            String::from("Stop (Esc)"),
+                            String::from("Stop"),
                             Color::from_rgb_u8(120, 24, 44),
                             text_primary,
                             move || {
@@ -576,6 +701,18 @@ pub fn CranosApp(handle: UiHandle) {
                             },
                         );
                     }
+
+                    ActionBtn(
+                        format!("Pwr: {}", power_bar),
+                        Color::from_rgb_u8(24, 34, 52),
+                        accent_amber,
+                        move || {
+                            s_power
+                                .borrow_mut()
+                                .actions
+                                .push(UiAction::CyclePowerProfile);
+                        },
+                    );
 
                     ActionBtn(
                         String::from("Bench"),

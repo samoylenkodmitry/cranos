@@ -287,9 +287,7 @@ pub struct Inkling2State {
     proj_out: Vec<f32>,
     scores: Vec<f32>,
     router_logits: Vec<f32>,
-    exp_gate_up_buf: Vec<f32>, // [INKLING2_MAX_BATCH * 2 * max_ff_exp]
     exp_hidden: Vec<f32>,      // [INKLING2_MAX_BATCH * max_expert_used * max_ff_exp]
-    exp_down_buf: Vec<f32>,    // [INKLING2_MAX_BATCH * embed_dim]
     quant_in: [Vec<QuantInput>; 3],
     exp_quant_in: Vec<QuantInput>, // [max_expert_used.max(INKLING2_MAX_BATCH)]
     pub logits_batch: Vec<f32>,    // [INKLING2_MAX_BATCH * vocab_size_unpadded]
@@ -335,7 +333,7 @@ impl Inkling2State {
             }
             v
         };
-        let exp_q_cnt = max_exp_used.max(INKLING2_MAX_BATCH);
+        let exp_q_cnt = (INKLING2_MAX_BATCH * max_exp_used).max(INKLING2_MAX_BATCH);
         let mut exp_quant_in = Vec::with_capacity(exp_q_cnt);
         for _ in 0..exp_q_cnt {
             exp_quant_in.push(QuantInput::with_max_dim(max_ff_exp));
@@ -399,10 +397,8 @@ impl Inkling2State {
             attn_out: vec![0.0; INKLING2_MAX_BATCH * q_dim],
             proj_out: vec![0.0; INKLING2_MAX_BATCH * embed_dim],
             scores: vec![0.0; INKLING2_MAX_BATCH * n_head * cfg.max_seq_len],
-            router_logits: vec![0.0; cfg.n_expert],
-            exp_gate_up_buf: vec![0.0; INKLING2_MAX_BATCH * 2 * max_ff_exp],
+            router_logits: vec![0.0; INKLING2_MAX_BATCH * cfg.n_expert],
             exp_hidden: vec![0.0; INKLING2_MAX_BATCH * max_exp_used * max_ff_exp],
-            exp_down_buf: vec![0.0; INKLING2_MAX_BATCH * embed_dim],
             quant_in: [make_qvec(), make_qvec(), make_qvec()],
             exp_quant_in,
             logits_batch: vec![0.0; INKLING2_MAX_BATCH * cfg.vocab_size_unpadded],
@@ -1752,27 +1748,74 @@ impl<'a> Inkling2Model<'a> {
         // 1. Router selection per token (exact F32 sigmoid + bias + unbiased renormalization * w_scale)
         let mut top_ids = [[0usize; 16]; INKLING2_MAX_BATCH];
         let mut top_ws = [[0.0f32; 16]; INKLING2_MAX_BATCH];
-        let dummy_q = &state.quant_in[0][0];
+        let workers = runner.worker_count().max(1);
+        let router_w = layer.ffn_gate_inp;
+
+        // Quantize router input if needed (router is typically F32/F16, where this is a no-op).
+        Self::prepare_batch_quant(
+            &state.inputs[0],
+            embed_dim,
+            b,
+            &mut state.quant_in[0],
+            &[router_w.ty],
+        );
+
+        if workers > 1 && n_expert >= 64 {
+            let mut r_xf: [&[f32]; INKLING2_MAX_BATCH] = [&[]; INKLING2_MAX_BATCH];
+            let mut r_xq: [&QuantInput; INKLING2_MAX_BATCH] =
+                [&state.quant_in[0][0]; INKLING2_MAX_BATCH];
+            for t in 0..b {
+                r_xf[t] = &state.inputs[0][t * embed_dim..(t + 1) * embed_dim];
+                r_xq[t] = &state.quant_in[0][t];
+            }
+            let r_xfs = &r_xf[..b];
+            let r_xqs = &r_xq[..b];
+            let out_addr = state.router_logits.as_mut_ptr() as usize;
+            runner.run_parallel(&|wid, total| {
+                let chunk = (((n_expert + total - 1) / total + 3) & !3).max(4);
+                let s = (wid * chunk).min(n_expert);
+                let e = (s + chunk).min(n_expert);
+                if s < e {
+                    unsafe {
+                        matmul_batch_row_range_ptr(
+                            router_w.ty,
+                            router_w.data,
+                            embed_dim,
+                            s,
+                            e,
+                            r_xfs,
+                            r_xqs,
+                            out_addr as *mut f32,
+                            n_expert,
+                            caps,
+                        );
+                    }
+                }
+            });
+        } else {
+            for t in 0..b {
+                let x_t = &state.inputs[0][t * embed_dim..(t + 1) * embed_dim];
+                matvec_row_range(
+                    router_w.ty,
+                    router_w.data,
+                    embed_dim,
+                    0,
+                    n_expert,
+                    x_t,
+                    &state.quant_in[0][t],
+                    &mut state.router_logits[t * n_expert..(t + 1) * n_expert],
+                    caps,
+                );
+            }
+        }
 
         for t in 0..b {
-            let x_t = &state.inputs[0][t * embed_dim..(t + 1) * embed_dim];
-            matvec_row_range(
-                layer.ffn_gate_inp.ty,
-                layer.ffn_gate_inp.data,
-                embed_dim,
-                0,
-                n_expert,
-                x_t,
-                dummy_q,
-                &mut state.router_logits[..n_expert],
-                caps,
-            );
-
+            let logits_t = &state.router_logits[t * n_expert..(t + 1) * n_expert];
             let mut probs = [0.0f32; 256];
             let mut sel = [0.0f32; 256];
             let bias = layer.exp_probs_b.as_deref();
             for e in 0..n_expert {
-                let p = sigmoid(state.router_logits[e]);
+                let p = sigmoid(logits_t[e]);
                 probs[e] = p;
                 sel[e] = match bias {
                     Some(bv) => p + bv[e],
@@ -1941,136 +1984,221 @@ impl<'a> Inkling2Model<'a> {
         }
 
         // 2b. Batched multi-token path (prefill & RouteCrack 2.0):
-        // group tokens by active expert so each expert's weights load ONCE per batch!
-        state.proj_out[..b * embed_dim].fill(0.0);
-        let mut active_experts = [0usize; INKLING2_MAX_BATCH * 16];
+        // Group tokens by active expert so each expert's weights load ONCE per batch,
+        // and fuse all active experts into 2 total SMP barriers (gate+up+SiTU, then down)!
+        const MAX_ACTIVE_EXPS: usize = INKLING2_MAX_BATCH * 16;
+        let mut active_experts = [0usize; MAX_ACTIVE_EXPS];
+        let mut exp_tok_count = [0usize; MAX_ACTIVE_EXPS];
+        let mut exp_toks = [[0usize; INKLING2_MAX_BATCH]; MAX_ACTIVE_EXPS];
+        let mut exp_slots = [[0usize; INKLING2_MAX_BATCH]; MAX_ACTIVE_EXPS];
+        let mut exp_weights = [[0.0f32; INKLING2_MAX_BATCH]; MAX_ACTIVE_EXPS];
         let mut n_active = 0usize;
-        let mut seen = [false; 256];
+        let mut exp_to_group = [u16::MAX; 256];
+
         for t in 0..b {
             for k in 0..k_used {
                 let e = top_ids[t][k];
-                if !seen[e] {
-                    seen[e] = true;
-                    active_experts[n_active] = e;
+                let g = if exp_to_group[e] == u16::MAX {
+                    let idx = n_active;
+                    exp_to_group[e] = idx as u16;
+                    active_experts[idx] = e;
                     n_active += 1;
-                }
+                    idx
+                } else {
+                    exp_to_group[e] as usize
+                };
+                let m = exp_tok_count[g];
+                exp_toks[g][m] = t;
+                exp_slots[g][m] = t * k_used + k;
+                exp_weights[g][m] = top_ws[t][k];
+                exp_tok_count[g] = m + 1;
             }
         }
 
+        // Barrier 1: Fused Gate + Up + SiTU across ALL active experts in a single parallel dispatch!
+        let total_pairs = n_active * n_ff;
+        let hidden_addr = state.exp_hidden.as_mut_ptr() as usize;
+        let gu = layer.ffn_gate_up_exps;
+        let all_x = &state.inputs[0][..b * embed_dim];
+        let all_q = &state.quant_in[0][..b];
+        let active_exps_s = &active_experts[..n_active];
+        let exp_cnt_s = &exp_tok_count[..n_active];
+        let exp_toks_s = &exp_toks[..n_active];
+        let exp_slots_s = &exp_slots[..n_active];
+
+        runner.run_parallel(&|wid, total| {
+            let chunk = (((total_pairs + total - 1) / total + 3) & !3).max(4);
+            let s = (wid * chunk).min(total_pairs);
+            let e = (s + chunk).min(total_pairs);
+            if s >= e {
+                return;
+            }
+            let mut pos = s;
+            const STEP: usize = 32;
+            let mut gate_tmp = [0.0f32; INKLING2_MAX_BATCH * STEP];
+            let mut up_tmp = [0.0f32; INKLING2_MAX_BATCH * STEP];
+            while pos < e {
+                let g = pos / n_ff;
+                let r_start = pos % n_ff;
+                let r_end = ((g + 1) * n_ff).min(e) - g * n_ff;
+                let m = exp_cnt_s[g];
+                let w_exp = gu.expert(active_exps_s[g]);
+
+                let mut xf: [&[f32]; INKLING2_MAX_BATCH] = [&[]; INKLING2_MAX_BATCH];
+                let mut xq: [&QuantInput; INKLING2_MAX_BATCH] = [&all_q[0]; INKLING2_MAX_BATCH];
+                for i in 0..m {
+                    let t = exp_toks_s[g][i];
+                    xf[i] = &all_x[t * embed_dim..(t + 1) * embed_dim];
+                    xq[i] = &all_q[t];
+                }
+                let xfs = &xf[..m];
+                let xqs = &xq[..m];
+
+                let row_stride = w_exp.ty.row_bytes(w_exp.cols);
+                let mut r = r_start;
+                while r < r_end {
+                    let step = (r_end - r).min(STEP);
+                    let w_gate_slice = &w_exp.data[r * row_stride..(r + step) * row_stride];
+                    let w_up_slice =
+                        &w_exp.data[(n_ff + r) * row_stride..(n_ff + r + step) * row_stride];
+                    unsafe {
+                        matmul_batch_row_range_ptr(
+                            w_exp.ty,
+                            w_gate_slice,
+                            w_exp.cols,
+                            0,
+                            step,
+                            xfs,
+                            xqs,
+                            gate_tmp.as_mut_ptr(),
+                            step,
+                            caps,
+                        );
+                        matmul_batch_row_range_ptr(
+                            w_exp.ty,
+                            w_up_slice,
+                            w_exp.cols,
+                            0,
+                            step,
+                            xfs,
+                            xqs,
+                            up_tmp.as_mut_ptr(),
+                            step,
+                            caps,
+                        );
+                    }
+                    for i in 0..m {
+                        let slot = exp_slots_s[g][i];
+                        let dst = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                (hidden_addr as *mut f32).add(slot * n_ff + r),
+                                step,
+                            )
+                        };
+                        let gs = &gate_tmp[i * step..i * step + step];
+                        let us = &up_tmp[i * step..i * step + step];
+                        for j in 0..step {
+                            dst[j] = situ(gs[j], us[j], beta, lb);
+                        }
+                    }
+                    r += step;
+                }
+                pos = g * n_ff + r_end;
+            }
+        });
+
+        // Quantize all `b * k_used` hidden vectors for the down projection
         let down_ty = layer.ffn_down_exps.ty;
         let want_q8_0 = needs_q8_0(down_ty);
         let want_q8_k = needs_q8_k(down_ty);
-
-        for &exp_id in &active_experts[..n_active] {
-            let mut toks = [0usize; INKLING2_MAX_BATCH];
-            let mut weights = [0.0f32; INKLING2_MAX_BATCH];
-            let mut m = 0usize;
-            for t in 0..b {
-                for k in 0..k_used {
-                    if top_ids[t][k] == exp_id {
-                        toks[m] = t;
-                        weights[m] = top_ws[t][k];
-                        m += 1;
-                        break;
-                    }
-                }
-            }
-
-            let mut xf: [&[f32]; INKLING2_MAX_BATCH] = [&[]; INKLING2_MAX_BATCH];
-            let mut xq: [&QuantInput; INKLING2_MAX_BATCH] = [&state.quant_in[0][0]; INKLING2_MAX_BATCH];
-            for i in 0..m {
-                let t = toks[i];
-                xf[i] = &state.inputs[0][t * embed_dim..(t + 1) * embed_dim];
-                xq[i] = &state.quant_in[0][t];
-            }
-
-            // Batched gate_up for all m tokens routed to exp_id
-            let w_gu = layer.ffn_gate_up_exps.expert(exp_id);
-            let gu_rows = 2 * n_ff;
-            let gu_addr = state.exp_gate_up_buf.as_mut_ptr() as usize;
-            let xfs = &xf[..m];
-            let xqs = &xq[..m];
-            runner.run_parallel(&|wid, total| {
-                let chunk = (((gu_rows + total - 1) / total + 3) & !3).max(4);
-                let s = (wid * chunk).min(gu_rows);
-                let e = (s + chunk).min(gu_rows);
-                if s < e {
-                    unsafe {
-                        matmul_batch_row_range_ptr(
-                            w_gu.ty,
-                            w_gu.data,
-                            w_gu.cols,
-                            s,
-                            e,
-                            xfs,
-                            xqs,
-                            gu_addr as *mut f32,
-                            gu_rows,
-                            caps,
-                        );
-                    }
-                }
-            });
-
-            // SiTU activation + quantize hidden states for down projection
-            for i in 0..m {
-                let gu_row = &state.exp_gate_up_buf[i * gu_rows..(i + 1) * gu_rows];
-                let h_dst = &mut state.exp_hidden[i * n_ff..(i + 1) * n_ff];
-                for j in 0..n_ff {
-                    h_dst[j] = situ(gu_row[j], gu_row[n_ff + j], beta, lb);
-                }
+        let total_slots = b * k_used;
+        if want_q8_0 || want_q8_k {
+            for slot in 0..total_slots {
+                let h = &state.exp_hidden[slot * n_ff..(slot + 1) * n_ff];
                 if want_q8_0 {
-                    state.exp_quant_in[i].prepare_q8_0(h_dst);
+                    state.exp_quant_in[slot].prepare_q8_0(h);
                 }
                 if want_q8_k {
-                    state.exp_quant_in[i].prepare_q8_k(h_dst);
-                }
-            }
-
-            // Batched down projection for all m tokens
-            let mut hf: [&[f32]; INKLING2_MAX_BATCH] = [&[]; INKLING2_MAX_BATCH];
-            let mut hq: [&QuantInput; INKLING2_MAX_BATCH] = [&state.exp_quant_in[0]; INKLING2_MAX_BATCH];
-            for i in 0..m {
-                hf[i] = &state.exp_hidden[i * n_ff..(i + 1) * n_ff];
-                hq[i] = &state.exp_quant_in[i];
-            }
-            let w_dn = layer.ffn_down_exps.expert(exp_id);
-            let dn_addr = state.exp_down_buf.as_mut_ptr() as usize;
-            let hfs = &hf[..m];
-            let hqs = &hq[..m];
-            runner.run_parallel(&|wid, total| {
-                let chunk = (((embed_dim + total - 1) / total + 3) & !3).max(4);
-                let s = (wid * chunk).min(embed_dim);
-                let e = (s + chunk).min(embed_dim);
-                if s < e {
-                    unsafe {
-                        matmul_batch_row_range_ptr(
-                            w_dn.ty,
-                            w_dn.data,
-                            w_dn.cols,
-                            s,
-                            e,
-                            hfs,
-                            hqs,
-                            dn_addr as *mut f32,
-                            embed_dim,
-                            caps,
-                        );
-                    }
-                }
-            });
-
-            // Weighted accumulation into state.proj_out[tok]
-            for i in 0..m {
-                let t = toks[i];
-                let wt = weights[i];
-                let src = &state.exp_down_buf[i * embed_dim..(i + 1) * embed_dim];
-                let dst = &mut state.proj_out[t * embed_dim..(t + 1) * embed_dim];
-                for d in 0..embed_dim {
-                    dst[d] += wt * src[d];
+                    state.exp_quant_in[slot].prepare_q8_k(h);
                 }
             }
         }
+
+        // Barrier 2: Fused Down projection + weighted accumulation directly into `state.proj_out`!
+        let hidden_all = &state.exp_hidden[..total_slots * n_ff];
+        let exp_qs = &state.exp_quant_in[..total_slots];
+        let out_addr = state.proj_out.as_mut_ptr() as usize;
+        let dn = layer.ffn_down_exps;
+        let exp_wts_s = &exp_weights[..n_active];
+
+        runner.run_parallel(&|wid, total| {
+            let chunk = (((embed_dim + total - 1) / total + 3) & !3).max(4);
+            let s = (wid * chunk).min(embed_dim);
+            let e = (s + chunk).min(embed_dim);
+            if s >= e {
+                return;
+            }
+            for t in 0..b {
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (out_addr as *mut f32).add(t * embed_dim + s),
+                        e - s,
+                    )
+                };
+                dst.fill(0.0);
+            }
+            const STEP: usize = 32;
+            let mut dn_tmp = [0.0f32; INKLING2_MAX_BATCH * STEP];
+            for g in 0..n_active {
+                let m = exp_cnt_s[g];
+                let w_exp = dn.expert(active_exps_s[g]);
+                let mut hf: [&[f32]; INKLING2_MAX_BATCH] = [&[]; INKLING2_MAX_BATCH];
+                let mut hq: [&QuantInput; INKLING2_MAX_BATCH] = [&exp_qs[0]; INKLING2_MAX_BATCH];
+                for i in 0..m {
+                    let slot = exp_slots_s[g][i];
+                    hf[i] = &hidden_all[slot * n_ff..(slot + 1) * n_ff];
+                    hq[i] = &exp_qs[slot];
+                }
+                let hfs = &hf[..m];
+                let hqs = &hq[..m];
+
+                let row_stride = w_exp.ty.row_bytes(w_exp.cols);
+                let mut r = s;
+                while r < e {
+                    let step = (e - r).min(STEP);
+                    let w_dn_slice = &w_exp.data[r * row_stride..(r + step) * row_stride];
+                    unsafe {
+                        matmul_batch_row_range_ptr(
+                            w_exp.ty,
+                            w_dn_slice,
+                            w_exp.cols,
+                            0,
+                            step,
+                            hfs,
+                            hqs,
+                            dn_tmp.as_mut_ptr(),
+                            step,
+                            caps,
+                        );
+                    }
+                    for i in 0..m {
+                        let t = exp_toks_s[g][i];
+                        let wt = exp_wts_s[g][i];
+                        let dst = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(t * embed_dim + r),
+                                step,
+                            )
+                        };
+                        let src = &dn_tmp[i * step..i * step + step];
+                        for j in 0..step {
+                            dst[j] += wt * src[j];
+                        }
+                    }
+                    r += step;
+                }
+            }
+        });
     }
 
     fn run_output_head(
@@ -2365,19 +2493,45 @@ fn apply_control(
         rms_norm_unit_into(c_t, 1e-6, &mut cat[..embed_dim]);
         rms_norm_unit_into(m_t, 1e-6, &mut cat[embed_dim..2 * embed_dim]);
 
-        matvec_row_range(
-            w_down.ty,
-            w_down.data,
-            w_down.cols,
-            0,
-            rank,
-            &cat[..2 * embed_dim],
-            &dummy_q,
-            &mut gate[..rank],
-            caps,
-        );
-
         let workers = runner.worker_count().max(1);
+        if workers > 1 && rank >= 32 {
+            let cat_s = &cat[..2 * embed_dim];
+            let gate_addr = gate.as_mut_ptr() as usize;
+            runner.run_parallel(&|wid, total| {
+                let chunk = (((rank + total - 1) / total + 3) & !3).max(4);
+                let s = (wid * chunk).min(rank);
+                let e = (s + chunk).min(rank);
+                if s < e {
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut((gate_addr as *mut f32).add(s), e - s)
+                    };
+                    matvec_row_range(
+                        w_down.ty,
+                        w_down.data,
+                        w_down.cols,
+                        s,
+                        e,
+                        cat_s,
+                        &dummy_q,
+                        dst,
+                        caps,
+                    );
+                }
+            });
+        } else {
+            matvec_row_range(
+                w_down.ty,
+                w_down.data,
+                w_down.cols,
+                0,
+                rank,
+                &cat[..2 * embed_dim],
+                &dummy_q,
+                &mut gate[..rank],
+                caps,
+            );
+        }
+
         if workers > 1 && embed_dim >= 256 {
             let g_addr = gain.as_mut_ptr() as usize;
             let f_addr = forget.as_mut_ptr() as usize;

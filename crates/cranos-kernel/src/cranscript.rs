@@ -40,6 +40,7 @@ pub struct CustomTool {
 static mut RAM_FILES: Vec<(String, String)> = Vec::new();
 static mut CUSTOM_TOOLS: Vec<CustomTool> = Vec::new();
 static CUSTOM_TOOLS_REV: AtomicU64 = AtomicU64::new(0);
+static RAM_FILES_REV: AtomicU64 = AtomicU64::new(0);
 
 fn norm_ram_path(raw: &str) -> String {
     let t = raw.trim();
@@ -63,6 +64,7 @@ pub fn ram_write(path: &str, content: &str) -> Result<usize, &'static str> {
         let files = &mut *(&raw mut RAM_FILES);
         if let Some((_, body)) = files.iter_mut().find(|(p, _)| p == &norm) {
             *body = String::from(content);
+            RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
             return Ok(body.len());
         }
         if files.len() >= MAX_RAM_FILES {
@@ -70,6 +72,7 @@ pub fn ram_write(path: &str, content: &str) -> Result<usize, &'static str> {
         }
         files.push((norm, String::from(content)));
     }
+    RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
     Ok(content.len())
 }
 
@@ -86,6 +89,22 @@ pub fn ram_list() -> Vec<(String, usize)> {
         let files = &*(&raw const RAM_FILES);
         files.iter().map(|(p, c)| (p.clone(), c.len())).collect()
     }
+}
+
+/// Lists all `.cs` CranScript programs created by the LLM in `/ram` during this session.
+pub fn ram_scripts() -> Vec<String> {
+    unsafe {
+        let files = &*(&raw const RAM_FILES);
+        files
+            .iter()
+            .filter(|(p, _)| p.ends_with(".cs"))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+}
+
+pub fn ram_files_rev() -> u64 {
+    RAM_FILES_REV.load(Ordering::Acquire)
 }
 
 pub fn register_custom_tool(name: &str, description: &str, script: &str) -> Result<(), &'static str> {
@@ -177,6 +196,10 @@ enum Tok {
     Minus,
     Star,
     Slash,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
     Percent,
     Amp,
     Pipe,
@@ -328,6 +351,10 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             (b'>', Some(b'>')) => (Tok::Shr, 2),
             (b'&', Some(b'&')) => (Tok::AndAnd, 2),
             (b'|', Some(b'|')) => (Tok::OrOr, 2),
+            (b'+', Some(b'=')) => (Tok::PlusEq, 2),
+            (b'-', Some(b'=')) => (Tok::MinusEq, 2),
+            (b'*', Some(b'=')) => (Tok::StarEq, 2),
+            (b'/', Some(b'=')) => (Tok::SlashEq, 2),
             (b'(', _) => (Tok::LParen, 1),
             (b')', _) => (Tok::RParen, 1),
             (b'{', _) => (Tok::LBrace, 1),
@@ -561,7 +588,21 @@ impl Parser {
                 Ok(Stmt::Continue)
             }
             Tok::Ident(name) => {
-                // Check assignment `x = expr` or `x[i] = expr`
+                // Check assignment `x = expr`, compound `x +=/-=/*=//= expr`, or `x[i] = expr`
+                let compound_op = match self.toks.get(self.pos + 1) {
+                    Some(Tok::PlusEq) => Some(BinOp::Add),
+                    Some(Tok::MinusEq) => Some(BinOp::Sub),
+                    Some(Tok::StarEq) => Some(BinOp::Mul),
+                    Some(Tok::SlashEq) => Some(BinOp::Div),
+                    _ => None,
+                };
+                if let Some(op) = compound_op {
+                    self.pos += 2;
+                    let rhs = self.parse_expr()?;
+                    self.eat(&Tok::Semi);
+                    let lhs = Expr::Var(name.clone());
+                    return Ok(Stmt::Assign(name, Expr::Binary(op, Box::new(lhs), Box::new(rhs))));
+                }
                 if self.toks.get(self.pos + 1) == Some(&Tok::Eq) {
                     self.pos += 2;
                     let e = self.parse_expr()?;
@@ -572,10 +613,30 @@ impl Parser {
                     let save = self.pos;
                     self.pos += 2;
                     let idx_e = self.parse_expr()?;
-                    if self.eat(&Tok::RBracket) && self.eat(&Tok::Eq) {
-                        let val_e = self.parse_expr()?;
-                        self.eat(&Tok::Semi);
-                        return Ok(Stmt::IndexAssign(name, idx_e, val_e));
+                    if self.eat(&Tok::RBracket) {
+                        if self.eat(&Tok::Eq) {
+                            let val_e = self.parse_expr()?;
+                            self.eat(&Tok::Semi);
+                            return Ok(Stmt::IndexAssign(name, idx_e, val_e));
+                        }
+                        let idx_op = match self.peek() {
+                            Tok::PlusEq => Some(BinOp::Add),
+                            Tok::MinusEq => Some(BinOp::Sub),
+                            Tok::StarEq => Some(BinOp::Mul),
+                            Tok::SlashEq => Some(BinOp::Div),
+                            _ => None,
+                        };
+                        if let Some(op) = idx_op {
+                            self.next();
+                            let rhs = self.parse_expr()?;
+                            self.eat(&Tok::Semi);
+                            let cur = Expr::Index(Box::new(Expr::Var(name.clone())), Box::new(idx_e.clone()));
+                            return Ok(Stmt::IndexAssign(
+                                name,
+                                idx_e,
+                                Expr::Binary(op, Box::new(cur), Box::new(rhs)),
+                            ));
+                        }
                     }
                     self.pos = save;
                 }
@@ -1095,6 +1156,10 @@ impl Vm {
 
     fn eval_binary(&self, op: BinOp, l: Val, r: Val) -> Result<Val, String> {
         match (op, l, r) {
+            (BinOp::Add, Val::List(mut a), Val::List(b)) => {
+                a.extend(b);
+                Ok(Val::List(a))
+            }
             (BinOp::Add, Val::Str(a), b) => Ok(Val::Str(format!("{}{}", a, b.to_display()))),
             (BinOp::Add, a, Val::Str(b)) => Ok(Val::Str(format!("{}{}", a.to_display(), b))),
             (BinOp::Add, Val::Int(a), Val::Int(b)) => Ok(Val::Int(a.wrapping_add(b))),
@@ -1225,6 +1290,28 @@ impl Vm {
                 Some(Val::Str(s)) => Ok(Val::Int(s.len() as i64)),
                 _ => Ok(Val::Int(0)),
             },
+            "push" => {
+                let mut list = match args.first() {
+                    Some(Val::List(v)) => v.clone(),
+                    _ => return Err(String::from("push(list, val) expects list")),
+                };
+                let val = args.get(1).cloned().unwrap_or(Val::Null);
+                list.push(val);
+                Ok(Val::List(list))
+            }
+            "pop" => {
+                let mut list = match args.first() {
+                    Some(Val::List(v)) => v.clone(),
+                    _ => return Err(String::from("pop(list) expects list")),
+                };
+                list.pop();
+                Ok(Val::List(list))
+            }
+            "zeros" | "list_fill" => {
+                let n = args.first().ok_or("zeros(n[, val])")?.as_i64()?.clamp(0, 4096) as usize;
+                let fill = args.get(1).cloned().unwrap_or(Val::Int(0));
+                Ok(Val::List(vec![fill; n]))
+            }
             "sqrt" => Ok(Val::Float(libm::sqrt(args.first().ok_or("sqrt(x)")?.as_f64()?))),
             "abs" => match args.first() {
                 Some(Val::Int(v)) => Ok(Val::Int(v.abs())),
@@ -1603,7 +1690,10 @@ impl Vm {
             "mouse_x" => Ok(Val::Int(fb::live_cursor_pos().0 as i64)),
             "mouse_y" => Ok(Val::Int(fb::live_cursor_pos().1 as i64)),
             "mouse_btn" => Ok(Val::Int(input::live_mouse_buttons() as i64)),
-            _ => Err(format!("unknown function '{}'", name)),
+            _ => Err(format!(
+                "unknown function '{}' (canvas: fb_begin,fb_present,clear,rect,grad_v,line,circle,fill_circle,tri,fill_tri,raycast,text,rgb,width,height; audio: audio_ready,audio_beep,audio_sfx,audio_chord,audio_drum,audio_play; io: key_poll,wait_key,mouse_x,mouse_y,mouse_btn,sleep_ms,now_ms; hw: temp_cpu,temp_gpu,cpu_mhz,fan_cpu,fan_gpu,gpu_bar0,mmio_read32,pci_read32,rdmsr,exec_x86)",
+                name
+            )),
         }
     }
 }
@@ -1623,7 +1713,7 @@ pub struct ScriptRunError {
     pub interactive_canvas: bool,
 }
 
-/// Runs a CranScript program with an optional `arg` variable pre-bound in global scope.
+/// Runs a CranScript program with `arg`, `PI`, and `TAU` pre-bound in global scope.
 /// Always reports canvas dirty flags on both Ok and Err so the UI repaints cleanly.
 pub fn run_script(code: &str, arg_str: Option<&str>) -> Result<ScriptRunResult, ScriptRunError> {
     let toks = lex(code).map_err(|message| ScriptRunError {
@@ -1642,6 +1732,9 @@ pub fn run_script(code: &str, arg_str: Option<&str>) -> Result<ScriptRunResult, 
         String::from("arg"),
         Val::Str(String::from(arg_str.unwrap_or(""))),
     );
+    vm.set_local(String::from("PI"), Val::Float(core::f64::consts::PI));
+    vm.set_local(String::from("pi"), Val::Float(core::f64::consts::PI));
+    vm.set_local(String::from("TAU"), Val::Float(core::f64::consts::TAU));
     fb::canvas_begin_script();
     let t0 = cpu::now_nanos();
     let flow_res = vm.exec_block(&stmts, false);
@@ -1666,729 +1759,3 @@ pub fn run_script(code: &str, arg_str: Option<&str>) -> Result<ScriptRunResult, 
         interactive_canvas,
     })
 }
-
-/// Verifies a CranScript source string lexes and parses cleanly (used by boot self-tests).
-pub fn syntax_check(code: &str) -> Result<usize, String> {
-    let toks = lex(code)?;
-    let mut parser = Parser { toks, pos: 0 };
-    let stmts = parser.parse_program()?;
-    Ok(stmts.len())
-}
-
-pub const DEMO_SCOPE_PATH: &str = "/ram/demos/hardware_scope.cs";
-pub const DEMO_PONG_PATH: &str = "/ram/demos/pong.cs";
-pub const DEMO_SYNTH_PATH: &str = "/ram/demos/synth.cs";
-pub const DEMO_MAZE3D_PATH: &str = "/ram/demos/maze3d.cs";
-pub const DEMO_BEATS_PATH: &str = "/ram/demos/beats.cs";
-
-/// Installs the pre-built interactive bare-metal demo apps into `/ram/demos/`.
-pub fn install_builtin_demos() -> usize {
-    let demos: [(&str, &str); 5] = [
-        (DEMO_SCOPE_PATH, DEMO_SCOPE_SRC),
-        (DEMO_PONG_PATH, DEMO_PONG_SRC),
-        (DEMO_SYNTH_PATH, DEMO_SYNTH_SRC),
-        (DEMO_MAZE3D_PATH, DEMO_MAZE3D_SRC),
-        (DEMO_BEATS_PATH, DEMO_BEATS_SRC),
-    ];
-    let mut ok = 0usize;
-    for (path, src) in demos {
-        if syntax_check(src).is_ok() && ram_write(path, src).is_ok() {
-            ok += 1;
-        }
-    }
-    ok
-}
-
-const DEMO_SCOPE_SRC: &str = r#"// CranOS v0.5 Live Hardware Oscilloscope & GPU BAR0 Monitor
-let w = fb_width();
-let h = fb_height();
-let bar0 = gpu_bar0();
-let boot0 = 0;
-if bar0 > 0 { boot0 = mmio_read32(bar0); }
-let hda_ok = audio_ready();
-let cpu_h = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-let gpu_h = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-let n = len(cpu_h);
-let head = 0;
-let last_sample = 0;
-let phase = 0;
-let running = true;
-fb_begin();
-if hda_ok { audio_sfx(523, 90, "triangle"); }
-while running {
-    let k = key_poll();
-    if k == "ESC" || k == "q" || k == "Q" { running = false; break; }
-    if k == "1" { audio_sfx(440, 140, "sine"); }
-    if k == "2" { audio_sfx(554, 140, "triangle"); }
-    if k == "3" { audio_sfx(659, 180, "square"); }
-
-    let now = now_ms();
-    let ct = temp_cpu();
-    let gt = temp_gpu();
-    if bar0 > 0 && gt == 0 && ((boot0 >> 20) & 0x1FF) >= 0x100 {
-        let th = mmio_read32(bar0 + 0x20400);
-        gt = th & 0xFF;
-    }
-    if now - last_sample >= 200 {
-        last_sample = now;
-        cpu_h[head] = ct;
-        gpu_h[head] = gt;
-        head = (head + 1) % n;
-    }
-
-    fb_grad_v(0, 0, w, h, 0x070D19, 0x0F172A);
-    fb_rect(0, 0, w, 58, 0x0B1324);
-    fb_rect(0, 56, w, 2, 0x38BDF8);
-    fb_text(24, 18, "CRANOS V0.5 | LIVE RING-0 HARDWARE OSCILLOSCOPE", 0x38BDF8, 3);
-    fb_text(w - 430, 22, "1/2/3: HDA TONE | ESC: EXIT", 0x94A3B8, 2);
-
-    // Top telemetry cards
-    let cw = (w - 96) / 3;
-    fb_rect(24, 80, cw, 110, 0x111C33);
-    fb_rect(24, 80, cw, 4, 0xF59E0B);
-    fb_text(40, 96, "CPU SENSOR + CLOCK", 0x94A3B8, 2);
-    fb_text(40, 126, str(ct) + " C  |  " + str(cpu_mhz()) + " MHZ", 0xF8FAFC, 3);
-    fb_text(40, 162, "CPU FAN: " + str(fan_cpu()) + "%", 0xF59E0B, 2);
-
-    let x2 = 48 + cw;
-    fb_rect(x2, 80, cw, 110, 0x111C33);
-    fb_rect(x2, 80, cw, 4, 0x22C55E);
-    fb_text(x2 + 16, 96, "GPU BAR0 MMIO", 0x94A3B8, 2);
-    fb_text(x2 + 16, 126, str(gt) + " C  |  PMC " + hex(boot0), 0xF8FAFC, 2);
-    fb_text(x2 + 16, 162, "BAR0: " + hex(bar0) + "  FAN: " + str(fan_gpu()) + "%", 0x22C55E, 2);
-
-    let x3 = 72 + cw * 2;
-    fb_rect(x3, 80, cw, 110, 0x111C33);
-    fb_rect(x3, 80, cw, 4, 0xA78BFA);
-    fb_text(x3 + 16, 96, "BARE-METAL AUDIO + INPUT", 0x94A3B8, 2);
-    let audio_lbl = "HDA: OFFLINE";
-    if hda_ok { audio_lbl = "HDA: 48KHZ DMA READY"; }
-    fb_text(x3 + 16, 126, audio_lbl, 0xF8FAFC, 2);
-    fb_text(x3 + 16, 162, "MOUSE: " + str(mouse_x()) + "," + str(mouse_y()) + "  UP: " + str(now / 1000) + "S", 0xA78BFA, 2);
-
-    // Thermal Oscilloscope Panel
-    let gx = 24;
-    let gy = 214;
-    let gw = w - 48;
-    let gh = (h - 270) / 2;
-    fb_rect(gx, gy, gw, gh, 0x0A1120);
-    for row in 0..5 {
-        let ly = gy + (gh * row) / 4;
-        fb_line(gx, ly, gx + gw, ly, 0x1E293B);
-    }
-    fb_text(gx + 14, gy + 12, "LIVE THERMAL TRACE (AMBER=CPU, GREEN=GPU)  [20C..105C]", 0xCBD5E1, 2);
-    let step_x = (gw - 40) / (n - 1);
-    for i in 1..n {
-        let i0 = (head + i - 1) % n;
-        let i1 = (head + i) % n;
-        let px0 = gx + 20 + (i - 1) * step_x;
-        let px1 = gx + 20 + i * step_x;
-        let cy0 = gy + gh - 20 - (clamp(cpu_h[i0] - 20, 0, 85) * (gh - 60)) / 85;
-        let cy1 = gy + gh - 20 - (clamp(cpu_h[i1] - 20, 0, 85) * (gh - 60)) / 85;
-        fb_line(px0, cy0, px1, cy1, 0xF59E0B);
-        fb_line(px0, cy0 + 1, px1, cy1 + 1, 0xF59E0B);
-        let gy0 = gy + gh - 20 - (clamp(gpu_h[i0] - 20, 0, 85) * (gh - 60)) / 85;
-        let gy1 = gy + gh - 20 - (clamp(gpu_h[i1] - 20, 0, 85) * (gh - 60)) / 85;
-        fb_line(px0, gy0, px1, gy1, 0x22C55E);
-    }
-
-    // Live Animated Harmonic Wave Panel (reacts to mouse position!)
-    let wy = gy + gh + 20;
-    let wh = h - wy - 24;
-    fb_rect(gx, wy, gw, wh, 0x0A1120);
-    fb_text(gx + 14, wy + 12, "LIVE 60 FPS RING-0 HARMONIC WAVE (MOVE MOUSE TO MODULATE)", 0x38BDF8, 2);
-    let mid_y = wy + wh / 2 + 10;
-    let mx_mod = 1.0 + (float(mouse_x()) / float(max(w, 1))) * 3.0;
-    let amp = float(wh / 3) * (0.35 + (float(mouse_y()) / float(max(h, 1))) * 0.65);
-    let segs = 96;
-    let dx = (gw - 40) / segs;
-    let prev_x = gx + 20;
-    let prev_y = mid_y;
-    for s in 0..segs {
-        let sx = gx + 20 + s * dx;
-        let ang = float(s) * 0.14 * mx_mod + float(phase) * 0.16;
-        let sy = mid_y + int(sin(ang) * amp * 0.72 + cos(ang * 2.0) * amp * 0.28);
-        if s > 0 {
-            let col = fb_rgb(40 + (s * 2) % 200, 180, 248);
-            fb_line(prev_x, prev_y, sx, sy, col);
-            fb_line(prev_x, prev_y + 1, sx, sy + 1, col);
-        }
-        prev_x = sx;
-        prev_y = sy;
-    }
-
-    // Mouse crosshair
-    let mx = mouse_x();
-    let my = mouse_y();
-    fb_circle(mx, my, 10, 0x38BDF8);
-    fb_line(mx - 16, my, mx + 16, my, 0xF8FAFC);
-    fb_line(mx, my - 16, mx, my + 16, 0xF8FAFC);
-
-    fb_present();
-    if arg == "selftest" { break; }
-    phase = phase + 1;
-    sleep_ms(16);
-}
-return "scope exited cleanly";
-"#;
-
-const DEMO_PONG_SRC: &str = r#"// CranOS v0.5 Tear-Free 60 FPS Ring-0 Pong with Intel HDA Sound Effects
-let w = fb_width();
-let h = fb_height();
-let pad_w = 18;
-let pad_h = h / 6;
-let py = (h - pad_h) / 2;
-let ay = (h - pad_h) / 2;
-let bx = w / 2;
-let by = h / 2;
-let vx = 11;
-let vy = 7;
-let p_score = 0;
-let ai_score = 0;
-let last_my = mouse_y();
-let running = true;
-fb_begin();
-if audio_ready() { audio_sfx(440, 80, "square"); }
-while running {
-    let k = key_poll();
-    if k == "ESC" || k == "q" || k == "Q" { running = false; break; }
-    if k == "UP" || k == "w" || k == "W" { py = py - 38; }
-    if k == "DOWN" || k == "s" || k == "S" { py = py + 38; }
-    let my = mouse_y();
-    if my != last_my {
-        py = my - pad_h / 2;
-        last_my = my;
-    }
-    py = clamp(py, 72, h - pad_h - 16);
-
-    // AI tracks ball smoothly
-    let target_ai = by - pad_h / 2;
-    if ay + 8 < target_ai { ay = ay + 9; }
-    else if ay - 8 > target_ai { ay = ay - 9; }
-    ay = clamp(ay, 72, h - pad_h - 16);
-
-    // Move ball
-    bx = bx + vx;
-    by = by + vy;
-    if by <= 74 {
-        by = 74;
-        vy = abs(vy);
-        audio_sfx(320, 35, "triangle");
-    }
-    if by >= h - 22 {
-        by = h - 22;
-        vy = -abs(vy);
-        audio_sfx(320, 35, "triangle");
-    }
-
-    // Left (player) paddle bounce
-    if bx <= 64 + pad_w && bx >= 48 && by >= py - 12 && by <= py + pad_h + 12 {
-        bx = 64 + pad_w + 2;
-        vx = abs(vx) + 1;
-        if vx > 22 { vx = 22; }
-        vy = clamp((by - (py + pad_h / 2)) / 8, -14, 14);
-        audio_sfx(587, 45, "square");
-    }
-    // Right (AI) paddle bounce
-    if bx >= w - 64 - pad_w && bx <= w - 48 && by >= ay - 12 && by <= ay + pad_h + 12 {
-        bx = w - 64 - pad_w - 2;
-        vx = -(abs(vx) + 1);
-        if vx < -22 { vx = -22; }
-        vy = clamp((by - (ay + pad_h / 2)) / 8, -14, 14);
-        audio_sfx(440, 45, "square");
-    }
-
-    // Score reset
-    if bx < 10 {
-        ai_score = ai_score + 1;
-        bx = w / 2; by = h / 2; vx = 10; vy = (rand(11) - 5);
-        if vy == 0 { vy = 5; }
-        audio_sfx(220, 180, "saw");
-    }
-    if bx > w - 10 {
-        p_score = p_score + 1;
-        bx = w / 2; by = h / 2; vx = -10; vy = (rand(11) - 5);
-        if vy == 0 { vy = -5; }
-        audio_sfx(880, 160, "triangle");
-    }
-
-    // Render frame into RAM backbuffer
-    fb_clear(0x070D19);
-    fb_rect(0, 0, w, 58, 0x0F172A);
-    fb_rect(0, 56, w, 2, 0x22C55E);
-    fb_text(24, 18, "RING-0 PONG  |  YOU " + str(p_score) + " - " + str(ai_score) + " CPU", 0xF8FAFC, 3);
-    fb_text(w - 490, 22, "MOUSE / W,S / ARROWS | ESC: EXIT", 0x94A3B8, 2);
-
-    // Center dashed court line
-    let dy = 74;
-    while dy < h - 20 {
-        fb_rect(w / 2 - 2, dy, 4, 18, 0x1E293B);
-        dy = dy + 34;
-    }
-
-    // Paddles & glowing ball
-    fb_rect(48, py, pad_w, pad_h, 0x38BDF8);
-    fb_rect(w - 48 - pad_w, ay, pad_w, pad_h, 0xF43F5E);
-    fb_fill_circle(bx, by, 14, 0x1E3A5F);
-    fb_fill_circle(bx, by, 10, 0xFDE047);
-
-    fb_present();
-    if arg == "selftest" { break; }
-    sleep_ms(14);
-}
-return "pong score " + str(p_score) + "-" + str(ai_score);
-"#;
-
-const DEMO_SYNTH_SRC: &str = r#"// CranOS v0.6 Clickable Polyphonic HDA Piano & Chord Synthesizer
-let w = fb_width();
-let h = fb_height();
-let wave = "sine";
-let chord_mode = false;
-let active_idx = -1;
-let active_freq = 440;
-let active_label = "A4";
-let active_until = 0;
-let phase = 0;
-let prev_btn = 1;
-let notes_hz = [262, 294, 330, 349, 392, 440, 494, 523];
-let notes_single = ["C4", "D4", "E4", "F4", "G4", "A4", "B4", "C5"];
-let notes_chord = ["C4+E4+G4", "D4+F4+A4", "E4+G4+B4", "F4+A4+C5", "G4+B4+D5", "A4+C5+E5", "B4+D5+F5", "C5+E5+G5"];
-let notes_lbl = ["C4 (A)", "D4 (S)", "E4 (D)", "F4 (F)", "G4 (G)", "A4 (H)", "B4 (J)", "C5 (K)"];
-let running = true;
-fb_begin();
-fb_cursor(true);
-while running {
-    let k = key_poll();
-    let now = now_ms();
-    let mx = mouse_x();
-    let my = mouse_y();
-    let btn = mouse_btn() & 1;
-    let clicked = (btn == 1) && (prev_btn == 0);
-    prev_btn = btn;
-
-    if k == "ESC" || k == "q" || k == "Q" { running = false; break; }
-    if k == "1" { wave = "sine"; }
-    if k == "2" { wave = "square"; }
-    if k == "3" { wave = "triangle"; }
-    if k == "4" { wave = "saw"; }
-    if k == "c" || k == "C" { chord_mode = !chord_mode; }
-    if k == "SPACE" {
-        audio_play(wave + ": K+C4+E4+G4:180 H+G4:120 S+F4+A4+C5:180 H+A4:120 K+G4+B4+D5:180 S+C5+E5+G5:320");
-    }
-
-    let ox = 36;
-    let oy = 128;
-    let ow = w - 72;
-    let oh = h / 2 - 134;
-    let ky = oy + oh + 32;
-    let kh = h - ky - 36;
-    let kw = (ow - 7 * 14) / 8;
-
-    // Clickable control bar (y=72..112)
-    if clicked && my >= 72 && my <= 112 {
-        if mx >= 36 && mx < 166 { wave = "sine"; }
-        else if mx >= 176 && mx < 306 { wave = "square"; }
-        else if mx >= 316 && mx < 446 { wave = "triangle"; }
-        else if mx >= 456 && mx < 586 { wave = "saw"; }
-        else if mx >= 606 && mx < 796 { chord_mode = !chord_mode; }
-        else if mx >= 810 && mx < 1030 {
-            audio_play(wave + ": K+C4+E4+G4:180 H+G4:120 S+F4+A4+C5:180 H+A4:120 K+G4+B4+D5:180 S+C5+E5+G5:320");
-        }
-    }
-
-    let idx = -1;
-    if k == "a" || k == "A" { idx = 0; }
-    if k == "s" || k == "S" { idx = 1; }
-    if k == "d" || k == "D" { idx = 2; }
-    if k == "f" || k == "F" { idx = 3; }
-    if k == "g" || k == "G" { idx = 4; }
-    if k == "h" || k == "H" { idx = 5; }
-    if k == "j" || k == "J" { idx = 6; }
-    if k == "k" || k == "K" { idx = 7; }
-    if clicked && my >= ky && my <= ky + kh {
-        for i in 0..8 {
-            let kx = ox + i * (kw + 14);
-            if mx >= kx && mx <= kx + kw { idx = i; }
-        }
-    }
-    if idx >= 0 {
-        active_idx = idx;
-        active_freq = notes_hz[idx];
-        active_until = now + 360;
-        if chord_mode {
-            active_label = notes_chord[idx];
-            audio_chord(notes_chord[idx], 320, wave);
-        } else {
-            active_label = notes_single[idx];
-            audio_sfx(active_freq, 260, wave);
-        }
-    }
-
-    fb_grad_v(0, 0, w, h, 0x090D1C, 0x16122B);
-    fb_rect(0, 0, w, 58, 0x0F172A);
-    fb_rect(0, 56, w, 2, 0xA78BFA);
-    fb_text(24, 18, "HDA POLY SYNTH | " + wave + " | " + active_label, 0xF8FAFC, 3);
-    fb_text(w - 650, 22, "CLICK OR A..K | C: CHORDS | SPACE: SONG | ESC: EXIT", 0x94A3B8, 2);
-
-    // Control buttons row
-    let waves = ["sine", "square", "triangle", "saw"];
-    let wlbls = ["1 SINE", "2 SQUARE", "3 TRI", "4 SAW"];
-    for wi in 0..4 {
-        let bx = 36 + wi * 140;
-        let bg = 0x1E293B;
-        if wave == waves[wi] { bg = 0x7C3AED; }
-        fb_rect(bx, 72, 130, 40, bg);
-        fb_text(bx + 14, 85, wlbls[wi], 0xF8FAFC, 2);
-    }
-    let cbg = 0x1E293B;
-    let clbl = "MODE: SINGLE";
-    if chord_mode { cbg = 0x0E7490; clbl = "MODE: CHORDS"; }
-    fb_rect(606, 72, 190, 40, cbg);
-    fb_text(622, 85, clbl, 0xF8FAFC, 2);
-    fb_rect(810, 72, 220, 40, 0x15803D);
-    fb_text(826, 85, "PLAY DEMO SONG", 0xF8FAFC, 2);
-
-    // Live Oscilloscope Waveform Display
-    fb_rect(ox, oy, ow, oh, 0x0A1020);
-    let mid = oy + oh / 2;
-    fb_line(ox, mid, ox + ow, mid, 0x1E293B);
-    let energy = 0.22;
-    if now < active_until { energy = 0.85; }
-    let segs = 120;
-    let step = (ow - 32) / segs;
-    let px = ox + 16;
-    let py = mid;
-    let freq_scale = float(active_freq) / 260.0;
-    for i in 0..segs {
-        let sx = ox + 16 + i * step;
-        let t = float(i) * 0.09 * freq_scale + float(phase) * 0.25;
-        let s = sin(t);
-        if chord_mode { s = (s + sin(t * 1.25) * 0.65 + sin(t * 1.5) * 0.55) * 0.55; }
-        if wave == "square" {
-            if s >= 0.0 { s = 0.85; } else { s = -0.85; }
-        }
-        let sy = mid + int(s * float(oh / 2 - 24) * energy);
-        if i > 0 {
-            let col = 0x38BDF8;
-            if now < active_until { col = 0xC084FC; }
-            fb_line(px, py, sx, sy, col);
-            fb_line(px, py + 1, sx, sy + 1, col);
-        }
-        px = sx;
-        py = sy;
-    }
-
-    // 8 Clickable Interactive Piano Keys
-    for i in 0..8 {
-        let kx = ox + i * (kw + 14);
-        let is_lit = (i == active_idx) && (now < active_until);
-        let is_hov = (mx >= kx) && (mx <= kx + kw) && (my >= ky) && (my <= ky + kh);
-        let bg = 0x1E293B;
-        let fg = 0xE2E8F0;
-        if is_hov { bg = 0x334155; }
-        if is_lit { bg = 0x7C3AED; fg = 0xFFFFFF; }
-        fb_rect(kx, ky, kw, kh, bg);
-        fb_rect(kx, ky, kw, 6, 0xA78BFA);
-        fb_text(kx + 18, ky + kh - 56, notes_lbl[i], fg, 2);
-        let sub = str(notes_hz[i]) + " HZ";
-        if chord_mode { sub = notes_chord[i]; }
-        fb_text(kx + 18, ky + 24, sub, 0x94A3B8, 2);
-    }
-
-    fb_present();
-    if arg == "selftest" { break; }
-    phase = phase + 1;
-    sleep_ms(16);
-}
-return "synth exited";
-"#;
-
-const DEMO_MAZE3D_SRC: &str = r#"// CranOS v0.6 Bare-Metal 60 FPS 3D Raycaster Dungeon (Zero Linux!)
-let w = fb_width();
-let h = fb_height();
-let mw = 16;
-let mh = 16;
-let map =
-    "1111111111111111" +
-    "1..2.....3.....1" +
-    "1..2.222.3.55..1" +
-    "1....2.....5...1" +
-    "1.1112.111.5.221" +
-    "1......1.....2.1" +
-    "1.33.111.222...1" +
-    "1.3........2.3.1" +
-    "1.3..5555..2.3.1" +
-    "1....5..5....3.1" +
-    "1.2225..5.1113.1" +
-    "1.........1....1" +
-    "1.11.3333.1.22.1" +
-    "1.1..3......24.1" +
-    "1....3....1..4.1" +
-    "1111111111111111";
-
-let px = 1.5;
-let py = 1.5;
-let ang = 0.0;
-let last_mx = mouse_x();
-let steps_taken = 0;
-let won = false;
-let running = true;
-fb_begin();
-fb_cursor(false);
-audio_chord("C4+E4+G4", 180, "triangle");
-while running {
-    let k = key_poll();
-    if k == "ESC" || k == "q" || k == "Q" { running = false; break; }
-
-    let mx = mouse_x();
-    if mx != last_mx {
-        ang = ang + float(mx - last_mx) * 0.0045;
-        last_mx = mx;
-    }
-    if k == "LEFT" || k == "a" || k == "A" { ang = ang - 0.14; }
-    if k == "RIGHT" || k == "d" || k == "D" { ang = ang + 0.14; }
-
-    let move_d = 0.0;
-    if k == "UP" || k == "w" || k == "W" { move_d = 0.24; }
-    if k == "DOWN" || k == "s" || k == "S" { move_d = -0.20; }
-    if move_d != 0.0 {
-        let nx = px + cos(ang) * move_d;
-        let ny = py + sin(ang) * move_d;
-        let cx = clamp(int(nx), 0, 15);
-        let cy = clamp(int(ny), 0, 15);
-        let cell_x = map[clamp(int(py), 0, 15) * 16 + cx];
-        let cell_y = map[cy * 16 + clamp(int(px), 0, 15)];
-        let bumped = false;
-        if cell_x == 46 { px = nx; } else { bumped = true; }
-        if cell_y == 46 { py = ny; } else { bumped = true; }
-        if cell_x == 52 || cell_y == 52 {
-            won = true;
-            audio_play("triangle: C4+E4+G4:140 E4+G4+B4:140 G4+B4+D5:160 C5+E5+G5:360");
-            px = 1.5; py = 1.5; ang = 0.0;
-        } else if bumped {
-            audio_drum("kick");
-        } else {
-            steps_taken = steps_taken + 1;
-            if (steps_taken % 3) == 0 { audio_drum("hihat"); }
-        }
-    }
-
-    // Native compiled Ring-0 DDA 3D Raycaster!
-    fb_raycast(px, py, ang, map, mw, mh, 0, 58, w, h - 58);
-
-    // Top HUD bar
-    fb_rect(0, 0, w, 58, 0x0B1324);
-    fb_rect(0, 56, w, 2, 0x22D3EE);
-    let title = "CRANOS 3D RAYCASTER | FIND THE GREEN PORTAL";
-    if won { title = "CRANOS 3D RAYCASTER | PORTAL REACHED! EXPLORE AGAIN"; }
-    fb_text(24, 18, title, 0xF8FAFC, 3);
-    fb_text(w - 570, 22, "W/A/S/D + ARROWS + MOUSE LOOK | ESC: EXIT", 0x94A3B8, 2);
-
-    // Center glowing reticle
-    let rx = w / 2;
-    let ry = 58 + (h - 58) / 2;
-    fb_line(rx - 10, ry, rx + 10, ry, 0x38BDF8);
-    fb_line(rx, ry - 10, rx, ry + 10, 0x38BDF8);
-
-    // 2D Radar Minimap (top-right corner)
-    let tile = 11;
-    let mm_x = w - mw * tile - 24;
-    let mm_y = 76;
-    fb_rect(mm_x - 6, mm_y - 6, mw * tile + 12, mh * tile + 12, 0x0A1120);
-    for my_i in 0..mh {
-        for mx_i in 0..mw {
-            let c = map[my_i * mw + mx_i];
-            if c != 46 {
-                let mc = 0x3B82F6;
-                if c == 50 { mc = 0x22D3EE; }
-                else if c == 51 { mc = 0xF59E0B; }
-                else if c == 52 { mc = 0x22C55E; }
-                else if c == 53 { mc = 0xF43F5E; }
-                fb_rect(mm_x + mx_i * tile, mm_y + my_i * tile, tile - 1, tile - 1, mc);
-            }
-        }
-    }
-    let dot_x = mm_x + int(px * float(tile));
-    let dot_y = mm_y + int(py * float(tile));
-    fb_fill_circle(dot_x, dot_y, 4, 0xFDE047);
-    fb_line(dot_x, dot_y, dot_x + int(cos(ang) * 14.0), dot_y + int(sin(ang) * 14.0), 0xFDE047);
-
-    fb_present();
-    if arg == "selftest" { break; }
-    sleep_ms(14);
-}
-return "maze3d exited";
-"#;
-
-const DEMO_BEATS_SRC: &str = r#"// CranOS v0.6 Clickable 16-Step Polyphonic Drum Machine & Bass Sequencer
-let w = fb_width();
-let h = fb_height();
-let k_row = [1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,1,0];
-let s_row = [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0];
-let h_row = [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,1];
-let p_row = [0,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,1];
-let b_row = [1,0,0,1, 0,0,1,0, 1,0,0,1, 0,1,0,0];
-let bass_notes = ["C3","C3","Eb3","C3", "F3","F3","Eb3","F3", "G3","G3","F3","G3", "Bb3","G3","F3","Eb3"];
-let track_names = ["KICK", "SNARE", "HIHAT", "CLAP", "BASS"];
-let track_cols  = [0xF43F5E, 0xF59E0B, 0x38BDF8, 0xA78BFA, 0x22C55E];
-
-let playing = true;
-let bpm = 124;
-let cur_step = 0;
-let last_tick = now_ms();
-let prev_btn = 1;
-let running = true;
-fb_begin();
-fb_cursor(true);
-while running {
-    let k = key_poll();
-    let now = now_ms();
-    let mx = mouse_x();
-    let my = mouse_y();
-    let btn = mouse_btn() & 1;
-    let clicked = (btn == 1) && (prev_btn == 0);
-    prev_btn = btn;
-
-    if k == "ESC" || k == "q" || k == "Q" { running = false; break; }
-    if k == "SPACE" { playing = !playing; }
-    if k == "+" || k == "=" { bpm = clamp(bpm + 6, 70, 180); }
-    if k == "-" || k == "_" { bpm = clamp(bpm - 6, 70, 180); }
-    if k == "c" || k == "C" {
-        for i in 0..16 { k_row[i]=0; s_row[i]=0; h_row[i]=0; p_row[i]=0; b_row[i]=0; }
-    }
-
-    // Top control bar clicks (y=72..114)
-    if clicked && my >= 72 && my <= 114 {
-        if mx >= 36 && mx < 206 { playing = !playing; }
-        else if mx >= 220 && mx < 320 { bpm = clamp(bpm - 6, 70, 180); }
-        else if mx >= 330 && mx < 430 { bpm = clamp(bpm + 6, 70, 180); }
-        else if mx >= 450 && mx < 630 {
-            // Synthwave preset
-            k_row = [1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,1,0];
-            s_row = [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0];
-            h_row = [1,0,1,0, 1,0,1,0, 1,0,1,0, 1,0,1,1];
-            p_row = [0,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,1];
-            b_row = [1,0,0,1, 0,0,1,0, 1,0,0,1, 0,1,0,0];
-        } else if mx >= 644 && mx < 824 {
-            // Breakbeat preset
-            k_row = [1,0,0,0, 0,0,1,0, 0,0,1,0, 0,0,0,0];
-            s_row = [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,1];
-            h_row = [1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1];
-            p_row = [0,0,0,0, 1,0,0,0, 0,0,0,0, 1,0,0,0];
-            b_row = [1,0,1,0, 0,0,1,0, 1,0,0,0, 0,1,1,0];
-        } else if mx >= 838 && mx < 978 {
-            for i in 0..16 { k_row[i]=0; s_row[i]=0; h_row[i]=0; p_row[i]=0; b_row[i]=0; }
-        }
-    }
-
-    // Sequencer grid geometry
-    let gx = 160;
-    let gy = 148;
-    let gw = w - gx - 36;
-    let gh = h - gy - 64;
-    let cell_w = (gw - 15 * 8) / 16;
-    let row_h = (gh - 4 * 16) / 5;
-
-    if clicked && mx >= gx && my >= gy {
-        for r in 0..5 {
-            let ry = gy + r * (row_h + 16);
-            if my >= ry && my <= ry + row_h {
-                for c in 0..16 {
-                    let cx = gx + c * (cell_w + 8);
-                    if mx >= cx && mx <= cx + cell_w {
-                        if r == 0 { k_row[c] = 1 - k_row[c]; }
-                        else if r == 1 { s_row[c] = 1 - s_row[c]; }
-                        else if r == 2 { h_row[c] = 1 - h_row[c]; }
-                        else if r == 3 { p_row[c] = 1 - p_row[c]; }
-                        else { b_row[c] = 1 - b_row[c]; }
-                    }
-                }
-            }
-        }
-    }
-
-    // Advance 16th-note clock and fire polyphonic HDA beat step!
-    let step_ms = 15000 / bpm;
-    if playing && (now - last_tick >= step_ms) {
-        last_tick = now;
-        let mix = "";
-        if k_row[cur_step] == 1 { mix = mix + "+K"; }
-        if s_row[cur_step] == 1 { mix = mix + "+S"; }
-        if h_row[cur_step] == 1 { mix = mix + "+H"; }
-        if p_row[cur_step] == 1 { mix = mix + "+P"; }
-        if b_row[cur_step] == 1 { mix = mix + "+" + bass_notes[cur_step]; }
-        if len(mix) > 0 {
-            audio_chord(mix, step_ms - 8, "saw");
-        }
-        cur_step = (cur_step + 1) % 16;
-    }
-
-    // Render Drum Machine UI
-    fb_grad_v(0, 0, w, h, 0x070B16, 0x111827);
-    fb_rect(0, 0, w, 58, 0x0F172A);
-    fb_rect(0, 56, w, 2, 0xF43F5E);
-    fb_text(24, 18, "CRANOS BEAT STUDIO  |  " + str(bpm) + " BPM  |  POLYPHONIC HDA", 0xF8FAFC, 3);
-    fb_text(w - 570, 22, "CLICK PADS | SPACE: PLAY | +/-: BPM | ESC: EXIT", 0x94A3B8, 2);
-
-    // Control buttons
-    let pbg = 0x15803D;
-    let plbl = "PAUSE (SPACE)";
-    if !playing { pbg = 0x0E7490; plbl = "PLAY (SPACE)"; }
-    fb_rect(36, 72, 170, 42, pbg);
-    fb_text(50, 86, plbl, 0xF8FAFC, 2);
-    fb_rect(220, 72, 100, 42, 0x1E293B);
-    fb_text(240, 86, "BPM -", 0xF8FAFC, 2);
-    fb_rect(330, 72, 100, 42, 0x1E293B);
-    fb_text(350, 86, "BPM +", 0xF8FAFC, 2);
-    fb_rect(450, 72, 180, 42, 0x4C1D95);
-    fb_text(468, 86, "SYNTHWAVE", 0xF8FAFC, 2);
-    fb_rect(644, 72, 180, 42, 0x1E3A8A);
-    fb_text(666, 86, "BREAKBEAT", 0xF8FAFC, 2);
-    fb_rect(838, 72, 140, 42, 0x7F1D1D);
-    fb_text(868, 86, "CLEAR", 0xF8FAFC, 2);
-
-    // Draw 5x16 pads + active playhead column
-    let head_col = (cur_step + 15) % 16;
-    for r in 0..5 {
-        let ry = gy + r * (row_h + 16);
-        fb_rect(36, ry, 108, row_h, 0x111C33);
-        fb_rect(36, ry, 6, row_h, track_cols[r]);
-        fb_text(52, ry + row_h / 2 - 7, track_names[r], 0xF8FAFC, 2);
-
-        for c in 0..16 {
-            let cx = gx + c * (cell_w + 8);
-            let on = 0;
-            if r == 0 { on = k_row[c]; }
-            else if r == 1 { on = s_row[c]; }
-            else if r == 2 { on = h_row[c]; }
-            else if r == 3 { on = p_row[c]; }
-            else { on = b_row[c]; }
-
-            let is_beat = (c % 4) == 0;
-            let bg = 0x162033;
-            if is_beat { bg = 0x1E293B; }
-            if on == 1 { bg = track_cols[r]; }
-            if playing && c == head_col {
-                if on == 1 { bg = 0xF8FAFC; } else { bg = 0x334155; }
-            }
-            fb_rect(cx, ry, cell_w, row_h, bg);
-            if r == 4 && on == 1 {
-                fb_text(cx + 8, ry + row_h / 2 - 7, bass_notes[c], 0x090D1C, 2);
-            }
-        }
-    }
-
-    // Bottom step indicator LEDs
-    for c in 0..16 {
-        let cx = gx + c * (cell_w + 8);
-        let lcol = 0x1E293B;
-        if playing && c == head_col { lcol = 0x38BDF8; }
-        fb_rect(cx, h - 40, cell_w, 12, lcol);
-    }
-
-    fb_present();
-    if arg == "selftest" { break; }
-    sleep_ms(12);
-}
-return "beats exited";
-"#;

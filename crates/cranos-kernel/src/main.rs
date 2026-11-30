@@ -507,21 +507,19 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let nvme_disks = nvme::init(boot_info.pml4_phys_addr);
     ring0::init(boot_info.pml4_phys_addr);
     let hda_ok = hda::init(boot_info.pml4_phys_addr);
-    let demo_count = cranscript::install_builtin_demos();
     let ext4_vols = ext4::init();
     let discovered_models = ext4::discover_models();
     if ext4_vols > 0 {
         let list_ok = ext4::list_dir("/cranos").map(|v| v.len()).unwrap_or(0);
         let script_ok = cranscript::run_script(
-            "fn sq(x) { return x * x; } let s = 0; for i in 1..5 { s = s + sq(i); } file_write('/ram/boot.txt', 'ok'); return s;",
+            "fn sq(x) { return x * x; } let s = 0; let arr = zeros(3); for i in 1..5 { s += sq(i); } arr = push(arr, s); return arr[3];",
             None,
         )
         .map(|r| r.return_val == "30")
         .unwrap_or(false);
-        if list_ok > 0 && script_ok && demo_count == 5 {
+        if list_ok > 0 && script_ok {
             kprintln!(
-                "[selftest] CranScript + {} demos + list_files(/cranos)={} verified (hda={})",
-                demo_count,
+                "[selftest] CranScript + list_files(/cranos)={} verified (hda={})",
                 list_ok,
                 hda_ok
             );
@@ -630,26 +628,18 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let mut cursor_moved = xhci_hids > 0;
     let mut last_usb_hids = xhci_hids;
     fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
-    // Execute 1 real double-buffered frame of each built-in CranScript demo when in hypervisor
-    // (or silently validate on bare metal? Keep bare-metal boot instant & silent: run only if hypervisor).
+    // In hypervisor CI/QEMU, run a tiny inline primitive self-test verifying 2D/3D canvas
+    // double-buffering, raycaster, filled triangles, short aliases, and HDA ready state.
     if power::snapshot().is_hypervisor {
-        let mut ran_ok = 0usize;
-        for p in [
-            cranscript::DEMO_SCOPE_PATH,
-            cranscript::DEMO_PONG_PATH,
-            cranscript::DEMO_SYNTH_PATH,
-            cranscript::DEMO_MAZE3D_PATH,
-            cranscript::DEMO_BEATS_PATH,
-        ] {
-            if let Some(src) = cranscript::ram_read(p) {
-                match cranscript::run_script(&src, Some("selftest")) {
-                    Ok(r) if r.drew_canvas && r.interactive_canvas => ran_ok += 1,
-                    Ok(r) => kprintln!("[selftest] demo {} unexpected flags: drew={} inter={}", p, r.drew_canvas, r.interactive_canvas),
-                    Err(e) => kprintln!("[selftest] demo {} runtime error: {}", p, e.message),
-                }
-            }
+        let prim_ok = cranscript::run_script(
+            "fb_begin(); clear(0x0A1020); fill_tri(10,10,80,20,40,90,0x38BDF8); raycast(1.5,1.5,0.0,'11111..11..11111',4,4,0,0,320,200); fb_present(); return audio_ready();",
+            None,
+        )
+        .map(|r| r.drew_canvas && r.interactive_canvas && r.return_val == "true")
+        .unwrap_or(false);
+        if prim_ok {
+            kprintln!("[selftest] 3D/canvas/HDA primitives verified");
         }
-        kprintln!("[selftest] Interactive demos runtime verified ({}/5 frames)", ran_ok);
     }
 
     render_cranpose_frame(&mut ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
@@ -661,6 +651,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
 
     let mut last_blink_ns = cpu::now_nanos();
     let mut last_stream_render_ns = cpu::now_nanos();
+    let mut last_ram_rev = cranscript::ram_files_rev();
 
     loop {
         ps2::poll();
@@ -760,12 +751,6 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         }
                         KeyCode::F8 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleRing0);
-                        }
-                        KeyCode::F9 => {
-                            shared
-                                .borrow_mut()
-                                .actions
-                                .push(UiAction::RunDemo(cranscript::DEMO_SCOPE_PATH));
                         }
                         KeyCode::PageUp => {
                             shared.borrow_mut().scroll_by(-260.0);
@@ -872,18 +857,18 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         for action in pending_actions {
             input_triggered_render = true;
             match action {
-                UiAction::RunDemo(path) => {
-                    if let Some(src) = cranscript::ram_read(path) {
+                UiAction::RunRamScript(path) => {
+                    if let Some(src) = cranscript::ram_read(&path) {
                         match cranscript::run_script(&src, None) {
                             Ok(r) => {
-                                kprintln!("[demo] {} -> {} ({}us)", path, r.return_val, r.elapsed_us);
+                                kprintln!("[ram-app] {} -> {} ({}us)", path, r.return_val, r.elapsed_us);
                                 if r.drew_canvas {
                                     need_full_repaint = true;
                                     hold_static_canvas = !r.interactive_canvas;
                                 }
                             }
                             Err(e) => {
-                                kprintln!("[demo] {} error: {}", path, e.message);
+                                kprintln!("[ram-app] {} error: {}", path, e.message);
                                 if e.drew_canvas {
                                     need_full_repaint = true;
                                     hold_static_canvas = false;
@@ -1139,7 +1124,18 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             }
         }
 
-        // 4. Thermal, P-state, and Clevo EC dual-fan curve tick
+        // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
+        let cur_ram_rev = cranscript::ram_files_rev();
+        if cur_ram_rev != last_ram_rev {
+            last_ram_rev = cur_ram_rev;
+            let scripts = cranscript::ram_scripts();
+            let mut s = shared.borrow_mut();
+            if s.ai_scripts != scripts {
+                s.ai_scripts = scripts;
+                s.notify();
+                force_render = true;
+            }
+        }
         let busy_streaming = session.as_ref().is_some_and(LlmSession::is_busy);
         if power::tick(busy_streaming) {
             let pill = power::format_header_pill();

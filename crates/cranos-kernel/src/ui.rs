@@ -58,7 +58,7 @@ pub enum UiAction {
     CycleLoopCd,
     CyclePowerProfile,
     ToggleRing0,
-    RunDemo(&'static str),
+    RunRamScript(String),
     RunBenchmark,
     ClearChat,
     OpenModelChooser,
@@ -77,6 +77,7 @@ pub struct UiShared {
     pub loading_progress: Option<ModelLoadProgress>,
     pub load_error: Option<String>,
     pub messages: Vec<ChatMessage>,
+    pub ai_scripts: Vec<String>,
     pub draft: String,
     pub phase: SessionPhase,
     pub thinking: bool,
@@ -114,6 +115,7 @@ impl UiShared {
             loading_progress: None,
             load_error: None,
             messages: Vec::new(),
+            ai_scripts: Vec::new(),
             draft: String::new(),
             phase: SessionPhase::Idle,
             thinking: false,
@@ -276,6 +278,7 @@ pub fn CranosApp(handle: UiHandle) {
         loading_progress,
         load_error,
         messages,
+        ai_scripts,
         draft,
         phase,
         thinking,
@@ -297,6 +300,7 @@ pub fn CranosApp(handle: UiHandle) {
             s.loading_progress.clone(),
             s.load_error.clone(),
             s.messages.clone(),
+            s.ai_scripts.clone(),
             s.draft.clone(),
             s.phase,
             s.thinking,
@@ -531,79 +535,9 @@ pub fn CranosApp(handle: UiHandle) {
                                         txt(text_muted, 13.0),
                                     );
                                     Text(
-                                        format!("Audio: {}  |  Live Apps: Scope (F9), 3D Maze, Beat Studio, Poly Synth, Pong", sys_c.audio_summary),
+                                        format!("Audio: {}", sys_c.audio_summary),
                                         Modifier::empty(),
                                         txt(accent_green, 13.0),
-                                    );
-                                }
-                            },
-                        );
-
-                        Row(
-                            Modifier::empty().fill_max_width(),
-                            RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
-                            {
-                                let d1 = Rc::clone(&shared_body);
-                                let d2 = Rc::clone(&shared_body);
-                                let d3 = Rc::clone(&shared_body);
-                                let d4 = Rc::clone(&shared_body);
-                                let d5 = Rc::clone(&shared_body);
-                                move || {
-                                    let d1c = Rc::clone(&d1);
-                                    let d2c = Rc::clone(&d2);
-                                    let d3c = Rc::clone(&d3);
-                                    let d4c = Rc::clone(&d4);
-                                    let d5c = Rc::clone(&d5);
-                                    ActionBtn(
-                                        String::from("3D Maze (Raycaster)"),
-                                        Color::from_rgb_u8(14, 62, 74),
-                                        accent_cyan,
-                                        move || {
-                                            d4c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_MAZE3D_PATH,
-                                            ));
-                                        },
-                                    );
-                                    ActionBtn(
-                                        String::from("Beat Studio (Drums)"),
-                                        Color::from_rgb_u8(68, 24, 46),
-                                        accent_rose,
-                                        move || {
-                                            d5c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_BEATS_PATH,
-                                            ));
-                                        },
-                                    );
-                                    ActionBtn(
-                                        String::from("Poly Synth Piano"),
-                                        Color::from_rgb_u8(48, 32, 74),
-                                        accent_amber,
-                                        move || {
-                                            d3c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_SYNTH_PATH,
-                                            ));
-                                        },
-                                    );
-                                    ActionBtn(
-                                        String::from("Live Scope (F9)"),
-                                        Color::from_rgb_u8(18, 44, 66),
-                                        text_primary,
-                                        move || {
-                                            d1c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_SCOPE_PATH,
-                                            ));
-                                        },
-                                    );
-                                    ActionBtn(
-                                        String::from("Ring-0 Pong"),
-                                        Color::from_rgb_u8(16, 54, 44),
-                                        accent_green,
-                                        move || {
-                                            d2c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_PONG_PATH,
-                                            ));
-                                        },
                                     );
                                 }
                             },
@@ -913,42 +847,37 @@ pub fn CranosApp(handle: UiHandle) {
                         Row(
                             Modifier::empty().fill_max_width(),
                             RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(10.0)),
+                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
                             {
                                 let s1 = Rc::clone(&shared_body);
                                 let s2 = Rc::clone(&shared_body);
                                 let s3 = Rc::clone(&shared_body);
                                 let s4 = Rc::clone(&shared_body);
+                                let s5 = Rc::clone(&shared_body);
                                 let has_tools_btn = sys_body.has_tools;
                                 move || {
                                     let p1 = String::from(
-                                        "Use gpu_info, sys_info, and list_files on /cranos to inspect my bare-metal GPU registers, temperatures, and models.",
+                                        "Use gpu_info, sys_info, and list_files on /cranos to inspect my bare-metal GPU registers, firmware, temperatures, and models.",
                                     );
                                     let p2 = String::from(
-                                        "Use run_script to draw a colorful bare-metal plasma/grid graphic with text onto the GOP framebuffer and hold it for 4000ms via wait_key(4000).",
+                                        "Write a CranScript interactive 8-key piano with mouse clicks, keys A-K, live waveform, and Intel HDA audio (ESC to exit). Save it to /ram/piano.cs and run it.",
                                     );
                                     let p3 = String::from(
-                                        "Write a CranScript program to read my RTX 2070 BAR0 NV_PMC_BOOT_0 register via mmio_read32(gpu_bar0()) and explain what chip architecture it reports.",
+                                        "Write a CranScript 3D first-person raycaster maze using fb_raycast, WASD + mouse look, and a minimap (ESC to exit). Save it to /ram/maze.cs and run it.",
+                                    );
+                                    let p4 = String::from(
+                                        "Compose a synthwave chord and drum progression (using K/S/H drums and + chords) and play it on my speakers with audio_play.",
                                     );
                                     let s1c = Rc::clone(&s1);
                                     let s2c = Rc::clone(&s2);
                                     let s3c = Rc::clone(&s3);
                                     let s4c = Rc::clone(&s4);
+                                    let s5c = Rc::clone(&s5);
                                     if has_tools_btn {
                                         ActionBtn(
-                                            String::from("Probe GPU & SSD (Tool)"),
-                                            Color::from_rgb_u8(16, 54, 44),
-                                            accent_green,
-                                            move || {
-                                                s1c.borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::SendToolPrompt(p1.clone()));
-                                            },
-                                        );
-                                        ActionBtn(
-                                            String::from("Draw Canvas (CranScript)"),
-                                            Color::from_rgb_u8(28, 36, 72),
-                                            accent_cyan,
+                                            String::from("AI: Build HDA Piano"),
+                                            Color::from_rgb_u8(48, 32, 74),
+                                            accent_amber,
                                             move || {
                                                 s2c.borrow_mut()
                                                     .actions
@@ -956,13 +885,33 @@ pub fn CranosApp(handle: UiHandle) {
                                             },
                                         );
                                         ActionBtn(
-                                            String::from("Read GPU MMIO (Script)"),
-                                            Color::from_rgb_u8(48, 32, 68),
-                                            accent_amber,
+                                            String::from("AI: Build 3D Maze"),
+                                            Color::from_rgb_u8(14, 62, 74),
+                                            accent_cyan,
                                             move || {
                                                 s3c.borrow_mut()
                                                     .actions
                                                     .push(UiAction::SendToolPrompt(p3.clone()));
+                                            },
+                                        );
+                                        ActionBtn(
+                                            String::from("AI: Compose Beat"),
+                                            Color::from_rgb_u8(68, 24, 46),
+                                            accent_rose,
+                                            move || {
+                                                s5c.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SendToolPrompt(p4.clone()));
+                                            },
+                                        );
+                                        ActionBtn(
+                                            String::from("AI: Probe GPU & SSD"),
+                                            Color::from_rgb_u8(16, 54, 44),
+                                            accent_green,
+                                            move || {
+                                                s1c.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SendToolPrompt(p1.clone()));
                                             },
                                         );
                                     } else {
@@ -978,100 +927,13 @@ pub fn CranosApp(handle: UiHandle) {
                                         );
                                     }
                                     ActionBtn(
-                                        String::from("Run Speed Benchmark (F2)"),
-                                        Color::from_rgb_u8(14, 50, 72),
+                                        String::from("Speed Benchmark (F2)"),
+                                        Color::from_rgb_u8(20, 42, 66),
                                         accent_cyan,
                                         move || {
                                             s4c.borrow_mut().actions.push(UiAction::RunBenchmark);
                                         },
                                     );
-                                }
-                            },
-                        );
-                        Row(
-                            Modifier::empty().fill_max_width(),
-                            RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
-                            {
-                                let d1 = Rc::clone(&shared_body);
-                                let d2 = Rc::clone(&shared_body);
-                                let d3 = Rc::clone(&shared_body);
-                                let d4 = Rc::clone(&shared_body);
-                                let d5 = Rc::clone(&shared_body);
-                                let d6 = Rc::clone(&shared_body);
-                                let has_tools_btn2 = sys_body.has_tools;
-                                move || {
-                                    let d1c = Rc::clone(&d1);
-                                    let d2c = Rc::clone(&d2);
-                                    let d3c = Rc::clone(&d3);
-                                    let d4c = Rc::clone(&d4);
-                                    let d5c = Rc::clone(&d5);
-                                    let d6c = Rc::clone(&d6);
-                                    ActionBtn(
-                                        String::from("3D Maze"),
-                                        Color::from_rgb_u8(14, 62, 74),
-                                        accent_cyan,
-                                        move || {
-                                            d5c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_MAZE3D_PATH,
-                                            ));
-                                        },
-                                    );
-                                    ActionBtn(
-                                        String::from("Beat Studio"),
-                                        Color::from_rgb_u8(68, 24, 46),
-                                        accent_rose,
-                                        move || {
-                                            d6c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_BEATS_PATH,
-                                            ));
-                                        },
-                                    );
-                                    ActionBtn(
-                                        String::from("Poly Piano"),
-                                        Color::from_rgb_u8(48, 32, 74),
-                                        accent_amber,
-                                        move || {
-                                            d3c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_SYNTH_PATH,
-                                            ));
-                                        },
-                                    );
-                                    ActionBtn(
-                                        String::from("Scope (F9)"),
-                                        Color::from_rgb_u8(18, 44, 66),
-                                        text_primary,
-                                        move || {
-                                            d1c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_SCOPE_PATH,
-                                            ));
-                                        },
-                                    );
-                                    ActionBtn(
-                                        String::from("Pong"),
-                                        Color::from_rgb_u8(16, 54, 44),
-                                        accent_green,
-                                        move || {
-                                            d2c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_PONG_PATH,
-                                            ));
-                                        },
-                                    );
-                                    if has_tools_btn2 {
-                                        let p_music = String::from(
-                                            "Compose a synthwave chord and drum progression (using K/S/H drums and + chords) and play it on my speakers with audio_play.",
-                                        );
-                                        ActionBtn(
-                                            String::from("AI Synthwave Beat"),
-                                            Color::from_rgb_u8(54, 34, 62),
-                                            accent_amber,
-                                            move || {
-                                                d4c.borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::SendToolPrompt(p_music.clone()));
-                                            },
-                                        );
-                                    }
                                 }
                             },
                         );
@@ -1141,6 +1003,44 @@ pub fn CranosApp(handle: UiHandle) {
                 BoxSpec::default(),
                 || {},
             );
+
+            // Dynamic Dock for LLM-authored `/ram/*.cs` apps (only shown when the AI writes apps)
+            if !show_chooser && !ai_scripts.is_empty() {
+                let shared_dock = Rc::clone(&shared);
+                let scripts_dock = ai_scripts.clone();
+                Row(
+                    Modifier::empty()
+                        .fill_max_width()
+                        .background(Color::from_rgb_u8(12, 18, 30))
+                        .padding_symmetric(20.0, 8.0),
+                    RowSpec::default()
+                        .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                    move || {
+                        Text("AI-Built Apps:", Modifier::empty(), txt(accent_green, 12.5));
+                        for path in scripts_dock.iter().take(8) {
+                            let label = path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(path.as_str())
+                                .to_string();
+                            let p_clone = path.clone();
+                            let s_dock = Rc::clone(&shared_dock);
+                            ActionBtn(
+                                format!("Run {}", label),
+                                Color::from_rgb_u8(20, 44, 62),
+                                accent_cyan,
+                                move || {
+                                    s_dock
+                                        .borrow_mut()
+                                        .actions
+                                        .push(UiAction::RunRamScript(p_clone.clone()));
+                                },
+                            );
+                        }
+                    },
+                );
+            }
 
             // 3. Bottom Bar (Chooser Controls OR Chat Input Composer)
             let shared_bar = Rc::clone(&shared);

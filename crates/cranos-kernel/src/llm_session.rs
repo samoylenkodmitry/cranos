@@ -151,11 +151,16 @@ impl LlmSession {
         let state = model.new_state();
         let parse_ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
 
-        // Batched 32-token prefill is compute-bound (benefits from all physical cores across
-        // both CCDs); single-token MoE decode saturates dual-channel DDR4 on 8 cores (1 CCD)
-        // while parking the second CCD in MWAIT C1 for cool sustained P0 clocks.
+        // On dual-CCD >8-core CPUs (e.g. Ryzen 9 3950X 16-core), running both CCDs at 100%
+        // AVX2 FMA (~140 W) pushes a laptop chassis past 95 C PROCHOT within seconds.
+        // Keeping 1 CCD (8 physical cores) active with 32-token batched prefill holds full
+        // P0 (3500 MHz) clocks while the second CCD stays parked in MWAIT C1.
         let all_phys = smp::physical_cores().min(smp::online_cores()).max(1);
-        let prefill_workers = all_phys;
+        let prefill_workers = if model.config.is_moe && all_phys > 8 {
+            8
+        } else {
+            all_phys
+        };
         let decode_workers = if model.config.is_moe && all_phys > 8 {
             8
         } else {

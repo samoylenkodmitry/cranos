@@ -76,6 +76,52 @@ fn render_cranpose_frame(
     }
 }
 
+fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
+    let w = hw_fb.width as i64;
+    let h = hw_fb.height as i64;
+    let badge_w = 680i64.min(w);
+    let badge_h = 38i64;
+    let bx = (w - badge_w - 16).max(0);
+    let by = (h - badge_h - 16).max(0);
+    fb::canvas_rect(bx, by, badge_w, badge_h, 0x0F172A);
+    fb::canvas_rect(bx, by, badge_w, 3, 0x38BDF8);
+    fb::canvas_text(
+        bx + 14,
+        by + 13,
+        "LIVE CANVAS | PRESS ANY KEY OR CLICK TO RETURN",
+        0xF8FAFC,
+        2,
+    );
+    let _ = fb::take_canvas_dirty();
+
+    // Drain any stale pre-canvas keystrokes/clicks first so the canvas stays visible.
+    ps2::poll();
+    xhci::poll();
+    input::poll_serial();
+    while input::pop().is_some() {}
+
+    loop {
+        ps2::poll();
+        xhci::poll();
+        input::poll_serial();
+        let mut exit = false;
+        while let Some(ev) = input::pop() {
+            match ev {
+                InputEvent::KeyDown { .. }
+                | InputEvent::MouseButton { pressed: true, .. } => {
+                    exit = true;
+                }
+                _ => {}
+            }
+        }
+        if exit {
+            break;
+        }
+        power::tick(false);
+        smp::idle_wait_tick();
+    }
+}
+
 fn repaint_full_cranpose(
     ui: &mut CranposeFramebuffer,
     hw_fb: &mut fb::Framebuffer,
@@ -1048,6 +1094,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
 
         // 5. Tick Cranpose and blit dirty rects to the PAT WC GOP framebuffer
         if need_full_repaint {
+            hold_live_canvas_until_input(&mut hw_fb);
             repaint_full_cranpose(&mut ui, &mut hw_fb, &mut rgba_scratch, cursor_moved);
         } else if !busy_streaming || force_render {
             render_cranpose_frame(&mut ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);

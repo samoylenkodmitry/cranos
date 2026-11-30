@@ -413,28 +413,73 @@ pub fn gpu_report() -> String {
             let boot0 = safe_mmio_read32(g.bar0);
             let pmc_en = safe_mmio_read32(g.bar0 + 0x0200);
             let therm = safe_mmio_read32(g.bar0 + 0x0002_0400);
-            let pfb = safe_mmio_read32(g.bar0 + 0x0010_020C);
+            let pfb_cstatus = safe_mmio_read32(g.bar0 + 0x0010_020C);
+            let pfb_local = safe_mmio_read32(g.bar0 + 0x0010_0CE0);
+            let pmu_ctl = safe_mmio_read32(g.bar0 + 0x0010_A100);
+            let gsp_ctl = safe_mmio_read32(g.bar0 + 0x0011_0100);
+            let sec2_ctl = safe_mmio_read32(g.bar0 + 0x0084_0100);
+            let fecs_ctl = safe_mmio_read32(g.bar0 + 0x0040_9100);
+            let mut fw_dir: Option<&'static str> = None;
             if let Ok(b0) = boot0 {
-                let arch = (b0 >> 20) & 0x1FF;
+                let chip_id = (b0 >> 20) & 0x1FF;
                 let rev = b0 & 0xFF;
+                let chip_name = match chip_id {
+                    0x162 => { fw_dir = Some("tu102"); "TU102 (Turing)" }
+                    0x164 => { fw_dir = Some("tu104"); "TU104 (Turing)" }
+                    0x166 => { fw_dir = Some("tu106"); "TU106 (Turing)" }
+                    0x167 => { fw_dir = Some("tu116"); "TU116 (Turing)" }
+                    0x168 => { fw_dir = Some("tu117"); "TU117 (Turing)" }
+                    0x172 => { fw_dir = Some("ga102"); "GA102 (Ampere)" }
+                    0x174 => { fw_dir = Some("ga104"); "GA104 (Ampere)" }
+                    0x176 => { fw_dir = Some("ga106"); "GA106 (Ampere)" }
+                    0x192 => { fw_dir = Some("ad102"); "AD102 (Ada)" }
+                    _ => "NVIDIA GPU",
+                };
                 out.push_str(&format!(
-                    "    NV_PMC_BOOT_0={:#010x} (chip_id={:#x} rev={:#x}) PMC_ENABLE={:#010x}\n",
+                    "    NV_PMC_BOOT_0={:#010x} ({} chip={:#x} rev={:#x}) PMC_ENABLE={:#010x}\n",
                     b0,
-                    arch,
+                    chip_name,
+                    chip_id,
                     rev,
                     pmc_en.unwrap_or(0)
                 ));
             }
             if let Ok(th) = therm {
-                // Turing NV_THERM_I2CS_SENSOR / TEMPENC bits [13:8] or [7:0] depending on offset;
-                // report raw register + decoded integer Celsius if plausible.
-                let temp_c = (th >> 8) & 0xFF;
+                let lo = th & 0xFF;
+                let hi = (th >> 8) & 0xFF;
+                let temp_c = if (20..=115).contains(&lo) { lo } else { hi };
+                let cstatus = pfb_cstatus.unwrap_or(0);
+                // On Turing+, NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE encodes VRAM size = (mag << scale) MiB
+                let local_r = pfb_local.unwrap_or(0);
+                let l_scale = local_r & 0xF;
+                let l_mag = (local_r >> 4) & 0x3F;
+                let vram_mib = if l_mag > 0 && l_scale <= 16 {
+                    (l_mag as u64) << (l_scale as u64)
+                } else {
+                    (cstatus >> 20) as u64
+                };
                 out.push_str(&format!(
-                    "    NV_THERM(0x20400)={:#010x} (raw_hi={}C) NV_PFB_CSTATUS(0x10020C)={:#010x}\n",
-                    th,
-                    temp_c,
-                    pfb.unwrap_or(0)
+                    "    NV_THERM={:#010x} ({} C) | VRAM~{} MiB (PFB_CSTATUS={:#010x} LOCAL_MEM={:#010x})\n",
+                    th, temp_c, vram_mib, cstatus, local_r
                 ));
+            }
+            out.push_str(&format!(
+                "    Falcons CPUCTL: PMU={:#010x} GSP={:#010x} SEC2={:#010x} FECS={:#010x}\n",
+                pmu_ctl.unwrap_or(0),
+                gsp_ctl.unwrap_or(0),
+                sec2_ctl.unwrap_or(0),
+                fecs_ctl.unwrap_or(0)
+            ));
+            if let Some(sub) = fw_dir {
+                let path = format!("/usr/lib/firmware/nvidia/{}", sub);
+                if let Ok(entries) = crate::ext4::list_dir(&path) {
+                    let names: Vec<String> = entries.into_iter().take(12).map(|e| e.name).collect();
+                    out.push_str(&format!(
+                        "    SSD Firmware ({}): [{}]\n",
+                        path,
+                        names.join(", ")
+                    ));
+                }
             }
         }
     }

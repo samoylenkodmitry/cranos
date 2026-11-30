@@ -38,6 +38,7 @@ pub struct SystemSummary {
     pub gop_res: String,
     pub input_summary: String,
     pub storage_summary: String,
+    pub audio_summary: String,
     pub model_name: String,
     pub model_detail: String,
     pub has_model: bool,
@@ -57,6 +58,7 @@ pub enum UiAction {
     CycleLoopCd,
     CyclePowerProfile,
     ToggleRing0,
+    RunDemo(&'static str),
     RunBenchmark,
     ClearChat,
     OpenModelChooser,
@@ -528,6 +530,57 @@ pub fn CranosApp(handle: UiHandle) {
                                         Modifier::empty(),
                                         txt(text_muted, 13.0),
                                     );
+                                    Text(
+                                        format!("Audio: {}  |  Demos: F9 Live Scope, Ring-0 Pong, HDA Synth", sys_c.audio_summary),
+                                        Modifier::empty(),
+                                        txt(accent_green, 13.0),
+                                    );
+                                }
+                            },
+                        );
+
+                        Row(
+                            Modifier::empty().fill_max_width(),
+                            RowSpec::default()
+                                .horizontal_arrangement(LinearArrangement::spaced_by(10.0)),
+                            {
+                                let d1 = Rc::clone(&shared_body);
+                                let d2 = Rc::clone(&shared_body);
+                                let d3 = Rc::clone(&shared_body);
+                                move || {
+                                    let d1c = Rc::clone(&d1);
+                                    let d2c = Rc::clone(&d2);
+                                    let d3c = Rc::clone(&d3);
+                                    ActionBtn(
+                                        String::from("Live Hardware Scope (F9)"),
+                                        Color::from_rgb_u8(14, 54, 72),
+                                        accent_cyan,
+                                        move || {
+                                            d1c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_SCOPE_PATH,
+                                            ));
+                                        },
+                                    );
+                                    ActionBtn(
+                                        String::from("Play Ring-0 Pong (60fps)"),
+                                        Color::from_rgb_u8(16, 54, 44),
+                                        accent_green,
+                                        move || {
+                                            d2c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_PONG_PATH,
+                                            ));
+                                        },
+                                    );
+                                    ActionBtn(
+                                        String::from("HDA Audio Synth (Piano)"),
+                                        Color::from_rgb_u8(48, 32, 74),
+                                        accent_amber,
+                                        move || {
+                                            d3c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_SYNTH_PATH,
+                                            ));
+                                        },
+                                    );
                                 }
                             },
                         );
@@ -812,9 +865,14 @@ pub fn CranosApp(handle: UiHandle) {
                                         Modifier::empty(),
                                         txt(accent_cyan, 14.0),
                                     );
+                                    Text(
+                                        format!("Audio: {}", sys_c.audio_summary),
+                                        Modifier::empty(),
+                                        txt(text_muted, 13.0),
+                                    );
                                     if sys_c.has_tools {
                                         Text(
-                                            "Ring-0 tools: run_script (CranScript + GPU MMIO + GOP canvas), exec_x86 (fault-trapped JIT), gpu_info, os_tune, register_tool, write_file (/ram), list_files, read_file, pci_list, sys_info, calc, get_time",
+                                            "Ring-0 tools: audio_play (Intel HDA synth), run_script (60fps CranScript + GPU MMIO + audio), exec_x86 (fault-trapped JIT), gpu_info (Turing Falcons/FW), os_tune, register_tool, write_file, list_files, read_file, pci_list, sys_info, calc, get_time",
                                             Modifier::empty(),
                                             txt(accent_green, 13.0),
                                         );
@@ -903,6 +961,69 @@ pub fn CranosApp(handle: UiHandle) {
                                             s4c.borrow_mut().actions.push(UiAction::RunBenchmark);
                                         },
                                     );
+                                }
+                            },
+                        );
+                        Row(
+                            Modifier::empty().fill_max_width(),
+                            RowSpec::default()
+                                .horizontal_arrangement(LinearArrangement::spaced_by(10.0)),
+                            {
+                                let d1 = Rc::clone(&shared_body);
+                                let d2 = Rc::clone(&shared_body);
+                                let d3 = Rc::clone(&shared_body);
+                                let d4 = Rc::clone(&shared_body);
+                                let has_tools_btn2 = sys_body.has_tools;
+                                move || {
+                                    let d1c = Rc::clone(&d1);
+                                    let d2c = Rc::clone(&d2);
+                                    let d3c = Rc::clone(&d3);
+                                    let d4c = Rc::clone(&d4);
+                                    ActionBtn(
+                                        String::from("Live Scope (F9)"),
+                                        Color::from_rgb_u8(14, 54, 72),
+                                        accent_cyan,
+                                        move || {
+                                            d1c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_SCOPE_PATH,
+                                            ));
+                                        },
+                                    );
+                                    ActionBtn(
+                                        String::from("Ring-0 Pong"),
+                                        Color::from_rgb_u8(16, 54, 44),
+                                        accent_green,
+                                        move || {
+                                            d2c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_PONG_PATH,
+                                            ));
+                                        },
+                                    );
+                                    ActionBtn(
+                                        String::from("HDA Synth Piano"),
+                                        Color::from_rgb_u8(48, 32, 74),
+                                        accent_amber,
+                                        move || {
+                                            d3c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_SYNTH_PATH,
+                                            ));
+                                        },
+                                    );
+                                    if has_tools_btn2 {
+                                        let p_music = String::from(
+                                            "Compose a cheerful 12-note chiptune melody and play it right now on my bare-metal speakers using audio_play.",
+                                        );
+                                        ActionBtn(
+                                            String::from("Compose & Play Music (LLM)"),
+                                            Color::from_rgb_u8(54, 34, 62),
+                                            accent_rose,
+                                            move || {
+                                                d4c.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SendToolPrompt(p_music.clone()));
+                                            },
+                                        );
+                                    }
                                 }
                             },
                         );

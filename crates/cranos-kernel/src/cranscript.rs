@@ -15,7 +15,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::cpu;
 use crate::ext4;
 use crate::fb;
+use crate::hda;
 use crate::input::{self, InputEvent, KeyCode};
+use crate::power;
 use crate::ps2;
 use crate::ring0;
 use crate::xhci;
@@ -845,10 +847,13 @@ struct Vm {
     steps: usize,
     max_steps: usize,
     depth: usize,
+    rng_state: u64,
+    interactive_frames: u64,
 }
 
 impl Vm {
     fn new(max_steps: usize) -> Self {
+        let seed = cpu::now_nanos() ^ 0x9E37_79B9_7F4A_7C15;
         Self {
             scopes: vec![Vec::new()],
             funcs: Vec::new(),
@@ -856,7 +861,18 @@ impl Vm {
             steps: 0,
             max_steps,
             depth: 0,
+            rng_state: if seed == 0 { 0xCAFE_BABE } else { seed },
+            interactive_frames: 0,
         }
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
     }
 
     fn tick(&mut self) -> Result<(), String> {
@@ -1384,6 +1400,25 @@ impl Vm {
             // Live GOP Framebuffer Canvas primitives (press ESC to exit interactive loops!)
             "fb_width" => Ok(Val::Int(fb::canvas_dims().0 as i64)),
             "fb_height" => Ok(Val::Int(fb::canvas_dims().1 as i64)),
+            "fb_begin" => {
+                fb::canvas_begin_doublebuf();
+                Ok(Val::Null)
+            }
+            "fb_present" => {
+                fb::canvas_present();
+                self.interactive_frames += 1;
+                // Keep interactive 60 FPS apps responsive without hitting the static step cap
+                if self.interactive_frames <= 36_000 {
+                    self.steps = 0;
+                }
+                Ok(Val::Null)
+            }
+            "fb_rgb" => {
+                let r = args.first().ok_or("fb_rgb(r,g,b)")?.as_i64()?.clamp(0, 255) as u32;
+                let g = args.get(1).ok_or("fb_rgb(r,g,b)")?.as_i64()?.clamp(0, 255) as u32;
+                let b = args.get(2).ok_or("fb_rgb(r,g,b)")?.as_i64()?.clamp(0, 255) as u32;
+                Ok(Val::Int(((r << 16) | (g << 8) | b) as i64))
+            }
             "fb_clear" => {
                 let rgb = args.first().and_then(|v| v.as_i64().ok()).unwrap_or(0x0A0E17) as u32;
                 fb::canvas_clear(rgb);
@@ -1405,6 +1440,16 @@ impl Vm {
                 fb::canvas_rect(x, y, w, h, rgb);
                 Ok(Val::Null)
             }
+            "fb_grad_v" => {
+                let x = args.first().ok_or("fb_grad_v(x,y,w,h,c0,c1)")?.as_i64()?;
+                let y = args.get(1).ok_or("fb_grad_v")?.as_i64()?;
+                let w = args.get(2).ok_or("fb_grad_v")?.as_i64()?;
+                let h = args.get(3).ok_or("fb_grad_v")?.as_i64()?;
+                let c0 = args.get(4).ok_or("fb_grad_v")?.as_i64()? as u32;
+                let c1 = args.get(5).ok_or("fb_grad_v")?.as_i64()? as u32;
+                fb::canvas_grad_v(x, y, w, h, c0, c1);
+                Ok(Val::Null)
+            }
             "fb_line" => {
                 let x0 = args.first().ok_or("fb_line(x0,y0,x1,y1,rgb)")?.as_i64()?;
                 let y0 = args.get(1).ok_or("fb_line")?.as_i64()?;
@@ -1412,6 +1457,33 @@ impl Vm {
                 let y1 = args.get(3).ok_or("fb_line")?.as_i64()?;
                 let rgb = args.get(4).ok_or("fb_line")?.as_i64()? as u32;
                 fb::canvas_line(x0, y0, x1, y1, rgb);
+                Ok(Val::Null)
+            }
+            "fb_circle" => {
+                let cx = args.first().ok_or("fb_circle(cx,cy,r,rgb)")?.as_i64()?;
+                let cy = args.get(1).ok_or("fb_circle")?.as_i64()?;
+                let r = args.get(2).ok_or("fb_circle")?.as_i64()?;
+                let rgb = args.get(3).ok_or("fb_circle")?.as_i64()? as u32;
+                fb::canvas_circle(cx, cy, r, rgb);
+                Ok(Val::Null)
+            }
+            "fb_fill_circle" => {
+                let cx = args.first().ok_or("fb_fill_circle(cx,cy,r,rgb)")?.as_i64()?;
+                let cy = args.get(1).ok_or("fb_fill_circle")?.as_i64()?;
+                let r = args.get(2).ok_or("fb_fill_circle")?.as_i64()?;
+                let rgb = args.get(3).ok_or("fb_fill_circle")?.as_i64()? as u32;
+                fb::canvas_fill_circle(cx, cy, r, rgb);
+                Ok(Val::Null)
+            }
+            "fb_tri" => {
+                let x0 = args.first().ok_or("fb_tri(x0,y0,x1,y1,x2,y2,rgb)")?.as_i64()?;
+                let y0 = args.get(1).ok_or("fb_tri")?.as_i64()?;
+                let x1 = args.get(2).ok_or("fb_tri")?.as_i64()?;
+                let y1 = args.get(3).ok_or("fb_tri")?.as_i64()?;
+                let x2 = args.get(4).ok_or("fb_tri")?.as_i64()?;
+                let y2 = args.get(5).ok_or("fb_tri")?.as_i64()?;
+                let rgb = args.get(6).ok_or("fb_tri")?.as_i64()? as u32;
+                fb::canvas_tri(x0, y0, x1, y1, x2, y2, rgb);
                 Ok(Val::Null)
             }
             "fb_text" => {
@@ -1422,6 +1494,60 @@ impl Vm {
                 let sc = args.get(4).and_then(|v| v.as_i64().ok()).unwrap_or(2);
                 fb::canvas_text(x, y, &text, rgb, sc);
                 Ok(Val::Null)
+            }
+            // Bare-Metal Intel HD Audio Synthesizer builtins
+            "audio_ready" => Ok(Val::Bool(hda::is_ready())),
+            "audio_beep" => {
+                let freq = args.first().ok_or("audio_beep(freq,ms)")?.as_f64()?;
+                let ms = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(180).clamp(15, 3000) as u32;
+                let dur = hda::play_tone_blocking(freq, ms, hda::WaveKind::Sine)
+                    .map_err(String::from)?;
+                Ok(Val::Int(dur as i64))
+            }
+            "audio_wave" => {
+                let freq = args.first().ok_or("audio_wave(freq,ms,wave)")?.as_f64()?;
+                let ms = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(180).clamp(15, 3000) as u32;
+                let w = args.get(2).map(Val::to_display).unwrap_or_else(|| String::from("sine"));
+                let dur = hda::play_tone_blocking(freq, ms, hda::WaveKind::parse(&w))
+                    .map_err(String::from)?;
+                Ok(Val::Int(dur as i64))
+            }
+            "audio_sfx" => {
+                let freq = args.first().ok_or("audio_sfx(freq,ms,wave)")?.as_f64()?;
+                let ms = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(80).clamp(15, 2000) as u32;
+                let w = args.get(2).map(Val::to_display).unwrap_or_else(|| String::from("square"));
+                Ok(Val::Bool(hda::play_sfx_async(freq, ms, hda::WaveKind::parse(&w))))
+            }
+            "audio_play" => {
+                let melody = args.first().ok_or("audio_play(melody)")?.to_display();
+                let w = args.get(1).map(Val::to_display).unwrap_or_else(|| String::from("sine"));
+                let (n, dur) = hda::play_melody(&melody, hda::WaveKind::parse(&w))
+                    .map_err(String::from)?;
+                Ok(Val::Str(format!("played {} notes ({}ms)", n, dur)))
+            }
+            "audio_stop" => {
+                hda::stop();
+                Ok(Val::Null)
+            }
+            // Live hardware telemetry & math helpers
+            "temp_cpu" => Ok(Val::Int(power::snapshot().temp_c.unwrap_or(0) as i64)),
+            "temp_gpu" => Ok(Val::Int(power::snapshot().gpu_temp_c.unwrap_or(0) as i64)),
+            "cpu_mhz" => Ok(Val::Int(power::snapshot().pstate_mhz as i64)),
+            "fan_cpu" => Ok(Val::Int(
+                power::snapshot().fan_duty.map(|d| ((d as u32 * 100) / 255) as i64).unwrap_or(0),
+            )),
+            "fan_gpu" => Ok(Val::Int(
+                power::snapshot().gpu_fan_duty.map(|d| ((d as u32 * 100) / 255) as i64).unwrap_or(0),
+            )),
+            "rand" => {
+                let max = args.first().and_then(|v| v.as_i64().ok()).unwrap_or(1000).max(1) as u64;
+                Ok(Val::Int((self.next_rand() % max) as i64))
+            }
+            "clamp" => {
+                let x = args.first().ok_or("clamp(x,lo,hi)")?.as_i64()?;
+                let lo = args.get(1).ok_or("clamp(x,lo,hi)")?.as_i64()?;
+                let hi = args.get(2).ok_or("clamp(x,lo,hi)")?.as_i64()?;
+                Ok(Val::Int(x.clamp(lo, hi)))
             }
             "key_poll" => Ok(Val::Str(Self::poll_key_string())),
             "wait_key" => {
@@ -1438,6 +1564,7 @@ impl Vm {
             }
             "mouse_x" => Ok(Val::Int(fb::live_cursor_pos().0 as i64)),
             "mouse_y" => Ok(Val::Int(fb::live_cursor_pos().1 as i64)),
+            "mouse_btn" => Ok(Val::Int(input::live_mouse_buttons() as i64)),
             _ => Err(format!("unknown function '{}'", name)),
         }
     }
@@ -1449,6 +1576,7 @@ pub struct ScriptRunResult {
     pub steps: usize,
     pub elapsed_us: u64,
     pub drew_canvas: bool,
+    pub interactive_canvas: bool,
 }
 
 /// Runs a CranScript program with an optional `arg` variable pre-bound in global scope.
@@ -1456,15 +1584,18 @@ pub fn run_script(code: &str, arg_str: Option<&str>) -> Result<ScriptRunResult, 
     let toks = lex(code)?;
     let mut parser = Parser { toks, pos: 0 };
     let stmts = parser.parse_program()?;
-    let mut vm = Vm::new(1_000_000);
-    if let Some(a) = arg_str {
-        vm.set_local(String::from("arg"), Val::Str(String::from(a)));
-    }
-    let _ = fb::take_canvas_dirty();
+    let mut vm = Vm::new(2_000_000);
+    vm.set_local(
+        String::from("arg"),
+        Val::Str(String::from(arg_str.unwrap_or(""))),
+    );
+    fb::canvas_begin_script();
     let t0 = cpu::now_nanos();
-    let flow = vm.exec_block(&stmts, false)?;
+    let flow_res = vm.exec_block(&stmts, false);
+    hda::stop();
     let elapsed_us = cpu::now_nanos().saturating_sub(t0) / 1_000;
-    let drew_canvas = fb::take_canvas_dirty();
+    let (drew_canvas, interactive_canvas) = fb::canvas_end_script();
+    let flow = flow_res?;
     let ret = match flow {
         Flow::Normal(v) | Flow::Return(v) => v.to_display(),
         Flow::Break | Flow::Continue => String::from("null"),
@@ -1475,5 +1606,380 @@ pub fn run_script(code: &str, arg_str: Option<&str>) -> Result<ScriptRunResult, 
         steps: vm.steps,
         elapsed_us,
         drew_canvas,
+        interactive_canvas,
     })
 }
+
+/// Verifies a CranScript source string lexes and parses cleanly (used by boot self-tests).
+pub fn syntax_check(code: &str) -> Result<usize, String> {
+    let toks = lex(code)?;
+    let mut parser = Parser { toks, pos: 0 };
+    let stmts = parser.parse_program()?;
+    Ok(stmts.len())
+}
+
+pub const DEMO_SCOPE_PATH: &str = "/ram/demos/hardware_scope.cs";
+pub const DEMO_PONG_PATH: &str = "/ram/demos/pong.cs";
+pub const DEMO_SYNTH_PATH: &str = "/ram/demos/synth.cs";
+
+/// Installs the pre-built interactive bare-metal demo apps into `/ram/demos/`.
+pub fn install_builtin_demos() -> usize {
+    let demos: [(&str, &str); 3] = [
+        (DEMO_SCOPE_PATH, DEMO_SCOPE_SRC),
+        (DEMO_PONG_PATH, DEMO_PONG_SRC),
+        (DEMO_SYNTH_PATH, DEMO_SYNTH_SRC),
+    ];
+    let mut ok = 0usize;
+    for (path, src) in demos {
+        if syntax_check(src).is_ok() && ram_write(path, src).is_ok() {
+            ok += 1;
+        }
+    }
+    ok
+}
+
+const DEMO_SCOPE_SRC: &str = r#"// CranOS v0.5 Live Hardware Oscilloscope & GPU BAR0 Monitor
+let w = fb_width();
+let h = fb_height();
+let bar0 = gpu_bar0();
+let boot0 = 0;
+if bar0 > 0 { boot0 = mmio_read32(bar0); }
+let hda_ok = audio_ready();
+let cpu_h = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+let gpu_h = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+let n = len(cpu_h);
+let head = 0;
+let last_sample = 0;
+let phase = 0;
+let running = true;
+fb_begin();
+if hda_ok { audio_sfx(523, 90, "triangle"); }
+while running {
+    let k = key_poll();
+    if k == "ESC" || k == "q" || k == "Q" { running = false; break; }
+    if k == "1" { audio_sfx(440, 140, "sine"); }
+    if k == "2" { audio_sfx(554, 140, "triangle"); }
+    if k == "3" { audio_sfx(659, 180, "square"); }
+
+    let now = now_ms();
+    let ct = temp_cpu();
+    let gt = temp_gpu();
+    if bar0 > 0 && gt == 0 && ((boot0 >> 20) & 0x1FF) >= 0x100 {
+        let th = mmio_read32(bar0 + 0x20400);
+        gt = th & 0xFF;
+    }
+    if now - last_sample >= 200 {
+        last_sample = now;
+        cpu_h[head] = ct;
+        gpu_h[head] = gt;
+        head = (head + 1) % n;
+    }
+
+    fb_grad_v(0, 0, w, h, 0x070D19, 0x0F172A);
+    fb_rect(0, 0, w, 58, 0x0B1324);
+    fb_rect(0, 56, w, 2, 0x38BDF8);
+    fb_text(24, 18, "CRANOS V0.5 | LIVE RING-0 HARDWARE OSCILLOSCOPE", 0x38BDF8, 3);
+    fb_text(w - 430, 22, "1/2/3: HDA TONE | ESC: EXIT", 0x94A3B8, 2);
+
+    // Top telemetry cards
+    let cw = (w - 96) / 3;
+    fb_rect(24, 80, cw, 110, 0x111C33);
+    fb_rect(24, 80, cw, 4, 0xF59E0B);
+    fb_text(40, 96, "CPU SENSOR + CLOCK", 0x94A3B8, 2);
+    fb_text(40, 126, str(ct) + " C  |  " + str(cpu_mhz()) + " MHZ", 0xF8FAFC, 3);
+    fb_text(40, 162, "CPU FAN: " + str(fan_cpu()) + "%", 0xF59E0B, 2);
+
+    let x2 = 48 + cw;
+    fb_rect(x2, 80, cw, 110, 0x111C33);
+    fb_rect(x2, 80, cw, 4, 0x22C55E);
+    fb_text(x2 + 16, 96, "GPU BAR0 MMIO", 0x94A3B8, 2);
+    fb_text(x2 + 16, 126, str(gt) + " C  |  PMC " + hex(boot0), 0xF8FAFC, 2);
+    fb_text(x2 + 16, 162, "BAR0: " + hex(bar0) + "  FAN: " + str(fan_gpu()) + "%", 0x22C55E, 2);
+
+    let x3 = 72 + cw * 2;
+    fb_rect(x3, 80, cw, 110, 0x111C33);
+    fb_rect(x3, 80, cw, 4, 0xA78BFA);
+    fb_text(x3 + 16, 96, "BARE-METAL AUDIO + INPUT", 0x94A3B8, 2);
+    let audio_lbl = "HDA: OFFLINE";
+    if hda_ok { audio_lbl = "HDA: 48KHZ DMA READY"; }
+    fb_text(x3 + 16, 126, audio_lbl, 0xF8FAFC, 2);
+    fb_text(x3 + 16, 162, "MOUSE: " + str(mouse_x()) + "," + str(mouse_y()) + "  UP: " + str(now / 1000) + "S", 0xA78BFA, 2);
+
+    // Thermal Oscilloscope Panel
+    let gx = 24;
+    let gy = 214;
+    let gw = w - 48;
+    let gh = (h - 270) / 2;
+    fb_rect(gx, gy, gw, gh, 0x0A1120);
+    for row in 0..5 {
+        let ly = gy + (gh * row) / 4;
+        fb_line(gx, ly, gx + gw, ly, 0x1E293B);
+    }
+    fb_text(gx + 14, gy + 12, "LIVE THERMAL TRACE (AMBER=CPU, GREEN=GPU)  [20C..105C]", 0xCBD5E1, 2);
+    let step_x = (gw - 40) / (n - 1);
+    for i in 1..n {
+        let i0 = (head + i - 1) % n;
+        let i1 = (head + i) % n;
+        let px0 = gx + 20 + (i - 1) * step_x;
+        let px1 = gx + 20 + i * step_x;
+        let cy0 = gy + gh - 20 - (clamp(cpu_h[i0] - 20, 0, 85) * (gh - 60)) / 85;
+        let cy1 = gy + gh - 20 - (clamp(cpu_h[i1] - 20, 0, 85) * (gh - 60)) / 85;
+        fb_line(px0, cy0, px1, cy1, 0xF59E0B);
+        fb_line(px0, cy0 + 1, px1, cy1 + 1, 0xF59E0B);
+        let gy0 = gy + gh - 20 - (clamp(gpu_h[i0] - 20, 0, 85) * (gh - 60)) / 85;
+        let gy1 = gy + gh - 20 - (clamp(gpu_h[i1] - 20, 0, 85) * (gh - 60)) / 85;
+        fb_line(px0, gy0, px1, gy1, 0x22C55E);
+    }
+
+    // Live Animated Harmonic Wave Panel (reacts to mouse position!)
+    let wy = gy + gh + 20;
+    let wh = h - wy - 24;
+    fb_rect(gx, wy, gw, wh, 0x0A1120);
+    fb_text(gx + 14, wy + 12, "LIVE 60 FPS RING-0 HARMONIC WAVE (MOVE MOUSE TO MODULATE)", 0x38BDF8, 2);
+    let mid_y = wy + wh / 2 + 10;
+    let mx_mod = 1.0 + (float(mouse_x()) / float(max(w, 1))) * 3.0;
+    let amp = float(wh / 3) * (0.35 + (float(mouse_y()) / float(max(h, 1))) * 0.65);
+    let segs = 96;
+    let dx = (gw - 40) / segs;
+    let prev_x = gx + 20;
+    let prev_y = mid_y;
+    for s in 0..segs {
+        let sx = gx + 20 + s * dx;
+        let ang = float(s) * 0.14 * mx_mod + float(phase) * 0.16;
+        let sy = mid_y + int(sin(ang) * amp * 0.72 + cos(ang * 2.0) * amp * 0.28);
+        if s > 0 {
+            let col = fb_rgb(40 + (s * 2) % 200, 180, 248);
+            fb_line(prev_x, prev_y, sx, sy, col);
+            fb_line(prev_x, prev_y + 1, sx, sy + 1, col);
+        }
+        prev_x = sx;
+        prev_y = sy;
+    }
+
+    // Mouse crosshair
+    let mx = mouse_x();
+    let my = mouse_y();
+    fb_circle(mx, my, 10, 0x38BDF8);
+    fb_line(mx - 16, my, mx + 16, my, 0xF8FAFC);
+    fb_line(mx, my - 16, mx, my + 16, 0xF8FAFC);
+
+    fb_present();
+    if arg == "selftest" { break; }
+    phase = phase + 1;
+    sleep_ms(16);
+}
+return "scope exited cleanly";
+"#;
+
+const DEMO_PONG_SRC: &str = r#"// CranOS v0.5 Tear-Free 60 FPS Ring-0 Pong with Intel HDA Sound Effects
+let w = fb_width();
+let h = fb_height();
+let pad_w = 18;
+let pad_h = h / 6;
+let py = (h - pad_h) / 2;
+let ay = (h - pad_h) / 2;
+let bx = w / 2;
+let by = h / 2;
+let vx = 11;
+let vy = 7;
+let p_score = 0;
+let ai_score = 0;
+let last_my = mouse_y();
+let running = true;
+fb_begin();
+if audio_ready() { audio_sfx(440, 80, "square"); }
+while running {
+    let k = key_poll();
+    if k == "ESC" || k == "q" || k == "Q" { running = false; break; }
+    if k == "UP" || k == "w" || k == "W" { py = py - 38; }
+    if k == "DOWN" || k == "s" || k == "S" { py = py + 38; }
+    let my = mouse_y();
+    if my != last_my {
+        py = my - pad_h / 2;
+        last_my = my;
+    }
+    py = clamp(py, 72, h - pad_h - 16);
+
+    // AI tracks ball smoothly
+    let target_ai = by - pad_h / 2;
+    if ay + 8 < target_ai { ay = ay + 9; }
+    else if ay - 8 > target_ai { ay = ay - 9; }
+    ay = clamp(ay, 72, h - pad_h - 16);
+
+    // Move ball
+    bx = bx + vx;
+    by = by + vy;
+    if by <= 74 {
+        by = 74;
+        vy = abs(vy);
+        audio_sfx(320, 35, "triangle");
+    }
+    if by >= h - 22 {
+        by = h - 22;
+        vy = -abs(vy);
+        audio_sfx(320, 35, "triangle");
+    }
+
+    // Left (player) paddle bounce
+    if bx <= 64 + pad_w && bx >= 48 && by >= py - 12 && by <= py + pad_h + 12 {
+        bx = 64 + pad_w + 2;
+        vx = abs(vx) + 1;
+        if vx > 22 { vx = 22; }
+        vy = clamp((by - (py + pad_h / 2)) / 8, -14, 14);
+        audio_sfx(587, 45, "square");
+    }
+    // Right (AI) paddle bounce
+    if bx >= w - 64 - pad_w && bx <= w - 48 && by >= ay - 12 && by <= ay + pad_h + 12 {
+        bx = w - 64 - pad_w - 2;
+        vx = -(abs(vx) + 1);
+        if vx < -22 { vx = -22; }
+        vy = clamp((by - (ay + pad_h / 2)) / 8, -14, 14);
+        audio_sfx(440, 45, "square");
+    }
+
+    // Score reset
+    if bx < 10 {
+        ai_score = ai_score + 1;
+        bx = w / 2; by = h / 2; vx = 10; vy = (rand(11) - 5);
+        if vy == 0 { vy = 5; }
+        audio_sfx(220, 180, "saw");
+    }
+    if bx > w - 10 {
+        p_score = p_score + 1;
+        bx = w / 2; by = h / 2; vx = -10; vy = (rand(11) - 5);
+        if vy == 0 { vy = -5; }
+        audio_sfx(880, 160, "triangle");
+    }
+
+    // Render frame into RAM backbuffer
+    fb_clear(0x070D19);
+    fb_rect(0, 0, w, 58, 0x0F172A);
+    fb_rect(0, 56, w, 2, 0x22C55E);
+    fb_text(24, 18, "RING-0 PONG  |  YOU " + str(p_score) + " - " + str(ai_score) + " CPU", 0xF8FAFC, 3);
+    fb_text(w - 490, 22, "MOUSE / W,S / ARROWS | ESC: EXIT", 0x94A3B8, 2);
+
+    // Center dashed court line
+    let dy = 74;
+    while dy < h - 20 {
+        fb_rect(w / 2 - 2, dy, 4, 18, 0x1E293B);
+        dy = dy + 34;
+    }
+
+    // Paddles & glowing ball
+    fb_rect(48, py, pad_w, pad_h, 0x38BDF8);
+    fb_rect(w - 48 - pad_w, ay, pad_w, pad_h, 0xF43F5E);
+    fb_fill_circle(bx, by, 14, 0x1E3A5F);
+    fb_fill_circle(bx, by, 10, 0xFDE047);
+
+    fb_present();
+    if arg == "selftest" { break; }
+    sleep_ms(14);
+}
+return "pong score " + str(p_score) + "-" + str(ai_score);
+"#;
+
+const DEMO_SYNTH_SRC: &str = r#"// CranOS v0.5 Bare-Metal Intel HDA Chiptune Synthesizer & Piano
+let w = fb_width();
+let h = fb_height();
+let hda_ok = audio_ready();
+let wave = "sine";
+let active_idx = -1;
+let active_freq = 440;
+let active_until = 0;
+let phase = 0;
+let notes_hz = [262, 294, 330, 349, 392, 440, 494, 523];
+let notes_lbl = ["C4 (A)", "D4 (S)", "E4 (D)", "F4 (F)", "G4 (G)", "A4 (H)", "B4 (J)", "C5 (K)"];
+let running = true;
+fb_begin();
+while running {
+    let k = key_poll();
+    let now = now_ms();
+    if k == "ESC" || k == "q" || k == "Q" { running = false; break; }
+    if k == "1" { wave = "sine"; }
+    if k == "2" { wave = "square"; }
+    if k == "3" { wave = "triangle"; }
+    if k == "4" { wave = "saw"; }
+    if k == "SPACE" {
+        audio_play(wave + ": C4:110 E4:110 G4:110 C5:180 G4:110 C5:280");
+    }
+    let idx = -1;
+    if k == "a" || k == "A" { idx = 0; }
+    if k == "s" || k == "S" { idx = 1; }
+    if k == "d" || k == "D" { idx = 2; }
+    if k == "f" || k == "F" { idx = 3; }
+    if k == "g" || k == "G" { idx = 4; }
+    if k == "h" || k == "H" { idx = 5; }
+    if k == "j" || k == "J" { idx = 6; }
+    if k == "k" || k == "K" { idx = 7; }
+    if idx >= 0 {
+        active_idx = idx;
+        active_freq = notes_hz[idx];
+        active_until = now + 320;
+        audio_sfx(active_freq, 260, wave);
+    }
+
+    fb_grad_v(0, 0, w, h, 0x090D1C, 0x16122B);
+    fb_rect(0, 0, w, 58, 0x0F172A);
+    fb_rect(0, 56, w, 2, 0xA78BFA);
+    fb_text(24, 18, "CRANOS HDA SYNTH  |  WAVE: " + wave + "  |  " + str(active_freq) + " HZ", 0xF8FAFC, 3);
+    fb_text(w - 540, 22, "A..K: PLAY | 1-4: WAVE | SPACE: SONG | ESC: EXIT", 0x94A3B8, 2);
+
+    // Live Oscilloscope Waveform Display
+    let ox = 36;
+    let oy = 84;
+    let ow = w - 72;
+    let oh = h / 2 - 90;
+    fb_rect(ox, oy, ow, oh, 0x0A1020);
+    let mid = oy + oh / 2;
+    fb_line(ox, mid, ox + ow, mid, 0x1E293B);
+    let energy = 0.22;
+    if now < active_until { energy = 0.85; }
+    let segs = 120;
+    let step = (ow - 32) / segs;
+    let px = ox + 16;
+    let py = mid;
+    let freq_scale = float(active_freq) / 260.0;
+    for i in 0..segs {
+        let sx = ox + 16 + i * step;
+        let t = float(i) * 0.09 * freq_scale + float(phase) * 0.25;
+        let s = sin(t);
+        if wave == "square" {
+            if s >= 0.0 { s = 0.85; } else { s = -0.85; }
+        }
+        let sy = mid + int(s * float(oh / 2 - 24) * energy);
+        if i > 0 {
+            let col = 0x38BDF8;
+            if now < active_until { col = 0xC084FC; }
+            fb_line(px, py, sx, sy, col);
+            fb_line(px, py + 1, sx, sy + 1, col);
+        }
+        px = sx;
+        py = sy;
+    }
+
+    // 8 Interactive Piano Keys
+    let ky = oy + oh + 36;
+    let kh = h - ky - 40;
+    let kw = (ow - 7 * 14) / 8;
+    for i in 0..8 {
+        let kx = ox + i * (kw + 14);
+        let is_lit = (i == active_idx) && (now < active_until);
+        let bg = 0x1E293B;
+        let fg = 0xE2E8F0;
+        if is_lit {
+            bg = 0x7C3AED;
+            fg = 0xFFFFFF;
+        }
+        fb_rect(kx, ky, kw, kh, bg);
+        fb_rect(kx, ky, kw, 6, 0xA78BFA);
+        fb_text(kx + 18, ky + kh - 56, notes_lbl[i], fg, 2);
+        fb_text(kx + 18, ky + 24, str(notes_hz[i]) + " HZ", 0x94A3B8, 2);
+    }
+
+    fb_present();
+    if arg == "selftest" { break; }
+    phase = phase + 1;
+    sleep_ms(16);
+}
+return "synth exited";
+"#;

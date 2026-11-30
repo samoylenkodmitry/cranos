@@ -8,6 +8,7 @@ mod cranscript;
 mod ext4;
 mod fb;
 mod gdt;
+mod hda;
 mod idt;
 mod input;
 mod llm_session;
@@ -396,8 +397,8 @@ fn start_prompt(
     };
 
     if let Some(sess) = session.as_mut() {
-        // Wake CPU P-state & refresh thermal policy before starting prefill.
-        power::tick(true);
+        // Pre-spin Clevo CPU fan & wake P-state before starting Turn 1 prefill.
+        power::pre_spin_for_workload();
         let history: Vec<(bool, String)> = {
             let s = shared.borrow();
             let end = s.messages.len().saturating_sub(1);
@@ -420,7 +421,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n==========================================");
-    kprintln!("  CranOS v0.4 — Bare-Metal Ring-0 AI OS");
+    kprintln!("  CranOS v0.5 — Bare-Metal Ring-0 AI OS");
     kprintln!("==========================================");
 
     gdt::init();
@@ -445,6 +446,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     fb::diag_strip(2, 0x0038_BDF8, 6);
 
     std::panic::set_hook(std::boxed::Box::new(|info| {
+        hda::stop();
         power::restore_auto_fans();
         let msg = format!("CRANOS RUST PANIC\n{}", info);
         kprintln!("\n=== {} ===", msg);
@@ -504,6 +506,8 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let (xhci_ctrls, xhci_hids) = xhci::init(boot_info.pml4_phys_addr);
     let nvme_disks = nvme::init(boot_info.pml4_phys_addr);
     ring0::init(boot_info.pml4_phys_addr);
+    let hda_ok = hda::init(boot_info.pml4_phys_addr);
+    let demo_count = cranscript::install_builtin_demos();
     let ext4_vols = ext4::init();
     let discovered_models = ext4::discover_models();
     if ext4_vols > 0 {
@@ -514,10 +518,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         )
         .map(|r| r.return_val == "30")
         .unwrap_or(false);
-        if list_ok > 0 && script_ok {
+        if list_ok > 0 && script_ok && demo_count == 3 {
             kprintln!(
-                "[selftest] CranScript + list_files(/cranos)={} verified",
-                list_ok
+                "[selftest] CranScript + {} demos + list_files(/cranos)={} verified (hda={})",
+                demo_count,
+                list_ok,
+                hda_ok
             );
         }
     }
@@ -580,6 +586,11 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         gop_res: format!("{}x{}", boot_info.fb.width, boot_info.fb.height),
         input_summary: format!("{} xHCI ctrl / {} USB HID + PS/2", xhci_ctrls, xhci_hids),
         storage_summary: format!("{} NVMe disk(s) / {} ext4 vol(s)", nvme_disks, ext4_vols),
+        audio_summary: if hda_ok {
+            format!("Intel HDA ({})", hda::summary_line())
+        } else {
+            String::from("No HDA audio")
+        },
         model_name: String::new(),
         model_detail: String::new(),
         has_model: false,
@@ -619,6 +630,25 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let mut cursor_moved = xhci_hids > 0;
     let mut last_usb_hids = xhci_hids;
     fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
+    // Execute 1 real double-buffered frame of each built-in CranScript demo when in hypervisor
+    // (or silently validate on bare metal? Keep bare-metal boot instant & silent: run only if hypervisor).
+    if power::snapshot().is_hypervisor {
+        let mut ran_ok = 0usize;
+        for p in [
+            cranscript::DEMO_SCOPE_PATH,
+            cranscript::DEMO_PONG_PATH,
+            cranscript::DEMO_SYNTH_PATH,
+        ] {
+            if let Some(src) = cranscript::ram_read(p) {
+                match cranscript::run_script(&src, Some("selftest")) {
+                    Ok(r) if r.drew_canvas && r.interactive_canvas => ran_ok += 1,
+                    Ok(r) => kprintln!("[selftest] demo {} unexpected flags: drew={} inter={}", p, r.drew_canvas, r.interactive_canvas),
+                    Err(e) => kprintln!("[selftest] demo {} runtime error: {}", p, e),
+                }
+            }
+        }
+        kprintln!("[selftest] Interactive demos runtime verified ({}/3 frames)", ran_ok);
+    }
 
     render_cranpose_frame(&mut ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
     kprintln!(
@@ -729,6 +759,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         KeyCode::F8 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleRing0);
                         }
+                        KeyCode::F9 => {
+                            shared
+                                .borrow_mut()
+                                .actions
+                                .push(UiAction::RunDemo(cranscript::DEMO_SCOPE_PATH));
+                        }
                         KeyCode::PageUp => {
                             shared.borrow_mut().scroll_by(-260.0);
                         }
@@ -829,9 +865,25 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
 
         // 2. Drain UI actions queued by Cranpose button clicks or keyboard shortcuts
         let pending_actions: Vec<UiAction> = core::mem::take(&mut shared.borrow_mut().actions);
+        let mut need_full_repaint = false;
+        let mut hold_static_canvas = false;
         for action in pending_actions {
             input_triggered_render = true;
             match action {
+                UiAction::RunDemo(path) => {
+                    if let Some(src) = cranscript::ram_read(path) {
+                        match cranscript::run_script(&src, None) {
+                            Ok(r) => {
+                                kprintln!("[demo] {} -> {} ({}us)", path, r.return_val, r.elapsed_us);
+                                if r.drew_canvas {
+                                    need_full_repaint = true;
+                                    hold_static_canvas = !r.interactive_canvas;
+                                }
+                            }
+                            Err(e) => kprintln!("[demo] {} error: {}", path, e),
+                        }
+                    }
+                }
                 UiAction::SendPrompt(text) => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) {
                         let max_tok = shared.borrow().max_gen_tokens;
@@ -987,7 +1039,6 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
 
         // 3. Cooperative bare-metal LLM inference step across physical P-cores
         let mut force_render = input_triggered_render;
-        let mut need_full_repaint = false;
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {
@@ -1013,6 +1064,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             }
             if step.canvas_dirty {
                 need_full_repaint = true;
+                hold_static_canvas = !step.interactive_canvas;
                 s.notify();
                 force_render = true;
             }
@@ -1093,8 +1145,11 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         }
 
         // 5. Tick Cranpose and blit dirty rects to the PAT WC GOP framebuffer
+        hda::poll();
         if need_full_repaint {
-            hold_live_canvas_until_input(&mut hw_fb);
+            if hold_static_canvas {
+                hold_live_canvas_until_input(&mut hw_fb);
+            }
             repaint_full_cranpose(&mut ui, &mut hw_fb, &mut rgba_scratch, cursor_moved);
         } else if !busy_streaming || force_render {
             render_cranpose_frame(&mut ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);

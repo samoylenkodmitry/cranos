@@ -145,6 +145,9 @@ def main() -> None:
         "-device", "nvme,drive=esp,serial=ESP001",
         "-drive", f"id=ext4d,if=none,format=raw,file={ext4_disk}",
         "-device", "nvme,drive=ext4d,serial=DATA01",
+        "-audiodev", "none,id=snd0",
+        "-device", "intel-hda",
+        "-device", "hda-duplex,audiodev=snd0",
         "-vga", "std", "-display", "none", "-serial", "stdio", "-no-reboot",
     ]
 
@@ -188,7 +191,9 @@ def main() -> None:
         full = "\n".join(output)
         assert "[nvme] PCI scan:" in full, "kernel bare-metal NVMe driver did not initialize"
         assert "[ring0] Fault-trapping JIT trampoline verified" in full, "Ring-0 fault trampoline self-test failed"
-        assert "[selftest] CranScript + list_files(/cranos)=" in full, "CranScript or list_files self-test failed"
+        assert "[hda] Ready" in full and "dma_ok=true" in full, "bare-metal Intel HDA PCIe audio driver or DMA verification failed"
+        assert "[selftest] CranScript + 3 demos + list_files(/cranos)=" in full, "CranScript demos or list_files self-test failed"
+        assert "[selftest] Interactive demos runtime verified (3/3 frames)" in full, "built-in interactive CranScript demos runtime verification failed"
         assert "[ext4] Discovered 1 .gguf model(s)" in full, "kernel ext4 did not discover GGUF model"
         assert "[CRANOS_READY]" in full and "model_loaded=false" in full, "CranOS did not fast-boot into Model Chooser"
         assert saw_loaded, "selecting model '1' via serial did not complete NVMe DMA load + GGUF parse"

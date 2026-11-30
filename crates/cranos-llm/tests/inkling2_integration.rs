@@ -107,7 +107,7 @@ fn quant_iq4nl_mxfp4_iq4xs_f32_simd_matches_scalar() {
     let caps_scalar = SimdCaps::default();
     let cols = 256usize;
     let rows = 11usize; // exercises 4-row unrolled + tail rows
-    let batch = 5usize;
+    let batch = 11usize; // exercises full batch8 + batch4(3) tail
 
     let mut xs = Vec::new();
     let mut xqs = Vec::new();
@@ -202,47 +202,50 @@ fn quant_iq4nl_mxfp4_iq4xs_f32_simd_matches_scalar() {
             );
         }
 
-        // Batched GEMM parity (SIMD vs scalar across 5 tokens)
-        let mut b_simd = vec![0.0f32; batch * rows];
-        let mut b_scalar = vec![0.0f32; batch * rows];
-        unsafe {
-            matmul_batch_row_range_ptr(
-                ty,
-                &weights,
-                cols,
-                0,
-                rows,
-                &xf_refs,
-                &xq_refs,
-                b_simd.as_mut_ptr(),
-                rows,
-                caps_simd,
-            );
-            matmul_batch_row_range_ptr(
-                ty,
-                &weights,
-                cols,
-                0,
-                rows,
-                &xf_refs,
-                &xq_refs,
-                b_scalar.as_mut_ptr(),
-                rows,
-                caps_scalar,
-            );
-        }
-        for t in 0..batch {
-            for r in 0..rows {
-                let diff = (b_simd[t * rows + r] - b_scalar[t * rows + r]).abs();
-                assert!(
-                    diff < 1e-3,
-                    "batch matmul mismatch for {:?} t={} r={}: simd={} scalar={}",
+        // Batched GEMM parity (SIMD vs scalar across 11 tokens: batch8 + batch4 tail, plus partial batch8=6)
+        for cur_batch in [batch, 6usize] {
+            let mut b_simd = vec![0.0f32; cur_batch * rows];
+            let mut b_scalar = vec![0.0f32; cur_batch * rows];
+            unsafe {
+                matmul_batch_row_range_ptr(
                     ty,
-                    t,
-                    r,
-                    b_simd[t * rows + r],
-                    b_scalar[t * rows + r]
+                    &weights,
+                    cols,
+                    0,
+                    rows,
+                    &xf_refs[..cur_batch],
+                    &xq_refs[..cur_batch],
+                    b_simd.as_mut_ptr(),
+                    rows,
+                    caps_simd,
                 );
+                matmul_batch_row_range_ptr(
+                    ty,
+                    &weights,
+                    cols,
+                    0,
+                    rows,
+                    &xf_refs[..cur_batch],
+                    &xq_refs[..cur_batch],
+                    b_scalar.as_mut_ptr(),
+                    rows,
+                    caps_scalar,
+                );
+            }
+            for t in 0..cur_batch {
+                for r in 0..rows {
+                    let diff = (b_simd[t * rows + r] - b_scalar[t * rows + r]).abs();
+                    assert!(
+                        diff < 1e-3,
+                        "batch({}) matmul mismatch for {:?} t={} r={}: simd={} scalar={}",
+                        cur_batch,
+                        ty,
+                        t,
+                        r,
+                        b_simd[t * rows + r],
+                        b_scalar[t * rows + r]
+                    );
+                }
             }
         }
     }

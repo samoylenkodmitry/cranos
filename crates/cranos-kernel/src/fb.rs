@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use cranos_boot_info::{FramebufferInfo, PixelFormat};
@@ -12,6 +13,9 @@ static LIVE_CURSOR_X: AtomicU32 = AtomicU32::new(0);
 static LIVE_CURSOR_Y: AtomicU32 = AtomicU32::new(0);
 static LIVE_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CANVAS_DIRTY: AtomicBool = AtomicBool::new(false);
+static CANVAS_DOUBLEBUF: AtomicBool = AtomicBool::new(false);
+static CANVAS_PRESENTED: AtomicBool = AtomicBool::new(false);
+static mut CANVAS_BACKBUF: Vec<u32> = Vec::new();
 
 pub fn register_live_fb(fb: &mut Framebuffer, cx: u32, cy: u32) {
     LIVE_CURSOR_X.store(cx, Ordering::Relaxed);
@@ -69,6 +73,7 @@ pub fn pump_live_mid_inference() {
             fb.draw_cursor(nx, ny);
         }
     }
+    crate::hda::poll();
     crate::power::tick(true);
 }
 
@@ -118,20 +123,39 @@ fn glyph_5x7(ch: u8) -> [u8; 7] {
         b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
         b':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        b';' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08],
         b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
         b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
         b'/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        b'\\' => [0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01],
+        b'|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        b'*' => [0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00],
         b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
         b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
         b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
         b'[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
         b']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        b'{' => [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
+        b'}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
+        b'<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        b'>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
         b'=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-        b'\'' | b'"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
+        b'#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        b'%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        b'@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        b'$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
+        b'&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        b'^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
+        b'~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
+        b'`' => [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
+        b'\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        b'"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
         b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        b'?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
         b' ' => [0x00; 7],
-        _ => [0x0E, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
+        _ => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
     }
 }
 
@@ -193,6 +217,93 @@ pub fn take_canvas_dirty() -> bool {
     CANVAS_DIRTY.swap(false, Ordering::AcqRel)
 }
 
+pub fn canvas_begin_script() {
+    CANVAS_DIRTY.store(false, Ordering::Release);
+    CANVAS_DOUBLEBUF.store(false, Ordering::Release);
+    CANVAS_PRESENTED.store(false, Ordering::Release);
+}
+
+/// Enables tear-free RAM double-buffering for 60 FPS CranScript animations/games.
+pub fn canvas_begin_doublebuf() {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &*ptr };
+    let need = (fb.width as usize).saturating_mul(fb.height as usize);
+    unsafe {
+        let bb = &mut *(&raw mut CANVAS_BACKBUF);
+        if bb.len() != need {
+            bb.resize(need, 0);
+        }
+    }
+    CANVAS_DOUBLEBUF.store(true, Ordering::Release);
+}
+
+/// Blits the completed RAM backbuffer to the PAT-WC GOP framebuffer in one sequential pass
+/// and pumps USB/PS2 mouse/keyboard + HDA audio timers.
+pub fn canvas_present() {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if !ptr.is_null() && CANVAS_DOUBLEBUF.load(Ordering::Acquire) {
+        let fb = unsafe { &mut *ptr };
+        fb.hide_cursor();
+        let w = fb.width as usize;
+        let h = fb.height as usize;
+        let stride = fb.stride as usize;
+        unsafe {
+            let bb = &*(&raw const CANVAS_BACKBUF);
+            if bb.len() >= w * h {
+                for y in 0..h {
+                    core::ptr::copy_nonoverlapping(
+                        bb.as_ptr().add(y * w),
+                        fb.ptr.add(y * stride),
+                        w,
+                    );
+                }
+            }
+        }
+        CANVAS_DIRTY.store(true, Ordering::Release);
+        CANVAS_PRESENTED.store(true, Ordering::Release);
+    }
+    pump_live_mid_inference();
+}
+
+/// Finishes a CranScript canvas session: flushes an unpresented backbuffer if needed,
+/// frees the temporary RAM backbuffer, and returns `(drew_canvas, was_interactive_loop)`.
+pub fn canvas_end_script() -> (bool, bool) {
+    let was_db = CANVAS_DOUBLEBUF.swap(false, Ordering::AcqRel);
+    let presented = CANVAS_PRESENTED.swap(false, Ordering::AcqRel);
+    let dirty = CANVAS_DIRTY.swap(false, Ordering::AcqRel);
+    if was_db {
+        if dirty && !presented {
+            let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                let fb = unsafe { &mut *ptr };
+                fb.hide_cursor();
+                let w = fb.width as usize;
+                let h = fb.height as usize;
+                let stride = fb.stride as usize;
+                unsafe {
+                    let bb = &*(&raw const CANVAS_BACKBUF);
+                    if bb.len() >= w * h {
+                        for y in 0..h {
+                            core::ptr::copy_nonoverlapping(
+                                bb.as_ptr().add(y * w),
+                                fb.ptr.add(y * stride),
+                                w,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            *(&raw mut CANVAS_BACKBUF) = Vec::new();
+        }
+    }
+    (dirty || presented, presented)
+}
+
 pub fn canvas_dims() -> (u32, u32) {
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
@@ -203,18 +314,38 @@ pub fn canvas_dims() -> (u32, u32) {
     }
 }
 
+#[inline]
+unsafe fn canvas_target(fb: &mut Framebuffer) -> (*mut u32, usize) {
+    if CANVAS_DOUBLEBUF.load(Ordering::Relaxed) {
+        let bb = unsafe { &mut *(&raw mut CANVAS_BACKBUF) };
+        let w = fb.width as usize;
+        if bb.len() >= w * fb.height as usize {
+            return (bb.as_mut_ptr(), w);
+        }
+    }
+    if fb.cursor_drawn {
+        fb.hide_cursor();
+    }
+    (fb.ptr, fb.stride as usize)
+}
+
 pub fn canvas_clear(rgb: u32) {
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return;
     }
     let fb = unsafe { &mut *ptr };
-    fb.hide_cursor();
     let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
-    for y in 0..fb.height as usize {
-        let row = unsafe { fb.ptr.add(y * fb.stride as usize) };
-        for x in 0..fb.width as usize {
-            unsafe { row.add(x).write(px) };
+    let (dst, stride) = unsafe { canvas_target(fb) };
+    let w = fb.width as usize;
+    let h = fb.height as usize;
+    if stride == w {
+        let slice = unsafe { core::slice::from_raw_parts_mut(dst, w * h) };
+        slice.fill(px);
+    } else {
+        for y in 0..h {
+            let row = unsafe { core::slice::from_raw_parts_mut(dst.add(y * stride), w) };
+            row.fill(px);
         }
     }
     CANVAS_DIRTY.store(true, Ordering::Release);
@@ -229,11 +360,9 @@ pub fn canvas_pixel(x: i64, y: i64, rgb: u32) {
     if (x as u32) >= fb.width || (y as u32) >= fb.height {
         return;
     }
-    if fb.cursor_drawn {
-        fb.hide_cursor();
-    }
     let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
-    unsafe { fb.ptr.add((y as usize) * fb.stride as usize + x as usize).write(px) };
+    let (dst, stride) = unsafe { canvas_target(fb) };
+    unsafe { dst.add((y as usize) * stride + x as usize).write(px) };
     CANVAS_DIRTY.store(true, Ordering::Release);
 }
 
@@ -243,22 +372,67 @@ pub fn canvas_rect(x: i64, y: i64, w: i64, h: i64, rgb: u32) {
         return;
     }
     let fb = unsafe { &mut *ptr };
-    fb.hide_cursor();
     let x0 = x.max(0).min(fb.width as i64) as usize;
     let y0 = y.max(0).min(fb.height as i64) as usize;
     let x1 = (x + w).max(0).min(fb.width as i64) as usize;
     let y1 = (y + h).max(0).min(fb.height as i64) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
     let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
+    let (dst, stride) = unsafe { canvas_target(fb) };
+    let span = x1 - x0;
     for py in y0..y1 {
-        let row = unsafe { fb.ptr.add(py * fb.stride as usize) };
-        for px_i in x0..x1 {
-            unsafe { row.add(px_i).write(px) };
-        }
+        let row = unsafe { core::slice::from_raw_parts_mut(dst.add(py * stride + x0), span) };
+        row.fill(px);
+    }
+    CANVAS_DIRTY.store(true, Ordering::Release);
+}
+
+pub fn canvas_grad_v(x: i64, y: i64, w: i64, h: i64, rgb_top: u32, rgb_bot: u32) {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let fb = unsafe { &mut *ptr };
+    let x0 = x.max(0).min(fb.width as i64) as usize;
+    let y0 = y.max(0).min(fb.height as i64) as usize;
+    let x1 = (x + w).max(0).min(fb.width as i64) as usize;
+    let y1 = (y + h).max(0).min(fb.height as i64) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let (dst, stride) = unsafe { canvas_target(fb) };
+    let r0 = ((rgb_top >> 16) & 0xFF) as i32;
+    let g0 = ((rgb_top >> 8) & 0xFF) as i32;
+    let b0 = (rgb_top & 0xFF) as i32;
+    let r1 = ((rgb_bot >> 16) & 0xFF) as i32;
+    let g1 = ((rgb_bot >> 8) & 0xFF) as i32;
+    let b1 = (rgb_bot & 0xFF) as i32;
+    let den = (h - 1).max(1) as i32;
+    let span = x1 - x0;
+    for py in y0..y1 {
+        let t = (py as i64 - y).clamp(0, h - 1) as i32;
+        let r = (r0 + ((r1 - r0) * t) / den) as u8;
+        let g = (g0 + ((g1 - g0) * t) / den) as u8;
+        let b = (b0 + ((b1 - b0) * t) / den) as u8;
+        let px = fb.pack_rgb(r, g, b);
+        let row = unsafe { core::slice::from_raw_parts_mut(dst.add(py * stride + x0), span) };
+        row.fill(px);
     }
     CANVAS_DIRTY.store(true, Ordering::Release);
 }
 
 pub fn canvas_line(mut x0: i64, mut y0: i64, x1: i64, y1: i64, rgb: u32) {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &mut *ptr };
+    let w = fb.width as i64;
+    let h = fb.height as i64;
+    let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
+    let (dst, stride) = unsafe { canvas_target(fb) };
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
@@ -266,7 +440,9 @@ pub fn canvas_line(mut x0: i64, mut y0: i64, x1: i64, y1: i64, rgb: u32) {
     let mut err = dx + dy;
     let mut steps = 0usize;
     loop {
-        canvas_pixel(x0, y0, rgb);
+        if x0 >= 0 && y0 >= 0 && x0 < w && y0 < h {
+            unsafe { dst.add((y0 as usize) * stride + x0 as usize).write(px) };
+        }
         if (x0 == x1 && y0 == y1) || steps > 4096 {
             break;
         }
@@ -281,6 +457,63 @@ pub fn canvas_line(mut x0: i64, mut y0: i64, x1: i64, y1: i64, rgb: u32) {
             y0 += sy;
         }
     }
+    CANVAS_DIRTY.store(true, Ordering::Release);
+}
+
+pub fn canvas_circle(cx: i64, cy: i64, r: i64, rgb: u32) {
+    if r <= 0 {
+        canvas_pixel(cx, cy, rgb);
+        return;
+    }
+    let mut x = r;
+    let mut y = 0i64;
+    let mut err = 1 - r;
+    while x >= y {
+        canvas_pixel(cx + x, cy + y, rgb);
+        canvas_pixel(cx + y, cy + x, rgb);
+        canvas_pixel(cx - y, cy + x, rgb);
+        canvas_pixel(cx - x, cy + y, rgb);
+        canvas_pixel(cx - x, cy - y, rgb);
+        canvas_pixel(cx - y, cy - x, rgb);
+        canvas_pixel(cx + y, cy - x, rgb);
+        canvas_pixel(cx + x, cy - y, rgb);
+        y += 1;
+        if err < 0 {
+            err += 2 * y + 1;
+        } else {
+            x -= 1;
+            err += 2 * (y - x) + 1;
+        }
+    }
+}
+
+pub fn canvas_fill_circle(cx: i64, cy: i64, r: i64, rgb: u32) {
+    if r <= 0 {
+        canvas_pixel(cx, cy, rgb);
+        return;
+    }
+    let mut x = r;
+    let mut y = 0i64;
+    let mut err = 1 - r;
+    while x >= y {
+        canvas_rect(cx - x, cy + y, 2 * x + 1, 1, rgb);
+        canvas_rect(cx - x, cy - y, 2 * x + 1, 1, rgb);
+        canvas_rect(cx - y, cy + x, 2 * y + 1, 1, rgb);
+        canvas_rect(cx - y, cy - x, 2 * y + 1, 1, rgb);
+        y += 1;
+        if err < 0 {
+            err += 2 * y + 1;
+        } else {
+            x -= 1;
+            err += 2 * (y - x) + 1;
+        }
+    }
+}
+
+pub fn canvas_tri(x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, rgb: u32) {
+    canvas_line(x0, y0, x1, y1, rgb);
+    canvas_line(x1, y1, x2, y2, rgb);
+    canvas_line(x2, y2, x0, y0, rgb);
 }
 
 pub fn canvas_text(x: i64, y: i64, text: &str, rgb: u32, scale: i64) {
@@ -289,9 +522,11 @@ pub fn canvas_text(x: i64, y: i64, text: &str, rgb: u32, scale: i64) {
         return;
     }
     let fb = unsafe { &mut *ptr };
-    fb.hide_cursor();
     let sc = scale.clamp(1, 8) as usize;
     let px = fb.pack_rgb(((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
+    let (dst, stride) = unsafe { canvas_target(fb) };
+    let width = fb.width;
+    let height = fb.height;
     let mut cx = x;
     let mut cy = y;
     for b in text.bytes() {
@@ -310,13 +545,11 @@ pub fn canvas_text(x: i64, y: i64, text: &str, rgb: u32, scale: i64) {
                             let gy = cy + (ry * sc + sy) as i64;
                             if gx >= 0
                                 && gy >= 0
-                                && (gx as u32) < fb.width
-                                && (gy as u32) < fb.height
+                                && (gx as u32) < width
+                                && (gy as u32) < height
                             {
                                 unsafe {
-                                    fb.ptr
-                                        .add((gy as usize) * fb.stride as usize + gx as usize)
-                                        .write(px);
+                                    dst.add((gy as usize) * stride + gx as usize).write(px);
                                 }
                             }
                         }

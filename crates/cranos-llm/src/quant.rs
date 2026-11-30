@@ -1377,6 +1377,84 @@ mod simd_x86 {
         }
     }
 
+    /// Batched single-row IQ4_NL x 5..=8 Q8_0 vectors: decodes each weight block once
+    /// across up to 8 tokens, halving DRAM weight traffic during 32-token prefill.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_iq4_nl_batch8(
+        w: *const u8,
+        x_qs: &[&[BlockQ8_0]],
+        out: &mut [f32; 8],
+        use_vnni: bool,
+    ) {
+        let b_cnt = x_qs.len();
+        let nb = x_qs[0].len();
+        let lut128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+        let lut256 = _mm256_broadcastsi128_si256(lut128);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let ones = _mm256_set1_epi16(1);
+
+        macro_rules! step_tok {
+            ($acc:ident, $t:literal, $b:ident, $dw:ident, $q:ident, $a:ident) => {
+                let xb = x_qs.get_unchecked($t).get_unchecked($b);
+                let vx = _mm256_load_si256(xb.qs.as_ptr() as *const __m256i);
+                let s = _mm256_sign_epi8(vx, $q);
+                let prod = if use_vnni {
+                    dpbusd_vnni(_mm256_setzero_si256(), $a, s)
+                } else {
+                    dot_u8_i8_avx2($a, s, ones)
+                };
+                $acc = _mm256_fmadd_ps(_mm256_set1_ps($dw * xb.d), _mm256_cvtepi32_ps(prod), $acc);
+            };
+        }
+
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let mut acc4 = _mm256_setzero_ps();
+        let mut acc5 = _mm256_setzero_ps();
+        let mut acc6 = _mm256_setzero_ps();
+        let mut acc7 = _mm256_setzero_ps();
+
+        for b in 0..nb {
+            let p = w.add(b * 18);
+            if b + 4 < nb {
+                _mm_prefetch::<_MM_HINT_NTA>(w.add((b + 4) * 18) as *const i8);
+            }
+            let dw = f16_bits_to_f32((p as *const u16).read_unaligned());
+            let q = decode_4bit_lut_32(p.add(2), lut256, mask_0f);
+            let a = _mm256_abs_epi8(q);
+            step_tok!(acc0, 0, b, dw, q, a);
+            step_tok!(acc1, 1, b, dw, q, a);
+            step_tok!(acc2, 2, b, dw, q, a);
+            step_tok!(acc3, 3, b, dw, q, a);
+            step_tok!(acc4, 4, b, dw, q, a);
+            if b_cnt >= 6 {
+                step_tok!(acc5, 5, b, dw, q, a);
+            }
+            if b_cnt >= 7 {
+                step_tok!(acc6, 6, b, dw, q, a);
+            }
+            if b_cnt >= 8 {
+                step_tok!(acc7, 7, b, dw, q, a);
+            }
+        }
+        out[0] = hsum_ps(acc0);
+        out[1] = hsum_ps(acc1);
+        out[2] = hsum_ps(acc2);
+        out[3] = hsum_ps(acc3);
+        out[4] = hsum_ps(acc4);
+        if b_cnt >= 6 {
+            out[5] = hsum_ps(acc5);
+        }
+        if b_cnt >= 7 {
+            out[6] = hsum_ps(acc6);
+        }
+        if b_cnt >= 8 {
+            out[7] = hsum_ps(acc7);
+        }
+    }
+
     /// Batched single-row MXFP4 x 2..=4 Q8_0 vectors with register-resident accumulators.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_mxfp4_batch4(
@@ -1438,6 +1516,84 @@ mod simd_x86 {
         }
     }
 
+    /// Batched single-row MXFP4 x 5..=8 Q8_0 vectors: decodes each weight block once
+    /// across up to 8 tokens, halving DRAM weight traffic during 32-token prefill.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_mxfp4_batch8(
+        w: *const u8,
+        x_qs: &[&[BlockQ8_0]],
+        out: &mut [f32; 8],
+        use_vnni: bool,
+    ) {
+        let b_cnt = x_qs.len();
+        let nb = x_qs[0].len();
+        let lut128 = _mm_loadu_si128(KVALUES_MXFP4.as_ptr() as *const __m128i);
+        let lut256 = _mm256_broadcastsi128_si256(lut128);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let ones = _mm256_set1_epi16(1);
+
+        macro_rules! step_tok {
+            ($acc:ident, $t:literal, $b:ident, $dw:ident, $q:ident, $a:ident) => {
+                let xb = x_qs.get_unchecked($t).get_unchecked($b);
+                let vx = _mm256_load_si256(xb.qs.as_ptr() as *const __m256i);
+                let s = _mm256_sign_epi8(vx, $q);
+                let prod = if use_vnni {
+                    dpbusd_vnni(_mm256_setzero_si256(), $a, s)
+                } else {
+                    dot_u8_i8_avx2($a, s, ones)
+                };
+                $acc = _mm256_fmadd_ps(_mm256_set1_ps($dw * xb.d), _mm256_cvtepi32_ps(prod), $acc);
+            };
+        }
+
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let mut acc4 = _mm256_setzero_ps();
+        let mut acc5 = _mm256_setzero_ps();
+        let mut acc6 = _mm256_setzero_ps();
+        let mut acc7 = _mm256_setzero_ps();
+
+        for b in 0..nb {
+            let p = w.add(b * 17);
+            if b + 4 < nb {
+                _mm_prefetch::<_MM_HINT_NTA>(w.add((b + 4) * 17) as *const i8);
+            }
+            let dw = e8m0_to_fp32_half(*p);
+            let q = decode_4bit_lut_32(p.add(1), lut256, mask_0f);
+            let a = _mm256_abs_epi8(q);
+            step_tok!(acc0, 0, b, dw, q, a);
+            step_tok!(acc1, 1, b, dw, q, a);
+            step_tok!(acc2, 2, b, dw, q, a);
+            step_tok!(acc3, 3, b, dw, q, a);
+            step_tok!(acc4, 4, b, dw, q, a);
+            if b_cnt >= 6 {
+                step_tok!(acc5, 5, b, dw, q, a);
+            }
+            if b_cnt >= 7 {
+                step_tok!(acc6, 6, b, dw, q, a);
+            }
+            if b_cnt >= 8 {
+                step_tok!(acc7, 7, b, dw, q, a);
+            }
+        }
+        out[0] = hsum_ps(acc0);
+        out[1] = hsum_ps(acc1);
+        out[2] = hsum_ps(acc2);
+        out[3] = hsum_ps(acc3);
+        out[4] = hsum_ps(acc4);
+        if b_cnt >= 6 {
+            out[5] = hsum_ps(acc5);
+        }
+        if b_cnt >= 7 {
+            out[6] = hsum_ps(acc6);
+        }
+        if b_cnt >= 8 {
+            out[7] = hsum_ps(acc7);
+        }
+    }
+
     /// Batched single-row Q8_0 x 2..=4 Q8_0 vectors with register-resident accumulators.
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_q8_0_batch4(
@@ -1493,6 +1649,81 @@ mod simd_x86 {
         }
         if b_cnt >= 4 {
             out[3] = hsum_ps(acc3);
+        }
+    }
+
+    /// Batched single-row Q8_0 x 5..=8 Q8_0 vectors: decodes each weight block once
+    /// across up to 8 tokens, halving DRAM weight traffic during 32-token prefill.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_q8_0_batch8(
+        w: *const u8,
+        x_qs: &[&[BlockQ8_0]],
+        out: &mut [f32; 8],
+        use_vnni: bool,
+    ) {
+        let b_cnt = x_qs.len();
+        let nb = x_qs[0].len();
+        let ones = _mm256_set1_epi16(1);
+
+        macro_rules! step_tok {
+            ($acc:ident, $t:literal, $b:ident, $dw:ident, $q:ident, $a:ident) => {
+                let xb = x_qs.get_unchecked($t).get_unchecked($b);
+                let vx = _mm256_load_si256(xb.qs.as_ptr() as *const __m256i);
+                let s = _mm256_sign_epi8(vx, $q);
+                let prod = if use_vnni {
+                    dpbusd_vnni(_mm256_setzero_si256(), $a, s)
+                } else {
+                    dot_u8_i8_avx2($a, s, ones)
+                };
+                $acc = _mm256_fmadd_ps(_mm256_set1_ps($dw * xb.d), _mm256_cvtepi32_ps(prod), $acc);
+            };
+        }
+
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let mut acc4 = _mm256_setzero_ps();
+        let mut acc5 = _mm256_setzero_ps();
+        let mut acc6 = _mm256_setzero_ps();
+        let mut acc7 = _mm256_setzero_ps();
+
+        for b in 0..nb {
+            let p = w.add(b * 34);
+            if b + 4 < nb {
+                _mm_prefetch::<_MM_HINT_NTA>(w.add((b + 4) * 34) as *const i8);
+            }
+            let dw = f16_bits_to_f32((p as *const u16).read_unaligned());
+            let q = _mm256_loadu_si256(p.add(2) as *const __m256i);
+            let a = _mm256_sign_epi8(q, q);
+            step_tok!(acc0, 0, b, dw, q, a);
+            step_tok!(acc1, 1, b, dw, q, a);
+            step_tok!(acc2, 2, b, dw, q, a);
+            step_tok!(acc3, 3, b, dw, q, a);
+            step_tok!(acc4, 4, b, dw, q, a);
+            if b_cnt >= 6 {
+                step_tok!(acc5, 5, b, dw, q, a);
+            }
+            if b_cnt >= 7 {
+                step_tok!(acc6, 6, b, dw, q, a);
+            }
+            if b_cnt >= 8 {
+                step_tok!(acc7, 7, b, dw, q, a);
+            }
+        }
+        out[0] = hsum_ps(acc0);
+        out[1] = hsum_ps(acc1);
+        out[2] = hsum_ps(acc2);
+        out[3] = hsum_ps(acc3);
+        out[4] = hsum_ps(acc4);
+        if b_cnt >= 6 {
+            out[5] = hsum_ps(acc5);
+        }
+        if b_cnt >= 7 {
+            out[6] = hsum_ps(acc6);
+        }
+        if b_cnt >= 8 {
+            out[7] = hsum_ps(acc7);
         }
     }
 
@@ -1868,7 +2099,7 @@ pub unsafe fn matmul_batch_row_range_ptr(
         let use_vnni = caps.avx_vnni;
         let mut t_base = 0usize;
         while t_base < batch {
-            let chunk = (batch - t_base).min(4);
+            let chunk = (batch - t_base).min(8);
             if chunk == 1 {
                 let len = row_end - row_start;
                 let dst = unsafe {
@@ -1891,23 +2122,46 @@ pub unsafe fn matmul_batch_row_range_ptr(
                 t_base += 1;
                 continue;
             }
-            let mut slices: [&[BlockQ8_0]; 4] = [&[]; 4];
-            for i in 0..chunk {
-                slices[i] = &x_qs[t_base + i].q8_0;
-            }
-            let active = &slices[..chunk];
-            let mut tmp = [0.0f32; 4];
-            for r in row_start..row_end {
-                let w = unsafe { weights.as_ptr().add(r * row_stride) };
-                unsafe {
-                    match ty {
-                        GgmlType::Iq4Nl => simd_x86::dot_iq4_nl_batch4(w, active, &mut tmp, use_vnni),
-                        GgmlType::Mxfp4 => simd_x86::dot_mxfp4_batch4(w, active, &mut tmp, use_vnni),
-                        GgmlType::Q8_0 => simd_x86::dot_q8_0_batch4(w, active, &mut tmp, use_vnni),
-                        _ => unreachable!(),
+            if chunk <= 4 {
+                let mut slices: [&[BlockQ8_0]; 4] = [&[]; 4];
+                for i in 0..chunk {
+                    slices[i] = &x_qs[t_base + i].q8_0;
+                }
+                let active = &slices[..chunk];
+                let mut tmp = [0.0f32; 4];
+                for r in row_start..row_end {
+                    let w = unsafe { weights.as_ptr().add(r * row_stride) };
+                    unsafe {
+                        match ty {
+                            GgmlType::Iq4Nl => simd_x86::dot_iq4_nl_batch4(w, active, &mut tmp, use_vnni),
+                            GgmlType::Mxfp4 => simd_x86::dot_mxfp4_batch4(w, active, &mut tmp, use_vnni),
+                            GgmlType::Q8_0 => simd_x86::dot_q8_0_batch4(w, active, &mut tmp, use_vnni),
+                            _ => unreachable!(),
+                        }
+                        for i in 0..chunk {
+                            *out_ptr.add((t_base + i) * out_stride + r) = tmp[i];
+                        }
                     }
-                    for i in 0..chunk {
-                        *out_ptr.add((t_base + i) * out_stride + r) = tmp[i];
+                }
+            } else {
+                let mut slices: [&[BlockQ8_0]; 8] = [&[]; 8];
+                for i in 0..chunk {
+                    slices[i] = &x_qs[t_base + i].q8_0;
+                }
+                let active = &slices[..chunk];
+                let mut tmp = [0.0f32; 8];
+                for r in row_start..row_end {
+                    let w = unsafe { weights.as_ptr().add(r * row_stride) };
+                    unsafe {
+                        match ty {
+                            GgmlType::Iq4Nl => simd_x86::dot_iq4_nl_batch8(w, active, &mut tmp, use_vnni),
+                            GgmlType::Mxfp4 => simd_x86::dot_mxfp4_batch8(w, active, &mut tmp, use_vnni),
+                            GgmlType::Q8_0 => simd_x86::dot_q8_0_batch8(w, active, &mut tmp, use_vnni),
+                            _ => unreachable!(),
+                        }
+                        for i in 0..chunk {
+                            *out_ptr.add((t_base + i) * out_stride + r) = tmp[i];
+                        }
                     }
                 }
             }

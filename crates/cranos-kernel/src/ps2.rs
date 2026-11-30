@@ -90,6 +90,11 @@ fn scancode_set1(code: u8, shift: bool, extended: bool) -> Option<KeyCode> {
         0x3C => Some(KeyCode::F2),
         0x3D => Some(KeyCode::F3),
         0x3E => Some(KeyCode::F4),
+        0x3F => Some(KeyCode::F5),
+        0x40 => Some(KeyCode::F6),
+        0x41 => Some(KeyCode::F7),
+        0x42 => Some(KeyCode::F8),
+        0x43 => Some(KeyCode::F9),
         0x44 => Some(KeyCode::F10),
         _ => None,
     }

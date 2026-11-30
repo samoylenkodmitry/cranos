@@ -584,6 +584,29 @@ pub fn thermal_cooldown_ms() -> u64 {
     }
 }
 
+/// Pre-spins the Clevo CPU fan immediately when an LLM prefill/generation starts in Auto
+/// or Turbo mode so the heatsink clears heat before Tctl reaches the 95-97 C step-down
+/// threshold instead of reacting 3-4 seconds late after P2 throttling already latched.
+pub fn pre_spin_for_workload() {
+    let now = cpu::now_nanos();
+    LAST_BUSY_NS.store(now, Ordering::Relaxed);
+    let prof = profile();
+    if HAS_CLEVO_EC.load(Ordering::Acquire) && prof != PowerProfile::Quiet {
+        let m_cpu = MANUAL_CPU_FAN.load(Ordering::Acquire);
+        if m_cpu == 0 {
+            let floor: u8 = if prof == PowerProfile::Turbo { 215 } else { 185 };
+            let cur_cpu = LAST_CPU_DUTY.load(Ordering::Relaxed);
+            if cur_cpu < floor {
+                let cur_gpu = LAST_GPU_DUTY.load(Ordering::Relaxed).max(45);
+                LAST_CPU_DUTY.store(floor, Ordering::Release);
+                let _ = clevo_write_fan_duties(floor, cur_gpu);
+            }
+        }
+    }
+    LAST_TICK_NS.store(0, Ordering::Relaxed);
+    tick(true);
+}
+
 /// Periodic bare-metal thermal, P-state, and dual-sensor Clevo EC fan tick.
 /// Rate-limited internally to 200 ms while busy and 500 ms while idle.
 pub fn tick(busy: bool) -> bool {
@@ -651,13 +674,13 @@ pub fn tick(busy: bool) -> bool {
     } else if eff_cpu >= 84 {
         tier = tier.max(1);
     }
-    if tier == 3 && eff_cpu <= 93 {
+    if tier == 3 && eff_cpu <= 94 {
         tier = 2;
     }
-    if tier == 2 && eff_cpu <= 91 {
+    if tier == 2 && eff_cpu <= 92 {
         tier = 1;
     }
-    if tier == 1 && eff_cpu <= 79 {
+    if tier == 1 && eff_cpu <= 80 {
         tier = 0;
     }
     THERMAL_TIER.store(tier, Ordering::Relaxed);
@@ -725,9 +748,9 @@ pub fn tick(busy: bool) -> bool {
         let cur_cpu = LAST_CPU_DUTY.load(Ordering::Relaxed);
         let cur_gpu = LAST_GPU_DUTY.load(Ordering::Relaxed);
 
-        // Fast ramp-up (+55/s) under active LLM load; gentle silent ramp (+20/s up, -7/s down) at idle.
+        // Fast ramp-up (+110/s) under active LLM load; gentle silent ramp (+20/s up, -7/s down) at idle.
         let up_rate: u64 = if is_active && prof != PowerProfile::Quiet {
-            55
+            110
         } else {
             20
         };

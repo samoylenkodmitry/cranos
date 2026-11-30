@@ -80,6 +80,7 @@ pub struct StepResult {
     pub accent_rgb_changed: Option<(u8, u8, u8)>,
     pub max_tokens_changed: Option<usize>,
     pub canvas_dirty: bool,
+    pub interactive_canvas: bool,
 }
 
 impl StepResult {
@@ -92,6 +93,7 @@ impl StepResult {
             accent_rgb_changed: None,
             max_tokens_changed: None,
             canvas_dirty: false,
+            interactive_canvas: false,
         }
     }
 }
@@ -613,6 +615,7 @@ impl LlmSession {
             accent_rgb_changed: outcome.accent_rgb_changed,
             max_tokens_changed: outcome.max_tokens_changed,
             canvas_dirty: outcome.canvas_dirty,
+            interactive_canvas: outcome.interactive_canvas,
         })
     }
 

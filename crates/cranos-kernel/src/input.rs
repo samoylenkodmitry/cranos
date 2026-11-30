@@ -24,6 +24,7 @@ pub enum KeyCode {
     F6,
     F7,
     F8,
+    F9,
     F10,
 }
 
@@ -112,6 +113,7 @@ static mut QUEUE: RingQueue = RingQueue::new();
 static LIVE_DX: AtomicI32 = AtomicI32::new(0);
 static LIVE_DY: AtomicI32 = AtomicI32::new(0);
 static LIVE_ABS: AtomicU32 = AtomicU32::new(0);
+static LIVE_MOUSE_BTNS: AtomicU32 = AtomicU32::new(0);
 
 fn lock() {
     while LOCK
@@ -136,6 +138,14 @@ pub fn push(ev: InputEvent) {
             let packed = (1u32 << 31) | (((x & 0x7FFF) as u32) << 15) | ((y & 0x7FFF) as u32);
             LIVE_ABS.store(packed, Ordering::Relaxed);
         }
+        InputEvent::MouseButton { button, pressed } => {
+            let mask = 1u32 << (button.min(7) as u32);
+            if pressed {
+                LIVE_MOUSE_BTNS.fetch_or(mask, Ordering::Relaxed);
+            } else {
+                LIVE_MOUSE_BTNS.fetch_and(!mask, Ordering::Relaxed);
+            }
+        }
         _ => {}
     }
     lock();
@@ -157,6 +167,10 @@ pub fn take_live_pointer_delta() -> (i32, i32, Option<(u16, u16)>) {
         None
     };
     (dx, dy, abs)
+}
+
+pub fn live_mouse_buttons() -> u32 {
+    LIVE_MOUSE_BTNS.load(Ordering::Relaxed)
 }
 
 pub fn pop() -> Option<InputEvent> {
@@ -205,6 +219,7 @@ pub fn hid_usage_to_keycode(usage: u8, shift: bool) -> Option<KeyCode> {
         0x3F => Some(KeyCode::F6),
         0x40 => Some(KeyCode::F7),
         0x41 => Some(KeyCode::F8),
+        0x42 => Some(KeyCode::F9),
         0x43 => Some(KeyCode::F10),
         0x4A => Some(KeyCode::Home),
         0x4B => Some(KeyCode::PageUp),

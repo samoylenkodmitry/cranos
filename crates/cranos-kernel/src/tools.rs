@@ -13,6 +13,7 @@ use cranos_llm::LoopCdMode;
 use crate::cpu;
 use crate::cranscript;
 use crate::ext4;
+use crate::hda;
 use crate::mem;
 use crate::nvme;
 use crate::power::{self, PowerProfile};
@@ -21,19 +22,20 @@ use crate::smp;
 use crate::xhci;
 
 /// Compact canonical JSON entries for built-in bare-metal tools (`sort_keys=true`).
-/// Kept concise (~1.6 KB) so Turn 1 prefill stays fast even with 12 high-leverage tools.
+/// Kept concise (~1.8 KB) so Turn 1 prefill stays fast even with 13 high-leverage tools.
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
+    r#"{"description":"Play audio directly on bare-metal Intel HDA speakers via melody (e.g. 'C4:150 E4:150 G4:150 C5:300') or freq+ms+wave(sine/square/triangle/saw).","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Evaluate math (+,-,*,/,%,^,**,sqrt,abs,sin,cos,tan,ln,log10,exp,floor,ceil,pi,e,0x,0b).","name":"calc","parameters":{"properties":{"expr":{"type":"string"}},"required":["expr"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Assemble and run Ring-0 x86_64 asm (e.g. 'rdtsc; shl rdx, 32; or rax, rdx; ret') or hex/byte list '[0x0f, 0x31, 0xc3]' in JIT_CODE_ARENA with fault trapping (needs F8 unlock).","name":"exec_x86","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Read CMOS RTC UTC time and uptime.","name":"get_time","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Inspect PCIe GPUs (BAR0/1/3 physical addrs and live NVIDIA PMC/THERM MMIO registers).","name":"gpu_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Inspect PCIe GPUs (BAR0/1/3, live NVIDIA PMC/THERM/VRAM/Falcon status, and SSD firmware blobs).","name":"gpu_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"List directory entries on mounted ext4 SSDs or /ram workspace.","name":"list_files","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Live-modify OS settings: power_mode, temp_target(80..96), fan_cpu/fan_gpu(0=auto,35..255), prefill_cores, decode_cores, loopcd, accent_color, max_tokens.","name":"os_tune","parameters":{"properties":{"accent_color":{"type":"string"},"decode_cores":{"type":"integer"},"fan_cpu":{"type":"integer"},"fan_gpu":{"type":"integer"},"loopcd":{"type":"string"},"max_tokens":{"type":"integer"},"power_mode":{"type":"string"},"prefill_cores":{"type":"integer"},"temp_target":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"List PCIe hardware devices (compact by default; set all=true for bridges).","name":"pci_list","parameters":{"properties":{"all":{"type":"boolean"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Read UTF-8 text lines from ext4 SSD or /ram file.","name":"read_file","parameters":{"properties":{"max_lines":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Register a CranScript program as a new callable tool in this OS session.","name":"register_tool","parameters":{"properties":{"description":{"type":"string"},"name":{"type":"string"},"script":{"type":"string"}},"required":["name","script"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Run CranScript (let/fn/if/while/for i in a..b). Builtins: print,hex,sqrt,sin,cos,now_ms,sleep_ms,wait_key(ms),key_poll,mouse_x,mouse_y,file_write/read/list,ssd_list/read,gpu_bar0/1/3,pci_read32/write32,mmio_read32/write32,rdmsr/wrmsr,exec_x86,fb_width,fb_height,fb_clear(rgb),fb_rect(x,y,w,h,rgb),fb_pixel(x,y,rgb),fb_line(x0,y0,x1,y1,rgb),fb_text(x,y,txt,rgb,sc).","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, USB, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Run CranScript code or /ram/demos/{hardware_scope,pong,synth}.cs. Builtins: fb_begin/present/clear/rect/grad_v/line/circle/fill_circle/tri/text/rgb, audio_ready/beep/sfx/wave/play, temp_cpu/gpu, cpu_mhz, fan_cpu/gpu, gpu_bar0/1/3, mmio_read32/write32, pci_read32, rdmsr, exec_x86, key_poll, mouse_x/y/btn, sin/cos/sqrt/rand/clamp.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, USB, HDA audio, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
 ];
 
@@ -103,6 +105,7 @@ pub struct ToolOutcome {
     pub accent_rgb_changed: Option<(u8, u8, u8)>,
     pub max_tokens_changed: Option<usize>,
     pub canvas_dirty: bool,
+    pub interactive_canvas: bool,
 }
 
 impl ToolOutcome {
@@ -118,6 +121,7 @@ impl ToolOutcome {
             accent_rgb_changed: None,
             max_tokens_changed: None,
             canvas_dirty: false,
+            interactive_canvas: false,
         }
     }
 }
@@ -559,6 +563,7 @@ fn format_script_result(label: &str, res: Result<cranscript::ScriptRunResult, St
             );
             let mut out = ToolOutcome::plain(String::from(label), display, body);
             out.canvas_dirty = r.drew_canvas;
+            out.interactive_canvas = r.interactive_canvas;
             out
         }
         Err(e) => ToolOutcome::plain(
@@ -577,6 +582,43 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
     };
 
     match resolved.as_str() {
+        "audio_play" => {
+            let wave_s = extract_json_str(json_payload, "wave").unwrap_or_else(|| String::from("sine"));
+            let wave = hda::WaveKind::parse(&wave_s);
+            if let Some(melody) = extract_json_str(json_payload, "melody")
+                && !melody.trim().is_empty()
+            {
+                match hda::play_melody(&melody, wave) {
+                    Ok((n, ms)) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool audio_play -> {} notes ({}ms)]", n, ms),
+                        format!("played {} notes ({} ms) over bare-metal Intel HDA ({})", n, ms, hda::summary_line()),
+                    ),
+                    Err(e) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool audio_play -> error: {}]", e),
+                        format!("error: {}", e),
+                    ),
+                }
+            } else {
+                let freq = extract_json_str(json_payload, "freq")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(440.0);
+                let ms = extract_json_usize(json_payload, "ms").unwrap_or(280) as u32;
+                match hda::play_tone_blocking(freq, ms, wave) {
+                    Ok(dur) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool audio_play -> {}Hz {}ms ({:?})]", freq as u32, dur, wave),
+                        format!("played {} Hz tone for {} ms over bare-metal Intel HDA", freq as u32, dur),
+                    ),
+                    Err(e) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool audio_play -> error: {}]", e),
+                        format!("error: {}", e),
+                    ),
+                }
+            }
+        }
         "sys_info" => {
             let pwr = power::snapshot();
             let mst = mem::stats();
@@ -608,7 +650,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             };
             let uptime_s = cpu::now_nanos() / 1_000_000_000;
             let result = format!(
-                "os=CranOS v0.4 Ring-0 Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4; usb_hid={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
+                "os=CranOS v0.5 Ring-0 Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4; usb_hid={}; hda={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
                 smp::physical_cores(),
                 smp::online_cores(),
                 ctx.prefill_cores,
@@ -627,6 +669,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 nvme::disk_count(),
                 ext4::volume_count(),
                 xhci::hid_device_count(),
+                hda::summary_line(),
                 if ring0::is_write_unlocked() { "UNLOCKED" } else { "LOCKED" },
                 ring0::jit_arena_phys(),
                 ctx.model_name,

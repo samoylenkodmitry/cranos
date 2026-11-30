@@ -638,26 +638,26 @@ pub fn tick(busy: bool) -> bool {
     let shift_down = 95u8.saturating_sub(target_c);
 
     // Load-aware P-state thresholds aligned to target_c (default 95 C):
-    //   tier 0 (< 82 C): P0 (3.5 GHz) + CPB boost ON
-    //   tier 1 (82..91 C): P0 (3.5 GHz) + CPB boost OFF (full 3.5 GHz sustained speed!)
-    //   tier 2 (91..95 C): P1 (2.8 GHz) + CPB boost OFF
-    //   tier 3 (>= 96 C): P2 (2.2 GHz) + CPB boost OFF
+    //   tier 0 (< 84 C): P0 (3.5 GHz) + CPB boost ON
+    //   tier 1 (84..94 C): P0 (3.5 GHz) + CPB boost OFF (sustained 3.5 GHz!)
+    //   tier 2 (95..96 C): P1 (2.8 GHz) + CPB boost OFF
+    //   tier 3 (>= 97 C): P2 (2.2 GHz) + CPB boost OFF
     let eff_cpu = cpu_t.saturating_add(shift_down);
     let mut tier = THERMAL_TIER.load(Ordering::Relaxed);
-    if eff_cpu >= 96 {
+    if eff_cpu >= 97 {
         tier = 3;
-    } else if eff_cpu >= 91 {
+    } else if eff_cpu >= 95 {
         tier = tier.max(2);
-    } else if eff_cpu >= 82 {
+    } else if eff_cpu >= 84 {
         tier = tier.max(1);
     }
-    if tier == 3 && eff_cpu <= 91 {
+    if tier == 3 && eff_cpu <= 93 {
         tier = 2;
     }
-    if tier == 2 && eff_cpu <= 86 {
+    if tier == 2 && eff_cpu <= 91 {
         tier = 1;
     }
-    if tier == 1 && eff_cpu <= 77 {
+    if tier == 1 && eff_cpu <= 79 {
         tier = 0;
     }
     THERMAL_TIER.store(tier, Ordering::Relaxed);
@@ -844,14 +844,14 @@ pub fn format_header_pill() -> String {
         };
         let fan_part = if let Some(d) = s.fan_duty {
             let pct = ((d as u32) * 100) / 255;
-            format!(" | Fan {}%", pct)
+            format!(" F{}%", pct)
         } else {
             String::new()
         };
         if s.has_pstate {
             let b = if s.boost_enabled { "+" } else { "" };
             format!(
-                "CPU {}C{} | P{}{} ({}MHz){}",
+                "CPU {}C{} P{}{} {}MHz{}",
                 t, gpu_part, s.pstate, b, s.pstate_mhz, fan_part
             )
         } else {

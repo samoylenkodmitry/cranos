@@ -229,15 +229,23 @@ fn self_test_fault_trampoline() {
         unsafe { core::mem::transmute((arena + 64) as usize) };
     let res_fault = unsafe { idt::try_call_u64(f_fault, 0, 0, 0, 0) };
 
-    match (res_ok, res_fault) {
-        (Ok(42), Err(f)) if f.vector == 6 => {
+    // 3. Verify assembler handles JSON byte arrays `[0x0f, 0x31]` and `;`-separated asm `"rdtsc; shl rdx, 32; or rax, rdx"`.
+    let arr_ok = assemble_x86_64("[0x0f, 0x31]")
+        .map(|b| b == [0x0F, 0x31, 0xC3])
+        .unwrap_or(false);
+    let asm_ok = assemble_x86_64("rdtsc; shl rdx, 32; or rax, rdx")
+        .map(|b| b.last().copied() == Some(0xC3) && b.starts_with(&[0x0F, 0x31]))
+        .unwrap_or(false);
+
+    match (res_ok, res_fault, arr_ok, asm_ok) {
+        (Ok(42), Err(f), true, true) if f.vector == 6 => {
             kprintln!(
-                "[ring0] Fault-trapping JIT trampoline verified (exec=42, caught #UD @ {:#x})",
+                "[ring0] Fault-trapping JIT trampoline verified (exec=42, caught #UD @ {:#x}, arr+asm ok)",
                 f.rip
             );
         }
-        (a, b) => {
-            kprintln!("[ring0] WARNING: fault trampoline self-test unexpected: {:?} / {:?}", a, b);
+        other => {
+            kprintln!("[ring0] WARNING: fault trampoline self-test unexpected: {:?}", other);
         }
     }
 }
@@ -529,23 +537,46 @@ fn try_parse_pure_hex(src: &str) -> Option<Vec<u8>> {
     let body = trimmed
         .strip_prefix("hex:")
         .or_else(|| trimmed.strip_prefix("HEX:"))
-        .unwrap_or(trimmed);
+        .unwrap_or(trimmed)
+        .trim();
+    let is_bracketed = body.starts_with('[') && body.ends_with(']');
+    let inner = if is_bracketed {
+        &body[1..body.len() - 1]
+    } else {
+        body
+    };
     let mut bytes = Vec::new();
-    for tok in body.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
-        if tok.is_empty() {
+    for tok in inner.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
+        let t = tok.trim_matches(|c| c == '"' || c == '\'');
+        if t.is_empty() {
             continue;
         }
-        let hex = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")).unwrap_or(tok);
-        if hex.len() != 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            if hex.is_empty() || hex.len() > 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+        } else if is_bracketed && t.bytes().all(|b| b.is_ascii_digit()) {
+            let v: u16 = t.parse().ok()?;
+            if v > 255 {
+                return None;
+            }
+            bytes.push(v as u8);
+        } else if t.len() == 2 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bytes.push(u8::from_str_radix(t, 16).ok()?);
+        } else {
             return None;
         }
-        bytes.push(u8::from_str_radix(hex, 16).ok()?);
     }
     if bytes.is_empty() { None } else { Some(bytes) }
 }
 
 pub fn assemble_x86_64(source: &str) -> Result<Vec<u8>, String> {
-    if let Some(raw) = try_parse_pure_hex(source) {
+    if let Some(mut raw) = try_parse_pure_hex(source) {
+        // Ensure bare-metal snippets without a trailing `ret` return cleanly instead of running into zeros.
+        if raw.last().copied() != Some(0xC3) {
+            raw.push(0xC3);
+        }
         return Ok(raw);
     }
     let mut out = Vec::new();
@@ -553,206 +584,210 @@ pub fn assemble_x86_64(source: &str) -> Result<Vec<u8>, String> {
     let mut fixups: Vec<(usize, String)> = Vec::new();
 
     for (line_no, raw_line) in source.lines().enumerate() {
-        let line = raw_line
+        let no_comment = raw_line
             .split("//")
             .next()
             .unwrap_or("")
             .split('#')
             .next()
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        if line.is_empty() {
-            continue;
-        }
-        let line = if let Some((lbl, rest)) = line.split_once(':') {
-            labels.push((String::from(lbl.trim()), out.len()));
-            rest.trim()
-        } else {
-            line
-        };
-        if line.is_empty() {
-            continue;
-        }
+            .unwrap_or("");
+        // Allow `;` to separate multiple instructions on one line (e.g. `rdtsc; shl rdx, 32; or rax, rdx; ret`).
+        for stmt in no_comment.split(';') {
+            let line = stmt.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let line = if let Some((lbl, rest)) = line.split_once(':') {
+                labels.push((String::from(lbl.trim()), out.len()));
+                rest.trim()
+            } else {
+                line
+            };
+            if line.is_empty() {
+                continue;
+            }
 
-        let (op_raw, args_raw) = match line.find(|c: char| c.is_ascii_whitespace()) {
-            Some(i) => (&line[..i], line[i..].trim()),
-            None => (line, ""),
-        };
-        let op = op_raw.to_ascii_lowercase();
-        let args: Vec<&str> = if args_raw.is_empty() {
-            Vec::new()
-        } else {
-            args_raw.split(',').map(str::trim).collect()
-        };
+            let (op_raw, args_raw) = match line.find(|c: char| c.is_ascii_whitespace()) {
+                Some(i) => (&line[..i], line[i..].trim()),
+                None => (line, ""),
+            };
+            let op = op_raw.to_ascii_lowercase();
+            let args: Vec<&str> = if args_raw.is_empty() {
+                Vec::new()
+            } else {
+                args_raw.split(',').map(str::trim).collect()
+            };
 
-        match op.as_str() {
-            "nop" => out.push(0x90),
-            "ret" => out.push(0xC3),
-            "ud2" => out.extend_from_slice(&[0x0F, 0x0B]),
-            "rdtsc" => out.extend_from_slice(&[0x0F, 0x31]),
-            "rdmsr" => out.extend_from_slice(&[0x0F, 0x32]),
-            "wrmsr" => out.extend_from_slice(&[0x0F, 0x30]),
-            "cpuid" => out.extend_from_slice(&[0x0F, 0xA2]),
-            "mfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xF0]),
-            "pause" => out.extend_from_slice(&[0xF3, 0x90]),
-            "db" => {
-                for a in &args {
-                    let v = parse_imm_u64(a)
-                        .ok_or_else(|| format!("line {}: bad db byte '{}'", line_no + 1, a))?;
-                    out.push(v as u8);
-                }
-            }
-            "push" if args.len() == 1 => {
-                let (r, _) = parse_reg64(args[0])
-                    .ok_or_else(|| format!("line {}: bad push reg", line_no + 1))?;
-                if r >= 8 {
-                    out.push(0x41);
-                }
-                out.push(0x50 + (r & 7));
-            }
-            "pop" if args.len() == 1 => {
-                let (r, _) = parse_reg64(args[0])
-                    .ok_or_else(|| format!("line {}: bad pop reg", line_no + 1))?;
-                if r >= 8 {
-                    out.push(0x41);
-                }
-                out.push(0x58 + (r & 7));
-            }
-            "inc" | "dec" | "neg" | "not" if args.len() == 1 => {
-                let (r, w) = parse_reg64(args[0])
-                    .ok_or_else(|| format!("line {}: bad reg", line_no + 1))?;
-                emit_rex(&mut out, w, 0, r);
-                match op.as_str() {
-                    "inc" => {
-                        out.push(0xFF);
-                        out.push(0xC0 | (r & 7));
+            match op.as_str() {
+                "nop" => out.push(0x90),
+                "ret" | "retn" => out.push(0xC3),
+                "ud2" => out.extend_from_slice(&[0x0F, 0x0B]),
+                "rdtsc" => out.extend_from_slice(&[0x0F, 0x31]),
+                "rdtscp" => out.extend_from_slice(&[0x0F, 0x01, 0xF9]),
+                "rdmsr" => out.extend_from_slice(&[0x0F, 0x32]),
+                "wrmsr" => out.extend_from_slice(&[0x0F, 0x30]),
+                "cpuid" => out.extend_from_slice(&[0x0F, 0xA2]),
+                "endbr64" => out.extend_from_slice(&[0xF3, 0x0F, 0x1E, 0xFA]),
+                "mfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xF0]),
+                "lfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xE8]),
+                "sfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xF8]),
+                "pause" => out.extend_from_slice(&[0xF3, 0x90]),
+                "db" => {
+                    for a in &args {
+                        let v = parse_imm_u64(a)
+                            .ok_or_else(|| format!("line {}: bad db byte '{}'", line_no + 1, a))?;
+                        out.push(v as u8);
                     }
-                    "dec" => {
-                        out.push(0xFF);
-                        out.push(0xC8 | (r & 7));
-                    }
-                    "not" => {
-                        out.push(0xF7);
-                        out.push(0xD0 | (r & 7));
-                    }
-                    "neg" => {
-                        out.push(0xF7);
-                        out.push(0xD8 | (r & 7));
-                    }
-                    _ => unreachable!(),
                 }
-            }
-            "mov" if args.len() == 2 => {
-                if let (Some((dst, dw)), Some((src, _))) =
-                    (parse_reg64(args[0]), parse_reg64(args[1]))
-                {
-                    emit_rex(&mut out, dw, src, dst);
-                    out.push(0x89);
-                    out.push(0xC0 | ((src & 7) << 3) | (dst & 7));
-                } else if let (Some((dst, dw)), Some(imm)) =
-                    (parse_reg64(args[0]), parse_imm_u64(args[1]))
-                {
-                    if dw {
-                        emit_rex(&mut out, true, 0, dst);
-                        out.push(0xB8 + (dst & 7));
-                        out.extend_from_slice(&imm.to_le_bytes());
+                "push" if args.len() == 1 => {
+                    let (r, _) = parse_reg64(args[0])
+                        .ok_or_else(|| format!("line {}: bad push reg", line_no + 1))?;
+                    if r >= 8 {
+                        out.push(0x41);
+                    }
+                    out.push(0x50 + (r & 7));
+                }
+                "pop" if args.len() == 1 => {
+                    let (r, _) = parse_reg64(args[0])
+                        .ok_or_else(|| format!("line {}: bad pop reg", line_no + 1))?;
+                    if r >= 8 {
+                        out.push(0x41);
+                    }
+                    out.push(0x58 + (r & 7));
+                }
+                "inc" | "dec" | "neg" | "not" if args.len() == 1 => {
+                    let (r, w) = parse_reg64(args[0])
+                        .ok_or_else(|| format!("line {}: bad reg", line_no + 1))?;
+                    emit_rex(&mut out, w, 0, r);
+                    match op.as_str() {
+                        "inc" => {
+                            out.push(0xFF);
+                            out.push(0xC0 | (r & 7));
+                        }
+                        "dec" => {
+                            out.push(0xFF);
+                            out.push(0xC8 | (r & 7));
+                        }
+                        "not" => {
+                            out.push(0xF7);
+                            out.push(0xD0 | (r & 7));
+                        }
+                        "neg" => {
+                            out.push(0xF7);
+                            out.push(0xD8 | (r & 7));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                "mov" if args.len() == 2 => {
+                    if let (Some((dst, dw)), Some((src, _))) =
+                        (parse_reg64(args[0]), parse_reg64(args[1]))
+                    {
+                        emit_rex(&mut out, dw, src, dst);
+                        out.push(0x89);
+                        out.push(0xC0 | ((src & 7) << 3) | (dst & 7));
+                    } else if let (Some((dst, dw)), Some(imm)) =
+                        (parse_reg64(args[0]), parse_imm_u64(args[1]))
+                    {
+                        if dw {
+                            emit_rex(&mut out, true, 0, dst);
+                            out.push(0xB8 + (dst & 7));
+                            out.extend_from_slice(&imm.to_le_bytes());
+                        } else {
+                            emit_rex(&mut out, false, 0, dst);
+                            out.push(0xB8 + (dst & 7));
+                            out.extend_from_slice(&(imm as u32).to_le_bytes());
+                        }
+                    } else if let (Some((dst, dw)), Some(base)) =
+                        (parse_reg64(args[0]), parse_mem_reg(args[1]))
+                    {
+                        emit_rex(&mut out, dw, dst, base);
+                        out.push(0x8B);
+                        emit_modrm_mem(&mut out, dst, base);
+                    } else if let (Some(base), Some((src, sw))) =
+                        (parse_mem_reg(args[0]), parse_reg64(args[1]))
+                    {
+                        emit_rex(&mut out, sw, src, base);
+                        out.push(0x89);
+                        emit_modrm_mem(&mut out, src, base);
                     } else {
-                        emit_rex(&mut out, false, 0, dst);
-                        out.push(0xB8 + (dst & 7));
-                        out.extend_from_slice(&(imm as u32).to_le_bytes());
+                        return Err(format!("line {}: unsupported mov '{}'", line_no + 1, line));
                     }
-                } else if let (Some((dst, dw)), Some(base)) =
-                    (parse_reg64(args[0]), parse_mem_reg(args[1]))
-                {
-                    emit_rex(&mut out, dw, dst, base);
-                    out.push(0x8B);
-                    emit_modrm_mem(&mut out, dst, base);
-                } else if let (Some(base), Some((src, sw))) =
-                    (parse_mem_reg(args[0]), parse_reg64(args[1]))
-                {
-                    emit_rex(&mut out, sw, src, base);
-                    out.push(0x89);
-                    emit_modrm_mem(&mut out, src, base);
-                } else {
-                    return Err(format!("line {}: unsupported mov '{}'", line_no + 1, line));
                 }
-            }
-            "add" | "sub" | "xor" | "and" | "or" | "cmp" if args.len() == 2 => {
-                let (dst, dw) = parse_reg64(args[0])
-                    .ok_or_else(|| format!("line {}: bad dst reg", line_no + 1))?;
-                if let Some((src, _)) = parse_reg64(args[1]) {
-                    let opcode = match op.as_str() {
-                        "add" => 0x01,
-                        "or" => 0x09,
-                        "and" => 0x21,
-                        "sub" => 0x29,
-                        "xor" => 0x31,
-                        "cmp" => 0x39,
-                        _ => unreachable!(),
-                    };
-                    emit_rex(&mut out, dw, src, dst);
-                    out.push(opcode);
-                    out.push(0xC0 | ((src & 7) << 3) | (dst & 7));
-                } else if let Some(imm) = parse_imm_u64(args[1]) {
-                    let ext = match op.as_str() {
-                        "add" => 0u8,
-                        "or" => 1,
-                        "and" => 4,
-                        "sub" => 5,
-                        "xor" => 6,
-                        "cmp" => 7,
-                        _ => unreachable!(),
-                    };
+                "add" | "sub" | "xor" | "and" | "or" | "cmp" if args.len() == 2 => {
+                    let (dst, dw) = parse_reg64(args[0])
+                        .ok_or_else(|| format!("line {}: bad dst reg", line_no + 1))?;
+                    if let Some((src, _)) = parse_reg64(args[1]) {
+                        let opcode = match op.as_str() {
+                            "add" => 0x01,
+                            "or" => 0x09,
+                            "and" => 0x21,
+                            "sub" => 0x29,
+                            "xor" => 0x31,
+                            "cmp" => 0x39,
+                            _ => unreachable!(),
+                        };
+                        emit_rex(&mut out, dw, src, dst);
+                        out.push(opcode);
+                        out.push(0xC0 | ((src & 7) << 3) | (dst & 7));
+                    } else if let Some(imm) = parse_imm_u64(args[1]) {
+                        let ext = match op.as_str() {
+                            "add" => 0u8,
+                            "or" => 1,
+                            "and" => 4,
+                            "sub" => 5,
+                            "xor" => 6,
+                            "cmp" => 7,
+                            _ => unreachable!(),
+                        };
+                        emit_rex(&mut out, dw, 0, dst);
+                        out.push(0x81);
+                        out.push(0xC0 | (ext << 3) | (dst & 7));
+                        out.extend_from_slice(&(imm as i32).to_le_bytes());
+                    } else {
+                        return Err(format!("line {}: bad operand '{}'", line_no + 1, args[1]));
+                    }
+                }
+                "imul" if args.len() == 2 => {
+                    let (dst, dw) = parse_reg64(args[0])
+                        .ok_or_else(|| format!("line {}: bad imul dst", line_no + 1))?;
+                    let (src, _) = parse_reg64(args[1])
+                        .ok_or_else(|| format!("line {}: bad imul src", line_no + 1))?;
+                    emit_rex(&mut out, dw, dst, src);
+                    out.extend_from_slice(&[0x0F, 0xAF]);
+                    out.push(0xC0 | ((dst & 7) << 3) | (src & 7));
+                }
+                "shl" | "shr" if args.len() == 2 => {
+                    let (dst, dw) = parse_reg64(args[0])
+                        .ok_or_else(|| format!("line {}: bad shift dst", line_no + 1))?;
+                    let imm = parse_imm_u64(args[1])
+                        .ok_or_else(|| format!("line {}: bad shift imm", line_no + 1))?;
+                    let ext = if op == "shl" { 4u8 } else { 5u8 };
                     emit_rex(&mut out, dw, 0, dst);
-                    out.push(0x81);
+                    out.push(0xC1);
                     out.push(0xC0 | (ext << 3) | (dst & 7));
-                    out.extend_from_slice(&(imm as i32).to_le_bytes());
-                } else {
-                    return Err(format!("line {}: bad operand '{}'", line_no + 1, args[1]));
+                    out.push(imm as u8);
                 }
-            }
-            "imul" if args.len() == 2 => {
-                let (dst, dw) = parse_reg64(args[0])
-                    .ok_or_else(|| format!("line {}: bad imul dst", line_no + 1))?;
-                let (src, _) = parse_reg64(args[1])
-                    .ok_or_else(|| format!("line {}: bad imul src", line_no + 1))?;
-                emit_rex(&mut out, dw, dst, src);
-                out.extend_from_slice(&[0x0F, 0xAF]);
-                out.push(0xC0 | ((dst & 7) << 3) | (src & 7));
-            }
-            "shl" | "shr" if args.len() == 2 => {
-                let (dst, dw) = parse_reg64(args[0])
-                    .ok_or_else(|| format!("line {}: bad shift dst", line_no + 1))?;
-                let imm = parse_imm_u64(args[1])
-                    .ok_or_else(|| format!("line {}: bad shift imm", line_no + 1))?;
-                let ext = if op == "shl" { 4u8 } else { 5u8 };
-                emit_rex(&mut out, dw, 0, dst);
-                out.push(0xC1);
-                out.push(0xC0 | (ext << 3) | (dst & 7));
-                out.push(imm as u8);
-            }
-            "jmp" | "je" | "jz" | "jne" | "jnz" | "jl" | "jle" | "jg" | "jge"
-                if args.len() == 1 =>
-            {
-                match op.as_str() {
-                    "jmp" => out.push(0xE9),
-                    "je" | "jz" => out.extend_from_slice(&[0x0F, 0x84]),
-                    "jne" | "jnz" => out.extend_from_slice(&[0x0F, 0x85]),
-                    "jl" => out.extend_from_slice(&[0x0F, 0x8C]),
-                    "jge" => out.extend_from_slice(&[0x0F, 0x8D]),
-                    "jle" => out.extend_from_slice(&[0x0F, 0x8E]),
-                    "jg" => out.extend_from_slice(&[0x0F, 0x8F]),
-                    _ => unreachable!(),
+                "jmp" | "je" | "jz" | "jne" | "jnz" | "jl" | "jle" | "jg" | "jge"
+                    if args.len() == 1 =>
+                {
+                    match op.as_str() {
+                        "jmp" => out.push(0xE9),
+                        "je" | "jz" => out.extend_from_slice(&[0x0F, 0x84]),
+                        "jne" | "jnz" => out.extend_from_slice(&[0x0F, 0x85]),
+                        "jl" => out.extend_from_slice(&[0x0F, 0x8C]),
+                        "jge" => out.extend_from_slice(&[0x0F, 0x8D]),
+                        "jle" => out.extend_from_slice(&[0x0F, 0x8E]),
+                        "jg" => out.extend_from_slice(&[0x0F, 0x8F]),
+                        _ => unreachable!(),
+                    }
+                    let patch_at = out.len();
+                    out.extend_from_slice(&0i32.to_le_bytes());
+                    fixups.push((patch_at, String::from(args[0])));
                 }
-                let patch_at = out.len();
-                out.extend_from_slice(&0i32.to_le_bytes());
-                fixups.push((patch_at, String::from(args[0])));
-            }
-            _ => {
-                return Err(format!("line {}: unsupported instruction '{}'", line_no + 1, line));
+                _ => {
+                    return Err(format!("line {}: unsupported instruction '{}'", line_no + 1, line));
+                }
             }
         }
     }
@@ -768,6 +803,9 @@ pub fn assemble_x86_64(source: &str) -> Result<Vec<u8>, String> {
 
     if out.is_empty() {
         return Err(String::from("empty assembly program"));
+    }
+    if out.last().copied() != Some(0xC3) {
+        out.push(0xC3);
     }
     Ok(out)
 }

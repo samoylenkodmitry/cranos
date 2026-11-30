@@ -118,7 +118,7 @@ impl UiShared {
             tools_enabled: default_tools,
             ring0_unlocked: false,
             accent_rgb: (56, 189, 248),
-            max_gen_tokens: 512,
+            max_gen_tokens: 1536,
             loopcd_label: "OFF",
             power_label: String::from("Auto"),
             thermal_pill: String::new(),
@@ -231,12 +231,12 @@ fn ActionBtn(label: String, bg: Color, fg: Color, on_click: impl FnMut() + 'stat
     Button(
         Modifier::empty()
             .background(bg)
-            .rounded_corners(8.0)
-            .padding_symmetric(12.0, 9.0),
+            .rounded_corners(7.0)
+            .padding_symmetric(9.0, 7.0),
         ButtonSpec::default(),
         on_click,
         move || {
-            Text(label.clone(), Modifier::empty(), txt(fg, 13.0));
+            Text(label.clone(), Modifier::empty(), txt(fg, 12.0));
         },
     );
 }
@@ -419,7 +419,6 @@ pub fn CranosApp(handle: UiHandle) {
                                 .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
                                 .vertical_alignment(VerticalAlignment::CenterVertically),
                             {
-                                let simd = sys.simd_label.clone();
                                 let cores = sys.physical_cores;
                                 let has_rc2 = sys.has_routecrack;
                                 let thermal_pill = thermal_pill.clone();
@@ -457,12 +456,7 @@ pub fn CranosApp(handle: UiHandle) {
                                         );
                                     }
                                     Pill(
-                                        format!("{} P-Cores", cores),
-                                        Color::from_rgb_u8(24, 34, 52),
-                                        text_primary,
-                                    );
-                                    Pill(
-                                        simd.clone(),
+                                        format!("{}C", cores),
                                         Color::from_rgb_u8(24, 34, 52),
                                         text_muted,
                                     );
@@ -964,7 +958,11 @@ pub fn CranosApp(handle: UiHandle) {
                                             }
                                         },
                                     );
-                                    Text(body.clone(), Modifier::empty(), txt(text_primary, 15.0));
+                                    Text(
+                                        body.clone(),
+                                        Modifier::empty().fill_max_width(),
+                                        txt(text_primary, 15.0),
+                                    );
                                 },
                             );
                         }

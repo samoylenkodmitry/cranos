@@ -24,7 +24,7 @@ use crate::xhci;
 /// Kept concise (~1.6 KB) so Turn 1 prefill stays fast even with 12 high-leverage tools.
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Evaluate math (+,-,*,/,%,^,**,sqrt,abs,sin,cos,tan,ln,log10,exp,floor,ceil,pi,e,0x,0b).","name":"calc","parameters":{"properties":{"expr":{"type":"string"}},"required":["expr"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Assemble and run native Ring-0 x86_64 asm or hex bytes in JIT_CODE_ARENA with hardware fault trapping (needs F8 unlock).","name":"exec_x86","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Assemble and run Ring-0 x86_64 asm (e.g. 'rdtsc; shl rdx, 32; or rax, rdx; ret') or hex/byte list '[0x0f, 0x31, 0xc3]' in JIT_CODE_ARENA with fault trapping (needs F8 unlock).","name":"exec_x86","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Read CMOS RTC UTC time and uptime.","name":"get_time","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect PCIe GPUs (BAR0/1/3 physical addrs and live NVIDIA PMC/THERM MMIO registers).","name":"gpu_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"List directory entries on mounted ext4 SSDs or /ram workspace.","name":"list_files","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
@@ -32,7 +32,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"List PCIe hardware devices (compact by default; set all=true for bridges).","name":"pci_list","parameters":{"properties":{"all":{"type":"boolean"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Read UTF-8 text lines from ext4 SSD or /ram file.","name":"read_file","parameters":{"properties":{"max_lines":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Register a CranScript program as a new callable tool in this OS session.","name":"register_tool","parameters":{"properties":{"description":{"type":"string"},"name":{"type":"string"},"script":{"type":"string"}},"required":["name","script"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Run CranScript (C-style code or /ram path) with hardware/GPU MMIO, PCI, MSR, exec_x86, /ram files, and live GOP framebuffer canvas.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Run CranScript (let/fn/if/while/for i in a..b). Builtins: print,hex,sqrt,sin,cos,now_ms,sleep_ms,wait_key(ms),key_poll,mouse_x,mouse_y,file_write/read/list,ssd_list/read,gpu_bar0/1/3,pci_read32/write32,mmio_read32/write32,rdmsr/wrmsr,exec_x86,fb_width,fb_height,fb_clear(rgb),fb_rect(x,y,w,h,rgb),fb_pixel(x,y,rgb),fb_line(x0,y0,x1,y1,rgb),fb_text(x,y,txt,rgb,sc).","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, USB, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
 ];
@@ -178,6 +178,29 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
                 }
             }
             return Some(out);
+        } else if bytes[i] == b'[' {
+            // Capture complete JSON array literal (e.g. byte arrays `[0x0f, 0x31, 0xc3]` or `[15, 49, 195]`).
+            let start = i;
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth = depth.saturating_sub(1);
+                        i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if i > start {
+                return Some(String::from(&json[start..i]));
+            }
+            return None;
         } else {
             let start = i;
             while i < bytes.len()

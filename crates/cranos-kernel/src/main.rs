@@ -550,9 +550,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let shared_for_ui = Rc::clone(&shared);
 
     let ui_scale: f32 = if boot_info.fb.width >= 3000 {
-        2.0
-    } else if boot_info.fb.width >= 1920 {
-        1.25
+        1.75
     } else {
         1.0
     };

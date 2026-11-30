@@ -1011,12 +1011,27 @@ impl Sampler {
 
     pub fn chat(seed: u64) -> Self {
         Self {
-            temperature: 0.6,
+            temperature: 0.5,
             top_k: 40,
-            top_p: 0.95,
-            repeat_penalty: 1.08,
+            top_p: 0.92,
+            // Repeat penalty disabled for chat/tool-calling: Inkling-2 and Qwen3 use
+            // structured JSON/code syntax where penalizing repeated quotes or keys corrupts tool args.
+            repeat_penalty: 1.0,
             rng_state: seed ^ 0x9E37_79B9_7F4A_7C15,
         }
+    }
+
+    /// Deterministic greedy argmax without altering sampler state (used inside ToolJson/Header).
+    pub fn sample_greedy(&self, logits: &[f32]) -> u32 {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+        best_idx as u32
     }
 
     fn next_f32(&mut self) -> f32 {
@@ -1031,7 +1046,18 @@ impl Sampler {
     pub fn sample(&mut self, logits: &mut [f32], recent_tokens: &[u32]) -> u32 {
         if self.repeat_penalty > 1.0 {
             let start = recent_tokens.len().saturating_sub(64);
-            for &tok in &recent_tokens[start..] {
+            let window = &recent_tokens[start..];
+            // Apply repeat penalty at most ONCE per unique token ID (never compound-divide!).
+            let mut seen = [u32::MAX; 64];
+            let mut n_seen = 0usize;
+            for &tok in window {
+                if seen[..n_seen].contains(&tok) {
+                    continue;
+                }
+                if n_seen < seen.len() {
+                    seen[n_seen] = tok;
+                    n_seen += 1;
+                }
                 let idx = tok as usize;
                 if idx < logits.len() {
                     if logits[idx] > 0.0 {

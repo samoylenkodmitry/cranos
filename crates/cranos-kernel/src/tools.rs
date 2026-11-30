@@ -538,10 +538,17 @@ fn format_script_result(label: &str, res: Result<cranscript::ScriptRunResult, St
             if !body.is_empty() && !body.ends_with('\n') {
                 body.push('\n');
             }
-            body.push_str(&format!(
-                "return={} | steps={} | time={}us | canvas={}",
-                r.return_val, r.steps, r.elapsed_us, r.drew_canvas
-            ));
+            if r.drew_canvas {
+                body.push_str(&format!(
+                    "return={} | steps={} | time={}us | drew_framebuffer=true",
+                    r.return_val, r.steps, r.elapsed_us
+                ));
+            } else {
+                body.push_str(&format!(
+                    "return={} | steps={} | time={}us",
+                    r.return_val, r.steps, r.elapsed_us
+                ));
+            }
             let display = format!(
                 "[tool {} -> ret={} ({} steps, {}us{})]",
                 label,

@@ -419,7 +419,6 @@ pub fn CranosApp(handle: UiHandle) {
                                 .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
                                 .vertical_alignment(VerticalAlignment::CenterVertically),
                             {
-                                let cores = sys.physical_cores;
                                 let has_rc2 = sys.has_routecrack;
                                 let thermal_pill = thermal_pill.clone();
                                 move || {
@@ -455,11 +454,6 @@ pub fn CranosApp(handle: UiHandle) {
                                             accent_amber,
                                         );
                                     }
-                                    Pill(
-                                        format!("{}C", cores),
-                                        Color::from_rgb_u8(24, 34, 52),
-                                        text_muted,
-                                    );
                                 }
                             },
                         );
@@ -1065,9 +1059,9 @@ pub fn CranosApp(handle: UiHandle) {
 
                     let display_input = if draft_bar.is_empty() {
                         if caret {
-                            String::from("| Type a prompt... (F1 Think | F2 Bench | F3 Clear | F5 Pwr | F6 Tools | F7 Models | F8 Ring-0 | F10 Reboot)")
+                            String::from("| Type a prompt... (Enter send | F1-F10 keys)")
                         } else {
-                            String::from("  Type a prompt... (F1 Think | F2 Bench | F3 Clear | F5 Pwr | F6 Tools | F7 Models | F8 Ring-0 | F10 Reboot)")
+                            String::from("  Type a prompt... (Enter send | F1-F10 keys)")
                         }
                     } else if caret {
                         format!("{}|", draft_bar)
@@ -1173,7 +1167,7 @@ pub fn CranosApp(handle: UiHandle) {
 
                     if is_looped_bar {
                         ActionBtn(
-                            format!("LoopCD: {}", loopcd_label),
+                            format!("Loop: {}", loopcd_label),
                             if loopcd_label == "OFF" {
                                 Color::from_rgb_u8(24, 34, 52)
                             } else {
@@ -1200,9 +1194,9 @@ pub fn CranosApp(handle: UiHandle) {
 
                     ActionBtn(
                         if ring0_unlocked {
-                            String::from("Ring-0: ON")
+                            String::from("R0: ON")
                         } else {
-                            String::from("Ring-0: LOCK")
+                            String::from("R0: LOCK")
                         },
                         if ring0_unlocked {
                             Color::from_rgb_u8(110, 26, 42)

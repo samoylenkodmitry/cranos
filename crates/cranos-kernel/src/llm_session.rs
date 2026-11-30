@@ -658,9 +658,7 @@ impl LlmSession {
                         self.metrics.last_ttft_ms = now.saturating_sub(self.t_start_ns) / 1_000_000;
                         self.t_decode_start_ns = now;
                     }
-                    self.next_token = self
-                        .sampler
-                        .sample(&mut self.state.logits, &self.generated_tokens);
+                    self.next_token = self.sample_next_token();
                     self.phase = SessionPhase::Generating;
                 } else {
                     self.phase = SessionPhase::Prefilling {
@@ -725,9 +723,7 @@ impl LlmSession {
                     }
                     // Tool hop limit or context limit reached: continue cleanly from sampled token
                     // without ever double-forwarding `tok`.
-                    self.next_token = self
-                        .sampler
-                        .sample(&mut self.state.logits, &self.generated_tokens);
+                    self.next_token = self.sample_next_token();
                     let mut r = StepResult::empty();
                     r.piece = if piece.is_empty() { None } else { Some(piece) };
                     return r;
@@ -737,7 +733,10 @@ impl LlmSession {
                 self.draft_buf.clear();
                 if let Some(rc) = &mut self.routecrack {
                     rc.observe_tokens(&[tok]);
-                    if self.stream_mode != InklingStreamMode::ToolJson {
+                    if !matches!(
+                        self.stream_mode,
+                        InklingStreamMode::Header | InklingStreamMode::ToolJson
+                    ) {
                         rc.propose_draft(&mut self.draft_buf);
                         let remaining =
                             self.max_gen_tokens.saturating_sub(self.generated_tokens.len());
@@ -767,9 +766,7 @@ impl LlmSession {
                     }
                     self.kv_tokens.push(tok);
                     self.metrics.kv_pos = self.state.pos();
-                    self.next_token = self
-                        .sampler
-                        .sample(&mut self.state.logits, &self.generated_tokens);
+                    self.next_token = self.sample_next_token();
                     if let Some(rc) = &mut self.routecrack {
                         rc.record_step(&[], 0, &[]);
                     }
@@ -874,6 +871,20 @@ impl LlmSession {
                 r.piece = if piece.is_empty() { None } else { Some(piece) };
                 r
             }
+        }
+    }
+
+    /// Uses deterministic greedy sampling while generating Inkling-2 headers and tool JSON
+    /// so JSON keys, quotes, and code payloads never suffer random token slips.
+    fn sample_next_token(&mut self) -> u32 {
+        if matches!(
+            self.stream_mode,
+            InklingStreamMode::Header | InklingStreamMode::ToolJson
+        ) {
+            self.sampler.sample_greedy(&self.state.logits)
+        } else {
+            self.sampler
+                .sample(&mut self.state.logits, &self.generated_tokens)
         }
     }
 

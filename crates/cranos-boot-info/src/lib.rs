@@ -61,7 +61,8 @@ pub struct BootInfo {
     pub model_name_len: u32,
     pub model_load_ms: u32,
     pub has_1gib_pages: u8,
-    pub _pad: [u8; 7],
+    pub _pad0: [u8; 3],
+    pub watchdog_secs: u32,
 }
 
 impl BootInfo {

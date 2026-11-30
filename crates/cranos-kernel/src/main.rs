@@ -107,6 +107,7 @@ fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
         ps2::poll();
         xhci::poll();
         input::poll_serial();
+        net::poll();
         let mut exit = false;
         while let Some(ev) = input::pop() {
             match ev {
@@ -682,9 +683,16 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         has_model
     );
 
+    let watchdog_secs = boot_info.watchdog_secs;
+    if watchdog_secs > 0 {
+        kprintln!("[watchdog] Unattended failsafe armed: {}s idle -> auto-reboot", watchdog_secs);
+        net::set_watchdog_left_s(watchdog_secs);
+    }
+
     let mut last_blink_ns = cpu::now_nanos();
     let mut last_stream_render_ns = cpu::now_nanos();
     let mut last_net_check_ns = cpu::now_nanos();
+    let mut watchdog_activity_ns = cpu::now_nanos();
     let mut last_ram_rev = cranscript::ram_files_rev();
     let mut active_api_conn: Option<usize> = None;
 
@@ -706,10 +714,28 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             active_api_conn = Some(conn_idx);
         }
 
-        // Refresh UI network summary if background DHCP acquired a lease after boot
+        // Refresh UI network summary and enforce optional unattended ESP watchdog
         let now_net = cpu::now_nanos();
         if now_net.saturating_sub(last_net_check_ns) >= 1_000_000_000 {
             last_net_check_ns = now_net;
+            if watchdog_secs > 0 {
+                watchdog_activity_ns = watchdog_activity_ns.max(net::last_remote_activity_ns());
+                if session.as_ref().is_some_and(LlmSession::is_busy) {
+                    watchdog_activity_ns = now_net;
+                }
+                let elapsed_s = (now_net.saturating_sub(watchdog_activity_ns) / 1_000_000_000) as u32;
+                let left = watchdog_secs.saturating_sub(elapsed_s);
+                net::set_watchdog_left_s(left);
+                if left == 0 {
+                    kprintln!(
+                        "[watchdog] {}s unattended timeout expired -> rebooting to default OS",
+                        watchdog_secs
+                    );
+                    hda::stop();
+                    power::restore_auto_fans();
+                    cpu::reboot();
+                }
+            }
             let cur_net = net::summary_line();
             let mut s = shared.borrow_mut();
             if s.sys.net_summary != cur_net {
@@ -740,6 +766,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         let mut input_triggered_render = false;
         let mut pointer_dirty = false;
         while let Some(ev) = input::pop() {
+            watchdog_activity_ns = cpu::now_nanos();
             match ev {
                 InputEvent::MouseMove { dx, dy } => {
                     cursor_x = (cursor_x + dx as f32).clamp(0.0, (boot_info.fb.width - 1) as f32);

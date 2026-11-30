@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::cpu;
 use crate::fb;
@@ -455,12 +455,12 @@ fn init_rtl8168(pml4_phys: u64, d: &nvme::PciDeviceInfo) -> Option<NicHw> {
     w8(mmio, 0x50, 0xC0); // Unlock Cfg9346
     w16(mmio, 0x3C, 0x0000); // Mask all IRQs (polling mode)
     w16(mmio, 0x3E, 0xFFFF); // Clear pending ISR
-    // Keep PCI MulRW enabled; disable HW Rx checksum/VLAN stripping for raw frames
-    let cplus = (r16(mmio, 0xE0) & !0x0060) | 0x0008;
+    // Preserve RTL8411B C+Cmd flags (0x2001) while clearing RxChkSum (0x20) & RxVlan (0x40)
+    let cplus = (r16(mmio, 0xE0) & !0x0060) | 0x2001;
     w16(mmio, 0xE0, cplus);
     w32(mmio, 0x44, 0x0000_0000); // Gate RCR while programming rings
     w16(mmio, 0xDA, BUF_SIZE as u16); // RxMaxSize
-    w8(mmio, 0xEC, 0x3B); // MaxTxSize (128B units)
+    w8(mmio, 0xEC, 0x27); // MaxTxSize (128B units; matches RTL8411B r8169)
     w32(mmio, 0x08, 0xFFFF_FFFF); // MAR0..3: accept all multicast
     w32(mmio, 0x0C, 0xFFFF_FFFF); // MAR4..7
     w32(mmio, 0x20, tx_ring as u32);
@@ -475,9 +475,9 @@ fn init_rtl8168(pml4_phys: u64, d: &nvme::PciDeviceInfo) -> Option<NicHw> {
     w32(mmio, 0xF0, misc & !(1u32 << 19));
     fence(Ordering::SeqCst);
     w8(mmio, 0x37, 0x0C); // Enable TX + RX BEFORE writing TxConfig/RxConfig per r8169
-    w32(mmio, 0x40, 0x0300_0700); // TxConfig: standard IFG + unlimited DMA burst
-    // RxConfig: RX128_INT_EN(15) | RX_MULTI_EN(14) | RX_EARLY_OFF(11) | RX_DMA_BURST(7<<8) | AB|AM|APM
-    w32(mmio, 0x44, 0x0000_CF0E);
+    w32(mmio, 0x40, 0x0300_0780); // TxConfig: standard IFG + unlimited DMA burst + TX_AUTO_FIFO
+    // RxConfig: RX_FETCH_DFLT_8168(17) | RX128_INT_EN(15) | RX_MULTI_EN(14) | RX_EARLY_OFF(11) | RX_DMA_BURST | AB|AM|APM
+    w32(mmio, 0x44, 0x0002_CF0E);
     w8(mmio, 0x50, 0x00); // Lock Cfg9346
 
     // If Linux shutdown left the PHY powered down (BMCR_PDOWN), wake it & restart auto-negotiation
@@ -746,7 +746,17 @@ struct NetStack {
 }
 
 static NET_READY: AtomicBool = AtomicBool::new(false);
+static LAST_REMOTE_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
+static WATCHDOG_LEFT_S: AtomicU32 = AtomicU32::new(0);
 static mut NET_STATE: Option<NetStack> = None;
+
+pub fn last_remote_activity_ns() -> u64 {
+    LAST_REMOTE_ACTIVITY_NS.load(Ordering::Acquire)
+}
+
+pub fn set_watchdog_left_s(secs: u32) {
+    WATCHDOG_LEFT_S.store(secs, Ordering::Release);
+}
 
 pub fn format_ip(ip: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
@@ -1103,7 +1113,7 @@ impl NetStack {
             let (up, mbps, _) = self.nic.link_status();
             let (sw, sh) = fb::screen_dims();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.8\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"uptime_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.8\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -1118,6 +1128,7 @@ impl NetStack {
                 VNC_PORT,
                 self.active_model_name,
                 cpu::now_nanos() / 1_000_000_000,
+                WATCHDOG_LEFT_S.load(Ordering::Acquire),
                 self.api_requests_served
             );
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -1266,6 +1277,7 @@ impl NetStack {
         let peer_wnd = u16::from_be_bytes([tcp[14], tcp[15]]) as u32;
         let payload = &tcp[data_off..];
         let now = cpu::now_nanos();
+        LAST_REMOTE_ACTIVITY_NS.store(now, Ordering::Release);
 
         let mut slot = None;
         for (i, c) in self.api_conns.iter().enumerate() {
@@ -1722,9 +1734,9 @@ pub fn init(pml4_phys: u64) -> bool {
         pending_reboot_at_ns: 0,
     };
 
-    // If link is not yet up (e.g. PHY just woke up from Linux shutdown), wait up to 2.5s for 1000BASE-T autoneg.
+    // If link is not yet up (e.g. PHY just woke up from Linux shutdown), wait up to 4.2s for 1000BASE-T autoneg.
     if !up {
-        let dl = cpu::now_nanos() + 2_500_000_000;
+        let dl = cpu::now_nanos() + 4_200_000_000;
         while cpu::now_nanos() < dl {
             if stack.nic.link_status().0 {
                 break;
@@ -1733,7 +1745,7 @@ pub fn init(pml4_phys: u64) -> bool {
         }
     }
     let (up2, mbps2, full2) = stack.nic.link_status();
-    let dhcp_ok = if up2 { stack.run_dhcp(1_600) } else { false };
+    let dhcp_ok = if up2 { stack.run_dhcp(2_000) } else { false };
     stack.last_dhcp_ns = cpu::now_nanos();
     kprintln!(
         "[net] Ready {} {:02x}:{:02x}.{} MAC={} link={} ({}Mbps {}) IP={} GW={} API=:{}(http) VNC=:{}(rfb)",
@@ -1845,7 +1857,7 @@ pub fn poll() {
         };
         let now = cpu::now_nanos();
         if !st.dhcp_ok {
-            if now.saturating_sub(st.last_dhcp_ns) >= 3_000_000_000 && st.nic.link_status().0 {
+            if now.saturating_sub(st.last_dhcp_ns) >= 2_000_000_000 && st.nic.link_status().0 {
                 st.last_dhcp_ns = now;
                 if st.run_dhcp(900) {
                     kprintln!(

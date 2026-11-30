@@ -278,6 +278,78 @@ fn try_load_fat_model(bs: &BootServices, st: &SystemTable) -> Option<LoadedModel
     loaded
 }
 
+/// Checks for an optional ESP file `\EFI\cranos\watchdog` containing an ASCII integer
+/// timeout in seconds (clamped 20..=600) for unattended remote testing. Returns 0 when absent.
+fn try_read_esp_watchdog_secs(bs: &BootServices, st: &SystemTable) -> u32 {
+    let mut handle_count = 0usize;
+    let mut handles: *mut Handle = core::ptr::null_mut();
+    let status = (bs.locate_handle_buffer)(
+        BY_PROTOCOL,
+        &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
+        core::ptr::null(),
+        &mut handle_count,
+        &mut handles,
+    );
+    if status != EFI_SUCCESS || handles.is_null() || handle_count == 0 {
+        return 0;
+    }
+
+    const CANDIDATES: &[&str] = &["\\EFI\\cranos\\watchdog", "\\watchdog"];
+    let mut secs = 0u32;
+    let handle_slice = unsafe { core::slice::from_raw_parts(handles, handle_count) };
+
+    'outer: for &h in handle_slice {
+        let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
+        if (bs.handle_protocol)(h, &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, &mut sfs_ptr) != EFI_SUCCESS {
+            continue;
+        }
+        let sfs = sfs_ptr as *mut SimpleFileSystemProtocol;
+        let mut root: *mut FileProtocol = core::ptr::null_mut();
+        if unsafe { ((*sfs).open_volume)(sfs, &mut root) } != EFI_SUCCESS || root.is_null() {
+            continue;
+        }
+        for &cand in CANDIDATES {
+            let mut u16_name = [0u16; 64];
+            let name_ptr = ascii_to_utf16(cand, &mut u16_name);
+            let mut file: *mut FileProtocol = core::ptr::null_mut();
+            let open_st = unsafe { ((*root).open)(root, &mut file, name_ptr, FILE_MODE_READ, 0) };
+            if open_st != EFI_SUCCESS || file.is_null() {
+                continue;
+            }
+            let mut buf = [0u8; 32];
+            let mut n = buf.len();
+            let rd_st = unsafe { ((*file).read)(file, &mut n, buf.as_mut_ptr() as *mut c_void) };
+            unsafe { ((*file).close)(file) };
+            if rd_st == EFI_SUCCESS && n > 0 {
+                let mut val = 0u32;
+                let mut any_digit = false;
+                for &b in &buf[..n] {
+                    if b.is_ascii_digit() {
+                        any_digit = true;
+                        val = val.saturating_mul(10).saturating_add((b - b'0') as u32);
+                    } else if any_digit {
+                        break;
+                    }
+                }
+                if any_digit && val > 0 {
+                    secs = val.clamp(20, 600);
+                    print_ascii(st, "[cranos-boot] Unattended watchdog: ");
+                    print_u64(st, secs as u64);
+                    print_ascii(st, "s (");
+                    print_ascii(st, cand);
+                    print_ascii(st, ")\n");
+                    unsafe { ((*root).close)(root) };
+                    break 'outer;
+                }
+            }
+        }
+        unsafe { ((*root).close)(root) };
+    }
+
+    let _ = (bs.free_pool)(handles as *mut c_void);
+    secs
+}
+
 fn enable_sse_avx() {
     unsafe {
         let mut cr0: u64;
@@ -360,6 +432,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     // Keep FAT32 USB `/model.gguf` support for standalone USB boot sticks;
     // NVMe ext4 models are discovered & loaded on demand by cranos-kernel's
     // bare-metal PCIe NVMe driver and Model Chooser UI so boot completes in < 1s!
+    let watchdog_secs = try_read_esp_watchdog_secs(bs, st);
+
     let model = try_load_fat_model(bs, st);
     if model.is_none() {
         print_ascii(
@@ -549,7 +623,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             model_name_len,
             model_load_ms: 0,
             has_1gib_pages: u8::from(pt.has_1gib_pages),
-            _pad: [0; 7],
+            _pad0: [0; 3],
+            watchdog_secs,
         };
     }
 

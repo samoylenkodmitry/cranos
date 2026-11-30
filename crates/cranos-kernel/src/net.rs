@@ -29,8 +29,10 @@ use crate::power;
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
 
-const RING_SIZE: usize = 64;
+const RING_SIZE: usize = 256;
 const BUF_SIZE: usize = 2048;
+const RTL_RX_BUF_STRIDE: usize = 16384;
+const RTL_RX_BUF_LIMIT: u32 = 0x3FFF; // Exact Linux r8169 R8169_RX_BUF_SIZE (SZ_16K - 1)
 const API_PORT: u16 = 8080;
 const VNC_PORT: u16 = 5900;
 const TCP_MSS: usize = 1360;
@@ -181,6 +183,7 @@ struct NicHw {
     tx_ring: u64,
     rx_bufs: u64,
     tx_bufs: u64,
+    rx_buf_stride: usize,
     rx_cur: usize,
     tx_cur: usize,
     tx_packets: u64,
@@ -327,18 +330,18 @@ impl NicHw {
                     0
                 };
                 if copy_len > 0 {
-                    let buf = (self.rx_bufs as usize + self.rx_cur * BUF_SIZE) as *const u8;
+                    let buf = (self.rx_bufs as usize + self.rx_cur * self.rx_buf_stride) as *const u8;
                     fence(Ordering::SeqCst);
                     unsafe { core::ptr::copy_nonoverlapping(buf, out.as_mut_ptr(), copy_len) };
                     self.rx_packets += 1;
                 }
                 let eor = if self.rx_cur + 1 == RING_SIZE { 1u32 << 30 } else { 0 };
-                let buf_addr = self.rx_bufs + (self.rx_cur * BUF_SIZE) as u64;
+                let buf_addr = self.rx_bufs + (self.rx_cur * self.rx_buf_stride) as u64;
                 unsafe {
                     core::ptr::write_volatile(&mut (*desc).opts2, 0);
                     core::ptr::write_volatile(&mut (*desc).addr, buf_addr);
                     fence(Ordering::SeqCst);
-                    core::ptr::write_volatile(&mut (*desc).opts1, (1u32 << 31) | eor | (BUF_SIZE as u32));
+                    core::ptr::write_volatile(&mut (*desc).opts1, (1u32 << 31) | eor | RTL_RX_BUF_LIMIT);
                 }
                 self.rx_cur = (self.rx_cur + 1) % RING_SIZE;
                 if copy_len > 0 { Some(copy_len) } else { None }
@@ -398,7 +401,164 @@ fn rtl_phy_write(mmio: u64, reg: u8, val: u16) {
     }
 }
 
+fn rtl_gphy_ocp_read(mmio: u64, reg: u32) -> Option<u16> {
+    w32(mmio, 0xB8, reg << 15);
+    let dl = cpu::now_nanos() + 5_000_000;
+    while cpu::now_nanos() < dl {
+        let v = r32(mmio, 0xB8);
+        if (v & 0x8000_0000) != 0 {
+            return Some((v & 0xFFFF) as u16);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+fn rtl_gphy_ocp_write(mmio: u64, reg: u32, data: u16) {
+    w32(mmio, 0xB8, 0x8000_0000 | (reg << 15) | (data as u32));
+    let dl = cpu::now_nanos() + 5_000_000;
+    while cpu::now_nanos() < dl {
+        if (r32(mmio, 0xB8) & 0x8000_0000) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn rtl_mac_ocp_read(mmio: u64, reg: u32) -> u16 {
+    w32(mmio, 0xB0, reg << 15);
+    (r32(mmio, 0xB0) & 0xFFFF) as u16
+}
+
+fn rtl_mac_ocp_write(mmio: u64, reg: u32, data: u16) {
+    w32(mmio, 0xB0, 0x8000_0000 | (reg << 15) | (data as u32));
+}
+
+fn rtl_mac_ocp_modify(mmio: u64, reg: u32, clear: u16, set: u16) {
+    let cur = rtl_mac_ocp_read(mmio, reg);
+    rtl_mac_ocp_write(mmio, reg, (cur & !clear) | set);
+}
+
+fn rtl_eri_read(mmio: u64, addr: u32) -> u32 {
+    w32(mmio, 0x74, (0xF << 12) | (addr & 0x0FFF));
+    let dl = cpu::now_nanos() + 5_000_000;
+    while cpu::now_nanos() < dl {
+        if (r32(mmio, 0x74) & 0x8000_0000) != 0 {
+            return r32(mmio, 0x70);
+        }
+        core::hint::spin_loop();
+    }
+    0
+}
+
+fn rtl_eri_write(mmio: u64, addr: u32, byte_mask: u32, val: u32) {
+    w32(mmio, 0x70, val);
+    w32(mmio, 0x74, 0x8000_0000 | ((byte_mask & 0xF) << 12) | (addr & 0x0FFF));
+    let dl = cpu::now_nanos() + 5_000_000;
+    while cpu::now_nanos() < dl {
+        if (r32(mmio, 0x74) & 0x8000_0000) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn rtl_wait_ll_share_fifo_ready(mmio: u64) {
+    let dl = cpu::now_nanos() + 10_000_000;
+    while cpu::now_nanos() < dl {
+        if (r8(mmio, 0xD3) & 0x02) != 0 {
+            break;
+        }
+        cpu::busy_wait_us(100);
+    }
+}
+
+fn rtl_ensure_pci_d0(bus: u8, dev: u8, func: u8) {
+    let status = (pci_read32(bus, dev, func, 0x04) >> 16) as u16;
+    if (status & (1 << 4)) == 0 {
+        return;
+    }
+    let mut cap = (pci_read32(bus, dev, func, 0x34) & 0xFC) as u8;
+    for _ in 0..16 {
+        if cap < 0x40 {
+            break;
+        }
+        let hdr = pci_read32(bus, dev, func, cap);
+        if (hdr & 0xFF) == 0x01 {
+            let pmcsr = pci_read32(bus, dev, func, cap + 4);
+            if (pmcsr & 0x03) != 0 {
+                pci_write32(bus, dev, func, cap + 4, (pmcsr & !0x03) | (1 << 15));
+                cpu::busy_wait_us(12_000);
+            }
+            break;
+        }
+        cap = ((hdr >> 8) & 0xFC) as u8;
+    }
+}
+
+fn rtl_ephy_read(mmio: u64, reg: u8) -> u16 {
+    w32(mmio, 0x80, ((reg as u32) & 0x1F) << 16);
+    let dl = cpu::now_nanos() + 5_000_000;
+    while cpu::now_nanos() < dl {
+        let v = r32(mmio, 0x80);
+        if (v & 0x8000_0000) != 0 {
+            return (v & 0xFFFF) as u16;
+        }
+        core::hint::spin_loop();
+    }
+    0xFFFF
+}
+
+fn rtl_ephy_write(mmio: u64, reg: u8, val: u16) {
+    w32(mmio, 0x80, 0x8000_0000 | (((reg as u32) & 0x1F) << 16) | (val as u32));
+    let dl = cpu::now_nanos() + 5_000_000;
+    while cpu::now_nanos() < dl {
+        if (r32(mmio, 0x80) & 0x8000_0000) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    cpu::busy_wait_us(10);
+}
+
+fn rtl8411b_fix_phy_down(mmio: u64) {
+    const FIX_DATA: &[u16] = &[
+        0xe008, 0xe00a, 0xe00c, 0xe00e, 0xe027, 0xe04f, 0xe05e, 0xe065,
+        0xc602, 0xbe00, 0x0000, 0xc502, 0xbd00, 0x074c, 0xc302, 0xbb00,
+        0x080a, 0x6420, 0x48c2, 0x8c20, 0xc516, 0x64a4, 0x49c0, 0xf009,
+        0x74a2, 0x8ca5, 0x74a0, 0xc50e, 0x9ca2, 0x1c11, 0x9ca0, 0xe006,
+        0x74f8, 0x48c4, 0x8cf8, 0xc404, 0xbc00, 0xc403, 0xbc00, 0x0bf2,
+        0x0c0a, 0xe434, 0xd3c0, 0x49d9, 0xf01f, 0xc526, 0x64a5, 0x1400,
+        0xf007, 0x0c01, 0x8ca5, 0x1c15, 0xc51b, 0x9ca0, 0xe013, 0xc519,
+        0x74a0, 0x48c4, 0x8ca0, 0xc516, 0x74a4, 0x48c8, 0x48ca, 0x9ca4,
+        0xc512, 0x1b00, 0x9ba0, 0x1b1c, 0x483f, 0x9ba2, 0x1b04, 0xc508,
+        0x9ba0, 0xc505, 0xbd00, 0xc502, 0xbd00, 0x0300, 0x051e, 0xe434,
+        0xe018, 0xe092, 0xde20, 0xd3c0, 0xc50f, 0x76a4, 0x49e3, 0xf007,
+        0x49c0, 0xf103, 0xc607, 0xbe00, 0xc606, 0xbe00, 0xc602, 0xbe00,
+        0x0c4c, 0x0c28, 0x0c2c, 0xdc00, 0xc707, 0x1d00, 0x8de2, 0x48c1,
+        0xc502, 0xbd00, 0x00aa, 0xe0c0, 0xc502, 0xbd00, 0x0132,
+    ];
+    for reg in (0xFC28u32..=0xFC36).step_by(2) {
+        rtl_mac_ocp_write(mmio, reg, 0x0000);
+    }
+    cpu::busy_wait_us(3_000);
+    rtl_mac_ocp_write(mmio, 0xFC26, 0x0000);
+    for (i, &w) in FIX_DATA.iter().enumerate() {
+        rtl_mac_ocp_write(mmio, 0xF800 + (i as u32) * 2, w);
+    }
+    rtl_mac_ocp_write(mmio, 0xFC26, 0x8000);
+    rtl_mac_ocp_write(mmio, 0xFC2A, 0x0743);
+    rtl_mac_ocp_write(mmio, 0xFC2C, 0x0801);
+    rtl_mac_ocp_write(mmio, 0xFC2E, 0x0BE9);
+    rtl_mac_ocp_write(mmio, 0xFC30, 0x02FD);
+    rtl_mac_ocp_write(mmio, 0xFC32, 0x0C25);
+    rtl_mac_ocp_write(mmio, 0xFC34, 0x00A9);
+    rtl_mac_ocp_write(mmio, 0xFC36, 0x012D);
+}
+
 fn init_rtl8168(pml4_phys: u64, d: &nvme::PciDeviceInfo) -> Option<NicHw> {
+    rtl_ensure_pci_d0(d.bus, d.dev, d.func);
+
     // Realtek RTL8168 puts I/O in BAR0 (0x10) and 4 KiB MMIO registers in BAR2 (0x18).
     let mut mmio = 0u64;
     for reg in [0x18u8, 0x14, 0x10, 0x20] {
@@ -415,9 +575,38 @@ fn init_rtl8168(pml4_phys: u64, d: &nvme::PciDeviceInfo) -> Option<NicHw> {
     pci_write32(d.bus, d.dev, d.func, 0x04, (cmd | 0x06) | (1 << 10));
     cpu::set_identity_range_cache_attr(pml4_phys, mmio, 16 * 1024, cpu::PAT_UC_BITS);
 
+    let xid = (r32(mmio, 0x40) >> 20) & 0xFCF;
+    let is_8168g_plus = matches!(xid, 0x4C0 | 0x500 | 0x508 | 0x540 | 0x548 | 0x5C8);
+    kprintln!("[net] Probing Realtek RTL8168 {:02x}:{:02x}.{} BAR={:#x} XID={:#x}", d.bus, d.dev, d.func, mmio, xid);
+
     let mut mac = [0u8; 6];
     for i in 0..6 {
         mac[i] = r8(mmio, i);
+    }
+
+    // RTL8168G / RTL8411B: exit OOB MCU mode & hand share FIFO over to host PCIe DMA
+    if is_8168g_plus {
+        w32(mmio, 0xF0, r32(mmio, 0xF0) | (1u32 << 19)); // enable rxdvgate during OOB exit
+        w8(mmio, 0x37, r8(mmio, 0x37) & !0x0C);
+        cpu::busy_wait_us(1_000);
+        w8(mmio, 0xD3, r8(mmio, 0xD3) & !(1 << 7)); // clear MCU.NOW_IS_OOB
+        rtl_mac_ocp_modify(mmio, 0xE8DE, 1 << 14, 0);
+        rtl_wait_ll_share_fifo_ready(mmio);
+        rtl_mac_ocp_modify(mmio, 0xE8DE, 0, 1 << 15);
+        rtl_wait_ll_share_fifo_ready(mmio);
+    }
+
+    // Wake Gigabit PHY BEFORE reset & rtl_hw_start_8411_2 (matches Linux r8169 rtl8169_init_phy -> rtl_reset_work -> rtl_hw_start)
+    if (r8(mmio, 0x6C) & 0x02) == 0 {
+        if is_8168g_plus {
+            if let Some(bmcr) = rtl_gphy_ocp_read(mmio, 0xA400) {
+                rtl_gphy_ocp_write(mmio, 0xA400, (bmcr & !(1 << 11)) | (1 << 12) | (1 << 9));
+            }
+        } else if let Some(bmcr) = rtl_phy_read(mmio, 0x00) {
+            if (bmcr & (1 << 11)) != 0 || (bmcr & (1 << 12)) == 0 {
+                rtl_phy_write(mmio, 0x00, (bmcr & !(1 << 11)) | (1 << 12) | (1 << 9));
+            }
+        }
     }
 
     // Soft reset
@@ -432,16 +621,16 @@ fn init_rtl8168(pml4_phys: u64, d: &nvme::PciDeviceInfo) -> Option<NicHw> {
 
     let rx_ring = mem::alloc_dma_zeroed(4096, 4096)?;
     let tx_ring = mem::alloc_dma_zeroed(4096, 4096)?;
-    let rx_bufs = mem::alloc_dma_zeroed(RING_SIZE * BUF_SIZE, 4096)?;
+    let rx_bufs = mem::alloc_dma_zeroed(RING_SIZE * RTL_RX_BUF_STRIDE, 4096)?;
     let tx_bufs = mem::alloc_dma_zeroed(RING_SIZE * BUF_SIZE, 4096)?;
 
     for i in 0..RING_SIZE {
         let eor = if i + 1 == RING_SIZE { 1u32 << 30 } else { 0 };
         unsafe {
             (rx_ring as *mut RtlDesc).add(i).write_volatile(RtlDesc {
-                opts1: (1u32 << 31) | eor | (BUF_SIZE as u32),
+                opts1: (1u32 << 31) | eor | RTL_RX_BUF_LIMIT,
                 opts2: 0,
-                addr: rx_bufs + (i * BUF_SIZE) as u64,
+                addr: rx_bufs + (i * RTL_RX_BUF_STRIDE) as u64,
             });
             (tx_ring as *mut RtlDesc).add(i).write_volatile(RtlDesc {
                 opts1: eor,
@@ -453,41 +642,78 @@ fn init_rtl8168(pml4_phys: u64, d: &nvme::PciDeviceInfo) -> Option<NicHw> {
     fence(Ordering::SeqCst);
 
     w8(mmio, 0x50, 0xC0); // Unlock Cfg9346
+    w8(mmio, 0x53, r8(mmio, 0x53) & !0x80); // Config2 &= ~ClkReqEn (disable ASPM clkreq)
+    w8(mmio, 0x56, r8(mmio, 0x56) & !0x01); // Config5 &= ~ASPM_en
+    // Clear RxChkSum (0x20) & RxVlan (0x40); preserve C+Cmd base flags
+    let cplus = (r16(mmio, 0xE0) & !0x0060) | if is_8168g_plus { 0x2001 } else { 0x0008 };
+    w16(mmio, 0xE0, cplus);
+    w8(mmio, 0xEC, 0x27); // MaxTxPacketSize (EarlySize, exact r8169 rtl_hw_start_8168)
+
+    if is_8168g_plus {
+        // Exact rtl_hw_start_8168g FIFO, pause thresholds, packet filter reset, and RXDV ungate
+        rtl_eri_write(mmio, 0xC8, 0xF, (0x08 << 16) | 0x02);
+        rtl_eri_write(mmio, 0xE8, 0xF, (0x10 << 16) | 0x06);
+        rtl_eri_write(mmio, 0xCC, 0x1, 0x38);
+        rtl_eri_write(mmio, 0xD0, 0x1, 0x48);
+        let dc = rtl_eri_read(mmio, 0xDC);
+        rtl_eri_write(mmio, 0xDC, 0xF, dc & !1);
+        rtl_eri_write(mmio, 0xDC, 0xF, dc | 1);
+        rtl_eri_write(mmio, 0x2F8, 0x3, 0x1D8F);
+        w32(mmio, 0xF0, r32(mmio, 0xF0) & !(1u32 << 19)); // rtl_disable_rxdvgate
+        rtl_eri_write(mmio, 0xC0, 0x3, 0x0000);
+        rtl_eri_write(mmio, 0xB8, 0x3, 0x0000);
+        let e2fc = rtl_eri_read(mmio, 0x2FC);
+        rtl_eri_write(mmio, 0x2FC, 0xF, (e2fc & !0x06) | 0x01);
+        let e1b0 = rtl_eri_read(mmio, 0x1B0);
+        rtl_eri_write(mmio, 0x1B0, 0xF, e1b0 & !(1 << 12));
+        w8(mmio, 0x54, r8(mmio, 0x54) & !(1 << 1)); // Config3 &= ~Rdy_to_L23
+        if xid == 0x5C8 {
+            const E_INFO_8411_2: &[(u8, u16, u16)] = &[
+                (0x00, 0x0008, 0x0000),
+                (0x0c, 0x37d0, 0x0820),
+                (0x1e, 0x0000, 0x0001),
+                (0x19, 0x8021, 0x0000),
+                (0x1e, 0x0000, 0x2000),
+                (0x0d, 0x0100, 0x0200),
+                (0x00, 0x0000, 0x0080),
+                (0x06, 0x0000, 0x0010),
+                (0x04, 0x0000, 0x0010),
+                (0x1d, 0x0000, 0x4000),
+            ];
+            for &(reg, mask, bits) in E_INFO_8411_2 {
+                let w = (rtl_ephy_read(mmio, reg) & !mask) | bits;
+                rtl_ephy_write(mmio, reg, w);
+            }
+            rtl8411b_fix_phy_down(mmio);
+        }
+        w16(mmio, 0xE2, 0x0000); // Disable IntrMitigate
+        rtl_mac_ocp_modify(mmio, 0xC0AC, 0, 0x1F80); // rtl_enable_exit_l1
+    } else {
+        w16(mmio, 0xE2, 0x0000);
+        w32(mmio, 0xF0, r32(mmio, 0xF0) & !(1u32 << 19));
+    }
+
+    w16(mmio, 0xDA, (RTL_RX_BUF_LIMIT + 1) as u16); // RxMaxSize = 0x4000 (exact Linux r8169)
+    // Program High before Low per Linux rtl_set_rx_tx_desc_registers
+    w32(mmio, 0x24, (tx_ring >> 32) as u32);
+    w32(mmio, 0x20, tx_ring as u32);
+    w32(mmio, 0x2C, 0);
+    w32(mmio, 0x28, 0);
+    w32(mmio, 0xE8, (rx_ring >> 32) as u32);
+    w32(mmio, 0xE4, rx_ring as u32);
+    w32(mmio, 0x4C, 0); // Clear RxMissed
     w16(mmio, 0x3C, 0x0000); // Mask all IRQs (polling mode)
     w16(mmio, 0x3E, 0xFFFF); // Clear pending ISR
-    // Preserve RTL8411B C+Cmd flags (0x2001) while clearing RxChkSum (0x20) & RxVlan (0x40)
-    let cplus = (r16(mmio, 0xE0) & !0x0060) | 0x2001;
-    w16(mmio, 0xE0, cplus);
-    w32(mmio, 0x44, 0x0000_0000); // Gate RCR while programming rings
-    w16(mmio, 0xDA, BUF_SIZE as u16); // RxMaxSize
-    w8(mmio, 0xEC, 0x27); // MaxTxSize (128B units; matches RTL8411B r8169)
-    w32(mmio, 0x08, 0xFFFF_FFFF); // MAR0..3: accept all multicast
-    w32(mmio, 0x0C, 0xFFFF_FFFF); // MAR4..7
-    w32(mmio, 0x20, tx_ring as u32);
-    w32(mmio, 0x24, (tx_ring >> 32) as u32);
-    w32(mmio, 0x28, 0); // THPDS = 0
-    w32(mmio, 0x2C, 0);
-    w32(mmio, 0xE4, rx_ring as u32);
-    w32(mmio, 0xE8, (rx_ring >> 32) as u32);
-    w32(mmio, 0x4C, 0); // Clear RxMissed
-    // RTL8168G/RTL8411B: clear MISC.RXDV_GATED_EN (bit 19) so incoming RX packets are not gated!
-    let misc = r32(mmio, 0xF0);
-    w32(mmio, 0xF0, misc & !(1u32 << 19));
-    fence(Ordering::SeqCst);
-    w8(mmio, 0x37, 0x0C); // Enable TX + RX BEFORE writing TxConfig/RxConfig per r8169
-    w32(mmio, 0x40, 0x0300_0780); // TxConfig: standard IFG + unlimited DMA burst + TX_AUTO_FIFO
-    // RxConfig: RX_FETCH_DFLT_8168(17) | RX128_INT_EN(15) | RX_MULTI_EN(14) | RX_EARLY_OFF(11) | RX_DMA_BURST | AB|AM|APM
-    w32(mmio, 0x44, 0x0002_CF0E);
     w8(mmio, 0x50, 0x00); // Lock Cfg9346
+    let _ = r8(mmio, 0x50); // PCI write commit
+    fence(Ordering::SeqCst);
 
-    // If Linux shutdown left the PHY powered down (BMCR_PDOWN), wake it & restart auto-negotiation
-    if (r8(mmio, 0x6C) & 0x02) == 0 {
-        if let Some(bmcr) = rtl_phy_read(mmio, 0x00) {
-            if (bmcr & (1 << 11)) != 0 || (bmcr & (1 << 12)) == 0 {
-                rtl_phy_write(mmio, 0x00, (bmcr & !(1 << 11)) | (1 << 12) | (1 << 9));
-            }
-        }
-    }
+    w8(mmio, 0x37, 0x0C); // Enable TX + RX BEFORE writing RxConfig/TxConfig per r8169
+    w32(mmio, 0x44, 0x0000_0F00); // Single-descriptor RX: RX_EARLY_OFF | RX_DMA_BURST (no RX_MULTI_EN / RX128_INT_EN)
+    w32(mmio, 0x40, 0x0300_0780); // TxConfig: IFG normal + unlimited DMA burst + TX_AUTO_FIFO
+    w32(mmio, 0x0C, 0xFFFF_FFFF); // MAR4..7
+    w32(mmio, 0x08, 0xFFFF_FFFF); // MAR0..3: accept all multicast
+    w32(mmio, 0x44, 0x0000_0F0E); // |= AcceptBroadcast | AcceptMulticast | AcceptMyPhys
 
     Some(NicHw {
         kind: NicKind::Rtl8168,
@@ -501,6 +727,7 @@ fn init_rtl8168(pml4_phys: u64, d: &nvme::PciDeviceInfo) -> Option<NicHw> {
         tx_ring,
         rx_bufs,
         tx_bufs,
+        rx_buf_stride: RTL_RX_BUF_STRIDE,
         rx_cur: 0,
         tx_cur: 0,
         tx_packets: 0,
@@ -630,6 +857,7 @@ fn init_e1000(pml4_phys: u64, d: &nvme::PciDeviceInfo) -> Option<NicHw> {
         tx_ring,
         rx_bufs,
         tx_bufs,
+        rx_buf_stride: BUF_SIZE,
         rx_cur: 0,
         tx_cur: 0,
         tx_packets: 0,
@@ -735,6 +963,7 @@ struct NetStack {
     dns: [u8; 4],
     dhcp_ok: bool,
     last_dhcp_ns: u64,
+    last_beacon_ns: u64,
     arp: [ArpEntry; 64],
     ip_id: u16,
     ephemeral_port: u16,
@@ -1724,6 +1953,7 @@ pub fn init(pml4_phys: u64) -> bool {
         dns: [0; 4],
         dhcp_ok: false,
         last_dhcp_ns: cpu::now_nanos(),
+        last_beacon_ns: 0,
         arp: [ArpEntry { ip: [0; 4], mac: [0; 6], valid: false }; 64],
         ip_id: 1,
         ephemeral_port: 49152,
@@ -1869,6 +2099,23 @@ pub fn poll() {
                     );
                 }
             }
+        }
+        // Broadcast lightweight UDP LAN discovery beacon (:9999) during first 30s so headless KVM clients find our DHCP IP immediately
+        if st.dhcp_ok && now < 30_000_000_000 && now.saturating_sub(st.last_beacon_ns) >= 3_000_000_000 {
+            st.last_beacon_ns = now;
+            let (up, mbps, _) = st.nic.link_status();
+            let msg = format!(
+                "CRANOS v0.8 ip={} http={} vnc={} mac={} link={}({}) nic={}\n",
+                format_ip(st.ip),
+                API_PORT,
+                VNC_PORT,
+                format_mac(st.nic.mac),
+                if up { "UP" } else { "DOWN" },
+                mbps,
+                st.nic.name
+            );
+            let src_ip = st.ip;
+            st.send_udp([0xFF; 6], src_ip, [255; 4], 9999, 9999, msg.as_bytes());
         }
         let mut buf = [0u8; BUF_SIZE];
         for _ in 0..64 {

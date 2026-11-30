@@ -12,11 +12,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::acpi;
 use crate::cpu;
 use crate::ext4;
 use crate::fb;
 use crate::hda;
 use crate::input::{self, InputEvent, KeyCode};
+use crate::net;
+use crate::nvme;
 use crate::power;
 use crate::ps2;
 use crate::ring0;
@@ -1690,6 +1693,25 @@ impl Vm {
             "mouse_x" => Ok(Val::Int(fb::live_cursor_pos().0 as i64)),
             "mouse_y" => Ok(Val::Int(fb::live_cursor_pos().1 as i64)),
             "mouse_btn" => Ok(Val::Int(input::live_mouse_buttons() as i64)),
+            // Raw bare-metal network & hardware rescue builtins
+            "net_ip" => Ok(Val::Str(net::ip_string())),
+            "net_info" => Ok(Val::Str(net::info_report())),
+            "net_ping" => {
+                let target = args.first().ok_or("net_ping(target[,count])")?.to_display();
+                let cnt = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(2) as usize;
+                Ok(Val::Str(net::ping(&target, cnt).map_err(String::from)?))
+            }
+            "net_arp_scan" => Ok(Val::Str(net::arp_scan_lan().map_err(String::from)?)),
+            "net_sniff" => {
+                let ms = args.first().and_then(|v| v.as_i64().ok()).unwrap_or(800).clamp(100, 3000) as u64;
+                Ok(Val::Str(net::sniff_wire(ms).map_err(String::from)?))
+            }
+            "net_http_get" => {
+                let url = args.first().ok_or("net_http_get(url)")?.to_display();
+                Ok(Val::Str(net::http_get(&url).map_err(String::from)?))
+            }
+            "nvme_smart" => Ok(Val::Str(nvme::smart_and_gpt_report())),
+            "acpi_audit" => Ok(Val::Str(acpi::audit_tables_report())),
             _ => Err(format!(
                 "unknown function '{}' (canvas: fb_begin,fb_present,clear,rect,grad_v,line,circle,fill_circle,tri,fill_tri,raycast,text,rgb,width,height; audio: audio_ready,audio_beep,audio_sfx,audio_chord,audio_drum,audio_play; io: key_poll,wait_key,mouse_x,mouse_y,mouse_btn,sleep_ms,now_ms; hw: temp_cpu,temp_gpu,cpu_mhz,fan_cpu,fan_gpu,gpu_bar0,mmio_read32,pci_read32,rdmsr,exec_x86)",
                 name

@@ -13,6 +13,7 @@ mod idt;
 mod input;
 mod llm_session;
 mod mem;
+mod net;
 mod nvme;
 mod pal;
 mod power;
@@ -322,6 +323,7 @@ fn load_discovered_model(
             {
                 let mut s = shared.borrow_mut();
                 apply_session_summary(&mut s.sys, Some(&sess));
+                net::set_active_model_name(sess.model_name());
                 s.active_model_idx = Some(idx);
                 s.show_model_chooser = false;
                 s.loading_progress = None;
@@ -421,7 +423,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n==========================================");
-    kprintln!("  CranOS v0.6 — Bare-Metal Ring-0 AI OS");
+    kprintln!("  CranOS v0.7 — Bare-Metal Rescue & Net AI");
     kprintln!("==========================================");
 
     gdt::init();
@@ -482,6 +484,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         boot_info.fb.phys_addr
     );
 
+    acpi::register_rsdp(boot_info.acpi_rsdp_addr);
     smp::init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
     fb::diag_strip(4, 0x0038_BDF8, 6);
@@ -507,6 +510,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let nvme_disks = nvme::init(boot_info.pml4_phys_addr);
     ring0::init(boot_info.pml4_phys_addr);
     let hda_ok = hda::init(boot_info.pml4_phys_addr);
+    let net_ok = net::init(boot_info.pml4_phys_addr);
     let ext4_vols = ext4::init();
     let discovered_models = ext4::discover_models();
     if ext4_vols > 0 {
@@ -519,9 +523,36 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         .unwrap_or(false);
         if list_ok > 0 && script_ok {
             kprintln!(
-                "[selftest] CranScript + list_files(/cranos)={} verified (hda={})",
+                "[selftest] CranScript + list_files(/cranos)={} verified (hda={} net={})",
                 list_ok,
-                hda_ok
+                hda_ok,
+                net_ok
+            );
+        }
+    }
+    if power::snapshot().is_hypervisor {
+        let smart_s = nvme::smart_and_gpt_report();
+        let acpi_s = acpi::audit_tables_report();
+        let grep_ok = ext4::grep_dir("/home/s", "utf8-test", 4)
+            .map(|r| r.contains("utf8-test"))
+            .unwrap_or(false);
+        let ping_ok = if net_ok {
+            net::ping("10.0.2.2", 2)
+                .map(|r| r.contains("replies") && !r.contains("0/2"))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if smart_s.contains("SMART:") && smart_s.contains("Linux Data") && acpi_s.contains("checksum errors") && grep_ok && ping_ok {
+            kprintln!("[selftest] Rescue+Net verified (SMART+GPT+ACPI+grep+ICMP)");
+        } else {
+            kprintln!(
+                "[selftest] Rescue+Net detail: smart={} gpt={} acpi={} grep={} ping={}",
+                smart_s.contains("SMART:"),
+                smart_s.contains("Linux Data"),
+                acpi_s.contains("checksum errors"),
+                grep_ok,
+                ping_ok
             );
         }
     }
@@ -589,6 +620,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         } else {
             String::from("No HDA audio")
         },
+        net_summary: net::summary_line(),
         model_name: String::new(),
         model_detail: String::new(),
         has_model: false,
@@ -651,12 +683,39 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
 
     let mut last_blink_ns = cpu::now_nanos();
     let mut last_stream_render_ns = cpu::now_nanos();
+    let mut last_net_check_ns = cpu::now_nanos();
     let mut last_ram_rev = cranscript::ram_files_rev();
+    let mut active_api_conn: Option<usize> = None;
 
     loop {
         ps2::poll();
         xhci::poll();
         input::poll_serial();
+        net::poll();
+
+        // Dispatch incoming bare-metal OpenAI HTTP API request when LLM is idle
+        if active_api_conn.is_none()
+            && session.as_ref().is_some_and(|s| !s.is_busy())
+            && let Some((conn_idx, api_prompt, req_max_tok)) = net::take_pending_api_prompt()
+        {
+            let max_tok = req_max_tok
+                .unwrap_or_else(|| shared.borrow().max_gen_tokens)
+                .clamp(1, 512);
+            start_prompt(&shared, &mut session, api_prompt, true, false, max_tok);
+            active_api_conn = Some(conn_idx);
+        }
+
+        // Refresh UI network summary if background DHCP acquired a lease after boot
+        let now_net = cpu::now_nanos();
+        if now_net.saturating_sub(last_net_check_ns) >= 1_000_000_000 {
+            last_net_check_ns = now_net;
+            let cur_net = net::summary_line();
+            let mut s = shared.borrow_mut();
+            if s.sys.net_summary != cur_net {
+                s.sys.net_summary = cur_net;
+                s.notify();
+            }
+        }
 
         // Detect hot-plugged / unplugged USB HID devices and show cursor immediately.
         let cur_usb_hids = xhci::hid_device_count();
@@ -1011,6 +1070,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     if session.is_some() {
                         session = None;
                         mem::release_model_arena();
+                        net::set_active_model_name("");
                         kprintln!("[llm] Unloaded active model and released Model Arena");
                     }
                     let mut s = shared.borrow_mut();
@@ -1098,6 +1158,9 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         sess.metrics.last_gb_per_sec_x10 % 10,
                         sess.metrics.last_ttft_ms
                     );
+                    if let Some(conn_idx) = active_api_conn.take() {
+                        net::finish_api_response(conn_idx, &last.text);
+                    }
                 }
                 s.request_scroll_to_bottom(false);
                 s.thermal_pill = power::format_header_pill();

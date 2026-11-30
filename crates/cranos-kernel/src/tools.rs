@@ -10,32 +10,37 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use cranos_llm::LoopCdMode;
 
+use crate::acpi;
 use crate::cpu;
 use crate::cranscript;
 use crate::ext4;
 use crate::hda;
 use crate::mem;
+use crate::net;
 use crate::nvme;
 use crate::power::{self, PowerProfile};
 use crate::ring0;
 use crate::smp;
 use crate::xhci;
 
-/// Compact canonical JSON entries for built-in bare-metal tools (`sort_keys=true`).
-/// Kept concise (~1.8 KB) so Turn 1 prefill stays fast even with 13 high-leverage tools.
+/// Compact canonical JSON entries for built-in bare-metal specialist tools (`sort_keys=true`).
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
-    r#"{"description":"Play polyphonic chords, drums (K/S/H/P/T), and melodies on Intel HDA speakers (e.g. 'saw: K+C3+E3+G3:180 H+G4:140 S+F3+A3+C4:220') or freq+ms+wave.","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Play polyphonic chords, drums (K/S/H/P/T), and melodies on Intel HDA speakers or freq+ms+wave.","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Evaluate math (+,-,*,/,%,^,**,sqrt,abs,sin,cos,tan,ln,log10,exp,floor,ceil,pi,e,0x,0b).","name":"calc","parameters":{"properties":{"expr":{"type":"string"}},"required":["expr"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Assemble and run Ring-0 x86_64 asm (e.g. 'rdtsc; shl rdx, 32; or rax, rdx; ret') or hex/byte list '[0x0f, 0x31, 0xc3]' in JIT_CODE_ARENA with fault trapping (needs F8 unlock).","name":"exec_x86","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Assemble and run Ring-0 x86_64 asm or hex/byte list in JIT_CODE_ARENA with fault trapping (needs F8 unlock).","name":"exec_x86","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Read CMOS RTC UTC time and uptime.","name":"get_time","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect PCIe GPUs (BAR0/1/3, live NVIDIA PMC/THERM/VRAM/Falcon status, and SSD firmware blobs).","name":"gpu_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Search filenames or full-text grep UTF-8 configs/logs under an ext4 directory (e.g. /etc, /var/log, /boot).","name":"grep_files","parameters":{"properties":{"mode":{"type":"string"},"path":{"type":"string"},"pattern":{"type":"string"}},"required":["path","pattern"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Audit ACPI firmware table checksums and optionally run a non-destructive bare-metal RAM memtest + DDR bandwidth bench (memtest_mb=8..64).","name":"hw_diag","parameters":{"properties":{"memtest_mb":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"List directory entries on mounted ext4 SSDs or /ram workspace.","name":"list_files","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Raw bare-metal Ethernet tool (RTL8168/e1000). action: info, dhcp, ping(target), arp_scan, port_scan(target,ports), sniff(ms), http_get(target).","name":"net_diag","parameters":{"properties":{"action":{"type":"string"},"ms":{"type":"integer"},"ports":{"type":"string"},"target":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Read live NVMe SMART health logs (temp, wear %, spare %, TBW, errors, unsafe shutdowns) and GPT partition maps across all SSDs.","name":"nvme_smart","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Live-modify OS settings: power_mode, temp_target(80..96), fan_cpu/fan_gpu(0=auto,35..255), prefill_cores, decode_cores, loopcd, accent_color, max_tokens.","name":"os_tune","parameters":{"properties":{"accent_color":{"type":"string"},"decode_cores":{"type":"integer"},"fan_cpu":{"type":"integer"},"fan_gpu":{"type":"integer"},"loopcd":{"type":"string"},"max_tokens":{"type":"integer"},"power_mode":{"type":"string"},"prefill_cores":{"type":"integer"},"temp_target":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"List PCIe hardware devices (compact by default; set all=true for bridges).","name":"pci_list","parameters":{"properties":{"all":{"type":"boolean"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Read UTF-8 text lines from ext4 SSD or /ram file.","name":"read_file","parameters":{"properties":{"max_lines":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Register a CranScript program as a new callable tool in this OS session.","name":"register_tool","parameters":{"properties":{"description":{"type":"string"},"name":{"type":"string"},"script":{"type":"string"}},"required":["name","script"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Run CranScript (let/fn/if/while/for/+=, PI, push/zeros). Canvas: fb_begin,fb_present,clear,rect,grad_v,line,circle,fill_circle,tri,fill_tri,raycast,text,rgb,width,height,cursor. Audio: audio_ready,audio_beep,audio_sfx,audio_chord,audio_drum,audio_play. HW: temp_cpu/gpu,cpu_mhz,gpu_bar0,mmio_read32,pci_read32,rdmsr,exec_x86,key_poll,mouse_x/y/btn.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, USB, HDA audio, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Run CranScript (let/fn/if/while/for/+=, PI, push/zeros). Canvas: fb_begin,fb_present,clear,rect,grad_v,line,circle,fill_circle,tri,fill_tri,raycast,text,rgb. Audio: audio_beep/sfx/chord/drum/play. Net/HW: net_ip,net_ping,net_arp_scan,net_sniff,net_http_get,nvme_smart,acpi_audit,temp_cpu/gpu,gpu_bar0,mmio_read32,pci_read32,rdmsr,exec_x86.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
 ];
 
@@ -582,6 +587,55 @@ fn format_script_result(
     }
 }
 
+fn run_bare_metal_memtest(mb: usize) -> String {
+    let clamped_mb = mb.clamp(4, 64);
+    let n_u64 = (clamped_mb * 1024 * 1024) / 8;
+    let mut buf: Vec<u64> = alloc::vec![0u64; n_u64];
+    let mut errors = 0u64;
+
+    // 1. Write & verify checkerboard 0x5555_AAAA_5555_AAAA + measure write bandwidth
+    let pat1 = 0x5555_AAAA_5555_AAAAu64;
+    let t0 = cpu::now_nanos();
+    for slot in &mut buf {
+        *slot = pat1;
+    }
+    let write_ns = cpu::now_nanos().saturating_sub(t0).max(1);
+
+    let t1 = cpu::now_nanos();
+    for &v in &buf {
+        if v != pat1 {
+            errors += 1;
+        }
+    }
+    let read_ns = cpu::now_nanos().saturating_sub(t1).max(1);
+
+    // 2. Inverted checkerboard + address-XOR integrity pass
+    let pat2 = 0xAAAA_5555_AAAA_5555u64;
+    for (i, slot) in buf.iter_mut().enumerate() {
+        *slot = pat2 ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    }
+    for (i, &v) in buf.iter().enumerate() {
+        let want = pat2 ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        if v != want {
+            errors += 1;
+        }
+    }
+
+    let bytes = (clamped_mb as u128) * 1024 * 1024;
+    let w_gb_x10 = (bytes * 10) / (write_ns as u128);
+    let r_gb_x10 = (bytes * 10) / (read_ns as u128);
+    format!(
+        "RAM Memtest ({} MiB scratch @ {:#x}): errors={} | seq_write={}.{} GB/s | seq_read={}.{} GB/s | patterns=[0x55AA, addr-XOR]\n",
+        clamped_mb,
+        buf.as_ptr() as u64,
+        errors,
+        w_gb_x10 / 10,
+        w_gb_x10 % 10,
+        r_gb_x10 / 10,
+        r_gb_x10 % 10
+    )
+}
+
 pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>) -> ToolOutcome {
     let resolved = if !header_name.trim().is_empty() {
         String::from(header_name.trim())
@@ -590,6 +644,131 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
     };
 
     match resolved.as_str() {
+        "nvme_smart" => {
+            let report = nvme::smart_and_gpt_report();
+            let display = format!("[tool nvme_smart -> {} NVMe disk(s) audited]", nvme::disk_count());
+            ToolOutcome::plain(resolved, display, report)
+        }
+        "hw_diag" => {
+            let mut out = acpi::audit_tables_report();
+            if let Some(mb) = extract_json_usize(json_payload, "memtest_mb")
+                && mb > 0
+            {
+                out.push('\n');
+                out.push_str(&run_bare_metal_memtest(mb));
+            }
+            let display = if let Some(mb) = extract_json_usize(json_payload, "memtest_mb")
+                && mb > 0
+            {
+                format!("[tool hw_diag -> ACPI audited + {} MiB memtest]", mb.clamp(4, 64))
+            } else {
+                String::from("[tool hw_diag -> ACPI firmware tables audited]")
+            };
+            ToolOutcome::plain(resolved, display, out)
+        }
+        "grep_files" => {
+            let raw_path = extract_json_str(json_payload, "path").unwrap_or_else(|| String::from("/"));
+            let pattern = extract_json_str(json_payload, "pattern")
+                .or_else(|| extract_json_str(json_payload, "query"))
+                .unwrap_or_default();
+            let mode = extract_json_str(json_payload, "mode").unwrap_or_else(|| String::from("grep"));
+            let norm = if raw_path.trim().is_empty() {
+                String::from("/")
+            } else if raw_path.trim().starts_with('/') || raw_path.trim().starts_with("vol") {
+                String::from(raw_path.trim())
+            } else {
+                format!("/{}", raw_path.trim())
+            };
+            if mode.eq_ignore_ascii_case("files") || mode.eq_ignore_ascii_case("name") {
+                match ext4::search_files(&norm, &pattern, 40) {
+                    Ok(hits) => {
+                        let out = if hits.is_empty() {
+                            format!("0 filename matches for '{}' under {}", pattern, norm)
+                        } else {
+                            hits.join("\n")
+                        };
+                        ToolOutcome::plain(
+                            resolved,
+                            format!("[tool grep_files(name '{}' in {}) -> {} hits]", pattern, norm, hits.len()),
+                            out,
+                        )
+                    }
+                    Err(e) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool grep_files -> error: {}]", e),
+                        format!("error: {}", e),
+                    ),
+                }
+            } else {
+                match ext4::grep_dir(&norm, &pattern, 32) {
+                    Ok(out) => {
+                        let lines = out.lines().count().saturating_sub(1);
+                        ToolOutcome::plain(
+                            resolved,
+                            format!("[tool grep_files('{}' in {}) -> {} lines]", pattern, norm, lines),
+                            out,
+                        )
+                    }
+                    Err(e) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool grep_files -> error: {}]", e),
+                        format!("error: {}", e),
+                    ),
+                }
+            }
+        }
+        "net_diag" => {
+            let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("info"));
+            let target = extract_json_str(json_payload, "target")
+                .or_else(|| extract_json_str(json_payload, "host"))
+                .or_else(|| extract_json_str(json_payload, "url"))
+                .unwrap_or_default();
+            let res: Result<String, &'static str> = match action.trim().to_ascii_lowercase().as_str() {
+                "info" | "status" => Ok(net::info_report()),
+                "dhcp" | "renew" => net::run_dhcp_refresh(),
+                "ping" => {
+                    let t = if target.is_empty() { "1.1.1.1" } else { target.as_str() };
+                    net::ping(t, 4)
+                }
+                "arp" | "arp_scan" | "scan" | "lan" => net::arp_scan_lan(),
+                "port_scan" | "ports" => {
+                    let ports_s = extract_json_str(json_payload, "ports").unwrap_or_default();
+                    let ports: Vec<u16> = ports_s
+                        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                        .filter_map(|s| s.trim().parse::<u16>().ok())
+                        .collect();
+                    if target.is_empty() {
+                        Err("port_scan requires 'target' IP or host")
+                    } else {
+                        net::tcp_port_scan(&target, &ports)
+                    }
+                }
+                "sniff" | "capture" => {
+                    let ms = extract_json_u64(json_payload, "ms").unwrap_or(1000);
+                    net::sniff_wire(ms)
+                }
+                "http" | "http_get" | "get" => {
+                    if target.is_empty() {
+                        Err("http_get requires 'target' (e.g. 'http://192.168.50.1/')")
+                    } else {
+                        net::http_get(&target)
+                    }
+                }
+                _ => Err("unknown net_diag action (use info|dhcp|ping|arp_scan|port_scan|sniff|http_get)"),
+            };
+            match res {
+                Ok(out) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool net_diag({}) -> ok ({}B)]", action, out.len()),
+                    out,
+                ),
+                Err(e) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool net_diag({}) -> error: {}]", action, e),
+                    format!("error: {}", e),
+                ),
+            }
+        }
         "audio_play" => {
             let wave_s = extract_json_str(json_payload, "wave").unwrap_or_else(|| String::from("sine"));
             let wave = hda::WaveKind::parse(&wave_s);
@@ -658,7 +837,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             };
             let uptime_s = cpu::now_nanos() / 1_000_000_000;
             let result = format!(
-                "os=CranOS v0.6 Ring-0 Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4; usb_hid={}; hda={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
+                "os=CranOS v0.7 Ring-0 Rescue+Net Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4; usb_hid={}; hda={}; net={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
                 smp::physical_cores(),
                 smp::online_cores(),
                 ctx.prefill_cores,
@@ -678,6 +857,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 ext4::volume_count(),
                 xhci::hid_device_count(),
                 hda::summary_line(),
+                net::summary_line(),
                 if ring0::is_write_unlocked() { "UNLOCKED" } else { "LOCKED" },
                 ring0::jit_arena_phys(),
                 ctx.model_name,

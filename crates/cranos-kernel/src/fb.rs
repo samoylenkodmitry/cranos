@@ -75,6 +75,7 @@ pub fn pump_live_mid_inference() {
         }
     }
     crate::hda::poll();
+    crate::net::poll();
     crate::power::tick(true);
 }
 

@@ -4,7 +4,9 @@
 //! every NVMe controller in polling mode with Admin + I/O queues, and streams blocks
 //! via zero-copy PRP-list DMA directly into physical memory at full SSD speed.
 
+use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::sync::atomic::{Ordering, fence};
@@ -163,7 +165,11 @@ impl NvmeQueue {
 struct NvmeController {
     pci_loc: (u8, u8, u8),
     model: String,
+    serial: String,
+    firmware: String,
     max_xfer_bytes: usize,
+    admin_q: NvmeQueue,
+    admin_buf_phys: u64,
     io_q: NvmeQueue,
     prp_list_phys: u64,
     bounce_phys: u64,
@@ -506,10 +512,12 @@ fn init_one_nvme(
     }
 
     let id_bytes = unsafe { core::slice::from_raw_parts(id_buf as *const u8, 4096) };
+    let serial = String::from(core::str::from_utf8(&id_bytes[4..24]).unwrap_or("").trim());
     let model = core::str::from_utf8(&id_bytes[24..64])
         .unwrap_or("NVMe SSD")
         .trim();
     let model_str = String::from(if model.is_empty() { "NVMe SSD" } else { model });
+    let firmware = String::from(core::str::from_utf8(&id_bytes[64..72]).unwrap_or("").trim());
     let mdts = id_bytes[77];
     let max_xfer_bytes = if mdts > 0 {
         (4096usize << (mdts.min(8) as usize)).min(512 * 1024)
@@ -613,7 +621,11 @@ fn init_one_nvme(
         NvmeController {
             pci_loc: (pci.bus, pci.dev, pci.func),
             model: model_str,
+            serial,
+            firmware,
             max_xfer_bytes,
+            admin_q,
+            admin_buf_phys: id_buf,
             io_q,
             prp_list_phys,
             bounce_phys,
@@ -714,4 +726,156 @@ pub fn read_bytes_phys(
         let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
         c.read_bytes_phys(d.nsid, d.sector_size, byte_offset, dst_phys, len)
     }
+}
+
+fn le_u128_lo(bytes: &[u8]) -> u64 {
+    if bytes.len() < 8 {
+        return 0;
+    }
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
+fn decode_gpt_type_guid(g: &[u8]) -> &'static str {
+    if g.len() < 16 {
+        return "Unknown";
+    }
+    // Standard GPT Partition Type GUIDs (mixed-endian binary representation)
+    const EFI_SYS: [u8; 16] = [
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+    ];
+    const LINUX_FS: [u8; 16] = [
+        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4,
+    ];
+    const LINUX_SWAP: [u8; 16] = [
+        0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F, 0x4F,
+    ];
+    const MS_BASIC: [u8; 16] = [
+        0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
+    ];
+    const MS_RES: [u8; 16] = [
+        0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE,
+    ];
+    const MS_RECOV: [u8; 16] = [
+        0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D, 0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC,
+    ];
+    if g == EFI_SYS {
+        "EFI System"
+    } else if g == LINUX_FS {
+        "Linux Data"
+    } else if g == LINUX_SWAP {
+        "Linux Swap"
+    } else if g == MS_BASIC {
+        "Windows/NTFS"
+    } else if g == MS_RES {
+        "MS Reserved"
+    } else if g == MS_RECOV {
+        "Win Recovery"
+    } else {
+        "GPT Part"
+    }
+}
+
+/// Sends NVMe Admin Command `0x02` (`Get Log Page`, LID `0x02` SMART / Health Information)
+/// directly to every NVMe controller and reads GPT partition tables across all namespaces.
+pub fn smart_and_gpt_report() -> String {
+    let mut out = String::new();
+    unsafe {
+        let ctrls = &mut *(&raw mut NVME_CTRLS);
+        let disks = &*(&raw const NVME_DISKS);
+        if ctrls.is_empty() {
+            return String::from("no NVMe controllers present");
+        }
+        out.push_str(&format!("NVMe SMART & Storage Audit ({} ctrl / {} ns):\n", ctrls.len(), disks.len()));
+        for (ci, c) in ctrls.iter_mut().enumerate() {
+            core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 512);
+            let mut cmd = NvmeCmd::ZERO;
+            cmd.cdw0 = 0x02; // Admin Get Log Page
+            cmd.nsid = 0xFFFF_FFFF; // Controller-level SMART log
+            cmd.prp1 = c.admin_buf_phys;
+            cmd.cdw10 = (127u32 << 16) | 0x02; // NUMDL=127 (128 dwords = 512 B), LID=0x02 (SMART)
+            let smart_res = c.admin_q.submit_and_wait(cmd, 2_000);
+            out.push_str(&format!(
+                "  [nvme{}] {:02x}:{:02x}.{} '{}' fw='{}' sn='{}'\n",
+                ci, c.pci_loc.0, c.pci_loc.1, c.pci_loc.2, c.model, c.firmware, c.serial
+            ));
+            if smart_res.is_ok() {
+                let b = core::slice::from_raw_parts(c.admin_buf_phys as *const u8, 512);
+                let crit = b[0];
+                let temp_k = u16::from_le_bytes([b[1], b[2]]);
+                let temp_c = (temp_k as i32) - 273;
+                let spare = b[3];
+                let spare_th = b[4];
+                let used_pct = b[5];
+                // NVMe Data Units = 512,000 bytes per unit -> GiB = units * 512000 / 1073741824
+                let read_gib = (le_u128_lo(&b[32..48]) as u128 * 512_000) / (1024 * 1024 * 1024);
+                let write_gib = (le_u128_lo(&b[48..64]) as u128 * 512_000) / (1024 * 1024 * 1024);
+                let power_cycles = le_u128_lo(&b[112..128]);
+                let power_hrs = le_u128_lo(&b[128..144]);
+                let unsafe_sd = le_u128_lo(&b[144..160]);
+                let media_err = le_u128_lo(&b[160..176]);
+                let err_logs = le_u128_lo(&b[176..192]);
+                out.push_str(&format!(
+                    "    SMART: crit={:#x} temp={}C spare={}% (thr {}%) wear={}% | read={}GiB written={}GiB | hrs={} cyc={} unsafe={} media_err={} err_log={}\n",
+                    crit, temp_c, spare, spare_th, used_pct, read_gib, write_gib, power_hrs, power_cycles, unsafe_sd, media_err, err_logs
+                ));
+            } else {
+                out.push_str("    SMART: unavailable\n");
+            }
+        }
+        // Read GPT partition tables on each namespace
+        for (di, d) in disks.iter().enumerate() {
+            let total_gib = (d.total_sectors as u128 * d.sector_size as u128) / (1024 * 1024 * 1024);
+            out.push_str(&format!(
+                "  Disk {} (nvme{}n{}, {} GiB, {}B/sec):\n",
+                di, d.ctrl_idx, d.nsid, total_gib, d.sector_size
+            ));
+            let mut hdr = vec![0u8; d.sector_size];
+            if read_bytes(di, d.sector_size as u64, &mut hdr).is_ok() && &hdr[0..8] == b"EFI PART" {
+                let part_lba = le_u128_lo(&hdr[72..80]);
+                let num_parts = u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]).min(32) as usize;
+                let entry_sz = u32::from_le_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]).clamp(128, 512) as usize;
+                let mut entries = vec![0u8; num_parts * entry_sz];
+                if read_bytes(di, part_lba * d.sector_size as u64, &mut entries).is_ok() {
+                    for p in 0..num_parts {
+                        let e = &entries[p * entry_sz..(p + 1) * entry_sz];
+                        if e[0..16].iter().all(|&x| x == 0) {
+                            continue;
+                        }
+                        let kind = decode_gpt_type_guid(&e[0..16]);
+                        let s_lba = le_u128_lo(&e[32..40]);
+                        let e_lba = le_u128_lo(&e[40..48]);
+                        let mib = ((e_lba.saturating_sub(s_lba) + 1) as u128 * d.sector_size as u128) / (1024 * 1024);
+                        let mut name = String::new();
+                        for ch_i in 0..36 {
+                            let off = 56 + ch_i * 2;
+                            if off + 1 >= e.len() {
+                                break;
+                            }
+                            let code = u16::from_le_bytes([e[off], e[off + 1]]);
+                            if code == 0 {
+                                break;
+                            }
+                            if (0x20..=0x7E).contains(&code) {
+                                name.push(code as u8 as char);
+                            }
+                        }
+                        out.push_str(&format!(
+                            "    p{}: {:12} {:>7} MiB (LBA {}..{}) '{}'\n",
+                            p + 1,
+                            kind,
+                            mib,
+                            s_lba,
+                            e_lba,
+                            name
+                        ));
+                    }
+                }
+            } else {
+                out.push_str("    (no GPT header at LBA 1)\n");
+            }
+        }
+    }
+    out
 }

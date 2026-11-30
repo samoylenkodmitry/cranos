@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.request
 import uuid
 import zlib
 
@@ -148,6 +149,8 @@ def main() -> None:
         "-audiodev", "none,id=snd0",
         "-device", "intel-hda",
         "-device", "hda-duplex,audiodev=snd0",
+        "-netdev", "user,id=net0,hostfwd=tcp::18080-:8080",
+        "-device", "e1000,netdev=net0",
         "-vga", "std", "-display", "none", "-serial", "stdio", "-no-reboot",
     ]
 
@@ -189,10 +192,28 @@ def main() -> None:
                 break
 
         full = "\n".join(output)
+        # Live TCP/IP HTTP verification against CranOS bare-metal port 8080 server!
+        http_health = urllib.request.urlopen("http://127.0.0.1:18080/health", timeout=4).read().decode("utf-8", errors="replace")
+        http_sys = urllib.request.urlopen("http://127.0.0.1:18080/sys", timeout=4).read().decode("utf-8", errors="replace")
+        chat_req = urllib.request.Request(
+            "http://127.0.0.1:18080/v1/chat/completions",
+            data=b'{"messages":[{"role":"user","content":"Reply with one word: READY"}],"max_tokens":16}',
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        http_chat = urllib.request.urlopen(chat_req, timeout=15).read().decode("utf-8", errors="replace")
+        print(f"[http-verify] /health -> {http_health.strip()}", flush=True)
+        print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
+        assert '"os":"CranOS v0.7"' in http_health and '"ip":"10.0.2.15"' in http_health, f"unexpected /health response: {http_health}"
+        assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys, f"unexpected /sys response: {http_sys}"
+        assert '"object":"chat.completion"' in http_chat and '"choices"' in http_chat, f"unexpected /v1/chat/completions response: {http_chat}"
+
         assert "[nvme] PCI scan:" in full, "kernel bare-metal NVMe driver did not initialize"
         assert "[ring0] Fault-trapping JIT trampoline verified" in full, "Ring-0 fault trampoline self-test failed"
         assert "[hda] Ready" in full and "dma_ok=true" in full, "bare-metal Intel HDA PCIe audio driver or DMA verification failed"
+        assert "[net] Ready Intel e1000" in full and "IP=10.0.2.15" in full, "bare-metal Ethernet e1000 or DHCP failed"
         assert "[selftest] CranScript + list_files(/cranos)=" in full, "CranScript or list_files self-test failed"
+        assert "[selftest] Rescue+Net verified (SMART+GPT+ACPI+grep+ICMP)" in full, "NVMe SMART/GPT/ACPI/grep/ICMP self-test failed"
         assert "[selftest] 3D/canvas/HDA primitives verified" in full, "3D/canvas/HDA primitive self-test failed"
         assert "[ext4] Discovered 1 .gguf model(s)" in full, "kernel ext4 did not discover GGUF model"
         assert "[CRANOS_READY]" in full and "model_loaded=false" in full, "CranOS did not fast-boot into Model Chooser"

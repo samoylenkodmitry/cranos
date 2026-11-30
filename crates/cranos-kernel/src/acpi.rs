@@ -1,4 +1,111 @@
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static RSDP_PHYS: AtomicU64 = AtomicU64::new(0);
+
+pub fn register_rsdp(addr: u64) {
+    RSDP_PHYS.store(addr, Ordering::Release);
+}
+
+fn verify_checksum(addr: u64, len: usize) -> bool {
+    if addr == 0 || len < 36 || len > 4 * 1024 * 1024 {
+        return false;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+    let mut sum = 0u8;
+    for &b in slice {
+        sum = sum.wrapping_add(b);
+    }
+    sum == 0
+}
+
+/// Audits all ACPI firmware tables (XSDT/RSDT) directly from physical RAM, verifying
+/// table signatures, OEM IDs, byte lengths, and ACPI checksums.
+pub fn audit_tables_report() -> String {
+    let rsdp_addr = RSDP_PHYS.load(Ordering::Acquire);
+    if rsdp_addr == 0 {
+        return String::from("ACPI RSDP not registered");
+    }
+    let rsdp1 = unsafe { core::ptr::read_unaligned(rsdp_addr as *const RsdpV1) };
+    if &rsdp1.signature != b"RSD PTR " {
+        return format!("ACPI RSDP invalid signature @ {:#x}", rsdp_addr);
+    }
+    let oem = core::str::from_utf8(&rsdp1.oem_id).unwrap_or("?").trim();
+    let mut out = format!(
+        "ACPI RSDP rev={} oem='{}' @ {:#x}:\n",
+        rsdp1.revision, oem, rsdp_addr
+    );
+    let mut table_addrs: Vec<u64> = Vec::new();
+    let hdr_size = core::mem::size_of::<SdtHeader>();
+    if rsdp1.revision >= 2 {
+        let rsdp2 = unsafe { core::ptr::read_unaligned(rsdp_addr as *const RsdpV2) };
+        let xsdt_addr = rsdp2.xsdt_addr;
+        if xsdt_addr != 0 {
+            let hdr = unsafe { core::ptr::read_unaligned(xsdt_addr as *const SdtHeader) };
+            let hdr_len = hdr.length;
+            let csum = verify_checksum(xsdt_addr, hdr_len as usize);
+            out.push_str(&format!(
+                "  XSDT @ {:#x} len={} csum={}\n",
+                xsdt_addr,
+                hdr_len,
+                if csum { "OK" } else { "BAD" }
+            ));
+            if (hdr_len as usize) > hdr_size {
+                let count = ((hdr_len as usize - hdr_size) / 8).min(64);
+                let entries = (xsdt_addr as usize + hdr_size) as *const u64;
+                for i in 0..count {
+                    let a = unsafe { core::ptr::read_unaligned(entries.add(i)) };
+                    if a != 0 {
+                        table_addrs.push(a);
+                    }
+                }
+            }
+        }
+    }
+    if table_addrs.is_empty() && rsdp1.rsdt_addr != 0 {
+        let rsdt = rsdp1.rsdt_addr as u64;
+        let hdr = unsafe { core::ptr::read_unaligned(rsdt as *const SdtHeader) };
+        if (hdr.length as usize) > hdr_size {
+            let count = ((hdr.length as usize - hdr_size) / 4).min(64);
+            let entries = (rsdt as usize + hdr_size) as *const u32;
+            for i in 0..count {
+                let a = unsafe { core::ptr::read_unaligned(entries.add(i)) } as u64;
+                if a != 0 {
+                    table_addrs.push(a);
+                }
+            }
+        }
+    }
+    let mut bad_csum = 0usize;
+    for addr in table_addrs.iter().take(32) {
+        let h = unsafe { core::ptr::read_unaligned(*addr as *const SdtHeader) };
+        let sig = core::str::from_utf8(&h.signature).unwrap_or("????");
+        let t_oem = core::str::from_utf8(&h.oem_id).unwrap_or("").trim();
+        let tid = core::str::from_utf8(&h.oem_table_id).unwrap_or("").trim();
+        let ok = verify_checksum(*addr, h.length as usize);
+        if !ok {
+            bad_csum += 1;
+        }
+        out.push_str(&format!(
+            "  {} rev={} len={:<6} @ {:#x} oem='{}/{}' csum={}\n",
+            sig,
+            h.revision,
+            { h.length },
+            addr,
+            t_oem,
+            tid,
+            if ok { "OK" } else { "BAD" }
+        ));
+    }
+    out.push_str(&format!(
+        "  Summary: {} tables audited, {} checksum errors\n",
+        table_addrs.len(),
+        bad_csum
+    ));
+    out
+}
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]

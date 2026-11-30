@@ -864,3 +864,100 @@ pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<St
     }
     Ok(results)
 }
+
+/// Recursive case-insensitive full-text grep across UTF-8 config/log files on ext4 SSDs
+/// (designed for offline rescue inspection of `/etc`, `/var/log`, `/boot`, or user projects).
+pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'static str> {
+    let (vol, rel) = resolve_vol_and_path(dir)?;
+    let start_ino = vol.resolve_path(&rel)?;
+    let pat = pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return Err("empty grep pattern");
+    }
+    let limit = max_hits.clamp(1, 40);
+    let mut out = String::new();
+    let mut hits = 0usize;
+    let mut files_scanned = 0usize;
+    let mut dirs_visited = 0usize;
+    let mut stack: Vec<(String, u32, usize)> = vec![(rel, start_ino, 0)];
+
+    while let Some((cur_path, ino, depth)) = stack.pop() {
+        if hits >= limit || dirs_visited >= 64 || files_scanned >= 256 {
+            break;
+        }
+        dirs_visited += 1;
+        let Ok(entries) = vol.list_dir_inode(ino) else {
+            continue;
+        };
+        for e in entries {
+            if hits >= limit || files_scanned >= 256 {
+                break;
+            }
+            if e.name.starts_with('.') || e.name == "target" || e.name == "node_modules" {
+                continue;
+            }
+            let full = if cur_path == "/" {
+                format!("/{}", e.name)
+            } else {
+                format!("{}/{}", cur_path, e.name)
+            };
+            if e.is_dir {
+                if depth < 3 {
+                    stack.push((full, e.inode, depth + 1));
+                }
+                continue;
+            }
+            if e.size == 0 || e.size > 512 * 1024 {
+                continue;
+            }
+            let Ok(inode) = vol.read_inode(e.inode) else {
+                continue;
+            };
+            if !inode.is_regular() {
+                continue;
+            }
+            files_scanned += 1;
+            let cap = (inode.size as usize).min(128 * 1024);
+            let Ok(data) = vol.read_inode_prefix(&inode, cap) else {
+                continue;
+            };
+            if data.iter().take(512).any(|&b| b == 0) {
+                continue; // skip binary files
+            }
+            let Ok(text) = core::str::from_utf8(&data) else {
+                continue;
+            };
+            for (li, line) in text.lines().enumerate() {
+                if line.to_ascii_lowercase().contains(&pat) {
+                    let trimmed = line.trim();
+                    let snippet = if trimmed.len() > 140 {
+                        let mut cut = 140;
+                        while cut > 0 && !trimmed.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        &trimmed[..cut]
+                    } else {
+                        trimmed
+                    };
+                    out.push_str(&format!("{}:{}: {}\n", full, li + 1, snippet));
+                    hits += 1;
+                    if hits >= limit || out.len() >= 2600 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if hits == 0 {
+        Ok(format!(
+            "0 matches for '{}' under {} (scanned {} files)",
+            pattern, dir, files_scanned
+        ))
+    } else {
+        out.push_str(&format!(
+            "({} match(es) across {} scanned files)",
+            hits, files_scanned
+        ));
+        Ok(out)
+    }
+}

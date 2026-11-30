@@ -39,6 +39,7 @@ pub struct SystemSummary {
     pub input_summary: String,
     pub storage_summary: String,
     pub audio_summary: String,
+    pub net_summary: String,
     pub model_name: String,
     pub model_detail: String,
     pub has_model: bool,
@@ -535,7 +536,7 @@ pub fn CranosApp(handle: UiHandle) {
                                         txt(text_muted, 13.0),
                                     );
                                     Text(
-                                        format!("Audio: {}", sys_c.audio_summary),
+                                        format!("Network: {}  |  Audio: {}", sys_c.net_summary, sys_c.audio_summary),
                                         Modifier::empty(),
                                         txt(accent_green, 13.0),
                                     );
@@ -824,13 +825,13 @@ pub fn CranosApp(handle: UiHandle) {
                                         txt(accent_cyan, 14.0),
                                     );
                                     Text(
-                                        format!("Audio: {}", sys_c.audio_summary),
+                                        format!("Network: {}  |  Audio: {}", sys_c.net_summary, sys_c.audio_summary),
                                         Modifier::empty(),
-                                        txt(text_muted, 13.0),
+                                        txt(accent_cyan, 13.0),
                                     );
                                     if sys_c.has_tools {
                                         Text(
-                                            "Ring-0 tools: audio_play (Intel HDA synth), run_script (60fps CranScript + GPU MMIO + audio), exec_x86 (fault-trapped JIT), gpu_info (Turing Falcons/FW), os_tune, register_tool, write_file, list_files, read_file, pci_list, sys_info, calc, get_time",
+                                            "Rescue & Net Ring-0 tools: nvme_smart (SMART+GPT), hw_diag (ACPI+memtest), grep_files (ext4 logs/etc), net_diag (DHCP/ping/ARP/port_scan/sniff/HTTP), gpu_info (Turing BAR0/FW), exec_x86 (JIT), run_script, os_tune",
                                             Modifier::empty(),
                                             txt(accent_green, 13.0),
                                         );
@@ -857,16 +858,16 @@ pub fn CranosApp(handle: UiHandle) {
                                 let has_tools_btn = sys_body.has_tools;
                                 move || {
                                     let p1 = String::from(
-                                        "Use gpu_info, sys_info, and list_files on /cranos to inspect my bare-metal GPU registers, firmware, temperatures, and models.",
+                                        "Run nvme_smart and gpu_info to audit all SSD SMART wear/errors, GPT partition tables, and GPU silicon status. Summarize any warnings.",
                                     );
                                     let p2 = String::from(
-                                        "Write a CranScript interactive 8-key piano with mouse clicks, keys A-K, live waveform, and Intel HDA audio (ESC to exit). Save it to /ram/piano.cs and run it.",
+                                        "Run net_diag with action=info and action=arp_scan to inspect my bare-metal Ethernet link, DHCP IP, and live LAN hosts.",
                                     );
                                     let p3 = String::from(
-                                        "Write a CranScript 3D first-person raycaster maze using fb_raycast, WASD + mouse look, and a minimap (ESC to exit). Save it to /ram/maze.cs and run it.",
+                                        "Run hw_diag with memtest_mb=16 and sys_info to audit ACPI table checksums, RAM integrity, DDR bandwidth, and thermals.",
                                     );
                                     let p4 = String::from(
-                                        "Compose a synthwave chord and drum progression (using K/S/H drums and + chords) and play it on my speakers with audio_play.",
+                                        "Use grep_files on /etc with pattern UUID and read /etc/fstab to inspect the host Linux boot mount configuration.",
                                     );
                                     let s1c = Rc::clone(&s1);
                                     let s2c = Rc::clone(&s2);
@@ -875,9 +876,19 @@ pub fn CranosApp(handle: UiHandle) {
                                     let s5c = Rc::clone(&s5);
                                     if has_tools_btn {
                                         ActionBtn(
-                                            String::from("AI: Build HDA Piano"),
-                                            Color::from_rgb_u8(48, 32, 74),
-                                            accent_amber,
+                                            String::from("Audit SSD SMART & GPT"),
+                                            Color::from_rgb_u8(16, 54, 44),
+                                            accent_green,
+                                            move || {
+                                                s1c.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SendToolPrompt(p1.clone()));
+                                            },
+                                        );
+                                        ActionBtn(
+                                            String::from("Scan LAN & Ethernet"),
+                                            Color::from_rgb_u8(14, 62, 74),
+                                            accent_cyan,
                                             move || {
                                                 s2c.borrow_mut()
                                                     .actions
@@ -885,9 +896,9 @@ pub fn CranosApp(handle: UiHandle) {
                                             },
                                         );
                                         ActionBtn(
-                                            String::from("AI: Build 3D Maze"),
-                                            Color::from_rgb_u8(14, 62, 74),
-                                            accent_cyan,
+                                            String::from("Audit ACPI & Memtest"),
+                                            Color::from_rgb_u8(48, 32, 74),
+                                            accent_amber,
                                             move || {
                                                 s3c.borrow_mut()
                                                     .actions
@@ -895,23 +906,13 @@ pub fn CranosApp(handle: UiHandle) {
                                             },
                                         );
                                         ActionBtn(
-                                            String::from("AI: Compose Beat"),
+                                            String::from("Inspect Linux /etc/fstab"),
                                             Color::from_rgb_u8(68, 24, 46),
                                             accent_rose,
                                             move || {
                                                 s5c.borrow_mut()
                                                     .actions
                                                     .push(UiAction::SendToolPrompt(p4.clone()));
-                                            },
-                                        );
-                                        ActionBtn(
-                                            String::from("AI: Probe GPU & SSD"),
-                                            Color::from_rgb_u8(16, 54, 44),
-                                            accent_green,
-                                            move || {
-                                                s1c.borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::SendToolPrompt(p1.clone()));
                                             },
                                         );
                                     } else {

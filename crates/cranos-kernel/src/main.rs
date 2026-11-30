@@ -421,7 +421,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n==========================================");
-    kprintln!("  CranOS v0.5 — Bare-Metal Ring-0 AI OS");
+    kprintln!("  CranOS v0.6 — Bare-Metal Ring-0 AI OS");
     kprintln!("==========================================");
 
     gdt::init();
@@ -518,7 +518,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         )
         .map(|r| r.return_val == "30")
         .unwrap_or(false);
-        if list_ok > 0 && script_ok && demo_count == 3 {
+        if list_ok > 0 && script_ok && demo_count == 5 {
             kprintln!(
                 "[selftest] CranScript + {} demos + list_files(/cranos)={} verified (hda={})",
                 demo_count,
@@ -638,16 +638,18 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             cranscript::DEMO_SCOPE_PATH,
             cranscript::DEMO_PONG_PATH,
             cranscript::DEMO_SYNTH_PATH,
+            cranscript::DEMO_MAZE3D_PATH,
+            cranscript::DEMO_BEATS_PATH,
         ] {
             if let Some(src) = cranscript::ram_read(p) {
                 match cranscript::run_script(&src, Some("selftest")) {
                     Ok(r) if r.drew_canvas && r.interactive_canvas => ran_ok += 1,
                     Ok(r) => kprintln!("[selftest] demo {} unexpected flags: drew={} inter={}", p, r.drew_canvas, r.interactive_canvas),
-                    Err(e) => kprintln!("[selftest] demo {} runtime error: {}", p, e),
+                    Err(e) => kprintln!("[selftest] demo {} runtime error: {}", p, e.message),
                 }
             }
         }
-        kprintln!("[selftest] Interactive demos runtime verified ({}/3 frames)", ran_ok);
+        kprintln!("[selftest] Interactive demos runtime verified ({}/5 frames)", ran_ok);
     }
 
     render_cranpose_frame(&mut ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
@@ -880,7 +882,13 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                                     hold_static_canvas = !r.interactive_canvas;
                                 }
                             }
-                            Err(e) => kprintln!("[demo] {} error: {}", path, e),
+                            Err(e) => {
+                                kprintln!("[demo] {} error: {}", path, e.message);
+                                if e.drew_canvas {
+                                    need_full_repaint = true;
+                                    hold_static_canvas = false;
+                                }
+                            }
                         }
                     }
                 }

@@ -531,7 +531,7 @@ pub fn CranosApp(handle: UiHandle) {
                                         txt(text_muted, 13.0),
                                     );
                                     Text(
-                                        format!("Audio: {}  |  Demos: F9 Live Scope, Ring-0 Pong, HDA Synth", sys_c.audio_summary),
+                                        format!("Audio: {}  |  Live Apps: Scope (F9), 3D Maze, Beat Studio, Poly Synth, Pong", sys_c.audio_summary),
                                         Modifier::empty(),
                                         txt(accent_green, 13.0),
                                     );
@@ -542,19 +542,53 @@ pub fn CranosApp(handle: UiHandle) {
                         Row(
                             Modifier::empty().fill_max_width(),
                             RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(10.0)),
+                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
                             {
                                 let d1 = Rc::clone(&shared_body);
                                 let d2 = Rc::clone(&shared_body);
                                 let d3 = Rc::clone(&shared_body);
+                                let d4 = Rc::clone(&shared_body);
+                                let d5 = Rc::clone(&shared_body);
                                 move || {
                                     let d1c = Rc::clone(&d1);
                                     let d2c = Rc::clone(&d2);
                                     let d3c = Rc::clone(&d3);
+                                    let d4c = Rc::clone(&d4);
+                                    let d5c = Rc::clone(&d5);
                                     ActionBtn(
-                                        String::from("Live Hardware Scope (F9)"),
-                                        Color::from_rgb_u8(14, 54, 72),
+                                        String::from("3D Maze (Raycaster)"),
+                                        Color::from_rgb_u8(14, 62, 74),
                                         accent_cyan,
+                                        move || {
+                                            d4c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_MAZE3D_PATH,
+                                            ));
+                                        },
+                                    );
+                                    ActionBtn(
+                                        String::from("Beat Studio (Drums)"),
+                                        Color::from_rgb_u8(68, 24, 46),
+                                        accent_rose,
+                                        move || {
+                                            d5c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_BEATS_PATH,
+                                            ));
+                                        },
+                                    );
+                                    ActionBtn(
+                                        String::from("Poly Synth Piano"),
+                                        Color::from_rgb_u8(48, 32, 74),
+                                        accent_amber,
+                                        move || {
+                                            d3c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_SYNTH_PATH,
+                                            ));
+                                        },
+                                    );
+                                    ActionBtn(
+                                        String::from("Live Scope (F9)"),
+                                        Color::from_rgb_u8(18, 44, 66),
+                                        text_primary,
                                         move || {
                                             d1c.borrow_mut().actions.push(UiAction::RunDemo(
                                                 crate::cranscript::DEMO_SCOPE_PATH,
@@ -562,22 +596,12 @@ pub fn CranosApp(handle: UiHandle) {
                                         },
                                     );
                                     ActionBtn(
-                                        String::from("Play Ring-0 Pong (60fps)"),
+                                        String::from("Ring-0 Pong"),
                                         Color::from_rgb_u8(16, 54, 44),
                                         accent_green,
                                         move || {
                                             d2c.borrow_mut().actions.push(UiAction::RunDemo(
                                                 crate::cranscript::DEMO_PONG_PATH,
-                                            ));
-                                        },
-                                    );
-                                    ActionBtn(
-                                        String::from("HDA Audio Synth (Piano)"),
-                                        Color::from_rgb_u8(48, 32, 74),
-                                        accent_amber,
-                                        move || {
-                                            d3c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_SYNTH_PATH,
                                             ));
                                         },
                                     );
@@ -967,40 +991,44 @@ pub fn CranosApp(handle: UiHandle) {
                         Row(
                             Modifier::empty().fill_max_width(),
                             RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(10.0)),
+                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
                             {
                                 let d1 = Rc::clone(&shared_body);
                                 let d2 = Rc::clone(&shared_body);
                                 let d3 = Rc::clone(&shared_body);
                                 let d4 = Rc::clone(&shared_body);
+                                let d5 = Rc::clone(&shared_body);
+                                let d6 = Rc::clone(&shared_body);
                                 let has_tools_btn2 = sys_body.has_tools;
                                 move || {
                                     let d1c = Rc::clone(&d1);
                                     let d2c = Rc::clone(&d2);
                                     let d3c = Rc::clone(&d3);
                                     let d4c = Rc::clone(&d4);
+                                    let d5c = Rc::clone(&d5);
+                                    let d6c = Rc::clone(&d6);
                                     ActionBtn(
-                                        String::from("Live Scope (F9)"),
-                                        Color::from_rgb_u8(14, 54, 72),
+                                        String::from("3D Maze"),
+                                        Color::from_rgb_u8(14, 62, 74),
                                         accent_cyan,
                                         move || {
-                                            d1c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_SCOPE_PATH,
+                                            d5c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_MAZE3D_PATH,
                                             ));
                                         },
                                     );
                                     ActionBtn(
-                                        String::from("Ring-0 Pong"),
-                                        Color::from_rgb_u8(16, 54, 44),
-                                        accent_green,
+                                        String::from("Beat Studio"),
+                                        Color::from_rgb_u8(68, 24, 46),
+                                        accent_rose,
                                         move || {
-                                            d2c.borrow_mut().actions.push(UiAction::RunDemo(
-                                                crate::cranscript::DEMO_PONG_PATH,
+                                            d6c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_BEATS_PATH,
                                             ));
                                         },
                                     );
                                     ActionBtn(
-                                        String::from("HDA Synth Piano"),
+                                        String::from("Poly Piano"),
                                         Color::from_rgb_u8(48, 32, 74),
                                         accent_amber,
                                         move || {
@@ -1009,14 +1037,34 @@ pub fn CranosApp(handle: UiHandle) {
                                             ));
                                         },
                                     );
+                                    ActionBtn(
+                                        String::from("Scope (F9)"),
+                                        Color::from_rgb_u8(18, 44, 66),
+                                        text_primary,
+                                        move || {
+                                            d1c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_SCOPE_PATH,
+                                            ));
+                                        },
+                                    );
+                                    ActionBtn(
+                                        String::from("Pong"),
+                                        Color::from_rgb_u8(16, 54, 44),
+                                        accent_green,
+                                        move || {
+                                            d2c.borrow_mut().actions.push(UiAction::RunDemo(
+                                                crate::cranscript::DEMO_PONG_PATH,
+                                            ));
+                                        },
+                                    );
                                     if has_tools_btn2 {
                                         let p_music = String::from(
-                                            "Compose a cheerful 12-note chiptune melody and play it right now on my bare-metal speakers using audio_play.",
+                                            "Compose a synthwave chord and drum progression (using K/S/H drums and + chords) and play it on my speakers with audio_play.",
                                         );
                                         ActionBtn(
-                                            String::from("Compose & Play Music (LLM)"),
+                                            String::from("AI Synthwave Beat"),
                                             Color::from_rgb_u8(54, 34, 62),
-                                            accent_rose,
+                                            accent_amber,
                                             move || {
                                                 d4c.borrow_mut()
                                                     .actions

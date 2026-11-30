@@ -667,20 +667,20 @@ pub fn tick(busy: bool) -> bool {
     //   tier 3 (>= 97 C): P2 (2.2 GHz) + CPB boost OFF
     let eff_cpu = cpu_t.saturating_add(shift_down);
     let mut tier = THERMAL_TIER.load(Ordering::Relaxed);
-    if eff_cpu >= 97 {
+    if eff_cpu >= 98 {
         tier = 3;
-    } else if eff_cpu >= 95 {
+    } else if eff_cpu >= 96 {
         tier = tier.max(2);
-    } else if eff_cpu >= 84 {
+    } else if eff_cpu >= 86 {
         tier = tier.max(1);
     }
-    if tier == 3 && eff_cpu <= 94 {
+    if tier == 3 && eff_cpu <= 95 {
         tier = 2;
     }
-    if tier == 2 && eff_cpu <= 92 {
+    if tier == 2 && eff_cpu <= 93 {
         tier = 1;
     }
-    if tier == 1 && eff_cpu <= 80 {
+    if tier == 1 && eff_cpu <= 82 {
         tier = 0;
     }
     THERMAL_TIER.store(tier, Ordering::Relaxed);

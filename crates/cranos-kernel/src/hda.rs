@@ -861,46 +861,150 @@ fn synth_sample(wave: WaveKind, phase: f64, rng: &mut u32) -> f64 {
     }
 }
 
-fn render_notes_into_pcm(pcm_phys: u64, notes: &[(f64, u32, WaveKind)], volume: f64) -> (usize, u64) {
+#[derive(Clone, Copy)]
+enum SynthVoice {
+    Tone(f64, WaveKind),
+    Kick,
+    Snare,
+    HiHat,
+    Clap,
+    Tom,
+}
+
+#[derive(Clone, Copy)]
+struct StepEvent {
+    voices: [Option<SynthVoice>; 6],
+    count: usize,
+    ms: u32,
+}
+
+impl StepEvent {
+    fn empty(ms: u32) -> Self {
+        Self {
+            voices: [None; 6],
+            count: 0,
+            ms,
+        }
+    }
+
+    fn push(&mut self, v: SynthVoice) {
+        if self.count < self.voices.len() {
+            self.voices[self.count] = Some(v);
+            self.count += 1;
+        }
+    }
+}
+
+fn render_events_into_pcm(pcm_phys: u64, events: &[StepEvent], volume: f64) -> (usize, u64) {
     let max_frames = (PCM_BUF_BYTES / 4).saturating_sub(512);
     let dst = pcm_phys as *mut i16;
     let mut frame_idx = 0usize;
     let mut total_ms = 0u64;
     let mut rng = 0x1234_5678u32;
-    let amp = (volume.clamp(0.05, 0.9) * 18000.0) as f64;
+    let master_amp = volume.clamp(0.05, 0.9) * 19500.0;
 
-    for &(freq, ms, wave) in notes {
-        let dur_ms = ms.clamp(10, 2400);
+    for ev in events {
+        let dur_ms = ev.ms.clamp(12, 2400);
         let n_frames = ((SAMPLE_RATE * dur_ms as usize) / 1000).min(max_frames.saturating_sub(frame_idx));
         if n_frames == 0 {
             break;
         }
         total_ms += dur_ms as u64;
-        let fade = (SAMPLE_RATE * 5 / 1000).min(n_frames / 3).max(1);
-        let phase_inc = if freq > 20.0 {
-            freq / (SAMPLE_RATE as f64)
+        let fade_in = (SAMPLE_RATE * 4 / 1000).min(n_frames / 4).max(1);
+        let fade_out = (SAMPLE_RATE * 8 / 1000).min(n_frames / 3).max(1);
+        let inv_sr = 1.0 / (SAMPLE_RATE as f64);
+        let mix_gain = if ev.count <= 1 {
+            1.0
         } else {
-            0.0
+            1.0 / libm::sqrt(ev.count as f64)
         };
-        let mut phase = 0.0f64;
+
+        let mut phases = [0.0f64; 6];
+        let mut prev_noise = [0.0f64; 6];
+
         for i in 0..n_frames {
-            let s = if freq <= 20.0 {
-                0i16
-            } else {
-                let env = if i < fade {
-                    (i as f64) / (fade as f64)
-                } else if i + fade > n_frames {
-                    ((n_frames - i) as f64) / (fade as f64)
-                } else {
-                    1.0
+            let t = (i as f64) * inv_sr;
+            let mut sum = 0.0f64;
+            for v_idx in 0..ev.count {
+                let Some(voice) = ev.voices[v_idx] else {
+                    continue;
                 };
-                let v = synth_sample(wave, phase, &mut rng) * env * amp;
-                phase += phase_inc;
-                if phase >= 1.0 {
-                    phase -= 1.0;
+                match voice {
+                    SynthVoice::Tone(freq, wave) => {
+                        if freq > 20.0 {
+                            let env = if i < fade_in {
+                                (i as f64) / (fade_in as f64)
+                            } else if i + fade_out > n_frames {
+                                ((n_frames - i) as f64) / (fade_out as f64)
+                            } else {
+                                1.0
+                            };
+                            sum += synth_sample(wave, phases[v_idx], &mut rng) * env;
+                            phases[v_idx] += freq * inv_sr;
+                            if phases[v_idx] >= 1.0 {
+                                phases[v_idx] -= 1.0;
+                            }
+                        }
+                    }
+                    SynthVoice::Kick => {
+                        let f = 42.0 + 135.0 * libm::exp(-t * 28.0);
+                        let env = libm::exp(-t * 11.5);
+                        sum += libm::sin(phases[v_idx] * core::f64::consts::TAU) * env * 1.25;
+                        phases[v_idx] += f * inv_sr;
+                        if phases[v_idx] >= 1.0 {
+                            phases[v_idx] -= 1.0;
+                        }
+                    }
+                    SynthVoice::Snare => {
+                        let body = libm::sin(phases[v_idx] * core::f64::consts::TAU) * libm::exp(-t * 22.0);
+                        phases[v_idx] += 195.0 * inv_sr;
+                        if phases[v_idx] >= 1.0 {
+                            phases[v_idx] -= 1.0;
+                        }
+                        let n = synth_sample(WaveKind::Noise, 0.0, &mut rng);
+                        let hp = n - prev_noise[v_idx] * 0.65;
+                        prev_noise[v_idx] = n;
+                        sum += body * 0.55 + hp * 0.85 * libm::exp(-t * 17.0);
+                    }
+                    SynthVoice::HiHat => {
+                        let n = synth_sample(WaveKind::Noise, 0.0, &mut rng);
+                        let hp = n - prev_noise[v_idx];
+                        prev_noise[v_idx] = n;
+                        sum += hp * 0.55 * libm::exp(-t * 62.0);
+                    }
+                    SynthVoice::Clap => {
+                        let n = synth_sample(WaveKind::Noise, 0.0, &mut rng);
+                        let hp = n - prev_noise[v_idx] * 0.5;
+                        prev_noise[v_idx] = n;
+                        let burst = if t < 0.026 {
+                            let b = (t * 115.0) - libm::floor(t * 115.0);
+                            if b < 0.55 { 1.0 } else { 0.2 }
+                        } else {
+                            libm::exp(-(t - 0.026) * 24.0)
+                        };
+                        sum += hp * 0.85 * burst;
+                    }
+                    SynthVoice::Tom => {
+                        let f = 68.0 + 66.0 * libm::exp(-t * 16.0);
+                        let env = libm::exp(-t * 10.5);
+                        sum += libm::sin(phases[v_idx] * core::f64::consts::TAU) * env;
+                        phases[v_idx] += f * inv_sr;
+                        if phases[v_idx] >= 1.0 {
+                            phases[v_idx] -= 1.0;
+                        }
+                    }
                 }
-                (v as i32).clamp(-30000, 30000) as i16
+            }
+            // Gentle soft saturation keeps chords + drums punchy without clipping
+            let scaled = sum * mix_gain;
+            let shaped = if scaled > 1.0 {
+                1.0 - 0.15 / scaled
+            } else if scaled < -1.0 {
+                -1.0 - 0.15 / scaled
+            } else {
+                scaled
             };
+            let s = ((shaped * master_amp) as i32).clamp(-30000, 30000) as i16;
             unsafe {
                 dst.add((frame_idx + i) * 2).write_volatile(s);
                 dst.add((frame_idx + i) * 2 + 1).write_volatile(s);
@@ -919,7 +1023,6 @@ fn render_notes_into_pcm(pcm_phys: u64, notes: &[(f64, u32, WaveKind)], volume: 
     }
     frame_idx += tail;
     let bytes = ((frame_idx * 4 + 255) & !255).clamp(256, PCM_BUF_BYTES);
-    // Zero any alignment padding
     if bytes > frame_idx * 4 {
         unsafe {
             core::ptr::write_bytes((pcm_phys as *mut u8).add(frame_idx * 4), 0, bytes - frame_idx * 4);
@@ -928,54 +1031,110 @@ fn render_notes_into_pcm(pcm_phys: u64, notes: &[(f64, u32, WaveKind)], volume: 
     (bytes, total_ms)
 }
 
-/// Fires a non-blocking hardware DMA sound effect (returns immediately while HDA plays).
+fn parse_voice(token: &str, wave: WaveKind) -> Option<SynthVoice> {
+    let t = token.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("R") || t.eq_ignore_ascii_case("REST") || t == "-" {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("K") || t.eq_ignore_ascii_case("KICK") || t.eq_ignore_ascii_case("BD") {
+        return Some(SynthVoice::Kick);
+    }
+    if t.eq_ignore_ascii_case("S") || t.eq_ignore_ascii_case("SNARE") || t.eq_ignore_ascii_case("SD") {
+        return Some(SynthVoice::Snare);
+    }
+    if t.eq_ignore_ascii_case("H") || t.eq_ignore_ascii_case("HIHAT") || t.eq_ignore_ascii_case("HH") || t.eq_ignore_ascii_case("HAT") {
+        return Some(SynthVoice::HiHat);
+    }
+    if t.eq_ignore_ascii_case("P") || t.eq_ignore_ascii_case("CLAP") || t.eq_ignore_ascii_case("CP") {
+        return Some(SynthVoice::Clap);
+    }
+    if t.eq_ignore_ascii_case("T") || t.eq_ignore_ascii_case("TOM") {
+        return Some(SynthVoice::Tom);
+    }
+    note_name_to_hz(t).filter(|&hz| hz > 20.0).map(|hz| SynthVoice::Tone(hz, wave))
+}
+
+fn parse_step_event(pitch_spec: &str, ms: u32, wave: WaveKind) -> StepEvent {
+    let mut ev = StepEvent::empty(ms.clamp(15, 2200));
+    for part in pitch_spec.split('+') {
+        if let Some(v) = parse_voice(part, wave) {
+            ev.push(v);
+        }
+    }
+    ev
+}
+
+/// Fires a non-blocking hardware DMA sound effect (single tone).
 pub fn play_sfx_async(freq_hz: f64, ms: u32, wave: WaveKind) -> bool {
     if !is_ready() {
         return false;
     }
-    let dur = ms.clamp(15, 2200);
+    let mut ev = StepEvent::empty(ms.clamp(15, 2200));
+    if freq_hz > 20.0 {
+        ev.push(SynthVoice::Tone(freq_hz, wave));
+    }
+    play_event_async(ev)
+}
+
+/// Fires a non-blocking polyphonic chord + drum hit (e.g. `"K+H+C3+E3+G3"`).
+pub fn play_chord_async(spec: &str, ms: u32, wave: WaveKind) -> bool {
+    if !is_ready() {
+        return false;
+    }
+    let ev = parse_step_event(spec, ms, wave);
+    if ev.count == 0 {
+        return false;
+    }
+    play_event_async(ev)
+}
+
+/// Fires a non-blocking synthesized drum hit (`kick`, `snare`, `hihat`, `clap`, `tom`).
+pub fn play_drum_async(kind: &str) -> bool {
+    play_chord_async(kind, 180, WaveKind::Sine)
+}
+
+fn play_event_async(ev: StepEvent) -> bool {
     unsafe {
         let Some(c) = (*(&raw const HDA_STATE)).as_ref() else {
             return false;
         };
         c.stop_stream();
-        let (bytes, actual_ms) = render_notes_into_pcm(c.pcm_phys, &[(freq_hz, dur, wave)], 0.65);
+        let (bytes, actual_ms) = render_events_into_pcm(c.pcm_phys, &[ev], 0.70);
         c.reset_and_start_stream(bytes);
         ASYNC_STOP_NS.store(cpu::now_nanos() + (actual_ms + 15) * 1_000_000, Ordering::Release);
     }
     true
 }
 
-fn play_notes_blocking(notes: &[(f64, u32, WaveKind)]) -> Result<(usize, u64), &'static str> {
+fn play_events_blocking(events: &[StepEvent]) -> Result<(usize, u64), &'static str> {
     if !is_ready() {
         return Err("no Intel HDA audio device ready");
     }
-    if notes.is_empty() {
+    if events.is_empty() {
         return Ok((0, 0));
     }
     ASYNC_STOP_NS.store(0, Ordering::Release);
-    let mut played_notes = 0usize;
+    let mut played_steps = 0usize;
     let mut played_ms = 0u64;
     let mut idx = 0usize;
 
-    while idx < notes.len() {
-        // Pack up to 2.2 seconds per DMA burst so arbitrarily long melodies play seamlessly
+    while idx < events.len() {
         let mut chunk_ms = 0u32;
         let start = idx;
-        while idx < notes.len() {
-            let d = notes[idx].1.clamp(10, 2200);
+        while idx < events.len() {
+            let d = events[idx].ms.clamp(15, 2200);
             if idx > start && chunk_ms + d > 2200 {
                 break;
             }
             chunk_ms += d;
             idx += 1;
         }
-        let slice = &notes[start..idx];
+        let slice = &events[start..idx];
         unsafe {
             let Some(c) = (*(&raw const HDA_STATE)).as_ref() else {
                 return Err("HDA controller missing");
             };
-            let (bytes, dur_ms) = render_notes_into_pcm(c.pcm_phys, slice, 0.72);
+            let (bytes, dur_ms) = render_events_into_pcm(c.pcm_phys, slice, 0.74);
             c.reset_and_start_stream(bytes);
             let deadline = cpu::now_nanos() + (dur_ms + 18) * 1_000_000;
             let mut aborted = false;
@@ -995,18 +1154,22 @@ fn play_notes_blocking(notes: &[(f64, u32, WaveKind)]) -> Result<(usize, u64), &
                 cpu::busy_wait_us(2_000);
             }
             c.stop_stream();
-            played_notes += slice.len();
+            played_steps += slice.len();
             played_ms += dur_ms;
             if aborted {
                 break;
             }
         }
     }
-    Ok((played_notes, played_ms))
+    Ok((played_steps, played_ms))
 }
 
 pub fn play_tone_blocking(freq_hz: f64, ms: u32, wave: WaveKind) -> Result<u64, &'static str> {
-    let (_, dur) = play_notes_blocking(&[(freq_hz, ms.clamp(15, 4000), wave)])?;
+    let mut ev = StepEvent::empty(ms.clamp(15, 2200));
+    if freq_hz > 20.0 {
+        ev.push(SynthVoice::Tone(freq_hz, wave));
+    }
+    let (_, dur) = play_events_blocking(&[ev])?;
     Ok(dur)
 }
 
@@ -1018,7 +1181,6 @@ fn note_name_to_hz(token: &str) -> Option<f64> {
     if t.eq_ignore_ascii_case("R") || t.eq_ignore_ascii_case("REST") || t == "-" {
         return Some(0.0);
     }
-    // Raw frequency in Hz (e.g. "440" or "523.25")
     if t.as_bytes()[0].is_ascii_digit() {
         return t.parse::<f64>().ok().map(|f| f.clamp(0.0, 12000.0));
     }
@@ -1051,8 +1213,9 @@ fn note_name_to_hz(token: &str) -> Option<f64> {
     Some(440.0 * libm::pow(2.0, ((midi - 69) as f64) / 12.0))
 }
 
-/// Parses and plays a note/frequency melody such as `"C4:150 E4:150 G4:150 C5:320"`
-/// or `"square: A4:120 C5:120 E5:240 R:60 A5:300"`.
+/// Parses and plays polyphonic chords, drums, and melodies such as:
+/// `"C4+E4+G4:220 F4+A4+C5:220 G4+B4+D5:220 C5+E5+G5:400"`
+/// or `"saw: K+C3:140 H+G3:140 S+C4+E4:140 H+G3:140"`.
 pub fn play_melody(spec: &str, default_wave: WaveKind) -> Result<(usize, u64), &'static str> {
     let mut wave = default_wave;
     let mut body = spec.trim();
@@ -1070,7 +1233,7 @@ pub fn play_melody(spec: &str, default_wave: WaveKind) -> Result<(usize, u64), &
         }
     }
 
-    let mut notes: Vec<(f64, u32, WaveKind)> = Vec::new();
+    let mut events: Vec<StepEvent> = Vec::new();
     for raw_tok in body.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
         let tok = raw_tok.trim();
         if tok.is_empty() {
@@ -1081,15 +1244,19 @@ pub fn play_melody(spec: &str, default_wave: WaveKind) -> Result<(usize, u64), &
         } else {
             (tok, 180)
         };
-        if let Some(hz) = note_name_to_hz(pitch_s) {
-            notes.push((hz, dur_ms.clamp(20, 2000), wave));
-            if notes.len() >= 96 {
+        let is_rest = pitch_s.eq_ignore_ascii_case("R")
+            || pitch_s.eq_ignore_ascii_case("REST")
+            || pitch_s == "-";
+        let ev = parse_step_event(pitch_s, dur_ms, wave);
+        if ev.count > 0 || is_rest {
+            events.push(ev);
+            if events.len() >= 128 {
                 break;
             }
         }
     }
-    if notes.is_empty() {
-        return Err("melody contained no valid notes (example: 'C4:150 E4:150 G4:150 C5:300')");
+    if events.is_empty() {
+        return Err("melody contained no valid notes/chords/drums (example: 'K+C3:150 H+E4:150 S+G4+C5:250')");
     }
-    play_notes_blocking(&notes)
+    play_events_blocking(&events)
 }

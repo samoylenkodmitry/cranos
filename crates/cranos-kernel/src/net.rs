@@ -29,9 +29,14 @@ use crate::power;
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
 
-const RING_SIZE: usize = 32;
+const RING_SIZE: usize = 64;
 const BUF_SIZE: usize = 2048;
 const API_PORT: u16 = 8080;
+const VNC_PORT: u16 = 5900;
+const TCP_MSS: usize = 1360;
+const TCP_MAX_INFLIGHT: usize = 16 * TCP_MSS;
+const TCP_RTO_NS: u64 = 180_000_000;
+const MAX_TCP_CONNS: usize = 6;
 
 const ETH_TYPE_IPV4: u16 = 0x0800;
 const ETH_TYPE_ARP: u16 = 0x0806;
@@ -644,36 +649,81 @@ struct ArpEntry {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnKind {
+    Http,
+    Vnc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ApiConnState {
     Free,
     SynRecvd,
     Established,
     WaitingLlm,
+    FinWait,
 }
 
 struct ApiConn {
+    kind: ConnKind,
     state: ApiConnState,
+    local_port: u16,
     peer_ip: [u8; 4],
     peer_mac: [u8; 6],
     peer_port: u16,
-    our_seq: u32,
+    our_una: u32,
+    tx_acked: usize,
+    tx_sent: usize,
     peer_seq: u32,
+    peer_wnd: u32,
     rx_buf: Vec<u8>,
+    tx_buf: Vec<u8>,
+    close_after_tx: bool,
     last_ns: u64,
+    last_tx_ns: u64,
+    vnc: Option<crate::kvm::VncSession>,
 }
 
 impl ApiConn {
     fn new() -> Self {
         Self {
+            kind: ConnKind::Http,
             state: ApiConnState::Free,
+            local_port: API_PORT,
             peer_ip: [0; 4],
             peer_mac: [0; 6],
             peer_port: 0,
-            our_seq: 0x4352_0001,
+            our_una: 0x4352_0001,
+            tx_acked: 0,
+            tx_sent: 0,
             peer_seq: 0,
+            peer_wnd: 16384,
             rx_buf: Vec::new(),
+            tx_buf: Vec::new(),
+            close_after_tx: false,
             last_ns: 0,
+            last_tx_ns: 0,
+            vnc: None,
         }
+    }
+
+    fn reset(&mut self) {
+        self.state = ApiConnState::Free;
+        self.rx_buf.clear();
+        self.tx_buf.clear();
+        self.tx_acked = 0;
+        self.tx_sent = 0;
+        self.close_after_tx = false;
+        self.vnc = None;
+    }
+
+    #[inline]
+    fn our_nxt(&self) -> u32 {
+        self.our_una.wrapping_add((self.tx_sent - self.tx_acked) as u32)
+    }
+
+    #[inline]
+    fn has_unsent_or_inflight(&self) -> bool {
+        self.state != ApiConnState::Free && self.tx_acked < self.tx_buf.len()
     }
 }
 
@@ -688,10 +738,11 @@ struct NetStack {
     arp: [ArpEntry; 64],
     ip_id: u16,
     ephemeral_port: u16,
-    api_conns: [ApiConn; 4],
+    api_conns: [ApiConn; MAX_TCP_CONNS],
     pending_api_prompt: Option<(usize, String, Option<usize>)>,
     active_model_name: String,
     api_requests_served: u64,
+    pending_reboot_at_ns: u64,
 }
 
 static NET_READY: AtomicBool = AtomicBool::new(false);
@@ -913,38 +964,121 @@ impl NetStack {
     }
 
     fn send_api_http_response(&mut self, conn_idx: usize, status: &str, content_type: &str, body: &str) {
-        let resp = format!(
-            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+        self.send_api_http_bytes(conn_idx, status, content_type, body.as_bytes());
+    }
+
+    fn send_api_http_bytes(&mut self, conn_idx: usize, status: &str, content_type: &str, body: &[u8]) {
+        let hdr = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
             status,
             content_type,
-            body.len(),
-            body
+            body.len()
         );
-        let bytes = resp.as_bytes();
-        let (peer_mac, peer_ip, peer_port, mut our_seq, peer_seq) = {
-            let c = &self.api_conns[conn_idx];
-            (c.peer_mac, c.peer_ip, c.peer_port, c.our_seq, c.peer_seq)
-        };
-        let mut off = 0usize;
-        while off < bytes.len() {
-            let chunk = (bytes.len() - off).min(1360);
-            let is_last = off + chunk >= bytes.len();
-            let flags = if is_last {
-                TCP_ACK | TCP_PSH | TCP_FIN
-            } else {
-                TCP_ACK | TCP_PSH
-            };
-            self.send_tcp(peer_mac, peer_ip, API_PORT, peer_port, our_seq, peer_seq, flags, &bytes[off..off + chunk]);
-            our_seq = our_seq.wrapping_add(chunk as u32 + if is_last { 1 } else { 0 });
-            off += chunk;
-            if !is_last {
-                cpu::busy_wait_us(200);
+        let c = &mut self.api_conns[conn_idx];
+        c.state = ApiConnState::Established;
+        c.tx_buf.reserve(hdr.len() + body.len());
+        c.tx_buf.extend_from_slice(hdr.as_bytes());
+        c.tx_buf.extend_from_slice(body);
+        c.close_after_tx = true;
+        c.rx_buf.clear();
+        self.api_requests_served += 1;
+        self.pump_tx(conn_idx);
+    }
+
+    fn pump_tx(&mut self, conn_idx: usize) {
+        let now = cpu::now_nanos();
+        // Flush deferred VNC incremental updates when the shadow framebuffer changes
+        if self.api_conns[conn_idx].kind == ConnKind::Vnc
+            && self.api_conns[conn_idx].state == ApiConnState::Established
+        {
+            let c = &mut self.api_conns[conn_idx];
+            if let Some(mut vnc) = c.vnc.take() {
+                vnc.maybe_flush_fbu(&mut c.tx_buf);
+                c.vnc = Some(vnc);
             }
         }
-        self.api_conns[conn_idx].our_seq = our_seq;
-        self.api_conns[conn_idx].state = ApiConnState::Free;
-        self.api_conns[conn_idx].rx_buf.clear();
-        self.api_requests_served += 1;
+
+        if self.api_conns[conn_idx].state != ApiConnState::Established {
+            return;
+        }
+
+        // Handle RTO retransmission if in-flight segments have not been ACKed within 180 ms
+        let in_flight = self.api_conns[conn_idx].tx_sent.saturating_sub(self.api_conns[conn_idx].tx_acked);
+        if in_flight > 0 && now.saturating_sub(self.api_conns[conn_idx].last_tx_ns) >= TCP_RTO_NS {
+            self.api_conns[conn_idx].tx_sent = self.api_conns[conn_idx].tx_acked;
+        }
+
+        let mut sent_segs = 0usize;
+        while sent_segs < 16 {
+            let (tx_acked, tx_sent, tx_len, peer_wnd, peer_mac, peer_ip, local_port, peer_port, our_una, peer_seq) = {
+                let c = &self.api_conns[conn_idx];
+                (
+                    c.tx_acked,
+                    c.tx_sent,
+                    c.tx_buf.len(),
+                    c.peer_wnd as usize,
+                    c.peer_mac,
+                    c.peer_ip,
+                    c.local_port,
+                    c.peer_port,
+                    c.our_una,
+                    c.peer_seq,
+                )
+            };
+            if tx_sent >= tx_len {
+                break;
+            }
+            let inflight = tx_sent - tx_acked;
+            let eff_wnd = peer_wnd.min(TCP_MAX_INFLIGHT);
+            if eff_wnd == 0 {
+                // Zero-window probe every RTO
+                if inflight == 0 && now.saturating_sub(self.api_conns[conn_idx].last_tx_ns) >= TCP_RTO_NS {
+                    let b = [self.api_conns[conn_idx].tx_buf[tx_sent]];
+                    let seq = our_una.wrapping_add(inflight as u32);
+                    self.send_tcp(peer_mac, peer_ip, local_port, peer_port, seq, peer_seq, TCP_ACK, &b);
+                    self.api_conns[conn_idx].tx_sent += 1;
+                    self.api_conns[conn_idx].last_tx_ns = now;
+                }
+                break;
+            }
+            if inflight >= eff_wnd {
+                break;
+            }
+            let avail = (tx_len - tx_sent).min(eff_wnd - inflight).min(TCP_MSS);
+            if avail == 0 {
+                break;
+            }
+            let seq = our_una.wrapping_add(inflight as u32);
+            let is_burst_end = (tx_sent + avail >= tx_len) || (inflight + avail >= eff_wnd);
+            let flags = if is_burst_end { TCP_ACK | TCP_PSH } else { TCP_ACK };
+            let mut seg = [0u8; TCP_MSS];
+            seg[..avail].copy_from_slice(&self.api_conns[conn_idx].tx_buf[tx_sent..tx_sent + avail]);
+            self.send_tcp(peer_mac, peer_ip, local_port, peer_port, seq, peer_seq, flags, &seg[..avail]);
+            self.api_conns[conn_idx].tx_sent += avail;
+            self.api_conns[conn_idx].last_tx_ns = now;
+            sent_segs += 1;
+        }
+
+        // Send FIN once all queued bytes have been sent AND acknowledged on close_after_tx connections
+        let ready_to_fin = {
+            let c = &self.api_conns[conn_idx];
+            c.close_after_tx && c.tx_acked >= c.tx_buf.len() && c.tx_sent >= c.tx_buf.len()
+        };
+        if ready_to_fin {
+            let (peer_mac, peer_ip, local_port, peer_port, fin_seq, peer_seq) = {
+                let c = &self.api_conns[conn_idx];
+                (c.peer_mac, c.peer_ip, c.local_port, c.peer_port, c.our_una, c.peer_seq)
+            };
+            self.send_tcp(peer_mac, peer_ip, local_port, peer_port, fin_seq, peer_seq, TCP_ACK | TCP_FIN, &[]);
+            let c = &mut self.api_conns[conn_idx];
+            c.our_una = fin_seq.wrapping_add(1);
+            c.tx_buf.clear();
+            c.tx_acked = 0;
+            c.tx_sent = 0;
+            c.state = ApiConnState::FinWait;
+            c.last_ns = now;
+            c.last_tx_ns = now;
+        }
     }
 
     fn handle_api_http_request(&mut self, conn_idx: usize) {
@@ -959,13 +1093,17 @@ impl NetStack {
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("");
         let path = parts.next().unwrap_or("/");
+        let path_base = path.split('?').next().unwrap_or(path);
 
-        if method == "GET" && (path == "/health" || path == "/") {
+        if method == "OPTIONS" {
+            self.send_api_http_response(conn_idx, "204 No Content", "text/plain", "");
+        } else if method == "GET" && (path_base == "/health" || path_base == "/") {
             let pwr = power::snapshot();
             let mst = mem::stats();
             let (up, mbps, _) = self.nic.link_status();
+            let (sw, sh) = fb::screen_dims();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.7\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"model\":\"{}\",\"uptime_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.8\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"uptime_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -975,28 +1113,63 @@ impl NetStack {
                 pwr.gpu_temp_c.unwrap_or(0),
                 pwr.pstate_mhz,
                 mst.total_bytes / (1024 * 1024),
+                sw,
+                sh,
+                VNC_PORT,
                 self.active_model_name,
                 cpu::now_nanos() / 1_000_000_000,
                 self.api_requests_served
             );
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
-        } else if method == "GET" && path == "/sys" {
+        } else if method == "GET" && (path_base == "/kvm" || path_base == "/ui") {
+            self.send_api_http_response(conn_idx, "200 OK", "text/html; charset=utf-8", crate::kvm::kvm_html_page());
+        } else if method == "GET" && path_base == "/screen.bmp" {
+            let scale = crate::kvm::parse_scale_param(path);
+            if let Some(bmp) = fb::encode_screen_bmp(scale) {
+                self.send_api_http_bytes(conn_idx, "200 OK", "image/bmp", &bmp);
+            } else {
+                self.send_api_http_response(conn_idx, "503 Service Unavailable", "text/plain", "framebuffer unavailable\n");
+            }
+        } else if method == "GET" && path_base == "/logs" {
+            let logs = crate::serial::recent_logs(49152);
+            self.send_api_http_response(conn_idx, "200 OK", "text/plain; charset=utf-8", &logs);
+        } else if method == "POST" && path_base == "/input" {
+            let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            match crate::kvm::handle_input_json(body_part) {
+                Ok(want_reboot) => {
+                    if want_reboot {
+                        self.pending_reboot_at_ns = cpu::now_nanos() + 250_000_000;
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", "{\"ok\":true,\"rebooting\":true}\n");
+                    } else {
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", "{\"ok\":true}\n");
+                    }
+                }
+                Err(msg) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", msg);
+                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/reboot" {
+            self.pending_reboot_at_ns = cpu::now_nanos() + 250_000_000;
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", "{\"ok\":true,\"rebooting\":true}\n");
+        } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
-            body.push_str(&format!("CranOS v0.7 Bare-Metal Rescue & Network Node\n"));
+            body.push_str(&format!("CranOS v0.8 Bare-Metal Rescue, Network & KVM Node\n"));
             body.push_str(&format!("NIC: {} ({})\n", self.nic.name, format_mac(self.nic.mac)));
             body.push_str(&format!(
-                "IP: {}  Mask: {}  GW: {}  DNS: {}\n",
+                "IP: {}  Mask: {}  GW: {}  DNS: {}  VNC: :{}\n",
                 format_ip(self.ip),
                 format_ip(self.mask),
                 format_ip(self.gw),
-                format_ip(self.dns)
+                format_ip(self.dns),
+                VNC_PORT
             ));
             body.push_str(&format!("Model: {}\n\n", self.active_model_name));
             body.push_str(&nvme::smart_and_gpt_report());
             body.push('\n');
             body.push_str(&crate::ring0::gpu_report());
             self.send_api_http_response(conn_idx, "200 OK", "text/plain", &body);
-        } else if method == "GET" && path == "/v1/models" {
+        } else if method == "GET" && path_base == "/v1/models" {
             let m = if self.active_model_name.is_empty() {
                 "none"
             } else {
@@ -1007,7 +1180,7 @@ impl NetStack {
                 m
             );
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
-        } else if method == "POST" && path == "/v1/chat/completions" {
+        } else if method == "POST" && path_base == "/v1/chat/completions" {
             let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
             if self.active_model_name.is_empty() || self.pending_api_prompt.is_some() {
                 self.send_api_http_response(
@@ -1069,7 +1242,7 @@ impl NetStack {
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/sys\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"POST /input\",\"POST /reboot\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }
@@ -1080,32 +1253,27 @@ impl NetStack {
         }
         let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
         let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-        if dst_port != API_PORT {
+        if dst_port != API_PORT && dst_port != VNC_PORT {
             return;
         }
         let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+        let ack_num = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
         let data_off = ((tcp[12] >> 4) as usize) * 4;
         if data_off < 20 || data_off > tcp.len() {
             return;
         }
         let flags = tcp[13];
+        let peer_wnd = u16::from_be_bytes([tcp[14], tcp[15]]) as u32;
         let payload = &tcp[data_off..];
         let now = cpu::now_nanos();
 
-        // Expire stale half-open connections (> 15 s)
-        for c in &mut self.api_conns {
-            if c.state != ApiConnState::Free
-                && c.state != ApiConnState::WaitingLlm
-                && now.saturating_sub(c.last_ns) > 15_000_000_000
-            {
-                c.state = ApiConnState::Free;
-                c.rx_buf.clear();
-            }
-        }
-
         let mut slot = None;
         for (i, c) in self.api_conns.iter().enumerate() {
-            if c.state != ApiConnState::Free && c.peer_ip == src_ip && c.peer_port == src_port {
+            if c.state != ApiConnState::Free
+                && c.local_port == dst_port
+                && c.peer_ip == src_ip
+                && c.peer_port == src_port
+            {
                 slot = Some(i);
                 break;
             }
@@ -1119,19 +1287,29 @@ impl NetStack {
                     None => return,
                 },
             };
-            let our_seq = 0x5100_0000u32.wrapping_add((now as u32) & 0x00FF_FFFF);
+            let isn = 0x5100_0000u32.wrapping_add((now as u32) & 0x00FF_FFFF);
             let peer_seq = seq.wrapping_add(1);
+            let kind = if dst_port == VNC_PORT { ConnKind::Vnc } else { ConnKind::Http };
             self.api_conns[idx] = ApiConn {
+                kind,
                 state: ApiConnState::SynRecvd,
+                local_port: dst_port,
                 peer_ip: src_ip,
                 peer_mac: src_mac,
                 peer_port: src_port,
-                our_seq: our_seq.wrapping_add(1),
+                our_una: isn.wrapping_add(1),
+                tx_acked: 0,
+                tx_sent: 0,
                 peer_seq,
+                peer_wnd: peer_wnd.max(1360),
                 rx_buf: Vec::new(),
+                tx_buf: Vec::new(),
+                close_after_tx: false,
                 last_ns: now,
+                last_tx_ns: now,
+                vnc: if kind == ConnKind::Vnc { Some(crate::kvm::VncSession::new()) } else { None },
             };
-            self.send_tcp(src_mac, src_ip, API_PORT, src_port, our_seq, peer_seq, TCP_SYN | TCP_ACK, &[]);
+            self.send_tcp(src_mac, src_ip, dst_port, src_port, isn, peer_seq, TCP_SYN | TCP_ACK, &[]);
             return;
         }
 
@@ -1139,54 +1317,134 @@ impl NetStack {
             return;
         };
         if (flags & TCP_RST) != 0 {
-            self.api_conns[idx].state = ApiConnState::Free;
-            self.api_conns[idx].rx_buf.clear();
+            self.api_conns[idx].reset();
             return;
         }
         self.api_conns[idx].last_ns = now;
+        self.api_conns[idx].peer_wnd = peer_wnd;
+
         if self.api_conns[idx].state == ApiConnState::SynRecvd && (flags & TCP_ACK) != 0 {
-            self.api_conns[idx].state = ApiConnState::Established;
+            if ack_num == self.api_conns[idx].our_una {
+                self.api_conns[idx].state = ApiConnState::Established;
+                if self.api_conns[idx].kind == ConnKind::Vnc {
+                    let c = &mut self.api_conns[idx];
+                    if let Some(mut vnc) = c.vnc.take() {
+                        vnc.on_accept(&mut c.tx_buf);
+                        c.vnc = Some(vnc);
+                    }
+                    self.pump_tx(idx);
+                }
+            }
+        } else if (flags & TCP_ACK) != 0 {
+            let c = &mut self.api_conns[idx];
+            let delta = ack_num.wrapping_sub(c.our_una) as usize;
+            if c.state == ApiConnState::FinWait {
+                if ack_num == c.our_una || (flags & TCP_FIN) != 0 {
+                    if (flags & TCP_FIN) != 0 {
+                        let fin_ack = seq.wrapping_add(payload.len() as u32).wrapping_add(1);
+                        let our_seq = c.our_una;
+                        self.send_tcp(src_mac, src_ip, dst_port, src_port, our_seq, fin_ack, TCP_ACK, &[]);
+                    }
+                    self.api_conns[idx].reset();
+                    return;
+                }
+            } else {
+                let in_flight = c.tx_sent.saturating_sub(c.tx_acked);
+                if delta > 0 && delta <= in_flight {
+                    c.tx_acked += delta;
+                    c.our_una = ack_num;
+                    c.last_tx_ns = now;
+                    // O(1) compaction: clear immediately when drained, or amortize once >256 KiB acked
+                    if c.tx_acked == c.tx_buf.len() {
+                        c.tx_buf.clear();
+                        c.tx_acked = 0;
+                        c.tx_sent = 0;
+                    } else if c.tx_acked >= 262_144 && c.tx_acked * 2 >= c.tx_buf.len() {
+                        c.tx_buf.drain(..c.tx_acked);
+                        c.tx_sent -= c.tx_acked;
+                        c.tx_acked = 0;
+                    }
+                }
+            }
         }
+
         if self.api_conns[idx].state == ApiConnState::Established && !payload.is_empty() {
+            let max_rx = if self.api_conns[idx].kind == ConnKind::Vnc { 131_072 } else { 32_768 };
             if seq == self.api_conns[idx].peer_seq {
-                if self.api_conns[idx].rx_buf.len() + payload.len() <= 8192 {
+                if self.api_conns[idx].rx_buf.len() + payload.len() <= max_rx {
                     self.api_conns[idx].rx_buf.extend_from_slice(payload);
                 }
                 self.api_conns[idx].peer_seq = seq.wrapping_add(payload.len() as u32);
             }
-            let our_seq = self.api_conns[idx].our_seq;
+            let our_seq = self.api_conns[idx].our_nxt();
             let peer_seq = self.api_conns[idx].peer_seq;
-            self.send_tcp(src_mac, src_ip, API_PORT, src_port, our_seq, peer_seq, TCP_ACK, &[]);
+            self.send_tcp(src_mac, src_ip, dst_port, src_port, our_seq, peer_seq, TCP_ACK, &[]);
 
-            // Check if complete HTTP headers (+ Content-Length body if POST) arrived
-            let ready = if let Some(hdr_end) = self
-                .api_conns[idx]
-                .rx_buf
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-            {
-                let hdr_s = core::str::from_utf8(&self.api_conns[idx].rx_buf[..hdr_end]).unwrap_or("");
-                let mut content_len = 0usize;
-                for line in hdr_s.lines() {
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("content-length")
+            match self.api_conns[idx].kind {
+                ConnKind::Http => {
+                    let ready = if let Some(hdr_end) = self
+                        .api_conns[idx]
+                        .rx_buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
                     {
-                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        let hdr_s = core::str::from_utf8(&self.api_conns[idx].rx_buf[..hdr_end]).unwrap_or("");
+                        let mut content_len = 0usize;
+                        for line in hdr_s.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                        self.api_conns[idx].rx_buf.len() >= hdr_end + 4 + content_len
+                    } else {
+                        false
+                    };
+                    if ready {
+                        self.handle_api_http_request(idx);
                     }
                 }
-                self.api_conns[idx].rx_buf.len() >= hdr_end + 4 + content_len
-            } else {
-                false
-            };
-            if ready {
-                self.handle_api_http_request(idx);
+                ConnKind::Vnc => {
+                    let c = &mut self.api_conns[idx];
+                    let keep = if let Some(mut vnc) = c.vnc.take() {
+                        let ok = vnc.on_rx(&mut c.rx_buf, &mut c.tx_buf);
+                        c.vnc = Some(vnc);
+                        ok
+                    } else {
+                        false
+                    };
+                    if !keep {
+                        self.api_conns[idx].close_after_tx = true;
+                    }
+                    self.pump_tx(idx);
+                }
             }
-        } else if (flags & TCP_FIN) != 0 && self.api_conns[idx].state != ApiConnState::WaitingLlm {
-            let our_seq = self.api_conns[idx].our_seq;
-            let peer_seq = seq.wrapping_add(1);
-            self.send_tcp(src_mac, src_ip, API_PORT, src_port, our_seq, peer_seq, TCP_ACK | TCP_FIN, &[]);
-            self.api_conns[idx].state = ApiConnState::Free;
-            self.api_conns[idx].rx_buf.clear();
+        }
+
+        if (flags & TCP_FIN) != 0 && self.api_conns[idx].state != ApiConnState::Free {
+            let fin_peer_seq = seq.wrapping_add(payload.len() as u32).wrapping_add(1);
+            self.api_conns[idx].peer_seq = fin_peer_seq;
+            if self.api_conns[idx].state == ApiConnState::FinWait {
+                let our_seq = self.api_conns[idx].our_una;
+                self.send_tcp(src_mac, src_ip, dst_port, src_port, our_seq, fin_peer_seq, TCP_ACK, &[]);
+                self.api_conns[idx].reset();
+            } else if self.api_conns[idx].state != ApiConnState::WaitingLlm
+                && self.api_conns[idx].tx_acked >= self.api_conns[idx].tx_buf.len()
+            {
+                let our_seq = self.api_conns[idx].our_una;
+                self.send_tcp(src_mac, src_ip, dst_port, src_port, our_seq, fin_peer_seq, TCP_ACK | TCP_FIN, &[]);
+                self.api_conns[idx].reset();
+            } else {
+                let our_seq = self.api_conns[idx].our_nxt();
+                self.send_tcp(src_mac, src_ip, dst_port, src_port, our_seq, fin_peer_seq, TCP_ACK, &[]);
+                self.api_conns[idx].close_after_tx = true;
+            }
+            return;
+        }
+
+        if self.api_conns[idx].state == ApiConnState::Established {
+            self.pump_tx(idx);
         }
     }
 
@@ -1457,10 +1715,11 @@ pub fn init(pml4_phys: u64) -> bool {
         arp: [ArpEntry { ip: [0; 4], mac: [0; 6], valid: false }; 64],
         ip_id: 1,
         ephemeral_port: 49152,
-        api_conns: [ApiConn::new(), ApiConn::new(), ApiConn::new(), ApiConn::new()],
+        api_conns: core::array::from_fn(|_| ApiConn::new()),
         pending_api_prompt: None,
         active_model_name: String::new(),
         api_requests_served: 0,
+        pending_reboot_at_ns: 0,
     };
 
     // If link is not yet up (e.g. PHY just woke up from Linux shutdown), wait up to 2.5s for 1000BASE-T autoneg.
@@ -1477,7 +1736,7 @@ pub fn init(pml4_phys: u64) -> bool {
     let dhcp_ok = if up2 { stack.run_dhcp(1_600) } else { false };
     stack.last_dhcp_ns = cpu::now_nanos();
     kprintln!(
-        "[net] Ready {} {:02x}:{:02x}.{} MAC={} link={} ({}Mbps {}) IP={} GW={} API=:{}(http)",
+        "[net] Ready {} {:02x}:{:02x}.{} MAC={} link={} ({}Mbps {}) IP={} GW={} API=:{}(http) VNC=:{}(rfb)",
         name,
         pci.0,
         pci.1,
@@ -1488,7 +1747,8 @@ pub fn init(pml4_phys: u64) -> bool {
         if full2 || full { "FD" } else { "HD" },
         if dhcp_ok { format_ip(stack.ip) } else { String::from("unassigned") },
         if stack.gw != [0; 4] { format_ip(stack.gw) } else { String::from("-") },
-        API_PORT
+        API_PORT,
+        VNC_PORT
     );
 
     unsafe {
@@ -1536,11 +1796,12 @@ pub fn summary_line() -> String {
             let (up, mbps, _) = st.nic.link_status();
             if up && st.ip != [0; 4] {
                 format!(
-                    "{} {}Mbps | {}:{} (HTTP/OpenAI API)",
+                    "{} {}Mbps | {}:{} KVM/API | :{} VNC",
                     st.nic.name,
                     mbps,
                     format_ip(st.ip),
-                    API_PORT
+                    API_PORT,
+                    VNC_PORT
                 )
             } else {
                 format!(
@@ -1556,7 +1817,24 @@ pub fn summary_line() -> String {
     }
 }
 
-/// Polls the NIC RX ring for ARP, incoming ICMP ping, and bare-metal HTTP/OpenAI API requests.
+/// Returns true when any HTTP or VNC TCP connection has queued/in-flight TX data so the
+/// main loop avoids halting between ACKs and sustains full Gigabit transfer throughput.
+pub fn has_pending_tx() -> bool {
+    if !is_ready() {
+        return false;
+    }
+    unsafe {
+        if let Some(st) = (*(&raw const NET_STATE)).as_ref() {
+            if st.pending_reboot_at_ns != 0 {
+                return true;
+            }
+            return st.api_conns.iter().any(ApiConn::has_unsent_or_inflight);
+        }
+    }
+    false
+}
+
+/// Polls the NIC RX ring for ARP, incoming ICMP ping, HTTP/KVM/OpenAI API, and VNC (:5900).
 pub fn poll() {
     if !is_ready() {
         return;
@@ -1565,26 +1843,52 @@ pub fn poll() {
         let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
             return;
         };
+        let now = cpu::now_nanos();
         if !st.dhcp_ok {
-            let now = cpu::now_nanos();
             if now.saturating_sub(st.last_dhcp_ns) >= 3_000_000_000 && st.nic.link_status().0 {
                 st.last_dhcp_ns = now;
                 if st.run_dhcp(900) {
                     kprintln!(
-                        "[net] Background DHCP acquired IP={} GW={} API=:{}(http)",
+                        "[net] Background DHCP acquired IP={} GW={} API=:{}(http) VNC=:{}(rfb)",
                         format_ip(st.ip),
                         format_ip(st.gw),
-                        API_PORT
+                        API_PORT,
+                        VNC_PORT
                     );
                 }
             }
         }
         let mut buf = [0u8; BUF_SIZE];
-        for _ in 0..16 {
+        for _ in 0..64 {
             let Some(n) = st.nic.recv_frame(&mut buf) else {
                 break;
             };
             st.handle_background_frame(&buf[..n]);
+        }
+        for i in 0..MAX_TCP_CONNS {
+            let state = st.api_conns[i].state;
+            if state == ApiConnState::Free {
+                continue;
+            }
+            let idle = now.saturating_sub(st.api_conns[i].last_ns);
+            let expired = match state {
+                ApiConnState::SynRecvd | ApiConnState::FinWait => idle > 5_000_000_000,
+                ApiConnState::Established => match st.api_conns[i].kind {
+                    ConnKind::Http => idle > 20_000_000_000,
+                    ConnKind::Vnc => idle > 600_000_000_000,
+                },
+                ApiConnState::WaitingLlm => false,
+                ApiConnState::Free => false,
+            };
+            if expired {
+                st.api_conns[i].reset();
+            } else if state == ApiConnState::Established {
+                st.pump_tx(i);
+            }
+        }
+        if st.pending_reboot_at_ns != 0 && now >= st.pending_reboot_at_ns {
+            kprintln!("[net] Executing remote KVM reboot request...");
+            cpu::reboot();
         }
     }
 }
@@ -1641,7 +1945,7 @@ pub fn info_report() -> String {
         let (up, mbps, full) = st.nic.link_status();
         let arp_cnt = st.arp.iter().filter(|e| e.valid).count();
         format!(
-            "NIC: {} ({:02x}:{:02x}.{} {:04x}:{:04x}) MMIO={:#x}\nMAC: {} | Link: {} ({} Mbps {})\nIPv4: {} | Mask: {} | Gateway: {} | DNS: {}\nAPI Server: http://{}:{} (/health, /sys, /v1/models, /v1/chat/completions; served={})\nCounters: TX={} RX={} ARP_cache={}",
+            "NIC: {} ({:02x}:{:02x}.{} {:04x}:{:04x}) MMIO={:#x}\nMAC: {} | Link: {} ({} Mbps {})\nIPv4: {} | Mask: {} | Gateway: {} | DNS: {}\nAPI/KVM: http://{}:{} (/kvm, /screen.bmp, /logs, /input, /health, /sys, /v1/chat/completions; served={})\nVNC Server: vnc://{}:{} (RFB 3.8)\nCounters: TX={} RX={} ARP_cache={}",
             st.nic.name,
             st.nic.pci_loc.0,
             st.nic.pci_loc.1,
@@ -1660,6 +1964,8 @@ pub fn info_report() -> String {
             format_ip(st.ip),
             API_PORT,
             st.api_requests_served,
+            format_ip(st.ip),
+            VNC_PORT,
             st.nic.tx_packets,
             st.nic.rx_packets,
             arp_cnt

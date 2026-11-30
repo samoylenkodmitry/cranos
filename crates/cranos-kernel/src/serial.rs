@@ -1,11 +1,63 @@
+use alloc::string::String;
 use core::arch::asm;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const COM1: u16 = 0x3F8;
+const LOG_RING_CAP: usize = 65536;
 
 static SERIAL_LOCK: AtomicBool = AtomicBool::new(false);
 static SERIAL_PRESENT: AtomicBool = AtomicBool::new(false);
+static mut LOG_RING: [u8; LOG_RING_CAP] = [0; LOG_RING_CAP];
+static mut LOG_WRITE_POS: usize = 0;
+static mut LOG_WRAPPED: bool = false;
+
+fn push_log_byte(b: u8) {
+    unsafe {
+        let pos = *(&raw const LOG_WRITE_POS);
+        (*(&raw mut LOG_RING))[pos] = b;
+        let next = pos + 1;
+        if next >= LOG_RING_CAP {
+            *(&raw mut LOG_WRITE_POS) = 0;
+            *(&raw mut LOG_WRAPPED) = true;
+        } else {
+            *(&raw mut LOG_WRITE_POS) = next;
+        }
+    }
+}
+
+/// Returns up to `max_bytes` of recent kernel console logs captured from `kprint!`/`kprintln!`.
+/// Works even on laptops without a physical COM1 UART port.
+pub fn recent_logs(max_bytes: usize) -> String {
+    while SERIAL_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    let out = unsafe {
+        let pos = *(&raw const LOG_WRITE_POS);
+        let wrapped = *(&raw const LOG_WRAPPED);
+        let ring = &*(&raw const LOG_RING);
+        let total = if wrapped { LOG_RING_CAP } else { pos };
+        let take = total.min(max_bytes);
+        let mut bytes = alloc::vec::Vec::with_capacity(take);
+        if wrapped {
+            let start = (pos + LOG_RING_CAP - take) % LOG_RING_CAP;
+            if start < pos {
+                bytes.extend_from_slice(&ring[start..pos]);
+            } else {
+                bytes.extend_from_slice(&ring[start..LOG_RING_CAP]);
+                bytes.extend_from_slice(&ring[..pos]);
+            }
+        } else {
+            bytes.extend_from_slice(&ring[pos - take..pos]);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    SERIAL_LOCK.store(false, Ordering::Release);
+    out
+}
 
 #[inline]
 pub unsafe fn outb(port: u16, val: u8) {
@@ -80,6 +132,7 @@ pub struct SerialWriter;
 impl Write for SerialWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for b in s.bytes() {
+            push_log_byte(b);
             if b == b'\n' {
                 write_byte_raw(b'\r');
             }

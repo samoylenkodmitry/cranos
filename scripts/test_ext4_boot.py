@@ -6,6 +6,7 @@ and interactive on-demand DMA streaming into the reclaimable Model Arena via key
 import os
 import select
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -149,7 +150,7 @@ def main() -> None:
         "-audiodev", "none,id=snd0",
         "-device", "intel-hda",
         "-device", "hda-duplex,audiodev=snd0",
-        "-netdev", "user,id=net0,hostfwd=tcp::18080-:8080",
+        "-netdev", "user,id=net0,hostfwd=tcp::18080-:8080,hostfwd=tcp::15900-:5900",
         "-device", "e1000,netdev=net0",
         "-vga", "std", "-display", "none", "-serial", "stdio", "-no-reboot",
     ]
@@ -192,9 +193,21 @@ def main() -> None:
                 break
 
         full = "\n".join(output)
-        # Live TCP/IP HTTP verification against CranOS bare-metal port 8080 server!
+        # Live TCP/IP HTTP + KVM + VNC RFB 3.8 verification against CranOS!
         http_health = urllib.request.urlopen("http://127.0.0.1:18080/health", timeout=4).read().decode("utf-8", errors="replace")
         http_sys = urllib.request.urlopen("http://127.0.0.1:18080/sys", timeout=4).read().decode("utf-8", errors="replace")
+        http_kvm = urllib.request.urlopen("http://127.0.0.1:18080/kvm", timeout=4).read().decode("utf-8", errors="replace")
+        http_logs = urllib.request.urlopen("http://127.0.0.1:18080/logs", timeout=4).read().decode("utf-8", errors="replace")
+        t_bmp0 = time.monotonic()
+        http_bmp = urllib.request.urlopen("http://127.0.0.1:18080/screen.bmp?scale=2", timeout=10).read()
+        t_bmp_ms = int((time.monotonic() - t_bmp0) * 1000)
+        inp_req = urllib.request.Request(
+            "http://127.0.0.1:18080/input",
+            data=b'{"type":"mouse","x":400,"y":300,"action":"move"}',
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        http_inp = urllib.request.urlopen(inp_req, timeout=4).read().decode("utf-8", errors="replace")
         chat_req = urllib.request.Request(
             "http://127.0.0.1:18080/v1/chat/completions",
             data=b'{"messages":[{"role":"user","content":"Reply with one word: READY"}],"max_tokens":16}',
@@ -202,10 +215,64 @@ def main() -> None:
             method="POST",
         )
         http_chat = urllib.request.urlopen(chat_req, timeout=15).read().decode("utf-8", errors="replace")
+
+        # Verify live RFB 3.8 VNC handshake + FramebufferUpdate rectangle + PointerEvent on port 5900!
+        def recv_exact(sock: socket.socket, n: int) -> bytes:
+            data = bytearray()
+            while len(data) < n:
+                chunk = sock.recv(n - len(data))
+                if not chunk:
+                    raise RuntimeError(f"VNC EOF after {len(data)}/{n} bytes")
+                data.extend(chunk)
+            return bytes(data)
+
+        vnc = socket.create_connection(("127.0.0.1", 15900), timeout=8)
+        try:
+            ver = recv_exact(vnc, 12)
+            assert ver == b"RFB 003.008\n", f"unexpected VNC version: {ver!r}"
+            vnc.sendall(b"RFB 003.008\n")
+            sec_hdr = recv_exact(vnc, 2)
+            assert sec_hdr == b"\x01\x01", f"unexpected VNC security types: {sec_hdr!r}"
+            vnc.sendall(b"\x01")
+            sec_res = struct.unpack(">I", recv_exact(vnc, 4))[0]
+            assert sec_res == 0, f"VNC security failed: {sec_res}"
+            vnc.sendall(b"\x01")  # ClientInit (shared=1)
+            srv_init = recv_exact(vnc, 24)
+            vw, vh = struct.unpack(">HH", srv_init[:4])
+            name_len = struct.unpack(">I", srv_init[20:24])[0]
+            vnc_name = recv_exact(vnc, name_len).decode("utf-8", errors="replace")
+            # Request a 128x128 non-incremental Raw rectangle at (0, 0)
+            vnc.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, 128, 128))
+            fbu_hdr = recv_exact(vnc, 4)
+            assert fbu_hdr[0] == 0, f"expected FramebufferUpdate (0), got {fbu_hdr!r}"
+            rect_cnt = struct.unpack(">H", fbu_hdr[2:4])[0]
+            assert rect_cnt >= 1
+            total_px_bytes = 0
+            nonzero_px = False
+            for _ in range(rect_cnt):
+                rh = recv_exact(vnc, 12)
+                rx, ry, rw, rh_h, enc = struct.unpack(">HHHHi", rh)
+                assert enc == 0, f"expected Raw encoding 0, got {enc}"
+                pix = recv_exact(vnc, rw * rh_h * 4)
+                total_px_bytes += len(pix)
+                if any(pix):
+                    nonzero_px = True
+            # Inject PointerEvent + KeyEvent over VNC
+            vnc.sendall(struct.pack(">BBHH", 5, 0, 640, 360))
+            print(f"[vnc-verify] RFB 3.8 '{vnc_name}' {vw}x{vh} rects={rect_cnt} bytes={total_px_bytes} nonzero={nonzero_px}", flush=True)
+            assert vw == 1920 and vh == 1080 and total_px_bytes == 128 * 128 * 4 and nonzero_px
+        finally:
+            vnc.close()
+
         print(f"[http-verify] /health -> {http_health.strip()}", flush=True)
+        print(f"[http-verify] /screen.bmp?scale=2 -> {len(http_bmp)} bytes in {t_bmp_ms}ms", flush=True)
         print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
-        assert '"os":"CranOS v0.7"' in http_health and '"ip":"10.0.2.15"' in http_health, f"unexpected /health response: {http_health}"
+        assert '"os":"CranOS v0.8"' in http_health and '"ip":"10.0.2.15"' in http_health, f"unexpected /health response: {http_health}"
         assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys, f"unexpected /sys response: {http_sys}"
+        assert "CranOS Bare-Metal KVM" in http_kvm, "unexpected /kvm HTML response"
+        assert "[MODEL_LOADED]" in http_logs and "[net] Ready Intel e1000" in http_logs, "unexpected /logs response"
+        assert http_bmp[:2] == b"BM" and len(http_bmp) == 54 + 960 * 540 * 3 and any(http_bmp[54:4096]), f"unexpected /screen.bmp len={len(http_bmp)}"
+        assert '"ok":true' in http_inp, f"unexpected /input response: {http_inp}"
         assert '"object":"chat.completion"' in http_chat and '"choices"' in http_chat, f"unexpected /v1/chat/completions response: {http_chat}"
 
         assert "[nvme] PCI scan:" in full, "kernel bare-metal NVMe driver did not initialize"

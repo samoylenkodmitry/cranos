@@ -11,6 +11,7 @@ mod gdt;
 mod hda;
 mod idt;
 mod input;
+mod kvm;
 mod llm_session;
 mod mem;
 mod net;
@@ -423,7 +424,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n==========================================");
-    kprintln!("  CranOS v0.7 — Bare-Metal Rescue & Net AI");
+    kprintln!("  CranOS v0.8 — Bare-Metal Rescue, Net & KVM");
     kprintln!("==========================================");
 
     gdt::init();
@@ -1250,7 +1251,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     smp::idle_wait_tick();
                 }
             }
-        } else {
+        } else if !net::has_pending_tx() {
             smp::idle_wait_tick();
         }
     }

@@ -21,6 +21,112 @@ import zlib
 SECTOR = 512
 
 
+def build_minimal_ntfs_partition() -> bytes:
+    """Builds a minimal standards-compliant 1 MiB NTFS image for QEMU rescue testing.
+    Contains $MFT (rec 0), $Volume='WINRESCUE' (rec 3), root dir (rec 5),
+    resident file 'boot.ini' (rec 16), and non-resident file 'big.txt' (rec 17)."""
+    clus = 4096
+    mft_rec_sz = 1024
+    img = bytearray(1024 * 1024)
+    # 1. NTFS VBR
+    img[0:3] = b"\xEB\x52\x90"
+    img[3:11] = b"NTFS    "
+    struct.pack_into("<H", img, 11, 512)      # bytes/sec
+    img[13] = 8                               # secs/clus (4096B)
+    struct.pack_into("<Q", img, 40, 2047)     # total sectors
+    struct.pack_into("<Q", img, 48, 4)        # $MFT LCN = 4
+    struct.pack_into("<Q", img, 56, 8)        # $MFTMirr LCN = 8
+    img[64] = (-10) & 0xFF                    # 2^10 = 1024 B MFT records
+    img[68] = (-12) & 0xFF                    # 2^12 = 4096 B index blocks
+    img[510:512] = b"\x55\xAA"
+
+    def make_attr_res(ty: int, payload: bytes, name: str = "") -> bytes:
+        nb = name.encode("utf-16le")
+        name_off = 24
+        val_off = (name_off + len(nb) + 7) & ~7
+        total = (val_off + len(payload) + 7) & ~7
+        a = bytearray(total)
+        struct.pack_into("<IIBBHHH", a, 0, ty, total, 0, len(name), name_off, 0, 0)
+        struct.pack_into("<IH", a, 16, len(payload), val_off)
+        a[name_off : name_off + len(nb)] = nb
+        a[val_off : val_off + len(payload)] = payload
+        return bytes(a)
+
+    def make_attr_nonres(ty: int, runs: bytes, real_sz: int, clusters: int) -> bytes:
+        run_off = 64
+        total = (run_off + len(runs) + 7) & ~7
+        a = bytearray(total)
+        struct.pack_into("<IIBBHHH", a, 0, ty, total, 1, 0, 0, 0, 0)
+        struct.pack_into("<QQH", a, 16, 0, max(0, clusters - 1), run_off)
+        struct.pack_into("<QQQ", a, 40, clusters * clus, real_sz, real_sz)
+        a[run_off : run_off + len(runs)] = runs
+        return bytes(a)
+
+    def write_mft_rec(rec_num: int, flags: int, attrs: list[bytes]) -> None:
+        rec = bytearray(mft_rec_sz)
+        rec[0:4] = b"FILE"
+        usa_off = 48
+        usa_cnt = 3  # 1 USN + 2x 512B sectors
+        attr_off = 56
+        struct.pack_into("<HH", rec, 4, usa_off, usa_cnt)
+        struct.pack_into("<HH", rec, 20, attr_off, flags)
+        pos = attr_off
+        for a in attrs:
+            rec[pos : pos + len(a)] = a
+            pos += len(a)
+        struct.pack_into("<I", rec, pos, 0xFFFF_FFFF)
+        struct.pack_into("<II", rec, 24, pos + 4, mft_rec_sz)
+        # Apply USA fixup values (USN = 0x0001)
+        usn = 0x0001
+        struct.pack_into("<H", rec, usa_off, usn)
+        for s in (1, 2):
+            se = s * 512 - 2
+            rec[usa_off + s * 2 : usa_off + s * 2 + 2] = rec[se : se + 2]
+            struct.pack_into("<H", rec, se, usn)
+        off = 4 * clus + rec_num * mft_rec_sz
+        img[off : off + mft_rec_sz] = rec
+
+    # rec 0: $MFT (8 clusters starting at LCN 4 = 32 records)
+    write_mft_rec(0, 0x01, [make_attr_nonres(0x80, bytes([0x11, 8, 4, 0]), 8 * clus, 8)])
+    # rec 3: $Volume labeled WINRESCUE
+    write_mft_rec(3, 0x01, [make_attr_res(0x60, "WINRESCUE".encode("utf-16le"))])
+
+    # rec 16: resident file boot.ini
+    boot_ini = b"[boot loader]\r\ntimeout=5\r\ndefault=multi(0)CranOS\r\n"
+    write_mft_rec(16, 0x01, [make_attr_res(0x80, boot_ini)])
+
+    # rec 17: non-resident file big.txt (2 clusters starting at LCN 20)
+    big_data = (b"NTFS-NONRES-RESCUE-LINE-" * 250)[:5000]
+    img[20 * clus : 20 * clus + len(big_data)] = big_data
+    write_mft_rec(17, 0x01, [make_attr_nonres(0x80, bytes([0x11, 2, 20, 0]), len(big_data), 2)])
+
+    # rec 5: root directory '.' with $INDEX_ROOT containing boot.ini (rec 16) + big.txt (rec 17)
+    def make_idx_entry(mft_ref: int, name: str, size: int, is_dir: bool) -> bytes:
+        nb = name.encode("utf-16le")
+        fn = bytearray(66 + len(nb))
+        struct.pack_into("<Q", fn, 0, 5)  # parent ref
+        struct.pack_into("<Q", fn, 48, size)
+        struct.pack_into("<I", fn, 56, 0x1000_0000 if is_dir else 0x20)
+        fn[64] = len(name)
+        fn[65] = 3  # Win32+DOS
+        fn[66 : 66 + len(nb)] = nb
+        elen = (16 + len(fn) + 7) & ~7
+        e = bytearray(elen)
+        struct.pack_into("<QHHI", e, 0, mft_ref, elen, len(fn), 0)
+        e[16 : 16 + len(fn)] = fn
+        return bytes(e)
+
+    entries_blob = (
+        make_idx_entry(16, "boot.ini", len(boot_ini), False)
+        + make_idx_entry(17, "big.txt", len(big_data), False)
+        + struct.pack("<QHHI", 0, 16, 0, 2)  # INDEX_ENTRY_END
+    )
+    idx_root_hdr = struct.pack("<IIII", 0x30, 1, 4096, 1)
+    idx_node_hdr = struct.pack("<IIII", 16, 16 + len(entries_blob), 16 + len(entries_blob), 0)
+    write_mft_rec(5, 0x03, [make_attr_res(0x90, idx_root_hdr + idx_node_hdr + entries_blob, "$I30")])
+    return bytes(img)
+
+
 def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str) -> None:
     if os.path.exists(stage_root):
         shutil.rmtree(stage_root)
@@ -53,10 +159,15 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str) -> None
     subprocess.check_call(["truncate", "-s", f"{model_mb}M", part_img])
     subprocess.check_call(["mkfs.ext4", "-q", "-F", "-m", "0", "-d", stage_root, part_img])
 
+    ntfs_blob = build_minimal_ntfs_partition()
+    ntfs_sectors = len(ntfs_blob) // SECTOR
+
     part_sectors = (model_mb * 1024 * 1024) // SECTOR
     start_lba = 2048
     end_lba = start_lba + part_sectors - 1
-    total_lbas = end_lba + 2048
+    ntfs_start_lba = end_lba + 1
+    ntfs_end_lba = ntfs_start_lba + ntfs_sectors - 1
+    total_lbas = ntfs_end_lba + 2048
 
     mbr = bytearray(SECTOR)
     mbr[446:462] = struct.pack(
@@ -65,7 +176,9 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str) -> None
     mbr[510:512] = b"\x55\xAA"
 
     linux_guid = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
+    ms_basic_guid = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7").bytes_le
     part_guid = uuid.uuid5(uuid.NAMESPACE_DNS, "cranos.ext4.test").bytes_le
+    ntfs_part_guid = uuid.uuid5(uuid.NAMESPACE_DNS, "cranos.ntfs.test").bytes_le
     disk_guid = uuid.uuid5(uuid.NAMESPACE_DNS, "cranos.ext4.disk").bytes_le
     entries = bytearray(128 * 128)
     entries[0:128] = (
@@ -73,6 +186,12 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str) -> None
         + part_guid
         + struct.pack("<QQQ", start_lba, end_lba, 0)
         + "data".encode("utf-16le").ljust(72, b"\x00")
+    )
+    entries[128:256] = (
+        ms_basic_guid
+        + ntfs_part_guid
+        + struct.pack("<QQQ", ntfs_start_lba, ntfs_end_lba, 0)
+        + "winrescue".encode("utf-16le").ljust(72, b"\x00")
     )
     ecrc = zlib.crc32(entries) & 0xFFFFFFFF
 
@@ -115,6 +234,8 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str) -> None
         f.seek(start_lba * SECTOR)
         with open(part_img, "rb") as src:
             shutil.copyfileobj(src, f, 8 * 1024 * 1024)
+        f.seek(ntfs_start_lba * SECTOR)
+        f.write(ntfs_blob)
 
     os.remove(part_img)
     shutil.rmtree(stage_root)
@@ -270,21 +391,21 @@ def main() -> None:
         print(f"[http-verify] /health -> {http_health.strip()}", flush=True)
         print(f"[http-verify] /screen.bmp?scale=2 -> {len(http_bmp)} bytes in {t_bmp_ms}ms", flush=True)
         print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
-        assert '"os":"CranOS v0.9"' in http_health and '"ip":"10.0.2.15"' in http_health, f"unexpected /health response: {http_health}"
+        assert '"os":"CranOS v0.10"' in http_health and '"ip":"10.0.2.15"' in http_health, f"unexpected /health response: {http_health}"
         assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys, f"unexpected /sys response: {http_sys}"
-        assert "CranOS v0.9 KVM" in http_kvm, "unexpected /kvm HTML response"
+        assert "CranOS v0.10 KVM" in http_kvm, "unexpected /kvm HTML response"
         assert "[MODEL_LOADED]" in http_logs and "[net] Ready Intel e1000" in http_logs, "unexpected /logs response"
         assert http_bmp[:2] == b"BM" and len(http_bmp) == 54 + 960 * 540 * 3 and any(http_bmp[54:4096]), f"unexpected /screen.bmp len={len(http_bmp)}"
         assert '"ok":true' in http_inp, f"unexpected /input response: {http_inp}"
         assert '"object":"chat.completion"' in http_chat and '"choices"' in http_chat, f"unexpected /v1/chat/completions response: {http_chat}"
 
-        # CranOS v0.9 Rescue, Forensics, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
+        # CranOS v0.10 Rescue, Forensics, NTFS, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
         http_triage = urllib.request.urlopen("http://127.0.0.1:18080/triage", timeout=8).read().decode("utf-8", errors="replace")
-        assert "CranOS v0.9 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
+        assert "CranOS v0.10 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
         assert "Error Information Log" in http_triage and "PCIe Link Health" in http_triage and "SMBIOS" in http_triage, "missing forensics sections in /triage"
 
         http_bundle = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/bundle.json", timeout=8).read().decode("utf-8"))
-        assert http_bundle["os"] == "CranOS v0.9" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
+        assert http_bundle["os"] == "CranOS v0.10" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
 
         http_boot = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/boot/entries", timeout=4).read().decode("utf-8"))
         assert "boot_current" in http_boot and isinstance(http_boot["entries"], list), f"unexpected /boot/entries: {http_boot}"
@@ -350,8 +471,37 @@ def main() -> None:
         bak = urllib.request.urlopen("http://127.0.0.1:18080/esp/read?path=/EFI/RESCUE.BAK", timeout=4).read()
         assert rd2 == b"second-version-repaired\n" and bak == b"first-version\n", f"ESP read2/bak mismatch: {rd2!r} / {bak!r}"
 
-        bench_bytes = urllib.request.urlopen("http://127.0.0.1:18080/bench.bin?mb=1", timeout=10).read()
-        assert len(bench_bytes) == 1024 * 1024, f"unexpected /bench.bin len={len(bench_bytes)}"
+        bench_bytes = urllib.request.urlopen("http://127.0.0.1:18080/bench.bin?mb=2", timeout=10).read()
+        assert len(bench_bytes) == 2 * 1024 * 1024, f"unexpected /bench.bin len={len(bench_bytes)}"
+
+        # Verify bare-metal read-only NTFS driver (resident + non-resident files + tool routing)
+        ntfs_vols = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/ntfs/list?path=/ntfs", timeout=4).read().decode("utf-8"))
+        assert any("WINRESCUE" in e["name"] for e in ntfs_vols["entries"]), f"missing WINRESCUE in /ntfs/list: {ntfs_vols}"
+        ntfs_root = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/ntfs/list?path=/ntfs0/", timeout=4).read().decode("utf-8"))
+        ntfs_names = {e["name"] for e in ntfs_root["entries"]}
+        assert {"boot.ini", "big.txt"}.issubset(ntfs_names), f"missing NTFS files: {ntfs_names}"
+        ntfs_res = urllib.request.urlopen("http://127.0.0.1:18080/fs?path=/ntfs0/boot.ini&offset=0&len=256", timeout=4).read()
+        assert b"CranOS" in ntfs_res and b"[boot loader]" in ntfs_res, f"bad resident NTFS read: {ntfs_res!r}"
+        ntfs_nonres = urllib.request.urlopen("http://127.0.0.1:18080/fs?path=/ntfs0/big.txt&offset=100&len=64", timeout=4).read()
+        expected_big = (b"NTFS-NONRES-RESCUE-LINE-" * 250)[:5000]
+        assert ntfs_nonres == expected_big[100:164], f"bad non-resident NTFS read: {ntfs_nonres!r}"
+        st_nt, body_nt = post_json("/tool", {"name": "read_file", "path": "/ntfs0/boot.ini"})
+        assert st_nt == 200 and "[boot loader]" in body_nt, f"NTFS read_file tool failed: {st_nt} {body_nt}"
+
+        # Verify native on-screen Hardware Triage Dashboard toggle via F9
+        st_f9, _ = post_json("/input", {"type": "key", "code": "F9"})
+        assert st_f9 == 200
+        time.sleep(0.2)
+        bmp_triage = urllib.request.urlopen("http://127.0.0.1:18080/screen.bmp?scale=2", timeout=10).read()
+        assert bmp_triage != http_bmp, "F9 Hardware Triage Dashboard did not change framebuffer pixels"
+        post_json("/input", {"type": "key", "code": "F9"})
+
+        # Verify host CLI scripts/cranos_ctl.py against QEMU CranOS
+        ctl_out = subprocess.check_output(
+            ["python3", os.path.join(root, "scripts", "cranos_ctl.py"), "--host", "127.0.0.1", "--port", "18080", "ntfs-ls", "/ntfs0/"],
+            text=True,
+        )
+        assert "boot.ini" in ctl_out and "big.txt" in ctl_out, f"cranos_ctl.py ntfs-ls failed: {ctl_out}"
 
         models_info = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/models", timeout=4).read().decode("utf-8"))
         assert len(models_info["models"]) >= 1, f"unexpected /models: {models_info}"
@@ -359,12 +509,13 @@ def main() -> None:
         assert st_ul == 200, f"unload failed: {st_ul}"
         st_ld, body_ld = post_json("/models/load", {"index": 0}, timeout=20)
         assert st_ld == 200 and '"ok":true' in body_ld, f"remote model load failed: {st_ld} {body_ld}"
-        print(f"[v0.9-verify] ALL endpoints verified (triage, bundle, boot_entries, tool, script, pcap={len(pcap)}B, fs, disk/raw, esp write+BAK, bench=1MiB, models reload)", flush=True)
+        print(f"[v0.10-verify] ALL endpoints verified (triage, F9 UI, bundle, boot_entries, tool, script, pcap={len(pcap)}B, fs, ntfs res+nonres, disk/raw, esp write+BAK, bench=2MiB, cranos_ctl, models reload)", flush=True)
 
         assert "[nvme] PCI scan:" in full, "kernel bare-metal NVMe driver did not initialize"
         assert "[ring0] Fault-trapping JIT trampoline verified" in full, "Ring-0 fault trampoline self-test failed"
         assert "[hda] Ready" in full and "dma_ok=true" in full, "bare-metal Intel HDA PCIe audio driver or DMA verification failed"
         assert "[fat32] Mounted esp0" in full, "kernel FAT32 ESP driver did not mount ESP"
+        assert "[ntfs] Mounted ntfs0" in full, "kernel NTFS driver did not mount WINRESCUE partition"
         assert "[net] Ready Intel e1000" in full and "IP=10.0.2.15" in full, "bare-metal Ethernet e1000 or DHCP failed"
         assert "[selftest] CranScript + list_files(/cranos)=" in full, "CranScript or list_files self-test failed"
         assert "[selftest] Rescue+Forensics+Net verified (SMART+ErrLog+MCA+PCIe+SMBIOS+ACPI+grep+ICMP)" in full, "v0.9 rescue+forensics self-test failed"

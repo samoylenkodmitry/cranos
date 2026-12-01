@@ -850,13 +850,16 @@ pub fn triage_report() -> String {
         findings.push(String::from("[WARN] ACPI table checksum anomaly detected"));
     }
 
-    if net::is_ready() {
+    if net::is_airgap() {
+        findings.push(String::from("[OK] Security: AIR-GAP MODE active (Ethernet hardware disabled)"));
+    } else if net::is_ready() {
         findings.push(format!("[OK] Network: {}", net::summary_line()));
     } else {
         findings.push(String::from("[WARN] No active bare-metal Ethernet NIC"));
     }
+    findings.push(format!("[OK] Volumes: {} | {}", crate::fat32::summary_line(), crate::ntfs::summary_line()));
 
-    let mut out = String::from("=== CranOS v0.9 Autonomous Bare-Metal Triage ===\nPrioritized Findings:\n");
+    let mut out = String::from("=== CranOS v0.10 Autonomous Bare-Metal Triage ===\nPrioritized Findings:\n");
     for f in &findings {
         out.push_str("  ");
         out.push_str(f);
@@ -889,6 +892,7 @@ pub fn bundle_json() -> String {
     let logs = serial::recent_logs(24576);
     let net_info = net::info_report();
     let esp_list = crate::fat32::summary_line();
+    let ntfs_list = crate::ntfs::summary_line();
     let models = ext4::discover_models();
     let mut models_json = String::from("[");
     for (i, m) in models.iter().enumerate() {
@@ -907,7 +911,8 @@ pub fn bundle_json() -> String {
     models_json.push(']');
 
     format!(
-        "{{\"os\":\"CranOS v0.9\",\"uptime_s\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"arena_mib\":{},\"esp\":\"{}\",\"net\":\"{}\",\"models\":{},\"boot_entries\":{},\"triage\":\"{}\",\"logs\":\"{}\"}}\n",
+        "{{\"os\":\"CranOS v0.10\",\"airgap\":{},\"uptime_s\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"arena_mib\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"net\":\"{}\",\"models\":{},\"boot_entries\":{},\"triage\":\"{}\",\"logs\":\"{}\"}}\n",
+        net::is_airgap(),
         cpu::now_nanos() / 1_000_000_000,
         pwr.temp_c.unwrap_or(0),
         pwr.gpu_temp_c.unwrap_or(0),
@@ -915,6 +920,7 @@ pub fn bundle_json() -> String {
         mst.total_bytes / (1024 * 1024),
         mst.model_arena_cap / (1024 * 1024),
         json_escape(&esp_list),
+        json_escape(&ntfs_list),
         json_escape(&net_info),
         models_json,
         uefi_boot_entries_json().trim(),

@@ -35,9 +35,9 @@ const RTL_RX_BUF_STRIDE: usize = 16384;
 const RTL_RX_BUF_LIMIT: u32 = 0x3FFF; // Exact Linux r8169 R8169_RX_BUF_SIZE (SZ_16K - 1)
 const API_PORT: u16 = 8080;
 const VNC_PORT: u16 = 5900;
-const TCP_MSS: usize = 1360;
-const TCP_MAX_INFLIGHT: usize = 16 * TCP_MSS;
-const TCP_RTO_NS: u64 = 180_000_000;
+const TCP_MSS: usize = 1460;
+const TCP_MAX_INFLIGHT: usize = 256 * 1024;
+const TCP_RTO_NS: u64 = 150_000_000;
 const MAX_TCP_CONNS: usize = 6;
 
 const ETH_TYPE_IPV4: u16 = 0x0800;
@@ -903,6 +903,8 @@ struct ApiConn {
     tx_sent: usize,
     peer_seq: u32,
     peer_wnd: u32,
+    peer_wscale: u8,
+    peer_mss: usize,
     rx_buf: Vec<u8>,
     tx_buf: Vec<u8>,
     close_after_tx: bool,
@@ -924,7 +926,9 @@ impl ApiConn {
             tx_acked: 0,
             tx_sent: 0,
             peer_seq: 0,
-            peer_wnd: 16384,
+            peer_wnd: 65535,
+            peer_wscale: 0,
+            peer_mss: TCP_MSS,
             rx_buf: Vec::new(),
             tx_buf: Vec::new(),
             close_after_tx: false,
@@ -1009,9 +1013,14 @@ struct NetStack {
 }
 
 static NET_READY: AtomicBool = AtomicBool::new(false);
+static AIRGAP_MODE: AtomicBool = AtomicBool::new(false);
 static LAST_REMOTE_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_LEFT_S: AtomicU32 = AtomicU32::new(0);
 static mut NET_STATE: Option<NetStack> = None;
+
+pub fn is_airgap() -> bool {
+    AIRGAP_MODE.load(Ordering::Acquire)
+}
 
 pub fn last_remote_activity_ns() -> u64 {
     LAST_REMOTE_ACTIVITY_NS.load(Ordering::Acquire)
@@ -1242,12 +1251,16 @@ impl NetStack {
     }
 
     fn send_eth(&mut self, dst_mac: [u8; 6], eth_type: u16, payload: &[u8]) -> bool {
-        let mut frame = vec![0u8; 14 + payload.len()];
+        let len = 14 + payload.len();
+        if len > 1518 {
+            return false;
+        }
+        let mut frame = [0u8; 1518];
         frame[0..6].copy_from_slice(&dst_mac);
         frame[6..12].copy_from_slice(&self.nic.mac);
         frame[12..14].copy_from_slice(&eth_type.to_be_bytes());
-        frame[14..].copy_from_slice(payload);
-        self.nic.send_frame(&frame)
+        frame[14..len].copy_from_slice(payload);
+        self.nic.send_frame(&frame[..len])
     }
 
     fn send_arp(&mut self, op: u16, target_mac: [u8; 6], target_ip: [u8; 4], eth_dst: [u8; 6]) {
@@ -1270,7 +1283,7 @@ impl NetStack {
             return false;
         }
         self.ip_id = self.ip_id.wrapping_add(1);
-        let mut pkt = vec![0u8; total_len];
+        let mut pkt = [0u8; 1500];
         pkt[0] = 0x45;
         pkt[1] = 0;
         pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
@@ -1282,20 +1295,23 @@ impl NetStack {
         pkt[16..20].copy_from_slice(&dst_ip);
         let csum = inet_checksum(&pkt[0..20]);
         pkt[10..12].copy_from_slice(&csum.to_be_bytes());
-        pkt[20..].copy_from_slice(l4);
-        self.send_eth(dst_mac, ETH_TYPE_IPV4, &pkt)
+        pkt[20..total_len].copy_from_slice(l4);
+        self.send_eth(dst_mac, ETH_TYPE_IPV4, &pkt[..total_len])
     }
 
     fn send_udp(&mut self, dst_mac: [u8; 6], src_ip: [u8; 4], dst_ip: [u8; 4], src_port: u16, dst_port: u16, data: &[u8]) -> bool {
         let udp_len = 8 + data.len();
-        let mut udp = vec![0u8; udp_len];
+        if udp_len > 1480 {
+            return false;
+        }
+        let mut udp = [0u8; 1480];
         udp[0..2].copy_from_slice(&src_port.to_be_bytes());
         udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
         udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
-        udp[8..].copy_from_slice(data);
-        let csum = l4_checksum(src_ip, dst_ip, IP_PROTO_UDP, &udp);
+        udp[8..udp_len].copy_from_slice(data);
+        let csum = l4_checksum(src_ip, dst_ip, IP_PROTO_UDP, &udp[..udp_len]);
         udp[6..8].copy_from_slice(&if csum == 0 { 0xFFFF } else { csum }.to_be_bytes());
-        self.send_ipv4_raw(dst_mac, src_ip, dst_ip, IP_PROTO_UDP, &udp)
+        self.send_ipv4_raw(dst_mac, src_ip, dst_ip, IP_PROTO_UDP, &udp[..udp_len])
     }
 
     fn send_tcp(
@@ -1309,19 +1325,43 @@ impl NetStack {
         flags: u8,
         data: &[u8],
     ) -> bool {
-        let tcp_len = 20 + data.len();
-        let mut tcp = vec![0u8; tcp_len];
+        self.send_tcp_opts(dst_mac, dst_ip, src_port, dst_port, seq, ack, flags, &[], data)
+    }
+
+    fn send_tcp_opts(
+        &mut self,
+        dst_mac: [u8; 6],
+        dst_ip: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        opts: &[u8],
+        data: &[u8],
+    ) -> bool {
+        let hdr_len = 20 + opts.len();
+        let tcp_len = hdr_len + data.len();
+        if opts.len() % 4 != 0 || hdr_len > 60 || tcp_len > 1480 {
+            return false;
+        }
+        let mut tcp = [0u8; 1480];
         tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
         tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
         tcp[4..8].copy_from_slice(&seq.to_be_bytes());
         tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-        tcp[12] = 0x50; // data offset = 5 (20 bytes)
+        tcp[12] = ((hdr_len / 4) as u8) << 4;
         tcp[13] = flags;
-        tcp[14..16].copy_from_slice(&32768u16.to_be_bytes()); // window
-        tcp[20..].copy_from_slice(data);
-        let csum = l4_checksum(self.ip, dst_ip, IP_PROTO_TCP, &tcp);
+        tcp[14..16].copy_from_slice(&32768u16.to_be_bytes()); // window (x4 = 128 KiB when WScale=2)
+        if !opts.is_empty() {
+            tcp[20..hdr_len].copy_from_slice(opts);
+        }
+        if !data.is_empty() {
+            tcp[hdr_len..tcp_len].copy_from_slice(data);
+        }
+        let csum = l4_checksum(self.ip, dst_ip, IP_PROTO_TCP, &tcp[..tcp_len]);
         tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-        self.send_ipv4_raw(dst_mac, self.ip, dst_ip, IP_PROTO_TCP, &tcp)
+        self.send_ipv4_raw(dst_mac, self.ip, dst_ip, IP_PROTO_TCP, &tcp[..tcp_len])
     }
 
     fn resolve_mac(&mut self, dst_ip: [u8; 4], timeout_ms: u64) -> Option<[u8; 6]> {
@@ -1435,14 +1475,15 @@ impl NetStack {
         }
 
         let mut sent_segs = 0usize;
-        while sent_segs < 16 {
-            let (tx_acked, tx_sent, tx_len, peer_wnd, peer_mac, peer_ip, local_port, peer_port, our_una, peer_seq) = {
+        while sent_segs < 64 {
+            let (tx_acked, tx_sent, tx_len, peer_wnd, peer_mss, peer_mac, peer_ip, local_port, peer_port, our_una, peer_seq) = {
                 let c = &self.api_conns[conn_idx];
                 (
                     c.tx_acked,
                     c.tx_sent,
                     c.tx_buf.len(),
                     c.peer_wnd as usize,
+                    c.peer_mss.clamp(536, TCP_MSS),
                     c.peer_mac,
                     c.peer_ip,
                     c.local_port,
@@ -1470,7 +1511,7 @@ impl NetStack {
             if inflight >= eff_wnd {
                 break;
             }
-            let avail = (tx_len - tx_sent).min(eff_wnd - inflight).min(TCP_MSS);
+            let avail = (tx_len - tx_sent).min(eff_wnd - inflight).min(peer_mss);
             if avail == 0 {
                 break;
             }
@@ -1479,7 +1520,9 @@ impl NetStack {
             let flags = if is_burst_end { TCP_ACK | TCP_PSH } else { TCP_ACK };
             let mut seg = [0u8; TCP_MSS];
             seg[..avail].copy_from_slice(&self.api_conns[conn_idx].tx_buf[tx_sent..tx_sent + avail]);
-            self.send_tcp(peer_mac, peer_ip, local_port, peer_port, seq, peer_seq, flags, &seg[..avail]);
+            if !self.send_tcp(peer_mac, peer_ip, local_port, peer_port, seq, peer_seq, flags, &seg[..avail]) {
+                break;
+            }
             self.api_conns[conn_idx].tx_sent += avail;
             self.api_conns[conn_idx].last_tx_ns = now;
             sent_segs += 1;
@@ -1543,8 +1586,9 @@ impl NetStack {
             let (up, mbps, _) = self.nic.link_status();
             let (sw, sh) = fb::screen_dims();
             let esp_info = crate::fat32::summary_line();
+            let ntfs_info = crate::ntfs::summary_line();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.9\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"esp\":\"{}\",\"auth_required\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.10\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"esp\":\"{}\",\"ntfs\":\"{}\",\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -1559,7 +1603,9 @@ impl NetStack {
                 VNC_PORT,
                 json_escape(&self.active_model_name),
                 json_escape(&esp_info),
+                json_escape(&ntfs_info),
                 !self.auth_token.is_empty(),
+                is_airgap(),
                 cpu::now_nanos() / 1_000_000_000,
                 WATCHDOG_LEFT_S.load(Ordering::Acquire),
                 self.api_requests_served
@@ -1710,6 +1756,8 @@ impl NetStack {
                     let en = st.saturating_add(len).min(b.len());
                     (b[st..en].to_vec(), tot)
                 })
+            } else if fpath.starts_with("/ntfs") || fpath.starts_with("ntfs") {
+                crate::ntfs::read_file_range(&fpath, offset, len)
             } else {
                 crate::ext4::read_file_range(&fpath, offset, len)
             };
@@ -1761,6 +1809,30 @@ impl NetStack {
                 Err(e) => {
                     let body = format!("{{\"error\":\"{}\"}}\n", e);
                     self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/ntfs/list" {
+            let p = query_param(path, "path").unwrap_or_else(|| String::from("/ntfs"));
+            match crate::ntfs::list_dir(&p) {
+                Ok(items) => {
+                    let mut body = format!("{{\"path\":\"{}\",\"entries\":[", json_escape(&p));
+                    for (i, e) in items.iter().enumerate() {
+                        if i > 0 {
+                            body.push(',');
+                        }
+                        body.push_str(&format!(
+                            "{{\"name\":\"{}\",\"is_dir\":{},\"size\":{}}}",
+                            json_escape(&e.name),
+                            e.is_dir,
+                            e.size
+                        ));
+                    }
+                    body.push_str("]}\n");
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(e) => {
+                    let body = format!("{{\"error\":\"{}\"}}\n", e);
+                    self.send_api_http_response(conn_idx, "404 Not Found", "application/json", &body);
                 }
             }
         } else if method == "GET" && path_base == "/esp/list" {
@@ -1868,7 +1940,7 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
-            body.push_str("CranOS v0.9 Bare-Metal Rescue, Network & KVM Node\n");
+            body.push_str("CranOS v0.10 Bare-Metal Rescue, Network & KVM Node\n");
             body.push_str(&format!("NIC: {} ({})\n", self.nic.name, format_mac(self.nic.mac)));
             body.push_str(&format!(
                 "IP: {}  Mask: {}  GW: {}  DNS: {}  VNC: :{}\n",
@@ -1879,6 +1951,7 @@ impl NetStack {
                 VNC_PORT
             ));
             body.push_str(&format!("ESP: {}\n", crate::fat32::summary_line()));
+            body.push_str(&format!("NTFS: {}\n", crate::ntfs::summary_line()));
             body.push_str(&format!("Model: {}\n\n", self.active_model_name));
             body.push_str(&nvme::smart_and_gpt_report());
             body.push('\n');
@@ -1956,7 +2029,7 @@ impl NetStack {
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }
@@ -2002,6 +2075,37 @@ impl NetStack {
                     None => return,
                 },
             };
+            // Parse TCP SYN options (MSS kind=2, RFC 7323 Window Scale kind=3)
+            let mut peer_mss = TCP_MSS;
+            let mut peer_wscale = 0u8;
+            let mut peer_has_wscale = false;
+            if data_off > 20 {
+                let opts = &tcp[20..data_off];
+                let mut o = 0usize;
+                while o < opts.len() {
+                    match opts[o] {
+                        0 => break,
+                        1 => o += 1,
+                        kind => {
+                            if o + 1 >= opts.len() {
+                                break;
+                            }
+                            let olen = opts[o + 1] as usize;
+                            if olen < 2 || o + olen > opts.len() {
+                                break;
+                            }
+                            if kind == 2 && olen == 4 {
+                                let m = u16::from_be_bytes([opts[o + 2], opts[o + 3]]) as usize;
+                                peer_mss = m.clamp(536, TCP_MSS);
+                            } else if kind == 3 && olen == 3 {
+                                peer_wscale = opts[o + 2].min(14);
+                                peer_has_wscale = true;
+                            }
+                            o += olen;
+                        }
+                    }
+                }
+            }
             let isn = 0x5100_0000u32.wrapping_add((now as u32) & 0x00FF_FFFF);
             let peer_seq = seq.wrapping_add(1);
             let kind = if dst_port == VNC_PORT { ConnKind::Vnc } else { ConnKind::Http };
@@ -2016,7 +2120,9 @@ impl NetStack {
                 tx_acked: 0,
                 tx_sent: 0,
                 peer_seq,
-                peer_wnd: peer_wnd.max(1360),
+                peer_wnd: peer_wnd.max(1460),
+                peer_wscale,
+                peer_mss,
                 rx_buf: Vec::new(),
                 tx_buf: Vec::new(),
                 close_after_tx: false,
@@ -2024,7 +2130,14 @@ impl NetStack {
                 last_tx_ns: now,
                 vnc: if kind == ConnKind::Vnc { Some(crate::kvm::VncSession::new()) } else { None },
             };
-            self.send_tcp(src_mac, src_ip, dst_port, src_port, isn, peer_seq, TCP_SYN | TCP_ACK, &[]);
+            if peer_has_wscale {
+                // MSS=1460 (0x05B4) + WScale shift=2 (128 KiB RX window) + NOP padding (8 bytes)
+                let syn_opts = [2u8, 4, 0x05, 0xB4, 3, 3, 2, 1];
+                self.send_tcp_opts(src_mac, src_ip, dst_port, src_port, isn, peer_seq, TCP_SYN | TCP_ACK, &syn_opts, &[]);
+            } else {
+                let syn_opts = [2u8, 4, 0x05, 0xB4];
+                self.send_tcp_opts(src_mac, src_ip, dst_port, src_port, isn, peer_seq, TCP_SYN | TCP_ACK, &syn_opts, &[]);
+            }
             return;
         }
 
@@ -2036,7 +2149,8 @@ impl NetStack {
             return;
         }
         self.api_conns[idx].last_ns = now;
-        self.api_conns[idx].peer_wnd = peer_wnd;
+        let shift = self.api_conns[idx].peer_wscale;
+        self.api_conns[idx].peer_wnd = peer_wnd.saturating_mul(1u32 << shift);
 
         if self.api_conns[idx].state == ApiConnState::SynRecvd && (flags & TCP_ACK) != 0 {
             if ack_num == self.api_conns[idx].our_una {
@@ -2387,8 +2501,15 @@ fn parse_dhcp_reply(
 // ============================================================================
 
 /// Discovers PCIe Ethernet controllers (RTL8168 / Intel e1000), enables DMA, and runs DHCP
-/// (with optional static IPv4 fallback from `\EFI\cranos\net.cfg` and Bearer token from `\EFI\cranos\token`).
+/// (with optional static IPv4 fallback from `\EFI\cranos\net.cfg`, Bearer token from
+/// `\EFI\cranos\token`, and air-gap lock from `\EFI\cranos\airgap`).
 pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
+    if boot_info.airgap_mode != 0 {
+        AIRGAP_MODE.store(true, Ordering::Release);
+        kprintln!("[net] AIR-GAP MODE active (\\EFI\\cranos\\airgap) — Ethernet hardware disabled");
+        return false;
+    }
+
     let devs: Vec<nvme::PciDeviceInfo> = nvme::pci_devices()
         .into_iter()
         .filter(|d| d.class == 0x02 && d.subclass == 0x00)
@@ -2398,24 +2519,50 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         return false;
     }
 
-    let mut nic_opt = None;
+    // Probe all matching Ethernet NICs so multi-NIC machines (e.g. onboard Intel + PCIe Realtek)
+    // automatically pick the interface with an active physical Ethernet cable!
+    let mut candidates: Vec<NicHw> = Vec::new();
     for d in &devs {
-        if d.vendor == 0x10EC && matches!(d.device, 0x8168 | 0x8169 | 0x8136 | 0x8125) {
-            nic_opt = init_rtl8168(pml4_phys, d);
-        } else if d.vendor == 0x8086 && matches!(d.device, 0x100E | 0x100F | 0x1004 | 0x100C | 0x10D3 | 0x10EA) {
-            nic_opt = init_e1000(pml4_phys, d);
-        }
-        if nic_opt.is_some() {
-            break;
+        let probed = if d.vendor == 0x10EC
+            && matches!(d.device, 0x8168 | 0x8169 | 0x8161 | 0x8162 | 0x8136 | 0x8125 | 0x8126)
+        {
+            init_rtl8168(pml4_phys, d)
+        } else if d.vendor == 0x8086
+            && matches!(d.device, 0x100E | 0x100F | 0x1004 | 0x100C | 0x10D3 | 0x10EA)
+        {
+            init_e1000(pml4_phys, d)
+        } else {
+            None
+        };
+        if let Some(n) = probed {
+            let is_up = n.link_status().0;
+            candidates.push(n);
+            if is_up {
+                break;
+            }
         }
     }
 
-    let Some(nic) = nic_opt else {
+    if candidates.is_empty() {
         kprintln!("[net] Found {} Ethernet NIC(s), none matched RTL8168/e1000", devs.len());
         return false;
-    };
+    }
 
-    let (up, mbps, full) = nic.link_status();
+    // If no candidate is immediately UP (e.g. PHY just woke up), poll all candidates up to 4.2s for 1000BASE-T autoneg.
+    let mut chosen_idx = candidates.iter().position(|n| n.link_status().0);
+    if chosen_idx.is_none() {
+        let dl = cpu::now_nanos() + 4_200_000_000;
+        while cpu::now_nanos() < dl {
+            if let Some(i) = candidates.iter().position(|n| n.link_status().0) {
+                chosen_idx = Some(i);
+                break;
+            }
+            cpu::busy_wait_us(10_000);
+        }
+    }
+    let nic = candidates.swap_remove(chosen_idx.unwrap_or(0));
+
+    let (_up, mbps, full) = nic.link_status();
     let pci = nic.pci_loc;
     let name = nic.name;
     let mac_s = format_mac(nic.mac);
@@ -2444,16 +2591,6 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         pending_reboot_entry: None,
     };
 
-    // If link is not yet up (e.g. PHY just woke up from Linux shutdown), wait up to 4.2s for 1000BASE-T autoneg.
-    if !up {
-        let dl = cpu::now_nanos() + 4_200_000_000;
-        while cpu::now_nanos() < dl {
-            if stack.nic.link_status().0 {
-                break;
-            }
-            cpu::busy_wait_us(10_000);
-        }
-    }
     let (up2, mbps2, full2) = stack.nic.link_status();
     let dhcp_ok = if up2 { stack.run_dhcp(2_000) } else { false };
     if !dhcp_ok && boot_info.has_static_net != 0 && boot_info.static_ip != [0; 4] {
@@ -2537,6 +2674,9 @@ pub fn ip_string() -> String {
 }
 
 pub fn summary_line() -> String {
+    if is_airgap() {
+        return String::from("AIR-GAP MODE (NIC hardware disabled)");
+    }
     if !is_ready() {
         return String::from("No supported Ethernet NIC");
     }
@@ -2612,7 +2752,7 @@ pub fn poll() {
             st.last_beacon_ns = now;
             let (up, mbps, _) = st.nic.link_status();
             let msg = format!(
-                "CRANOS v0.9 ip={} http={} vnc={} mac={} link={}({}) nic={}\n",
+                "CRANOS v0.10 ip={} http={} vnc={} mac={} link={}({}) nic={}\n",
                 format_ip(st.ip),
                 API_PORT,
                 VNC_PORT,
@@ -2625,7 +2765,7 @@ pub fn poll() {
             st.send_udp([0xFF; 6], src_ip, [255; 4], 9999, 9999, msg.as_bytes());
         }
         let mut buf = [0u8; BUF_SIZE];
-        for _ in 0..64 {
+        for _ in 0..128 {
             let Some(n) = st.nic.recv_frame(&mut buf) else {
                 break;
             };
@@ -2749,6 +2889,9 @@ pub fn finish_api_response(conn_idx: usize, reply_text: &str) {
 }
 
 pub fn info_report() -> String {
+    if is_airgap() {
+        return String::from("AIR-GAP MODE active (\\EFI\\cranos\\airgap): Ethernet hardware disabled");
+    }
     if !is_ready() {
         return String::from("no bare-metal Ethernet NIC initialized");
     }
@@ -3347,51 +3490,84 @@ pub fn send_wol(mac_str: &str) -> Result<String, &'static str> {
     }
 }
 
-/// Broadcasts a passive `DHCPDISCOVER` (never sends `DHCPREQUEST`) and collects EVERY
-/// responding DHCP server on the LAN to flag rogue/duplicate DHCP servers.
+/// Audits the LAN for active and rogue DHCP servers using both RFC 2131 `DHCPINFORM`
+/// (instant zero-lease response from configured servers) and passive `DHCPDISCOVER`
+/// (catches rogue servers that ignore `DHCPINFORM`). Never sends `DHCPREQUEST`.
 pub fn detect_dhcp_servers(duration_ms: u64) -> Result<String, &'static str> {
     if !is_ready() {
         return Err("no Ethernet NIC ready");
     }
-    let ms = duration_ms.clamp(500, 4000);
+    let ms = duration_ms.clamp(600, 4000);
     unsafe {
         let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
             return Err("NIC missing");
         };
-        let xid = 0x524F_4755u32 ^ (cpu::now_nanos() as u32);
-        let mut disc = vec![0u8; 300];
-        disc[0] = 1; // BOOTREQUEST
-        disc[1] = 1; // Ethernet
+        let now_lo = cpu::now_nanos() as u32;
+        let xid_inform = 0x494E_464Fu32 ^ now_lo;
+        let xid_disc = 0x524F_4755u32 ^ now_lo.rotate_left(7);
+
+        let mut inform = [0u8; 300];
+        inform[0] = 1; // BOOTREQUEST
+        inform[1] = 1; // Ethernet
+        inform[2] = 6;
+        inform[4..8].copy_from_slice(&xid_inform.to_be_bytes());
+        inform[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // broadcast reply
+        inform[12..16].copy_from_slice(&st.ip); // ciaddr = our current IP
+        inform[28..34].copy_from_slice(&st.nic.mac);
+        inform[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        inform[240] = 53; inform[241] = 1; inform[242] = 8; // DHCPINFORM
+        inform[243] = 55; inform[244] = 3; inform[245] = 1; inform[246] = 3; inform[247] = 6;
+        inform[248] = 255;
+
+        let probe_mac = [0x02, 0x43, 0x52, 0x41, 0x4E, (now_lo & 0xFF) as u8];
+        let mut disc = [0u8; 300];
+        disc[0] = 1;
+        disc[1] = 1;
         disc[2] = 6;
-        disc[4..8].copy_from_slice(&xid.to_be_bytes());
+        disc[4..8].copy_from_slice(&xid_disc.to_be_bytes());
         disc[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
-        disc[28..34].copy_from_slice(&st.nic.mac);
+        disc[28..34].copy_from_slice(&probe_mac);
         disc[236..240].copy_from_slice(&[99, 130, 83, 99]);
         disc[240] = 53; disc[241] = 1; disc[242] = 1; // DHCPDISCOVER
         disc[243] = 55; disc[244] = 3; disc[245] = 1; disc[246] = 3; disc[247] = 6;
         disc[248] = 255;
 
-        let mut servers: Vec<([u8; 4], [u8; 6], [u8; 4], [u8; 4], [u8; 4])> = Vec::new();
+        st.nic.set_promisc(true);
+        let src_ip = st.ip;
+        if src_ip != [0; 4] {
+            st.send_udp([0xFF; 6], src_ip, [255; 4], 68, 67, &inform);
+        }
+        st.send_udp([0xFF; 6], [0; 4], [255; 4], 68, 67, &disc);
+
+        let mut servers: Vec<([u8; 4], [u8; 6], [u8; 4], [u8; 4], [u8; 4], &'static str)> = Vec::new();
         let mut buf = [0u8; BUF_SIZE];
         let start_ns = cpu::now_nanos();
         let deadline = start_ns + ms * 1_000_000;
-        let retry_at = start_ns + (ms / 2).min(450) * 1_000_000;
+        let retry_at = start_ns + (ms / 2).min(500) * 1_000_000;
         let mut retried = false;
-        st.send_udp([0xFF; 6], [0; 4], [255; 4], 68, 67, &disc);
         while cpu::now_nanos() < deadline {
             if !retried && cpu::now_nanos() >= retry_at {
                 retried = true;
+                if src_ip != [0; 4] {
+                    st.send_udp([0xFF; 6], src_ip, [255; 4], 68, 67, &inform);
+                }
                 st.send_udp([0xFF; 6], [0; 4], [255; 4], 68, 67, &disc);
             }
             if let Some(n) = st.nic.recv_frame(&mut buf) {
                 let f = &buf[..n];
-                if let Some((mt, yiaddr, si, _sm, ro, dn)) = parse_dhcp_reply(f, xid)
-                    && mt == 2
-                {
+                let hit = parse_dhcp_reply(f, xid_inform)
+                    .filter(|r| r.0 == 5)
+                    .map(|r| (r, "ACK/INFORM"))
+                    .or_else(|| {
+                        parse_dhcp_reply(f, xid_disc)
+                            .filter(|r| r.0 == 2)
+                            .map(|r| (r, "OFFER"))
+                    });
+                if let Some(((_mt, yiaddr, si, _sm, ro, dn), kind)) = hit {
                     let mut smac = [0u8; 6];
                     smac.copy_from_slice(&f[6..12]);
                     if !servers.iter().any(|s| s.0 == si && s.1 == smac) {
-                        servers.push((si, smac, yiaddr, ro, dn));
+                        servers.push((si, smac, yiaddr, ro, dn, kind));
                     }
                 } else {
                     st.handle_background_frame(f);
@@ -3400,16 +3576,18 @@ pub fn detect_dhcp_servers(duration_ms: u64) -> Result<String, &'static str> {
             fb::pump_live_mid_inference();
             core::hint::spin_loop();
         }
+        st.nic.set_promisc(false);
         let status = match servers.len() {
             0 => "NO DHCP SERVERS RESPONDED",
             1 => "OK (1 DHCP server)",
             _ => "ALERT: MULTIPLE / ROGUE DHCP SERVERS DETECTED!",
         };
         let mut out = format!("DHCP Audit ({}ms): {}\n", ms, status);
-        for (i, (si, smac, yi, ro, dn)) in servers.iter().enumerate() {
+        for (i, (si, smac, yi, ro, dn, kind)) in servers.iter().enumerate() {
             out.push_str(&format!(
-                "  #{}: server={} mac={} offered={} router={} dns={}\n",
+                "  #{}: [{}] server={} mac={} offered={} router={} dns={}\n",
                 i + 1,
+                kind,
                 format_ip(*si),
                 format_mac(*smac),
                 format_ip(*yi),

@@ -150,6 +150,10 @@ pub struct RtcDateTime {
 static IS_HYPERVISOR: AtomicBool = AtomicBool::new(false);
 static HAS_AMD_PSTATES: AtomicBool = AtomicBool::new(false);
 static HAS_AMD_SMN_TEMP: AtomicBool = AtomicBool::new(false);
+static HAS_INTEL_DTS_TEMP: AtomicBool = AtomicBool::new(false);
+static INTEL_USE_PKG_DTS: AtomicBool = AtomicBool::new(false);
+static INTEL_TJMAX_C: AtomicU8 = AtomicU8::new(100);
+static INTEL_CUR_MHZ: AtomicU32 = AtomicU32::new(0);
 static HAS_CLEVO_EC: AtomicBool = AtomicBool::new(false);
 static CLEVO_MANUAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -339,6 +343,45 @@ pub fn restore_auto_fans() {
     }
 }
 
+fn read_intel_dts_temp_c() -> Option<u8> {
+    if !HAS_INTEL_DTS_TEMP.load(Ordering::Acquire) {
+        return None;
+    }
+    let msr = if INTEL_USE_PKG_DTS.load(Ordering::Acquire) {
+        0x1B1u32 // IA32_PACKAGE_THERM_STATUS
+    } else {
+        0x19Cu32 // IA32_THERM_STATUS
+    };
+    let raw = crate::ring0::safe_rdmsr(msr).ok()?;
+    if (raw & (1u64 << 31)) == 0 {
+        return None;
+    }
+    let delta = ((raw >> 16) & 0x7F) as u8;
+    let tj = INTEL_TJMAX_C.load(Ordering::Acquire);
+    let c = tj.saturating_sub(delta);
+    if (1..=120).contains(&c) { Some(c) } else { None }
+}
+
+fn read_intel_cur_mhz() -> u32 {
+    if let Ok(raw) = crate::ring0::safe_rdmsr(0x198) {
+        let ratio = ((raw >> 8) & 0xFF) as u32;
+        if (4..=75).contains(&ratio) {
+            return ratio * 100;
+        }
+    }
+    0
+}
+
+fn read_cpu_temp_c() -> Option<u8> {
+    if HAS_AMD_SMN_TEMP.load(Ordering::Acquire) {
+        read_amd_smn_tctl_c()
+    } else if HAS_INTEL_DTS_TEMP.load(Ordering::Acquire) {
+        read_intel_dts_temp_c()
+    } else {
+        None
+    }
+}
+
 fn read_amd_smn_tctl_c() -> Option<u8> {
     if !HAS_AMD_SMN_TEMP.load(Ordering::Acquire) {
         return None;
@@ -430,6 +473,7 @@ pub fn init() {
     vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
     vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
     let is_amd = &vendor == b"AuthenticAMD";
+    let is_intel = &vendor == b"GenuineIntel";
 
     let base_fam = (leaf1.eax >> 8) & 0xF;
     let ext_fam = (leaf1.eax >> 20) & 0xFF;
@@ -486,6 +530,34 @@ pub fn init() {
                 kprintln!("[power] AMD SMN Tctl live sensor online ({} C)", t);
             } else {
                 HAS_AMD_SMN_TEMP.store(false, Ordering::Release);
+            }
+        }
+    } else if is_intel && leaf0.eax >= 6 {
+        let leaf6 = __cpuid(6);
+        let has_core_dts = (leaf6.eax & 1) != 0;
+        let has_pkg_dts = (leaf6.eax & (1 << 6)) != 0;
+        if has_core_dts || has_pkg_dts {
+            let tj = crate::ring0::safe_rdmsr(0x1A2)
+                .ok()
+                .map(|v| ((v >> 16) & 0xFF) as u8)
+                .filter(|&t| (60..=115).contains(&t))
+                .unwrap_or(100);
+            INTEL_TJMAX_C.store(tj, Ordering::Release);
+            INTEL_USE_PKG_DTS.store(has_pkg_dts, Ordering::Release);
+            HAS_INTEL_DTS_TEMP.store(true, Ordering::Release);
+            let mhz = read_intel_cur_mhz();
+            INTEL_CUR_MHZ.store(mhz, Ordering::Release);
+            if let Some(t) = read_intel_dts_temp_c() {
+                LAST_TEMP_C.store(t, Ordering::Release);
+                kprintln!(
+                    "[power] Intel {} DTS live sensor online ({} C, TjMax={} C, {} MHz)",
+                    if has_pkg_dts { "Package" } else { "Core" },
+                    t,
+                    tj,
+                    mhz
+                );
+            } else {
+                HAS_INTEL_DTS_TEMP.store(false, Ordering::Release);
             }
         }
     }
@@ -565,7 +637,7 @@ pub fn profile() -> PowerProfile {
 /// Hard thermal safety yield only above genuine emergency limits (CPU >= 97 C or GPU >= 92 C)
 /// so normal quiet operation up to 95 C stays completely unthrottled while preventing shutoffs.
 pub fn thermal_cooldown_ms() -> u64 {
-    let cpu_t = if HAS_AMD_SMN_TEMP.load(Ordering::Acquire) {
+    let cpu_t = if HAS_AMD_SMN_TEMP.load(Ordering::Acquire) || HAS_INTEL_DTS_TEMP.load(Ordering::Acquire) {
         LAST_TEMP_C.load(Ordering::Acquire)
     } else {
         0
@@ -631,12 +703,18 @@ pub fn tick(busy: bool) -> bool {
     let prev_pstate = TARGET_PSTATE.load(Ordering::Relaxed);
     let prev_boost = TARGET_BOOST.load(Ordering::Relaxed);
     let prev_cpu_duty = LAST_CPU_DUTY.load(Ordering::Relaxed);
-    let temp_opt = read_amd_smn_tctl_c();
+    let temp_opt = read_cpu_temp_c();
     if let Some(t) = temp_opt {
         LAST_TEMP_C.store(t, Ordering::Release);
     } else if HAS_AMD_SMN_TEMP.load(Ordering::Acquire) && HAS_CLEVO_EC.load(Ordering::Acquire) {
         restore_auto_fans();
         return false;
+    }
+    if HAS_INTEL_DTS_TEMP.load(Ordering::Acquire) {
+        let mhz = read_intel_cur_mhz();
+        if mhz > 0 {
+            INTEL_CUR_MHZ.store(mhz, Ordering::Release);
+        }
     }
     let cpu_t = temp_opt.unwrap_or(prev_temp);
 
@@ -820,14 +898,19 @@ pub fn tick(busy: bool) -> bool {
 
 pub fn snapshot() -> PowerSnapshot {
     let p = TARGET_PSTATE.load(Ordering::Acquire);
-    let mhz = PSTATE_MHZ[(p as usize).min(7)].load(Ordering::Relaxed);
+    let mhz = if HAS_AMD_PSTATES.load(Ordering::Acquire) {
+        PSTATE_MHZ[(p as usize).min(7)].load(Ordering::Relaxed)
+    } else {
+        INTEL_CUR_MHZ.load(Ordering::Acquire)
+    };
     let temp = LAST_TEMP_C.load(Ordering::Acquire);
     let gpu_t = LAST_GPU_TEMP_C.load(Ordering::Acquire);
     let fan = LAST_CPU_DUTY.load(Ordering::Acquire);
     let gfan = LAST_GPU_DUTY.load(Ordering::Acquire);
+    let has_cpu_temp = HAS_AMD_SMN_TEMP.load(Ordering::Acquire) || HAS_INTEL_DTS_TEMP.load(Ordering::Acquire);
     PowerSnapshot {
         profile: profile(),
-        temp_c: if HAS_AMD_SMN_TEMP.load(Ordering::Acquire) && temp > 0 {
+        temp_c: if has_cpu_temp && temp > 0 {
             Some(temp)
         } else {
             None
@@ -877,6 +960,8 @@ pub fn format_header_pill() -> String {
                 "CPU {}C{} P{}{} {}MHz{}",
                 t, gpu_part, s.pstate, b, s.pstate_mhz, fan_part
             )
+        } else if s.pstate_mhz > 0 {
+            format!("CPU {}C{} {}MHz{}", t, gpu_part, s.pstate_mhz, fan_part)
         } else {
             format!("CPU {}C{}{}", t, gpu_part, fan_part)
         }

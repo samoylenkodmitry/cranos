@@ -19,6 +19,7 @@ use crate::forensics;
 use crate::hda;
 use crate::mem;
 use crate::net;
+use crate::ntfs;
 use crate::nvme;
 use crate::power::{self, PowerProfile};
 use crate::ring0;
@@ -35,12 +36,12 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Inspect PCIe GPUs (BAR0/1/3, live NVIDIA PMC/THERM/VRAM/Falcon status, and SSD firmware blobs).","name":"gpu_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Search filenames or full-text grep UTF-8 configs/logs under an ext4 directory (e.g. /etc, /var/log, /boot).","name":"grep_files","parameters":{"properties":{"mode":{"type":"string"},"path":{"type":"string"},"pattern":{"type":"string"}},"required":["path","pattern"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Audit CPU MCA crash banks, PCIe link/AER health, SMBIOS DIMM inventory, ACPI checksums, and optional multi-core DDR torture (memtest_mb=8..4096).","name":"hw_diag","parameters":{"properties":{"memtest_mb":{"type":"integer"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"List directory entries on mounted ext4 SSDs or /ram workspace.","name":"list_files","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"List directory entries on mounted ext4 SSDs, Windows NTFS partitions (/ntfs, /ntfs0/...), or /ram workspace.","name":"list_files","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Raw bare-metal Ethernet tool (RTL8168/e1000). action: info, dhcp, dhcp_audit, ping(target), arp_scan, port_scan(target,ports), sniff(ms), pcap(ms), wol(target), http_get(target).","name":"net_diag","parameters":{"properties":{"action":{"type":"string"},"ms":{"type":"integer"},"ports":{"type":"string"},"target":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"NVMe forensics across all SSDs. action: smart (default), error_log (Admin Page 0x01 failing LBAs), self_test_short, self_test_ext, self_test_log (Admin Page 0x06); optional ctrl index.","name":"nvme_smart","parameters":{"properties":{"action":{"type":"string"},"ctrl":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Live-modify OS settings: power_mode, temp_target(80..96), fan_cpu/fan_gpu(0=auto,35..255), prefill_cores, decode_cores, loopcd, accent_color, max_tokens.","name":"os_tune","parameters":{"properties":{"accent_color":{"type":"string"},"decode_cores":{"type":"integer"},"fan_cpu":{"type":"integer"},"fan_gpu":{"type":"integer"},"loopcd":{"type":"string"},"max_tokens":{"type":"integer"},"power_mode":{"type":"string"},"prefill_cores":{"type":"integer"},"temp_target":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"List PCIe hardware devices (compact by default; set all=true for bridges).","name":"pci_list","parameters":{"properties":{"all":{"type":"boolean"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Read UTF-8 text lines from ext4 SSD or /ram file.","name":"read_file","parameters":{"properties":{"max_lines":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Read UTF-8 text lines from ext4 SSD, Windows NTFS (/ntfs0/...), or /ram file.","name":"read_file","parameters":{"properties":{"max_lines":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Register a CranScript program as a new callable tool in this OS session.","name":"register_tool","parameters":{"properties":{"description":{"type":"string"},"name":{"type":"string"},"script":{"type":"string"}},"required":["name","script"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Run CranScript (let/fn/if/while/for/+=, PI, push/zeros). Canvas: fb_begin,fb_present,clear,rect,grad_v,line,circle,fill_circle,tri,fill_tri,raycast,text,rgb. Audio: audio_beep/sfx/chord/drum/play. Net/HW: net_ip,net_ping,net_arp_scan,net_sniff,net_http_get,nvme_smart,acpi_audit,temp_cpu/gpu,gpu_bar0,mmio_read32,pci_read32,rdmsr,exec_x86.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, ESP, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
@@ -899,7 +900,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             };
             let uptime_s = cpu::now_nanos() / 1_000_000_000;
             let result = format!(
-                "os=CranOS v0.9 Ring-0 Rescue+Forensics+Net+KVM Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4; esp={}; usb_hid={}; hda={}; net={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
+                "os=CranOS v0.10 Ring-0 Rescue+Forensics+Net+KVM Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4/{}ntfs; esp={}; ntfs={}; usb_hid={}; hda={}; net={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
                 smp::physical_cores(),
                 smp::online_cores(),
                 ctx.prefill_cores,
@@ -917,7 +918,9 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 mst.model_arena_cap / (1024 * 1024),
                 nvme::disk_count(),
                 ext4::volume_count(),
+                ntfs::volume_count(),
                 fat32::summary_line(),
+                ntfs::summary_line(),
                 xhci::hid_device_count(),
                 hda::summary_line(),
                 net::summary_line(),
@@ -1028,6 +1031,36 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     out,
                 );
             }
+            if trimmed.starts_with("/ntfs") || trimmed.starts_with("ntfs") {
+                return match ntfs::list_dir(trimmed) {
+                    Ok(entries) => {
+                        let total = entries.len();
+                        let mut out = format!("NTFS dir {} ({} entries):\n", trimmed, total);
+                        for e in entries.iter().take(50) {
+                            if e.is_dir {
+                                out.push_str(&format!("  [DIR]  {}/\n", e.name));
+                            } else if e.size >= 1024 * 1024 {
+                                out.push_str(&format!("  [FILE] {} ({} MiB)\n", e.name, e.size / (1024 * 1024)));
+                            } else {
+                                out.push_str(&format!("  [FILE] {} ({} B)\n", e.name, e.size));
+                            }
+                        }
+                        if total > 50 {
+                            out.push_str(&format!("  ... ({} more omitted)\n", total - 50));
+                        }
+                        ToolOutcome::plain(
+                            resolved,
+                            format!("[tool list_files({}) -> {} NTFS entries]", trimmed, total),
+                            out,
+                        )
+                    }
+                    Err(e) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool list_files({}) -> error: {}]", trimmed, e),
+                        format!("error: {}", e),
+                    ),
+                };
+            }
             let norm = if trimmed.is_empty() {
                 String::from("/")
             } else if trimmed.starts_with('/') || trimmed.starts_with("vol") {
@@ -1084,6 +1117,25 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         resolved,
                         format!("[tool read_file({}) -> not found]", trimmed),
                         format!("error: '{}' not found in /ram", trimmed),
+                    ),
+                };
+            }
+            if trimmed.starts_with("/ntfs") || trimmed.starts_with("ntfs") {
+                let start_line = extract_json_usize(json_payload, "start_line").unwrap_or(1);
+                let max_lines = extract_json_usize(json_payload, "max_lines").unwrap_or(60);
+                return match ntfs::read_text_file(trimmed, start_line, max_lines, 2400) {
+                    Ok(text) => {
+                        let lines = text.lines().count();
+                        ToolOutcome::plain(
+                            resolved,
+                            format!("[tool read_file({}, L{}) -> {} NTFS lines]", trimmed, start_line, lines),
+                            text,
+                        )
+                    }
+                    Err(e) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool read_file({}) -> error: {}]", trimmed, e),
+                        format!("error: {}", e),
                     ),
                 };
             }

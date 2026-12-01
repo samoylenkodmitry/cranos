@@ -67,6 +67,9 @@ pub enum UiAction {
     RescanModels,
     LoadModel(usize),
     UnloadModel,
+    ToggleTriage,
+    RefreshTriage,
+    DiagnoseTriageWithLlm,
     Reboot,
 }
 
@@ -75,6 +78,9 @@ pub struct UiShared {
     pub discovered_models: Vec<DiscoveredModel>,
     pub active_model_idx: Option<usize>,
     pub show_model_chooser: bool,
+    pub show_triage: bool,
+    pub triage_report: String,
+    pub airgap_mode: bool,
     pub loading_progress: Option<ModelLoadProgress>,
     pub load_error: Option<String>,
     pub messages: Vec<ChatMessage>,
@@ -113,6 +119,9 @@ impl UiShared {
             discovered_models,
             active_model_idx: None,
             show_model_chooser: show_chooser,
+            show_triage: false,
+            triage_report: String::new(),
+            airgap_mode: false,
             loading_progress: None,
             load_error: None,
             messages: Vec::new(),
@@ -276,6 +285,9 @@ pub fn CranosApp(handle: UiHandle) {
         models,
         active_model_idx,
         show_chooser,
+        show_triage,
+        triage_report,
+        airgap_mode,
         loading_progress,
         load_error,
         messages,
@@ -298,6 +310,9 @@ pub fn CranosApp(handle: UiHandle) {
             s.discovered_models.clone(),
             s.active_model_idx,
             s.show_model_chooser,
+            s.show_triage,
+            s.triage_report.clone(),
+            s.airgap_mode,
             s.loading_progress.clone(),
             s.load_error.clone(),
             s.messages.clone(),
@@ -409,8 +424,15 @@ pub fn CranosApp(handle: UiHandle) {
                                 let status_label = status_label.clone();
                                 let model_name = sys.model_name.clone();
                                 move || {
-                                    Text("CranOS", Modifier::empty(), txt(text_primary, 20.0));
+                                    Text("CranOS v0.10", Modifier::empty(), txt(text_primary, 20.0));
                                     Pill(status_label.clone(), status_bg, status_fg);
+                                    if airgap_mode {
+                                        Pill(
+                                            String::from("AIR-GAP"),
+                                            Color::from_rgb_u8(88, 22, 36),
+                                            accent_amber,
+                                        );
+                                    }
                                     Text(
                                         model_name.clone(),
                                         Modifier::empty(),
@@ -484,6 +506,7 @@ pub fn CranosApp(handle: UiHandle) {
             let models_body = models.clone();
             let lp_body = loading_progress.clone();
             let err_body = load_error.clone();
+            let triage_body = triage_report.clone();
             Column(
                 Modifier::empty()
                     .fill_max_width()
@@ -492,7 +515,107 @@ pub fn CranosApp(handle: UiHandle) {
                     .padding_symmetric(28.0, 18.0),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(14.0)),
                 move || {
-                    if show_chooser || lp_body.is_some() {
+                    if show_triage && lp_body.is_none() {
+                        let s_ref = Rc::clone(&shared_body);
+                        let s_ai = Rc::clone(&shared_body);
+                        let s_back = Rc::clone(&shared_body);
+                        let has_m = sys_body.has_model;
+                        let report_c = triage_body.clone();
+                        Column(
+                            Modifier::empty()
+                                .fill_max_width()
+                                .background(bg_card)
+                                .rounded_corners(12.0)
+                                .border(1.0, accent_cyan, RoundedCornerShape::uniform(12.0))
+                                .padding(20.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(10.0)),
+                            move || {
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    {
+                                        let s_ref = Rc::clone(&s_ref);
+                                        let s_ai = Rc::clone(&s_ai);
+                                        let s_back = Rc::clone(&s_back);
+                                        move || {
+                                            Text(
+                                                "Hardware Triage & Silicon Forensics (F9)",
+                                                Modifier::empty(),
+                                                txt(text_primary, 20.0),
+                                            );
+                                            Row(
+                                                Modifier::empty(),
+                                                RowSpec::default()
+                                                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
+                                                {
+                                                    let s_ref = Rc::clone(&s_ref);
+                                                    let s_ai = Rc::clone(&s_ai);
+                                                    let s_back = Rc::clone(&s_back);
+                                                    move || {
+                                                        let sr = Rc::clone(&s_ref);
+                                                        let sa = Rc::clone(&s_ai);
+                                                        let sb = Rc::clone(&s_back);
+                                                        ActionBtn(
+                                                            String::from("Refresh"),
+                                                            Color::from_rgb_u8(24, 34, 52),
+                                                            accent_cyan,
+                                                            move || {
+                                                                sr.borrow_mut().actions.push(UiAction::RefreshTriage);
+                                                            },
+                                                        );
+                                                        if has_m {
+                                                            ActionBtn(
+                                                                String::from("Diagnose with Local AI"),
+                                                                Color::from_rgb_u8(16, 56, 36),
+                                                                accent_green,
+                                                                move || {
+                                                                    sa.borrow_mut().actions.push(UiAction::DiagnoseTriageWithLlm);
+                                                                },
+                                                            );
+                                                        }
+                                                        ActionBtn(
+                                                            String::from("Back (Esc)"),
+                                                            Color::from_rgb_u8(44, 24, 36),
+                                                            accent_rose,
+                                                            move || {
+                                                                sb.borrow_mut().actions.push(UiAction::ToggleTriage);
+                                                            },
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    },
+                                );
+                                // Render color-coded priority alerts followed by section cards
+                                for line in report_c.lines() {
+                                    let trimmed = line.trim_start();
+                                    let color = if trimmed.starts_with("[CRITICAL]") {
+                                        accent_rose
+                                    } else if trimmed.starts_with("[WARN]") {
+                                        accent_amber
+                                    } else if trimmed.starts_with("[OK]") {
+                                        accent_green
+                                    } else if trimmed.ends_with(':') && !line.starts_with(' ') {
+                                        accent_cyan
+                                    } else {
+                                        text_muted
+                                    };
+                                    let sz = if trimmed.starts_with('[') || (trimmed.ends_with(':') && !line.starts_with(' ')) {
+                                        14.0
+                                    } else {
+                                        12.5
+                                    };
+                                    if !trimmed.is_empty() {
+                                        Text(String::from(line), Modifier::empty(), txt(color, sz));
+                                    }
+                                }
+                            },
+                        );
+                    } else if show_chooser || lp_body.is_some() {
                         // Bare-Metal Hardware Diagnostics Card
                         Column(
                             Modifier::empty()
@@ -1164,6 +1287,7 @@ pub fn CranosApp(handle: UiHandle) {
                     let s_power = Rc::clone(&shared_bar);
                     let s_ring0 = Rc::clone(&shared_bar);
                     let s_models = Rc::clone(&shared_bar);
+                    let s_triage = Rc::clone(&shared_bar);
                     let s_clear = Rc::clone(&shared_bar);
                     let s_reboot = Rc::clone(&shared_bar);
                     let is_looped_bar = sys.is_looped;
@@ -1292,6 +1416,26 @@ pub fn CranosApp(handle: UiHandle) {
                                 .borrow_mut()
                                 .actions
                                 .push(UiAction::OpenModelChooser);
+                        },
+                    );
+
+                    ActionBtn(
+                        if show_triage {
+                            String::from("Triage: ON")
+                        } else {
+                            String::from("Triage")
+                        },
+                        if show_triage {
+                            Color::from_rgb_u8(16, 54, 68)
+                        } else {
+                            Color::from_rgb_u8(24, 34, 52)
+                        },
+                        accent_green,
+                        move || {
+                            s_triage
+                                .borrow_mut()
+                                .actions
+                                .push(UiAction::ToggleTriage);
                         },
                     );
 

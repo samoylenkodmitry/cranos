@@ -301,6 +301,7 @@ struct EspConfig {
     auth_token: [u8; 64],
     auth_token_len: u32,
     has_static_net: bool,
+    airgap_mode: bool,
     static_ip: [u8; 4],
     static_mask: [u8; 4],
     static_gw: [u8; 4],
@@ -388,21 +389,71 @@ fn read_esp_small_file(bs: &BootServices, candidates: &[&str], out: &mut [u8]) -
     read_len
 }
 
+fn esp_file_exists(bs: &BootServices, candidates: &[&str]) -> bool {
+    let mut handle_count = 0usize;
+    let mut handles: *mut Handle = core::ptr::null_mut();
+    let status = (bs.locate_handle_buffer)(
+        BY_PROTOCOL,
+        &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
+        core::ptr::null(),
+        &mut handle_count,
+        &mut handles,
+    );
+    if status != EFI_SUCCESS || handles.is_null() || handle_count == 0 {
+        return false;
+    }
+    let mut found = false;
+    let handle_slice = unsafe { core::slice::from_raw_parts(handles, handle_count) };
+    'outer: for &h in handle_slice {
+        let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
+        if (bs.handle_protocol)(h, &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, &mut sfs_ptr) != EFI_SUCCESS {
+            continue;
+        }
+        let sfs = sfs_ptr as *mut SimpleFileSystemProtocol;
+        let mut root: *mut FileProtocol = core::ptr::null_mut();
+        if unsafe { ((*sfs).open_volume)(sfs, &mut root) } != EFI_SUCCESS || root.is_null() {
+            continue;
+        }
+        for &cand in candidates {
+            let mut u16_name = [0u16; 64];
+            let name_ptr = ascii_to_utf16(cand, &mut u16_name);
+            let mut file: *mut FileProtocol = core::ptr::null_mut();
+            let open_st = unsafe { ((*root).open)(root, &mut file, name_ptr, FILE_MODE_READ, 0) };
+            if open_st == EFI_SUCCESS && !file.is_null() {
+                unsafe { ((*file).close)(file) };
+                found = true;
+                unsafe { ((*root).close)(root) };
+                break 'outer;
+            }
+        }
+        unsafe { ((*root).close)(root) };
+    }
+    let _ = (bs.free_pool)(handles as *mut c_void);
+    found
+}
+
 /// Reads optional headless ESP configuration files:
 /// - `\EFI\cranos\watchdog` (unattended auto-reboot timeout in seconds, clamped 20..=600)
 /// - `\EFI\cranos\token` (optional HTTP Bearer token for KVM/API protection)
 /// - `\EFI\cranos\net.cfg` (optional static IPv4 fallback: `ip=... mask=... gw=... dns=...`)
+/// - `\EFI\cranos\airgap` (hardened offline bastion mode: disables all NIC initialization)
 fn load_esp_config(bs: &BootServices, st: &SystemTable) -> EspConfig {
     let mut cfg = EspConfig {
         watchdog_secs: 0,
         auth_token: [0; 64],
         auth_token_len: 0,
         has_static_net: false,
+        airgap_mode: false,
         static_ip: [0; 4],
         static_mask: [255, 255, 255, 0],
         static_gw: [0; 4],
         static_dns: [0; 4],
     };
+
+    if esp_file_exists(bs, &["\\EFI\\cranos\\airgap", "\\airgap"]) {
+        cfg.airgap_mode = true;
+        print_ascii(st, "[cranos-boot] AIR-GAP MODE enabled (network hardware will remain disabled)\n");
+    }
 
     let mut wbuf = [0u8; 32];
     let wn = read_esp_small_file(bs, &["\\EFI\\cranos\\watchdog", "\\watchdog"], &mut wbuf);
@@ -844,7 +895,10 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             model_load_ms: 0,
             has_1gib_pages: u8::from(pt.has_1gib_pages),
             has_static_net: u8::from(esp_cfg.has_static_net),
+            airgap_mode: u8::from(esp_cfg.airgap_mode),
+            _pad0: 0,
             boot_current,
+            _pad1: 0,
             watchdog_secs: esp_cfg.watchdog_secs,
             smbios_addr,
             uefi_runtime_services: uefi_rt_addr,

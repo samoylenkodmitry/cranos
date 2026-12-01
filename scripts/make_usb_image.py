@@ -7,6 +7,7 @@ The resulting raw image boots directly in QEMU+OVMF+KVM and can be written to
 any USB flash drive with `dd`.
 """
 
+import argparse
 import os
 import struct
 import sys
@@ -73,7 +74,16 @@ def make_dir_entry(short_11: bytes, attr: int, first_cluster: int, size: int) ->
     )
 
 
-def build_image(efi_path: str, out_path: str, model_path: str | None) -> None:
+def build_image(
+    efi_path: str,
+    out_path: str,
+    model_path: str | None,
+    *,
+    airgap: bool = False,
+    token: str | None = None,
+    net_cfg: str | None = None,
+    watchdog: int | None = None,
+) -> None:
     efi_size = os.path.getsize(efi_path)
     model_size = os.path.getsize(model_path) if model_path else 0
     if model_size >= 0xFFFF_FFFF:
@@ -115,9 +125,27 @@ def build_image(efi_path: str, out_path: str, model_path: str | None) -> None:
     # 2 = root dir (/)
     # 3 = /EFI
     # 4 = /EFI/BOOT
-    # 5.. = /EFI/BOOT/BOOTX64.EFI
-    # next.. = /model.gguf (if present)
+    # 5 = /EFI/cranos (if any rescue config files requested)
+    cfg_files: list[tuple[bytes, bytes]] = []
+    if airgap:
+        cfg_files.append((b"AIRGAP     ", b"1\n"))
+    if token:
+        cfg_files.append((b"TOKEN      ", (token.strip() + "\n").encode("utf-8")))
+    if net_cfg:
+        cfg_files.append((b"NET     CFG", (net_cfg.strip() + "\n").encode("utf-8")))
+    if watchdog and watchdog > 0:
+        cfg_files.append((b"WATCHDOG   ", f"{watchdog}\n".encode("utf-8")))
+
     next_cluster = 5
+    cranos_dir_cluster = 0
+    cfg_allocs: list[tuple[bytes, int, bytes]] = []
+    if cfg_files:
+        cranos_dir_cluster = next_cluster
+        next_cluster += 1
+        for short11, data in cfg_files:
+            cl = next_cluster
+            next_cluster += 1
+            cfg_allocs.append((short11, cl, data))
 
     efi_clusters = max(1, (efi_size + cluster_bytes - 1) // cluster_bytes)
     efi_start = next_cluster
@@ -143,6 +171,10 @@ def build_image(efi_path: str, out_path: str, model_path: str | None) -> None:
     set_fat(2, 0x0FFF_FFFF)  # /
     set_fat(3, 0x0FFF_FFFF)  # /EFI
     set_fat(4, 0x0FFF_FFFF)  # /EFI/BOOT
+    if cranos_dir_cluster:
+        set_fat(cranos_dir_cluster, 0x0FFF_FFFF)
+        for _, cl, _ in cfg_allocs:
+            set_fat(cl, 0x0FFF_FFFF)
 
     for i in range(efi_clusters):
         set_fat(efi_start + i, 0x0FFF_FFFF if i + 1 == efi_clusters else efi_start + i + 1)
@@ -175,11 +207,22 @@ def build_image(efi_path: str, out_path: str, model_path: str | None) -> None:
     efi_dir[0:32] = make_dir_entry(b".          ", 0x10, 3, 0)
     efi_dir[32:64] = make_dir_entry(b"..         ", 0x10, 0, 0)
     efi_dir[64:96] = make_dir_entry(b"BOOT       ", 0x10, 4, 0)
+    if cranos_dir_cluster:
+        efi_dir[96:128] = make_dir_entry(b"CRANOS     ", 0x10, cranos_dir_cluster, 0)
 
     boot_dir = bytearray(cluster_bytes)
     boot_dir[0:32] = make_dir_entry(b".          ", 0x10, 4, 0)
     boot_dir[32:64] = make_dir_entry(b"..         ", 0x10, 3, 0)
     boot_dir[64:96] = make_dir_entry(b"BOOTX64 EFI", 0x20, efi_start, efi_size)
+
+    cranos_dir = bytearray(cluster_bytes)
+    if cranos_dir_cluster:
+        cranos_dir[0:32] = make_dir_entry(b".          ", 0x10, cranos_dir_cluster, 0)
+        cranos_dir[32:64] = make_dir_entry(b"..         ", 0x10, 3, 0)
+        coff = 64
+        for short11, cl, data in cfg_allocs:
+            cranos_dir[coff : coff + 32] = make_dir_entry(short11, 0x20, cl, len(data))
+            coff += 32
 
     # Build FAT32 BPB (sector 0 of partition)
     bpb = bytearray(SECTOR)
@@ -317,6 +360,12 @@ def build_image(efi_path: str, out_path: str, model_path: str | None) -> None:
         f.write(efi_dir)
         f.seek(cluster_off(4))
         f.write(boot_dir)
+        if cranos_dir_cluster:
+            f.seek(cluster_off(cranos_dir_cluster))
+            f.write(cranos_dir)
+            for _, cl, data in cfg_allocs:
+                f.seek(cluster_off(cl))
+                f.write(data)
 
         # Copy BOOTX64.EFI
         f.seek(cluster_off(efi_start))
@@ -335,7 +384,21 @@ def build_image(efi_path: str, out_path: str, model_path: str | None) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or len(sys.argv) > 4:
-        print(f"Usage: {sys.argv[0]} <cranos.efi> <out.img> [model.gguf]", file=sys.stderr)
-        sys.exit(1)
-    build_image(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else None)
+    p = argparse.ArgumentParser(description="Build a UEFI-bootable universal CranOS rescue USB image.")
+    p.add_argument("efi", help="Path to cranos.efi")
+    p.add_argument("out", help="Output raw USB disk image path")
+    p.add_argument("model", nargs="?", default=None, help="Optional GGUF model to embed as /model.gguf")
+    p.add_argument("--airgap", action="store_true", help="Hardened offline bastion mode (disables NIC hardware)")
+    p.add_argument("--token", default=None, help="Protect HTTP API/KVM with a Bearer token (/EFI/cranos/token)")
+    p.add_argument("--net", default=None, help='Static IPv4 fallback (e.g. "ip=192.168.50.99 mask=255.255.255.0 gw=192.168.50.1 dns=1.1.1.1")')
+    p.add_argument("--watchdog", type=int, default=None, help="Optional unattended auto-reboot watchdog in seconds (20..600)")
+    args = p.parse_args()
+    build_image(
+        args.efi,
+        args.out,
+        args.model,
+        airgap=args.airgap,
+        token=args.token,
+        net_cfg=args.net,
+        watchdog=args.watchdog,
+    )

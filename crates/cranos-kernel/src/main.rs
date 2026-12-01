@@ -17,6 +17,7 @@ mod kvm;
 mod llm_session;
 mod mem;
 mod net;
+mod ntfs;
 mod nvme;
 mod pal;
 mod power;
@@ -426,9 +427,9 @@ fn start_prompt(
 
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
-    kprintln!("\n==================================================");
-    kprintln!("  CranOS v0.9 — Bare-Metal Rescue, Forensics & KVM");
-    kprintln!("==================================================");
+    kprintln!("\n======================================================");
+    kprintln!("  CranOS v0.10 — Universal Bare-Metal Rescue & Forensics");
+    kprintln!("======================================================");
 
     gdt::init();
     idt::init();
@@ -516,6 +517,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     ring0::init(boot_info.pml4_phys_addr);
     let hda_ok = hda::init(boot_info.pml4_phys_addr);
     let esp_vols = fat32::init();
+    let ntfs_vols = ntfs::init();
     let ext4_vols = ext4::init();
     let net_ok = net::init(boot_info.pml4_phys_addr, boot_info);
     let discovered_models = ext4::discover_models();
@@ -529,11 +531,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         .unwrap_or(false);
         if list_ok > 0 && script_ok {
             kprintln!(
-                "[selftest] CranScript + list_files(/cranos)={} verified (hda={} net={} esp={})",
+                "[selftest] CranScript + list_files(/cranos)={} verified (hda={} net={} esp={} ntfs={})",
                 list_ok,
                 hda_ok,
                 net_ok,
-                esp_vols
+                esp_vols,
+                ntfs_vols
             );
         }
     }
@@ -639,8 +642,8 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         gop_res: format!("{}x{}", boot_info.fb.width, boot_info.fb.height),
         input_summary: format!("{} xHCI ctrl / {} USB HID + PS/2", xhci_ctrls, xhci_hids),
         storage_summary: format!(
-            "{} NVMe / {} ext4 / {} ESP",
-            nvme_disks, ext4_vols, esp_vols
+            "{} NVMe / {} ext4 / {} NTFS / {} ESP",
+            nvme_disks, ext4_vols, ntfs_vols, esp_vols
         ),
         audio_summary: if hda_ok {
             format!("Intel HDA ({})", hda::summary_line())
@@ -660,7 +663,11 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let has_model = sys.has_model;
 
     let shared = UiShared::new(sys, discovered_models, xhci_hids);
-    shared.borrow_mut().thermal_pill = power::format_header_pill();
+    {
+        let mut s = shared.borrow_mut();
+        s.thermal_pill = power::format_header_pill();
+        s.airgap_mode = net::is_airgap();
+    }
     let shared_for_ui = Rc::clone(&shared);
 
     let ui_scale: f32 = if boot_info.fb.width >= 3000 {
@@ -1044,13 +1051,19 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 }
                 InputEvent::KeyDown { key, ctrl, alt, .. } => {
                     input_triggered_render = true;
-                    let in_chooser = shared.borrow().show_model_chooser;
+                    let (in_chooser, in_triage) = {
+                        let s = shared.borrow();
+                        (s.show_model_chooser, s.show_triage)
+                    };
                     match key {
                         KeyCode::Delete if ctrl && alt => {
                             shared.borrow_mut().actions.push(UiAction::Reboot);
                         }
                         KeyCode::F10 => {
                             shared.borrow_mut().actions.push(UiAction::Reboot);
+                        }
+                        KeyCode::F9 => {
+                            shared.borrow_mut().actions.push(UiAction::ToggleTriage);
                         }
                         KeyCode::F5 => {
                             shared
@@ -1060,6 +1073,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         }
                         KeyCode::F7 => {
                             let mut s = shared.borrow_mut();
+                            s.show_triage = false;
                             if s.show_model_chooser && s.sys.has_model {
                                 s.actions.push(UiAction::CloseModelChooser);
                             } else {
@@ -1075,6 +1089,25 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         KeyCode::PageDown => {
                             shared.borrow_mut().scroll_by(260.0);
                         }
+                        KeyCode::Up if in_triage => {
+                            shared.borrow_mut().scroll_by(-90.0);
+                        }
+                        KeyCode::Down if in_triage => {
+                            shared.borrow_mut().scroll_by(90.0);
+                        }
+                        KeyCode::Home if in_triage => {
+                            shared.borrow_mut().scroll_to_top();
+                        }
+                        KeyCode::End if in_triage => {
+                            shared.borrow_mut().scroll_to_end();
+                        }
+                        KeyCode::Escape if in_triage => {
+                            shared.borrow_mut().actions.push(UiAction::ToggleTriage);
+                        }
+                        KeyCode::Char('r' | 'R') if in_triage && !ctrl && !alt => {
+                            shared.borrow_mut().actions.push(UiAction::RefreshTriage);
+                        }
+                        _ if in_triage => {}
                         KeyCode::Char(c @ '1'..='9') if in_chooser && !ctrl && !alt => {
                             let idx = (c as usize) - ('1' as usize);
                             let mut s = shared.borrow_mut();
@@ -1286,6 +1319,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                     let mut s = shared.borrow_mut();
                     s.phase = SessionPhase::Idle;
+                    s.show_triage = false;
                     s.show_model_chooser = true;
                     s.load_error = None;
                     s.scroll_to_top();
@@ -1341,8 +1375,54 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     s.show_model_chooser = true;
                     s.notify();
                 }
+                UiAction::ToggleTriage => {
+                    let opening = !shared.borrow().show_triage;
+                    if opening {
+                        let rep = forensics::triage_report();
+                        let mut s = shared.borrow_mut();
+                        s.triage_report = rep;
+                        s.show_triage = true;
+                        s.scroll_to_top();
+                        s.notify();
+                    } else {
+                        let mut s = shared.borrow_mut();
+                        s.show_triage = false;
+                        s.notify();
+                    }
+                }
+                UiAction::RefreshTriage => {
+                    let rep = forensics::triage_report();
+                    let mut s = shared.borrow_mut();
+                    s.triage_report = rep;
+                    s.scroll_to_top();
+                    s.notify();
+                }
+                UiAction::DiagnoseTriageWithLlm => {
+                    if !session.as_ref().is_some_and(LlmSession::is_busy) && session.is_some() {
+                        let report = {
+                            let mut s = shared.borrow_mut();
+                            s.show_triage = false;
+                            s.show_model_chooser = false;
+                            s.notify();
+                            if s.triage_report.is_empty() {
+                                forensics::triage_report()
+                            } else {
+                                s.triage_report.clone()
+                            }
+                        };
+                        let excerpt: String = report.chars().take(2400).collect();
+                        let prompt = format!(
+                            "Diagnose this live bare-metal hardware triage report. Highlight any critical hardware faults, explain the likely root causes, and list concrete rescue steps:\n\n{}",
+                            excerpt
+                        );
+                        let max_tok = shared.borrow().max_gen_tokens;
+                        start_prompt(&shared, &mut session, prompt, true, false, max_tok);
+                    }
+                }
                 UiAction::Reboot => {
                     kprintln!("[cranos] Rebooting via hardware reset...");
+                    hda::stop();
+                    power::restore_auto_fans();
                     cpu::reboot();
                 }
             }

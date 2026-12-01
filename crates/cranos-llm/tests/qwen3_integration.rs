@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use cranos_llm::{InferenceState, Model, ParallelRunner, Sampler, Utf8StreamDecoder};
+use cranos_llm::{InferenceState, LogitsMode, Model, ParallelRunner, Sampler, Utf8StreamDecoder};
 
 struct SpinPoolShared {
     epoch: AtomicU64,
@@ -139,12 +139,9 @@ fn run_model_smoke(path: &str, threads: usize, max_tokens: usize) {
     println!("Prompt tokens ({}): {:?}", prompt_tokens.len(), &prompt_tokens);
 
     let t_prefill = Instant::now();
-    for (i, &tok) in prompt_tokens.iter().enumerate() {
-        let is_last = i + 1 == prompt_tokens.len();
-        model
-            .forward_token(tok, &mut state, &runner, is_last)
-            .expect("prefill");
-    }
+    model
+        .forward_batch(&prompt_tokens, &mut state, &runner, LogitsMode::Last, false)
+        .expect("batched prefill");
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
     let mut sampler = Sampler::greedy();
@@ -198,4 +195,94 @@ fn qwen3_0_6b_inference_and_bench() {
 #[test]
 fn qwen3_4b_inference_and_bench() {
     run_model_smoke("/media/data/cranos/Qwen3-4B-Q4_K_M.gguf", 6, 32);
+}
+
+#[test]
+fn zeroapp_2b_inference_and_batch_parity() {
+    let path = "/media/data/cranos/minicpm5-2b-zeroapp-v21-q8_0.gguf";
+    run_model_smoke(path, 6, 48);
+    if !std::path::Path::new(path).exists() {
+        return;
+    }
+    // Verify batched Q8_0 prefill produces bit-for-bit identical top-1 prediction vs serial prefill
+    let bytes = std::fs::read(path).expect("read gguf");
+    let model = Model::load(&bytes, 2048).expect("load model");
+    assert!(
+        model.tokenizer.supports_xml_tools(),
+        "ZeroApp-2B must advertise native XML tool calling"
+    );
+    let runner = SpinPoolRunner::new(6);
+    let prompt_tokens = model.tokenizer.encode_chat_turns(
+        "You are CranOS, a bare-metal Rust AI OS.",
+        &[(true, "Compute 7 * 6 and reply with the number.")],
+        false,
+    );
+    let mut s_serial = InferenceState::new(&model.config);
+    for (i, &tok) in prompt_tokens.iter().enumerate() {
+        model
+            .forward_token(tok, &mut s_serial, &runner, i + 1 == prompt_tokens.len())
+            .expect("serial prefill");
+    }
+    let mut s_batch = InferenceState::new(&model.config);
+    model
+        .forward_batch(&prompt_tokens, &mut s_batch, &runner, LogitsMode::Last, false)
+        .expect("batch prefill");
+    let sampler = Sampler::greedy();
+    let tok_serial = sampler.sample_greedy(&s_serial.logits);
+    let tok_batch = sampler.sample_greedy(&s_batch.logits);
+    let max_diff = s_serial
+        .logits
+        .iter()
+        .zip(s_batch.logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    println!(
+        "[zeroapp-parity] serial_tok={} batch_tok={} max_logit_diff={:.6}",
+        tok_serial, tok_batch, max_diff
+    );
+    assert_eq!(tok_serial, tok_batch, "batched prefill top-1 mismatch");
+    assert!(max_diff < 1e-3, "batched prefill logit drift too large: {}", max_diff);
+
+    // Verify ZeroApp-2B emits a valid native XML `<function name="exec_sandbox">` call
+    let mini_tools = r#"[{"description":"Assemble and run x86_64 code in hardware Ring-3 W^X sandbox.","name":"exec_sandbox","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}]"#;
+    let tool_prompt = model.tokenizer.encode_chat_turns_with_tools(
+        "You are CranOS, a bare-metal Rust AI OS.",
+        Some(mini_tools),
+        &[(true, "Use exec_sandbox with code 'mov rax, rdi; add rax, rsi; ret', a0=19, a1=23.")],
+        false,
+    );
+    let mut s_tool = InferenceState::new(&model.config);
+    model
+        .forward_batch(&tool_prompt, &mut s_tool, &runner, LogitsMode::Last, false)
+        .expect("tool prefill");
+    let mut dec = Utf8StreamDecoder::default();
+    let mut raw_out = String::new();
+    let mut next = sampler.sample_greedy(&s_tool.logits);
+    for _ in 0..64 {
+        if model.tokenizer.is_stop_token(next) {
+            break;
+        }
+        if model.tokenizer.xml_func_open_id == Some(next) {
+            raw_out.push_str("<function");
+        } else if model.tokenizer.xml_func_close_id == Some(next) {
+            raw_out.push_str("</function>");
+            break;
+        } else if model.tokenizer.xml_param_open_id == Some(next) {
+            raw_out.push_str("<param");
+        } else if model.tokenizer.xml_param_close_id == Some(next) {
+            raw_out.push_str("</param>");
+        } else {
+            raw_out.push_str(&dec.push_bytes(&model.tokenizer.decode_token_bytes(next)));
+        }
+        model
+            .forward_token(next, &mut s_tool, &runner, true)
+            .expect("tool decode");
+        next = sampler.sample_greedy(&s_tool.logits);
+    }
+    println!("[zeroapp-xml-tool] {}", raw_out);
+    assert!(
+        raw_out.contains("<function") && raw_out.contains("exec_sandbox") && raw_out.contains("</function>"),
+        "expected ZeroApp-2B XML tool call, got: {}",
+        raw_out
+    );
 }

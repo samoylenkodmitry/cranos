@@ -667,6 +667,11 @@ pub fn assemble_x86_64(source: &str) -> Result<Vec<u8>, String> {
                 "nop" => out.push(0x90),
                 "ret" | "retn" => out.push(0xC3),
                 "ud2" => out.extend_from_slice(&[0x0F, 0x0B]),
+                "cli" => out.push(0xFA),
+                "sti" => out.push(0xFB),
+                "hlt" => out.push(0xF4),
+                "cqo" => out.extend_from_slice(&[0x48, 0x99]),
+                "cdq" => out.push(0x99),
                 "rdtsc" => out.extend_from_slice(&[0x0F, 0x31]),
                 "rdtscp" => out.extend_from_slice(&[0x0F, 0x01, 0xF9]),
                 "rdmsr" => out.extend_from_slice(&[0x0F, 0x32]),
@@ -677,6 +682,20 @@ pub fn assemble_x86_64(source: &str) -> Result<Vec<u8>, String> {
                 "lfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xE8]),
                 "sfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xF8]),
                 "pause" => out.extend_from_slice(&[0xF3, 0x90]),
+                "int" if args.len() == 1 => {
+                    let v = parse_imm_u64(args[0])
+                        .ok_or_else(|| format!("line {}: bad int vector '{}'", line_no + 1, args[0]))?;
+                    out.push(0xCD);
+                    out.push(v as u8);
+                }
+                "div" | "idiv" if args.len() == 1 => {
+                    let (r, w) = parse_reg64(args[0])
+                        .ok_or_else(|| format!("line {}: bad {} reg", line_no + 1, op))?;
+                    let ext = if op == "div" { 6u8 } else { 7u8 };
+                    emit_rex(&mut out, w, 0, r);
+                    out.push(0xF7);
+                    out.push(0xC0 | (ext << 3) | (r & 7));
+                }
                 "db" => {
                     for a in &args {
                         let v = parse_imm_u64(a)
@@ -866,7 +885,7 @@ pub fn exec_x86(
 ) -> Result<(u64, u64, usize), String> {
     if !is_write_unlocked() {
         return Err(String::from(
-            "Ring-0 native execution is LOCKED (press F8 or click 'Ring-0: LOCKED' in CranOS UI to authorize)",
+            "Ring-0 native execution is LOCKED (use exec_sandbox for hardware-isolated Ring-3 W^X execution without unlocking, or press F8 in CranOS UI to authorize Ring-0)",
         ));
     }
     let arena = jit_arena_phys();

@@ -23,6 +23,7 @@ mod pal;
 mod power;
 mod ps2;
 mod ring0;
+mod sandbox;
 mod serial;
 mod smp;
 mod tools;
@@ -428,7 +429,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n======================================================");
-    kprintln!("  CranOS v0.10 — Universal Bare-Metal Rescue & Forensics");
+    kprintln!("  CranOS v0.11 — Bare-Metal Rescue, Ring-3 W^X Sandbox & AI");
     kprintln!("======================================================");
 
     gdt::init();
@@ -446,6 +447,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     fb::diag_strip(1, 0x0038_BDF8, 6);
 
     cpu::enable_simd_on_current_core();
+    cpu::enable_nxe_on_current_core();
     cpu::configure_pat_wc();
     let feats = cpu::detect_features();
     let tsc_hz = cpu::calibrate_tsc();
@@ -515,6 +517,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let (xhci_ctrls, xhci_hids) = xhci::init(boot_info.pml4_phys_addr);
     let nvme_disks = nvme::init(boot_info.pml4_phys_addr);
     ring0::init(boot_info.pml4_phys_addr);
+    sandbox::init(boot_info.pml4_phys_addr);
     let hda_ok = hda::init(boot_info.pml4_phys_addr);
     let esp_vols = fat32::init();
     let ntfs_vols = ntfs::init();
@@ -857,6 +860,25 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         }
                     }
                 }
+                net::PendingHttpAction::Sandbox {
+                    conn_idx,
+                    code,
+                    a0,
+                    a1,
+                    a2,
+                    a3,
+                    timeout_ms,
+                } => {
+                    let res = sandbox::exec_x86_ring3(&code, a0, a1, a2, a3, timeout_ms);
+                    let status = match &res {
+                        Ok(_) => "200 OK",
+                        Err(sandbox::SandboxError::Fault(_)) => "200 OK",
+                        Err(sandbox::SandboxError::Assemble(_)) => "400 Bad Request",
+                        Err(sandbox::SandboxError::NotReady(_)) => "503 Service Unavailable",
+                    };
+                    let body = sandbox::format_result_json(&res);
+                    net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
+                }
                 net::PendingHttpAction::LoadModel { conn_idx, selector } => {
                     if let Some(sess) = session.as_mut()
                         && sess.is_busy()
@@ -942,12 +964,15 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         // Dispatch incoming bare-metal OpenAI HTTP API request when LLM is idle
         if active_api_conn.is_none()
             && session.as_ref().is_some_and(|s| !s.is_busy())
-            && let Some((conn_idx, api_prompt, req_max_tok)) = net::take_pending_api_prompt()
+            && let Some((conn_idx, api_prompt, req_max_tok, req_tools)) = net::take_pending_api_prompt()
         {
             let max_tok = req_max_tok
                 .unwrap_or_else(|| shared.borrow().max_gen_tokens)
                 .clamp(1, 512);
-            start_prompt(&shared, &mut session, api_prompt, true, false, max_tok);
+            let prev_tools = shared.borrow().tools_enabled;
+            shared.borrow_mut().tools_enabled = req_tools;
+            start_prompt(&shared, &mut session, api_prompt, req_tools, false, max_tok);
+            shared.borrow_mut().tools_enabled = prev_tools;
             active_api_conn = Some(conn_idx);
         }
 

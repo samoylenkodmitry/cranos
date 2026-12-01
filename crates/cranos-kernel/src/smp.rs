@@ -213,6 +213,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     gdt::load_ap();
     idt::load();
     cpu::enable_simd_on_current_core();
+    cpu::enable_nxe_on_current_core();
     cpu::configure_pat_wc();
 
     let secondary = is_smt_secondary_thread();
@@ -441,6 +442,10 @@ pub extern "C" fn lapic_eoi() {
             }
         }
     }
+}
+
+pub fn lapic_timer_ready() -> bool {
+    LAPIC_TIMER_READY.load(Ordering::Acquire)
 }
 
 /// Puts Core 0 (BSP) into low-power C1/C1E HLT until the next 4 ms LAPIC timer tick

@@ -169,6 +169,14 @@ def main() -> None:
     sr = sub.add_parser("script", help="Execute CranScript directly in Ring-0 VM")
     sr.add_argument("code")
 
+    sb = sub.add_parser("sandbox", help="Assemble and run x86_64 code in hardware Ring-3 W^X+NX sandbox")
+    sb.add_argument("code")
+    sb.add_argument("--a0", type=int, default=0)
+    sb.add_argument("--a1", type=int, default=0)
+    sb.add_argument("--a2", type=int, default=0)
+    sb.add_argument("--a3", type=int, default=0)
+    sb.add_argument("--timeout-ms", type=int, default=100)
+
     rb = sub.add_parser("reboot", help="Cleanly reboot target (optional UEFI BootNext hex id)")
     rb.add_argument("--entry", default=None)
 
@@ -252,6 +260,20 @@ def main() -> None:
             print(f"HTTP {st}: {body}")
     elif args.cmd == "script":
         st, body = c.post_json("/script", {"code": args.code}, timeout=30)
+        print(f"HTTP {st}: {body.strip()}")
+    elif args.cmd == "sandbox":
+        st, body = c.post_json(
+            "/sandbox",
+            {
+                "code": args.code,
+                "a0": args.a0,
+                "a1": args.a1,
+                "a2": args.a2,
+                "a3": args.a3,
+                "timeout_ms": args.timeout_ms,
+            },
+            timeout=15,
+        )
         print(f"HTTP {st}: {body.strip()}")
     elif args.cmd == "reboot":
         payload = {"entry": args.entry} if args.entry else {}

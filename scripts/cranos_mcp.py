@@ -65,6 +65,23 @@ TOOLS = [
         },
     },
     {
+        "name": "cranos_sandbox",
+        "description": "Assemble and run x86_64 asm or hex in CranOS's hardware-isolated Ring-3 W^X+NX sandbox (r8=64KiB scratch, r9=65536, 4 guard pages, preemptive timeout; returns structured fault + patch_hint on #PF/#GP/#UD/#DE/#TIMEOUT).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host": {"type": "string"},
+                "code": {"type": "string"},
+                "a0": {"type": "integer", "default": 0},
+                "a1": {"type": "integer", "default": 0},
+                "a2": {"type": "integer", "default": 0},
+                "a3": {"type": "integer", "default": 0},
+                "timeout_ms": {"type": "integer", "default": 100},
+            },
+            "required": ["code"],
+        },
+    },
+    {
         "name": "cranos_ntfs_list",
         "description": "List files and directories on a Windows NTFS partition directly over bare-metal NVMe (e.g. /ntfs or /ntfs0/Windows).",
         "inputSchema": {
@@ -168,6 +185,20 @@ def handle_tool(name: str, args: dict) -> str:
     if name == "cranos_script":
         _, body = c.post_json("/script", {"code": args["code"]}, timeout=30)
         return body
+    if name == "cranos_sandbox":
+        _, body = c.post_json(
+            "/sandbox",
+            {
+                "code": args["code"],
+                "a0": int(args.get("a0", 0)),
+                "a1": int(args.get("a1", 0)),
+                "a2": int(args.get("a2", 0)),
+                "a3": int(args.get("a3", 0)),
+                "timeout_ms": int(args.get("timeout_ms", 100)),
+            },
+            timeout=15,
+        )
+        return body
     if name == "cranos_ntfs_list":
         enc = urllib.parse.quote(args.get("path", "/ntfs"), safe="/:")
         return c.get(f"/ntfs/list?path={enc}")[0].decode("utf-8", errors="replace")
@@ -219,7 +250,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "cranos-mcp", "version": "0.10.0"},
+                    "serverInfo": {"name": "cranos-mcp", "version": "0.11.0"},
                 },
             })
         elif method == "notifications/initialized":

@@ -391,28 +391,28 @@ def main() -> None:
         print(f"[http-verify] /health -> {http_health.strip()}", flush=True)
         print(f"[http-verify] /screen.bmp?scale=2 -> {len(http_bmp)} bytes in {t_bmp_ms}ms", flush=True)
         print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
-        assert '"os":"CranOS v0.10"' in http_health and '"ip":"10.0.2.15"' in http_health, f"unexpected /health response: {http_health}"
-        assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys, f"unexpected /sys response: {http_sys}"
-        assert "CranOS v0.10 KVM" in http_kvm, "unexpected /kvm HTML response"
+        assert '"os":"CranOS v0.11"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health, f"unexpected /health response: {http_health}"
+        assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys and "Ring-3 W^X" in http_sys, f"unexpected /sys response: {http_sys}"
+        assert "CranOS v0.11 KVM" in http_kvm, "unexpected /kvm HTML response"
         assert "[MODEL_LOADED]" in http_logs and "[net] Ready Intel e1000" in http_logs, "unexpected /logs response"
         assert http_bmp[:2] == b"BM" and len(http_bmp) == 54 + 960 * 540 * 3 and any(http_bmp[54:4096]), f"unexpected /screen.bmp len={len(http_bmp)}"
         assert '"ok":true' in http_inp, f"unexpected /input response: {http_inp}"
         assert '"object":"chat.completion"' in http_chat and '"choices"' in http_chat, f"unexpected /v1/chat/completions response: {http_chat}"
 
-        # CranOS v0.10 Rescue, Forensics, NTFS, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
+        # CranOS v0.11 Rescue, Forensics, Ring-3 W^X Sandbox, NTFS, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
         http_triage = urllib.request.urlopen("http://127.0.0.1:18080/triage", timeout=8).read().decode("utf-8", errors="replace")
-        assert "CranOS v0.10 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
+        assert "CranOS v0.11 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
         assert "Error Information Log" in http_triage and "PCIe Link Health" in http_triage and "SMBIOS" in http_triage, "missing forensics sections in /triage"
 
         http_bundle = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/bundle.json", timeout=8).read().decode("utf-8"))
-        assert http_bundle["os"] == "CranOS v0.10" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
+        assert http_bundle["os"] == "CranOS v0.11" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
 
         http_boot = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/boot/entries", timeout=4).read().decode("utf-8"))
         assert "boot_current" in http_boot and isinstance(http_boot["entries"], list), f"unexpected /boot/entries: {http_boot}"
 
         http_tools = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/tools", timeout=4).read().decode("utf-8"))
         tool_names = {t["name"] for t in http_tools}
-        assert {"triage", "esp_rescue", "nvme_smart", "hw_diag", "net_diag"}.issubset(tool_names), f"missing tools: {tool_names}"
+        assert {"triage", "esp_rescue", "nvme_smart", "hw_diag", "net_diag", "exec_sandbox"}.issubset(tool_names), f"missing tools: {tool_names}"
 
         def post_json(path: str, payload: dict, timeout: int = 10) -> tuple[int, str]:
             req = urllib.request.Request(
@@ -441,6 +441,23 @@ def main() -> None:
 
         st, body = post_json("/script", {"code": "return 6 * 7;"})
         assert st == 200 and '"return":"42"' in body, f"POST /script failed: {st} {body}"
+
+        # Verify Ring-3 W^X+NX hardware sandbox + self-healing fault-to-patch loop + preemptive timeout!
+        st_sb1, body_sb1 = post_json("/sandbox", {"code": "mov rax, rdi; add rax, rsi; mov [r8], rax; ret", "a0": 19, "a1": 23})
+        sb1 = json.loads(body_sb1)
+        assert st_sb1 == 200 and sb1["ok"] is True and sb1["ring"] == 3 and sb1["rax"] == 42 and sb1["scratch"][0]["value"] == 42, f"POST /sandbox valid failed: {body_sb1}"
+
+        st_sb2, body_sb2 = post_json("/sandbox", {"code": "mov rax, 0x8000001010; mov [rax], rdi; ret", "a0": 0x90})
+        sb2 = json.loads(body_sb2)
+        assert st_sb2 == 200 and sb2["ok"] is False and sb2["fault"]["vector"] == 14 and "CODE_RX_WX" in sb2["fault"]["pf_reason"] and sb2["fault"]["code_offset"] == 10 and "W^X" in sb2["patch_hint"], f"POST /sandbox W^X trap failed: {body_sb2}"
+
+        st_sb3, body_sb3 = post_json("/sandbox", {"code": "spin: pause; jmp spin", "timeout_ms": 20})
+        sb3 = json.loads(body_sb3)
+        assert st_sb3 == 200 and sb3["ok"] is False and sb3["fault"]["vector"] == 0x40 and "timeout" in sb3["patch_hint"].lower(), f"POST /sandbox timeout preemption failed: {body_sb3}"
+
+        st_sb4, body_sb4 = post_json("/tool", {"name": "exec_sandbox", "code": "mov rax, rdi; imul rax, rsi; ret", "a0": 6, "a1": 7})
+        sb4_inner = json.loads(json.loads(body_sb4)["result"])
+        assert st_sb4 == 200 and sb4_inner["ok"] is True and sb4_inner["rax"] == 42, f"POST /tool exec_sandbox failed: {st_sb4} {body_sb4}"
 
         pcap = urllib.request.urlopen("http://127.0.0.1:18080/capture.pcap?ms=400", timeout=8).read()
         assert len(pcap) >= 24, f"pcap too short: {len(pcap)}"
@@ -503,16 +520,23 @@ def main() -> None:
         )
         assert "boot.ini" in ctl_out and "big.txt" in ctl_out, f"cranos_ctl.py ntfs-ls failed: {ctl_out}"
 
+        ctl_sb = subprocess.check_output(
+            ["python3", os.path.join(root, "scripts", "cranos_ctl.py"), "--host", "127.0.0.1", "--port", "18080", "sandbox", "--a0", "30", "--a1", "12", "mov rax, rdi; add rax, rsi; ret"],
+            text=True,
+        )
+        assert '"rax":42' in ctl_sb, f"cranos_ctl.py sandbox failed: {ctl_sb}"
+
         models_info = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/models", timeout=4).read().decode("utf-8"))
         assert len(models_info["models"]) >= 1, f"unexpected /models: {models_info}"
         st_ul, _ = post_json("/models/unload", {})
         assert st_ul == 200, f"unload failed: {st_ul}"
         st_ld, body_ld = post_json("/models/load", {"index": 0}, timeout=20)
         assert st_ld == 200 and '"ok":true' in body_ld, f"remote model load failed: {st_ld} {body_ld}"
-        print(f"[v0.10-verify] ALL endpoints verified (triage, F9 UI, bundle, boot_entries, tool, script, pcap={len(pcap)}B, fs, ntfs res+nonres, disk/raw, esp write+BAK, bench=2MiB, cranos_ctl, models reload)", flush=True)
+        print(f"[v0.11-verify] ALL endpoints verified (Ring-3 W^X+NX+timeout sandbox, triage, F9 UI, bundle, boot_entries, tool, script, pcap={len(pcap)}B, fs, ntfs res+nonres, disk/raw, esp write+BAK, bench=2MiB, cranos_ctl, models reload)", flush=True)
 
         assert "[nvme] PCI scan:" in full, "kernel bare-metal NVMe driver did not initialize"
         assert "[ring0] Fault-trapping JIT trampoline verified" in full, "Ring-0 fault trampoline self-test failed"
+        assert "[sandbox] Ring-3 W^X hardware isolation verified" in full, "Ring-3 W^X+NX+timeout hardware sandbox self-test failed"
         assert "[hda] Ready" in full and "dma_ok=true" in full, "bare-metal Intel HDA PCIe audio driver or DMA verification failed"
         assert "[fat32] Mounted esp0" in full, "kernel FAT32 ESP driver did not mount ESP"
         assert "[ntfs] Mounted ntfs0" in full, "kernel NTFS driver did not mount WINRESCUE partition"

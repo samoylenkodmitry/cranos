@@ -1,9 +1,9 @@
 use alloc::format;
 use alloc::string::String;
 use core::arch::{asm, naked_asm};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::gdt::KERNEL_CS;
+use crate::gdt::{KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
 use crate::kprintln;
 
 #[repr(C, packed)]
@@ -37,6 +37,18 @@ impl IdtEntry {
             selector: KERNEL_CS,
             ist,
             type_attr: 0x8E, // Present, DPL=0, 64-bit Interrupt Gate
+            offset_mid: (handler >> 16) as u16,
+            offset_hi: (handler >> 32) as u32,
+            zero: 0,
+        }
+    }
+
+    fn user_interrupt_gate(handler: u64, ist: u8) -> Self {
+        Self {
+            offset_lo: handler as u16,
+            selector: KERNEL_CS,
+            ist,
+            type_attr: 0xEE, // Present, DPL=3, 64-bit Interrupt Gate (callable from Ring 3)
             offset_mid: (handler >> 16) as u16,
             offset_hi: (handler >> 32) as u32,
             zero: 0,
@@ -128,6 +140,7 @@ fn exception_name(vec: u64) -> &'static str {
         14 => "#PF Page Fault",
         16 => "#MF x87 FPU Error",
         19 => "#XM SIMD Floating-Point",
+        0x40 => "#TIMEOUT Preemptive Time-Slice Limit",
         _ => "Exception",
     }
 }
@@ -236,9 +249,227 @@ unsafe extern "sysv64" fn try_call_trampoline(
     );
 }
 
+// Core-0-only Ring-3 hardware sandbox trampoline state.
+#[unsafe(no_mangle)]
+static RING3_SANDBOX_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RING3_DEADLINE_NS: AtomicU64 = AtomicU64::new(u64::MAX);
+#[unsafe(no_mangle)]
+static mut RING3_RESUME_RIP: u64 = 0;
+#[unsafe(no_mangle)]
+static mut RING3_RESUME_RSP: u64 = 0;
+#[unsafe(no_mangle)]
+static mut RING3_RESUME_RBP: u64 = 0;
+static mut RING3_RET_RAX: u64 = 0;
+static mut RING3_FAULTED: bool = false;
+
+#[repr(C)]
+struct Ring3LaunchCtx {
+    entry_rip: u64,
+    user_rsp: u64,
+    user_rflags: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    scratch_va: u64,
+    scratch_len: u64,
+}
+
+/// Drops Core 0 from Ring 0 into Ring 3 (`CPL=3`) at `entry_rip` with `user_rsp`,
+/// zeroing all non-argument GPRs and arming preemptive LAPIC timer timeout when available.
+/// Returns `Ok(rax)` when Ring-3 code returns via `ret -> INT 0x80`, or `Err(FaultInfo)`
+/// on any hardware exception (`#PF`, `#GP`, `#UD`, `#DE`, `#SS`, `#BP`, `#XM`, or `#TIMEOUT`).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn try_call_ring3(
+    entry_rip: u64,
+    user_rsp: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    scratch_va: u64,
+    scratch_len: u64,
+    timeout_ms: u64,
+) -> Result<u64, FaultInfo> {
+    let can_preempt = crate::smp::lapic_timer_ready() && timeout_ms > 0;
+    let user_rflags = if can_preempt { 0x202u64 } else { 0x002u64 };
+    let deadline = if can_preempt {
+        crate::cpu::now_nanos().saturating_add(timeout_ms.saturating_mul(1_000_000))
+    } else {
+        u64::MAX
+    };
+    RING3_DEADLINE_NS.store(deadline, Ordering::Release);
+    unsafe {
+        *(&raw mut RING3_RET_RAX) = 0;
+        *(&raw mut RING3_FAULTED) = false;
+    }
+    let ctx = Ring3LaunchCtx {
+        entry_rip,
+        user_rsp,
+        user_rflags,
+        a0,
+        a1,
+        a2,
+        a3,
+        scratch_va,
+        scratch_len,
+    };
+    unsafe {
+        try_call_ring3_trampoline(&ctx as *const Ring3LaunchCtx);
+    }
+    RING3_DEADLINE_NS.store(u64::MAX, Ordering::Release);
+    if unsafe { *(&raw const RING3_FAULTED) } {
+        Err(unsafe { *(&raw const LAST_FAULT) })
+    } else {
+        Ok(unsafe { *(&raw const RING3_RET_RAX) })
+    }
+}
+
+#[unsafe(naked)]
+unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const Ring3LaunchCtx) {
+    naked_asm!(
+        "push rbx",
+        "push rbp",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov rbp, rsp",
+        "lea rax, [rip + 2f]",
+        "mov [rip + {resume_rip}], rax",
+        "mov [rip + {resume_rsp}], rsp",
+        "mov [rip + {resume_rbp}], rbp",
+        "mov byte ptr [rip + {active}], 1",
+        "mov r10, [rdi + 0]",
+        "mov r11, [rdi + 8]",
+        "mov rax, [rdi + 16]",
+        "mov rsi, [rdi + 32]",
+        "mov rdx, [rdi + 40]",
+        "mov rcx, [rdi + 48]",
+        "mov r8,  [rdi + 56]",
+        "mov r9,  [rdi + 64]",
+        "mov rdi, [rdi + 24]",
+        "push {user_ds}",
+        "push r11",
+        "push rax",
+        "push {user_cs}",
+        "push r10",
+        "mov ax, {user_ds}",
+        "mov ds, ax",
+        "mov es, ax",
+        "xor eax, eax",
+        "xor ebx, ebx",
+        "xor ebp, ebp",
+        "xor r10d, r10d",
+        "xor r11d, r11d",
+        "xor r12d, r12d",
+        "xor r13d, r13d",
+        "xor r14d, r14d",
+        "xor r15d, r15d",
+        "iretq",
+        "2:",
+        "mov ax, {kern_ds}",
+        "mov ds, ax",
+        "mov es, ax",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+        "ret",
+        resume_rip = sym RING3_RESUME_RIP,
+        resume_rsp = sym RING3_RESUME_RSP,
+        resume_rbp = sym RING3_RESUME_RBP,
+        active = sym RING3_SANDBOX_ACTIVE,
+        user_ds = const USER_DS as u64,
+        user_cs = const USER_CS as u64,
+        kern_ds = const KERNEL_DS as u64,
+    );
+}
+
 extern "C" fn exception_dispatch(frame: &mut ExceptionFrame) -> u64 {
+    // Periodic LAPIC timer tick (vector 0x40): acknowledge EOI and preempt runaway Ring-3 code.
+    if frame.vector == 0x40 {
+        crate::smp::lapic_eoi();
+        if RING3_SANDBOX_ACTIVE.load(Ordering::Acquire)
+            && crate::cpu::now_nanos() >= RING3_DEADLINE_NS.load(Ordering::Acquire)
+            && RING3_SANDBOX_ACTIVE.swap(false, Ordering::AcqRel)
+        {
+            unsafe {
+                *(&raw mut LAST_FAULT) = FaultInfo {
+                    vector: 0x40,
+                    error_code: 0,
+                    rip: frame.rip,
+                    cr2: 0,
+                    rsp: frame.rsp,
+                    rax: frame.rax,
+                    rbx: frame.rbx,
+                    rcx: frame.rcx,
+                    rdx: frame.rdx,
+                    rsi: frame.rsi,
+                    rdi: frame.rdi,
+                };
+                *(&raw mut RING3_FAULTED) = true;
+                frame.rip = *(&raw const RING3_RESUME_RIP);
+                frame.cs = KERNEL_CS as u64;
+                frame.ss = KERNEL_DS as u64;
+                frame.rsp = *(&raw const RING3_RESUME_RSP);
+                frame.rbp = *(&raw const RING3_RESUME_RBP);
+                frame.rflags = 0x002;
+            }
+            return 1;
+        }
+        return 0;
+    }
+
+    // Clean Ring-3 sandbox exit gate (INT 0x80, DPL=3): capture RAX and return to Ring 0.
+    if frame.vector == 0x80 {
+        if RING3_SANDBOX_ACTIVE.swap(false, Ordering::AcqRel) {
+            unsafe {
+                *(&raw mut RING3_RET_RAX) = frame.rax;
+                *(&raw mut RING3_FAULTED) = false;
+                frame.rip = *(&raw const RING3_RESUME_RIP);
+                frame.cs = KERNEL_CS as u64;
+                frame.ss = KERNEL_DS as u64;
+                frame.rsp = *(&raw const RING3_RESUME_RSP);
+                frame.rbp = *(&raw const RING3_RESUME_RBP);
+                frame.rflags = 0x002;
+            }
+            return 1;
+        }
+        return 0;
+    }
+
     let cr2: u64;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
+
+    // Recoverable Ring-3 hardware sandbox fault (#PF/#GP/#UD/#DE/#SS/#BP/#XM): capture state & return to Ring 0!
+    if frame.vector != 8 && RING3_SANDBOX_ACTIVE.swap(false, Ordering::AcqRel) {
+        unsafe {
+            *(&raw mut LAST_FAULT) = FaultInfo {
+                vector: frame.vector,
+                error_code: frame.error_code,
+                rip: frame.rip,
+                cr2,
+                rsp: frame.rsp,
+                rax: frame.rax,
+                rbx: frame.rbx,
+                rcx: frame.rcx,
+                rdx: frame.rdx,
+                rsi: frame.rsi,
+                rdi: frame.rdi,
+            };
+            *(&raw mut RING3_FAULTED) = true;
+            frame.rip = *(&raw const RING3_RESUME_RIP);
+            frame.cs = KERNEL_CS as u64;
+            frame.ss = KERNEL_DS as u64;
+            frame.rsp = *(&raw const RING3_RESUME_RSP);
+            frame.rbp = *(&raw const RING3_RESUME_RBP);
+            frame.rflags = 0x002;
+        }
+        return 1;
+    }
 
     // Recoverable Ring-0 sandbox fault: capture diagnostics and redirect iretq to recovery pad!
     if frame.vector != 8 && FAULT_RECOVERY_ACTIVE.swap(false, Ordering::AcqRel) {
@@ -396,6 +627,8 @@ exc_with_err!(isr_gp, 13);
 exc_with_err!(isr_pf, 14);
 exc_no_err!(isr_mf, 16);
 exc_no_err!(isr_xm, 19);
+exc_no_err!(isr_lapic_timer, 0x40);
+exc_no_err!(isr_ring3_exit, 0x80);
 
 #[unsafe(naked)]
 extern "C" fn isr_spurious() {
@@ -461,6 +694,10 @@ pub fn init() {
         for vec in 32..=254usize {
             IDT[vec] = IdtEntry::interrupt_gate(eoi_addr, 0);
         }
+        // Preemptive 250 Hz LAPIC timer tick (DPL=0; used for idle HLT wakeup + Ring-3 timeouts)
+        IDT[0x40] = IdtEntry::interrupt_gate(isr_lapic_timer as *const () as u64, 0);
+        // Clean Ring-3 sandbox exit gate (DPL=3)
+        IDT[0x80] = IdtEntry::user_interrupt_gate(isr_ring3_exit as *const () as u64, 0);
         IDT[0xFF] = IdtEntry::interrupt_gate(isr_spurious as *const () as u64, 0);
         load();
     }

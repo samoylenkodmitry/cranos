@@ -14,12 +14,19 @@ pub struct Tokenizer {
     char_to_byte: BTreeMap<char, u8>,
     ignore_merges: bool,
     gpt4o_digits: bool,
+    pub add_bos: bool,
+    pub is_minicpm5: bool,
     pub bos_id: Option<u32>,
     pub eos_id: u32,
     pub im_start_id: Option<u32>,
     pub im_end_id: Option<u32>,
     pub think_start_id: Option<u32>,
     pub think_end_id: Option<u32>,
+    pub xml_func_open_id: Option<u32>,
+    pub xml_func_close_id: Option<u32>,
+    pub xml_param_open_id: Option<u32>,
+    pub xml_param_close_id: Option<u32>,
+    pub xml_tool_resp_open_id: Option<u32>,
     pub inkling2_user_id: Option<u32>,
     pub inkling2_model_id: Option<u32>,
     pub inkling2_tool_id: Option<u32>,
@@ -119,7 +126,16 @@ impl Tokenizer {
 
         let pre = gguf.get_str("tokenizer.ggml.pre").unwrap_or("");
         let ignore_merges = pre == "inkling2";
-        let gpt4o_digits = matches!(pre, "inkling2" | "gpt-4o" | "llama4" | "llama-bpe");
+        let is_minicpm5 = pre == "minicpm5";
+        let gpt4o_digits = matches!(
+            pre,
+            "inkling2" | "gpt-4o" | "llama4" | "llama-bpe" | "minicpm5"
+        );
+        let add_bos = if pre == "inkling2" {
+            false
+        } else {
+            gguf.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(false)
+        };
 
         let bos_id = if pre == "inkling2" {
             None
@@ -136,6 +152,11 @@ impl Tokenizer {
 
         let im_start_id = token_to_id.get("<|im_start|>").copied();
         let im_end_id = token_to_id.get("<|im_end|>").copied();
+        let xml_func_open_id = token_to_id.get("<function").copied();
+        let xml_func_close_id = token_to_id.get("</function>").copied();
+        let xml_param_open_id = token_to_id.get("<param").copied();
+        let xml_param_close_id = token_to_id.get("</param>").copied();
+        let xml_tool_resp_open_id = token_to_id.get("<tool_response>").copied();
         let inkling2_user_id = token_to_id.get("<|message_user|>").copied();
         let inkling2_model_id = token_to_id.get("<|message_model|>").copied();
         let inkling2_tool_id = token_to_id.get("<|message_tool|>").copied();
@@ -165,12 +186,19 @@ impl Tokenizer {
             char_to_byte,
             ignore_merges,
             gpt4o_digits,
+            add_bos,
+            is_minicpm5,
             bos_id,
             eos_id,
             im_start_id,
             im_end_id,
             think_start_id,
             think_end_id,
+            xml_func_open_id,
+            xml_func_close_id,
+            xml_param_open_id,
+            xml_param_close_id,
+            xml_tool_resp_open_id,
             inkling2_user_id,
             inkling2_model_id,
             inkling2_tool_id,
@@ -193,6 +221,18 @@ impl Tokenizer {
             && self.inkling2_tool_id.is_some()
             && self.inkling2_invoke_tool_json_id.is_some()
             && self.inkling2_end_message_id.is_some()
+    }
+
+    pub fn supports_xml_tools(&self) -> bool {
+        self.im_start_id.is_some()
+            && self.im_end_id.is_some()
+            && self.xml_func_open_id.is_some()
+            && self.xml_func_close_id.is_some()
+            && self.xml_tool_resp_open_id.is_some()
+    }
+
+    pub fn supports_any_tools(&self) -> bool {
+        self.supports_inkling2_tools() || self.supports_xml_tools()
     }
 
     pub fn is_stop_token(&self, id: u32) -> bool {
@@ -409,19 +449,70 @@ impl Tokenizer {
         } else if self.im_start_id.is_some() {
             prompt.push_str("<|im_start|>system\n");
             prompt.push_str(system_prompt);
+            if let Some(tools) = tools_json
+                && !tools.is_empty()
+                && self.supports_xml_tools()
+            {
+                prompt.push_str("\n\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+                // Emit one JSON tool object per line matching MiniCPM5/ZeroApp-2B chat_template.
+                let trimmed = tools.trim();
+                let inner = trimmed
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(trimmed);
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut esc = false;
+                let mut start = None;
+                for (idx, b) in inner.bytes().enumerate() {
+                    if in_str {
+                        if esc {
+                            esc = false;
+                        } else if b == b'\\' {
+                            esc = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else if b == b'"' {
+                        in_str = true;
+                    } else if b == b'{' {
+                        if depth == 0 {
+                            start = Some(idx);
+                        }
+                        depth += 1;
+                    } else if b == b'}' && depth > 0 {
+                        depth -= 1;
+                        if depth == 0
+                            && let Some(st) = start.take()
+                        {
+                            prompt.push_str(&inner[st..=idx]);
+                            prompt.push('\n');
+                        }
+                    }
+                }
+                prompt.push_str("</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>");
+            }
             prompt.push_str("<|im_end|>\n");
             for &(is_user, text) in turns {
                 if is_user {
                     prompt.push_str("<|im_start|>user\n");
+                    prompt.push_str(text);
                 } else {
                     prompt.push_str("<|im_start|>assistant\n");
+                    if self.is_minicpm5 && !text.contains("<think>") && !text.contains("</think>") {
+                        prompt.push_str("<think>\n\n</think>\n\n");
+                    }
+                    prompt.push_str(text);
                 }
-                prompt.push_str(text);
                 prompt.push_str("<|im_end|>\n");
             }
             prompt.push_str("<|im_start|>assistant\n");
-            if !enable_thinking && self.think_start_id.is_some() && self.think_end_id.is_some() {
+            if !enable_thinking
+                && (self.is_minicpm5 || (self.think_start_id.is_some() && self.think_end_id.is_some()))
+            {
                 prompt.push_str("<think>\n\n</think>\n\n");
+            } else if enable_thinking && self.is_minicpm5 {
+                prompt.push_str("<think>\n");
             }
         } else {
             // Generic Llama-3 / plain fallback
@@ -436,7 +527,14 @@ impl Tokenizer {
             }
             prompt.push_str("Assistant:");
         }
-        self.encode(&prompt)
+        let mut ids = Vec::new();
+        if self.add_bos
+            && let Some(bos) = self.bos_id
+        {
+            ids.push(bos);
+        }
+        ids.extend_from_slice(&self.encode(&prompt));
+        ids
     }
 
     /// Encodes only the incremental suffix needed to append a new user turn directly onto an
@@ -469,8 +567,12 @@ impl Tokenizer {
             s.push_str("\n<|im_start|>user\n");
             s.push_str(user_text);
             s.push_str("<|im_end|>\n<|im_start|>assistant\n");
-            if !enable_thinking && self.think_start_id.is_some() && self.think_end_id.is_some() {
+            if !enable_thinking
+                && (self.is_minicpm5 || (self.think_start_id.is_some() && self.think_end_id.is_some()))
+            {
                 s.push_str("<think>\n\n</think>\n\n");
+            } else if enable_thinking && self.is_minicpm5 {
+                s.push_str("<think>\n");
             }
         } else {
             s.push_str("\nUser: ");
@@ -480,26 +582,41 @@ impl Tokenizer {
         self.encode(&s)
     }
 
-    /// Encodes an Inkling-2 `<|message_tool|>` response to append directly onto the live KV cache
-    /// right after a model tool invocation.
+    /// Encodes an Inkling-2 `<|message_tool|>` or MiniCPM5/ZeroApp `<tool_response>` delta
+    /// to append directly onto the live KV cache right after a model tool invocation.
     pub fn encode_tool_result_delta(
         &self,
         last_kv_token: Option<u32>,
         tool_name: &str,
         result_text: &str,
+        enable_thinking: bool,
     ) -> Vec<u32> {
         let mut s = String::new();
-        if last_kv_token != self.inkling2_end_sampling_id {
-            if last_kv_token != self.inkling2_end_message_id {
-                s.push_str("<|end_message|>");
+        if self.inkling2_user_id.is_some() {
+            if last_kv_token != self.inkling2_end_sampling_id {
+                if last_kv_token != self.inkling2_end_message_id {
+                    s.push_str("<|end_message|>");
+                }
+                s.push_str("<|content_model_end_sampling|>");
             }
-            s.push_str("<|content_model_end_sampling|>");
+            s.push_str("<|message_tool|>");
+            s.push_str(tool_name);
+            s.push_str("<|content_text|>");
+            s.push_str(result_text);
+            s.push_str("<|end_message|>");
+        } else if self.supports_xml_tools() {
+            if last_kv_token != self.im_end_id {
+                s.push_str("<|im_end|>");
+            }
+            s.push_str("\n<|im_start|>user\n<tool_response>\n");
+            s.push_str(result_text);
+            s.push_str("\n</tool_response><|im_end|>\n<|im_start|>assistant\n");
+            if !enable_thinking {
+                s.push_str("<think>\n\n</think>\n\n");
+            } else if self.is_minicpm5 {
+                s.push_str("<think>\n");
+            }
         }
-        s.push_str("<|message_tool|>");
-        s.push_str(tool_name);
-        s.push_str("<|content_text|>");
-        s.push_str(result_text);
-        s.push_str("<|end_message|>");
         self.encode(&s)
     }
 

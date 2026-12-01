@@ -55,6 +55,62 @@ enum InklingStreamMode {
     Header,
     Thinking,
     ToolJson,
+    XmlTool,
+}
+
+/// Parses a MiniCPM5 / ZeroApp-2B XML function call body:
+/// ` name="exec_sandbox"><param name="code">mov rax, 42; ret</param>`
+/// into `(tool_name, compact_json_payload)` (unwrapping `<![CDATA[...]]>` when present).
+fn parse_xml_function_call(raw: &str) -> Option<(String, String)> {
+    let name_marker = "name=\"";
+    let n_pos = raw.find(name_marker)? + name_marker.len();
+    let n_end = raw[n_pos..].find('"')? + n_pos;
+    let tool_name = raw[n_pos..n_end].trim();
+    if tool_name.is_empty() {
+        return None;
+    }
+    let mut json = String::from("{");
+    let mut rest = &raw[n_end..];
+    let mut first = true;
+    while let Some(p_idx) = rest.find("<param") {
+        let after_tag = &rest[p_idx + 6..];
+        let Some(gt) = after_tag.find('>') else {
+            break;
+        };
+        let attrs = &after_tag[..gt];
+        let body_start = &after_tag[gt + 1..];
+        let Some(close_idx) = body_start.find("</param>") else {
+            break;
+        };
+        let mut val = &body_start[..close_idx];
+        if let Some(stripped) = val
+            .trim()
+            .strip_prefix("<![CDATA[")
+            .and_then(|s| s.strip_suffix("]]>"))
+        {
+            val = stripped;
+        }
+        if let Some(pn_off) = attrs.find(name_marker) {
+            let pn_s = pn_off + name_marker.len();
+            if let Some(pn_e) = attrs[pn_s..].find('"') {
+                let pname = attrs[pn_s..pn_s + pn_e].trim();
+                if !pname.is_empty() {
+                    if !first {
+                        json.push(',');
+                    }
+                    first = false;
+                    json.push('"');
+                    json.push_str(&tools::json_escape(pname));
+                    json.push_str("\":\"");
+                    json.push_str(&tools::json_escape(val));
+                    json.push('"');
+                }
+            }
+        }
+        rest = &body_start[close_idx + 8..];
+    }
+    json.push('}');
+    Some((String::from(tool_name), json))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -194,7 +250,7 @@ impl LlmSession {
             prefill_workers,
             decode_workers,
             routecrack.is_some(),
-            model.tokenizer.supports_inkling2_tools(),
+            model.tokenizer.supports_any_tools(),
         );
 
         Ok(Self {
@@ -255,7 +311,7 @@ impl LlmSession {
     }
 
     pub fn supports_tools(&self) -> bool {
-        self.model.tokenizer.supports_inkling2_tools()
+        self.model.tokenizer.supports_any_tools()
     }
 
     pub fn logical_layers(&self) -> usize {
@@ -394,7 +450,7 @@ impl LlmSession {
                 rc.clear();
             }
             let system = if use_tools {
-                "You are CranOS, a first-of-its-class bare-metal Ring-0 Rust AI operating system with zero Linux layer. You have direct hardware tools (`sys_info`, `gpu_info`, `pci_list`, `list_files`, `read_file`, `write_file` in `/ram`, `run_script` in CranScript with GPU BAR0 MMIO and GOP framebuffer graphics, `exec_x86` native Ring-0 assembler/JIT with fault trapping, `register_tool` to add your own tools, and `os_tune` to modify live OS settings). Be direct, technical, and concise."
+                "You are CranOS, a first-of-its-class bare-metal Ring-0 Rust AI operating system with zero Linux layer. You have direct hardware tools (`sys_info`, `triage`, `hw_diag`, `nvme_smart`, `net_diag`, `gpu_info`, `pci_list`, `list_files`, `read_file`, `write_file` in `/ram`, `run_script` in CranScript, `exec_sandbox` hardware-isolated Ring-3 W^X x86_64 assembler/executor with fault capture and auto-preemption usable without unlocking, `exec_x86` Ring-0 JIT when F8 unlocked, `register_tool`, and `os_tune`). Be direct, technical, and concise."
             } else {
                 "You are CranOS, a bare-metal Rust AI operating system running directly on x86_64 hardware with Cranpose UI and zero Linux overhead. Be clear, technical, and concise."
             };
@@ -521,12 +577,43 @@ impl LlmSession {
             }
         }
 
+        if tz.supports_xml_tools() {
+            if tz.xml_func_open_id == Some(tok) {
+                self.decoder.clear();
+                self.tool_json_buf.clear();
+                self.stream_mode = InklingStreamMode::XmlTool;
+                return false;
+            }
+            if tz.xml_func_close_id == Some(tok) && self.stream_mode == InklingStreamMode::XmlTool {
+                self.decoder.clear();
+                let raw = core::mem::take(&mut self.tool_json_buf);
+                self.stream_mode = InklingStreamMode::Text;
+                if let Some((name, json)) = parse_xml_function_call(&raw) {
+                    self.pending_tool_call = Some((name, json));
+                    return true;
+                }
+                return false;
+            }
+            if self.stream_mode == InklingStreamMode::XmlTool {
+                if tz.xml_param_open_id == Some(tok) {
+                    self.tool_json_buf.push_str("<param");
+                    return false;
+                }
+                if tz.xml_param_close_id == Some(tok) {
+                    self.tool_json_buf.push_str("</param>");
+                    return false;
+                }
+            }
+        }
+
         let bytes = tz.decode_token_bytes(tok);
         let decoded = self.decoder.push_bytes(&bytes);
         if !decoded.is_empty() {
             match self.stream_mode {
                 InklingStreamMode::Header => self.header_buf.push_str(&decoded),
-                InklingStreamMode::ToolJson => self.tool_json_buf.push_str(&decoded),
+                InklingStreamMode::ToolJson | InklingStreamMode::XmlTool => {
+                    self.tool_json_buf.push_str(&decoded);
+                }
                 InklingStreamMode::Thinking => {
                     if self.active_thinking {
                         piece.push_str(&decoded);
@@ -581,6 +668,7 @@ impl LlmSession {
             self.kv_tokens.last().copied(),
             &outcome.resolved_name,
             &outcome.result_text,
+            self.active_thinking,
         );
         if self.kv_tokens.len() + delta.len() + 48 > self.model.config.max_seq_len {
             return None;
@@ -591,7 +679,11 @@ impl LlmSession {
         }
         self.tool_hops += 1;
         self.metrics.tool_calls += 1;
-        self.stream_mode = InklingStreamMode::Header;
+        self.stream_mode = if self.model.tokenizer.inkling2_user_id.is_some() {
+            InklingStreamMode::Header
+        } else {
+            InklingStreamMode::Text
+        };
         self.header_buf.clear();
         self.prefill_kv_base = self.state.pos();
         self.prefill_is_tool = true;
@@ -634,7 +726,7 @@ impl LlmSession {
                 let batch_limit = if self.model.supports_batched_spec() {
                     INKLING2_MAX_BATCH
                 } else {
-                    4
+                    8
                 };
                 let slice_end = (self.prompt_cursor + batch_limit).min(total);
                 let is_final_slice = slice_end >= total;
@@ -887,7 +979,7 @@ impl LlmSession {
     fn sample_next_token(&mut self) -> u32 {
         if matches!(
             self.stream_mode,
-            InklingStreamMode::Header | InklingStreamMode::ToolJson
+            InklingStreamMode::Header | InklingStreamMode::ToolJson | InklingStreamMode::XmlTool
         ) {
             self.sampler.sample_greedy(&self.state.logits)
         } else {

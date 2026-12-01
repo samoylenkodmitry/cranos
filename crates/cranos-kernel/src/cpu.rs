@@ -5,6 +5,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::serial::{inb, outb};
 
 const IA32_PAT_MSR: u32 = 0x277;
+const IA32_EFER_MSR: u32 = 0xC000_0080;
+const EFER_NXE_BIT: u64 = 1 << 11;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CpuFeatures {
@@ -158,6 +160,25 @@ pub unsafe fn wrmsr(msr: u32, val: u64) {
     unsafe {
         asm!("wrmsr", in("ecx") msr, in("eax") lo, in("edx") hi, options(nomem, nostack));
     }
+}
+
+/// Enables hardware NX (No-Execute, IA32_EFER.NXE) on the calling core when supported.
+pub fn enable_nxe_on_current_core() -> bool {
+    let max_ext = __cpuid(0x8000_0000).eax;
+    if max_ext < 0x8000_0001 {
+        return false;
+    }
+    let ext1 = __cpuid(0x8000_0001);
+    if (ext1.edx & (1 << 20)) == 0 {
+        return false;
+    }
+    unsafe {
+        let efer = rdmsr(IA32_EFER_MSR);
+        if (efer & EFER_NXE_BIT) == 0 {
+            wrmsr(IA32_EFER_MSR, efer | EFER_NXE_BIT);
+        }
+    }
+    true
 }
 
 /// Configures IA32_PAT on the current core so:

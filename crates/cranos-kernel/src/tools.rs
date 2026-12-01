@@ -23,6 +23,7 @@ use crate::ntfs;
 use crate::nvme;
 use crate::power::{self, PowerProfile};
 use crate::ring0;
+use crate::sandbox;
 use crate::smp;
 use crate::xhci;
 
@@ -31,6 +32,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Play polyphonic chords, drums (K/S/H/P/T), and melodies on Intel HDA speakers or freq+ms+wave.","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Evaluate math (+,-,*,/,%,^,**,sqrt,abs,sin,cos,tan,ln,log10,exp,floor,ceil,pi,e,0x,0b).","name":"calc","parameters":{"properties":{"expr":{"type":"string"}},"required":["expr"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect or safely repair files on the FAT32 EFI System Partition (auto .BAK backup on write; writes need F8 unlock) and list UEFI boot entries. action: list(path), read(path), write(path,content), boot_entries.","name":"esp_rescue","parameters":{"properties":{"action":{"type":"string"},"content":{"type":"string"},"path":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Assemble and run x86_64 asm or hex in hardware Ring-3 W^X+NX sandbox (r8=64KiB scratch, r9=65536, 4 guard pages, preemptive timeout; always usable without F8 unlock).","name":"exec_sandbox","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["code"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Assemble and run Ring-0 x86_64 asm or hex/byte list in JIT_CODE_ARENA with fault trapping (needs F8 unlock).","name":"exec_x86","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Read CMOS RTC UTC time and uptime.","name":"get_time","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect PCIe GPUs (BAR0/1/3, live NVIDIA PMC/THERM/VRAM/Falcon status, and SSD firmware blobs).","name":"gpu_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
@@ -232,7 +234,7 @@ pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+pub(crate) fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     let raw = extract_json_str(json, key)?;
     let t = raw.trim();
     if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -900,7 +902,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             };
             let uptime_s = cpu::now_nanos() / 1_000_000_000;
             let result = format!(
-                "os=CranOS v0.10 Ring-0 Rescue+Forensics+Net+KVM Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4/{}ntfs; esp={}; ntfs={}; usb_hid={}; hda={}; net={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
+                "os=CranOS v0.11 Ring-0+Ring-3 Rescue+Forensics+Net+KVM Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4/{}ntfs; esp={}; ntfs={}; usb_hid={}; hda={}; net={}; sandbox={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
                 smp::physical_cores(),
                 smp::online_cores(),
                 ctx.prefill_cores,
@@ -924,6 +926,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 xhci::hid_device_count(),
                 hda::summary_line(),
                 net::summary_line(),
+                sandbox::summary_line(),
                 if ring0::is_write_unlocked() { "UNLOCKED" } else { "LOCKED" },
                 ring0::jit_arena_phys(),
                 ctx.model_name,
@@ -1205,6 +1208,49 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 );
             };
             format_script_result("run_script", cranscript::run_script(&code, arg.as_deref()))
+        }
+        "exec_sandbox" => {
+            let code = extract_json_str(json_payload, "code")
+                .or_else(|| extract_json_str(json_payload, "asm"))
+                .unwrap_or_default();
+            let a0 = extract_json_u64(json_payload, "a0").unwrap_or(0);
+            let a1 = extract_json_u64(json_payload, "a1").unwrap_or(0);
+            let a2 = extract_json_u64(json_payload, "a2").unwrap_or(0);
+            let a3 = extract_json_u64(json_payload, "a3").unwrap_or(0);
+            let timeout_ms =
+                extract_json_u64(json_payload, "timeout_ms").unwrap_or(sandbox::DEFAULT_TIMEOUT_MS);
+            let res = sandbox::exec_x86_ring3(&code, a0, a1, a2, a3, timeout_ms);
+            let json = sandbox::format_result_json(&res);
+            match res {
+                Ok(r) => ToolOutcome::plain(
+                    resolved,
+                    format!(
+                        "[tool exec_sandbox(Ring-3) -> RAX={} ({:#x}) in {}ns ({}B)]",
+                        r.rax, r.rax, r.elapsed_ns, r.code_bytes
+                    ),
+                    json,
+                ),
+                Err(sandbox::SandboxError::Fault(f)) => ToolOutcome::plain(
+                    resolved,
+                    format!(
+                        "[tool exec_sandbox(Ring-3) -> TRAPPED {} offset={:?} CR2={:#x}]",
+                        f.fault.vector_name(),
+                        f.code_offset,
+                        f.fault.cr2
+                    ),
+                    json,
+                ),
+                Err(sandbox::SandboxError::Assemble(e)) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool exec_sandbox -> asm error: {}]", e),
+                    json,
+                ),
+                Err(sandbox::SandboxError::NotReady(e)) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool exec_sandbox -> {}]", e),
+                    json,
+                ),
+            }
         }
         "exec_x86" => {
             let code = extract_json_str(json_payload, "code")

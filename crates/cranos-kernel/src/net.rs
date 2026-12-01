@@ -970,6 +970,15 @@ pub enum PendingHttpAction {
         code: String,
         arg: Option<String>,
     },
+    Sandbox {
+        conn_idx: usize,
+        code: String,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        timeout_ms: u64,
+    },
     Pcap {
         conn_idx: usize,
         duration_ms: u64,
@@ -1004,7 +1013,7 @@ struct NetStack {
     ip_id: u16,
     ephemeral_port: u16,
     api_conns: [ApiConn; MAX_TCP_CONNS],
-    pending_api_prompt: Option<(usize, String, Option<usize>)>,
+    pending_api_prompt: Option<(usize, String, Option<usize>, bool)>,
     pending_http_actions: Vec<PendingHttpAction>,
     active_model_name: String,
     api_requests_served: u64,
@@ -1588,7 +1597,7 @@ impl NetStack {
             let esp_info = crate::fat32::summary_line();
             let ntfs_info = crate::ntfs::summary_line();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.10\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"esp\":\"{}\",\"ntfs\":\"{}\",\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.11\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -1604,6 +1613,7 @@ impl NetStack {
                 json_escape(&self.active_model_name),
                 json_escape(&esp_info),
                 json_escape(&ntfs_info),
+                crate::sandbox::is_ready(),
                 !self.auth_token.is_empty(),
                 is_airgap(),
                 cpu::now_nanos() / 1_000_000_000,
@@ -1670,6 +1680,48 @@ impl NetStack {
                 conn_idx,
                 code,
                 arg,
+            });
+        } else if method == "POST" && path_base == "/sandbox" {
+            let trimmed = body_part.trim();
+            let (code, a0, a1, a2, a3, timeout_ms) = if trimmed.starts_with('{') {
+                let c = crate::tools::extract_json_str(trimmed, "code")
+                    .or_else(|| crate::tools::extract_json_str(trimmed, "asm"))
+                    .unwrap_or_default();
+                let a0 = crate::tools::extract_json_u64(trimmed, "a0").unwrap_or(0);
+                let a1 = crate::tools::extract_json_u64(trimmed, "a1").unwrap_or(0);
+                let a2 = crate::tools::extract_json_u64(trimmed, "a2").unwrap_or(0);
+                let a3 = crate::tools::extract_json_u64(trimmed, "a3").unwrap_or(0);
+                let timeout_ms = crate::tools::extract_json_u64(trimmed, "timeout_ms")
+                    .unwrap_or(crate::sandbox::DEFAULT_TIMEOUT_MS);
+                (c, a0, a1, a2, a3, timeout_ms)
+            } else {
+                (
+                    String::from(body_part),
+                    0,
+                    0,
+                    0,
+                    0,
+                    crate::sandbox::DEFAULT_TIMEOUT_MS,
+                )
+            };
+            if code.trim().is_empty() {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"missing x86_64 assembly or hex 'code'\"}\n",
+                );
+                return;
+            }
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::Sandbox {
+                conn_idx,
+                code,
+                a0,
+                a1,
+                a2,
+                a3,
+                timeout_ms,
             });
         } else if method == "GET" && path_base == "/triage" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
@@ -1940,7 +1992,7 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
-            body.push_str("CranOS v0.10 Bare-Metal Rescue, Network & KVM Node\n");
+            body.push_str("CranOS v0.11 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
             body.push_str(&format!("NIC: {} ({})\n", self.nic.name, format_mac(self.nic.mac)));
             body.push_str(&format!(
                 "IP: {}  Mask: {}  GW: {}  DNS: {}  VNC: :{}\n",
@@ -1952,6 +2004,7 @@ impl NetStack {
             ));
             body.push_str(&format!("ESP: {}\n", crate::fat32::summary_line()));
             body.push_str(&format!("NTFS: {}\n", crate::ntfs::summary_line()));
+            body.push_str(&format!("Sandbox: {}\n", crate::sandbox::summary_line()));
             body.push_str(&format!("Model: {}\n\n", self.active_model_name));
             body.push_str(&nvme::smart_and_gpt_report());
             body.push('\n');
@@ -2022,14 +2075,15 @@ impl NetStack {
                     .collect();
                 digits.parse::<usize>().ok().filter(|&n| n > 0)
             });
+            let use_tools = crate::tools::extract_json_bool(body_part, "tools").unwrap_or(false);
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_api_prompt = Some((conn_idx, prompt, max_tokens));
+            self.pending_api_prompt = Some((conn_idx, prompt, max_tokens, use_tools));
         } else {
             self.send_api_http_response(
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }
@@ -2847,7 +2901,7 @@ pub fn finish_http_response_extra(
     }
 }
 
-pub fn take_pending_api_prompt() -> Option<(usize, String, Option<usize>)> {
+pub fn take_pending_api_prompt() -> Option<(usize, String, Option<usize>, bool)> {
     if !is_ready() {
         return None;
     }

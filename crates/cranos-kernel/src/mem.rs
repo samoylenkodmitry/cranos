@@ -280,7 +280,8 @@ pub fn init(boot_info: &BootInfo) -> MemoryStats {
     if inner.region_count > 0 {
         const ALIGN_2M: usize = 2 * 1024 * 1024;
         let largest_len = inner.regions[0].end - inner.regions[0].cur;
-        let heap_reserve: usize = if inner.total_bytes >= 16usize << 30 {
+        let other_bytes = inner.total_bytes.saturating_sub(largest_len);
+        let desired_heap: usize = if inner.total_bytes >= 16usize << 30 {
             4usize << 30 // keep 4 GiB for heap + KV caches on >= 16 GiB hosts
         } else if inner.total_bytes >= 6usize << 30 {
             1536usize << 20 // keep 1.5 GiB on 6-15 GiB hosts
@@ -289,6 +290,7 @@ pub fn init(boot_info: &BootInfo) -> MemoryStats {
         } else {
             largest_len
         };
+        let heap_reserve = desired_heap.saturating_sub(other_bytes);
         if largest_len > heap_reserve + (64 << 20) {
             let arena_start = (inner.regions[0].cur + heap_reserve + ALIGN_2M - 1) & !(ALIGN_2M - 1);
             let arena_end = inner.regions[0].end & !(ALIGN_2M - 1);

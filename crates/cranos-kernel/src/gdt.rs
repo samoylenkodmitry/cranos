@@ -3,6 +3,8 @@ use core::arch::asm;
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
 const TSS_SELECTOR: u16 = 0x18;
+pub const USER_DS: u16 = 0x28 | 3; // 0x2B (DPL=3 data/stack segment)
+pub const USER_CS: u16 = 0x30 | 3; // 0x33 (DPL=3 64-bit code segment)
 
 #[repr(C, packed)]
 struct DescriptorTablePointer {
@@ -22,6 +24,7 @@ struct TaskStateSegment {
 }
 
 static mut DOUBLE_FAULT_STACK: [u8; 32 * 1024] = [0; 32 * 1024];
+static mut RING3_TRAP_STACK: [u8; 32 * 1024] = [0; 32 * 1024];
 
 static mut TSS: TaskStateSegment = TaskStateSegment {
     reserved1: 0,
@@ -33,18 +36,22 @@ static mut TSS: TaskStateSegment = TaskStateSegment {
     iomap_base: core::mem::size_of::<TaskStateSegment>() as u16,
 };
 
-// Null, Kernel Code 64, Kernel Data 64, TSS (16 bytes = 2 slots)
-static mut GDT: [u64; 5] = [
+// Null, Kernel Code 64, Kernel Data 64, TSS (16 bytes = 2 slots), User Data 64 (DPL=3), User Code 64 (DPL=3)
+static mut GDT: [u64; 7] = [
     0,
-    0x00AF_9A00_0000_FFFF, // 64-bit kernel code (L=1, P=1, DPL=0, S=1, Type=0xA)
-    0x00CF_9200_0000_FFFF, // 64-bit kernel data (P=1, DPL=0, S=1, Type=0x2)
-    0,
-    0,
+    0x00AF_9A00_0000_FFFF, // 0x08: 64-bit kernel code (L=1, P=1, DPL=0, S=1, Type=0xA)
+    0x00CF_9200_0000_FFFF, // 0x10: 64-bit kernel data (P=1, DPL=0, S=1, Type=0x2)
+    0,                     // 0x18: TSS low
+    0,                     // 0x20: TSS high
+    0x00CF_F200_0000_FFFF, // 0x28: 64-bit user data   (P=1, DPL=3, S=1, Type=0x2)
+    0x00AF_FA00_0000_FFFF, // 0x30: 64-bit user code   (L=1, P=1, DPL=3, S=1, Type=0xA)
 ];
 
 pub fn init() {
     unsafe {
-        let df_top = (&raw const DOUBLE_FAULT_STACK as *const u8 as u64) + 32 * 1024;
+        let df_top = ((&raw const DOUBLE_FAULT_STACK as *const u8 as u64) + 32 * 1024) & !0xFu64;
+        let r3_top = ((&raw const RING3_TRAP_STACK as *const u8 as u64) + 32 * 1024) & !0xFu64;
+        TSS.rsp[0] = r3_top;
         TSS.ist[0] = df_top;
 
         let tss_addr = &raw const TSS as u64;

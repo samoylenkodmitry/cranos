@@ -6,7 +6,9 @@ mod acpi;
 mod cpu;
 mod cranscript;
 mod ext4;
+mod fat32;
 mod fb;
+mod forensics;
 mod gdt;
 mod hda;
 mod idt;
@@ -424,9 +426,9 @@ fn start_prompt(
 
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
-    kprintln!("\n==========================================");
-    kprintln!("  CranOS v0.8 — Bare-Metal Rescue, Net & KVM");
-    kprintln!("==========================================");
+    kprintln!("\n==================================================");
+    kprintln!("  CranOS v0.9 — Bare-Metal Rescue, Forensics & KVM");
+    kprintln!("==================================================");
 
     gdt::init();
     idt::init();
@@ -487,6 +489,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     );
 
     acpi::register_rsdp(boot_info.acpi_rsdp_addr);
+    forensics::init(boot_info);
     smp::init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
     fb::diag_strip(4, 0x0038_BDF8, 6);
@@ -512,8 +515,9 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let nvme_disks = nvme::init(boot_info.pml4_phys_addr);
     ring0::init(boot_info.pml4_phys_addr);
     let hda_ok = hda::init(boot_info.pml4_phys_addr);
-    let net_ok = net::init(boot_info.pml4_phys_addr);
+    let esp_vols = fat32::init();
     let ext4_vols = ext4::init();
+    let net_ok = net::init(boot_info.pml4_phys_addr, boot_info);
     let discovered_models = ext4::discover_models();
     if ext4_vols > 0 {
         let list_ok = ext4::list_dir("/cranos").map(|v| v.len()).unwrap_or(0);
@@ -525,15 +529,20 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         .unwrap_or(false);
         if list_ok > 0 && script_ok {
             kprintln!(
-                "[selftest] CranScript + list_files(/cranos)={} verified (hda={} net={})",
+                "[selftest] CranScript + list_files(/cranos)={} verified (hda={} net={} esp={})",
                 list_ok,
                 hda_ok,
-                net_ok
+                net_ok,
+                esp_vols
             );
         }
     }
     if power::snapshot().is_hypervisor {
         let smart_s = nvme::smart_and_gpt_report();
+        let err_s = nvme::error_log_report(None);
+        let (mca_s, _, _) = forensics::mca_report();
+        let (pcie_s, _) = forensics::pcie_audit_report();
+        let smbios_s = forensics::smbios_report();
         let acpi_s = acpi::audit_tables_report();
         let grep_ok = ext4::grep_dir("/home/s", "utf8-test", 4)
             .map(|r| r.contains("utf8-test"))
@@ -545,13 +554,26 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         } else {
             false
         };
-        if smart_s.contains("SMART:") && smart_s.contains("Linux Data") && acpi_s.contains("checksum errors") && grep_ok && ping_ok {
-            kprintln!("[selftest] Rescue+Net verified (SMART+GPT+ACPI+grep+ICMP)");
+        if smart_s.contains("SMART:")
+            && smart_s.contains("Linux Data")
+            && err_s.contains("Error Information Log")
+            && mca_s.contains("MCA")
+            && pcie_s.contains("PCIe Link Health")
+            && smbios_s.contains("SMBIOS")
+            && acpi_s.contains("checksum errors")
+            && grep_ok
+            && ping_ok
+        {
+            kprintln!("[selftest] Rescue+Forensics+Net verified (SMART+ErrLog+MCA+PCIe+SMBIOS+ACPI+grep+ICMP)");
         } else {
             kprintln!(
-                "[selftest] Rescue+Net detail: smart={} gpt={} acpi={} grep={} ping={}",
+                "[selftest] Rescue+Net detail: smart={} gpt={} err={} mca={} pcie={} smbios={} acpi={} grep={} ping={}",
                 smart_s.contains("SMART:"),
                 smart_s.contains("Linux Data"),
+                err_s.contains("Error Information Log"),
+                mca_s.contains("MCA"),
+                pcie_s.contains("PCIe Link Health"),
+                smbios_s.contains("SMBIOS"),
                 acpi_s.contains("checksum errors"),
                 grep_ok,
                 ping_ok
@@ -616,7 +638,10 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         barrier_ns,
         gop_res: format!("{}x{}", boot_info.fb.width, boot_info.fb.height),
         input_summary: format!("{} xHCI ctrl / {} USB HID + PS/2", xhci_ctrls, xhci_hids),
-        storage_summary: format!("{} NVMe disk(s) / {} ext4 vol(s)", nvme_disks, ext4_vols),
+        storage_summary: format!(
+            "{} NVMe / {} ext4 / {} ESP",
+            nvme_disks, ext4_vols, esp_vols
+        ),
         audio_summary: if hda_ok {
             format!("Intel HDA ({})", hda::summary_line())
         } else {
@@ -701,6 +726,211 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         xhci::poll();
         input::poll_serial();
         net::poll();
+
+        // Dispatch deferred bare-metal HTTP rescue/tool/script/PCAP/model actions safely outside NET_STATE borrow
+        while let Some(http_act) = net::take_pending_http_action() {
+            watchdog_activity_ns = cpu::now_nanos();
+            match http_act {
+                net::PendingHttpAction::Triage { conn_idx } => {
+                    let report = forensics::triage_report();
+                    net::finish_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "text/plain; charset=utf-8",
+                        report.as_bytes(),
+                    );
+                }
+                net::PendingHttpAction::Bundle { conn_idx } => {
+                    let bundle = forensics::bundle_json();
+                    net::finish_http_response_extra(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        "Content-Disposition: attachment; filename=\"cranos-bundle.json\"\r\n",
+                        bundle.as_bytes(),
+                    );
+                }
+                net::PendingHttpAction::Pcap { conn_idx, duration_ms } => match net::capture_pcap(duration_ms) {
+                    Ok((pcap, count)) => {
+                        let extra = format!(
+                            "Content-Disposition: attachment; filename=\"cranos.pcap\"\r\nX-Pcap-Packets: {}\r\n",
+                            count
+                        );
+                        net::finish_http_response_extra(
+                            conn_idx,
+                            "200 OK",
+                            "application/vnd.tcpdump.pcap",
+                            &extra,
+                            &pcap,
+                        );
+                    }
+                    Err(e) => {
+                        let body = format!("{{\"error\":\"{}\"}}\n", e);
+                        net::finish_http_response(conn_idx, "500 Internal Server Error", "application/json", body.as_bytes());
+                    }
+                },
+                net::PendingHttpAction::Tool { conn_idx, name, payload } => {
+                    let loopcd_label = shared.borrow().loopcd_label;
+                    let (model_name, model_size_mib, kv_pos, is_looped, prefill_cores, decode_cores) =
+                        match session.as_ref() {
+                            Some(s) => (
+                                s.model_name(),
+                                s.model_size_mib(),
+                                s.metrics.kv_pos,
+                                s.is_looped(),
+                                s.worker_count(),
+                                s.decode_worker_count(),
+                            ),
+                            None => (
+                                "none",
+                                0,
+                                0,
+                                false,
+                                smp::physical_cores(),
+                                smp::physical_cores(),
+                            ),
+                        };
+                    let ctx = tools::ToolContext {
+                        model_name,
+                        model_size_mib,
+                        kv_pos,
+                        max_seq_len,
+                        is_looped,
+                        loopcd_label,
+                        prefill_cores,
+                        decode_cores,
+                    };
+                    let outcome = tools::execute_tool(&name, &payload, &ctx);
+                    {
+                        let mut s = shared.borrow_mut();
+                        if outcome.power_changed {
+                            s.power_label = String::from(power::profile().label());
+                            s.thermal_pill = power::format_header_pill();
+                            s.notify();
+                        }
+                        if let Some(lcd) = outcome.loopcd_changed {
+                            s.loopcd_label = lcd.label();
+                            s.notify();
+                        }
+                        if let Some(rgb) = outcome.accent_rgb_changed {
+                            s.accent_rgb = rgb;
+                            s.notify();
+                        }
+                        if let Some(mt) = outcome.max_tokens_changed {
+                            s.max_gen_tokens = mt;
+                        }
+                    }
+                    let body = format!(
+                        "{{\"ok\":true,\"tool\":\"{}\",\"display\":\"{}\",\"result\":\"{}\"}}\n",
+                        tools::json_escape(&outcome.resolved_name),
+                        tools::json_escape(&outcome.display_line),
+                        tools::json_escape(&outcome.result_text)
+                    );
+                    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                }
+                net::PendingHttpAction::Script { conn_idx, code, arg } => {
+                    match cranscript::run_script(&code, arg.as_deref()) {
+                        Ok(r) => {
+                            let body = format!(
+                                "{{\"ok\":true,\"return\":\"{}\",\"output\":\"{}\",\"steps\":{},\"elapsed_us\":{},\"drew_canvas\":{}}}\n",
+                                tools::json_escape(&r.return_val),
+                                tools::json_escape(&r.output),
+                                r.steps,
+                                r.elapsed_us,
+                                r.drew_canvas
+                            );
+                            net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                        }
+                        Err(e) => {
+                            let body = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&e.message)
+                            );
+                            net::finish_http_response(conn_idx, "400 Bad Request", "application/json", body.as_bytes());
+                        }
+                    }
+                }
+                net::PendingHttpAction::LoadModel { conn_idx, selector } => {
+                    if let Some(sess) = session.as_mut()
+                        && sess.is_busy()
+                    {
+                        sess.stop();
+                    }
+                    let chosen_idx = {
+                        let s = shared.borrow();
+                        if let Ok(idx) = selector.trim().parse::<usize>()
+                            && idx < s.discovered_models.len()
+                        {
+                            Some(idx)
+                        } else {
+                            let needle = selector.trim().to_ascii_lowercase();
+                            s.discovered_models.iter().position(|m| {
+                                m.title.to_ascii_lowercase().contains(&needle)
+                                    || m.filename.to_ascii_lowercase().contains(&needle)
+                                    || m.path.to_ascii_lowercase().contains(&needle)
+                            })
+                        }
+                    };
+                    if let Some(idx) = chosen_idx {
+                        load_discovered_model(
+                            idx,
+                            max_seq_len,
+                            &shared,
+                            &mut session,
+                            &mut ui,
+                            &mut hw_fb,
+                            &mut dirty,
+                            &mut rgba_scratch,
+                            cursor_moved,
+                        );
+                        if let Some(sess) = session.as_ref() {
+                            let body = format!(
+                                "{{\"ok\":true,\"index\":{},\"model\":\"{}\",\"size_mib\":{},\"parse_ms\":{}}}\n",
+                                idx,
+                                tools::json_escape(sess.model_name()),
+                                sess.model_size_mib(),
+                                sess.parse_ms
+                            );
+                            net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                        } else {
+                            let err = shared
+                                .borrow()
+                                .load_error
+                                .clone()
+                                .unwrap_or_else(|| String::from("model load failed"));
+                            let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", tools::json_escape(&err));
+                            net::finish_http_response(conn_idx, "500 Internal Server Error", "application/json", body.as_bytes());
+                        }
+                    } else {
+                        let body = format!(
+                            "{{\"ok\":false,\"error\":\"no model matched '{}'\"}}\n",
+                            tools::json_escape(&selector)
+                        );
+                        net::finish_http_response(conn_idx, "404 Not Found", "application/json", body.as_bytes());
+                    }
+                }
+                net::PendingHttpAction::UnloadModel { conn_idx } => {
+                    if session.is_some() {
+                        session = None;
+                        mem::release_model_arena();
+                        net::set_active_model_name("");
+                        kprintln!("[llm] Remote HTTP unloaded active model and released Model Arena");
+                    }
+                    {
+                        let mut s = shared.borrow_mut();
+                        apply_session_summary(&mut s.sys, None);
+                        s.active_model_idx = None;
+                        s.messages.clear();
+                        s.draft.clear();
+                        s.perf = PerfMetrics::default();
+                        s.phase = SessionPhase::Idle;
+                        s.show_model_chooser = true;
+                        s.notify();
+                    }
+                    net::finish_http_response(conn_idx, "200 OK", "application/json", b"{\"ok\":true,\"unloaded\":true}\n");
+                }
+            }
+        }
 
         // Dispatch incoming bare-metal OpenAI HTTP API request when LLM is idle
         if active_api_conn.is_none()

@@ -76,6 +76,55 @@ pub const ACPI_10_TABLE_GUID: Guid = Guid {
     data4: [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
 };
 
+pub const SMBIOS3_TABLE_GUID: Guid = Guid {
+    data1: 0xf2fd1544,
+    data2: 0x9794,
+    data3: 0x4a2c,
+    data4: [0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94],
+};
+
+pub const SMBIOS_TABLE_GUID: Guid = Guid {
+    data1: 0xeb9d2d31,
+    data2: 0x2d88,
+    data3: 0x11d3,
+    data4: [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
+};
+
+pub const EFI_GLOBAL_VARIABLE_GUID: Guid = Guid {
+    data1: 0x8be4df61,
+    data2: 0x93ca,
+    data3: 0x11d2,
+    data4: [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c],
+};
+
+#[repr(C)]
+pub struct RuntimeServices {
+    pub hdr: TableHeader,
+    pub get_time: *const c_void,
+    pub set_time: *const c_void,
+    pub get_wakeup_time: *const c_void,
+    pub set_wakeup_time: *const c_void,
+    pub set_virtual_address_map: *const c_void,
+    pub convert_pointer: *const c_void,
+    pub get_variable: extern "efiapi" fn(
+        variable_name: *const u16,
+        vendor_guid: *const Guid,
+        attributes: *mut u32,
+        data_size: *mut usize,
+        data: *mut c_void,
+    ) -> Status,
+    pub get_next_variable_name: *const c_void,
+    pub set_variable: extern "efiapi" fn(
+        variable_name: *const u16,
+        vendor_guid: *const Guid,
+        attributes: u32,
+        data_size: usize,
+        data: *const c_void,
+    ) -> Status,
+    pub get_next_high_mono_count: *const c_void,
+    pub reset_system: *const c_void,
+}
+
 #[repr(C)]
 pub struct TableHeader {
     pub signature: u64,
@@ -113,7 +162,7 @@ pub struct SystemTable {
     pub con_out: *mut SimpleTextOutputProtocol,
     pub standard_error_handle: Handle,
     pub std_err: *mut SimpleTextOutputProtocol,
-    pub runtime_services: *mut c_void,
+    pub runtime_services: *mut RuntimeServices,
     pub boot_services: *mut BootServices,
     pub number_of_table_entries: usize,
     pub configuration_table: *const ConfigurationTable,

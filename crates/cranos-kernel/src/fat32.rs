@@ -1,0 +1,698 @@
+//! Bare-metal FAT32 EFI System Partition (ESP) driver with safe backup-first rescue writes.
+//!
+//! Auto-mounts GPT `EFI System` partitions directly over NVMe so CranOS can inspect boot
+//! entries, kernel command lines, and loader configs—and safely repair broken boot files
+//! with an automatic `.BAK` backup copy before every write.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::kprintln;
+use crate::nvme;
+
+const FAT32_EOC: u32 = 0x0FFF_FFF8;
+const FAT32_EOF_WRITE: u32 = 0x0FFF_FFFF;
+const FAT32_MASK: u32 = 0x0FFF_FFFF;
+const MAX_SAFE_WRITE_BYTES: usize = 512 * 1024;
+
+#[derive(Clone)]
+struct Fat32Volume {
+    disk_idx: usize,
+    part_num: usize,
+    cluster_bytes: usize,
+    fat_byte_start: u64,
+    fat_bytes: u64,
+    num_fats: u8,
+    data_byte_start: u64,
+    root_cluster: u32,
+    total_clusters: u32,
+    label: String,
+}
+
+#[derive(Clone)]
+struct FatDirEntry {
+    name: String,
+    is_dir: bool,
+    first_cluster: u32,
+    size: u32,
+    entry_disk_byte: u64,
+}
+
+static mut ESP_VOLUMES: Vec<Fat32Volume> = Vec::new();
+
+#[inline]
+fn le16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+fn le32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn try_mount_fat32(disk_idx: usize, part_num: usize, part_byte_start: u64) -> Option<Fat32Volume> {
+    let mut bpb = [0u8; 512];
+    nvme::read_bytes(disk_idx, part_byte_start, &mut bpb).ok()?;
+    if bpb[510] != 0x55 || bpb[511] != 0xAA {
+        return None;
+    }
+    let bytes_per_sec = le16(&bpb, 11) as u32;
+    let secs_per_clus = bpb[13] as u32;
+    let rsvd_secs = le16(&bpb, 14) as u32;
+    let num_fats = bpb[16];
+    let root_entries = le16(&bpb, 17);
+    let fat16_secs = le16(&bpb, 22);
+    let tot16 = le16(&bpb, 19) as u32;
+    let tot32 = le32(&bpb, 32);
+    let fat32_secs = le32(&bpb, 36);
+    let root_cluster = le32(&bpb, 44);
+
+    if bytes_per_sec != 512
+        || secs_per_clus == 0
+        || !secs_per_clus.is_power_of_two()
+        || num_fats == 0
+        || root_entries != 0
+        || fat16_secs != 0
+        || fat32_secs == 0
+        || root_cluster < 2
+    {
+        return None;
+    }
+    let total_secs = if tot16 != 0 { tot16 } else { tot32 };
+    let data_start_sec = rsvd_secs.saturating_add((num_fats as u32).saturating_mul(fat32_secs));
+    if total_secs <= data_start_sec {
+        return None;
+    }
+    let total_clusters = (total_secs - data_start_sec) / secs_per_clus;
+    if total_clusters < 65525 {
+        return None; // Not FAT32 per Microsoft spec
+    }
+    let label = core::str::from_utf8(&bpb[71..82]).unwrap_or("").trim();
+    Some(Fat32Volume {
+        disk_idx,
+        part_num,
+        cluster_bytes: (bytes_per_sec * secs_per_clus) as usize,
+        fat_byte_start: part_byte_start + (rsvd_secs as u64) * (bytes_per_sec as u64),
+        fat_bytes: (fat32_secs as u64) * (bytes_per_sec as u64),
+        num_fats,
+        data_byte_start: part_byte_start + (data_start_sec as u64) * (bytes_per_sec as u64),
+        root_cluster,
+        total_clusters,
+        label: String::from(label),
+    })
+}
+
+impl Fat32Volume {
+    fn cluster_disk_byte(&self, cluster: u32) -> Result<u64, &'static str> {
+        if cluster < 2 || cluster >= self.total_clusters + 2 {
+            return Err("FAT32 cluster out of range");
+        }
+        Ok(self.data_byte_start + ((cluster - 2) as u64) * (self.cluster_bytes as u64))
+    }
+
+    fn read_fat_entry(&self, cluster: u32) -> Result<u32, &'static str> {
+        if cluster < 2 || cluster >= self.total_clusters + 2 {
+            return Err("FAT32 cluster out of range");
+        }
+        let mut raw = [0u8; 4];
+        nvme::read_bytes(self.disk_idx, self.fat_byte_start + (cluster as u64) * 4, &mut raw)?;
+        Ok(u32::from_le_bytes(raw) & FAT32_MASK)
+    }
+
+    fn write_fat_entry(&self, cluster: u32, val: u32) -> Result<(), &'static str> {
+        if cluster < 2 || cluster >= self.total_clusters + 2 {
+            return Err("FAT32 cluster out of range");
+        }
+        let mut cur = [0u8; 4];
+        nvme::read_bytes(self.disk_idx, self.fat_byte_start + (cluster as u64) * 4, &mut cur)?;
+        let merged = (u32::from_le_bytes(cur) & 0xF000_0000) | (val & FAT32_MASK);
+        let bytes = merged.to_le_bytes();
+        for f in 0..self.num_fats {
+            let off = self.fat_byte_start + (f as u64) * self.fat_bytes + (cluster as u64) * 4;
+            nvme::write_bytes(self.disk_idx, off, &bytes)?;
+        }
+        Ok(())
+    }
+
+    fn alloc_cluster(&self) -> Result<u32, &'static str> {
+        // Scan FAT in 4 KiB pages (1024 entries per page) for a free cluster
+        let mut page = [0u8; 4096];
+        let max_c = self.total_clusters + 2;
+        let mut c = 2u32;
+        while c < max_c {
+            let page_start = (c / 1024) * 1024;
+            let byte_off = self.fat_byte_start + (page_start as u64) * 4;
+            let take = (((max_c - page_start) as usize) * 4).min(4096);
+            nvme::read_bytes(self.disk_idx, byte_off, &mut page[..take])?;
+            let entries = take / 4;
+            let start_idx = (c - page_start) as usize;
+            for idx in start_idx..entries {
+                let v = le32(&page, idx * 4) & FAT32_MASK;
+                if v == 0 {
+                    let chosen = page_start + idx as u32;
+                    if chosen >= 2 && chosen < max_c {
+                        self.write_fat_entry(chosen, FAT32_EOF_WRITE)?;
+                        return Ok(chosen);
+                    }
+                }
+            }
+            c = page_start + 1024;
+        }
+        Err("ESP FAT32 volume out of free clusters")
+    }
+
+    fn free_chain(&self, start_cluster: u32) -> Result<(), &'static str> {
+        let mut cur = start_cluster;
+        for _ in 0..16384 {
+            if cur < 2 || cur >= FAT32_EOC {
+                break;
+            }
+            let next = self.read_fat_entry(cur)?;
+            self.write_fat_entry(cur, 0)?;
+            cur = next;
+        }
+        Ok(())
+    }
+
+    fn cluster_chain(&self, start: u32, max_clusters: usize) -> Result<Vec<u32>, &'static str> {
+        let mut chain = Vec::new();
+        let mut cur = start;
+        while cur >= 2 && cur < FAT32_EOC && chain.len() < max_clusters {
+            chain.push(cur);
+            cur = self.read_fat_entry(cur)?;
+        }
+        Ok(chain)
+    }
+
+    fn list_dir_cluster(&self, dir_cluster: u32) -> Result<Vec<FatDirEntry>, &'static str> {
+        let chain = self.cluster_chain(dir_cluster, 64)?;
+        let mut entries = Vec::new();
+        let mut lfn_parts: Vec<(u8, String)> = Vec::new();
+        let mut cbuf = vec![0u8; self.cluster_bytes];
+
+        for &cl in &chain {
+            let base = self.cluster_disk_byte(cl)?;
+            nvme::read_bytes(self.disk_idx, base, &mut cbuf)?;
+            let mut off = 0usize;
+            while off + 32 <= cbuf.len() {
+                let d = &cbuf[off..off + 32];
+                if d[0] == 0x00 {
+                    return Ok(entries);
+                }
+                if d[0] == 0xE5 {
+                    lfn_parts.clear();
+                    off += 32;
+                    continue;
+                }
+                let attr = d[11];
+                if attr == 0x0F {
+                    // VFAT Long File Name entry
+                    let seq = d[0] & 0x3F;
+                    let mut seg = String::new();
+                    let offs = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+                    for &o in &offs {
+                        let ch = le16(d, o);
+                        if ch == 0x0000 || ch == 0xFFFF {
+                            break;
+                        }
+                        if let Some(c) = char::from_u32(ch as u32) {
+                            seg.push(c);
+                        }
+                    }
+                    lfn_parts.push((seq, seg));
+                    off += 32;
+                    continue;
+                }
+                if (attr & 0x08) != 0 {
+                    // Volume label
+                    lfn_parts.clear();
+                    off += 32;
+                    continue;
+                }
+                let name = if !lfn_parts.is_empty() {
+                    lfn_parts.sort_by_key(|p| p.0);
+                    let mut full = String::new();
+                    for (_, s) in lfn_parts.drain(..) {
+                        full.push_str(&s);
+                    }
+                    full
+                } else {
+                    format_short_name(&d[0..11])
+                };
+                if name != "." && name != ".." {
+                    let hi = le16(d, 20) as u32;
+                    let lo = le16(d, 26) as u32;
+                    let first_cluster = (hi << 16) | lo;
+                    let size = le32(d, 28);
+                    entries.push(FatDirEntry {
+                        name,
+                        is_dir: (attr & 0x10) != 0,
+                        first_cluster,
+                        size,
+                        entry_disk_byte: base + off as u64,
+                    });
+                }
+                off += 32;
+            }
+        }
+        Ok(entries)
+    }
+
+    fn resolve_path(&self, raw_path: &str) -> Result<Option<FatDirEntry>, &'static str> {
+        let trimmed = raw_path.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            return Ok(None); // Root directory
+        }
+        let mut cur_cluster = self.root_cluster;
+        let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        for (i, part) in parts.iter().enumerate() {
+            let list = self.list_dir_cluster(cur_cluster)?;
+            let found = list
+                .into_iter()
+                .find(|e| e.name.eq_ignore_ascii_case(part))
+                .ok_or("path not found on ESP FAT32")?;
+            if i + 1 == parts.len() {
+                return Ok(Some(found));
+            }
+            if !found.is_dir {
+                return Err("parent component is not a directory");
+            }
+            cur_cluster = if found.first_cluster >= 2 {
+                found.first_cluster
+            } else {
+                self.root_cluster
+            };
+        }
+        Ok(None)
+    }
+
+    fn read_entry_bytes(&self, entry: &FatDirEntry, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+        if entry.is_dir {
+            return Err("cannot read directory as file");
+        }
+        let want = (entry.size as usize).min(max_bytes);
+        if want == 0 || entry.first_cluster < 2 {
+            return Ok(Vec::new());
+        }
+        let max_cl = (want + self.cluster_bytes - 1) / self.cluster_bytes + 1;
+        let chain = self.cluster_chain(entry.first_cluster, max_cl)?;
+        let mut out = Vec::with_capacity(want);
+        let mut cbuf = vec![0u8; self.cluster_bytes];
+        for &cl in &chain {
+            if out.len() >= want {
+                break;
+            }
+            let base = self.cluster_disk_byte(cl)?;
+            nvme::read_bytes(self.disk_idx, base, &mut cbuf)?;
+            let take = (want - out.len()).min(self.cluster_bytes);
+            out.extend_from_slice(&cbuf[..take]);
+        }
+        Ok(out)
+    }
+
+    fn write_chain_data(&self, data: &[u8]) -> Result<u32, &'static str> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let need_clusters = (data.len() + self.cluster_bytes - 1) / self.cluster_bytes;
+        let mut chain = Vec::with_capacity(need_clusters);
+        for _ in 0..need_clusters {
+            let cl = match self.alloc_cluster() {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(&first) = chain.first() {
+                        let _ = self.free_chain(first);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(&prev) = chain.last() {
+                self.write_fat_entry(prev, cl)?;
+            }
+            chain.push(cl);
+        }
+        let mut cbuf = vec![0u8; self.cluster_bytes];
+        for (i, &cl) in chain.iter().enumerate() {
+            cbuf.fill(0);
+            let start = i * self.cluster_bytes;
+            let end = (start + self.cluster_bytes).min(data.len());
+            cbuf[..end - start].copy_from_slice(&data[start..end]);
+            let base = self.cluster_disk_byte(cl)?;
+            nvme::write_bytes(self.disk_idx, base, &cbuf)?;
+        }
+        Ok(chain[0])
+    }
+
+    fn update_or_create_in_dir(
+        &self,
+        dir_cluster: u32,
+        file_name: &str,
+        data: &[u8],
+    ) -> Result<(), &'static str> {
+        let entries = self.list_dir_cluster(dir_cluster)?;
+        if let Some(existing) = entries.into_iter().find(|e| e.name.eq_ignore_ascii_case(file_name)) {
+            if existing.is_dir {
+                return Err("target path is a directory");
+            }
+            // Write new data into newly allocated clusters first (crash-safe copy-on-write!)
+            let new_first = self.write_chain_data(data)?;
+            let mut raw = [0u8; 32];
+            nvme::read_bytes(self.disk_idx, existing.entry_disk_byte, &mut raw)?;
+            raw[20..22].copy_from_slice(&((new_first >> 16) as u16).to_le_bytes());
+            raw[26..28].copy_from_slice(&((new_first & 0xFFFF) as u16).to_le_bytes());
+            raw[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            nvme::write_bytes(self.disk_idx, existing.entry_disk_byte, &raw)?;
+            if existing.first_cluster >= 2 && existing.first_cluster != new_first {
+                let _ = self.free_chain(existing.first_cluster);
+            }
+            return Ok(());
+        }
+
+        // Create new entry in parent directory (supports clean 8.3 and VFAT LFN entries)
+        let short11 = make_short_name(file_name);
+        let need_lfn = !is_strict_83(file_name);
+        let lfn_entries = if need_lfn {
+            build_lfn_entries(file_name, &short11)
+        } else {
+            Vec::new()
+        };
+        let total_slots = lfn_entries.len() + 1;
+
+        let new_first = self.write_chain_data(data)?;
+        let mut short_ent = [0u8; 32];
+        short_ent[0..11].copy_from_slice(&short11);
+        short_ent[11] = 0x20; // Archive attribute
+        short_ent[20..22].copy_from_slice(&((new_first >> 16) as u16).to_le_bytes());
+        short_ent[26..28].copy_from_slice(&((new_first & 0xFFFF) as u16).to_le_bytes());
+        short_ent[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
+
+        // Find `total_slots` consecutive free slots in the directory cluster chain
+        let mut chain = self.cluster_chain(dir_cluster, 64)?;
+        let mut cbuf = vec![0u8; self.cluster_bytes];
+        for &cl in &chain {
+            let base = self.cluster_disk_byte(cl)?;
+            nvme::read_bytes(self.disk_idx, base, &mut cbuf)?;
+            let nslots = cbuf.len() / 32;
+            let mut run = 0usize;
+            let mut run_start = 0usize;
+            for s in 0..nslots {
+                let b0 = cbuf[s * 32];
+                if b0 == 0x00 || b0 == 0xE5 {
+                    if run == 0 {
+                        run_start = s;
+                    }
+                    run += 1;
+                    if run >= total_slots {
+                        let write_off = run_start * 32;
+                        for (i, lfn) in lfn_entries.iter().enumerate() {
+                            cbuf[write_off + i * 32..write_off + (i + 1) * 32].copy_from_slice(lfn);
+                        }
+                        let s_off = write_off + lfn_entries.len() * 32;
+                        cbuf[s_off..s_off + 32].copy_from_slice(&short_ent);
+                        nvme::write_bytes(self.disk_idx, base, &cbuf)?;
+                        return Ok(());
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+
+        // Extend directory by one fresh zeroed cluster
+        let ext_cl = self.alloc_cluster()?;
+        if let Some(&last) = chain.last() {
+            self.write_fat_entry(last, ext_cl)?;
+        }
+        chain.push(ext_cl);
+        cbuf.fill(0);
+        for (i, lfn) in lfn_entries.iter().enumerate() {
+            cbuf[i * 32..(i + 1) * 32].copy_from_slice(lfn);
+        }
+        let s_off = lfn_entries.len() * 32;
+        cbuf[s_off..s_off + 32].copy_from_slice(&short_ent);
+        let base = self.cluster_disk_byte(ext_cl)?;
+        nvme::write_bytes(self.disk_idx, base, &cbuf)?;
+        Ok(())
+    }
+}
+
+fn format_short_name(raw: &[u8]) -> String {
+    let base = core::str::from_utf8(&raw[0..8]).unwrap_or("").trim_end();
+    let ext = core::str::from_utf8(&raw[8..11]).unwrap_or("").trim_end();
+    if ext.is_empty() {
+        String::from(base)
+    } else {
+        format!("{}.{}", base, ext)
+    }
+}
+
+fn is_strict_83(name: &str) -> bool {
+    if name.is_empty() || name.contains(' ') {
+        return false;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) => (s, e),
+        None => (name, ""),
+    };
+    !stem.is_empty()
+        && stem.len() <= 8
+        && ext.len() <= 3
+        && !stem.contains('.')
+        && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn make_short_name(name: &str) -> [u8; 11] {
+    let mut out = [b' '; 11];
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) => (s, e),
+        None => (name, ""),
+    };
+    let clean_stem: Vec<u8> = stem
+        .bytes()
+        .filter(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+        .map(|b| b.to_ascii_uppercase())
+        .collect();
+    if clean_stem.len() <= 8 && !clean_stem.is_empty() {
+        for (i, &b) in clean_stem.iter().enumerate() {
+            out[i] = b;
+        }
+    } else {
+        let take = clean_stem.len().min(6);
+        for i in 0..take {
+            out[i] = clean_stem[i];
+        }
+        out[6] = b'~';
+        out[7] = b'1';
+    }
+    let mut ei = 0usize;
+    for b in ext.bytes() {
+        if ei >= 3 {
+            break;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            out[8 + ei] = b.to_ascii_uppercase();
+            ei += 1;
+        }
+    }
+    out
+}
+
+fn lfn_checksum(short11: &[u8; 11]) -> u8 {
+    let mut sum = 0u8;
+    for &b in short11 {
+        sum = sum.rotate_right(1).wrapping_add(b);
+    }
+    sum
+}
+
+fn build_lfn_entries(name: &str, short11: &[u8; 11]) -> Vec<[u8; 32]> {
+    let mut chars: Vec<u16> = name.encode_utf16().collect();
+    let csum = lfn_checksum(short11);
+    let n_chunks = (chars.len() + 12) / 13;
+    if chars.len() % 13 != 0 {
+        chars.push(0x0000);
+        while chars.len() % 13 != 0 {
+            chars.push(0xFFFF);
+        }
+    }
+    let offs = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    let mut out = Vec::with_capacity(n_chunks);
+    for rev in (0..n_chunks).rev() {
+        let mut e = [0u8; 32];
+        let ord = (rev + 1) as u8 | if rev + 1 == n_chunks { 0x40 } else { 0 };
+        e[0] = ord;
+        e[11] = 0x0F;
+        e[13] = csum;
+        let chunk = &chars[rev * 13..(rev + 1) * 13];
+        for (i, &o) in offs.iter().enumerate() {
+            e[o..o + 2].copy_from_slice(&chunk[i].to_le_bytes());
+        }
+        out.push(e);
+    }
+    out
+}
+
+fn make_backup_name(file_name: &str) -> String {
+    let stem = match file_name.rsplit_once('.') {
+        Some((s, _)) if !s.is_empty() => s,
+        _ => file_name,
+    };
+    let clean: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(8)
+        .collect();
+    if clean.is_empty() {
+        String::from("RESCUE.BAK")
+    } else {
+        format!("{}.BAK", clean.to_ascii_uppercase())
+    }
+}
+
+/// Discovers and mounts all FAT32 EFI System Partitions across NVMe disks.
+pub fn init() -> usize {
+    let mut mounted = Vec::new();
+    for p in nvme::gpt_partitions() {
+        if p.kind == "EFI System" {
+            let start_byte = p.start_lba.saturating_mul(p.sector_size as u64);
+            if let Some(v) = try_mount_fat32(p.disk_idx, p.part_num, start_byte) {
+                kprintln!(
+                    "[fat32] Mounted esp{} (nvme{}p{}, clus={}B, label='{}')",
+                    mounted.len(),
+                    v.disk_idx,
+                    v.part_num,
+                    v.cluster_bytes,
+                    v.label
+                );
+                mounted.push(v);
+            }
+        }
+    }
+    let count = mounted.len();
+    unsafe {
+        ESP_VOLUMES = mounted;
+    }
+    count
+}
+
+pub fn summary_line() -> String {
+    let vols = unsafe { &*(&raw const ESP_VOLUMES) };
+    if vols.is_empty() {
+        return String::from("no FAT32 ESP mounted");
+    }
+    let mut s = format!("{} FAT32 ESP(s):", vols.len());
+    for (i, v) in vols.iter().enumerate() {
+        s.push_str(&format!(" esp{}(nvme{}p{})", i, v.disk_idx, v.part_num));
+    }
+    s
+}
+
+fn resolve_esp(raw: &str) -> Result<(&'static Fat32Volume, String), &'static str> {
+    let vols = unsafe { &*(&raw const ESP_VOLUMES) };
+    if vols.is_empty() {
+        return Err("no FAT32 EFI System Partition mounted");
+    }
+    let trimmed = raw.trim();
+    let rel = trimmed
+        .strip_prefix("/esp")
+        .or_else(|| trimmed.strip_prefix("esp0:"))
+        .or_else(|| trimmed.strip_prefix("esp:"))
+        .unwrap_or(trimmed);
+    let clean = if rel.is_empty() { "/" } else { rel };
+    Ok((&vols[0], String::from(clean)))
+}
+
+pub fn list_dir(path: &str) -> Result<Vec<(String, bool, u32)>, &'static str> {
+    let (vol, rel) = resolve_esp(path)?;
+    let cluster = match vol.resolve_path(&rel)? {
+        None => vol.root_cluster,
+        Some(e) => {
+            if !e.is_dir {
+                return Err("path is not a directory");
+            }
+            if e.first_cluster >= 2 { e.first_cluster } else { vol.root_cluster }
+        }
+    };
+    let mut items: Vec<(String, bool, u32)> = vol
+        .list_dir_cluster(cluster)?
+        .into_iter()
+        .map(|e| (e.name, e.is_dir, e.size))
+        .collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(items)
+}
+
+pub fn read_file(path: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let (vol, rel) = resolve_esp(path)?;
+    let entry = vol.resolve_path(&rel)?.ok_or("cannot read root directory as file")?;
+    vol.read_entry_bytes(&entry, max_bytes.min(4 * 1024 * 1024))
+}
+
+/// Safely writes a rescue config file on the mounted FAT32 EFI System Partition.
+/// Automatically writes a `<STEM>.BAK` backup copy before overwriting an existing file,
+/// uses copy-on-write cluster allocation, and verifies readback byte-for-byte.
+pub fn write_file_safe(path: &str, data: &[u8]) -> Result<String, &'static str> {
+    if data.len() > MAX_SAFE_WRITE_BYTES {
+        return Err("ESP safe write limited to 512 KiB");
+    }
+    let (vol, rel) = resolve_esp(path)?;
+    let trimmed = rel.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Err("invalid empty ESP file path");
+    }
+    let (parent_path, file_name) = match trimmed.rsplit_once('/') {
+        Some((p, f)) => (p, f),
+        None => ("", trimmed),
+    };
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        return Err("invalid ESP filename");
+    }
+    let parent_cluster = if parent_path.is_empty() {
+        vol.root_cluster
+    } else {
+        let pe = vol
+            .resolve_path(parent_path)?
+            .ok_or("parent directory not found on ESP")?;
+        if !pe.is_dir {
+            return Err("parent path is not a directory");
+        }
+        if pe.first_cluster >= 2 { pe.first_cluster } else { vol.root_cluster }
+    };
+
+    // Automatic `.BAK` backup whenever overwriting an existing file
+    let mut backup_note = String::new();
+    let existing = vol
+        .list_dir_cluster(parent_cluster)?
+        .into_iter()
+        .find(|e| e.name.eq_ignore_ascii_case(file_name));
+    if let Some(ex) = existing {
+        if ex.is_dir {
+            return Err("cannot overwrite a directory");
+        }
+        if ex.size <= MAX_SAFE_WRITE_BYTES as u32 {
+            let old_bytes = vol.read_entry_bytes(&ex, MAX_SAFE_WRITE_BYTES)?;
+            let bak_name = make_backup_name(file_name);
+            if !bak_name.eq_ignore_ascii_case(file_name) {
+                vol.update_or_create_in_dir(parent_cluster, &bak_name, &old_bytes)?;
+                backup_note = format!(" (backup saved to {} [{} B])", bak_name, old_bytes.len());
+            }
+        }
+    }
+
+    vol.update_or_create_in_dir(parent_cluster, file_name, data)?;
+
+    // Readback verification to guarantee exact NVMe persistence
+    let verify = read_file(path, data.len() + 16)?;
+    if verify.as_slice() != data {
+        return Err("ESP write readback verification mismatch");
+    }
+    Ok(format!(
+        "wrote {} bytes to ESP '{}' with readback verified{}",
+        data.len(),
+        rel,
+        backup_note
+    ))
+}

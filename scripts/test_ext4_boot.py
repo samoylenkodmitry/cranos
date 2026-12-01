@@ -3,6 +3,7 @@
 kernel bare-metal PCIe NVMe + GPT + ext4 discovery of /cranos/model.gguf,
 and interactive on-demand DMA streaming into the reclaimable Model Arena via key '1'."""
 
+import json
 import os
 import select
 import shutil
@@ -11,6 +12,8 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zlib
@@ -267,20 +270,104 @@ def main() -> None:
         print(f"[http-verify] /health -> {http_health.strip()}", flush=True)
         print(f"[http-verify] /screen.bmp?scale=2 -> {len(http_bmp)} bytes in {t_bmp_ms}ms", flush=True)
         print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
-        assert '"os":"CranOS v0.8"' in http_health and '"ip":"10.0.2.15"' in http_health, f"unexpected /health response: {http_health}"
+        assert '"os":"CranOS v0.9"' in http_health and '"ip":"10.0.2.15"' in http_health, f"unexpected /health response: {http_health}"
         assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys, f"unexpected /sys response: {http_sys}"
-        assert "CranOS Bare-Metal KVM" in http_kvm, "unexpected /kvm HTML response"
+        assert "CranOS v0.9 KVM" in http_kvm, "unexpected /kvm HTML response"
         assert "[MODEL_LOADED]" in http_logs and "[net] Ready Intel e1000" in http_logs, "unexpected /logs response"
         assert http_bmp[:2] == b"BM" and len(http_bmp) == 54 + 960 * 540 * 3 and any(http_bmp[54:4096]), f"unexpected /screen.bmp len={len(http_bmp)}"
         assert '"ok":true' in http_inp, f"unexpected /input response: {http_inp}"
         assert '"object":"chat.completion"' in http_chat and '"choices"' in http_chat, f"unexpected /v1/chat/completions response: {http_chat}"
 
+        # CranOS v0.9 Rescue, Forensics, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
+        http_triage = urllib.request.urlopen("http://127.0.0.1:18080/triage", timeout=8).read().decode("utf-8", errors="replace")
+        assert "CranOS v0.9 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
+        assert "Error Information Log" in http_triage and "PCIe Link Health" in http_triage and "SMBIOS" in http_triage, "missing forensics sections in /triage"
+
+        http_bundle = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/bundle.json", timeout=8).read().decode("utf-8"))
+        assert http_bundle["os"] == "CranOS v0.9" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
+
+        http_boot = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/boot/entries", timeout=4).read().decode("utf-8"))
+        assert "boot_current" in http_boot and isinstance(http_boot["entries"], list), f"unexpected /boot/entries: {http_boot}"
+
+        http_tools = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/tools", timeout=4).read().decode("utf-8"))
+        tool_names = {t["name"] for t in http_tools}
+        assert {"triage", "esp_rescue", "nvme_smart", "hw_diag", "net_diag"}.issubset(tool_names), f"missing tools: {tool_names}"
+
+        def post_json(path: str, payload: dict, timeout: int = 10) -> tuple[int, str]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:18080{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return resp.status, resp.read().decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as e:
+                return e.code, e.read().decode("utf-8", errors="replace")
+
+        st, body = post_json("/tool", {"name": "nvme_smart", "action": "error_log"})
+        assert st == 200 and "Error Information Log" in body, f"POST /tool nvme_smart failed: {st} {body}"
+
+        st, body = post_json("/tool", {"name": "hw_diag", "memtest_mb": 16})
+        assert st == 200 and "PASS (0 errors)" in body and "SMBIOS" in body, f"POST /tool hw_diag failed: {st} {body}"
+
+        st, body = post_json("/tool", {"name": "net_diag", "action": "wol", "target": "aa:bb:cc:dd:ee:ff"})
+        assert st == 200 and "WoL magic packet sent" in body, f"POST /tool wol failed: {st} {body}"
+
+        st, body = post_json("/tool", {"name": "net_diag", "action": "dhcp_audit", "ms": 600})
+        assert st == 200 and "DHCP Audit" in body, f"POST /tool dhcp_audit failed: {st} {body}"
+
+        st, body = post_json("/script", {"code": "return 6 * 7;"})
+        assert st == 200 and '"return":"42"' in body, f"POST /script failed: {st} {body}"
+
+        pcap = urllib.request.urlopen("http://127.0.0.1:18080/capture.pcap?ms=400", timeout=8).read()
+        assert len(pcap) >= 24, f"pcap too short: {len(pcap)}"
+        magic, vmaj, vmin, _, _, _, linktype = struct.unpack("<IHHiIII", pcap[:24])
+        assert magic == 0xA1B2C3D4 and vmaj == 2 and vmin == 4 and linktype == 1, f"bad pcap header: {hex(magic)} {vmaj}.{vmin} lt={linktype}"
+
+        fs_path = urllib.parse.quote("/home/s/Нефариус.mp4")
+        with urllib.request.urlopen(f"http://127.0.0.1:18080/fs?path={fs_path}&offset=0&len=32", timeout=4) as r:
+            fs_bytes = r.read()
+            assert fs_bytes == b"utf8-test" and r.headers.get("X-File-Size") == "9", f"bad /fs: {fs_bytes!r} sz={r.headers.get('X-File-Size')}"
+
+        raw_gpt = urllib.request.urlopen("http://127.0.0.1:18080/disk/raw?disk=1&lba=1&count=1", timeout=4).read()
+        assert len(raw_gpt) == 512 and raw_gpt[:8] == b"EFI PART", f"bad /disk/raw GPT sector: {raw_gpt[:16]!r}"
+
+        esp_list = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/esp/list?path=/EFI/BOOT", timeout=4).read().decode("utf-8"))
+        assert any(e["name"].upper() == "BOOTX64.EFI" for e in esp_list["entries"]), f"missing BOOTX64.EFI in /esp/list: {esp_list}"
+
+        # Safe FAT32 ESP rescue write + automatic .BAK backup verification on QEMU's disposable ESP image
+        st_no, _ = post_json("/esp/write", {"path": "/EFI/RESCUE.CFG", "content": "nope", "confirm": False})
+        assert st_no == 400, f"expected 400 without confirm:true, got {st_no}"
+        st_w1, body_w1 = post_json("/esp/write", {"path": "/EFI/RESCUE.CFG", "content": "first-version\n", "confirm": True})
+        assert st_w1 == 200 and '"ok":true' in body_w1, f"ESP write 1 failed: {st_w1} {body_w1}"
+        rd1 = urllib.request.urlopen("http://127.0.0.1:18080/esp/read?path=/EFI/RESCUE.CFG", timeout=4).read()
+        assert rd1 == b"first-version\n", f"ESP read 1 mismatch: {rd1!r}"
+        st_w2, body_w2 = post_json("/esp/write", {"path": "/EFI/RESCUE.CFG", "content": "second-version-repaired\n", "confirm": True})
+        assert st_w2 == 200 and "RESCUE.BAK" in body_w2, f"ESP write 2 backup missing: {st_w2} {body_w2}"
+        rd2 = urllib.request.urlopen("http://127.0.0.1:18080/esp/read?path=/EFI/RESCUE.CFG", timeout=4).read()
+        bak = urllib.request.urlopen("http://127.0.0.1:18080/esp/read?path=/EFI/RESCUE.BAK", timeout=4).read()
+        assert rd2 == b"second-version-repaired\n" and bak == b"first-version\n", f"ESP read2/bak mismatch: {rd2!r} / {bak!r}"
+
+        bench_bytes = urllib.request.urlopen("http://127.0.0.1:18080/bench.bin?mb=1", timeout=10).read()
+        assert len(bench_bytes) == 1024 * 1024, f"unexpected /bench.bin len={len(bench_bytes)}"
+
+        models_info = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/models", timeout=4).read().decode("utf-8"))
+        assert len(models_info["models"]) >= 1, f"unexpected /models: {models_info}"
+        st_ul, _ = post_json("/models/unload", {})
+        assert st_ul == 200, f"unload failed: {st_ul}"
+        st_ld, body_ld = post_json("/models/load", {"index": 0}, timeout=20)
+        assert st_ld == 200 and '"ok":true' in body_ld, f"remote model load failed: {st_ld} {body_ld}"
+        print(f"[v0.9-verify] ALL endpoints verified (triage, bundle, boot_entries, tool, script, pcap={len(pcap)}B, fs, disk/raw, esp write+BAK, bench=1MiB, models reload)", flush=True)
+
         assert "[nvme] PCI scan:" in full, "kernel bare-metal NVMe driver did not initialize"
         assert "[ring0] Fault-trapping JIT trampoline verified" in full, "Ring-0 fault trampoline self-test failed"
         assert "[hda] Ready" in full and "dma_ok=true" in full, "bare-metal Intel HDA PCIe audio driver or DMA verification failed"
+        assert "[fat32] Mounted esp0" in full, "kernel FAT32 ESP driver did not mount ESP"
         assert "[net] Ready Intel e1000" in full and "IP=10.0.2.15" in full, "bare-metal Ethernet e1000 or DHCP failed"
         assert "[selftest] CranScript + list_files(/cranos)=" in full, "CranScript or list_files self-test failed"
-        assert "[selftest] Rescue+Net verified (SMART+GPT+ACPI+grep+ICMP)" in full, "NVMe SMART/GPT/ACPI/grep/ICMP self-test failed"
+        assert "[selftest] Rescue+Forensics+Net verified (SMART+ErrLog+MCA+PCIe+SMBIOS+ACPI+grep+ICMP)" in full, "v0.9 rescue+forensics self-test failed"
         assert "[selftest] 3D/canvas/HDA primitives verified" in full, "3D/canvas/HDA primitive self-test failed"
         assert "[ext4] Discovered 1 .gguf model(s)" in full, "kernel ext4 did not discover GGUF model"
         assert "[CRANOS_READY]" in full and "model_loaded=false" in full, "CranOS did not fast-boot into Model Chooser"

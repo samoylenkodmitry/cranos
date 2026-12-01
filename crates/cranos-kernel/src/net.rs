@@ -955,6 +955,36 @@ impl ApiConn {
     }
 }
 
+pub enum PendingHttpAction {
+    Tool {
+        conn_idx: usize,
+        name: String,
+        payload: String,
+    },
+    Script {
+        conn_idx: usize,
+        code: String,
+        arg: Option<String>,
+    },
+    Pcap {
+        conn_idx: usize,
+        duration_ms: u64,
+    },
+    Triage {
+        conn_idx: usize,
+    },
+    Bundle {
+        conn_idx: usize,
+    },
+    LoadModel {
+        conn_idx: usize,
+        selector: String,
+    },
+    UnloadModel {
+        conn_idx: usize,
+    },
+}
+
 struct NetStack {
     nic: NicHw,
     ip: [u8; 4],
@@ -962,6 +992,8 @@ struct NetStack {
     gw: [u8; 4],
     dns: [u8; 4],
     dhcp_ok: bool,
+    has_static: bool,
+    auth_token: String,
     last_dhcp_ns: u64,
     last_beacon_ns: u64,
     arp: [ArpEntry; 64],
@@ -969,9 +1001,11 @@ struct NetStack {
     ephemeral_port: u16,
     api_conns: [ApiConn; MAX_TCP_CONNS],
     pending_api_prompt: Option<(usize, String, Option<usize>)>,
+    pending_http_actions: Vec<PendingHttpAction>,
     active_model_name: String,
     api_requests_served: u64,
     pending_reboot_at_ns: u64,
+    pending_reboot_entry: Option<u16>,
 }
 
 static NET_READY: AtomicBool = AtomicBool::new(false);
@@ -1008,6 +1042,123 @@ pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
         return None;
     }
     Some([a, b, c, d])
+}
+
+pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let mut mac = [0u8; 6];
+    let mut count = 0usize;
+    for part in s.trim().split(|c| c == ':' || c == '-') {
+        if count >= 6 || part.is_empty() || part.len() > 2 {
+            return None;
+        }
+        mac[count] = u8::from_str_radix(part, 16).ok()?;
+        count += 1;
+    }
+    if count == 6 { Some(mac) } else { None }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn url_decode(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(hs) = core::str::from_utf8(&b[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hs, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        if b[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(b[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(path: &str, key: &str) -> Option<String> {
+    let (_, query) = path.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(url_decode(v));
+        }
+    }
+    None
+}
+
+fn parse_hex_u16(raw: &str) -> Option<u16> {
+    let t = raw
+        .trim()
+        .trim_start_matches("Boot")
+        .trim_start_matches("boot")
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    if t.is_empty() || t.len() > 4 {
+        return None;
+    }
+    u16::from_str_radix(t, 16).ok()
+}
+
+fn extract_json_object_field(body: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\"", key);
+    let pos = body.find(&pat)?;
+    let tail = &body[pos + pat.len()..];
+    let colon = tail.find(':')?;
+    let rest = tail[colon + 1..].trim_start();
+    if !rest.starts_with('{') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(String::from(&rest[..=i]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn inet_checksum(data: &[u8]) -> u16 {
@@ -1203,15 +1354,27 @@ impl NetStack {
     }
 
     fn send_api_http_response(&mut self, conn_idx: usize, status: &str, content_type: &str, body: &str) {
-        self.send_api_http_bytes(conn_idx, status, content_type, body.as_bytes());
+        self.send_api_http_bytes_extra(conn_idx, status, content_type, "", body.as_bytes());
     }
 
     fn send_api_http_bytes(&mut self, conn_idx: usize, status: &str, content_type: &str, body: &[u8]) {
+        self.send_api_http_bytes_extra(conn_idx, status, content_type, "", body);
+    }
+
+    fn send_api_http_bytes_extra(
+        &mut self,
+        conn_idx: usize,
+        status: &str,
+        content_type: &str,
+        extra_hdrs: &str,
+        body: &[u8],
+    ) {
         let hdr = format!(
-            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n",
             status,
             content_type,
-            body.len()
+            body.len(),
+            extra_hdrs
         );
         let c = &mut self.api_conns[conn_idx];
         c.state = ApiConnState::Established;
@@ -1222,6 +1385,30 @@ impl NetStack {
         c.rx_buf.clear();
         self.api_requests_served += 1;
         self.pump_tx(conn_idx);
+    }
+
+    fn check_bearer_auth(&self, req_headers: &str, path: &str) -> bool {
+        if self.auth_token.is_empty() {
+            return true;
+        }
+        for line in req_headers.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("authorization")
+            {
+                let v = v.trim();
+                if let Some(tok) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer "))
+                    && tok.trim() == self.auth_token
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(tok) = query_param(path, "token")
+            && tok == self.auth_token
+        {
+            return true;
+        }
+        false
     }
 
     fn pump_tx(&mut self, conn_idx: usize) {
@@ -1328,7 +1515,8 @@ impl NetStack {
                 return;
             }
         };
-        let first_line = req.lines().next().unwrap_or("");
+        let (hdr_part, body_part) = req.split_once("\r\n\r\n").unwrap_or((req.as_str(), ""));
+        let first_line = hdr_part.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("");
         let path = parts.next().unwrap_or("/");
@@ -1336,13 +1524,27 @@ impl NetStack {
 
         if method == "OPTIONS" {
             self.send_api_http_response(conn_idx, "204 No Content", "text/plain", "");
-        } else if method == "GET" && (path_base == "/health" || path_base == "/") {
+            return;
+        }
+        if path_base != "/health" && !self.check_bearer_auth(hdr_part, path) {
+            self.send_api_http_bytes_extra(
+                conn_idx,
+                "401 Unauthorized",
+                "application/json",
+                "WWW-Authenticate: Bearer realm=\"CranOS\"\r\n",
+                b"{\"error\":\"unauthorized (supply Authorization: Bearer <token> or ?token=...)\"}\n",
+            );
+            return;
+        }
+
+        if method == "GET" && (path_base == "/health" || path_base == "/") {
             let pwr = power::snapshot();
             let mst = mem::stats();
             let (up, mbps, _) = self.nic.link_status();
             let (sw, sh) = fb::screen_dims();
+            let esp_info = crate::fat32::summary_line();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.8\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.9\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"esp\":\"{}\",\"auth_required\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -1355,7 +1557,9 @@ impl NetStack {
                 sw,
                 sh,
                 VNC_PORT,
-                self.active_model_name,
+                json_escape(&self.active_model_name),
+                json_escape(&esp_info),
+                !self.auth_token.is_empty(),
                 cpu::now_nanos() / 1_000_000_000,
                 WATCHDOG_LEFT_S.load(Ordering::Acquire),
                 self.api_requests_served
@@ -1373,8 +1577,270 @@ impl NetStack {
         } else if method == "GET" && path_base == "/logs" {
             let logs = crate::serial::recent_logs(49152);
             self.send_api_http_response(conn_idx, "200 OK", "text/plain; charset=utf-8", &logs);
+        } else if method == "GET" && path_base == "/tools" {
+            let tools_json = crate::tools::build_tools_declare_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &tools_json);
+        } else if method == "POST" && path_base == "/tool" {
+            let name = crate::tools::extract_json_str(body_part, "name")
+                .or_else(|| crate::tools::extract_json_str(body_part, "tool"))
+                .unwrap_or_default();
+            if name.trim().is_empty() {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"missing tool 'name'\"}\n",
+                );
+                return;
+            }
+            let payload = extract_json_object_field(body_part, "args")
+                .unwrap_or_else(|| String::from(body_part));
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::Tool {
+                conn_idx,
+                name,
+                payload,
+            });
+        } else if method == "POST" && path_base == "/script" {
+            let trimmed = body_part.trim();
+            let (code, arg) = if trimmed.starts_with('{') {
+                let c = crate::tools::extract_json_str(trimmed, "code").unwrap_or_default();
+                let a = crate::tools::extract_json_str(trimmed, "arg");
+                (c, a)
+            } else {
+                (String::from(body_part), query_param(path, "arg"))
+            };
+            if code.trim().is_empty() {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"missing CranScript 'code'\"}\n",
+                );
+                return;
+            }
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::Script {
+                conn_idx,
+                code,
+                arg,
+            });
+        } else if method == "GET" && path_base == "/triage" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::Triage { conn_idx });
+        } else if method == "GET" && path_base == "/bundle.json" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::Bundle { conn_idx });
+        } else if method == "GET" && path_base == "/capture.pcap" {
+            let ms = query_param(path, "ms")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(2000)
+                .clamp(100, 5000);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::Pcap {
+                conn_idx,
+                duration_ms: ms,
+            });
+        } else if method == "GET" && path_base == "/boot/entries" {
+            let body = crate::forensics::uefi_boot_entries_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/models" {
+            let models = crate::ext4::discover_models();
+            let mut body = format!("{{\"active\":\"{}\",\"models\":[", json_escape(&self.active_model_name));
+            for (i, m) in models.iter().enumerate() {
+                if i > 0 {
+                    body.push(',');
+                }
+                body.push_str(&format!(
+                    "{{\"index\":{},\"title\":\"{}\",\"filename\":\"{}\",\"path\":\"vol{}:{}\",\"arch\":\"{}\",\"size_mib\":{}}}",
+                    i,
+                    json_escape(&m.title),
+                    json_escape(&m.filename),
+                    m.vol_idx,
+                    json_escape(&m.path),
+                    json_escape(&m.arch),
+                    m.size_bytes / (1024 * 1024)
+                ));
+            }
+            body.push_str("]}\n");
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/models/load" {
+            let selector = query_param(path, "index")
+                .or_else(|| query_param(path, "name"))
+                .or_else(|| crate::tools::extract_json_str(body_part, "index"))
+                .or_else(|| crate::tools::extract_json_str(body_part, "name"))
+                .unwrap_or_else(|| String::from("0"));
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::LoadModel { conn_idx, selector });
+        } else if method == "POST" && path_base == "/models/unload" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::UnloadModel { conn_idx });
+        } else if method == "GET" && path_base == "/fs" {
+            let Some(fpath) = query_param(path, "path") else {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"error\":\"missing ?path=...\"}\n",
+                );
+                return;
+            };
+            let offset = query_param(path, "offset")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let len = query_param(path, "len")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(262_144)
+                .clamp(1, 2 * 1024 * 1024);
+            let res: Result<(Vec<u8>, u64), &'static str> = if fpath.starts_with("/ram/") {
+                match crate::cranscript::ram_read(&fpath) {
+                    Some(text) => {
+                        let b = text.as_bytes();
+                        let tot = b.len() as u64;
+                        let st = (offset as usize).min(b.len());
+                        let en = st.saturating_add(len).min(b.len());
+                        Ok((b[st..en].to_vec(), tot))
+                    }
+                    None => Err("file not found in /ram"),
+                }
+            } else if fpath.starts_with("/esp/") {
+                crate::fat32::read_file(&fpath, 4 * 1024 * 1024).map(|b| {
+                    let tot = b.len() as u64;
+                    let st = (offset as usize).min(b.len());
+                    let en = st.saturating_add(len).min(b.len());
+                    (b[st..en].to_vec(), tot)
+                })
+            } else {
+                crate::ext4::read_file_range(&fpath, offset, len)
+            };
+            match res {
+                Ok((data, total)) => {
+                    let extra = format!("X-File-Size: {}\r\nX-Range-Offset: {}\r\n", total, offset);
+                    self.send_api_http_bytes_extra(
+                        conn_idx,
+                        "200 OK",
+                        "application/octet-stream",
+                        &extra,
+                        &data,
+                    );
+                }
+                Err(e) => {
+                    let body = format!("{{\"error\":\"{}\"}}\n", e);
+                    self.send_api_http_response(conn_idx, "404 Not Found", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/disk/raw" {
+            let disk = query_param(path, "disk")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let lba = query_param(path, "lba")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let count = query_param(path, "count")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(64)
+                .clamp(1, 4096);
+            match nvme::read_raw_sectors(disk, lba, count) {
+                Ok(data) => {
+                    let extra = if let Some(info) = nvme::disk_info(disk) {
+                        format!(
+                            "X-Disk-Sectors: {}\r\nX-Sector-Size: {}\r\n",
+                            info.total_sectors, info.sector_size
+                        )
+                    } else {
+                        String::new()
+                    };
+                    self.send_api_http_bytes_extra(
+                        conn_idx,
+                        "200 OK",
+                        "application/octet-stream",
+                        &extra,
+                        &data,
+                    );
+                }
+                Err(e) => {
+                    let body = format!("{{\"error\":\"{}\"}}\n", e);
+                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/esp/list" {
+            let p = query_param(path, "path").unwrap_or_else(|| String::from("/"));
+            match crate::fat32::list_dir(&p) {
+                Ok(items) => {
+                    let mut body = format!("{{\"path\":\"{}\",\"entries\":[", json_escape(&p));
+                    for (i, (name, is_dir, size)) in items.iter().enumerate() {
+                        if i > 0 {
+                            body.push(',');
+                        }
+                        body.push_str(&format!(
+                            "{{\"name\":\"{}\",\"is_dir\":{},\"size\":{}}}",
+                            json_escape(name),
+                            is_dir,
+                            size
+                        ));
+                    }
+                    body.push_str("]}\n");
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(e) => {
+                    let body = format!("{{\"error\":\"{}\"}}\n", e);
+                    self.send_api_http_response(conn_idx, "404 Not Found", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/esp/read" {
+            let Some(p) = query_param(path, "path") else {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"error\":\"missing ?path=...\"}\n",
+                );
+                return;
+            };
+            match crate::fat32::read_file(&p, 512 * 1024) {
+                Ok(data) => {
+                    self.send_api_http_bytes(conn_idx, "200 OK", "application/octet-stream", &data);
+                }
+                Err(e) => {
+                    let body = format!("{{\"error\":\"{}\"}}\n", e);
+                    self.send_api_http_response(conn_idx, "404 Not Found", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/esp/write" {
+            let confirm = crate::tools::extract_json_bool(body_part, "confirm").unwrap_or(false);
+            if !confirm {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"ESP write requires confirm:true\"}\n",
+                );
+                return;
+            }
+            let p = crate::tools::extract_json_str(body_part, "path").unwrap_or_default();
+            let content = crate::tools::extract_json_str(body_part, "content").unwrap_or_default();
+            match crate::fat32::write_file_safe(&p, content.as_bytes()) {
+                Ok(msg) => {
+                    let body = format!("{{\"ok\":true,\"message\":\"{}\"}}\n", json_escape(&msg));
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(e) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", e);
+                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/bench.bin" {
+            let mb = query_param(path, "mb")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(2)
+                .clamp(1, 8);
+            let total = mb * 1024 * 1024;
+            let mut payload = vec![0u8; total];
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b = ((i as u32).wrapping_mul(31) ^ 0xA5) as u8;
+            }
+            self.send_api_http_bytes(conn_idx, "200 OK", "application/octet-stream", &payload);
         } else if method == "POST" && path_base == "/input" {
-            let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
             match crate::kvm::handle_input_json(body_part) {
                 Ok(want_reboot) => {
                     if want_reboot {
@@ -1390,11 +1856,19 @@ impl NetStack {
                 }
             }
         } else if method == "POST" && path_base == "/reboot" {
+            let entry_raw = query_param(path, "entry")
+                .or_else(|| crate::tools::extract_json_str(body_part, "entry"));
+            self.pending_reboot_entry = entry_raw.as_deref().and_then(parse_hex_u16);
             self.pending_reboot_at_ns = cpu::now_nanos() + 250_000_000;
-            self.send_api_http_response(conn_idx, "200 OK", "application/json", "{\"ok\":true,\"rebooting\":true}\n");
+            let body = if let Some(id) = self.pending_reboot_entry {
+                format!("{{\"ok\":true,\"rebooting\":true,\"boot_next\":\"{:04X}\"}}\n", id)
+            } else {
+                String::from("{\"ok\":true,\"rebooting\":true}\n")
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
-            body.push_str(&format!("CranOS v0.8 Bare-Metal Rescue, Network & KVM Node\n"));
+            body.push_str("CranOS v0.9 Bare-Metal Rescue, Network & KVM Node\n");
             body.push_str(&format!("NIC: {} ({})\n", self.nic.name, format_mac(self.nic.mac)));
             body.push_str(&format!(
                 "IP: {}  Mask: {}  GW: {}  DNS: {}  VNC: :{}\n",
@@ -1404,6 +1878,7 @@ impl NetStack {
                 format_ip(self.dns),
                 VNC_PORT
             ));
+            body.push_str(&format!("ESP: {}\n", crate::fat32::summary_line()));
             body.push_str(&format!("Model: {}\n\n", self.active_model_name));
             body.push_str(&nvme::smart_and_gpt_report());
             body.push('\n');
@@ -1417,11 +1892,10 @@ impl NetStack {
             };
             let body = format!(
                 "{{\"object\":\"list\",\"data\":[{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"cranos\"}}]}}\n",
-                m
+                json_escape(m)
             );
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/v1/chat/completions" {
-            let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
             if self.active_model_name.is_empty() || self.pending_api_prompt.is_some() {
                 self.send_api_http_response(
                     conn_idx,
@@ -1482,7 +1956,7 @@ impl NetStack {
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"POST /input\",\"POST /reboot\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }
@@ -1610,7 +2084,7 @@ impl NetStack {
         }
 
         if self.api_conns[idx].state == ApiConnState::Established && !payload.is_empty() {
-            let max_rx = if self.api_conns[idx].kind == ConnKind::Vnc { 131_072 } else { 32_768 };
+            let max_rx = if self.api_conns[idx].kind == ConnKind::Vnc { 131_072 } else { 528_384 };
             if seq == self.api_conns[idx].peer_seq {
                 if self.api_conns[idx].rx_buf.len() + payload.len() <= max_rx {
                     self.api_conns[idx].rx_buf.extend_from_slice(payload);
@@ -1912,8 +2386,9 @@ fn parse_dhcp_reply(
 // Public Kernel API (Boot Init, Polling, HTTP Server, Raw Specialist Tools)
 // ============================================================================
 
-/// Discovers PCIe Ethernet controllers (RTL8168 / Intel e1000), enables DMA, and runs DHCP.
-pub fn init(pml4_phys: u64) -> bool {
+/// Discovers PCIe Ethernet controllers (RTL8168 / Intel e1000), enables DMA, and runs DHCP
+/// (with optional static IPv4 fallback from `\EFI\cranos\net.cfg` and Bearer token from `\EFI\cranos\token`).
+pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
     let devs: Vec<nvme::PciDeviceInfo> = nvme::pci_devices()
         .into_iter()
         .filter(|d| d.class == 0x02 && d.subclass == 0x00)
@@ -1944,6 +2419,7 @@ pub fn init(pml4_phys: u64) -> bool {
     let pci = nic.pci_loc;
     let name = nic.name;
     let mac_s = format_mac(nic.mac);
+    let auth_token = String::from(boot_info.auth_token_str());
 
     let mut stack = NetStack {
         nic,
@@ -1952,6 +2428,8 @@ pub fn init(pml4_phys: u64) -> bool {
         gw: [0; 4],
         dns: [0; 4],
         dhcp_ok: false,
+        has_static: false,
+        auth_token,
         last_dhcp_ns: cpu::now_nanos(),
         last_beacon_ns: 0,
         arp: [ArpEntry { ip: [0; 4], mac: [0; 6], valid: false }; 64],
@@ -1959,9 +2437,11 @@ pub fn init(pml4_phys: u64) -> bool {
         ephemeral_port: 49152,
         api_conns: core::array::from_fn(|_| ApiConn::new()),
         pending_api_prompt: None,
+        pending_http_actions: Vec::new(),
         active_model_name: String::new(),
         api_requests_served: 0,
         pending_reboot_at_ns: 0,
+        pending_reboot_entry: None,
     };
 
     // If link is not yet up (e.g. PHY just woke up from Linux shutdown), wait up to 4.2s for 1000BASE-T autoneg.
@@ -1976,9 +2456,35 @@ pub fn init(pml4_phys: u64) -> bool {
     }
     let (up2, mbps2, full2) = stack.nic.link_status();
     let dhcp_ok = if up2 { stack.run_dhcp(2_000) } else { false };
+    if !dhcp_ok && boot_info.has_static_net != 0 && boot_info.static_ip != [0; 4] {
+        stack.ip = boot_info.static_ip;
+        stack.mask = if boot_info.static_mask != [0; 4] {
+            boot_info.static_mask
+        } else {
+            [255, 255, 255, 0]
+        };
+        stack.gw = boot_info.static_gw;
+        stack.dns = if boot_info.static_dns != [0; 4] {
+            boot_info.static_dns
+        } else {
+            boot_info.static_gw
+        };
+        stack.has_static = true;
+        if up2 {
+            let my_ip = stack.ip;
+            stack.send_arp(1, [0; 6], my_ip, [0xFF; 6]);
+        }
+        kprintln!(
+            "[net] Static IPv4 fallback active: IP={} Mask={} GW={} DNS={}",
+            format_ip(stack.ip),
+            format_ip(stack.mask),
+            format_ip(stack.gw),
+            format_ip(stack.dns)
+        );
+    }
     stack.last_dhcp_ns = cpu::now_nanos();
     kprintln!(
-        "[net] Ready {} {:02x}:{:02x}.{} MAC={} link={} ({}Mbps {}) IP={} GW={} API=:{}(http) VNC=:{}(rfb)",
+        "[net] Ready {} {:02x}:{:02x}.{} MAC={} link={} ({}Mbps {}) IP={} GW={} auth={} API=:{}(http) VNC=:{}(rfb)",
         name,
         pci.0,
         pci.1,
@@ -1987,8 +2493,9 @@ pub fn init(pml4_phys: u64) -> bool {
         if up2 { "UP" } else { "DOWN" },
         mbps2.max(mbps),
         if full2 || full { "FD" } else { "HD" },
-        if dhcp_ok { format_ip(stack.ip) } else { String::from("unassigned") },
+        if stack.ip != [0; 4] { format_ip(stack.ip) } else { String::from("unassigned") },
         if stack.gw != [0; 4] { format_ip(stack.gw) } else { String::from("-") },
+        if stack.auth_token.is_empty() { "open" } else { "bearer" },
         API_PORT,
         VNC_PORT
     );
@@ -2086,7 +2593,7 @@ pub fn poll() {
             return;
         };
         let now = cpu::now_nanos();
-        if !st.dhcp_ok {
+        if !st.dhcp_ok && !st.has_static {
             if now.saturating_sub(st.last_dhcp_ns) >= 2_000_000_000 && st.nic.link_status().0 {
                 st.last_dhcp_ns = now;
                 if st.run_dhcp(900) {
@@ -2100,12 +2607,12 @@ pub fn poll() {
                 }
             }
         }
-        // Broadcast lightweight UDP LAN discovery beacon (:9999) during first 30s so headless KVM clients find our DHCP IP immediately
-        if st.dhcp_ok && now < 30_000_000_000 && now.saturating_sub(st.last_beacon_ns) >= 3_000_000_000 {
+        // Broadcast lightweight UDP LAN discovery beacon (:9999) during first 30s so headless KVM clients find our IP immediately
+        if (st.dhcp_ok || st.has_static) && now < 30_000_000_000 && now.saturating_sub(st.last_beacon_ns) >= 3_000_000_000 {
             st.last_beacon_ns = now;
             let (up, mbps, _) = st.nic.link_status();
             let msg = format!(
-                "CRANOS v0.8 ip={} http={} vnc={} mac={} link={}({}) nic={}\n",
+                "CRANOS v0.9 ip={} http={} vnc={} mac={} link={}({}) nic={}\n",
                 format_ip(st.ip),
                 API_PORT,
                 VNC_PORT,
@@ -2146,9 +2653,57 @@ pub fn poll() {
             }
         }
         if st.pending_reboot_at_ns != 0 && now >= st.pending_reboot_at_ns {
+            if let Some(entry_id) = st.pending_reboot_entry.take() {
+                match crate::forensics::set_uefi_boot_next(entry_id) {
+                    Ok(()) => kprintln!("[net] UEFI BootNext={:04X} programmed", entry_id),
+                    Err(e) => kprintln!("[net] UEFI BootNext={:04X} skipped ({})", entry_id, e),
+                }
+            }
             kprintln!("[net] Executing remote KVM reboot request...");
+            crate::hda::stop();
+            crate::power::restore_auto_fans();
             cpu::reboot();
         }
+    }
+}
+
+pub fn take_pending_http_action() -> Option<PendingHttpAction> {
+    if !is_ready() {
+        return None;
+    }
+    unsafe {
+        (*(&raw mut NET_STATE)).as_mut().and_then(|st| {
+            if st.pending_http_actions.is_empty() {
+                None
+            } else {
+                Some(st.pending_http_actions.remove(0))
+            }
+        })
+    }
+}
+
+pub fn finish_http_response(conn_idx: usize, status: &str, content_type: &str, body: &[u8]) {
+    finish_http_response_extra(conn_idx, status, content_type, "", body);
+}
+
+pub fn finish_http_response_extra(
+    conn_idx: usize,
+    status: &str,
+    content_type: &str,
+    extra_hdrs: &str,
+    body: &[u8],
+) {
+    if !is_ready() {
+        return;
+    }
+    unsafe {
+        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+            return;
+        };
+        if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::WaitingLlm {
+            return;
+        }
+        st.send_api_http_bytes_extra(conn_idx, status, content_type, extra_hdrs, body);
     }
 }
 
@@ -2204,7 +2759,7 @@ pub fn info_report() -> String {
         let (up, mbps, full) = st.nic.link_status();
         let arp_cnt = st.arp.iter().filter(|e| e.valid).count();
         format!(
-            "NIC: {} ({:02x}:{:02x}.{} {:04x}:{:04x}) MMIO={:#x}\nMAC: {} | Link: {} ({} Mbps {})\nIPv4: {} | Mask: {} | Gateway: {} | DNS: {}\nAPI/KVM: http://{}:{} (/kvm, /screen.bmp, /logs, /input, /health, /sys, /v1/chat/completions; served={})\nVNC Server: vnc://{}:{} (RFB 3.8)\nCounters: TX={} RX={} ARP_cache={}",
+            "NIC: {} ({:02x}:{:02x}.{} {:04x}:{:04x}) MMIO={:#x}\nMAC: {} | Link: {} ({} Mbps {})\nIPv4: {} | Mask: {} | Gateway: {} | DNS: {}\nAPI/KVM: http://{}:{} (/kvm, /triage, /bundle.json, /tool, /script, /capture.pcap, /fs, /disk/raw, /esp/list, /boot/entries, /models; served={})\nVNC Server: vnc://{}:{} (RFB 3.8)\nCounters: TX={} RX={} ARP_cache={}",
             st.nic.name,
             st.nic.pci_loc.0,
             st.nic.pci_loc.1,
@@ -2707,7 +3262,7 @@ pub fn http_get(url_or_host: &str) -> Result<String, &'static str> {
 
         // 2. ACK + HTTP/1.1 GET
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CranOS/0.7\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CranOS/0.9\r\nConnection: close\r\n\r\n",
             path, host
         );
         st.send_tcp(dst_mac, dst_ip, sport, port, our_seq, peer_seq, TCP_ACK | TCP_PSH, req.as_bytes());
@@ -2757,5 +3312,163 @@ pub fn http_get(url_or_host: &str) -> Result<String, &'static str> {
         } else {
             Ok(text)
         }
+    }
+}
+
+/// Sends a Wake-on-LAN magic packet (102 bytes: 6x 0xFF + 16x target MAC) via both
+/// raw Layer-2 EtherType `0x0842` broadcast and UDP `255.255.255.255:9`.
+pub fn send_wol(mac_str: &str) -> Result<String, &'static str> {
+    let target_mac = parse_mac(mac_str).ok_or("invalid MAC address (expected aa:bb:cc:dd:ee:ff)")?;
+    if !is_ready() {
+        return Err("no Ethernet NIC ready");
+    }
+    let mut magic = [0u8; 102];
+    magic[0..6].fill(0xFF);
+    for i in 0..16 {
+        magic[6 + i * 6..6 + (i + 1) * 6].copy_from_slice(&target_mac);
+    }
+    unsafe {
+        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+            return Err("NIC missing");
+        };
+        let l2_ok = st.send_eth([0xFF; 6], 0x0842, &magic);
+        let udp_ok = if st.ip != [0; 4] {
+            let src = st.ip;
+            st.send_udp([0xFF; 6], src, [255; 4], 9, 9, &magic)
+        } else {
+            false
+        };
+        Ok(format!(
+            "WoL magic packet sent to {} (L2 0x0842={}, UDP :9={})",
+            format_mac(target_mac),
+            l2_ok,
+            udp_ok
+        ))
+    }
+}
+
+/// Broadcasts a passive `DHCPDISCOVER` (never sends `DHCPREQUEST`) and collects EVERY
+/// responding DHCP server on the LAN to flag rogue/duplicate DHCP servers.
+pub fn detect_dhcp_servers(duration_ms: u64) -> Result<String, &'static str> {
+    if !is_ready() {
+        return Err("no Ethernet NIC ready");
+    }
+    let ms = duration_ms.clamp(500, 4000);
+    unsafe {
+        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+            return Err("NIC missing");
+        };
+        let xid = 0x524F_4755u32 ^ (cpu::now_nanos() as u32);
+        let mut disc = vec![0u8; 300];
+        disc[0] = 1; // BOOTREQUEST
+        disc[1] = 1; // Ethernet
+        disc[2] = 6;
+        disc[4..8].copy_from_slice(&xid.to_be_bytes());
+        disc[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
+        disc[28..34].copy_from_slice(&st.nic.mac);
+        disc[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        disc[240] = 53; disc[241] = 1; disc[242] = 1; // DHCPDISCOVER
+        disc[243] = 55; disc[244] = 3; disc[245] = 1; disc[246] = 3; disc[247] = 6;
+        disc[248] = 255;
+
+        let mut servers: Vec<([u8; 4], [u8; 6], [u8; 4], [u8; 4], [u8; 4])> = Vec::new();
+        let mut buf = [0u8; BUF_SIZE];
+        let start_ns = cpu::now_nanos();
+        let deadline = start_ns + ms * 1_000_000;
+        let retry_at = start_ns + (ms / 2).min(450) * 1_000_000;
+        let mut retried = false;
+        st.send_udp([0xFF; 6], [0; 4], [255; 4], 68, 67, &disc);
+        while cpu::now_nanos() < deadline {
+            if !retried && cpu::now_nanos() >= retry_at {
+                retried = true;
+                st.send_udp([0xFF; 6], [0; 4], [255; 4], 68, 67, &disc);
+            }
+            if let Some(n) = st.nic.recv_frame(&mut buf) {
+                let f = &buf[..n];
+                if let Some((mt, yiaddr, si, _sm, ro, dn)) = parse_dhcp_reply(f, xid)
+                    && mt == 2
+                {
+                    let mut smac = [0u8; 6];
+                    smac.copy_from_slice(&f[6..12]);
+                    if !servers.iter().any(|s| s.0 == si && s.1 == smac) {
+                        servers.push((si, smac, yiaddr, ro, dn));
+                    }
+                } else {
+                    st.handle_background_frame(f);
+                }
+            }
+            fb::pump_live_mid_inference();
+            core::hint::spin_loop();
+        }
+        let status = match servers.len() {
+            0 => "NO DHCP SERVERS RESPONDED",
+            1 => "OK (1 DHCP server)",
+            _ => "ALERT: MULTIPLE / ROGUE DHCP SERVERS DETECTED!",
+        };
+        let mut out = format!("DHCP Audit ({}ms): {}\n", ms, status);
+        for (i, (si, smac, yi, ro, dn)) in servers.iter().enumerate() {
+            out.push_str(&format!(
+                "  #{}: server={} mac={} offered={} router={} dns={}\n",
+                i + 1,
+                format_ip(*si),
+                format_mac(*smac),
+                format_ip(*yi),
+                format_ip(*ro),
+                format_ip(*dn)
+            ));
+        }
+        Ok(out)
+    }
+}
+
+/// Captures raw Ethernet frames off the NIC in promiscuous mode and emits a standard
+/// Wireshark-compatible little-endian libpcap binary (`magic = 0xa1b2c3d4`, `LINKTYPE_ETHERNET = 1`).
+pub fn capture_pcap(duration_ms: u64) -> Result<(Vec<u8>, usize), &'static str> {
+    if !is_ready() {
+        return Err("no Ethernet NIC ready");
+    }
+    let ms = duration_ms.clamp(100, 5000);
+    const MAX_PCAP_BYTES: usize = 512 * 1024;
+    unsafe {
+        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+            return Err("NIC missing");
+        };
+        st.nic.set_promisc(true);
+        let mut pcap = Vec::with_capacity(65536);
+        // 24-byte libpcap global header (little-endian)
+        pcap.extend_from_slice(&0xA1B2_C3D4u32.to_le_bytes());
+        pcap.extend_from_slice(&2u16.to_le_bytes()); // major
+        pcap.extend_from_slice(&4u16.to_le_bytes()); // minor
+        pcap.extend_from_slice(&0i32.to_le_bytes()); // thiszone
+        pcap.extend_from_slice(&0u32.to_le_bytes()); // sigfigs
+        pcap.extend_from_slice(&(BUF_SIZE as u32).to_le_bytes()); // snaplen
+        pcap.extend_from_slice(&1u32.to_le_bytes()); // LINKTYPE_ETHERNET
+
+        let mut count = 0usize;
+        let mut buf = [0u8; BUF_SIZE];
+        let start_ns = cpu::now_nanos();
+        let deadline = start_ns + ms * 1_000_000;
+        while cpu::now_nanos() < deadline && pcap.len() + 16 + 64 < MAX_PCAP_BYTES {
+            if let Some(n) = st.nic.recv_frame(&mut buf) {
+                let f = &buf[..n];
+                let rel_us = cpu::now_nanos().saturating_sub(start_ns) / 1_000;
+                let ts_sec = (rel_us / 1_000_000) as u32;
+                let ts_usec = (rel_us % 1_000_000) as u32;
+                let cap_len = n.min(MAX_PCAP_BYTES.saturating_sub(pcap.len() + 16));
+                if cap_len >= 14 {
+                    pcap.extend_from_slice(&ts_sec.to_le_bytes());
+                    pcap.extend_from_slice(&ts_usec.to_le_bytes());
+                    pcap.extend_from_slice(&(cap_len as u32).to_le_bytes());
+                    pcap.extend_from_slice(&(n as u32).to_le_bytes());
+                    pcap.extend_from_slice(&f[..cap_len]);
+                    count += 1;
+                }
+                st.handle_background_frame(f);
+            }
+            fb::pump_live_mid_inference();
+            core::hint::spin_loop();
+        }
+        st.nic.set_promisc(false);
+        Ok((pcap, count))
     }
 }

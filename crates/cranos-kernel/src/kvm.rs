@@ -658,7 +658,7 @@ pub fn kvm_html_page() -> &'static str {
 </head>
 <body>
 <div id="bar">
-  <strong>CranOS Bare-Metal KVM</strong>
+  <strong>CranOS v0.9 KVM</strong>
   <span id="stat" class="pill">connecting...</span>
   <button onclick="toggleScale()">Scale: <span id="sc">2x</span></button>
   <button onclick="sendKey('F2')">F2 Bench</button>
@@ -666,31 +666,63 @@ pub fn kvm_html_page() -> &'static str {
   <button onclick="sendKey('F7')">F7 Models</button>
   <button onclick="sendKey('F8')">F8 Ring-0</button>
   <button onclick="sendKey('Escape')">Esc</button>
-  <button onclick="toggleLogs()">Serial Logs</button>
-  <button class="warn" onclick="if(confirm('Reboot back to Linux?')) post({type:'reboot'})">Reboot (F10)</button>
+  <button onclick="showDrawer('triage')">Triage</button>
+  <button onclick="showDrawer('boot')">Boot Entries</button>
+  <button onclick="downloadFile('/capture.pcap?ms=2000','cranos.pcap')">PCAP 2s</button>
+  <button onclick="downloadFile('/bundle.json','cranos-bundle.json')">Bundle</button>
+  <button onclick="showDrawer('logs')">Serial Logs</button>
+  <button class="warn" onclick="if(confirm('Reboot back to default OS?')) post({type:'reboot'})">Reboot (F10)</button>
 </div>
 <div id="stage">
   <img id="fb" tabindex="0" draggable="false" alt="CranOS Framebuffer">
 </div>
 <pre id="logs"></pre>
 <script>
-let scale = 2, natW = 1920, natH = 1080, logsOpen = false, lastMove = 0;
+let scale = 2, natW = 1920, natH = 1080, drawerMode = '', lastMove = 0;
 const img = document.getElementById('fb');
 const stat = document.getElementById('stat');
 const logsEl = document.getElementById('logs');
-
+const authTok = new URLSearchParams(location.search).get('token') || '';
+function withTok(url) {
+  if (!authTok) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(authTok);
+}
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  if (authTok) h['Authorization'] = 'Bearer ' + authTok;
+  return h;
+}
 function post(obj) {
-  fetch('/input', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(obj)}).catch(()=>{});
+  fetch('/input', {method:'POST', headers:authHeaders({'Content-Type':'application/json'}), body:JSON.stringify(obj)}).catch(()=>{});
 }
 function sendKey(code) { post({type:'key', code}); img.focus(); }
 function toggleScale() {
   scale = (scale === 2) ? 1 : 2;
   document.getElementById('sc').textContent = (scale === 1) ? '1x Native' : '2x Fast';
 }
-function toggleLogs() {
-  logsOpen = !logsOpen;
-  logsEl.style.display = logsOpen ? 'block' : 'none';
-  if (logsOpen) refreshLogs();
+function downloadFile(path, name) {
+  const a = document.createElement('a');
+  a.href = withTok(path);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+function showDrawer(mode) {
+  if (drawerMode === mode) {
+    drawerMode = '';
+    logsEl.style.display = 'none';
+    return;
+  }
+  drawerMode = mode;
+  logsEl.style.display = 'block';
+  logsEl.textContent = 'loading ' + mode + '...';
+  if (mode === 'logs') refreshLogs();
+  else if (mode === 'triage') {
+    fetch('/triage', {headers:authHeaders()}).then(r => r.text()).then(t => { logsEl.textContent = t; }).catch(()=>{});
+  } else if (mode === 'boot') {
+    fetch('/boot/entries', {headers:authHeaders()}).then(r => r.text()).then(t => { logsEl.textContent = t; }).catch(()=>{});
+  }
 }
 function coords(e) {
   const r = img.getBoundingClientRect();
@@ -738,7 +770,7 @@ function nextFrame() {
     setTimeout(nextFrame, 90);
   };
   loader.onerror = () => setTimeout(nextFrame, 500);
-  loader.src = '/screen.bmp?scale=' + curScale + '&t=' + Date.now();
+  loader.src = withTok('/screen.bmp?scale=' + curScale + '&t=' + Date.now());
 }
 function refreshHealth() {
   fetch('/health').then(r => r.json()).then(d => {
@@ -746,8 +778,8 @@ function refreshHealth() {
   }).catch(() => { stat.textContent = 'reconnecting...'; });
 }
 function refreshLogs() {
-  if (!logsOpen) return;
-  fetch('/logs').then(r => r.text()).then(t => {
+  if (drawerMode !== 'logs') return;
+  fetch('/logs', {headers:authHeaders()}).then(r => r.text()).then(t => {
     logsEl.textContent = t;
     logsEl.scrollTop = logsEl.scrollHeight;
   }).catch(()=>{});

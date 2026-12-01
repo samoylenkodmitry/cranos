@@ -46,6 +46,29 @@ pub struct MemoryRegion {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+pub struct UefiBootEntry {
+    pub id: u16,
+    pub active: u8,
+    pub name_len: u8,
+    pub name: [u8; 44],
+}
+
+impl UefiBootEntry {
+    pub const ZERO: Self = Self {
+        id: 0,
+        active: 0,
+        name_len: 0,
+        name: [0; 44],
+    };
+
+    pub fn name_str(&self) -> &str {
+        let len = (self.name_len as usize).min(self.name.len());
+        core::str::from_utf8(&self.name[..len]).unwrap_or("")
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct BootInfo {
     pub magic: u64,
     pub fb: FramebufferInfo,
@@ -61,14 +84,30 @@ pub struct BootInfo {
     pub model_name_len: u32,
     pub model_load_ms: u32,
     pub has_1gib_pages: u8,
-    pub _pad0: [u8; 3],
+    pub has_static_net: u8,
+    pub boot_current: u16,
     pub watchdog_secs: u32,
+    pub smbios_addr: u64,
+    pub uefi_runtime_services: u64,
+    pub boot_entries_ptr: u64,
+    pub boot_entries_len: u32,
+    pub auth_token_len: u32,
+    pub auth_token: [u8; 64],
+    pub static_ip: [u8; 4],
+    pub static_mask: [u8; 4],
+    pub static_gw: [u8; 4],
+    pub static_dns: [u8; 4],
 }
 
 impl BootInfo {
     pub fn model_name_str(&self) -> &str {
         let len = (self.model_name_len as usize).min(self.model_name.len());
         core::str::from_utf8(&self.model_name[..len]).unwrap_or("")
+    }
+
+    pub fn auth_token_str(&self) -> &str {
+        let len = (self.auth_token_len as usize).min(self.auth_token.len());
+        core::str::from_utf8(&self.auth_token[..len]).unwrap_or("")
     }
 
     /// # Safety
@@ -81,6 +120,20 @@ impl BootInfo {
             core::slice::from_raw_parts(
                 self.memory_map_ptr as *const MemoryRegion,
                 self.memory_map_len as usize,
+            )
+        }
+    }
+
+    /// # Safety
+    /// Caller must ensure `boot_entries_ptr` is identity-mapped and valid.
+    pub unsafe fn uefi_boot_entries(&self) -> &[UefiBootEntry] {
+        if self.boot_entries_ptr == 0 || self.boot_entries_len == 0 {
+            return &[];
+        }
+        unsafe {
+            core::slice::from_raw_parts(
+                self.boot_entries_ptr as *const UefiBootEntry,
+                self.boot_entries_len as usize,
             )
         }
     }

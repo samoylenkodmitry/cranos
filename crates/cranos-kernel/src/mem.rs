@@ -346,6 +346,19 @@ pub fn release_model_arena() {
     MODEL_ARENA_USED.store(0, Ordering::Release);
 }
 
+/// Returns `(phys_base, capacity_bytes)` when the Model Arena is currently unused
+/// (safe for non-destructive full-RAM multi-core torture tests).
+pub fn free_arena_range() -> Option<(u64, usize)> {
+    let base = MODEL_ARENA_BASE.load(Ordering::Acquire);
+    let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
+    let used = MODEL_ARENA_USED.load(Ordering::Acquire);
+    if base != 0 && cap >= (16 << 20) && used == 0 {
+        Some((base, cap))
+    } else {
+        None
+    }
+}
+
 /// Allocates a single zeroed 4 KiB-aligned physical page (identity-mapped).
 pub fn alloc_zeroed_page_phys() -> Option<u64> {
     ALLOCATOR.lock.lock();

@@ -9,6 +9,27 @@ pub fn register_rsdp(addr: u64) {
     RSDP_PHYS.store(addr, Ordering::Release);
 }
 
+/// Returns the PCIe ECAM (MMCONFIG) base address for segment 0 (bus 0..N) from ACPI `MCFG`, if present.
+pub fn find_mcfg_ecam_base() -> Option<(u64, u8, u8)> {
+    let rsdp_addr = RSDP_PHYS.load(Ordering::Acquire);
+    let mcfg = find_sdt(rsdp_addr, b"MCFG")?;
+    let hdr = unsafe { core::ptr::read_unaligned(mcfg as *const SdtHeader) };
+    let hdr_len = hdr.length as usize;
+    let entry_off = core::mem::size_of::<SdtHeader>() + 8; // 8-byte reserved field after header
+    if hdr_len < entry_off + 16 {
+        return None;
+    }
+    let ptr = (mcfg as usize + entry_off) as *const u8;
+    let base = unsafe { core::ptr::read_unaligned(ptr as *const u64) };
+    let seg = unsafe { core::ptr::read_unaligned(ptr.add(8) as *const u16) };
+    let start_bus = unsafe { *ptr.add(10) };
+    let end_bus = unsafe { *ptr.add(11) };
+    if base == 0 || seg != 0 || end_bus < start_bus {
+        return None;
+    }
+    Some((base, start_bus, end_bus))
+}
+
 fn verify_checksum(addr: u64, len: usize) -> bool {
     if addr == 0 || len < 36 || len > 4 * 1024 * 1024 {
         return false;
@@ -32,7 +53,17 @@ pub fn audit_tables_report() -> String {
     if &rsdp1.signature != b"RSD PTR " {
         return format!("ACPI RSDP invalid signature @ {:#x}", rsdp_addr);
     }
-    let oem = core::str::from_utf8(&rsdp1.oem_id).unwrap_or("?").trim();
+    let clean_ascii = |bytes: &[u8]| -> String {
+        bytes
+            .iter()
+            .copied()
+            .filter(|&b| (0x20..=0x7E).contains(&b))
+            .map(|b| b as char)
+            .collect::<String>()
+            .trim()
+            .into()
+    };
+    let oem = clean_ascii(&rsdp1.oem_id);
     let mut out = format!(
         "ACPI RSDP rev={} oem='{}' @ {:#x}:\n",
         rsdp1.revision, oem, rsdp_addr
@@ -81,9 +112,9 @@ pub fn audit_tables_report() -> String {
     let mut bad_csum = 0usize;
     for addr in table_addrs.iter().take(32) {
         let h = unsafe { core::ptr::read_unaligned(*addr as *const SdtHeader) };
-        let sig = core::str::from_utf8(&h.signature).unwrap_or("????");
-        let t_oem = core::str::from_utf8(&h.oem_id).unwrap_or("").trim();
-        let tid = core::str::from_utf8(&h.oem_table_id).unwrap_or("").trim();
+        let sig = clean_ascii(&h.signature);
+        let t_oem = clean_ascii(&h.oem_id);
+        let tid = clean_ascii(&h.oem_table_id);
         let ok = verify_checksum(*addr, h.length as usize);
         if !ok {
             bad_csum += 1;

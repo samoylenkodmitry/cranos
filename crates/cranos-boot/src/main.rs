@@ -11,15 +11,16 @@ use core::panic::PanicInfo;
 
 use cranos_boot_info::{
     BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, KERNEL_STACK_TOP, MemoryKind, MemoryRegion,
-    PixelFormat,
+    PixelFormat, UefiBootEntry,
 };
 
 use uefi::{
     ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, ALLOCATE_ANY_PAGES, BY_PROTOCOL, BootServices,
     EFI_ACPI_RECLAIM_MEMORY, EFI_BOOT_SERVICES_CODE, EFI_BOOT_SERVICES_DATA, EFI_BUFFER_TOO_SMALL,
-    EFI_CONVENTIONAL_MEMORY, EFI_LOADER_CODE, EFI_LOADER_DATA, EFI_MEMORY_MAPPED_IO, EFI_SUCCESS,
-    FILE_INFO_ID, FILE_MODE_READ, FileInfoHeader, FileProtocol, GRAPHICS_OUTPUT_PROTOCOL_GUID,
-    GraphicsOutputProtocol, Handle, MemoryDescriptor, SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
+    EFI_CONVENTIONAL_MEMORY, EFI_GLOBAL_VARIABLE_GUID, EFI_LOADER_CODE, EFI_LOADER_DATA,
+    EFI_MEMORY_MAPPED_IO, EFI_SUCCESS, FILE_INFO_ID, FILE_MODE_READ, FileInfoHeader, FileProtocol,
+    GRAPHICS_OUTPUT_PROTOCOL_GUID, GraphicsOutputProtocol, Handle, MemoryDescriptor,
+    SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, SMBIOS3_TABLE_GUID, SMBIOS_TABLE_GUID,
     SimpleFileSystemProtocol, Status, SystemTable, print_ascii, print_hex, print_u64,
 };
 
@@ -44,6 +45,23 @@ fn find_acpi_rsdp(st: &SystemTable) -> u64 {
     }
     for t in tables {
         if t.vendor_guid == ACPI_10_TABLE_GUID {
+            return t.vendor_table as u64;
+        }
+    }
+    0
+}
+
+fn find_smbios_table(st: &SystemTable) -> u64 {
+    let tables = unsafe {
+        core::slice::from_raw_parts(st.configuration_table, st.number_of_table_entries)
+    };
+    for t in tables {
+        if t.vendor_guid == SMBIOS3_TABLE_GUID {
+            return t.vendor_table as u64;
+        }
+    }
+    for t in tables {
+        if t.vendor_guid == SMBIOS_TABLE_GUID {
             return t.vendor_table as u64;
         }
     }
@@ -278,9 +296,50 @@ fn try_load_fat_model(bs: &BootServices, st: &SystemTable) -> Option<LoadedModel
     loaded
 }
 
-/// Checks for an optional ESP file `\EFI\cranos\watchdog` containing an ASCII integer
-/// timeout in seconds (clamped 20..=600) for unattended remote testing. Returns 0 when absent.
-fn try_read_esp_watchdog_secs(bs: &BootServices, st: &SystemTable) -> u32 {
+struct EspConfig {
+    watchdog_secs: u32,
+    auth_token: [u8; 64],
+    auth_token_len: u32,
+    has_static_net: bool,
+    static_ip: [u8; 4],
+    static_mask: [u8; 4],
+    static_gw: [u8; 4],
+    static_dns: [u8; 4],
+}
+
+fn parse_ipv4_ascii(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut idx = 0usize;
+    let mut cur = 0u32;
+    let mut digits = 0u32;
+    for b in s.trim().bytes() {
+        if b.is_ascii_digit() {
+            cur = cur * 10 + (b - b'0') as u32;
+            digits += 1;
+            if cur > 255 || digits > 3 {
+                return None;
+            }
+        } else if b == b'.' {
+            if digits == 0 || idx >= 3 {
+                return None;
+            }
+            out[idx] = cur as u8;
+            idx += 1;
+            cur = 0;
+            digits = 0;
+        } else {
+            return None;
+        }
+    }
+    if idx == 3 && digits > 0 {
+        out[3] = cur as u8;
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn read_esp_small_file(bs: &BootServices, candidates: &[&str], out: &mut [u8]) -> usize {
     let mut handle_count = 0usize;
     let mut handles: *mut Handle = core::ptr::null_mut();
     let status = (bs.locate_handle_buffer)(
@@ -294,10 +353,8 @@ fn try_read_esp_watchdog_secs(bs: &BootServices, st: &SystemTable) -> u32 {
         return 0;
     }
 
-    const CANDIDATES: &[&str] = &["\\EFI\\cranos\\watchdog", "\\watchdog"];
-    let mut secs = 0u32;
+    let mut read_len = 0usize;
     let handle_slice = unsafe { core::slice::from_raw_parts(handles, handle_count) };
-
     'outer: for &h in handle_slice {
         let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
         if (bs.handle_protocol)(h, &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, &mut sfs_ptr) != EFI_SUCCESS {
@@ -308,7 +365,7 @@ fn try_read_esp_watchdog_secs(bs: &BootServices, st: &SystemTable) -> u32 {
         if unsafe { ((*sfs).open_volume)(sfs, &mut root) } != EFI_SUCCESS || root.is_null() {
             continue;
         }
-        for &cand in CANDIDATES {
+        for &cand in candidates {
             let mut u16_name = [0u16; 64];
             let name_ptr = ascii_to_utf16(cand, &mut u16_name);
             let mut file: *mut FileProtocol = core::ptr::null_mut();
@@ -316,38 +373,196 @@ fn try_read_esp_watchdog_secs(bs: &BootServices, st: &SystemTable) -> u32 {
             if open_st != EFI_SUCCESS || file.is_null() {
                 continue;
             }
-            let mut buf = [0u8; 32];
-            let mut n = buf.len();
-            let rd_st = unsafe { ((*file).read)(file, &mut n, buf.as_mut_ptr() as *mut c_void) };
+            let mut n = out.len();
+            let rd_st = unsafe { ((*file).read)(file, &mut n, out.as_mut_ptr() as *mut c_void) };
             unsafe { ((*file).close)(file) };
             if rd_st == EFI_SUCCESS && n > 0 {
-                let mut val = 0u32;
-                let mut any_digit = false;
-                for &b in &buf[..n] {
-                    if b.is_ascii_digit() {
-                        any_digit = true;
-                        val = val.saturating_mul(10).saturating_add((b - b'0') as u32);
-                    } else if any_digit {
-                        break;
-                    }
-                }
-                if any_digit && val > 0 {
-                    secs = val.clamp(20, 600);
-                    print_ascii(st, "[cranos-boot] Unattended watchdog: ");
-                    print_u64(st, secs as u64);
-                    print_ascii(st, "s (");
-                    print_ascii(st, cand);
-                    print_ascii(st, ")\n");
-                    unsafe { ((*root).close)(root) };
-                    break 'outer;
-                }
+                read_len = n;
+                unsafe { ((*root).close)(root) };
+                break 'outer;
             }
         }
         unsafe { ((*root).close)(root) };
     }
-
     let _ = (bs.free_pool)(handles as *mut c_void);
-    secs
+    read_len
+}
+
+/// Reads optional headless ESP configuration files:
+/// - `\EFI\cranos\watchdog` (unattended auto-reboot timeout in seconds, clamped 20..=600)
+/// - `\EFI\cranos\token` (optional HTTP Bearer token for KVM/API protection)
+/// - `\EFI\cranos\net.cfg` (optional static IPv4 fallback: `ip=... mask=... gw=... dns=...`)
+fn load_esp_config(bs: &BootServices, st: &SystemTable) -> EspConfig {
+    let mut cfg = EspConfig {
+        watchdog_secs: 0,
+        auth_token: [0; 64],
+        auth_token_len: 0,
+        has_static_net: false,
+        static_ip: [0; 4],
+        static_mask: [255, 255, 255, 0],
+        static_gw: [0; 4],
+        static_dns: [0; 4],
+    };
+
+    let mut wbuf = [0u8; 32];
+    let wn = read_esp_small_file(bs, &["\\EFI\\cranos\\watchdog", "\\watchdog"], &mut wbuf);
+    if wn > 0 {
+        let mut val = 0u32;
+        let mut any_digit = false;
+        for &b in &wbuf[..wn] {
+            if b.is_ascii_digit() {
+                any_digit = true;
+                val = val.saturating_mul(10).saturating_add((b - b'0') as u32);
+            } else if any_digit {
+                break;
+            }
+        }
+        if any_digit && val > 0 {
+            cfg.watchdog_secs = val.clamp(20, 600);
+            print_ascii(st, "[cranos-boot] Unattended watchdog: ");
+            print_u64(st, cfg.watchdog_secs as u64);
+            print_ascii(st, "s\n");
+        }
+    }
+
+    let mut tbuf = [0u8; 64];
+    let tn = read_esp_small_file(bs, &["\\EFI\\cranos\\token"], &mut tbuf);
+    if tn > 0
+        && let Ok(s) = core::str::from_utf8(&tbuf[..tn])
+    {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let len = trimmed.len().min(cfg.auth_token.len());
+            cfg.auth_token[..len].copy_from_slice(&trimmed.as_bytes()[..len]);
+            cfg.auth_token_len = len as u32;
+            print_ascii(st, "[cranos-boot] HTTP Bearer auth token loaded from ESP\n");
+        }
+    }
+
+    let mut nbuf = [0u8; 256];
+    let nn = read_esp_small_file(bs, &["\\EFI\\cranos\\net.cfg"], &mut nbuf);
+    if nn > 0
+        && let Ok(s) = core::str::from_utf8(&nbuf[..nn])
+    {
+        for part in s.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
+            if let Some((k, v)) = part.split_once('=')
+                && let Some(ip) = parse_ipv4_ascii(v)
+            {
+                if k.eq_ignore_ascii_case("ip") {
+                    cfg.static_ip = ip;
+                    cfg.has_static_net = true;
+                } else if k.eq_ignore_ascii_case("mask") {
+                    cfg.static_mask = ip;
+                } else if k.eq_ignore_ascii_case("gw") || k.eq_ignore_ascii_case("gateway") {
+                    cfg.static_gw = ip;
+                } else if k.eq_ignore_ascii_case("dns") {
+                    cfg.static_dns = ip;
+                }
+            }
+        }
+        if cfg.has_static_net {
+            print_ascii(st, "[cranos-boot] Static IPv4 fallback loaded from \\EFI\\cranos\\net.cfg\n");
+        }
+    }
+
+    cfg
+}
+
+/// Reads UEFI `BootCurrent`, `BootOrder`, and `BootXXXX` labels via Runtime Services before
+/// `ExitBootServices` so the kernel can list boot targets cleanly without touching firmware later.
+fn collect_uefi_boot_entries(bs: &BootServices, st: &SystemTable) -> (u16, u64, u32) {
+    if st.runtime_services.is_null() {
+        return (0, 0, 0);
+    }
+    let rt = unsafe { &*st.runtime_services };
+    let mut entries_phys = 0u64;
+    if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, 1, &mut entries_phys) != EFI_SUCCESS {
+        return (0, 0, 0);
+    }
+    let out = unsafe { core::slice::from_raw_parts_mut(entries_phys as *mut UefiBootEntry, 32) };
+    for slot in out.iter_mut() {
+        *slot = UefiBootEntry::ZERO;
+    }
+
+    let mut cur_name = [0u16; 64];
+    let mut boot_current = 0u16;
+    let mut cur_sz = 2usize;
+    let mut attr = 0u32;
+    let _ = (rt.get_variable)(
+        ascii_to_utf16("BootCurrent", &mut cur_name),
+        &EFI_GLOBAL_VARIABLE_GUID,
+        &mut attr,
+        &mut cur_sz,
+        &mut boot_current as *mut u16 as *mut c_void,
+    );
+
+    let mut order_name = [0u16; 64];
+    let mut order = [0u16; 32];
+    let mut order_sz = core::mem::size_of_val(&order);
+    let st_order = (rt.get_variable)(
+        ascii_to_utf16("BootOrder", &mut order_name),
+        &EFI_GLOBAL_VARIABLE_GUID,
+        &mut attr,
+        &mut order_sz,
+        order.as_mut_ptr() as *mut c_void,
+    );
+    if st_order != EFI_SUCCESS || order_sz < 2 {
+        return (boot_current, entries_phys, 0);
+    }
+
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let order_cnt = (order_sz / 2).min(32);
+    let mut count = 0u32;
+    let mut opt_buf = [0u8; 256];
+    for &id in &order[..order_cnt] {
+        let mut var_u16 = [0u16; 16];
+        var_u16[0] = b'B' as u16;
+        var_u16[1] = b'o' as u16;
+        var_u16[2] = b'o' as u16;
+        var_u16[3] = b't' as u16;
+        var_u16[4] = HEX[((id >> 12) & 0xF) as usize] as u16;
+        var_u16[5] = HEX[((id >> 8) & 0xF) as usize] as u16;
+        var_u16[6] = HEX[((id >> 4) & 0xF) as usize] as u16;
+        var_u16[7] = HEX[(id & 0xF) as usize] as u16;
+        var_u16[8] = 0;
+
+        let mut sz = opt_buf.len();
+        let st_v = (rt.get_variable)(
+            var_u16.as_ptr(),
+            &EFI_GLOBAL_VARIABLE_GUID,
+            &mut attr,
+            &mut sz,
+            opt_buf.as_mut_ptr() as *mut c_void,
+        );
+        if st_v != EFI_SUCCESS || sz < 8 {
+            continue;
+        }
+        let attrs = u32::from_le_bytes([opt_buf[0], opt_buf[1], opt_buf[2], opt_buf[3]]);
+        let mut entry = UefiBootEntry::ZERO;
+        entry.id = id;
+        entry.active = u8::from((attrs & 1) != 0);
+        // EFI_LOAD_OPTION: Attributes(4) + FilePathListLength(2) + UTF-16LE Description
+        let mut pos = 6usize;
+        let mut nlen = 0usize;
+        while pos + 1 < sz && nlen < entry.name.len() {
+            let ch = u16::from_le_bytes([opt_buf[pos], opt_buf[pos + 1]]);
+            if ch == 0 {
+                break;
+            }
+            entry.name[nlen] = if (0x20..=0x7E).contains(&ch) {
+                ch as u8
+            } else {
+                b'?'
+            };
+            nlen += 1;
+            pos += 2;
+        }
+        entry.name_len = nlen as u8;
+        out[count as usize] = entry;
+        count += 1;
+    }
+
+    (boot_current, entries_phys, count)
 }
 
 fn enable_sse_avx() {
@@ -425,14 +640,19 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     };
 
     let acpi_rsdp = find_acpi_rsdp(st);
+    let smbios_addr = find_smbios_table(st);
+    let uefi_rt_addr = st.runtime_services as u64;
     print_ascii(st, "[cranos-boot] ACPI RSDP=");
     print_hex(st, acpi_rsdp);
+    print_ascii(st, " SMBIOS=");
+    print_hex(st, smbios_addr);
     print_ascii(st, "\n");
 
     // Keep FAT32 USB `/model.gguf` support for standalone USB boot sticks;
     // NVMe ext4 models are discovered & loaded on demand by cranos-kernel's
     // bare-metal PCIe NVMe driver and Model Chooser UI so boot completes in < 1s!
-    let watchdog_secs = try_read_esp_watchdog_secs(bs, st);
+    let esp_cfg = load_esp_config(bs, st);
+    let (boot_current, boot_entries_ptr, boot_entries_len) = collect_uefi_boot_entries(bs, st);
 
     let model = try_load_fat_model(bs, st);
     if model.is_none() {
@@ -623,8 +843,19 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             model_name_len,
             model_load_ms: 0,
             has_1gib_pages: u8::from(pt.has_1gib_pages),
-            _pad0: [0; 3],
-            watchdog_secs,
+            has_static_net: u8::from(esp_cfg.has_static_net),
+            boot_current,
+            watchdog_secs: esp_cfg.watchdog_secs,
+            smbios_addr,
+            uefi_runtime_services: uefi_rt_addr,
+            boot_entries_ptr,
+            boot_entries_len,
+            auth_token_len: esp_cfg.auth_token_len,
+            auth_token: esp_cfg.auth_token,
+            static_ip: esp_cfg.static_ip,
+            static_mask: esp_cfg.static_mask,
+            static_gw: esp_cfg.static_gw,
+            static_dns: esp_cfg.static_dns,
         };
     }
 

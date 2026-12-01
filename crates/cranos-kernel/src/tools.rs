@@ -14,6 +14,8 @@ use crate::acpi;
 use crate::cpu;
 use crate::cranscript;
 use crate::ext4;
+use crate::fat32;
+use crate::forensics;
 use crate::hda;
 use crate::mem;
 use crate::net;
@@ -27,24 +29,26 @@ use crate::xhci;
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Play polyphonic chords, drums (K/S/H/P/T), and melodies on Intel HDA speakers or freq+ms+wave.","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Evaluate math (+,-,*,/,%,^,**,sqrt,abs,sin,cos,tan,ln,log10,exp,floor,ceil,pi,e,0x,0b).","name":"calc","parameters":{"properties":{"expr":{"type":"string"}},"required":["expr"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Inspect or safely repair files on the FAT32 EFI System Partition (auto .BAK backup on write; writes need F8 unlock) and list UEFI boot entries. action: list(path), read(path), write(path,content), boot_entries.","name":"esp_rescue","parameters":{"properties":{"action":{"type":"string"},"content":{"type":"string"},"path":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Assemble and run Ring-0 x86_64 asm or hex/byte list in JIT_CODE_ARENA with fault trapping (needs F8 unlock).","name":"exec_x86","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Read CMOS RTC UTC time and uptime.","name":"get_time","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect PCIe GPUs (BAR0/1/3, live NVIDIA PMC/THERM/VRAM/Falcon status, and SSD firmware blobs).","name":"gpu_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Search filenames or full-text grep UTF-8 configs/logs under an ext4 directory (e.g. /etc, /var/log, /boot).","name":"grep_files","parameters":{"properties":{"mode":{"type":"string"},"path":{"type":"string"},"pattern":{"type":"string"}},"required":["path","pattern"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Audit ACPI firmware table checksums and optionally run a non-destructive bare-metal RAM memtest + DDR bandwidth bench (memtest_mb=8..64).","name":"hw_diag","parameters":{"properties":{"memtest_mb":{"type":"integer"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Audit CPU MCA crash banks, PCIe link/AER health, SMBIOS DIMM inventory, ACPI checksums, and optional multi-core DDR torture (memtest_mb=8..4096).","name":"hw_diag","parameters":{"properties":{"memtest_mb":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"List directory entries on mounted ext4 SSDs or /ram workspace.","name":"list_files","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Raw bare-metal Ethernet tool (RTL8168/e1000). action: info, dhcp, ping(target), arp_scan, port_scan(target,ports), sniff(ms), http_get(target).","name":"net_diag","parameters":{"properties":{"action":{"type":"string"},"ms":{"type":"integer"},"ports":{"type":"string"},"target":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Read live NVMe SMART health logs (temp, wear %, spare %, TBW, errors, unsafe shutdowns) and GPT partition maps across all SSDs.","name":"nvme_smart","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Raw bare-metal Ethernet tool (RTL8168/e1000). action: info, dhcp, dhcp_audit, ping(target), arp_scan, port_scan(target,ports), sniff(ms), pcap(ms), wol(target), http_get(target).","name":"net_diag","parameters":{"properties":{"action":{"type":"string"},"ms":{"type":"integer"},"ports":{"type":"string"},"target":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"NVMe forensics across all SSDs. action: smart (default), error_log (Admin Page 0x01 failing LBAs), self_test_short, self_test_ext, self_test_log (Admin Page 0x06); optional ctrl index.","name":"nvme_smart","parameters":{"properties":{"action":{"type":"string"},"ctrl":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Live-modify OS settings: power_mode, temp_target(80..96), fan_cpu/fan_gpu(0=auto,35..255), prefill_cores, decode_cores, loopcd, accent_color, max_tokens.","name":"os_tune","parameters":{"properties":{"accent_color":{"type":"string"},"decode_cores":{"type":"integer"},"fan_cpu":{"type":"integer"},"fan_gpu":{"type":"integer"},"loopcd":{"type":"string"},"max_tokens":{"type":"integer"},"power_mode":{"type":"string"},"prefill_cores":{"type":"integer"},"temp_target":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"List PCIe hardware devices (compact by default; set all=true for bridges).","name":"pci_list","parameters":{"properties":{"all":{"type":"boolean"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Read UTF-8 text lines from ext4 SSD or /ram file.","name":"read_file","parameters":{"properties":{"max_lines":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Register a CranScript program as a new callable tool in this OS session.","name":"register_tool","parameters":{"properties":{"description":{"type":"string"},"name":{"type":"string"},"script":{"type":"string"}},"required":["name","script"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Run CranScript (let/fn/if/while/for/+=, PI, push/zeros). Canvas: fb_begin,fb_present,clear,rect,grad_v,line,circle,fill_circle,tri,fill_tri,raycast,text,rgb. Audio: audio_beep/sfx/chord/drum/play. Net/HW: net_ip,net_ping,net_arp_scan,net_sniff,net_http_get,nvme_smart,acpi_audit,temp_cpu/gpu,gpu_bar0,mmio_read32,pci_read32,rdmsr,exec_x86.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, ESP, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Run a full non-destructive bare-metal triage sweep (NVMe SMART + Error Logs, CPU MCA, PCIe links/AER, SMBIOS DIMMs, ACPI, GPU, Network, UEFI Boot Entries).","name":"triage","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
 ];
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -53,6 +57,7 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push(' '),
             c => out.push(c),
         }
     }
@@ -132,7 +137,7 @@ impl ToolOutcome {
 }
 
 /// Extracts a string or primitive value for `"key"` from a JSON object (handles escapes).
-fn extract_json_str(json: &str, key: &str) -> Option<String> {
+pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let pattern = format!("\"{}\"", key);
     let mut search_from = 0usize;
     while let Some(rel) = json[search_from..].find(&pattern) {
@@ -242,7 +247,7 @@ fn extract_json_usize(json: &str, key: &str) -> Option<usize> {
     extract_json_u64(json, key).map(|v| v as usize)
 }
 
-fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+pub(crate) fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
     let s = extract_json_str(json, key)?;
     if s.eq_ignore_ascii_case("true") || s == "1" {
         Some(true)
@@ -587,55 +592,6 @@ fn format_script_result(
     }
 }
 
-fn run_bare_metal_memtest(mb: usize) -> String {
-    let clamped_mb = mb.clamp(4, 64);
-    let n_u64 = (clamped_mb * 1024 * 1024) / 8;
-    let mut buf: Vec<u64> = alloc::vec![0u64; n_u64];
-    let mut errors = 0u64;
-
-    // 1. Write & verify checkerboard 0x5555_AAAA_5555_AAAA + measure write bandwidth
-    let pat1 = 0x5555_AAAA_5555_AAAAu64;
-    let t0 = cpu::now_nanos();
-    for slot in &mut buf {
-        *slot = pat1;
-    }
-    let write_ns = cpu::now_nanos().saturating_sub(t0).max(1);
-
-    let t1 = cpu::now_nanos();
-    for &v in &buf {
-        if v != pat1 {
-            errors += 1;
-        }
-    }
-    let read_ns = cpu::now_nanos().saturating_sub(t1).max(1);
-
-    // 2. Inverted checkerboard + address-XOR integrity pass
-    let pat2 = 0xAAAA_5555_AAAA_5555u64;
-    for (i, slot) in buf.iter_mut().enumerate() {
-        *slot = pat2 ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    }
-    for (i, &v) in buf.iter().enumerate() {
-        let want = pat2 ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        if v != want {
-            errors += 1;
-        }
-    }
-
-    let bytes = (clamped_mb as u128) * 1024 * 1024;
-    let w_gb_x10 = (bytes * 10) / (write_ns as u128);
-    let r_gb_x10 = (bytes * 10) / (read_ns as u128);
-    format!(
-        "RAM Memtest ({} MiB scratch @ {:#x}): errors={} | seq_write={}.{} GB/s | seq_read={}.{} GB/s | patterns=[0x55AA, addr-XOR]\n",
-        clamped_mb,
-        buf.as_ptr() as u64,
-        errors,
-        w_gb_x10 / 10,
-        w_gb_x10 % 10,
-        r_gb_x10 / 10,
-        r_gb_x10 % 10
-    )
-}
-
 pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>) -> ToolOutcome {
     let resolved = if !header_name.trim().is_empty() {
         String::from(header_name.trim())
@@ -644,25 +600,108 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
     };
 
     match resolved.as_str() {
-        "nvme_smart" => {
-            let report = nvme::smart_and_gpt_report();
-            let display = format!("[tool nvme_smart -> {} NVMe disk(s) audited]", nvme::disk_count());
+        "triage" => {
+            let report = forensics::triage_report();
+            let display = format!("[tool triage -> full bare-metal sweep ({}B)]", report.len());
             ToolOutcome::plain(resolved, display, report)
         }
-        "hw_diag" => {
-            let mut out = acpi::audit_tables_report();
-            if let Some(mb) = extract_json_usize(json_payload, "memtest_mb")
-                && mb > 0
-            {
-                out.push('\n');
-                out.push_str(&run_bare_metal_memtest(mb));
+        "esp_rescue" => {
+            let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("list"));
+            let path = extract_json_str(json_payload, "path").unwrap_or_else(|| String::from("/"));
+            let res: Result<String, &'static str> = match action.trim().to_ascii_lowercase().as_str() {
+                "boot_entries" | "boot" | "uefi" => Ok(forensics::uefi_boot_entries_report()),
+                "list" | "ls" => fat32::list_dir(&path).map(|items| {
+                    let mut out = format!("ESP {} ({} entries):\n", path, items.len());
+                    for (name, is_dir, sz) in items {
+                        if is_dir {
+                            out.push_str(&format!("  [DIR]  {}/\n", name));
+                        } else {
+                            out.push_str(&format!("  [FILE] {} ({} B)\n", name, sz));
+                        }
+                    }
+                    out
+                }),
+                "read" | "cat" => fat32::read_file(&path, 65536)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned()),
+                "write" | "repair" => {
+                    if !ring0::is_write_unlocked() {
+                        Err("ESP write locked (press F8 to unlock Ring-0 writes, or use POST /esp/write with confirm:true)")
+                    } else {
+                        let content = extract_json_str(json_payload, "content").unwrap_or_default();
+                        fat32::write_file_safe(&path, content.as_bytes())
+                    }
+                }
+                _ => Err("unknown esp_rescue action (use list|read|write|boot_entries)"),
+            };
+            match res {
+                Ok(out) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool esp_rescue({}) -> ok ({}B)]", action, out.len()),
+                    out,
+                ),
+                Err(e) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool esp_rescue({}) -> error: {}]", action, e),
+                    format!("error: {}", e),
+                ),
             }
-            let display = if let Some(mb) = extract_json_usize(json_payload, "memtest_mb")
-                && mb > 0
-            {
-                format!("[tool hw_diag -> ACPI audited + {} MiB memtest]", mb.clamp(4, 64))
+        }
+        "nvme_smart" => {
+            let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("smart"));
+            let ctrl = extract_json_usize(json_payload, "ctrl");
+            match action.trim().to_ascii_lowercase().as_str() {
+                "error_log" | "errors" | "errlog" => {
+                    let report = nvme::error_log_report(ctrl);
+                    ToolOutcome::plain(
+                        resolved,
+                        format!("[tool nvme_smart(error_log) -> {}B]", report.len()),
+                        report,
+                    )
+                }
+                "self_test_short" | "short_test" => {
+                    let c = ctrl.unwrap_or(0);
+                    match nvme::run_device_self_test(c, false) {
+                        Ok(msg) => ToolOutcome::plain(resolved, format!("[tool nvme_smart -> short test nvme{}]", c), msg),
+                        Err(e) => ToolOutcome::plain(resolved, format!("[tool nvme_smart -> error: {}]", e), format!("error: {}", e)),
+                    }
+                }
+                "self_test_ext" | "extended_test" => {
+                    let c = ctrl.unwrap_or(0);
+                    match nvme::run_device_self_test(c, true) {
+                        Ok(msg) => ToolOutcome::plain(resolved, format!("[tool nvme_smart -> extended test nvme{}]", c), msg),
+                        Err(e) => ToolOutcome::plain(resolved, format!("[tool nvme_smart -> error: {}]", e), format!("error: {}", e)),
+                    }
+                }
+                "self_test_log" | "test_log" => {
+                    let report = nvme::self_test_log_report(ctrl);
+                    ToolOutcome::plain(
+                        resolved,
+                        format!("[tool nvme_smart(self_test_log) -> {}B]", report.len()),
+                        report,
+                    )
+                }
+                _ => {
+                    let report = nvme::smart_and_gpt_report();
+                    let display = format!("[tool nvme_smart -> {} NVMe disk(s) audited]", nvme::disk_count());
+                    ToolOutcome::plain(resolved, display, report)
+                }
+            }
+        }
+        "hw_diag" => {
+            let (mca_txt, _, _) = forensics::mca_report();
+            let (pcie_txt, _) = forensics::pcie_audit_report();
+            let smbios_txt = forensics::smbios_report();
+            let acpi_txt = acpi::audit_tables_report();
+            let mut out = format!("{}\n{}\n{}\n{}", mca_txt, pcie_txt, smbios_txt, acpi_txt);
+            let mem_mb = extract_json_usize(json_payload, "memtest_mb").unwrap_or(0);
+            if mem_mb > 0 {
+                out.push('\n');
+                out.push_str(&forensics::ram_torture_report(mem_mb));
+            }
+            let display = if mem_mb > 0 {
+                format!("[tool hw_diag -> MCA+PCIe+SMBIOS+ACPI + {} MiB DDR torture]", mem_mb)
             } else {
-                String::from("[tool hw_diag -> ACPI firmware tables audited]")
+                String::from("[tool hw_diag -> MCA + PCIe/AER + SMBIOS + ACPI audited]")
             };
             ToolOutcome::plain(resolved, display, out)
         }
@@ -747,6 +786,29 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     let ms = extract_json_u64(json_payload, "ms").unwrap_or(1000);
                     net::sniff_wire(ms)
                 }
+                "pcap" => {
+                    let ms = extract_json_u64(json_payload, "ms").unwrap_or(1500);
+                    net::capture_pcap(ms).map(|(bytes, count)| {
+                        format!(
+                            "captured {} Ethernet frame(s) ({} B valid libpcap) in {}ms; download binary via GET /capture.pcap?ms={}",
+                            count,
+                            bytes.len(),
+                            ms,
+                            ms
+                        )
+                    })
+                }
+                "wol" | "wake" => {
+                    if target.is_empty() {
+                        Err("wol requires 'target' MAC address (aa:bb:cc:dd:ee:ff)")
+                    } else {
+                        net::send_wol(&target)
+                    }
+                }
+                "dhcp_audit" | "rogue_dhcp" => {
+                    let ms = extract_json_u64(json_payload, "ms").unwrap_or(1500);
+                    net::detect_dhcp_servers(ms)
+                }
                 "http" | "http_get" | "get" => {
                     if target.is_empty() {
                         Err("http_get requires 'target' (e.g. 'http://192.168.50.1/')")
@@ -754,7 +816,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         net::http_get(&target)
                     }
                 }
-                _ => Err("unknown net_diag action (use info|dhcp|ping|arp_scan|port_scan|sniff|http_get)"),
+                _ => Err("unknown net_diag action (use info|dhcp|dhcp_audit|ping|arp_scan|port_scan|sniff|pcap|wol|http_get)"),
             };
             match res {
                 Ok(out) => ToolOutcome::plain(
@@ -837,7 +899,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             };
             let uptime_s = cpu::now_nanos() / 1_000_000_000;
             let result = format!(
-                "os=CranOS v0.8 Ring-0 Rescue+Net+KVM Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4; usb_hid={}; hda={}; net={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
+                "os=CranOS v0.9 Ring-0 Rescue+Forensics+Net+KVM Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4; esp={}; usb_hid={}; hda={}; net={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
                 smp::physical_cores(),
                 smp::online_cores(),
                 ctx.prefill_cores,
@@ -855,6 +917,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 mst.model_arena_cap / (1024 * 1024),
                 nvme::disk_count(),
                 ext4::volume_count(),
+                fat32::summary_line(),
                 xhci::hid_device_count(),
                 hda::summary_line(),
                 net::summary_line(),

@@ -226,6 +226,99 @@ impl NvmeController {
         Ok(())
     }
 
+    /// Writes `sector_count` sectors starting at `lba` from 4 KiB-aligned identity-mapped `src_phys`.
+    fn write_sectors_aligned_phys(
+        &mut self,
+        nsid: u32,
+        sector_size: usize,
+        mut lba: u64,
+        mut remaining_sectors: usize,
+        mut src_phys: u64,
+    ) -> Result<(), &'static str> {
+        let max_sectors = (self.max_xfer_bytes / sector_size).max(1).min(512 * 1024 / sector_size);
+        while remaining_sectors > 0 {
+            let chunk_sectors = remaining_sectors.min(max_sectors);
+            let chunk_bytes = chunk_sectors * sector_size;
+            let n_pages = (chunk_bytes + 4095) / 4096;
+
+            let prp1 = src_phys;
+            let prp2 = if n_pages <= 1 {
+                0
+            } else if n_pages == 2 {
+                src_phys + 4096
+            } else {
+                let list_ptr = self.prp_list_phys as *mut u64;
+                for i in 0..(n_pages - 1) {
+                    unsafe {
+                        list_ptr.add(i).write_volatile(src_phys + ((i + 1) as u64) * 4096);
+                    }
+                }
+                fence(Ordering::SeqCst);
+                self.prp_list_phys
+            };
+
+            let mut cmd = NvmeCmd::ZERO;
+            cmd.cdw0 = 0x01; // NVM Write
+            cmd.nsid = nsid;
+            cmd.prp1 = prp1;
+            cmd.prp2 = prp2;
+            cmd.cdw10 = lba as u32;
+            cmd.cdw11 = (lba >> 32) as u32;
+            cmd.cdw12 = (chunk_sectors - 1) as u32;
+
+            fence(Ordering::SeqCst);
+            self.io_q.submit_and_wait(cmd, 5_000)?;
+
+            lba += chunk_sectors as u64;
+            remaining_sectors -= chunk_sectors;
+            src_phys += chunk_bytes as u64;
+        }
+        Ok(())
+    }
+
+    fn flush_ns(&mut self, nsid: u32) {
+        let mut cmd = NvmeCmd::ZERO;
+        cmd.cdw0 = 0x00; // NVM Flush
+        cmd.nsid = nsid;
+        let _ = self.io_q.submit_and_wait(cmd, 3_000);
+    }
+
+    fn write_bytes_bounce(
+        &mut self,
+        nsid: u32,
+        sector_size: usize,
+        mut byte_off: u64,
+        mut src: &[u8],
+    ) -> Result<(), &'static str> {
+        let ss = sector_size as u64;
+        let max_bounce_sectors = (BOUNCE_BYTES / sector_size).min(self.max_xfer_bytes / sector_size).max(1);
+        while !src.is_empty() {
+            let lba = byte_off / ss;
+            let in_sec = (byte_off % ss) as usize;
+            let need_sectors = ((in_sec + src.len() + sector_size - 1) / sector_size)
+                .min(max_bounce_sectors)
+                .max(1);
+            let total_span = need_sectors * sector_size;
+            let take = src.len().min(total_span - in_sec);
+            // Read-modify-write whenever the write doesn't cover whole sectors cleanly
+            if in_sec != 0 || take != total_span {
+                self.read_sectors_aligned_phys(nsid, sector_size, lba, need_sectors, self.bounce_phys)?;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    (self.bounce_phys as *mut u8).add(in_sec),
+                    take,
+                );
+            }
+            self.write_sectors_aligned_phys(nsid, sector_size, lba, need_sectors, self.bounce_phys)?;
+            byte_off += take as u64;
+            src = &src[take..];
+        }
+        self.flush_ns(nsid);
+        Ok(())
+    }
+
     fn read_bytes_phys(
         &mut self,
         nsid: u32,
@@ -706,6 +799,89 @@ pub fn read_bytes(disk_idx: usize, byte_offset: u64, dst: &mut [u8]) -> Result<(
     read_bytes_phys(disk_idx, byte_offset, dst.as_mut_ptr() as u64, dst.len())
 }
 
+/// Writes bytes to an NVMe namespace (read-modify-write via bounce buffer + NVM Flush).
+pub fn write_bytes(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), &'static str> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        let disks = &*(&raw const NVME_DISKS);
+        let ctrls = &mut *(&raw mut NVME_CTRLS);
+        let d = disks.get(disk_idx).ok_or("invalid NVMe disk index")?;
+        let total_bytes = d.total_sectors.saturating_mul(d.sector_size as u64);
+        if byte_offset.saturating_add(src.len() as u64) > total_bytes {
+            return Err("NVMe write past end of disk");
+        }
+        let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
+        c.write_bytes_bounce(d.nsid, d.sector_size, byte_offset, src)
+    }
+}
+
+/// Reads up to 4 MiB of raw sectors from an NVMe namespace for Gigabit raw disk imaging.
+pub fn read_raw_sectors(disk_idx: usize, lba: u64, count: usize) -> Result<Vec<u8>, &'static str> {
+    let info = disk_info(disk_idx).ok_or("invalid NVMe disk index")?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let max_secs = (4 * 1024 * 1024) / info.sector_size.max(512);
+    let take_secs = count.min(max_secs);
+    if lba.saturating_add(take_secs as u64) > info.total_sectors {
+        return Err("LBA range exceeds disk size");
+    }
+    let byte_off = lba.saturating_mul(info.sector_size as u64);
+    let byte_len = take_secs * info.sector_size;
+    let mut buf = vec![0u8; byte_len];
+    read_bytes(disk_idx, byte_off, &mut buf)?;
+    Ok(buf)
+}
+
+#[derive(Clone, Debug)]
+pub struct GptPartition {
+    pub disk_idx: usize,
+    pub part_num: usize,
+    pub kind: &'static str,
+    pub start_lba: u64,
+    pub sector_size: usize,
+}
+
+/// Enumerates all GPT partitions across every NVMe namespace.
+pub fn gpt_partitions() -> Vec<GptPartition> {
+    let mut parts = Vec::new();
+    let count = disk_count();
+    for di in 0..count {
+        let Some(info) = disk_info(di) else {
+            continue;
+        };
+        let mut hdr = vec![0u8; info.sector_size];
+        if read_bytes(di, info.sector_size as u64, &mut hdr).is_err() || &hdr[0..8] != b"EFI PART" {
+            continue;
+        }
+        let part_lba = le_u128_lo(&hdr[72..80]);
+        let num_parts = u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]).min(32) as usize;
+        let entry_sz = u32::from_le_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]).clamp(128, 512) as usize;
+        let mut entries = vec![0u8; num_parts * entry_sz];
+        if read_bytes(di, part_lba * info.sector_size as u64, &mut entries).is_err() {
+            continue;
+        }
+        for p in 0..num_parts {
+            let e = &entries[p * entry_sz..(p + 1) * entry_sz];
+            if e[0..16].iter().all(|&x| x == 0) {
+                continue;
+            }
+            let kind = decode_gpt_type_guid(&e[0..16]);
+            let start_lba = le_u128_lo(&e[32..40]);
+            parts.push(GptPartition {
+                disk_idx: di,
+                part_num: p + 1,
+                kind,
+                start_lba,
+                sector_size: info.sector_size,
+            });
+        }
+    }
+    parts
+}
+
 pub fn read_bytes_phys(
     disk_idx: usize,
     byte_offset: u64,
@@ -874,6 +1050,209 @@ pub fn smart_and_gpt_report() -> String {
                 }
             } else {
                 out.push_str("    (no GPT header at LBA 1)\n");
+            }
+        }
+    }
+    out
+}
+
+/// Returns concise prioritized SMART triage alerts for every NVMe controller.
+pub fn smart_alerts() -> Vec<String> {
+    let mut alerts = Vec::new();
+    unsafe {
+        let ctrls = &mut *(&raw mut NVME_CTRLS);
+        for (ci, c) in ctrls.iter_mut().enumerate() {
+            core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 512);
+            let mut cmd = NvmeCmd::ZERO;
+            cmd.cdw0 = 0x02;
+            cmd.nsid = 0xFFFF_FFFF;
+            cmd.prp1 = c.admin_buf_phys;
+            cmd.cdw10 = (127u32 << 16) | 0x02;
+            if c.admin_q.submit_and_wait(cmd, 2_000).is_err() {
+                alerts.push(format!("[WARN] nvme{} '{}': SMART log unavailable", ci, c.model));
+                continue;
+            }
+            let b = core::slice::from_raw_parts(c.admin_buf_phys as *const u8, 512);
+            let crit = b[0];
+            let temp_c = (u16::from_le_bytes([b[1], b[2]]) as i32) - 273;
+            let spare = b[3];
+            let spare_th = b[4];
+            let wear = b[5];
+            let media_err = le_u128_lo(&b[160..176]);
+            let err_logs = le_u128_lo(&b[176..192]);
+            if crit != 0 || media_err > 0 || spare <= spare_th {
+                alerts.push(format!(
+                    "[CRITICAL] nvme{} '{}': crit={:#x} media_err={} err_log={} spare={}% (thr {}%) wear={}% temp={}C",
+                    ci, c.model, crit, media_err, err_logs, spare, spare_th, wear, temp_c
+                ));
+            } else if err_logs > 0 || temp_c >= 70 || wear >= 80 {
+                alerts.push(format!(
+                    "[WARN] nvme{} '{}': err_log={} wear={}% temp={}C spare={}%",
+                    ci, c.model, err_logs, wear, temp_c, spare
+                ));
+            } else {
+                alerts.push(format!(
+                    "[OK] nvme{} '{}': healthy (temp={}C spare={}% wear={}% media_err=0)",
+                    ci, c.model, temp_c, spare, wear
+                ));
+            }
+        }
+    }
+    alerts
+}
+
+/// Reads NVMe Admin Log Page `0x01` (Error Information Log) across one or all controllers,
+/// decoding exact failing LBAs, command IDs, namespaces, and NVMe status codes.
+pub fn error_log_report(ctrl_filter: Option<usize>) -> String {
+    let mut out = String::from("NVMe Error Information Log (Admin Log Page 0x01):\n");
+    unsafe {
+        let ctrls = &mut *(&raw mut NVME_CTRLS);
+        if ctrls.is_empty() {
+            return String::from("no NVMe controllers present");
+        }
+        for (ci, c) in ctrls.iter_mut().enumerate() {
+            if let Some(f) = ctrl_filter
+                && f != ci
+            {
+                continue;
+            }
+            // Read up to 16 entries * 64 bytes = 1024 bytes (256 dwords -> NUMDL = 255)
+            core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 1024);
+            let mut cmd = NvmeCmd::ZERO;
+            cmd.cdw0 = 0x02; // Get Log Page
+            cmd.nsid = 0xFFFF_FFFF;
+            cmd.prp1 = c.admin_buf_phys;
+            cmd.cdw10 = (255u32 << 16) | 0x01; // 256 dwords, LID=0x01
+            out.push_str(&format!("  [nvme{}] '{}':\n", ci, c.model));
+            if c.admin_q.submit_and_wait(cmd, 2_000).is_err() {
+                out.push_str("    error log page 0x01 unavailable\n");
+                continue;
+            }
+            let raw = core::slice::from_raw_parts(c.admin_buf_phys as *const u8, 1024);
+            let mut shown = 0usize;
+            for idx in 0..16usize {
+                let e = &raw[idx * 64..(idx + 1) * 64];
+                let err_cnt = le_u128_lo(&e[0..8]);
+                if err_cnt == 0 {
+                    continue;
+                }
+                let sqid = u16::from_le_bytes([e[8], e[9]]);
+                let cmdid = u16::from_le_bytes([e[10], e[11]]);
+                let status = u16::from_le_bytes([e[12], e[13]]) >> 1; // strip phase bit
+                let sc = status & 0xFF;
+                let sct = (status >> 8) & 0x7;
+                let param_loc = u16::from_le_bytes([e[14], e[15]]);
+                let lba = le_u128_lo(&e[16..24]);
+                let nsid = u32::from_le_bytes([e[24], e[25], e[26], e[27]]);
+                out.push_str(&format!(
+                    "    #{} cnt={} ns={} lba={:#x} ({}) sct={} sc={:#04x} sq={} cid={} loc={:#x}\n",
+                    idx, err_cnt, nsid, lba, lba, sct, sc, sqid, cmdid, param_loc
+                ));
+                shown += 1;
+            }
+            if shown == 0 {
+                out.push_str("    0 logged error entries\n");
+            }
+        }
+    }
+    out
+}
+
+/// Triggers an NVMe Admin `Device Self-Test` command (`0x14`, Short=1 or Extended=2).
+pub fn run_device_self_test(ctrl_idx: usize, extended: bool) -> Result<String, &'static str> {
+    unsafe {
+        let ctrls = &mut *(&raw mut NVME_CTRLS);
+        let c = ctrls.get_mut(ctrl_idx).ok_or("invalid NVMe controller index")?;
+        let mut cmd = NvmeCmd::ZERO;
+        cmd.cdw0 = 0x14; // Device Self-Test
+        cmd.nsid = 0xFFFF_FFFF;
+        cmd.cdw10 = if extended { 2 } else { 1 };
+        c.admin_q.submit_and_wait(cmd, 3_000)?;
+        Ok(format!(
+            "started {} NVMe Device Self-Test on nvme{} '{}' (poll with self_test_log)",
+            if extended { "Extended" } else { "Short" },
+            ctrl_idx,
+            c.model
+        ))
+    }
+}
+
+/// Reads NVMe Admin Log Page `0x06` (Device Self-Test Log) for one or all controllers.
+pub fn self_test_log_report(ctrl_filter: Option<usize>) -> String {
+    let mut out = String::from("NVMe Device Self-Test Log (Admin Log Page 0x06):\n");
+    unsafe {
+        let ctrls = &mut *(&raw mut NVME_CTRLS);
+        if ctrls.is_empty() {
+            return String::from("no NVMe controllers present");
+        }
+        for (ci, c) in ctrls.iter_mut().enumerate() {
+            if let Some(f) = ctrl_filter
+                && f != ci
+            {
+                continue;
+            }
+            // Device Self-Test Log is 564 bytes (141 dwords -> NUMDL = 140)
+            core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 564);
+            let mut cmd = NvmeCmd::ZERO;
+            cmd.cdw0 = 0x02;
+            cmd.nsid = 0xFFFF_FFFF;
+            cmd.prp1 = c.admin_buf_phys;
+            cmd.cdw10 = (140u32 << 16) | 0x06;
+            out.push_str(&format!("  [nvme{}] '{}':\n", ci, c.model));
+            if c.admin_q.submit_and_wait(cmd, 2_000).is_err() {
+                out.push_str("    self-test log page 0x06 unsupported or unavailable\n");
+                continue;
+            }
+            let b = core::slice::from_raw_parts(c.admin_buf_phys as *const u8, 564);
+            let cur_op = b[0] & 0x0F;
+            let cur_pct = b[1] & 0x7F;
+            let op_s = match cur_op {
+                0 => "idle",
+                1 => "short-running",
+                2 => "extended-running",
+                _ => "other",
+            };
+            out.push_str(&format!("    current: {} ({}%)\n", op_s, cur_pct));
+            let mut recs = 0usize;
+            for r in 0..8usize {
+                let off = 4 + r * 28;
+                let st = b[off];
+                let res = st & 0x0F;
+                if res == 0x0F {
+                    continue; // unused slot
+                }
+                let code = (st >> 4) & 0x0F;
+                let seg = b[off + 1];
+                let valid = b[off + 2];
+                let poh = le_u128_lo(&b[off + 4..off + 12]);
+                let flba = le_u128_lo(&b[off + 16..off + 24]);
+                let res_s = match res {
+                    0 => "PASS",
+                    1 => "ABORTED",
+                    2 => "ABORTED-RESET",
+                    3 => "ABORTED-NS-REMOVED",
+                    4 => "FAIL-UNKNOWN-SEG",
+                    5 => "FAIL-KNOWN-SEG",
+                    6 => "FAIL-ABORT-OTHER",
+                    7 => "FAIL-SEGMENT",
+                    _ => "OTHER",
+                };
+                out.push_str(&format!(
+                    "    rec#{}: type={} result={} seg={} poh={}h",
+                    r,
+                    if code == 1 { "short" } else if code == 2 { "extended" } else { "vendor" },
+                    res_s,
+                    seg,
+                    poh
+                ));
+                if (valid & 0x02) != 0 {
+                    out.push_str(&format!(" fail_lba={:#x}", flba));
+                }
+                out.push('\n');
+                recs += 1;
+            }
+            if recs == 0 {
+                out.push_str("    no completed self-test records yet\n");
             }
         }
     }

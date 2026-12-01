@@ -819,6 +819,31 @@ pub fn read_text_file(
     Ok(out)
 }
 
+/// Reads an arbitrary byte range `(offset..offset+max_len)` from a regular ext4 file for HTTP rescue pull.
+/// Returns `(bytes, total_file_size)`.
+pub fn read_file_range(
+    path: &str,
+    offset: u64,
+    max_len: usize,
+) -> Result<(Vec<u8>, u64), &'static str> {
+    let (vol, rel) = resolve_vol_and_path(path)?;
+    let ino = vol.resolve_path(&rel)?;
+    let inode = vol.read_inode(ino)?;
+    if !inode.is_regular() {
+        return Err("not a regular file");
+    }
+    if offset >= inode.size {
+        return Ok((Vec::new(), inode.size));
+    }
+    let cap = max_len.min(4 * 1024 * 1024);
+    let take = ((inode.size - offset) as usize).min(cap);
+    let mut buf = vec![0u8; take];
+    let mut noop = |_, _| {};
+    let got = vol.read_inode_range_phys(&inode, offset, take, buf.as_mut_ptr() as u64, &mut noop)?;
+    buf.truncate(got);
+    Ok((buf, inode.size))
+}
+
 pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<String>, &'static str> {
     let (vol, rel) = resolve_vol_and_path(dir)?;
     let start_ino = vol.resolve_path(&rel)?;

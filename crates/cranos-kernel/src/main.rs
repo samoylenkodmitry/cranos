@@ -28,15 +28,19 @@ mod nvgpu_qwen4_b_kernels;
 mod nvgpu_qwen4_cache;
 mod nvgpu_qwen4_v2_kernels;
 mod nvme;
+mod openai;
 mod pal;
 mod power;
 mod ps2;
 mod ring0;
 mod sandbox;
+mod search_index;
 mod serial;
 mod smp;
+mod tls;
 mod tools;
 mod ui;
+mod web;
 mod xhci;
 
 use alloc::rc::Rc;
@@ -438,7 +442,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n======================================================");
-    kprintln!("  CranOS v0.14 — Bare-Metal Rescue, Ring-3 W^X Sandbox & AI");
+    kprintln!("  CranOS v0.15 — Bare-Metal Rescue, Ring-3 W^X Sandbox & AI");
     kprintln!("======================================================");
 
     gdt::init();
@@ -740,7 +744,25 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let mut last_net_check_ns = cpu::now_nanos();
     let mut watchdog_activity_ns = cpu::now_nanos();
     let mut last_ram_rev = cranscript::ram_files_rev();
-    let mut active_api_conn: Option<usize> = None;
+    struct ActiveApiStream {
+        conn_idx: usize,
+        req_id: String,
+        req_seq: u64,
+        created: u64,
+        model: String,
+        stream: bool,
+        include_usage: bool,
+        external_tools: bool,
+        stop: Vec<String>,
+        prompt_tokens: usize,
+        cached_tokens: usize,
+        raw_text: String,
+        emitted_bytes: usize,
+        tool_calls: Vec<openai::EmittedToolCall>,
+        sent_tc_count: usize,
+    }
+    let mut api_req_seq = 0u64;
+    let mut active_api: Option<ActiveApiStream> = None;
 
     loop {
         ps2::poll();
@@ -970,31 +992,149 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                     net::finish_http_response(conn_idx, "200 OK", "application/json", b"{\"ok\":true,\"unloaded\":true}\n");
                 }
+                net::PendingHttpAction::WebSearch {
+                    conn_idx,
+                    query,
+                    limit,
+                    engine,
+                } => {
+                    let (status, body) = match web::web_search(&query, limit, engine.as_deref()) {
+                        Ok((results, note)) => ("200 OK", web::format_results_json(&query, &note, &results)),
+                        Err(e) => (
+                            "502 Bad Gateway",
+                            format!("{{\"ok\":false,\"error\":\"{}\"}}\n", openai::json_escape_strict(&e)),
+                        ),
+                    };
+                    net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
+                }
+                net::PendingHttpAction::WebFetch {
+                    conn_idx,
+                    url,
+                    max_chars,
+                } => {
+                    let (status, body) = match web::web_fetch_markdown(&url, max_chars) {
+                        Ok((code, final_url, md)) => (
+                            "200 OK",
+                            format!(
+                                "{{\"ok\":true,\"status\":{},\"url\":\"{}\",\"content\":\"{}\"}}\n",
+                                code,
+                                openai::json_escape_strict(&final_url),
+                                openai::json_escape_strict(&md),
+                            ),
+                        ),
+                        Err(e) => (
+                            "502 Bad Gateway",
+                            format!("{{\"ok\":false,\"error\":\"{}\"}}\n", openai::json_escape_strict(&e)),
+                        ),
+                    };
+                    net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
+                }
+                net::PendingHttpAction::SearchIndex {
+                    conn_idx,
+                    path,
+                    max_files,
+                    max_mb,
+                } => {
+                    let (status, body) = match search_index::build_index(&path, max_files, max_mb) {
+                        Ok(st) => ("200 OK", search_index::format_stats_json(&st)),
+                        Err(e) => (
+                            "400 Bad Request",
+                            format!("{{\"ok\":false,\"error\":\"{}\"}}\n", openai::json_escape_strict(&e)),
+                        ),
+                    };
+                    net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
+                }
             }
         }
 
         // Dispatch incoming bare-metal OpenAI HTTP API request when LLM is idle
-        if active_api_conn.is_none()
+        if active_api.is_none()
             && session.as_ref().is_some_and(|s| !s.is_busy())
-            && let Some((conn_idx, api_prompt, req_max_tok, req_tools, req_greedy, req_clear)) =
-                net::take_pending_api_prompt()
+            && let Some((conn_idx, req)) = net::take_pending_api_prompt()
         {
-            if req_clear {
-                if let Some(sess) = session.as_mut() {
-                    sess.clear_context();
+            if let Some(sess) = session.as_mut() {
+                let (default_think, default_max) = {
+                    let s = shared.borrow();
+                    (s.thinking, s.max_gen_tokens)
+                };
+                let max_tok = req.max_tokens.unwrap_or(default_max).clamp(1, 4096);
+                let (prompt_tokens, cached_tokens) =
+                    sess.start_openai_chat(&req, default_think, max_tok);
+                let preview = req
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| !m.content.is_empty())
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                {
+                    let mut s = shared.borrow_mut();
+                    if req.clear {
+                        s.messages.clear();
+                    }
+                    s.show_model_chooser = false;
+                    s.show_triage = false;
+                    s.messages.push(ChatMessage {
+                        is_user: true,
+                        text: preview,
+                        meta: String::new(),
+                    });
+                    s.messages.push(ChatMessage {
+                        is_user: false,
+                        text: String::new(),
+                        meta: String::from("prefilling..."),
+                    });
+                    s.phase = sess.phase();
+                    s.perf = sess.metrics;
+                    s.request_scroll_to_bottom(true);
+                    s.notify();
                 }
-                let mut s = shared.borrow_mut();
-                s.messages.clear();
-                s.notify();
+                api_req_seq = api_req_seq.wrapping_add(1);
+                let req_id = format!("chatcmpl-cranos-{}", api_req_seq);
+                let rtc = power::rtc_utc();
+                let created = openai::rtc_to_unix_secs(
+                    rtc.year,
+                    rtc.month,
+                    rtc.day,
+                    rtc.hour,
+                    rtc.minute,
+                    rtc.second,
+                );
+                let model = String::from(sess.model_name());
+                let external_tools = matches!(req.tool_mode, openai::ToolMode::External { .. });
+                let stream_ok = if req.stream {
+                    if net::begin_api_sse(conn_idx) {
+                        let role_ev = openai::format_sse_role_chunk(&req_id, created, &model);
+                        net::push_api_sse_chunk(conn_idx, role_ev.as_bytes());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                if stream_ok {
+                    active_api = Some(ActiveApiStream {
+                        conn_idx,
+                        req_id,
+                        req_seq: api_req_seq,
+                        created,
+                        model,
+                        stream: req.stream,
+                        include_usage: req.include_usage,
+                        external_tools,
+                        stop: req.stop,
+                        prompt_tokens,
+                        cached_tokens,
+                        raw_text: String::new(),
+                        emitted_bytes: 0,
+                        tool_calls: Vec::new(),
+                        sent_tc_count: 0,
+                    });
+                } else {
+                    sess.stop();
+                }
             }
-            let max_tok = req_max_tok
-                .unwrap_or_else(|| shared.borrow().max_gen_tokens)
-                .clamp(1, 512);
-            let prev_tools = shared.borrow().tools_enabled;
-            shared.borrow_mut().tools_enabled = req_tools;
-            start_prompt(&shared, &mut session, api_prompt, req_tools, req_greedy, max_tok);
-            shared.borrow_mut().tools_enabled = prev_tools;
-            active_api_conn = Some(conn_idx);
         }
 
         // Refresh UI network summary and enforce optional unattended ESP watchdog
@@ -1480,7 +1620,81 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {
-            let step = sess.step();
+            if let Some(ref api) = active_api
+                && !net::is_api_conn_alive(api.conn_idx)
+            {
+                sess.stop();
+                active_api = None;
+            }
+        }
+        if let Some(sess) = session.as_mut()
+            && sess.is_busy()
+        {
+            let mut step = sess.step();
+            if let Some(ref mut api) = active_api {
+                for tc in sess.drain_emitted_tool_calls() {
+                    if api.stream {
+                        let ev = openai::format_sse_tool_call_chunk(
+                            &api.req_id,
+                            api.created,
+                            &api.model,
+                            api.sent_tc_count,
+                            &tc,
+                        );
+                        net::push_api_sse_chunk(api.conn_idx, ev.as_bytes());
+                        api.sent_tc_count += 1;
+                    }
+                    api.tool_calls.push(tc);
+                }
+                if let Some(ref piece) = step.piece {
+                    api.raw_text.push_str(piece);
+                }
+                if !api.stop.is_empty() {
+                    let mut earliest: Option<usize> = None;
+                    for seq in &api.stop {
+                        if let Some(p) = api.raw_text.find(seq.as_str()) {
+                            earliest = Some(earliest.map_or(p, |cur| cur.min(p)));
+                        }
+                    }
+                    if let Some(cut) = earliest {
+                        api.raw_text.truncate(cut);
+                        sess.stop_for_sequence();
+                        step.finished = true;
+                    }
+                }
+                if api.stream && !step.finished {
+                    let max_hold = api
+                        .stop
+                        .iter()
+                        .map(|s| s.len().saturating_sub(1))
+                        .max()
+                        .unwrap_or(0)
+                        .max(if api.external_tools { 12 } else { 0 });
+                    let hold_inline = if api.external_tools {
+                        api.raw_text[api.emitted_bytes..]
+                            .find("<tool_call>")
+                            .map(|rel| api.emitted_bytes + rel)
+                    } else {
+                        None
+                    };
+                    let mut safe_end = hold_inline
+                        .unwrap_or_else(|| api.raw_text.len().saturating_sub(max_hold));
+                    while safe_end > api.emitted_bytes && !api.raw_text.is_char_boundary(safe_end) {
+                        safe_end -= 1;
+                    }
+                    if safe_end > api.emitted_bytes {
+                        let delta = &api.raw_text[api.emitted_bytes..safe_end];
+                        let ev = openai::format_sse_content_chunk(
+                            &api.req_id,
+                            api.created,
+                            &api.model,
+                            delta,
+                        );
+                        net::push_api_sse_chunk(api.conn_idx, ev.as_bytes());
+                        api.emitted_bytes = safe_end;
+                    }
+                }
+            }
             let now = cpu::now_nanos();
             let mut s = shared.borrow_mut();
             s.phase = sess.phase();
@@ -1543,8 +1757,92 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         sess.metrics.last_gb_per_sec_x10 % 10,
                         sess.metrics.last_ttft_ms
                     );
-                    if let Some(conn_idx) = active_api_conn.take() {
-                        net::finish_api_response(conn_idx, &last.text);
+                    if let Some(mut api) = active_api.take() {
+                        for tc in sess.drain_emitted_tool_calls() {
+                            api.tool_calls.push(tc);
+                        }
+                        let usage = openai::UsageStats {
+                            prompt_tokens: api.prompt_tokens,
+                            cached_tokens: api.cached_tokens,
+                            completion_tokens: sess.metrics.tokens_generated,
+                        };
+                        if api.stream {
+                            let tail = &api.raw_text[api.emitted_bytes..];
+                            let (vis_tail, extra_calls) = if api.external_tools {
+                                openai::extract_inline_tool_calls(
+                                    tail,
+                                    api.req_seq,
+                                    api.tool_calls.len(),
+                                )
+                            } else {
+                                (String::from(tail), Vec::new())
+                            };
+                            if !vis_tail.is_empty() {
+                                let ev = openai::format_sse_content_chunk(
+                                    &api.req_id,
+                                    api.created,
+                                    &api.model,
+                                    &vis_tail,
+                                );
+                                net::push_api_sse_chunk(api.conn_idx, ev.as_bytes());
+                            }
+                            api.tool_calls.extend(extra_calls);
+                            while api.sent_tc_count < api.tool_calls.len() {
+                                let ev = openai::format_sse_tool_call_chunk(
+                                    &api.req_id,
+                                    api.created,
+                                    &api.model,
+                                    api.sent_tc_count,
+                                    &api.tool_calls[api.sent_tc_count],
+                                );
+                                net::push_api_sse_chunk(api.conn_idx, ev.as_bytes());
+                                api.sent_tc_count += 1;
+                            }
+                            let fr = if !api.tool_calls.is_empty() {
+                                "tool_calls"
+                            } else if sess.ended_by_length() {
+                                "length"
+                            } else {
+                                "stop"
+                            };
+                            let done_ev = openai::format_sse_done(
+                                &api.req_id,
+                                api.created,
+                                &api.model,
+                                fr,
+                                api.include_usage.then_some(usage),
+                            );
+                            net::push_api_sse_chunk(api.conn_idx, done_ev.as_bytes());
+                            net::finish_api_sse(api.conn_idx);
+                        } else {
+                            let (vis, extra_calls) = if api.external_tools {
+                                openai::extract_inline_tool_calls(
+                                    &api.raw_text,
+                                    api.req_seq,
+                                    api.tool_calls.len(),
+                                )
+                            } else {
+                                (api.raw_text.clone(), Vec::new())
+                            };
+                            api.tool_calls.extend(extra_calls);
+                            let fr = if !api.tool_calls.is_empty() {
+                                "tool_calls"
+                            } else if sess.ended_by_length() {
+                                "length"
+                            } else {
+                                "stop"
+                            };
+                            let body = openai::format_completion_json(
+                                &api.req_id,
+                                api.created,
+                                &api.model,
+                                vis.trim_end(),
+                                &api.tool_calls,
+                                fr,
+                                usage,
+                            );
+                            net::finish_api_json(api.conn_idx, &body);
+                        }
                     }
                 }
                 s.request_scroll_to_bottom(false);

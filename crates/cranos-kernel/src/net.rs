@@ -888,6 +888,7 @@ enum ApiConnState {
     SynRecvd,
     Established,
     WaitingLlm,
+    Streaming,
     FinWait,
 }
 
@@ -996,6 +997,23 @@ pub enum PendingHttpAction {
     UnloadModel {
         conn_idx: usize,
     },
+    WebSearch {
+        conn_idx: usize,
+        query: String,
+        limit: usize,
+        engine: Option<String>,
+    },
+    WebFetch {
+        conn_idx: usize,
+        url: String,
+        max_chars: usize,
+    },
+    SearchIndex {
+        conn_idx: usize,
+        path: String,
+        max_files: usize,
+        max_mb: usize,
+    },
 }
 
 struct NetStack {
@@ -1013,7 +1031,7 @@ struct NetStack {
     ip_id: u16,
     ephemeral_port: u16,
     api_conns: [ApiConn; MAX_TCP_CONNS],
-    pending_api_prompt: Option<(usize, String, Option<usize>, bool, bool, bool)>,
+    pending_api_prompt: Option<(usize, crate::openai::OpenAiChatRequest)>,
     pending_http_actions: Vec<PendingHttpAction>,
     active_model_name: String,
     api_requests_served: u64,
@@ -1473,7 +1491,10 @@ impl NetStack {
             }
         }
 
-        if self.api_conns[conn_idx].state != ApiConnState::Established {
+        if !matches!(
+            self.api_conns[conn_idx].state,
+            ApiConnState::Established | ApiConnState::Streaming
+        ) {
             return;
         }
 
@@ -1597,7 +1618,7 @@ impl NetStack {
             let esp_info = crate::fat32::summary_line();
             let ntfs_info = crate::ntfs::summary_line();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.14\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.15\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -2104,7 +2125,7 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
-            body.push_str("CranOS v0.14 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
+            body.push_str("CranOS v0.15 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
             body.push_str(&format!("NIC: {} ({})\n", self.nic.name, format_mac(self.nic.mac)));
             body.push_str(&format!(
                 "IP: {}  Mask: {}  GW: {}  DNS: {}  VNC: :{}\n",
@@ -2130,6 +2151,106 @@ impl NetStack {
             body.push('\n');
             body.push_str(&crate::ring0::gpu_report());
             self.send_api_http_response(conn_idx, "200 OK", "text/plain", &body);
+        } else if method == "GET" && path_base == "/search/web" {
+            let q = query_param(path, "q").unwrap_or_default();
+            if q.trim().is_empty() {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"missing ?q=\"}\n",
+                );
+                return;
+            }
+            let limit = query_param(path, "n")
+                .or_else(|| query_param(path, "limit"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(5);
+            let engine = query_param(path, "engine");
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::WebSearch {
+                conn_idx,
+                query: q,
+                limit,
+                engine,
+            });
+        } else if method == "GET" && path_base == "/search/fetch" {
+            let url = query_param(path, "url").unwrap_or_default();
+            if url.trim().is_empty() {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"missing ?url=\"}\n",
+                );
+                return;
+            }
+            let max_chars = query_param(path, "max")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(8000);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::WebFetch {
+                conn_idx,
+                url,
+                max_chars,
+            });
+        } else if (method == "GET" || method == "POST") && path_base == "/search/config" {
+            if let Some(u) = query_param(path, "searxng")
+                .or_else(|| crate::tools::extract_json_str(body_part, "searxng"))
+            {
+                crate::web::set_searxng_url(&u);
+            }
+            let cur = crate::web::searxng_url().unwrap_or_default();
+            let body = format!(
+                "{{\"ok\":true,\"searxng\":\"{}\"}}\n",
+                crate::openai::json_escape_strict(&cur)
+            );
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/search/index" {
+            let p = query_param(path, "path")
+                .or_else(|| crate::tools::extract_json_str(body_part, "path"))
+                .unwrap_or_else(|| String::from("/"));
+            let max_files = query_param(path, "max_files")
+                .and_then(|s| s.parse::<usize>().ok())
+                .or_else(|| crate::tools::extract_json_u64(body_part, "max_files").map(|v| v as usize))
+                .unwrap_or(8000);
+            let max_mb = query_param(path, "max_mb")
+                .and_then(|s| s.parse::<usize>().ok())
+                .or_else(|| crate::tools::extract_json_u64(body_part, "max_mb").map(|v| v as usize))
+                .unwrap_or(128);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::SearchIndex {
+                conn_idx,
+                path: p,
+                max_files,
+                max_mb,
+            });
+        } else if method == "GET" && path_base == "/search/files" {
+            let q = query_param(path, "q").unwrap_or_default();
+            let mode = query_param(path, "mode").unwrap_or_else(|| String::from("bm25"));
+            let limit = query_param(path, "limit")
+                .or_else(|| query_param(path, "n"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(10);
+            match crate::search_index::query(&q, &mode, limit) {
+                Ok((hits, us)) => {
+                    let body = crate::search_index::format_hits_json(&q, &mode, us, &hits);
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(e) => {
+                    let body = format!(
+                        "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                        crate::openai::json_escape_strict(&e)
+                    );
+                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/search/status" {
+            let body = match crate::search_index::stats() {
+                Some(s) => crate::search_index::format_stats_json(&s),
+                None => String::from("{\"ok\":true,\"docs\":0,\"indexed\":false}\n"),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/v1/models" {
             let m = if self.active_model_name.is_empty() {
                 "none"
@@ -2151,62 +2272,25 @@ impl NetStack {
                 );
                 return;
             }
-            // Extract last `"content":"..."` from OpenAI messages payload
-            let mut prompt = String::new();
-            if let Some(pos) = body_part.rfind("\"content\"") {
-                let tail = &body_part[pos + 9..];
-                if let Some(q1) = tail.find('"') {
-                    let s = &tail[q1 + 1..];
-                    let mut esc = false;
-                    for ch in s.chars() {
-                        if esc {
-                            prompt.push(match ch {
-                                'n' => '\n',
-                                't' => '\t',
-                                o => o,
-                            });
-                            esc = false;
-                        } else if ch == '\\' {
-                            esc = true;
-                        } else if ch == '"' {
-                            break;
-                        } else {
-                            prompt.push(ch);
-                        }
-                    }
+            match crate::openai::parse_chat_request(body_part) {
+                Ok(req) => {
+                    self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+                    self.pending_api_prompt = Some((conn_idx, req));
+                }
+                Err(e) => {
+                    let body = format!(
+                        "{{\"error\":{{\"message\":\"{}\",\"type\":\"invalid_request_error\"}}}}\n",
+                        json_escape(e)
+                    );
+                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
                 }
             }
-            if prompt.trim().is_empty() {
-                self.send_api_http_response(
-                    conn_idx,
-                    "400 Bad Request",
-                    "application/json",
-                    "{\"error\":\"missing messages[].content\"}\n",
-                );
-                return;
-            }
-            let max_tokens = body_part.find("\"max_tokens\"").and_then(|pos| {
-                let tail = &body_part[pos + 12..];
-                let colon = tail.find(':')?;
-                let digits: String = tail[colon + 1..]
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                digits.parse::<usize>().ok().filter(|&n| n > 0)
-            });
-            let use_tools = crate::tools::extract_json_bool(body_part, "tools").unwrap_or(false);
-            let greedy = crate::tools::extract_json_bool(body_part, "greedy")
-                .unwrap_or_else(|| body_part.contains("\"temperature\":0"));
-            let clear = crate::tools::extract_json_bool(body_part, "clear").unwrap_or(false);
-            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_api_prompt = Some((conn_idx, prompt, max_tokens, use_tools, greedy, clear));
         } else {
             self.send_api_http_response(
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/bench\",\"POST /gpu/unload\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/unload\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }
@@ -2435,8 +2519,10 @@ impl NetStack {
                 let our_seq = self.api_conns[idx].our_una;
                 self.send_tcp(src_mac, src_ip, dst_port, src_port, our_seq, fin_peer_seq, TCP_ACK, &[]);
                 self.api_conns[idx].reset();
-            } else if self.api_conns[idx].state != ApiConnState::WaitingLlm
-                && self.api_conns[idx].tx_acked >= self.api_conns[idx].tx_buf.len()
+            } else if !matches!(
+                self.api_conns[idx].state,
+                ApiConnState::WaitingLlm | ApiConnState::Streaming
+            ) && self.api_conns[idx].tx_acked >= self.api_conns[idx].tx_buf.len()
             {
                 let our_seq = self.api_conns[idx].our_una;
                 self.send_tcp(src_mac, src_ip, dst_port, src_port, our_seq, fin_peer_seq, TCP_ACK | TCP_FIN, &[]);
@@ -2960,12 +3046,12 @@ pub fn poll() {
                     ConnKind::Http => idle > 20_000_000_000,
                     ConnKind::Vnc => idle > 600_000_000_000,
                 },
-                ApiConnState::WaitingLlm => false,
+                ApiConnState::WaitingLlm | ApiConnState::Streaming => false,
                 ApiConnState::Free => false,
             };
             if expired {
                 st.api_conns[i].reset();
-            } else if state == ApiConnState::Established {
+            } else if matches!(state, ApiConnState::Established | ApiConnState::Streaming) {
                 st.pump_tx(i);
             }
         }
@@ -3024,7 +3110,7 @@ pub fn finish_http_response_extra(
     }
 }
 
-pub fn take_pending_api_prompt() -> Option<(usize, String, Option<usize>, bool, bool, bool)> {
+pub fn take_pending_api_prompt() -> Option<(usize, crate::openai::OpenAiChatRequest)> {
     if !is_ready() {
         return None;
     }
@@ -3035,7 +3121,94 @@ pub fn take_pending_api_prompt() -> Option<(usize, String, Option<usize>, bool, 
     }
 }
 
-pub fn finish_api_response(conn_idx: usize, reply_text: &str) {
+pub fn is_api_conn_alive(conn_idx: usize) -> bool {
+    if !is_ready() {
+        return false;
+    }
+    unsafe {
+        let Some(st) = (*(&raw const NET_STATE)).as_ref() else {
+            return false;
+        };
+        conn_idx < st.api_conns.len()
+            && matches!(
+                st.api_conns[conn_idx].state,
+                ApiConnState::WaitingLlm | ApiConnState::Streaming
+            )
+    }
+}
+
+pub fn begin_api_sse(conn_idx: usize) -> bool {
+    if !is_ready() {
+        return false;
+    }
+    unsafe {
+        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+            return false;
+        };
+        if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::WaitingLlm {
+            return false;
+        }
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
+        let c = &mut st.api_conns[conn_idx];
+        c.state = ApiConnState::Streaming;
+        c.tx_buf.clear();
+        c.tx_acked = 0;
+        c.tx_sent = 0;
+        c.tx_buf.extend_from_slice(hdr.as_bytes());
+        c.close_after_tx = false;
+        c.rx_buf.clear();
+        st.api_requests_served += 1;
+        st.pump_tx(conn_idx);
+        true
+    }
+}
+
+pub fn push_api_sse_chunk(conn_idx: usize, data: &[u8]) -> bool {
+    if data.is_empty() || !is_ready() {
+        return is_api_conn_alive(conn_idx);
+    }
+    unsafe {
+        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+            return false;
+        };
+        if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::Streaming {
+            return false;
+        }
+        let c = &mut st.api_conns[conn_idx];
+        if c.tx_acked >= 4096 && c.tx_acked == c.tx_buf.len() {
+            c.tx_buf.clear();
+            c.tx_acked = 0;
+            c.tx_sent = 0;
+        }
+        let prefix = format!("{:x}\r\n", data.len());
+        c.tx_buf.reserve(prefix.len() + data.len() + 2);
+        c.tx_buf.extend_from_slice(prefix.as_bytes());
+        c.tx_buf.extend_from_slice(data);
+        c.tx_buf.extend_from_slice(b"\r\n");
+        st.pump_tx(conn_idx);
+        true
+    }
+}
+
+pub fn finish_api_sse(conn_idx: usize) {
+    if !is_ready() {
+        return;
+    }
+    unsafe {
+        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+            return;
+        };
+        if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::Streaming {
+            return;
+        }
+        let c = &mut st.api_conns[conn_idx];
+        c.tx_buf.extend_from_slice(b"0\r\n\r\n");
+        c.close_after_tx = true;
+        st.pump_tx(conn_idx);
+    }
+}
+
+pub fn finish_api_json(conn_idx: usize, body: &str) {
     if !is_ready() {
         return;
     }
@@ -3046,22 +3219,7 @@ pub fn finish_api_response(conn_idx: usize, reply_text: &str) {
         if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::WaitingLlm {
             return;
         }
-        let mut escaped = String::with_capacity(reply_text.len());
-        for ch in reply_text.chars() {
-            match ch {
-                '"' => escaped.push_str("\\\""),
-                '\\' => escaped.push_str("\\\\"),
-                '\n' => escaped.push_str("\\n"),
-                '\r' => {}
-                '\t' => escaped.push_str("\\t"),
-                c => escaped.push(c),
-            }
-        }
-        let body = format!(
-            "{{\"id\":\"cranos-1\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}]}}\n",
-            st.active_model_name, escaped
-        );
-        st.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        st.send_api_http_response(conn_idx, "200 OK", "application/json", body);
     }
 }
 
@@ -3277,7 +3435,7 @@ pub fn ping(target: &str, count: usize) -> Result<String, &'static str> {
                 }
                 core::hint::spin_loop();
             }
-            fb::pump_live_mid_inference();
+            fb::pump_live_without_net();
         }
 
         if rtts_us.is_empty() {
@@ -3337,7 +3495,7 @@ pub fn arp_scan_lan() -> Result<String, &'static str> {
                     }
                     core::hint::spin_loop();
                 }
-                fb::pump_live_mid_inference();
+                fb::pump_live_without_net();
             }
         }
         let tail_dl = cpu::now_nanos() + 250_000_000;
@@ -3431,7 +3589,7 @@ pub fn tcp_port_scan(target: &str, ports: &[u16]) -> Result<String, &'static str
                 2 => closed += 1,
                 _ => filtered += 1,
             }
-            fb::pump_live_mid_inference();
+            fb::pump_live_without_net();
         }
         Ok(format!(
             "TCP SYN scan {} ({}): open={:?} | closed={} filtered={}",
@@ -3500,7 +3658,7 @@ pub fn sniff_wire(duration_ms: u64) -> Result<String, &'static str> {
                 }
                 st.handle_background_frame(f);
             }
-            fb::pump_live_mid_inference();
+            fb::pump_live_without_net();
             core::hint::spin_loop();
         }
         st.nic.set_promisc(false);
@@ -3623,7 +3781,7 @@ pub fn http_get(url_or_host: &str) -> Result<String, &'static str> {
                 }
                 st.handle_background_frame(f);
             }
-            fb::pump_live_mid_inference();
+            fb::pump_live_without_net();
             core::hint::spin_loop();
         }
         let text = String::from_utf8_lossy(&resp).into_owned();
@@ -3632,6 +3790,405 @@ pub fn http_get(url_or_host: &str) -> Result<String, &'static str> {
         } else {
             Ok(text)
         }
+    }
+}
+
+/// Blocking bare-metal outbound TCP stream with ACK/retransmit and out-of-order reassembly.
+pub struct NetTcpStream {
+    dst_ip: [u8; 4],
+    dst_mac: [u8; 6],
+    sport: u16,
+    dport: u16,
+    our_seq: u32,
+    peer_seq: u32,
+    peer_mss: usize,
+    rx_buf: Vec<u8>,
+    rx_pos: usize,
+    ooo: Vec<(u32, Vec<u8>)>,
+    fin_seq: Option<u32>,
+    peer_closed: bool,
+    closed: bool,
+}
+
+impl NetTcpStream {
+    pub fn connect(dst_ip: [u8; 4], dport: u16, timeout_ms: u64) -> Result<Self, String> {
+        if !is_ready() {
+            return Err(String::from("no Ethernet NIC ready"));
+        }
+        unsafe {
+            let st = (*(&raw mut NET_STATE))
+                .as_mut()
+                .ok_or_else(|| String::from("NIC missing"))?;
+            if st.ip == [0; 4] {
+                return Err(String::from("no local IPv4 configured"));
+            }
+            let dst_mac = st
+                .resolve_mac(dst_ip, 1200)
+                .ok_or_else(|| format!("ARP resolve failed for {}", format_ip(dst_ip)))?;
+            let sport = st.ephemeral_port;
+            st.ephemeral_port = st.ephemeral_port.wrapping_add(1).max(49152);
+            let isn = 0x3900_0000u32.wrapping_add((cpu::now_nanos() as u32) & 0x00FF_FFFF);
+            let syn_opts = [2u8, 4, 0x05, 0xB4]; // MSS = 1460
+            st.send_tcp_opts(dst_mac, dst_ip, sport, dport, isn, 0, TCP_SYN, &syn_opts, &[]);
+
+            let t0 = cpu::now_nanos();
+            let dl = t0 + timeout_ms.clamp(500, 15_000) * 1_000_000;
+            let mut next_retry = t0 + 600_000_000;
+            let mut buf = [0u8; BUF_SIZE];
+            while cpu::now_nanos() < dl {
+                let now = cpu::now_nanos();
+                if now >= next_retry {
+                    st.send_tcp_opts(dst_mac, dst_ip, sport, dport, isn, 0, TCP_SYN, &syn_opts, &[]);
+                    next_retry = now + 800_000_000;
+                }
+                if let Some(n) = st.nic.recv_frame(&mut buf) {
+                    let f = &buf[..n];
+                    if f.len() >= 54 && u16::from_be_bytes([f[12], f[13]]) == ETH_TYPE_IPV4 {
+                        let ip = &f[14..];
+                        let ihl = ((ip[0] & 0x0F) as usize) * 4;
+                        let tlen = (u16::from_be_bytes([ip[2], ip[3]]) as usize).min(ip.len());
+                        if ip[9] == IP_PROTO_TCP && ip[12..16] == dst_ip && tlen >= ihl + 20 {
+                            let tcp = &ip[ihl..tlen];
+                            if u16::from_be_bytes([tcp[0], tcp[1]]) == dport
+                                && u16::from_be_bytes([tcp[2], tcp[3]]) == sport
+                            {
+                                let fl = tcp[13];
+                                if (fl & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) {
+                                    let pseq =
+                                        u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]])
+                                            .wrapping_add(1);
+                                    let our_seq = isn.wrapping_add(1);
+                                    let mut peer_mss = TCP_MSS;
+                                    let doff = ((tcp[12] >> 4) as usize) * 4;
+                                    if doff > 20 && doff <= tcp.len() {
+                                        let opts = &tcp[20..doff];
+                                        let mut o = 0usize;
+                                        while o < opts.len() {
+                                            match opts[o] {
+                                                0 => break,
+                                                1 => o += 1,
+                                                k if o + 1 < opts.len() => {
+                                                    let ol = opts[o + 1] as usize;
+                                                    if ol < 2 || o + ol > opts.len() {
+                                                        break;
+                                                    }
+                                                    if k == 2 && ol == 4 {
+                                                        let m = u16::from_be_bytes([
+                                                            opts[o + 2],
+                                                            opts[o + 3],
+                                                        ])
+                                                            as usize;
+                                                        peer_mss = m.clamp(536, TCP_MSS);
+                                                    }
+                                                    o += ol;
+                                                }
+                                                _ => break,
+                                            }
+                                        }
+                                    }
+                                    st.send_tcp(
+                                        dst_mac, dst_ip, sport, dport, our_seq, pseq, TCP_ACK, &[],
+                                    );
+                                    return Ok(Self {
+                                        dst_ip,
+                                        dst_mac,
+                                        sport,
+                                        dport,
+                                        our_seq,
+                                        peer_seq: pseq,
+                                        peer_mss,
+                                        rx_buf: Vec::new(),
+                                        rx_pos: 0,
+                                        ooo: Vec::new(),
+                                        fin_seq: None,
+                                        peer_closed: false,
+                                        closed: false,
+                                    });
+                                } else if (fl & TCP_RST) != 0 {
+                                    return Err(format!(
+                                        "TCP connection refused by {}:{}",
+                                        format_ip(dst_ip),
+                                        dport
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    st.handle_background_frame(f);
+                }
+                core::hint::spin_loop();
+            }
+            Err(format!("TCP connect timeout to {}:{}", format_ip(dst_ip), dport))
+        }
+    }
+
+    fn ingest_tcp(&mut self, st: &mut NetStack, tcp: &[u8]) -> Option<u32> {
+        let fl = tcp[13];
+        if (fl & TCP_RST) != 0 {
+            self.peer_closed = true;
+            return None;
+        }
+        let ack = if (fl & TCP_ACK) != 0 {
+            Some(u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]))
+        } else {
+            None
+        };
+        let doff = ((tcp[12] >> 4) as usize) * 4;
+        if doff < 20 || doff > tcp.len() {
+            return ack;
+        }
+        let data = &tcp[doff..];
+        let rseq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+        if (fl & TCP_FIN) != 0 {
+            self.fin_seq = Some(rseq.wrapping_add(data.len() as u32));
+        }
+
+        let mut need_ack = false;
+        if !data.is_empty() {
+            let diff = rseq.wrapping_sub(self.peer_seq) as i32;
+            if diff == 0 {
+                self.rx_buf.extend_from_slice(data);
+                self.peer_seq = self.peer_seq.wrapping_add(data.len() as u32);
+                self.drain_ooo();
+                need_ack = true;
+            } else if diff < 0 {
+                let overlap = (-diff) as usize;
+                if overlap < data.len() {
+                    let tail = &data[overlap..];
+                    self.rx_buf.extend_from_slice(tail);
+                    self.peer_seq = self.peer_seq.wrapping_add(tail.len() as u32);
+                    self.drain_ooo();
+                }
+                need_ack = true;
+            } else if (diff as usize) < 131_072 && self.ooo.len() < 32 {
+                if !self.ooo.iter().any(|(s, _)| *s == rseq) {
+                    self.ooo.push((rseq, data.to_vec()));
+                }
+                need_ack = true;
+            }
+        }
+        if let Some(fseq) = self.fin_seq
+            && self.peer_seq == fseq
+            && !self.peer_closed
+        {
+            self.peer_seq = self.peer_seq.wrapping_add(1);
+            self.peer_closed = true;
+            need_ack = true;
+        }
+        if need_ack {
+            st.send_tcp(
+                self.dst_mac,
+                self.dst_ip,
+                self.sport,
+                self.dport,
+                self.our_seq,
+                self.peer_seq,
+                TCP_ACK,
+                &[],
+            );
+        }
+        ack
+    }
+
+    fn drain_ooo(&mut self) {
+        loop {
+            let mut progressed = false;
+            let mut i = 0usize;
+            while i < self.ooo.len() {
+                let diff = self.ooo[i].0.wrapping_sub(self.peer_seq) as i32;
+                if diff <= 0 {
+                    let (_, seg) = self.ooo.swap_remove(i);
+                    let overlap = (-diff) as usize;
+                    if overlap < seg.len() {
+                        let tail = &seg[overlap..];
+                        self.rx_buf.extend_from_slice(tail);
+                        self.peer_seq = self.peer_seq.wrapping_add(tail.len() as u32);
+                        progressed = true;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    pub fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+        if self.closed || self.peer_closed {
+            return Err(String::from("TCP stream closed"));
+        }
+        unsafe {
+            let st = (*(&raw mut NET_STATE))
+                .as_mut()
+                .ok_or_else(|| String::from("NIC missing"))?;
+            let mut off = 0usize;
+            let mut buf = [0u8; BUF_SIZE];
+            while off < data.len() {
+                let take = (data.len() - off).min(self.peer_mss);
+                let chunk = &data[off..off + take];
+                let seg_seq = self.our_seq;
+                let seg_end = seg_seq.wrapping_add(take as u32);
+                let flags = if off + take >= data.len() {
+                    TCP_ACK | TCP_PSH
+                } else {
+                    TCP_ACK
+                };
+                self.our_seq = seg_end;
+                let mut acked = false;
+                for _attempt in 0..8 {
+                    st.send_tcp(
+                        self.dst_mac,
+                        self.dst_ip,
+                        self.sport,
+                        self.dport,
+                        seg_seq,
+                        self.peer_seq,
+                        flags,
+                        chunk,
+                    );
+                    let rto = cpu::now_nanos() + 350_000_000;
+                    while cpu::now_nanos() < rto {
+                        if let Some(n) = st.nic.recv_frame(&mut buf) {
+                            let f = &buf[..n];
+                            if f.len() >= 54 && u16::from_be_bytes([f[12], f[13]]) == ETH_TYPE_IPV4
+                            {
+                                let ip = &f[14..];
+                                let ihl = ((ip[0] & 0x0F) as usize) * 4;
+                                let tlen =
+                                    (u16::from_be_bytes([ip[2], ip[3]]) as usize).min(ip.len());
+                                if ip[9] == IP_PROTO_TCP
+                                    && ip[12..16] == self.dst_ip
+                                    && tlen >= ihl + 20
+                                {
+                                    let tcp = &ip[ihl..tlen];
+                                    if u16::from_be_bytes([tcp[0], tcp[1]]) == self.dport
+                                        && u16::from_be_bytes([tcp[2], tcp[3]]) == self.sport
+                                    {
+                                        if let Some(ack) = self.ingest_tcp(st, tcp)
+                                            && ack.wrapping_sub(seg_end) < 0x8000_0000
+                                        {
+                                            acked = true;
+                                            break;
+                                        }
+                                        if self.peer_closed {
+                                            return Err(String::from("TCP peer reset during write"));
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            st.handle_background_frame(f);
+                        }
+                        core::hint::spin_loop();
+                    }
+                    if acked {
+                        break;
+                    }
+                }
+                if !acked {
+                    return Err(String::from("TCP write ACK timed out"));
+                }
+                off += take;
+            }
+            Ok(())
+        }
+    }
+
+    pub fn read(&mut self, out: &mut [u8], timeout_ms: u64) -> Result<usize, String> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.rx_pos < self.rx_buf.len() {
+            let take = (self.rx_buf.len() - self.rx_pos).min(out.len());
+            out[..take].copy_from_slice(&self.rx_buf[self.rx_pos..self.rx_pos + take]);
+            self.rx_pos += take;
+            if self.rx_pos == self.rx_buf.len() {
+                self.rx_buf.clear();
+                self.rx_pos = 0;
+            }
+            return Ok(take);
+        }
+        if self.peer_closed || self.closed {
+            return Ok(0);
+        }
+        unsafe {
+            let st = (*(&raw mut NET_STATE))
+                .as_mut()
+                .ok_or_else(|| String::from("NIC missing"))?;
+            let dl = cpu::now_nanos() + timeout_ms.clamp(200, 15_000) * 1_000_000;
+            let mut buf = [0u8; BUF_SIZE];
+            while cpu::now_nanos() < dl {
+                if let Some(n) = st.nic.recv_frame(&mut buf) {
+                    let f = &buf[..n];
+                    if f.len() >= 54 && u16::from_be_bytes([f[12], f[13]]) == ETH_TYPE_IPV4 {
+                        let ip = &f[14..];
+                        let ihl = ((ip[0] & 0x0F) as usize) * 4;
+                        let tlen = (u16::from_be_bytes([ip[2], ip[3]]) as usize).min(ip.len());
+                        if ip[9] == IP_PROTO_TCP
+                            && ip[12..16] == self.dst_ip
+                            && tlen >= ihl + 20
+                        {
+                            let tcp = &ip[ihl..tlen];
+                            if u16::from_be_bytes([tcp[0], tcp[1]]) == self.dport
+                                && u16::from_be_bytes([tcp[2], tcp[3]]) == self.sport
+                            {
+                                self.ingest_tcp(st, tcp);
+                                if self.rx_pos < self.rx_buf.len() {
+                                    let take = (self.rx_buf.len() - self.rx_pos).min(out.len());
+                                    out[..take].copy_from_slice(
+                                        &self.rx_buf[self.rx_pos..self.rx_pos + take],
+                                    );
+                                    self.rx_pos += take;
+                                    if self.rx_pos == self.rx_buf.len() {
+                                        self.rx_buf.clear();
+                                        self.rx_pos = 0;
+                                    }
+                                    return Ok(take);
+                                }
+                                if self.peer_closed {
+                                    return Ok(0);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    st.handle_background_frame(f);
+                }
+                fb::pump_live_without_net();
+                core::hint::spin_loop();
+            }
+            Err(String::from("TCP read timed out"))
+        }
+    }
+
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        unsafe {
+            if let Some(st) = (*(&raw mut NET_STATE)).as_mut() {
+                st.send_tcp(
+                    self.dst_mac,
+                    self.dst_ip,
+                    self.sport,
+                    self.dport,
+                    self.our_seq,
+                    self.peer_seq,
+                    TCP_ACK | TCP_FIN,
+                    &[],
+                );
+                self.our_seq = self.our_seq.wrapping_add(1);
+            }
+        }
+    }
+}
+
+impl Drop for NetTcpStream {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -3750,7 +4307,7 @@ pub fn detect_dhcp_servers(duration_ms: u64) -> Result<String, &'static str> {
                     st.handle_background_frame(f);
                 }
             }
-            fb::pump_live_mid_inference();
+            fb::pump_live_without_net();
             core::hint::spin_loop();
         }
         st.nic.set_promisc(false);
@@ -3820,7 +4377,7 @@ pub fn capture_pcap(duration_ms: u64) -> Result<(Vec<u8>, usize), &'static str> 
                 }
                 st.handle_background_frame(f);
             }
-            fb::pump_live_mid_inference();
+            fb::pump_live_without_net();
             core::hint::spin_loop();
         }
         st.nic.set_promisc(false);

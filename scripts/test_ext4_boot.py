@@ -391,21 +391,22 @@ def main() -> None:
         print(f"[http-verify] /health -> {http_health.strip()}", flush=True)
         print(f"[http-verify] /screen.bmp?scale=2 -> {len(http_bmp)} bytes in {t_bmp_ms}ms", flush=True)
         print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
-        assert '"os":"CranOS v0.14"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health, f"unexpected /health response: {http_health}"
+        assert '"os":"CranOS v0.15"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health, f"unexpected /health response: {http_health}"
         assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys and "Ring-3 W^X" in http_sys, f"unexpected /sys response: {http_sys}"
-        assert "CranOS v0.14 KVM" in http_kvm, "unexpected /kvm HTML response"
+        assert "CranOS v0.15 KVM" in http_kvm, "unexpected /kvm HTML response"
         assert "[MODEL_LOADED]" in http_logs and "[net] Ready Intel e1000" in http_logs, "unexpected /logs response"
         assert http_bmp[:2] == b"BM" and len(http_bmp) == 54 + 960 * 540 * 3 and any(http_bmp[54:4096]), f"unexpected /screen.bmp len={len(http_bmp)}"
         assert '"ok":true' in http_inp, f"unexpected /input response: {http_inp}"
-        assert '"object":"chat.completion"' in http_chat and '"choices"' in http_chat, f"unexpected /v1/chat/completions response: {http_chat}"
+        chat_obj = json.loads(http_chat)
+        assert chat_obj["object"] == "chat.completion" and chat_obj["choices"] and chat_obj["usage"]["prompt_tokens"] > 0, f"unexpected /v1/chat/completions response: {http_chat}"
 
-        # CranOS v0.14 Rescue, Forensics, Ring-3 W^X Sandbox, NTFS, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
+        # CranOS v0.15 Rescue, Forensics, Ring-3 W^X Sandbox, NTFS, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
         http_triage = urllib.request.urlopen("http://127.0.0.1:18080/triage", timeout=8).read().decode("utf-8", errors="replace")
-        assert "CranOS v0.14 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
+        assert "CranOS v0.15 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
         assert "Error Information Log" in http_triage and "PCIe Link Health" in http_triage and "SMBIOS" in http_triage, "missing forensics sections in /triage"
 
         http_bundle = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/bundle.json", timeout=8).read().decode("utf-8"))
-        assert http_bundle["os"] == "CranOS v0.14" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
+        assert http_bundle["os"] == "CranOS v0.15" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
 
         http_boot = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/boot/entries", timeout=4).read().decode("utf-8"))
         assert "boot_current" in http_boot and isinstance(http_boot["entries"], list), f"unexpected /boot/entries: {http_boot}"
@@ -504,6 +505,60 @@ def main() -> None:
         assert ntfs_nonres == expected_big[100:164], f"bad non-resident NTFS read: {ntfs_nonres!r}"
         st_nt, body_nt = post_json("/tool", {"name": "read_file", "path": "/ntfs0/boot.ini"})
         assert st_nt == 200 and "[boot loader]" in body_nt, f"NTFS read_file tool failed: {st_nt} {body_nt}"
+
+        # CranOS v0.15: verify RAM trigram + BM25 NVMe index, search config, OpenAI SSE streaming, KV prefix cache hit, and external tools schema
+        st_idx, body_idx = post_json("/search/index", {"path": "/ntfs0/", "max_files": 200, "max_mb": 16})
+        idx_obj = json.loads(body_idx)
+        assert st_idx == 200 and idx_obj["ok"] is True and idx_obj["docs"] >= 2, f"POST /search/index failed: {st_idx} {body_idx}"
+        idx_st = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/search/status", timeout=4).read().decode("utf-8"))
+        assert idx_st["docs"] == idx_obj["docs"], f"/search/status mismatch: {idx_st}"
+        sf_bm = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/search/files?q=boot%20loader&mode=bm25&limit=5", timeout=4).read().decode("utf-8"))
+        assert sf_bm["ok"] is True and any("boot.ini" in h["path"] for h in sf_bm["hits"]), f"/search/files bm25 failed: {sf_bm}"
+        sf_sub = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/search/files?q=NONRES-RESCUE&mode=substr&limit=5", timeout=4).read().decode("utf-8"))
+        assert sf_sub["ok"] is True and any("big.txt" in h["path"] for h in sf_sub["hits"]), f"/search/files substr failed: {sf_sub}"
+        st_sit, body_sit = post_json("/tool", {"name": "search_index", "query": "NONRES-RESCUE", "mode": "substr"})
+        assert st_sit == 200 and "big.txt" in body_sit, f"search_index tool failed: {body_sit}"
+        st_cfg, body_cfg = post_json("/search/config", {"searxng": "http://127.0.0.1:8888"})
+        assert st_cfg == 200 and "127.0.0.1:8888" in body_cfg, f"/search/config failed: {body_cfg}"
+        post_json("/search/config", {"searxng": ""})
+
+        turn1_reply = chat_obj["choices"][0]["message"]["content"]
+        sse_payload = json.dumps({
+            "messages": [
+                {"role": "user", "content": "Reply with one word: READY"},
+                {"role": "assistant", "content": turn1_reply},
+                {"role": "user", "content": "Say OK"},
+            ],
+            "max_tokens": 8,
+            "temperature": 0,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }).encode("utf-8")
+        sse_req = urllib.request.Request(
+            "http://127.0.0.1:18080/v1/chat/completions",
+            data=sse_payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(sse_req, timeout=20) as sr:
+            assert "text/event-stream" in (sr.headers.get("Content-Type") or ""), f"bad SSE CT: {sr.headers}"
+            sse_raw = sr.read().decode("utf-8", errors="replace")
+        sse_lines = [ln[6:] for ln in sse_raw.splitlines() if ln.startswith("data: ")]
+        assert sse_lines and sse_lines[-1] == "[DONE]", f"SSE missing [DONE]: {sse_raw[:300]}"
+        sse_objs = [json.loads(x) for x in sse_lines[:-1]]
+        assert sse_objs[0]["object"] == "chat.completion.chunk" and sse_objs[0]["choices"][0]["delta"]["role"] == "assistant", f"bad first SSE chunk: {sse_objs[0]}"
+        usage_chunks = [o["usage"] for o in sse_objs if o.get("usage")]
+        assert usage_chunks and usage_chunks[-1]["prompt_tokens_details"]["cached_tokens"] > 0, f"expected KV prefix hit in SSE usage: {usage_chunks}"
+
+        st_tl, body_tl = post_json("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Reply OK without calling tools."}],
+            "tools": [{"type": "function", "function": {"name": "ping_host", "description": "Ping an IP", "parameters": {"type": "object", "properties": {"host": {"type": "string"}}}}}],
+            "max_tokens": 8,
+            "temperature": 0,
+            "clear": True,
+        }, timeout=30)
+        assert st_tl == 200 and json.loads(body_tl)["object"] == "chat.completion", f"tools request failed: {st_tl} {body_tl}"
+        print(f"[v0.15-verify] SSE chunks={len(sse_objs)} cached={usage_chunks[-1]['prompt_tokens_details']['cached_tokens']}/{usage_chunks[-1]['prompt_tokens']} idx_docs={idx_obj['docs']} bm25_us={sf_bm['query_us']} substr_us={sf_sub['query_us']}", flush=True)
 
         # Verify native on-screen Hardware Triage Dashboard toggle via F9
         st_f9, _ = post_json("/input", {"type": "key", "code": "F9"})

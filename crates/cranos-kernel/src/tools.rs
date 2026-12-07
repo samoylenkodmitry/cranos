@@ -38,6 +38,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Inspect PCIe GPUs (BAR0/1/3, live NVIDIA PMC/THERM/VRAM/Falcon status, and SSD firmware blobs).","name":"gpu_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Search filenames or full-text grep UTF-8 configs/logs under an ext4 directory (e.g. /etc, /var/log, /boot).","name":"grep_files","parameters":{"properties":{"mode":{"type":"string"},"path":{"type":"string"},"pattern":{"type":"string"}},"required":["path","pattern"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Audit CPU MCA crash banks, PCIe link/AER health, SMBIOS DIMM inventory, ACPI checksums, and optional multi-core DDR torture (memtest_mb=8..4096).","name":"hw_diag","parameters":{"properties":{"memtest_mb":{"type":"integer"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Build or refresh the RAM-resident trigram and Okapi BM25 search index over an ext4 or Windows NTFS directory (e.g. /home, /etc, /ntfs0/Users).","name":"index_files","parameters":{"properties":{"max_files":{"type":"integer"},"max_mb":{"type":"integer"},"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"List directory entries on mounted ext4 SSDs, Windows NTFS partitions (/ntfs, /ntfs0/...), or /ram workspace.","name":"list_files","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Raw bare-metal Ethernet tool (RTL8168/e1000). action: info, dhcp, dhcp_audit, ping(target), arp_scan, port_scan(target,ports), sniff(ms), pcap(ms), wol(target), http_get(target).","name":"net_diag","parameters":{"properties":{"action":{"type":"string"},"ms":{"type":"integer"},"ports":{"type":"string"},"target":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"NVMe forensics across all SSDs. action: smart (default), error_log (Admin Page 0x01 failing LBAs), self_test_short, self_test_ext, self_test_log (Admin Page 0x06); optional ctrl index.","name":"nvme_smart","parameters":{"properties":{"action":{"type":"string"},"ctrl":{"type":"integer"}},"type":"object"},"type":"function"}"#,
@@ -46,8 +47,11 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Read UTF-8 text lines from ext4 SSD, Windows NTFS (/ntfs0/...), or /ram file.","name":"read_file","parameters":{"properties":{"max_lines":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Register a CranScript program as a new callable tool in this OS session.","name":"register_tool","parameters":{"properties":{"description":{"type":"string"},"name":{"type":"string"},"script":{"type":"string"}},"required":["name","script"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Run CranScript (let/fn/if/while/for/+=, PI, push/zeros). Canvas: fb_begin,fb_present,clear,rect,grad_v,line,circle,fill_circle,tri,fill_tri,raycast,text,rgb. Audio: audio_beep/sfx/chord/drum/play. Net/HW: net_ip,net_ping,net_arp_scan,net_sniff,net_http_get,nvme_smart,acpi_audit,temp_cpu/gpu,gpu_bar0,mmio_read32,pci_read32,rdmsr,exec_x86.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Query the RAM-resident NVMe search index built by index_files. mode: bm25 (default ranked words) or substr (trigram exact substring).","name":"search_index","parameters":{"properties":{"limit":{"type":"integer"},"mode":{"type":"string"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, ESP, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run a full non-destructive bare-metal triage sweep (NVMe SMART + Error Logs, CPU MCA, PCIe links/AER, SMBIOS DIMMs, ACPI, GPU, Network, UEFI Boot Entries).","name":"triage","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Fetch an http:// or https:// URL over bare-metal TLS 1.3 (Mozilla root CA verified) and extract clean Markdown text.","name":"web_fetch","parameters":{"properties":{"max_chars":{"type":"integer"},"url":{"type":"string"}},"required":["url"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Search the live web over bare-metal TLS 1.3. engine: auto (default), ddg, wikipedia, github, or searxng.","name":"web_search","parameters":{"properties":{"engine":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
 ];
 
@@ -834,6 +838,95 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 ),
             }
         }
+        "web_search" => {
+            let query = extract_json_str(json_payload, "query")
+                .or_else(|| extract_json_str(json_payload, "q"))
+                .unwrap_or_default();
+            let limit = extract_json_u64(json_payload, "limit").unwrap_or(5) as usize;
+            let engine = extract_json_str(json_payload, "engine");
+            match crate::web::web_search(&query, limit, engine.as_deref()) {
+                Ok((results, note)) => {
+                    let txt = crate::web::format_results_text(&query, &note, &results);
+                    ToolOutcome::plain(
+                        resolved,
+                        format!("[tool web_search('{}') -> {} hits ({})]", query, results.len(), note),
+                        txt,
+                    )
+                }
+                Err(e) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool web_search('{}') -> error: {}]", query, e),
+                    format!("error: {}", e),
+                ),
+            }
+        }
+        "web_fetch" => {
+            let url = extract_json_str(json_payload, "url").unwrap_or_default();
+            let max_chars = extract_json_u64(json_payload, "max_chars").unwrap_or(6000) as usize;
+            match crate::web::web_fetch_markdown(&url, max_chars) {
+                Ok((status, final_url, body)) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool web_fetch({}) -> HTTP {} ({} chars)]", final_url, status, body.len()),
+                    format!("HTTP {} ({})\n\n{}", status, final_url, body),
+                ),
+                Err(e) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool web_fetch({}) -> error: {}]", url, e),
+                    format!("error: {}", e),
+                ),
+            }
+        }
+        "index_files" => {
+            let path = extract_json_str(json_payload, "path").unwrap_or_else(|| String::from("/"));
+            let max_files = extract_json_u64(json_payload, "max_files").unwrap_or(8000) as usize;
+            let max_mb = extract_json_u64(json_payload, "max_mb").unwrap_or(128) as usize;
+            match crate::search_index::build_index(&path, max_files, max_mb) {
+                Ok(st) => {
+                    let summary = format!(
+                        "indexed {} files ({} KiB, {} trigrams, {} terms, {} skipped) under {} in {}ms",
+                        st.docs,
+                        st.bytes / 1024,
+                        st.trigrams,
+                        st.terms,
+                        st.skipped,
+                        st.root,
+                        st.elapsed_ms,
+                    );
+                    ToolOutcome::plain(
+                        resolved,
+                        format!("[tool index_files({}) -> {} docs in {}ms]", st.root, st.docs, st.elapsed_ms),
+                        summary,
+                    )
+                }
+                Err(e) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool index_files -> error: {}]", e),
+                    format!("error: {}", e),
+                ),
+            }
+        }
+        "search_index" => {
+            let query = extract_json_str(json_payload, "query")
+                .or_else(|| extract_json_str(json_payload, "q"))
+                .unwrap_or_default();
+            let mode = extract_json_str(json_payload, "mode").unwrap_or_else(|| String::from("bm25"));
+            let limit = extract_json_u64(json_payload, "limit").unwrap_or(10) as usize;
+            match crate::search_index::query(&query, &mode, limit) {
+                Ok((hits, us)) => {
+                    let txt = crate::search_index::format_hits_text(&query, &mode, us, &hits);
+                    ToolOutcome::plain(
+                        resolved,
+                        format!("[tool search_index('{}', {}) -> {} hits in {}us]", query, mode, hits.len(), us),
+                        txt,
+                    )
+                }
+                Err(e) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool search_index -> error: {}]", e),
+                    format!("error: {}", e),
+                ),
+            }
+        }
         "audio_play" => {
             let wave_s = extract_json_str(json_payload, "wave").unwrap_or_else(|| String::from("sine"));
             let wave = hda::WaveKind::parse(&wave_s);
@@ -902,7 +995,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             };
             let uptime_s = cpu::now_nanos() / 1_000_000_000;
             let result = format!(
-                "os=CranOS v0.14 Ring-0+Ring-3 Rescue+Forensics+Net+KVM Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4/{}ntfs; esp={}; ntfs={}; usb_hid={}; hda={}; net={}; sandbox={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
+                "os=CranOS v0.15 Ring-0+Ring-3 Rescue+Forensics+Net+KVM Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4/{}ntfs; esp={}; ntfs={}; usb_hid={}; hda={}; net={}; sandbox={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
                 smp::physical_cores(),
                 smp::online_cores(),
                 ctx.prefill_cores,

@@ -29,4 +29,4 @@ pub use qwen4exp::{
     Qwen4PleWeights, Qwen4QsaWeights,
 };
 pub use routecrack::{RC2_MAX_DRAFT, RouteCrackEngine, RouteCrackStats};
-pub use tokenizer::{Tokenizer, Utf8StreamDecoder};
+pub use tokenizer::{ChatMessage, ChatRole, ChatToolCall, Tokenizer, Utf8StreamDecoder};

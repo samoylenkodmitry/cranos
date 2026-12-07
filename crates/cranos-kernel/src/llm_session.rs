@@ -56,6 +56,7 @@ enum InklingStreamMode {
     Thinking,
     ToolJson,
     XmlTool,
+    QwenTool,
 }
 
 /// Parses a MiniCPM5 / ZeroApp-2B XML function call body:
@@ -177,6 +178,12 @@ pub struct LlmSession {
     tool_name: String,
     tool_json_buf: String,
     pending_tool_call: Option<(String, String)>,
+    external_tools: bool,
+    emitted_tool_calls: Vec<crate::openai::EmittedToolCall>,
+    emitted_tc_count: usize,
+    tool_call_seq: u64,
+    hit_length: bool,
+    hit_stop_seq: bool,
     tool_hops: u8,
     gpu_active: bool,
     gpu_greedy_tok: Option<u32>,
@@ -365,6 +372,12 @@ impl LlmSession {
             tool_name: String::new(),
             tool_json_buf: String::new(),
             pending_tool_call: None,
+            external_tools: false,
+            emitted_tool_calls: Vec::new(),
+            emitted_tc_count: 0,
+            tool_call_seq: 1,
+            hit_length: false,
+            hit_stop_seq: false,
             tool_hops: 0,
             gpu_active,
             gpu_greedy_tok: None,
@@ -481,10 +494,242 @@ impl LlmSession {
         self.tool_name.clear();
         self.tool_json_buf.clear();
         self.pending_tool_call = None;
+        self.external_tools = false;
+        self.emitted_tool_calls.clear();
+        self.emitted_tc_count = 0;
+        self.hit_length = false;
+        self.hit_stop_seq = false;
         self.metrics.kv_pos = 0;
         self.df2_win_drafted = 0;
         self.df2_win_accepted = 0;
         self.df2_cooldown = 0;
+    }
+
+    /// Drains any newly parsed external OpenAI tool calls (for SSE streaming or final JSON).
+    pub fn drain_emitted_tool_calls(&mut self) -> Vec<crate::openai::EmittedToolCall> {
+        core::mem::take(&mut self.emitted_tool_calls)
+    }
+
+    /// Returns whether the completed turn reached `max_gen_tokens` without a stop token.
+    pub fn ended_by_length(&self) -> bool {
+        self.hit_length && !self.hit_stop_seq
+    }
+
+    /// Marks the active generation stopped due to a client-provided stop sequence.
+    pub fn stop_for_sequence(&mut self) {
+        self.hit_stop_seq = true;
+        self.hit_length = false;
+        if self.phase != SessionPhase::Idle {
+            self.finish_generation();
+        }
+    }
+
+    /// Starts an OpenAI `/v1/chat/completions` turn with exact token-ID KV prefix reuse.
+    /// Returns `(total_prompt_tokens, cached_prefix_tokens)`.
+    pub fn start_openai_chat(
+        &mut self,
+        req: &crate::openai::OpenAiChatRequest,
+        default_thinking: bool,
+        max_tokens: usize,
+    ) -> (usize, usize) {
+        self.decoder.clear();
+        self.generated_tokens.clear();
+        self.header_buf.clear();
+        self.tool_name.clear();
+        self.tool_json_buf.clear();
+        self.pending_tool_call = None;
+        self.emitted_tool_calls.clear();
+        self.emitted_tc_count = 0;
+        self.hit_length = false;
+        self.hit_stop_seq = false;
+        self.tool_hops = 0;
+        self.tool_call_seq = self.tool_call_seq.wrapping_add(1);
+
+        let is_greedy = req
+            .greedy
+            .unwrap_or_else(|| req.temperature.is_some_and(|t| t <= 0.0));
+        self.sampler = if is_greedy {
+            Sampler::greedy()
+        } else {
+            let mut s = Sampler::chat(req.seed.unwrap_or_else(cpu::now_nanos));
+            if let Some(t) = req.temperature {
+                s.temperature = t.clamp(0.0, 2.0);
+            }
+            if let Some(p) = req.top_p {
+                s.top_p = p.clamp(0.01, 1.0);
+            }
+            s
+        };
+
+        let enable_thinking = req.enable_thinking.unwrap_or(default_thinking);
+        let (use_builtin, external, tools_owned) = match &req.tool_mode {
+            crate::openai::ToolMode::None => (false, false, None),
+            crate::openai::ToolMode::Builtin => {
+                if self.supports_tools() {
+                    (true, false, Some(tools::build_tools_declare_json()))
+                } else {
+                    (false, false, None)
+                }
+            }
+            crate::openai::ToolMode::External {
+                tools_json,
+                forced_name: _,
+            } => (false, true, Some(tools_json.clone())),
+        };
+        self.external_tools = external;
+
+        let mut msgs = req.messages.clone();
+        if let crate::openai::ToolMode::External {
+            forced_name: Some(fname),
+            ..
+        } = &req.tool_mode
+        {
+            msgs.insert(
+                0,
+                cranos_llm::ChatMessage {
+                    role: cranos_llm::ChatRole::System,
+                    content: alloc::format!("You must call the function `{}`.", fname),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+            );
+        }
+
+        let max_ctx = self.model.config.max_seq_len;
+        let full_tokens = self.model.tokenizer.encode_openai_messages(
+            &msgs,
+            tools_owned.as_deref(),
+            enable_thinking,
+            req.reasoning_effort.as_deref(),
+        );
+        let total_prompt_tokens = full_tokens.len();
+
+        if req.clear {
+            self.state.reset();
+            if self.gpu_active {
+                crate::nvgpu_llm::reset_state();
+            }
+            self.kv_tokens.clear();
+            if let Some(rc) = &mut self.routecrack {
+                rc.clear();
+            }
+        }
+
+        // Exact token-ID longest common prefix (always leave >= 1 token to produce next logits).
+        let max_lcp = self
+            .kv_tokens
+            .len()
+            .min(full_tokens.len().saturating_sub(1));
+        let mut lcp = 0usize;
+        while lcp < max_lcp && self.kv_tokens[lcp] == full_tokens[lcp] {
+            lcp += 1;
+        }
+
+        let cur_loopcd = self.state.loopcd_mode();
+        let can_exact_extend = !self.kv_tokens.is_empty()
+            && self.kv_tokens.len() == self.state.pos()
+            && self.active_loopcd == cur_loopcd
+            && lcp == self.kv_tokens.len()
+            && full_tokens.len() < max_ctx;
+        let can_pure_attn_rewind = !self.gpu_active
+            && !self.is_looped()
+            && self.model.qwen4exp().is_none()
+            && lcp > 0
+            && lcp < self.kv_tokens.len()
+            && self.kv_tokens.len() == self.state.pos()
+            && full_tokens.len() < max_ctx;
+
+        let (cached_tokens, tokens) = if can_exact_extend {
+            let delta = full_tokens[lcp..].to_vec();
+            kprintln!(
+                "[llm] OpenAI KV prefix hit: reused {}/{} tokens, prefilling {} new tokens",
+                lcp,
+                total_prompt_tokens,
+                delta.len()
+            );
+            (lcp, delta)
+        } else if can_pure_attn_rewind {
+            self.state.set_pos(lcp);
+            self.kv_tokens.truncate(lcp);
+            let delta = full_tokens[lcp..].to_vec();
+            kprintln!(
+                "[llm] OpenAI KV rewind hit: reused {}/{} tokens, prefilling {} new tokens",
+                lcp,
+                total_prompt_tokens,
+                delta.len()
+            );
+            (lcp, delta)
+        } else {
+            self.state.reset();
+            if self.gpu_active {
+                crate::nvgpu_llm::reset_state();
+            }
+            self.kv_tokens.clear();
+            if let Some(rc) = &mut self.routecrack {
+                rc.clear();
+            }
+            let keep = full_tokens.len().min(max_ctx.saturating_sub(1));
+            let slice = if full_tokens.len() > keep {
+                full_tokens[full_tokens.len() - keep..].to_vec()
+            } else {
+                full_tokens
+            };
+            (0, slice)
+        };
+
+        self.active_thinking = enable_thinking;
+        self.active_loopcd = cur_loopcd;
+        self.active_tools = use_builtin;
+        self.active_tools_rev = crate::cranscript::custom_tools_rev();
+
+        if let Some(rc) = &mut self.routecrack {
+            rc.observe_tokens(&tokens);
+        }
+
+        let effort_off = req.reasoning_effort.as_deref() == Some("off")
+            || (req.reasoning_effort.is_none() && !enable_thinking);
+        self.stream_mode = if self.model.tokenizer.inkling2_user_id.is_some()
+            && (enable_thinking || use_builtin || external)
+        {
+            InklingStreamMode::Header
+        } else if self.model.tokenizer.is_qwen4 && !effort_off {
+            InklingStreamMode::Thinking
+        } else {
+            InklingStreamMode::Text
+        };
+
+        let avail_gen = max_ctx.saturating_sub(self.state.pos() + tokens.len()).max(1);
+        self.metrics.prompt_tokens = tokens.len();
+        self.metrics.kv_pos = self.state.pos();
+        self.metrics.tokens_generated = 0;
+        self.metrics.spec_drafted = 0;
+        self.metrics.spec_accepted = 0;
+        self.metrics.spec_accept_pct = 0;
+        self.df2_win_drafted = 0;
+        self.df2_win_accepted = 0;
+        self.df2_cooldown = 0;
+        self.prefill_kv_base = self.state.pos();
+        self.prefill_is_tool = false;
+        self.pending_prompt = tokens;
+        self.prompt_cursor = 0;
+        self.max_gen_tokens = max_tokens.min(avail_gen);
+        self.t_start_ns = cpu::now_nanos();
+        self.t_decode_start_ns = 0;
+        if self.gpu_active && crate::nvgpu_qwen4::is_active() {
+            crate::nvgpu_qwen4::reset_prof();
+        }
+        self.phase = if self.pending_prompt.is_empty() {
+            SessionPhase::Idle
+        } else {
+            SessionPhase::Prefilling {
+                done: 0,
+                total: self.pending_prompt.len(),
+                kv_base: self.prefill_kv_base,
+                is_tool: false,
+            }
+        };
+        (total_prompt_tokens, cached_tokens)
     }
 
     /// Starts or incrementally extends a chat turn.
@@ -504,6 +749,11 @@ impl LlmSession {
         self.tool_name.clear();
         self.tool_json_buf.clear();
         self.pending_tool_call = None;
+        self.external_tools = false;
+        self.emitted_tool_calls.clear();
+        self.emitted_tc_count = 0;
+        self.hit_length = false;
+        self.hit_stop_seq = false;
         self.tool_hops = 0;
 
         self.sampler = if greedy {
@@ -556,7 +806,7 @@ impl LlmSession {
                 rc.clear();
             }
             let system = if use_tools {
-                "You are CranOS, a first-of-its-class bare-metal Ring-0 Rust AI operating system with zero Linux layer. You have direct hardware tools (`sys_info`, `triage`, `hw_diag`, `nvme_smart`, `net_diag`, `gpu_info`, `pci_list`, `list_files`, `read_file`, `write_file` in `/ram`, `run_script` in CranScript, `exec_sandbox` hardware-isolated Ring-3 W^X x86_64 assembler/executor with fault capture and auto-preemption usable without unlocking, `exec_x86` Ring-0 JIT when F8 unlocked, `register_tool`, and `os_tune`). Be direct, technical, and concise."
+                "You are CranOS, a bare-metal Ring-0 Rust AI operating system with zero Linux layer. You have direct hardware and search tools (`sys_info`, `triage`, `hw_diag`, `nvme_smart`, `net_diag`, `web_search`, `web_fetch`, `index_files`, `search_index`, `gpu_info`, `pci_list`, `list_files`, `read_file`, `write_file` in `/ram`, `run_script` in CranScript, `exec_sandbox` Ring-3 W^X x86_64 sandbox, `exec_x86` Ring-0 JIT when F8 unlocked, `register_tool`, and `os_tune`). Be direct, technical, and concise."
             } else {
                 "You are CranOS, a bare-metal Rust AI operating system running directly on x86_64 hardware with Cranpose UI and zero Linux overhead. Be clear, technical, and concise."
             };
@@ -691,7 +941,49 @@ impl LlmSession {
             }
         }
 
-        if tz.supports_xml_tools() {
+        if (self.active_tools || self.external_tools) && tz.tool_call_open_id.is_some() {
+            if tz.tool_call_open_id == Some(tok) {
+                self.decoder.clear();
+                self.tool_json_buf.clear();
+                self.stream_mode = InklingStreamMode::QwenTool;
+                return false;
+            }
+            if tz.tool_call_close_id == Some(tok) && self.stream_mode == InklingStreamMode::QwenTool
+            {
+                self.decoder.clear();
+                let raw = core::mem::take(&mut self.tool_json_buf);
+                self.stream_mode = InklingStreamMode::Text;
+                if let Some((name, json)) = crate::openai::parse_single_tool_call_body(&raw) {
+                    if self.external_tools {
+                        let idx = self.emitted_tc_count;
+                        self.emitted_tc_count += 1;
+                        self.emitted_tool_calls.push(crate::openai::EmittedToolCall {
+                            id: alloc::format!("call_{}_{}", self.tool_call_seq, idx),
+                            name,
+                            arguments_json: json,
+                        });
+                        return false;
+                    }
+                    self.pending_tool_call = Some((name, json));
+                    return true;
+                }
+                return false;
+            }
+            if self.stream_mode == InklingStreamMode::QwenTool {
+                let bytes = tz.decode_token_bytes(tok);
+                if bytes.is_empty() {
+                    if !tz.is_stop_token(tok) {
+                        self.tool_json_buf.push_str(tz.token_str_raw(tok));
+                    }
+                } else {
+                    let decoded = self.decoder.push_bytes(&bytes);
+                    self.tool_json_buf.push_str(&decoded);
+                }
+                return false;
+            }
+        }
+
+        if tz.supports_xml_tools() && !self.external_tools {
             if tz.xml_func_open_id == Some(tok) {
                 self.decoder.clear();
                 self.tool_json_buf.clear();
@@ -734,7 +1026,9 @@ impl LlmSession {
         if !decoded.is_empty() {
             match self.stream_mode {
                 InklingStreamMode::Header => self.header_buf.push_str(&decoded),
-                InklingStreamMode::ToolJson | InklingStreamMode::XmlTool => {
+                InklingStreamMode::ToolJson
+                | InklingStreamMode::XmlTool
+                | InklingStreamMode::QwenTool => {
                     self.tool_json_buf.push_str(&decoded);
                 }
                 InklingStreamMode::Thinking => {
@@ -975,6 +1269,7 @@ impl LlmSession {
                     {
                         return res;
                     }
+                    self.hit_length = !self.model.tokenizer.is_stop_token(tok);
                     self.finish_generation();
                     let mut r = StepResult::empty();
                     r.finished = true;
@@ -989,6 +1284,7 @@ impl LlmSession {
                 let tool_ready = self.consume_generated_token(tok, &mut piece);
 
                 if self.generated_tokens.len() >= self.max_gen_tokens {
+                    self.hit_length = true;
                     self.finish_generation();
                     let mut r = StepResult::empty();
                     r.piece = if piece.is_empty() { None } else { Some(piece) };
@@ -1228,6 +1524,8 @@ impl LlmSession {
                         {
                             return res;
                         }
+                        self.hit_length =
+                            !hit_stop && self.generated_tokens.len() >= self.max_gen_tokens;
                         self.finish_generation();
                         let mut r = StepResult::empty();
                         r.piece = if piece.is_empty() { None } else { Some(piece) };
@@ -1345,6 +1643,7 @@ impl LlmSession {
                 InklingStreamMode::Header
                     | InklingStreamMode::ToolJson
                     | InklingStreamMode::XmlTool
+                    | InklingStreamMode::QwenTool
             )
     }
 

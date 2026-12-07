@@ -4,6 +4,117 @@ use alloc::vec::Vec;
 
 use crate::gguf::{GgufFile, GgufValue};
 
+/// Role in an OpenAI-compatible chat completion message list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatRole {
+    System,
+    Developer,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// Assistant function call carried in an OpenAI chat history message.
+#[derive(Clone, Debug)]
+pub struct ChatToolCall {
+    pub id: String,
+    pub name: String,
+    /// Ordered `(param_name, rendered_value)` pairs for XML templates such as Qwen4.
+    pub params: Vec<(String, String)>,
+    /// Raw JSON object string for JSON templates such as Qwen3.
+    pub raw_arguments: String,
+}
+
+/// Single message in an OpenAI-compatible chat completion request.
+#[derive(Clone, Debug)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub tool_calls: Vec<ChatToolCall>,
+    pub tool_call_id: Option<String>,
+}
+
+/// Splits top-level JSON objects inside a `[...]` array without full allocation.
+fn split_json_array_objects(tools_json: &str) -> Vec<&str> {
+    let trimmed = tools_json.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut start = None;
+    for (idx, b) in inner.bytes().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == b'{' {
+            if depth == 0 {
+                start = Some(idx);
+            }
+            depth += 1;
+        } else if b == b'}' && depth > 0 {
+            depth -= 1;
+            if depth == 0
+                && let Some(st) = start.take()
+            {
+                out.push(&inner[st..=idx]);
+            }
+        }
+    }
+    out
+}
+
+fn push_qwen4_tools_block(prompt: &mut String, tools_json: &str) {
+    prompt.push_str("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+    for obj in split_json_array_objects(tools_json) {
+        if obj.contains("\"function\":") {
+            prompt.push_str(obj);
+        } else {
+            prompt.push_str("{\"type\":\"function\",\"function\":");
+            prompt.push_str(obj);
+            prompt.push('}');
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+}
+
+fn push_chatml_json_tools(prompt: &mut String, tools_json: &str) {
+    prompt.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+    for obj in split_json_array_objects(tools_json) {
+        prompt.push_str(obj);
+        prompt.push('\n');
+    }
+    prompt.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+}
+
+fn push_qwen4_tool_calls(prompt: &mut String, calls: &[ChatToolCall]) {
+    for tc in calls {
+        prompt.push_str("<tool_call>\n<function=");
+        prompt.push_str(&tc.name);
+        prompt.push_str(">\n");
+        for (k, v) in &tc.params {
+            prompt.push_str("<parameter=");
+            prompt.push_str(k);
+            prompt.push_str(">\n");
+            prompt.push_str(v);
+            prompt.push_str("\n</parameter>\n");
+        }
+        prompt.push_str("</function>\n</tool_call>");
+    }
+}
+
 /// GPT-2 / Qwen / Inkling-2 byte-level BPE tokenizer loaded directly from GGUF metadata.
 pub struct Tokenizer {
     vocab: Vec<String>,
@@ -23,6 +134,8 @@ pub struct Tokenizer {
     pub im_end_id: Option<u32>,
     pub think_start_id: Option<u32>,
     pub think_end_id: Option<u32>,
+    pub tool_call_open_id: Option<u32>,
+    pub tool_call_close_id: Option<u32>,
     pub xml_func_open_id: Option<u32>,
     pub xml_func_close_id: Option<u32>,
     pub xml_param_open_id: Option<u32>,
@@ -110,6 +223,10 @@ impl Tokenizer {
             "<|endoftext|>",
             "<think>",
             "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
             "<|begin_of_text|>",
             "<|end_of_text|>",
             "<|start_header_id|>",
@@ -154,6 +271,8 @@ impl Tokenizer {
 
         let im_start_id = token_to_id.get("<|im_start|>").copied();
         let im_end_id = token_to_id.get("<|im_end|>").copied();
+        let tool_call_open_id = token_to_id.get("<tool_call>").copied();
+        let tool_call_close_id = token_to_id.get("</tool_call>").copied();
         let xml_func_open_id = token_to_id.get("<function").copied();
         let xml_func_close_id = token_to_id.get("</function>").copied();
         let xml_param_open_id = token_to_id.get("<param").copied();
@@ -197,6 +316,8 @@ impl Tokenizer {
             im_end_id,
             think_start_id,
             think_end_id,
+            tool_call_open_id,
+            tool_call_close_id,
             xml_func_open_id,
             xml_func_close_id,
             xml_param_open_id,
@@ -235,8 +356,12 @@ impl Tokenizer {
             && self.xml_tool_resp_open_id.is_some()
     }
 
+    pub fn supports_qwen4_tools(&self) -> bool {
+        self.is_qwen4 && self.im_start_id.is_some() && self.im_end_id.is_some()
+    }
+
     pub fn supports_any_tools(&self) -> bool {
-        self.supports_inkling2_tools() || self.supports_xml_tools()
+        self.supports_inkling2_tools() || self.supports_xml_tools() || self.supports_qwen4_tools()
     }
 
     pub fn is_stop_token(&self, id: u32) -> bool {
@@ -562,7 +687,14 @@ impl Tokenizer {
         } else if self.is_qwen4 && self.im_start_id.is_some() {
             prompt.push_str("<|im_start|>system\nReasoning effort is set to ");
             prompt.push_str(if enable_thinking { "high" } else { "off" });
-            prompt.push_str(".<|im_end|>\n");
+            prompt.push('.');
+            if let Some(tools) = tools_json
+                && !tools.is_empty()
+            {
+                prompt.push_str("\n\n");
+                push_qwen4_tools_block(&mut prompt, tools);
+            }
+            prompt.push_str("<|im_end|>\n");
             if !system_prompt.is_empty() {
                 prompt.push_str("<|im_start|>system\n");
                 prompt.push_str(system_prompt);
@@ -591,40 +723,9 @@ impl Tokenizer {
             {
                 prompt.push_str("\n\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
                 // Emit one JSON tool object per line matching MiniCPM5/ZeroApp-2B chat_template.
-                let trimmed = tools.trim();
-                let inner = trimmed
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(trimmed);
-                let mut depth = 0usize;
-                let mut in_str = false;
-                let mut esc = false;
-                let mut start = None;
-                for (idx, b) in inner.bytes().enumerate() {
-                    if in_str {
-                        if esc {
-                            esc = false;
-                        } else if b == b'\\' {
-                            esc = true;
-                        } else if b == b'"' {
-                            in_str = false;
-                        }
-                    } else if b == b'"' {
-                        in_str = true;
-                    } else if b == b'{' {
-                        if depth == 0 {
-                            start = Some(idx);
-                        }
-                        depth += 1;
-                    } else if b == b'}' && depth > 0 {
-                        depth -= 1;
-                        if depth == 0
-                            && let Some(st) = start.take()
-                        {
-                            prompt.push_str(&inner[st..=idx]);
-                            prompt.push('\n');
-                        }
-                    }
+                for obj in split_json_array_objects(tools) {
+                    prompt.push_str(obj);
+                    prompt.push('\n');
                 }
                 prompt.push_str("</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>");
             }
@@ -663,6 +764,206 @@ impl Tokenizer {
             }
             prompt.push_str("Assistant:");
         }
+        let mut ids = Vec::new();
+        if self.add_bos
+            && let Some(bos) = self.bos_id
+        {
+            ids.push(bos);
+        }
+        ids.extend_from_slice(&self.encode(&prompt));
+        ids
+    }
+
+    /// Encodes a full OpenAI-format message list (`system`, `developer`, `user`, `assistant`, `tool`)
+    /// with optional tool declarations, matching Qwen4's native GGUF `chat_template` and ChatML.
+    pub fn encode_openai_messages(
+        &self,
+        messages: &[ChatMessage],
+        tools_json: Option<&str>,
+        enable_thinking: bool,
+        reasoning_effort: Option<&str>,
+    ) -> Vec<u32> {
+        let mut ordered: Vec<&ChatMessage> = Vec::with_capacity(messages.len());
+        let mut call_ids: Vec<&str> = Vec::new();
+        let mut pending: Vec<(Option<usize>, &ChatMessage)> = Vec::new();
+        let mut unresolved = false;
+        fn flush_pending<'a>(
+            ordered: &mut Vec<&'a ChatMessage>,
+            pending: &mut Vec<(Option<usize>, &'a ChatMessage)>,
+            unresolved: &mut bool,
+        ) {
+            if !*unresolved {
+                pending.sort_by_key(|(pos, _)| pos.unwrap_or(usize::MAX));
+            }
+            for (_, m) in pending.drain(..) {
+                ordered.push(m);
+            }
+            *unresolved = false;
+        }
+        for m in messages {
+            if m.role == ChatRole::Tool {
+                let pos = m.tool_call_id.as_deref().and_then(|cid| {
+                    call_ids.iter().position(|&id| id == cid)
+                });
+                if pos.is_none() {
+                    unresolved = true;
+                }
+                pending.push((pos, m));
+            } else {
+                flush_pending(&mut ordered, &mut pending, &mut unresolved);
+                if m.role == ChatRole::Assistant {
+                    call_ids.clear();
+                    for tc in &m.tool_calls {
+                        if !tc.id.is_empty() {
+                            call_ids.push(tc.id.as_str());
+                        }
+                    }
+                }
+                ordered.push(m);
+            }
+        }
+        flush_pending(&mut ordered, &mut pending, &mut unresolved);
+
+        let effort = match reasoning_effort {
+            Some(e @ ("xhigh" | "high" | "low" | "off")) => e,
+            _ => if enable_thinking { "high" } else { "off" },
+        };
+        let has_tools = tools_json.is_some_and(|s| !s.trim().is_empty());
+        let mut prompt = String::new();
+
+        if self.is_qwen4 && self.im_start_id.is_some() {
+            prompt.push_str("<|im_start|>system\nReasoning effort is set to ");
+            prompt.push_str(effort);
+            prompt.push('.');
+            if let Some(tools) = tools_json
+                && has_tools
+            {
+                prompt.push_str("\n\n");
+                push_qwen4_tools_block(&mut prompt, tools);
+            }
+            prompt.push_str("<|im_end|>\n");
+            for m in ordered {
+                match m.role {
+                    ChatRole::System | ChatRole::Developer => {
+                        prompt.push_str("<|im_start|>system\n");
+                        prompt.push_str(&m.content);
+                        prompt.push_str("<|im_end|>\n");
+                    }
+                    ChatRole::User => {
+                        prompt.push_str("<|im_start|>user\n");
+                        prompt.push_str(&m.content);
+                        prompt.push_str("<|im_end|>\n");
+                    }
+                    ChatRole::Assistant => {
+                        prompt.push_str("<|im_start|>assistant\n<think>");
+                        if let Some(r) = m.reasoning.as_deref().map(str::trim)
+                            && !r.is_empty()
+                        {
+                            prompt.push_str(r);
+                        }
+                        prompt.push_str("</think>");
+                        prompt.push_str(&m.content);
+                        if !m.tool_calls.is_empty() {
+                            push_qwen4_tool_calls(&mut prompt, &m.tool_calls);
+                        }
+                        prompt.push_str("<|im_end|>\n");
+                    }
+                    ChatRole::Tool => {
+                        prompt.push_str("<|im_start|>tool\n");
+                        prompt.push_str(&m.content);
+                        prompt.push_str("\n<|im_end|>\n");
+                    }
+                }
+            }
+            prompt.push_str("<|im_start|>assistant\n<think>");
+            if effort == "off" {
+                prompt.push_str("</think>");
+            }
+        } else if self.im_start_id.is_some() {
+            let mut emitted_tools = false;
+            for (idx, m) in ordered.iter().enumerate() {
+                match m.role {
+                    ChatRole::System | ChatRole::Developer => {
+                        prompt.push_str("<|im_start|>system\n");
+                        prompt.push_str(&m.content);
+                        if !emitted_tools
+                            && idx == 0
+                            && let Some(tools) = tools_json
+                            && has_tools
+                        {
+                            emitted_tools = true;
+                            push_chatml_json_tools(&mut prompt, tools);
+                        }
+                        prompt.push_str("<|im_end|>\n");
+                    }
+                    ChatRole::User => {
+                        if !emitted_tools
+                            && let Some(tools) = tools_json
+                            && has_tools
+                        {
+                            emitted_tools = true;
+                            prompt.push_str("<|im_start|>system\nYou are a helpful assistant.");
+                            push_chatml_json_tools(&mut prompt, tools);
+                            prompt.push_str("<|im_end|>\n");
+                        }
+                        prompt.push_str("<|im_start|>user\n");
+                        prompt.push_str(&m.content);
+                        prompt.push_str("<|im_end|>\n");
+                    }
+                    ChatRole::Assistant => {
+                        prompt.push_str("<|im_start|>assistant\n");
+                        if !m.content.is_empty() {
+                            prompt.push_str(&m.content);
+                        }
+                        for tc in &m.tool_calls {
+                            prompt.push_str("\n<tool_call>\n{\"name\":\"");
+                            prompt.push_str(&tc.name);
+                            prompt.push_str("\",\"arguments\":");
+                            let args = tc.raw_arguments.trim();
+                            prompt.push_str(if args.is_empty() { "{}" } else { args });
+                            prompt.push_str("}\n</tool_call>");
+                        }
+                        prompt.push_str("<|im_end|>\n");
+                    }
+                    ChatRole::Tool => {
+                        prompt.push_str("<|im_start|>user\n<tool_response>\n");
+                        prompt.push_str(&m.content);
+                        prompt.push_str("\n</tool_response><|im_end|>\n");
+                    }
+                }
+            }
+            if !emitted_tools
+                && let Some(tools) = tools_json
+                && has_tools
+            {
+                prompt.push_str("<|im_start|>system\nYou are a helpful assistant.");
+                push_chatml_json_tools(&mut prompt, tools);
+                prompt.push_str("<|im_end|>\n");
+            }
+            prompt.push_str("<|im_start|>assistant\n");
+            if !enable_thinking
+                && (self.is_minicpm5 || (self.think_start_id.is_some() && self.think_end_id.is_some()))
+            {
+                prompt.push_str("<think>\n\n</think>\n\n");
+            }
+        } else {
+            let mut sys = String::new();
+            let mut turns: Vec<(bool, &str)> = Vec::new();
+            for m in &ordered {
+                match m.role {
+                    ChatRole::System | ChatRole::Developer => {
+                        if !sys.is_empty() {
+                            sys.push('\n');
+                        }
+                        sys.push_str(&m.content);
+                    }
+                    ChatRole::User | ChatRole::Tool => turns.push((true, m.content.as_str())),
+                    ChatRole::Assistant => turns.push((false, m.content.as_str())),
+                }
+            }
+            return self.encode_chat_turns_with_tools(&sys, tools_json, &turns, enable_thinking);
+        }
+
         let mut ids = Vec::new();
         if self.add_bos
             && let Some(bos) = self.bos_id
@@ -750,6 +1051,16 @@ impl Tokenizer {
             s.push_str("<|content_text|>");
             s.push_str(result_text);
             s.push_str("<|end_message|>");
+        } else if self.supports_qwen4_tools() {
+            if last_kv_token != self.im_end_id {
+                s.push_str("<|im_end|>");
+            }
+            s.push_str("\n<|im_start|>tool\n");
+            s.push_str(result_text);
+            s.push_str("\n<|im_end|>\n<|im_start|>assistant\n<think>");
+            if !enable_thinking {
+                s.push_str("</think>");
+            }
         } else if self.supports_xml_tools() {
             if last_kv_token != self.im_end_id {
                 s.push_str("<|im_end|>");

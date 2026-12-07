@@ -7,6 +7,8 @@ mod ahci;
 mod block;
 mod cpu;
 mod cranscript;
+mod desktop;
+mod desktop_apps;
 mod ext4;
 mod fat32;
 mod fb;
@@ -348,7 +350,8 @@ fn load_discovered_model(
                 apply_session_summary(&mut s.sys, Some(&sess));
                 net::set_active_model_name(sess.model_name());
                 s.active_model_idx = Some(idx);
-                s.show_model_chooser = false;
+                s.desktop.close(desktop::AppId::Models);
+                s.desktop.open_or_focus(desktop::AppId::Chat);
                 s.loading_progress = None;
                 s.load_error = None;
                 s.tools_enabled = sess.supports_tools();
@@ -446,7 +449,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n======================================================");
-    kprintln!("  CranOS v0.16 — Bare-Metal Rescue, Ring-3 W^X Sandbox & AI");
+    kprintln!("  CranOS v0.17 — Bare-Metal Desktop, Offline Kiwix & AI");
     kprintln!("======================================================");
 
     gdt::init();
@@ -542,7 +545,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let ext4_vols = ext4::init();
     let net_ok = net::init(boot_info.pml4_phys_addr, boot_info);
     let discovered_models = ext4::discover_models();
-    let _discovered_zims = zim::discover(false);
+    let discovered_zims = zim::discover(false);
     if ext4_vols > 0 {
         let list_ok = ext4::list_dir("/cranos").map(|v| v.len()).unwrap_or(0);
         let script_ok = cranscript::run_script(
@@ -686,19 +689,35 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     apply_session_summary(&mut sys, session.as_ref());
     let has_model = sys.has_model;
 
-    let shared = UiShared::new(sys, discovered_models, xhci_hids);
-    {
-        let mut s = shared.borrow_mut();
-        s.thermal_pill = power::format_header_pill();
-        s.airgap_mode = net::is_airgap();
-    }
-    let shared_for_ui = Rc::clone(&shared);
-
     let ui_scale: f32 = if boot_info.fb.width >= 3000 {
         1.75
     } else {
         1.0
     };
+    let logical_w = (boot_info.fb.width as f32) / ui_scale;
+    let logical_h = (boot_info.fb.height as f32) / ui_scale;
+    let shared = UiShared::new(
+        sys,
+        discovered_models,
+        discovered_zims,
+        xhci_hids,
+        logical_w,
+        logical_h,
+        ext4_vols,
+        ntfs_vols,
+        esp_vols,
+    );
+    {
+        let mut s = shared.borrow_mut();
+        s.thermal_pill = power::format_header_pill();
+        s.airgap_mode = net::is_airgap();
+        s.desktop.clock_text = desktop::format_clock_utc();
+        if let Ok(ents) = desktop::list_any_dir("vol0:/") {
+            s.files.entries = ents;
+            s.files.status = format!("{} item(s)", s.files.entries.len());
+        }
+    }
+    let shared_for_ui = Rc::clone(&shared);
     let mut hw_fb = fb::Framebuffer::new(boot_info.fb);
     let mut ui = CranposeFramebuffer::new(
         boot_info.fb.width,
@@ -771,6 +790,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let mut active_api: Option<ActiveApiStream> = None;
 
     loop {
+        let mut input_triggered_render = false;
         ps2::poll();
         xhci::poll();
         input::poll_serial();
@@ -993,7 +1013,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         s.draft.clear();
                         s.perf = PerfMetrics::default();
                         s.phase = SessionPhase::Idle;
-                        s.show_model_chooser = true;
+                        s.desktop.open_or_focus(desktop::AppId::Models);
                         s.notify();
                     }
                     net::finish_http_response(conn_idx, "200 OK", "application/json", b"{\"ok\":true,\"unloaded\":true}\n");
@@ -1113,6 +1133,134 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         );
                     }
                 },
+                net::PendingHttpAction::Desktop { conn_idx, payload } => {
+                    if !payload.trim().is_empty() {
+                        let act = tools::extract_json_str(&payload, "action")
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        let app_opt = tools::extract_json_str(&payload, "app")
+                            .and_then(|a| desktop::AppId::parse(&a));
+                        match act.as_str() {
+                            "open" | "focus" => {
+                                if let Some(id) = app_opt {
+                                    if id == desktop::AppId::Triage
+                                        && shared.borrow().triage_report.is_empty()
+                                    {
+                                        shared.borrow_mut().triage_report =
+                                            forensics::triage_report();
+                                    }
+                                    let mut s = shared.borrow_mut();
+                                    s.desktop.open_or_focus(id);
+                                    if let (Some(x), Some(y), Some(w), Some(h)) = (
+                                        tools::extract_json_u64(&payload, "x"),
+                                        tools::extract_json_u64(&payload, "y"),
+                                        tools::extract_json_u64(&payload, "w"),
+                                        tools::extract_json_u64(&payload, "h"),
+                                    ) {
+                                        s.desktop.set_rect(id, x as f32, y as f32, w as f32, h as f32);
+                                    }
+                                    s.notify();
+                                }
+                            }
+                            "close" => {
+                                if let Some(id) = app_opt {
+                                    let mut s = shared.borrow_mut();
+                                    s.desktop.close(id);
+                                    s.notify();
+                                }
+                            }
+                            "minimize" => {
+                                if let Some(id) = app_opt {
+                                    let mut s = shared.borrow_mut();
+                                    s.desktop.minimize(id);
+                                    s.notify();
+                                }
+                            }
+                            "maximize" => {
+                                if let Some(id) = app_opt {
+                                    let mut s = shared.borrow_mut();
+                                    s.desktop.toggle_maximize(id);
+                                    s.notify();
+                                }
+                            }
+                            "minimize_all" => {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.minimize_all();
+                                s.notify();
+                            }
+                            "tile" => {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.layout = desktop::LayoutMode::Tiled;
+                                s.desktop.close_popovers();
+                                s.notify();
+                            }
+                            "float" => {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.layout = desktop::LayoutMode::Floating;
+                                s.desktop.close_popovers();
+                                s.notify();
+                            }
+                            "launcher" => {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.launcher_open = !s.desktop.launcher_open;
+                                s.desktop.power_menu_open = false;
+                                s.notify();
+                            }
+                            "power_menu" => {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.power_menu_open = !s.desktop.power_menu_open;
+                                s.desktop.launcher_open = false;
+                                s.notify();
+                            }
+                            "kiwix_search" => {
+                                let q = tools::extract_json_str(&payload, "query").unwrap_or_default();
+                                let arch = tools::extract_json_str(&payload, "archive");
+                                {
+                                    let mut s = shared.borrow_mut();
+                                    s.desktop.open_or_focus(desktop::AppId::Kiwix);
+                                    if let Some(a) = arch {
+                                        s.kiwix.selected_archive = a;
+                                    }
+                                    s.kiwix.query = q;
+                                    s.actions.push(UiAction::KiwixSearch);
+                                    s.notify();
+                                }
+                            }
+                            "kiwix_open" => {
+                                let arch = tools::extract_json_str(&payload, "archive").unwrap_or_default();
+                                let path = tools::extract_json_str(&payload, "path").unwrap_or_default();
+                                {
+                                    let mut s = shared.borrow_mut();
+                                    s.desktop.open_or_focus(desktop::AppId::Kiwix);
+                                    s.actions.push(UiAction::KiwixOpen {
+                                        archive: arch,
+                                        path,
+                                        offset: 0,
+                                    });
+                                    s.notify();
+                                }
+                            }
+                            "terminal" => {
+                                let cmd = tools::extract_json_str(&payload, "cmd").unwrap_or_default();
+                                let mut s = shared.borrow_mut();
+                                s.desktop.open_or_focus(desktop::AppId::Terminal);
+                                s.actions.push(UiAction::TerminalExec(cmd));
+                                s.notify();
+                            }
+                            "files_cd" => {
+                                let path = tools::extract_json_str(&payload, "path").unwrap_or_else(|| String::from("vol0:/"));
+                                let mut s = shared.borrow_mut();
+                                s.desktop.open_or_focus(desktop::AppId::Files);
+                                s.actions.push(UiAction::FilesNavigate(path));
+                                s.notify();
+                            }
+                            _ => {}
+                        }
+                        input_triggered_render = true;
+                    }
+                    let body = desktop::format_desktop_state_json(&shared.borrow().desktop);
+                    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                }
             }
         }
 
@@ -1141,8 +1289,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     if req.clear {
                         s.messages.clear();
                     }
-                    s.show_model_chooser = false;
-                    s.show_triage = false;
+                    s.desktop.open_or_focus(desktop::AppId::Chat);
                     s.messages.push(ChatMessage {
                         is_user: true,
                         text: preview,
@@ -1255,7 +1402,6 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         }
 
         // 1. Process hardware input events (USB xHCI, PS/2, COM1 serial)
-        let mut input_triggered_render = false;
         let mut pointer_dirty = false;
         while let Some(ev) = input::pop() {
             watchdog_activity_ns = cpu::now_nanos();
@@ -1280,25 +1426,70 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         1 => PointerButton::Secondary,
                         _ => continue,
                     };
+                    let lx = cursor_x / ui_scale;
+                    let ly = cursor_y / ui_scale;
                     if pointer_dirty {
-                        ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
+                        if shared.borrow_mut().desktop.handle_pointer_move(lx, ly) {
+                            shared.borrow_mut().notify();
+                        }
                         pointer_dirty = false;
-                    } else {
-                        ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
                     }
+                    ui.mouse_move(lx, ly);
                     if pressed {
-                        ui.mouse_button_pressed(btn);
+                        if btn == PointerButton::Primary {
+                            let res = shared.borrow_mut().desktop.handle_pointer_down(
+                                lx,
+                                ly,
+                                cpu::now_nanos(),
+                            );
+                            match res {
+                                desktop::PointerDownResult::Captured => {
+                                    shared.borrow_mut().notify();
+                                }
+                                desktop::PointerDownResult::RaisedPassThrough => {
+                                    shared.borrow_mut().notify();
+                                    render_cranpose_frame(
+                                        &mut ui,
+                                        &mut hw_fb,
+                                        &mut dirty,
+                                        &mut rgba_scratch,
+                                        cursor_moved,
+                                    );
+                                    ui.mouse_move(lx, ly);
+                                    ui.mouse_button_pressed(btn);
+                                }
+                                desktop::PointerDownResult::PassThrough => {
+                                    ui.mouse_button_pressed(btn);
+                                }
+                            }
+                        } else {
+                            ui.mouse_button_pressed(btn);
+                        }
                     } else {
-                        ui.mouse_button_released(btn);
+                        let ended_drag = btn == PointerButton::Primary
+                            && shared.borrow_mut().desktop.handle_pointer_up();
+                        if ended_drag {
+                            shared.borrow_mut().notify();
+                        } else {
+                            ui.mouse_button_released(btn);
+                        }
                     }
                 }
                 InputEvent::MouseWheel { delta } => {
                     input_triggered_render = true;
                     let dy = (delta as f32) * 48.0;
+                    let lx = cursor_x / ui_scale;
+                    let ly = cursor_y / ui_scale;
                     let consumed = ui.mouse_scroll(0.0, dy);
                     if !consumed {
-                        shared.borrow_mut().scroll_by(-dy);
-                    } else if let Some(st) = shared.borrow().scroll_state {
+                        let target = shared.borrow().desktop.window_at(lx, ly).map(|(id, _)| id);
+                        let mut s = shared.borrow_mut();
+                        if let Some(id) = target {
+                            s.scroll_app_by(id, -dy);
+                        } else {
+                            s.scroll_by(-dy);
+                        }
+                    } else if let Some(st) = shared.borrow().win_scrolls[desktop::AppId::Chat.index()] {
                         let max = st.max_value();
                         let val = st.value_non_reactive();
                         shared.borrow_mut().pin_to_bottom = (max - val) <= 36.0;
@@ -1306,9 +1497,13 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 }
                 InputEvent::KeyDown { key, ctrl, alt, .. } => {
                     input_triggered_render = true;
-                    let (in_chooser, in_triage) = {
+                    let (in_chooser, in_triage, active_input) = {
                         let s = shared.borrow();
-                        (s.show_model_chooser, s.show_triage)
+                        (
+                            s.desktop.is_focused(desktop::AppId::Models),
+                            s.desktop.is_focused(desktop::AppId::Triage),
+                            s.desktop.active_input,
+                        )
                     };
                     match key {
                         KeyCode::Delete if ctrl && alt => {
@@ -1328,8 +1523,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         }
                         KeyCode::F7 => {
                             let mut s = shared.borrow_mut();
-                            s.show_triage = false;
-                            if s.show_model_chooser && s.sys.has_model {
+                            if s.desktop.is_focused(desktop::AppId::Models) && s.sys.has_model {
                                 s.actions.push(UiAction::CloseModelChooser);
                             } else {
                                 s.actions.push(UiAction::OpenModelChooser);
@@ -1344,6 +1538,11 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         KeyCode::PageDown => {
                             shared.borrow_mut().scroll_by(260.0);
                         }
+                        KeyCode::Escape if shared.borrow().desktop.launcher_open || shared.borrow().desktop.power_menu_open => {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.close_popovers();
+                            s.notify();
+                        }
                         KeyCode::Up if in_triage => {
                             shared.borrow_mut().scroll_by(-90.0);
                         }
@@ -1354,7 +1553,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                             shared.borrow_mut().scroll_to_top();
                         }
                         KeyCode::End if in_triage => {
-                            shared.borrow_mut().scroll_to_end();
+                            shared.borrow_mut().scroll_app_to_end(desktop::AppId::Triage);
                         }
                         KeyCode::Escape if in_triage => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTriage);
@@ -1384,41 +1583,85 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                             shared.borrow_mut().actions.push(UiAction::StopGeneration);
                         }
                         KeyCode::Char(c) if ctrl && (c == 'l' || c == 'L') => {
-                            shared.borrow_mut().actions.push(UiAction::ClearChat);
+                            if active_input == desktop::InputTarget::TerminalCmd {
+                                shared.borrow_mut().actions.push(UiAction::TerminalExec(String::from("clear")));
+                            } else {
+                                shared.borrow_mut().actions.push(UiAction::ClearChat);
+                            }
                         }
-                        KeyCode::Up if shared.borrow().draft.is_empty() => {
+                        KeyCode::Up => {
                             shared.borrow_mut().scroll_by(-90.0);
                         }
-                        KeyCode::Down if shared.borrow().draft.is_empty() => {
+                        KeyCode::Down => {
                             shared.borrow_mut().scroll_by(90.0);
                         }
-                        KeyCode::Home if shared.borrow().draft.is_empty() => {
+                        KeyCode::Home => {
                             shared.borrow_mut().scroll_to_top();
                         }
-                        KeyCode::End if shared.borrow().draft.is_empty() => {
-                            shared.borrow_mut().scroll_to_end();
+                        KeyCode::End => {
+                            if let Some(fid) = shared.borrow().desktop.focused() {
+                                shared.borrow_mut().scroll_app_to_end(fid);
+                            }
                         }
                         KeyCode::Char(c) => {
                             let mut s = shared.borrow_mut();
-                            if s.draft.len() < 512 {
-                                s.draft.push(c);
+                            let buf = match active_input {
+                                desktop::InputTarget::ChatDraft => Some(&mut s.draft),
+                                desktop::InputTarget::KiwixQuery => Some(&mut s.kiwix.query),
+                                desktop::InputTarget::FilesSearch => Some(&mut s.files.search_query),
+                                desktop::InputTarget::WebQuery => Some(&mut s.web.query),
+                                desktop::InputTarget::TerminalCmd => Some(&mut s.terminal.input),
+                                desktop::InputTarget::None => None,
+                            };
+                            if let Some(b) = buf
+                                && b.len() < 512
+                            {
+                                b.push(c);
                                 s.caret_visible = true;
                                 s.notify();
                             }
                         }
                         KeyCode::Backspace => {
                             let mut s = shared.borrow_mut();
-                            if s.draft.pop().is_some() {
+                            let buf = match active_input {
+                                desktop::InputTarget::ChatDraft => Some(&mut s.draft),
+                                desktop::InputTarget::KiwixQuery => Some(&mut s.kiwix.query),
+                                desktop::InputTarget::FilesSearch => Some(&mut s.files.search_query),
+                                desktop::InputTarget::WebQuery => Some(&mut s.web.query),
+                                desktop::InputTarget::TerminalCmd => Some(&mut s.terminal.input),
+                                desktop::InputTarget::None => None,
+                            };
+                            if let Some(b) = buf
+                                && b.pop().is_some()
+                            {
                                 s.caret_visible = true;
                                 s.notify();
                             }
                         }
-                        KeyCode::Enter => {
-                            let draft = shared.borrow().draft.clone();
-                            if !draft.trim().is_empty() {
-                                shared.borrow_mut().actions.push(UiAction::SendPrompt(draft));
+                        KeyCode::Enter => match active_input {
+                            desktop::InputTarget::ChatDraft => {
+                                let draft = shared.borrow().draft.clone();
+                                if !draft.trim().is_empty() {
+                                    shared.borrow_mut().actions.push(UiAction::SendPrompt(draft));
+                                }
                             }
-                        }
+                            desktop::InputTarget::KiwixQuery => {
+                                shared.borrow_mut().actions.push(UiAction::KiwixSearch);
+                            }
+                            desktop::InputTarget::FilesSearch => {
+                                shared.borrow_mut().actions.push(UiAction::FilesQuery);
+                            }
+                            desktop::InputTarget::WebQuery => {
+                                shared.borrow_mut().actions.push(UiAction::WebGo);
+                            }
+                            desktop::InputTarget::TerminalCmd => {
+                                let cmd = shared.borrow().terminal.input.clone();
+                                if !cmd.trim().is_empty() {
+                                    shared.borrow_mut().actions.push(UiAction::TerminalExec(cmd));
+                                }
+                            }
+                            desktop::InputTarget::None => {}
+                        },
                         KeyCode::Escape => {
                             shared.borrow_mut().actions.push(UiAction::StopGeneration);
                         }
@@ -1443,11 +1686,17 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 InputEvent::KeyUp { .. } => {}
             }
         }
-        // Coalesce cursor draw once after draining all queued pointer deltas so mid-inference
-        // hardware cursor motion never replays stale positions or blinks backward.
+        // Coalesce cursor draw and active window drag/resize once per event batch.
         let _ = input::take_live_pointer_delta();
         if pointer_dirty {
-            ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
+            let lx = cursor_x / ui_scale;
+            let ly = cursor_y / ui_scale;
+            if shared.borrow_mut().desktop.handle_pointer_move(lx, ly) {
+                shared.borrow_mut().notify();
+                input_triggered_render = true;
+            } else {
+                ui.mouse_move(lx, ly);
+            }
         }
         fb::sync_live_cursor(cursor_x as u32, cursor_y as u32);
         if cursor_moved || fb::is_live_cursor_active() {
@@ -1484,15 +1733,22 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 }
                 UiAction::SendPrompt(text) => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) {
+                        shared.borrow_mut().desktop.open_or_focus(desktop::AppId::Chat);
                         let max_tok = shared.borrow().max_gen_tokens;
                         start_prompt(&shared, &mut session, text, false, false, max_tok);
                     }
                 }
-                UiAction::SendToolPrompt(text) => {
-                    if !session.as_ref().is_some_and(LlmSession::is_busy) {
-                        let max_tok = shared.borrow().max_gen_tokens;
-                        start_prompt(&shared, &mut session, text, true, false, max_tok);
-                    }
+                UiAction::SetPowerProfile(name) => {
+                    let prof = match name {
+                        "Quiet" => power::PowerProfile::Quiet,
+                        "Turbo" => power::PowerProfile::Turbo,
+                        _ => power::PowerProfile::Auto,
+                    };
+                    power::set_profile(prof);
+                    let mut s = shared.borrow_mut();
+                    s.power_label = String::from(prof.label());
+                    s.thermal_pill = power::format_header_pill();
+                    s.notify();
                 }
                 UiAction::StopGeneration => {
                     if let Some(sess) = session.as_mut() {
@@ -1567,26 +1823,51 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     s.notify();
                 }
                 UiAction::OpenModelChooser => {
-                    if let Some(sess) = session.as_mut()
-                        && sess.is_busy()
-                    {
-                        sess.stop();
-                    }
                     let mut s = shared.borrow_mut();
-                    s.phase = SessionPhase::Idle;
-                    s.show_triage = false;
-                    s.show_model_chooser = true;
+                    s.desktop.open_or_focus(desktop::AppId::Models);
                     s.load_error = None;
-                    s.scroll_to_top();
+                    s.scroll_app_to_top(desktop::AppId::Models);
                     s.notify();
                 }
                 UiAction::CloseModelChooser => {
                     let mut s = shared.borrow_mut();
                     if s.sys.has_model {
-                        s.show_model_chooser = false;
+                        s.desktop.close(desktop::AppId::Models);
                         s.load_error = None;
                         s.notify();
                     }
+                }
+                UiAction::GpuInit => {
+                    match nvgpu::init_gsp() {
+                        Ok(_) => {
+                            let mut s = shared.borrow_mut();
+                            s.gpu_ready = true;
+                            s.gpu_status = String::from("RTX GPU Ready");
+                            s.load_error = None;
+                            s.notify();
+                        }
+                        Err(e) => {
+                            let mut s = shared.borrow_mut();
+                            s.gpu_ready = false;
+                            s.gpu_status = String::from("GPU init failed");
+                            s.load_error = Some(e);
+                            s.notify();
+                        }
+                    }
+                }
+                UiAction::GpuUnload => {
+                    if session.is_some() {
+                        session = None;
+                        mem::release_model_arena();
+                        net::set_active_model_name("");
+                    }
+                    let _ = nvgpu::unload_gsp();
+                    let mut s = shared.borrow_mut();
+                    apply_session_summary(&mut s.sys, None);
+                    s.active_model_idx = None;
+                    s.gpu_ready = nvgpu::is_ready();
+                    s.gpu_status = String::from("CPU mode");
+                    s.notify();
                 }
                 UiAction::RescanModels => {
                     let refreshed = ext4::discover_models();
@@ -1628,21 +1909,21 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     s.draft.clear();
                     s.perf = PerfMetrics::default();
                     s.phase = SessionPhase::Idle;
-                    s.show_model_chooser = true;
+                    s.desktop.open_or_focus(desktop::AppId::Models);
                     s.notify();
                 }
                 UiAction::ToggleTriage => {
-                    let opening = !shared.borrow().show_triage;
+                    let opening = !shared.borrow().desktop.is_visible(desktop::AppId::Triage);
                     if opening {
                         let rep = forensics::triage_report();
                         let mut s = shared.borrow_mut();
                         s.triage_report = rep;
-                        s.show_triage = true;
-                        s.scroll_to_top();
+                        s.desktop.open_or_focus(desktop::AppId::Triage);
+                        s.scroll_app_to_top(desktop::AppId::Triage);
                         s.notify();
                     } else {
                         let mut s = shared.borrow_mut();
-                        s.show_triage = false;
+                        s.desktop.close(desktop::AppId::Triage);
                         s.notify();
                     }
                 }
@@ -1650,15 +1931,14 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     let rep = forensics::triage_report();
                     let mut s = shared.borrow_mut();
                     s.triage_report = rep;
-                    s.scroll_to_top();
+                    s.scroll_app_to_top(desktop::AppId::Triage);
                     s.notify();
                 }
                 UiAction::DiagnoseTriageWithLlm => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) && session.is_some() {
                         let report = {
                             let mut s = shared.borrow_mut();
-                            s.show_triage = false;
-                            s.show_model_chooser = false;
+                            s.desktop.open_or_focus(desktop::AppId::Chat);
                             s.notify();
                             if s.triage_report.is_empty() {
                                 forensics::triage_report()
@@ -1675,8 +1955,286 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         start_prompt(&shared, &mut session, prompt, true, false, max_tok);
                     }
                 }
+                UiAction::WinOpen(id) => {
+                    if id == desktop::AppId::Triage && shared.borrow().triage_report.is_empty() {
+                        shared.borrow_mut().triage_report = forensics::triage_report();
+                    }
+                    let mut s = shared.borrow_mut();
+                    s.desktop.open_or_focus(id);
+                    s.notify();
+                }
+                UiAction::WinDockClick(id) => {
+                    if id == desktop::AppId::Triage && shared.borrow().triage_report.is_empty() {
+                        shared.borrow_mut().triage_report = forensics::triage_report();
+                    }
+                    let mut s = shared.borrow_mut();
+                    s.desktop.dock_click(id);
+                    s.notify();
+                }
+                UiAction::WinClose(id) => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.close(id);
+                    s.notify();
+                }
+                UiAction::WinMinimize(id) => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.minimize(id);
+                    s.notify();
+                }
+                UiAction::WinMaximize(id) => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.toggle_maximize(id);
+                    s.notify();
+                }
+                UiAction::WinMinimizeAll => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.minimize_all();
+                    s.notify();
+                }
+                UiAction::ToggleLayout => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.toggle_layout();
+                    s.notify();
+                }
+                UiAction::KiwixRescan => {
+                    let list = zim::discover(true);
+                    let mut s = shared.borrow_mut();
+                    s.kiwix.status = format!("{} archive(s) found", list.len());
+                    s.kiwix.catalog = list;
+                    s.notify();
+                }
+                UiAction::KiwixSearch => {
+                    let (q, arch, mode) = {
+                        let s = shared.borrow();
+                        (
+                            s.kiwix.query.clone(),
+                            s.kiwix.selected_archive.clone(),
+                            s.kiwix.mode.clone(),
+                        )
+                    };
+                    if !q.trim().is_empty() {
+                        match zim::search(&q, Some(&arch), Some(&mode), 15) {
+                            Ok((hits, used, us)) => {
+                                let mut s = shared.borrow_mut();
+                                s.kiwix.status = format!(
+                                    "{} hit(s) in {}.{} ms ({})",
+                                    hits.len(),
+                                    us / 1000,
+                                    (us % 1000) / 100,
+                                    used
+                                );
+                                s.kiwix.hits = hits;
+                                s.kiwix.article_text.clear();
+                                s.scroll_app_to_top(desktop::AppId::Kiwix);
+                                s.notify();
+                            }
+                            Err(e) => {
+                                let mut s = shared.borrow_mut();
+                                s.kiwix.status = format!("Error: {}", e);
+                                s.notify();
+                            }
+                        }
+                    }
+                }
+                UiAction::KiwixOpen {
+                    archive,
+                    path,
+                    offset,
+                } => match zim::read_article(&archive, &path, 6000, offset, false) {
+                    Ok((art, us)) => {
+                        let mut s = shared.borrow_mut();
+                        s.kiwix.article_title = art.title;
+                        s.kiwix.article_archive = art.archive;
+                        s.kiwix.article_path = art.path;
+                        s.kiwix.article_text = art.content;
+                        s.kiwix.article_offset = art.offset;
+                        s.kiwix.article_total = art.total_chars;
+                        s.kiwix.status = format!(
+                            "Loaded in {}.{} ms ({} chars)",
+                            us / 1000,
+                            (us % 1000) / 100,
+                            art.total_chars
+                        );
+                        s.scroll_app_to_top(desktop::AppId::Kiwix);
+                        s.notify();
+                    }
+                    Err(e) => {
+                        let mut s = shared.borrow_mut();
+                        s.kiwix.status = format!("Read error: {}", e);
+                        s.notify();
+                    }
+                },
+                UiAction::FilesNavigate(path) => match desktop::list_any_dir(&path) {
+                    Ok(ents) => {
+                        let mut s = shared.borrow_mut();
+                        s.files.status = format!("{} item(s)", ents.len());
+                        s.files.current_path = path;
+                        s.files.entries = ents;
+                        s.scroll_app_to_top(desktop::AppId::Files);
+                        s.notify();
+                    }
+                    Err(e) => {
+                        let mut s = shared.borrow_mut();
+                        s.files.status = format!("Error: {}", e);
+                        s.notify();
+                    }
+                },
+                UiAction::FilesUp => {
+                    let parent = desktop::parent_dir(&shared.borrow().files.current_path);
+                    shared.borrow_mut().actions.push(UiAction::FilesNavigate(parent));
+                }
+                UiAction::FilesOpen(path) => match desktop::read_any_text(&path) {
+                    Ok(txt) => {
+                        let mut s = shared.borrow_mut();
+                        s.files.preview_path = path;
+                        s.files.preview_text = txt;
+                        if let Some(st) = s.files_preview_scroll {
+                            st.scroll_to(0.0);
+                        }
+                        s.notify();
+                    }
+                    Err(e) => {
+                        let mut s = shared.borrow_mut();
+                        s.files.status = format!("Open error: {}", e);
+                        s.notify();
+                    }
+                },
+                UiAction::FilesBuildIndex(path) => match search_index::build_index(&path, 4000, 64) {
+                    Ok(st) => {
+                        let mut s = shared.borrow_mut();
+                        s.files.index_summary = format!(
+                            "{} docs ({} KiB, {} ms)",
+                            st.docs,
+                            st.bytes / 1024,
+                            st.elapsed_ms
+                        );
+                        s.files.status = format!("Indexed {}", st.root);
+                        s.notify();
+                    }
+                    Err(e) => {
+                        let mut s = shared.borrow_mut();
+                        s.files.status = format!("Index error: {}", e);
+                        s.notify();
+                    }
+                },
+                UiAction::FilesQuery => {
+                    let (q, m) = {
+                        let s = shared.borrow();
+                        (s.files.search_query.clone(), s.files.search_mode.clone())
+                    };
+                    if !q.trim().is_empty() {
+                        match search_index::query(&q, &m, 20) {
+                            Ok((hits, us)) => {
+                                let mut s = shared.borrow_mut();
+                                s.files.status = format!("{} hit(s) in {} us", hits.len(), us);
+                                s.files.search_hits = hits;
+                                s.files.preview_text.clear();
+                                s.files.preview_path.clear();
+                                s.notify();
+                            }
+                            Err(e) => {
+                                let mut s = shared.borrow_mut();
+                                s.files.status = format!("Search error: {}", e);
+                                s.notify();
+                            }
+                        }
+                    }
+                }
+                UiAction::WebGo => {
+                    let (q, eng) = {
+                        let s = shared.borrow();
+                        (s.web.query.clone(), s.web.engine.clone())
+                    };
+                    let qt = q.trim();
+                    if qt.starts_with("http://") || qt.starts_with("https://") {
+                        shared
+                            .borrow_mut()
+                            .actions
+                            .push(UiAction::WebFetch(String::from(qt)));
+                    } else if !qt.is_empty() {
+                        let t0 = cpu::now_nanos();
+                        match web::web_search(qt, 10, Some(&eng)) {
+                            Ok((res, note)) => {
+                                let ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
+                                let mut s = shared.borrow_mut();
+                                s.web.status = format!("{} hit(s) in {} ms ({})", res.len(), ms, note);
+                                s.web.results = res;
+                                s.web.page_text.clear();
+                                s.scroll_app_to_top(desktop::AppId::Web);
+                                s.notify();
+                            }
+                            Err(e) => {
+                                let mut s = shared.borrow_mut();
+                                s.web.status = format!("Error: {}", e);
+                                s.notify();
+                            }
+                        }
+                    }
+                }
+                UiAction::WebFetch(url) => {
+                    let t0 = cpu::now_nanos();
+                    match web::web_fetch_markdown(&url, 16_000) {
+                        Ok((code, final_url, md)) => {
+                            let ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
+                            let mut s = shared.borrow_mut();
+                            s.web.status = format!("HTTP {} in {} ms", code, ms);
+                            s.web.page_url = final_url;
+                            s.web.page_text = md;
+                            s.scroll_app_to_top(desktop::AppId::Web);
+                            s.notify();
+                        }
+                        Err(e) => {
+                            let mut s = shared.borrow_mut();
+                            s.web.status = format!("Fetch error: {}", e);
+                            s.notify();
+                        }
+                    }
+                }
+                UiAction::TerminalExec(cmd) => {
+                    let trimmed = cmd.trim();
+                    if trimmed.eq_ignore_ascii_case("clear") {
+                        let mut s = shared.borrow_mut();
+                        s.terminal.lines.clear();
+                        s.terminal.input.clear();
+                        s.notify();
+                    } else if !trimmed.is_empty() {
+                        {
+                            let mut s = shared.borrow_mut();
+                            s.terminal.push(1, format!("> {}", trimmed));
+                            s.terminal.input.clear();
+                        }
+                        let (kind, out, drew, inter) = desktop::exec_terminal(trimmed);
+                        if drew {
+                            need_full_repaint = true;
+                            hold_static_canvas = !inter;
+                        }
+                        let mut s = shared.borrow_mut();
+                        if !out.is_empty() {
+                            s.terminal.push(kind, out);
+                        }
+                        s.scroll_app_to_end(desktop::AppId::Terminal);
+                        s.notify();
+                    }
+                }
+                UiAction::AskAiAbout { title, excerpt } => {
+                    if !session.as_ref().is_some_and(LlmSession::is_busy) && session.is_some() {
+                        shared.borrow_mut().desktop.open_or_focus(desktop::AppId::Chat);
+                        let prompt = format!(
+                            "Summarize the key points from `{}`:\n\n{}",
+                            title, excerpt
+                        );
+                        let max_tok = shared.borrow().max_gen_tokens;
+                        start_prompt(&shared, &mut session, prompt, false, false, max_tok);
+                    }
+                }
                 UiAction::Reboot => {
-                    kprintln!("[cranos] Rebooting via hardware reset...");
+                    kprintln!("[cranos] Clean teardown and reboot...");
+                    if session.take().is_some() {
+                        mem::release_model_arena();
+                    }
+                    if nvgpu::is_ready() {
+                        let _ = nvgpu::unload_gsp();
+                    }
                     hda::stop();
                     power::restore_auto_fans();
                     cpu::reboot();
@@ -1927,13 +2485,32 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 force_render = true;
             }
         } else {
-            // Caret blink every 550ms while idle in chat view
+            // Caret blink + UTC clock & GPU status sync every 550ms while idle
             let now = cpu::now_nanos();
             if now.saturating_sub(last_blink_ns) >= 550_000_000 {
                 last_blink_ns = now;
+                let clk = desktop::format_clock_utc();
+                let gr = nvgpu::is_ready();
                 let mut s = shared.borrow_mut();
-                if !s.show_model_chooser {
+                let mut changed = false;
+                if s.desktop.clock_text != clk {
+                    s.desktop.clock_text = clk;
+                    changed = true;
+                }
+                if s.gpu_ready != gr {
+                    s.gpu_ready = gr;
+                    s.gpu_status = if gr {
+                        String::from("RTX GPU Ready")
+                    } else {
+                        String::from("CPU mode")
+                    };
+                    changed = true;
+                }
+                if s.desktop.active_input != desktop::InputTarget::None {
                     s.caret_visible = !s.caret_visible;
+                    changed = true;
+                }
+                if changed {
                     s.notify();
                 }
             }

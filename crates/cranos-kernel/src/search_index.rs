@@ -39,6 +39,7 @@ struct IndexedDoc {
 }
 
 /// Single ranked search hit returned by the RAM index.
+#[derive(Clone)]
 pub struct IndexHit {
     pub path: String,
     pub line: usize,

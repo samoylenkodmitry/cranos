@@ -554,9 +554,9 @@ def main() -> None:
         print(f"[http-verify] /health -> {http_health.strip()}", flush=True)
         print(f"[http-verify] /screen.bmp?scale=2 -> {len(http_bmp)} bytes in {t_bmp_ms}ms", flush=True)
         print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
-        assert '"os":"CranOS v0.16"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health and '"sata_disks":1' in http_health and '"zim_archives":1' in http_health, f"unexpected /health response: {http_health}"
+        assert '"os":"CranOS v0.17"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health and '"sata_disks":1' in http_health and '"zim_archives":1' in http_health, f"unexpected /health response: {http_health}"
         assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys and "Ring-3 W^X" in http_sys, f"unexpected /sys response: {http_sys}"
-        assert "CranOS v0.16 KVM" in http_kvm, "unexpected /kvm HTML response"
+        assert "CranOS v0.17 KVM" in http_kvm, "unexpected /kvm HTML response"
         assert "[MODEL_LOADED]" in http_logs and "[net] Ready Intel e1000" in http_logs, "unexpected /logs response"
         assert http_bmp[:2] == b"BM" and len(http_bmp) == 54 + 960 * 540 * 3 and any(http_bmp[54:4096]), f"unexpected /screen.bmp len={len(http_bmp)}"
         assert '"ok":true' in http_inp, f"unexpected /input response: {http_inp}"
@@ -565,12 +565,12 @@ def main() -> None:
 
         # CranOS v0.16 Rescue, Forensics, Ring-3 W^X Sandbox, NTFS, SATA AHCI, Kiwix ZIM, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
         http_triage = urllib.request.urlopen("http://127.0.0.1:18080/triage", timeout=8).read().decode("utf-8", errors="replace")
-        assert "CranOS v0.16 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
+        assert "CranOS v0.17 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
         assert "sata0:" in http_triage, f"missing SATA AHCI entry in /triage: {http_triage[:600]}"
         assert "Error Information Log" in http_triage and "PCIe Link Health" in http_triage and "SMBIOS" in http_triage, "missing forensics sections in /triage"
 
         http_bundle = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/bundle.json", timeout=8).read().decode("utf-8"))
-        assert http_bundle["os"] == "CranOS v0.16" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
+        assert http_bundle["os"] == "CranOS v0.17" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
 
         http_boot = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/boot/entries", timeout=4).read().decode("utf-8"))
         assert "boot_current" in http_boot and isinstance(http_boot["entries"], list), f"unexpected /boot/entries: {http_boot}"
@@ -728,7 +728,7 @@ def main() -> None:
         sata_gpt = urllib.request.urlopen("http://127.0.0.1:18080/disk/raw?disk=2&lba=1&count=1", timeout=4).read()
         assert sata_gpt[:8] == b"EFI PART", f"SATA AHCI raw GPT read failed: {sata_gpt[:16]!r}"
         zim_browse = urllib.request.urlopen("http://127.0.0.1:18080/zim/browse", timeout=4).read().decode("utf-8")
-        assert "CranOS v0.16 Offline Kiwix Library" in zim_browse, "unexpected /zim/browse HTML"
+        assert "CranOS v0.17 Offline Kiwix Library" in zim_browse, "unexpected /zim/browse HTML"
         zim_cat = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/list", timeout=4).read().decode("utf-8"))
         assert zim_cat["ok"] and zim_cat["count"] == 1 and zim_cat["archives"][0]["title"] == "Test Offline Wiki", f"bad /zim/list: {zim_cat}"
         zim_srch = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/search?archive=test_wiki&q=Rust", timeout=4).read().decode("utf-8"))
@@ -746,6 +746,58 @@ def main() -> None:
         st_zr, body_zr = post_json("/tool", {"name": "zim_read", "archive": "test_wiki", "path": "A/CranOS"})
         assert st_zr == 200 and "Bare-metal Zstd article" in body_zr, f"zim_read tool failed: {body_zr}"
         print(f"[v0.16-verify] AHCI SATA vol1 + ZIM verified (zstd={zim_zstd['read_us']}us xz={zim_xz['read_us']}us search={zim_srch['query_us']}us)", flush=True)
+
+        # CranOS v0.17: verify bare-metal Desktop Environment (multi-window open/tile/float/drag/click + Kiwix/Terminal/Files)
+        bmp_dir = os.environ.get("CRANOS_SAVE_BMP_DIR", "")
+        st_d0, body_d0 = post_json("/desktop", {"action": "open", "app": "kiwix", "x": 80, "y": 40, "w": 640, "h": 420})
+        assert st_d0 == 200 and json.loads(body_d0)["focused"] == "Kiwix", f"desktop open kiwix failed: {body_d0}"
+        post_json("/desktop", {"action": "kiwix_open", "archive": "test_wiki", "path": "A/CranOS"})
+        post_json("/desktop", {"action": "terminal", "cmd": "asm mov rax, 40; add rax, 2; ret"})
+        st_dt, body_dt = post_json("/desktop", {"action": "tile"})
+        dt_obj = json.loads(body_dt)
+        assert st_dt == 200 and dt_obj["layout"] == "tiled", f"desktop tile failed: {body_dt}"
+        time.sleep(0.15)
+        bmp_tiled = urllib.request.urlopen("http://127.0.0.1:18080/screen.bmp?scale=2", timeout=10).read()
+        assert bmp_tiled != http_bmp, "Tiled multi-window desktop did not change framebuffer pixels"
+        if bmp_dir:
+            os.makedirs(bmp_dir, exist_ok=True)
+            open(os.path.join(bmp_dir, "qemu_tiled.bmp"), "wb").write(
+                urllib.request.urlopen("http://127.0.0.1:18080/screen.bmp?scale=1", timeout=15).read()
+            )
+        post_json("/desktop", {"action": "float"})
+        post_json("/desktop", {"action": "open", "app": "kiwix", "x": 90, "y": 50, "w": 620, "h": 400})
+        time.sleep(0.15)
+        # Real mouse drag on Kiwix titlebar (workspace y starts at TOP_BAR_H=38)
+        post_json("/input", {"type": "mouse", "x": 220, "y": 38 + 50 + 16, "action": "down"})
+        post_json("/input", {"type": "mouse", "x": 320, "y": 38 + 100 + 16, "action": "up"})
+        time.sleep(0.1)
+        d_after_drag = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=4).read().decode("utf-8"))
+        kw_rect = next(w for w in d_after_drag["windows"] if w["app"] == "kiwix")
+        assert kw_rect["x"] >= 180 and kw_rect["y"] >= 90, f"titlebar drag did not move Kiwix window: {kw_rect}"
+        # Real mouse click on top-left CranOS App Launcher button
+        post_json("/input", {"type": "mouse", "x": 45, "y": 19, "action": "click"})
+        time.sleep(0.12)
+        d_after_click = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=4).read().decode("utf-8"))
+        assert d_after_click["launcher"] is True, f"clicking CranOS top-bar button did not open launcher: {d_after_click}"
+        if bmp_dir:
+            open(os.path.join(bmp_dir, "qemu_floating.bmp"), "wb").write(
+                urllib.request.urlopen("http://127.0.0.1:18080/screen.bmp?scale=1", timeout=15).read()
+            )
+        post_json("/input", {"type": "mouse", "x": 45, "y": 19, "action": "click"})
+        time.sleep(0.1)
+        d_closed = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=4).read().decode("utf-8"))
+        assert d_closed["launcher"] is False, f"clicking CranOS button did not close launcher: {d_closed}"
+        # Real mouse click on shifted Kiwix window close button (verifies absolute_offset hit-testing!)
+        close_x = kw_rect["x"] + kw_rect["w"] - 22
+        close_y = 38 + kw_rect["y"] + 17
+        post_json("/input", {"type": "mouse", "x": close_x, "y": close_y, "action": "click"})
+        time.sleep(0.12)
+        d_after_close = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=4).read().decode("utf-8"))
+        kw_after_close = next(w for w in d_after_close["windows"] if w["app"] == "kiwix")
+        assert kw_after_close["open"] is False, f"clicking moved Kiwix close button ({close_x},{close_y}) missed: {kw_after_close}"
+        post_json("/desktop", {"action": "close", "app": "terminal"})
+        post_json("/desktop", {"action": "open", "app": "chat"})
+        print(f"[v0.17-verify] Desktop Environment verified (7 apps, tile+float, drag={kw_rect['x']},{kw_rect['y']}, launcher click, offset close click)", flush=True)
 
         # Verify native on-screen Hardware Triage Dashboard toggle via F9
         st_f9, _ = post_json("/input", {"type": "key", "code": "F9"})

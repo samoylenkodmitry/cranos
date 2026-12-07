@@ -1,0 +1,1434 @@
+//! Native Cranpose application window contents for the CranOS Desktop Environment:
+//! - Reusable window chrome (`WindowChrome`) & compact controls (`DeBtn`, `DeChip`, `DeInput`).
+//! - `KiwixView`: offline OpenZIM archive browser, Xapian Glass search, and Markdown reader.
+//! - `FilesView`: unified ext4 / NTFS / ESP / RAM explorer + RAM BM25 & trigram search.
+//! - `WebView`: pure-Rust verified TLS 1.3 web search & URL Markdown reader.
+//! - `TerminalView`: interactive CranScript, Ring-3 x86_64 sandbox, and tool console.
+
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use core::cell::RefCell;
+
+use cranpose::{prelude::*, text::TextUnit};
+
+use crate::desktop::{
+    AppId, FilesUiState, InputTarget, KiwixUiState, TITLE_BAR_H, TerminalUiState, WebUiState,
+    WinRect,
+};
+use crate::ui::{UiAction, UiShared};
+
+pub fn de_txt(color: Color, size: f32) -> TextStyle {
+    TextStyle {
+        span_style: SpanStyle {
+            color: Some(color),
+            font_size: TextUnit::Sp(size),
+            ..SpanStyle::default()
+        },
+        ..TextStyle::default()
+    }
+}
+
+#[composable]
+pub fn DePill(label: String, bg: Color, fg: Color) {
+    Box(
+        Modifier::empty()
+            .background(bg)
+            .rounded_corners(6.0)
+            .padding_symmetric(8.0, 3.0),
+        BoxSpec::default(),
+        move || {
+            Text(label.clone(), Modifier::empty(), de_txt(fg, 11.5));
+        },
+    );
+}
+
+#[composable]
+pub fn DeBtn(label: String, bg: Color, fg: Color, on_click: impl FnMut() + 'static) {
+    Button(
+        Modifier::empty()
+            .background(bg)
+            .rounded_corners(7.0)
+            .padding_symmetric(9.0, 5.5),
+        ButtonSpec::default(),
+        on_click,
+        move || {
+            Text(label.clone(), Modifier::empty(), de_txt(fg, 12.0));
+        },
+    );
+}
+
+#[composable]
+pub fn DeChip(label: String, active: bool, accent: Color, on_click: impl FnMut() + 'static) {
+    let bg = if active {
+        accent.with_alpha(0.24)
+    } else {
+        Color::from_rgb_u8(20, 29, 46)
+    };
+    let border = if active {
+        accent
+    } else {
+        Color::from_rgb_u8(38, 52, 78)
+    };
+    let fg = if active {
+        Color::from_rgb_u8(241, 245, 249)
+    } else {
+        Color::from_rgb_u8(156, 172, 196)
+    };
+    Button(
+        Modifier::empty()
+            .background(bg)
+            .rounded_corners(6.0)
+            .border(1.0, border, RoundedCornerShape::uniform(6.0))
+            .padding_symmetric(8.0, 4.0),
+        ButtonSpec::default(),
+        on_click,
+        move || {
+            Text(label.clone(), Modifier::empty(), de_txt(fg, 11.5));
+        },
+    );
+}
+
+#[composable]
+pub fn DeInput(
+    value: String,
+    placeholder: &'static str,
+    focused: bool,
+    caret_visible: bool,
+    accent: Color,
+    on_focus: impl FnMut() + 'static,
+) {
+    let border_col = if focused {
+        accent
+    } else {
+        Color::from_rgb_u8(42, 56, 82)
+    };
+    let display = if value.is_empty() {
+        if focused && caret_visible {
+            format!("| {}", placeholder)
+        } else {
+            String::from(placeholder)
+        }
+    } else if focused && caret_visible {
+        format!("{}|", value)
+    } else {
+        value.clone()
+    };
+    let fg = if value.is_empty() {
+        Color::from_rgb_u8(118, 134, 160)
+    } else {
+        Color::from_rgb_u8(238, 244, 252)
+    };
+    Button(
+        Modifier::empty()
+            .fill_max_width()
+            .background(Color::from_rgb_u8(9, 14, 26))
+            .rounded_corners(7.0)
+            .border(1.0, border_col, RoundedCornerShape::uniform(7.0))
+            .padding_symmetric(11.0, 7.0),
+        ButtonSpec::default(),
+        on_focus,
+        move || {
+            let txt = display.clone();
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    Text(txt.clone(), Modifier::empty(), de_txt(fg, 12.5));
+                },
+            );
+        },
+    );
+}
+
+#[composable]
+fn TrafficDot(label: &'static str, bg: Color, on_click: impl FnMut() + 'static) {
+    Button(
+        Modifier::empty()
+            .size_points(22.0, 20.0)
+            .background(bg)
+            .rounded_corners(10.0),
+        ButtonSpec::default(),
+        on_click,
+        move || {
+            Text(
+                label,
+                Modifier::empty(),
+                de_txt(Color::from_rgb_u8(10, 14, 22), 11.0),
+            );
+        },
+    );
+}
+
+/// Renders a positioned desktop window with drop shadow, active border, titlebar chrome,
+/// minimize/maximize/close controls, and clipped interior body.
+#[composable(no_skip)]
+pub fn WindowFrame(
+    id: AppId,
+    rect: WinRect,
+    subtitle: String,
+    focused: bool,
+    floating: bool,
+    maximized: bool,
+    shared: Rc<RefCell<UiShared>>,
+    content: impl Fn() + 'static,
+) {
+    let (ar, ag, ab) = id.accent_rgb();
+    let accent = Color::from_rgb_u8(ar, ag, ab);
+    let border_col = if focused {
+        accent.with_alpha(0.85)
+    } else {
+        Color::from_rgb_u8(42, 55, 80)
+    };
+    let title_bg = if focused {
+        Color::from_rgb_u8(19, 28, 46)
+    } else {
+        Color::from_rgb_u8(14, 21, 35)
+    };
+    let body_bg = Color::from_rgb_u8(11, 17, 29).with_alpha(0.97);
+
+    // Subtle soft drop shadow behind floating non-maximized windows
+    if floating && !maximized {
+        Box(
+            Modifier::empty()
+                .absolute_offset(rect.x + 4.0, rect.y + 8.0)
+                .size_points(rect.w, rect.h)
+                .background(Color::from_rgb_u8(0, 0, 0).with_alpha(0.45))
+                .rounded_corners(12.0),
+            BoxSpec::default(),
+            || {},
+        );
+    }
+
+    let s_min = Rc::clone(&shared);
+    let s_max = Rc::clone(&shared);
+    let s_cls = Rc::clone(&shared);
+    let content_rc = Rc::new(content);
+    Column(
+        Modifier::empty()
+            .absolute_offset(rect.x, rect.y)
+            .size_points(rect.w, rect.h)
+            .background(body_bg)
+            .rounded_corners(11.0)
+            .border(if focused { 1.5 } else { 1.0 }, border_col, RoundedCornerShape::uniform(11.0))
+            .clip_to_bounds(),
+        ColumnSpec::default(),
+        move || {
+            // Window Titlebar (draggable in floating mode)
+            let s_min2 = Rc::clone(&s_min);
+            let s_max2 = Rc::clone(&s_max);
+            let s_cls2 = Rc::clone(&s_cls);
+            let sub = subtitle.clone();
+            Row(
+                Modifier::empty()
+                    .fill_max_width()
+                    .height(TITLE_BAR_H)
+                    .background(title_bg)
+                    .padding_symmetric(12.0, 0.0),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    let sub_l = sub.clone();
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default()
+                            .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                        move || {
+                            Box(
+                                Modifier::empty()
+                                    .background(accent.with_alpha(0.22))
+                                    .rounded_corners(5.0)
+                                    .border(1.0, accent.with_alpha(0.6), RoundedCornerShape::uniform(5.0))
+                                    .padding_symmetric(6.0, 2.0),
+                                BoxSpec::default(),
+                                move || {
+                                    Text(id.badge(), Modifier::empty(), de_txt(accent, 10.5));
+                                },
+                            );
+                            Text(
+                                id.title(),
+                                Modifier::empty(),
+                                de_txt(
+                                    if focused {
+                                        Color::from_rgb_u8(241, 245, 249)
+                                    } else {
+                                        Color::from_rgb_u8(164, 178, 200)
+                                    },
+                                    13.0,
+                                ),
+                            );
+                            if !sub_l.is_empty() {
+                                Text(
+                                    sub_l.clone(),
+                                    Modifier::empty(),
+                                    de_txt(Color::from_rgb_u8(116, 134, 162), 11.5),
+                                );
+                            }
+                        },
+                    );
+                    let sm = Rc::clone(&s_min2);
+                    let sx = Rc::clone(&s_max2);
+                    let sc = Rc::clone(&s_cls2);
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default()
+                            .horizontal_arrangement(LinearArrangement::spaced_by(7.0))
+                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                        move || {
+                            let sm_c = Rc::clone(&sm);
+                            let sx_c = Rc::clone(&sx);
+                            let sc_c = Rc::clone(&sc);
+                            TrafficDot("-", Color::from_rgb_u8(245, 158, 11), move || {
+                                sm_c.borrow_mut().actions.push(UiAction::WinMinimize(id));
+                            });
+                            TrafficDot(
+                                if maximized { "=" } else { "+" },
+                                Color::from_rgb_u8(34, 197, 94),
+                                move || {
+                                    sx_c.borrow_mut().actions.push(UiAction::WinMaximize(id));
+                                },
+                            );
+                            TrafficDot("x", Color::from_rgb_u8(244, 63, 94), move || {
+                                sc_c.borrow_mut().actions.push(UiAction::WinClose(id));
+                            });
+                        },
+                    );
+                },
+            );
+
+            // Titlebar divider
+            Box(
+                Modifier::empty()
+                    .fill_max_width()
+                    .height(1.0)
+                    .background(Color::from_rgb_u8(30, 42, 64)),
+                BoxSpec::default(),
+                || {},
+            );
+
+            // Window Body
+            let body_content = Rc::clone(&content_rc);
+            Box(
+                Modifier::empty().fill_max_width().weight(1.0).clip_to_bounds(),
+                BoxSpec::default(),
+                move || {
+                    body_content();
+                },
+            );
+        },
+    );
+}
+
+fn short_zim_label(filename: &str) -> String {
+    let base = filename.strip_suffix(".zim").unwrap_or(filename);
+    if base.len() <= 26 {
+        String::from(base)
+    } else {
+        let mut s: String = base.chars().take(24).collect();
+        s.push_str("..");
+        s
+    }
+}
+
+fn fmt_size_compact(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!(
+            "{}.{}G",
+            bytes / (1024 * 1024 * 1024),
+            (bytes / (102 * 1024 * 1024)) % 10
+        )
+    } else if bytes >= 1024 * 1024 {
+        format!("{}M", bytes / (1024 * 1024))
+    } else if bytes >= 1024 {
+        format!("{}K", bytes / 1024)
+    } else {
+        format!("{}B", bytes)
+    }
+}
+
+/// Offline Kiwix OpenZIM library browser + Xapian Glass B-tree search + Markdown reader.
+#[composable(no_skip)]
+pub fn KiwixView(
+    state: KiwixUiState,
+    input_focused: bool,
+    caret_visible: bool,
+    has_model: bool,
+    list_scroll: ScrollState,
+    body_scroll: ScrollState,
+    shared: Rc<RefCell<UiShared>>,
+) {
+    let accent = Color::from_rgb_u8(52, 211, 153);
+    let text_primary = Color::from_rgb_u8(238, 244, 252);
+    let text_muted = Color::from_rgb_u8(138, 154, 180);
+
+    Column(
+        Modifier::empty().fill_max_size().padding(12.0),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+        move || {
+            // Search bar + mode buttons
+            let q = state.query.clone();
+            let s_in = Rc::clone(&shared);
+            let s_go = Rc::clone(&shared);
+            let s_re = Rc::clone(&shared);
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    let q_c = q.clone();
+                    let si = Rc::clone(&s_in);
+                    Box(Modifier::empty().weight(1.0), BoxSpec::default(), move || {
+                        let si2 = Rc::clone(&si);
+                        DeInput(
+                            q_c.clone(),
+                            "Search offline Wikipedia, StackOverflow, ArchWiki...",
+                            input_focused,
+                            caret_visible,
+                            accent,
+                            move || {
+                                let mut sh = si2.borrow_mut();
+                                sh.desktop.active_input = InputTarget::KiwixQuery;
+                                sh.notify();
+                            },
+                        );
+                    });
+                    let sg = Rc::clone(&s_go);
+                    DeBtn(
+                        String::from("Search"),
+                        Color::from_rgb_u8(13, 128, 92),
+                        text_primary,
+                        move || {
+                            sg.borrow_mut().actions.push(UiAction::KiwixSearch);
+                        },
+                    );
+                    let sr = Rc::clone(&s_re);
+                    DeBtn(
+                        String::from("Rescan"),
+                        Color::from_rgb_u8(24, 34, 52),
+                        text_muted,
+                        move || {
+                            sr.borrow_mut().actions.push(UiAction::KiwixRescan);
+                        },
+                    );
+                },
+            );
+
+            // Search mode chips + status line
+            let mode = state.mode.clone();
+            let status = state.status.clone();
+            let s_m = Rc::clone(&shared);
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    let mode_c = mode.clone();
+                    let sm = Rc::clone(&s_m);
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                        move || {
+                            for (key, lbl) in [
+                                ("auto", "Title + Xapian"),
+                                ("fulltext", "Fulltext"),
+                                ("prefix", "Prefix"),
+                            ] {
+                                let active = mode_c == key;
+                                let sm_i = Rc::clone(&sm);
+                                DeChip(String::from(lbl), active, accent, move || {
+                                    let mut sh = sm_i.borrow_mut();
+                                    sh.kiwix.mode = String::from(key);
+                                    sh.notify();
+                                });
+                            }
+                        },
+                    );
+                    Text(status.clone(), Modifier::empty(), de_txt(text_muted, 11.5));
+                },
+            );
+
+            // Two-column split: Archives sidebar (left) + Hits / Article reader (right)
+            let cat = state.catalog.clone();
+            let sel = state.selected_archive.clone();
+            let hits = state.hits.clone();
+            let art_title = state.article_title.clone();
+            let art_arch = state.article_archive.clone();
+            let art_path = state.article_path.clone();
+            let art_text = state.article_text.clone();
+            let art_off = state.article_offset;
+            let art_tot = state.article_total;
+            let s_left = Rc::clone(&shared);
+            let s_right = Rc::clone(&shared);
+
+            Row(
+                Modifier::empty().fill_max_width().weight(1.0),
+                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(10.0)),
+                move || {
+                    // Left archive list (235 px wide)
+                    let cat_l = cat.clone();
+                    let sel_l = sel.clone();
+                    let sl = Rc::clone(&s_left);
+                    Column(
+                        Modifier::empty()
+                            .width(236.0)
+                            .fill_max_height()
+                            .background(Color::from_rgb_u8(15, 22, 36))
+                            .rounded_corners(8.0)
+                            .border(1.0, Color::from_rgb_u8(30, 42, 64), RoundedCornerShape::uniform(8.0))
+                            .vertical_scroll(list_scroll, false)
+                            .padding(8.0),
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(4.0)),
+                        move || {
+                            Text(
+                                format!("ARCHIVES ({})", cat_l.len()),
+                                Modifier::empty().padding_symmetric(4.0, 2.0),
+                                de_txt(text_muted, 10.5),
+                            );
+                            let sl_all = Rc::clone(&sl);
+                            let is_all = sel_l == "all";
+                            DeChip(String::from("Top 5 (newest)"), is_all, accent, move || {
+                                let mut sh = sl_all.borrow_mut();
+                                sh.kiwix.selected_archive = String::from("all");
+                                sh.notify();
+                            });
+                            for z in &cat_l {
+                                let active = sel_l == z.filename;
+                                let fname = z.filename.clone();
+                                let sl_i = Rc::clone(&sl);
+                                let lbl = format!(
+                                    "{} ({})",
+                                    short_zim_label(&z.filename),
+                                    fmt_size_compact(z.size_bytes)
+                                );
+                                Button(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(if active {
+                                            accent.with_alpha(0.20)
+                                        } else {
+                                            Color::from_rgb_u8(18, 27, 44)
+                                        })
+                                        .rounded_corners(6.0)
+                                        .padding_symmetric(7.0, 5.0),
+                                    ButtonSpec::default(),
+                                    move || {
+                                        let mut sh = sl_i.borrow_mut();
+                                        sh.kiwix.selected_archive = fname.clone();
+                                        sh.notify();
+                                    },
+                                    move || {
+                                        let txt = lbl.clone();
+                                        let col = if active { text_primary } else { text_muted };
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default(),
+                                            move || {
+                                                Text(txt.clone(), Modifier::empty(), de_txt(col, 11.0));
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                        },
+                    );
+
+                    // Right hits + Markdown article pane
+                    let hits_r = hits.clone();
+                    let at = art_title.clone();
+                    let aa = art_arch.clone();
+                    let ap = art_path.clone();
+                    let ax = art_text.clone();
+                    let sr = Rc::clone(&s_right);
+                    Column(
+                        Modifier::empty()
+                            .weight(1.0)
+                            .fill_max_height()
+                            .background(Color::from_rgb_u8(13, 20, 33))
+                            .rounded_corners(8.0)
+                            .border(1.0, Color::from_rgb_u8(30, 42, 64), RoundedCornerShape::uniform(8.0))
+                            .vertical_scroll(body_scroll, false)
+                            .padding(12.0),
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+                        move || {
+                            if !hits_r.is_empty() && ax.is_empty() {
+                                for h in &hits_r {
+                                    let ha = h.archive.clone();
+                                    let hp = h.path.clone();
+                                    let ht = h.title.clone();
+                                    let hs = h.source;
+                                    let sr_h = Rc::clone(&sr);
+                                    Button(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(Color::from_rgb_u8(19, 29, 48))
+                                            .rounded_corners(7.0)
+                                            .border(
+                                                1.0,
+                                                Color::from_rgb_u8(34, 48, 74),
+                                                RoundedCornerShape::uniform(7.0),
+                                            )
+                                            .padding_symmetric(10.0, 7.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            sr_h.borrow_mut().actions.push(UiAction::KiwixOpen {
+                                                archive: ha.clone(),
+                                                path: hp.clone(),
+                                                offset: 0,
+                                            });
+                                        },
+                                        {
+                                            let ha2 = h.archive.clone();
+                                            let hp2 = h.path.clone();
+                                            move || {
+                                                let ht_row = ht.clone();
+                                                let meta_row = format!("{}  |  {}  |  {}", ha2, hp2, hs);
+                                                Column(
+                                                    Modifier::empty().fill_max_width(),
+                                                    ColumnSpec::default()
+                                                        .vertical_arrangement(LinearArrangement::spaced_by(2.0)),
+                                                    move || {
+                                                        Text(
+                                                            ht_row.clone(),
+                                                            Modifier::empty(),
+                                                            de_txt(text_primary, 13.0),
+                                                        );
+                                                        Text(
+                                                            meta_row.clone(),
+                                                            Modifier::empty(),
+                                                            de_txt(accent, 10.5),
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    );
+                                }
+                            } else if !ax.is_empty() {
+                                let sr_back = Rc::clone(&sr);
+                                let sr_prev = Rc::clone(&sr);
+                                let sr_next = Rc::clone(&sr);
+                                let sr_ai = Rc::clone(&sr);
+                                let aa_p = aa.clone();
+                                let ap_p = ap.clone();
+                                let aa_n = aa.clone();
+                                let ap_n = ap.clone();
+                                let at_h = at.clone();
+                                let at_ai = at.clone();
+                                let ax_ai = ax.clone();
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        Text(
+                                            at_h.clone(),
+                                            Modifier::empty(),
+                                            de_txt(text_primary, 16.0),
+                                        );
+                                        let sb = Rc::clone(&sr_back);
+                                        let sp = Rc::clone(&sr_prev);
+                                        let sn = Rc::clone(&sr_next);
+                                        let sa = Rc::clone(&sr_ai);
+                                        let aap = aa_p.clone();
+                                        let app = ap_p.clone();
+                                        let aan = aa_n.clone();
+                                        let apn = ap_n.clone();
+                                        let atai = at_ai.clone();
+                                        let axai = ax_ai.clone();
+                                        Row(
+                                            Modifier::empty(),
+                                            RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                            move || {
+                                                let sb2 = Rc::clone(&sb);
+                                                DeBtn(
+                                                    String::from("Results"),
+                                                    Color::from_rgb_u8(26, 36, 56),
+                                                    text_muted,
+                                                    move || {
+                                                        let mut sh = sb2.borrow_mut();
+                                                        sh.kiwix.article_text.clear();
+                                                        sh.notify();
+                                                    },
+                                                );
+                                                if art_off > 0 {
+                                                    let sp2 = Rc::clone(&sp);
+                                                    let a = aap.clone();
+                                                    let p = app.clone();
+                                                    DeBtn(
+                                                        String::from("Prev"),
+                                                        Color::from_rgb_u8(26, 36, 56),
+                                                        text_primary,
+                                                        move || {
+                                                            sp2.borrow_mut().actions.push(UiAction::KiwixOpen {
+                                                                archive: a.clone(),
+                                                                path: p.clone(),
+                                                                offset: art_off.saturating_sub(6000),
+                                                            });
+                                                        },
+                                                    );
+                                                }
+                                                if art_off + 6000 < art_tot {
+                                                    let sn2 = Rc::clone(&sn);
+                                                    let a = aan.clone();
+                                                    let p = apn.clone();
+                                                    DeBtn(
+                                                        String::from("Next"),
+                                                        Color::from_rgb_u8(26, 36, 56),
+                                                        text_primary,
+                                                        move || {
+                                                            sn2.borrow_mut().actions.push(UiAction::KiwixOpen {
+                                                                archive: a.clone(),
+                                                                path: p.clone(),
+                                                                offset: art_off + 6000,
+                                                            });
+                                                        },
+                                                    );
+                                                }
+                                                if has_model {
+                                                    let sa2 = Rc::clone(&sa);
+                                                    let tt = atai.clone();
+                                                    let body_ex: String = axai.chars().take(2400).collect();
+                                                    DeBtn(
+                                                        String::from("Ask AI"),
+                                                        Color::from_rgb_u8(14, 96, 128),
+                                                        text_primary,
+                                                        move || {
+                                                            sa2.borrow_mut().actions.push(UiAction::AskAiAbout {
+                                                                title: tt.clone(),
+                                                                excerpt: body_ex.clone(),
+                                                            });
+                                                        },
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+                                Text(
+                                    format!(
+                                        "{}  |  {}  |  chars {}..{} of {}",
+                                        aa,
+                                        ap,
+                                        art_off,
+                                        (art_off + ax.chars().count()).min(art_tot),
+                                        art_tot
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(accent, 11.0),
+                                );
+                                Box(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .height(1.0)
+                                        .background(Color::from_rgb_u8(30, 42, 64)),
+                                    BoxSpec::default(),
+                                    || {},
+                                );
+                                Text(ax.clone(), Modifier::empty(), de_txt(text_primary, 13.0));
+                            } else {
+                                Text(
+                                    "Offline Knowledge Library",
+                                    Modifier::empty(),
+                                    de_txt(text_primary, 16.0),
+                                );
+                                Text(
+                                    "Pick an archive on the left (or Top 5), type a query above, and press Enter. Multi-word queries use the embedded Xapian Glass B-tree directly off bare-metal storage with zero internet.",
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 12.5),
+                                );
+                            }
+                        },
+                    );
+                },
+            );
+        },
+    );
+}
+
+/// Bare-metal File Explorer (ext4 + NTFS + ESP + /ram) + RAM BM25 / trigram search.
+#[composable(no_skip)]
+pub fn FilesView(
+    state: FilesUiState,
+    ext4_count: usize,
+    ntfs_count: usize,
+    esp_count: usize,
+    input_focused: bool,
+    caret_visible: bool,
+    has_model: bool,
+    list_scroll: ScrollState,
+    preview_scroll: ScrollState,
+    shared: Rc<RefCell<UiShared>>,
+) {
+    let accent = Color::from_rgb_u8(251, 191, 36);
+    let text_primary = Color::from_rgb_u8(238, 244, 252);
+    let text_muted = Color::from_rgb_u8(138, 154, 180);
+
+    Column(
+        Modifier::empty().fill_max_size().padding(12.0),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+        move || {
+            // Volume root chips + Up + Index Folder
+            let cur = state.current_path.clone();
+            let s_nav = Rc::clone(&shared);
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    for vi in 0..ext4_count {
+                        let root = format!("vol{}:/", vi);
+                        let active = cur.starts_with(&root);
+                        let sn = Rc::clone(&s_nav);
+                        let r_c = root.clone();
+                        DeChip(format!("ext4 vol{}", vi), active, accent, move || {
+                            sn.borrow_mut().actions.push(UiAction::FilesNavigate(r_c.clone()));
+                        });
+                    }
+                    for ni in 0..ntfs_count {
+                        let root = format!("/ntfs{}/", ni);
+                        let active = cur.starts_with(&root);
+                        let sn = Rc::clone(&s_nav);
+                        let r_c = root.clone();
+                        DeChip(format!("ntfs{}", ni), active, accent, move || {
+                            sn.borrow_mut().actions.push(UiAction::FilesNavigate(r_c.clone()));
+                        });
+                    }
+                    if esp_count > 0 {
+                        let active = cur.starts_with("/esp");
+                        let sn = Rc::clone(&s_nav);
+                        DeChip(String::from("esp0"), active, accent, move || {
+                            sn.borrow_mut()
+                                .actions
+                                .push(UiAction::FilesNavigate(String::from("/esp0/")));
+                        });
+                    }
+                    let sn_ram = Rc::clone(&s_nav);
+                    DeChip(String::from("/ram"), cur.starts_with("/ram"), accent, move || {
+                        sn_ram
+                            .borrow_mut()
+                            .actions
+                            .push(UiAction::FilesNavigate(String::from("/ram")));
+                    });
+                    let sn_up = Rc::clone(&s_nav);
+                    DeBtn(
+                        String::from("Up"),
+                        Color::from_rgb_u8(26, 36, 56),
+                        text_primary,
+                        move || {
+                            sn_up.borrow_mut().actions.push(UiAction::FilesUp);
+                        },
+                    );
+                    let sn_idx = Rc::clone(&s_nav);
+                    let cur_idx = cur.clone();
+                    DeBtn(
+                        String::from("Index Folder"),
+                        Color::from_rgb_u8(78, 56, 14),
+                        accent,
+                        move || {
+                            sn_idx
+                                .borrow_mut()
+                                .actions
+                                .push(UiAction::FilesBuildIndex(cur_idx.clone()));
+                        },
+                    );
+                },
+            );
+
+            // RAM BM25 / trigram search bar
+            let sq = state.search_query.clone();
+            let sm = state.search_mode.clone();
+            let s_sq = Rc::clone(&shared);
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    let sq_c = sq.clone();
+                    let s1 = Rc::clone(&s_sq);
+                    Box(Modifier::empty().weight(1.0), BoxSpec::default(), move || {
+                        let s1b = Rc::clone(&s1);
+                        DeInput(
+                            sq_c.clone(),
+                            "Query indexed files (microsecond BM25 or trigram substring)...",
+                            input_focused,
+                            caret_visible,
+                            accent,
+                            move || {
+                                let mut sh = s1b.borrow_mut();
+                                sh.desktop.active_input = InputTarget::FilesSearch;
+                                sh.notify();
+                            },
+                        );
+                    });
+                    let s_bm = Rc::clone(&s_sq);
+                    DeChip(String::from("BM25"), sm == "bm25", accent, move || {
+                        let mut sh = s_bm.borrow_mut();
+                        sh.files.search_mode = String::from("bm25");
+                        sh.notify();
+                    });
+                    let s_sub = Rc::clone(&s_sq);
+                    DeChip(String::from("Substr"), sm == "substr", accent, move || {
+                        let mut sh = s_sub.borrow_mut();
+                        sh.files.search_mode = String::from("substr");
+                        sh.notify();
+                    });
+                    let s_go = Rc::clone(&s_sq);
+                    DeBtn(
+                        String::from("Find"),
+                        Color::from_rgb_u8(120, 82, 14),
+                        text_primary,
+                        move || {
+                            s_go.borrow_mut().actions.push(UiAction::FilesQuery);
+                        },
+                    );
+                },
+            );
+
+            // Breadcrumb + index summary
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default().horizontal_arrangement(LinearArrangement::SpaceBetween),
+                {
+                    let path_lbl = state.current_path.clone();
+                    let idx_lbl = format!("{}  |  {}", state.index_summary, state.status);
+                    move || {
+                        Text(path_lbl.clone(), Modifier::empty(), de_txt(accent, 11.5));
+                        Text(idx_lbl.clone(), Modifier::empty(), de_txt(text_muted, 11.0));
+                    }
+                },
+            );
+
+            // Split pane: directory entries (left) + file preview / index hits (right)
+            let entries = state.entries.clone();
+            let cur_dir = state.current_path.clone();
+            let hits = state.search_hits.clone();
+            let prev_path = state.preview_path.clone();
+            let prev_text = state.preview_text.clone();
+            let s_l = Rc::clone(&shared);
+            let s_r = Rc::clone(&shared);
+
+            Row(
+                Modifier::empty().fill_max_width().weight(1.0),
+                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(10.0)),
+                move || {
+                    let ents = entries.clone();
+                    let cd = cur_dir.clone();
+                    let sl = Rc::clone(&s_l);
+                    Column(
+                        Modifier::empty()
+                            .width(290.0)
+                            .fill_max_height()
+                            .background(Color::from_rgb_u8(15, 22, 36))
+                            .rounded_corners(8.0)
+                            .border(1.0, Color::from_rgb_u8(30, 42, 64), RoundedCornerShape::uniform(8.0))
+                            .vertical_scroll(list_scroll, false)
+                            .padding(8.0),
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(3.0)),
+                        move || {
+                            for e in ents.iter().take(160) {
+                                let next_path = if cd.ends_with('/') {
+                                    format!("{}{}", cd, e.name)
+                                } else {
+                                    format!("{}/{}", cd, e.name)
+                                };
+                                let is_dir = e.is_dir;
+                                let is_zim = !is_dir
+                                    && e.name.len() > 4
+                                    && e.name.as_bytes()[e.name.len() - 4..]
+                                        .eq_ignore_ascii_case(b".zim");
+                                let lbl = if is_dir {
+                                    format!("[D] {}/", e.name)
+                                } else {
+                                    format!("{} ({})", e.name, fmt_size_compact(e.size))
+                                };
+                                let fg = if is_dir {
+                                    accent
+                                } else if is_zim {
+                                    Color::from_rgb_u8(52, 211, 153)
+                                } else {
+                                    text_primary
+                                };
+                                let sl_i = Rc::clone(&sl);
+                                let z_name = e.name.clone();
+                                Button(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(Color::from_rgb_u8(18, 27, 44))
+                                        .rounded_corners(5.0)
+                                        .padding_symmetric(7.0, 4.5),
+                                    ButtonSpec::default(),
+                                    move || {
+                                        let mut sh = sl_i.borrow_mut();
+                                        if is_dir {
+                                            sh.actions.push(UiAction::FilesNavigate(next_path.clone()));
+                                        } else if is_zim {
+                                            sh.kiwix.selected_archive = z_name.clone();
+                                            sh.desktop.open_or_focus(AppId::Kiwix);
+                                            sh.notify();
+                                        } else {
+                                            sh.actions.push(UiAction::FilesOpen(next_path.clone()));
+                                        }
+                                    },
+                                    move || {
+                                        let txt = lbl.clone();
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default(),
+                                            move || {
+                                                Text(txt.clone(), Modifier::empty(), de_txt(fg, 11.5));
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                            if ents.is_empty() {
+                                Text("(empty directory)", Modifier::empty(), de_txt(text_muted, 11.5));
+                            }
+                        },
+                    );
+
+                    // Right preview / search hits pane
+                    let sr = Rc::clone(&s_r);
+                    let hr = hits.clone();
+                    let pp = prev_path.clone();
+                    let pt = prev_text.clone();
+                    Column(
+                        Modifier::empty()
+                            .weight(1.0)
+                            .fill_max_height()
+                            .background(Color::from_rgb_u8(13, 20, 33))
+                            .rounded_corners(8.0)
+                            .border(1.0, Color::from_rgb_u8(30, 42, 64), RoundedCornerShape::uniform(8.0))
+                            .vertical_scroll(preview_scroll, false)
+                            .padding(12.0),
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(6.0)),
+                        move || {
+                            if !hr.is_empty() && pt.is_empty() {
+                                for h in &hr {
+                                    let hp = h.path.clone();
+                                    let hdr = format!("{}:{}  (score {:.2})", h.path, h.line, h.score);
+                                    let sn = h.snippet.clone();
+                                    let sr_h = Rc::clone(&sr);
+                                    Button(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(Color::from_rgb_u8(19, 29, 48))
+                                            .rounded_corners(6.0)
+                                            .padding_symmetric(9.0, 6.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            sr_h.borrow_mut().actions.push(UiAction::FilesOpen(hp.clone()));
+                                        },
+                                        move || {
+                                            let hdr_row = hdr.clone();
+                                            let sn_row = sn.clone();
+                                            Column(
+                                                Modifier::empty().fill_max_width(),
+                                                ColumnSpec::default()
+                                                    .vertical_arrangement(LinearArrangement::spaced_by(2.0)),
+                                                move || {
+                                                    Text(hdr_row.clone(), Modifier::empty(), de_txt(accent, 11.5));
+                                                    Text(sn_row.clone(), Modifier::empty(), de_txt(text_primary, 11.5));
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+                            } else if !pt.is_empty() {
+                                let sr_clr = Rc::clone(&sr);
+                                let sr_ai = Rc::clone(&sr);
+                                let pp_h = pp.clone();
+                                let pp_ai = pp.clone();
+                                let pt_ai = pt.clone();
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        Text(pp_h.clone(), Modifier::empty(), de_txt(accent, 12.5));
+                                        let sc = Rc::clone(&sr_clr);
+                                        let sa = Rc::clone(&sr_ai);
+                                        let title = pp_ai.clone();
+                                        let excerpt: String = pt_ai.chars().take(2400).collect();
+                                        Row(
+                                            Modifier::empty(),
+                                            RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                            move || {
+                                                let sc2 = Rc::clone(&sc);
+                                                DeBtn(
+                                                    String::from("Close"),
+                                                    Color::from_rgb_u8(26, 36, 56),
+                                                    text_muted,
+                                                    move || {
+                                                        let mut sh = sc2.borrow_mut();
+                                                        sh.files.preview_text.clear();
+                                                        sh.files.preview_path.clear();
+                                                        sh.notify();
+                                                    },
+                                                );
+                                                if has_model {
+                                                    let sa2 = Rc::clone(&sa);
+                                                    let t2 = title.clone();
+                                                    let e2 = excerpt.clone();
+                                                    DeBtn(
+                                                        String::from("Ask AI"),
+                                                        Color::from_rgb_u8(14, 96, 128),
+                                                        text_primary,
+                                                        move || {
+                                                            sa2.borrow_mut().actions.push(UiAction::AskAiAbout {
+                                                                title: t2.clone(),
+                                                                excerpt: e2.clone(),
+                                                            });
+                                                        },
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+                                Text(pt.clone(), Modifier::empty(), de_txt(text_primary, 12.0));
+                            } else {
+                                Text(
+                                    "Click any text file on the left to preview, click a `.zim` file to open it in Kiwix, or click `Index Folder` to build a RAM BM25 + trigram index.",
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 12.0),
+                                );
+                            }
+                        },
+                    );
+                },
+            );
+        },
+    );
+}
+
+/// Verified pure-Rust TLS 1.3 Web Search & URL Markdown Reader window.
+#[composable(no_skip)]
+pub fn WebView(
+    state: WebUiState,
+    input_focused: bool,
+    caret_visible: bool,
+    has_model: bool,
+    scroll: ScrollState,
+    shared: Rc<RefCell<UiShared>>,
+) {
+    let accent = Color::from_rgb_u8(129, 140, 248);
+    let text_primary = Color::from_rgb_u8(238, 244, 252);
+    let text_muted = Color::from_rgb_u8(138, 154, 180);
+
+    Column(
+        Modifier::empty().fill_max_size().padding(12.0),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+        move || {
+            let q = state.query.clone();
+            let s_in = Rc::clone(&shared);
+            let s_go = Rc::clone(&shared);
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    let q_c = q.clone();
+                    let si = Rc::clone(&s_in);
+                    Box(Modifier::empty().weight(1.0), BoxSpec::default(), move || {
+                        let si2 = Rc::clone(&si);
+                        DeInput(
+                            q_c.clone(),
+                            "Search live web or enter https://example.com ...",
+                            input_focused,
+                            caret_visible,
+                            accent,
+                            move || {
+                                let mut sh = si2.borrow_mut();
+                                sh.desktop.active_input = InputTarget::WebQuery;
+                                sh.notify();
+                            },
+                        );
+                    });
+                    let sg = Rc::clone(&s_go);
+                    DeBtn(
+                        String::from("Go"),
+                        Color::from_rgb_u8(67, 56, 202),
+                        text_primary,
+                        move || {
+                            sg.borrow_mut().actions.push(UiAction::WebGo);
+                        },
+                    );
+                },
+            );
+
+            let eng = state.engine.clone();
+            let status = state.status.clone();
+            let s_e = Rc::clone(&shared);
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    let ec = eng.clone();
+                    let se = Rc::clone(&s_e);
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                        move || {
+                            for (k, lbl) in [
+                                ("auto", "Auto"),
+                                ("wikipedia", "Wikipedia"),
+                                ("github", "GitHub"),
+                                ("ddg", "DuckDuckGo"),
+                            ] {
+                                let sei = Rc::clone(&se);
+                                DeChip(String::from(lbl), ec == k, accent, move || {
+                                    let mut sh = sei.borrow_mut();
+                                    sh.web.engine = String::from(k);
+                                    sh.notify();
+                                });
+                            }
+                        },
+                    );
+                    Text(status.clone(), Modifier::empty(), de_txt(text_muted, 11.0));
+                },
+            );
+
+            let res = state.results.clone();
+            let purl = state.page_url.clone();
+            let ptxt = state.page_text.clone();
+            let sb = Rc::clone(&shared);
+            Column(
+                Modifier::empty()
+                    .fill_max_width()
+                    .weight(1.0)
+                    .background(Color::from_rgb_u8(13, 20, 33))
+                    .rounded_corners(8.0)
+                    .border(1.0, Color::from_rgb_u8(30, 42, 64), RoundedCornerShape::uniform(8.0))
+                    .vertical_scroll(scroll, false)
+                    .padding(12.0),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+                move || {
+                    if !ptxt.is_empty() {
+                        let s_back = Rc::clone(&sb);
+                        let s_ai = Rc::clone(&sb);
+                        let u_h = purl.clone();
+                        let u_ai = purl.clone();
+                        let t_ai = ptxt.clone();
+                        Row(
+                            Modifier::empty().fill_max_width(),
+                            RowSpec::default()
+                                .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                            move || {
+                                Text(u_h.clone(), Modifier::empty(), de_txt(accent, 12.0));
+                                let sb2 = Rc::clone(&s_back);
+                                let sa2 = Rc::clone(&s_ai);
+                                let u2 = u_ai.clone();
+                                let ex: String = t_ai.chars().take(2400).collect();
+                                Row(
+                                    Modifier::empty(),
+                                    RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                    move || {
+                                        let sbb = Rc::clone(&sb2);
+                                        DeBtn(
+                                            String::from("Back"),
+                                            Color::from_rgb_u8(26, 36, 56),
+                                            text_muted,
+                                            move || {
+                                                let mut sh = sbb.borrow_mut();
+                                                sh.web.page_text.clear();
+                                                sh.notify();
+                                            },
+                                        );
+                                        if has_model {
+                                            let saa = Rc::clone(&sa2);
+                                            let ut = u2.clone();
+                                            let ue = ex.clone();
+                                            DeBtn(
+                                                String::from("Ask AI"),
+                                                Color::from_rgb_u8(14, 96, 128),
+                                                text_primary,
+                                                move || {
+                                                    saa.borrow_mut().actions.push(UiAction::AskAiAbout {
+                                                        title: ut.clone(),
+                                                        excerpt: ue.clone(),
+                                                    });
+                                                },
+                                            );
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                        Text(ptxt.clone(), Modifier::empty(), de_txt(text_primary, 12.5));
+                    } else if !res.is_empty() {
+                        for r in &res {
+                            let ru = r.url.clone();
+                            let rt = r.title.clone();
+                            let rs = r.snippet.clone();
+                            let s_open = Rc::clone(&sb);
+                            Button(
+                                Modifier::empty()
+                                    .fill_max_width()
+                                    .background(Color::from_rgb_u8(19, 29, 48))
+                                    .rounded_corners(7.0)
+                                    .padding(10.0),
+                                ButtonSpec::default(),
+                                move || {
+                                    s_open.borrow_mut().actions.push(UiAction::WebFetch(ru.clone()));
+                                },
+                                {
+                                    let ru2 = r.url.clone();
+                                    move || {
+                                        let rt_row = rt.clone();
+                                        let ru_row = ru2.clone();
+                                        let rs_row = rs.clone();
+                                        Column(
+                                            Modifier::empty().fill_max_width(),
+                                            ColumnSpec::default()
+                                                .vertical_arrangement(LinearArrangement::spaced_by(3.0)),
+                                            move || {
+                                                Text(rt_row.clone(), Modifier::empty(), de_txt(text_primary, 13.5));
+                                                Text(ru_row.clone(), Modifier::empty(), de_txt(accent, 11.0));
+                                                if !rs_row.is_empty() {
+                                                    Text(rs_row.clone(), Modifier::empty(), de_txt(text_muted, 11.5));
+                                                }
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+                        }
+                    } else {
+                        Text(
+                            "Live TLS 1.3 connections verify server X.509 chains against Mozilla root CAs using CMOS RTC UTC time and hardware RDRAND.",
+                            Modifier::empty(),
+                            de_txt(text_muted, 12.5),
+                        );
+                    }
+                },
+            );
+        },
+    );
+}
+
+/// Interactive bare-metal CranScript + Ring-3 x86_64 Sandbox + diagnostic Terminal window.
+#[composable(no_skip)]
+pub fn TerminalView(
+    state: TerminalUiState,
+    input_focused: bool,
+    caret_visible: bool,
+    scroll: ScrollState,
+    shared: Rc<RefCell<UiShared>>,
+) {
+    let accent = Color::from_rgb_u8(45, 212, 191);
+    let text_primary = Color::from_rgb_u8(226, 238, 248);
+    let text_muted = Color::from_rgb_u8(130, 148, 174);
+
+    Column(
+        Modifier::empty().fill_max_size().padding(12.0),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+        move || {
+            // Quick clickable preset chips (zero command memorization needed)
+            let s_pre = Rc::clone(&shared);
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                move || {
+                    for (lbl, cmd) in [
+                        ("Help", "help"),
+                        ("Sys Info", "sys"),
+                        ("Disks & SMART", "smart"),
+                        ("Kiwix List", "zims"),
+                        ("Sandbox x86", "asm mov rax, 40; add rax, 2; ret"),
+                        ("Audio Chord", "audio_chord(440, 220); return \"played\";"),
+                        ("Clear", "clear"),
+                    ] {
+                        let sp = Rc::clone(&s_pre);
+                        DeChip(String::from(lbl), false, accent, move || {
+                            sp.borrow_mut()
+                                .actions
+                                .push(UiAction::TerminalExec(String::from(cmd)));
+                        });
+                    }
+                },
+            );
+
+            // Output log
+            let lines = state.lines.clone();
+            Column(
+                Modifier::empty()
+                    .fill_max_width()
+                    .weight(1.0)
+                    .background(Color::from_rgb_u8(7, 11, 20))
+                    .rounded_corners(8.0)
+                    .border(1.0, Color::from_rgb_u8(28, 40, 60), RoundedCornerShape::uniform(8.0))
+                    .vertical_scroll(scroll, false)
+                    .padding(10.0),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.5)),
+                move || {
+                    for ln in &lines {
+                        let col = match ln.kind {
+                            1 => accent,
+                            2 => Color::from_rgb_u8(74, 222, 128),
+                            3 => Color::from_rgb_u8(251, 113, 133),
+                            _ => text_primary,
+                        };
+                        Text(ln.text.clone(), Modifier::empty(), de_txt(col, 12.0));
+                    }
+                },
+            );
+
+            // Command prompt input
+            let inp = state.input.clone();
+            let s_in = Rc::clone(&shared);
+            let s_run = Rc::clone(&shared);
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    Text(">", Modifier::empty(), de_txt(accent, 14.0));
+                    let ic = inp.clone();
+                    let si = Rc::clone(&s_in);
+                    Box(Modifier::empty().weight(1.0), BoxSpec::default(), move || {
+                        let si2 = Rc::clone(&si);
+                        DeInput(
+                            ic.clone(),
+                            "help | ls / | smart | zims | asm mov rax, 42; ret | return 6*7;",
+                            input_focused,
+                            caret_visible,
+                            accent,
+                            move || {
+                                let mut sh = si2.borrow_mut();
+                                sh.desktop.active_input = InputTarget::TerminalCmd;
+                                sh.notify();
+                            },
+                        );
+                    });
+                    let sr = Rc::clone(&s_run);
+                    DeBtn(
+                        String::from("Run"),
+                        Color::from_rgb_u8(15, 118, 110),
+                        text_primary,
+                        move || {
+                            let cmd = sr.borrow().terminal.input.clone();
+                            if !cmd.trim().is_empty() {
+                                sr.borrow_mut().actions.push(UiAction::TerminalExec(cmd));
+                            }
+                        },
+                    );
+                },
+            );
+            let _ = text_muted;
+        },
+    );
+}

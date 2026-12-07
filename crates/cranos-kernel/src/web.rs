@@ -39,6 +39,7 @@ pub struct HttpResponse {
 }
 
 /// Single web search result.
+#[derive(Clone)]
 pub struct SearchResult {
     pub title: String,
     pub url: String,
@@ -229,7 +230,7 @@ pub fn fetch_url(url: &str, max_bytes: usize, timeout_ms: u64) -> Result<HttpRes
         let ip = net::dns_resolve(&pu.host)
             .map_err(|e| format!("DNS resolve failed for {}: {}", pu.host, e))?;
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CranOS/0.16 (+https://github.com/samoylenkodmitry/cranos)\r\nAccept: text/html,application/json,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CranOS/0.17 (+https://github.com/samoylenkodmitry/cranos)\r\nAccept: text/html,application/json,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
             pu.path, pu.host
         );
         let raw = if pu.https {

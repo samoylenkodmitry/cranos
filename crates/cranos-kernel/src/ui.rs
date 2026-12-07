@@ -1,12 +1,29 @@
+//! CranOS v0.17 Bare-Metal Desktop Environment Shell rendered natively via Cranpose.
+//!
+//! Renders an ambient dark wallpaper, a 38 px top bar (Apps launcher, active app/model
+//! telemetry, Float/Tile layout switcher, thermal pill, live UTC clock, Quick Settings),
+//! Z-ordered draggable/resizable or tiled application windows (`Chat`, `Kiwix`, `Files`,
+//! `Web`, `Models`, `Triage`, `Terminal`), and a centered floating glass bottom dock.
+
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use cranpose::{prelude::*, text::TextUnit};
+use cranpose::prelude::*;
 
+use crate::desktop::{
+    ALL_APPS, AppId, DOCK_AREA_H, DesktopState, FilesUiState, InputTarget, KiwixUiState,
+    LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState,
+};
+use crate::desktop_apps::{
+    DeBtn, DeChip, DeInput, DePill, FilesView, KiwixView, TerminalView, WebView, WindowFrame,
+    de_txt,
+};
 use crate::ext4::DiscoveredModel;
 use crate::llm_session::{PerfMetrics, SessionPhase};
+use crate::zim::ZimArchiveInfo;
 
 #[derive(Clone, Debug)]
 pub struct ChatMessage {
@@ -52,12 +69,12 @@ pub struct SystemSummary {
 #[derive(Clone, Debug)]
 pub enum UiAction {
     SendPrompt(String),
-    SendToolPrompt(String),
     StopGeneration,
     ToggleThinking,
     ToggleTools,
     CycleLoopCd,
     CyclePowerProfile,
+    SetPowerProfile(&'static str),
     ToggleRing0,
     RunRamScript(String),
     RunBenchmark,
@@ -67,9 +84,37 @@ pub enum UiAction {
     RescanModels,
     LoadModel(usize),
     UnloadModel,
+    GpuInit,
+    GpuUnload,
     ToggleTriage,
     RefreshTriage,
     DiagnoseTriageWithLlm,
+    WinOpen(AppId),
+    WinDockClick(AppId),
+    WinClose(AppId),
+    WinMinimize(AppId),
+    WinMaximize(AppId),
+    WinMinimizeAll,
+    ToggleLayout,
+    KiwixSearch,
+    KiwixRescan,
+    KiwixOpen {
+        archive: String,
+        path: String,
+        offset: usize,
+    },
+    FilesNavigate(String),
+    FilesUp,
+    FilesOpen(String),
+    FilesBuildIndex(String),
+    FilesQuery,
+    WebGo,
+    WebFetch(String),
+    TerminalExec(String),
+    AskAiAbout {
+        title: String,
+        excerpt: String,
+    },
     Reboot,
 }
 
@@ -77,8 +122,11 @@ pub struct UiShared {
     pub sys: SystemSummary,
     pub discovered_models: Vec<DiscoveredModel>,
     pub active_model_idx: Option<usize>,
-    pub show_model_chooser: bool,
-    pub show_triage: bool,
+    pub gpu_ready: bool,
+    pub gpu_status: String,
+    pub ext4_count: usize,
+    pub ntfs_count: usize,
+    pub esp_count: usize,
     pub triage_report: String,
     pub airgap_mode: bool,
     pub loading_progress: Option<ModelLoadProgress>,
@@ -98,9 +146,16 @@ pub struct UiShared {
     pub usb_hid_count: usize,
     pub perf: PerfMetrics,
     pub caret_visible: bool,
+    pub desktop: DesktopState,
+    pub kiwix: KiwixUiState,
+    pub files: FilesUiState,
+    pub web: WebUiState,
+    pub terminal: TerminalUiState,
     pub actions: Vec<UiAction>,
     pub rev_state: Option<MutableState<u64>>,
-    pub scroll_state: Option<ScrollState>,
+    pub win_scrolls: [Option<ScrollState>; 7],
+    pub kiwix_list_scroll: Option<ScrollState>,
+    pub files_preview_scroll: Option<ScrollState>,
     pub auto_scroll_requested: bool,
     pub pin_to_bottom: bool,
     pub rev_counter: u64,
@@ -110,16 +165,25 @@ impl UiShared {
     pub fn new(
         sys: SystemSummary,
         discovered_models: Vec<DiscoveredModel>,
+        zim_catalog: Vec<ZimArchiveInfo>,
         usb_hid_count: usize,
+        screen_w: f32,
+        screen_h: f32,
+        ext4_count: usize,
+        ntfs_count: usize,
+        esp_count: usize,
     ) -> Rc<RefCell<Self>> {
         let default_tools = sys.has_tools;
-        let show_chooser = !sys.has_model;
+        let has_model = sys.has_model;
         Rc::new(RefCell::new(Self {
             sys,
             discovered_models,
             active_model_idx: None,
-            show_model_chooser: show_chooser,
-            show_triage: false,
+            gpu_ready: false,
+            gpu_status: String::from("CPU mode"),
+            ext4_count,
+            ntfs_count,
+            esp_count,
             triage_report: String::new(),
             airgap_mode: false,
             loading_progress: None,
@@ -139,9 +203,16 @@ impl UiShared {
             usb_hid_count,
             perf: PerfMetrics::default(),
             caret_visible: true,
+            desktop: DesktopState::new(screen_w, screen_h, has_model),
+            kiwix: KiwixUiState::new(zim_catalog),
+            files: FilesUiState::default(),
+            web: WebUiState::default(),
+            terminal: TerminalUiState::default(),
             actions: Vec::new(),
             rev_state: None,
-            scroll_state: None,
+            win_scrolls: [None; 7],
+            kiwix_list_scroll: None,
+            files_preview_scroll: None,
             auto_scroll_requested: false,
             pin_to_bottom: true,
             rev_counter: 0,
@@ -155,6 +226,11 @@ impl UiShared {
         }
     }
 
+    pub fn active_scroll(&self) -> Option<ScrollState> {
+        let id = self.desktop.focused().unwrap_or(AppId::Chat);
+        self.win_scrolls[id.index()]
+    }
+
     pub fn request_scroll_to_bottom(&mut self, force: bool) {
         if force {
             self.pin_to_bottom = true;
@@ -164,19 +240,26 @@ impl UiShared {
         }
     }
 
-    pub fn scroll_by(&mut self, delta: f32) -> bool {
-        if let Some(st) = self.scroll_state {
+    pub fn scroll_app_by(&mut self, id: AppId, delta: f32) -> bool {
+        if let Some(st) = self.win_scrolls[id.index()] {
             let moved = st.dispatch_raw_delta(delta).abs() > 0.1;
-            let val = st.value_non_reactive();
-            let max = st.max_value();
-            self.pin_to_bottom = (max - val) <= 36.0;
+            if id == AppId::Chat {
+                let val = st.value_non_reactive();
+                let max = st.max_value();
+                self.pin_to_bottom = (max - val) <= 36.0;
+            }
             return moved;
         }
         false
     }
 
+    pub fn scroll_by(&mut self, delta: f32) -> bool {
+        let id = self.desktop.focused().unwrap_or(AppId::Chat);
+        self.scroll_app_by(id, delta)
+    }
+
     pub fn scroll_to_end(&mut self) -> bool {
-        if let Some(st) = self.scroll_state {
+        if let Some(st) = self.win_scrolls[AppId::Chat.index()] {
             let max = st.max_value();
             let cur = st.value_non_reactive();
             self.pin_to_bottom = true;
@@ -188,27 +271,28 @@ impl UiShared {
         false
     }
 
+    pub fn scroll_app_to_end(&mut self, id: AppId) {
+        if let Some(st) = self.win_scrolls[id.index()] {
+            let max = st.max_value();
+            st.scroll_to(max);
+        }
+    }
+
+    pub fn scroll_app_to_top(&mut self, id: AppId) {
+        if let Some(st) = self.win_scrolls[id.index()] {
+            st.scroll_to(0.0);
+        }
+    }
+
     pub fn scroll_to_top(&mut self) -> bool {
-        if let Some(st) = self.scroll_state {
+        if let Some(st) = self.active_scroll() {
             let cur = st.value_non_reactive();
-            self.pin_to_bottom = false;
             if cur > 0.5 {
                 st.scroll_to(0.0);
                 return true;
             }
         }
         false
-    }
-}
-
-fn txt(color: Color, size: f32) -> TextStyle {
-    TextStyle {
-        span_style: SpanStyle {
-            color: Some(color),
-            font_size: TextUnit::Sp(size),
-            ..SpanStyle::default()
-        },
-        ..TextStyle::default()
     }
 }
 
@@ -226,35 +310,6 @@ fn fmt_size_gib(bytes: u64) -> String {
     }
 }
 
-#[composable]
-fn Pill(label: String, bg: Color, fg: Color) {
-    Box(
-        Modifier::empty()
-            .background(bg)
-            .rounded_corners(6.0)
-            .padding_symmetric(10.0, 4.0),
-        BoxSpec::default(),
-        move || {
-            Text(label.clone(), Modifier::empty(), txt(fg, 12.0));
-        },
-    );
-}
-
-#[composable]
-fn ActionBtn(label: String, bg: Color, fg: Color, on_click: impl FnMut() + 'static) {
-    Button(
-        Modifier::empty()
-            .background(bg)
-            .rounded_corners(7.0)
-            .padding_symmetric(9.0, 7.0),
-        ButtonSpec::default(),
-        on_click,
-        move || {
-            Text(label.clone(), Modifier::empty(), txt(fg, 12.0));
-        },
-    );
-}
-
 #[derive(Clone)]
 pub struct UiHandle(pub Rc<RefCell<UiShared>>);
 
@@ -264,28 +319,850 @@ impl PartialEq for UiHandle {
     }
 }
 
+#[composable(no_skip)]
+fn ChatWindowView(
+    messages: Vec<ChatMessage>,
+    ai_scripts: Vec<String>,
+    draft: String,
+    phase: SessionPhase,
+    thinking: bool,
+    tools_enabled: bool,
+    has_model: bool,
+    has_tools: bool,
+    is_looped: bool,
+    loopcd_label: &'static str,
+    model_name: String,
+    model_detail: String,
+    input_focused: bool,
+    caret_visible: bool,
+    accent: Color,
+    scroll: ScrollState,
+    shared: Rc<RefCell<UiShared>>,
+) {
+    let text_primary = Color::from_rgb_u8(238, 244, 252);
+    let text_muted = Color::from_rgb_u8(138, 154, 180);
+    let accent_green = Color::from_rgb_u8(74, 222, 128);
+    let accent_amber = Color::from_rgb_u8(251, 191, 36);
+
+    Column(
+        Modifier::empty().fill_max_size().padding(12.0),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+        move || {
+            let msgs = messages.clone();
+            let scripts = ai_scripts.clone();
+            let s_body = Rc::clone(&shared);
+            let mname = model_name.clone();
+            let mdet = model_detail.clone();
+
+            // Scrollable chat transcript
+            Column(
+                Modifier::empty()
+                    .fill_max_width()
+                    .weight(1.0)
+                    .vertical_scroll(scroll, false)
+                    .padding_symmetric(6.0, 4.0),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(10.0)),
+                move || {
+                    if !has_model {
+                        let s_open = Rc::clone(&s_body);
+                        Column(
+                            Modifier::empty()
+                                .fill_max_width()
+                                .background(Color::from_rgb_u8(16, 24, 40))
+                                .rounded_corners(10.0)
+                                .border(
+                                    1.0,
+                                    Color::from_rgb_u8(36, 50, 76),
+                                    RoundedCornerShape::uniform(10.0),
+                                )
+                                .padding(18.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(10.0)),
+                            move || {
+                                Text(
+                                    "No model loaded yet",
+                                    Modifier::empty(),
+                                    de_txt(text_primary, 16.0),
+                                );
+                                Text(
+                                    "Open Models & GPU to load a local GGUF model directly from NVMe into bare-metal RAM / VRAM.",
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 12.5),
+                                );
+                                let so = Rc::clone(&s_open);
+                                DeBtn(
+                                    String::from("Open Models & GPU"),
+                                    Color::from_rgb_u8(109, 40, 217),
+                                    text_primary,
+                                    move || {
+                                        so.borrow_mut().actions.push(UiAction::WinOpen(AppId::Models));
+                                    },
+                                );
+                            },
+                        );
+                    } else if msgs.is_empty() {
+                        let s_sug = Rc::clone(&s_body);
+                        let mn = mname.clone();
+                        let md = mdet.clone();
+                        Column(
+                            Modifier::empty()
+                                .fill_max_width()
+                                .background(Color::from_rgb_u8(15, 23, 38))
+                                .rounded_corners(10.0)
+                                .border(
+                                    1.0,
+                                    Color::from_rgb_u8(32, 46, 70),
+                                    RoundedCornerShape::uniform(10.0),
+                                )
+                                .padding(18.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(10.0)),
+                            move || {
+                                Text(mn.clone(), Modifier::empty(), de_txt(text_primary, 17.0));
+                                if !md.is_empty() {
+                                    Text(md.clone(), Modifier::empty(), de_txt(text_muted, 12.0));
+                                }
+                                Text(
+                                    "Quick prompts:",
+                                    Modifier::empty(),
+                                    de_txt(accent, 11.5),
+                                );
+                                let ss = Rc::clone(&s_sug);
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
+                                    move || {
+                                        for (lbl, prompt) in [
+                                            (
+                                                "Search Offline Wiki",
+                                                "Call zim_search on wikipedia for Turing architecture and summarize the top result.",
+                                            ),
+                                            (
+                                                "Hardware Triage",
+                                                "Call triage and summarize disk health, temperatures, and any warnings.",
+                                            ),
+                                            (
+                                                "Ring-3 x86 Sandbox",
+                                                "Use exec_sandbox to compute 21 * 2 in x86_64 assembly.",
+                                            ),
+                                            (
+                                                "Rust Code",
+                                                "Write a concise zero-copy power-of-two ring buffer in Rust.",
+                                            ),
+                                        ] {
+                                            let ssi = Rc::clone(&ss);
+                                            DeChip(String::from(lbl), false, accent, move || {
+                                                ssi.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SendPrompt(String::from(prompt)));
+                                            });
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                    }
+
+                    for m in &msgs {
+                        let is_u = m.is_user;
+                        let bg = if is_u {
+                            Color::from_rgb_u8(18, 30, 52)
+                        } else {
+                            Color::from_rgb_u8(15, 22, 36)
+                        };
+                        let border = if is_u {
+                            accent_amber.with_alpha(0.35)
+                        } else {
+                            Color::from_rgb_u8(34, 48, 72)
+                        };
+                        let role_lbl = if is_u { "YOU" } else { "CRANOS" };
+                        let role_col = if is_u { accent_amber } else { accent };
+                        let body = m.text.clone();
+                        let meta = m.meta.clone();
+                        Column(
+                            Modifier::empty()
+                                .fill_max_width()
+                                .background(bg)
+                                .rounded_corners(9.0)
+                                .border(1.0, border, RoundedCornerShape::uniform(9.0))
+                                .padding_symmetric(14.0, 10.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(5.0)),
+                            move || {
+                                let meta_c = meta.clone();
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::SpaceBetween),
+                                    move || {
+                                        Text(role_lbl, Modifier::empty(), de_txt(role_col, 10.5));
+                                        if !meta_c.is_empty() {
+                                            Text(
+                                                meta_c.clone(),
+                                                Modifier::empty(),
+                                                de_txt(text_muted, 10.5),
+                                            );
+                                        }
+                                    },
+                                );
+                                Text(body.clone(), Modifier::empty(), de_txt(text_primary, 13.5));
+                            },
+                        );
+                    }
+
+                    if !scripts.is_empty() {
+                        let s_sc = Rc::clone(&s_body);
+                        let scripts_row = scripts.clone();
+                        Row(
+                            Modifier::empty().fill_max_width(),
+                            RowSpec::default()
+                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                            move || {
+                                Text("Saved scripts:", Modifier::empty(), de_txt(text_muted, 11.0));
+                                for p in &scripts_row {
+                                    let pc = p.clone();
+                                    let ssc = Rc::clone(&s_sc);
+                                    DeChip(format!("Run {}", p), false, accent_green, move || {
+                                        ssc.borrow_mut()
+                                            .actions
+                                            .push(UiAction::RunRamScript(pc.clone()));
+                                    });
+                                }
+                            },
+                        );
+                    }
+                },
+            );
+
+            // Composer bar
+            let d_in = draft.clone();
+            let d_send = draft.clone();
+            let s_bar = Rc::clone(&shared);
+            Row(
+                Modifier::empty()
+                    .fill_max_width()
+                    .background(Color::from_rgb_u8(15, 22, 36))
+                    .rounded_corners(9.0)
+                    .border(
+                        1.0,
+                        Color::from_rgb_u8(30, 42, 64),
+                        RoundedCornerShape::uniform(9.0),
+                    )
+                    .padding(7.0),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    let s_f = Rc::clone(&s_bar);
+                    let di = d_in.clone();
+                    Box(Modifier::empty().weight(1.0), BoxSpec::default(), move || {
+                        let sf2 = Rc::clone(&s_f);
+                        DeInput(
+                            di.clone(),
+                            "Ask anything...",
+                            input_focused,
+                            caret_visible,
+                            accent,
+                            move || {
+                                let mut sh = sf2.borrow_mut();
+                                sh.desktop.active_input = InputTarget::ChatDraft;
+                                sh.notify();
+                            },
+                        );
+                    });
+
+                    if phase != SessionPhase::Idle {
+                        let ss = Rc::clone(&s_bar);
+                        DeBtn(
+                            String::from("Stop"),
+                            Color::from_rgb_u8(136, 24, 48),
+                            text_primary,
+                            move || {
+                                ss.borrow_mut().actions.push(UiAction::StopGeneration);
+                            },
+                        );
+                    } else {
+                        let ss = Rc::clone(&s_bar);
+                        let ds = d_send.clone();
+                        DeBtn(
+                            String::from("Send"),
+                            Color::from_rgb_u8(14, 116, 144),
+                            text_primary,
+                            move || {
+                                if !ds.trim().is_empty() {
+                                    ss.borrow_mut().actions.push(UiAction::SendPrompt(ds.clone()));
+                                }
+                            },
+                        );
+                    }
+
+                    let st = Rc::clone(&s_bar);
+                    DeChip(
+                        if thinking {
+                            String::from("Think: ON")
+                        } else {
+                            String::from("Think")
+                        },
+                        thinking,
+                        Color::from_rgb_u8(167, 139, 250),
+                        move || {
+                            st.borrow_mut().actions.push(UiAction::ToggleThinking);
+                        },
+                    );
+                    if has_tools {
+                        let stl = Rc::clone(&s_bar);
+                        DeChip(
+                            if tools_enabled {
+                                String::from("Tools: ON")
+                            } else {
+                                String::from("Tools")
+                            },
+                            tools_enabled,
+                            accent_green,
+                            move || {
+                                stl.borrow_mut().actions.push(UiAction::ToggleTools);
+                            },
+                        );
+                    }
+                    if is_looped {
+                        let sl = Rc::clone(&s_bar);
+                        DeChip(
+                            format!("Loop: {}", loopcd_label),
+                            loopcd_label != "OFF",
+                            accent_green,
+                            move || {
+                                sl.borrow_mut().actions.push(UiAction::CycleLoopCd);
+                            },
+                        );
+                    }
+                    if has_model && phase == SessionPhase::Idle {
+                        let sb = Rc::clone(&s_bar);
+                        DeBtn(
+                            String::from("Bench"),
+                            Color::from_rgb_u8(24, 34, 52),
+                            text_muted,
+                            move || {
+                                sb.borrow_mut().actions.push(UiAction::RunBenchmark);
+                            },
+                        );
+                    }
+                    let sc = Rc::clone(&s_bar);
+                    DeBtn(
+                        String::from("Clear"),
+                        Color::from_rgb_u8(24, 34, 52),
+                        text_muted,
+                        move || {
+                            sc.borrow_mut().actions.push(UiAction::ClearChat);
+                        },
+                    );
+                },
+            );
+        },
+    );
+}
+
+#[composable(no_skip)]
+fn ModelsWindowView(
+    sys: SystemSummary,
+    models: Vec<DiscoveredModel>,
+    active_idx: Option<usize>,
+    gpu_ready: bool,
+    gpu_status: String,
+    loading_progress: Option<ModelLoadProgress>,
+    load_error: Option<String>,
+    scroll: ScrollState,
+    shared: Rc<RefCell<UiShared>>,
+) {
+    let accent = Color::from_rgb_u8(192, 132, 252);
+    let accent_cyan = Color::from_rgb_u8(56, 189, 248);
+    let accent_green = Color::from_rgb_u8(74, 222, 128);
+    let accent_rose = Color::from_rgb_u8(251, 113, 133);
+    let text_primary = Color::from_rgb_u8(238, 244, 252);
+    let text_muted = Color::from_rgb_u8(138, 154, 180);
+
+    Column(
+        Modifier::empty()
+            .fill_max_size()
+            .vertical_scroll(scroll, false)
+            .padding(14.0),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(12.0)),
+        move || {
+            // Hardware overview + bare-metal GPU control strip
+            let sys_c = sys.clone();
+            let gs = gpu_status.clone();
+            let s_gpu = Rc::clone(&shared);
+            Column(
+                Modifier::empty()
+                    .fill_max_width()
+                    .background(Color::from_rgb_u8(16, 24, 40))
+                    .rounded_corners(10.0)
+                    .border(
+                        1.0,
+                        Color::from_rgb_u8(34, 48, 72),
+                        RoundedCornerShape::uniform(10.0),
+                    )
+                    .padding(14.0),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(6.0)),
+                move || {
+                    let gs2 = gs.clone();
+                    let sg = Rc::clone(&s_gpu);
+                    Row(
+                        Modifier::empty().fill_max_width(),
+                        RowSpec::default()
+                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                        move || {
+                            Text(
+                                "Bare-Metal Compute & Storage",
+                                Modifier::empty(),
+                                de_txt(text_primary, 15.0),
+                            );
+                            let sg2 = Rc::clone(&sg);
+                            let sg3 = Rc::clone(&sg);
+                            let gs3 = gs2.clone();
+                            Row(
+                                Modifier::empty(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    DePill(
+                                        gs3.clone(),
+                                        if gpu_ready {
+                                            Color::from_rgb_u8(16, 56, 36)
+                                        } else {
+                                            Color::from_rgb_u8(26, 36, 56)
+                                        },
+                                        if gpu_ready { accent_green } else { text_muted },
+                                    );
+                                    if gpu_ready {
+                                        let su = Rc::clone(&sg2);
+                                        DeBtn(
+                                            String::from("Unload GPU"),
+                                            Color::from_rgb_u8(62, 24, 38),
+                                            accent_rose,
+                                            move || {
+                                                su.borrow_mut().actions.push(UiAction::GpuUnload);
+                                            },
+                                        );
+                                    } else {
+                                        let si = Rc::clone(&sg2);
+                                        DeBtn(
+                                            String::from("Init GPU"),
+                                            Color::from_rgb_u8(16, 76, 52),
+                                            text_primary,
+                                            move || {
+                                                si.borrow_mut().actions.push(UiAction::GpuInit);
+                                            },
+                                        );
+                                    }
+                                    let sr = Rc::clone(&sg3);
+                                    DeBtn(
+                                        String::from("Rescan Disks"),
+                                        Color::from_rgb_u8(24, 34, 52),
+                                        accent_cyan,
+                                        move || {
+                                            sr.borrow_mut().actions.push(UiAction::RescanModels);
+                                        },
+                                    );
+                                },
+                            );
+                        },
+                    );
+                    Text(
+                        format!(
+                            "CPU: {}  |  {} logical / {} physical  |  SIMD: {}  |  SMP: {} ns  |  Boot: {} ms",
+                            sys_c.cpu_brand,
+                            sys_c.logical_cores,
+                            sys_c.physical_cores,
+                            sys_c.simd_label,
+                            sys_c.barrier_ns,
+                            sys_c.boot_ms
+                        ),
+                        Modifier::empty(),
+                        de_txt(text_muted, 12.0),
+                    );
+                    Text(
+                        format!(
+                            "RAM: {} MiB{} (Arena: {} MiB)  |  Display: {}  |  Storage: {}  |  Input: {}",
+                            sys_c.ram_mib,
+                            if sys_c.huge_pages_1g { " 1GiB" } else { "" },
+                            sys_c.arena_mib,
+                            sys_c.gop_res,
+                            sys_c.storage_summary,
+                            sys_c.input_summary
+                        ),
+                        Modifier::empty(),
+                        de_txt(text_muted, 12.0),
+                    );
+                    Text(
+                        format!("Network: {}  |  Audio: {}", sys_c.net_summary, sys_c.audio_summary),
+                        Modifier::empty(),
+                        de_txt(accent_green, 12.0),
+                    );
+                },
+            );
+
+            // Live DMA progress bar
+            if let Some(ref lp) = loading_progress {
+                let pct = if lp.total_bytes > 0 {
+                    ((lp.done_bytes as f32) / (lp.total_bytes as f32)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let lp_c = lp.clone();
+                Column(
+                    Modifier::empty()
+                        .fill_max_width()
+                        .background(Color::from_rgb_u8(14, 28, 46))
+                        .rounded_corners(10.0)
+                        .border(1.0, accent_cyan, RoundedCornerShape::uniform(10.0))
+                        .padding(14.0),
+                    ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+                    move || {
+                        Text(
+                            format!("Loading {} ({}%)", lp_c.title, (pct * 100.0) as u32),
+                            Modifier::empty(),
+                            de_txt(text_primary, 15.0),
+                        );
+                        Text(
+                            format!(
+                                "{}  |  {} / {}  |  {} MB/s  |  {}",
+                                lp_c.path,
+                                fmt_size_gib(lp_c.done_bytes),
+                                fmt_size_gib(lp_c.total_bytes),
+                                lp_c.mb_per_sec,
+                                lp_c.stage
+                            ),
+                            Modifier::empty(),
+                            de_txt(accent_cyan, 12.0),
+                        );
+                        Row(
+                            Modifier::empty()
+                                .fill_max_width()
+                                .height(12.0)
+                                .background(Color::from_rgb_u8(20, 30, 48))
+                                .rounded_corners(6.0),
+                            RowSpec::default(),
+                            move || {
+                                Box(
+                                    Modifier::empty()
+                                        .weight(pct.max(0.01) * 100.0)
+                                        .height(12.0)
+                                        .background(accent_cyan)
+                                        .rounded_corners(6.0),
+                                    BoxSpec::default(),
+                                    || {},
+                                );
+                                if pct < 0.999 {
+                                    Box(
+                                        Modifier::empty()
+                                            .weight((1.0 - pct).max(0.001) * 100.0)
+                                            .height(12.0),
+                                        BoxSpec::default(),
+                                        || {},
+                                    );
+                                }
+                            },
+                        );
+                    },
+                );
+            }
+
+            if let Some(ref err) = load_error {
+                let es = err.clone();
+                Box(
+                    Modifier::empty()
+                        .fill_max_width()
+                        .background(Color::from_rgb_u8(69, 18, 30))
+                        .rounded_corners(8.0)
+                        .padding(10.0),
+                    BoxSpec::default(),
+                    move || {
+                        Text(format!("Load error: {}", es), Modifier::empty(), de_txt(accent_rose, 12.5));
+                    },
+                );
+            }
+
+            Text(
+                format!("Discovered GGUF Models ({})", models.len()),
+                Modifier::empty(),
+                de_txt(text_primary, 13.5),
+            );
+
+            for (idx, m) in models.iter().enumerate() {
+                let is_active = active_idx == Some(idx);
+                let title = if m.title.is_empty() {
+                    m.filename.clone()
+                } else {
+                    m.title.clone()
+                };
+                let meta = format!(
+                    "vol{}:{}  |  {}  |  arch: {}",
+                    m.vol_idx,
+                    m.path,
+                    fmt_size_gib(m.size_bytes),
+                    if m.arch.is_empty() { "unknown" } else { &m.arch }
+                );
+                let s_m = Rc::clone(&shared);
+                Row(
+                    Modifier::empty()
+                        .fill_max_width()
+                        .background(if is_active {
+                            Color::from_rgb_u8(20, 38, 42)
+                        } else {
+                            Color::from_rgb_u8(16, 24, 40)
+                        })
+                        .rounded_corners(9.0)
+                        .border(
+                            1.0,
+                            if is_active {
+                                accent_green
+                            } else {
+                                Color::from_rgb_u8(34, 48, 72)
+                            },
+                            RoundedCornerShape::uniform(9.0),
+                        )
+                        .padding_symmetric(14.0, 10.0),
+                    RowSpec::default()
+                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                    move || {
+                        let t_l = title.clone();
+                        let mt_l = meta.clone();
+                        Column(
+                            Modifier::empty().weight(1.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(2.0)),
+                            move || {
+                                Text(
+                                    format!("{}. {}", idx + 1, t_l),
+                                    Modifier::empty(),
+                                    de_txt(text_primary, 13.5),
+                                );
+                                Text(mt_l.clone(), Modifier::empty(), de_txt(text_muted, 11.5));
+                            },
+                        );
+                        let sm = Rc::clone(&s_m);
+                        if is_active {
+                            Row(
+                                Modifier::empty(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                move || {
+                                    let sm_chat = Rc::clone(&sm);
+                                    let sm_ul = Rc::clone(&sm);
+                                    DeBtn(
+                                        String::from("Open Chat"),
+                                        Color::from_rgb_u8(14, 116, 144),
+                                        text_primary,
+                                        move || {
+                                            sm_chat
+                                                .borrow_mut()
+                                                .actions
+                                                .push(UiAction::WinOpen(AppId::Chat));
+                                        },
+                                    );
+                                    DeBtn(
+                                        String::from("Unload"),
+                                        Color::from_rgb_u8(62, 24, 38),
+                                        accent_rose,
+                                        move || {
+                                            sm_ul.borrow_mut().actions.push(UiAction::UnloadModel);
+                                        },
+                                    );
+                                },
+                            );
+                        } else {
+                            DeBtn(
+                                String::from("Load Model"),
+                                accent.with_alpha(0.28),
+                                text_primary,
+                                move || {
+                                    sm.borrow_mut().actions.push(UiAction::LoadModel(idx));
+                                },
+                            );
+                        }
+                    },
+                );
+            }
+        },
+    );
+}
+
+#[composable(no_skip)]
+fn TriageWindowView(
+    report: String,
+    has_model: bool,
+    power_label: String,
+    ring0_unlocked: bool,
+    scroll: ScrollState,
+    shared: Rc<RefCell<UiShared>>,
+) {
+    let accent_cyan = Color::from_rgb_u8(56, 189, 248);
+    let accent_green = Color::from_rgb_u8(74, 222, 128);
+    let accent_amber = Color::from_rgb_u8(251, 191, 36);
+    let accent_rose = Color::from_rgb_u8(251, 113, 133);
+    let text_primary = Color::from_rgb_u8(238, 244, 252);
+    let text_muted = Color::from_rgb_u8(142, 158, 184);
+
+    Column(
+        Modifier::empty().fill_max_size().padding(12.0),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+        move || {
+            let s_top = Rc::clone(&shared);
+            let pl = power_label.clone();
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    let s_l = Rc::clone(&s_top);
+                    let plc = pl.clone();
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                        move || {
+                            let sr = Rc::clone(&s_l);
+                            DeBtn(
+                                String::from("Refresh Audit"),
+                                Color::from_rgb_u8(24, 34, 52),
+                                accent_cyan,
+                                move || {
+                                    sr.borrow_mut().actions.push(UiAction::RefreshTriage);
+                                },
+                            );
+                            if has_model {
+                                let sa = Rc::clone(&s_l);
+                                DeBtn(
+                                    String::from("Diagnose with AI"),
+                                    Color::from_rgb_u8(16, 66, 42),
+                                    accent_green,
+                                    move || {
+                                        sa.borrow_mut()
+                                            .actions
+                                            .push(UiAction::DiagnoseTriageWithLlm);
+                                    },
+                                );
+                            }
+                            let sp = Rc::clone(&s_l);
+                            DeChip(format!("Power: {}", plc), false, accent_amber, move || {
+                                sp.borrow_mut().actions.push(UiAction::CyclePowerProfile);
+                            });
+                            let s0 = Rc::clone(&s_l);
+                            DeChip(
+                                if ring0_unlocked {
+                                    String::from("Ring-0: ON")
+                                } else {
+                                    String::from("Ring-0: Locked")
+                                },
+                                ring0_unlocked,
+                                accent_rose,
+                                move || {
+                                    s0.borrow_mut().actions.push(UiAction::ToggleRing0);
+                                },
+                            );
+                        },
+                    );
+                },
+            );
+
+            let rep = report.clone();
+            Column(
+                Modifier::empty()
+                    .fill_max_width()
+                    .weight(1.0)
+                    .background(Color::from_rgb_u8(13, 20, 33))
+                    .rounded_corners(8.0)
+                    .border(
+                        1.0,
+                        Color::from_rgb_u8(30, 42, 64),
+                        RoundedCornerShape::uniform(8.0),
+                    )
+                    .vertical_scroll(scroll, false)
+                    .padding(12.0),
+                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(3.0)),
+                move || {
+                    for line in rep.lines() {
+                        let trimmed = line.trim_start();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let color = if trimmed.starts_with("[CRITICAL]") {
+                            accent_rose
+                        } else if trimmed.starts_with("[WARN]") {
+                            accent_amber
+                        } else if trimmed.starts_with("[OK]") {
+                            accent_green
+                        } else if trimmed.ends_with(':') && !line.starts_with(' ') {
+                            accent_cyan
+                        } else if trimmed.starts_with("sata") {
+                            text_primary
+                        } else {
+                            text_muted
+                        };
+                        let sz = if trimmed.starts_with('[')
+                            || (trimmed.ends_with(':') && !line.starts_with(' '))
+                        {
+                            13.0
+                        } else {
+                            11.5
+                        };
+                        Text(String::from(line), Modifier::empty(), de_txt(color, sz));
+                    }
+                },
+            );
+        },
+    );
+}
+
 #[composable]
 pub fn CranosApp(handle: UiHandle) {
     let shared = handle.0;
     let rev = rememberMutableStateOf(|| 0u64);
-    let scroll_state = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    // Unconditional fixed slot order for per-window ScrollStates
+    let sc0 = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let sc1 = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let sc2 = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let sc3 = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let sc4 = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let sc5 = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let sc6 = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let sc_kw_list = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let sc_fs_prev = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let win_scrolls = [sc0, sc1, sc2, sc3, sc4, sc5, sc6];
+
     {
         let mut s = shared.borrow_mut();
         if s.rev_state.is_none() {
             s.rev_state = Some(rev);
         }
-        if s.scroll_state.is_none() {
-            s.scroll_state = Some(scroll_state);
+        for i in 0..7 {
+            if s.win_scrolls[i].is_none() {
+                s.win_scrolls[i] = Some(win_scrolls[i]);
+            }
+        }
+        if s.kiwix_list_scroll.is_none() {
+            s.kiwix_list_scroll = Some(sc_kw_list);
+        }
+        if s.files_preview_scroll.is_none() {
+            s.files_preview_scroll = Some(sc_fs_prev);
         }
     }
-    let _tick = rev.get();
+    let _ = rev.get();
 
+    // Snapshot lightweight shared state in a single short RefCell borrow
     let (
         sys,
         models,
         active_model_idx,
-        show_chooser,
-        show_triage,
+        gpu_ready,
+        gpu_status,
+        ext4_count,
+        ntfs_count,
+        esp_count,
         triage_report,
         airgap_mode,
         loading_progress,
@@ -302,15 +1179,36 @@ pub fn CranosApp(handle: UiHandle) {
         power_label,
         thermal_pill,
         perf,
-        caret,
+        caret_visible,
+        visible_rects,
+        focused_app,
+        layout_mode,
+        launcher_open,
+        power_menu_open,
+        active_input,
+        clock_text,
+        win_flags,
+        ws_w,
+        ws_h,
+        kiwix_state,
+        files_state,
+        web_state,
+        term_state,
     ) = {
         let s = shared.borrow();
+        let flags = ALL_APPS.map(|id| {
+            let w = s.desktop.windows[id.index()];
+            (w.open, w.minimized, w.maximized)
+        });
         (
             s.sys.clone(),
             s.discovered_models.clone(),
             s.active_model_idx,
-            s.show_model_chooser,
-            s.show_triage,
+            s.gpu_ready,
+            s.gpu_status.clone(),
+            s.ext4_count,
+            s.ntfs_count,
+            s.esp_count,
             s.triage_report.clone(),
             s.airgap_mode,
             s.loading_progress.clone(),
@@ -328,43 +1226,43 @@ pub fn CranosApp(handle: UiHandle) {
             s.thermal_pill.clone(),
             s.perf,
             s.caret_visible,
+            s.desktop.visible_rects(),
+            s.desktop.focused(),
+            s.desktop.layout,
+            s.desktop.launcher_open,
+            s.desktop.power_menu_open,
+            s.desktop.active_input,
+            s.desktop.clock_text.clone(),
+            flags,
+            s.desktop.workspace_w(),
+            s.desktop.workspace_h(),
+            s.kiwix.clone(),
+            s.files.clone(),
+            s.web.clone(),
+            s.terminal.clone(),
         )
     };
 
-    let bg_root = Color::from_rgb_u8(10, 14, 23);
-    let bg_bar = Color::from_rgb_u8(15, 21, 34);
-    let bg_card = Color::from_rgb_u8(17, 24, 39);
-    let bg_user = Color::from_rgb_u8(28, 39, 64);
-    let border_subtle = Color::from_rgb_u8(34, 46, 70);
+    let bg_wallpaper = Color::from_rgb_u8(6, 10, 19);
+    let bg_bar = Color::from_rgb_u8(10, 15, 28).with_alpha(0.95);
+    let text_primary = Color::from_rgb_u8(238, 244, 252);
+    let text_muted = Color::from_rgb_u8(138, 154, 180);
     let accent_cyan = Color::from_rgb_u8(accent_rgb.0, accent_rgb.1, accent_rgb.2);
-    let accent_green = Color::from_rgb_u8(34, 197, 94);
+    let accent_green = Color::from_rgb_u8(74, 222, 128);
     let accent_amber = Color::from_rgb_u8(251, 191, 36);
-    let accent_rose = Color::from_rgb_u8(244, 63, 94);
-    let text_primary = Color::from_rgb_u8(241, 245, 249);
-    let text_muted = Color::from_rgb_u8(148, 163, 184);
+    let accent_rose = Color::from_rgb_u8(251, 113, 133);
 
-    let (status_label, status_bg, status_fg) = if let Some(ref lp) = loading_progress {
-        let pct = if lp.total_bytes > 0 {
-            ((lp.done_bytes * 100) / lp.total_bytes).min(100)
-        } else {
-            0
-        };
+    let (status_label, status_bg, status_fg) = if loading_progress.is_some() {
         (
-            format!("LOADING {}%", pct),
-            Color::from_rgb_u8(68, 48, 12),
-            accent_amber,
-        )
-    } else if show_chooser && !sys.has_model {
-        (
-            String::from("MODEL CHOOSER"),
-            Color::from_rgb_u8(22, 42, 68),
+            String::from("LOADING"),
+            Color::from_rgb_u8(14, 48, 72),
             accent_cyan,
         )
     } else if !sys.has_model {
         (
-            String::from("NO MODEL"),
-            Color::from_rgb_u8(69, 18, 30),
-            accent_rose,
+            String::from("DESKTOP"),
+            Color::from_rgb_u8(26, 36, 56),
+            text_muted,
         )
     } else {
         match phase {
@@ -380,9 +1278,9 @@ pub fn CranosApp(handle: UiHandle) {
                 is_tool,
             } => (
                 if is_tool {
-                    format!("TOOL {}/{} (KV {})", done, total, kv_base + done)
+                    format!("TOOL {}/{}", done, total)
                 } else if kv_base > 0 {
-                    format!("PREFILL +{}/{} (KV {})", done, total, kv_base + done)
+                    format!("PREFILL +{}/{}", done, total)
                 } else {
                     format!("PREFILL {}/{}", done, total)
                 },
@@ -397,1063 +1295,823 @@ pub fn CranosApp(handle: UiHandle) {
         }
     };
 
+    let kiwix_total_gib: u64 = kiwix_state
+        .catalog
+        .iter()
+        .map(|z| z.size_bytes)
+        .sum::<u64>()
+        / (1024 * 1024 * 1024);
+
     Column(
-        Modifier::empty().fill_max_size().background(bg_root),
+        Modifier::empty().fill_max_size().background(bg_wallpaper),
         ColumnSpec::default(),
         move || {
-            // 1. Top Bare-Metal OS Telemetry Header
+            // ===== 1. TOP PANEL BAR (38 px) =====
+            let s_top = Rc::clone(&shared);
+            let st_lbl = status_label.clone();
+            let model_nm = sys.model_name.clone();
+            let th_pill = thermal_pill.clone();
+            let clk = clock_text.clone();
             Row(
                 Modifier::empty()
                     .fill_max_width()
+                    .height(TOP_BAR_H)
                     .background(bg_bar)
-                    .padding_symmetric(20.0, 12.0),
+                    .padding_symmetric(14.0, 0.0),
                 RowSpec::default()
                     .horizontal_arrangement(LinearArrangement::SpaceBetween)
                     .vertical_alignment(VerticalAlignment::CenterVertically),
-                {
-                    let status_label = status_label.clone();
-                    let sys = sys.clone();
-                    let thermal_pill = thermal_pill.clone();
-                    move || {
-                        Row(
-                            Modifier::empty(),
-                            RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(12.0))
-                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                            {
-                                let status_label = status_label.clone();
-                                let model_name = sys.model_name.clone();
-                                move || {
-                                    Text("CranOS v0.16", Modifier::empty(), txt(text_primary, 20.0));
-                                    Pill(status_label.clone(), status_bg, status_fg);
-                                    if airgap_mode {
-                                        Pill(
-                                            String::from("AIR-GAP"),
-                                            Color::from_rgb_u8(88, 22, 36),
-                                            accent_amber,
-                                        );
-                                    }
-                                    Text(
-                                        model_name.clone(),
-                                        Modifier::empty(),
-                                        txt(accent_cyan, 14.0),
-                                    );
-                                }
-                            },
-                        );
-
-                        Row(
-                            Modifier::empty(),
-                            RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                            {
-                                let has_rc2 = sys.has_routecrack;
-                                let thermal_pill = thermal_pill.clone();
-                                move || {
-                                    if perf.last_tok_per_sec_x10 > 0 {
-                                        let rc_suffix = if has_rc2 && perf.spec_drafted > 0 {
-                                            format!("  |  RC2 {}%", perf.spec_accept_pct)
+                move || {
+                    // Top-left: Apps launcher button + brand + active window + model status
+                    let s_l = Rc::clone(&s_top);
+                    let stl = st_lbl.clone();
+                    let mn = model_nm.clone();
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default()
+                            .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
+                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                        move || {
+                            let s_app = Rc::clone(&s_l);
+                            Button(
+                                Modifier::empty()
+                                    .background(if launcher_open {
+                                        accent_cyan.with_alpha(0.28)
+                                    } else {
+                                        Color::from_rgb_u8(20, 30, 50)
+                                    })
+                                    .rounded_corners(7.0)
+                                    .border(
+                                        1.0,
+                                        if launcher_open {
+                                            accent_cyan
                                         } else {
-                                            String::new()
-                                        };
-                                        Pill(
-                                            format!(
-                                                "{} tok/s  |  {} GB/s  |  TTFT {}ms{}",
-                                                fmt_tenths(perf.last_tok_per_sec_x10),
-                                                fmt_tenths(perf.last_gb_per_sec_x10),
-                                                perf.last_ttft_ms,
-                                                rc_suffix
-                                            ),
-                                            Color::from_rgb_u8(14, 44, 62),
-                                            accent_cyan,
-                                        );
-                                    }
-                                    if perf.kv_pos > 0 {
-                                        Pill(
-                                            format!("CTX {}", perf.kv_pos),
-                                            Color::from_rgb_u8(24, 34, 52),
-                                            accent_green,
-                                        );
-                                    }
-                                    if !thermal_pill.is_empty() {
-                                        Pill(
-                                            thermal_pill.clone(),
-                                            Color::from_rgb_u8(24, 34, 52),
-                                            accent_amber,
-                                        );
-                                    }
-                                }
-                            },
-                        );
-                    }
+                                            Color::from_rgb_u8(42, 58, 86)
+                                        },
+                                        RoundedCornerShape::uniform(7.0),
+                                    )
+                                    .padding_symmetric(10.0, 4.0),
+                                ButtonSpec::default(),
+                                move || {
+                                    let mut sh = s_app.borrow_mut();
+                                    sh.desktop.launcher_open = !sh.desktop.launcher_open;
+                                    sh.desktop.power_menu_open = false;
+                                    sh.notify();
+                                },
+                                move || {
+                                    Text("CranOS", Modifier::empty(), de_txt(text_primary, 13.0));
+                                },
+                            );
+                            if let Some(fid) = focused_app {
+                                Text(fid.title(), Modifier::empty(), de_txt(text_muted, 12.5));
+                            }
+                            DePill(stl.clone(), status_bg, status_fg);
+                            if airgap_mode {
+                                DePill(
+                                    String::from("AIR-GAP"),
+                                    Color::from_rgb_u8(88, 22, 36),
+                                    accent_amber,
+                                );
+                            }
+                            if !mn.is_empty() && sys.has_model {
+                                Text(mn.clone(), Modifier::empty(), de_txt(accent_cyan, 12.0));
+                            }
+                        },
+                    );
+
+                    // Top-right: Float/Tile switch + LLM perf + thermal + clock + power popover
+                    let s_r = Rc::clone(&s_top);
+                    let thp = th_pill.clone();
+                    let cl = clk.clone();
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default()
+                            .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                        move || {
+                            if perf.last_tok_per_sec_x10 > 0 {
+                                DePill(
+                                    format!(
+                                        "{} tok/s | {} GB/s | CTX {}",
+                                        fmt_tenths(perf.last_tok_per_sec_x10),
+                                        fmt_tenths(perf.last_gb_per_sec_x10),
+                                        perf.kv_pos
+                                    ),
+                                    Color::from_rgb_u8(14, 42, 60),
+                                    accent_cyan,
+                                );
+                            }
+                            let s_lay = Rc::clone(&s_r);
+                            DeChip(
+                                match layout_mode {
+                                    LayoutMode::Floating => String::from("Float"),
+                                    LayoutMode::Tiled => String::from("Tile"),
+                                },
+                                layout_mode == LayoutMode::Tiled,
+                                accent_cyan,
+                                move || {
+                                    s_lay.borrow_mut().actions.push(UiAction::ToggleLayout);
+                                },
+                            );
+                            if !thp.is_empty() {
+                                let s_pw = Rc::clone(&s_r);
+                                let thp_btn = thp.clone();
+                                Button(
+                                    Modifier::empty()
+                                        .background(Color::from_rgb_u8(20, 30, 48))
+                                        .rounded_corners(6.0)
+                                        .padding_symmetric(8.0, 3.5),
+                                    ButtonSpec::default(),
+                                    move || {
+                                        let mut sh = s_pw.borrow_mut();
+                                        sh.desktop.power_menu_open = !sh.desktop.power_menu_open;
+                                        sh.desktop.launcher_open = false;
+                                        sh.notify();
+                                    },
+                                    move || {
+                                        Text(thp_btn.clone(), Modifier::empty(), de_txt(accent_amber, 11.5));
+                                    },
+                                );
+                            }
+                            let s_clk = Rc::clone(&s_r);
+                            let cl_btn = cl.clone();
+                            Button(
+                                Modifier::empty()
+                                    .background(if power_menu_open {
+                                        accent_cyan.with_alpha(0.24)
+                                    } else {
+                                        Color::from_rgb_u8(18, 26, 44)
+                                    })
+                                    .rounded_corners(6.0)
+                                    .padding_symmetric(9.0, 3.5),
+                                ButtonSpec::default(),
+                                move || {
+                                    let mut sh = s_clk.borrow_mut();
+                                    sh.desktop.power_menu_open = !sh.desktop.power_menu_open;
+                                    sh.desktop.launcher_open = false;
+                                    sh.notify();
+                                },
+                                move || {
+                                    Text(cl_btn.clone(), Modifier::empty(), de_txt(text_primary, 12.0));
+                                },
+                            );
+                        },
+                    );
                 },
             );
 
+            // Top bar hairline
             Box(
                 Modifier::empty()
                     .fill_max_width()
                     .height(1.0)
-                    .background(border_subtle),
+                    .background(Color::from_rgb_u8(28, 40, 62)),
                 BoxSpec::default(),
                 || {},
             );
 
-            // 2. Main Scrollable Viewport (Model Chooser OR Chat)
-            let shared_body = Rc::clone(&shared);
-            let sys_body = sys.clone();
-            let msgs_body = messages.clone();
-            let models_body = models.clone();
-            let lp_body = loading_progress.clone();
-            let err_body = load_error.clone();
-            let triage_body = triage_report.clone();
-            Column(
+            // ===== 2. DESKTOP WORKSPACE (WALLPAPER + WINDOWS + POPOVERS) =====
+            let s_ws = Rc::clone(&shared);
+            let rects = visible_rects.clone();
+            let sys_ws = sys.clone();
+            let models_ws = models.clone();
+            let gstat_ws = gpu_status.clone();
+            let lp_ws = loading_progress.clone();
+            let err_ws = load_error.clone();
+            let tri_ws = triage_report.clone();
+            let msgs_ws = messages.clone();
+            let scr_ws = ai_scripts.clone();
+            let drf_ws = draft.clone();
+            let pwr_ws = power_label.clone();
+            let kw_ws = kiwix_state.clone();
+            let fs_ws = files_state.clone();
+            let wb_ws = web_state.clone();
+            let tm_ws = term_state.clone();
+
+            Box(
                 Modifier::empty()
                     .fill_max_width()
                     .weight(1.0)
-                    .vertical_scroll(scroll_state, false)
-                    .padding_symmetric(28.0, 18.0),
-                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(14.0)),
+                    .clip_to_bounds(),
+                BoxSpec::default(),
                 move || {
-                    if show_triage && lp_body.is_none() {
-                        let s_ref = Rc::clone(&shared_body);
-                        let s_ai = Rc::clone(&shared_body);
-                        let s_back = Rc::clone(&shared_body);
-                        let has_m = sys_body.has_model;
-                        let report_c = triage_body.clone();
+                    // Ambient geometric dark desktop wallpaper glows
+                    Box(
+                        Modifier::empty()
+                            .absolute_offset(-140.0, -160.0)
+                            .size_points(760.0, 760.0)
+                            .background(Color::from_rgb_u8(14, 116, 144).with_alpha(0.09))
+                            .rounded_corners(380.0),
+                        BoxSpec::default(),
+                        || {},
+                    );
+                    Box(
+                        Modifier::empty()
+                            .absolute_offset(ws_w - 580.0, ws_h - 520.0)
+                            .size_points(780.0, 780.0)
+                            .background(Color::from_rgb_u8(16, 128, 92).with_alpha(0.08))
+                            .rounded_corners(390.0),
+                        BoxSpec::default(),
+                        || {},
+                    );
+                    Box(
+                        Modifier::empty()
+                            .absolute_offset(ws_w * 0.36, ws_h * 0.14)
+                            .size_points(520.0, 520.0)
+                            .background(Color::from_rgb_u8(99, 102, 241).with_alpha(0.05))
+                            .rounded_corners(260.0),
+                        BoxSpec::default(),
+                        || {},
+                    );
+
+                    // Subtle bare-metal desktop watermark (visible when floating or desktop shown)
+                    let wm_sub = format!(
+                        "{} cores  |  {} GiB RAM  |  {} Kiwix ({} GiB)  |  Zero Linux",
+                        sys_ws.physical_cores,
+                        sys_ws.ram_mib / 1024,
+                        kw_ws.catalog.len(),
+                        kiwix_total_gib
+                    );
+                    Column(
+                        Modifier::empty()
+                            .absolute_offset((ws_w * 0.5 - 230.0).max(20.0), (ws_h * 0.42).max(20.0))
+                            .width(460.0),
+                        ColumnSpec::default()
+                            .horizontal_alignment(HorizontalAlignment::CenterHorizontally)
+                            .vertical_arrangement(LinearArrangement::spaced_by(6.0)),
+                        move || {
+                            Text(
+                                "CranOS v0.17",
+                                Modifier::empty(),
+                                de_txt(Color::from_rgb_u8(148, 163, 184).with_alpha(0.28), 34.0),
+                            );
+                            Text(
+                                wm_sub.clone(),
+                                Modifier::empty(),
+                                de_txt(Color::from_rgb_u8(148, 163, 184).with_alpha(0.24), 12.5),
+                            );
+                        },
+                    );
+
+                    // Render visible windows back-to-front in Z-order
+                    let floating = layout_mode == LayoutMode::Floating;
+                    for &(id, rect) in &rects {
+                        let is_foc = focused_app == Some(id);
+                        let is_max = win_flags[id.index()].2;
+                        let subtitle = match id {
+                            AppId::Chat => {
+                                if sys_ws.has_model {
+                                    sys_ws.model_name.clone()
+                                } else {
+                                    String::from("No model loaded")
+                                }
+                            }
+                            AppId::Kiwix => format!(
+                                "{} archives | {} GiB offline",
+                                kw_ws.catalog.len(),
+                                kiwix_total_gib
+                            ),
+                            AppId::Files => fs_ws.current_path.clone(),
+                            AppId::Web => String::from("TLS 1.3 Mozilla Verified"),
+                            AppId::Models => {
+                                format!("{} GGUF | {}", models_ws.len(), gstat_ws)
+                            }
+                            AppId::Triage => String::from("NVMe + SATA SMART & Forensics"),
+                            AppId::Terminal => String::from("CranScript & Ring-3 Sandbox"),
+                        };
+
+                        let s_win = Rc::clone(&s_ws);
+                        let sc = win_scrolls[id.index()];
+                        match id {
+                            AppId::Chat => {
+                                let mc = msgs_ws.clone();
+                                let scc = scr_ws.clone();
+                                let dr = drf_ws.clone();
+                                let mn = sys_ws.model_name.clone();
+                                let md = sys_ws.model_detail.clone();
+                                let hm = sys_ws.has_model;
+                                let ht = sys_ws.has_tools;
+                                let il = sys_ws.is_looped;
+                                let sh = Rc::clone(&s_ws);
+                                WindowFrame(
+                                    id,
+                                    rect,
+                                    subtitle,
+                                    is_foc,
+                                    floating,
+                                    is_max,
+                                    s_win,
+                                    move || {
+                                        ChatWindowView(
+                                            mc.clone(),
+                                            scc.clone(),
+                                            dr.clone(),
+                                            phase,
+                                            thinking,
+                                            tools_enabled,
+                                            hm,
+                                            ht,
+                                            il,
+                                            loopcd_label,
+                                            mn.clone(),
+                                            md.clone(),
+                                            is_foc && active_input == InputTarget::ChatDraft,
+                                            caret_visible,
+                                            accent_cyan,
+                                            sc,
+                                            Rc::clone(&sh),
+                                        );
+                                    },
+                                );
+                            }
+                            AppId::Kiwix => {
+                                let kw = kw_ws.clone();
+                                let hm = sys_ws.has_model;
+                                let sh = Rc::clone(&s_ws);
+                                WindowFrame(
+                                    id,
+                                    rect,
+                                    subtitle,
+                                    is_foc,
+                                    floating,
+                                    is_max,
+                                    s_win,
+                                    move || {
+                                        KiwixView(
+                                            kw.clone(),
+                                            is_foc && active_input == InputTarget::KiwixQuery,
+                                            caret_visible,
+                                            hm,
+                                            sc_kw_list,
+                                            sc,
+                                            Rc::clone(&sh),
+                                        );
+                                    },
+                                );
+                            }
+                            AppId::Files => {
+                                let fs = fs_ws.clone();
+                                let hm = sys_ws.has_model;
+                                let sh = Rc::clone(&s_ws);
+                                WindowFrame(
+                                    id,
+                                    rect,
+                                    subtitle,
+                                    is_foc,
+                                    floating,
+                                    is_max,
+                                    s_win,
+                                    move || {
+                                        FilesView(
+                                            fs.clone(),
+                                            ext4_count,
+                                            ntfs_count,
+                                            esp_count,
+                                            is_foc && active_input == InputTarget::FilesSearch,
+                                            caret_visible,
+                                            hm,
+                                            sc,
+                                            sc_fs_prev,
+                                            Rc::clone(&sh),
+                                        );
+                                    },
+                                );
+                            }
+                            AppId::Web => {
+                                let wb = wb_ws.clone();
+                                let hm = sys_ws.has_model;
+                                let sh = Rc::clone(&s_ws);
+                                WindowFrame(
+                                    id,
+                                    rect,
+                                    subtitle,
+                                    is_foc,
+                                    floating,
+                                    is_max,
+                                    s_win,
+                                    move || {
+                                        WebView(
+                                            wb.clone(),
+                                            is_foc && active_input == InputTarget::WebQuery,
+                                            caret_visible,
+                                            hm,
+                                            sc,
+                                            Rc::clone(&sh),
+                                        );
+                                    },
+                                );
+                            }
+                            AppId::Models => {
+                                let sy = sys_ws.clone();
+                                let md = models_ws.clone();
+                                let gs = gstat_ws.clone();
+                                let lp = lp_ws.clone();
+                                let er = err_ws.clone();
+                                let sh = Rc::clone(&s_ws);
+                                WindowFrame(
+                                    id,
+                                    rect,
+                                    subtitle,
+                                    is_foc,
+                                    floating,
+                                    is_max,
+                                    s_win,
+                                    move || {
+                                        ModelsWindowView(
+                                            sy.clone(),
+                                            md.clone(),
+                                            active_model_idx,
+                                            gpu_ready,
+                                            gs.clone(),
+                                            lp.clone(),
+                                            er.clone(),
+                                            sc,
+                                            Rc::clone(&sh),
+                                        );
+                                    },
+                                );
+                            }
+                            AppId::Triage => {
+                                let tr = tri_ws.clone();
+                                let hm = sys_ws.has_model;
+                                let pl = pwr_ws.clone();
+                                let sh = Rc::clone(&s_ws);
+                                WindowFrame(
+                                    id,
+                                    rect,
+                                    subtitle,
+                                    is_foc,
+                                    floating,
+                                    is_max,
+                                    s_win,
+                                    move || {
+                                        TriageWindowView(
+                                            tr.clone(),
+                                            hm,
+                                            pl.clone(),
+                                            ring0_unlocked,
+                                            sc,
+                                            Rc::clone(&sh),
+                                        );
+                                    },
+                                );
+                            }
+                            AppId::Terminal => {
+                                let tm = tm_ws.clone();
+                                let sh = Rc::clone(&s_ws);
+                                WindowFrame(
+                                    id,
+                                    rect,
+                                    subtitle,
+                                    is_foc,
+                                    floating,
+                                    is_max,
+                                    s_win,
+                                    move || {
+                                        TerminalView(
+                                            tm.clone(),
+                                            is_foc && active_input == InputTarget::TerminalCmd,
+                                            caret_visible,
+                                            sc,
+                                            Rc::clone(&sh),
+                                        );
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    // Floating App Launcher Popover (top-left)
+                    if launcher_open {
+                        let s_menu = Rc::clone(&s_ws);
                         Column(
                             Modifier::empty()
-                                .fill_max_width()
-                                .background(bg_card)
+                                .absolute_offset(12.0, 8.0)
+                                .width(326.0)
+                                .background(Color::from_rgb_u8(13, 20, 35).with_alpha(0.98))
                                 .rounded_corners(12.0)
-                                .border(1.0, accent_cyan, RoundedCornerShape::uniform(12.0))
-                                .padding(20.0),
+                                .border(
+                                    1.0,
+                                    accent_cyan.with_alpha(0.55),
+                                    RoundedCornerShape::uniform(12.0),
+                                )
+                                .padding(12.0),
                             ColumnSpec::default()
-                                .vertical_arrangement(LinearArrangement::spaced_by(10.0)),
+                                .vertical_arrangement(LinearArrangement::spaced_by(5.0)),
                             move || {
+                                Text(
+                                    "APPLICATIONS",
+                                    Modifier::empty().padding_symmetric(4.0, 2.0),
+                                    de_txt(text_muted, 10.5),
+                                );
+                                for id in ALL_APPS {
+                                    let (r, g, b) = id.accent_rgb();
+                                    let ac = Color::from_rgb_u8(r, g, b);
+                                    let is_open = win_flags[id.index()].0;
+                                    let sm = Rc::clone(&s_menu);
+                                    Button(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(Color::from_rgb_u8(19, 28, 46))
+                                            .rounded_corners(8.0)
+                                            .padding_symmetric(10.0, 7.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            sm.borrow_mut().actions.push(UiAction::WinOpen(id));
+                                        },
+                                        move || {
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::default()
+                                                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                                move || {
+                                                    Row(
+                                                        Modifier::empty(),
+                                                        RowSpec::default()
+                                                            .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
+                                                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                                                        move || {
+                                                            Box(
+                                                                Modifier::empty()
+                                                                    .size_points(28.0, 26.0)
+                                                                    .background(ac.with_alpha(0.22))
+                                                                    .rounded_corners(6.0)
+                                                                    .border(
+                                                                        1.0,
+                                                                        ac.with_alpha(0.65),
+                                                                        RoundedCornerShape::uniform(6.0),
+                                                                    ),
+                                                                BoxSpec::default().content_alignment(Alignment::CENTER),
+                                                                move || {
+                                                                    Text(id.badge(), Modifier::empty(), de_txt(ac, 10.5));
+                                                                },
+                                                            );
+                                                            Column(
+                                                                Modifier::empty(),
+                                                                ColumnSpec::default(),
+                                                                move || {
+                                                                    Text(id.title(), Modifier::empty(), de_txt(text_primary, 12.5));
+                                                                    Text(id.summary(), Modifier::empty(), de_txt(text_muted, 10.5));
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                    if is_open {
+                                                        Box(
+                                                            Modifier::empty()
+                                                                .size_points(7.0, 7.0)
+                                                                .background(ac)
+                                                                .rounded_corners(4.0),
+                                                            BoxSpec::default(),
+                                                            || {},
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+                                Box(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .height(1.0)
+                                        .background(Color::from_rgb_u8(30, 42, 64)),
+                                    BoxSpec::default(),
+                                    || {},
+                                );
+                                let sl = Rc::clone(&s_menu);
+                                let sd = Rc::clone(&s_menu);
                                 Row(
                                     Modifier::empty().fill_max_width(),
                                     RowSpec::default()
-                                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                                        .vertical_alignment(VerticalAlignment::CenterVertically),
-                                    {
-                                        let s_ref = Rc::clone(&s_ref);
-                                        let s_ai = Rc::clone(&s_ai);
-                                        let s_back = Rc::clone(&s_back);
-                                        move || {
-                                            Text(
-                                                "Hardware Triage & Silicon Forensics (F9)",
-                                                Modifier::empty(),
-                                                txt(text_primary, 20.0),
-                                            );
-                                            Row(
-                                                Modifier::empty(),
-                                                RowSpec::default()
-                                                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
-                                                {
-                                                    let s_ref = Rc::clone(&s_ref);
-                                                    let s_ai = Rc::clone(&s_ai);
-                                                    let s_back = Rc::clone(&s_back);
-                                                    move || {
-                                                        let sr = Rc::clone(&s_ref);
-                                                        let sa = Rc::clone(&s_ai);
-                                                        let sb = Rc::clone(&s_back);
-                                                        ActionBtn(
-                                                            String::from("Refresh"),
-                                                            Color::from_rgb_u8(24, 34, 52),
-                                                            accent_cyan,
-                                                            move || {
-                                                                sr.borrow_mut().actions.push(UiAction::RefreshTriage);
-                                                            },
-                                                        );
-                                                        if has_m {
-                                                            ActionBtn(
-                                                                String::from("Diagnose with Local AI"),
-                                                                Color::from_rgb_u8(16, 56, 36),
-                                                                accent_green,
-                                                                move || {
-                                                                    sa.borrow_mut().actions.push(UiAction::DiagnoseTriageWithLlm);
-                                                                },
-                                                            );
-                                                        }
-                                                        ActionBtn(
-                                                            String::from("Back (Esc)"),
-                                                            Color::from_rgb_u8(44, 24, 36),
-                                                            accent_rose,
-                                                            move || {
-                                                                sb.borrow_mut().actions.push(UiAction::ToggleTriage);
-                                                            },
-                                                        );
-                                                    }
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
+                                    move || {
+                                        let sl2 = Rc::clone(&sl);
+                                        let sd2 = Rc::clone(&sd);
+                                        DeBtn(
+                                            match layout_mode {
+                                                LayoutMode::Floating => String::from("Tile Windows"),
+                                                LayoutMode::Tiled => String::from("Float Windows"),
+                                            },
+                                            Color::from_rgb_u8(24, 36, 56),
+                                            accent_cyan,
+                                            move || {
+                                                sl2.borrow_mut().actions.push(UiAction::ToggleLayout);
+                                            },
+                                        );
+                                        DeBtn(
+                                            String::from("Show Desktop"),
+                                            Color::from_rgb_u8(24, 36, 56),
+                                            text_muted,
+                                            move || {
+                                                sd2.borrow_mut().actions.push(UiAction::WinMinimizeAll);
+                                            },
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                    }
+
+                    // Floating Quick Settings / Power Popover (top-right)
+                    if power_menu_open {
+                        let s_pm = Rc::clone(&s_ws);
+                        let pwr_cur = pwr_ws.clone();
+                        let net_s = sys_ws.net_summary.clone();
+                        Column(
+                            Modifier::empty()
+                                .absolute_offset((ws_w - 294.0).max(12.0), 8.0)
+                                .width(282.0)
+                                .background(Color::from_rgb_u8(13, 20, 35).with_alpha(0.98))
+                                .rounded_corners(12.0)
+                                .border(
+                                    1.0,
+                                    Color::from_rgb_u8(52, 68, 98),
+                                    RoundedCornerShape::uniform(12.0),
+                                )
+                                .padding(14.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(10.0)),
+                            move || {
+                                Text(
+                                    "QUICK SETTINGS",
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 10.5),
+                                );
+                                let sp = Rc::clone(&s_pm);
+                                let pc = pwr_cur.clone();
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                    move || {
+                                        for prof in ["Auto", "Quiet", "Turbo"] {
+                                            let spi = Rc::clone(&sp);
+                                            DeChip(
+                                                String::from(prof),
+                                                pc.eq_ignore_ascii_case(prof),
+                                                accent_amber,
+                                                move || {
+                                                    spi.borrow_mut()
+                                                        .actions
+                                                        .push(UiAction::SetPowerProfile(prof));
                                                 },
                                             );
                                         }
                                     },
                                 );
-                                // Render color-coded priority alerts followed by section cards
-                                for line in report_c.lines() {
-                                    let trimmed = line.trim_start();
-                                    let color = if trimmed.starts_with("[CRITICAL]") {
-                                        accent_rose
-                                    } else if trimmed.starts_with("[WARN]") {
-                                        accent_amber
-                                    } else if trimmed.starts_with("[OK]") {
-                                        accent_green
-                                    } else if trimmed.ends_with(':') && !line.starts_with(' ') {
-                                        accent_cyan
-                                    } else {
-                                        text_muted
-                                    };
-                                    let sz = if trimmed.starts_with('[') || (trimmed.ends_with(':') && !line.starts_with(' ')) {
-                                        14.0
-                                    } else {
-                                        12.5
-                                    };
-                                    if !trimmed.is_empty() {
-                                        Text(String::from(line), Modifier::empty(), txt(color, sz));
-                                    }
-                                }
-                            },
-                        );
-                    } else if show_chooser || lp_body.is_some() {
-                        // Bare-Metal Hardware Diagnostics Card
-                        Column(
-                            Modifier::empty()
-                                .fill_max_width()
-                                .background(bg_card)
-                                .rounded_corners(12.0)
-                                .border(1.0, border_subtle, RoundedCornerShape::uniform(12.0))
-                                .padding(20.0),
-                            ColumnSpec::default()
-                                .vertical_arrangement(LinearArrangement::spaced_by(8.0)),
-                            {
-                                let sys_c = sys_body.clone();
-                                move || {
-                                    Text(
-                                        "CranOS Model Chooser — Bare-Metal NVMe SSD Loader (Zero Linux)",
-                                        Modifier::empty(),
-                                        txt(text_primary, 20.0),
-                                    );
-                                    Text(
-                                        format!(
-                                            "CPU: {}  |  {} logical / {} physical  |  SMP barrier: {} ns  |  Boot: {} ms",
-                                            sys_c.cpu_brand,
-                                            sys_c.logical_cores,
-                                            sys_c.physical_cores,
-                                            sys_c.barrier_ns,
-                                            sys_c.boot_ms
-                                        ),
-                                        Modifier::empty(),
-                                        txt(text_muted, 13.0),
-                                    );
-                                    Text(
-                                        format!(
-                                            "RAM: {} MiB{} (Model Arena: {} MiB)  |  Storage: {}  |  Input: {}",
-                                            sys_c.ram_mib,
-                                            if sys_c.huge_pages_1g { " 1GiB" } else { "" },
-                                            sys_c.arena_mib,
-                                            sys_c.storage_summary,
-                                            sys_c.input_summary,
-                                        ),
-                                        Modifier::empty(),
-                                        txt(text_muted, 13.0),
-                                    );
-                                    Text(
-                                        format!("Network: {}  |  Audio: {}", sys_c.net_summary, sys_c.audio_summary),
-                                        Modifier::empty(),
-                                        txt(accent_green, 13.0),
-                                    );
-                                }
-                            },
-                        );
-
-                        if let Some(ref lp) = lp_body {
-                            let pct = if lp.total_bytes > 0 {
-                                ((lp.done_bytes as f32) / (lp.total_bytes as f32)).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            let pct_int = (pct * 100.0) as u32;
-                            let lp_c = lp.clone();
-                            Column(
-                                Modifier::empty()
-                                    .fill_max_width()
-                                    .background(Color::from_rgb_u8(15, 29, 48))
-                                    .rounded_corners(12.0)
-                                    .border(1.0, accent_cyan, RoundedCornerShape::uniform(12.0))
-                                    .padding(20.0),
-                                ColumnSpec::default()
-                                    .vertical_arrangement(LinearArrangement::spaced_by(10.0)),
-                                move || {
-                                    Text(
-                                        format!("Loading {} ({}%)", lp_c.title, pct_int),
-                                        Modifier::empty(),
-                                        txt(text_primary, 18.0),
-                                    );
-                                    Text(
-                                        format!(
-                                            "{}  |  {} / {}  |  {} MB/s  |  {}",
-                                            lp_c.path,
-                                            fmt_size_gib(lp_c.done_bytes),
-                                            fmt_size_gib(lp_c.total_bytes),
-                                            lp_c.mb_per_sec,
-                                            lp_c.stage
-                                        ),
-                                        Modifier::empty(),
-                                        txt(accent_cyan, 14.0),
-                                    );
-                                    // Graphical NVMe DMA progress bar
-                                    Row(
-                                        Modifier::empty()
-                                            .fill_max_width()
-                                            .height(14.0)
-                                            .background(Color::from_rgb_u8(20, 30, 48))
-                                            .rounded_corners(7.0),
-                                        RowSpec::default(),
-                                        move || {
-                                            let filled_w = (pct.max(0.01)) * 100.0;
-                                            let rest_w = ((1.0 - pct).max(0.001)) * 100.0;
-                                            Box(
-                                                Modifier::empty()
-                                                    .weight(filled_w)
-                                                    .height(14.0)
-                                                    .background(accent_cyan)
-                                                    .rounded_corners(7.0),
-                                                BoxSpec::default(),
-                                                || {},
-                                            );
-                                            if pct < 0.999 {
-                                                Box(
-                                                    Modifier::empty()
-                                                        .weight(rest_w)
-                                                        .height(14.0),
-                                                    BoxSpec::default(),
-                                                    || {},
-                                                );
-                                            }
-                                        },
-                                    );
-                                },
-                            );
-                        }
-
-                        if let Some(ref err) = err_body {
-                            let err_s = err.clone();
-                            Box(
-                                Modifier::empty()
-                                    .fill_max_width()
-                                    .background(Color::from_rgb_u8(69, 18, 30))
-                                    .rounded_corners(10.0)
-                                    .padding(14.0),
-                                BoxSpec::default(),
-                                move || {
-                                    Text(
-                                        format!("Load error: {}", err_s),
-                                        Modifier::empty(),
-                                        txt(accent_rose, 14.0),
-                                    );
-                                },
-                            );
-                        }
-
-                        Text(
-                            if models_body.is_empty() {
-                                String::from("No .gguf models found on NVMe ext4 volumes (/cranos, /models, /home/*).")
-                            } else {
-                                format!(
-                                    "Discovered {} GGUF model(s) on SSD (click Load or press 1..{}):",
-                                    models_body.len(),
-                                    models_body.len().min(9)
-                                )
-                            },
-                            Modifier::empty(),
-                            txt(text_muted, 14.0),
-                        );
-
-                        for (idx, m) in models_body.iter().enumerate() {
-                            let is_active = active_model_idx == Some(idx) && sys_body.has_model;
-                            let fits_ram =
-                                (m.size_bytes / (1024 * 1024)) as usize <= sys_body.arena_mib;
-                            let title = if m.title.is_empty() {
-                                m.filename.clone()
-                            } else {
-                                m.title.clone()
-                            };
-                            let arch_badge = if m.arch.is_empty() {
-                                String::from("gguf")
-                            } else {
-                                m.arch.clone()
-                            };
-                            let size_label = fmt_size_gib(m.size_bytes);
-                            let path_label = format!("vol{}:{}", m.vol_idx, m.path);
-                            let s_load = Rc::clone(&shared_body);
-                            let s_chat = Rc::clone(&shared_body);
-                            let busy_loading = lp_body.is_some();
-
-                            Row(
-                                Modifier::empty()
-                                    .fill_max_width()
-                                    .background(if is_active {
-                                        Color::from_rgb_u8(16, 40, 56)
-                                    } else {
-                                        bg_card
-                                    })
-                                    .rounded_corners(10.0)
-                                    .border(
-                                        1.0,
-                                        if is_active { accent_cyan } else { border_subtle },
-                                        RoundedCornerShape::uniform(10.0),
-                                    )
-                                    .padding_symmetric(18.0, 14.0),
-                                RowSpec::default()
-                                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                                move || {
-                                    Column(
-                                        Modifier::empty().weight(1.0),
-                                        ColumnSpec::default()
-                                            .vertical_arrangement(LinearArrangement::spaced_by(4.0)),
-                                        {
-                                            let title = title.clone();
-                                            let arch_badge = arch_badge.clone();
-                                            let size_label = size_label.clone();
-                                            let path_label = path_label.clone();
-                                            move || {
-                                                Row(
-                                                    Modifier::empty(),
-                                                    RowSpec::default()
-                                                        .horizontal_arrangement(
-                                                            LinearArrangement::spaced_by(8.0),
-                                                        )
-                                                        .vertical_alignment(
-                                                            VerticalAlignment::CenterVertically,
-                                                        ),
-                                                    {
-                                                        let title = title.clone();
-                                                        let arch_badge = arch_badge.clone();
-                                                        let size_label = size_label.clone();
-                                                        move || {
-                                                            Text(
-                                                                format!("[{}] {}", idx + 1, title),
-                                                                Modifier::empty(),
-                                                                txt(text_primary, 16.0),
-                                                            );
-                                                            Pill(
-                                                                arch_badge.clone(),
-                                                                Color::from_rgb_u8(24, 38, 60),
-                                                                accent_cyan,
-                                                            );
-                                                            Pill(
-                                                                size_label.clone(),
-                                                                Color::from_rgb_u8(24, 34, 52),
-                                                                if fits_ram {
-                                                                    accent_green
-                                                                } else {
-                                                                    accent_rose
-                                                                },
-                                                            );
-                                                        }
-                                                    },
-                                                );
-                                                Text(
-                                                    path_label.clone(),
-                                                    Modifier::empty(),
-                                                    txt(text_muted, 13.0),
-                                                );
-                                            }
-                                        },
-                                    );
-
-                                    if is_active {
-                                        let s_chat_btn = Rc::clone(&s_chat);
-                                        ActionBtn(
-                                            String::from("Open Chat"),
-                                            Color::from_rgb_u8(16, 94, 62),
-                                            text_primary,
-                                            move || {
-                                                s_chat_btn
-                                                    .borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::CloseModelChooser);
+                                let s_t = Rc::clone(&s_pm);
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                    move || {
+                                        let s1 = Rc::clone(&s_t);
+                                        let s2 = Rc::clone(&s_t);
+                                        let s3 = Rc::clone(&s_t);
+                                        DeChip(String::from("Think"), thinking, accent_cyan, move || {
+                                            s1.borrow_mut().actions.push(UiAction::ToggleThinking);
+                                        });
+                                        DeChip(String::from("Tools"), tools_enabled, accent_green, move || {
+                                            s2.borrow_mut().actions.push(UiAction::ToggleTools);
+                                        });
+                                        DeChip(
+                                            if ring0_unlocked {
+                                                String::from("R0: ON")
+                                            } else {
+                                                String::from("R0: Lock")
                                             },
-                                        );
-                                    } else if !busy_loading && fits_ram {
-                                        let s_load_btn = Rc::clone(&s_load);
-                                        ActionBtn(
-                                            String::from("Load Model"),
-                                            Color::from_rgb_u8(14, 116, 144),
-                                            text_primary,
-                                            move || {
-                                                s_load_btn
-                                                    .borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::LoadModel(idx));
-                                            },
-                                        );
-                                    } else if !fits_ram {
-                                        Pill(
-                                            String::from("Too large for RAM"),
-                                            Color::from_rgb_u8(69, 18, 30),
-                                            accent_rose,
-                                        );
-                                    }
-                                },
-                            );
-                        }
-                    } else if msgs_body.is_empty() {
-                        // Welcome + Hardware Diagnostics Card (when model loaded)
-                        Column(
-                            Modifier::empty()
-                                .fill_max_width()
-                                .background(bg_card)
-                                .rounded_corners(12.0)
-                                .border(1.0, border_subtle, RoundedCornerShape::uniform(12.0))
-                                .padding(22.0),
-                            ColumnSpec::default()
-                                .vertical_arrangement(LinearArrangement::spaced_by(10.0)),
-                            {
-                                let sys_c = sys_body.clone();
-                                move || {
-                                    Text(
-                                        "Bare-Metal Rust AI Operating System (Zero Linux)",
-                                        Modifier::empty(),
-                                        txt(text_primary, 22.0),
-                                    );
-                                    Text(
-                                        format!(
-                                            "CPU: {}  |  Cores: {} logical / {} physical  |  SMP barrier: {} ns",
-                                            sys_c.cpu_brand,
-                                            sys_c.logical_cores,
-                                            sys_c.physical_cores,
-                                            sys_c.barrier_ns
-                                        ),
-                                        Modifier::empty(),
-                                        txt(text_muted, 14.0),
-                                    );
-                                    Text(
-                                        format!(
-                                            "RAM: {} MiB{}  |  Storage: {}  |  Input: {}  |  Boot: {} ms",
-                                            sys_c.ram_mib,
-                                            if sys_c.huge_pages_1g { " (1GiB pages)" } else { "" },
-                                            sys_c.storage_summary,
-                                            sys_c.input_summary,
-                                            sys_c.boot_ms
-                                        ),
-                                        Modifier::empty(),
-                                        txt(text_muted, 14.0),
-                                    );
-                                    Text(
-                                        format!("LLM: {}", sys_c.model_detail),
-                                        Modifier::empty(),
-                                        txt(accent_cyan, 14.0),
-                                    );
-                                    Text(
-                                        format!("Network: {}  |  Audio: {}", sys_c.net_summary, sys_c.audio_summary),
-                                        Modifier::empty(),
-                                        txt(accent_cyan, 13.0),
-                                    );
-                                    if sys_c.has_tools {
-                                        Text(
-                                            "Rescue & Net Ring-0 tools: nvme_smart (SMART+GPT), hw_diag (ACPI+memtest), grep_files (ext4 logs/etc), net_diag (DHCP/ping/ARP/port_scan/sniff/HTTP), gpu_info (Turing BAR0/FW), exec_x86 (JIT), run_script, os_tune",
-                                            Modifier::empty(),
-                                            txt(accent_green, 13.0),
-                                        );
-                                    }
-                                }
-                            },
-                        );
-
-                        Text(
-                            "Quick prompts (click or type below and press Enter):",
-                            Modifier::empty(),
-                            txt(text_muted, 13.0),
-                        );
-                        Row(
-                            Modifier::empty().fill_max_width(),
-                            RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
-                            {
-                                let s1 = Rc::clone(&shared_body);
-                                let s2 = Rc::clone(&shared_body);
-                                let s3 = Rc::clone(&shared_body);
-                                let s4 = Rc::clone(&shared_body);
-                                let s5 = Rc::clone(&shared_body);
-                                let has_tools_btn = sys_body.has_tools;
-                                move || {
-                                    let p1 = String::from(
-                                        "Run nvme_smart and gpu_info to audit all SSD SMART wear/errors, GPT partition tables, and GPU silicon status. Summarize any warnings.",
-                                    );
-                                    let p2 = String::from(
-                                        "Run net_diag with action=info and action=arp_scan to inspect my bare-metal Ethernet link, DHCP IP, and live LAN hosts.",
-                                    );
-                                    let p3 = String::from(
-                                        "Run hw_diag with memtest_mb=16 and sys_info to audit ACPI table checksums, RAM integrity, DDR bandwidth, and thermals.",
-                                    );
-                                    let p4 = String::from(
-                                        "Use grep_files on /etc with pattern UUID and read /etc/fstab to inspect the host Linux boot mount configuration.",
-                                    );
-                                    let s1c = Rc::clone(&s1);
-                                    let s2c = Rc::clone(&s2);
-                                    let s3c = Rc::clone(&s3);
-                                    let s4c = Rc::clone(&s4);
-                                    let s5c = Rc::clone(&s5);
-                                    if has_tools_btn {
-                                        ActionBtn(
-                                            String::from("Audit SSD SMART & GPT"),
-                                            Color::from_rgb_u8(16, 54, 44),
-                                            accent_green,
-                                            move || {
-                                                s1c.borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::SendToolPrompt(p1.clone()));
-                                            },
-                                        );
-                                        ActionBtn(
-                                            String::from("Scan LAN & Ethernet"),
-                                            Color::from_rgb_u8(14, 62, 74),
-                                            accent_cyan,
-                                            move || {
-                                                s2c.borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::SendToolPrompt(p2.clone()));
-                                            },
-                                        );
-                                        ActionBtn(
-                                            String::from("Audit ACPI & Memtest"),
-                                            Color::from_rgb_u8(48, 32, 74),
-                                            accent_amber,
-                                            move || {
-                                                s3c.borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::SendToolPrompt(p3.clone()));
-                                            },
-                                        );
-                                        ActionBtn(
-                                            String::from("Inspect Linux /etc/fstab"),
-                                            Color::from_rgb_u8(68, 24, 46),
+                                            ring0_unlocked,
                                             accent_rose,
                                             move || {
-                                                s5c.borrow_mut()
-                                                    .actions
-                                                    .push(UiAction::SendToolPrompt(p4.clone()));
+                                                s3.borrow_mut().actions.push(UiAction::ToggleRing0);
                                             },
                                         );
-                                    } else {
-                                        ActionBtn(
-                                            String::from("Rust binary search"),
-                                            Color::from_rgb_u8(22, 34, 54),
-                                            text_primary,
-                                            move || {
-                                                s2c.borrow_mut().actions.push(UiAction::SendPrompt(
-                                                    String::from("Write a concise Rust binary search function."),
-                                                ));
-                                            },
-                                        );
-                                    }
-                                    ActionBtn(
-                                        String::from("Speed Benchmark (F2)"),
-                                        Color::from_rgb_u8(20, 42, 66),
-                                        accent_cyan,
-                                        move || {
-                                            s4c.borrow_mut().actions.push(UiAction::RunBenchmark);
-                                        },
-                                    );
-                                }
+                                    },
+                                );
+                                Text(net_s.clone(), Modifier::empty(), de_txt(text_muted, 11.0));
+                                Box(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .height(1.0)
+                                        .background(Color::from_rgb_u8(30, 42, 64)),
+                                    BoxSpec::default(),
+                                    || {},
+                                );
+                                let sr = Rc::clone(&s_pm);
+                                DeBtn(
+                                    String::from("Clean GPU Teardown & Reboot"),
+                                    Color::from_rgb_u8(110, 22, 42),
+                                    text_primary,
+                                    move || {
+                                        sr.borrow_mut().actions.push(UiAction::Reboot);
+                                    },
+                                );
                             },
                         );
-                    } else {
-                        for (idx, msg) in msgs_body.iter().enumerate() {
-                            let is_last = idx + 1 == msgs_body.len();
-                            let card_bg = if msg.is_user { bg_user } else { bg_card };
-                            let role = if msg.is_user { "YOU" } else { "CRANOS" };
-                            let role_color = if msg.is_user { accent_amber } else { accent_cyan };
-                            let mut body = msg.text.clone();
-                            if !msg.is_user && is_last && phase == SessionPhase::Generating {
-                                body.push_str(" |");
-                            } else if !msg.is_user
-                                && is_last
-                                && matches!(phase, SessionPhase::Prefilling { .. })
-                                && body.is_empty()
-                            {
-                                body.push_str("Prefilling prompt across bare-metal P-cores...");
-                            }
-                            let meta = msg.meta.clone();
-
-                            Column(
-                                Modifier::empty()
-                                    .fill_max_width()
-                                    .background(card_bg)
-                                    .rounded_corners(10.0)
-                                    .border(1.0, border_subtle, RoundedCornerShape::uniform(10.0))
-                                    .padding_symmetric(16.0, 12.0),
-                                ColumnSpec::default()
-                                    .vertical_arrangement(LinearArrangement::spaced_by(6.0)),
-                                move || {
-                                    Row(
-                                        Modifier::empty().fill_max_width(),
-                                        RowSpec::default()
-                                            .horizontal_arrangement(LinearArrangement::SpaceBetween),
-                                        {
-                                            let meta = meta.clone();
-                                            move || {
-                                                Text(role, Modifier::empty(), txt(role_color, 12.0));
-                                                if !meta.is_empty() {
-                                                    Text(
-                                                        meta.clone(),
-                                                        Modifier::empty(),
-                                                        txt(text_muted, 12.0),
-                                                    );
-                                                }
-                                            }
-                                        },
-                                    );
-                                    Text(
-                                        body.clone(),
-                                        Modifier::empty().fill_max_width(),
-                                        txt(text_primary, 15.0),
-                                    );
-                                },
-                            );
-                        }
                     }
                 },
             );
 
+            // ===== 3. FLOATING GLASS BOTTOM DOCK (66 px) =====
+            let s_dock = Rc::clone(&shared);
             Box(
                 Modifier::empty()
                     .fill_max_width()
-                    .height(1.0)
-                    .background(border_subtle),
-                BoxSpec::default(),
-                || {},
-            );
-
-            // Dynamic Dock for LLM-authored `/ram/*.cs` apps (only shown when the AI writes apps)
-            if !show_chooser && !ai_scripts.is_empty() {
-                let shared_dock = Rc::clone(&shared);
-                let scripts_dock = ai_scripts.clone();
-                Row(
-                    Modifier::empty()
-                        .fill_max_width()
-                        .background(Color::from_rgb_u8(12, 18, 30))
-                        .padding_symmetric(20.0, 8.0),
-                    RowSpec::default()
-                        .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-                        .vertical_alignment(VerticalAlignment::CenterVertically),
-                    move || {
-                        Text("AI-Built Apps:", Modifier::empty(), txt(accent_green, 12.5));
-                        for path in scripts_dock.iter().take(8) {
-                            let label = path
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or(path.as_str())
-                                .to_string();
-                            let p_clone = path.clone();
-                            let s_dock = Rc::clone(&shared_dock);
-                            ActionBtn(
-                                format!("Run {}", label),
-                                Color::from_rgb_u8(20, 44, 62),
-                                accent_cyan,
-                                move || {
-                                    s_dock
-                                        .borrow_mut()
-                                        .actions
-                                        .push(UiAction::RunRamScript(p_clone.clone()));
-                                },
-                            );
-                        }
-                    },
-                );
-            }
-
-            // 3. Bottom Bar (Chooser Controls OR Chat Input Composer)
-            let shared_bar = Rc::clone(&shared);
-            let draft_bar = draft.clone();
-            let power_bar = power_label.clone();
-            let has_model_bar = sys.has_model;
-            Row(
-                Modifier::empty()
-                    .fill_max_width()
-                    .background(bg_bar)
-                    .padding_symmetric(20.0, 14.0),
-                RowSpec::default()
-                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
-                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                    .height(DOCK_AREA_H)
+                    .padding_symmetric(0.0, 6.0),
+                BoxSpec::default().content_alignment(Alignment::CENTER),
                 move || {
-                    if show_chooser {
-                        Box(
-                            Modifier::empty().weight(1.0),
-                            BoxSpec::default(),
-                            move || {
-                                Text(
-                                    "Pick a discovered GGUF model above to stream from NVMe SSD (keys 1..9 | F5 Power | F10 Reboot)",
-                                    Modifier::empty(),
-                                    txt(text_muted, 14.0),
-                                );
-                            },
-                        );
-
-                        let s_rescan = Rc::clone(&shared_bar);
-                        let s_unload = Rc::clone(&shared_bar);
-                        let s_back = Rc::clone(&shared_bar);
-                        let s_power = Rc::clone(&shared_bar);
-                        let s_reboot = Rc::clone(&shared_bar);
-
-                        ActionBtn(
-                            String::from("Rescan SSD"),
-                            Color::from_rgb_u8(24, 34, 52),
-                            accent_cyan,
-                            move || {
-                                s_rescan.borrow_mut().actions.push(UiAction::RescanModels);
-                            },
-                        );
-                        if has_model_bar {
-                            ActionBtn(
-                                String::from("Unload"),
-                                Color::from_rgb_u8(54, 34, 24),
-                                accent_amber,
-                                move || {
-                                    s_unload.borrow_mut().actions.push(UiAction::UnloadModel);
-                                },
-                            );
-                            ActionBtn(
-                                String::from("Back to Chat"),
-                                Color::from_rgb_u8(16, 94, 62),
-                                text_primary,
-                                move || {
-                                    s_back
-                                        .borrow_mut()
-                                        .actions
-                                        .push(UiAction::CloseModelChooser);
-                                },
-                            );
-                        }
-                        ActionBtn(
-                            format!("Pwr: {}", power_bar),
-                            Color::from_rgb_u8(24, 34, 52),
-                            accent_amber,
-                            move || {
-                                s_power
-                                    .borrow_mut()
-                                    .actions
-                                    .push(UiAction::CyclePowerProfile);
-                            },
-                        );
-                        ActionBtn(
-                            String::from("Reboot"),
-                            Color::from_rgb_u8(54, 24, 34),
-                            accent_rose,
-                            move || {
-                                s_reboot.borrow_mut().actions.push(UiAction::Reboot);
-                            },
-                        );
-                        return;
-                    }
-
-                    let display_input = if draft_bar.is_empty() {
-                        if caret {
-                            String::from("| Type a prompt... (Enter send | F1-F10 keys)")
-                        } else {
-                            String::from("  Type a prompt... (Enter send | F1-F10 keys)")
-                        }
-                    } else if caret {
-                        format!("{}|", draft_bar)
-                    } else {
-                        draft_bar.clone()
-                    };
-                    let input_color = if draft_bar.is_empty() {
-                        text_muted
-                    } else {
-                        text_primary
-                    };
-
-                    Box(
+                    let sd = Rc::clone(&s_dock);
+                    Row(
                         Modifier::empty()
-                            .weight(1.0)
-                            .background(Color::from_rgb_u8(11, 16, 28))
-                            .rounded_corners(8.0)
-                            .border(1.0, border_subtle, RoundedCornerShape::uniform(8.0))
-                            .padding_symmetric(14.0, 10.0),
-                        BoxSpec::default(),
+                            .background(Color::from_rgb_u8(13, 20, 36).with_alpha(0.94))
+                            .rounded_corners(15.0)
+                            .border(
+                                1.0,
+                                Color::from_rgb_u8(44, 60, 90),
+                                RoundedCornerShape::uniform(15.0),
+                            )
+                            .padding_symmetric(12.0, 6.0),
+                        RowSpec::default()
+                            .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                            .vertical_alignment(VerticalAlignment::CenterVertically),
                         move || {
-                            Text(display_input.clone(), Modifier::empty(), txt(input_color, 15.0));
-                        },
-                    );
-
-                    let s_send = Rc::clone(&shared_bar);
-                    let s_think = Rc::clone(&shared_bar);
-                    let s_tools = Rc::clone(&shared_bar);
-                    let s_loopcd = Rc::clone(&shared_bar);
-                    let s_power = Rc::clone(&shared_bar);
-                    let s_ring0 = Rc::clone(&shared_bar);
-                    let s_models = Rc::clone(&shared_bar);
-                    let s_triage = Rc::clone(&shared_bar);
-                    let s_clear = Rc::clone(&shared_bar);
-                    let s_reboot = Rc::clone(&shared_bar);
-                    let is_looped_bar = sys.is_looped;
-                    let has_tools_bar = sys.has_tools;
-
-                    if phase != SessionPhase::Idle {
-                        ActionBtn(
-                            String::from("Stop"),
-                            Color::from_rgb_u8(120, 24, 44),
-                            text_primary,
-                            move || {
-                                s_send.borrow_mut().actions.push(UiAction::StopGeneration);
-                            },
-                        );
-                    } else {
-                        let d_send = draft_bar.clone();
-                        ActionBtn(
-                            String::from("Send"),
-                            Color::from_rgb_u8(14, 116, 144),
-                            text_primary,
-                            move || {
-                                if !d_send.trim().is_empty() {
-                                    s_send
-                                        .borrow_mut()
-                                        .actions
-                                        .push(UiAction::SendPrompt(d_send.clone()));
-                                }
-                            },
-                        );
-                    }
-
-                    ActionBtn(
-                        if thinking {
-                            String::from("Think: ON")
-                        } else {
-                            String::from("Think: OFF")
-                        },
-                        if thinking {
-                            Color::from_rgb_u8(56, 42, 110)
-                        } else {
-                            Color::from_rgb_u8(24, 34, 52)
-                        },
-                        text_primary,
-                        move || {
-                            s_think.borrow_mut().actions.push(UiAction::ToggleThinking);
-                        },
-                    );
-
-                    if has_tools_bar {
-                        ActionBtn(
-                            if tools_enabled {
-                                String::from("Tools: ON")
-                            } else {
-                                String::from("Tools: OFF")
-                            },
-                            if tools_enabled {
-                                Color::from_rgb_u8(16, 54, 44)
-                            } else {
-                                Color::from_rgb_u8(24, 34, 52)
-                            },
-                            if tools_enabled {
-                                accent_green
-                            } else {
-                                text_muted
-                            },
-                            move || {
-                                s_tools.borrow_mut().actions.push(UiAction::ToggleTools);
-                            },
-                        );
-                    }
-
-                    if is_looped_bar {
-                        ActionBtn(
-                            format!("Loop: {}", loopcd_label),
-                            if loopcd_label == "OFF" {
-                                Color::from_rgb_u8(24, 34, 52)
-                            } else {
-                                Color::from_rgb_u8(22, 62, 52)
-                            },
-                            text_primary,
-                            move || {
-                                s_loopcd.borrow_mut().actions.push(UiAction::CycleLoopCd);
-                            },
-                        );
-                    }
-
-                    ActionBtn(
-                        format!("Pwr: {}", power_bar),
-                        Color::from_rgb_u8(24, 34, 52),
-                        accent_amber,
-                        move || {
-                            s_power
-                                .borrow_mut()
-                                .actions
-                                .push(UiAction::CyclePowerProfile);
-                        },
-                    );
-
-                    ActionBtn(
-                        if ring0_unlocked {
-                            String::from("R0: ON")
-                        } else {
-                            String::from("R0: LOCK")
-                        },
-                        if ring0_unlocked {
-                            Color::from_rgb_u8(110, 26, 42)
-                        } else {
-                            Color::from_rgb_u8(24, 34, 52)
-                        },
-                        if ring0_unlocked {
-                            accent_amber
-                        } else {
-                            text_muted
-                        },
-                        move || {
-                            s_ring0.borrow_mut().actions.push(UiAction::ToggleRing0);
-                        },
-                    );
-
-                    ActionBtn(
-                        String::from("Models"),
-                        Color::from_rgb_u8(24, 34, 52),
-                        accent_cyan,
-                        move || {
-                            s_models
-                                .borrow_mut()
-                                .actions
-                                .push(UiAction::OpenModelChooser);
-                        },
-                    );
-
-                    ActionBtn(
-                        if show_triage {
-                            String::from("Triage: ON")
-                        } else {
-                            String::from("Triage")
-                        },
-                        if show_triage {
-                            Color::from_rgb_u8(16, 54, 68)
-                        } else {
-                            Color::from_rgb_u8(24, 34, 52)
-                        },
-                        accent_green,
-                        move || {
-                            s_triage
-                                .borrow_mut()
-                                .actions
-                                .push(UiAction::ToggleTriage);
-                        },
-                    );
-
-                    ActionBtn(
-                        String::from("Clear"),
-                        Color::from_rgb_u8(24, 34, 52),
-                        text_muted,
-                        move || {
-                            s_clear.borrow_mut().actions.push(UiAction::ClearChat);
-                        },
-                    );
-
-                    ActionBtn(
-                        String::from("Reboot"),
-                        Color::from_rgb_u8(54, 24, 34),
-                        accent_rose,
-                        move || {
-                            s_reboot.borrow_mut().actions.push(UiAction::Reboot);
+                            for id in ALL_APPS {
+                                let (r, g, b) = id.accent_rgb();
+                                let ac = Color::from_rgb_u8(r, g, b);
+                                let (is_open, is_min, _) = win_flags[id.index()];
+                                let is_foc = focused_app == Some(id);
+                                let sdi = Rc::clone(&sd);
+                                Button(
+                                    Modifier::empty()
+                                        .width(82.0)
+                                        .background(if is_foc {
+                                            ac.with_alpha(0.22)
+                                        } else if is_open {
+                                            Color::from_rgb_u8(20, 30, 50)
+                                        } else {
+                                            Color::from_rgb_u8(16, 23, 39)
+                                        })
+                                        .rounded_corners(10.0)
+                                        .border(
+                                            1.0,
+                                            if is_foc {
+                                                ac.with_alpha(0.85)
+                                            } else if is_open {
+                                                ac.with_alpha(0.32)
+                                            } else {
+                                                Color::from_rgb_u8(32, 44, 68)
+                                            },
+                                            RoundedCornerShape::uniform(10.0),
+                                        )
+                                        .padding_symmetric(8.0, 4.0),
+                                    ButtonSpec::default(),
+                                    move || {
+                                        sdi.borrow_mut().actions.push(UiAction::WinDockClick(id));
+                                    },
+                                    move || {
+                                        Column(
+                                            Modifier::empty().fill_max_width(),
+                                            ColumnSpec::default()
+                                                .horizontal_alignment(HorizontalAlignment::CenterHorizontally)
+                                                .vertical_arrangement(LinearArrangement::spaced_by(2.0)),
+                                            move || {
+                                                Text(
+                                                    id.badge(),
+                                                    Modifier::empty(),
+                                                    de_txt(ac, 12.5),
+                                                );
+                                                Text(
+                                                    id.dock_label(),
+                                                    Modifier::empty(),
+                                                    de_txt(
+                                                        if is_foc { text_primary } else { text_muted },
+                                                        10.5,
+                                                    ),
+                                                );
+                                                Box(
+                                                    Modifier::empty()
+                                                        .size_points(if is_foc { 18.0 } else { 6.0 }, 3.0)
+                                                        .background(if is_foc {
+                                                            ac
+                                                        } else if is_open && !is_min {
+                                                            ac.with_alpha(0.65)
+                                                        } else if is_min {
+                                                            accent_amber.with_alpha(0.75)
+                                                        } else {
+                                                            Color::from_rgb_u8(0, 0, 0).with_alpha(0.0)
+                                                        })
+                                                        .rounded_corners(2.0),
+                                                    BoxSpec::default(),
+                                                    || {},
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            }
                         },
                     );
                 },

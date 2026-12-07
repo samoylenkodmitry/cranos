@@ -658,7 +658,7 @@ pub fn kvm_html_page() -> &'static str {
 </head>
 <body>
 <div id="bar">
-  <strong>CranOS v0.16 KVM</strong>
+  <strong>CranOS v0.17 KVM</strong>
   <span id="stat" class="pill">connecting...</span>
   <button onclick="toggleScale()">Scale: <span id="sc">2x</span></button>
   <button onclick="sendKey('F2')">F2 Bench</button>

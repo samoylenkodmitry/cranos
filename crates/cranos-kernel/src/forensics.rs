@@ -859,7 +859,7 @@ pub fn triage_report() -> String {
     }
     findings.push(format!("[OK] Volumes: {} | {}", crate::fat32::summary_line(), crate::ntfs::summary_line()));
 
-    let mut out = String::from("=== CranOS v0.13 Autonomous Bare-Metal Triage ===\nPrioritized Findings:\n");
+    let mut out = String::from("=== CranOS v0.14 Autonomous Bare-Metal Triage ===\nPrioritized Findings:\n");
     for f in &findings {
         out.push_str("  ");
         out.push_str(f);
@@ -911,7 +911,7 @@ pub fn bundle_json() -> String {
     models_json.push(']');
 
     format!(
-        "{{\"os\":\"CranOS v0.13\",\"airgap\":{},\"uptime_s\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"arena_mib\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"net\":\"{}\",\"models\":{},\"boot_entries\":{},\"triage\":\"{}\",\"logs\":\"{}\"}}\n",
+        "{{\"os\":\"CranOS v0.14\",\"airgap\":{},\"uptime_s\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"arena_mib\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"net\":\"{}\",\"models\":{},\"boot_entries\":{},\"triage\":\"{}\",\"logs\":\"{}\"}}\n",
         net::is_airgap(),
         cpu::now_nanos() / 1_000_000_000,
         pwr.temp_c.unwrap_or(0),

@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+pub mod dflash2;
 pub mod gguf;
 pub mod inkling2;
 pub mod math;
@@ -11,6 +12,7 @@ pub mod qwen4exp;
 pub mod routecrack;
 pub mod tokenizer;
 
+pub use dflash2::{DFlash2Config, DFlash2Layer, DFlash2Mat, DFlash2Model};
 pub use gguf::{GgmlType, GgufFile};
 pub use inkling2::{
     INKLING2_MAX_BATCH, INKLING2_MAX_SPEC_BATCH, Inkling2Config, Inkling2Model, Inkling2State,
@@ -23,8 +25,8 @@ pub use model::{
 pub use quant::SimdCaps;
 pub use qwen4exp::{
     Qwen4DeltaNetWeights, Qwen4Exp3d, Qwen4ExpConfig, Qwen4ExpModel, Qwen4ExpState,
-    Qwen4HcWeights, Qwen4Layer, Qwen4Mat, Qwen4Mixer, Qwen4MoeScratch, Qwen4PleWeights,
-    Qwen4QsaWeights,
+    Qwen4GroupedMoeScratch, Qwen4HcWeights, Qwen4Layer, Qwen4Mat, Qwen4Mixer, Qwen4MoeScratch,
+    Qwen4PleWeights, Qwen4QsaWeights,
 };
 pub use routecrack::{RC2_MAX_DRAFT, RouteCrackEngine, RouteCrackStats};
 pub use tokenizer::{Tokenizer, Utf8StreamDecoder};

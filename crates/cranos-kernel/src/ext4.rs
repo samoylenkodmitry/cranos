@@ -717,16 +717,35 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
             }
         }
     }
+    // Separate companion DFlash/DFlash2 speculative drafters from standalone chat models.
+    let mut chat_models = Vec::with_capacity(found.len());
+    let mut drafters = Vec::new();
+    for m in found {
+        if m.arch.eq_ignore_ascii_case("dflash") || m.arch.eq_ignore_ascii_case("dflash2") {
+            drafters.push(m);
+        } else {
+            chat_models.push(m);
+        }
+    }
+    unsafe {
+        *(&raw mut DFLASH_DRAFTERS) = drafters;
+    }
+    let d_ref = unsafe { &*(&raw const DFLASH_DRAFTERS) };
     // Sort `/cranos/` models first, then larger models first.
-    found.sort_by(|a, b| {
+    chat_models.sort_by(|a, b| {
         let a_cranos = a.path.starts_with("/cranos/");
         let b_cranos = b.path.starts_with("/cranos/");
         b_cranos
             .cmp(&a_cranos)
             .then_with(|| b.size_bytes.cmp(&a.size_bytes))
     });
-    kprintln!("[ext4] Discovered {} .gguf model(s) across {} volume(s)", found.len(), vols.len());
-    for m in &found {
+    kprintln!(
+        "[ext4] Discovered {} .gguf model(s) + {} drafter(s) across {} volume(s)",
+        chat_models.len(),
+        d_ref.len(),
+        vols.len()
+    );
+    for m in &chat_models {
         kprintln!(
             "[ext4]   vol{}:{} ({} MiB, arch='{}', title='{}')",
             m.vol_idx,
@@ -736,7 +755,22 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
             m.title
         );
     }
-    found
+    for d in d_ref {
+        kprintln!(
+            "[ext4]   [drafter] vol{}:{} ({} MiB, arch='{}')",
+            d.vol_idx,
+            d.path,
+            d.size_bytes / (1024 * 1024),
+            d.arch
+        );
+    }
+    chat_models
+}
+
+static mut DFLASH_DRAFTERS: Vec<DiscoveredModel> = Vec::new();
+
+pub fn discovered_drafters() -> Vec<DiscoveredModel> {
+    unsafe { (*(&raw const DFLASH_DRAFTERS)).clone() }
 }
 
 /// Streams a discovered `.gguf` model directly into a 2 MiB-aligned physical address

@@ -19,11 +19,14 @@ mod mem;
 mod net;
 mod ntfs;
 mod nvgpu;
+mod nvgpu_dflash2;
 mod nvgpu_exec;
 mod nvgpu_kernels;
 mod nvgpu_llm;
 mod nvgpu_qwen4;
-mod nvgpu_qwen4_kernels;
+mod nvgpu_qwen4_b_kernels;
+mod nvgpu_qwen4_cache;
+mod nvgpu_qwen4_v2_kernels;
 mod nvme;
 mod pal;
 mod power;
@@ -435,7 +438,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n======================================================");
-    kprintln!("  CranOS v0.13 — Bare-Metal Rescue, Ring-3 W^X Sandbox & AI");
+    kprintln!("  CranOS v0.14 — Bare-Metal Rescue, Ring-3 W^X Sandbox & AI");
     kprintln!("======================================================");
 
     gdt::init();
@@ -596,7 +599,9 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
 
     let ram_mib = mem_stats.total_bytes / (1024 * 1024);
     let arena_mib = mem_stats.model_arena_cap / (1024 * 1024);
-    let max_seq_len = if ram_mib >= 32768 {
+    let max_seq_len = if ram_mib >= 49152 {
+        16384
+    } else if ram_mib >= 32768 {
         8192
     } else if ram_mib >= 8192 {
         4096
@@ -907,9 +912,10 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         }
                     };
                     if let Some(idx) = chosen_idx {
+                        let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
                         load_discovered_model(
                             idx,
-                            max_seq_len,
+                            load_ctx,
                             &shared,
                             &mut session,
                             &mut ui,
@@ -970,14 +976,23 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         // Dispatch incoming bare-metal OpenAI HTTP API request when LLM is idle
         if active_api_conn.is_none()
             && session.as_ref().is_some_and(|s| !s.is_busy())
-            && let Some((conn_idx, api_prompt, req_max_tok, req_tools)) = net::take_pending_api_prompt()
+            && let Some((conn_idx, api_prompt, req_max_tok, req_tools, req_greedy, req_clear)) =
+                net::take_pending_api_prompt()
         {
+            if req_clear {
+                if let Some(sess) = session.as_mut() {
+                    sess.clear_context();
+                }
+                let mut s = shared.borrow_mut();
+                s.messages.clear();
+                s.notify();
+            }
             let max_tok = req_max_tok
                 .unwrap_or_else(|| shared.borrow().max_gen_tokens)
                 .clamp(1, 512);
             let prev_tools = shared.borrow().tools_enabled;
             shared.borrow_mut().tools_enabled = req_tools;
-            start_prompt(&shared, &mut session, api_prompt, req_tools, false, max_tok);
+            start_prompt(&shared, &mut session, api_prompt, req_tools, req_greedy, max_tok);
             shared.borrow_mut().tools_enabled = prev_tools;
             active_api_conn = Some(conn_idx);
         }
@@ -1377,9 +1392,10 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     {
                         sess.stop();
                     }
+                    let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
                     load_discovered_model(
                         idx,
-                        max_seq_len,
+                        load_ctx,
                         &shared,
                         &mut session,
                         &mut ui,

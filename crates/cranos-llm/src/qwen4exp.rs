@@ -1031,32 +1031,40 @@ impl<'a> Qwen4ExpModel<'a> {
         let slot_qs_addr = scratch.slot_qs.as_mut_ptr() as usize;
         let cur_q: &QuantInput = &scratch.cur_q;
 
-        // When workers >= 2*k (e.g. 16 physical cores across 2 Zen 2 CCDs for k=8 experts),
-        // split each expert's rows 50/50 across 2 workers to engage both CCD Infinity Fabric links.
-        let workers = runner.worker_count();
-        if workers >= 2 * k && (ff & 1) == 0 && (embed & 1) == 0 {
-            let half_ff = ff / 2;
-            let half_emb = embed / 2;
-            let active = 2 * k;
+        if k == 0 {
+            out[..embed].fill(0.0);
+            return;
+        }
+        let workers = runner.worker_count().max(1);
+        // Dynamically split each missed expert across `parts` workers so all physical cores stay
+        // saturated even when the VRAM expert cache hits 6/8 or 7/8 experts!
+        let mut parts = (workers / k).clamp(1, 16);
+        while parts > 1 && (ff % parts != 0 || embed % parts != 0) {
+            parts -= 1;
+        }
+        if parts >= 2 {
+            let chunk_ff = ff / parts;
+            let chunk_emb = embed / parts;
+            let active = parts * k;
             runner.run_parallel(&|wid, _total| {
                 if wid >= active {
                     return;
                 }
-                let slot = wid >> 1;
-                let part = wid & 1;
+                let slot = wid / parts;
+                let part = wid % parts;
                 let eid = top_idx[slot];
-                let r0 = part * half_ff;
-                let r1 = r0 + half_ff;
+                let r0 = part * chunk_ff;
+                let r1 = r0 + chunk_ff;
                 let g_dst = unsafe {
                     core::slice::from_raw_parts_mut(
                         (gates_addr as *mut f32).add(slot * ff + r0),
-                        half_ff,
+                        chunk_ff,
                     )
                 };
                 let u_dst = unsafe {
                     core::slice::from_raw_parts_mut(
                         (ups_addr as *mut f32).add(slot * ff + r0),
-                        half_ff,
+                        chunk_ff,
                     )
                 };
                 matvec_row_range(
@@ -1081,25 +1089,36 @@ impl<'a> Qwen4ExpModel<'a> {
                     u_dst,
                     caps,
                 );
-                for i in 0..half_ff {
+                for i in 0..chunk_ff {
                     g_dst[i] = silu(g_dst[i]) * u_dst[i];
                 }
             });
-            for slot in 0..k {
-                let g_full = &scratch.gates[slot * ff..(slot + 1) * ff];
-                prepare_quant(g_full, &mut scratch.slot_qs[slot], &[down_exps.ty]);
+            // Quantize all k SwiGLU vectors in parallel before down projection!
+            let gates_ro = scratch.gates.as_ptr() as usize;
+            if k >= 2 {
+                runner.run_parallel(&|wid, _total| {
+                    if wid < k {
+                        let g_full = unsafe {
+                            core::slice::from_raw_parts((gates_ro as *const f32).add(wid * ff), ff)
+                        };
+                        let sq = unsafe { &mut *(slot_qs_addr as *mut QuantInput).add(wid) };
+                        prepare_quant(g_full, sq, &[down_exps.ty]);
+                    }
+                });
+            } else {
+                let g_full = &scratch.gates[..ff];
+                prepare_quant(g_full, &mut scratch.slot_qs[0], &[down_exps.ty]);
             }
             let slot_qs_ro = scratch.slot_qs.as_ptr() as usize;
-            let gates_ro = scratch.gates.as_ptr() as usize;
             runner.run_parallel(&|wid, _total| {
                 if wid >= active {
                     return;
                 }
-                let slot = wid >> 1;
-                let part = wid & 1;
+                let slot = wid / parts;
+                let part = wid % parts;
                 let eid = top_idx[slot];
-                let r0 = part * half_emb;
-                let r1 = r0 + half_emb;
+                let r0 = part * chunk_emb;
+                let r1 = r0 + chunk_emb;
                 let g_full = unsafe {
                     core::slice::from_raw_parts((gates_ro as *const f32).add(slot * ff), ff)
                 };
@@ -1107,7 +1126,7 @@ impl<'a> Qwen4ExpModel<'a> {
                 let o_dst = unsafe {
                     core::slice::from_raw_parts_mut(
                         (outs_addr as *mut f32).add(slot * embed + r0),
-                        half_emb,
+                        chunk_emb,
                     )
                 };
                 matvec_row_range(
@@ -1196,6 +1215,233 @@ impl<'a> Qwen4ExpModel<'a> {
             }
         }
     }
+}
+
+/// Reusable zero-allocation scratchpad for grouped batched CPU MoE evaluation (`B = 1..=8`).
+pub struct Qwen4GroupedMoeScratch {
+    x_qs: Vec<QuantInput>,
+    mid_f32: Vec<f32>,
+    mid_sq: Vec<QuantInput>,
+    embed: usize,
+    ff: usize,
+}
+
+impl Qwen4GroupedMoeScratch {
+    pub fn new(embed: usize, ff: usize, _max_workers: usize) -> Self {
+        const MAX_PAIRS: usize = 64; // <= 8 tokens * 8 routed experts
+        let mut x_qs = Vec::with_capacity(8);
+        for _ in 0..8 {
+            x_qs.push(QuantInput::with_max_dim(embed));
+        }
+        let mut mid_sq = Vec::with_capacity(MAX_PAIRS);
+        for _ in 0..MAX_PAIRS {
+            mid_sq.push(QuantInput::with_max_dim(ff));
+        }
+        Self {
+            x_qs,
+            mid_f32: alloc::vec![0.0f32; MAX_PAIRS * ff],
+            mid_sq,
+            embed,
+            ff,
+        }
+    }
+
+    fn ensure(&mut self, embed: usize, ff: usize) {
+        if embed == self.embed && ff == self.ff {
+            return;
+        }
+        *self = Self::new(embed, ff, 1);
+    }
+}
+
+impl<'a> Qwen4ExpModel<'a> {
+    /// Evaluates unique missed experts for a batch of `b_tok` (`1..=8`) tokens on CPU with zero
+    /// per-call heap allocations. Splits output rows evenly across all cores in disjoint cache-line
+    /// stripes (`32` rows/core for `gate`/`up`, `128` rows/core for `down`) and processes 16/32-row
+    /// L1D-resident weight tiles across all active tokens so every missed expert streams from DDR4
+    /// exactly once per batch with zero reduction overhead and zero load-balance stragglers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_routed_experts_grouped(
+        &self,
+        layer_idx: usize,
+        cur_batch: &[f32], // [b_tok * embed]
+        b_tok: usize,
+        miss_eids: &[usize],
+        miss_masks: &[u32],
+        miss_weights: &[[f32; 8]],
+        out: &mut [f32], // [b_tok * embed], zeroed by caller
+        runner: &dyn ParallelRunner,
+        scratch: &mut Qwen4GroupedMoeScratch,
+    ) {
+        let n_exp = miss_eids.len().min(64);
+        if n_exp == 0 || b_tok == 0 {
+            return;
+        }
+        let l = &self.layers[layer_idx];
+        let embed = self.config.embed_dim;
+        let ff = self.config.ff_exp;
+        let caps = self.caps;
+        let gate_exps = l.ffn_gate_exps;
+        let up_exps = l.ffn_up_exps;
+        let down_exps = l.ffn_down_exps;
+        let workers = runner.worker_count().max(1);
+        scratch.ensure(embed, ff);
+
+        // Flatten active (expert, token) pairs once on stack (max 64 = 8 * 8).
+        let mut exp_pstart = [0u8; 64];
+        let mut exp_plen = [0u8; 64];
+        let mut pair_tok = [0u8; 64];
+        let mut pair_wt = [0.0f32; 64];
+        let mut n_pairs = 0usize;
+        for e in 0..n_exp {
+            exp_pstart[e] = n_pairs as u8;
+            let m = miss_masks[e];
+            let mut cnt = 0u8;
+            for t in 0..b_tok {
+                if ((m >> t) & 1) != 0 && n_pairs < 64 {
+                    pair_tok[n_pairs] = t as u8;
+                    pair_wt[n_pairs] = miss_weights[e][t];
+                    n_pairs += 1;
+                    cnt += 1;
+                }
+            }
+            exp_plen[e] = cnt;
+        }
+        if n_pairs == 0 {
+            return;
+        }
+
+        // Quantize all B input rows once into preallocated buffers.
+        let x_qs_addr = scratch.x_qs.as_mut_ptr() as usize;
+        if b_tok >= 2 && workers >= 2 {
+            runner.run_parallel(&|wid, _total| {
+                if wid < b_tok {
+                    let q = unsafe { &mut *(x_qs_addr as *mut QuantInput).add(wid) };
+                    prepare_quant(
+                        &cur_batch[wid * embed..(wid + 1) * embed],
+                        q,
+                        &[gate_exps.ty, up_exps.ty],
+                    );
+                }
+            });
+        } else {
+            for t in 0..b_tok {
+                prepare_quant(
+                    &cur_batch[t * embed..(t + 1) * embed],
+                    &mut scratch.x_qs[t],
+                    &[gate_exps.ty, up_exps.ty],
+                );
+            }
+        }
+
+        let mid_addr = scratch.mid_f32.as_mut_ptr() as usize;
+        let msq_addr = scratch.mid_sq.as_mut_ptr() as usize;
+        let out_addr = out.as_mut_ptr() as usize;
+
+        // Pass 1: gate + up + silu*mul across disjoint cache-line-aligned ff stripes (16-row L1 tiles).
+        let ff_chunk = ((ff.div_ceil(workers) + 15) & !15).max(16);
+        runner.run_parallel(&|wid, _total| {
+            let s0 = wid * ff_chunk;
+            if s0 >= ff {
+                return;
+            }
+            let s1 = (s0 + ff_chunk).min(ff);
+            let mut g_tile = [[0.0f32; 16]; 8];
+            let mut u_tile = [[0.0f32; 16]; 8];
+            for e in 0..n_exp {
+                let plen = exp_plen[e] as usize;
+                if plen == 0 {
+                    continue;
+                }
+                let ps = exp_pstart[e] as usize;
+                let eid = miss_eids[e];
+                let gw = gate_exps.expert_slice(eid);
+                let uw = up_exps.expert_slice(eid);
+                let mut r0 = s0;
+                while r0 < s1 {
+                    let r1 = (r0 + 16).min(s1);
+                    let rlen = r1 - r0;
+                    // Stream gw[r0..r1] (<= 26 KiB) ONCE into core L1D and dot all active tokens!
+                    for k in 0..plen {
+                        let t = pair_tok[ps + k] as usize;
+                        let x_f = &cur_batch[t * embed..(t + 1) * embed];
+                        let x_q = unsafe { &*(x_qs_addr as *const QuantInput).add(t) };
+                        matvec_row_range(gate_exps.ty, gw, embed, r0, r1, x_f, x_q, &mut g_tile[k][..rlen], caps);
+                    }
+                    // Stream uw[r0..r1] (<= 26 KiB) ONCE into core L1D and dot all active tokens!
+                    for k in 0..plen {
+                        let t = pair_tok[ps + k] as usize;
+                        let x_f = &cur_batch[t * embed..(t + 1) * embed];
+                        let x_q = unsafe { &*(x_qs_addr as *const QuantInput).add(t) };
+                        matvec_row_range(up_exps.ty, uw, embed, r0, r1, x_f, x_q, &mut u_tile[k][..rlen], caps);
+                    }
+                    for k in 0..plen {
+                        let dst = unsafe {
+                            core::slice::from_raw_parts_mut((mid_addr as *mut f32).add((ps + k) * ff + r0), rlen)
+                        };
+                        for i in 0..rlen {
+                            dst[i] = silu(g_tile[k][i]) * u_tile[k][i];
+                        }
+                    }
+                    r0 = r1;
+                }
+            }
+        });
+
+        // Pass 2: quantize all active SwiGLU intermediates (<= 64 * 512 f32s) in parallel.
+        runner.run_parallel(&|wid, total| {
+            let mut pi = wid;
+            while pi < n_pairs {
+                let g_full = unsafe { core::slice::from_raw_parts((mid_addr as *const f32).add(pi * ff), ff) };
+                let sq = unsafe { &mut *(msq_addr as *mut QuantInput).add(pi) };
+                prepare_quant(g_full, sq, &[down_exps.ty]);
+                pi += total;
+            }
+        });
+
+        // Pass 3: down projection directly into disjoint out[t * embed + s0..s1] stripes (32-row L1 tiles).
+        let emb_chunk = ((embed.div_ceil(workers) + 15) & !15).max(16);
+        runner.run_parallel(&|wid, _total| {
+            let s0 = wid * emb_chunk;
+            if s0 >= embed {
+                return;
+            }
+            let s1 = (s0 + emb_chunk).min(embed);
+            let mut o_tile = [0.0f32; 32];
+            for e in 0..n_exp {
+                let plen = exp_plen[e] as usize;
+                if plen == 0 {
+                    continue;
+                }
+                let ps = exp_pstart[e] as usize;
+                let dw = down_exps.expert_slice(miss_eids[e]);
+                let mut r0 = s0;
+                while r0 < s1 {
+                    let r1 = (r0 + 32).min(s1);
+                    let rlen = r1 - r0;
+                    // Stream dw[r0..r1] (cols=512 -> <= 13 KiB) ONCE into core L1D across all active tokens!
+                    for k in 0..plen {
+                        let pi = ps + k;
+                        let t = pair_tok[pi] as usize;
+                        let wt = pair_wt[pi];
+                        let g_full = unsafe { core::slice::from_raw_parts((mid_addr as *const f32).add(pi * ff), ff) };
+                        let sq = unsafe { &*(msq_addr as *const QuantInput).add(pi) };
+                        matvec_row_range(down_exps.ty, dw, ff, r0, r1, g_full, sq, &mut o_tile[..rlen], caps);
+                        let dst = unsafe {
+                            core::slice::from_raw_parts_mut((out_addr as *mut f32).add(t * embed + r0), rlen)
+                        };
+                        for i in 0..rlen {
+                            dst[i] += o_tile[i] * wt;
+                        }
+                    }
+                    r0 = r1;
+                }
+            }
+        });
+    }
+}
+
+impl<'a> Qwen4ExpModel<'a> {
 
     fn run_hc_mix(
         &self,

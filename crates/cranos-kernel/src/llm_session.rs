@@ -180,6 +180,10 @@ pub struct LlmSession {
     tool_hops: u8,
     gpu_active: bool,
     gpu_greedy_tok: Option<u32>,
+    qwen4_spec_logits: Vec<f32>,
+    df2_win_drafted: u32,
+    df2_win_accepted: u32,
+    df2_cooldown: u8,
     sampler: Sampler,
     decoder: Utf8StreamDecoder,
     phase: SessionPhase,
@@ -315,6 +319,7 @@ impl LlmSession {
             }
             state.reset();
             crate::nvgpu_llm::reset_state();
+            crate::nvgpu_qwen4::reset_prof();
         }
 
         kprintln!(
@@ -363,6 +368,10 @@ impl LlmSession {
             tool_hops: 0,
             gpu_active,
             gpu_greedy_tok: None,
+            qwen4_spec_logits: Vec::new(),
+            df2_win_drafted: 0,
+            df2_win_accepted: 0,
+            df2_cooldown: 0,
             sampler: Sampler::chat(cpu::now_nanos()),
             decoder: Utf8StreamDecoder::default(),
             phase: SessionPhase::Idle,
@@ -473,6 +482,9 @@ impl LlmSession {
         self.tool_json_buf.clear();
         self.pending_tool_call = None;
         self.metrics.kv_pos = 0;
+        self.df2_win_drafted = 0;
+        self.df2_win_accepted = 0;
+        self.df2_cooldown = 0;
     }
 
     /// Starts or incrementally extends a chat turn.
@@ -595,6 +607,9 @@ impl LlmSession {
         self.metrics.spec_drafted = 0;
         self.metrics.spec_accepted = 0;
         self.metrics.spec_accept_pct = 0;
+        self.df2_win_drafted = 0;
+        self.df2_win_accepted = 0;
+        self.df2_cooldown = 0;
         self.prefill_kv_base = self.state.pos();
         self.prefill_is_tool = false;
         self.pending_prompt = tokens;
@@ -602,6 +617,9 @@ impl LlmSession {
         self.max_gen_tokens = max_tokens;
         self.t_start_ns = cpu::now_nanos();
         self.t_decode_start_ns = 0;
+        if self.gpu_active && crate::nvgpu_qwen4::is_active() {
+            crate::nvgpu_qwen4::reset_prof();
+        }
         self.phase = if self.pending_prompt.is_empty() {
             SessionPhase::Idle
         } else {
@@ -841,7 +859,59 @@ impl LlmSession {
                     LogitsMode::None
                 };
 
-                let prefill_ok = if self.gpu_active && crate::nvgpu_llm::is_active() {
+                let prefill_ok = if self.gpu_active
+                    && crate::nvgpu_qwen4::is_active()
+                    && self.model.qwen4exp().is_some()
+                {
+                    let slice = &self.pending_prompt[self.prompt_cursor..slice_end];
+                    let pos0 = self.state.pos();
+                    let win_cap = crate::nvgpu_qwen4::dflash_win_cap();
+                    let inject_skip = if win_cap == 0 {
+                        slice.len()
+                    } else {
+                        let inj_start = total.saturating_sub(win_cap);
+                        inj_start
+                            .saturating_sub(self.prompt_cursor)
+                            .min(slice.len())
+                    };
+                    let greedy_only = is_final_slice && self.use_greedy_sampling();
+                    let bmode = if is_final_slice {
+                        crate::nvgpu_qwen4::BatchLogitsMode::Last
+                    } else {
+                        crate::nvgpu_qwen4::BatchLogitsMode::None
+                    };
+                    let logits_dst = if is_final_slice && !greedy_only {
+                        Some(self.state.logits.as_mut_slice())
+                    } else {
+                        None
+                    };
+                    let mut greedy = [0u32; 8];
+                    self.gpu_greedy_tok = None;
+                    let q4 = self.model.qwen4exp().unwrap();
+                    match crate::nvgpu_qwen4::forward_batch(
+                        q4,
+                        slice,
+                        pos0,
+                        bmode,
+                        true,
+                        inject_skip,
+                        logits_dst,
+                        &mut greedy,
+                        &self.decode_runner,
+                    ) {
+                        Ok(()) => {
+                            if greedy_only {
+                                self.gpu_greedy_tok = Some(greedy[0]);
+                            }
+                            self.state.set_pos(pos0 + slice.len());
+                            true
+                        }
+                        Err(e) => {
+                            kprintln!("[nvgpu-qwen4] prefill forward_batch error: {}", e);
+                            false
+                        }
+                    }
+                } else if self.gpu_active && crate::nvgpu_llm::is_active() {
                     let mut ok = true;
                     for i in self.prompt_cursor..slice_end {
                         let tok = self.pending_prompt[i];
@@ -875,6 +945,12 @@ impl LlmSession {
                     if self.t_decode_start_ns == 0 {
                         self.metrics.last_ttft_ms = now.saturating_sub(self.t_start_ns) / 1_000_000;
                         self.t_decode_start_ns = now;
+                        if self.gpu_active
+                            && let Some(pl) = crate::nvgpu_qwen4::prof_line()
+                        {
+                            kprintln!("[nvgpu-qwen4] prefill({} tok): {}", total, pl);
+                            crate::nvgpu_qwen4::reset_prof();
+                        }
                     }
                     self.next_token = self.sample_next_token();
                     self.phase = SessionPhase::Generating;
@@ -943,9 +1019,42 @@ impl LlmSession {
                     return r;
                 }
 
-                // RouteCrack 2.0 draftless speculative decode when supported
+                // DFlash2 GPU block-diffusion or RouteCrack 2.0 draftless speculative decode.
                 self.draft_buf.clear();
-                if let Some(rc) = &mut self.routecrack {
+                let mut used_dflash = false;
+                if self.gpu_active
+                    && crate::nvgpu_qwen4::has_dflash()
+                    && let Some(q4) = self.model.qwen4exp()
+                {
+                    if self.df2_cooldown > 0 {
+                        self.df2_cooldown -= 1;
+                    } else {
+                        let remaining = self.max_gen_tokens.saturating_sub(self.generated_tokens.len());
+                        let max_ctx_left = self
+                            .model
+                            .config
+                            .max_seq_len
+                            .saturating_sub(self.state.pos() + 1);
+                        let max_draft = remaining
+                            .min(max_ctx_left)
+                            .min(crate::nvgpu_qwen4::dflash_max_draft());
+                        if max_draft > 0 {
+                            match crate::nvgpu_qwen4::draft_tokens(
+                                q4,
+                                tok,
+                                self.state.pos(),
+                                max_draft,
+                                &mut self.draft_buf,
+                            ) {
+                                Ok(()) => used_dflash = !self.draft_buf.is_empty(),
+                                Err(e) => {
+                                    kprintln!("[nvgpu-dflash2] draft error: {}", e);
+                                    self.draft_buf.clear();
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(rc) = &mut self.routecrack {
                     rc.observe_tokens(&[tok]);
                     if !matches!(
                         self.stream_mode,
@@ -979,6 +1088,151 @@ impl LlmSession {
                     self.next_token = self.sample_next_token();
                     if let Some(rc) = &mut self.routecrack {
                         rc.record_step(&[], 0, &[]);
+                    }
+                } else if used_dflash {
+                    self.verify_batch.clear();
+                    self.verify_batch.push(tok);
+                    self.verify_batch.extend_from_slice(&self.draft_buf);
+                    let base_pos = self.state.pos();
+                    let b_tok = self.verify_batch.len();
+                    let greedy_only = self.use_greedy_sampling();
+                    let vocab = self.model.config.vocab_size;
+                    let bmode = if greedy_only {
+                        crate::nvgpu_qwen4::BatchLogitsMode::AllGreedy
+                    } else {
+                        crate::nvgpu_qwen4::BatchLogitsMode::AllLogits
+                    };
+                    if !greedy_only && self.qwen4_spec_logits.len() < b_tok * vocab {
+                        self.qwen4_spec_logits.resize(b_tok * vocab, 0.0);
+                    }
+                    let logits_dst = if greedy_only {
+                        None
+                    } else {
+                        Some(&mut self.qwen4_spec_logits[..b_tok * vocab])
+                    };
+                    let mut greedy_out = [0u32; 8];
+                    let q4 = self.model.qwen4exp().unwrap();
+                    if let Err(e) = crate::nvgpu_qwen4::forward_batch(
+                        q4,
+                        &self.verify_batch,
+                        base_pos,
+                        bmode,
+                        false,
+                        0,
+                        logits_dst,
+                        &mut greedy_out,
+                        &self.decode_runner,
+                    ) {
+                        kprintln!("[nvgpu-qwen4] verify forward_batch error: {}", e);
+                        self.finish_generation();
+                        let mut r = StepResult::empty();
+                        r.piece = if piece.is_empty() { None } else { Some(piece) };
+                        r.finished = true;
+                        return r;
+                    }
+
+                    let mut accepted = 0usize;
+                    let mut final_next = 0u32;
+                    let mut hit_stop = false;
+                    let mut hit_tool = false;
+                    for i in 0..self.draft_buf.len() {
+                        let target_tok = if greedy_only {
+                            greedy_out[i]
+                        } else if self.use_greedy_sampling() {
+                            self.sampler
+                                .sample_greedy(&self.qwen4_spec_logits[i * vocab..(i + 1) * vocab])
+                        } else {
+                            self.sampler.sample(
+                                &mut self.qwen4_spec_logits[i * vocab..(i + 1) * vocab],
+                                &self.generated_tokens,
+                            )
+                        };
+                        if target_tok == self.draft_buf[i] {
+                            accepted += 1;
+                            if self.model.tokenizer.is_stop_token(target_tok) {
+                                hit_stop = true;
+                                final_next = target_tok;
+                                break;
+                            }
+                            self.generated_tokens.push(target_tok);
+                            self.metrics.tokens_generated = self.generated_tokens.len();
+                            self.metrics.total_tokens_ever += 1;
+                            if self.consume_generated_token(target_tok, &mut piece) {
+                                hit_tool = true;
+                                break;
+                            }
+                        } else {
+                            final_next = target_tok;
+                            break;
+                        }
+                    }
+
+                    if !hit_stop && !hit_tool && accepted == self.draft_buf.len() {
+                        let last = self.draft_buf.len();
+                        final_next = if greedy_only {
+                            greedy_out[last]
+                        } else if self.use_greedy_sampling() {
+                            self.sampler.sample_greedy(
+                                &self.qwen4_spec_logits[last * vocab..(last + 1) * vocab],
+                            )
+                        } else {
+                            self.sampler.sample(
+                                &mut self.qwen4_spec_logits[last * vocab..(last + 1) * vocab],
+                                &self.generated_tokens,
+                            )
+                        };
+                    }
+
+                    if let Err(e) = crate::nvgpu_qwen4::commit_batch(accepted + 1) {
+                        kprintln!("[nvgpu-qwen4] commit_batch error: {}", e);
+                        self.finish_generation();
+                        let mut r = StepResult::empty();
+                        r.piece = if piece.is_empty() { None } else { Some(piece) };
+                        r.finished = true;
+                        return r;
+                    }
+                    self.state.set_pos(base_pos + accepted + 1);
+                    self.kv_tokens
+                        .extend_from_slice(&self.verify_batch[..accepted + 1]);
+                    self.metrics.kv_pos = self.state.pos();
+                    self.metrics.spec_drafted += self.draft_buf.len() as u64;
+                    self.metrics.spec_accepted += accepted as u64;
+                    self.metrics.spec_accept_pct = if self.metrics.spec_drafted > 0 {
+                        ((self.metrics.spec_accepted * 100) / self.metrics.spec_drafted) as u32
+                    } else {
+                        0
+                    };
+                    // Pause DFlash2 briefly when rolling acceptance falls below 25% (open prose)
+                    // so single-token decode avoids wasting low-yield B=8 verification rounds.
+                    self.df2_win_drafted += self.draft_buf.len() as u32;
+                    self.df2_win_accepted += accepted as u32;
+                    if self.df2_win_drafted >= 28 {
+                        if self.df2_win_accepted * 4 < self.df2_win_drafted {
+                            self.df2_cooldown = 16;
+                        }
+                        self.df2_win_drafted = 0;
+                        self.df2_win_accepted = 0;
+                    }
+
+                    if hit_tool
+                        && let Some(res) = self.dispatch_pending_tool(&mut piece)
+                    {
+                        return res;
+                    }
+
+                    self.next_token = final_next;
+                    if hit_stop || self.generated_tokens.len() >= self.max_gen_tokens {
+                        if hit_stop
+                            && self.pending_tool_call.is_some()
+                            && let Some(res) = self.dispatch_pending_tool(&mut piece)
+                        {
+                            return res;
+                        }
+                        self.finish_generation();
+                        let mut r = StepResult::empty();
+                        r.piece = if piece.is_empty() { None } else { Some(piece) };
+                        r.finished = true;
+                        return r;
                     }
                 } else {
                     self.verify_batch.clear();
@@ -1084,18 +1338,21 @@ impl LlmSession {
         }
     }
 
+    fn use_greedy_sampling(&self) -> bool {
+        self.sampler.temperature <= 0.0
+            || matches!(
+                self.stream_mode,
+                InklingStreamMode::Header
+                    | InklingStreamMode::ToolJson
+                    | InklingStreamMode::XmlTool
+            )
+    }
+
     fn forward_one_token(&mut self, tok: u32, compute_logits: bool) -> Result<(), &'static str> {
         self.gpu_greedy_tok = None;
         if self.gpu_active && crate::nvgpu_llm::is_active() {
             let pos = self.state.pos();
-            let greedy_only = compute_logits
-                && (self.sampler.temperature <= 0.0
-                    || matches!(
-                        self.stream_mode,
-                        InklingStreamMode::Header
-                            | InklingStreamMode::ToolJson
-                            | InklingStreamMode::XmlTool
-                    ));
+            let greedy_only = compute_logits && self.use_greedy_sampling();
             let logits_dst = if compute_logits && !greedy_only {
                 Some(self.state.logits.as_mut_slice())
             } else {
@@ -1148,8 +1405,13 @@ impl LlmSession {
         self.phase = SessionPhase::Idle;
         self.update_live_metrics();
         self.metrics.kv_pos = self.state.pos();
+        let spec_label = if self.gpu_active && crate::nvgpu_qwen4::has_dflash() {
+            "DF2"
+        } else {
+            "RC2"
+        };
         kprintln!(
-            "[llm] Done: {} tok | ctx={} | TTFT={}ms | {}.{} tok/s | {}.{} GB/s | gpu={} | RC2={}/{} ({}%) | LoopCD={} | tools={}",
+            "[llm] Done: {} tok | ctx={} | TTFT={}ms | {}.{} tok/s | {}.{} GB/s | gpu={} | {}={}/{} ({}%) | LoopCD={} | tools={}",
             self.metrics.tokens_generated,
             self.metrics.kv_pos,
             self.metrics.last_ttft_ms,
@@ -1158,12 +1420,18 @@ impl LlmSession {
             self.metrics.last_gb_per_sec_x10 / 10,
             self.metrics.last_gb_per_sec_x10 % 10,
             self.gpu_active && crate::nvgpu_llm::is_active(),
+            spec_label,
             self.metrics.spec_accepted,
             self.metrics.spec_drafted,
             self.metrics.spec_accept_pct,
             self.state.loopcd_mode().label(),
             self.metrics.tool_calls,
         );
+        if self.gpu_active
+            && let Some(pl) = crate::nvgpu_qwen4::prof_line()
+        {
+            kprintln!("[nvgpu-qwen4] decode: {}", pl);
+        }
     }
 
     fn update_live_metrics(&mut self) {

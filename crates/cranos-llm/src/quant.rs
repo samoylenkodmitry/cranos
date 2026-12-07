@@ -324,6 +324,38 @@ pub fn dequantize_row(ty: GgmlType, row_bytes: &[u8], out: &mut [f32]) {
                 }
             }
         }
+        GgmlType::Q2K => {
+            let nb = cols / 256;
+            for b in 0..nb {
+                let blk = &row_bytes[b * 84..b * 84 + 84];
+                let sc = &blk[0..16];
+                let qs = &blk[16..80];
+                let d = read_f16_le(blk, 80);
+                let dmin = read_f16_le(blk, 82);
+                let dst = &mut out[b * 256..b * 256 + 256];
+                let mut is = 0usize;
+                let mut di = 0usize;
+                for half in 0..2 {
+                    let qh = &qs[half * 32..half * 32 + 32];
+                    for shift in (0..8).step_by(2) {
+                        let dl = d * (sc[is] & 0x0F) as f32;
+                        let ml = dmin * (sc[is] >> 4) as f32;
+                        is += 1;
+                        for l in 0..16 {
+                            dst[di + l] = dl * ((qh[l] >> shift) & 3) as f32 - ml;
+                        }
+                        di += 16;
+                        let dl = d * (sc[is] & 0x0F) as f32;
+                        let ml = dmin * (sc[is] >> 4) as f32;
+                        is += 1;
+                        for l in 0..16 {
+                            dst[di + l] = dl * ((qh[l + 16] >> shift) & 3) as f32 - ml;
+                        }
+                        di += 16;
+                    }
+                }
+            }
+        }
         GgmlType::Q6K => {
             let nb = cols / 256;
             for b in 0..nb {
@@ -439,6 +471,50 @@ fn dot_q4_0_q8_0_scalar(w_row: &[u8], x_q: &[BlockQ8_0]) -> f32 {
             isum += lo * (xb.qs[i] as i32) + hi * (xb.qs[i + 16] as i32);
         }
         sum += (dw * xb.d) * (isum as f32);
+    }
+    sum
+}
+
+fn dot_q2_k_q8_k_scalar(w_row: &[u8], x_q: &[BlockQ8K]) -> f32 {
+    let mut sum = 0.0f32;
+    for (b, xb) in x_q.iter().enumerate() {
+        let blk = &w_row[b * 84..b * 84 + 84];
+        let sc = &blk[0..16];
+        let qs = &blk[16..80];
+        let d = read_f16_le(blk, 80) * xb.d;
+        let dmin = read_f16_le(blk, 82) * xb.d;
+
+        let mut isum = 0i32;
+        let mut min_sum = 0i32;
+        let mut is = 0usize;
+        let mut xi = 0usize;
+        for half in 0..2 {
+            let qh = &qs[half * 32..half * 32 + 32];
+            for shift in (0..8).step_by(2) {
+                let s0 = (sc[is] & 0x0F) as i32;
+                let m0 = (sc[is] >> 4) as i32;
+                min_sum += m0 * (xb.bsums[is] as i32);
+                let mut acc0 = 0i32;
+                for l in 0..16 {
+                    acc0 += ((qh[l] >> shift) & 3) as i32 * (xb.qs[xi + l] as i32);
+                }
+                isum += s0 * acc0;
+                is += 1;
+                xi += 16;
+
+                let s1 = (sc[is] & 0x0F) as i32;
+                let m1 = (sc[is] >> 4) as i32;
+                min_sum += m1 * (xb.bsums[is] as i32);
+                let mut acc1 = 0i32;
+                for l in 0..16 {
+                    acc1 += ((qh[l + 16] >> shift) & 3) as i32 * (xb.qs[xi + l] as i32);
+                }
+                isum += s1 * acc1;
+                is += 1;
+                xi += 16;
+            }
+        }
+        sum += d * (isum as f32) - dmin * (min_sum as f32);
     }
     sum
 }
@@ -1004,6 +1080,64 @@ mod simd_x86 {
 
     /// AVX2 + AVX-VNNI Q6_K x Q8_K kernel.
     #[target_feature(enable = "avx2,fma,f16c")]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_q2_k(w: *const u8, x_q: &[BlockQ8K], use_vnni: bool) -> f32 {
+        let mask2 = _mm256_set1_epi8(0x03);
+        let ones = _mm256_set1_epi16(1);
+        let mut total = 0.0f32;
+        let nb = x_q.len();
+
+        for b in 0..nb {
+            let blk = w.add(b * 84);
+            if b + 3 < nb {
+                _mm_prefetch::<_MM_HINT_NTA>(w.add((b + 3) * 84) as *const i8);
+            }
+            let xb = x_q.get_unchecked(b);
+            let sc = blk;
+            let qs_base = blk.add(16);
+            let d = f16_bits_to_f32((blk.add(80) as *const u16).read_unaligned()) * xb.d;
+            let dmin = f16_bits_to_f32((blk.add(82) as *const u16).read_unaligned()) * xb.d;
+            let x_ptr = xb.qs.as_ptr() as *const __m256i;
+
+            let mut isum = 0i32;
+            let mut msum = 0i32;
+            for half in 0..2usize {
+                let qv = _mm256_loadu_si256(qs_base.add(half * 32) as *const __m256i);
+                let q0 = _mm256_and_si256(qv, mask2);
+                let q1 = _mm256_and_si256(_mm256_srli_epi16::<2>(qv), mask2);
+                let q2 = _mm256_and_si256(_mm256_srli_epi16::<4>(qv), mask2);
+                let q3 = _mm256_and_si256(_mm256_srli_epi16::<6>(qv), mask2);
+                let qs_arr = [q0, q1, q2, q3];
+                let sc_off = half * 8;
+                let x_off = half * 4;
+                for g in 0..4usize {
+                    let xv = _mm256_load_si256(x_ptr.add(x_off + g));
+                    let p32 = if use_vnni {
+                        dpbusd_vnni(_mm256_setzero_si256(), qs_arr[g], xv)
+                    } else {
+                        dot_u8_i8_avx2(qs_arr[g], xv, ones)
+                    };
+                    let lo128 = _mm256_castsi256_si128(p32);
+                    let hi128 = _mm256_extracti128_si256::<1>(p32);
+                    let hsum128 = |v: __m128i| -> i32 {
+                        let a = _mm_add_epi32(v, _mm_unpackhi_epi64(v, v));
+                        let b = _mm_add_epi32(a, _mm_shuffle_epi32::<0x55>(a));
+                        _mm_cvtsi128_si32(b)
+                    };
+                    let i0 = sc_off + g * 2;
+                    let sb0 = *sc.add(i0);
+                    let sb1 = *sc.add(i0 + 1);
+                    isum += (sb0 & 0x0F) as i32 * hsum128(lo128)
+                        + (sb1 & 0x0F) as i32 * hsum128(hi128);
+                    msum += (sb0 >> 4) as i32 * (xb.bsums[i0] as i32)
+                        + (sb1 >> 4) as i32 * (xb.bsums[i0 + 1] as i32);
+                }
+            }
+            total += d * (isum as f32) - dmin * (msum as f32);
+        }
+        total
+    }
+
     pub unsafe fn dot_q6_k(w: *const u8, x_q: &[BlockQ8K], use_vnni: bool) -> f32 {
         let mask_lo4 = _mm256_set1_epi8(0x0F);
         let mask_hi2 = _mm256_set1_epi8(0x03);
@@ -1946,6 +2080,14 @@ pub fn matvec_row_range(
                 }
                 return;
             }
+            GgmlType::Q2K => {
+                while r < row_end {
+                    let w = unsafe { weights.as_ptr().add(r * row_stride) };
+                    out[r - row_start] = unsafe { simd_x86::dot_q2_k(w, &x_q.q8_k, use_vnni) };
+                    r += 1;
+                }
+                return;
+            }
             GgmlType::Q4K => {
                 while r + 4 <= row_end {
                     let base = weights.as_ptr();
@@ -2097,6 +2239,7 @@ pub fn matvec_row_range(
         out[r - row_start] = match ty {
             GgmlType::Q8_0 => dot_q8_0_q8_0_scalar(row, &x_q.q8_0),
             GgmlType::Q4_0 => dot_q4_0_q8_0_scalar(row, &x_q.q8_0),
+            GgmlType::Q2K => dot_q2_k_q8_k_scalar(row, &x_q.q8_k),
             GgmlType::Q4K => dot_q4_k_q8_k_scalar(row, &x_q.q8_k),
             GgmlType::Q5K => dot_q5_k_q8_k_scalar(row, &x_q.q8_k),
             GgmlType::Q6K => dot_q6_k_q8_k_scalar(row, &x_q.q8_k),
@@ -2342,7 +2485,10 @@ pub fn dot_f32_vec(a: &[f32], b: &[f32], caps: SimdCaps) -> f32 {
 }
 
 pub fn needs_q8_k(ty: GgmlType) -> bool {
-    matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs)
+    matches!(
+        ty,
+        GgmlType::Q2K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs
+    )
 }
 
 pub fn needs_q8_0(ty: GgmlType) -> bool {

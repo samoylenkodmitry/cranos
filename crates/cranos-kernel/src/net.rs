@@ -1013,7 +1013,7 @@ struct NetStack {
     ip_id: u16,
     ephemeral_port: u16,
     api_conns: [ApiConn; MAX_TCP_CONNS],
-    pending_api_prompt: Option<(usize, String, Option<usize>, bool)>,
+    pending_api_prompt: Option<(usize, String, Option<usize>, bool, bool, bool)>,
     pending_http_actions: Vec<PendingHttpAction>,
     active_model_name: String,
     api_requests_served: u64,
@@ -1597,7 +1597,7 @@ impl NetStack {
             let esp_info = crate::fat32::summary_line();
             let ntfs_info = crate::ntfs::summary_line();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.13\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.14\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -1981,6 +1981,65 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
                 }
             }
+        } else if (method == "GET" || method == "POST") && path_base == "/gpu/config" {
+            if method == "POST" {
+                let parse_b = |k: &str| -> Option<bool> {
+                    query_param(path, k)
+                        .and_then(|v| match v.as_str() {
+                            "1" | "true" | "yes" | "on" => Some(true),
+                            "0" | "false" | "no" | "off" => Some(false),
+                            _ => None,
+                        })
+                        .or_else(|| crate::tools::extract_json_bool(body_part, k))
+                };
+                let parse_u = |k: &str| -> Option<usize> {
+                    query_param(path, k)
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .or_else(|| {
+                            let needle = format!("\"{}\"", k);
+                            let p = body_part.find(&needle)?;
+                            let tail = &body_part[p + needle.len()..];
+                            let colon = tail.find(':')?;
+                            let digits: String = tail[colon + 1..]
+                                .trim_start()
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect();
+                            digits.parse::<usize>().ok()
+                        })
+                };
+                crate::nvgpu_qwen4::set_config(
+                    parse_b("dense_q4"),
+                    parse_u("promote_min_freq").map(|v| v.min(u16::MAX as usize) as u16),
+                    parse_u("max_promote"),
+                    parse_u("max_inflight"),
+                    parse_u("ctx"),
+                    parse_u("moe_spec"),
+                    parse_b("dflash"),
+                    parse_u("draft_max"),
+                    parse_u("p_min"),
+                );
+                if parse_b("reset_prof") == Some(true) {
+                    crate::nvgpu_qwen4::reset_prof();
+                }
+            }
+            let c = crate::nvgpu_qwen4::get_config();
+            let prof = crate::nvgpu_qwen4::prof_line().unwrap_or_default();
+            let body = format!(
+                "{{\"dense_q4\":{},\"promote_min_freq\":{},\"max_promote\":{},\"max_inflight\":{},\"ctx\":{},\"moe_spec\":{},\"dflash\":{},\"draft_max\":{},\"p_min\":{},\"status\":\"{}\",\"prof\":\"{}\"}}\n",
+                c.dense_q4,
+                c.promote_min_freq,
+                c.max_promote_per_layer,
+                c.max_inflight_ce,
+                c.ctx_override,
+                c.moe_spec_budget,
+                c.dflash_enabled,
+                c.dflash_draft_max,
+                c.dflash_p_min_x100,
+                json_escape(&crate::nvgpu_llm::status_line()),
+                json_escape(&prof),
+            );
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/gpu/probe" {
             let body = crate::nvgpu::probe_report();
             self.send_api_http_response(conn_idx, "200 OK", "text/plain; charset=utf-8", &body);
@@ -2045,7 +2104,7 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
-            body.push_str("CranOS v0.13 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
+            body.push_str("CranOS v0.14 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
             body.push_str(&format!("NIC: {} ({})\n", self.nic.name, format_mac(self.nic.mac)));
             body.push_str(&format!(
                 "IP: {}  Mask: {}  GW: {}  DNS: {}  VNC: :{}\n",
@@ -2063,6 +2122,9 @@ impl NetStack {
                 crate::nvgpu::summary_line(),
                 crate::nvgpu_llm::status_line()
             ));
+            if let Some(pl) = crate::nvgpu_qwen4::prof_line() {
+                body.push_str(&format!("Qwen4Prof: {}\n", pl));
+            }
             body.push_str(&format!("Model: {}\n\n", self.active_model_name));
             body.push_str(&nvme::smart_and_gpt_report());
             body.push('\n');
@@ -2134,8 +2196,11 @@ impl NetStack {
                 digits.parse::<usize>().ok().filter(|&n| n > 0)
             });
             let use_tools = crate::tools::extract_json_bool(body_part, "tools").unwrap_or(false);
+            let greedy = crate::tools::extract_json_bool(body_part, "greedy")
+                .unwrap_or_else(|| body_part.contains("\"temperature\":0"));
+            let clear = crate::tools::extract_json_bool(body_part, "clear").unwrap_or(false);
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
-            self.pending_api_prompt = Some((conn_idx, prompt, max_tokens, use_tools));
+            self.pending_api_prompt = Some((conn_idx, prompt, max_tokens, use_tools, greedy, clear));
         } else {
             self.send_api_http_response(
                 conn_idx,
@@ -2959,7 +3024,7 @@ pub fn finish_http_response_extra(
     }
 }
 
-pub fn take_pending_api_prompt() -> Option<(usize, String, Option<usize>, bool)> {
+pub fn take_pending_api_prompt() -> Option<(usize, String, Option<usize>, bool, bool, bool)> {
     if !is_ready() {
         return None;
     }

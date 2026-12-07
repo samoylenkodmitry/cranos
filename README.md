@@ -1,8 +1,10 @@
 # CranOS
 
-CranOS (**v0.13**) is a bare-metal x86_64 operating system written in Rust and assembly. It boots directly from UEFI into a [Cranpose](https://github.com/samoylenkodmitry/Cranpose) framebuffer UI and runs local LLMs directly on hardware with **zero Linux kernel, zero `nvidia.ko`, and zero CUDA runtime**.
+CranOS (**v0.14**) is a bare-metal x86_64 operating system written in Rust and assembly. It boots directly from UEFI into a [Cranpose](https://github.com/samoylenkodmitry/Cranpose) framebuffer UI and runs local LLMs directly on hardware with **zero Linux kernel, zero `nvidia.ko`, and zero CUDA runtime**.
 
-Supported model families include **`Qwen4-35B-A3B`** (`qwen4exp`, hybrid RTX 2070 + CPU MoE offload), **`ZeroApp-2B`** (`Q8_0`, 100% bare-metal RTX 2070 compute), **`Inkling-2-Mini`** (`inkling2_loop`, looped MoE with `LoopCD` and `RouteCrack 2.0`), and dense **`Qwen3` / `Qwen2` / `Llama-3`** models. Beyond inference, CranOS acts as a self-contained hardware rescue and forensics OS with NVMe SMART/error-log auditing, read-only NTFS and ext4 access, backup-first FAT32 ESP repair, a hardware-enforced Ring-3 `W^X+NX` sandbox, bare-metal Gigabit Ethernet, HTTP KVM, VNC (`:5900`), an OpenAI-compatible LAN API, CLI tooling, and an MCP server.
+In **v0.14**, bare-metal **`Qwen4-35B-A3B`** inference adds a unified `B=1..=8` batched hardware-chained `QMDV02_03` pipeline, 42 custom zero-relocation **`sm_75` Turing INT8 Tensor Core** (`mma.sync.aligned.m8n8k16`) SASS kernels, a zero-hash-table per-expert LFU-LRU VRAM slot cache covering **all 40/40 layers** (`Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`) with async Copy Engine promotion, L1D-tiled zero-alloc batched CPU MoE, and a native `#![no_std]` 5-layer GPU **`DFlash2`** block-diffusion speculative drafter with cached narrow-patched QMD chains and adaptive low-acceptance cooldown.
+
+Supported model families include **`Qwen4-35B-A3B`** (`qwen4exp`, hybrid RTX 2070 + CPU MoE offload + GPU `DFlash2`), **`ZeroApp-2B`** (`Q8_0`, 100% bare-metal RTX 2070 compute), **`Inkling-2-Mini`** (`inkling2_loop`, looped MoE with `LoopCD` and `RouteCrack 2.0`), and dense **`Qwen3` / `Qwen2` / `Llama-3`** models. Beyond inference, CranOS acts as a self-contained hardware rescue and forensics OS with NVMe SMART/error-log auditing, read-only NTFS and ext4 access, backup-first FAT32 ESP repair, a hardware-enforced Ring-3 `W^X+NX` sandbox, bare-metal Gigabit Ethernet, HTTP KVM, VNC (`:5900`), an OpenAI-compatible LAN API, CLI tooling, and an MCP server.
 
 <img width="4080" height="3072" alt="CranOS running bare metal on a Clevo Ryzen 9 3950X laptop" src="https://github.com/user-attachments/assets/4428a3a0-dd12-422d-b397-8b6b81de3f61" />
 
@@ -12,20 +14,64 @@ https://github.com/user-attachments/assets/ff6946e1-d90a-491f-a782-d7b3f6d4dc53
 
 ### End-to-End LLM Inference
 
-All `samarch` numbers were measured on **real bare metal** (Clevo laptop, AMD Ryzen 9 3950X 16-core Zen 2 at `3500 MHz` P0, 64 GiB DDR4, NVIDIA GeForce RTX 2070 Mobile `TU106M` 8 GiB GDDR6, Samsung 9100 PRO 4TB NVMe, zero OS underneath). `samarch-1` numbers were measured in QEMU + OVMF + KVM on an Intel Core i5-12400 (`AVX-VNNI + AVX2`).
+All `samarch` numbers were measured on **real bare metal** (Clevo laptop, AMD Ryzen 9 3950X 16-core Zen 2, 64 GiB DDR4 at `34.1 GB/s`, NVIDIA GeForce RTX 2070 Mobile `TU106M` 8 GiB GDDR6 at `5501 MHz` = `352 GB/s`, Samsung 9100 PRO 4TB NVMe, zero OS underneath). `samarch-1` numbers were measured in QEMU + OVMF + KVM on an Intel Core i5-12400 (`AVX-VNNI + AVX2`).
 
-| Model | Quant / Size | Arch | Host & Mode | Backend | Decode (`tok/s`) | Effective BW | TTFT (cold / KV hit) | Load / Parse / Upload | Speedup vs CPU |
-| :--- | :--- | :--- | :--- | :--- | ---: | ---: | :--- | :--- | ---: |
-| **ZeroApp-2B** (`Bf16_V21`) | `Q8_0` (`2,555 MiB`) | `llama` (`42L`) | `samarch` bare metal | **RTX 2070** (`100%` VRAM, 550 QMDs) | **92.9** greedy / **83.9** sampled | **222.1 GB/s** | `644 ms` / `386 ms` | `915 ms` / `224 ms` / `1,791 ms` | **6.5x** (`9` vs `68 ms` 1-tok) |
-| **ZeroApp-2B** (`Bf16_V21`) | `Q8_0` (`2,555 MiB`) | `llama` (`42L`) | `samarch` bare metal | Ryzen 9 3950X (`16c` AVX2+FMA) | `14.2` | `34.0 GB/s` | `941 ms` | `881 ms` / `225 ms` / — | `1.0x` |
-| **Qwen4-35B-A3B** | `Q4_K_M` (`35,579 MiB`) | `qwen4exp` (`40L`, `8/256` MoE) | `samarch` bare metal | **Hybrid RTX 2070 + 3950X (`16c`)** (`12L` `Q4_K` + all dense in VRAM, 1,120 QMDs) | **31.8** greedy / **31.4** sampled | **99.7 GB/s** | `2,498 ms` / `824 ms` | `12,022 ms` / `402 ms` / `2,065 ms` | **3.5x** (`32` vs `111 ms` 1-tok) |
-| **Qwen4-35B-A3B** | `Q4_K_M` (`35,579 MiB`) | `qwen4exp` (`40L`, `8/256` MoE) | `samarch` bare metal | Hybrid RTX 2070 + 3950X (`8c`) | `31.3` greedy / `30.7` sampled | `98.4 GB/s` | `2,594 ms` / `843 ms` | `11,474 ms` / `397 ms` / `2,057 ms` | `3.6x` (`32` vs `114 ms` 1-tok) |
-| **Qwen4-35B-A3B** | `Q4_K_M` (`35,579 MiB`) | `qwen4exp` (`40L`, `8/256` MoE) | `samarch` bare metal | Ryzen 9 3950X (`16c` AVX2+FMA, 1-tok parity) | `9.0` (`111 ms/tok`) | — | — | `12,022 ms` / `402 ms` / — | `1.0x` |
-| **Inkling-2-Mini-V3** (`26.07B`) | `14,685 MiB` | `inkling2_loop` (`24P/48L`, `8/128` MoE) | `samarch-1` QEMU+KVM | Core i5-12400 (`6c` AVX-VNNI + `RouteCrack 2.0`, 89% accept) | `10.64` | — | — | — / `544 ms` / — | — |
-| **Qwen3-4B** | `Q4_K_M` (`2,375 MiB`) | `qwen3` | `samarch-1` QEMU+KVM | Core i5-12400 (`6c` AVX-VNNI) | `14.9` | `37.1 GB/s` | `4,527 ms` | — | — |
-| **Qwen3-0.6B** | `Q8_0` (`603 MiB`) | `qwen3` | `samarch-1` QEMU+KVM | Core i5-12400 (`6c` AVX-VNNI) | `58.3` | `36.9 GB/s` | — | — | — |
+| Model | Quant / Size | Arch | Version & Backend | Exact Decode (`tok/s`) | Effective BW | Speedup vs CPU |
+| :--- | :--- | :--- | :--- | ---: | ---: | ---: |
+| **Qwen4-35B-A3B** | `Q2_K` (`25,105 MiB`) | `qwen4exp` (`40L`, `8/256` MoE) | **v0.14** RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 k=7`, `ctx=16384`) | **163.0** math / **151.3** edit | **405.2 GB/s** | **18.1x** (vs `9.0`) |
+| **Qwen4-35B-A3B** | `Q2_K` (`25,105 MiB`) | `qwen4exp` (`40L`, `8/256` MoE) | **v0.14** RTX 2070 + 3950X (`dense=Q8_0`, `DFlash2 k=7`, `ctx=16384`) | **122.9** math / **91.5** code | **305.7 GB/s** | **13.7x** |
+| **Qwen4-35B-A3B** | `Q4_K_M` (`35,579 MiB`) | `qwen4exp` (`40L`, `8/256` MoE) | **v0.14** RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 k=7`, `ctx=16384`) | **63.2** math / **49.5** code | **198.5 GB/s** | **7.0x** |
+| **Qwen4-35B-A3B** | `Q4_K_M` (`35,579 MiB`) | `qwen4exp` (`40L`, `8/256` MoE) | **v0.14** RTX 2070 + 3950X (`dense=Q8_0` lossless, `DFlash2 k=7`) | **54.0** math / **47.6** code | **169.6 GB/s** | **6.0x** |
+| **Qwen4-35B-A3B** | `Q4_K_M` (`35,579 MiB`) | `qwen4exp` (`40L`, `8/256` MoE) | v0.13 RTX 2070 + 3950X (`12L` static `Q4_K`, `B=1`) | `31.8` greedy / `31.4` sampled | `99.7 GB/s` | `3.5x` |
+| **Qwen4-35B-A3B** | `Q4_K_M` (`35,579 MiB`) | `qwen4exp` (`40L`, `8/256` MoE) | Ryzen 9 3950X CPU-only (`16c` AVX2+FMA, 1-tok parity) | `9.0` (`111 ms/tok`) | — | `1.0x` |
+| **ZeroApp-2B** (`Bf16_V21`) | `Q8_0` (`2,555 MiB`) | `llama` (`42L`) | **RTX 2070** (`100%` VRAM, 550 QMDs) | **92.9** greedy / **83.9** sampled | **222.1 GB/s** | **6.5x** |
+| **ZeroApp-2B** (`Bf16_V21`) | `Q8_0` (`2,555 MiB`) | `llama` (`42L`) | Ryzen 9 3950X CPU-only (`16c` AVX2+FMA) | `14.2` | `34.0 GB/s` | `1.0x` |
+| **Inkling-2-Mini-V3** (`26.07B`) | `14,685 MiB` | `inkling2_loop` (`24P/48L`, `8/128` MoE) | `samarch-1` QEMU+KVM (`6c` AVX-VNNI + `RouteCrack 2.0`, 89% accept) | `10.64` | — | — |
+| **Qwen3-4B** | `Q4_K_M` (`2,375 MiB`) | `qwen3` | `samarch-1` QEMU+KVM (`6c` AVX-VNNI) | `14.9` | `37.1 GB/s` | — |
+| **Qwen3-0.6B** | `Q8_0` (`603 MiB`) | `qwen3` | `samarch-1` QEMU+KVM (`6c` AVX-VNNI) | `58.3` | `36.9 GB/s` | — |
 
-> Parity verified on every bare-metal GPU load: `ZeroApp-2B` BOS max logit diff `0.0152` (exact top-1 match `5 == 5`); `Qwen4-35B-A3B` 2-token max logit diff `0.2014` at `pos=0` (`25 == 25`) and `0.2898` at `pos=1` (`271 == 271`). Both hybrid `Qwen4-35B-A3B` legs settled at `86 C` CPU / `86 C` GPU (`3500 MHz` P0).
+### `Qwen4-35B-A3B` v0.14 Real-Task Matrix (Exact `moe_spec=0`, `ctx=16384`, `DFlash2 k=7`)
+
+Every row below runs **exact routed MoE (`moe_spec=0`)** with companion `dflash2-Qwen4-35B-A3B-Q8_0.gguf` (`296 MiB` VRAM, 5 layers). Laptop core clock throttles between `84 C` and `89 C` under continuous load while GDDR6 stays fixed at `5501 MHz`; both thermal states are shown where measured (`@ 84 C` / `@ 89 C`).
+
+| Config | VRAM Expert Cache | Math (`tok/s`) | Rust Edit (`tok/s`) | Rust Code Cold / Warm | JSON (`tok/s`) | Open Prose (Cooldown) | Sampled Code | `B=1` (`df=off`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Q2_K`, `dense=Q4_0` | `5,319` slots (`40/40L`, `5,751 MiB`) | **163.0** (`84 C`) / `127.5` (`89 C`) | **151.3** (`DF2 95%`, cold `150.2`) | `107.5` / **68.5** | **111.9** / `100.5` | **53.8** (was `49.1`) | **60.5** | `61.8` (`84 C`) / `52.4` (`89 C`) |
+| `Q2_K`, `dense=Q8_0` | `4,421` slots (`4,697 MiB`) | **122.9** (`DF2 79%`) | — | `91.5` / `65.8` | `73.8` | `42.4` (pre-cooldown) | — | — |
+| `Q4_K_M`, `dense=Q4_0` | `3,146` slots (`40/40L`, `5,751 MiB`) | **63.2** (`DF2 83%`, `198.5 GB/s`) | — | `49.5` / `41.4` | `37.1` | **31.5** (was `20.4`, `+54%`) | — | `31.0` |
+| `Q4_K_M`, `dense=Q8_0` *(lossless)* | `2,569` slots (`40/40L`, `4,697 MiB`) | **54.0** (`DF2 86%`, `169.6 GB/s`) | — | `47.6` / `43.3` | `39.8` | **23.3** (was `16.5`, `+41%`) | — | `26.6` |
+
+> Parity verified on every bare-metal GPU load: `Q4_K_M dense=Q8_0` max logit diff `0.2755` (`pos=0`, top-1 `25 == 25`) and `0.3432` (`pos=1`, top-1 `271 == 271`); `Q2_K dense=Q8_0` `0.2561` / `0.3626` (`25 == 25`, `271 == 271`); `Q4_K_M dense=Q4_0` `1.3116` / `1.8794` (`25 == 25`, `271 == 271`); `Q2_K dense=Q4_0` `1.4001` / `1.5647` (`pos=0` tie `25` vs `198`, `pos=1` `271 == 271`). Frozen-cache greedy `commit_batch` zero-copy rollback verified exact (`code-1`, 64 tokens). `ZeroApp-2B` BOS max logit diff `0.0152` (`5 == 5`).
+
+### Long-Context Sparse QSA & Needle Retrieval (`ctx=16384`, Exact `moe_spec=0`)
+
+Every long-context run embeds `CRITICAL_NODE_KEY=CRAN-7741-OMEGA in rack B14 port 9.` inside a structured telemetry archive, activates pooled sparse QSA indexing (`top-512` pools past `2K` tokens), generates a 96-token JSON health summary, and retrieves the **exact key, rack, and port**.
+
+| Config | Context (Prompt + Gen) | Prefill Time / Speed | GPU Cache Hit (`all-GPU` layers) | Decode (`tok/s`) | `DF2` Accept | Needle |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `Q2_K`, `dense=Q4_0` (`40/40L`, `89 C`) | `3,850` (`3,754 + 96`) | `20.88 s` (`179.8 tok/s`) | **90.5%** (`15%`) | **83.2** | `58%` | EXACT |
+| `Q2_K`, `dense=Q4_0` (`84 C`) | `3,849` (`3,754 + 96`) | **19.13 s** (**196.3 tok/s**) | `87.9%` (`15%`) | `82.1` | `50%` | EXACT |
+| `Q2_K`, `dense=Q4_0` (`40/40L`, `89 C`) | `8,071` (`7,975 + 96`) | `44.10 s` (`180.8 tok/s`) | **96.9%** (**52%**) | `72.7` | `46%` | EXACT |
+| `Q2_K`, `dense=Q4_0` (`84 C`) | `8,071` (`7,975 + 96`) | **41.76 s** (**191.0 tok/s**) | `93.2%` (`45%`) | **79.2** | `49%` | EXACT |
+| `Q2_K`, `dense=Q4_0` (`40/40L`, `89 C`) | `12,090` (`11,995 + 96`) | `64.11 s` (`187.1 tok/s`) | **97.7%** (**64%**) | `64.3` | `44%` | EXACT |
+| `Q2_K`, `dense=Q4_0` (`84 C`) | `12,091` (`11,995 + 96`) | **63.55 s** (**188.8 tok/s**) | `94.9%` (`66%`) | **72.5** | `47%` | EXACT |
+| `Q2_K`, `dense=Q8_0` | `3,850` (`3,754 + 96`) | `20.95 s` (`179.2 tok/s`) | `83.0%` (`7%`) | `63.9` | `44%` | EXACT |
+| `Q4_K_M`, `dense=Q4_0` (`40/40L`) | `3,850` (`3,754 + 96`) | **30.77 s** (**122.0 tok/s**) | **79.3%** (`3%`) | `37.3` (`43.6` @ `68%` DF2) | `59%` | EXACT |
+| `Q4_K_M`, `dense=Q4_0` | `8,071` (`7,975 + 96`) | **64.16 s** (**124.3 tok/s**) | **85.4%** (`9%`) | `33.7` | `54%` | EXACT |
+| `Q4_K_M`, `dense=Q8_0` *(lossless)* | `3,850` (`3,754 + 96`) | **36.72 s** (**102.2 tok/s**) | **71.4%** (`1%`) | `27.6` (`28.8` prior) | `50%` | EXACT |
+
+### Approximate `MoE-Spec` Opt-In (Non-Exact, Kept Separate from Lossless Tables)
+
+Setting `POST /gpu/config?moe_spec=N` (`N > 0`, default `0` = off) caps the number of unique routed experts evaluated per layer during speculative `B=8` verification batches by dropping the lowest-weight tail misses. This trades mathematical exactness for speed and is disabled by default.
+
+| Config | `moe_spec` Budget | Math (`tok/s`) | Effective BW | Rust Edit (`tok/s`) | JSON (`tok/s`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `Q2_K`, `dense=Q4_0` | `24` | **175.5** (`84 C`) / `136.6` (`89 C`) | `436.3 GB/s` | — | **139.0** (`DF2 65%`) |
+| `Q2_K`, `dense=Q4_0` | `16` | **189.7** (`84 C`) / `143.6` (`89 C`) | **471.8 GB/s** | **162.7** (`89 C`, `DF2 92%`) | `130.9` (`DF2 55%`) |
+| `Q4_K_M`, `dense=Q4_0` | `24` | **56.6** (`DF2 83%`) | `177.6 GB/s` | — | — |
+| `Q4_K_M`, `dense=Q4_0` | `16` | **73.0** (`DF2 71%`) / `69.0` (`88 C`) | `229.1 GB/s` | — | — |
+
+> **Physical roofline note (`352 GB/s` GDDR6, `8 GiB` VRAM):** One `B=8` `Q2_K dense=Q4_0` verify + draft step transfers roughly `3.45 GB` across GDDR6 (`982 MB` dense + `160 MB` shared experts + `1,024 MB` cached routed MoE + `254 MB` target `lm_head` + `550 MB` `DFlash2` + `~320 MB` DeltaNet state, KV, and commit), giving a `9.8 ms` ideal (`10.3 ms` at `335 GB/s`) hardware floor vs `~42 ms` measured (`~6.8` accepted tokens/step = `163 tok/s`). The remaining gap to `300 tok/s` comes from `Q4_0` IMMA throughput (`165–190 GB/s` at `B=8`), roughly `1,040` serial `DEPENDENT_QMD` grid drains per step (`~4.7 ms`), DDR4 `34.1 GB/s` CPU expert misses when working sets spill outside `8 GiB` VRAM, `DFlash2` draft time (`~4.2 ms`), and laptop core-clock thermal throttling at `84–89 C`.
 
 ### Bare-Metal RTX 2070 (`TU106M`, `sm_75`) & System Microbenchmarks
 
@@ -36,19 +82,35 @@ All `samarch` numbers were measured on **real bare metal** (Clevo laptop, AMD Ry
 | NVMe Sequential Read (`ext4 vol0`) | `2.9–3.1 GiB/s` | `35,579 MiB` streamed in `11,474–12,022 ms` (`Samsung 9100 PRO 4TB`) |
 | GSP-RM `570.144` Cold Init | `1,286–1,297 ms` | 5 firmware blobs (`136 ms`), FWSEC-FRTS, SEC2 `booter_load`, GOP BAR1 preserved |
 | PCIe Gen3 x16 DMA (`H2D` / `D2H`) | `12.8 GB/s` / `13.2 GB/s` | `TURING_DMA_COPY_A` (`0xC5B5`) |
-| GDDR6 Read Kernel (`bw_read`) | `288.5 GB/s` | `TURING_COMPUTE_A` (`0xC5C0`), P-state `0x1` (`P0` boost) |
-| Single `matvec_q8_0_dp4a` | `293.8 GB/s` | Zero-relocation precompiled `sm_75` SASS |
 | 16-Chained `matvec_q8_0_dp4a` | **`338.1 GB/s`** | **96.1%** of `352 GB/s` GDDR6 peak bandwidth |
-| `Qwen4-35B-A3B` VRAM Packing | `7,920 / 7,952 MiB` | `2,441 MiB` dense + `228 MiB` state/KV + `5,184 MiB` `12L` `Q4_K` (`32 MiB` free) |
+| `matmul_q8_0_dp4a_b` (`lm_head` `248320x2048`) | `B=1: 1,595 us` (`338.8 GB/s`) / `B=8: 2,140 us` (`252.5 GB/s`) | `16-row/CTA` `sm_75` IMMA (`58` regs, `0` spills) |
+| `matmul_q4_0_dp4a_b` (`lm_head` `248320x2048`) | `B=1: 853 us` (`335.4 GB/s`) / `B=8: 1,515 us` (`188.9 GB/s`) | `32-row/CTA` IMMA `u8.s8` (`64` regs, shared `-8*xsum` seed) |
+| `moe_q2_k_{gu,dn}_slot` (`40L` eq.) | `B=1 ne=8: 2.06 ms` / **`B=8 ne=24: 6.60 ms`** | `16-row/CTA` IMMA (`3.45x` faster than scalar `dp4a` `22.78 ms`) |
+| `moe_q4_k_{gu,dn}_slot` (`40L` eq.) | `B=1 ne=8: 3.64 ms` / **`B=8 ne=24: 10.02 ms`** | `16-row/CTA` IMMA (`dn 198.7 GB/s`, `2.29x` faster than `dp4a`) |
+| `q4_gdn_step_b` (`30L` eq.) | `B=1: 0.42 ms` / `B=8: 1.58 ms` / `commit=5: 0.70 ms` | Batched Gated DeltaNet with zero-copy selective commit |
+| `q4_idx_top_pools` (`32K` ctx, `8,192` pools) | `77.4 us` | Exact tie-broken sorted top-512 sparse QSA pool selector |
+| `Qwen4-35B-A3B` v0.14 VRAM Packing | `7,936 / 7,952 MiB` | `16 MiB` free; `296 MiB` `DFlash2` + `4,697–5,751 MiB` 40L expert slot cache |
 | `ZeroApp-2B` VRAM Packing | `3,306 / 7,951 MiB` | All 42 `Q8_0` layers + `ctx=8192` KV cache (`4,645 MiB` free) |
 
 ## Screenshots
 
-All bare-metal captures below were taken live at native **`1920x1080`** lossless resolution (`GET /screen.bmp?scale=1`, `0.13 s` per `6.2 MB` frame) from **CranOS v0.13** over its built-in Gigabit TCP stack. Click any image to view pixel-exact `1920x1080`.
+All bare-metal captures below were taken live at native **`1920x1080`** lossless RGB resolution (`GET /screen.bmp?scale=1`, `6.2 MB` raw BMP converted losslessly to PNG) over CranOS's built-in Gigabit TCP stack. Click any image to view pixel-exact `1920x1080`.
 
-### `Qwen4-35B-A3B` — Hybrid Bare-Metal RTX 2070 + CPU (`1920x1080`)
-![Qwen4-35B-A3B running hybrid bare metal on RTX 2070 and Ryzen 9 3950X](docs/screenshots/qwen4_35b_hybrid_gpu.png)
-*3-turn chat with incremental KV prefix reuse: `12` native `Q4_K` routed-expert layers (`blk.10..=21`) + all `40` always-active layers in `7,920 MiB` VRAM, async GPU shared expert overlap across `28` CPU routed-expert layers. Shown here during a hot back-to-back session (`30.0` / `29.7 tok/s`, `89 C` CPU / `88 C` GPU); isolated steady runs reach **`31.8 tok/s`** greedy / **`31.4 tok/s`** sampled (`99.7 GB/s`).*
+### `Qwen4-35B-A3B` `Q2_K` + GPU `DFlash2` — **`163.0 tok/s`** Exact (`1920x1080`, v0.14)
+![Qwen4-35B-A3B Q2_K running at 163.0 tok/s exact with DFlash2 on bare-metal RTX 2070](docs/screenshots/qwen4_35b_q2k_dflash2.png)
+*Step-by-step math (`160` tokens, `moe_spec=0` exact): **`163.0 tok/s`**, **`405.2 GB/s`**, `TTFT 439 ms`, `DF2 87%`, quiet fan `F18%` at `84 C` CPU / `84 C` GPU.*
+
+### `Qwen4-35B-A3B` `Q2_K` Rust Refactoring — **`151.3 tok/s`** Exact (`1920x1080`, v0.14)
+![Qwen4-35B-A3B Q2_K refactoring Rust code at 151.3 tok/s with 95% DFlash2 acceptance](docs/screenshots/qwen4_35b_q2k_rust_edit.png)
+*Real-task Rust struct editing (`160` tokens, `CTX 414`, `40/40` layers cached including `blk.39` `Q5_K`): **`151.3 tok/s`**, **`376.2 GB/s`**, **`DF2=139/146 (95%)`** exact even under hot `89 C` post-CI load.*
+
+### `Qwen4-35B-A3B` `Q2_K` 12K Long-Context Needle Retrieval (`1920x1080`, v0.14)
+![Qwen4-35B-A3B Q2_K retrieving exact needle at 12,090 tokens context](docs/screenshots/qwen4_35b_q2k_12k_needle.png)
+*`12,090`-token context (`11,995` prompt tokens prefilled in `64.11 s` at `187.1 tok/s`, **`97.7%`** GPU expert cache hit, `64%` all-GPU layers, sparse QSA top-512 indexing) decoding JSON at `64.3 tok/s` (`72.5 tok/s` at `84 C`) with exact `CRAN-7741-OMEGA`, rack `B14`, port `9`.*
+
+### `Qwen4-35B-A3B` `Q4_K_M` Lossless (`dense=Q8_0`) — Rust Code (`1920x1080`, v0.14)
+![Qwen4-35B-A3B Q4_K_M exact lossless running on bare-metal RTX 2070](docs/screenshots/qwen4_35b_q4km_exact.png)
+*Full `Q4_K_M` (`35,579 MiB`) with `Q8_0` dense weights (`2,569` cached expert slots across `40/40` layers, `moe_spec=0` exact lossless, top-1 `25 == 25` and `271 == 271`): `45.1 tok/s` cold Rust `binary_search` (`47.6 tok/s` peak code, `54.0 tok/s` math).*
 
 ### `ZeroApp-2B` — 100% Bare-Metal RTX 2070 GDDR6 (`1920x1080`)
 ![ZeroApp-2B Q8_0 running 100% on bare-metal RTX 2070](docs/screenshots/zeroapp_2b_rtx2070.png)
@@ -74,13 +136,13 @@ All bare-metal captures below were taken live at native **`1920x1080`** lossless
 
 - **`crates/cranos-boot`** (`x86_64-unknown-uefi`): Pure-Rust UEFI Stage 1 loader. Picks a linear 32-bit GOP framebuffer (preferring `1920x1080`), locates ACPI RSDP, optionally preloads a GGUF file (>4 GiB supported via FAT32 or 64-bit ext4 extent reader with `IoAlign`), embeds and maps the higher-half kernel ELF, builds 1 GiB/2 MiB 4-level page tables below 4 GiB, exits UEFI Boot Services, enables SSE/AVX, and jumps to the kernel.
 - **`crates/cranos-kernel`** (`x86_64-cranos.json`): Higher-half x86_64 kernel hosting Cranpose directly on hardware:
-  - **Direct NVIDIA Turing GPU Compute (`nvgpu*.rs`)**: Boots GSP-RM `570.144` bare metal via VBIOS FWSEC-FRTS/SB and SEC2 `booter_load` / `booter_unload` while preserving UEFI GOP BAR1. Implements 5-level Turing MMU VER2 (48-bit VA, 2 MiB huge + 4 KiB pages), `TURING_CHANNEL_GPFIFO_A` (`0xC46F`), `TURING_DMA_COPY_A` (`0xC5B5`), and `TURING_COMPUTE_A` (`0xC5C0`) `QMDV02_03` execution with `P0` boost and clean WPR2 teardown on unload/reboot. Embeds 11 zero-relocation `sm_75` SASS kernels for dense `Q8_0` (`nvgpu_kernels.rs`) and 19 zero-relocation `sm_75` SASS kernels (`75,904` bytes, zero `.nv.constant2`) for hybrid `qwen4exp` including native zero-repack `Q4_K` MoE `dp4a` (`nvgpu_qwen4_kernels.rs`). Gracefully falls back to CPU-only on non-Turing hardware.
+  - **Direct NVIDIA Turing GPU Compute (`nvgpu*.rs`)**: Boots GSP-RM `570.144` bare metal via VBIOS FWSEC-FRTS/SB and SEC2 `booter_load` / `booter_unload` while preserving UEFI GOP BAR1. Implements 5-level Turing MMU VER2 (48-bit VA, 2 MiB huge + 4 KiB pages), `TURING_CHANNEL_GPFIFO_A` (`0xC46F`), `TURING_DMA_COPY_A` (`0xC5B5`), and `TURING_COMPUTE_A` (`0xC5C0`) `QMDV02_03` execution with `P0` boost and clean WPR2 teardown (`wpr2_hi=0x00000000`) on unload/reboot. Embeds 11 zero-relocation `sm_75` SASS kernels for dense `Q8_0` (`nvgpu_kernels.rs`) and **42 zero-relocation `sm_75` SASS kernels** (`219,392` bytes, zero `.nv.constant2`, zero local spills) across `nvgpu_qwen4_b_kernels.rs` (17 kernels) and `nvgpu_qwen4_v2_kernels.rs` (25 kernels) including `mma.sync.aligned.m8n8k16` INT8 Tensor Core GEMM (`Q8_0` 16-row, repacked `Q4_0` 32-row) and slot-indirected grouped MoE (`Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, raw `Q8_0`). `nvgpu_qwen4_cache.rs` manages the bucketed 40-layer LFU-LRU VRAM slot cache with token-weighted promotion and async Copy Engine transfers directly from the RAM Model Arena. `nvgpu_dflash2.rs` runs the 5-layer GPU `DFlash2` block-diffusion drafter with cached narrow-patched `inject` / `draft` QMD graphs. Gracefully falls back to CPU-only on non-Turing hardware.
   - **Core CPU, SMP & Isolation (`gdt.rs`, `idt.rs`, `mem.rs`, `smp.rs`, `ring0.rs`, `sandbox.rs`)**: 512 GiB identity mapping in 1 GiB huge pages with PAT Write-Combining for GOP, calibrated RDTSC nanosecond clock + CMOS RTC, ACPI MADT parser with AP trampoline (`INIT`/`SIPI`), lock-free atomic spin barriers with `MONITOR`/`MWAIT` C1 idle sleep, fault-trapping Ring-0 JIT arena, and hardware-enforced **Ring-3 `W^X+NX` sandbox** (verified `#PF`/`#GP`/timeout preemption traps on every boot).
-  - **Storage & Forensics (`nvme.rs`, `ext4.rs`, `fat32.rs`, `ntfs.rs`, `forensics.rs`)**: Multi-controller PCIe NVMe driver streaming `>35 GiB` GGUF models above 4 GiB, ext4 reader, Windows NTFS reader, FAT32 ESP reader + backup-first writer, NVMe SMART & error logs (`0x01`), AMD SMCA/MCA crash banks, PCIe ECAM link/AER audit, and ACPI table checksum checks.
+  - **Storage & Forensics (`nvme.rs`, `ext4.rs`, `fat32.rs`, `ntfs.rs`, `forensics.rs`)**: Multi-controller PCIe NVMe driver streaming `>35 GiB` GGUF models above 4 GiB, ext4 reader (discovering both target models and companion `dflash2-*.gguf` drafters), Windows NTFS reader, FAT32 ESP reader + backup-first writer, NVMe SMART & error logs (`0x01`), AMD SMCA/MCA crash banks, PCIe ECAM link/AER audit, and ACPI table checksum checks.
   - **Networking & Remote KVM (`net.rs`, `kvm.rs`)**: Bare-metal Realtek RTL8168/RTL8411B Gigabit Ethernet with sliding-window TCP, optional Bearer auth (`/EFI/cranos/token`), UDP `:9999` auto-discovery, RFB 3.8 VNC (`:5900`), browser HTTP KVM (`:8080/kvm`, `/screen.bmp`, `/input`), Wireshark `.pcap` capture, and OpenAI-compatible `/v1/chat/completions`.
   - **Power, Thermal, Input & Audio (`power.rs`, `xhci.rs`, `ps2.rs`, `serial.rs`, `hda.rs`, `cranscript.rs`)**: AMD Zen P-states & SMN `Tctl`, Intel DTS, Clevo `NH5xAx` ACPI EC dual-fan curve with guaranteed auto-duty rollback on reboot/panic, multi-controller USB xHCI with hot-plug HID keyboard/mouse, PS/2 & COM1 input, Intel HDA audio synth, and the CranScript VM.
-  - **UI & Native Tools (`ui.rs`, `tools.rs`, `llm_session.rs`)**: Scrollable Cranpose chat UI, `F7` NVMe Model Chooser, `F9` Hardware Triage dashboard, and built-in rescue/system tools (`triage`, `esp_rescue`, `nvme_smart`, `hw_diag`, `grep_files`, `net_diag`, `exec_sandbox`, and more).
-- **`crates/cranos-llm`** (`#![no_std]` + `alloc`): Zero-copy GGUF v2/v3 parser (including `I64`/`U64` arrays), byte-level BPE tokenizer (`Qwen4`, `Qwen3` ChatML, `Inkling-2`, and XML tool formats with incremental delta encoding), dense transformer (`Qwen3`/`Qwen2`/`Llama-3`), **`qwen4exp`** (40 trunk layers, Hyper-Connections, PLE `Q5_0` n-gram + gated dilated causal conv1d, Gated DeltaNet with modulo head mapping and sigmoid gate, QSA attention with IMRoPE and pooled sparse indexer, 256-expert top-8 MoE with dual-CCD 16c split), looped MoE **`inkling2_loop`** (Block Attention Residuals, SWA + full attention, `LoopCD`, lossless draftless `RouteCrack 2.0`), and AVX2 + FMA + F16C + AVX-VNNI kernels for `IQ4_NL`, `MXFP4`, `IQ4_XS`, `Q8_0`, `Q4_K`, `Q6_K`, `Q5_K`, `Q5_0`, `Q4_0`, `BF16`, `F16`, and `F32`.
+  - **UI & Native Tools (`ui.rs`, `tools.rs`, `llm_session.rs`)**: Scrollable Cranpose chat UI, `F7` NVMe Model Chooser, `F9` Hardware Triage dashboard, adaptive `DFlash2` low-acceptance cooldown (`< 25%` over 28 drafted tokens pauses speculation for 16 single-token steps), and built-in rescue/system tools (`triage`, `esp_rescue`, `nvme_smart`, `hw_diag`, `grep_files`, `net_diag`, `exec_sandbox`, and more).
+- **`crates/cranos-llm`** (`#![no_std]` + `alloc`): Zero-copy GGUF v2/v3 parser (including `I64`/`U64` arrays), byte-level BPE tokenizer (`Qwen4`, `Qwen3` ChatML, `Inkling-2`, and XML tool formats with incremental delta encoding), dense transformer (`Qwen3`/`Qwen2`/`Llama-3`), **`qwen4exp`** (40 trunk layers, Hyper-Connections, PLE `Q5_0` n-gram + gated dilated causal conv1d, Gated DeltaNet with modulo head mapping and sigmoid gate, QSA attention with IMRoPE and pooled sparse indexer, 256-expert top-8 MoE with L1D-tiled disjoint cache-line batched CPU evaluation), **`dflash2`** (low-rank predecessor/successor selector walk and GGUF parser), looped MoE **`inkling2_loop`** (`LoopCD`, lossless draftless `RouteCrack 2.0`), and AVX2 + FMA + F16C + AVX-VNNI kernels for `IQ4_NL`, `MXFP4`, `IQ4_XS`, `Q8_0`, `Q4_K`, `Q6_K`, `Q5_K`, `Q5_0`, `Q4_0`, `BF16`, `F16`, and `F32`.
 
 ## Prerequisites and Build
 
@@ -95,11 +157,15 @@ CRANOS_QEMU_RAM=8192 CRANOS_QEMU_CPUS=6 \
   bash scripts/run-qemu.sh /path/to/Qwen3-4B-Q4_K_M.gguf
 
 # Verify ext4 NVMe BlockIo boot and model loading in QEMU + OVMF + KVM
-python3 scripts/test_ext4_boot.py /path/to/Qwen3-0.6B-Q8_0.gguf
+python3 scripts/test_ext4_boot.py
+
+# Run reproducible bare-metal Qwen4-35B-A3B v0.14 benchmarks (real tasks + long context)
+python3 scripts/bench_qwen4_v014.py --ip 192.168.50.28 --ctx 16384 --only q2q4
 
 # Optional: regenerate and CUDA-verify sm_75 SASS kernels on a Turing Linux host
 python3 scripts/compile_nv_kernels.py
-python3 scripts/compile_nv_qwen4_kernels.py
+python3 scripts/compile_nv_qwen4_b_kernels.py
+python3 scripts/compile_nv_qwen4_v2_kernels.py
 ```
 
 ## Bootable USB Flash Drive
@@ -114,7 +180,7 @@ sudo dd if=dist/cranos-usb.img of=/dev/sdX bs=4M status=progress conv=fsync
 
 ## Independent UEFI Entry on Arch UKI Hosts
 
-`scripts/install-samarch-uefi.sh` installs `cranos.efi` into `/boot/efi/EFI/cranos/cranos.efi`, stages a GGUF model in `/cranos/`, and registers an independent `efibootmgr` entry while leaving the primary `BootOrder` entry and `/boot/efi/EFI/Linux/` untouched. To enable bare-metal RTX 2070 (`TU106M`) compute, stage the 5 NVIDIA GSP-RM `570.144` firmware blobs under `/cranos/nvfw/*.bin`.
+`scripts/install-samarch-uefi.sh` installs `cranos.efi` into `/boot/efi/EFI/cranos/cranos.efi`, stages a GGUF model in `/cranos/`, and registers an independent `efibootmgr` entry while leaving the primary `BootOrder` entry and `/boot/efi/EFI/Linux/` untouched. To enable bare-metal RTX 2070 (`TU106M`) compute, stage the 5 NVIDIA GSP-RM `570.144` firmware blobs under `/cranos/nvfw/*.bin` (and optionally `dflash2-Qwen4-35B-A3B-Q8_0.gguf` under `/cranos/` for GPU block-diffusion speculative decoding).
 
 ```bash
 sudo bash scripts/install-samarch-uefi.sh dist/cranos.efi /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
@@ -126,7 +192,7 @@ CranOS exposes HTTP on `:8080` and VNC on `:5900` (protect with an optional Bear
 
 - **CLI (`scripts/cranos_ctl.py`)**: `discover`, `health`, `triage`, `logs`, `boot`, `models`, `load`, `unload`, `bundle`, `pcap`, `screen`, `bench`, `ntfs-ls`, `esp-ls`, `esp-read`, `esp-write`, `pull`, `image`, `tool`, `script`, `sandbox`, and `reboot`.
 - **MCP server (`scripts/cranos_mcp.py`)**: Stdio MCP server configured with `CRANOS_HOST`, `CRANOS_PORT` (default `8080`), and optional `CRANOS_TOKEN`.
-- **Key HTTP routes**: `GET /health`, `GET /kvm`, `GET /screen.bmp`, `GET /triage`, `GET /bundle.json`, `GET /capture.pcap`, `GET /models`, `POST /models/load`, `GET /gpu/probe`, `POST /gpu/init`, `POST /gpu/bench`, `POST /gpu/unload`, `POST /sandbox`, `POST /tool`, `POST /v1/chat/completions`, `POST /reboot`.
+- **Key HTTP routes**: `GET /health`, `GET /kvm`, `GET /screen.bmp`, `GET /triage`, `GET /bundle.json`, `GET /capture.pcap`, `GET /models`, `POST /models/load`, `POST /models/unload`, `GET /gpu/probe`, `POST /gpu/init`, `GET/POST /gpu/config`, `POST /gpu/bench`, `POST /gpu/unload`, `POST /sandbox`, `POST /tool`, `POST /v1/chat/completions`, `POST /reboot`.
 
 ## Keyboard Shortcuts
 

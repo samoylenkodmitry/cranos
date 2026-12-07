@@ -86,6 +86,7 @@ const NVC5C0_INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x1698;
 
 const GPFIFO_ENTRIES: u32 = 2048; // 16 KiB ring per channel
 const PUSHBUF_DWORDS: usize = 1024; // 4 KiB per submit ring slot
+const PUSHBUF_SLOTS: usize = 128; // 512 KiB coherent ring (safe for deep async CE queues)
 
 const PRIV_ROOT: u32 = 0xC1E0_0004;
 const USER_ROOT: u32 = 0xC100_0000;
@@ -600,6 +601,10 @@ impl QmdV203 {
         self.set_bits(138, 138, 0);
         self.set_bits(369, 368, 3); // CWD_MEMBAR_TYPE = L1_MEMBAR for interior chained QMD
     }
+
+    pub fn set_grid_x(&mut self, grid_x: u32) {
+        self.set_bits(415, 384, grid_x as u64); // CTA_RASTER_WIDTH
+    }
 }
 
 /// Initializes standard `sm_75` driver header words in `cbuf0[0..0x160]`.
@@ -643,7 +648,8 @@ fn fb_flush(bar0: u64) {
 
 impl GpChannel {
     fn submit(&mut self, bar0: u64, words: &[u32]) {
-        let slot = (self.put as usize) & 7;
+        assert!(words.len() <= PUSHBUF_DWORDS, "GpChannel pushbuf overflow");
+        let slot = (self.put as usize) & (PUSHBUF_SLOTS - 1);
         let pb_off = slot * PUSHBUF_DWORDS * 4;
         let dst = (self.pb_sys_pa + pb_off as u64) as *mut u32;
         for (i, &w) in words.iter().enumerate() {
@@ -672,7 +678,7 @@ impl GpChannel {
         loop {
             fence(Ordering::Acquire);
             let cur = unsafe { read_volatile(ptr) };
-            if cur == target {
+            if cur.wrapping_sub(target) < 0x8000_0000 {
                 return Ok(());
             }
             if cpu::now_nanos().saturating_sub(start) > limit {
@@ -765,6 +771,8 @@ pub struct ComputeState {
     pub stage_sys_va: u64,
     pub stage_sys_pa: u64,
     pub stage_bytes: usize,
+    // Cached read-only 2 MiB-huge-page GPU VA mapping of the host physical Model Arena.
+    arena_ro_map: Option<(u64, u64, u64)>,
 }
 
 static mut COMPUTE: Option<ComputeState> = None;
@@ -790,6 +798,37 @@ impl ComputeState {
 
     pub fn alloc_sysmem_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
         self.mmu.valloc_sysmem(size, align)
+    }
+
+    /// Maps an existing physically contiguous RAM range (e.g. the 2 MiB-aligned GGUF Model Arena)
+    /// read-only into GPU 48-bit VA using 2 MiB huge pages for zero-copy CE DMA expert streaming.
+    pub fn map_sysmem_existing_ro(&mut self, phys: u64, size: u64) -> Result<u64, String> {
+        let align = if (phys & ((2 << 20) - 1)) == 0 && size >= (2 << 20) {
+            2 << 20
+        } else {
+            0x1000
+        };
+        let sz = align_up(size.max(1), 0x1000);
+        let va = self.mmu.alloc_va(sz, align);
+        self.mmu.map_range(va, phys, sz, true, true, false, true)?;
+        Ok(va)
+    }
+
+    /// Returns a cached read-only GPU VA mapping covering the full 2 MiB-aligned host Model Arena.
+    pub fn ensure_model_arena_ro(&mut self, phys: u64, cap: u64) -> Result<u64, String> {
+        if phys == 0 || cap == 0 {
+            return Ok(0);
+        }
+        if let Some((mp, ml, mva)) = self.arena_ro_map
+            && mp == phys
+            && ml >= cap
+        {
+            return Ok(mva);
+        }
+        let va = self.map_sysmem_existing_ro(phys, cap)?;
+        self.mmu.flush_tlb();
+        self.arena_ro_map = Some((phys, cap, va));
+        Ok(va)
     }
 
     pub fn flush_tlb(&self) {
@@ -875,6 +914,70 @@ impl ComputeState {
 
         self.copy_ch.submit(self.bar0, &pb);
         self.copy_ch.wait_sem(self.bar0, target, 4000, "dma_copy")
+    }
+
+    /// Queues one or more `(dst_va, src_va, len)` copies on `TURING_DMA_COPY_A (0xC5B5)`
+    /// asynchronously (auto-chunked to fit `PUSHBUF_DWORDS`) and returns the release semaphore.
+    pub fn dma_copy_batch_async(&mut self, copies: &[(u64, u64, usize)]) -> u32 {
+        const MAX_PER_SUB: usize = 100; // 100 * 9 + 6 = 906 <= 1024 dwords
+        self.copy_ch.sem_seq = self.copy_ch.sem_seq.wrapping_add(1);
+        let target = self.copy_ch.sem_seq;
+        let sem_va = self.copy_ch.sem_va;
+        let mut pb = Vec::with_capacity(MAX_PER_SUB * 9 + 8);
+        let chunks = if copies.is_empty() { 1 } else { copies.len().div_ceil(MAX_PER_SUB) };
+        for ci in 0..chunks {
+            pb.clear();
+            let start = ci * MAX_PER_SUB;
+            let end = ((ci + 1) * MAX_PER_SUB).min(copies.len());
+            for &(dst_va, src_va, len) in &copies[start..end] {
+                if len == 0 {
+                    continue;
+                }
+                pb.push(nvm_hdr(4, NVC5B5_OFFSET_IN_UPPER, 4));
+                pb.push((src_va >> 32) as u32);
+                pb.push(src_va as u32);
+                pb.push((dst_va >> 32) as u32);
+                pb.push(dst_va as u32);
+                pb.push(nvm_hdr(4, NVC5B5_LINE_LENGTH_IN, 1));
+                pb.push(len as u32);
+                pb.push(nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1));
+                pb.push(2 | (1 << 2) | (1 << 7) | (1 << 8));
+            }
+            if ci + 1 == chunks {
+                pb.push(nvm_hdr(4, NVC5B5_SET_SEMAPHORE_A, 3));
+                pb.push((sem_va >> 32) as u32);
+                pb.push(sem_va as u32);
+                pb.push(target);
+                pb.push(nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1));
+                pb.push((1 << 2) | (1 << 3));
+            }
+            if !pb.is_empty() {
+                self.copy_ch.submit(self.bar0, &pb);
+            }
+        }
+        target
+    }
+
+    /// Submits a batch of small `(dst_va, src_va, len)` copies with one trailing semaphore wait.
+    pub fn dma_copy_batch_sync(&mut self, copies: &[(u64, u64, usize)]) -> Result<(), String> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let target = self.dma_copy_batch_async(copies);
+        self.copy_ch.wait_sem(self.bar0, target, 4000, "dma_batch")
+    }
+
+    /// Non-blocking poll of an async copy-engine semaphore target.
+    #[inline]
+    pub fn poll_copy_sem(&self, target: u32) -> bool {
+        fence(Ordering::Acquire);
+        let cur = unsafe { read_volatile(self.copy_ch.sem_sys_pa as *const u32) };
+        cur.wrapping_sub(target) < 0x8000_0000
+    }
+
+    /// Blocks until the given async copy-engine semaphore target has completed.
+    pub fn wait_copy_sem(&self, target: u32, timeout_ms: u64, label: &str) -> Result<(), String> {
+        self.copy_ch.wait_sem(self.bar0, target, timeout_ms, label)
     }
 
     pub fn upload_bytes_to_vram(&mut self, dst_va: u64, src: &[u8]) -> Result<(), String> {
@@ -1323,7 +1426,8 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         let mthd_sys_pa = mem::alloc_dma_zeroed(0x5000, 0x1000)
             .ok_or_else(|| String::from("alloc mthdbuf sysmem failed"))?;
         flush_dma_pub(mthd_sys_pa, 0x5000);
-        let (pb_va, pb_sys_pa) = mmu.valloc_sysmem((PUSHBUF_DWORDS * 4 * 8) as u64, 0x1000)?;
+        let (pb_va, pb_sys_pa) =
+            mmu.valloc_sysmem((PUSHBUF_DWORDS * 4 * PUSHBUF_SLOTS) as u64, 0x1000)?;
         let (sem_va, sem_sys_pa) = mmu.valloc_sysmem(0x1000, 0x1000)?;
 
         // Pre-populate instance block PDB (gp100_vmm_join + gv100_vmm_join).
@@ -1574,6 +1678,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
             stage_sys_va,
             stage_sys_pa,
             stage_bytes,
+            arena_ro_map: None,
         });
     }
     Ok(note)

@@ -348,6 +348,14 @@ pub fn release_model_arena() {
     MODEL_ARENA_USED.store(0, Ordering::Release);
 }
 
+/// Returns `(phys_base, capacity_bytes)` of the 2 MiB-aligned Model Arena (`(0, 0)` if unreserved).
+pub fn model_arena_cap_range() -> (u64, usize) {
+    (
+        MODEL_ARENA_BASE.load(Ordering::Acquire),
+        MODEL_ARENA_CAP.load(Ordering::Acquire),
+    )
+}
+
 /// Returns `(phys_base, capacity_bytes)` when the Model Arena is currently unused
 /// (safe for non-destructive full-RAM multi-core torture tests).
 pub fn free_arena_range() -> Option<(u64, usize)> {

@@ -2043,6 +2043,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 } => match zim::read_article(&archive, &path, 6000, offset, false) {
                     Ok((art, us)) => {
                         let mut s = shared.borrow_mut();
+                        s.kiwix.selected_archive = art.archive.clone();
                         s.kiwix.article_title = art.title;
                         s.kiwix.article_archive = art.archive;
                         s.kiwix.article_path = art.path;
@@ -2232,11 +2233,6 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     if session.take().is_some() {
                         mem::release_model_arena();
                     }
-                    if nvgpu::is_ready() {
-                        let _ = nvgpu::unload_gsp();
-                    }
-                    hda::stop();
-                    power::restore_auto_fans();
                     cpu::reboot();
                 }
             }

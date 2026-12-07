@@ -826,6 +826,22 @@ pub fn stop() {
     }
 }
 
+/// Stops stream, CORB, and RIRB DMA engines and clears PCI bus-mastering before reboot.
+pub fn shutdown() {
+    stop();
+    if !HDA_READY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    unsafe {
+        if let Some(c) = (*(&raw const HDA_STATE)).as_ref() {
+            mmio_w32(c.bar0, REG_INTCTL, 0);
+            mmio_w8(c.bar0, REG_CORBCTL, 0);
+            mmio_w8(c.bar0, REG_RIRBCTL, 0);
+            crate::nvme::pci_disable_bus_master(c.pci_loc.0, c.pci_loc.1, c.pci_loc.2);
+        }
+    }
+}
+
 /// Stops any expired non-blocking SFX DMA burst. Called from the kernel idle/present loops.
 pub fn poll() {
     let stop_at = ASYNC_STOP_NS.load(Ordering::Acquire);

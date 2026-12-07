@@ -1,8 +1,11 @@
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::kprintln;
 use crate::serial::{inb, outb};
+
+static REBOOTING: AtomicBool = AtomicBool::new(false);
 
 const IA32_PAT_MSR: u32 = 0x277;
 const IA32_EFER_MSR: u32 = 0xC000_0080;
@@ -332,18 +335,48 @@ pub fn calibrate_tsc() -> u64 {
     hz
 }
 
-/// Triggers a clean hardware reboot (AMD FCH / Intel PCI 0xCF9, i8042, triple fault).
+/// Quiesces all PCIe DMA controllers, restores auto fan control, and triggers
+/// a firmware-sanctioned platform reset (ACPI FADT `RESET_REG`, PCI `0xCF9`, `i8042`, triple fault).
 pub fn reboot() -> ! {
-    // Stop audio DMA, unload GPU GSP-RM cleanly, and hand Clevo EC fans back to auto mode.
-    crate::hda::stop();
-    crate::nvgpu::shutdown_if_active();
-    crate::power::restore_auto_fans();
+    // Guard against re-entrancy if a fault triggers reboot mid-teardown.
+    if !REBOOTING.swap(true, Ordering::AcqRel) {
+        crate::net::shutdown_for_reboot();
+        crate::hda::shutdown();
+        crate::nvgpu::shutdown_if_active();
+        crate::xhci::shutdown();
+        crate::ahci::shutdown();
+        crate::nvme::shutdown();
+        crate::power::restore_auto_fans();
+        if let Some((space, addr, val)) = crate::acpi::fadt_reset_info() {
+            kprintln!(
+                "[reboot] DMA quiesced; reset via ACPI FADT space={} addr={:#x} val={:#x}",
+                space,
+                addr,
+                val
+            );
+        } else {
+            kprintln!("[reboot] DMA quiesced; reset via PCI 0xCF9");
+        }
+        busy_wait_us(5_000);
+    }
     unsafe {
         asm!("cli", options(nomem, nostack));
-        // PCI Reset Control Register (0xCF9): full cold/warm platform reset.
+        // 1. Official ACPI FADT RESET_REG (matches Linux acpi_reboot(); fires vendor SMM/EC reset when present).
+        for _ in 0..2 {
+            if crate::acpi::try_fadt_reset() {
+                busy_wait_us(50_000);
+            } else {
+                break;
+            }
+        }
+        // 2. PCI Reset Control Register (0xCF9): warm reset, then full platform reset fallback.
         outb(0xCF9, 0x02);
+        busy_wait_us(50);
         outb(0xCF9, 0x06);
-        // Fallback: i8042 keyboard controller reset pulse.
+        busy_wait_us(50_000);
+        outb(0xCF9, 0x0E);
+        busy_wait_us(50_000);
+        // 3. Fallback: i8042 keyboard controller reset pulse.
         for _ in 0..10_000 {
             if (inb(0x64) & 0x02) == 0 {
                 break;
@@ -351,7 +384,8 @@ pub fn reboot() -> ! {
             core::hint::spin_loop();
         }
         outb(0x64, 0xFE);
-        // Final fallback: zero IDT + int3 triple fault.
+        busy_wait_us(20_000);
+        // 4. Final fallback: zero IDT + int3 triple fault.
         let null_idtr: [u8; 10] = [0; 10];
         asm!(
             "lidt [{}]",

@@ -844,6 +844,26 @@ def main() -> None:
         assert "[ext4] Discovered 1 .gguf model(s)" in full, "kernel ext4 did not discover GGUF model"
         assert "[CRANOS_READY]" in full and "model_loaded=false" in full, "CranOS did not fast-boot into Model Chooser"
         assert saw_loaded, "selecting model '1' via serial did not complete NVMe DMA load + GGUF parse"
+
+        # Verify clean PCIe DMA quiesce + ACPI FADT / 0xCF9 platform reset via POST /reboot (-no-reboot exits QEMU)
+        st_rb, body_rb = post_json("/reboot", {})
+        assert st_rb == 200 and '"rebooting":true' in body_rb, f"POST /reboot failed: {st_rb} {body_rb}"
+        tail_chunks = []
+        rb_deadline = time.monotonic() + 8.0
+        while time.monotonic() < rb_deadline:
+            rlist, _, _ = select.select([proc.stdout], [], [], 0.2)
+            if rlist:
+                ch = os.read(proc.stdout.fileno(), 4096)
+                if not ch:
+                    break
+                tail_chunks.append(ch.decode("utf-8", errors="replace"))
+            elif proc.poll() is not None:
+                break
+        rc_rb = proc.wait(timeout=3)
+        rb_log = "".join(tail_chunks)
+        assert rc_rb == 0 and "[reboot] DMA quiesced;" in rb_log, f"clean reboot teardown failed (rc={rc_rb}): {rb_log[-400:]!r}"
+        rb_line = next((ln.strip() for ln in rb_log.splitlines() if "[reboot] DMA quiesced;" in ln), "")
+        print(f"[reboot-verify] QEMU exited rc={rc_rb}: {rb_line}", flush=True)
         print("EXT4_NVME_BOOT_VERIFIED_OK")
     finally:
         proc.terminate()

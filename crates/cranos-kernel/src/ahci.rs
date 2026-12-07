@@ -526,11 +526,13 @@ fn probe_port(
 }
 
 static mut AHCI_PORTS: Vec<AhciPort> = Vec::new();
+static mut AHCI_CTRLS: Vec<((u8, u8, u8), u64)> = Vec::new();
 
 /// Scans all PCI SATA AHCI controllers (`01:06:01`) and attaches active SATA drives read-only.
 pub fn init(pml4_phys: u64) -> usize {
     let devs = nvme::pci_devices();
     let mut ports = Vec::new();
+    let mut ctrls = Vec::new();
     let mut ctrl_count = 0usize;
 
     for d in devs {
@@ -571,6 +573,7 @@ pub fn init(pml4_phys: u64) -> usize {
             }
         }
         ctrl_count += 1;
+        ctrls.push(((d.bus, d.dev, d.func), abar));
         let s64a = (cap & (1 << 31)) != 0;
         let pi = rd32(abar + HBA_PI);
         for p in 0..32u8 {
@@ -592,8 +595,36 @@ pub fn init(pml4_phys: u64) -> usize {
     }
     unsafe {
         AHCI_PORTS = ports;
+        AHCI_CTRLS = ctrls;
     }
     n
+}
+
+/// Stops all active AHCI command/FIS DMA engines and clears PCI bus-mastering across
+/// every initialized SATA controller before platform reset.
+pub fn shutdown() {
+    unsafe {
+        for p in &*(&raw const AHCI_PORTS) {
+            let pb = p.port_base;
+            wr32(pb + PORT_IE, 0);
+            let cmd = rd32(pb + PORT_CMD);
+            if (cmd & PORT_CMD_ST) != 0 {
+                wr32(pb + PORT_CMD, cmd & !PORT_CMD_ST);
+                let _ = wait_mask(pb + PORT_CMD, PORT_CMD_CR, 0, 100);
+            }
+            let cmd2 = rd32(pb + PORT_CMD);
+            if (cmd2 & PORT_CMD_FRE) != 0 {
+                wr32(pb + PORT_CMD, cmd2 & !PORT_CMD_FRE);
+                let _ = wait_mask(pb + PORT_CMD, PORT_CMD_FR, 0, 100);
+            }
+            wr32(pb + PORT_IS, u32::MAX);
+        }
+        for &((bus, dev, func), abar) in &*(&raw const AHCI_CTRLS) {
+            let ghc = rd32(abar + HBA_GHC);
+            wr32(abar + HBA_GHC, ghc & !(1 << 1)); // clear GHC.IE
+            nvme::pci_disable_bus_master(bus, dev, func);
+        }
+    }
 }
 
 pub fn disk_count() -> usize {

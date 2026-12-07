@@ -164,6 +164,7 @@ impl NvmeQueue {
 
 struct NvmeController {
     pci_loc: (u8, u8, u8),
+    bar0: u64,
     model: String,
     serial: String,
     firmware: String,
@@ -417,6 +418,37 @@ pub(crate) fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
     unsafe {
         outl(PCI_CONFIG_ADDR, addr);
         outl(PCI_CONFIG_DATA, val);
+    }
+}
+
+/// Clears PCI Bus Master Enable (`bit 2`) and sets Interrupt Disable (`bit 10`)
+/// without writing `1` to upper-16 W1C PCI Status bits.
+pub(crate) fn pci_disable_bus_master(bus: u8, dev: u8, func: u8) {
+    let cmd = pci_read32(bus, dev, func, 0x04) & 0x0000_FFFF;
+    pci_write32(bus, dev, func, 0x04, (cmd & !0x0004) | 0x0400);
+}
+
+/// Sends NVMe normal shutdown notification (`CC.SHN = 0b01`) to every active controller,
+/// waits bounded for `CSTS.SHST == 0b10`, and disables PCI bus-master DMA before reboot.
+pub fn shutdown() {
+    unsafe {
+        let ctrls = &*(&raw const NVME_CTRLS);
+        for c in ctrls {
+            let cc_addr = c.bar0 + 0x14;
+            let csts_addr = c.bar0 + 0x1C;
+            let cc = rd32(cc_addr);
+            if (cc & 1) != 0 {
+                wr32(cc_addr, (cc & !(3 << 14)) | (1 << 14));
+                let dl = cpu::now_nanos().saturating_add(250_000_000);
+                while cpu::now_nanos() < dl {
+                    if ((rd32(csts_addr) >> 2) & 3) == 2 {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+            pci_disable_bus_master(c.pci_loc.0, c.pci_loc.1, c.pci_loc.2);
+        }
     }
 }
 
@@ -713,6 +745,7 @@ fn init_one_nvme(
     Some((
         NvmeController {
             pci_loc: (pci.bus, pci.dev, pci.func),
+            bar0: bar,
             model: model_str,
             serial,
             firmware,

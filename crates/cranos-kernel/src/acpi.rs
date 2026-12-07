@@ -1,12 +1,97 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+use crate::kprintln;
+use crate::serial::outb;
 
 static RSDP_PHYS: AtomicU64 = AtomicU64::new(0);
+static FADT_RESET_SPACE: AtomicU8 = AtomicU8::new(0xFF);
+static FADT_RESET_VALUE: AtomicU8 = AtomicU8::new(0);
+static FADT_RESET_ADDR: AtomicU64 = AtomicU64::new(0);
 
+/// Caches the physical RSDP address and ACPI FADT `RESET_REG` (if advertised) in lock-free
+/// atomics so `cpu::reboot()` can trigger firmware-sanctioned resets with zero allocation.
 pub fn register_rsdp(addr: u64) {
     RSDP_PHYS.store(addr, Ordering::Release);
+    if let Some((space, reg_addr, value)) = parse_fadt_reset(addr) {
+        FADT_RESET_ADDR.store(reg_addr, Ordering::Relaxed);
+        FADT_RESET_VALUE.store(value, Ordering::Relaxed);
+        FADT_RESET_SPACE.store(space, Ordering::Release);
+        kprintln!(
+            "[acpi] FADT RESET_REG space={} addr={:#x} val={:#x}",
+            space,
+            reg_addr,
+            value
+        );
+    }
+}
+
+fn parse_fadt_reset(rsdp_addr: u64) -> Option<(u8, u64, u8)> {
+    let facp = find_sdt(rsdp_addr, b"FACP")?;
+    let hdr = unsafe { core::ptr::read_unaligned(facp as *const SdtHeader) };
+    let len = hdr.length as usize;
+    if hdr.revision < 2 || len < 129 || !verify_checksum(facp, len) {
+        return None;
+    }
+    let base = facp as *const u8;
+    let flags = unsafe { core::ptr::read_unaligned(base.add(112) as *const u32) };
+    const FADT_RESET_REG_SUP: u32 = 1 << 10;
+    if (flags & FADT_RESET_REG_SUP) == 0 {
+        return None;
+    }
+    let space = unsafe { *base.add(116) };
+    let bit_width = unsafe { *base.add(117) };
+    let bit_offset = unsafe { *base.add(118) };
+    let addr = unsafe { core::ptr::read_unaligned(base.add(120) as *const u64) };
+    let value = unsafe { *base.add(128) };
+    if addr == 0 || (bit_width != 8 && bit_width != 0) || bit_offset != 0 {
+        return None;
+    }
+    match space {
+        0 if addr < 0x80_0000_0000 => Some((space, addr, value)), // System Memory (identity mapped)
+        1 if addr <= 0xFFFF => Some((space, addr, value)),        // System I/O port (e.g. SMI_CMD 0xB0 or 0xCF9)
+        2 => Some((space, addr, value)),                          // PCI config bus 0
+        _ => None,
+    }
+}
+
+/// Returns a short diagnostic description of the cached FADT reset register when present.
+pub fn fadt_reset_info() -> Option<(u8, u64, u8)> {
+    let space = FADT_RESET_SPACE.load(Ordering::Acquire);
+    if space == 0xFF {
+        return None;
+    }
+    Some((
+        space,
+        FADT_RESET_ADDR.load(Ordering::Relaxed),
+        FADT_RESET_VALUE.load(Ordering::Relaxed),
+    ))
+}
+
+/// Writes `RESET_VALUE` to ACPI FADT `RESET_REG` once if advertised. Returns `true` when issued.
+pub fn try_fadt_reset() -> bool {
+    let Some((space, addr, value)) = fadt_reset_info() else {
+        return false;
+    };
+    unsafe {
+        match space {
+            0 => (addr as *mut u8).write_volatile(value),
+            1 => outb(addr as u16, value),
+            2 => {
+                let dev = ((addr >> 32) & 0x1F) as u8;
+                let func = ((addr >> 16) & 0x07) as u8;
+                let reg = (addr & 0xFF) as u8;
+                let shift = ((reg & 3) as u32) * 8;
+                let cur = crate::nvme::pci_read32(0, dev, func, reg & 0xFC);
+                let next = (cur & !(0xFFu32 << shift)) | ((value as u32) << shift);
+                crate::nvme::pci_write32(0, dev, func, reg & 0xFC, next);
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Returns the PCIe ECAM (MMCONFIG) base address for segment 0 (bus 0..N) from ACPI `MCFG`, if present.

@@ -228,6 +228,7 @@ enum ProbeOutcome {
 }
 
 struct XhciController {
+    pci_loc: (u8, u8, u8),
     cap_base: u64,
     op_base: u64,
     db_base: u64,
@@ -1106,6 +1107,7 @@ fn init_one(pci: PciXhci, pml4_phys: u64) -> Option<XhciController> {
     let erst_phys = mem::alloc_dma_zeroed(4096, 4096)?;
 
     let mut ctrl = XhciController {
+        pci_loc: (pci.bus, pci.dev, pci.func),
         cap_base,
         op_base,
         db_base,
@@ -1283,6 +1285,25 @@ pub fn poll() {
     unsafe {
         for ctrl in &mut *(&raw mut XHCI_CONTROLLERS) {
             ctrl.poll();
+        }
+    }
+}
+
+/// Halts every initialized xHCI USB controller (`USBCMD.RS = 0`, wait for `HCH`)
+/// and disables PCI bus-master DMA before platform reset.
+pub fn shutdown() {
+    unsafe {
+        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+            let cmd = ctrl.rd32(ctrl.op_base);
+            ctrl.wr32(ctrl.op_base, cmd & !0x05); // clear RS (bit 0) and INTE (bit 2)
+            let dl = cpu::now_nanos().saturating_add(50_000_000);
+            while cpu::now_nanos() < dl {
+                if (ctrl.rd32(ctrl.op_base + 0x04) & 1) != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            crate::nvme::pci_disable_bus_master(ctrl.pci_loc.0, ctrl.pci_loc.1, ctrl.pci_loc.2);
         }
     }
 }

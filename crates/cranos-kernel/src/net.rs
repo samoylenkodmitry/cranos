@@ -3078,6 +3078,8 @@ pub fn poll() {
     if !is_ready() {
         return;
     }
+    let mut trigger_reboot = false;
+    let mut reboot_entry: Option<u16> = None;
     unsafe {
         let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
             return;
@@ -3143,16 +3145,47 @@ pub fn poll() {
             }
         }
         if st.pending_reboot_at_ns != 0 && now >= st.pending_reboot_at_ns {
-            if let Some(entry_id) = st.pending_reboot_entry.take() {
-                match crate::forensics::set_uefi_boot_next(entry_id) {
-                    Ok(()) => kprintln!("[net] UEFI BootNext={:04X} programmed", entry_id),
-                    Err(e) => kprintln!("[net] UEFI BootNext={:04X} skipped ({})", entry_id, e),
+            st.pending_reboot_at_ns = 0;
+            reboot_entry = st.pending_reboot_entry.take();
+            trigger_reboot = true;
+        }
+    }
+    if trigger_reboot {
+        if let Some(entry_id) = reboot_entry {
+            match crate::forensics::set_uefi_boot_next(entry_id) {
+                Ok(()) => kprintln!("[net] UEFI BootNext={:04X} programmed", entry_id),
+                Err(e) => kprintln!("[net] UEFI BootNext={:04X} skipped ({})", entry_id, e),
+            }
+        }
+        kprintln!("[net] Executing remote KVM reboot request...");
+        cpu::reboot();
+    }
+}
+
+/// Disables NIC RX/TX DMA rings, masks NIC interrupts, and clears PCI bus-mastering before reboot.
+pub fn shutdown_for_reboot() {
+    if !NET_READY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    unsafe {
+        if let Some(st) = (*(&raw const NET_STATE)).as_ref() {
+            match st.nic.kind {
+                NicKind::Rtl8168 => {
+                    w16(st.nic.mmio, 0x3C, 0); // IntrMask = 0
+                    w8(st.nic.mmio, 0x37, 0);  // ChipCmd = 0 (disable RX/TX DMA)
+                }
+                NicKind::E1000 => {
+                    w32(st.nic.mmio, 0x00D8, u32::MAX); // IMC
+                    w32(st.nic.mmio, 0x0100, 0);        // RCTL
+                    w32(st.nic.mmio, 0x0400, 0);        // TCTL
                 }
             }
-            kprintln!("[net] Executing remote KVM reboot request...");
-            crate::hda::stop();
-            crate::power::restore_auto_fans();
-            cpu::reboot();
+            cpu::busy_wait_us(2_000);
+            crate::nvme::pci_disable_bus_master(
+                st.nic.pci_loc.0,
+                st.nic.pci_loc.1,
+                st.nic.pci_loc.2,
+            );
         }
     }
 }

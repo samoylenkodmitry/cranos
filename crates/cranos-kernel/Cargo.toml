@@ -9,6 +9,9 @@ cranos-boot-info = { path = "../cranos-boot-info" }
 cranos-llm = { path = "../cranos-llm" }
 cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", branch = "main", default-features = false, features = ["framebuffer", "embedded-default-font", "host-timers"] }
 libm = "0.2"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["xz"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+ruzstd = { version = "0.9", default-features = false }
 digest = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "2.2", default-features = false }
 embedded-io = { version = "0.7", default-features = false }

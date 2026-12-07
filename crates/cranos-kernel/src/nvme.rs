@@ -396,7 +396,7 @@ unsafe fn inl(port: u16) -> u32 {
     val
 }
 
-fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+pub(crate) fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     let addr = 0x8000_0000u32
         | ((bus as u32) << 16)
         | ((dev as u32) << 11)
@@ -408,7 +408,7 @@ fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     }
 }
 
-fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+pub(crate) fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
     let addr = 0x8000_0000u32
         | ((bus as u32) << 16)
         | ((dev as u32) << 11)
@@ -815,24 +815,6 @@ pub fn write_bytes(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), 
         let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
         c.write_bytes_bounce(d.nsid, d.sector_size, byte_offset, src)
     }
-}
-
-/// Reads up to 4 MiB of raw sectors from an NVMe namespace for Gigabit raw disk imaging.
-pub fn read_raw_sectors(disk_idx: usize, lba: u64, count: usize) -> Result<Vec<u8>, &'static str> {
-    let info = disk_info(disk_idx).ok_or("invalid NVMe disk index")?;
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let max_secs = (4 * 1024 * 1024) / info.sector_size.max(512);
-    let take_secs = count.min(max_secs);
-    if lba.saturating_add(take_secs as u64) > info.total_sectors {
-        return Err("LBA range exceeds disk size");
-    }
-    let byte_off = lba.saturating_mul(info.sector_size as u64);
-    let byte_len = take_secs * info.sector_size;
-    let mut buf = vec![0u8; byte_len];
-    read_bytes(disk_idx, byte_off, &mut buf)?;
-    Ok(buf)
 }
 
 #[derive(Clone, Debug)]

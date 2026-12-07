@@ -53,6 +53,9 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Fetch an http:// or https:// URL over bare-metal TLS 1.3 (Mozilla root CA verified) and extract clean Markdown text.","name":"web_fetch","parameters":{"properties":{"max_chars":{"type":"integer"},"url":{"type":"string"}},"required":["url"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Search the live web over bare-metal TLS 1.3. engine: auto (default), ddg, wikipedia, github, or searxng.","name":"web_search","parameters":{"properties":{"engine":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"List all offline Kiwix .zim archives discovered on mounted NVMe/SATA ext4 and NTFS disks.","name":"zim_list","parameters":{"properties":{"rescan":{"type":"boolean"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Read an article from an offline Kiwix .zim archive as clean Markdown (supports offset pagination, Zstd and XZ/LZMA2 decompression).","name":"zim_read","parameters":{"properties":{"archive":{"type":"string"},"max_chars":{"type":"integer"},"offset":{"type":"integer"},"path":{"type":"string"}},"required":["archive","path"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Search offline Kiwix .zim archives (Wikipedia, StackOverflow, ArchWiki, medicine, math, etc.) via embedded Xapian Glass B-tree or title binary search. archive: name/substring like 'wikipedia', 'stackoverflow', 'archlinux', or 'all'. mode: auto (default), fulltext, or prefix.","name":"zim_search","parameters":{"properties":{"archive":{"type":"string"},"limit":{"type":"integer"},"mode":{"type":"string"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
 ];
 
 pub(crate) fn json_escape(s: &str) -> String {
@@ -927,6 +930,81 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 ),
             }
         }
+        "zim_list" => {
+            let rescan = extract_json_bool(json_payload, "rescan").unwrap_or(false);
+            let list = crate::zim::discover(rescan);
+            let txt = crate::zim::format_catalog_text(&list);
+            ToolOutcome::plain(
+                resolved,
+                format!("[tool zim_list -> {} archive(s)]", list.len()),
+                txt,
+            )
+        }
+        "zim_search" => {
+            let query = extract_json_str(json_payload, "query")
+                .or_else(|| extract_json_str(json_payload, "q"))
+                .unwrap_or_default();
+            let archive = extract_json_str(json_payload, "archive");
+            let mode = extract_json_str(json_payload, "mode");
+            let limit = extract_json_u64(json_payload, "limit").unwrap_or(8) as usize;
+            match crate::zim::search(&query, archive.as_deref(), mode.as_deref(), limit) {
+                Ok((hits, arch_used, us)) => {
+                    let txt = crate::zim::format_hits_text(&query, &arch_used, us, &hits);
+                    ToolOutcome::plain(
+                        resolved,
+                        format!(
+                            "[tool zim_search('{}', {}) -> {} hits in {}us]",
+                            query,
+                            arch_used,
+                            hits.len(),
+                            us
+                        ),
+                        txt,
+                    )
+                }
+                Err(e) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool zim_search -> error: {}]", e),
+                    format!("error: {}", e),
+                ),
+            }
+        }
+        "zim_read" => {
+            let archive = extract_json_str(json_payload, "archive").unwrap_or_default();
+            let path = extract_json_str(json_payload, "path").unwrap_or_default();
+            let max_chars = extract_json_u64(json_payload, "max_chars").unwrap_or(4500) as usize;
+            let offset = extract_json_u64(json_payload, "offset").unwrap_or(0) as usize;
+            match crate::zim::read_article(&archive, &path, max_chars, offset, false) {
+                Ok((art, us)) => {
+                    let txt = format!(
+                        "# {} ({} | {}, chars {}..{}/{})\n\n{}",
+                        art.title,
+                        art.archive,
+                        art.path,
+                        art.offset,
+                        art.offset + art.content.chars().count(),
+                        art.total_chars,
+                        art.content
+                    );
+                    ToolOutcome::plain(
+                        resolved,
+                        format!(
+                            "[tool zim_read({}, {}) -> {} chars in {}us]",
+                            art.archive,
+                            art.path,
+                            art.content.chars().count(),
+                            us
+                        ),
+                        txt,
+                    )
+                }
+                Err(e) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool zim_read -> error: {}]", e),
+                    format!("error: {}", e),
+                ),
+            }
+        }
         "audio_play" => {
             let wave_s = extract_json_str(json_payload, "wave").unwrap_or_else(|| String::from("sine"));
             let wave = hda::WaveKind::parse(&wave_s);
@@ -995,7 +1073,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             };
             let uptime_s = cpu::now_nanos() / 1_000_000_000;
             let result = format!(
-                "os=CranOS v0.15 Ring-0+Ring-3 Rescue+Forensics+Net+KVM Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4/{}ntfs; esp={}; ntfs={}; usb_hid={}; hda={}; net={}; sandbox={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
+                "os=CranOS v0.16 Ring-0+Ring-3 Rescue+Forensics+Net+KVM Rust; cores={}/{} (prefill={},decode={}); profile={}; target={}C; cpu={}; gpu={}; pstate={}; fan_cpu={}; fan_gpu={}; ram={}MiB (heap={}MiB,arena={}/{}MiB); nvme={}disks/{}ext4/{}ntfs; sata={}; zims={}; esp={}; ntfs={}; usb_hid={}; hda={}; net={}; sandbox={}; ring0_write={}; jit_arena={:#x}; model={}({}MiB); loopcd={}; kv={}/{}; uptime={}s",
                 smp::physical_cores(),
                 smp::online_cores(),
                 ctx.prefill_cores,
@@ -1014,6 +1092,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 nvme::disk_count(),
                 ext4::volume_count(),
                 ntfs::volume_count(),
+                crate::ahci::summary_line(),
+                crate::zim::archive_count(),
                 fat32::summary_line(),
                 ntfs::summary_line(),
                 xhci::hid_device_count(),

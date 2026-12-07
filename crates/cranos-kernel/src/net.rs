@@ -1014,6 +1014,25 @@ pub enum PendingHttpAction {
         max_files: usize,
         max_mb: usize,
     },
+    ZimList {
+        conn_idx: usize,
+        rescan: bool,
+    },
+    ZimSearch {
+        conn_idx: usize,
+        query: String,
+        archive: Option<String>,
+        mode: Option<String>,
+        limit: usize,
+    },
+    ZimRead {
+        conn_idx: usize,
+        archive: String,
+        path: String,
+        max_chars: usize,
+        offset: usize,
+        raw: bool,
+    },
 }
 
 struct NetStack {
@@ -1618,7 +1637,7 @@ impl NetStack {
             let esp_info = crate::fat32::summary_line();
             let ntfs_info = crate::ntfs::summary_line();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.15\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.16\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -1634,6 +1653,8 @@ impl NetStack {
                 json_escape(&self.active_model_name),
                 crate::nvgpu::is_ready(),
                 crate::nvgpu_llm::is_active(),
+                crate::ahci::disk_count(),
+                crate::zim::archive_count(),
                 json_escape(&esp_info),
                 json_escape(&ntfs_info),
                 crate::sandbox::is_ready(),
@@ -1863,9 +1884,9 @@ impl NetStack {
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(64)
                 .clamp(1, 4096);
-            match nvme::read_raw_sectors(disk, lba, count) {
+            match crate::block::read_raw_sectors(disk, lba, count) {
                 Ok(data) => {
-                    let extra = if let Some(info) = nvme::disk_info(disk) {
+                    let extra = if let Some(info) = crate::block::disk_info(disk) {
                         format!(
                             "X-Disk-Sectors: {}\r\nX-Sector-Size: {}\r\n",
                             info.total_sectors, info.sector_size
@@ -2125,7 +2146,7 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
-            body.push_str("CranOS v0.15 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
+            body.push_str("CranOS v0.16 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
             body.push_str(&format!("NIC: {} ({})\n", self.nic.name, format_mac(self.nic.mac)));
             body.push_str(&format!(
                 "IP: {}  Mask: {}  GW: {}  DNS: {}  VNC: :{}\n",
@@ -2251,6 +2272,58 @@ impl NetStack {
                 None => String::from("{\"ok\":true,\"docs\":0,\"indexed\":false}\n"),
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/zim/browse" {
+            self.send_api_http_response(
+                conn_idx,
+                "200 OK",
+                "text/html; charset=utf-8",
+                crate::zim::BROWSE_HTML,
+            );
+        } else if method == "GET" && path_base == "/zim/list" {
+            let rescan = query_param(path, "rescan")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions
+                .push(PendingHttpAction::ZimList { conn_idx, rescan });
+        } else if method == "GET" && path_base == "/zim/search" {
+            let query = query_param(path, "q")
+                .or_else(|| query_param(path, "query"))
+                .unwrap_or_default();
+            let archive = query_param(path, "archive").filter(|s| !s.trim().is_empty());
+            let mode = query_param(path, "mode").filter(|s| !s.trim().is_empty());
+            let limit = query_param(path, "limit")
+                .or_else(|| query_param(path, "n"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(10);
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::ZimSearch {
+                conn_idx,
+                query,
+                archive,
+                mode,
+                limit,
+            });
+        } else if method == "GET" && path_base == "/zim/read" {
+            let archive = query_param(path, "archive").unwrap_or_default();
+            let art_path = query_param(path, "path").unwrap_or_default();
+            let max_chars = query_param(path, "max")
+                .or_else(|| query_param(path, "max_chars"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(8000);
+            let offset = query_param(path, "offset")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let raw = query_param(path, "raw")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::ZimRead {
+                conn_idx,
+                archive,
+                path: art_path,
+                max_chars,
+                offset,
+                raw,
+            });
         } else if method == "GET" && path_base == "/v1/models" {
             let m = if self.active_model_name.is_empty() {
                 "none"
@@ -2290,7 +2363,7 @@ impl NetStack {
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/unload\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/unload\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }

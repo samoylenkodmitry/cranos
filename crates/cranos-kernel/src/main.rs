@@ -3,6 +3,8 @@
 extern crate alloc;
 
 mod acpi;
+mod ahci;
+mod block;
 mod cpu;
 mod cranscript;
 mod ext4;
@@ -41,7 +43,9 @@ mod tls;
 mod tools;
 mod ui;
 mod web;
+mod xapian;
 mod xhci;
+mod zim;
 
 use alloc::rc::Rc;
 use core::arch::asm;
@@ -442,7 +446,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n======================================================");
-    kprintln!("  CranOS v0.15 — Bare-Metal Rescue, Ring-3 W^X Sandbox & AI");
+    kprintln!("  CranOS v0.16 — Bare-Metal Rescue, Ring-3 W^X Sandbox & AI");
     kprintln!("======================================================");
 
     gdt::init();
@@ -529,6 +533,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     ps2::init();
     let (xhci_ctrls, xhci_hids) = xhci::init(boot_info.pml4_phys_addr);
     let nvme_disks = nvme::init(boot_info.pml4_phys_addr);
+    let _sata_disks = ahci::init(boot_info.pml4_phys_addr);
     ring0::init(boot_info.pml4_phys_addr);
     sandbox::init(boot_info.pml4_phys_addr);
     let hda_ok = hda::init(boot_info.pml4_phys_addr);
@@ -537,6 +542,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let ext4_vols = ext4::init();
     let net_ok = net::init(boot_info.pml4_phys_addr, boot_info);
     let discovered_models = ext4::discover_models();
+    let _discovered_zims = zim::discover(false);
     if ext4_vols > 0 {
         let list_ok = ext4::list_dir("/cranos").map(|v| v.len()).unwrap_or(0);
         let script_ok = cranscript::run_script(
@@ -1044,6 +1050,69 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     };
                     net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
                 }
+                net::PendingHttpAction::ZimList { conn_idx, rescan } => {
+                    let list = zim::discover(rescan);
+                    let body = zim::format_catalog_json(&list);
+                    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                }
+                net::PendingHttpAction::ZimSearch {
+                    conn_idx,
+                    query,
+                    archive,
+                    mode,
+                    limit,
+                } => {
+                    let mode_s = mode.as_deref().unwrap_or("auto");
+                    let (status, body) =
+                        match zim::search(&query, archive.as_deref(), mode.as_deref(), limit) {
+                            Ok((hits, arch_used, us)) => (
+                                "200 OK",
+                                zim::format_hits_json(&query, &arch_used, mode_s, us, &hits),
+                            ),
+                            Err(e) => (
+                                "400 Bad Request",
+                                format!(
+                                    "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                    openai::json_escape_strict(&e)
+                                ),
+                            ),
+                        };
+                    net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
+                }
+                net::PendingHttpAction::ZimRead {
+                    conn_idx,
+                    archive,
+                    path,
+                    max_chars,
+                    offset,
+                    raw,
+                } => match zim::read_article(&archive, &path, max_chars, offset, raw) {
+                    Ok((art, us)) if raw => {
+                        net::finish_http_response(conn_idx, "200 OK", &art.mime, &art.raw_bytes);
+                        let _ = us;
+                    }
+                    Ok((art, us)) => {
+                        let body = zim::format_article_json(&art, us);
+                        net::finish_http_response(
+                            conn_idx,
+                            "200 OK",
+                            "application/json",
+                            body.as_bytes(),
+                        );
+                    }
+                    Err(e) => {
+                        let body = format!(
+                            "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                            openai::json_escape_strict(&e)
+                        );
+                        net::finish_http_response(
+                            conn_idx,
+                            "404 Not Found",
+                            "application/json",
+                            body.as_bytes(),
+                        );
+                    }
+                },
             }
         }
 

@@ -4,6 +4,7 @@ kernel bare-metal PCIe NVMe + GPT + ext4 discovery of /cranos/model.gguf,
 and interactive on-demand DMA streaming into the reclaimable Model Arena via key '1'."""
 
 import json
+import lzma
 import os
 import select
 import shutil
@@ -241,6 +242,163 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str) -> None
     shutil.rmtree(stage_root)
 
 
+def compress_zstd(data: bytes) -> bytes:
+    try:
+        from compression import zstd  # Python 3.14+ stdlib
+        return zstd.compress(data)
+    except ImportError:
+        return subprocess.check_output(["zstd", "-q", "-c"], input=data)
+
+
+def build_test_zim() -> bytes:
+    """Builds a standards-compliant OpenZIM v6.0 archive with uncompressed (comp=1),
+    XZ/LZMA2 (comp=4), and Zstd (comp=5) clusters plus a redirect entry."""
+    mimes = [b"text/html", b"text/plain"]
+    mime_blob = b"\x00".join(mimes) + b"\x00\x00"
+
+    def pack_cluster(blobs: list[bytes], comp: int) -> bytes:
+        offs = []
+        pos = (len(blobs) + 1) * 4
+        for b in blobs:
+            offs.append(pos)
+            pos += len(b)
+        offs.append(pos)
+        payload = struct.pack(f"<{len(offs)}I", *offs) + b"".join(blobs)
+        if comp == 1:
+            return bytes([1]) + payload
+        if comp == 4:
+            return bytes([4]) + lzma.compress(payload)
+        if comp == 5:
+            return bytes([5]) + compress_zstd(payload)
+        raise ValueError(comp)
+
+    c_meta = pack_cluster([b"2026-12-07", b"eng", b"Test Offline Wiki"], 1)
+    c_xz = pack_cluster([b"<h1>Arch Linux</h1><p>XZ LZMA2 decompression works cleanly.</p>"], 4)
+    c_zstd = pack_cluster([b"<h1>Rust OS</h1><p>Bare-metal Zstd article inside SATA ZIM.</p>"], 5)
+    clusters = [c_meta, c_xz, c_zstd]
+
+    # Entries sorted by (namespace, url):
+    # 0: A/Arch_Linux -> cluster 1, blob 0 (XZ)
+    # 1: A/CranOS     -> redirect -> 2 (A/Rust_OS)
+    # 2: A/Rust_OS    -> cluster 2, blob 0 (Zstd)
+    # 3: M/Date       -> cluster 0, blob 0 (raw)
+    # 4: M/Language   -> cluster 0, blob 1 (raw)
+    # 5: M/Title      -> cluster 0, blob 2 (raw)
+    specs = [
+        ("content", 0, b"A", b"Arch_Linux", b"Arch Linux", 1, 0),
+        ("redirect", 0xFFFF, b"A", b"CranOS", b"CranOS", 2, 0),
+        ("content", 0, b"A", b"Rust_OS", b"Rust OS", 2, 0),
+        ("content", 1, b"M", b"Date", b"", 0, 0),
+        ("content", 1, b"M", b"Language", b"", 0, 1),
+        ("content", 1, b"M", b"Title", b"", 0, 2),
+    ]
+    dir_blobs = []
+    for sp in specs:
+        if sp[0] == "redirect":
+            _, mime, ns, url, title, target, _ = sp
+            dir_blobs.append(struct.pack("<HBcII", mime, 0, ns, 0, target) + url + b"\x00" + title + b"\x00")
+        else:
+            _, mime, ns, url, title, ci, bi = sp
+            dir_blobs.append(struct.pack("<HBcIII", mime, 0, ns, 0, ci, bi) + url + b"\x00" + title + b"\x00")
+
+    n_art = len(specs)
+    n_clus = len(clusters)
+    mime_pos = 80
+    url_ptr_pos = mime_pos + len(mime_blob)
+    title_ptr_pos = url_ptr_pos + n_art * 8
+    dir_start = title_ptr_pos + n_art * 4
+    url_ptrs = []
+    cur = dir_start
+    for db in dir_blobs:
+        url_ptrs.append(cur)
+        cur += len(db)
+    clus_ptr_pos = cur
+    clus_start = clus_ptr_pos + n_clus * 8
+    clus_ptrs = []
+    cur = clus_start
+    for cb in clusters:
+        clus_ptrs.append(cur)
+        cur += len(cb)
+    checksum_pos = cur
+
+    hdr = struct.pack(
+        "<IHH16sIIQQQQIIQ",
+        0x044D495A, 6, 0,
+        uuid.uuid5(uuid.NAMESPACE_DNS, "cranos.test.zim").bytes,
+        n_art, n_clus,
+        url_ptr_pos, title_ptr_pos, clus_ptr_pos, mime_pos,
+        2, 0xFFFFFFFF, checksum_pos,
+    )
+    assert len(hdr) == 80
+    return (
+        hdr
+        + mime_blob
+        + struct.pack(f"<{n_art}Q", *url_ptrs)
+        + struct.pack(f"<{n_art}I", *range(n_art))
+        + b"".join(dir_blobs)
+        + struct.pack(f"<{n_clus}Q", *clus_ptrs)
+        + b"".join(clusters)
+        + b"\x00" * 16
+    )
+
+
+def build_sata_kiwix_disk(out_disk: str, stage_root: str) -> None:
+    """Creates a 16 MiB GPT + ext4 SATA disk containing /kiwix/test_wiki_en_all_2026-12.zim."""
+    if os.path.exists(stage_root):
+        shutil.rmtree(stage_root)
+    os.makedirs(os.path.join(stage_root, "kiwix"), exist_ok=True)
+    with open(os.path.join(stage_root, "kiwix", "test_wiki_en_all_2026-12.zim"), "wb") as zf:
+        zf.write(build_test_zim())
+
+    part_img = out_disk + ".part"
+    for p in (part_img, out_disk):
+        if os.path.exists(p):
+            os.remove(p)
+    part_mb = 12
+    subprocess.check_call(["truncate", "-s", f"{part_mb}M", part_img])
+    subprocess.check_call(["mkfs.ext4", "-q", "-F", "-m", "0", "-L", "KIWIXTEST", "-d", stage_root, part_img])
+
+    part_sectors = (part_mb * 1024 * 1024) // SECTOR
+    start_lba = 2048
+    end_lba = start_lba + part_sectors - 1
+    total_lbas = end_lba + 2048
+
+    mbr = bytearray(SECTOR)
+    mbr[446:462] = struct.pack("<BBBBBBBBII", 0, 0, 2, 0, 0xEE, 0xFF, 0xFF, 0xFF, 1, total_lbas - 1)
+    mbr[510:512] = b"\x55\xAA"
+    linux_guid = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4").bytes_le
+    part_guid = uuid.uuid5(uuid.NAMESPACE_DNS, "cranos.sata.kiwix.part").bytes_le
+    disk_guid = uuid.uuid5(uuid.NAMESPACE_DNS, "cranos.sata.kiwix.disk").bytes_le
+    entries = bytearray(128 * 128)
+    entries[0:128] = (
+        linux_guid + part_guid + struct.pack("<QQQ", start_lba, end_lba, 0)
+        + "kiwix".encode("utf-16le").ljust(72, b"\x00")
+    )
+    ecrc = zlib.crc32(entries) & 0xFFFFFFFF
+
+    def gpt_hdr(my_lba: int, alt_lba: int, e_lba: int) -> bytes:
+        h = bytearray(SECTOR)
+        struct.pack_into(
+            "<8sIIIIQQQQ16sQIII", h, 0, b"EFI PART", 0x10000, 92, 0, 0,
+            my_lba, alt_lba, 34, total_lbas - 34, disk_guid, e_lba, 128, 128, ecrc,
+        )
+        struct.pack_into("<I", h, 16, zlib.crc32(h[:92]) & 0xFFFFFFFF)
+        return bytes(h)
+
+    with open(out_disk, "wb") as f:
+        f.truncate(total_lbas * SECTOR)
+        f.seek(0); f.write(mbr)
+        f.seek(512); f.write(gpt_hdr(1, total_lbas - 1, 2))
+        f.seek(1024); f.write(entries)
+        f.seek((total_lbas - 33) * SECTOR); f.write(entries)
+        f.seek((total_lbas - 1) * SECTOR); f.write(gpt_hdr(total_lbas - 1, 1, total_lbas - 33))
+        f.seek(start_lba * SECTOR)
+        with open(part_img, "rb") as src:
+            shutil.copyfileobj(src, f, 4 * 1024 * 1024)
+    os.remove(part_img)
+    shutil.rmtree(stage_root)
+
+
 def main() -> None:
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     efi_bin = os.path.join(root, "dist", "cranos.efi")
@@ -252,11 +410,14 @@ def main() -> None:
     )
     esp_img = os.path.join(work_dir, "test-esp-only.img")
     ext4_disk = os.path.join(work_dir, "test-ext4-disk.img")
+    sata_disk = os.path.join(work_dir, "test-sata-kiwix.img")
     ovmf_vars = os.path.join(work_dir, "OVMF_VARS_ext4.fd")
     stage_root = os.path.join(os.path.dirname(model_path), ".cranos-ext4-stage")
+    sata_stage = os.path.join(work_dir, ".cranos-sata-stage")
 
     subprocess.check_call(["python3", os.path.join(root, "scripts", "make_usb_image.py"), efi_bin, esp_img])
     build_gpt_ext4_disk(model_path, ext4_disk, stage_root)
+    build_sata_kiwix_disk(sata_disk, sata_stage)
 
     ram_mb = int(os.environ.get("CRANOS_QEMU_RAM", str(max(4096, file_mb + 4096))))
     timeout_s = int(os.environ.get("CRANOS_QEMU_TIMEOUT", str(max(25, 25 + file_mb // 200))))
@@ -271,6 +432,8 @@ def main() -> None:
         "-device", "nvme,drive=esp,serial=ESP001",
         "-drive", f"id=ext4d,if=none,format=raw,file={ext4_disk}",
         "-device", "nvme,drive=ext4d,serial=DATA01",
+        "-drive", f"id=satad,if=none,format=raw,file={sata_disk}",
+        "-device", "ide-hd,drive=satad,bus=ide.0,serial=SATA01",
         "-audiodev", "none,id=snd0",
         "-device", "intel-hda",
         "-device", "hda-duplex,audiodev=snd0",
@@ -391,22 +554,23 @@ def main() -> None:
         print(f"[http-verify] /health -> {http_health.strip()}", flush=True)
         print(f"[http-verify] /screen.bmp?scale=2 -> {len(http_bmp)} bytes in {t_bmp_ms}ms", flush=True)
         print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
-        assert '"os":"CranOS v0.15"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health, f"unexpected /health response: {http_health}"
+        assert '"os":"CranOS v0.16"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health and '"sata_disks":1' in http_health and '"zim_archives":1' in http_health, f"unexpected /health response: {http_health}"
         assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys and "Ring-3 W^X" in http_sys, f"unexpected /sys response: {http_sys}"
-        assert "CranOS v0.15 KVM" in http_kvm, "unexpected /kvm HTML response"
+        assert "CranOS v0.16 KVM" in http_kvm, "unexpected /kvm HTML response"
         assert "[MODEL_LOADED]" in http_logs and "[net] Ready Intel e1000" in http_logs, "unexpected /logs response"
         assert http_bmp[:2] == b"BM" and len(http_bmp) == 54 + 960 * 540 * 3 and any(http_bmp[54:4096]), f"unexpected /screen.bmp len={len(http_bmp)}"
         assert '"ok":true' in http_inp, f"unexpected /input response: {http_inp}"
         chat_obj = json.loads(http_chat)
         assert chat_obj["object"] == "chat.completion" and chat_obj["choices"] and chat_obj["usage"]["prompt_tokens"] > 0, f"unexpected /v1/chat/completions response: {http_chat}"
 
-        # CranOS v0.15 Rescue, Forensics, Ring-3 W^X Sandbox, NTFS, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
+        # CranOS v0.16 Rescue, Forensics, Ring-3 W^X Sandbox, NTFS, SATA AHCI, Kiwix ZIM, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
         http_triage = urllib.request.urlopen("http://127.0.0.1:18080/triage", timeout=8).read().decode("utf-8", errors="replace")
-        assert "CranOS v0.15 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
+        assert "CranOS v0.16 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
+        assert "sata0:" in http_triage, f"missing SATA AHCI entry in /triage: {http_triage[:600]}"
         assert "Error Information Log" in http_triage and "PCIe Link Health" in http_triage and "SMBIOS" in http_triage, "missing forensics sections in /triage"
 
         http_bundle = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/bundle.json", timeout=8).read().decode("utf-8"))
-        assert http_bundle["os"] == "CranOS v0.15" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
+        assert http_bundle["os"] == "CranOS v0.16" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
 
         http_boot = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/boot/entries", timeout=4).read().decode("utf-8"))
         assert "boot_current" in http_boot and isinstance(http_boot["entries"], list), f"unexpected /boot/entries: {http_boot}"
@@ -560,6 +724,29 @@ def main() -> None:
         assert st_tl == 200 and json.loads(body_tl)["object"] == "chat.completion", f"tools request failed: {st_tl} {body_tl}"
         print(f"[v0.15-verify] SSE chunks={len(sse_objs)} cached={usage_chunks[-1]['prompt_tokens_details']['cached_tokens']}/{usage_chunks[-1]['prompt_tokens']} idx_docs={idx_obj['docs']} bm25_us={sf_bm['query_us']} substr_us={sf_sub['query_us']}", flush=True)
 
+        # CranOS v0.16: verify bare-metal SATA AHCI driver + OpenZIM reader (uncompressed + XZ/LZMA2 + Zstd + redirect)
+        sata_gpt = urllib.request.urlopen("http://127.0.0.1:18080/disk/raw?disk=2&lba=1&count=1", timeout=4).read()
+        assert sata_gpt[:8] == b"EFI PART", f"SATA AHCI raw GPT read failed: {sata_gpt[:16]!r}"
+        zim_browse = urllib.request.urlopen("http://127.0.0.1:18080/zim/browse", timeout=4).read().decode("utf-8")
+        assert "CranOS v0.16 Offline Kiwix Library" in zim_browse, "unexpected /zim/browse HTML"
+        zim_cat = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/list", timeout=4).read().decode("utf-8"))
+        assert zim_cat["ok"] and zim_cat["count"] == 1 and zim_cat["archives"][0]["title"] == "Test Offline Wiki", f"bad /zim/list: {zim_cat}"
+        zim_srch = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/search?archive=test_wiki&q=Rust", timeout=4).read().decode("utf-8"))
+        assert zim_srch["ok"] and any(h["path"] == "A/Rust_OS" for h in zim_srch["hits"]), f"bad /zim/search: {zim_srch}"
+        zim_zstd = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/read?archive=test_wiki&path=A/CranOS", timeout=4).read().decode("utf-8"))
+        assert zim_zstd["ok"] and "Bare-metal Zstd article" in zim_zstd["content"] and zim_zstd["path"] == "A/Rust_OS", f"Zstd+redirect ZIM read failed: {zim_zstd}"
+        zim_xz = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/read?archive=test_wiki&path=A/Arch_Linux", timeout=4).read().decode("utf-8"))
+        assert zim_xz["ok"] and "XZ LZMA2 decompression works" in zim_xz["content"], f"XZ ZIM read failed: {zim_xz}"
+        zim_raw = urllib.request.urlopen("http://127.0.0.1:18080/zim/read?archive=test_wiki&path=A/Rust_OS&raw=1", timeout=4).read()
+        assert b"<h1>Rust OS</h1>" in zim_raw, f"raw ZIM read failed: {zim_raw!r}"
+        st_zl, body_zl = post_json("/tool", {"name": "zim_list"})
+        assert st_zl == 200 and "test_wiki_en_all_2026-12.zim" in body_zl, f"zim_list tool failed: {body_zl}"
+        st_zs, body_zs = post_json("/tool", {"name": "zim_search", "archive": "test_wiki", "query": "Arch"})
+        assert st_zs == 200 and "A/Arch_Linux" in body_zs, f"zim_search tool failed: {body_zs}"
+        st_zr, body_zr = post_json("/tool", {"name": "zim_read", "archive": "test_wiki", "path": "A/CranOS"})
+        assert st_zr == 200 and "Bare-metal Zstd article" in body_zr, f"zim_read tool failed: {body_zr}"
+        print(f"[v0.16-verify] AHCI SATA vol1 + ZIM verified (zstd={zim_zstd['read_us']}us xz={zim_xz['read_us']}us search={zim_srch['query_us']}us)", flush=True)
+
         # Verify native on-screen Hardware Triage Dashboard toggle via F9
         st_f9, _ = post_json("/input", {"type": "key", "code": "F9"})
         assert st_f9 == 200
@@ -590,6 +777,9 @@ def main() -> None:
         print(f"[v0.11-verify] ALL endpoints verified (Ring-3 W^X+NX+timeout sandbox, triage, F9 UI, bundle, boot_entries, tool, script, pcap={len(pcap)}B, fs, ntfs res+nonres, disk/raw, esp write+BAK, bench=2MiB, cranos_ctl, models reload)", flush=True)
 
         assert "[nvme] PCI scan:" in full, "kernel bare-metal NVMe driver did not initialize"
+        assert "[ahci] Ready:" in full and "1 SATA drive(s)" in full, "kernel bare-metal SATA AHCI driver did not attach disk"
+        assert "[ext4] Mounted vol1 (sata0p1" in full, "ext4 did not mount SATA AHCI partition vol1"
+        assert "[zim] Discovered 1 Kiwix archive(s)" in full, "ZIM discovery did not find archive on SATA vol1"
         assert "[ring0] Fault-trapping JIT trampoline verified" in full, "Ring-0 fault trampoline self-test failed"
         assert "[sandbox] Ring-3 W^X hardware isolation verified" in full, "Ring-3 W^X+NX+timeout hardware sandbox self-test failed"
         assert "[hda] Ready" in full and "dma_ok=true" in full, "bare-metal Intel HDA PCIe audio driver or DMA verification failed"
@@ -609,7 +799,7 @@ def main() -> None:
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             proc.kill()
-        for p in (esp_img, ext4_disk, ovmf_vars):
+        for p in (esp_img, ext4_disk, sata_disk, ovmf_vars):
             if os.path.exists(p):
                 os.remove(p)
 

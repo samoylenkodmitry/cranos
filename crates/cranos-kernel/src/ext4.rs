@@ -10,8 +10,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::block;
 use crate::kprintln;
-use crate::nvme;
 
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
@@ -106,11 +106,11 @@ fn le64(b: &[u8], off: usize) -> u64 {
 
 impl Ext4Volume {
     fn read_bytes(&self, rel_off: u64, dst: &mut [u8]) -> Result<(), &'static str> {
-        nvme::read_bytes(self.disk_idx, self.part_byte_start + rel_off, dst)
+        block::read_bytes(self.disk_idx, self.part_byte_start + rel_off, dst)
     }
 
     fn read_bytes_phys(&self, rel_off: u64, dst_phys: u64, len: usize) -> Result<(), &'static str> {
-        nvme::read_bytes_phys(self.disk_idx, self.part_byte_start + rel_off, dst_phys, len)
+        block::read_bytes_phys(self.disk_idx, self.part_byte_start + rel_off, dst_phys, len)
     }
 
     fn read_inode(&self, ino: u32) -> Result<Inode, &'static str> {
@@ -466,7 +466,7 @@ impl Ext4Volume {
 
 fn probe_ext4_super(disk_idx: usize, part_byte_start: u64) -> Option<(Ext4Super, String)> {
     let mut sb = [0u8; 1024];
-    nvme::read_bytes(disk_idx, part_byte_start + 1024, &mut sb).ok()?;
+    block::read_bytes(disk_idx, part_byte_start + 1024, &mut sb).ok()?;
     if le16(&sb, 0x38) != EXT4_SUPER_MAGIC {
         return None;
     }
@@ -544,27 +544,28 @@ fn peek_gguf_metadata(vol: &Ext4Volume, inode: &Inode) -> (String, String) {
 
 static mut EXT4_VOLUMES: Vec<Ext4Volume> = Vec::new();
 
-/// Scans all NVMe disks for GPT partitions (and raw ext4 filesystems) and mounts every ext4 volume read-only.
+/// Scans all NVMe and SATA AHCI disks for GPT partitions (and raw ext4 filesystems)
+/// and mounts every ext4 volume read-only.
 pub fn init() -> usize {
     let mut vols = Vec::new();
-    let disk_n = nvme::disk_count();
+    let disk_n = block::disk_count();
 
     for disk_idx in 0..disk_n {
-        let Some(info) = nvme::disk_info(disk_idx) else {
+        let Some(info) = block::disk_info(disk_idx) else {
             continue;
         };
         let ss = info.sector_size as u64;
         let mut gpt_hdr = vec![0u8; info.sector_size.max(512)];
         let mut found_gpt = false;
 
-        if nvme::read_bytes(disk_idx, ss, &mut gpt_hdr).is_ok() && &gpt_hdr[0..8] == b"EFI PART" {
+        if block::read_bytes(disk_idx, ss, &mut gpt_hdr).is_ok() && &gpt_hdr[0..8] == b"EFI PART" {
             found_gpt = true;
             let entries_lba = le64(&gpt_hdr, 72);
             let num_entries = (le32(&gpt_hdr, 80) as usize).min(128);
             let entry_size = (le32(&gpt_hdr, 84) as usize).max(128).min(512);
             let table_bytes = num_entries * entry_size;
             let mut table = vec![0u8; table_bytes];
-            if nvme::read_bytes(disk_idx, entries_lba * ss, &mut table).is_ok() {
+            if block::read_bytes(disk_idx, entries_lba * ss, &mut table).is_ok() {
                 for p in 0..num_entries {
                     let off = p * entry_size;
                     if off + 56 > table.len() {
@@ -584,9 +585,9 @@ pub fn init() -> usize {
                     if let Some((sb, label)) = probe_ext4_super(disk_idx, byte_start) {
                         let vol_idx = vols.len();
                         kprintln!(
-                            "[ext4] Mounted vol{} (nvme{}p{}, {} GiB, bs={}, label='{}')",
+                            "[ext4] Mounted vol{} ({}p{}, {} GiB, bs={}, label='{}')",
                             vol_idx,
-                            disk_idx,
+                            info.name,
                             p + 1,
                             byte_len / (1024 * 1024 * 1024),
                             sb.block_size,
@@ -611,9 +612,9 @@ pub fn init() -> usize {
             if let Some((sb, label)) = probe_ext4_super(disk_idx, 0) {
                 let vol_idx = vols.len();
                 kprintln!(
-                    "[ext4] Mounted raw vol{} (nvme{}, {} GiB, label='{}')",
+                    "[ext4] Mounted raw vol{} ({}, {} GiB, label='{}')",
                     vol_idx,
-                    disk_idx,
+                    info.name,
                     total_bytes / (1024 * 1024 * 1024),
                     label
                 );
@@ -1018,5 +1019,164 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
             hits, files_scanned
         ));
         Ok(out)
+    }
+}
+
+/// Cached random-access reader for large ext4 files (such as >100 GiB `.zim` archives).
+/// Holds the resolved `Inode` plus a 32-slot LRU cache of extent-tree internal blocks
+/// so O(log N) random seeks avoid repeating path/inode/extent-node disk reads.
+pub struct OpenFile {
+    vol_idx: usize,
+    inode: Inode,
+    ext_cache: Vec<(u64, Vec<u8>)>,
+    last_ext: Option<(u64, u64, u64, bool)>, // (log_start_byte, log_end_byte, phys_byte_start, unwritten)
+}
+
+impl OpenFile {
+    pub fn open(path: &str) -> Result<Self, &'static str> {
+        let (vol, rel) = resolve_vol_and_path(path)?;
+        let ino = vol.resolve_path(&rel)?;
+        let inode = vol.read_inode(ino)?;
+        if !inode.is_regular() {
+            return Err("not a regular file");
+        }
+        Ok(Self {
+            vol_idx: vol.vol_idx,
+            inode,
+            ext_cache: Vec::with_capacity(32),
+            last_ext: None,
+        })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.inode.size
+    }
+
+    fn load_ext_block<'a>(
+        vol: &Ext4Volume,
+        cache: &'a mut Vec<(u64, Vec<u8>)>,
+        blk: u64,
+    ) -> Result<&'a [u8], &'static str> {
+        if let Some(pos) = cache.iter().position(|(b, _)| *b == blk) {
+            if pos + 1 < cache.len() {
+                let entry = cache.remove(pos);
+                cache.push(entry);
+            }
+            return Ok(cache[cache.len() - 1].1.as_slice());
+        }
+        let bs = vol.sb.block_size as usize;
+        let mut buf = vec![0u8; bs];
+        vol.read_bytes(blk * vol.sb.block_size, &mut buf)?;
+        if cache.len() >= 32 {
+            cache.remove(0);
+        }
+        cache.push((blk, buf));
+        Ok(cache[cache.len() - 1].1.as_slice())
+    }
+
+    /// Maps logical file byte offset `pos` to `(ext_start, ext_end, phys_start, is_unwritten)`.
+    /// Returns `None` for sparse holes up to the next allocated extent (or EOF).
+    fn lookup_extent(&mut self, vol: &Ext4Volume, pos: u64) -> Result<(u64, u64, u64, bool), &'static str> {
+        if let Some(e) = self.last_ext
+            && pos >= e.0
+            && pos < e.1
+        {
+            return Ok(e);
+        }
+        let bs = vol.sb.block_size;
+        let lblk = pos / bs;
+        let mut cur_blk: Option<u64> = None;
+        for _depth in 0..8 {
+            let node: &[u8] = match cur_blk {
+                None => &self.inode.block_data,
+                Some(b) => Self::load_ext_block(vol, &mut self.ext_cache, b)?,
+            };
+            if node.len() < 12 || le16(node, 0) != EXT4_EXT_MAGIC {
+                return Err("bad ext4 extent header");
+            }
+            let entries = (le16(node, 2) as usize).min((node.len() - 12) / 12);
+            let depth = le16(node, 6);
+            if entries == 0 {
+                return Ok((pos, self.inode.size, 0, true));
+            }
+            // Binary search for greatest entry with ee_block / ei_block <= lblk.
+            let mut lo = 0usize;
+            let mut hi = entries;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let mb = le32(node, 12 + mid * 12) as u64;
+                if mb <= lblk {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if depth == 0 {
+                if lo == 0 {
+                    let first_b = le32(node, 12) as u64;
+                    return Ok((lblk * bs, (first_b * bs).min(self.inode.size), 0, true));
+                }
+                let idx = lo - 1;
+                let off = 12 + idx * 12;
+                let ee_block = le32(node, off) as u64;
+                let raw_len = le16(node, off + 4);
+                let unwritten = raw_len > 32768;
+                let ee_len = if unwritten { raw_len - 32768 } else { raw_len } as u64;
+                let ext_start = ee_block * bs;
+                let ext_end = ext_start.saturating_add(ee_len * bs);
+                if pos < ext_end {
+                    let phys_blk = (le32(node, off + 8) as u64) | ((le16(node, off + 6) as u64) << 32);
+                    let res = (ext_start, ext_end, phys_blk * bs, unwritten);
+                    self.last_ext = Some(res);
+                    return Ok(res);
+                }
+                let hole_end = if idx + 1 < entries {
+                    (le32(node, 12 + (idx + 1) * 12) as u64) * bs
+                } else {
+                    (lblk + 1) * bs
+                };
+                return Ok((ext_end, hole_end.max(pos + 1), 0, true));
+            }
+            if lo == 0 {
+                let first_b = le32(node, 12) as u64;
+                return Ok((lblk * bs, (first_b * bs).min(self.inode.size), 0, true));
+            }
+            let off = 12 + (lo - 1) * 12;
+            let leaf = (le32(node, off + 4) as u64) | ((le16(node, off + 8) as u64) << 32);
+            cur_blk = Some(leaf);
+        }
+        Err("ext4 extent tree too deep")
+    }
+
+    pub fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
+        if offset >= self.inode.size || dst.is_empty() {
+            return Ok(0);
+        }
+        let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+        let vol = vols.get(self.vol_idx).ok_or("invalid ext4 volume")?;
+        let want = (dst.len() as u64).min(self.inode.size - offset) as usize;
+        if (self.inode.flags & EXT4_EXTENTS_FL) == 0 {
+            let mut noop = |_, _| {};
+            return vol.read_inode_range_phys(
+                &self.inode,
+                offset,
+                want,
+                dst.as_mut_ptr() as u64,
+                &mut noop,
+            );
+        }
+        let mut done = 0usize;
+        while done < want {
+            let cur = offset + done as u64;
+            let (es, ee, phys, unwritten) = self.lookup_extent(vol, cur)?;
+            let take = ((ee - cur) as usize).min(want - done).max(1);
+            if unwritten {
+                dst[done..done + take].fill(0);
+            } else {
+                vol.read_bytes(phys + (cur - es), &mut dst[done..done + take])?;
+            }
+            done += take;
+        }
+        Ok(done)
     }
 }

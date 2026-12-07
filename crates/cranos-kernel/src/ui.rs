@@ -424,7 +424,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 let status_label = status_label.clone();
                                 let model_name = sys.model_name.clone();
                                 move || {
-                                    Text("CranOS v0.15", Modifier::empty(), txt(text_primary, 20.0));
+                                    Text("CranOS v0.16", Modifier::empty(), txt(text_primary, 20.0));
                                     Pill(status_label.clone(), status_bg, status_fg);
                                     if airgap_mode {
                                         Pill(

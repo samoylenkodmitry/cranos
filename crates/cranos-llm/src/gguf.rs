@@ -116,6 +116,8 @@ pub enum GgufValue<'a> {
     StrArray(Vec<&'a str>),
     I32Array(Vec<i32>),
     U32Array(Vec<u32>),
+    I64Array(Vec<i64>),
+    U64Array(Vec<u64>),
     F32Array(Vec<f32>),
     BoolArray(Vec<bool>),
     SkippedArray,
@@ -279,6 +281,20 @@ impl<'a> Cursor<'a> {
                         }
                         Ok(GgufValue::BoolArray(v))
                     }
+                    10 if keep => {
+                        let mut v = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            v.push(self.u64()?);
+                        }
+                        Ok(GgufValue::U64Array(v))
+                    }
+                    11 if keep => {
+                        let mut v = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            v.push(self.u64()? as i64);
+                        }
+                        Ok(GgufValue::I64Array(v))
+                    }
                     _ => {
                         self.skip_array_elements(elem_ty, count)?;
                         Ok(GgufValue::SkippedArray)
@@ -423,6 +439,16 @@ impl<'a> GgufFile<'a> {
             GgufValue::U32Array(v) => Some(v.clone()),
             GgufValue::I32Array(v) => Some(v.iter().map(|&x| x as u32).collect()),
             other => other.as_u64().map(|x| alloc::vec![x as u32; len]),
+        }
+    }
+
+    pub fn get_u64_array(&self, key: &str) -> Option<Vec<u64>> {
+        match self.kv.get(key)? {
+            GgufValue::U64Array(v) => Some(v.clone()),
+            GgufValue::I64Array(v) => Some(v.iter().map(|&x| x as u64).collect()),
+            GgufValue::U32Array(v) => Some(v.iter().map(|&x| x as u64).collect()),
+            GgufValue::I32Array(v) => Some(v.iter().map(|&x| x as u64).collect()),
+            _ => None,
         }
     }
 

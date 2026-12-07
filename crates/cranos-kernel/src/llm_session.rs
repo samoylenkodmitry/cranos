@@ -246,45 +246,75 @@ impl LlmSession {
             false
         };
 
-        // Run a fast 1-token BOS logit parity sanity check right after GPU upload (restores pos=0).
+        // In hybrid GPU+CPU MoE offload (qwen4exp), CPU runs at ~45% duty cycle on cold routed
+        // experts; engaging both Zen 2 CCDs (16 cores) unlocks both Infinity Fabric read links.
+        let decode_workers = if gpu_active && model.qwen4exp().is_some() {
+            all_phys
+        } else {
+            decode_workers
+        };
+
+        // Run a fast BOS (+ 2nd token on recurrent qwen4exp) logit parity check right after GPU upload.
         if gpu_active {
-            let bos = model.tokenizer.bos_id.unwrap_or(1);
+            let bos = model
+                .tokenizer
+                .bos_id
+                .or(model.tokenizer.im_start_id)
+                .unwrap_or(1);
+            let test_toks: &[u32] = if model.qwen4exp().is_some() {
+                &[bos, 8678] // <|im_start|>, "system" — exercises DeltaNet state, PLE bigram, QSA KV!
+            } else {
+                &[bos]
+            };
+            let cpu_runner = SmpRunner::new(decode_workers);
             let mut gpu_logits = alloc::vec![0f32; model.config.vocab_size];
-            let tg = cpu::now_nanos();
-            match crate::nvgpu_llm::forward_token(bos, 0, true, Some(&mut gpu_logits)) {
-                Ok(Some(g_top)) => {
-                    let g_ms = (cpu::now_nanos() - tg) / 1_000_000;
-                    let tc = cpu::now_nanos();
-                    let cpu_runner = SmpRunner::new(decode_workers);
-                    if model.forward_token(bos, &mut state, &cpu_runner, true).is_ok() {
-                        let c_ms = (cpu::now_nanos() - tc) / 1_000_000;
-                        let mut max_diff = 0.0f32;
-                        let mut c_top = 0usize;
-                        let mut c_best = f32::NEG_INFINITY;
-                        for (i, (&cl, &gl)) in state.logits.iter().zip(gpu_logits.iter()).enumerate() {
-                            let d = (cl - gl).abs();
-                            if d > max_diff {
-                                max_diff = d;
+            for (ti, &tok) in test_toks.iter().enumerate() {
+                let tg = cpu::now_nanos();
+                match crate::nvgpu_llm::forward_token(
+                    &model,
+                    tok,
+                    ti,
+                    true,
+                    Some(&mut gpu_logits),
+                    &cpu_runner,
+                ) {
+                    Ok(Some(g_top)) => {
+                        let g_ms = (cpu::now_nanos() - tg) / 1_000_000;
+                        let tc = cpu::now_nanos();
+                        if model.forward_token(tok, &mut state, &cpu_runner, true).is_ok() {
+                            let c_ms = (cpu::now_nanos() - tc) / 1_000_000;
+                            let mut max_diff = 0.0f32;
+                            let mut c_top = 0usize;
+                            let mut c_best = f32::NEG_INFINITY;
+                            for (i, (&cl, &gl)) in
+                                state.logits.iter().zip(gpu_logits.iter()).enumerate()
+                            {
+                                let d = (cl - gl).abs();
+                                if d > max_diff {
+                                    max_diff = d;
+                                }
+                                if cl > c_best {
+                                    c_best = cl;
+                                    c_top = i;
+                                }
                             }
-                            if cl > c_best {
-                                c_best = cl;
-                                c_top = i;
-                            }
+                            kprintln!(
+                                "[nvgpu-llm] parity pos={} tok={}: max_logit_diff={:.4} top1 cpu={} gpu={} (cpu={}ms gpu={}ms)",
+                                ti, tok, max_diff, c_top, g_top, c_ms, g_ms
+                            );
                         }
-                        kprintln!(
-                            "[nvgpu-llm] BOS parity: max_logit_diff={:.4} top1 cpu={} gpu={} (cpu={}ms gpu={}ms)",
-                            max_diff, c_top, g_top, c_ms, g_ms
-                        );
                     }
-                    state.kv.pos = 0;
-                }
-                Ok(None) => {
-                    kprintln!("[nvgpu-llm] BOS parity skipped (no token returned)");
-                }
-                Err(e) => {
-                    kprintln!("[nvgpu-llm] BOS parity failed: {}", e);
+                    Ok(None) => {
+                        kprintln!("[nvgpu-llm] parity skipped pos={}", ti);
+                    }
+                    Err(e) => {
+                        kprintln!("[nvgpu-llm] parity failed pos={}: {}", ti, e);
+                        break;
+                    }
                 }
             }
+            state.reset();
+            crate::nvgpu_llm::reset_state();
         }
 
         kprintln!(
@@ -428,6 +458,9 @@ impl LlmSession {
     pub fn clear_context(&mut self) {
         self.phase = SessionPhase::Idle;
         self.state.reset();
+        if self.gpu_active {
+            crate::nvgpu_llm::reset_state();
+        }
         self.kv_tokens.clear();
         if let Some(rc) = &mut self.routecrack {
             rc.clear();
@@ -503,6 +536,9 @@ impl LlmSession {
 
         if !reused_kv {
             self.state.reset();
+            if self.gpu_active {
+                crate::nvgpu_llm::reset_state();
+            }
             self.kv_tokens.clear();
             if let Some(rc) = &mut self.routecrack {
                 rc.clear();
@@ -547,6 +583,8 @@ impl LlmSession {
             && (enable_thinking || use_tools)
         {
             InklingStreamMode::Header
+        } else if self.model.tokenizer.is_qwen4 && enable_thinking {
+            InklingStreamMode::Thinking
         } else {
             InklingStreamMode::Text
         };
@@ -662,6 +700,15 @@ impl LlmSession {
                     return false;
                 }
             }
+        }
+
+        if tz.is_qwen4 && self.stream_mode == InklingStreamMode::Thinking && tz.think_end_id == Some(tok) {
+            self.decoder.clear();
+            if self.active_thinking {
+                piece.push_str("\n\n");
+            }
+            self.stream_mode = InklingStreamMode::Text;
+            return false;
         }
 
         let bytes = tz.decode_token_bytes(tok);
@@ -1040,7 +1087,7 @@ impl LlmSession {
     fn forward_one_token(&mut self, tok: u32, compute_logits: bool) -> Result<(), &'static str> {
         self.gpu_greedy_tok = None;
         if self.gpu_active && crate::nvgpu_llm::is_active() {
-            let pos = self.state.kv.pos;
+            let pos = self.state.pos();
             let greedy_only = compute_logits
                 && (self.sampler.temperature <= 0.0
                     || matches!(
@@ -1054,12 +1101,19 @@ impl LlmSession {
             } else {
                 None
             };
-            match crate::nvgpu_llm::forward_token(tok, pos, compute_logits, logits_dst) {
+            match crate::nvgpu_llm::forward_token(
+                &self.model,
+                tok,
+                pos,
+                compute_logits,
+                logits_dst,
+                &self.decode_runner,
+            ) {
                 Ok(greedy) => {
                     if greedy_only {
                         self.gpu_greedy_tok = greedy;
                     }
-                    self.state.kv.pos = pos + 1;
+                    self.state.set_pos(pos + 1);
                     Ok(())
                 }
                 Err(e) => {

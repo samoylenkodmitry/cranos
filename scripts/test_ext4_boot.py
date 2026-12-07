@@ -391,21 +391,21 @@ def main() -> None:
         print(f"[http-verify] /health -> {http_health.strip()}", flush=True)
         print(f"[http-verify] /screen.bmp?scale=2 -> {len(http_bmp)} bytes in {t_bmp_ms}ms", flush=True)
         print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
-        assert '"os":"CranOS v0.12"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health, f"unexpected /health response: {http_health}"
+        assert '"os":"CranOS v0.13"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health, f"unexpected /health response: {http_health}"
         assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys and "Ring-3 W^X" in http_sys, f"unexpected /sys response: {http_sys}"
-        assert "CranOS v0.12 KVM" in http_kvm, "unexpected /kvm HTML response"
+        assert "CranOS v0.13 KVM" in http_kvm, "unexpected /kvm HTML response"
         assert "[MODEL_LOADED]" in http_logs and "[net] Ready Intel e1000" in http_logs, "unexpected /logs response"
         assert http_bmp[:2] == b"BM" and len(http_bmp) == 54 + 960 * 540 * 3 and any(http_bmp[54:4096]), f"unexpected /screen.bmp len={len(http_bmp)}"
         assert '"ok":true' in http_inp, f"unexpected /input response: {http_inp}"
         assert '"object":"chat.completion"' in http_chat and '"choices"' in http_chat, f"unexpected /v1/chat/completions response: {http_chat}"
 
-        # CranOS v0.12 Rescue, Forensics, Ring-3 W^X Sandbox, NTFS, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
+        # CranOS v0.13 Rescue, Forensics, Ring-3 W^X Sandbox, NTFS, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
         http_triage = urllib.request.urlopen("http://127.0.0.1:18080/triage", timeout=8).read().decode("utf-8", errors="replace")
-        assert "CranOS v0.12 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
+        assert "CranOS v0.13 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
         assert "Error Information Log" in http_triage and "PCIe Link Health" in http_triage and "SMBIOS" in http_triage, "missing forensics sections in /triage"
 
         http_bundle = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/bundle.json", timeout=8).read().decode("utf-8"))
-        assert http_bundle["os"] == "CranOS v0.12" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
+        assert http_bundle["os"] == "CranOS v0.13" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
 
         http_boot = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/boot/entries", timeout=4).read().decode("utf-8"))
         assert "boot_current" in http_boot and isinstance(http_boot["entries"], list), f"unexpected /boot/entries: {http_boot}"

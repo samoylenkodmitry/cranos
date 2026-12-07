@@ -16,6 +16,7 @@ pub struct Tokenizer {
     gpt4o_digits: bool,
     pub add_bos: bool,
     pub is_minicpm5: bool,
+    pub is_qwen4: bool,
     pub bos_id: Option<u32>,
     pub eos_id: u32,
     pub im_start_id: Option<u32>,
@@ -125,7 +126,8 @@ impl Tokenizer {
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         let pre = gguf.get_str("tokenizer.ggml.pre").unwrap_or("");
-        let ignore_merges = pre == "inkling2";
+        let is_qwen4 = pre == "qwen4";
+        let ignore_merges = matches!(pre, "inkling2" | "qwen4" | "minicpm5");
         let is_minicpm5 = pre == "minicpm5";
         let gpt4o_digits = matches!(
             pre,
@@ -188,6 +190,7 @@ impl Tokenizer {
             gpt4o_digits,
             add_bos,
             is_minicpm5,
+            is_qwen4,
             bos_id,
             eos_id,
             im_start_id,
@@ -224,7 +227,8 @@ impl Tokenizer {
     }
 
     pub fn supports_xml_tools(&self) -> bool {
-        self.im_start_id.is_some()
+        !self.is_qwen4
+            && self.im_start_id.is_some()
             && self.im_end_id.is_some()
             && self.xml_func_open_id.is_some()
             && self.xml_func_close_id.is_some()
@@ -303,9 +307,118 @@ impl Tokenizer {
         out.extend_from_slice(&ids);
     }
 
+    fn pretokenize_qwen35(&self, text: &str, out: &mut Vec<u32>) {
+        // Matches llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35:
+        // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let is_letter = |c: char| c.is_alphabetic();
+        let is_digit = |c: char| c.is_numeric();
+        let is_nl = |c: char| c == '\r' || c == '\n';
+        let next_ch = |pos: usize| -> (char, usize) {
+            let ch = text[pos..].chars().next().unwrap();
+            (ch, pos + ch.len_utf8())
+        };
+        let mut i = 0usize;
+        while i < len {
+            let start = i;
+            if bytes[i] == b'\'' && i + 1 < len {
+                let c1 = bytes[i + 1].to_ascii_lowercase();
+                if matches!(c1, b's' | b't' | b'm' | b'd') {
+                    i += 2;
+                    self.bpe_encode_chunk(&text[start..i], out);
+                    continue;
+                }
+                if i + 2 < len {
+                    let c2 = bytes[i + 2].to_ascii_lowercase();
+                    if (c1 == b'r' && c2 == b'e')
+                        || (c1 == b'v' && c2 == b'e')
+                        || (c1 == b'l' && c2 == b'l')
+                    {
+                        i += 3;
+                        self.bpe_encode_chunk(&text[start..i], out);
+                        continue;
+                    }
+                }
+            }
+            let (ch, n1) = next_ch(i);
+            if is_letter(ch) {
+                i = n1;
+                while i < len {
+                    let (c, ni) = next_ch(i);
+                    if is_letter(c) {
+                        i = ni;
+                    } else {
+                        break;
+                    }
+                }
+            } else if !is_nl(ch) && !is_digit(ch) && n1 < len && is_letter(next_ch(n1).0) {
+                i = n1;
+                while i < len {
+                    let (c, ni) = next_ch(i);
+                    if is_letter(c) {
+                        i = ni;
+                    } else {
+                        break;
+                    }
+                }
+            } else if is_digit(ch) {
+                i = n1;
+            } else if (!ch.is_whitespace() && !is_letter(ch) && !is_digit(ch))
+                || (ch == ' ' && n1 < len && {
+                    let c2 = next_ch(n1).0;
+                    !c2.is_whitespace() && !is_letter(c2) && !is_digit(c2)
+                })
+            {
+                i = if ch == ' ' { next_ch(n1).1 } else { n1 };
+                while i < len {
+                    let (c, ni) = next_ch(i);
+                    if !c.is_whitespace() && !is_letter(c) && !is_digit(c) {
+                        i = ni;
+                    } else {
+                        break;
+                    }
+                }
+                while i < len && is_nl(next_ch(i).0) {
+                    i = next_ch(i).1;
+                }
+            } else {
+                let mut j = n1;
+                let mut last_nl_end = if is_nl(ch) { n1 } else { 0 };
+                while j < len {
+                    let (c, nj) = next_ch(j);
+                    if !c.is_whitespace() {
+                        break;
+                    }
+                    if is_nl(c) {
+                        last_nl_end = nj;
+                    }
+                    j = nj;
+                }
+                if last_nl_end > start {
+                    i = last_nl_end;
+                } else if j < len && j > n1 {
+                    let prev = text[start..j]
+                        .char_indices()
+                        .last()
+                        .map(|(o, _)| start + o)
+                        .unwrap_or(n1);
+                    i = prev.max(n1);
+                } else {
+                    i = j;
+                }
+            }
+            self.bpe_encode_chunk(&text[start..i], out);
+        }
+    }
+
     /// Splits a plain text segment into GPT-2/Qwen-style pre-tokens (words with
     /// optional leading space, digits, punctuation, newlines) before BPE merges.
     fn pretokenize_and_encode(&self, text: &str, out: &mut Vec<u32>) {
+        if self.is_qwen4 {
+            self.pretokenize_qwen35(text, out);
+            return;
+        }
         let bytes = text.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -446,6 +559,29 @@ impl Tokenizer {
             if !enable_thinking && !has_tools {
                 prompt.push_str("<|message_model|><|content_text|>");
             }
+        } else if self.is_qwen4 && self.im_start_id.is_some() {
+            prompt.push_str("<|im_start|>system\nReasoning effort is set to ");
+            prompt.push_str(if enable_thinking { "high" } else { "off" });
+            prompt.push_str(".<|im_end|>\n");
+            if !system_prompt.is_empty() {
+                prompt.push_str("<|im_start|>system\n");
+                prompt.push_str(system_prompt);
+                prompt.push_str("<|im_end|>\n");
+            }
+            for &(is_user, text) in turns {
+                if is_user {
+                    prompt.push_str("<|im_start|>user\n");
+                    prompt.push_str(text);
+                } else {
+                    prompt.push_str("<|im_start|>assistant\n<think></think>");
+                    prompt.push_str(text.trim());
+                }
+                prompt.push_str("<|im_end|>\n");
+            }
+            prompt.push_str("<|im_start|>assistant\n<think>");
+            if !enable_thinking {
+                prompt.push_str("</think>");
+            }
         } else if self.im_start_id.is_some() {
             prompt.push_str("<|im_start|>system\n");
             prompt.push_str(system_prompt);
@@ -559,6 +695,16 @@ impl Tokenizer {
             s.push_str("<|end_message|>");
             if !enable_thinking && !has_tools {
                 s.push_str("<|message_model|><|content_text|>");
+            }
+        } else if self.is_qwen4 && self.im_start_id.is_some() {
+            if last_kv_token != self.im_end_id {
+                s.push_str("<|im_end|>");
+            }
+            s.push_str("\n<|im_start|>user\n");
+            s.push_str(user_text);
+            s.push_str("<|im_end|>\n<|im_start|>assistant\n<think>");
+            if !enable_thinking {
+                s.push_str("</think>");
             }
         } else if self.im_start_id.is_some() {
             if last_kv_token != self.im_end_id {

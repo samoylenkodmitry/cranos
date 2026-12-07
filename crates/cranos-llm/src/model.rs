@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 
 use crate::gguf::{GgmlType, GgufFile};
 use crate::inkling2::{Inkling2Model, Inkling2State, LogitsMode, LoopCdMode};
+use crate::qwen4exp::{Qwen4ExpModel, Qwen4ExpState};
 use crate::math::{f32_exp, f32_sqrt, f64_pow, f64_sin_cos, silu};
 use crate::quant::{
     QuantInput, SimdCaps, axpy_f16_vec, dequantize_row, dot_f16_vec, f32_to_f16_slice,
@@ -95,6 +96,7 @@ struct DenseWeights<'a> {
 enum ModelBackend<'a> {
     Dense(DenseWeights<'a>),
     Inkling2(Inkling2Model<'a>),
+    Qwen4Exp(Qwen4ExpModel<'a>),
 }
 
 pub struct Model<'a> {
@@ -178,6 +180,13 @@ impl<'a> Model<'a> {
             rope_sin: &d.rope_sin,
             layers,
         })
+    }
+
+    pub fn qwen4exp(&self) -> Option<&Qwen4ExpModel<'a>> {
+        match &self.backend {
+            ModelBackend::Qwen4Exp(m) => Some(m),
+            _ => None,
+        }
     }
 }
 
@@ -280,6 +289,7 @@ pub struct InferenceState {
     quant_in: QuantInput,
     dense_batch: Option<DenseBatchScratch>,
     inkling2: Option<Inkling2State>,
+    qwen4exp: Option<Qwen4ExpState>,
     vocab_size: usize,
 }
 
@@ -304,6 +314,7 @@ impl InferenceState {
             quant_in: QuantInput::with_max_dim(max_dim),
             dense_batch: None,
             inkling2: None,
+            qwen4exp: None,
             vocab_size: cfg.vocab_size,
         }
     }
@@ -327,7 +338,27 @@ impl InferenceState {
                 quant_in: QuantInput::with_max_dim(0),
                 dense_batch: None,
                 inkling2: Some(Inkling2State::new(&ink.config)),
+                qwen4exp: None,
                 vocab_size: ink.config.vocab_size_unpadded,
+            },
+            ModelBackend::Qwen4Exp(q4) => Self {
+                kv: KvCache::empty(q4.config.max_seq_len),
+                x: Vec::new(),
+                xb: Vec::new(),
+                q: Vec::new(),
+                k: Vec::new(),
+                v: Vec::new(),
+                attn_out: Vec::new(),
+                proj_out: Vec::new(),
+                gate: Vec::new(),
+                up: Vec::new(),
+                logits: vec![0.0; q4.config.vocab_size],
+                scores: Vec::new(),
+                quant_in: QuantInput::with_max_dim(0),
+                dense_batch: None,
+                inkling2: None,
+                qwen4exp: Some(Qwen4ExpState::new(&q4.config)),
+                vocab_size: q4.config.vocab_size,
             },
         }
     }
@@ -337,13 +368,28 @@ impl InferenceState {
         if let Some(ink) = &mut self.inkling2 {
             ink.reset();
         }
+        if let Some(q4) = &mut self.qwen4exp {
+            q4.reset();
+        }
     }
 
     pub fn pos(&self) -> usize {
         if let Some(ink) = &self.inkling2 {
             ink.pos
+        } else if let Some(q4) = &self.qwen4exp {
+            q4.pos
         } else {
             self.kv.pos
+        }
+    }
+
+    pub fn set_pos(&mut self, pos: usize) {
+        self.kv.pos = pos;
+        if let Some(ink) = &mut self.inkling2 {
+            ink.pos = pos;
+        }
+        if let Some(q4) = &mut self.qwen4exp {
+            q4.pos = pos;
         }
     }
 
@@ -445,6 +491,39 @@ impl<'a> Model<'a> {
                 tokenizer,
                 caps,
                 backend: ModelBackend::Inkling2(ink),
+            });
+        }
+
+        if arch == "qwen4exp" {
+            let q4 = Qwen4ExpModel::load(&gguf, arch.clone(), name.clone(), max_seq_len)?;
+            let c = &q4.config;
+            let config = ModelConfig {
+                arch,
+                name,
+                n_layers: c.n_layers,
+                n_logical_layers: c.n_layers,
+                embed_dim: c.embed_dim,
+                ffn_dim: c.ff_exp,
+                n_heads: c.n_heads,
+                n_kv_heads: c.n_kv_heads,
+                head_dim: c.head_dim,
+                vocab_size: c.vocab_size,
+                max_seq_len: c.max_seq_len,
+                rms_norm_eps: c.rms_norm_eps,
+                rope_freq_base: c.rope_freq_base,
+                rope_neox: true,
+                is_moe: true,
+                is_looped: false,
+                n_experts: c.n_experts,
+                n_experts_used: c.n_experts_used,
+                total_weight_bytes: c.total_weight_bytes,
+            };
+            let caps = q4.caps;
+            return Ok(Self {
+                config,
+                tokenizer,
+                caps,
+                backend: ModelBackend::Qwen4Exp(q4),
             });
         }
 
@@ -598,6 +677,7 @@ impl<'a> Model<'a> {
     pub fn bytes_per_token(&self) -> u64 {
         match &self.backend {
             ModelBackend::Inkling2(ink) => ink.bytes_per_token(),
+            ModelBackend::Qwen4Exp(q4) => q4.bytes_per_token(),
             ModelBackend::Dense(d) => {
                 let mut bytes = d.output.data.len() as u64;
                 for l in &d.layers {
@@ -1298,6 +1378,19 @@ impl<'a> Model<'a> {
                 }
                 Ok(())
             }
+            ModelBackend::Qwen4Exp(q4) => {
+                let q4_state = state.qwen4exp.as_mut().ok_or("missing qwen4exp state")?;
+                for (i, &tok) in tokens.iter().enumerate() {
+                    let want = match logits_mode {
+                        LogitsMode::None => false,
+                        LogitsMode::Last => i + 1 == tokens.len(),
+                        LogitsMode::All => true,
+                    };
+                    q4.forward_token(tok, q4_state, runner, want, &mut state.logits)?;
+                }
+                state.kv.pos = q4_state.pos;
+                Ok(())
+            }
             ModelBackend::Dense(dense) => {
                 let fast_batch = tokens.len() >= 2
                     && logits_mode != LogitsMode::All
@@ -1351,6 +1444,12 @@ impl<'a> Model<'a> {
                     LogitsMode::None
                 };
                 return self.forward_batch(&[token], state, runner, mode, false);
+            }
+            ModelBackend::Qwen4Exp(q4) => {
+                let q4_state = state.qwen4exp.as_mut().ok_or("missing qwen4exp state")?;
+                q4.forward_token(token, q4_state, runner, compute_logits, &mut state.logits)?;
+                state.kv.pos = q4_state.pos;
+                return Ok(());
             }
             ModelBackend::Dense(d) => d,
         };

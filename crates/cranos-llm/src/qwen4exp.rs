@@ -1,0 +1,2024 @@
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::gguf::{GgmlType, GgufFile};
+use crate::math::{f16_to_f32, f32_exp, f32_sqrt, f64_pow, f64_sin_cos, sigmoid, silu, softplus};
+use crate::model::ParallelRunner;
+use crate::quant::{
+    QuantInput, SimdCaps, axpy_f16_vec, dequantize_row, dot_f16_vec, dot_f32_vec,
+    f32_to_f16_slice, matvec_row_range, needs_q8_0, needs_q8_k,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen4Mat<'a> {
+    pub ty: GgmlType,
+    pub cols: usize,
+    pub rows: usize,
+    pub data: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen4Exp3d<'a> {
+    pub ty: GgmlType,
+    pub cols: usize,
+    pub rows: usize,
+    pub n_experts: usize,
+    pub expert_bytes: usize,
+    pub data: &'a [u8],
+}
+
+impl<'a> Qwen4Exp3d<'a> {
+    #[inline]
+    pub fn expert_slice(&self, e: usize) -> &'a [u8] {
+        let off = e * self.expert_bytes;
+        &self.data[off..off + self.expert_bytes]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Qwen4ExpConfig {
+    pub arch: String,
+    pub name: String,
+    pub n_layers: usize,
+    pub embed_dim: usize,
+    pub hc_count: usize,
+    pub hc_low_rank: usize,
+    pub hc_dim: usize,
+    pub vocab_size: usize,
+    pub max_seq_len: usize,
+    pub rms_norm_eps: f32,
+    pub rope_dim: usize,
+    pub rope_freq_base: f32,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub idx_n_heads: usize,
+    pub idx_head_dim: usize,
+    pub idx_top_k: usize,
+    pub idx_kpool: usize,
+    pub ssm_d_conv: usize,
+    pub ssm_d_state: usize,
+    pub ssm_n_k_heads: usize,
+    pub ssm_n_v_heads: usize,
+    pub ssm_d_inner: usize,
+    pub ssm_conv_dim: usize,
+    pub n_experts: usize,
+    pub n_experts_used: usize,
+    pub ff_exp: usize,
+    pub ff_shexp: usize,
+    pub expert_weights_scale: f32,
+    pub is_recr: Vec<bool>,
+    pub n_recr_layers: usize,
+    pub n_attn_layers: usize,
+    pub ple_layer: Option<usize>,
+    pub ple_ngram_size: usize,
+    pub ple_heads_per_ngram: usize,
+    pub ple_n_heads: usize,
+    pub ple_head_dim: usize,
+    pub ple_conv_kernel: usize,
+    pub ple_eos_token_id: u32,
+    pub ple_multipliers: Vec<u64>,
+    pub ple_head_offsets: Vec<u64>,
+    pub ple_head_vocab_sizes: Vec<u64>,
+    pub total_weight_bytes: u64,
+}
+
+pub struct Qwen4HcWeights<'a> {
+    pub norm: Vec<f32>,
+    pub down_inject: Option<Qwen4Mat<'a>>,
+    pub down: Option<Qwen4Mat<'a>>,
+    pub inject: Option<Qwen4Mat<'a>>,
+    pub up: Qwen4Mat<'a>,
+}
+
+pub struct Qwen4PleWeights<'a> {
+    pub key: Qwen4Mat<'a>,
+    pub value: Qwen4Mat<'a>,
+    pub norm_key: Vec<f32>,
+    pub norm_query: Vec<f32>,
+    pub norm_conv: Vec<f32>,
+    pub conv1d: Vec<f32>, // [hc_dim * ple_conv_kernel]
+}
+
+pub struct Qwen4DeltaNetWeights<'a> {
+    pub qkv_gate: Option<Qwen4Mat<'a>>,
+    pub qkv: Option<Qwen4Mat<'a>>,
+    pub gate: Option<Qwen4Mat<'a>>,
+    pub beta_alpha: Option<Qwen4Mat<'a>>,
+    pub beta: Option<Qwen4Mat<'a>>,
+    pub alpha: Option<Qwen4Mat<'a>>,
+    pub conv1d: Vec<f32>,  // [ssm_conv_dim * ssm_d_conv]
+    pub dt_bias: Vec<f32>, // [ssm_n_v_heads]
+    pub ssm_a: Vec<f32>,   // [ssm_n_v_heads]
+    pub ssm_norm: Vec<f32>,
+    pub ssm_out: Qwen4Mat<'a>,
+}
+
+pub struct Qwen4QsaWeights<'a> {
+    pub wq: Qwen4Mat<'a>,
+    pub wk: Qwen4Mat<'a>,
+    pub wv: Qwen4Mat<'a>,
+    pub wo: Qwen4Mat<'a>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub idx_q_proj: Option<Qwen4Mat<'a>>,
+    pub idx_k_proj: Option<Qwen4Mat<'a>>,
+    pub idx_q_norm: Vec<f32>,
+    pub idx_k_norm: Vec<f32>,
+    pub compress_ratio: usize,
+}
+
+pub enum Qwen4Mixer<'a> {
+    DeltaNet(Qwen4DeltaNetWeights<'a>),
+    Qsa(Qwen4QsaWeights<'a>),
+}
+
+pub struct Qwen4Layer<'a> {
+    pub hc_attn: Qwen4HcWeights<'a>,
+    pub hc_ffn: Qwen4HcWeights<'a>,
+    pub ple: Option<Qwen4PleWeights<'a>>,
+    pub mixer: Qwen4Mixer<'a>,
+    pub recr_slot: usize,
+    pub attn_slot: usize,
+    pub ffn_gate_inp: Qwen4Mat<'a>,
+    pub ffn_gate_exps: Qwen4Exp3d<'a>,
+    pub ffn_up_exps: Qwen4Exp3d<'a>,
+    pub ffn_down_exps: Qwen4Exp3d<'a>,
+    pub ffn_gate_inp_shexp: Option<Vec<f32>>,
+    pub ffn_gate_shexp: Option<Qwen4Mat<'a>>,
+    pub ffn_up_shexp: Option<Qwen4Mat<'a>>,
+    pub ffn_down_shexp: Option<Qwen4Mat<'a>>,
+}
+
+pub struct Qwen4ExpModel<'a> {
+    pub config: Qwen4ExpConfig,
+    pub caps: SimdCaps,
+    pub token_embd: Qwen4Mat<'a>,
+    pub per_layer_embd: Option<Qwen4Mat<'a>>,
+    pub per_layer_embd_scale: f32,
+    pub output_hc: Qwen4HcWeights<'a>,
+    pub output: Qwen4Mat<'a>,
+    pub layers: Vec<Qwen4Layer<'a>>,
+    pub rope_cos: Vec<f32>, // [max_seq_len * (rope_dim / 2)]
+    pub rope_sin: Vec<f32>,
+}
+
+/// Reusable per-slot scratch for parallel CPU MoE expert evaluation (shared with hybrid GPU path).
+pub struct Qwen4MoeScratch {
+    pub cur_q: QuantInput,
+    pub gates: Vec<f32>,     // [n_used * ff_exp]
+    pub ups: Vec<f32>,       // [n_used * ff_exp]
+    pub outs: Vec<f32>,      // [n_used * embed_dim]
+    pub slot_qs: Vec<QuantInput>,
+}
+
+impl Qwen4MoeScratch {
+    pub fn new(embed_dim: usize, ff_exp: usize, n_used: usize) -> Self {
+        let mut slot_qs = Vec::with_capacity(n_used);
+        for _ in 0..n_used {
+            slot_qs.push(QuantInput::with_max_dim(ff_exp));
+        }
+        Self {
+            cur_q: QuantInput::with_max_dim(embed_dim),
+            gates: vec![0.0; n_used * ff_exp],
+            ups: vec![0.0; n_used * ff_exp],
+            outs: vec![0.0; n_used * embed_dim],
+            slot_qs,
+        }
+    }
+}
+
+pub struct Qwen4ExpState {
+    pub pos: usize,
+    pub token_history: Vec<u32>,
+    // Recurrent Gated DeltaNet state (per recurrent layer)
+    conv_states: Vec<f32>, // [n_recr * conv_dim * (d_conv - 1)]
+    ssm_states: Vec<f32>,  // [n_recr * n_v_heads * d_state * d_state]
+    // PLE dilated conv ring buffer (for single PLE layer)
+    ple_hist: Vec<f32>, // [hist * hc_dim]
+    ple_hist_pos: usize,
+    ple_hist_len: usize,
+    // QSA full-attention F16 KV cache (per QSA layer)
+    k_cache: Vec<u16>, // [n_attn * max_seq_len * kv_dim]
+    v_cache: Vec<u16>,
+    // QSA pooled indexer keys (per QSA layer)
+    idx_pool_acc: Vec<f32>, // [n_attn * idx_head_dim]
+    idx_pooled_k: Vec<u16>, // [n_attn * max_pools * idx_head_dim]
+    max_pools: usize,
+    // Per-token scratch buffers (zero allocations during forward)
+    res_hc: Vec<f32>,
+    hc_xn: Vec<f32>,
+    hc_lo_inj: Vec<f32>,
+    hc_gate: Vec<f32>,
+    cur: Vec<f32>,
+    block_out: Vec<f32>,
+    ple_emb: Vec<f32>,
+    ple_key: Vec<f32>,
+    ple_val: Vec<f32>,
+    ple_gated: Vec<f32>,
+    ple_normed: Vec<f32>,
+    ple_qnorm: Vec<f32>,
+    qkv_buf: Vec<f32>,
+    z_buf: Vec<f32>,
+    ba_buf: Vec<f32>,
+    conv_out: Vec<f32>,
+    ssm_out: Vec<f32>,
+    q_full: Vec<f32>,
+    q_buf: Vec<f32>,
+    k_buf: Vec<f32>,
+    v_buf: Vec<f32>,
+    attn_gate: Vec<f32>,
+    attn_out: Vec<f32>,
+    scores: Vec<f32>,
+    idx_k_raw: Vec<f32>,
+    idx_q: Vec<f32>,
+    idx_scores: Vec<(f32, usize)>,
+    idx_sel_toks: Vec<usize>,
+    router_logits: Vec<f32>,
+    shexp_gate: Vec<f32>,
+    shexp_up: Vec<f32>,
+    shexp_out: Vec<f32>,
+    quant_in: QuantInput,
+    moe_scratch: Qwen4MoeScratch,
+}
+
+impl Qwen4ExpState {
+    pub fn new(c: &Qwen4ExpConfig) -> Self {
+        let conv_hist = c.ssm_d_conv.saturating_sub(1);
+        let kv_dim = c.n_kv_heads * c.head_dim;
+        let q_dim = c.n_heads * c.head_dim;
+        let ple_hist_len = if c.ple_layer.is_some() {
+            c.ple_conv_kernel.saturating_sub(1) * c.ple_ngram_size
+        } else {
+            0
+        };
+        let max_pools = if c.idx_kpool > 0 {
+            c.max_seq_len / c.idx_kpool
+        } else {
+            0
+        };
+        let max_q_dim = c
+            .hc_dim
+            .max(c.ssm_d_inner)
+            .max(q_dim)
+            .max(c.embed_dim)
+            .max(c.ff_shexp);
+        Self {
+            pos: 0,
+            token_history: Vec::with_capacity(c.max_seq_len.min(64)),
+            conv_states: vec![0.0; c.n_recr_layers * c.ssm_conv_dim * conv_hist],
+            ssm_states: vec![
+                0.0;
+                c.n_recr_layers * c.ssm_n_v_heads * c.ssm_d_state * c.ssm_d_state
+            ],
+            ple_hist: vec![0.0; ple_hist_len * c.hc_dim],
+            ple_hist_pos: 0,
+            ple_hist_len,
+            k_cache: vec![0u16; c.n_attn_layers * c.max_seq_len * kv_dim],
+            v_cache: vec![0u16; c.n_attn_layers * c.max_seq_len * kv_dim],
+            idx_pool_acc: vec![0.0; c.n_attn_layers * c.idx_head_dim],
+            idx_pooled_k: vec![0u16; c.n_attn_layers * max_pools * c.idx_head_dim],
+            max_pools,
+            res_hc: vec![0.0; c.hc_dim],
+            hc_xn: vec![0.0; c.hc_dim],
+            hc_lo_inj: vec![0.0; c.hc_low_rank + c.hc_count],
+            hc_gate: vec![0.0; c.hc_dim],
+            cur: vec![0.0; c.embed_dim],
+            block_out: vec![0.0; c.embed_dim],
+            ple_emb: vec![0.0; c.embed_dim],
+            ple_key: vec![0.0; c.hc_dim],
+            ple_val: vec![0.0; c.embed_dim],
+            ple_gated: vec![0.0; c.hc_dim],
+            ple_normed: vec![0.0; c.hc_dim],
+            ple_qnorm: vec![0.0; c.embed_dim],
+            qkv_buf: vec![0.0; c.ssm_conv_dim + c.ssm_d_inner],
+            z_buf: vec![0.0; c.ssm_d_inner],
+            ba_buf: vec![0.0; c.ssm_n_v_heads * 2],
+            conv_out: vec![0.0; c.ssm_conv_dim],
+            ssm_out: vec![0.0; c.ssm_d_inner],
+            q_full: vec![0.0; q_dim * 2],
+            q_buf: vec![0.0; q_dim],
+            k_buf: vec![0.0; kv_dim],
+            v_buf: vec![0.0; kv_dim],
+            attn_gate: vec![0.0; q_dim],
+            attn_out: vec![0.0; q_dim],
+            scores: vec![0.0; c.n_heads * c.max_seq_len],
+            idx_k_raw: vec![0.0; c.idx_head_dim],
+            idx_q: vec![0.0; c.idx_n_heads * c.idx_head_dim],
+            idx_scores: Vec::with_capacity(max_pools),
+            idx_sel_toks: Vec::with_capacity(c.idx_top_k + c.idx_kpool),
+            router_logits: vec![0.0; c.n_experts],
+            shexp_gate: vec![0.0; c.ff_shexp],
+            shexp_up: vec![0.0; c.ff_shexp],
+            shexp_out: vec![0.0; c.embed_dim],
+            quant_in: QuantInput::with_max_dim(max_q_dim),
+            moe_scratch: Qwen4MoeScratch::new(c.embed_dim, c.ff_exp, c.n_experts_used),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        self.token_history.clear();
+        self.conv_states.fill(0.0);
+        self.ssm_states.fill(0.0);
+        self.ple_hist.fill(0.0);
+        self.ple_hist_pos = 0;
+        self.idx_pool_acc.fill(0.0);
+    }
+}
+
+fn load_mat<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<Qwen4Mat<'a>, &'static str> {
+    let (info, data) = gguf.tensor_bytes(name).ok_or("missing qwen4exp weight")?;
+    let cols = info.dims[0];
+    let rows = if info.n_dims >= 2 { info.dims[1] } else { 1 };
+    Ok(Qwen4Mat {
+        ty: info.ty,
+        cols,
+        rows,
+        data,
+    })
+}
+
+fn load_opt_mat<'a>(gguf: &GgufFile<'a>, name: &str) -> Option<Qwen4Mat<'a>> {
+    let (info, data) = gguf.tensor_bytes(name)?;
+    let cols = info.dims[0];
+    let rows = if info.n_dims >= 2 { info.dims[1] } else { 1 };
+    Some(Qwen4Mat {
+        ty: info.ty,
+        cols,
+        rows,
+        data,
+    })
+}
+
+fn load_exp3d<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<Qwen4Exp3d<'a>, &'static str> {
+    let (info, data) = gguf.tensor_bytes(name).ok_or("missing qwen4exp 3D expert")?;
+    if info.n_dims < 3 {
+        return Err("expected 3D expert tensor");
+    }
+    let cols = info.dims[0];
+    let rows = info.dims[1];
+    let n_experts = info.dims[2];
+    let expert_bytes = rows * info.ty.row_bytes(cols);
+    Ok(Qwen4Exp3d {
+        ty: info.ty,
+        cols,
+        rows,
+        n_experts,
+        expert_bytes,
+        data,
+    })
+}
+
+fn load_f32_all(gguf: &GgufFile<'_>, name: &str) -> Result<Vec<f32>, &'static str> {
+    let (info, data) = gguf.tensor_bytes(name).ok_or("missing qwen4exp f32 tensor")?;
+    let total = info.dims[0] * info.dims[1] * info.dims[2] * info.dims[3];
+    let mut out = vec![0.0f32; total];
+    dequantize_row(info.ty, data, &mut out);
+    Ok(out)
+}
+
+fn load_hc<'a>(
+    gguf: &GgufFile<'a>,
+    prefix: &str,
+    need_inject: bool,
+) -> Result<Qwen4HcWeights<'a>, &'static str> {
+    let norm = load_f32_all(gguf, &format!("{prefix}_norm.weight"))?;
+    let up = load_mat(gguf, &format!("{prefix}_up.weight"))?;
+    let (down_inject, down, inject) = if need_inject {
+        if let Some(m) = load_opt_mat(gguf, &format!("{prefix}_down_inject.weight")) {
+            (Some(m), None, None)
+        } else {
+            let d = load_mat(gguf, &format!("{prefix}_down.weight"))?;
+            let inj = load_mat(gguf, &format!("{prefix}_inject.weight"))?;
+            (None, Some(d), Some(inj))
+        }
+    } else {
+        let d = load_mat(gguf, &format!("{prefix}_down.weight"))?;
+        (None, Some(d), None)
+    };
+    Ok(Qwen4HcWeights {
+        norm,
+        down_inject,
+        down,
+        inject,
+        up,
+    })
+}
+
+#[inline]
+fn prepare_quant(x: &[f32], q: &mut QuantInput, types: &[GgmlType]) {
+    let mut want_q8_0 = false;
+    let mut want_q8_k = false;
+    for &t in types {
+        if needs_q8_0(t) {
+            want_q8_0 = true;
+        }
+        if needs_q8_k(t) {
+            want_q8_k = true;
+        }
+    }
+    if want_q8_0 {
+        q.prepare_q8_0(x);
+    }
+    if want_q8_k {
+        q.prepare_q8_k(x);
+    }
+}
+
+#[inline]
+fn rms_norm_slice(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let mut ss = 0.0f32;
+    for &v in x {
+        ss += v * v;
+    }
+    let scale = 1.0 / f32_sqrt(ss / (x.len() as f32) + eps);
+    for i in 0..x.len() {
+        out[i] = x[i] * scale * w[i];
+    }
+}
+
+#[inline]
+fn rms_norm_in_place(x: &mut [f32], w: &[f32], eps: f32) {
+    let mut ss = 0.0f32;
+    for &v in x.iter() {
+        ss += v * v;
+    }
+    let scale = 1.0 / f32_sqrt(ss / (x.len() as f32) + eps);
+    for i in 0..x.len() {
+        x[i] = x[i] * scale * w[i];
+    }
+}
+
+#[inline]
+fn l2_norm_in_place(x: &mut [f32], eps: f32) {
+    // Matches build_gdn_l2_norm: scale(rms_norm(x, eps / n), 1 / sqrt(n)) = x / sqrt(sum(x^2) + eps).
+    let mut ss = 0.0f32;
+    for &v in x.iter() {
+        ss += v * v;
+    }
+    let inv = 1.0 / f32_sqrt(ss + eps);
+    for v in x.iter_mut() {
+        *v *= inv;
+    }
+}
+
+#[inline]
+fn apply_neox_partial_rope(head: &mut [f32], cos: &[f32], sin: &[f32]) {
+    let half = cos.len();
+    for i in 0..half {
+        let x0 = head[i];
+        let x1 = head[i + half];
+        let c = cos[i];
+        let s = sin[i];
+        head[i] = x0 * c - x1 * s;
+        head[i + half] = x0 * s + x1 * c;
+    }
+}
+
+fn matvec_par(
+    w: Qwen4Mat<'_>,
+    x: &[f32],
+    q: &QuantInput,
+    out: &mut [f32],
+    caps: SimdCaps,
+    runner: &dyn ParallelRunner,
+) {
+    let rows = w.rows;
+    let cols = w.cols;
+    let workers = runner.worker_count().max(1);
+    if workers == 1 || rows < 64 {
+        matvec_row_range(w.ty, w.data, cols, 0, rows, x, q, &mut out[..rows], caps);
+        return;
+    }
+    let out_addr = out.as_mut_ptr() as usize;
+    runner.run_parallel(&|wid, total| {
+        let chunk = (((rows + total - 1) / total) + 3) & !3;
+        let s = (wid * chunk).min(rows);
+        let e = (s + chunk).min(rows);
+        if s < e {
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut((out_addr as *mut f32).add(s), e - s)
+            };
+            matvec_row_range(w.ty, w.data, cols, s, e, x, q, dst, caps);
+        }
+    });
+}
+
+impl<'a> Qwen4ExpModel<'a> {
+    pub fn load(
+        gguf: &GgufFile<'a>,
+        arch: String,
+        name: String,
+        max_seq_len: usize,
+    ) -> Result<Self, &'static str> {
+        let get_u = |s: &str| gguf.get_u64(&format!("{arch}.{s}"));
+        let get_f = |s: &str| gguf.get_f32(&format!("{arch}.{s}"));
+
+        let block_count = get_u("block_count").ok_or("missing qwen4exp block_count")? as usize;
+        let nextn = get_u("nextn_predict_layers").unwrap_or(0) as usize;
+        let n_layers = block_count.saturating_sub(nextn);
+        if n_layers == 0 {
+            return Err("qwen4exp n_layers is zero");
+        }
+        let embed_dim = get_u("embedding_length").ok_or("missing embedding_length")? as usize;
+        let hc_count = get_u("hyper_connection.count").unwrap_or(4) as usize;
+        let hc_low_rank = get_u("hyper_connection.low_rank").unwrap_or(256) as usize;
+        let hc_dim = hc_count * embed_dim;
+        let rms_norm_eps = get_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
+        let rope_dim = get_u("rope.dimension_count").unwrap_or(64) as usize;
+        let rope_freq_base = get_f("rope.freq_base").unwrap_or(10_000_000.0);
+        let n_heads = get_u("attention.head_count").ok_or("missing head_count")? as usize;
+        let n_kv_heads = get_u("attention.head_count_kv").unwrap_or(2) as usize;
+        let head_dim = get_u("attention.key_length").unwrap_or(256) as usize;
+        let ctx_len = get_u("context_length")
+            .map(|v| (v as usize).min(max_seq_len))
+            .unwrap_or(max_seq_len);
+
+        let idx_n_heads = get_u("attention.indexer.head_count").unwrap_or(4) as usize;
+        let idx_head_dim = get_u("attention.indexer.key_length").unwrap_or(128) as usize;
+        let idx_top_k = get_u("attention.indexer.top_k").unwrap_or(2048) as usize;
+        let compress_ratios = gguf
+            .get_u32_or_array(&format!("{arch}.attention.compress_ratios"), block_count)
+            .unwrap_or_else(|| vec![0u32; block_count]);
+        let idx_kpool = compress_ratios
+            .iter()
+            .take(n_layers)
+            .copied()
+            .find(|&r| r > 0)
+            .unwrap_or(0) as usize;
+
+        let ssm_d_conv = get_u("ssm.conv_kernel").unwrap_or(4) as usize;
+        let ssm_d_state = get_u("ssm.state_size").unwrap_or(128) as usize;
+        let ssm_n_k_heads = get_u("ssm.group_count").unwrap_or(16) as usize;
+        let ssm_n_v_heads = get_u("ssm.time_step_rank").unwrap_or(32) as usize;
+        let ssm_d_inner = get_u("ssm.inner_size").unwrap_or((ssm_n_v_heads * ssm_d_state) as u64) as usize;
+        let ssm_conv_dim = 2 * ssm_n_k_heads * ssm_d_state + ssm_n_v_heads * ssm_d_state;
+
+        let n_experts = get_u("expert_count").ok_or("missing expert_count")? as usize;
+        let n_experts_used = get_u("expert_used_count").unwrap_or(8) as usize;
+        let ff_exp = gguf
+            .get_u32_or_array(&format!("{arch}.expert_feed_forward_length"), block_count)
+            .and_then(|v| v.first().copied())
+            .unwrap_or(512) as usize;
+        let ff_shexp = get_u("expert_shared_feed_forward_length").unwrap_or(512) as usize;
+        let expert_weights_scale = get_f("expert_weights_scale").unwrap_or(0.0);
+
+        let full_attn_interval = get_u("full_attention_interval").unwrap_or(4).max(1) as usize;
+        let is_recr: Vec<bool> =
+            if let Some(arr) = gguf.get_bool_array(&format!("{arch}.attention.recurrent_layers")) {
+                (0..n_layers)
+                    .map(|i| arr.get(i).copied().unwrap_or((i + 1) % full_attn_interval != 0))
+                    .collect()
+            } else {
+                (0..n_layers)
+                    .map(|i| (i + 1) % full_attn_interval != 0)
+                    .collect()
+            };
+
+        let ple_layers_arr = gguf.get_u32_or_array(&format!("{arch}.ple.layers"), 1);
+        let ple_layer = ple_layers_arr
+            .as_ref()
+            .and_then(|v| v.first().copied())
+            .map(|v| v as usize)
+            .filter(|&l| l < n_layers);
+        let (
+            ple_ngram_size,
+            ple_heads_per_ngram,
+            ple_n_heads,
+            ple_head_dim,
+            ple_conv_kernel,
+            ple_eos_token_id,
+            ple_multipliers,
+            ple_head_offsets,
+            ple_head_vocab_sizes,
+        ) = if ple_layer.is_some() {
+            let ng = get_u("ple.ngram_size").unwrap_or(3) as usize;
+            let hpg = get_u("ple.heads_per_ngram").unwrap_or(8) as usize;
+            let nh = ng.saturating_sub(1) * hpg;
+            let hd = get_u("embedding_length_per_layer_input")
+                .or_else(|| get_u("embedding_length_per_layer"))
+                .unwrap_or(128) as usize;
+            let ck = get_u("ple.conv_kernel").unwrap_or(4) as usize;
+            let eos = get_u("ple.eos_token_id").unwrap_or(248044) as u32;
+            let mult = gguf
+                .get_u64_array(&format!("{arch}.ple.layer_multipliers"))
+                .ok_or("missing ple.layer_multipliers")?;
+            let offs = gguf
+                .get_u64_array(&format!("{arch}.ple.head_offsets"))
+                .ok_or("missing ple.head_offsets")?;
+            let vsz = gguf
+                .get_u64_array(&format!("{arch}.ple.head_vocab_sizes"))
+                .ok_or("missing ple.head_vocab_sizes")?;
+            if mult.len() < ng || offs.len() < nh || vsz.len() < nh {
+                return Err("short ple metadata array");
+            }
+            (ng, hpg, nh, hd, ck, eos, mult, offs, vsz)
+        } else {
+            (0, 0, 0, 0, 0, 0, Vec::new(), Vec::new(), Vec::new())
+        };
+
+        let token_embd = load_mat(gguf, "token_embd.weight")?;
+        let vocab_size = token_embd.rows;
+        let tied_out = gguf.tensor_bytes("output.weight").is_none();
+        let output = load_opt_mat(gguf, "output.weight").unwrap_or(token_embd);
+        let output_hc = load_hc(gguf, "output_hc", false)?;
+
+        let per_layer_embd = if ple_layer.is_some() {
+            Some(load_mat(gguf, "per_layer_token_embd.weight")?)
+        } else {
+            None
+        };
+        let per_layer_embd_scale = if let Some((info, data)) =
+            gguf.tensor_bytes("per_layer_token_embd.scale")
+        {
+            let mut s = [1.0f32; 1];
+            dequantize_row(info.ty, data, &mut s);
+            s[0]
+        } else {
+            1.0f32
+        };
+
+        let mut total_weight_bytes = token_embd.data.len() as u64;
+        if !tied_out {
+            total_weight_bytes += output.data.len() as u64;
+        }
+        if let Some(ple_t) = per_layer_embd {
+            total_weight_bytes += ple_t.data.len() as u64;
+        }
+        total_weight_bytes += output_hc.up.data.len() as u64
+            + output_hc.down.map_or(0, |m| m.data.len() as u64);
+
+        let mut layers = Vec::with_capacity(n_layers);
+        let mut n_recr_layers = 0usize;
+        let mut n_attn_layers = 0usize;
+
+        for il in 0..n_layers {
+            let hc_attn = load_hc(gguf, &format!("blk.{il}.hc_attn"), true)?;
+            let hc_ffn = load_hc(gguf, &format!("blk.{il}.hc_ffn"), true)?;
+            for hc in [&hc_attn, &hc_ffn] {
+                total_weight_bytes += hc.up.data.len() as u64
+                    + hc.down_inject.map_or(0, |m| m.data.len() as u64)
+                    + hc.down.map_or(0, |m| m.data.len() as u64)
+                    + hc.inject.map_or(0, |m| m.data.len() as u64);
+            }
+
+            let ple = if ple_layer == Some(il) {
+                let key = load_mat(gguf, &format!("blk.{il}.ple_key.weight"))?;
+                let value = load_mat(gguf, &format!("blk.{il}.ple_value.weight"))?;
+                total_weight_bytes += (key.data.len() + value.data.len()) as u64;
+                Some(Qwen4PleWeights {
+                    key,
+                    value,
+                    norm_key: load_f32_all(gguf, &format!("blk.{il}.ple_norm_key.weight"))?,
+                    norm_query: load_f32_all(gguf, &format!("blk.{il}.ple_norm_query.weight"))?,
+                    norm_conv: load_f32_all(gguf, &format!("blk.{il}.ple_norm_conv.weight"))?,
+                    conv1d: load_f32_all(gguf, &format!("blk.{il}.ple_conv1d.weight"))?,
+                })
+            } else {
+                None
+            };
+
+            let (mixer, recr_slot, attn_slot) = if is_recr[il] {
+                let slot = n_recr_layers;
+                n_recr_layers += 1;
+                let (qkv_gate, qkv, gate) =
+                    if let Some(m) = load_opt_mat(gguf, &format!("blk.{il}.attn_qkv_gate.weight")) {
+                        (Some(m), None, None)
+                    } else {
+                        (
+                            None,
+                            Some(load_mat(gguf, &format!("blk.{il}.attn_qkv.weight"))?),
+                            Some(load_mat(gguf, &format!("blk.{il}.attn_gate.weight"))?),
+                        )
+                    };
+                let (beta_alpha, beta, alpha) = if let Some(m) =
+                    load_opt_mat(gguf, &format!("blk.{il}.ssm_beta_alpha.weight"))
+                {
+                    (Some(m), None, None)
+                } else {
+                    (
+                        None,
+                        Some(load_mat(gguf, &format!("blk.{il}.ssm_beta.weight"))?),
+                        Some(load_mat(gguf, &format!("blk.{il}.ssm_alpha.weight"))?),
+                    )
+                };
+                let conv1d = load_f32_all(gguf, &format!("blk.{il}.ssm_conv1d.weight"))?;
+                let dt_bias = load_f32_all(gguf, &format!("blk.{il}.ssm_dt.bias"))?;
+                let ssm_a = load_f32_all(gguf, &format!("blk.{il}.ssm_a"))?;
+                let ssm_norm = load_f32_all(gguf, &format!("blk.{il}.ssm_norm.weight"))?;
+                let ssm_out = load_mat(gguf, &format!("blk.{il}.ssm_out.weight"))?;
+                total_weight_bytes += qkv_gate.map_or(0, |m| m.data.len() as u64)
+                    + qkv.map_or(0, |m| m.data.len() as u64)
+                    + gate.map_or(0, |m| m.data.len() as u64)
+                    + beta_alpha.map_or(0, |m| m.data.len() as u64)
+                    + beta.map_or(0, |m| m.data.len() as u64)
+                    + alpha.map_or(0, |m| m.data.len() as u64)
+                    + ssm_out.data.len() as u64;
+                (
+                    Qwen4Mixer::DeltaNet(Qwen4DeltaNetWeights {
+                        qkv_gate,
+                        qkv,
+                        gate,
+                        beta_alpha,
+                        beta,
+                        alpha,
+                        conv1d,
+                        dt_bias,
+                        ssm_a,
+                        ssm_norm,
+                        ssm_out,
+                    }),
+                    slot,
+                    0,
+                )
+            } else {
+                let slot = n_attn_layers;
+                n_attn_layers += 1;
+                let wq = load_mat(gguf, &format!("blk.{il}.attn_q.weight"))?;
+                let wk = load_mat(gguf, &format!("blk.{il}.attn_k.weight"))?;
+                let wv = load_mat(gguf, &format!("blk.{il}.attn_v.weight"))?;
+                let wo = load_mat(gguf, &format!("blk.{il}.attn_output.weight"))?;
+                let q_norm = load_f32_all(gguf, &format!("blk.{il}.attn_q_norm.weight"))?;
+                let k_norm = load_f32_all(gguf, &format!("blk.{il}.attn_k_norm.weight"))?;
+                let idx_q_proj = load_opt_mat(gguf, &format!("blk.{il}.indexer.q_proj.weight"));
+                let idx_k_proj = load_opt_mat(gguf, &format!("blk.{il}.indexer.k_proj.weight"));
+                let idx_q_norm = if idx_q_proj.is_some() {
+                    load_f32_all(gguf, &format!("blk.{il}.indexer.q_norm.weight"))?
+                } else {
+                    Vec::new()
+                };
+                let idx_k_norm = if idx_k_proj.is_some() {
+                    load_f32_all(gguf, &format!("blk.{il}.indexer.k_norm.weight"))?
+                } else {
+                    Vec::new()
+                };
+                total_weight_bytes += (wq.data.len() + wk.data.len() + wv.data.len() + wo.data.len())
+                    as u64
+                    + idx_q_proj.map_or(0, |m| m.data.len() as u64)
+                    + idx_k_proj.map_or(0, |m| m.data.len() as u64);
+                (
+                    Qwen4Mixer::Qsa(Qwen4QsaWeights {
+                        wq,
+                        wk,
+                        wv,
+                        wo,
+                        q_norm,
+                        k_norm,
+                        idx_q_proj,
+                        idx_k_proj,
+                        idx_q_norm,
+                        idx_k_norm,
+                        compress_ratio: compress_ratios.get(il).copied().unwrap_or(0) as usize,
+                    }),
+                    0,
+                    slot,
+                )
+            };
+
+            let ffn_gate_inp = load_mat(gguf, &format!("blk.{il}.ffn_gate_inp.weight"))?;
+            let ffn_gate_exps = load_exp3d(gguf, &format!("blk.{il}.ffn_gate_exps.weight"))?;
+            let ffn_up_exps = load_exp3d(gguf, &format!("blk.{il}.ffn_up_exps.weight"))?;
+            let ffn_down_exps = load_exp3d(gguf, &format!("blk.{il}.ffn_down_exps.weight"))?;
+            let ffn_gate_shexp = load_opt_mat(gguf, &format!("blk.{il}.ffn_gate_shexp.weight"));
+            let ffn_up_shexp = load_opt_mat(gguf, &format!("blk.{il}.ffn_up_shexp.weight"));
+            let ffn_down_shexp = load_opt_mat(gguf, &format!("blk.{il}.ffn_down_shexp.weight"));
+            let ffn_gate_inp_shexp = if ffn_gate_shexp.is_some() {
+                Some(load_f32_all(
+                    gguf,
+                    &format!("blk.{il}.ffn_gate_inp_shexp.weight"),
+                )?)
+            } else {
+                None
+            };
+            total_weight_bytes += (ffn_gate_inp.data.len()
+                + ffn_gate_exps.data.len()
+                + ffn_up_exps.data.len()
+                + ffn_down_exps.data.len()) as u64
+                + ffn_gate_shexp.map_or(0, |m| m.data.len() as u64)
+                + ffn_up_shexp.map_or(0, |m| m.data.len() as u64)
+                + ffn_down_shexp.map_or(0, |m| m.data.len() as u64);
+
+            layers.push(Qwen4Layer {
+                hc_attn,
+                hc_ffn,
+                ple,
+                mixer,
+                recr_slot,
+                attn_slot,
+                ffn_gate_inp,
+                ffn_gate_exps,
+                ffn_up_exps,
+                ffn_down_exps,
+                ffn_gate_inp_shexp,
+                ffn_gate_shexp,
+                ffn_up_shexp,
+                ffn_down_shexp,
+            });
+        }
+
+        // Precompute partial NeoX IMRoPE table for 1D text positions (p_t == p_h == p_w == pos).
+        let half = rope_dim / 2;
+        let mut rope_cos = vec![0.0f32; ctx_len * half];
+        let mut rope_sin = vec![0.0f32; ctx_len * half];
+        let mut inv_freq = vec![0.0f64; half];
+        for i in 0..half {
+            inv_freq[i] = 1.0 / f64_pow(rope_freq_base as f64, (2 * i) as f64 / (rope_dim as f64));
+        }
+        for pos in 0..ctx_len {
+            let p = pos as f64;
+            let row = pos * half;
+            for i in 0..half {
+                let (s, c) = f64_sin_cos(p * inv_freq[i]);
+                rope_sin[row + i] = s as f32;
+                rope_cos[row + i] = c as f32;
+            }
+        }
+
+        let config = Qwen4ExpConfig {
+            arch,
+            name,
+            n_layers,
+            embed_dim,
+            hc_count,
+            hc_low_rank,
+            hc_dim,
+            vocab_size,
+            max_seq_len: ctx_len,
+            rms_norm_eps,
+            rope_dim,
+            rope_freq_base,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            idx_n_heads,
+            idx_head_dim,
+            idx_top_k,
+            idx_kpool,
+            ssm_d_conv,
+            ssm_d_state,
+            ssm_n_k_heads,
+            ssm_n_v_heads,
+            ssm_d_inner,
+            ssm_conv_dim,
+            n_experts,
+            n_experts_used,
+            ff_exp,
+            ff_shexp,
+            expert_weights_scale,
+            is_recr,
+            n_recr_layers,
+            n_attn_layers,
+            ple_layer,
+            ple_ngram_size,
+            ple_heads_per_ngram,
+            ple_n_heads,
+            ple_head_dim,
+            ple_conv_kernel,
+            ple_eos_token_id,
+            ple_multipliers,
+            ple_head_offsets,
+            ple_head_vocab_sizes,
+            total_weight_bytes,
+        };
+
+        Ok(Self {
+            config,
+            caps: SimdCaps::detect(),
+            token_embd,
+            per_layer_embd,
+            per_layer_embd_scale,
+            output_hc,
+            output,
+            layers,
+            rope_cos,
+            rope_sin,
+        })
+    }
+
+    /// Approximate active weight bytes read per decode token (always-active + `n_experts_used` experts + `lm_head`).
+    pub fn bytes_per_token(&self) -> u64 {
+        let mut bytes = self.output.data.len() as u64
+            + self.output_hc.up.data.len() as u64
+            + self.output_hc.down.map_or(0, |m| m.data.len() as u64);
+        let k = self.config.n_experts_used as u64;
+        for l in &self.layers {
+            for hc in [&l.hc_attn, &l.hc_ffn] {
+                bytes += hc.up.data.len() as u64
+                    + hc.down_inject.map_or(0, |m| m.data.len() as u64)
+                    + hc.down.map_or(0, |m| m.data.len() as u64)
+                    + hc.inject.map_or(0, |m| m.data.len() as u64);
+            }
+            if let Some(p) = &l.ple {
+                bytes += (p.key.data.len() + p.value.data.len()) as u64;
+            }
+            match &l.mixer {
+                Qwen4Mixer::DeltaNet(d) => {
+                    bytes += d.qkv_gate.map_or(0, |m| m.data.len() as u64)
+                        + d.qkv.map_or(0, |m| m.data.len() as u64)
+                        + d.gate.map_or(0, |m| m.data.len() as u64)
+                        + d.beta_alpha.map_or(0, |m| m.data.len() as u64)
+                        + d.beta.map_or(0, |m| m.data.len() as u64)
+                        + d.alpha.map_or(0, |m| m.data.len() as u64)
+                        + d.ssm_out.data.len() as u64;
+                }
+                Qwen4Mixer::Qsa(q) => {
+                    bytes += (q.wq.data.len() + q.wk.data.len() + q.wv.data.len() + q.wo.data.len())
+                        as u64;
+                }
+            }
+            bytes += l.ffn_gate_inp.data.len() as u64
+                + k * (l.ffn_gate_exps.expert_bytes
+                    + l.ffn_up_exps.expert_bytes
+                    + l.ffn_down_exps.expert_bytes) as u64
+                + l.ffn_gate_shexp.map_or(0, |m| m.data.len() as u64)
+                + l.ffn_up_shexp.map_or(0, |m| m.data.len() as u64)
+                + l.ffn_down_shexp.map_or(0, |m| m.data.len() as u64);
+        }
+        bytes
+    }
+
+    /// Dequantizes the embedding vector for `token` into `out[..embed_dim]`.
+    pub fn lookup_token_embd(&self, token: u32, out: &mut [f32]) {
+        let tok = (token as usize).min(self.config.vocab_size - 1);
+        let stride = self.token_embd.ty.row_bytes(self.token_embd.cols);
+        let row = &self.token_embd.data[tok * stride..(tok + 1) * stride];
+        dequantize_row(self.token_embd.ty, row, &mut out[..self.config.embed_dim]);
+    }
+
+    /// Gathers the `ple_n_heads` n-gram hash embedding rows for `token` given preceding
+    /// sequence tokens (`prev_tokens` oldest-first, excluding `token`).
+    pub fn lookup_ple_embd(&self, prev_tokens: &[u32], token: u32, out: &mut [f32]) {
+        let Some(table) = self.per_layer_embd else {
+            return;
+        };
+        let c = &self.config;
+        let ng = c.ple_ngram_size;
+        let per_gram = c.ple_heads_per_ngram;
+        let eos = c.ple_eos_token_id as u64;
+        let row_bytes = table.ty.row_bytes(table.cols);
+        let hd = c.ple_head_dim;
+
+        let mut ctx = [eos; 8];
+        ctx[0] = token as u64;
+        let mut cut = false;
+        let n_prev = prev_tokens.len();
+        for s in 1..ng {
+            if !cut && s <= n_prev {
+                let pt = prev_tokens[n_prev - s] as u64;
+                if pt == eos {
+                    cut = true;
+                } else {
+                    ctx[s] = pt;
+                }
+            } else {
+                cut = true;
+            }
+        }
+
+        for n in 2..=ng {
+            let mut mixed = ctx[0].wrapping_mul(c.ple_multipliers[0]);
+            for j in 1..n {
+                mixed ^= ctx[j].wrapping_mul(c.ple_multipliers[j]);
+            }
+            let base = (n - 2) * per_gram;
+            for g in 0..per_gram {
+                let h_i = base + g;
+                let row_idx =
+                    ((mixed % c.ple_head_vocab_sizes[h_i]) + c.ple_head_offsets[h_i]) as usize;
+                let src = &table.data[row_idx * row_bytes..(row_idx + 1) * row_bytes];
+                let dst = &mut out[h_i * hd..(h_i + 1) * hd];
+                dequantize_row(table.ty, src, dst);
+            }
+        }
+        if self.per_layer_embd_scale != 1.0 {
+            let s = self.per_layer_embd_scale;
+            for v in &mut out[..c.ple_n_heads * hd] {
+                *v *= s;
+            }
+        }
+    }
+
+    /// Evaluates the `n_experts_used` selected routed experts for `layer_idx` in parallel
+    /// and writes their weighted sum to `out[..embed_dim]`. Shared by CPU & hybrid GPU offload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_routed_experts(
+        &self,
+        layer_idx: usize,
+        cur: &[f32],
+        top_idx: &[usize],
+        top_w: &[f32],
+        out: &mut [f32],
+        runner: &dyn ParallelRunner,
+        scratch: &mut Qwen4MoeScratch,
+    ) {
+        let l = &self.layers[layer_idx];
+        let embed = self.config.embed_dim;
+        let ff = self.config.ff_exp;
+        let k = top_idx.len();
+        let caps = self.caps;
+
+        prepare_quant(cur, &mut scratch.cur_q, &[l.ffn_gate_exps.ty, l.ffn_up_exps.ty]);
+
+        let gate_exps = l.ffn_gate_exps;
+        let up_exps = l.ffn_up_exps;
+        let down_exps = l.ffn_down_exps;
+        let gates_addr = scratch.gates.as_mut_ptr() as usize;
+        let ups_addr = scratch.ups.as_mut_ptr() as usize;
+        let outs_addr = scratch.outs.as_mut_ptr() as usize;
+        let slot_qs_addr = scratch.slot_qs.as_mut_ptr() as usize;
+        let cur_q: &QuantInput = &scratch.cur_q;
+
+        // When workers >= 2*k (e.g. 16 physical cores across 2 Zen 2 CCDs for k=8 experts),
+        // split each expert's rows 50/50 across 2 workers to engage both CCD Infinity Fabric links.
+        let workers = runner.worker_count();
+        if workers >= 2 * k && (ff & 1) == 0 && (embed & 1) == 0 {
+            let half_ff = ff / 2;
+            let half_emb = embed / 2;
+            let active = 2 * k;
+            runner.run_parallel(&|wid, _total| {
+                if wid >= active {
+                    return;
+                }
+                let slot = wid >> 1;
+                let part = wid & 1;
+                let eid = top_idx[slot];
+                let r0 = part * half_ff;
+                let r1 = r0 + half_ff;
+                let g_dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (gates_addr as *mut f32).add(slot * ff + r0),
+                        half_ff,
+                    )
+                };
+                let u_dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (ups_addr as *mut f32).add(slot * ff + r0),
+                        half_ff,
+                    )
+                };
+                matvec_row_range(
+                    gate_exps.ty,
+                    gate_exps.expert_slice(eid),
+                    embed,
+                    r0,
+                    r1,
+                    cur,
+                    cur_q,
+                    g_dst,
+                    caps,
+                );
+                matvec_row_range(
+                    up_exps.ty,
+                    up_exps.expert_slice(eid),
+                    embed,
+                    r0,
+                    r1,
+                    cur,
+                    cur_q,
+                    u_dst,
+                    caps,
+                );
+                for i in 0..half_ff {
+                    g_dst[i] = silu(g_dst[i]) * u_dst[i];
+                }
+            });
+            for slot in 0..k {
+                let g_full = &scratch.gates[slot * ff..(slot + 1) * ff];
+                prepare_quant(g_full, &mut scratch.slot_qs[slot], &[down_exps.ty]);
+            }
+            let slot_qs_ro = scratch.slot_qs.as_ptr() as usize;
+            let gates_ro = scratch.gates.as_ptr() as usize;
+            runner.run_parallel(&|wid, _total| {
+                if wid >= active {
+                    return;
+                }
+                let slot = wid >> 1;
+                let part = wid & 1;
+                let eid = top_idx[slot];
+                let r0 = part * half_emb;
+                let r1 = r0 + half_emb;
+                let g_full = unsafe {
+                    core::slice::from_raw_parts((gates_ro as *const f32).add(slot * ff), ff)
+                };
+                let sq = unsafe { &*(slot_qs_ro as *const QuantInput).add(slot) };
+                let o_dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (outs_addr as *mut f32).add(slot * embed + r0),
+                        half_emb,
+                    )
+                };
+                matvec_row_range(
+                    down_exps.ty,
+                    down_exps.expert_slice(eid),
+                    ff,
+                    r0,
+                    r1,
+                    g_full,
+                    sq,
+                    o_dst,
+                    caps,
+                );
+            });
+        } else {
+            // One expert per worker: single SMP barrier for gate + up + SwiGLU + down!
+            runner.run_parallel(&|wid, total| {
+                let mut slot = wid;
+                while slot < k {
+                    let eid = top_idx[slot];
+                    let g_dst = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            (gates_addr as *mut f32).add(slot * ff),
+                            ff,
+                        )
+                    };
+                    let u_dst = unsafe {
+                        core::slice::from_raw_parts_mut((ups_addr as *mut f32).add(slot * ff), ff)
+                    };
+                    let o_dst = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            (outs_addr as *mut f32).add(slot * embed),
+                            embed,
+                        )
+                    };
+                    let sq = unsafe { &mut *(slot_qs_addr as *mut QuantInput).add(slot) };
+
+                    matvec_row_range(
+                        gate_exps.ty,
+                        gate_exps.expert_slice(eid),
+                        embed,
+                        0,
+                        ff,
+                        cur,
+                        cur_q,
+                        g_dst,
+                        caps,
+                    );
+                    matvec_row_range(
+                        up_exps.ty,
+                        up_exps.expert_slice(eid),
+                        embed,
+                        0,
+                        ff,
+                        cur,
+                        cur_q,
+                        u_dst,
+                        caps,
+                    );
+                    for i in 0..ff {
+                        g_dst[i] = silu(g_dst[i]) * u_dst[i];
+                    }
+                    prepare_quant(g_dst, sq, &[down_exps.ty]);
+                    matvec_row_range(
+                        down_exps.ty,
+                        down_exps.expert_slice(eid),
+                        ff,
+                        0,
+                        embed,
+                        g_dst,
+                        sq,
+                        o_dst,
+                        caps,
+                    );
+                    slot += total;
+                }
+            });
+        }
+
+        out[..embed].fill(0.0);
+        for slot in 0..k {
+            let w = top_w[slot];
+            let src = &scratch.outs[slot * embed..(slot + 1) * embed];
+            for i in 0..embed {
+                out[i] += src[i] * w;
+            }
+        }
+    }
+
+    fn run_hc_mix(
+        &self,
+        hc_w: &Qwen4HcWeights<'_>,
+        res_hc: &[f32],
+        xn: &mut [f32],
+        lo_inj: &mut [f32],
+        gate: &mut [f32],
+        mixed: &mut [f32],
+        inject_out: Option<&mut [f32]>,
+        q_in: &mut QuantInput,
+        runner: &dyn ParallelRunner,
+    ) {
+        let c = &self.config;
+        let embed = c.embed_dim;
+        let hc = c.hc_count;
+        let inv_hc = 1.0 / (hc as f32);
+        let lr = c.hc_low_rank;
+        let eps = c.rms_norm_eps;
+
+        for s in 0..hc {
+            let off = s * embed;
+            rms_norm_slice(
+                &res_hc[off..off + embed],
+                &hc_w.norm[off..off + embed],
+                eps,
+                &mut xn[off..off + embed],
+            );
+        }
+
+        if let Some(di) = hc_w.down_inject {
+            prepare_quant(xn, q_in, &[di.ty]);
+            matvec_par(di, xn, q_in, &mut lo_inj[..lr + hc], self.caps, runner);
+            for v in &mut lo_inj[..lr + hc] {
+                *v *= inv_hc;
+            }
+            if let Some(inj) = inject_out {
+                inj[..hc].copy_from_slice(&lo_inj[lr..lr + hc]);
+            }
+        } else {
+            let down = hc_w.down.unwrap();
+            let mut tys = [down.ty; 2];
+            let n_ty = if let Some(iw) = hc_w.inject {
+                tys[1] = iw.ty;
+                2
+            } else {
+                1
+            };
+            prepare_quant(xn, q_in, &tys[..n_ty]);
+            matvec_par(down, xn, q_in, &mut lo_inj[..lr], self.caps, runner);
+            for v in &mut lo_inj[..lr] {
+                *v *= inv_hc;
+            }
+            if let (Some(iw), Some(inj)) = (hc_w.inject, inject_out) {
+                matvec_par(iw, xn, q_in, &mut inj[..hc], self.caps, runner);
+                for v in &mut inj[..hc] {
+                    *v *= inv_hc;
+                }
+            }
+        }
+
+        for v in &mut lo_inj[..lr] {
+            *v = silu(*v);
+        }
+        prepare_quant(&lo_inj[..lr], q_in, &[hc_w.up.ty]);
+        matvec_par(hc_w.up, &lo_inj[..lr], q_in, gate, self.caps, runner);
+
+        mixed[..embed].fill(0.0);
+        for s in 0..hc {
+            let off = s * embed;
+            for i in 0..embed {
+                mixed[i] += xn[off + i] * sigmoid(gate[off + i]);
+            }
+        }
+        for i in 0..embed {
+            mixed[i] *= inv_hc;
+        }
+    }
+
+    #[inline]
+    fn run_hc_combine(&self, res_hc: &mut [f32], block_out: &[f32], inject: &[f32]) {
+        let embed = self.config.embed_dim;
+        let hc = self.config.hc_count;
+        for s in 0..hc {
+            let w = 2.0 * sigmoid(inject[s]);
+            let dst = &mut res_hc[s * embed..(s + 1) * embed];
+            for i in 0..embed {
+                dst[i] += block_out[i] * w;
+            }
+        }
+    }
+
+    fn run_ple(
+        &self,
+        ple: &Qwen4PleWeights<'_>,
+        state: &mut Qwen4ExpState,
+        runner: &dyn ParallelRunner,
+    ) {
+        let c = &self.config;
+        let embed = c.embed_dim;
+        let hc = c.hc_count;
+        let hc_dim = c.hc_dim;
+        let eps = c.rms_norm_eps;
+        let inv_sqrt_d = 1.0 / f32_sqrt(embed as f32);
+
+        prepare_quant(&state.ple_emb, &mut state.quant_in, &[ple.key.ty, ple.value.ty]);
+        matvec_par(
+            ple.key,
+            &state.ple_emb,
+            &state.quant_in,
+            &mut state.ple_key,
+            self.caps,
+            runner,
+        );
+        matvec_par(
+            ple.value,
+            &state.ple_emb,
+            &state.quant_in,
+            &mut state.ple_val,
+            self.caps,
+            runner,
+        );
+
+        for s in 0..hc {
+            let off = s * embed;
+            rms_norm_in_place(
+                &mut state.ple_key[off..off + embed],
+                &ple.norm_key[off..off + embed],
+                eps,
+            );
+            rms_norm_slice(
+                &state.res_hc[off..off + embed],
+                &ple.norm_query[off..off + embed],
+                eps,
+                &mut state.ple_qnorm,
+            );
+            let dot =
+                dot_f32_vec(&state.ple_key[off..off + embed], &state.ple_qnorm, self.caps)
+                    * inv_sqrt_d;
+            let sgn = if dot > 0.0 {
+                1.0f32
+            } else if dot < 0.0 {
+                -1.0f32
+            } else {
+                0.0f32
+            };
+            let mag = f32_sqrt(if dot < 0.0 { -dot } else { dot }.max(1e-6));
+            let gate = sigmoid(sgn * mag);
+            let g_dst = &mut state.ple_gated[off..off + embed];
+            for i in 0..embed {
+                g_dst[i] = state.ple_val[i] * gate;
+            }
+            rms_norm_slice(
+                g_dst,
+                &ple.norm_conv[off..off + embed],
+                eps,
+                &mut state.ple_normed[off..off + embed],
+            );
+        }
+
+        let kern = c.ple_conv_kernel;
+        let dil = c.ple_ngram_size;
+        let hist = state.ple_hist_len;
+        let hpos = state.ple_hist_pos;
+        let mut tap_bases = [0usize; 8];
+        for k in 0..kern - 1 {
+            tap_bases[k] = ((hpos + k * dil) % hist) * hc_dim;
+        }
+        let w = &ple.conv1d;
+        for ch in 0..hc_dim {
+            let wb = ch * kern;
+            let mut acc = 0.0f32;
+            for k in 0..kern - 1 {
+                acc += w[wb + k] * state.ple_hist[tap_bases[k] + ch];
+            }
+            let xn = state.ple_normed[ch];
+            acc += w[wb + kern - 1] * xn;
+            state.res_hc[ch] += state.ple_gated[ch] + silu(acc);
+        }
+        let write_base = hpos * hc_dim;
+        state.ple_hist[write_base..write_base + hc_dim].copy_from_slice(&state.ple_normed);
+        state.ple_hist_pos = (hpos + 1) % hist;
+    }
+
+    fn run_deltanet(
+        &self,
+        dn: &Qwen4DeltaNetWeights<'_>,
+        recr_slot: usize,
+        state: &mut Qwen4ExpState,
+        runner: &dyn ParallelRunner,
+    ) {
+        let c = &self.config;
+        let conv_dim = c.ssm_conv_dim;
+        let d_inner = c.ssm_d_inner;
+        let d_conv = c.ssm_d_conv;
+        let hist = d_conv - 1;
+        let n_k = c.ssm_n_k_heads;
+        let n_v = c.ssm_n_v_heads;
+        let sd = c.ssm_d_state;
+        let eps = c.rms_norm_eps;
+        let caps = self.caps;
+
+        if let Some(m) = dn.qkv_gate {
+            prepare_quant(&state.cur, &mut state.quant_in, &[m.ty]);
+            matvec_par(
+                m,
+                &state.cur,
+                &state.quant_in,
+                &mut state.qkv_buf[..conv_dim + d_inner],
+                caps,
+                runner,
+            );
+            state.z_buf.copy_from_slice(&state.qkv_buf[conv_dim..conv_dim + d_inner]);
+        } else {
+            let wqkv = dn.qkv.unwrap();
+            let wg = dn.gate.unwrap();
+            prepare_quant(&state.cur, &mut state.quant_in, &[wqkv.ty, wg.ty]);
+            matvec_par(
+                wqkv,
+                &state.cur,
+                &state.quant_in,
+                &mut state.qkv_buf[..conv_dim],
+                caps,
+                runner,
+            );
+            matvec_par(wg, &state.cur, &state.quant_in, &mut state.z_buf, caps, runner);
+        }
+
+        if let Some(ba) = dn.beta_alpha {
+            prepare_quant(&state.cur, &mut state.quant_in, &[ba.ty]);
+            matvec_row_range(
+                ba.ty,
+                ba.data,
+                ba.cols,
+                0,
+                n_v * 2,
+                &state.cur,
+                &state.quant_in,
+                &mut state.ba_buf[..n_v * 2],
+                caps,
+            );
+        } else {
+            let wb = dn.beta.unwrap();
+            let wa = dn.alpha.unwrap();
+            prepare_quant(&state.cur, &mut state.quant_in, &[wb.ty, wa.ty]);
+            matvec_row_range(
+                wb.ty,
+                wb.data,
+                wb.cols,
+                0,
+                n_v,
+                &state.cur,
+                &state.quant_in,
+                &mut state.ba_buf[..n_v],
+                caps,
+            );
+            matvec_row_range(
+                wa.ty,
+                wa.data,
+                wa.cols,
+                0,
+                n_v,
+                &state.cur,
+                &state.quant_in,
+                &mut state.ba_buf[n_v..n_v * 2],
+                caps,
+            );
+        }
+
+        let mut beta = [0.0f32; 64];
+        let mut decay = [0.0f32; 64];
+        for h in 0..n_v {
+            beta[h] = sigmoid(state.ba_buf[h]);
+            let g = softplus(state.ba_buf[n_v + h] + dn.dt_bias[h]) * dn.ssm_a[h];
+            decay[h] = f32_exp(g);
+        }
+
+        // Causal depthwise conv1d + SiLU (per-channel contiguous [conv_dim][d_conv - 1] history).
+        let cbase = recr_slot * conv_dim * hist;
+        let cstate = &mut state.conv_states[cbase..cbase + conv_dim * hist];
+        let cw = &dn.conv1d;
+        for ch in 0..conv_dim {
+            let x = state.qkv_buf[ch];
+            let sb = ch * hist;
+            let wb = ch * d_conv;
+            let mut sum = 0.0f32;
+            for k in 0..hist {
+                sum += cstate[sb + k] * cw[wb + k];
+            }
+            sum += x * cw[wb + hist];
+            for k in 0..hist - 1 {
+                cstate[sb + k] = cstate[sb + k + 1];
+            }
+            cstate[sb + hist - 1] = x;
+            state.conv_out[ch] = silu(sum);
+        }
+
+        let k_off = n_k * sd;
+        let v_off = 2 * n_k * sd;
+        for h in 0..n_k {
+            l2_norm_in_place(&mut state.conv_out[h * sd..(h + 1) * sd], eps);
+            l2_norm_in_place(
+                &mut state.conv_out[k_off + h * sd..k_off + (h + 1) * sd],
+                eps,
+            );
+        }
+
+        // Gated DeltaNet recurrent step across n_v = 32 heads (parallelized across workers).
+        // Crucial: ggml_gated_delta_net uses iq = iv % n_k, ik = iv % n_k (modulo, not iv / 2).
+        let scale = 1.0 / f32_sqrt(sd as f32);
+        let sbase = recr_slot * n_v * sd * sd;
+        let s_addr = unsafe { state.ssm_states.as_mut_ptr().add(sbase) } as usize;
+        let out_addr = state.ssm_out.as_mut_ptr() as usize;
+        let conv_out: &[f32] = &state.conv_out;
+        let z_buf: &[f32] = &state.z_buf;
+        let ssm_norm: &[f32] = &dn.ssm_norm;
+
+        runner.run_parallel(&|wid, total| {
+            let mut h = wid;
+            while h < n_v {
+                let hk = h % n_k;
+                let qh = &conv_out[hk * sd..(hk + 1) * sd];
+                let kh = &conv_out[k_off + hk * sd..k_off + (hk + 1) * sd];
+                let vh = &conv_out[v_off + h * sd..v_off + (h + 1) * sd];
+                let dec = decay[h];
+                let bv = beta[h];
+                let mat = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (s_addr as *mut f32).add(h * sd * sd),
+                        sd * sd,
+                    )
+                };
+                let oh = unsafe {
+                    core::slice::from_raw_parts_mut((out_addr as *mut f32).add(h * sd), sd)
+                };
+                for j in 0..sd {
+                    let row = &mut mat[j * sd..(j + 1) * sd];
+                    for v in row.iter_mut() {
+                        *v *= dec;
+                    }
+                    let pred = dot_f32_vec(row, kh, caps);
+                    let d = (vh[j] - pred) * bv;
+                    for i in 0..sd {
+                        row[i] += d * kh[i];
+                    }
+                    oh[j] = dot_f32_vec(row, qh, caps) * scale;
+                }
+                // Gated RMSNorm with sigmoid(z) (qwen4exp diff vs Qwen3.5 silu).
+                rms_norm_in_place(oh, ssm_norm, eps);
+                let zh = &z_buf[h * sd..(h + 1) * sd];
+                for j in 0..sd {
+                    oh[j] *= sigmoid(zh[j]);
+                }
+                h += total;
+            }
+        });
+
+        prepare_quant(&state.ssm_out, &mut state.quant_in, &[dn.ssm_out.ty]);
+        matvec_par(
+            dn.ssm_out,
+            &state.ssm_out,
+            &state.quant_in,
+            &mut state.block_out,
+            caps,
+            runner,
+        );
+    }
+
+    fn run_qsa(
+        &self,
+        qsa: &Qwen4QsaWeights<'_>,
+        attn_slot: usize,
+        pos: usize,
+        state: &mut Qwen4ExpState,
+        runner: &dyn ParallelRunner,
+    ) {
+        let c = &self.config;
+        let nh = c.n_heads;
+        let nkv = c.n_kv_heads;
+        let hd = c.head_dim;
+        let kv_dim = nkv * hd;
+        let kv_group = nh / nkv;
+        let half = c.rope_dim / 2;
+        let eps = c.rms_norm_eps;
+        let caps = self.caps;
+        let seq_len = pos + 1;
+        let rc = &self.rope_cos[pos * half..(pos + 1) * half];
+        let rs = &self.rope_sin[pos * half..(pos + 1) * half];
+
+        // Update QSA pooled indexer key cache (exact mean-of-4 -> rms_norm -> IMRoPE(first_pos)).
+        let use_sparse = if let (Some(ik_proj), Some(iq_proj)) = (qsa.idx_k_proj, qsa.idx_q_proj)
+            && qsa.compress_ratio > 1
+        {
+            let kpool = qsa.compress_ratio;
+            let id = c.idx_head_dim;
+            let acc_base = attn_slot * id;
+            prepare_quant(&state.cur, &mut state.quant_in, &[ik_proj.ty]);
+            matvec_row_range(
+                ik_proj.ty,
+                ik_proj.data,
+                ik_proj.cols,
+                0,
+                id,
+                &state.cur,
+                &state.quant_in,
+                &mut state.idx_k_raw[..id],
+                caps,
+            );
+            let in_pool = pos % kpool;
+            if in_pool == 0 {
+                state.idx_pool_acc[acc_base..acc_base + id].copy_from_slice(&state.idx_k_raw[..id]);
+            } else {
+                for i in 0..id {
+                    state.idx_pool_acc[acc_base + i] += state.idx_k_raw[i];
+                }
+            }
+            if in_pool + 1 == kpool {
+                let pool_idx = pos / kpool;
+                let first_pos = pool_idx * kpool;
+                let inv = 1.0 / (kpool as f32);
+                let mut tmp = [0.0f32; 256];
+                let t = &mut tmp[..id];
+                for i in 0..id {
+                    t[i] = state.idx_pool_acc[acc_base + i] * inv;
+                }
+                rms_norm_in_place(t, &qsa.idx_k_norm, eps);
+                let frc = &self.rope_cos[first_pos * half..(first_pos + 1) * half];
+                let frs = &self.rope_sin[first_pos * half..(first_pos + 1) * half];
+                apply_neox_partial_rope(t, frc, frs);
+                let dst_off = (attn_slot * state.max_pools + pool_idx) * id;
+                f32_to_f16_slice(t, &mut state.idx_pooled_k[dst_off..dst_off + id], caps);
+            }
+
+            let n_pool = seq_len / kpool;
+            let top_pools = c.idx_top_k / kpool;
+            if n_pool > top_pools {
+                let inh = c.idx_n_heads;
+                prepare_quant(&state.cur, &mut state.quant_in, &[iq_proj.ty]);
+                matvec_par(
+                    iq_proj,
+                    &state.cur,
+                    &state.quant_in,
+                    &mut state.idx_q[..inh * id],
+                    caps,
+                    runner,
+                );
+                for h in 0..inh {
+                    let qh = &mut state.idx_q[h * id..(h + 1) * id];
+                    rms_norm_in_place(qh, &qsa.idx_q_norm, eps);
+                    apply_neox_partial_rope(qh, rc, rs);
+                }
+                let iscale = 1.0 / f32_sqrt(id as f32);
+                state.idx_scores.clear();
+                let pbase = attn_slot * state.max_pools * id;
+                for b in 0..n_pool {
+                    let kp = &state.idx_pooled_k[pbase + b * id..pbase + (b + 1) * id];
+                    let mut sc = 0.0f32;
+                    for h in 0..inh {
+                        let d = dot_f16_vec(kp, &state.idx_q[h * id..(h + 1) * id], caps);
+                        if d > 0.0 {
+                            sc += d;
+                        }
+                    }
+                    state.idx_scores.push((sc * iscale, b));
+                }
+                state
+                    .idx_scores
+                    .select_nth_unstable_by(top_pools, |a, b| {
+                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                    });
+                state.idx_sel_toks.clear();
+                for &(_, b) in &state.idx_scores[..top_pools] {
+                    let base_t = b * kpool;
+                    for off in 0..kpool {
+                        state.idx_sel_toks.push(base_t + off);
+                    }
+                }
+                for t in n_pool * kpool..seq_len {
+                    state.idx_sel_toks.push(t);
+                }
+                state.idx_sel_toks.sort_unstable();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        prepare_quant(
+            &state.cur,
+            &mut state.quant_in,
+            &[qsa.wq.ty, qsa.wk.ty, qsa.wv.ty],
+        );
+        matvec_par(qsa.wq, &state.cur, &state.quant_in, &mut state.q_full, caps, runner);
+        matvec_par(qsa.wk, &state.cur, &state.quant_in, &mut state.k_buf, caps, runner);
+        matvec_par(qsa.wv, &state.cur, &state.quant_in, &mut state.v_buf, caps, runner);
+
+        // De-interleave [q_h (256) | gate_h (256)] per head, apply Q/K RMSNorm and partial NeoX IMRoPE.
+        for h in 0..nh {
+            let src = h * 2 * hd;
+            let dst = h * hd;
+            state.q_buf[dst..dst + hd].copy_from_slice(&state.q_full[src..src + hd]);
+            state.attn_gate[dst..dst + hd].copy_from_slice(&state.q_full[src + hd..src + 2 * hd]);
+            rms_norm_in_place(&mut state.q_buf[dst..dst + hd], &qsa.q_norm, eps);
+            apply_neox_partial_rope(&mut state.q_buf[dst..dst + hd], rc, rs);
+        }
+        for h in 0..nkv {
+            let dst = h * hd;
+            rms_norm_in_place(&mut state.k_buf[dst..dst + hd], &qsa.k_norm, eps);
+            apply_neox_partial_rope(&mut state.k_buf[dst..dst + hd], rc, rs);
+        }
+
+        let kv_layer_base = attn_slot * c.max_seq_len * kv_dim;
+        let kv_pos_off = kv_layer_base + pos * kv_dim;
+        f32_to_f16_slice(
+            &state.k_buf,
+            &mut state.k_cache[kv_pos_off..kv_pos_off + kv_dim],
+            caps,
+        );
+        f32_to_f16_slice(
+            &state.v_buf,
+            &mut state.v_cache[kv_pos_off..kv_pos_off + kv_dim],
+            caps,
+        );
+
+        let k_layer = &state.k_cache[kv_layer_base..kv_layer_base + seq_len * kv_dim];
+        let v_layer = &state.v_cache[kv_layer_base..kv_layer_base + seq_len * kv_dim];
+        let q_buf: &[f32] = &state.q_buf;
+        let attn_gate: &[f32] = &state.attn_gate;
+        let sel_toks: &[usize] = &state.idx_sel_toks;
+        let out_addr = state.attn_out.as_mut_ptr() as usize;
+        let scores_addr = state.scores.as_mut_ptr() as usize;
+        let max_seq = c.max_seq_len;
+        let attn_scale = 1.0 / f32_sqrt(hd as f32);
+
+        let head_work = |wid: usize, total: usize| {
+            let mut h = wid;
+            while h < nh {
+                let qh = &q_buf[h * hd..(h + 1) * hd];
+                let kvh_off = (h / kv_group) * hd;
+                let n_att = if use_sparse { sel_toks.len() } else { seq_len };
+                let sc = unsafe {
+                    core::slice::from_raw_parts_mut((scores_addr as *mut f32).add(h * max_seq), n_att)
+                };
+                let mut max_s = f32::NEG_INFINITY;
+                if use_sparse {
+                    for (si, &t) in sel_toks.iter().enumerate() {
+                        let kh = &k_layer[t * kv_dim + kvh_off..t * kv_dim + kvh_off + hd];
+                        let s = dot_f16_vec(kh, qh, caps) * attn_scale;
+                        sc[si] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                } else {
+                    for t in 0..seq_len {
+                        let kh = &k_layer[t * kv_dim + kvh_off..t * kv_dim + kvh_off + hd];
+                        let s = dot_f16_vec(kh, qh, caps) * attn_scale;
+                        sc[t] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                }
+                let mut sum_e = 0.0f32;
+                for v in sc.iter_mut() {
+                    let e = f32_exp(*v - max_s);
+                    *v = e;
+                    sum_e += e;
+                }
+                let inv_e = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+                let oh = unsafe {
+                    core::slice::from_raw_parts_mut((out_addr as *mut f32).add(h * hd), hd)
+                };
+                oh.fill(0.0);
+                if use_sparse {
+                    for (si, &t) in sel_toks.iter().enumerate() {
+                        let vh = &v_layer[t * kv_dim + kvh_off..t * kv_dim + kvh_off + hd];
+                        axpy_f16_vec(oh, vh, sc[si] * inv_e, caps);
+                    }
+                } else {
+                    for t in 0..seq_len {
+                        let vh = &v_layer[t * kv_dim + kvh_off..t * kv_dim + kvh_off + hd];
+                        axpy_f16_vec(oh, vh, sc[t] * inv_e, caps);
+                    }
+                }
+                let gh = &attn_gate[h * hd..(h + 1) * hd];
+                for i in 0..hd {
+                    oh[i] *= sigmoid(gh[i]);
+                }
+                h += total;
+            }
+        };
+
+        if seq_len >= 16 && runner.worker_count() > 1 {
+            runner.run_parallel(&head_work);
+        } else {
+            head_work(0, 1);
+        }
+
+        prepare_quant(&state.attn_out, &mut state.quant_in, &[qsa.wo.ty]);
+        matvec_par(
+            qsa.wo,
+            &state.attn_out,
+            &state.quant_in,
+            &mut state.block_out,
+            caps,
+            runner,
+        );
+    }
+
+    fn run_moe_ffn(
+        &self,
+        layer_idx: usize,
+        state: &mut Qwen4ExpState,
+        runner: &dyn ParallelRunner,
+    ) {
+        let l = &self.layers[layer_idx];
+        let c = &self.config;
+        let ne = c.n_experts;
+        let k = c.n_experts_used;
+        let caps = self.caps;
+
+        // Router: softmax over all experts, top-k selection, renormalize.
+        prepare_quant(&state.cur, &mut state.quant_in, &[l.ffn_gate_inp.ty]);
+        matvec_row_range(
+            l.ffn_gate_inp.ty,
+            l.ffn_gate_inp.data,
+            l.ffn_gate_inp.cols,
+            0,
+            ne,
+            &state.cur,
+            &state.quant_in,
+            &mut state.router_logits[..ne],
+            caps,
+        );
+        let mut max_l = f32::NEG_INFINITY;
+        for &v in &state.router_logits[..ne] {
+            if v > max_l {
+                max_l = v;
+            }
+        }
+        let mut sum_p = 0.0f32;
+        for v in &mut state.router_logits[..ne] {
+            let e = f32_exp(*v - max_l);
+            *v = e;
+            sum_p += e;
+        }
+        let inv_p = if sum_p > 0.0 { 1.0 / sum_p } else { 0.0 };
+        for v in &mut state.router_logits[..ne] {
+            *v *= inv_p;
+        }
+
+        let mut top_idx = [0usize; 16];
+        let mut top_w = [f32::NEG_INFINITY; 16];
+        for e in 0..ne {
+            let p = state.router_logits[e];
+            // Keep top-k sorted descending (tie-break lower expert id).
+            if p > top_w[k - 1] {
+                let mut ins = k - 1;
+                while ins > 0 && p > top_w[ins - 1] {
+                    top_w[ins] = top_w[ins - 1];
+                    top_idx[ins] = top_idx[ins - 1];
+                    ins -= 1;
+                }
+                top_w[ins] = p;
+                top_idx[ins] = e;
+            }
+        }
+        let mut w_sum = 0.0f32;
+        for i in 0..k {
+            w_sum += top_w[i];
+        }
+        // Matches llama.cpp build_moe_ffn F16 min-normal clamp (6.103515625e-5 = 2^-14).
+        let inv_w = 1.0 / w_sum.max(f16_to_f32(0x0400));
+        let scale = if c.expert_weights_scale != 0.0 {
+            inv_w * c.expert_weights_scale
+        } else {
+            inv_w
+        };
+        for i in 0..k {
+            top_w[i] *= scale;
+        }
+
+        self.eval_routed_experts(
+            layer_idx,
+            &state.cur,
+            &top_idx[..k],
+            &top_w[..k],
+            &mut state.block_out,
+            runner,
+            &mut state.moe_scratch,
+        );
+
+        // Sigmoid-gated shared expert.
+        if let (Some(wg), Some(wu), Some(wd), Some(wgate_inp)) = (
+            l.ffn_gate_shexp,
+            l.ffn_up_shexp,
+            l.ffn_down_shexp,
+            l.ffn_gate_inp_shexp.as_deref(),
+        ) {
+            let sff = c.ff_shexp;
+            prepare_quant(&state.cur, &mut state.quant_in, &[wg.ty, wu.ty]);
+            matvec_par(wg, &state.cur, &state.quant_in, &mut state.shexp_gate, caps, runner);
+            matvec_par(wu, &state.cur, &state.quant_in, &mut state.shexp_up, caps, runner);
+            for i in 0..sff {
+                state.shexp_gate[i] = silu(state.shexp_gate[i]) * state.shexp_up[i];
+            }
+            prepare_quant(&state.shexp_gate, &mut state.quant_in, &[wd.ty]);
+            matvec_par(
+                wd,
+                &state.shexp_gate,
+                &state.quant_in,
+                &mut state.shexp_out,
+                caps,
+                runner,
+            );
+            let sgate = sigmoid(dot_f32_vec(wgate_inp, &state.cur, caps));
+            for i in 0..c.embed_dim {
+                state.block_out[i] += state.shexp_out[i] * sgate;
+            }
+        }
+    }
+
+    pub fn forward_token(
+        &self,
+        token: u32,
+        state: &mut Qwen4ExpState,
+        runner: &dyn ParallelRunner,
+        compute_logits: bool,
+        logits_out: &mut [f32],
+    ) -> Result<(), &'static str> {
+        let c = &self.config;
+        let pos = state.pos;
+        if pos >= c.max_seq_len {
+            return Err("KV cache context window full");
+        }
+
+        // Gather PLE n-gram embedding BEFORE pushing `token` to history.
+        if c.ple_layer.is_some() {
+            self.lookup_ple_embd(&state.token_history, token, &mut state.ple_emb);
+        }
+        state.token_history.push(token);
+
+        // Init hc parallel streams as identical copies of token embedding.
+        self.lookup_token_embd(token, &mut state.cur);
+        for s in 0..c.hc_count {
+            let off = s * c.embed_dim;
+            state.res_hc[off..off + c.embed_dim].copy_from_slice(&state.cur);
+        }
+
+        let mut inject = [0.0f32; 8];
+        for il in 0..c.n_layers {
+            if (il & 3) == 0 {
+                runner.poll_progress();
+            }
+            let layer = &self.layers[il];
+            if let Some(ple) = &layer.ple {
+                self.run_ple(ple, state, runner);
+            }
+
+            self.run_hc_mix(
+                &layer.hc_attn,
+                &state.res_hc,
+                &mut state.hc_xn,
+                &mut state.hc_lo_inj,
+                &mut state.hc_gate,
+                &mut state.cur,
+                Some(&mut inject[..c.hc_count]),
+                &mut state.quant_in,
+                runner,
+            );
+
+            match &layer.mixer {
+                Qwen4Mixer::DeltaNet(dn) => self.run_deltanet(dn, layer.recr_slot, state, runner),
+                Qwen4Mixer::Qsa(qsa) => self.run_qsa(qsa, layer.attn_slot, pos, state, runner),
+            }
+
+            self.run_hc_combine(&mut state.res_hc, &state.block_out, &inject[..c.hc_count]);
+
+            self.run_hc_mix(
+                &layer.hc_ffn,
+                &state.res_hc,
+                &mut state.hc_xn,
+                &mut state.hc_lo_inj,
+                &mut state.hc_gate,
+                &mut state.cur,
+                Some(&mut inject[..c.hc_count]),
+                &mut state.quant_in,
+                runner,
+            );
+
+            self.run_moe_ffn(il, state, runner);
+
+            self.run_hc_combine(&mut state.res_hc, &state.block_out, &inject[..c.hc_count]);
+        }
+
+        state.pos += 1;
+
+        if compute_logits {
+            self.run_hc_mix(
+                &self.output_hc,
+                &state.res_hc,
+                &mut state.hc_xn,
+                &mut state.hc_lo_inj,
+                &mut state.hc_gate,
+                &mut state.cur,
+                None,
+                &mut state.quant_in,
+                runner,
+            );
+            prepare_quant(&state.cur, &mut state.quant_in, &[self.output.ty]);
+            matvec_par(
+                self.output,
+                &state.cur,
+                &state.quant_in,
+                &mut logits_out[..c.vocab_size],
+                self.caps,
+                runner,
+            );
+        }
+
+        Ok(())
+    }
+}

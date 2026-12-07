@@ -796,10 +796,40 @@ impl ComputeState {
         self.mmu.flush_tlb();
     }
 
+    pub fn upload_kernel_blob(&mut self, blob: &NvKernelBlob) -> Result<u64, String> {
+        upload_kernel(&mut self.mmu, blob)
+    }
+
+    pub fn zero_vram_range(&mut self, dst_va: u64, len: usize) -> Result<(), String> {
+        if len == 0 {
+            return Ok(());
+        }
+        let clear_len = len.min(self.stage_bytes);
+        unsafe {
+            core::ptr::write_bytes(self.stage_sys_pa as *mut u8, 0, clear_len);
+        }
+        flush_dma_pub(self.stage_sys_pa, clear_len);
+        let mut off = 0usize;
+        while off < len {
+            let chunk = (len - off).min(clear_len);
+            self.dma_copy_sync(dst_va + off as u64, self.stage_sys_va, chunk)?;
+            off += chunk;
+        }
+        Ok(())
+    }
+
     pub fn reset_model_arena(&mut self) {
         if self.mmu.model_vram_mark != 0 {
             self.mmu.vram_cur = self.mmu.model_vram_mark;
         }
+    }
+
+    pub fn vram_cursor(&self) -> u64 {
+        self.mmu.vram_cur
+    }
+
+    pub fn restore_vram_cursor(&mut self, mark: u64) {
+        self.mmu.vram_cur = mark;
     }
 
     pub fn vram_used_mib(&self) -> u64 {
@@ -933,13 +963,7 @@ impl ComputeState {
         (self.compute_ch.sem_va, self.compute_ch.sem_seq)
     }
 
-    pub fn submit_qmd_chain_sync(
-        &mut self,
-        first_qmd_va: u64,
-        target: u32,
-        timeout_ms: u64,
-        label: &str,
-    ) -> Result<(), String> {
+    pub fn submit_qmd_chain_async(&mut self, first_qmd_va: u64) {
         let pb = [
             nvm_hdr(1, NVC5C0_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
             0x1011,
@@ -949,7 +973,26 @@ impl ComputeState {
             0x3,
         ];
         self.compute_ch.submit(self.bar0, &pb);
+    }
+
+    pub fn wait_compute_sem(
+        &mut self,
+        target: u32,
+        timeout_ms: u64,
+        label: &str,
+    ) -> Result<(), String> {
         self.compute_ch.wait_sem(self.bar0, target, timeout_ms, label)
+    }
+
+    pub fn submit_qmd_chain_sync(
+        &mut self,
+        first_qmd_va: u64,
+        target: u32,
+        timeout_ms: u64,
+        label: &str,
+    ) -> Result<(), String> {
+        self.submit_qmd_chain_async(first_qmd_va);
+        self.wait_compute_sem(target, timeout_ms, label)
     }
 
     pub fn query_pstate(&self) -> u32 {

@@ -7,6 +7,7 @@ pub mod inkling2;
 pub mod math;
 pub mod model;
 pub mod quant;
+pub mod qwen4exp;
 pub mod routecrack;
 pub mod tokenizer;
 
@@ -20,5 +21,10 @@ pub use model::{
     Sampler, SerialRunner,
 };
 pub use quant::SimdCaps;
+pub use qwen4exp::{
+    Qwen4DeltaNetWeights, Qwen4Exp3d, Qwen4ExpConfig, Qwen4ExpModel, Qwen4ExpState,
+    Qwen4HcWeights, Qwen4Layer, Qwen4Mat, Qwen4Mixer, Qwen4MoeScratch, Qwen4PleWeights,
+    Qwen4QsaWeights,
+};
 pub use routecrack::{RC2_MAX_DRAFT, RouteCrackEngine, RouteCrackStats};
 pub use tokenizer::{Tokenizer, Utf8StreamDecoder};

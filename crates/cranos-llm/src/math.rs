@@ -223,6 +223,22 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + f32_exp(-x))
 }
 
+#[inline]
+pub fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        f32_exp(x)
+    } else {
+        f32_ln(1.0 + f32_exp(x))
+    }
+}
+
+#[inline]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
 /// Fast accurate tanh(x) for f32 (max error < 2e-7 across all finite inputs).
 #[inline]
 pub fn f32_tanh(x: f32) -> f32 {

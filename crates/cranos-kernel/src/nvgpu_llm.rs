@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 
-use cranos_llm::Model;
+use cranos_llm::{Model, ParallelRunner};
 
 use crate::cpu;
 use crate::kprintln;
@@ -60,10 +60,13 @@ static GPU_LLM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static mut ACTIVE_LLM: Option<NvGpuLlm> = None;
 
 pub fn is_active() -> bool {
-    GPU_LLM_ACTIVE.load(Ordering::Acquire)
+    GPU_LLM_ACTIVE.load(Ordering::Acquire) || crate::nvgpu_qwen4::is_active()
 }
 
 pub fn status_line() -> String {
+    if crate::nvgpu_qwen4::is_active() {
+        return crate::nvgpu_qwen4::status_line();
+    }
     if let Some(m) = unsafe { (*core::ptr::addr_of!(ACTIVE_LLM)).as_ref() } {
         format!(
             "active ({}L, {}MiB VRAM, upload={}ms)",
@@ -74,7 +77,14 @@ pub fn status_line() -> String {
     }
 }
 
+pub fn reset_state() {
+    if crate::nvgpu_qwen4::is_active() {
+        crate::nvgpu_qwen4::reset_state();
+    }
+}
+
 pub fn unload_active() {
+    crate::nvgpu_qwen4::unload_active();
     GPU_LLM_ACTIVE.store(false, Ordering::Release);
     let had = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).take().is_some() };
     if had {
@@ -212,6 +222,9 @@ pub fn try_load_model(model: &Model<'_>) -> Result<bool, String> {
     unload_active();
     if !nvgpu_exec::is_compute_ready() {
         return Ok(false);
+    }
+    if let Some(q4) = model.qwen4exp() {
+        return crate::nvgpu_qwen4::try_load(q4);
     }
     let Some(view) = model.dense_q8_view() else {
         kprintln!(
@@ -561,11 +574,18 @@ impl SqrtApprox for f32 {
 /// - When `compute_logits == true` and `out_logits` is `Some(buf)`: also DMAs full `f32` logits
 ///   into `buf` for temperature / top-p / repeat-penalty sampling.
 pub fn forward_token(
+    model: &Model<'_>,
     token: u32,
     pos: usize,
     compute_logits: bool,
     out_logits: Option<&mut [f32]>,
+    runner: &dyn ParallelRunner,
 ) -> Result<Option<u32>, String> {
+    if crate::nvgpu_qwen4::is_active()
+        && let Some(q4) = model.qwen4exp()
+    {
+        return crate::nvgpu_qwen4::forward_token(q4, token, pos, compute_logits, out_logits, runner);
+    }
     let llm = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).as_mut() }
         .ok_or_else(|| String::from("GPU LLM not loaded"))?;
     if pos >= llm.max_seq_len {

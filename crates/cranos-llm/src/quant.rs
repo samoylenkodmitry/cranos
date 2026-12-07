@@ -249,6 +249,24 @@ pub fn dequantize_row(ty: GgmlType, row_bytes: &[u8], out: &mut [f32]) {
                 }
             }
         }
+        GgmlType::Q5_0 => {
+            let nb = cols / 32;
+            for b in 0..nb {
+                let blk = &row_bytes[b * 22..b * 22 + 22];
+                let d = read_f16_le(blk, 0);
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                let dst = &mut out[b * 32..b * 32 + 32];
+                for j in 0..16 {
+                    let xh_0 = ((qh >> j) << 4) & 0x10;
+                    let xh_1 = (qh >> (j + 12)) & 0x10;
+                    let byte = blk[6 + j] as u32;
+                    let x0 = ((byte & 0x0F) | xh_0) as i32 - 16;
+                    let x1 = ((byte >> 4) | xh_1) as i32 - 16;
+                    dst[j] = d * (x0 as f32);
+                    dst[j + 16] = d * (x1 as f32);
+                }
+            }
+        }
         GgmlType::Q4K => {
             let nb = cols / 256;
             for b in 0..nb {
@@ -617,6 +635,15 @@ fn dot_iq4_xs_q8_k_scalar(w_row: &[u8], x_q: &[BlockQ8K]) -> f32 {
             bsum += dl * isum;
         }
         sum += d * (bsum as f32);
+    }
+    sum
+}
+
+fn dot_bf16_scalar(w_row: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (i, &xv) in x.iter().enumerate() {
+        let hi = u16::from_le_bytes([w_row[i * 2], w_row[i * 2 + 1]]) as u32;
+        sum += f32::from_bits(hi << 16) * xv;
     }
     sum
 }
@@ -1784,6 +1811,35 @@ mod simd_x86 {
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_bf16_f32(w: *const u16, x: *const f32, len: usize) -> f32 {
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let b0 = _mm_loadu_si128(w.add(i) as *const __m128i);
+            let b1 = _mm_loadu_si128(w.add(i + 8) as *const __m128i);
+            let f0 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(b0)));
+            let f1 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(b1)));
+            acc0 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(x.add(i)), acc0);
+            acc1 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(x.add(i + 8)), acc1);
+            i += 16;
+        }
+        while i + 8 <= len {
+            let b0 = _mm_loadu_si128(w.add(i) as *const __m128i);
+            let f0 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(b0)));
+            acc0 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(x.add(i)), acc0);
+            i += 8;
+        }
+        let mut sum = hsum_ps(_mm256_add_ps(acc0, acc1));
+        while i < len {
+            let hi = (*w.add(i)) as u32;
+            sum += f32::from_bits(hi << 16) * *x.add(i);
+            i += 1;
+        }
+        sum
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_f16_f32(w: *const u16, x: *const f32, len: usize) -> f32 {
         let mut acc0 = _mm256_setzero_ps();
         let mut acc1 = _mm256_setzero_ps();
@@ -1995,6 +2051,14 @@ pub fn matvec_row_range(
                 }
                 return;
             }
+            GgmlType::Bf16 => {
+                while r < row_end {
+                    let w = unsafe { weights.as_ptr().add(r * row_stride) as *const u16 };
+                    out[r - row_start] = unsafe { simd_x86::dot_bf16_f32(w, x_f32.as_ptr(), cols) };
+                    r += 1;
+                }
+                return;
+            }
             GgmlType::F32 => {
                 while r + 4 <= row_end {
                     let base = weights.as_ptr();
@@ -2040,6 +2104,7 @@ pub fn matvec_row_range(
             GgmlType::Mxfp4 => dot_mxfp4_q8_0_scalar(row, &x_q.q8_0),
             GgmlType::Iq4Xs => dot_iq4_xs_q8_k_scalar(row, &x_q.q8_k),
             GgmlType::F16 => dot_f16_scalar(row, x_f32),
+            GgmlType::Bf16 => dot_bf16_scalar(row, x_f32),
             GgmlType::F32 => dot_f32_scalar(row, x_f32),
             _ => 0.0,
         };

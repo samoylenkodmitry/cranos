@@ -1097,11 +1097,30 @@ pub fn encode_screen_bmp(scale: u32) -> Option<Vec<u8>> {
     bmp.extend_from_slice(&0u32.to_le_bytes());
 
     let pad = row_bytes - out_w * 3;
+    let area = (sc * sc) as u32;
+    let half = area / 2;
     for oy in (0..out_h).rev() {
         let sy = oy * sc;
         for ox in 0..out_w {
             let sx = ox * sc;
-            let (r, g, b) = fb.sample_with_cursor(sx, sy);
+            let (r, g, b) = if sc == 1 {
+                fb.sample_with_cursor(sx, sy)
+            } else {
+                let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                for dy in 0..sc {
+                    for dx in 0..sc {
+                        let (pr, pg, pb) = fb.sample_with_cursor(sx + dx, sy + dy);
+                        sr += pr as u32;
+                        sg += pg as u32;
+                        sb += pb as u32;
+                    }
+                }
+                (
+                    ((sr + half) / area) as u8,
+                    ((sg + half) / area) as u8,
+                    ((sb + half) / area) as u8,
+                )
+            };
             bmp.push(b);
             bmp.push(g);
             bmp.push(r);

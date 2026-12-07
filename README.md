@@ -44,27 +44,31 @@ All `samarch` numbers were measured on **real bare metal** (Clevo laptop, AMD Ry
 
 ## Screenshots
 
-All bare-metal framebuffer captures below were taken live from CranOS via `/screen.bmp` over its built-in Gigabit TCP stack.
+All bare-metal captures below were taken live at native **`1920x1080`** lossless resolution (`GET /screen.bmp?scale=1`, `0.13 s` per `6.2 MB` frame) from **CranOS v0.13** over its built-in Gigabit TCP stack. Click any image to view pixel-exact `1920x1080`.
 
-### `Qwen4-35B-A3B` — Hybrid Bare-Metal RTX 2070 + CPU (v0.13, `31.8 tok/s`)
+### `Qwen4-35B-A3B` — Hybrid Bare-Metal RTX 2070 + CPU (`1920x1080`)
 ![Qwen4-35B-A3B running hybrid bare metal on RTX 2070 and Ryzen 9 3950X](docs/screenshots/qwen4_35b_hybrid_gpu.png)
-*3-turn chat with incremental KV prefix reuse (`165` and `196` cached tokens), `31.8 tok/s` greedy / `31.4 tok/s` sampled, `99.7 GB/s` effective bandwidth, `12` native `Q4_K` routed-expert layers (`blk.10..=21`) + all `40` always-active layers in `7,920 MiB` VRAM, async GPU shared expert overlap across the `28` CPU routed-expert layers.*
+*3-turn chat with incremental KV prefix reuse: `12` native `Q4_K` routed-expert layers (`blk.10..=21`) + all `40` always-active layers in `7,920 MiB` VRAM, async GPU shared expert overlap across `28` CPU routed-expert layers. Shown here during a hot back-to-back session (`30.0` / `29.7 tok/s`, `89 C` CPU / `88 C` GPU); isolated steady runs reach **`31.8 tok/s`** greedy / **`31.4 tok/s`** sampled (`99.7 GB/s`).*
 
-### `ZeroApp-2B` — 100% Bare-Metal RTX 2070 GDDR6 (v0.12, `92.9 tok/s`)
+### `ZeroApp-2B` — 100% Bare-Metal RTX 2070 GDDR6 (`1920x1080`)
 ![ZeroApp-2B Q8_0 running 100% on bare-metal RTX 2070](docs/screenshots/zeroapp_2b_rtx2070.png)
-*All 42 `Q8_0` layers (`550` hardware-chained `QMDV02_03` descriptors) running directly on `TU106M` at `92.9 tok/s` greedy (`222.1 GB/s`) and `83.9 tok/s` sampled (`200.5 GB/s`), `6.5x` faster than the 16-core CPU baseline.*
+*All 42 `Q8_0` layers (`550` hardware-chained `QMDV02_03` descriptors) running directly on `TU106M` with zero Linux, `nvidia.ko`, or CUDA. Shown here during a hot back-to-back session (`86.5` / `86.2 tok/s`, `206.8 GB/s`); isolated runs reach **`92.9 tok/s`** greedy (`222.1 GB/s`).*
 
-### More Captures
+### Hardware Triage & Silicon Forensics — `F9` (`1920x1080`)
+![F9 Hardware Triage UI catching NVMe media errors](docs/screenshots/triage_f9_bare_metal.png)
+*Live NVMe SMART audit flagging `[CRITICAL] media_err=49 err_log=935` on `nvme1`, GPT/NTFS/ESP volumes, AMD SMCA crash banks, PCIe ECAM/AER links, and ACPI table checksums (SSD serial numbers masked).*
 
-| Hardware Triage & Silicon Forensics (`F9`, v0.10) | Bare-Metal NVMe/ext4 Model Chooser (`F7`) |
-| :---: | :---: |
-| ![F9 Hardware Triage UI catching NVMe media errors](docs/screenshots/triage_f9_bare_metal.png) | ![Bare-metal NVMe Model Chooser over HTTP KVM](docs/screenshots/model_chooser_nvme.png) |
-| *Live NVMe SMART check flagging `[CRITICAL] media_err=49 err_log=907` on `nvme1`, GPT/NTFS/ESP volumes, AMD SMCA banks, PCIe AER links, and ACPI checksums (SSD serials masked).* | *Discovers `.gguf` files directly on NVMe ext4 above 4 GiB with SMP barrier, Gigabit NIC, and Intel HDA status.* |
+### Bare-Metal NVMe/ext4 Model Chooser — `F7` (`1920x1080`)
+![Bare-metal NVMe Model Chooser over HTTP KVM](docs/screenshots/model_chooser_nvme.png)
+*Discovers `.gguf` files directly on NVMe ext4 above 4 GiB (`Qwen4-35B-A3B`, `ZeroApp-2B`, `Qwen3-4B`, `Inkling-2-Mini-V3`) with 16-core SMP barrier, Gigabit Ethernet, and Intel HDA status.*
 
-| `ZeroApp-2B` CPU Baseline & Ring-3 `W^X` Sandbox (v0.11) | `Qwen3-4B` CPU `AVX-VNNI + AVX2` (QEMU+KVM) |
-| :---: | :---: |
-| ![ZeroApp-2B 16-core CPU baseline and exec_sandbox tool call](docs/screenshots/zeroapp_2b_cpu_sandbox.png) | ![Qwen3-4B Q4_K_M on 6 Intel P-cores with AVX-VNNI](docs/screenshots/qwen3_4b_avx_vnni.png) |
-| *`14.2 tok/s` (`34.0 GB/s`) on 16 Ryzen 9 3950X cores with XML tool call into the Ring-3 `W^X+NX` hardware sandbox (`exec_sandbox`).* | *`14.9 tok/s` (`37.1 GB/s`) on 6 Intel Core i5-12400 P-cores with 1 GiB huge pages.* |
+### `ZeroApp-2B` CPU Baseline & Ring-3 `W^X+NX` Sandbox (`1920x1080`)
+![ZeroApp-2B 16-core CPU baseline and exec_sandbox tool call](docs/screenshots/zeroapp_2b_cpu_sandbox.png)
+*`14.2 tok/s` (`34.1 GB/s`) on 16 Ryzen 9 3950X cores, followed by a native XML tool call assembling and executing x86_64 machine code inside the hardware Ring-3 `W^X+NX` sandbox (`RAX=42` in `2995 ns`).*
+
+### `Qwen3-4B` CPU `AVX-VNNI + AVX2` (`1280x800`, QEMU+KVM)
+![Qwen3-4B Q4_K_M on 6 Intel P-cores with AVX-VNNI](docs/screenshots/qwen3_4b_avx_vnni.png)
+*`14.9 tok/s` (`37.1 GB/s`) on 6 Intel Core i5-12400 P-cores with 1 GiB huge pages.*
 
 ## Architecture
 

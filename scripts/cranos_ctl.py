@@ -133,7 +133,7 @@ def main() -> None:
 
     sc = sub.add_parser("screen", help="Capture framebuffer BMP screenshot")
     sc.add_argument("-o", "--out", default="cranos-screen.bmp")
-    sc.add_argument("--scale", type=int, default=2, choices=[1, 2, 4])
+    sc.add_argument("--scale", type=int, default=1, choices=[1, 2, 4])
 
     bn = sub.add_parser("bench", help="Benchmark bare-metal Gigabit TCP transfer")
     bn.add_argument("--mb", type=int, default=4)

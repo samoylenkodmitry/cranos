@@ -4,5 +4,6 @@
 *.efi
 *.ppm
 *.png
+!docs/screenshots/*.png
 *.fd
 *.sock

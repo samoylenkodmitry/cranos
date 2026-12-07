@@ -1597,7 +1597,7 @@ impl NetStack {
             let esp_info = crate::fat32::summary_line();
             let ntfs_info = crate::ntfs::summary_line();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.11\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.12\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -1611,6 +1611,8 @@ impl NetStack {
                 sh,
                 VNC_PORT,
                 json_escape(&self.active_model_name),
+                crate::nvgpu::is_ready(),
+                crate::nvgpu_llm::is_active(),
                 json_escape(&esp_info),
                 json_escape(&ntfs_info),
                 crate::sandbox::is_ready(),
@@ -1979,6 +1981,57 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/gpu/probe" {
+            let body = crate::nvgpu::probe_report();
+            self.send_api_http_response(conn_idx, "200 OK", "text/plain; charset=utf-8", &body);
+        } else if method == "POST" && path_base == "/gpu/init" {
+            match crate::nvgpu::init_gsp() {
+                Ok(msg) => {
+                    let body = format!("{{\"ok\":true,\"status\":\"{}\"}}\n", json_escape(&msg));
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(msg) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "500 Internal Server Error",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
+        } else if method == "POST" && path_base == "/gpu/bench" {
+            match crate::nvgpu_exec::run_bench() {
+                Ok(msg) => {
+                    let body = format!("{{\"ok\":true,\"bench\":\"{}\"}}\n", json_escape(&msg));
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(msg) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "500 Internal Server Error",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
+        } else if method == "POST" && path_base == "/gpu/unload" {
+            match crate::nvgpu::unload_gsp() {
+                Ok(msg) => {
+                    let body = format!("{{\"ok\":true,\"status\":\"{}\"}}\n", json_escape(&msg));
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(msg) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "500 Internal Server Error",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
         } else if method == "POST" && path_base == "/reboot" {
             let entry_raw = query_param(path, "entry")
                 .or_else(|| crate::tools::extract_json_str(body_part, "entry"));
@@ -1992,7 +2045,7 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
-            body.push_str("CranOS v0.11 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
+            body.push_str("CranOS v0.12 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
             body.push_str(&format!("NIC: {} ({})\n", self.nic.name, format_mac(self.nic.mac)));
             body.push_str(&format!(
                 "IP: {}  Mask: {}  GW: {}  DNS: {}  VNC: :{}\n",
@@ -2005,6 +2058,11 @@ impl NetStack {
             body.push_str(&format!("ESP: {}\n", crate::fat32::summary_line()));
             body.push_str(&format!("NTFS: {}\n", crate::ntfs::summary_line()));
             body.push_str(&format!("Sandbox: {}\n", crate::sandbox::summary_line()));
+            body.push_str(&format!(
+                "GPU: {} | LLM: {}\n",
+                crate::nvgpu::summary_line(),
+                crate::nvgpu_llm::status_line()
+            ));
             body.push_str(&format!("Model: {}\n\n", self.active_model_name));
             body.push_str(&nvme::smart_and_gpt_report());
             body.push('\n');
@@ -2083,7 +2141,7 @@ impl NetStack {
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/bench\",\"POST /gpu/unload\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }

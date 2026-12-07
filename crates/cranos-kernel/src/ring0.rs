@@ -75,6 +75,22 @@ pub fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     }
 }
 
+pub(crate) fn pci_enable_bus_master(bus: u8, dev: u8, func: u8) {
+    let cur = pci_read32(bus, dev, func, 0x04);
+    let want = cur | 0x0000_0006; // Memory Space + Bus Master Enable
+    if want != cur {
+        let addr = 0x8000_0000u32
+            | ((bus as u32) << 16)
+            | ((dev as u32) << 11)
+            | ((func as u32) << 8)
+            | 0x04;
+        unsafe {
+            outl(PCI_CONFIG_ADDR, addr);
+            outl(PCI_CONFIG_DATA, want);
+        }
+    }
+}
+
 pub fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) -> Result<(), &'static str> {
     if !is_write_unlocked() {
         return Err("Ring-0 writes are LOCKED (press F8 or click Ring-0 to unlock)");

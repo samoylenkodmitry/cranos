@@ -18,6 +18,10 @@ mod llm_session;
 mod mem;
 mod net;
 mod ntfs;
+mod nvgpu;
+mod nvgpu_exec;
+mod nvgpu_kernels;
+mod nvgpu_llm;
 mod nvme;
 mod pal;
 mod power;
@@ -429,7 +433,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n======================================================");
-    kprintln!("  CranOS v0.11 — Bare-Metal Rescue, Ring-3 W^X Sandbox & AI");
+    kprintln!("  CranOS v0.12 — Bare-Metal Rescue, Ring-3 W^X Sandbox & AI");
     kprintln!("======================================================");
 
     gdt::init();

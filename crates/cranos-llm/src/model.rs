@@ -104,6 +104,83 @@ pub struct Model<'a> {
     backend: ModelBackend<'a>,
 }
 
+/// Read-only view of a pure-`Q8_0` dense Llama-style model for direct GPU upload.
+pub struct DenseQ8LayerView<'a> {
+    pub attn_norm: &'a [f32],
+    pub attn_q: &'a [u8],
+    pub attn_k: &'a [u8],
+    pub attn_v: &'a [u8],
+    pub attn_output: &'a [u8],
+    pub ffn_norm: &'a [f32],
+    pub ffn_gate: &'a [u8],
+    pub ffn_up: &'a [u8],
+    pub ffn_down: &'a [u8],
+}
+
+pub struct DenseQ8View<'a> {
+    pub token_embd: &'a [u8],
+    pub output_norm: &'a [f32],
+    pub output: &'a [u8],
+    pub rope_cos: &'a [f32],
+    pub rope_sin: &'a [f32],
+    pub layers: Vec<DenseQ8LayerView<'a>>,
+}
+
+impl<'a> Model<'a> {
+    /// Returns raw weight slices when the model is a pure-`Q8_0` dense transformer
+    /// compatible with the bare-metal Turing `dp4a` GPU backend (`head_dim == 128`,
+    /// `embed_dim` and `ffn_dim` multiples of 512, no biases or QK-norm).
+    pub fn dense_q8_view(&self) -> Option<DenseQ8View<'_>> {
+        let ModelBackend::Dense(d) = &self.backend else {
+            return None;
+        };
+        let c = &self.config;
+        if c.head_dim != 128 || (c.embed_dim % 512) != 0 || (c.ffn_dim % 512) != 0 {
+            return None;
+        }
+        if d.token_embd.ty != GgmlType::Q8_0 || d.output.ty != GgmlType::Q8_0 {
+            return None;
+        }
+        let mut layers = Vec::with_capacity(d.layers.len());
+        for l in &d.layers {
+            if l.attn_q.ty != GgmlType::Q8_0
+                || l.attn_k.ty != GgmlType::Q8_0
+                || l.attn_v.ty != GgmlType::Q8_0
+                || l.attn_output.ty != GgmlType::Q8_0
+                || l.ffn_gate.ty != GgmlType::Q8_0
+                || l.ffn_up.ty != GgmlType::Q8_0
+                || l.ffn_down.ty != GgmlType::Q8_0
+                || l.attn_q_bias.is_some()
+                || l.attn_k_bias.is_some()
+                || l.attn_v_bias.is_some()
+                || l.attn_q_norm.is_some()
+                || l.attn_k_norm.is_some()
+            {
+                return None;
+            }
+            layers.push(DenseQ8LayerView {
+                attn_norm: &l.attn_norm,
+                attn_q: l.attn_q.data,
+                attn_k: l.attn_k.data,
+                attn_v: l.attn_v.data,
+                attn_output: l.attn_output.data,
+                ffn_norm: &l.ffn_norm,
+                ffn_gate: l.ffn_gate.data,
+                ffn_up: l.ffn_up.data,
+                ffn_down: l.ffn_down.data,
+            });
+        }
+        Some(DenseQ8View {
+            token_embd: d.token_embd.data,
+            output_norm: &d.output_norm,
+            output: d.output.data,
+            rope_cos: &d.rope_cos,
+            rope_sin: &d.rope_sin,
+            layers,
+        })
+    }
+}
+
 pub struct KvCache {
     pub max_seq_len: usize,
     kv_dim: usize,

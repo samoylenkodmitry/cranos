@@ -178,6 +178,8 @@ pub struct LlmSession {
     tool_json_buf: String,
     pending_tool_call: Option<(String, String)>,
     tool_hops: u8,
+    gpu_active: bool,
+    gpu_greedy_tok: Option<u32>,
     sampler: Sampler,
     decoder: Utf8StreamDecoder,
     phase: SessionPhase,
@@ -206,7 +208,7 @@ impl LlmSession {
         let bytes: &'static [u8] =
             unsafe { core::slice::from_raw_parts(phys_addr as *const u8, size as usize) };
         let model = Model::load(bytes, max_seq_len)?;
-        let state = model.new_state();
+        let mut state = model.new_state();
         let parse_ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
 
         // On dual-CCD >8-core CPUs (e.g. Ryzen 9 3950X 16-core), running both CCDs at 100%
@@ -232,8 +234,61 @@ impl LlmSession {
             None
         };
 
+        let gpu_active = if crate::nvgpu_exec::is_compute_ready() {
+            match crate::nvgpu_llm::try_load_model(&model) {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    kprintln!("[nvgpu-llm] upload failed (using CPU fallback): {}", e);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        // Run a fast 1-token BOS logit parity sanity check right after GPU upload (restores pos=0).
+        if gpu_active {
+            let bos = model.tokenizer.bos_id.unwrap_or(1);
+            let mut gpu_logits = alloc::vec![0f32; model.config.vocab_size];
+            let tg = cpu::now_nanos();
+            match crate::nvgpu_llm::forward_token(bos, 0, true, Some(&mut gpu_logits)) {
+                Ok(Some(g_top)) => {
+                    let g_ms = (cpu::now_nanos() - tg) / 1_000_000;
+                    let tc = cpu::now_nanos();
+                    let cpu_runner = SmpRunner::new(decode_workers);
+                    if model.forward_token(bos, &mut state, &cpu_runner, true).is_ok() {
+                        let c_ms = (cpu::now_nanos() - tc) / 1_000_000;
+                        let mut max_diff = 0.0f32;
+                        let mut c_top = 0usize;
+                        let mut c_best = f32::NEG_INFINITY;
+                        for (i, (&cl, &gl)) in state.logits.iter().zip(gpu_logits.iter()).enumerate() {
+                            let d = (cl - gl).abs();
+                            if d > max_diff {
+                                max_diff = d;
+                            }
+                            if cl > c_best {
+                                c_best = cl;
+                                c_top = i;
+                            }
+                        }
+                        kprintln!(
+                            "[nvgpu-llm] BOS parity: max_logit_diff={:.4} top1 cpu={} gpu={} (cpu={}ms gpu={}ms)",
+                            max_diff, c_top, g_top, c_ms, g_ms
+                        );
+                    }
+                    state.kv.pos = 0;
+                }
+                Ok(None) => {
+                    kprintln!("[nvgpu-llm] BOS parity skipped (no token returned)");
+                }
+                Err(e) => {
+                    kprintln!("[nvgpu-llm] BOS parity failed: {}", e);
+                }
+            }
+        }
+
         kprintln!(
-            "[llm] Loaded {} ({}) in {}ms: {}P/{}L dim={} ffn={} experts={}/{} heads={}/{} ctx={} bytes/tok={}MiB prefill={}c decode={}c rc2={} tools={}",
+            "[llm] Loaded {} ({}) in {}ms: {}P/{}L dim={} ffn={} experts={}/{} heads={}/{} ctx={} bytes/tok={}MiB prefill={}c decode={}c rc2={} tools={} gpu={}",
             model.config.name,
             model.config.arch,
             parse_ms,
@@ -251,6 +306,7 @@ impl LlmSession {
             decode_workers,
             routecrack.is_some(),
             model.tokenizer.supports_any_tools(),
+            gpu_active,
         );
 
         Ok(Self {
@@ -275,6 +331,8 @@ impl LlmSession {
             tool_json_buf: String::new(),
             pending_tool_call: None,
             tool_hops: 0,
+            gpu_active,
+            gpu_greedy_tok: None,
             sampler: Sampler::chat(cpu::now_nanos()),
             decoder: Utf8StreamDecoder::default(),
             phase: SessionPhase::Idle,
@@ -736,18 +794,31 @@ impl LlmSession {
                     LogitsMode::None
                 };
 
-                let slice = &self.pending_prompt[self.prompt_cursor..slice_end];
-                if self
-                    .model
-                    .forward_batch(slice, &mut self.state, &self.prefill_runner, mode, false)
-                    .is_err()
-                {
+                let prefill_ok = if self.gpu_active && crate::nvgpu_llm::is_active() {
+                    let mut ok = true;
+                    for i in self.prompt_cursor..slice_end {
+                        let tok = self.pending_prompt[i];
+                        let need_logits = is_final_slice && i + 1 == slice_end;
+                        if self.forward_one_token(tok, need_logits).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
+                } else {
+                    let slice = &self.pending_prompt[self.prompt_cursor..slice_end];
+                    self.model
+                        .forward_batch(slice, &mut self.state, &self.prefill_runner, mode, false)
+                        .is_ok()
+                };
+                if !prefill_ok {
                     self.phase = SessionPhase::Idle;
                     let mut r = StepResult::empty();
                     r.piece = Some(String::from("\n[context limit reached]"));
                     r.finished = true;
                     return r;
                 }
+                let slice = &self.pending_prompt[self.prompt_cursor..slice_end];
                 self.kv_tokens.extend_from_slice(slice);
                 self.metrics.kv_pos = self.state.pos();
 
@@ -805,11 +876,7 @@ impl LlmSession {
                 // If a tool call just closed on `<|end_message|>`, forward `tok` into KV
                 // and immediately execute the native tool without speculative drafting.
                 if tool_ready {
-                    if self
-                        .model
-                        .forward_token(tok, &mut self.state, &self.decode_runner, true)
-                        .is_err()
-                    {
+                    if self.forward_one_token(tok, true).is_err() {
                         self.finish_generation();
                         let mut r = StepResult::empty();
                         r.piece = if piece.is_empty() { None } else { Some(piece) };
@@ -853,11 +920,7 @@ impl LlmSession {
                 }
 
                 if self.draft_buf.is_empty() {
-                    if self
-                        .model
-                        .forward_token(tok, &mut self.state, &self.decode_runner, true)
-                        .is_err()
-                    {
+                    if self.forward_one_token(tok, true).is_err() {
                         self.finish_generation();
                         let mut r = StepResult::empty();
                         r.piece = if piece.is_empty() { None } else { Some(piece) };
@@ -974,9 +1037,48 @@ impl LlmSession {
         }
     }
 
+    fn forward_one_token(&mut self, tok: u32, compute_logits: bool) -> Result<(), &'static str> {
+        self.gpu_greedy_tok = None;
+        if self.gpu_active && crate::nvgpu_llm::is_active() {
+            let pos = self.state.kv.pos;
+            let greedy_only = compute_logits
+                && (self.sampler.temperature <= 0.0
+                    || matches!(
+                        self.stream_mode,
+                        InklingStreamMode::Header
+                            | InklingStreamMode::ToolJson
+                            | InklingStreamMode::XmlTool
+                    ));
+            let logits_dst = if compute_logits && !greedy_only {
+                Some(self.state.logits.as_mut_slice())
+            } else {
+                None
+            };
+            match crate::nvgpu_llm::forward_token(tok, pos, compute_logits, logits_dst) {
+                Ok(greedy) => {
+                    if greedy_only {
+                        self.gpu_greedy_tok = greedy;
+                    }
+                    self.state.kv.pos = pos + 1;
+                    Ok(())
+                }
+                Err(e) => {
+                    kprintln!("[nvgpu-llm] forward_token error: {}", e);
+                    Err("gpu forward failed")
+                }
+            }
+        } else {
+            self.model
+                .forward_token(tok, &mut self.state, &self.decode_runner, compute_logits)
+        }
+    }
+
     /// Uses deterministic greedy sampling while generating Inkling-2 headers and tool JSON
     /// so JSON keys, quotes, and code payloads never suffer random token slips.
     fn sample_next_token(&mut self) -> u32 {
+        if let Some(t) = self.gpu_greedy_tok.take() {
+            return t;
+        }
         if matches!(
             self.stream_mode,
             InklingStreamMode::Header | InklingStreamMode::ToolJson | InklingStreamMode::XmlTool
@@ -993,7 +1095,7 @@ impl LlmSession {
         self.update_live_metrics();
         self.metrics.kv_pos = self.state.pos();
         kprintln!(
-            "[llm] Done: {} tok | ctx={} | TTFT={}ms | {}.{} tok/s | {}.{} GB/s | RC2={}/{} ({}%) | LoopCD={} | tools={}",
+            "[llm] Done: {} tok | ctx={} | TTFT={}ms | {}.{} tok/s | {}.{} GB/s | gpu={} | RC2={}/{} ({}%) | LoopCD={} | tools={}",
             self.metrics.tokens_generated,
             self.metrics.kv_pos,
             self.metrics.last_ttft_ms,
@@ -1001,6 +1103,7 @@ impl LlmSession {
             self.metrics.last_tok_per_sec_x10 % 10,
             self.metrics.last_gb_per_sec_x10 / 10,
             self.metrics.last_gb_per_sec_x10 % 10,
+            self.gpu_active && crate::nvgpu_llm::is_active(),
             self.metrics.spec_accepted,
             self.metrics.spec_drafted,
             self.metrics.spec_accept_pct,
@@ -1018,6 +1121,14 @@ impl LlmSession {
             let bytes = n * (self.model.bytes_per_token() as u128);
             let gb_x10 = (bytes * 10u128) / (elapsed_ns as u128);
             self.metrics.last_gb_per_sec_x10 = gb_x10 as u64;
+        }
+    }
+}
+
+impl Drop for LlmSession {
+    fn drop(&mut self) {
+        if self.gpu_active {
+            crate::nvgpu_llm::unload_active();
         }
     }
 }

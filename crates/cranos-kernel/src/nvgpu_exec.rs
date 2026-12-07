@@ -1,0 +1,1797 @@
+//! Bare-metal Turing (TU106M, `sm_75`) 5-level `MMU VER2` page tables,
+//! `TURING_CHANNEL_GPFIFO_A (0xC46F)`, `TURING_DMA_COPY_A (0xC5B5)`,
+//! `TURING_COMPUTE_A (0xC5C0)` `QMDV02_03` hardware queue & P0 boost engine.
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{Ordering, fence};
+
+use crate::cpu;
+use crate::kprintln;
+use crate::mem;
+use crate::nvgpu::{
+    self, GOP_VRAM_RESERVE, flush_dma_pub, pramin_read, pramin_write, rd32_pub, wr32_pub,
+};
+use crate::nvgpu_kernels::{self, NvKernelBlob};
+
+// Reserve [0 .. 16 MiB) for UEFI GOP framebuffer, [16 MiB .. 48 MiB) strictly for GPU page
+// tables (monotonic, never reset by bench/model reload), and [48 MiB .. 8,000 MiB) for data.
+const PT_VRAM_BASE: u64 = GOP_VRAM_RESERVE;
+const PT_VRAM_LIMIT: u64 = GOP_VRAM_RESERVE + (32 << 20); // 32 MiB = 8,192 4 KiB PT pages
+const VRAM_ALLOC_BASE: u64 = PT_VRAM_LIMIT;
+const VRAM_ALLOC_LIMIT: u64 = 0x1_F400_0000; // 8,000 MiB (7,952 MiB usable GDDR6)
+
+// All GPU VAs stay inside [64 GiB .. 512 GiB) (< 1 TiB = 1 << 40) so addr >> 8 fits in 32 bits
+// for QMDV02_03, SEND_PCAS_A, GP_ENTRY, and RELEASE0_ADDRESS.
+const GPU_VA_RESERVED_PDES: u64 = 0x0010_0000_0000; // 64 GiB (512 MiB window for GSP)
+const GPU_VA_RESERVED_SIZE: u64 = 512 << 20;
+const GPU_VA_ALLOC_BASE: u64 = GPU_VA_RESERVED_PDES + GPU_VA_RESERVED_SIZE;
+
+const LOCAL_MEM_WINDOW: u64 = 0x7293_0000_0000;
+const SHARED_MEM_WINDOW: u64 = 0x7294_0000_0000;
+
+// Turing VFN / Usermode / Flush BAR0 registers (per nouveau tu102_vfn_new + tu102/dev_vm.h).
+const NV_UFLUSH_FB_FLUSH: u32 = 0x0007_0000;
+const NV_VFN_PRIV_MMU_INVALIDATE_PDB: u32 = 0x00B8_30A0;
+const NV_VFN_PRIV_MMU_INVALIDATE_PDB_HI: u32 = 0x00B8_30A4;
+const NV_VFN_PRIV_MMU_INVALIDATE: u32 = 0x00B8_30B0;
+const NV_USERMODE_DOORBELL: u32 = 0x00BB_0090;
+const NV_PCCSR_CHANNEL_INST_BASE: u32 = 0x0080_0000;
+
+// NVIDIA RM classes & control commands (570.144).
+const NV01_ROOT: u32 = 0x0000;
+const NV01_DEVICE_0: u32 = 0x0080;
+const NV20_SUBDEVICE_0: u32 = 0x2080;
+const FERMI_VASPACE_A: u32 = 0x90F1;
+const TURING_CHANNEL_GPFIFO_A: u32 = 0xC46F;
+const TURING_DMA_COPY_A: u32 = 0xC5B5;
+const TURING_COMPUTE_A: u32 = 0xC5C0;
+
+const CMD_DMA_UNSET_PAGE_DIRECTORY: u32 = 0x0080_1814;
+const CMD_FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
+const CMD_VASPACE_COPY_SERVER_RESERVED_PDES: u32 = 0x90F1_0106;
+const CMD_KGR_GET_CONTEXT_BUFFERS_INFO: u32 = 0x2080_0A32;
+const CMD_GPU_PROMOTE_CTX: u32 = 0x2080_012B;
+const CMD_PERF_BOOST: u32 = 0x2080_200A;
+const CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
+const CMD_BUS_FLUSH_WITH_SYSMEMBAR: u32 = 0x2080_0A70;
+const CMD_GPFIFO_SCHEDULE: u32 = 0xA06F_0103;
+const CMD_GPFIFO_BIND: u32 = 0xA06F_0104;
+const CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN: u32 = 0xC36F_0108;
+const CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_INT: u32 = 0xC36F_0301;
+
+// Channel / class method offsets.
+const NVC46F_NON_STALL_INTERRUPT: u32 = 0x0020;
+const NVC46F_SEM_ADDR_LO: u32 = 0x005C;
+
+const NVC5B5_SET_OBJECT: u32 = 0x0000;
+const NVC5B5_SET_SEMAPHORE_A: u32 = 0x0240;
+const NVC5B5_LAUNCH_DMA: u32 = 0x0300;
+const NVC5B5_OFFSET_IN_UPPER: u32 = 0x0400;
+const NVC5B5_LINE_LENGTH_IN: u32 = 0x0418;
+
+const NVC5C0_SET_OBJECT: u32 = 0x0000;
+const NVC5C0_SET_SHADER_SHARED_MEMORY_WINDOW_A: u32 = 0x02A0;
+const NVC5C0_SEND_PCAS_A: u32 = 0x02B4;
+const NVC5C0_SEND_SIGNALING_PCAS_B: u32 = 0x02BC;
+const NVC5C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A: u32 = 0x02E4;
+const NVC5C0_SET_SPA_VERSION: u32 = 0x0310;
+const NVC5C0_SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
+const NVC5C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A: u32 = 0x07B0;
+const NVC5C0_INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x1698;
+
+const GPFIFO_ENTRIES: u32 = 2048; // 16 KiB ring per channel
+const PUSHBUF_DWORDS: usize = 1024; // 4 KiB per submit ring slot
+
+const PRIV_ROOT: u32 = 0xC1E0_0004;
+const USER_ROOT: u32 = 0xC100_0000;
+
+#[inline]
+const fn align_up(v: u64, a: u64) -> u64 {
+    (v + a - 1) & !(a - 1)
+}
+
+#[inline]
+fn wr32_le(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn wr64_le(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn wr16_le(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn rd32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn wr_mem_desc(buf: &mut [u8], off: usize, base: u64, size: u64, addr_space: u32, cache: u32) {
+    wr64_le(buf, off + 0, base);
+    wr64_le(buf, off + 8, size);
+    wr32_le(buf, off + 16, addr_space);
+    wr32_le(buf, off + 20, cache);
+}
+
+#[inline]
+pub fn nvm_hdr(subc: u32, mthd: u32, count: u32) -> u32 {
+    (2u32 << 28) | (count << 16) | (subc << 13) | (mthd >> 2)
+}
+
+/// Shadow node for our sparse 5-level Turing MMU VER2 page table tree (stored in VRAM).
+struct PtNode {
+    vram_paddr: u64,
+    children: Vec<(u16, Box<PtNode>)>,
+}
+
+impl PtNode {
+    fn new(vram_paddr: u64) -> Self {
+        Self {
+            vram_paddr,
+            children: Vec::new(),
+        }
+    }
+
+    fn find_mut(&mut self, idx: u16) -> Option<&mut PtNode> {
+        for (k, v) in &mut self.children {
+            if *k == idx {
+                return Some(v.as_mut());
+            }
+        }
+        None
+    }
+}
+
+struct GpuMmu {
+    bar0: u64,
+    pt_vram_cur: u64,
+    vram_cur: u64,
+    va_cur: u64,
+    root: PtNode,
+    // Watermark saved after engine init so LLM model unloads reclaim 100% of model data VRAM.
+    // Page tables (pt_vram_cur) and virtual addresses (va_cur, 448 GiB window) stay monotonic so
+    // bench/model resets can never overwrite live page tables or mix 2 MiB and 4 KiB PDE entries.
+    model_vram_mark: u64,
+}
+
+impl GpuMmu {
+    fn new(bar0: u64) -> Result<Self, String> {
+        let mut mmu = Self {
+            bar0,
+            pt_vram_cur: PT_VRAM_BASE,
+            vram_cur: VRAM_ALLOC_BASE,
+            va_cur: GPU_VA_ALLOC_BASE,
+            root: PtNode::new(0),
+            model_vram_mark: 0,
+        };
+        let root_pa = mmu.alloc_pt_page()?;
+        mmu.root.vram_paddr = root_pa;
+        Ok(mmu)
+    }
+
+    fn alloc_pt_page(&mut self) -> Result<u64, String> {
+        let pa = self.pt_vram_cur;
+        let end = pa + 0x1000;
+        if end > PT_VRAM_LIMIT {
+            return Err(String::from("GPU page-table VRAM pool exhausted"));
+        }
+        self.pt_vram_cur = end;
+        let zeros = [0u8; 4096];
+        pramin_write(self.bar0, pa, &zeros);
+        Ok(pa)
+    }
+
+    fn alloc_vram(&mut self, size: u64, align: u64) -> Result<u64, String> {
+        let a = align.max(0x1000);
+        let s = align_up(size.max(1), 0x1000);
+        let pa = align_up(self.vram_cur, a);
+        let end = pa.checked_add(s).ok_or_else(|| String::from("VRAM overflow"))?;
+        if end > VRAM_ALLOC_LIMIT {
+            return Err(format!(
+                "VRAM exhausted: need {} MiB, only {} MiB left",
+                s >> 20,
+                VRAM_ALLOC_LIMIT.saturating_sub(pa) >> 20
+            ));
+        }
+        self.vram_cur = end;
+        Ok(pa)
+    }
+
+    fn alloc_vram_zeroed(&mut self, size: u64, align: u64) -> Result<u64, String> {
+        let pa = self.alloc_vram(size, align)?;
+        let zeros = [0u8; 4096];
+        let mut off = 0u64;
+        let total = align_up(size.max(1), 0x1000);
+        while off < total {
+            let chunk = ((total - off) as usize).min(zeros.len());
+            pramin_write(self.bar0, pa + off, &zeros[..chunk]);
+            off += chunk as u64;
+        }
+        Ok(pa)
+    }
+
+    fn alloc_va(&mut self, size: u64, align: u64) -> u64 {
+        let a = align.max(0x1000);
+        let va = align_up(self.va_cur, a);
+        self.va_cur = va + align_up(size.max(1), a);
+        va
+    }
+
+    #[inline]
+    fn write_u64_vram(bar0: u64, pa: u64, val: u64) {
+        pramin_write(bar0, pa, &val.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_u128_vram(bar0: u64, pa: u64, lo: u64, hi: u64) {
+        let mut buf = [0u8; 16];
+        buf[..8].copy_from_slice(&lo.to_le_bytes());
+        buf[8..].copy_from_slice(&hi.to_le_bytes());
+        pramin_write(bar0, pa, &buf);
+    }
+
+    /// Ensures PDE3 -> PDE2 -> PDE1 exist for `va` and returns their 3 VRAM physical addresses.
+    fn ensure_top3(&mut self, va: u64) -> Result<[u64; 3], String> {
+        let i0 = ((va >> 47) & 0x3) as u16;
+        let i1 = ((va >> 38) & 0x1FF) as u16;
+        let i2 = ((va >> 29) & 0x1FF) as u16;
+        let bar0 = self.bar0;
+        let r_pa = self.root.vram_paddr;
+
+        if self.root.find_mut(i0).is_none() {
+            let pa = self.alloc_pt_page()?;
+            // NV_MMU_VER2_PDE: aperture=1 (VID_MEM), address = pa >> 4
+            let pde = (pa >> 4) | (1u64 << 1);
+            Self::write_u64_vram(bar0, r_pa + (i0 as u64) * 8, pde);
+            self.root.children.push((i0, Box::new(PtNode::new(pa))));
+        }
+        let l1_pa = self.root.find_mut(i0).unwrap().vram_paddr;
+        let need_l2 = self.root.find_mut(i0).unwrap().find_mut(i1).is_none();
+        if need_l2 {
+            let pa = self.alloc_pt_page()?;
+            let pde = (pa >> 4) | (1u64 << 1);
+            Self::write_u64_vram(bar0, l1_pa + (i1 as u64) * 8, pde);
+            self.root
+                .find_mut(i0)
+                .unwrap()
+                .children
+                .push((i1, Box::new(PtNode::new(pa))));
+        }
+        let l2_pa = self
+            .root
+            .find_mut(i0)
+            .unwrap()
+            .find_mut(i1)
+            .unwrap()
+            .vram_paddr;
+        let _ = i2;
+        Ok([r_pa, l1_pa, l2_pa])
+    }
+
+    fn ensure_pd0(&mut self, va: u64) -> Result<u64, String> {
+        let [_, _, l2_pa] = self.ensure_top3(va)?;
+        let i0 = ((va >> 47) & 0x3) as u16;
+        let i1 = ((va >> 38) & 0x1FF) as u16;
+        let i2 = ((va >> 29) & 0x1FF) as u16;
+        let need_l3 = self
+            .root
+            .find_mut(i0)
+            .unwrap()
+            .find_mut(i1)
+            .unwrap()
+            .find_mut(i2)
+            .is_none();
+        if need_l3 {
+            let pa = self.alloc_pt_page()?;
+            let pde = (pa >> 4) | (1u64 << 1);
+            Self::write_u64_vram(self.bar0, l2_pa + (i2 as u64) * 8, pde);
+            self.root
+                .find_mut(i0)
+                .unwrap()
+                .find_mut(i1)
+                .unwrap()
+                .children
+                .push((i2, Box::new(PtNode::new(pa))));
+        }
+        Ok(self
+            .root
+            .find_mut(i0)
+            .unwrap()
+            .find_mut(i1)
+            .unwrap()
+            .find_mut(i2)
+            .unwrap()
+            .vram_paddr)
+    }
+
+    fn ensure_spt(&mut self, va: u64) -> Result<u64, String> {
+        let l3_pa = self.ensure_pd0(va)?;
+        let i0 = ((va >> 47) & 0x3) as u16;
+        let i1 = ((va >> 38) & 0x1FF) as u16;
+        let i2 = ((va >> 29) & 0x1FF) as u16;
+        let i3 = ((va >> 21) & 0xFF) as u16;
+        let need_l4 = self
+            .root
+            .find_mut(i0)
+            .unwrap()
+            .find_mut(i1)
+            .unwrap()
+            .find_mut(i2)
+            .unwrap()
+            .find_mut(i3)
+            .is_none();
+        if need_l4 {
+            let pa = self.alloc_pt_page()?;
+            // DUAL_PDE small 4 KiB PT lives in upper 64 bits: aperture_small=1, addr=pa>>4.
+            let hi = (pa >> 4) | (1u64 << 1);
+            Self::write_u128_vram(self.bar0, l3_pa + (i3 as u64) * 16, 0, hi);
+            self.root
+                .find_mut(i0)
+                .unwrap()
+                .find_mut(i1)
+                .unwrap()
+                .find_mut(i2)
+                .unwrap()
+                .children
+                .push((i3, Box::new(PtNode::new(pa))));
+        }
+        Ok(self
+            .root
+            .find_mut(i0)
+            .unwrap()
+            .find_mut(i1)
+            .unwrap()
+            .find_mut(i2)
+            .unwrap()
+            .find_mut(i3)
+            .unwrap()
+            .vram_paddr)
+    }
+
+    #[inline]
+    fn make_pte(paddr: u64, sysmem: bool, uncached: bool, priv_bit: bool, ro_bit: bool) -> u64 {
+        // NV_MMU_VER2_PTE: valid=1, aper=0(VID)/2(SYS_COH), vol, priv(5), ro(6), kind=0(PITCH)
+        let aper = if sysmem { 2u64 } else { 0u64 };
+        let vol = if sysmem || uncached { 1u64 } else { 0u64 };
+        let prv = if priv_bit { 1u64 << 5 } else { 0 };
+        let ro = if ro_bit { 1u64 << 6 } else { 0 };
+        1u64 | (aper << 1) | (vol << 3) | prv | ro | ((paddr & !0xFFFu64) >> 4)
+    }
+
+    /// Maps a physically contiguous range (VRAM or coherent sysmem) using 2 MiB huge pages
+    /// where aligned and 4 KiB pages for unaligned edges.
+    fn map_range(
+        &mut self,
+        va_start: u64,
+        pa_start: u64,
+        size: u64,
+        sysmem: bool,
+        uncached: bool,
+        priv_bit: bool,
+        ro_bit: bool,
+    ) -> Result<(), String> {
+        let len = align_up(size.max(1), 0x1000);
+        let mut off = 0u64;
+        const HUGE_2M: u64 = 2 << 20;
+        while off < len {
+            let va = va_start + off;
+            let pa = pa_start + off;
+            let rem = len - off;
+            if rem >= HUGE_2M && (va & (HUGE_2M - 1)) == 0 && (pa & (HUGE_2M - 1)) == 0 {
+                let l3_pa = self.ensure_pd0(va)?;
+                let i3_start = ((va >> 21) & 0xFF) as usize;
+                let max_run = (256 - i3_start).min((rem / HUGE_2M) as usize);
+                let mut batch = vec![0u8; max_run * 16];
+                for k in 0..max_run {
+                    let pte = Self::make_pte(
+                        pa + (k as u64) * HUGE_2M,
+                        sysmem,
+                        uncached,
+                        priv_bit,
+                        ro_bit,
+                    );
+                    batch[k * 16..k * 16 + 8].copy_from_slice(&pte.to_le_bytes());
+                }
+                pramin_write(self.bar0, l3_pa + (i3_start as u64) * 16, &batch);
+                off += (max_run as u64) * HUGE_2M;
+            } else {
+                let spt_pa = self.ensure_spt(va)?;
+                let i4_start = ((va >> 12) & 0x1FF) as usize;
+                let max_run = (512 - i4_start).min((rem / 0x1000) as usize).max(1);
+                let mut batch = vec![0u8; max_run * 8];
+                for k in 0..max_run {
+                    let pte = Self::make_pte(
+                        pa + (k as u64) * 0x1000,
+                        sysmem,
+                        uncached,
+                        priv_bit,
+                        ro_bit,
+                    );
+                    batch[k * 8..k * 8 + 8].copy_from_slice(&pte.to_le_bytes());
+                }
+                pramin_write(self.bar0, spt_pa + (i4_start as u64) * 8, &batch);
+                off += (max_run as u64) * 0x1000;
+            }
+        }
+        Ok(())
+    }
+
+    fn valloc_vram_flags(
+        &mut self,
+        size: u64,
+        align: u64,
+        zero: bool,
+        uncached: bool,
+        priv_bit: bool,
+        ro_bit: bool,
+    ) -> Result<(u64, u64), String> {
+        let a = if size >= (2 << 20) {
+            align.max(2 << 20)
+        } else {
+            align.max(0x1000)
+        };
+        let pa = if zero {
+            self.alloc_vram_zeroed(size, a)?
+        } else {
+            self.alloc_vram(size, a)?
+        };
+        let va = self.alloc_va(size, a);
+        self.map_range(va, pa, size, false, uncached, priv_bit, ro_bit)?;
+        Ok((va, pa))
+    }
+
+    fn valloc_vram(
+        &mut self,
+        size: u64,
+        align: u64,
+        zero: bool,
+        uncached: bool,
+    ) -> Result<(u64, u64), String> {
+        self.valloc_vram_flags(size, align, zero, uncached, false, false)
+    }
+
+    fn valloc_sysmem(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
+        let a = align.max(0x1000);
+        let sz = align_up(size.max(1), 0x1000);
+        let pa = mem::alloc_dma_zeroed(sz as usize, a as usize)
+            .ok_or_else(|| format!("alloc {} KiB coherent sysmem failed", sz >> 10))?;
+        let va = self.alloc_va(sz, a);
+        self.map_range(va, pa, sz, true, true, false, false)?;
+        Ok((va, pa))
+    }
+
+    fn flush_tlb(&self) {
+        fence(Ordering::SeqCst);
+        fb_flush(self.bar0);
+        // Program PDB and invalidate all VA/PDB entries with sysmembar (per tu102_vmm_flush).
+        wr32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE_PDB, (self.root.vram_paddr >> 8) as u32);
+        wr32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE_PDB_HI, 0);
+        wr32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE, 0x8000_0043);
+        let start = cpu::now_nanos();
+        while (rd32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE) & 0x8000_0000) != 0 {
+            if cpu::now_nanos().saturating_sub(start) > 1_000_000_000 {
+                kprintln!("[nvgpu] warn: MMU_INVALIDATE timeout");
+                break;
+            }
+            cpu::busy_wait_us(2);
+        }
+    }
+}
+
+/// Official Turing `NVC5C0_QMDV02_03` 256-byte Queue Meta Data builder (`clc5c0qmd.h`).
+#[derive(Clone, Copy)]
+pub struct QmdV203 {
+    pub bytes: [u8; 256],
+}
+
+impl QmdV203 {
+    pub const fn zeroed() -> Self {
+        Self { bytes: [0u8; 256] }
+    }
+
+    /// Sets multi-word bitfield `MW(hi:lo)` (inclusive bit indices in 0..2048).
+    #[inline]
+    pub fn set_bits(&mut self, hi: usize, lo: usize, val: u64) {
+        let width = hi - lo + 1;
+        let mut v = if width >= 64 {
+            val
+        } else {
+            val & ((1u64 << width) - 1)
+        };
+        let mut bit = lo;
+        let mut rem = width;
+        while rem > 0 {
+            let byte_idx = bit / 8;
+            let bit_off = bit % 8;
+            let take = rem.min(8 - bit_off);
+            let mask = (((1u16 << take) - 1) << bit_off) as u8;
+            self.bytes[byte_idx] = (self.bytes[byte_idx] & !mask) | (((v as u8) << bit_off) & mask);
+            v >>= take;
+            bit += take;
+            rem -= take;
+        }
+    }
+
+    /// Initializes a Turing `sm_75` QMD pointing at `prog_va` and `cbuf0_va`.
+    pub fn build_kernel(
+        kern: &NvKernelBlob,
+        prog_va: u64,
+        cbuf0_va: u64,
+        grid_x: u32,
+        block_x: u32,
+    ) -> Self {
+        let mut q = Self::zeroed();
+        let shmem_aligned = align_up(0x400 + (kern.shmem as u64), 256);
+        let smem_cfg: u64 = if shmem_aligned <= 32 * 1024 { 0x09 } else { 0x11 }; // Turing 32K / 64K
+        let cbuf0_sz_shifted4 = align_up((kern.cbuf0_size as u64).max(0x180), 256) >> 4;
+        let prefetch_sz = (align_up(kern.code.len() as u64, 256) >> 8).min(0x1FF);
+
+        q.set_bits(133, 128, 0x3F); // QMD_GROUP_ID
+        q.set_bits(134, 134, 1); // SM_GLOBAL_CACHING_ENABLE
+        q.set_bits(189, 189, 1); // INVALIDATE_SHADER_DATA_CACHE
+        q.set_bits(191, 191, 1); // INVALIDATE_SHADER_CONSTANT_CACHE
+        q.set_bits(287, 256, (prog_va >> 8) & 0xFFFF_FFFF); // PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED
+        q.set_bits(366, 366, 1); // RELEASE_MEMBAR_TYPE = FE_SYSMEMBAR
+        q.set_bits(369, 368, 3); // CWD_MEMBAR_TYPE = L1_MEMBAR (L2/VRAM only; tail sets L1_SYSMEMBAR)
+        q.set_bits(378, 378, 1); // API_VISIBLE_CALL_LIMIT = NO_CHECK
+        q.set_bits(382, 382, 1); // SAMPLER_INDEX = VIA_HEADER_INDEX
+        q.set_bits(415, 384, grid_x as u64); // CTA_RASTER_WIDTH
+        q.set_bits(431, 416, 1); // CTA_RASTER_HEIGHT
+        q.set_bits(463, 448, 1); // CTA_RASTER_DEPTH
+        q.set_bits(561, 544, shmem_aligned); // SHARED_MEMORY_SIZE
+        q.set_bits(568, 562, smem_cfg); // MIN_SM_CONFIG_SHARED_MEM_SIZE
+        q.set_bits(575, 569, 0x11); // MAX_SM_CONFIG_SHARED_MEM_SIZE (64 KiB on Turing)
+        q.set_bits(579, 576, 3); // QMD_VERSION = 3 (02_03)
+        q.set_bits(583, 580, 2); // QMD_MAJOR_VERSION = 2
+        q.set_bits(607, 592, block_x as u64); // CTA_THREAD_DIMENSION0
+        q.set_bits(623, 608, 1); // CTA_THREAD_DIMENSION1
+        q.set_bits(639, 624, 1); // CTA_THREAD_DIMENSION2
+        q.set_bits(640, 640, 1); // CONSTANT_BUFFER_VALID(0)
+        q.set_bits(656, 648, kern.nregs as u64); // REGISTER_COUNT_V
+        q.set_bits(663, 657, smem_cfg); // TARGET_SM_CONFIG_SHARED_MEM_SIZE
+        q.set_bits(959, 955, 1); // BARRIER_COUNT = 1
+        q.set_bits(983, 960, 0x240); // SHADER_LOCAL_MEMORY_HIGH_SIZE
+        q.set_bits(991, 984, (kern.nregs as u64).min(255)); // REGISTER_COUNT
+        q.set_bits(1000, 992, (prog_va >> 40) & 0x1FF); // PROGRAM_PREFETCH_ADDR_UPPER_SHIFTED
+        q.set_bits(1009, 1001, prefetch_sz); // PROGRAM_PREFETCH_SIZE
+        q.set_bits(1023, 1016, 0x75); // SASS_VERSION = sm_75
+        // Constant buffer 0 (i = 0)
+        q.set_bits(1055, 1024, cbuf0_va & 0xFFFF_FFFF); // CONSTANT_BUFFER_ADDR_LOWER(0)
+        q.set_bits(1072, 1056, (cbuf0_va >> 32) & 0x1_FFFF); // CONSTANT_BUFFER_ADDR_UPPER(0)
+        q.set_bits(1074, 1074, 1); // CONSTANT_BUFFER_INVALIDATE(0)
+        q.set_bits(1087, 1075, cbuf0_sz_shifted4); // CONSTANT_BUFFER_SIZE_SHIFTED4(0)
+        // Program entry VA
+        q.set_bits(1567, 1536, prog_va & 0xFFFF_FFFF); // PROGRAM_ADDRESS_LOWER
+        q.set_bits(1584, 1568, (prog_va >> 32) & 0x1_FFFF); // PROGRAM_ADDRESS_UPPER
+        q
+    }
+
+    pub fn set_dependent(&mut self, next_qmd_va: u64) {
+        self.set_bits(141, 141, 1); // DEPENDENT_QMD_SCHEDULE_ENABLE
+        self.set_bits(142, 142, 1); // DEPENDENT_QMD_TYPE = GRID
+        self.set_bits(511, 480, (next_qmd_va >> 8) & 0xFFFF_FFFF); // DEPENDENT_QMD_POINTER
+    }
+
+    pub fn clear_dependent(&mut self) {
+        self.set_bits(141, 141, 0);
+        self.set_bits(511, 480, 0);
+    }
+
+    pub fn set_release0(&mut self, sem_va: u64, payload: u32) {
+        self.set_bits(138, 138, 1); // SEMAPHORE_RELEASE_ENABLE0
+        self.set_bits(369, 368, 1); // CWD_MEMBAR_TYPE = L1_SYSMEMBAR before host semaphore release
+        self.set_bits(767, 736, sem_va & 0xFFFF_FFFF);
+        self.set_bits(775, 768, (sem_va >> 32) & 0xFF);
+        self.set_bits(799, 799, 1); // ONE_WORD
+        self.set_bits(831, 800, payload as u64);
+    }
+
+    pub fn clear_release0(&mut self) {
+        self.set_bits(138, 138, 0);
+        self.set_bits(369, 368, 3); // CWD_MEMBAR_TYPE = L1_MEMBAR for interior chained QMD
+    }
+}
+
+/// Initializes standard `sm_75` driver header words in `cbuf0[0..0x160]`.
+pub fn init_cbuf0_header(cbuf: &mut [u8], grid_x: u32, block_x: u32) {
+    cbuf.fill(0);
+    wr32_le(cbuf, 0x00, block_x); // %ntid.x
+    wr32_le(cbuf, 0x04, 1); // %ntid.y
+    wr32_le(cbuf, 0x08, 1); // %ntid.z
+    wr32_le(cbuf, 0x0C, grid_x); // %nctaid.x
+    wr32_le(cbuf, 0x10, 1); // %nctaid.y
+    wr32_le(cbuf, 0x14, 1); // %nctaid.z
+    wr64_le(cbuf, 0x18, SHARED_MEM_WINDOW); // words 6..7
+    wr64_le(cbuf, 0x20, LOCAL_MEM_WINDOW); // words 8..9
+    wr64_le(cbuf, 0x28, 0x00FF_FDC0); // words 10..11
+}
+
+struct GpChannel {
+    ring_vram_pa: u64,
+    userd_vram_pa: u64,
+    ramfc_vram_pa: u64,
+    pb_va: u64,
+    pb_sys_pa: u64,
+    sem_va: u64,
+    sem_sys_pa: u64,
+    sem_seq: u32,
+    put: u32,
+    chid: u32,
+    token: u32,
+}
+
+#[inline]
+fn fb_flush(bar0: u64) {
+    wr32_pub(bar0, NV_UFLUSH_FB_FLUSH, 1);
+    for _ in 0..2000 {
+        if (rd32_pub(bar0, NV_UFLUSH_FB_FLUSH) & 1) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+impl GpChannel {
+    fn submit(&mut self, bar0: u64, words: &[u32]) {
+        let slot = (self.put as usize) & 7;
+        let pb_off = slot * PUSHBUF_DWORDS * 4;
+        let dst = (self.pb_sys_pa + pb_off as u64) as *mut u32;
+        for (i, &w) in words.iter().enumerate() {
+            unsafe { write_volatile(dst.add(i), w) };
+        }
+        flush_dma_pub(self.pb_sys_pa + pb_off as u64, words.len() * 4);
+
+        let cmd_va = self.pb_va + pb_off as u64;
+        // NVC46F GP_ENTRY: addr[39:2] | LEVEL_MAIN(0) | len_dwords(<<42)
+        let entry: u64 = (cmd_va & 0x00FF_FFFF_FFFC) | ((words.len() as u64) << 42);
+        let ring_idx = (self.put % GPFIFO_ENTRIES) as u64;
+        pramin_write(bar0, self.ring_vram_pa + ring_idx * 8, &entry.to_le_bytes());
+
+        self.put = self.put.wrapping_add(1);
+        let gp_put = self.put % GPFIFO_ENTRIES;
+        pramin_write(bar0, self.userd_vram_pa + 0x8C, &gp_put.to_le_bytes());
+        fence(Ordering::SeqCst);
+        fb_flush(bar0);
+        wr32_pub(bar0, NV_USERMODE_DOORBELL, self.token);
+    }
+
+    fn wait_sem(&self, bar0: u64, target: u32, timeout_ms: u64, label: &str) -> Result<(), String> {
+        let start = cpu::now_nanos();
+        let limit = timeout_ms * 1_000_000;
+        let ptr = self.sem_sys_pa as *const u32;
+        loop {
+            fence(Ordering::Acquire);
+            let cur = unsafe { read_volatile(ptr) };
+            if cur == target {
+                return Ok(());
+            }
+            if cpu::now_nanos().saturating_sub(start) > limit {
+                let mut gp_get_b = [0u8; 4];
+                let mut gp_put_b = [0u8; 4];
+                let mut r_userd = [0u8; 8];
+                let mut r_gp = [0u8; 8];
+                let mut r_gpstate = [0u8; 8];
+                let mut r_chid = [0u8; 4];
+                pramin_read(bar0, self.userd_vram_pa + 0x88, &mut gp_get_b);
+                pramin_read(bar0, self.userd_vram_pa + 0x8C, &mut gp_put_b);
+                pramin_read(bar0, self.ramfc_vram_pa + 0x008, &mut r_userd);
+                pramin_read(bar0, self.ramfc_vram_pa + 0x048, &mut r_gp);
+                pramin_read(bar0, self.ramfc_vram_pa + 0x088, &mut r_gpstate);
+                pramin_read(bar0, self.ramfc_vram_pa + 0x0E8, &mut r_chid);
+                let ccsr0 = rd32_pub(bar0, NV_PCCSR_CHANNEL_INST_BASE + self.chid * 8);
+                let ccsr1 = rd32_pub(bar0, NV_PCCSR_CHANNEL_INST_BASE + self.chid * 8 + 4);
+                let pfifo_intr = rd32_pub(bar0, 0x002100);
+                let pbdma0_intr = rd32_pub(bar0, 0x040100);
+                let errs = nvgpu::drain_gsp_events();
+                return Err(format!(
+                    "{} timeout: sem={} want={} GPGet={} GPPut={} chid={} tok={:#x} ccsr=({:#x},{:#x}) r_userd={:#x}(want={:#x}) r_gp={:#x} r_gpos={:#x} r_cid={} intr=({:#x},{:#x}) errs={:?}",
+                    label,
+                    cur,
+                    target,
+                    u32::from_le_bytes(gp_get_b),
+                    u32::from_le_bytes(gp_put_b),
+                    self.chid,
+                    self.token,
+                    ccsr0,
+                    ccsr1,
+                    u64::from_le_bytes(r_userd),
+                    self.userd_vram_pa,
+                    u64::from_le_bytes(r_gp),
+                    u64::from_le_bytes(r_gpstate),
+                    u32::from_le_bytes(r_chid),
+                    pfifo_intr,
+                    pbdma0_intr,
+                    errs
+                ));
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn gp_get(&self, bar0: u64) -> u32 {
+        let mut b = [0u8; 4];
+        pramin_read(bar0, self.userd_vram_pa + 0x88, &mut b);
+        u32::from_le_bytes(b)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct LoadedKernels {
+    pub vec_add: u64,
+    pub bw_read: u64,
+    pub repack_q8_0: u64,
+    pub embed_q8_0_f32: u64,
+    pub rms_norm_quant_q8_0: u64,
+    pub quant_f32_to_q8_0: u64,
+    pub swiglu_quant_q8_0: u64,
+    pub matvec_q8_0_dp4a: u64,
+    pub rope_kv_store_f16: u64,
+    pub gqa_attn_f16_hd128: u64,
+    pub argmax_f32: u64,
+}
+
+#[derive(Clone, Copy)]
+struct GrCtxDesc {
+    id: u16,
+    size: u64,
+    global: bool,
+    init: bool,
+    ro: bool,
+}
+
+pub struct ComputeState {
+    bar0: u64,
+    mmu: GpuMmu,
+    user_dev: u32,
+    user_subdev: u32,
+    user_vas: u32,
+    compute_ch: GpChannel,
+    copy_ch: GpChannel,
+    pub kernels: LoadedKernels,
+    // Reusable single-kernel QMD + cbuf0 slot in coherent sysmem (1 KiB).
+    scratch_qmd_va: u64,
+    scratch_qmd_pa: u64,
+    // Reusable 16 MiB coherent sysmem staging buffer for DMA uploads/downloads.
+    pub stage_sys_va: u64,
+    pub stage_sys_pa: u64,
+    pub stage_bytes: usize,
+}
+
+static mut COMPUTE: Option<ComputeState> = None;
+
+pub fn with_compute<R>(f: impl FnOnce(&mut ComputeState) -> Result<R, String>) -> Result<R, String> {
+    let st = unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).as_mut() }
+        .ok_or_else(|| String::from("GPU compute engine not initialized (POST /gpu/init first)"))?;
+    f(st)
+}
+
+pub fn is_compute_ready() -> bool {
+    unsafe { (*core::ptr::addr_of!(COMPUTE)).is_some() }
+}
+
+impl ComputeState {
+    pub fn alloc_vram_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
+        self.mmu.valloc_vram(size, align, false, false)
+    }
+
+    pub fn alloc_vram_zeroed_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
+        self.mmu.valloc_vram(size, align, true, false)
+    }
+
+    pub fn alloc_sysmem_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
+        self.mmu.valloc_sysmem(size, align)
+    }
+
+    pub fn flush_tlb(&self) {
+        self.mmu.flush_tlb();
+    }
+
+    pub fn reset_model_arena(&mut self) {
+        if self.mmu.model_vram_mark != 0 {
+            self.mmu.vram_cur = self.mmu.model_vram_mark;
+        }
+    }
+
+    pub fn vram_used_mib(&self) -> u64 {
+        (self.mmu.vram_cur - VRAM_ALLOC_BASE) >> 20
+    }
+
+    pub fn vram_free_mib(&self) -> u64 {
+        VRAM_ALLOC_LIMIT.saturating_sub(self.mmu.vram_cur) >> 20
+    }
+
+    pub fn dma_copy_sync(&mut self, dst_va: u64, src_va: u64, len: usize) -> Result<(), String> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.copy_ch.sem_seq = self.copy_ch.sem_seq.wrapping_add(1);
+        let target = self.copy_ch.sem_seq;
+        let sem_va = self.copy_ch.sem_va;
+        let mut pb = Vec::with_capacity(24);
+        let mut off = 0usize;
+        while off < len {
+            let chunk = (len - off).min(1 << 30);
+            let s = src_va + off as u64;
+            let d = dst_va + off as u64;
+            pb.push(nvm_hdr(4, NVC5B5_OFFSET_IN_UPPER, 4));
+            pb.push((s >> 32) as u32);
+            pb.push(s as u32);
+            pb.push((d >> 32) as u32);
+            pb.push(d as u32);
+            pb.push(nvm_hdr(4, NVC5B5_LINE_LENGTH_IN, 1));
+            pb.push(chunk as u32);
+            pb.push(nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1));
+            // NON_PIPELINED(2) | FLUSH_ENABLE(1<<2) | SRC_PITCH(1<<7) | DST_PITCH(1<<8)
+            pb.push(2 | (1 << 2) | (1 << 7) | (1 << 8));
+            off += chunk;
+        }
+        pb.push(nvm_hdr(4, NVC5B5_SET_SEMAPHORE_A, 3));
+        pb.push((sem_va >> 32) as u32);
+        pb.push(sem_va as u32);
+        pb.push(target);
+        pb.push(nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1));
+        // FLUSH_ENABLE(1<<2) | RELEASE_ONE_WORD_SEMAPHORE(1<<3)
+        pb.push((1 << 2) | (1 << 3));
+
+        self.copy_ch.submit(self.bar0, &pb);
+        self.copy_ch.wait_sem(self.bar0, target, 4000, "dma_copy")
+    }
+
+    pub fn upload_bytes_to_vram(&mut self, dst_va: u64, src: &[u8]) -> Result<(), String> {
+        let mut off = 0usize;
+        while off < src.len() {
+            let chunk = (src.len() - off).min(self.stage_bytes);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(off),
+                    self.stage_sys_pa as *mut u8,
+                    chunk,
+                );
+            }
+            flush_dma_pub(self.stage_sys_pa, chunk);
+            self.dma_copy_sync(dst_va + off as u64, self.stage_sys_va, chunk)?;
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    pub fn download_bytes_from_vram(&mut self, src_va: u64, dst: &mut [u8]) -> Result<(), String> {
+        let mut off = 0usize;
+        while off < dst.len() {
+            let chunk = (dst.len() - off).min(self.stage_bytes);
+            self.dma_copy_sync(self.stage_sys_va, src_va + off as u64, chunk)?;
+            fence(Ordering::Acquire);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.stage_sys_pa as *const u8,
+                    dst.as_mut_ptr().add(off),
+                    chunk,
+                );
+            }
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    /// Launches a single compute kernel synchronously using the reusable scratch QMD slot.
+    pub fn launch_single_sync(
+        &mut self,
+        kern: &NvKernelBlob,
+        prog_va: u64,
+        grid_x: u32,
+        block_x: u32,
+        params: &[u8],
+    ) -> Result<(), String> {
+        let qmd_va = self.scratch_qmd_va;
+        let cbuf_va = qmd_va + 256;
+        let mut cbuf = [0u8; 512];
+        init_cbuf0_header(&mut cbuf, grid_x, block_x);
+        let poff = kern.param_off as usize;
+        cbuf[poff..poff + params.len()].copy_from_slice(params);
+
+        self.compute_ch.sem_seq = self.compute_ch.sem_seq.wrapping_add(1);
+        let target = self.compute_ch.sem_seq;
+        let mut qmd = QmdV203::build_kernel(kern, prog_va, cbuf_va, grid_x, block_x);
+        qmd.set_release0(self.compute_ch.sem_va, target);
+
+        unsafe {
+            core::ptr::copy_nonoverlapping(qmd.bytes.as_ptr(), self.scratch_qmd_pa as *mut u8, 256);
+            core::ptr::copy_nonoverlapping(
+                cbuf.as_ptr(),
+                (self.scratch_qmd_pa + 256) as *mut u8,
+                512,
+            );
+        }
+        flush_dma_pub(self.scratch_qmd_pa, 768);
+
+        let pb = [
+            nvm_hdr(1, NVC5C0_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
+            0x1011,
+            nvm_hdr(1, NVC5C0_SEND_PCAS_A, 1),
+            (qmd_va >> 8) as u32,
+            nvm_hdr(1, NVC5C0_SEND_SIGNALING_PCAS_B, 1),
+            0x3,
+        ];
+        self.compute_ch.submit(self.bar0, &pb);
+        self.compute_ch.wait_sem(self.bar0, target, 4000, kern.name)
+    }
+
+    /// Submits a pre-built dependent QMD chain starting at `first_qmd_va` and waits for the
+    /// channel semaphore (released by the tail QMD via `set_release0(compute_sem_va(), target)`).
+    pub fn next_compute_sem(&mut self) -> (u64, u32) {
+        self.compute_ch.sem_seq = self.compute_ch.sem_seq.wrapping_add(1);
+        (self.compute_ch.sem_va, self.compute_ch.sem_seq)
+    }
+
+    pub fn submit_qmd_chain_sync(
+        &mut self,
+        first_qmd_va: u64,
+        target: u32,
+        timeout_ms: u64,
+        label: &str,
+    ) -> Result<(), String> {
+        let pb = [
+            nvm_hdr(1, NVC5C0_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
+            0x1011,
+            nvm_hdr(1, NVC5C0_SEND_PCAS_A, 1),
+            (first_qmd_va >> 8) as u32,
+            nvm_hdr(1, NVC5C0_SEND_SIGNALING_PCAS_B, 1),
+            0x3,
+        ];
+        self.compute_ch.submit(self.bar0, &pb);
+        self.compute_ch.wait_sem(self.bar0, target, timeout_ms, label)
+    }
+
+    pub fn query_pstate(&self) -> u32 {
+        let req = [0u8; 4];
+        match nvgpu::rpc_rm_control(USER_ROOT, self.user_subdev, CMD_PERF_GET_CURRENT_PSTATE, &req)
+        {
+            Ok(r) if r.len() >= 4 => rd32_le(&r, 0),
+            _ => 0xFFFF_FFFF,
+        }
+    }
+}
+
+fn gen_h(next: &mut u32) -> u32 {
+    let h = *next;
+    *next = next.wrapping_add(1);
+    h
+}
+
+fn promote_ctx(
+    label: &str,
+    mmu: &mut GpuMmu,
+    client: u32,
+    subdev: u32,
+    ch_obj: u32,
+    golden: bool,
+    descs: &[GrCtxDesc],
+    golden_bufs: Option<&[(u16, u64, u64)]>,
+) -> Result<Vec<(u16, u64, u64)>, String> {
+    // Matches nouveau r535_gr_promote_ctx (upstream TU106 r570 flow):
+    // - golden=true initializes all buffers; bufferId 10 (PRIV_ACCESS_MAP) has bNonmapped=1.
+    // - golden=false allocates fresh MAIN(0) and PATCH(2), skips 11 (UNRESTRICTED_PRIV_ACCESS_MAP),
+    //   and promotes the already-mapped global VAs (3,4,5,6,9,10) with bInitialize=0.
+    let mut params = vec![0u8; 560]; // NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS
+    wr32_le(&mut params, 0, 1); // engineType = GRAPHICS
+    wr32_le(&mut params, 12, client); // hChanClient
+    wr32_le(&mut params, 16, ch_obj); // hObject
+    let mut out = Vec::with_capacity(descs.len());
+    let mut count = 0u32;
+    for d in descs {
+        if d.size == 0 {
+            continue;
+        }
+        let alloc = golden || !d.global;
+        if !alloc && d.id == 11 {
+            // Skip UNRESTRICTED_PRIV_ACCESS_MAP on non-golden channels.
+            continue;
+        }
+        let b_init = d.init && alloc;
+        let b_nonmapped = alloc && d.id == 10;
+        let (va, pa) = if alloc {
+            let align = if d.id == 5 {
+                d.size.next_power_of_two().max(2 << 20)
+            } else {
+                0x1000
+            };
+            mmu.valloc_vram_flags(d.size, align, true, false, true, d.ro)?
+        } else {
+            let prev = golden_bufs
+                .and_then(|s| s.iter().find(|e| e.0 == d.id))
+                .ok_or_else(|| format!("promote_ctx({}): missing golden buf {}", label, d.id))?;
+            (prev.1, prev.2)
+        };
+        let off = 48 + (count as usize) * 32;
+        wr64_le(&mut params, off + 0, if b_init { pa } else { 0 });
+        wr64_le(&mut params, off + 8, if !b_nonmapped { va } else { 0 });
+        wr64_le(&mut params, off + 16, if b_init { d.size } else { 0 });
+        wr32_le(&mut params, off + 24, if b_init { 0x4 } else { 0 }); // physAttr = VID_MEM
+        wr16_le(&mut params, off + 28, d.id);
+        params[off + 30] = if b_init { 1 } else { 0 }; // bInitialize
+        params[off + 31] = if b_nonmapped { 1 } else { 0 }; // bNonmapped
+        out.push((d.id, va, pa));
+        count += 1;
+    }
+    wr32_le(&mut params, 40, count);
+    mmu.flush_tlb();
+    nvgpu::rpc_rm_control(client, subdev, CMD_GPU_PROMOTE_CTX, &params)
+        .map_err(|e| format!("promote_ctx({}, n={}): {}", label, count, e))?;
+    Ok(out)
+}
+
+fn alloc_rm_client(client: u32) -> Result<(), String> {
+    let mut p = [0u8; 120]; // NV0000_ALLOC_PARAMETERS (r570_gsp_client_ctor)
+    wr32_le(&mut p, 0, client); // hClient
+    wr32_le(&mut p, 4, 0xFFFF_FFFF); // processID = ~0
+    nvgpu::rpc_rm_alloc(client, 0, client, NV01_ROOT, &p)
+}
+
+fn unset_page_dir(client: u32, dev: u32, vas: u32) {
+    let mut p = [0u8; 8];
+    wr32_le(&mut p, 0, vas);
+    wr32_le(&mut p, 4, 1); // subDeviceId
+    let _ = nvgpu::rpc_rm_control(client, dev, CMD_DMA_UNSET_PAGE_DIRECTORY, &p);
+}
+
+fn upload_kernel(mmu: &mut GpuMmu, k: &NvKernelBlob) -> Result<u64, String> {
+    // Include 4 KiB trailing guard zeros so SM instruction prefetch never faults.
+    let alloc_sz = align_up(k.code.len() as u64, 0x1000) + 0x1000;
+    let (va, pa) = mmu.valloc_vram(alloc_sz, 0x1000, true, false)?;
+    pramin_write(mmu.bar0, pa, k.code);
+    Ok(va)
+}
+
+struct InitCleanup {
+    priv_up: bool,
+    user_up: bool,
+    user_dev: u32,
+    user_vas: u32,
+    vas_bound: bool,
+}
+
+impl InitCleanup {
+    fn rollback(&mut self) {
+        if self.vas_bound {
+            unset_page_dir(USER_ROOT, self.user_dev, self.user_vas);
+            self.vas_bound = false;
+        }
+        if self.user_up {
+            let _ = nvgpu::rpc_free_client(USER_ROOT);
+            self.user_up = false;
+        }
+        if self.priv_up {
+            let _ = nvgpu::rpc_free_client(PRIV_ROOT);
+            self.priv_up = false;
+        }
+    }
+}
+
+pub fn init_compute() -> Result<String, String> {
+    if is_compute_ready() {
+        return Ok(String::from("compute already up"));
+    }
+    let mut cl = InitCleanup {
+        priv_up: false,
+        user_up: false,
+        user_dev: 0,
+        user_vas: 0,
+        vas_bound: false,
+    };
+    match init_compute_inner(&mut cl) {
+        Ok(note) => Ok(note),
+        Err(e) => {
+            let errs = nvgpu::drain_gsp_events();
+            cl.rollback();
+            if errs.is_empty() {
+                Err(e)
+            } else {
+                Err(format!("{} | gsp_events={:?}", e, errs))
+            }
+        }
+    }
+}
+
+fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
+    let bar0 = nvgpu::gpu_bar0().ok_or_else(|| String::from("GSP bar0 unavailable"))?;
+    let mut nh: u32 = 0xCF00_0000;
+    let mut mmu = GpuMmu::new(bar0)?;
+
+    // --- 1. Private client: golden GR context image (TU106 r570) ---
+    alloc_rm_client(PRIV_ROOT)?;
+    cl.priv_up = true;
+
+    let mut dev_p = [0u8; 56];
+    wr32_le(&mut dev_p, 4, PRIV_ROOT); // hClientShare
+    let p_dev = gen_h(&mut nh);
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, PRIV_ROOT, p_dev, NV01_DEVICE_0, &dev_p)?;
+
+    let p_sub = gen_h(&mut nh);
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_sub, NV20_SUBDEVICE_0, &[0u8; 4])?;
+
+    let p_vas = gen_h(&mut nh);
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_vas, FERMI_VASPACE_A, &[0u8; 48])?;
+
+    // Fetch engine/runlist table.
+    let di_resp = nvgpu::rpc_rm_control(PRIV_ROOT, p_sub, CMD_FIFO_GET_DEVICE_INFO_TABLE, &vec![0u8; 3212])?;
+    let di_cnt = rd32_le(&di_resp, 4).min(32) as usize;
+    let mut gr_runlist: u32 = 0;
+    let mut ce_eng: Option<(u32, u32)> = None;
+    let mut ce_async: Option<(u32, u32)> = None;
+    let mut di_summary = String::new();
+    for i in 0..di_cnt {
+        let e = 12 + i * 100;
+        let eng_type = rd32_le(&di_resp, e + 8); // engineData[2]
+        let rl_id = rd32_le(&di_resp, e + 12); // engineData[3]
+        if !di_summary.is_empty() {
+            di_summary.push(' ');
+        }
+        di_summary.push_str(&format!("{}:r{}", eng_type, rl_id));
+        if eng_type == 1 {
+            gr_runlist = rl_id;
+        } else if (9..=18).contains(&eng_type) {
+            if ce_eng.is_none() {
+                ce_eng = Some((eng_type, rl_id));
+            }
+            if ce_async.is_none() && rl_id != gr_runlist {
+                ce_async = Some((eng_type, rl_id));
+            }
+        }
+    }
+    let (copy_eng, copy_runlist) = ce_async.or(ce_eng).unwrap_or((1, gr_runlist));
+    kprintln!(
+        "[nvgpu] FIFO table ({}): [{}] GR=1:r{} CE={}:r{}",
+        di_cnt,
+        di_summary,
+        gr_runlist,
+        copy_eng,
+        copy_runlist
+    );
+
+    // Copy server-reserved top 3 PDE levels (512 MiB window at GPU_VA_RESERVED_PDES).
+    let top3 = mmu.ensure_top3(GPU_VA_RESERVED_PDES)?;
+    let mut copy_p = [0u8; 184];
+    wr64_le(&mut copy_p, 8, GPU_VA_RESERVED_SIZE);
+    wr64_le(&mut copy_p, 16, GPU_VA_RESERVED_PDES);
+    wr64_le(&mut copy_p, 24, GPU_VA_RESERVED_PDES + GPU_VA_RESERVED_SIZE - 1);
+    wr32_le(&mut copy_p, 32, 3); // numLevelsToCopy
+    let lvl_sizes: [u64; 3] = [32, 0x1000, 0x1000]; // PDE3=4*8B, PDE2=4K, PDE1=4K
+    let lvl_shifts: [u8; 3] = [47, 38, 29];
+    for i in 0..3 {
+        let lo = 40 + i * 24;
+        wr64_le(&mut copy_p, lo + 0, top3[i]);
+        wr64_le(&mut copy_p, lo + 8, lvl_sizes[i]);
+        wr32_le(&mut copy_p, lo + 16, 1); // aperture = VID_MEM
+        copy_p[lo + 20] = lvl_shifts[i];
+    }
+    nvgpu::rpc_rm_control(PRIV_ROOT, p_vas, CMD_VASPACE_COPY_SERVER_RESERVED_PDES, &copy_p)?;
+
+    // Allocate golden GPFIFO channel (0xC46F).
+    let (gg_va, gg_pa) = mmu.valloc_vram(0x1000, 0x1000, true, false)?;
+    let (_, g_ramfc_pa) = mmu.valloc_vram(0x1000, 0x1000, true, false)?;
+    let g_mthd_pa = mmu.alloc_vram_zeroed(0x5000, 0x1000)?;
+    let mut gg_p = [0u8; 368];
+    wr64_le(&mut gg_p, 8, gg_va);
+    wr32_le(&mut gg_p, 16, 32); // gpFifoEntries
+    wr32_le(&mut gg_p, 20, 0x0020_0320); // flags: PRIV | USERD_IDX=3 | USERD_PAGE_FIXED
+    wr32_le(&mut gg_p, 28, p_vas); // hVASpace
+    wr64_le(&mut gg_p, 64, 32 * 8); // userdOffset[0]
+    wr32_le(&mut gg_p, 128, 1); // engineType = GRAPHICS
+    wr32_le(&mut gg_p, 132, 3); // cid
+    wr_mem_desc(&mut gg_p, 144, g_ramfc_pa, 0x1000, 2, 0); // instanceMem
+    wr_mem_desc(&mut gg_p, 168, gg_pa + 32 * 8, 0x20, 2, 0); // userdMem
+    wr_mem_desc(&mut gg_p, 192, g_ramfc_pa, 0x200, 2, 0); // ramfcMem
+    wr_mem_desc(&mut gg_p, 216, g_mthd_pa, 0x5000, 2, 0); // mthdbufMem
+    wr32_le(&mut gg_p, 244, 0x1A); // internalFlags
+    let p_ch = gen_h(&mut nh);
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_ch, TURING_CHANNEL_GPFIFO_A, &gg_p)?;
+
+    // Query GR context buffer sizes from GSP (matches nouveau r535_gr_get_ctxbuf_info).
+    let ctx_resp = nvgpu::rpc_rm_control(PRIV_ROOT, p_sub, CMD_KGR_GET_CONTEXT_BUFFERS_INFO, &vec![0u8; 1664])?;
+    let ctx_info = |idx: usize, add: u64, force_align: Option<u64>| -> u64 {
+        let sz = rd32_le(&ctx_resp, idx * 8) as u64;
+        let al = rd32_le(&ctx_resp, idx * 8 + 4) as u64;
+        if sz == 0 {
+            return 0;
+        }
+        align_up(sz + add, force_align.unwrap_or(al.max(0x1000)))
+    };
+    let gr_sz = ctx_info(0, 0x4_0000, None);
+    let patch_sz = ctx_info(16, 0, None);
+    let pam_sz = ctx_info(24, 0, None);
+    let grctx_descs = [
+        GrCtxDesc { id: 0, size: gr_sz, global: false, init: true, ro: false }, // MAIN
+        GrCtxDesc { id: 2, size: patch_sz, global: false, init: true, ro: false }, // PATCH
+        GrCtxDesc { id: 3, size: ctx_info(17, 0, None), global: true, init: false, ro: false }, // BUNDLE_CB
+        GrCtxDesc { id: 4, size: ctx_info(18, 0, None), global: true, init: false, ro: false }, // PAGEPOOL
+        GrCtxDesc { id: 5, size: ctx_info(19, 0, Some(2 << 20)), global: true, init: false, ro: false }, // ATTRIBUTE_CB
+        GrCtxDesc { id: 6, size: ctx_info(20, 0, None), global: true, init: false, ro: false }, // RTV_CB_GLOBAL
+        GrCtxDesc { id: 9, size: ctx_info(23, 0, None), global: true, init: true, ro: false }, // FECS_EVENT
+        GrCtxDesc { id: 10, size: pam_sz, global: true, init: true, ro: true }, // PRIV_ACCESS_MAP
+        GrCtxDesc { id: 11, size: pam_sz, global: true, init: true, ro: true }, // UNRESTRICTED_PRIV_ACCESS_MAP
+    ];
+    let golden_bufs = promote_ctx("golden", &mut mmu, PRIV_ROOT, p_sub, p_ch, true, &grctx_descs, None)?;
+
+    let p_comp = gen_h(&mut nh);
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_ch, p_comp, TURING_COMPUTE_A, &[])?;
+    let p_dma = gen_h(&mut nh);
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_ch, p_dma, TURING_DMA_COPY_A, &[])?;
+    kprintln!("[nvgpu] golden GR context ready (gr_sz={}KiB patch={}KiB)", gr_sz >> 10, patch_sz >> 10);
+
+    // --- 2. User client + P0 PERF_BOOST + standalone COMPUTE & COPY channels (nouveau r570 TU106) ---
+    alloc_rm_client(USER_ROOT)?;
+    cl.user_up = true;
+
+    let mut udev_p = [0u8; 56];
+    wr32_le(&mut udev_p, 4, USER_ROOT);
+    let u_dev = gen_h(&mut nh);
+    nvgpu::rpc_rm_alloc(USER_ROOT, USER_ROOT, u_dev, NV01_DEVICE_0, &udev_p)?;
+    cl.user_dev = u_dev;
+
+    let u_sub = gen_h(&mut nh);
+    nvgpu::rpc_rm_alloc(USER_ROOT, u_dev, u_sub, NV20_SUBDEVICE_0, &[0u8; 4])?;
+
+    let pstate_pre = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_GET_CURRENT_PSTATE, &[0u8; 4])
+        .ok()
+        .filter(|r| r.len() >= 4)
+        .map(|r| rd32_le(&r, 0))
+        .unwrap_or(0xFFFF_FFFF);
+
+    // Boost clocks to P0 (CUDA_YES | CUDA_PRIORITY_HIGH | CMD_BOOST_TO_MAX).
+    let mut boost_p = [0u8; 8];
+    wr32_le(&mut boost_p, 0, (1 << 4) | (1 << 6) | 2);
+    wr32_le(&mut boost_p, 4, 0xFFFF_FFFF);
+    if let Err(e) = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_BOOST, &boost_p) {
+        kprintln!("[nvgpu] warn: PERF_BOOST failed: {}", e);
+    }
+    let pstate_post = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_PERF_GET_CURRENT_PSTATE, &[0u8; 4])
+        .ok()
+        .filter(|r| r.len() >= 4)
+        .map(|r| rd32_le(&r, 0))
+        .unwrap_or(0xFFFF_FFFF);
+    kprintln!("[nvgpu] PERF_BOOST pstate: {:#x} -> {:#x}", pstate_pre, pstate_post);
+
+    let mut vas_p = [0u8; 48];
+    wr32_le(&mut vas_p, 4, 1 << 3); // IS_EXTERNALLY_OWNED (matches nouveau r535_mmu_vaspace_new)
+    wr64_le(&mut vas_p, 8, 0x0001_FFFF_FB00_0000); // vaSize
+    wr64_le(&mut vas_p, 40, 0x1000); // vaBase
+    let u_vas = gen_h(&mut nh);
+    nvgpu::rpc_rm_alloc(USER_ROOT, u_dev, u_vas, FERMI_VASPACE_A, &vas_p)?;
+    cl.user_vas = u_vas;
+
+    nvgpu::rpc_set_page_directory(USER_ROOT, u_dev, u_vas, mmu.root.vram_paddr, 4)?;
+    cl.vas_bound = true;
+
+    let mut make_channel = |is_compute: bool, cid: u32, eng_type: u32, runlist: u32| -> Result<GpChannel, String> {
+        let ring_bytes = (GPFIFO_ENTRIES as u64) * 8;
+        let (ring_va, ring_pa) = mmu.valloc_vram(ring_bytes + 0x1000, 0x1000, true, true)?;
+        let userd_pa = ring_pa + ring_bytes;
+        let (_, ramfc_pa) = mmu.valloc_vram(0x1000, 0x1000, true, true)?;
+        let mthd_sys_pa = mem::alloc_dma_zeroed(0x5000, 0x1000)
+            .ok_or_else(|| String::from("alloc mthdbuf sysmem failed"))?;
+        flush_dma_pub(mthd_sys_pa, 0x5000);
+        let (pb_va, pb_sys_pa) = mmu.valloc_sysmem((PUSHBUF_DWORDS * 4 * 8) as u64, 0x1000)?;
+        let (sem_va, sem_sys_pa) = mmu.valloc_sysmem(0x1000, 0x1000)?;
+
+        // Pre-populate instance block PDB (gp100_vmm_join + gv100_vmm_join).
+        let pdb_lo = ((mmu.root.vram_paddr as u32) & !0xFFF) | (1 << 10) | (1 << 11); // VER2 | 64K
+        let pdb_hi = (mmu.root.vram_paddr >> 32) as u32;
+        let mut pdb_hdr = [0u8; 8];
+        wr32_le(&mut pdb_hdr, 0, pdb_lo);
+        wr32_le(&mut pdb_hdr, 4, pdb_hi);
+        pramin_write(bar0, ramfc_pa + 0x200, &pdb_hdr);
+        let mut sc_mask = [0u8; 8];
+        wr32_le(&mut sc_mask, 0, 1); // subctx 0 valid
+        pramin_write(bar0, ramfc_pa + 0x298, &sc_mask);
+        pramin_write(bar0, ramfc_pa + 0x2A0, &pdb_hdr);
+
+        // Match nouveau r570_chan_alloc exactly: userdOffset=0, userdMem.size=0x200,
+        // cacheAttrib=1 (UNCACHED) for VRAM inst/userd/ramfc, mthdbuf in sysmem (1, 0).
+        let userd_i = cid & 7;
+        let flags = (1u32 << 5) | (userd_i << 8) | (1u32 << 21); // PRIV | USERD_IDX | USERD_PAGE_FIXED
+        let mut cp = [0u8; 368];
+        wr64_le(&mut cp, 8, ring_va);
+        wr32_le(&mut cp, 16, GPFIFO_ENTRIES);
+        wr32_le(&mut cp, 20, flags);
+        wr32_le(&mut cp, 28, u_vas); // hVASpace
+        wr32_le(&mut cp, 128, eng_type);
+        wr32_le(&mut cp, 132, cid);
+        wr_mem_desc(&mut cp, 144, ramfc_pa, 0x1000, 2, 1); // instanceMem (FBMEM, UNCACHED)
+        wr_mem_desc(&mut cp, 168, userd_pa, 0x200, 2, 1); // userdMem (FBMEM, UNCACHED)
+        wr_mem_desc(&mut cp, 192, ramfc_pa, 0x200, 2, 1); // ramfcMem (FBMEM, UNCACHED)
+        wr_mem_desc(&mut cp, 216, mthd_sys_pa, 0x5000, 1, 0); // mthdbufMem (SYSMEM, CACHED)
+        wr32_le(&mut cp, 244, 0x1A); // internalFlags
+
+        let ch_obj = gen_h(&mut nh);
+        let ch_resp = nvgpu::rpc_rm_alloc_resp(USER_ROOT, u_dev, ch_obj, TURING_CHANNEL_GPFIFO_A, &cp)?;
+        let resp_cid = if ch_resp.len() >= 136 {
+            rd32_le(&ch_resp, 132)
+        } else {
+            cid
+        };
+
+        let cls_obj = gen_h(&mut nh);
+        if is_compute {
+            // Promote GR context BEFORE allocating TURING_COMPUTE_A (per nouveau r535_gr_chan_new).
+            promote_ctx(
+                "user_gr",
+                &mut mmu,
+                USER_ROOT,
+                u_sub,
+                ch_obj,
+                false,
+                &grctx_descs,
+                Some(&golden_bufs),
+            )?;
+            nvgpu::rpc_rm_alloc(USER_ROOT, ch_obj, cls_obj, TURING_COMPUTE_A, &[])?;
+        } else if eng_type >= 9 {
+            let mut ce_p = [0u8; 8]; // NVC0B5_ALLOCATION_PARAMETERS
+            wr32_le(&mut ce_p, 0, 1); // VERSION_1
+            wr32_le(&mut ce_p, 4, eng_type);
+            nvgpu::rpc_rm_alloc(USER_ROOT, ch_obj, cls_obj, TURING_DMA_COPY_A, &ce_p)?;
+        } else {
+            nvgpu::rpc_rm_alloc(USER_ROOT, ch_obj, cls_obj, TURING_DMA_COPY_A, &[])?;
+        }
+
+        nvgpu::rpc_rm_control(USER_ROOT, ch_obj, CMD_GPFIFO_BIND, &eng_type.to_le_bytes())?;
+        nvgpu::rpc_rm_control(USER_ROOT, ch_obj, CMD_GPFIFO_SCHEDULE, &[1u8, 0u8])?;
+
+        // Locate actual hardware ChID in PFIFO channel table (0x800000) matching ramfc_pa >> 12.
+        let want_pfn = (ramfc_pa >> 12) as u32;
+        let mut hw_chid = if resp_cid != 0 { resp_cid } else { cid };
+        for i in 0..64u32 {
+            let v = rd32_pub(bar0, NV_PCCSR_CHANNEL_INST_BASE + i * 8);
+            if (v & 0x8000_0000) != 0 && (v & 0x0FFF_FFFF) == want_pfn {
+                hw_chid = i;
+                break;
+            }
+        }
+        let ccsr0 = rd32_pub(bar0, NV_PCCSR_CHANNEL_INST_BASE + hw_chid * 8);
+        let ccsr1 = rd32_pub(bar0, NV_PCCSR_CHANNEL_INST_BASE + hw_chid * 8 + 4);
+        let hw_rl = (ccsr1 >> 16) & 0xF;
+        let mut r_userd = [0u8; 8];
+        let mut r_gp = [0u8; 8];
+        pramin_read(bar0, ramfc_pa + 0x008, &mut r_userd);
+        pramin_read(bar0, ramfc_pa + 0x048, &mut r_gp);
+
+        // On Turing (TU10x) doorbell handle is (runlist << 16) | hw_chid.
+        let (tok_src, raw_tok) = if let Ok(r) =
+            nvgpu::rpc_rm_control(USER_ROOT, ch_obj, CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_INT, &[0xFFu8; 4])
+        {
+            ("int", rd32_le(&r, 0))
+        } else if let Ok(r) =
+            nvgpu::rpc_rm_control(USER_ROOT, ch_obj, CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &[0xFFu8; 4])
+        {
+            ("pub", rd32_le(&r, 0))
+        } else {
+            ("hw", (runlist << 16) | hw_chid)
+        };
+        let token = if (raw_tok >> 16) != 0 {
+            raw_tok
+        } else {
+            (runlist << 16) | (raw_tok & 0xFFFF)
+        };
+        // Follow RAMFC USERD base if GSP programmed a non-zero offset within VRAM.
+        let r_userd_u64 = u64::from_le_bytes(r_userd) & !0xFFu64;
+        let eff_userd_pa = if r_userd_u64 >= VRAM_ALLOC_BASE && r_userd_u64 < VRAM_ALLOC_LIMIT {
+            r_userd_u64
+        } else {
+            userd_pa
+        };
+        kprintln!(
+            "[nvgpu] ch cid={}->{} hw={} eng={} rl={}(hw={}) tok={:#x}({}) ccsr=({:#x},{:#x}) userd={:#x}(ramfc={:#x}) gp={:#x}",
+            cid,
+            resp_cid,
+            hw_chid,
+            eng_type,
+            runlist,
+            hw_rl,
+            token,
+            tok_src,
+            ccsr0,
+            ccsr1,
+            userd_pa,
+            r_userd_u64,
+            u64::from_le_bytes(r_gp),
+        );
+        Ok(GpChannel {
+            ring_vram_pa: ring_pa,
+            userd_vram_pa: eff_userd_pa,
+            ramfc_vram_pa: ramfc_pa,
+            pb_va,
+            pb_sys_pa,
+            sem_va,
+            sem_sys_pa,
+            sem_seq: 0,
+            put: 0,
+            chid: hw_chid,
+            token,
+        })
+    };
+
+    let mut compute_ch = make_channel(true, 4, 1, gr_runlist)?;
+    let mut copy_ch = make_channel(false, 5, copy_eng, copy_runlist)?;
+
+    // Flush BUS/L2 & TLB after mapping all page tables.
+    let _ = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_BUS_FLUSH_WITH_SYSMEMBAR, &[]);
+    mmu.flush_tlb();
+
+    // Allocate shader local memory backing for 18 TPCs (36 SMs on TU106M).
+    let lmem_per_tpc: u64 = 0x12_0000; // 1.125 MiB per TPC (0x240/thread * 32 * 64 warps)
+    let (lmem_va, _) = mmu.valloc_vram(32 << 20, 2 << 20, false, false)?;
+
+    // Upload all 11 precompiled sm_75 SASS kernels into VRAM.
+    let kernels = LoadedKernels {
+        vec_add: upload_kernel(&mut mmu, &nvgpu_kernels::K_VEC_ADD)?,
+        bw_read: upload_kernel(&mut mmu, &nvgpu_kernels::K_BW_READ)?,
+        repack_q8_0: upload_kernel(&mut mmu, &nvgpu_kernels::K_REPACK_Q8_0)?,
+        embed_q8_0_f32: upload_kernel(&mut mmu, &nvgpu_kernels::K_EMBED_Q8_0_F32)?,
+        rms_norm_quant_q8_0: upload_kernel(&mut mmu, &nvgpu_kernels::K_RMS_NORM_QUANT_Q8_0)?,
+        quant_f32_to_q8_0: upload_kernel(&mut mmu, &nvgpu_kernels::K_QUANT_F32_TO_Q8_0)?,
+        swiglu_quant_q8_0: upload_kernel(&mut mmu, &nvgpu_kernels::K_SWIGLU_QUANT_Q8_0)?,
+        matvec_q8_0_dp4a: upload_kernel(&mut mmu, &nvgpu_kernels::K_MATVEC_Q8_0_DP4A)?,
+        rope_kv_store_f16: upload_kernel(&mut mmu, &nvgpu_kernels::K_ROPE_KV_STORE_F16)?,
+        gqa_attn_f16_hd128: upload_kernel(&mut mmu, &nvgpu_kernels::K_GQA_ATTN_F16_HD128)?,
+        argmax_f32: upload_kernel(&mut mmu, &nvgpu_kernels::K_ARGMAX_F32)?,
+    };
+
+    let (scratch_qmd_va, scratch_qmd_pa) = mmu.valloc_sysmem(0x1000, 0x1000)?;
+    let stage_bytes: usize = 16 << 20; // 16 MiB coherent DMA staging buffer
+    let (stage_sys_va, stage_sys_pa) = mmu.valloc_sysmem(stage_bytes as u64, 2 << 20)?;
+    mmu.flush_tlb();
+
+    // Initialize COMPUTE subchannel 1 & verify semaphore release over PCIe.
+    compute_ch.sem_seq = 1;
+    let c_sem = compute_ch.sem_va;
+    let init_comp = [
+        nvm_hdr(1, NVC5C0_SET_OBJECT, 1),
+        TURING_COMPUTE_A,
+        nvm_hdr(1, NVC5C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A, 2),
+        (LOCAL_MEM_WINDOW >> 32) as u32,
+        LOCAL_MEM_WINDOW as u32,
+        nvm_hdr(1, NVC5C0_SET_SHADER_SHARED_MEMORY_WINDOW_A, 2),
+        (SHARED_MEM_WINDOW >> 32) as u32,
+        SHARED_MEM_WINDOW as u32,
+        nvm_hdr(1, NVC5C0_SET_SPA_VERSION, 1),
+        0x0705, // sm_75
+        nvm_hdr(1, NVC5C0_SET_SHADER_LOCAL_MEMORY_A, 2),
+        (lmem_va >> 32) as u32,
+        lmem_va as u32,
+        nvm_hdr(1, NVC5C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A, 3),
+        (lmem_per_tpc >> 32) as u32,
+        lmem_per_tpc as u32,
+        0xFF,
+        nvm_hdr(0, NVC46F_SEM_ADDR_LO, 5),
+        c_sem as u32,
+        (c_sem >> 32) as u32,
+        1,
+        0,
+        0x0110_0001, // RELEASE | WFI_EN | 64BIT
+        nvm_hdr(0, NVC46F_NON_STALL_INTERRUPT, 1),
+        0,
+    ];
+    compute_ch.submit(bar0, &init_comp);
+    compute_ch.wait_sem(bar0, 1, 3000, "compute_init")?;
+
+    // Initialize COPY subchannel 4 & verify semaphore release.
+    copy_ch.sem_seq = 1;
+    let d_sem = copy_ch.sem_va;
+    let init_copy = [
+        nvm_hdr(4, NVC5B5_SET_OBJECT, 1),
+        TURING_DMA_COPY_A,
+        nvm_hdr(4, NVC5B5_SET_SEMAPHORE_A, 3),
+        (d_sem >> 32) as u32,
+        d_sem as u32,
+        1,
+        nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
+        (1 << 2) | (1 << 3),
+    ];
+    copy_ch.submit(bar0, &init_copy);
+    copy_ch.wait_sem(bar0, 1, 3000, "copy_init")?;
+
+    // Save watermark so LLM loads/unloads reclaim 100% of model data VRAM.
+    mmu.model_vram_mark = align_up(mmu.vram_cur, 2 << 20);
+    mmu.vram_cur = mmu.model_vram_mark;
+
+    let free_mib = VRAM_ALLOC_LIMIT.saturating_sub(mmu.vram_cur) >> 20;
+    let note = format!(
+        "compute=0xC5C0(tok={:#x},get={}) copy=0xC5B5(tok={:#x},get={}) pstate={:#x}->{:#x} free_vram={}MiB kernels=11",
+        compute_ch.token,
+        compute_ch.gp_get(bar0),
+        copy_ch.token,
+        copy_ch.gp_get(bar0),
+        pstate_pre,
+        pstate_post,
+        free_mib,
+    );
+    kprintln!("[nvgpu] {}", note);
+
+    unsafe {
+        COMPUTE = Some(ComputeState {
+            bar0,
+            mmu,
+            user_dev: u_dev,
+            user_subdev: u_sub,
+            user_vas: u_vas,
+            compute_ch,
+            copy_ch,
+            kernels,
+            scratch_qmd_va,
+            scratch_qmd_pa,
+            stage_sys_va,
+            stage_sys_pa,
+            stage_bytes,
+        });
+    }
+    Ok(note)
+}
+
+pub fn teardown() {
+    if let Some(st) = unsafe { (*core::ptr::addr_of_mut!(COMPUTE)).take() } {
+        unset_page_dir(USER_ROOT, st.user_dev, st.user_vas);
+        let _ = nvgpu::rpc_free_client(USER_ROOT);
+        let _ = nvgpu::rpc_free_client(PRIV_ROOT);
+    }
+}
+
+/// Runs bare-metal DMA Copy, `vec_add`, dependent QMD chain, and 256 MiB GDDR6 bandwidth benchmarks.
+pub fn run_bench() -> Result<String, String> {
+    with_compute(|st| {
+        let saved_vram = st.mmu.vram_cur;
+        let res = run_bench_inner(st);
+        st.mmu.vram_cur = saved_vram;
+        res
+    })
+}
+
+fn run_bench_inner(st: &mut ComputeState) -> Result<String, String> {
+    // 1. DMA Copy Engine 16 MiB H2D + D2H round-trip + bandwidth.
+    let dma_sz = st.stage_bytes;
+    let (v_buf, _) = st.alloc_vram_mapped(dma_sz as u64, 2 << 20)?;
+    st.flush_tlb();
+    let stage_u32 = unsafe {
+        core::slice::from_raw_parts_mut(st.stage_sys_pa as *mut u32, dma_sz / 4)
+    };
+    for (i, slot) in stage_u32.iter_mut().enumerate() {
+        *slot = (i as u32).wrapping_mul(2654435761) ^ 0xA55A_5AA5;
+    }
+    flush_dma_pub(st.stage_sys_pa, dma_sz);
+
+    let t0 = cpu::now_nanos();
+    for _ in 0..8 {
+        st.dma_copy_sync(v_buf, st.stage_sys_va, dma_sz)?;
+    }
+    let dt_h2d_ns = (cpu::now_nanos() - t0).max(1);
+    let h2d_gbs_x10 = ((dma_sz as u128 * 8 * 10) / dt_h2d_ns as u128) as u64;
+
+    stage_u32.fill(0);
+    flush_dma_pub(st.stage_sys_pa, dma_sz);
+    let t1 = cpu::now_nanos();
+    for _ in 0..8 {
+        st.dma_copy_sync(st.stage_sys_va, v_buf, dma_sz)?;
+    }
+    let dt_d2h_ns = (cpu::now_nanos() - t1).max(1);
+    let d2h_gbs_x10 = ((dma_sz as u128 * 8 * 10) / dt_d2h_ns as u128) as u64;
+
+    fence(Ordering::Acquire);
+    for i in (0..stage_u32.len()).step_by(257) {
+        let expect = (i as u32).wrapping_mul(2654435761) ^ 0xA55A_5AA5;
+        if stage_u32[i] != expect {
+            return Err(format!(
+                "DMA verify mismatch at {}: got {:#x} want {:#x}",
+                i, stage_u32[i], expect
+            ));
+        }
+    }
+
+    // 2. Native sm_75 SASS vec_add (262,144 f32 = 1 MiB).
+    let n: usize = 262_144;
+    let nbytes = n * 4;
+    let (va_a, _) = st.alloc_vram_mapped(nbytes as u64, 0x1000)?;
+    let (va_b, _) = st.alloc_vram_mapped(nbytes as u64, 0x1000)?;
+    let (va_c, _) = st.alloc_vram_mapped(nbytes as u64, 0x1000)?;
+    st.flush_tlb();
+
+    let mut host_a = vec![0f32; n];
+    let mut host_b = vec![0f32; n];
+    for i in 0..n {
+        host_a[i] = (i as f32) * 0.25 - 10.0;
+        host_b[i] = ((i & 1023) as f32) * 1.5 + 3.0;
+    }
+    st.upload_bytes_to_vram(va_a, unsafe {
+        core::slice::from_raw_parts(host_a.as_ptr() as *const u8, nbytes)
+    })?;
+    st.upload_bytes_to_vram(va_b, unsafe {
+        core::slice::from_raw_parts(host_b.as_ptr() as *const u8, nbytes)
+    })?;
+
+    let mut p = [0u8; 28];
+    wr64_le(&mut p, 0, va_a);
+    wr64_le(&mut p, 8, va_b);
+    wr64_le(&mut p, 16, va_c);
+    wr32_le(&mut p, 24, n as u32);
+    st.launch_single_sync(&nvgpu_kernels::K_VEC_ADD, st.kernels.vec_add, (n / 128) as u32, 128, &p)?;
+
+    let mut host_c = vec![0f32; n];
+    st.download_bytes_from_vram(va_c, unsafe {
+        core::slice::from_raw_parts_mut(host_c.as_mut_ptr() as *mut u8, nbytes)
+    })?;
+    for i in (0..n).step_by(17) {
+        let want = host_a[i] + host_b[i];
+        if (host_c[i] - want).abs() > 1e-5 {
+            return Err(format!(
+                "vec_add mismatch at {}: got {} want {}",
+                i, host_c[i], want
+            ));
+        }
+    }
+
+    // 3. Dependent QMD chain smoke test: c = a + b, then a = c + b (= a + 2*b) in ONE launch!
+    let (chain_va, chain_pa) = st.alloc_sysmem_mapped(4096, 4096)?;
+    st.flush_tlb();
+    let (sem_va, target) = st.next_compute_sem();
+    let q0_va = chain_va;
+    let c0_va = chain_va + 256;
+    let q1_va = chain_va + 768;
+    let c1_va = chain_va + 1024;
+    let mut cb0 = [0u8; 512];
+    init_cbuf0_header(&mut cb0, (n / 128) as u32, 128);
+    wr64_le(&mut cb0, 0x160 + 0, va_a);
+    wr64_le(&mut cb0, 0x160 + 8, va_b);
+    wr64_le(&mut cb0, 0x160 + 16, va_c);
+    wr32_le(&mut cb0, 0x160 + 24, n as u32);
+    let mut cb1 = [0u8; 512];
+    init_cbuf0_header(&mut cb1, (n / 128) as u32, 128);
+    wr64_le(&mut cb1, 0x160 + 0, va_c);
+    wr64_le(&mut cb1, 0x160 + 8, va_b);
+    wr64_le(&mut cb1, 0x160 + 16, va_a);
+    wr32_le(&mut cb1, 0x160 + 24, n as u32);
+    let mut q0 = QmdV203::build_kernel(&nvgpu_kernels::K_VEC_ADD, st.kernels.vec_add, c0_va, (n / 128) as u32, 128);
+    q0.set_dependent(q1_va);
+    let mut q1 = QmdV203::build_kernel(&nvgpu_kernels::K_VEC_ADD, st.kernels.vec_add, c1_va, (n / 128) as u32, 128);
+    q1.set_release0(sem_va, target);
+    unsafe {
+        core::ptr::copy_nonoverlapping(q0.bytes.as_ptr(), chain_pa as *mut u8, 256);
+        core::ptr::copy_nonoverlapping(cb0.as_ptr(), (chain_pa + 256) as *mut u8, 512);
+        core::ptr::copy_nonoverlapping(q1.bytes.as_ptr(), (chain_pa + 768) as *mut u8, 256);
+        core::ptr::copy_nonoverlapping(cb1.as_ptr(), (chain_pa + 1024) as *mut u8, 512);
+    }
+    flush_dma_pub(chain_pa, 1536);
+    st.submit_qmd_chain_sync(q0_va, target, 4000, "qmd_chain2")?;
+    st.download_bytes_from_vram(va_a, unsafe {
+        core::slice::from_raw_parts_mut(host_c.as_mut_ptr() as *mut u8, nbytes)
+    })?;
+    for i in (0..n).step_by(31) {
+        let want = host_a[i] + 2.0 * host_b[i];
+        if (host_c[i] - want).abs() > 1e-4 {
+            return Err(format!(
+                "qmd_chain mismatch at {}: got {} want {}",
+                i, host_c[i], want
+            ));
+        }
+    }
+
+    // 4. 256 MiB GDDR6 streaming bandwidth test via bw_read (v4.u32).
+    let bw_bytes: u64 = 256 << 20;
+    let (va_bw, _) = st.alloc_vram_mapped(bw_bytes, 2 << 20)?;
+    let (va_bwo, _) = st.alloc_vram_mapped(0x1000, 0x1000)?;
+    st.flush_tlb();
+    let mut bp = [0u8; 20];
+    wr64_le(&mut bp, 0, va_bw);
+    wr64_le(&mut bp, 8, va_bwo);
+    wr32_le(&mut bp, 16, (bw_bytes / 16) as u32);
+    // Warmup
+    for _ in 0..3 {
+        st.launch_single_sync(&nvgpu_kernels::K_BW_READ, st.kernels.bw_read, 144, 256, &bp)?;
+    }
+    let iters = 16u64;
+    let tb = cpu::now_nanos();
+    for _ in 0..iters {
+        st.launch_single_sync(&nvgpu_kernels::K_BW_READ, st.kernels.bw_read, 144, 256, &bp)?;
+    }
+    let dt_bw_ns = (cpu::now_nanos() - tb).max(1);
+    let gddr_gbs_x10 = ((bw_bytes as u128 * iters as u128 * 10) / dt_bw_ns as u128) as u64;
+
+    // 5. Real ZeroApp-2B lm_head shape matvec_q8_0_dp4a (130560 x 2048 = 284.1 MB).
+    let rows: u32 = 130_560;
+    let dim: u32 = 2048;
+    let nb: u32 = dim / 32;
+    let (va_wqs, _) = st.alloc_vram_mapped((rows as u64) * (dim as u64), 2 << 20)?;
+    let (va_wds, _) = st.alloc_vram_mapped((rows as u64) * (nb as u64) * 2, 2 << 20)?;
+    let (va_xqs, _) = st.alloc_vram_mapped(4096, 4096)?;
+    let (va_xds, _) = st.alloc_vram_mapped(4096, 4096)?;
+    let (va_out, _) = st.alloc_vram_mapped((rows as u64) * 4, 4096)?;
+    st.flush_tlb();
+    let mut mp = [0u8; 52];
+    wr64_le(&mut mp, 0, va_wqs);
+    wr64_le(&mut mp, 8, va_wds);
+    wr64_le(&mut mp, 16, va_xqs);
+    wr64_le(&mut mp, 24, va_xds);
+    wr64_le(&mut mp, 32, va_out);
+    wr32_le(&mut mp, 40, rows);
+    wr32_le(&mut mp, 44, nb);
+    wr32_le(&mut mp, 48, 0);
+    for _ in 0..3 {
+        st.launch_single_sync(
+            &nvgpu_kernels::K_MATVEC_Q8_0_DP4A,
+            st.kernels.matvec_q8_0_dp4a,
+            rows.div_ceil(4),
+            128,
+            &mp,
+        )?;
+    }
+    let tm = cpu::now_nanos();
+    for _ in 0..iters {
+        st.launch_single_sync(
+            &nvgpu_kernels::K_MATVEC_Q8_0_DP4A,
+            st.kernels.matvec_q8_0_dp4a,
+            rows.div_ceil(4),
+            128,
+            &mp,
+        )?;
+    }
+    let dt_mv_ns = (cpu::now_nanos() - tm).max(1);
+    let mv_bytes = (rows as u128) * ((dim as u128) + (nb as u128) * 2);
+    let mv_gbs_x10 = (mv_bytes * iters as u128 * 10 / dt_mv_ns as u128) as u64;
+
+    // 6. Chained 16-QMD matvec_q8_0_dp4a in VRAM (zero per-launch sync overhead).
+    let mc_stride = 768usize;
+    let mc_bytes = (iters as usize) * mc_stride;
+    let (mc_sys_va, mc_sys_pa) = st.alloc_sysmem_mapped(mc_bytes as u64, 4096)?;
+    let (mc_vram_va, _) = st.alloc_vram_mapped(mc_bytes as u64, 4096)?;
+    st.flush_tlb();
+    let (mc_sem_va, mc_target) = st.next_compute_sem();
+    let mv_grid = rows.div_ceil(4);
+    for k in 0..(iters as usize) {
+        let q_va = mc_vram_va + (k * mc_stride) as u64;
+        let c_va = q_va + 256;
+        let mut cb = [0u8; 512];
+        init_cbuf0_header(&mut cb, mv_grid, 128);
+        cb[0x160..0x160 + mp.len()].copy_from_slice(&mp);
+        let mut q = QmdV203::build_kernel(&nvgpu_kernels::K_MATVEC_Q8_0_DP4A, st.kernels.matvec_q8_0_dp4a, c_va, mv_grid, 128);
+        if k + 1 < iters as usize {
+            q.set_dependent(q_va + mc_stride as u64);
+        } else {
+            q.set_release0(mc_sem_va, mc_target);
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(q.bytes.as_ptr(), (mc_sys_pa + (k * mc_stride) as u64) as *mut u8, 256);
+            core::ptr::copy_nonoverlapping(cb.as_ptr(), (mc_sys_pa + (k * mc_stride + 256) as u64) as *mut u8, 512);
+        }
+    }
+    flush_dma_pub(mc_sys_pa, mc_bytes);
+    st.dma_copy_sync(mc_vram_va, mc_sys_va, mc_bytes)?;
+    let tmc = cpu::now_nanos();
+    st.submit_qmd_chain_sync(mc_vram_va, mc_target, 4000, "matvec_chain16")?;
+    let dt_mc_ns = (cpu::now_nanos() - tmc).max(1);
+    let mc_gbs_x10 = (mv_bytes * iters as u128 * 10 / dt_mc_ns as u128) as u64;
+    let pstate_now = st.query_pstate();
+
+    let summary = format!(
+        "dma_h2d={}.{}GB/s dma_d2h={}.{}GB/s vec_add=ok(262144) qmd_chain=ok bw_read={}.{}GB/s matvec_dp4a={}.{}GB/s matvec_chain16={}.{}GB/s pstate={:#x} temp={}C",
+        h2d_gbs_x10 / 10,
+        h2d_gbs_x10 % 10,
+        d2h_gbs_x10 / 10,
+        d2h_gbs_x10 % 10,
+        gddr_gbs_x10 / 10,
+        gddr_gbs_x10 % 10,
+        mv_gbs_x10 / 10,
+        mv_gbs_x10 % 10,
+        mc_gbs_x10 / 10,
+        mc_gbs_x10 % 10,
+        pstate_now,
+        nvgpu::gpu_temp_c(),
+    );
+    kprintln!("[nvgpu-bench] {}", summary);
+    Ok(summary)
+}

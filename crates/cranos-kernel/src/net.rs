@@ -1641,7 +1641,7 @@ impl NetStack {
             let esp_info = crate::fat32::summary_line();
             let ntfs_info = crate::ntfs::summary_line();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.17\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.18\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -2150,7 +2150,7 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
-            body.push_str("CranOS v0.17 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
+            body.push_str("CranOS v0.18 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
             body.push_str(&format!("NIC: {} ({})\n", self.nic.name, format_mac(self.nic.mac)));
             body.push_str(&format!(
                 "IP: {}  Mask: {}  GW: {}  DNS: {}  VNC: :{}\n",

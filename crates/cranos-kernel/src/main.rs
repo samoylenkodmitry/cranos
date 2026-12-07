@@ -9,6 +9,7 @@ mod cpu;
 mod cranscript;
 mod desktop;
 mod desktop_apps;
+mod desktop_md;
 mod ext4;
 mod fat32;
 mod fb;
@@ -449,7 +450,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n======================================================");
-    kprintln!("  CranOS v0.17 — Bare-Metal Desktop, Offline Kiwix & AI");
+    kprintln!("  CranOS v0.18 — Bare-Metal Desktop, Code Studio, Kiwix & AI");
     kprintln!("======================================================");
 
     gdt::init();
@@ -1190,26 +1191,83 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                             }
                             "tile" => {
                                 let mut s = shared.borrow_mut();
+                                let ws = s.desktop.active_ws as usize;
                                 s.desktop.layout = desktop::LayoutMode::Tiled;
+                                s.desktop.ws_layouts[ws] = desktop::LayoutMode::Tiled;
+                                s.desktop.snap_preview = None;
                                 s.desktop.close_popovers();
                                 s.notify();
                             }
                             "float" => {
                                 let mut s = shared.borrow_mut();
+                                let ws = s.desktop.active_ws as usize;
                                 s.desktop.layout = desktop::LayoutMode::Floating;
+                                s.desktop.ws_layouts[ws] = desktop::LayoutMode::Floating;
+                                s.desktop.snap_preview = None;
                                 s.desktop.close_popovers();
+                                s.notify();
+                            }
+                            "snap" => {
+                                if let Some(id) = app_opt
+                                    && let Some(zone) = tools::extract_json_str(&payload, "zone")
+                                        .and_then(|z| desktop::SnapZone::parse(&z))
+                                {
+                                    let mut s = shared.borrow_mut();
+                                    s.desktop.snap_window(id, zone);
+                                    s.desktop.show_toast(
+                                        format!("Snapped {} ({})", id.dock_label(), zone.label()),
+                                        cpu::now_nanos(),
+                                    );
+                                    s.notify();
+                                }
+                            }
+                            "workspace" => {
+                                if let Some(id) = tools::extract_json_u64(&payload, "id") {
+                                    let ws = id.saturating_sub(1).min(1) as u8;
+                                    let mut s = shared.borrow_mut();
+                                    s.desktop.switch_workspace(ws);
+                                    s.notify();
+                                }
+                            }
+                            "move_ws" => {
+                                if let (Some(id), Some(ws_num)) = (
+                                    app_opt,
+                                    tools::extract_json_u64(&payload, "id"),
+                                ) {
+                                    let ws = ws_num.saturating_sub(1).min(1) as u8;
+                                    let mut s = shared.borrow_mut();
+                                    s.desktop.move_to_workspace(id, ws);
+                                    s.notify();
+                                }
+                            }
+                            "theme" => {
+                                if let Some(th) = tools::extract_json_str(&payload, "name")
+                                    .and_then(|n| desktop::WallpaperTheme::parse(&n))
+                                {
+                                    let mut s = shared.borrow_mut();
+                                    s.desktop.theme = th;
+                                    s.notify();
+                                }
+                            }
+                            "context_menu" => {
+                                let x = tools::extract_json_u64(&payload, "x").unwrap_or(180) as f32;
+                                let y = tools::extract_json_u64(&payload, "y").unwrap_or(140) as f32;
+                                let mut s = shared.borrow_mut();
+                                s.desktop.open_context_menu(x, y);
                                 s.notify();
                             }
                             "launcher" => {
                                 let mut s = shared.borrow_mut();
                                 s.desktop.launcher_open = !s.desktop.launcher_open;
                                 s.desktop.power_menu_open = false;
+                                s.desktop.context_menu = None;
                                 s.notify();
                             }
                             "power_menu" => {
                                 let mut s = shared.borrow_mut();
                                 s.desktop.power_menu_open = !s.desktop.power_menu_open;
                                 s.desktop.launcher_open = false;
+                                s.desktop.context_menu = None;
                                 s.notify();
                             }
                             "kiwix_search" => {
@@ -1252,6 +1310,30 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                                 let mut s = shared.borrow_mut();
                                 s.desktop.open_or_focus(desktop::AppId::Files);
                                 s.actions.push(UiAction::FilesNavigate(path));
+                                s.notify();
+                            }
+                            "editor_open" => {
+                                let name = tools::extract_json_str(&payload, "name")
+                                    .unwrap_or_else(|| String::from("scratch.cs"));
+                                let code = tools::extract_json_str(&payload, "code").unwrap_or_default();
+                                let is_asm = payload.contains("\"asm\":true")
+                                    || payload.contains("\"asm\": true")
+                                    || name.ends_with(".asm")
+                                    || name.ends_with(".s");
+                                let mut s = shared.borrow_mut();
+                                s.actions.push(UiAction::OpenSnippetInEditor { name, code, is_asm });
+                                s.notify();
+                            }
+                            "editor_save" => {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.open_or_focus(desktop::AppId::Editor);
+                                s.actions.push(UiAction::EditorSave);
+                                s.notify();
+                            }
+                            "editor_run" => {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.open_or_focus(desktop::AppId::Editor);
+                                s.actions.push(UiAction::EditorRun);
                                 s.notify();
                             }
                             _ => {}
@@ -1462,14 +1544,30 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                                     ui.mouse_button_pressed(btn);
                                 }
                             }
+                        } else if btn == PointerButton::Secondary {
+                            if shared.borrow_mut().desktop.handle_secondary_down(lx, ly) {
+                                shared.borrow_mut().notify();
+                            } else {
+                                ui.mouse_button_pressed(btn);
+                            }
                         } else {
                             ui.mouse_button_pressed(btn);
                         }
                     } else {
-                        let ended_drag = btn == PointerButton::Primary
-                            && shared.borrow_mut().desktop.handle_pointer_up();
-                        if ended_drag {
-                            shared.borrow_mut().notify();
+                        let drag_end = if btn == PointerButton::Primary {
+                            shared.borrow_mut().desktop.handle_pointer_up()
+                        } else {
+                            None
+                        };
+                        if let Some(snapped) = drag_end {
+                            let mut s = shared.borrow_mut();
+                            if let Some(zone) = snapped {
+                                s.desktop.show_toast(
+                                    format!("Snapped: {}", zone.label()),
+                                    cpu::now_nanos(),
+                                );
+                            }
+                            s.notify();
                         } else {
                             ui.mouse_button_released(btn);
                         }
@@ -1590,10 +1688,30 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                             }
                         }
                         KeyCode::Up => {
-                            shared.borrow_mut().scroll_by(-90.0);
+                            if active_input == desktop::InputTarget::EditorBody {
+                                let mut s = shared.borrow_mut();
+                                s.editor.move_up();
+                                s.caret_visible = true;
+                                s.notify();
+                            } else {
+                                shared.borrow_mut().scroll_by(-90.0);
+                            }
                         }
                         KeyCode::Down => {
-                            shared.borrow_mut().scroll_by(90.0);
+                            if active_input == desktop::InputTarget::EditorBody {
+                                let mut s = shared.borrow_mut();
+                                s.editor.move_down();
+                                s.caret_visible = true;
+                                s.notify();
+                            } else {
+                                shared.borrow_mut().scroll_by(90.0);
+                            }
+                        }
+                        KeyCode::Tab if active_input == desktop::InputTarget::EditorBody => {
+                            let mut s = shared.borrow_mut();
+                            s.editor.tab();
+                            s.caret_visible = true;
+                            s.notify();
                         }
                         KeyCode::Home => {
                             shared.borrow_mut().scroll_to_top();
@@ -1605,37 +1723,52 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         }
                         KeyCode::Char(c) => {
                             let mut s = shared.borrow_mut();
-                            let buf = match active_input {
-                                desktop::InputTarget::ChatDraft => Some(&mut s.draft),
-                                desktop::InputTarget::KiwixQuery => Some(&mut s.kiwix.query),
-                                desktop::InputTarget::FilesSearch => Some(&mut s.files.search_query),
-                                desktop::InputTarget::WebQuery => Some(&mut s.web.query),
-                                desktop::InputTarget::TerminalCmd => Some(&mut s.terminal.input),
-                                desktop::InputTarget::None => None,
-                            };
-                            if let Some(b) = buf
-                                && b.len() < 512
-                            {
-                                b.push(c);
+                            if active_input == desktop::InputTarget::EditorBody {
+                                s.editor.push_char(c);
                                 s.caret_visible = true;
                                 s.notify();
+                            } else {
+                                let buf = match active_input {
+                                    desktop::InputTarget::ChatDraft => Some(&mut s.draft),
+                                    desktop::InputTarget::KiwixQuery => Some(&mut s.kiwix.query),
+                                    desktop::InputTarget::FilesSearch => Some(&mut s.files.search_query),
+                                    desktop::InputTarget::EditorName => Some(&mut s.editor.filename),
+                                    desktop::InputTarget::WebQuery => Some(&mut s.web.query),
+                                    desktop::InputTarget::TerminalCmd => Some(&mut s.terminal.input),
+                                    desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
+                                };
+                                if let Some(b) = buf
+                                    && b.len() < 512
+                                {
+                                    b.push(c);
+                                    s.caret_visible = true;
+                                    s.notify();
+                                }
                             }
                         }
                         KeyCode::Backspace => {
                             let mut s = shared.borrow_mut();
-                            let buf = match active_input {
-                                desktop::InputTarget::ChatDraft => Some(&mut s.draft),
-                                desktop::InputTarget::KiwixQuery => Some(&mut s.kiwix.query),
-                                desktop::InputTarget::FilesSearch => Some(&mut s.files.search_query),
-                                desktop::InputTarget::WebQuery => Some(&mut s.web.query),
-                                desktop::InputTarget::TerminalCmd => Some(&mut s.terminal.input),
-                                desktop::InputTarget::None => None,
-                            };
-                            if let Some(b) = buf
-                                && b.pop().is_some()
-                            {
-                                s.caret_visible = true;
-                                s.notify();
+                            if active_input == desktop::InputTarget::EditorBody {
+                                if s.editor.backspace() {
+                                    s.caret_visible = true;
+                                    s.notify();
+                                }
+                            } else {
+                                let buf = match active_input {
+                                    desktop::InputTarget::ChatDraft => Some(&mut s.draft),
+                                    desktop::InputTarget::KiwixQuery => Some(&mut s.kiwix.query),
+                                    desktop::InputTarget::FilesSearch => Some(&mut s.files.search_query),
+                                    desktop::InputTarget::EditorName => Some(&mut s.editor.filename),
+                                    desktop::InputTarget::WebQuery => Some(&mut s.web.query),
+                                    desktop::InputTarget::TerminalCmd => Some(&mut s.terminal.input),
+                                    desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
+                                };
+                                if let Some(b) = buf
+                                    && b.pop().is_some()
+                                {
+                                    s.caret_visible = true;
+                                    s.notify();
+                                }
                             }
                         }
                         KeyCode::Enter => match active_input {
@@ -1650,6 +1783,15 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                             }
                             desktop::InputTarget::FilesSearch => {
                                 shared.borrow_mut().actions.push(UiAction::FilesQuery);
+                            }
+                            desktop::InputTarget::EditorBody => {
+                                let mut s = shared.borrow_mut();
+                                s.editor.newline();
+                                s.caret_visible = true;
+                                s.notify();
+                            }
+                            desktop::InputTarget::EditorName => {
+                                shared.borrow_mut().actions.push(UiAction::EditorSave);
                             }
                             desktop::InputTarget::WebQuery => {
                                 shared.borrow_mut().actions.push(UiAction::WebGo);
@@ -1991,10 +2133,65 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     s.desktop.minimize_all();
                     s.notify();
                 }
+                UiAction::WinSnap(id, zone) => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.snap_window(id, zone);
+                    s.desktop.show_toast(
+                        format!("Snapped {} ({})", id.dock_label(), zone.label()),
+                        cpu::now_nanos(),
+                    );
+                    s.notify();
+                }
+                UiAction::SwitchWorkspace(ws) => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.switch_workspace(ws);
+                    s.notify();
+                }
+                UiAction::MoveWinWorkspace(id, ws) => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.move_to_workspace(id, ws);
+                    s.desktop.show_toast(
+                        format!("Moved {} to Workspace {}", id.dock_label(), ws + 1),
+                        cpu::now_nanos(),
+                    );
+                    s.notify();
+                }
+                UiAction::SetTheme(th) => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.theme = th;
+                    s.desktop.show_toast(
+                        format!("Theme: {}", th.label()),
+                        cpu::now_nanos(),
+                    );
+                    s.notify();
+                }
                 UiAction::ToggleLayout => {
                     let mut s = shared.borrow_mut();
                     s.desktop.toggle_layout();
                     s.notify();
+                }
+                UiAction::KiwixHistoryBack => {
+                    let prev = shared.borrow_mut().kiwix.history.pop();
+                    if let Some((arch, path, _)) = prev
+                        && let Ok((art, us)) = zim::read_article(&arch, &path, 6000, 0, false)
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.kiwix.selected_archive = art.archive.clone();
+                        s.kiwix.article_title = art.title;
+                        s.kiwix.article_archive = art.archive;
+                        s.kiwix.article_path = art.path;
+                        s.kiwix.article_text = art.content;
+                        s.kiwix.article_offset = art.offset;
+                        s.kiwix.article_total = art.total_chars;
+                        s.kiwix.status = format!(
+                            "Back in {}.{} ms ({} chars)",
+                            us / 1000,
+                            (us % 1000) / 100,
+                            art.total_chars
+                        );
+                        s.scroll_app_to_top(desktop::AppId::Kiwix);
+                        s.notify();
+                    }
                 }
                 UiAction::KiwixRescan => {
                     let list = zim::discover(true);
@@ -2043,6 +2240,19 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 } => match zim::read_article(&archive, &path, 6000, offset, false) {
                     Ok((art, us)) => {
                         let mut s = shared.borrow_mut();
+                        if offset == 0
+                            && !s.kiwix.article_path.is_empty()
+                            && (s.kiwix.article_path != art.path
+                                || s.kiwix.article_archive != art.archive)
+                        {
+                            let pa = s.kiwix.article_archive.clone();
+                            let pp = s.kiwix.article_path.clone();
+                            let pt = s.kiwix.article_title.clone();
+                            if s.kiwix.history.len() >= 24 {
+                                s.kiwix.history.remove(0);
+                            }
+                            s.kiwix.history.push((pa, pp, pt));
+                        }
                         s.kiwix.selected_archive = art.archive.clone();
                         s.kiwix.article_title = art.title;
                         s.kiwix.article_archive = art.archive;
@@ -2140,6 +2350,184 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                             }
                         }
                     }
+                }
+                UiAction::EditorNew => {
+                    let mut s = shared.borrow_mut();
+                    let is_asm = s.editor.is_asm;
+                    s.editor.load_source(
+                        if is_asm { "untitled.asm" } else { "untitled.cs" },
+                        if is_asm { "mov rax, 42\nret" } else { "return 42;" },
+                        is_asm,
+                    );
+                    s.editor.ram_files = cranscript::ram_list();
+                    s.desktop.open_or_focus(desktop::AppId::Editor);
+                    s.notify();
+                }
+                UiAction::EditorOpen(path) => {
+                    if let Some(src) = cranscript::ram_read(&path) {
+                        let is_asm = path.ends_with(".asm") || path.ends_with(".s");
+                        let mut s = shared.borrow_mut();
+                        s.editor.load_source(&path, &src, is_asm);
+                        s.editor.dirty = false;
+                        s.editor.ram_files = cranscript::ram_list();
+                        s.desktop.open_or_focus(desktop::AppId::Editor);
+                        s.notify();
+                    }
+                }
+                UiAction::EditorSave => {
+                    let (raw_name, src) = {
+                        let s = shared.borrow();
+                        (s.editor.filename.clone(), s.editor.text())
+                    };
+                    let clean = raw_name.trim().trim_start_matches("/ram/");
+                    let target = if clean.is_empty() {
+                        String::from("/ram/scratch.cs")
+                    } else {
+                        format!("/ram/{}", clean)
+                    };
+                    match cranscript::ram_write(&target, &src) {
+                        Ok(n) => {
+                            let mut s = shared.borrow_mut();
+                            s.editor.dirty = false;
+                            s.editor.ram_files = cranscript::ram_list();
+                            s.editor.status = format!("Saved {} ({} B)", target, n);
+                            s.desktop.show_toast(
+                                format!("Saved {} ({} B)", target, n),
+                                cpu::now_nanos(),
+                            );
+                            s.notify();
+                        }
+                        Err(e) => {
+                            let mut s = shared.borrow_mut();
+                            s.editor.status = format!("Save error: {}", e);
+                            s.editor.output_ok = false;
+                            s.notify();
+                        }
+                    }
+                }
+                UiAction::EditorRun => {
+                    let (src, is_asm) = {
+                        let s = shared.borrow();
+                        (s.editor.text(), s.editor.is_asm)
+                    };
+                    if is_asm {
+                        // Join lines ignoring ';' comment lines for the Ring-3 W^X assembler.
+                        let cleaned: Vec<&str> = src
+                            .lines()
+                            .map(|l| l.split(';').next().unwrap_or("").trim())
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        let joined = cleaned.join("; ");
+                        match sandbox::exec_x86_ring3(&joined, 0, 0, 0, 0, 250) {
+                            Ok(ok) => {
+                                let sc0 = ok
+                                    .scratch_nonzero_qwords
+                                    .first()
+                                    .map(|(i, v)| format!("scratch[{}]={}", i, v))
+                                    .unwrap_or_else(|| format!("{} bytes code", ok.code_bytes));
+                                let mut s = shared.borrow_mut();
+                                s.editor.output = format!(
+                                    "Ring-3 W^X+NX OK\nRAX = {} ({:#x})  |  {}\nElapsed: {} ns",
+                                    ok.rax, ok.rax, sc0, ok.elapsed_ns
+                                );
+                                s.editor.output_ok = true;
+                                s.editor.last_error.clear();
+                                s.editor.status = format!("Ring-3 OK ({} ns)", ok.elapsed_ns);
+                                s.notify();
+                            }
+                            Err(e) => {
+                                let msg = format!("{:?}", e);
+                                let mut s = shared.borrow_mut();
+                                s.editor.output = msg.clone();
+                                s.editor.last_error = msg;
+                                s.editor.output_ok = false;
+                                s.editor.status = String::from("Ring-3 fault/error");
+                                s.notify();
+                            }
+                        }
+                    } else {
+                        match cranscript::run_script(&src, None) {
+                            Ok(r) => {
+                                let mut msg = String::new();
+                                if !r.output.is_empty() {
+                                    msg.push_str(&r.output);
+                                    if !msg.ends_with('\n') {
+                                        msg.push('\n');
+                                    }
+                                }
+                                msg.push_str(&format!("=> {} ({} us)", r.return_val, r.elapsed_us));
+                                let mut s = shared.borrow_mut();
+                                s.editor.output = msg;
+                                s.editor.output_ok = true;
+                                s.editor.last_error.clear();
+                                s.editor.status = format!("CranScript OK ({} us)", r.elapsed_us);
+                                s.notify();
+                                if r.drew_canvas {
+                                    need_full_repaint = true;
+                                    hold_static_canvas = !r.interactive_canvas;
+                                }
+                            }
+                            Err(e) => {
+                                let mut s = shared.borrow_mut();
+                                s.editor.output = e.message.clone();
+                                s.editor.last_error = e.message;
+                                s.editor.output_ok = false;
+                                s.editor.status = String::from("CranScript error");
+                                s.notify();
+                            }
+                        }
+                    }
+                }
+                UiAction::EditorAskAi(fix_mode) => {
+                    if session.as_ref().is_some_and(|s| !s.is_busy()) {
+                        let (fname, src, is_asm, err, max_tok) = {
+                            let s = shared.borrow();
+                            (
+                                s.editor.filename.clone(),
+                                s.editor.text(),
+                                s.editor.is_asm,
+                                s.editor.last_error.clone(),
+                                s.max_gen_tokens,
+                            )
+                        };
+                        let lang = if is_asm { "asm" } else { "cranscript" };
+                        let prompt = if fix_mode && !err.is_empty() {
+                            format!(
+                                "Fix this error in `{}`:\n{}\n\n```{}\n{}\n```",
+                                fname, err, lang, src
+                            )
+                        } else {
+                            format!(
+                                "Briefly review and suggest one improvement for `{}`:\n\n```{}\n{}\n```",
+                                fname, lang, src
+                            )
+                        };
+                        shared.borrow_mut().desktop.open_or_focus(desktop::AppId::Chat);
+                        start_prompt(&shared, &mut session, prompt, false, false, max_tok);
+                    }
+                }
+                UiAction::OpenSnippetInEditor { name, code, is_asm } => {
+                    let mut s = shared.borrow_mut();
+                    s.editor.load_source(&name, &code, is_asm);
+                    s.editor.ram_files = cranscript::ram_list();
+                    s.desktop.open_or_focus(desktop::AppId::Editor);
+                    s.desktop.show_toast(
+                        format!("Opened {} in Code Studio", name),
+                        cpu::now_nanos(),
+                    );
+                    s.notify();
+                }
+                UiAction::RunCodeSnippet { code, is_asm } => {
+                    let mut s = shared.borrow_mut();
+                    s.editor.load_source(
+                        if is_asm { "snippet.asm" } else { "snippet.cs" },
+                        &code,
+                        is_asm,
+                    );
+                    s.editor.ram_files = cranscript::ram_list();
+                    s.desktop.open_or_focus(desktop::AppId::Editor);
+                    s.actions.push(UiAction::EditorRun);
+                    s.notify();
                 }
                 UiAction::WebGo => {
                     let (q, eng) = {
@@ -2500,6 +2888,9 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     } else {
                         String::from("CPU mode")
                     };
+                    changed = true;
+                }
+                if s.desktop.expire_toast(now) {
                     changed = true;
                 }
                 if s.desktop.active_input != desktop::InputTarget::None {

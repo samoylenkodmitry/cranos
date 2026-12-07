@@ -29,16 +29,20 @@ pub enum AppId {
     Chat = 0,
     Kiwix = 1,
     Files = 2,
-    Web = 3,
-    Models = 4,
-    Triage = 5,
-    Terminal = 6,
+    Editor = 3,
+    Web = 4,
+    Models = 5,
+    Triage = 6,
+    Terminal = 7,
 }
 
-pub const ALL_APPS: [AppId; 7] = [
+pub const APP_COUNT: usize = 8;
+
+pub const ALL_APPS: [AppId; APP_COUNT] = [
     AppId::Chat,
     AppId::Kiwix,
     AppId::Files,
+    AppId::Editor,
     AppId::Web,
     AppId::Models,
     AppId::Triage,
@@ -55,6 +59,7 @@ impl AppId {
             Self::Chat => "AI Chat",
             Self::Kiwix => "Kiwix Library",
             Self::Files => "Files & Search",
+            Self::Editor => "Code Studio",
             Self::Web => "Web Search",
             Self::Models => "Models & GPU",
             Self::Triage => "System & Triage",
@@ -67,6 +72,7 @@ impl AppId {
             Self::Chat => "Chat",
             Self::Kiwix => "Kiwix",
             Self::Files => "Files",
+            Self::Editor => "Code",
             Self::Web => "Web",
             Self::Models => "Models",
             Self::Triage => "System",
@@ -79,6 +85,7 @@ impl AppId {
             Self::Chat => "AI",
             Self::Kiwix => "KW",
             Self::Files => "FS",
+            Self::Editor => "ED",
             Self::Web => "WB",
             Self::Models => "MD",
             Self::Triage => "HW",
@@ -91,6 +98,7 @@ impl AppId {
             Self::Chat => "Local LLM assistant with tool calling",
             Self::Kiwix => "Offline Wikipedia, StackOverflow & ZIM reader",
             Self::Files => "Browse ext4, NTFS, ESP & RAM BM25 index",
+            Self::Editor => "Edit & run CranScript or Ring-3 x86_64 code",
             Self::Web => "Verified pure-Rust TLS 1.3 web search & reader",
             Self::Models => "Load GGUF models & configure bare-metal GPU",
             Self::Triage => "NVMe/SATA SMART, MCA, PCIe & ACPI forensics",
@@ -103,6 +111,7 @@ impl AppId {
             Self::Chat => (56, 189, 248),     // sky cyan
             Self::Kiwix => (52, 211, 153),    // emerald
             Self::Files => (251, 191, 36),    // amber
+            Self::Editor => (244, 114, 182),  // coral pink
             Self::Web => (129, 140, 248),     // indigo
             Self::Models => (192, 132, 252),  // violet
             Self::Triage => (251, 113, 133),  // rose
@@ -115,6 +124,7 @@ impl AppId {
             "chat" | "ai" => Some(Self::Chat),
             "kiwix" | "zim" | "wiki" => Some(Self::Kiwix),
             "files" | "fs" | "search" => Some(Self::Files),
+            "editor" | "code" | "ide" | "studio" => Some(Self::Editor),
             "web" | "browser" => Some(Self::Web),
             "models" | "model" | "gpu" => Some(Self::Models),
             "triage" | "system" | "sys" | "hw" => Some(Self::Triage),
@@ -128,6 +138,7 @@ impl AppId {
             Self::Chat => InputTarget::ChatDraft,
             Self::Kiwix => InputTarget::KiwixQuery,
             Self::Files => InputTarget::FilesSearch,
+            Self::Editor => InputTarget::EditorBody,
             Self::Web => InputTarget::WebQuery,
             Self::Terminal => InputTarget::TerminalCmd,
             Self::Models | Self::Triage => InputTarget::None,
@@ -142,11 +153,132 @@ pub enum LayoutMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SnapZone {
+    Left,
+    Right,
+    Maximize,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl SnapZone {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" | "l" => Some(Self::Left),
+            "right" | "r" => Some(Self::Right),
+            "max" | "maximize" | "full" | "top" => Some(Self::Maximize),
+            "tl" | "top_left" | "topleft" => Some(Self::TopLeft),
+            "tr" | "top_right" | "topright" => Some(Self::TopRight),
+            "bl" | "bottom_left" | "bottomleft" => Some(Self::BottomLeft),
+            "br" | "bottom_right" | "bottomright" => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left Half",
+            Self::Right => "Right Half",
+            Self::Maximize => "Maximized",
+            Self::TopLeft => "Top Left",
+            Self::TopRight => "Top Right",
+            Self::BottomLeft => "Bottom Left",
+            Self::BottomRight => "Bottom Right",
+        }
+    }
+
+    pub fn rect_for(self, ws_w: f32, ws_h: f32) -> WinRect {
+        let p = WORKSPACE_PAD;
+        let g = TILE_GAP;
+        let aw = (ws_w - p * 2.0).max(MIN_WIN_W);
+        let ah = (ws_h - p * 2.0).max(MIN_WIN_H);
+        let hw = ((aw - g) * 0.5).max(MIN_WIN_W * 0.6);
+        let hh = ((ah - g) * 0.5).max(MIN_WIN_H * 0.7);
+        match self {
+            Self::Left => WinRect { x: p, y: p, w: hw, h: ah },
+            Self::Right => WinRect { x: p + hw + g, y: p, w: aw - hw - g, h: ah },
+            Self::Maximize => WinRect { x: p, y: p, w: aw, h: ah },
+            Self::TopLeft => WinRect { x: p, y: p, w: hw, h: hh },
+            Self::TopRight => WinRect { x: p + hw + g, y: p, w: aw - hw - g, h: hh },
+            Self::BottomLeft => WinRect { x: p, y: p + hh + g, w: hw, h: ah - hh - g },
+            Self::BottomRight => WinRect { x: p + hw + g, y: p + hh + g, w: aw - hw - g, h: ah - hh - g },
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WallpaperTheme {
+    Midnight,
+    Emerald,
+    Nebula,
+    Slate,
+}
+
+pub const ALL_THEMES: [WallpaperTheme; 4] = [
+    WallpaperTheme::Midnight,
+    WallpaperTheme::Emerald,
+    WallpaperTheme::Nebula,
+    WallpaperTheme::Slate,
+];
+
+impl WallpaperTheme {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "midnight" | "ocean" | "blue" => Some(Self::Midnight),
+            "emerald" | "forest" | "green" => Some(Self::Emerald),
+            "nebula" | "violet" | "purple" => Some(Self::Nebula),
+            "slate" | "mono" | "carbon" => Some(Self::Slate),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Midnight => "Midnight",
+            Self::Emerald => "Emerald",
+            Self::Nebula => "Nebula",
+            Self::Slate => "Slate",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Midnight => "midnight",
+            Self::Emerald => "emerald",
+            Self::Nebula => "nebula",
+            Self::Slate => "slate",
+        }
+    }
+
+    pub const fn bg_rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Midnight => (6, 10, 18),
+            Self::Emerald => (5, 13, 14),
+            Self::Nebula => (10, 8, 20),
+            Self::Slate => (10, 12, 16),
+        }
+    }
+
+    pub const fn glow_rgbs(self) -> [(u8, u8, u8); 3] {
+        match self {
+            Self::Midnight => [(14, 116, 144), (16, 128, 92), (99, 102, 241)],
+            Self::Emerald => [(16, 148, 106), (20, 130, 140), (74, 222, 128)],
+            Self::Nebula => [(139, 92, 246), (219, 39, 119), (56, 189, 248)],
+            Self::Slate => [(71, 85, 105), (51, 65, 85), (100, 116, 139)],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InputTarget {
     None,
     ChatDraft,
     KiwixQuery,
     FilesSearch,
+    EditorBody,
+    EditorName,
     WebQuery,
     TerminalCmd,
 }
@@ -170,6 +302,7 @@ pub struct WindowState {
     pub open: bool,
     pub minimized: bool,
     pub maximized: bool,
+    pub workspace: u8,
     pub rect: WinRect,
     pub saved_rect: WinRect,
 }
@@ -199,11 +332,18 @@ pub enum PointerDownResult {
 pub struct DesktopState {
     pub screen_w: f32,
     pub screen_h: f32,
-    pub windows: [WindowState; 7],
+    pub windows: [WindowState; APP_COUNT],
     pub z_order: Vec<AppId>,
+    pub active_ws: u8,
+    pub ws_layouts: [LayoutMode; 2],
     pub layout: LayoutMode,
+    pub theme: WallpaperTheme,
     pub launcher_open: bool,
     pub power_menu_open: bool,
+    pub context_menu: Option<(f32, f32)>,
+    pub snap_preview: Option<SnapZone>,
+    pub toast_text: String,
+    pub toast_until_ns: u64,
     pub active_input: InputTarget,
     pub clock_text: String,
     drag: Option<DragOp>,
@@ -226,6 +366,7 @@ fn default_rect(id: AppId, ws_w: f32, ws_h: f32) -> WinRect {
         AppId::Chat => clamp(ws_w * 0.14, 24.0, ws_w * 0.72, ws_h - 48.0),
         AppId::Kiwix => clamp(48.0, 26.0, ws_w * 0.68, ws_h - 56.0),
         AppId::Files => clamp(120.0, 48.0, ws_w * 0.64, ws_h - 92.0),
+        AppId::Editor => clamp(96.0, 34.0, ws_w * 0.66, ws_h - 70.0),
         AppId::Web => clamp(170.0, 40.0, ws_w * 0.62, ws_h - 84.0),
         AppId::Models => clamp(ws_w * 0.16, 30.0, ws_w * 0.68, ws_h - 60.0),
         AppId::Triage => clamp(140.0, 32.0, ws_w * 0.66, ws_h - 68.0),
@@ -248,6 +389,7 @@ impl DesktopState {
                 open,
                 minimized: false,
                 maximized: false,
+                workspace: 0,
                 rect,
                 saved_rect: rect,
             }
@@ -258,9 +400,16 @@ impl DesktopState {
             screen_h: screen_h.max(480.0),
             windows,
             z_order: vec![initial],
+            active_ws: 0,
+            ws_layouts: [LayoutMode::Floating, LayoutMode::Floating],
             layout: LayoutMode::Floating,
+            theme: WallpaperTheme::Midnight,
             launcher_open: false,
             power_menu_open: false,
+            context_menu: None,
+            snap_preview: None,
+            toast_text: String::new(),
+            toast_until_ns: 0,
             active_input: initial.default_input(),
             clock_text: String::from("--:-- UTC"),
             drag: None,
@@ -279,7 +428,58 @@ impl DesktopState {
 
     pub fn is_visible(&self, id: AppId) -> bool {
         let w = self.windows[id.index()];
-        w.open && !w.minimized
+        w.open && !w.minimized && w.workspace == self.active_ws
+    }
+
+    pub fn ws_open_count(&self, ws: u8) -> usize {
+        self.windows
+            .iter()
+            .filter(|w| w.open && w.workspace == ws)
+            .count()
+    }
+
+    pub fn switch_workspace(&mut self, ws: u8) {
+        let target = ws.min(1);
+        if self.active_ws == target {
+            self.close_popovers();
+            return;
+        }
+        self.active_ws = target;
+        self.layout = self.ws_layouts[target as usize];
+        self.drag = None;
+        self.snap_preview = None;
+        self.close_popovers();
+        self.active_input = self
+            .focused()
+            .map(AppId::default_input)
+            .unwrap_or(InputTarget::None);
+    }
+
+    pub fn move_to_workspace(&mut self, id: AppId, ws: u8) {
+        let target = ws.min(1);
+        let w = &mut self.windows[id.index()];
+        if w.open {
+            w.workspace = target;
+            w.minimized = false;
+        }
+        self.active_input = self
+            .focused()
+            .map(AppId::default_input)
+            .unwrap_or(InputTarget::None);
+    }
+
+    pub fn show_toast(&mut self, msg: String, now_ns: u64) {
+        self.toast_text = msg;
+        self.toast_until_ns = now_ns.saturating_add(3_500_000_000);
+    }
+
+    pub fn expire_toast(&mut self, now_ns: u64) -> bool {
+        if !self.toast_text.is_empty() && now_ns >= self.toast_until_ns {
+            self.toast_text.clear();
+            self.toast_until_ns = 0;
+            return true;
+        }
+        false
     }
 
     pub fn focused(&self) -> Option<AppId> {
@@ -293,10 +493,26 @@ impl DesktopState {
     pub fn close_popovers(&mut self) {
         self.launcher_open = false;
         self.power_menu_open = false;
+        self.context_menu = None;
+    }
+
+    pub fn open_context_menu(&mut self, sx: f32, sy: f32) {
+        self.launcher_open = false;
+        self.power_menu_open = false;
+        let wx = sx.clamp(8.0, (self.workspace_w() - 246.0).max(8.0));
+        let wy = (sy - TOP_BAR_H).clamp(8.0, (self.workspace_h() - 320.0).max(8.0));
+        self.context_menu = Some((wx, wy));
     }
 
     pub fn open_or_focus(&mut self, id: AppId) {
+        let cur_ws = self.active_ws;
         let w = &mut self.windows[id.index()];
+        if !w.open {
+            w.workspace = cur_ws;
+        } else if w.workspace != cur_ws {
+            self.active_ws = w.workspace;
+            self.layout = self.ws_layouts[self.active_ws as usize];
+        }
         w.open = true;
         w.minimized = false;
         self.z_order.retain(|&x| x != id);
@@ -337,8 +553,9 @@ impl DesktopState {
     }
 
     pub fn minimize_all(&mut self) {
+        let ws = self.active_ws;
         for w in &mut self.windows {
-            if w.open {
+            if w.open && w.workspace == ws {
                 w.minimized = true;
             }
         }
@@ -387,11 +604,35 @@ impl DesktopState {
         };
     }
 
+    pub fn snap_window(&mut self, id: AppId, zone: SnapZone) {
+        let ws_w = self.workspace_w();
+        let ws_h = self.workspace_h();
+        self.layout = LayoutMode::Floating;
+        self.ws_layouts[self.active_ws as usize] = LayoutMode::Floating;
+        let w = &mut self.windows[id.index()];
+        if !w.open {
+            w.open = true;
+            w.workspace = self.active_ws;
+        }
+        w.minimized = false;
+        if !w.maximized {
+            w.saved_rect = w.rect;
+        }
+        w.maximized = zone == SnapZone::Maximize;
+        w.rect = zone.rect_for(ws_w, ws_h);
+        self.z_order.retain(|&x| x != id);
+        self.z_order.push(id);
+        self.active_input = id.default_input();
+        self.close_popovers();
+    }
+
     pub fn toggle_layout(&mut self) {
         self.layout = match self.layout {
             LayoutMode::Floating => LayoutMode::Tiled,
             LayoutMode::Tiled => LayoutMode::Floating,
         };
+        self.ws_layouts[self.active_ws as usize] = self.layout;
+        self.snap_preview = None;
         self.close_popovers();
     }
 
@@ -496,23 +737,45 @@ impl DesktopState {
         None
     }
 
+    pub fn handle_secondary_down(&mut self, sx: f32, sy: f32) -> bool {
+        if sy < TOP_BAR_H || sy >= self.screen_h - DOCK_AREA_H {
+            self.close_popovers();
+            return true;
+        }
+        if self.window_at(sx, sy).is_none() {
+            self.open_context_menu(sx, sy);
+            return true;
+        }
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            return true;
+        }
+        false
+    }
+
     pub fn handle_pointer_down(&mut self, sx: f32, sy: f32, now_ns: u64) -> PointerDownResult {
         // Let clicks inside open popovers pass directly to Cranpose buttons.
-        if self.launcher_open && sx <= 350.0 && sy >= TOP_BAR_H && sy <= TOP_BAR_H + 490.0 {
+        if self.launcher_open && sx <= 350.0 && sy >= TOP_BAR_H && sy <= TOP_BAR_H + 550.0 {
             return PointerDownResult::PassThrough;
         }
         if self.power_menu_open
             && sx >= self.screen_w - 310.0
             && sy >= TOP_BAR_H
-            && sy <= TOP_BAR_H + 340.0
+            && sy <= TOP_BAR_H + 410.0
         {
             return PointerDownResult::PassThrough;
+        }
+        if let Some((cx, cy)) = self.context_menu {
+            let wy = sy - TOP_BAR_H;
+            if sx >= cx && sx <= cx + 238.0 && wy >= cy && wy <= cy + 330.0 {
+                return PointerDownResult::PassThrough;
+            }
         }
         // Top bar and bottom dock are handled by Cranpose button widgets.
         if sy < TOP_BAR_H || sy >= self.screen_h - DOCK_AREA_H {
             return PointerDownResult::PassThrough;
         }
-        let had_popover = self.launcher_open || self.power_menu_open;
+        let had_popover = self.launcher_open || self.power_menu_open || self.context_menu.is_some();
         self.close_popovers();
 
         let wy = sy - TOP_BAR_H;
@@ -590,6 +853,29 @@ impl DesktopState {
                 let win = &mut self.windows[id.index()];
                 win.rect.x = (sx - grab_dx).clamp(-win.rect.w + 120.0, ws_w - 120.0);
                 win.rect.y = (wy - grab_dy).clamp(0.0, (ws_h - TITLE_BAR_H).max(0.0));
+                // Detect edge-snap preview zones while dragging floating titlebars.
+                const EDGE: f32 = 18.0;
+                self.snap_preview = if sx <= EDGE {
+                    if wy <= 80.0 {
+                        Some(SnapZone::TopLeft)
+                    } else if wy >= ws_h - 80.0 {
+                        Some(SnapZone::BottomLeft)
+                    } else {
+                        Some(SnapZone::Left)
+                    }
+                } else if sx >= ws_w - EDGE {
+                    if wy <= 80.0 {
+                        Some(SnapZone::TopRight)
+                    } else if wy >= ws_h - 80.0 {
+                        Some(SnapZone::BottomRight)
+                    } else {
+                        Some(SnapZone::Right)
+                    }
+                } else if wy <= 6.0 {
+                    Some(SnapZone::Maximize)
+                } else {
+                    None
+                };
             }
             DragOp::Resize {
                 id,
@@ -598,6 +884,7 @@ impl DesktopState {
                 start_w,
                 start_h,
             } => {
+                self.snap_preview = None;
                 let win = &mut self.windows[id.index()];
                 let max_w = (ws_w - win.rect.x).max(MIN_WIN_W);
                 let max_h = (ws_h - win.rect.y).max(MIN_WIN_H);
@@ -608,8 +895,14 @@ impl DesktopState {
         true
     }
 
-    pub fn handle_pointer_up(&mut self) -> bool {
-        self.drag.take().is_some()
+    pub fn handle_pointer_up(&mut self) -> Option<Option<SnapZone>> {
+        let op = self.drag.take()?;
+        let snapped = self.snap_preview.take();
+        if let (DragOp::Move { id, .. }, Some(zone)) = (op, snapped) {
+            self.snap_window(id, zone);
+            return Some(Some(zone));
+        }
+        Some(None)
     }
 }
 
@@ -628,6 +921,7 @@ pub struct KiwixUiState {
     pub article_text: String,
     pub article_offset: usize,
     pub article_total: usize,
+    pub history: Vec<(String, String, String)>, // (archive, path, title)
 }
 
 impl KiwixUiState {
@@ -651,6 +945,149 @@ impl KiwixUiState {
             article_text: String::new(),
             article_offset: 0,
             article_total: 0,
+            history: Vec::new(),
+        }
+    }
+}
+
+/// Interactive state for the bare-metal `Code Studio` scratchpad & runner (`AppId::Editor`).
+#[derive(Clone)]
+pub struct EditorUiState {
+    pub filename: String,
+    pub lines: Vec<String>,
+    pub cursor_line: usize,
+    pub is_asm: bool,
+    pub dirty: bool,
+    pub ram_files: Vec<(String, usize)>,
+    pub output: String,
+    pub output_ok: bool,
+    pub last_error: String,
+    pub status: String,
+}
+
+pub const EDITOR_TEMPLATES: [(&str, bool, &str); 4] = [
+    (
+        "ring3_math.asm",
+        true,
+        "; Ring-3 W^X+NX hardware-isolated x86_64 sandbox\n; Returns result in RAX (safe hardware fault trap)\nmov rax, 19\nmov rcx, 23\nadd rax, rcx\nret",
+    ),
+    (
+        "fibonacci.cs",
+        false,
+        "// CranScript bare-metal Fibonacci demo\nlet a = 0;\nlet b = 1;\nfor i in 0..12 {\n  let next = a + b;\n  a = b;\n  b = next;\n}\nprint(\"fib(12) =\", a);\nreturn a;",
+    ),
+    (
+        "ring3_mul.asm",
+        true,
+        "; Multiply and store into Ring-3 scratch memory [r8]\nmov rax, 6\nmov rcx, 7\nimul rax, rcx\nmov [r8], rax\nret",
+    ),
+    (
+        "hello.cs",
+        false,
+        "// Minimal CranScript program\nlet x = 21 * 2;\nprint(\"Hello from CranOS Code Studio:\", x);\nreturn x;",
+    ),
+];
+
+impl Default for EditorUiState {
+    fn default() -> Self {
+        let (name, is_asm, src) = EDITOR_TEMPLATES[0];
+        let mut s = Self {
+            filename: String::from(name),
+            lines: Vec::new(),
+            cursor_line: 0,
+            is_asm,
+            dirty: false,
+            ram_files: Vec::new(),
+            output: String::from("Click Run to execute CranScript or Ring-3 x86_64 assembly."),
+            output_ok: true,
+            last_error: String::new(),
+            status: String::from("Ready (Ring-3 W^X)"),
+        };
+        s.load_source(name, src, is_asm);
+        s.dirty = false;
+        s
+    }
+}
+
+impl EditorUiState {
+    pub fn load_source(&mut self, name: &str, src: &str, is_asm: bool) {
+        let clean_name = name.trim().trim_start_matches("/ram/");
+        self.filename = if clean_name.is_empty() {
+            String::from(if is_asm { "scratch.asm" } else { "scratch.cs" })
+        } else {
+            String::from(clean_name)
+        };
+        self.lines = src.lines().take(240).map(String::from).collect();
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.cursor_line = self.lines.len().saturating_sub(1);
+        self.is_asm = is_asm;
+        self.dirty = true;
+        self.last_error.clear();
+        self.status = alloc::format!(
+            "{} lines ({})",
+            self.lines.len(),
+            if is_asm { "x86_64 Ring-3" } else { "CranScript" }
+        );
+    }
+
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    pub fn push_char(&mut self, ch: char) {
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        let idx = self.cursor_line.min(self.lines.len() - 1);
+        if self.lines[idx].len() < 160 {
+            self.lines[idx].push(ch);
+            self.dirty = true;
+        }
+    }
+
+    pub fn tab(&mut self) {
+        self.push_char(' ');
+        self.push_char(' ');
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        if self.lines.is_empty() {
+            return false;
+        }
+        let idx = self.cursor_line.min(self.lines.len() - 1);
+        if self.lines[idx].pop().is_some() {
+            self.dirty = true;
+            return true;
+        }
+        if idx > 0 {
+            let tail = self.lines.remove(idx);
+            self.cursor_line = idx - 1;
+            self.lines[self.cursor_line].push_str(&tail);
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn newline(&mut self) {
+        if self.lines.len() >= 240 {
+            return;
+        }
+        let idx = self.cursor_line.min(self.lines.len().saturating_sub(1));
+        self.lines.insert(idx + 1, String::new());
+        self.cursor_line = idx + 1;
+        self.dirty = true;
+    }
+
+    pub fn move_up(&mut self) {
+        self.cursor_line = self.cursor_line.saturating_sub(1);
+    }
+
+    pub fn move_down(&mut self) {
+        if self.cursor_line + 1 < self.lines.len() {
+            self.cursor_line += 1;
         }
     }
 }
@@ -855,12 +1292,19 @@ pub fn format_desktop_state_json(d: &DesktopState) -> String {
         LayoutMode::Tiled => "tiled",
     };
     let foc = d.focused().map(AppId::dock_label).unwrap_or("none");
+    let ctx_json = match d.context_menu {
+        Some((cx, cy)) => alloc::format!("{{\"x\":{},\"y\":{}}}", cx as i32, cy as i32),
+        None => String::from("null"),
+    };
     let mut out = alloc::format!(
-        "{{\"ok\":true,\"layout\":\"{}\",\"focused\":\"{}\",\"launcher\":{},\"power_menu\":{},\"windows\":[",
+        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"theme\":\"{}\",\"focused\":\"{}\",\"launcher\":{},\"power_menu\":{},\"context_menu\":{},\"windows\":[",
         lay,
+        d.active_ws + 1,
+        d.theme.key(),
         foc,
         d.launcher_open,
-        d.power_menu_open
+        d.power_menu_open,
+        ctx_json
     );
     for (i, id) in ALL_APPS.iter().enumerate() {
         let w = d.windows[id.index()];
@@ -868,8 +1312,9 @@ pub fn format_desktop_state_json(d: &DesktopState) -> String {
             out.push(',');
         }
         out.push_str(&alloc::format!(
-            "{{\"app\":\"{}\",\"open\":{},\"minimized\":{},\"maximized\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
+            "{{\"app\":\"{}\",\"ws\":{},\"open\":{},\"minimized\":{},\"maximized\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
             id.dock_label().to_ascii_lowercase(),
+            w.workspace + 1,
             w.open,
             w.minimized,
             w.maximized,
@@ -906,7 +1351,7 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         return (
             2,
             alloc::format!(
-                "CranOS v0.17 | CPU {}c | RAM {} MiB (used {} MiB, arena {}/{} MiB) | NVMe {} | SATA: {} | Kiwix: {} | temp CPU={:?}C GPU={:?}C | {}",
+                "CranOS v0.18 | CPU {}c | RAM {} MiB (used {} MiB, arena {}/{} MiB) | NVMe {} | SATA: {} | Kiwix: {} | temp CPU={:?}C GPU={:?}C | {}",
                 crate::smp::physical_cores(),
                 m.total_bytes / (1024 * 1024),
                 m.allocated_bytes / (1024 * 1024),

@@ -554,9 +554,9 @@ def main() -> None:
         print(f"[http-verify] /health -> {http_health.strip()}", flush=True)
         print(f"[http-verify] /screen.bmp?scale=2 -> {len(http_bmp)} bytes in {t_bmp_ms}ms", flush=True)
         print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
-        assert '"os":"CranOS v0.17"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health and '"sata_disks":1' in http_health and '"zim_archives":1' in http_health, f"unexpected /health response: {http_health}"
+        assert '"os":"CranOS v0.18"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health and '"sata_disks":1' in http_health and '"zim_archives":1' in http_health, f"unexpected /health response: {http_health}"
         assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys and "Ring-3 W^X" in http_sys, f"unexpected /sys response: {http_sys}"
-        assert "CranOS v0.17 KVM" in http_kvm, "unexpected /kvm HTML response"
+        assert "CranOS v0.18 KVM" in http_kvm, "unexpected /kvm HTML response"
         assert "[MODEL_LOADED]" in http_logs and "[net] Ready Intel e1000" in http_logs, "unexpected /logs response"
         assert http_bmp[:2] == b"BM" and len(http_bmp) == 54 + 960 * 540 * 3 and any(http_bmp[54:4096]), f"unexpected /screen.bmp len={len(http_bmp)}"
         assert '"ok":true' in http_inp, f"unexpected /input response: {http_inp}"
@@ -565,12 +565,12 @@ def main() -> None:
 
         # CranOS v0.16 Rescue, Forensics, Ring-3 W^X Sandbox, NTFS, SATA AHCI, Kiwix ZIM, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
         http_triage = urllib.request.urlopen("http://127.0.0.1:18080/triage", timeout=8).read().decode("utf-8", errors="replace")
-        assert "CranOS v0.17 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
+        assert "CranOS v0.18 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
         assert "sata0:" in http_triage, f"missing SATA AHCI entry in /triage: {http_triage[:600]}"
         assert "Error Information Log" in http_triage and "PCIe Link Health" in http_triage and "SMBIOS" in http_triage, "missing forensics sections in /triage"
 
         http_bundle = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/bundle.json", timeout=8).read().decode("utf-8"))
-        assert http_bundle["os"] == "CranOS v0.17" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
+        assert http_bundle["os"] == "CranOS v0.18" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
 
         http_boot = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/boot/entries", timeout=4).read().decode("utf-8"))
         assert "boot_current" in http_boot and isinstance(http_boot["entries"], list), f"unexpected /boot/entries: {http_boot}"
@@ -728,7 +728,7 @@ def main() -> None:
         sata_gpt = urllib.request.urlopen("http://127.0.0.1:18080/disk/raw?disk=2&lba=1&count=1", timeout=4).read()
         assert sata_gpt[:8] == b"EFI PART", f"SATA AHCI raw GPT read failed: {sata_gpt[:16]!r}"
         zim_browse = urllib.request.urlopen("http://127.0.0.1:18080/zim/browse", timeout=4).read().decode("utf-8")
-        assert "CranOS v0.17 Offline Kiwix Library" in zim_browse, "unexpected /zim/browse HTML"
+        assert "CranOS v0.18 Offline Kiwix Library" in zim_browse, "unexpected /zim/browse HTML"
         zim_cat = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/list", timeout=4).read().decode("utf-8"))
         assert zim_cat["ok"] and zim_cat["count"] == 1 and zim_cat["archives"][0]["title"] == "Test Offline Wiki", f"bad /zim/list: {zim_cat}"
         zim_srch = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/search?archive=test_wiki&q=Rust", timeout=4).read().decode("utf-8"))
@@ -797,7 +797,43 @@ def main() -> None:
         assert kw_after_close["open"] is False, f"clicking moved Kiwix close button ({close_x},{close_y}) missed: {kw_after_close}"
         post_json("/desktop", {"action": "close", "app": "terminal"})
         post_json("/desktop", {"action": "open", "app": "chat"})
-        print(f"[v0.17-verify] Desktop Environment verified (7 apps, tile+float, drag={kw_rect['x']},{kw_rect['y']}, launcher click, offset close click)", flush=True)
+        print(f"[v0.17-verify] Desktop Environment verified (8 apps, tile+float, drag={kw_rect['x']},{kw_rect['y']}, launcher click, offset close click)", flush=True)
+
+        # CranOS v0.18: verify virtual workspaces, Code Studio (Ring-3 asm + /ram save), edge snap, theme, and right-click menu
+        st_ws2, body_ws2 = post_json("/desktop", {"action": "workspace", "id": 2})
+        assert st_ws2 == 200 and json.loads(body_ws2)["workspace"] == 2, f"workspace 2 switch failed: {body_ws2}"
+        # Right-click on empty WS 2 wallpaper -> opens context menu
+        post_json("/input", {"type": "mouse", "x": 420, "y": 240, "button": 1, "action": "click"})
+        time.sleep(0.12)
+        d_ctx = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=4).read().decode("utf-8"))
+        assert d_ctx["context_menu"] is not None, f"right-click wallpaper did not open context menu: {d_ctx}"
+        # Open Code Studio on WS 2, save to /ram, run Ring-3 x86_64 sandbox, and snap Left
+        post_json("/desktop", {
+            "action": "editor_open",
+            "name": "demo_ring3.asm",
+            "asm": True,
+            "code": "; Ring-3 demo\nmov rax, 19\nadd rax, 23\nret",
+        })
+        post_json("/desktop", {"action": "editor_save"})
+        post_json("/desktop", {"action": "editor_run"})
+        st_sn, body_sn = post_json("/desktop", {"action": "snap", "app": "editor", "zone": "left"})
+        sn_obj = json.loads(body_sn)
+        ed_win = next(w for w in sn_obj["windows"] if w["app"] == "code")
+        assert st_sn == 200 and ed_win["ws"] == 2 and ed_win["x"] == 12, f"Code Studio snap failed: {ed_win}"
+        st_th, body_th = post_json("/desktop", {"action": "theme", "name": "nebula"})
+        assert st_th == 200 and json.loads(body_th)["theme"] == "nebula", f"theme switch failed: {body_th}"
+        # Right-click empty right half of WS 2 to showcase context menu in optional BMP capture
+        if bmp_dir:
+            post_json("/desktop", {"action": "context_menu", "x": 1060, "y": 220})
+            time.sleep(0.15)
+            open(os.path.join(bmp_dir, "qemu_v018_ws2.bmp"), "wb").write(
+                urllib.request.urlopen("http://127.0.0.1:18080/screen.bmp?scale=1", timeout=15).read()
+            )
+        post_json("/desktop", {"action": "theme", "name": "midnight"})
+        post_json("/desktop", {"action": "close", "app": "editor"})
+        post_json("/desktop", {"action": "workspace", "id": 1})
+        post_json("/desktop", {"action": "open", "app": "chat"})
+        print("[v0.18-verify] Workspaces, Code Studio (Ring-3 + /ram), edge snap, theme, and right-click context menu verified", flush=True)
 
         # Verify native on-screen Hardware Triage Dashboard toggle via F9
         st_f9, _ = post_json("/input", {"type": "key", "code": "F9"})

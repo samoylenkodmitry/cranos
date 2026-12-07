@@ -1,9 +1,10 @@
-//! CranOS v0.17 Bare-Metal Desktop Environment Shell rendered natively via Cranpose.
+//! CranOS v0.18 Bare-Metal Desktop Environment Shell rendered natively via Cranpose.
 //!
-//! Renders an ambient dark wallpaper, a 38 px top bar (Apps launcher, active app/model
-//! telemetry, Float/Tile layout switcher, thermal pill, live UTC clock, Quick Settings),
-//! Z-ordered draggable/resizable or tiled application windows (`Chat`, `Kiwix`, `Files`,
-//! `Web`, `Models`, `Triage`, `Terminal`), and a centered floating glass bottom dock.
+//! Renders a themed ambient dark wallpaper, 38 px top bar (App Launcher, virtual
+//! workspace switcher `1`/`2`, active app/model telemetry, Float/Tile toggle, thermal
+//! pill, live UTC clock, Quick Settings), Z-ordered draggable/edge-snapping/resizable or
+//! tiled windows (`Chat`, `Kiwix`, `Files`, `Code`, `Web`, `Models`, `Triage`, `Terminal`),
+//! right-click desktop menu, auto-fading toast banners, and centered glass bottom dock.
 
 use alloc::format;
 use alloc::rc::Rc;
@@ -14,13 +15,15 @@ use core::cell::RefCell;
 use cranpose::prelude::*;
 
 use crate::desktop::{
-    ALL_APPS, AppId, DOCK_AREA_H, DesktopState, FilesUiState, InputTarget, KiwixUiState,
-    LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState,
+    ALL_APPS, ALL_THEMES, APP_COUNT, AppId, DOCK_AREA_H, DesktopState, EditorUiState, FilesUiState,
+    InputTarget, KiwixUiState, LayoutMode, SnapZone, TOP_BAR_H, TerminalUiState, WallpaperTheme,
+    WebUiState,
 };
 use crate::desktop_apps::{
-    DeBtn, DeChip, DeInput, DePill, FilesView, KiwixView, TerminalView, WebView, WindowFrame,
-    de_txt,
+    DeBtn, DeChip, DeInput, DePill, EditorView, FilesView, KiwixView, TerminalView, WebView,
+    WindowFrame, de_txt, fmt_size_compact,
 };
+use crate::desktop_md::MarkdownView;
 use crate::ext4::DiscoveredModel;
 use crate::llm_session::{PerfMetrics, SessionPhase};
 use crate::zim::ZimArchiveInfo;
@@ -95,9 +98,14 @@ pub enum UiAction {
     WinMinimize(AppId),
     WinMaximize(AppId),
     WinMinimizeAll,
+    WinSnap(AppId, SnapZone),
+    SwitchWorkspace(u8),
+    MoveWinWorkspace(AppId, u8),
+    SetTheme(WallpaperTheme),
     ToggleLayout,
     KiwixSearch,
     KiwixRescan,
+    KiwixHistoryBack,
     KiwixOpen {
         archive: String,
         path: String,
@@ -108,6 +116,20 @@ pub enum UiAction {
     FilesOpen(String),
     FilesBuildIndex(String),
     FilesQuery,
+    EditorNew,
+    EditorOpen(String),
+    EditorSave,
+    EditorRun,
+    EditorAskAi(bool), // true = fix error, false = code review
+    OpenSnippetInEditor {
+        name: String,
+        code: String,
+        is_asm: bool,
+    },
+    RunCodeSnippet {
+        code: String,
+        is_asm: bool,
+    },
     WebGo,
     WebFetch(String),
     TerminalExec(String),
@@ -149,13 +171,15 @@ pub struct UiShared {
     pub desktop: DesktopState,
     pub kiwix: KiwixUiState,
     pub files: FilesUiState,
+    pub editor: EditorUiState,
     pub web: WebUiState,
     pub terminal: TerminalUiState,
     pub actions: Vec<UiAction>,
     pub rev_state: Option<MutableState<u64>>,
-    pub win_scrolls: [Option<ScrollState>; 7],
+    pub win_scrolls: [Option<ScrollState>; APP_COUNT],
     pub kiwix_list_scroll: Option<ScrollState>,
     pub files_preview_scroll: Option<ScrollState>,
+    pub editor_list_scroll: Option<ScrollState>,
     pub auto_scroll_requested: bool,
     pub pin_to_bottom: bool,
     pub rev_counter: u64,
@@ -206,13 +230,15 @@ impl UiShared {
             desktop: DesktopState::new(screen_w, screen_h, has_model),
             kiwix: KiwixUiState::new(zim_catalog),
             files: FilesUiState::default(),
+            editor: EditorUiState::default(),
             web: WebUiState::default(),
             terminal: TerminalUiState::default(),
             actions: Vec::new(),
             rev_state: None,
-            win_scrolls: [None; 7],
+            win_scrolls: [None; APP_COUNT],
             kiwix_list_scroll: None,
             files_preview_scroll: None,
+            editor_list_scroll: None,
             auto_scroll_requested: false,
             pin_to_bottom: true,
             rev_counter: 0,
@@ -480,6 +506,7 @@ fn ChatWindowView(
                         let role_col = if is_u { accent_amber } else { accent };
                         let body = m.text.clone();
                         let meta = m.meta.clone();
+                        let s_msg = Rc::clone(&s_body);
                         Column(
                             Modifier::empty()
                                 .fill_max_width()
@@ -506,7 +533,11 @@ fn ChatWindowView(
                                         }
                                     },
                                 );
-                                Text(body.clone(), Modifier::empty(), de_txt(text_primary, 13.5));
+                                if is_u {
+                                    Text(body.clone(), Modifier::empty(), de_txt(text_primary, 13.5));
+                                } else {
+                                    MarkdownView(body.clone(), accent, 13.2, Rc::clone(&s_msg));
+                                }
                             },
                         );
                     }
@@ -1130,16 +1161,18 @@ pub fn CranosApp(handle: UiHandle) {
     let sc4 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc5 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc6 = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let sc7 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_kw_list = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_fs_prev = remember(|| ScrollState::new(0.0)).with(|s| *s);
-    let win_scrolls = [sc0, sc1, sc2, sc3, sc4, sc5, sc6];
+    let sc_ed_list = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let win_scrolls = [sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7];
 
     {
         let mut s = shared.borrow_mut();
         if s.rev_state.is_none() {
             s.rev_state = Some(rev);
         }
-        for i in 0..7 {
+        for i in 0..APP_COUNT {
             if s.win_scrolls[i].is_none() {
                 s.win_scrolls[i] = Some(win_scrolls[i]);
             }
@@ -1149,6 +1182,9 @@ pub fn CranosApp(handle: UiHandle) {
         }
         if s.files_preview_scroll.is_none() {
             s.files_preview_scroll = Some(sc_fs_prev);
+        }
+        if s.editor_list_scroll.is_none() {
+            s.editor_list_scroll = Some(sc_ed_list);
         }
     }
     let _ = rev.get();
@@ -1182,9 +1218,15 @@ pub fn CranosApp(handle: UiHandle) {
         caret_visible,
         visible_rects,
         focused_app,
+        active_ws,
+        ws_counts,
+        theme,
         layout_mode,
         launcher_open,
         power_menu_open,
+        context_menu,
+        snap_preview,
+        toast_text,
         active_input,
         clock_text,
         win_flags,
@@ -1192,14 +1234,16 @@ pub fn CranosApp(handle: UiHandle) {
         ws_h,
         kiwix_state,
         files_state,
+        editor_state,
         web_state,
         term_state,
     ) = {
         let s = shared.borrow();
         let flags = ALL_APPS.map(|id| {
             let w = s.desktop.windows[id.index()];
-            (w.open, w.minimized, w.maximized)
+            (w.open, w.minimized, w.maximized, w.workspace)
         });
+        let wsc = [s.desktop.ws_open_count(0), s.desktop.ws_open_count(1)];
         (
             s.sys.clone(),
             s.discovered_models.clone(),
@@ -1228,9 +1272,15 @@ pub fn CranosApp(handle: UiHandle) {
             s.caret_visible,
             s.desktop.visible_rects(),
             s.desktop.focused(),
+            s.desktop.active_ws,
+            wsc,
+            s.desktop.theme,
             s.desktop.layout,
             s.desktop.launcher_open,
             s.desktop.power_menu_open,
+            s.desktop.context_menu,
+            s.desktop.snap_preview,
+            s.desktop.toast_text.clone(),
             s.desktop.active_input,
             s.desktop.clock_text.clone(),
             flags,
@@ -1238,12 +1288,14 @@ pub fn CranosApp(handle: UiHandle) {
             s.desktop.workspace_h(),
             s.kiwix.clone(),
             s.files.clone(),
+            s.editor.clone(),
             s.web.clone(),
             s.terminal.clone(),
         )
     };
 
-    let bg_wallpaper = Color::from_rgb_u8(6, 10, 19);
+    let (bgr, bgg, bgb) = theme.bg_rgb();
+    let bg_wallpaper = Color::from_rgb_u8(bgr, bgg, bgb);
     let bg_bar = Color::from_rgb_u8(10, 15, 28).with_alpha(0.95);
     let text_primary = Color::from_rgb_u8(238, 244, 252);
     let text_muted = Color::from_rgb_u8(138, 154, 180);
@@ -1295,12 +1347,12 @@ pub fn CranosApp(handle: UiHandle) {
         }
     };
 
-    let kiwix_total_gib: u64 = kiwix_state
-        .catalog
-        .iter()
-        .map(|z| z.size_bytes)
-        .sum::<u64>()
-        / (1024 * 1024 * 1024);
+    let kiwix_total_bytes: u64 = kiwix_state.catalog.iter().map(|z| z.size_bytes).sum();
+    let kiwix_size_label = if kiwix_total_bytes >= 1024 * 1024 * 1024 {
+        format!("{} GiB", kiwix_total_bytes / (1024 * 1024 * 1024))
+    } else {
+        fmt_size_compact(kiwix_total_bytes)
+    };
 
     Column(
         Modifier::empty().fill_max_size().background(bg_wallpaper),
@@ -1360,6 +1412,60 @@ pub fn CranosApp(handle: UiHandle) {
                                 },
                                 move || {
                                     Text("CranOS", Modifier::empty(), de_txt(text_primary, 13.0));
+                                },
+                            );
+                            // Compact virtual workspace switcher (`1` | `2`)
+                            let s_wsw = Rc::clone(&s_l);
+                            Row(
+                                Modifier::empty()
+                                    .background(Color::from_rgb_u8(16, 24, 40))
+                                    .rounded_corners(7.0)
+                                    .border(
+                                        1.0,
+                                        Color::from_rgb_u8(36, 50, 74),
+                                        RoundedCornerShape::uniform(7.0),
+                                    )
+                                    .padding_symmetric(3.0, 2.0),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::spaced_by(2.0))
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    for ws in 0..2u8 {
+                                        let is_cur = active_ws == ws;
+                                        let cnt = ws_counts[ws as usize];
+                                        let lbl = if cnt > 0 && !is_cur {
+                                            format!("{}*", ws + 1)
+                                        } else {
+                                            format!("{}", ws + 1)
+                                        };
+                                        let sw = Rc::clone(&s_wsw);
+                                        Button(
+                                            Modifier::empty()
+                                                .background(if is_cur {
+                                                    accent_cyan.with_alpha(0.26)
+                                                } else {
+                                                    Color::from_rgb_u8(0, 0, 0).with_alpha(0.0)
+                                                })
+                                                .rounded_corners(5.0)
+                                                .padding_symmetric(7.0, 2.0),
+                                            ButtonSpec::default(),
+                                            move || {
+                                                sw.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SwitchWorkspace(ws));
+                                            },
+                                            move || {
+                                                Text(
+                                                    lbl.clone(),
+                                                    Modifier::empty(),
+                                                    de_txt(
+                                                        if is_cur { text_primary } else { text_muted },
+                                                        11.0,
+                                                    ),
+                                                );
+                                            },
+                                        );
+                                    }
                                 },
                             );
                             if let Some(fid) = focused_app {
@@ -1484,9 +1590,13 @@ pub fn CranosApp(handle: UiHandle) {
             let drf_ws = draft.clone();
             let pwr_ws = power_label.clone();
             let kw_ws = kiwix_state.clone();
+            let kw_sz_ws = kiwix_size_label.clone();
             let fs_ws = files_state.clone();
+            let ed_ws = editor_state.clone();
             let wb_ws = web_state.clone();
             let tm_ws = term_state.clone();
+            let toast_ws = toast_text.clone();
+            let glows = theme.glow_rgbs();
 
             Box(
                 Modifier::empty()
@@ -1495,12 +1605,15 @@ pub fn CranosApp(handle: UiHandle) {
                     .clip_to_bounds(),
                 BoxSpec::default(),
                 move || {
-                    // Ambient geometric dark desktop wallpaper glows
+                    // Ambient geometric themed dark desktop wallpaper glows
                     Box(
                         Modifier::empty()
                             .absolute_offset(-140.0, -160.0)
                             .size_points(760.0, 760.0)
-                            .background(Color::from_rgb_u8(14, 116, 144).with_alpha(0.09))
+                            .background(
+                                Color::from_rgb_u8(glows[0].0, glows[0].1, glows[0].2)
+                                    .with_alpha(0.10),
+                            )
                             .rounded_corners(380.0),
                         BoxSpec::default(),
                         || {},
@@ -1509,7 +1622,10 @@ pub fn CranosApp(handle: UiHandle) {
                         Modifier::empty()
                             .absolute_offset(ws_w - 580.0, ws_h - 520.0)
                             .size_points(780.0, 780.0)
-                            .background(Color::from_rgb_u8(16, 128, 92).with_alpha(0.08))
+                            .background(
+                                Color::from_rgb_u8(glows[1].0, glows[1].1, glows[1].2)
+                                    .with_alpha(0.09),
+                            )
                             .rounded_corners(390.0),
                         BoxSpec::default(),
                         || {},
@@ -1518,7 +1634,10 @@ pub fn CranosApp(handle: UiHandle) {
                         Modifier::empty()
                             .absolute_offset(ws_w * 0.36, ws_h * 0.14)
                             .size_points(520.0, 520.0)
-                            .background(Color::from_rgb_u8(99, 102, 241).with_alpha(0.05))
+                            .background(
+                                Color::from_rgb_u8(glows[2].0, glows[2].1, glows[2].2)
+                                    .with_alpha(0.06),
+                            )
                             .rounded_corners(260.0),
                         BoxSpec::default(),
                         || {},
@@ -1526,22 +1645,23 @@ pub fn CranosApp(handle: UiHandle) {
 
                     // Subtle bare-metal desktop watermark (visible when floating or desktop shown)
                     let wm_sub = format!(
-                        "{} cores  |  {} GiB RAM  |  {} Kiwix ({} GiB)  |  Zero Linux",
+                        "Workspace {}  |  {} cores  |  {} GiB RAM  |  {} Kiwix ({})  |  Zero Linux",
+                        active_ws + 1,
                         sys_ws.physical_cores,
                         sys_ws.ram_mib / 1024,
                         kw_ws.catalog.len(),
-                        kiwix_total_gib
+                        kw_sz_ws
                     );
                     Column(
                         Modifier::empty()
-                            .absolute_offset((ws_w * 0.5 - 230.0).max(20.0), (ws_h * 0.42).max(20.0))
-                            .width(460.0),
+                            .absolute_offset((ws_w * 0.5 - 260.0).max(20.0), (ws_h * 0.42).max(20.0))
+                            .width(520.0),
                         ColumnSpec::default()
                             .horizontal_alignment(HorizontalAlignment::CenterHorizontally)
                             .vertical_arrangement(LinearArrangement::spaced_by(6.0)),
                         move || {
                             Text(
-                                "CranOS v0.17",
+                                "CranOS v0.18",
                                 Modifier::empty(),
                                 de_txt(Color::from_rgb_u8(148, 163, 184).with_alpha(0.28), 34.0),
                             );
@@ -1552,6 +1672,31 @@ pub fn CranosApp(handle: UiHandle) {
                             );
                         },
                     );
+
+                    // Translucent ghost preview while dragging a window into an edge snap zone
+                    if let Some(zone) = snap_preview {
+                        let sr = zone.rect_for(ws_w, ws_h);
+                        Box(
+                            Modifier::empty()
+                                .absolute_offset(sr.x, sr.y)
+                                .size_points(sr.w, sr.h)
+                                .background(accent_cyan.with_alpha(0.14))
+                                .rounded_corners(12.0)
+                                .border(
+                                    2.0,
+                                    accent_cyan.with_alpha(0.75),
+                                    RoundedCornerShape::uniform(12.0),
+                                ),
+                            BoxSpec::default().content_alignment(Alignment::CENTER),
+                            move || {
+                                DePill(
+                                    format!("Snap: {}", zone.label()),
+                                    Color::from_rgb_u8(12, 34, 54),
+                                    accent_cyan,
+                                );
+                            },
+                        );
+                    }
 
                     // Render visible windows back-to-front in Z-order
                     let floating = layout_mode == LayoutMode::Floating;
@@ -1567,11 +1712,18 @@ pub fn CranosApp(handle: UiHandle) {
                                 }
                             }
                             AppId::Kiwix => format!(
-                                "{} archives | {} GiB offline",
+                                "{} {} | {} offline",
                                 kw_ws.catalog.len(),
-                                kiwix_total_gib
+                                if kw_ws.catalog.len() == 1 { "archive" } else { "archives" },
+                                kw_sz_ws
                             ),
                             AppId::Files => fs_ws.current_path.clone(),
+                            AppId::Editor => format!(
+                                "{}{} | {}",
+                                ed_ws.filename,
+                                if ed_ws.dirty { "*" } else { "" },
+                                if ed_ws.is_asm { "x86_64 Ring-3 W^X" } else { "CranScript" }
+                            ),
                             AppId::Web => String::from("TLS 1.3 Mozilla Verified"),
                             AppId::Models => {
                                 format!("{} GGUF | {}", models_ws.len(), gstat_ws)
@@ -1672,6 +1824,32 @@ pub fn CranosApp(handle: UiHandle) {
                                             hm,
                                             sc,
                                             sc_fs_prev,
+                                            Rc::clone(&sh),
+                                        );
+                                    },
+                                );
+                            }
+                            AppId::Editor => {
+                                let ed = ed_ws.clone();
+                                let hm = sys_ws.has_model;
+                                let sh = Rc::clone(&s_ws);
+                                WindowFrame(
+                                    id,
+                                    rect,
+                                    subtitle,
+                                    is_foc,
+                                    floating,
+                                    is_max,
+                                    s_win,
+                                    move || {
+                                        EditorView(
+                                            ed.clone(),
+                                            is_foc && active_input == InputTarget::EditorName,
+                                            is_foc && active_input == InputTarget::EditorBody,
+                                            caret_visible,
+                                            hm,
+                                            sc_ed_list,
+                                            sc,
                                             Rc::clone(&sh),
                                         );
                                     },
@@ -1921,8 +2099,8 @@ pub fn CranosApp(handle: UiHandle) {
                         let net_s = sys_ws.net_summary.clone();
                         Column(
                             Modifier::empty()
-                                .absolute_offset((ws_w - 294.0).max(12.0), 8.0)
-                                .width(282.0)
+                                .absolute_offset((ws_w - 318.0).max(12.0), 8.0)
+                                .width(306.0)
                                 .background(Color::from_rgb_u8(13, 20, 35).with_alpha(0.98))
                                 .rounded_corners(12.0)
                                 .border(
@@ -1991,6 +2169,80 @@ pub fn CranosApp(handle: UiHandle) {
                                     },
                                 );
                                 Text(net_s.clone(), Modifier::empty(), de_txt(text_muted, 11.0));
+                                Text(
+                                    "WALLPAPER THEME",
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 10.0),
+                                );
+                                let s_th = Rc::clone(&s_pm);
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(5.0)),
+                                    move || {
+                                        for th in ALL_THEMES {
+                                            let sthi = Rc::clone(&s_th);
+                                            let g0 = th.glow_rgbs()[0];
+                                            DeChip(
+                                                String::from(th.label()),
+                                                theme == th,
+                                                Color::from_rgb_u8(g0.0, g0.1, g0.2),
+                                                move || {
+                                                    sthi.borrow_mut()
+                                                        .actions
+                                                        .push(UiAction::SetTheme(th));
+                                                },
+                                            );
+                                        }
+                                    },
+                                );
+                                if let Some(fid) = focused_app {
+                                    let s_mv = Rc::clone(&s_pm);
+                                    let target_ws = 1 - active_ws;
+                                    Row(
+                                        Modifier::empty().fill_max_width(),
+                                        RowSpec::default().horizontal_arrangement(
+                                            LinearArrangement::spaced_by(5.0),
+                                        ),
+                                        move || {
+                                            let s1 = Rc::clone(&s_mv);
+                                            let s2 = Rc::clone(&s_mv);
+                                            let s3 = Rc::clone(&s_mv);
+                                            DeChip(
+                                                String::from("Snap L"),
+                                                false,
+                                                accent_cyan,
+                                                move || {
+                                                    s1.borrow_mut().actions.push(UiAction::WinSnap(
+                                                        fid,
+                                                        SnapZone::Left,
+                                                    ));
+                                                },
+                                            );
+                                            DeChip(
+                                                String::from("Snap R"),
+                                                false,
+                                                accent_cyan,
+                                                move || {
+                                                    s2.borrow_mut().actions.push(UiAction::WinSnap(
+                                                        fid,
+                                                        SnapZone::Right,
+                                                    ));
+                                                },
+                                            );
+                                            DeChip(
+                                                format!("Move WS {}", target_ws + 1),
+                                                false,
+                                                accent_green,
+                                                move || {
+                                                    s3.borrow_mut().actions.push(
+                                                        UiAction::MoveWinWorkspace(fid, target_ws),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
                                 Box(
                                     Modifier::empty()
                                         .fill_max_width()
@@ -2008,6 +2260,113 @@ pub fn CranosApp(handle: UiHandle) {
                                         sr.borrow_mut().actions.push(UiAction::Reboot);
                                     },
                                 );
+                            },
+                        );
+                    }
+
+                    // Right-click desktop wallpaper context menu
+                    if let Some((cx, cy)) = context_menu {
+                        let s_ctx = Rc::clone(&s_ws);
+                        Column(
+                            Modifier::empty()
+                                .absolute_offset(cx, cy)
+                                .width(228.0)
+                                .background(Color::from_rgb_u8(13, 20, 36).with_alpha(0.98))
+                                .rounded_corners(11.0)
+                                .border(
+                                    1.0,
+                                    accent_cyan.with_alpha(0.45),
+                                    RoundedCornerShape::uniform(11.0),
+                                )
+                                .padding(8.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(4.0)),
+                            move || {
+                                Text(
+                                    format!("DESKTOP  (WS {})", active_ws + 1),
+                                    Modifier::empty().padding_symmetric(6.0, 2.0),
+                                    de_txt(text_muted, 10.0),
+                                );
+                                for (lbl, act) in [
+                                    ("Open AI Chat", UiAction::WinOpen(AppId::Chat)),
+                                    ("Open Kiwix Library", UiAction::WinOpen(AppId::Kiwix)),
+                                    ("Open Code Studio", UiAction::WinOpen(AppId::Editor)),
+                                    ("Open Files & Search", UiAction::WinOpen(AppId::Files)),
+                                    ("Open Terminal", UiAction::WinOpen(AppId::Terminal)),
+                                    (
+                                        if layout_mode == LayoutMode::Tiled {
+                                            "Switch to Floating"
+                                        } else {
+                                            "Tile Workspace Windows"
+                                        },
+                                        UiAction::ToggleLayout,
+                                    ),
+                                    ("Minimize All Windows", UiAction::WinMinimizeAll),
+                                    (
+                                        if active_ws == 0 {
+                                            "Switch to Workspace 2"
+                                        } else {
+                                            "Switch to Workspace 1"
+                                        },
+                                        UiAction::SwitchWorkspace(1 - active_ws),
+                                    ),
+                                    ("Clean Reboot", UiAction::Reboot),
+                                ] {
+                                    let sc = Rc::clone(&s_ctx);
+                                    let a = act.clone();
+                                    let is_rb = matches!(act, UiAction::Reboot);
+                                    Button(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(if is_rb {
+                                                Color::from_rgb_u8(56, 18, 30)
+                                            } else {
+                                                Color::from_rgb_u8(19, 28, 46)
+                                            })
+                                            .rounded_corners(6.0)
+                                            .padding_symmetric(9.0, 5.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            let mut sh = sc.borrow_mut();
+                                            sh.desktop.context_menu = None;
+                                            sh.actions.push(a.clone());
+                                            sh.notify();
+                                        },
+                                        move || {
+                                            let t = String::from(lbl);
+                                            let fg = if is_rb { accent_rose } else { text_primary };
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::default(),
+                                                move || {
+                                                    Text(t.clone(), Modifier::empty(), de_txt(fg, 11.5));
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+                            },
+                        );
+                    }
+
+                    // Auto-fading non-intrusive toast pill (top-right inside workspace)
+                    if !toast_ws.is_empty() && !power_menu_open {
+                        let tw = toast_ws.clone();
+                        Box(
+                            Modifier::empty()
+                                .absolute_offset((ws_w - 310.0).max(16.0), 12.0)
+                                .width(292.0)
+                                .background(Color::from_rgb_u8(14, 28, 46).with_alpha(0.95))
+                                .rounded_corners(9.0)
+                                .border(
+                                    1.0,
+                                    accent_cyan.with_alpha(0.65),
+                                    RoundedCornerShape::uniform(9.0),
+                                )
+                                .padding_symmetric(12.0, 7.0),
+                            BoxSpec::default(),
+                            move || {
+                                Text(tw.clone(), Modifier::empty(), de_txt(text_primary, 11.5));
                             },
                         );
                     }
@@ -2041,15 +2400,16 @@ pub fn CranosApp(handle: UiHandle) {
                             for id in ALL_APPS {
                                 let (r, g, b) = id.accent_rgb();
                                 let ac = Color::from_rgb_u8(r, g, b);
-                                let (is_open, is_min, _) = win_flags[id.index()];
+                                let (is_open, is_min, _, win_ws) = win_flags[id.index()];
+                                let in_cur_ws = win_ws == active_ws;
                                 let is_foc = focused_app == Some(id);
                                 let sdi = Rc::clone(&sd);
                                 Button(
                                     Modifier::empty()
-                                        .width(82.0)
+                                        .width(76.0)
                                         .background(if is_foc {
                                             ac.with_alpha(0.22)
-                                        } else if is_open {
+                                        } else if is_open && in_cur_ws {
                                             Color::from_rgb_u8(20, 30, 50)
                                         } else {
                                             Color::from_rgb_u8(16, 23, 39)
@@ -2059,14 +2419,16 @@ pub fn CranosApp(handle: UiHandle) {
                                             1.0,
                                             if is_foc {
                                                 ac.with_alpha(0.85)
+                                            } else if is_open && in_cur_ws {
+                                                ac.with_alpha(0.36)
                                             } else if is_open {
-                                                ac.with_alpha(0.32)
+                                                ac.with_alpha(0.18)
                                             } else {
                                                 Color::from_rgb_u8(32, 44, 68)
                                             },
                                             RoundedCornerShape::uniform(10.0),
                                         )
-                                        .padding_symmetric(8.0, 4.0),
+                                        .padding_symmetric(6.0, 4.0),
                                     ButtonSpec::default(),
                                     move || {
                                         sdi.borrow_mut().actions.push(UiAction::WinDockClick(id));

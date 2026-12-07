@@ -13,9 +13,10 @@ use core::cell::RefCell;
 use cranpose::{prelude::*, text::TextUnit};
 
 use crate::desktop::{
-    AppId, FilesUiState, InputTarget, KiwixUiState, TITLE_BAR_H, TerminalUiState, WebUiState,
-    WinRect,
+    AppId, EDITOR_TEMPLATES, EditorUiState, FilesUiState, InputTarget, KiwixUiState, TITLE_BAR_H,
+    TerminalUiState, WebUiState, WinRect,
 };
+use crate::desktop_md::{MarkdownView, code_line_color};
 use crate::ui::{UiAction, UiShared};
 
 pub fn de_txt(color: Color, size: f32) -> TextStyle {
@@ -308,13 +309,40 @@ pub fn WindowFrame(
                 || {},
             );
 
-            // Window Body
+            // Window Body (+ subtle corner resize grip cue on floating non-maximized windows)
             let body_content = Rc::clone(&content_rc);
             Box(
                 Modifier::empty().fill_max_width().weight(1.0).clip_to_bounds(),
                 BoxSpec::default(),
                 move || {
                     body_content();
+                    if floating && !maximized {
+                        let grip_col = if focused {
+                            accent.with_alpha(0.55)
+                        } else {
+                            Color::from_rgb_u8(90, 108, 138).with_alpha(0.35)
+                        };
+                        let gw = (rect.w - 14.0).max(0.0);
+                        let gh = (rect.h - TITLE_BAR_H - 14.0).max(0.0);
+                        Box(
+                            Modifier::empty()
+                                .absolute_offset(gw + 6.0, gh + 9.0)
+                                .size_points(6.0, 2.0)
+                                .background(grip_col)
+                                .rounded_corners(1.0),
+                            BoxSpec::default(),
+                            || {},
+                        );
+                        Box(
+                            Modifier::empty()
+                                .absolute_offset(gw + 10.0, gh + 5.0)
+                                .size_points(2.0, 6.0)
+                                .background(grip_col)
+                                .rounded_corners(1.0),
+                            BoxSpec::default(),
+                            || {},
+                        );
+                    }
                 },
             );
         },
@@ -332,7 +360,7 @@ fn short_zim_label(filename: &str) -> String {
     }
 }
 
-fn fmt_size_compact(bytes: u64) -> String {
+pub fn fmt_size_compact(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!(
             "{}.{}G",
@@ -461,6 +489,7 @@ pub fn KiwixView(
             let art_text = state.article_text.clone();
             let art_off = state.article_offset;
             let art_tot = state.article_total;
+            let has_hist = !state.history.is_empty();
             let s_left = Rc::clone(&shared);
             let s_right = Rc::clone(&shared);
 
@@ -644,6 +673,20 @@ pub fn KiwixView(
                                             Modifier::empty(),
                                             RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
                                             move || {
+                                                if has_hist {
+                                                    let sh_bk = Rc::clone(&sb);
+                                                    DeBtn(
+                                                        String::from("Back"),
+                                                        Color::from_rgb_u8(26, 36, 56),
+                                                        accent,
+                                                        move || {
+                                                            sh_bk
+                                                                .borrow_mut()
+                                                                .actions
+                                                                .push(UiAction::KiwixHistoryBack);
+                                                        },
+                                                    );
+                                                }
                                                 let sb2 = Rc::clone(&sb);
                                                 DeBtn(
                                                     String::from("Results"),
@@ -729,7 +772,7 @@ pub fn KiwixView(
                                     BoxSpec::default(),
                                     || {},
                                 );
-                                Text(ax.clone(), Modifier::empty(), de_txt(text_primary, 13.0));
+                                MarkdownView(ax.clone(), accent, 13.0, Rc::clone(&sr));
                             } else {
                                 Text(
                                     "Offline Knowledge Library",
@@ -1074,6 +1117,29 @@ pub fn FilesView(
                                                         sh.notify();
                                                     },
                                                 );
+                                                let se = Rc::clone(&sc);
+                                                let ed_path = title.clone();
+                                                let ed_body = excerpt.clone();
+                                                DeBtn(
+                                                    String::from("Edit in Code"),
+                                                    Color::from_rgb_u8(36, 28, 52),
+                                                    Color::from_rgb_u8(244, 114, 182),
+                                                    move || {
+                                                        let base = ed_path
+                                                            .rsplit('/')
+                                                            .next()
+                                                            .unwrap_or("file.txt");
+                                                        let is_asm = base.ends_with(".asm")
+                                                            || base.ends_with(".s");
+                                                        se.borrow_mut().actions.push(
+                                                            UiAction::OpenSnippetInEditor {
+                                                                name: String::from(base),
+                                                                code: ed_body.clone(),
+                                                                is_asm,
+                                                            },
+                                                        );
+                                                    },
+                                                );
                                                 if has_model {
                                                     let sa2 = Rc::clone(&sa);
                                                     let t2 = title.clone();
@@ -1267,7 +1333,7 @@ pub fn WebView(
                                 );
                             },
                         );
-                        Text(ptxt.clone(), Modifier::empty(), de_txt(text_primary, 12.5));
+                        MarkdownView(ptxt.clone(), accent, 12.5, Rc::clone(&sb));
                     } else if !res.is_empty() {
                         for r in &res {
                             let ru = r.url.clone();
@@ -1429,6 +1495,416 @@ pub fn TerminalView(
                 },
             );
             let _ = text_muted;
+        },
+    );
+}
+
+/// Interactive bare-metal `Code Studio` scratchpad for CranScript and Ring-3 x86_64 assembly.
+#[composable(no_skip)]
+pub fn EditorView(
+    state: EditorUiState,
+    name_focused: bool,
+    body_focused: bool,
+    caret_visible: bool,
+    has_model: bool,
+    list_scroll: ScrollState,
+    body_scroll: ScrollState,
+    shared: Rc<RefCell<UiShared>>,
+) {
+    let accent = Color::from_rgb_u8(244, 114, 182);
+    let accent_cyan = Color::from_rgb_u8(56, 189, 248);
+    let accent_green = Color::from_rgb_u8(74, 222, 128);
+    let accent_amber = Color::from_rgb_u8(251, 191, 36);
+    let accent_rose = Color::from_rgb_u8(251, 113, 133);
+    let text_primary = Color::from_rgb_u8(236, 242, 252);
+    let text_muted = Color::from_rgb_u8(136, 152, 178);
+
+    Column(
+        Modifier::empty().fill_max_size().padding(12.0),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+        move || {
+            // Top action toolbar: filename input + mode toggle + Save + Run + AI Review/Fix
+            let fname = state.filename.clone();
+            let is_asm = state.is_asm;
+            let dirty = state.dirty;
+            let has_err = !state.last_error.is_empty();
+            let s_bar = Rc::clone(&shared);
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    let s_nm = Rc::clone(&s_bar);
+                    let fn_c = fname.clone();
+                    Box(Modifier::empty().width(196.0), BoxSpec::default(), move || {
+                        let s_nm2 = Rc::clone(&s_nm);
+                        DeInput(
+                            fn_c.clone(),
+                            "scratch.cs",
+                            name_focused,
+                            caret_visible,
+                            accent,
+                            move || {
+                                let mut sh = s_nm2.borrow_mut();
+                                sh.desktop.active_input = InputTarget::EditorName;
+                                sh.notify();
+                            },
+                        );
+                    });
+                    let s_m1 = Rc::clone(&s_bar);
+                    let s_m2 = Rc::clone(&s_bar);
+                    let s_sv = Rc::clone(&s_bar);
+                    let s_rn = Rc::clone(&s_bar);
+                    let s_rv = Rc::clone(&s_bar);
+                    let s_fx = Rc::clone(&s_bar);
+                    DeChip(String::from("CranScript"), !is_asm, accent_cyan, move || {
+                        let mut sh = s_m1.borrow_mut();
+                        sh.editor.is_asm = false;
+                        sh.editor.status = String::from("Mode: CranScript");
+                        sh.notify();
+                    });
+                    DeChip(String::from("x86 Ring-3"), is_asm, accent, move || {
+                        let mut sh = s_m2.borrow_mut();
+                        sh.editor.is_asm = true;
+                        sh.editor.status = String::from("Mode: x86_64 Ring-3 W^X");
+                        sh.notify();
+                    });
+                    DeBtn(
+                        if dirty {
+                            String::from("Save /ram*")
+                        } else {
+                            String::from("Save /ram")
+                        },
+                        Color::from_rgb_u8(26, 38, 58),
+                        if dirty { accent_amber } else { text_primary },
+                        move || {
+                            s_sv.borrow_mut().actions.push(UiAction::EditorSave);
+                        },
+                    );
+                    DeBtn(
+                        String::from("Run"),
+                        Color::from_rgb_u8(16, 98, 72),
+                        text_primary,
+                        move || {
+                            s_rn.borrow_mut().actions.push(UiAction::EditorRun);
+                        },
+                    );
+                    if has_model {
+                        DeBtn(
+                            String::from("Ask AI Review"),
+                            Color::from_rgb_u8(14, 84, 114),
+                            text_primary,
+                            move || {
+                                s_rv.borrow_mut().actions.push(UiAction::EditorAskAi(false));
+                            },
+                        );
+                        if has_err {
+                            DeBtn(
+                                String::from("Ask AI Fix"),
+                                Color::from_rgb_u8(102, 28, 48),
+                                text_primary,
+                                move || {
+                                    s_fx.borrow_mut().actions.push(UiAction::EditorAskAi(true));
+                                },
+                            );
+                        }
+                    }
+                },
+            );
+
+            // Split: left sidebar (templates + /ram/ files) + right code editor & live output console
+            let ram_files = state.ram_files.clone();
+            let cur_name = state.filename.clone();
+            let lines = state.lines.clone();
+            let cur_line = state.cursor_line;
+            let out_txt = state.output.clone();
+            let out_ok = state.output_ok;
+            let stat_txt = state.status.clone();
+            let s_left = Rc::clone(&shared);
+            let s_right = Rc::clone(&shared);
+
+            Row(
+                Modifier::empty().fill_max_width().weight(1.0),
+                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(10.0)),
+                move || {
+                    // Left sidebar (196 px)
+                    let rf = ram_files.clone();
+                    let cn = cur_name.clone();
+                    let sl = Rc::clone(&s_left);
+                    Column(
+                        Modifier::empty()
+                            .width(196.0)
+                            .fill_max_height()
+                            .background(Color::from_rgb_u8(14, 21, 35))
+                            .rounded_corners(8.0)
+                            .border(
+                                1.0,
+                                Color::from_rgb_u8(30, 42, 64),
+                                RoundedCornerShape::uniform(8.0),
+                            )
+                            .vertical_scroll(list_scroll, false)
+                            .padding(8.0),
+                        ColumnSpec::default()
+                            .vertical_arrangement(LinearArrangement::spaced_by(4.0)),
+                        move || {
+                            let s_new = Rc::clone(&sl);
+                            DeBtn(
+                                String::from("+ New Blank File"),
+                                Color::from_rgb_u8(28, 38, 58),
+                                accent,
+                                move || {
+                                    s_new.borrow_mut().actions.push(UiAction::EditorNew);
+                                },
+                            );
+                            Text(
+                                "TEMPLATES",
+                                Modifier::empty().padding_each(4.0, 6.0, 0.0, 1.0),
+                                de_txt(text_muted, 10.0),
+                            );
+                            for &(tname, t_asm, tsrc) in &EDITOR_TEMPLATES {
+                                let active = cn == tname;
+                                let sl_t = Rc::clone(&sl);
+                                let lbl = String::from(tname);
+                                Button(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(if active {
+                                            accent.with_alpha(0.20)
+                                        } else {
+                                            Color::from_rgb_u8(18, 27, 44)
+                                        })
+                                        .rounded_corners(5.0)
+                                        .padding_symmetric(7.0, 4.5),
+                                    ButtonSpec::default(),
+                                    move || {
+                                        sl_t.borrow_mut().actions.push(
+                                            UiAction::OpenSnippetInEditor {
+                                                name: String::from(tname),
+                                                code: String::from(tsrc),
+                                                is_asm: t_asm,
+                                            },
+                                        );
+                                    },
+                                    move || {
+                                        let t = lbl.clone();
+                                        let fg = if active {
+                                            text_primary
+                                        } else if t_asm {
+                                            accent
+                                        } else {
+                                            accent_cyan
+                                        };
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default(),
+                                            move || {
+                                                Text(t.clone(), Modifier::empty(), de_txt(fg, 11.0));
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                            Text(
+                                format!("/RAM FILES ({})", rf.len()),
+                                Modifier::empty().padding_each(4.0, 8.0, 0.0, 1.0),
+                                de_txt(text_muted, 10.0),
+                            );
+                            for (path, sz) in &rf {
+                                let short = path.trim_start_matches("/ram/");
+                                let active = cn == short;
+                                let full_p = path.clone();
+                                let lbl = format!("{} ({})", short, fmt_size_compact(*sz as u64));
+                                let sl_f = Rc::clone(&sl);
+                                Button(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(if active {
+                                            accent_green.with_alpha(0.20)
+                                        } else {
+                                            Color::from_rgb_u8(18, 27, 44)
+                                        })
+                                        .rounded_corners(5.0)
+                                        .padding_symmetric(7.0, 4.5),
+                                    ButtonSpec::default(),
+                                    move || {
+                                        sl_f.borrow_mut()
+                                            .actions
+                                            .push(UiAction::EditorOpen(full_p.clone()));
+                                    },
+                                    move || {
+                                        let t = lbl.clone();
+                                        let fg = if active { text_primary } else { accent_green };
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default(),
+                                            move || {
+                                                Text(t.clone(), Modifier::empty(), de_txt(fg, 11.0));
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                            if rf.is_empty() {
+                                Text(
+                                    "Click Save /ram to persist scripts in RAM.",
+                                    Modifier::empty().padding_symmetric(4.0, 2.0),
+                                    de_txt(text_muted, 10.5),
+                                );
+                            }
+                        },
+                    );
+
+                    // Right column: line-numbered code canvas + output console
+                    let lns = lines.clone();
+                    let ot = out_txt.clone();
+                    let st = stat_txt.clone();
+                    let sr = Rc::clone(&s_right);
+                    Column(
+                        Modifier::empty().weight(1.0).fill_max_height(),
+                        ColumnSpec::default()
+                            .vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+                        move || {
+                            let lns2 = lns.clone();
+                            let sr_ed = Rc::clone(&sr);
+                            Column(
+                                Modifier::empty()
+                                    .fill_max_width()
+                                    .weight(1.0)
+                                    .background(Color::from_rgb_u8(8, 13, 24))
+                                    .rounded_corners(8.0)
+                                    .border(
+                                        1.0,
+                                        if body_focused {
+                                            accent.with_alpha(0.75)
+                                        } else {
+                                            Color::from_rgb_u8(34, 48, 72)
+                                        },
+                                        RoundedCornerShape::uniform(8.0),
+                                    )
+                                    .vertical_scroll(body_scroll, false)
+                                    .padding(8.0),
+                                ColumnSpec::default()
+                                    .vertical_arrangement(LinearArrangement::spaced_by(1.5)),
+                                move || {
+                                    for (idx, line) in lns2.iter().enumerate() {
+                                        let is_cur = idx == cur_line;
+                                        let num = format!("{:>3}", idx + 1);
+                                        let shown = if is_cur && body_focused && caret_visible {
+                                            format!("{}|", line)
+                                        } else if line.is_empty() {
+                                            String::from(" ")
+                                        } else {
+                                            line.clone()
+                                        };
+                                        let lcol = code_line_color(line, is_asm);
+                                        let s_ln = Rc::clone(&sr_ed);
+                                        Button(
+                                            Modifier::empty()
+                                                .fill_max_width()
+                                                .background(if is_cur {
+                                                    accent.with_alpha(0.12)
+                                                } else {
+                                                    Color::from_rgb_u8(8, 13, 24)
+                                                })
+                                                .rounded_corners(3.0)
+                                                .padding_symmetric(6.0, 2.0),
+                                            ButtonSpec::default(),
+                                            move || {
+                                                let mut sh = s_ln.borrow_mut();
+                                                sh.editor.cursor_line = idx;
+                                                sh.desktop.active_input = InputTarget::EditorBody;
+                                                sh.caret_visible = true;
+                                                sh.notify();
+                                            },
+                                            move || {
+                                                let n_s = num.clone();
+                                                let tx = shown.clone();
+                                                Row(
+                                                    Modifier::empty().fill_max_width(),
+                                                    RowSpec::default().horizontal_arrangement(
+                                                        LinearArrangement::spaced_by(10.0),
+                                                    ),
+                                                    move || {
+                                                        Text(
+                                                            n_s.clone(),
+                                                            Modifier::empty().width(28.0),
+                                                            de_txt(
+                                                                if is_cur { accent } else { text_muted },
+                                                                11.5,
+                                                            ),
+                                                        );
+                                                        Text(
+                                                            tx.clone(),
+                                                            Modifier::empty(),
+                                                            de_txt(lcol, 12.5),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+
+                            // Bottom output console (fixed compact panel)
+                            let ot2 = ot.clone();
+                            let st2 = st.clone();
+                            Column(
+                                Modifier::empty()
+                                    .fill_max_width()
+                                    .height(112.0)
+                                    .background(Color::from_rgb_u8(7, 11, 21))
+                                    .rounded_corners(8.0)
+                                    .border(
+                                        1.0,
+                                        if out_ok {
+                                            Color::from_rgb_u8(30, 52, 60)
+                                        } else {
+                                            accent_rose.with_alpha(0.65)
+                                        },
+                                        RoundedCornerShape::uniform(8.0),
+                                    )
+                                    .padding(9.0),
+                                ColumnSpec::default()
+                                    .vertical_arrangement(LinearArrangement::spaced_by(3.0)),
+                                move || {
+                                    let st_hdr = st2.clone();
+                                    Row(
+                                        Modifier::empty().fill_max_width(),
+                                        RowSpec::default().horizontal_arrangement(
+                                            LinearArrangement::SpaceBetween,
+                                        ),
+                                        move || {
+                                            Text(
+                                                "OUTPUT",
+                                                Modifier::empty(),
+                                                de_txt(
+                                                    if out_ok { accent_green } else { accent_rose },
+                                                    10.0,
+                                                ),
+                                            );
+                                            Text(
+                                                st_hdr.clone(),
+                                                Modifier::empty(),
+                                                de_txt(text_muted, 10.5),
+                                            );
+                                        },
+                                    );
+                                    Text(
+                                        ot2.clone(),
+                                        Modifier::empty(),
+                                        de_txt(
+                                            if out_ok { text_primary } else { accent_rose },
+                                            11.5,
+                                        ),
+                                    );
+                                },
+                            );
+                        },
+                    );
+                },
+            );
         },
     );
 }

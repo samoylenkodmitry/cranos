@@ -1,7 +1,272 @@
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::arch::asm;
+use core::arch::x86_64::{
+    __m256i, _mm_sfence, _mm256_loadu_si256, _mm256_setr_epi8, _mm256_shuffle_epi8,
+    _mm256_storeu_si256, _mm256_stream_si256,
+};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use cranos_boot_info::{FramebufferInfo, PixelFormat};
+use cranos_llm::quant::SimdCaps;
+
+static UI_AVX2_CACHE: AtomicU8 = AtomicU8::new(0);
+static UI_LAST_US: AtomicU64 = AtomicU64::new(0);
+static UI_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+static UI_GPU_BLITS: AtomicU64 = AtomicU64::new(0);
+static UI_CPU_BLITS: AtomicU64 = AtomicU64::new(0);
+static UI_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of live desktop framebuffer present telemetry.
+#[derive(Clone, Copy)]
+pub struct UiPresentStats {
+    pub mode: &'static str,
+    pub last_us: u64,
+    pub avg_us: u64,
+    pub gpu_blits: u64,
+    pub cpu_blits: u64,
+    pub total_bytes: u64,
+}
+
+/// Physical addresses and geometry of the live UEFI GOP framebuffer and RAM shadow buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveFbInfo {
+    pub bar1_ptr: u64,
+    pub shadow_ptr: u64,
+    pub shadow_len_px: usize,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub is_bgrx: bool,
+}
+
+#[inline]
+pub fn has_avx2() -> bool {
+    match UI_AVX2_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let ok = SimdCaps::detect().avx2;
+            UI_AVX2_CACHE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
+pub fn ui_present_stats() -> UiPresentStats {
+    let gpu = UI_GPU_BLITS.load(Ordering::Relaxed);
+    let cpu = UI_CPU_BLITS.load(Ordering::Relaxed);
+    let total_blits = gpu.saturating_add(cpu);
+    let total_us = UI_TOTAL_US.load(Ordering::Relaxed);
+    let mode = if crate::nvgpu_ui::is_ready() {
+        "RTX 2070 DMA"
+    } else if has_avx2() {
+        "AVX2 WC"
+    } else {
+        "Scalar WC"
+    };
+    UiPresentStats {
+        mode,
+        last_us: UI_LAST_US.load(Ordering::Relaxed),
+        avg_us: if total_blits > 0 { total_us / total_blits } else { 0 },
+        gpu_blits: gpu,
+        cpu_blits: cpu,
+        total_bytes: UI_TOTAL_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+pub(crate) fn live_fb_info() -> Option<LiveFbInfo> {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    let fb = unsafe { &*ptr };
+    Some(LiveFbInfo {
+        bar1_ptr: fb.ptr as u64,
+        shadow_ptr: fb.shadow.as_ptr() as u64,
+        shadow_len_px: fb.shadow.len(),
+        width: fb.width,
+        height: fb.height,
+        stride: fb.stride,
+        is_bgrx: fb.format == PixelFormat::Bgrx8,
+    })
+}
+
+pub(crate) fn write_shadow_pixels(src: &[u32]) {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &mut *ptr };
+    let n = fb.shadow.len().min(src.len());
+    fb.shadow[..n].copy_from_slice(&src[..n]);
+    fb.frame_seq = fb.frame_seq.wrapping_add(1);
+}
+
+#[inline]
+fn pack_rgba_px(src: &[u8], bgrx: bool) -> u32 {
+    if bgrx {
+        (src[2] as u32) | ((src[1] as u32) << 8) | ((src[0] as u32) << 16)
+    } else {
+        (src[0] as u32) | ((src[1] as u32) << 8) | ((src[2] as u32) << 16)
+    }
+}
+
+#[inline]
+unsafe fn clflush_line(addr: usize) {
+    unsafe {
+        asm!("clflush [{}]", in(reg) (addr & !63usize), options(nostack, preserves_flags));
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn convert_rgba_row_avx2(
+    src: *const u8,
+    dst: *mut u32,
+    count: usize,
+    bgrx: bool,
+    stream: bool,
+) {
+    let mask: __m256i = if bgrx {
+        _mm256_setr_epi8(
+            2, 1, 0, -128, 6, 5, 4, -128, 10, 9, 8, -128, 14, 13, 12, -128,
+            2, 1, 0, -128, 6, 5, 4, -128, 10, 9, 8, -128, 14, 13, 12, -128,
+        )
+    } else {
+        _mm256_setr_epi8(
+            0, 1, 2, -128, 4, 5, 6, -128, 8, 9, 10, -128, 12, 13, 14, -128,
+            0, 1, 2, -128, 4, 5, 6, -128, 8, 9, 10, -128, 12, 13, 14, -128,
+        )
+    };
+    let mut i = 0usize;
+    if stream {
+        while i < count && ((unsafe { dst.add(i) } as usize) & 31) != 0 {
+            let s = unsafe { core::slice::from_raw_parts(src.add(i * 4), 4) };
+            unsafe { dst.add(i).write(pack_rgba_px(s, bgrx)) };
+            i += 1;
+        }
+        let head = i;
+        while i + 8 <= count {
+            let v = unsafe { _mm256_loadu_si256(src.add(i * 4) as *const __m256i) };
+            let p = _mm256_shuffle_epi8(v, mask);
+            unsafe { _mm256_stream_si256(dst.add(i) as *mut __m256i, p) };
+            i += 8;
+        }
+        let tail_start = i;
+        while i < count {
+            let s = unsafe { core::slice::from_raw_parts(src.add(i * 4), 4) };
+            unsafe { dst.add(i).write(pack_rgba_px(s, bgrx)) };
+            i += 1;
+        }
+        if head > 0 {
+            unsafe { clflush_line(dst as usize) };
+        }
+        if tail_start < count {
+            unsafe { clflush_line(dst.add(count - 1) as usize) };
+        }
+    } else {
+        while i + 8 <= count {
+            let v = unsafe { _mm256_loadu_si256(src.add(i * 4) as *const __m256i) };
+            let p = _mm256_shuffle_epi8(v, mask);
+            unsafe { _mm256_storeu_si256(dst.add(i) as *mut __m256i, p) };
+            i += 8;
+        }
+        while i < count {
+            let s = unsafe { core::slice::from_raw_parts(src.add(i * 4), 4) };
+            unsafe { dst.add(i).write(pack_rgba_px(s, bgrx)) };
+            i += 1;
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn stream_u32_row_avx2(src: *const u32, dst: *mut u32, count: usize) {
+    let mut i = 0usize;
+    while i < count && ((unsafe { dst.add(i) } as usize) & 31) != 0 {
+        unsafe { dst.add(i).write(*src.add(i)) };
+        i += 1;
+    }
+    while i + 8 <= count {
+        let v = unsafe { _mm256_loadu_si256(src.add(i) as *const __m256i) };
+        unsafe { _mm256_stream_si256(dst.add(i) as *mut __m256i, v) };
+        i += 8;
+    }
+    while i < count {
+        unsafe { dst.add(i).write(*src.add(i)) };
+        i += 1;
+    }
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn sfence_avx2() {
+    _mm_sfence();
+}
+
+/// Measures paired full-screen `shadow -> BAR1` CPU present timings `(scalar_us, avx2_us)`.
+pub(crate) fn bench_cpu_present_bar1(iters: usize) -> Option<(u64, u64)> {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    let fb = unsafe { &mut *ptr };
+    let w = fb.width as usize;
+    let h = fb.height as usize;
+    let stride = fb.stride as usize;
+    if w == 0 || h == 0 || fb.shadow.len() != w * h {
+        return None;
+    }
+    let was_cursor = fb.cursor_drawn;
+    let (cx, cy) = (fb.cursor_x, fb.cursor_y);
+    if was_cursor {
+        fb.hide_cursor();
+    }
+    let avx2 = has_avx2();
+    let rounds = iters.max(1);
+    let mut scalar_ns = 0u64;
+    let mut avx2_ns = 0u64;
+
+    let run_scalar = |fb: &Framebuffer| {
+        for y in 0..h {
+            let src = &fb.shadow[y * w..(y + 1) * w];
+            let dst = unsafe { fb.ptr.add(y * stride) };
+            for (x, &px) in src.iter().enumerate() {
+                unsafe { dst.add(x).write_volatile(px) };
+            }
+        }
+    };
+    let run_avx2 = |fb: &Framebuffer| {
+        for y in 0..h {
+            let src = unsafe { fb.shadow.as_ptr().add(y * w) };
+            let dst = unsafe { fb.ptr.add(y * stride) };
+            if avx2 {
+                unsafe { stream_u32_row_avx2(src, dst, w) };
+            } else {
+                unsafe { core::ptr::copy_nonoverlapping(src, dst, w) };
+            }
+        }
+        if avx2 {
+            unsafe { sfence_avx2() };
+        }
+    };
+
+    // Warmup one pair, then alternate A/B rounds.
+    run_scalar(fb);
+    run_avx2(fb);
+    for _ in 0..rounds {
+        let t0 = crate::cpu::now_nanos();
+        run_scalar(fb);
+        scalar_ns = scalar_ns.saturating_add(crate::cpu::now_nanos().saturating_sub(t0));
+        let t1 = crate::cpu::now_nanos();
+        run_avx2(fb);
+        avx2_ns = avx2_ns.saturating_add(crate::cpu::now_nanos().saturating_sub(t1));
+    }
+    if was_cursor {
+        fb.draw_cursor(cx, cy);
+    }
+    Some((
+        (scalar_ns / (rounds as u64 * 1000)).max(1),
+        (avx2_ns / (rounds as u64 * 1000)).max(1),
+    ))
+}
 
 static DIAG_FB_ADDR: AtomicU64 = AtomicU64::new(0);
 static DIAG_FB_STRIDE: AtomicU32 = AtomicU32::new(0);
@@ -1000,8 +1265,10 @@ impl Framebuffer {
     }
 
     /// Blits a row-major straight-alpha RGBA8 rectangle (as rendered by
-    /// Cranpose `PixelsRenderer::draw_picture_area`) into the linear GOP
-    /// framebuffer and RAM shadow buffer.
+    /// Cranpose `PixelsRenderer::draw_picture_area`) into the RAM shadow buffer
+    /// and presents to the UEFI GOP framebuffer via RTX 2070 2D-pitch DMA (for
+    /// rectangles >= 32 KiB when the Copy Engine is idle) or AVX2 non-temporal
+    /// WC streaming bursts (`vpshufb` + `vmovntdq`).
     pub fn blit_rgba_rect(&mut self, x: u32, y: u32, w: u32, h: u32, rgba: &[u8]) {
         if w == 0 || h == 0 || x >= self.width || y >= self.height {
             return;
@@ -1011,38 +1278,104 @@ impl Framebuffer {
         let src_stride = w as usize * 4;
         let bgrx = self.format == PixelFormat::Bgrx8;
         let fb_w = self.width as usize;
+        let stride = self.stride as usize;
         let has_shadow = self.shadow.len() == fb_w * (self.height as usize);
+        let rect_bytes = copy_w * copy_h * 4;
+        let avx2 = has_avx2();
+        let try_gpu = has_shadow
+            && rect_bytes >= crate::nvgpu_ui::GPU_DMA_MIN_BYTES
+            && crate::nvgpu_ui::is_ready();
+        let t0 = crate::cpu::now_nanos();
 
-        for row in 0..copy_h {
-            let src_row = &rgba[row * src_stride..row * src_stride + copy_w * 4];
-            let dst_row = unsafe {
-                self.ptr
-                    .add((y as usize + row) * self.stride as usize + x as usize)
-            };
-            let sh_off = (y as usize + row) * fb_w + x as usize;
-            if bgrx {
-                for col in 0..copy_w {
-                    let i = col * 4;
-                    let px = (src_row[i + 2] as u32)
-                        | ((src_row[i + 1] as u32) << 8)
-                        | ((src_row[i] as u32) << 16);
-                    if has_shadow {
-                        self.shadow[sh_off + col] = px;
+        let mut presented_gpu = false;
+        if try_gpu {
+            // Stream RGBA8 -> BGRX8/RGBX8 directly into RAM shadow (avoids evicting LLM L3 cache
+            // and skips bulk clflush on aligned body; head/tail unaligned lines are flushed).
+            for row in 0..copy_h {
+                let src_ptr = unsafe { rgba.as_ptr().add(row * src_stride) };
+                let sh_off = (y as usize + row) * fb_w + x as usize;
+                let sh_ptr = unsafe { self.shadow.as_mut_ptr().add(sh_off) };
+                if avx2 {
+                    unsafe { convert_rgba_row_avx2(src_ptr, sh_ptr, copy_w, bgrx, true) };
+                } else {
+                    let src_row = &rgba[row * src_stride..row * src_stride + copy_w * 4];
+                    for col in 0..copy_w {
+                        self.shadow[sh_off + col] = pack_rgba_px(&src_row[col * 4..], bgrx);
                     }
-                    unsafe { dst_row.add(col).write(px) };
-                }
-            } else {
-                for col in 0..copy_w {
-                    let i = col * 4;
-                    let px = (src_row[i] as u32)
-                        | ((src_row[i + 1] as u32) << 8)
-                        | ((src_row[i + 2] as u32) << 16);
-                    if has_shadow {
-                        self.shadow[sh_off + col] = px;
-                    }
-                    unsafe { dst_row.add(col).write(px) };
+                    crate::nvgpu::flush_dma_pub(sh_ptr as u64, copy_w * 4);
                 }
             }
+            if avx2 {
+                unsafe { sfence_avx2() };
+            }
+            if crate::nvgpu_ui::try_present_rect(x, y, copy_w as u32, copy_h as u32) {
+                presented_gpu = true;
+            } else {
+                // Copy Engine was busy with async LLM DMA: burst shadow -> BAR1 via AVX2 WC.
+                for row in 0..copy_h {
+                    let sh_off = (y as usize + row) * fb_w + x as usize;
+                    let src_ptr = unsafe { self.shadow.as_ptr().add(sh_off) };
+                    let dst_ptr = unsafe { self.ptr.add((y as usize + row) * stride + x as usize) };
+                    if avx2 {
+                        unsafe { stream_u32_row_avx2(src_ptr, dst_ptr, copy_w) };
+                    } else {
+                        unsafe { core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, copy_w) };
+                    }
+                }
+                if avx2 {
+                    unsafe { sfence_avx2() };
+                }
+            }
+        } else if has_shadow {
+            // Per-row convert into L1-hot RAM shadow, then separate contiguous BAR1 WC burst
+            // so RAM writes never break PCIe write-combining buffers.
+            for row in 0..copy_h {
+                let src_ptr = unsafe { rgba.as_ptr().add(row * src_stride) };
+                let sh_off = (y as usize + row) * fb_w + x as usize;
+                let sh_ptr = unsafe { self.shadow.as_mut_ptr().add(sh_off) };
+                let dst_ptr = unsafe { self.ptr.add((y as usize + row) * stride + x as usize) };
+                if avx2 {
+                    unsafe {
+                        convert_rgba_row_avx2(src_ptr, sh_ptr, copy_w, bgrx, false);
+                        stream_u32_row_avx2(sh_ptr, dst_ptr, copy_w);
+                    }
+                } else {
+                    let src_row = &rgba[row * src_stride..row * src_stride + copy_w * 4];
+                    for col in 0..copy_w {
+                        self.shadow[sh_off + col] = pack_rgba_px(&src_row[col * 4..], bgrx);
+                    }
+                    unsafe { core::ptr::copy_nonoverlapping(sh_ptr, dst_ptr, copy_w) };
+                }
+            }
+            if avx2 {
+                unsafe { sfence_avx2() };
+            }
+        } else {
+            for row in 0..copy_h {
+                let src_ptr = unsafe { rgba.as_ptr().add(row * src_stride) };
+                let dst_ptr = unsafe { self.ptr.add((y as usize + row) * stride + x as usize) };
+                if avx2 {
+                    unsafe { convert_rgba_row_avx2(src_ptr, dst_ptr, copy_w, bgrx, true) };
+                } else {
+                    let src_row = &rgba[row * src_stride..row * src_stride + copy_w * 4];
+                    for col in 0..copy_w {
+                        unsafe { dst_ptr.add(col).write(pack_rgba_px(&src_row[col * 4..], bgrx)) };
+                    }
+                }
+            }
+            if avx2 {
+                unsafe { sfence_avx2() };
+            }
+        }
+
+        let dt_us = crate::cpu::now_nanos().saturating_sub(t0) / 1000;
+        UI_LAST_US.store(dt_us, Ordering::Relaxed);
+        UI_TOTAL_US.fetch_add(dt_us, Ordering::Relaxed);
+        UI_TOTAL_BYTES.fetch_add(rect_bytes as u64, Ordering::Relaxed);
+        if presented_gpu {
+            UI_GPU_BLITS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            UI_CPU_BLITS.fetch_add(1, Ordering::Relaxed);
         }
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }

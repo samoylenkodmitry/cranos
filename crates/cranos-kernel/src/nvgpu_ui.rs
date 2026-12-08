@@ -1,0 +1,441 @@
+//! Bare-metal NVIDIA Turing (`TU106M`, RTX 2070) UI acceleration & live shader engine.
+//!
+//! Zero VRAM is taken from the `[48 MiB .. 8,000 MiB)` LLM model arena:
+//! - Maps the existing UEFI GOP framebuffer inside reserved VRAM `[0 .. 16 MiB)` directly
+//!   into the GPU's 48-bit VA space (verified at attach time with a 1-pixel XOR readback proof).
+//! - Pins the existing RAM `fb::Framebuffer::shadow` buffer read-only (`map_sysmem_existing_ro`,
+//!   zero extra RAM copy) for single-command `TURING_DMA_COPY_A (0xC5B5)` 2D-pitch DMA presents.
+//! - Skips GPU DMA immediately when the copy engine is busy (`!is_copy_idle()`) so async LLM
+//!   MoE expert promotion never stalls; `fb::blit_rgba_rect` seamlessly falls back to AVX2 WC.
+//! - Exposes the precompiled `sm_75` `ui_aurora_1080p` procedural shader (2,176 B SASS, tucked
+//!   inside pre-watermark padding) and `POST /gpu/ui_bench` paired comparison benchmark.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering, fence};
+
+use crate::cpu;
+use crate::fb;
+use crate::input::{self, InputEvent};
+use crate::kprintln;
+use crate::net;
+use crate::nvgpu::{self, GOP_VRAM_RESERVE};
+use crate::nvgpu_exec::{self, ComputeState};
+use crate::nvgpu_ui_kernels;
+use crate::power;
+use crate::ps2;
+use crate::xhci;
+
+/// Dirty rectangles below 32 KiB stay on CPU AVX2 WC to avoid doorbell + fence overhead.
+pub const GPU_DMA_MIN_BYTES: usize = 32 * 1024;
+
+struct UiGpuState {
+    gop_va: u64,
+    shadow_va: u64,
+    width: u32,
+    height: u32,
+    stride_px: u32,
+    is_bgrx: bool,
+    aurora_prog: u64,
+    vram_off: u64,
+}
+
+static UI_GPU_READY: AtomicBool = AtomicBool::new(false);
+static mut UI_GPU: Option<UiGpuState> = None;
+
+#[inline]
+pub fn is_ready() -> bool {
+    UI_GPU_READY.load(Ordering::Acquire)
+}
+
+/// Attaches the RTX 2070 UI DMA presenter to the live UEFI GOP framebuffer after `init_gsp()`.
+/// Runs a non-destructive 4-scanline + 1-corner-pixel XOR readback test before enabling DMA.
+pub fn attach() -> String {
+    detach();
+    let Some(info) = fb::live_fb_info() else {
+        return String::from("no-live-fb");
+    };
+    let Some(bar1_base) = nvgpu::gpu_bar1_phys() else {
+        return String::from("no-bar1");
+    };
+    let fb_bytes = (info.stride as u64)
+        .saturating_mul(info.height as u64)
+        .saturating_mul(4);
+    let shadow_bytes = (info.shadow_len_px as u64).saturating_mul(4);
+    if fb_bytes == 0 || shadow_bytes == 0 || info.width == 0 || info.height == 0 {
+        return String::from("empty-fb");
+    }
+    let Some(vram_off) = info.bar1_ptr.checked_sub(bar1_base) else {
+        kprintln!(
+            "[nvgpu-ui] GOP {:#x} outside BAR1 {:#x}; keeping AVX2 WC",
+            info.bar1_ptr,
+            bar1_base
+        );
+        return String::from("off-bar1(avx2)");
+    };
+    if vram_off.saturating_add(fb_bytes) > GOP_VRAM_RESERVE {
+        kprintln!(
+            "[nvgpu-ui] GOP off {:#x}+{}B exceeds {}MiB reserve; keeping AVX2 WC",
+            vram_off,
+            fb_bytes,
+            GOP_VRAM_RESERVE >> 20
+        );
+        return String::from("over-reserve(avx2)");
+    }
+
+    let res = nvgpu_exec::with_compute(|st| {
+        let gop_va = st.map_vram_fixed(vram_off, fb_bytes, true)?;
+        let sh_page = info.shadow_ptr & !0xFFFu64;
+        let sh_off = info.shadow_ptr & 0xFFFu64;
+        let sh_map_va = st.map_sysmem_existing_ro(sh_page, sh_off + shadow_bytes)?;
+        let shadow_va = sh_map_va + sh_off;
+        st.flush_tlb();
+
+        // 1. Verify 4 corner/mid pixels via GPU DMA readback match live BAR1 framebuffer.
+        let sample_coords = [
+            (0u32, 0u32),
+            (info.width / 2, info.height / 4),
+            (info.width / 3, info.height / 2),
+            (info.width - 1, info.height - 1),
+        ];
+        for (sx, sy) in sample_coords {
+            let px_idx = (sy as u64) * (info.stride as u64) + (sx as u64);
+            let bar1_px = unsafe { read_volatile((info.bar1_ptr as *const u32).add(px_idx as usize)) };
+            let mut buf = [0u8; 4];
+            st.download_bytes_from_vram(gop_va + px_idx * 4, &mut buf)?;
+            let gpu_px = u32::from_le_bytes(buf);
+            if gpu_px != bar1_px {
+                return Err(format!(
+                    "readback mismatch at ({},{}): bar1={:#010x} gpu={:#010x}",
+                    sx, sy, bar1_px, gpu_px
+                ));
+            }
+        }
+
+        // 2. Non-destructive 1-pixel XOR proof on bottom-right corner pixel (~10 us, restored immediately).
+        let last_idx = ((info.height - 1) as u64) * (info.stride as u64) + ((info.width - 1) as u64);
+        let corner_ptr = unsafe { (info.bar1_ptr as *mut u32).add(last_idx as usize) };
+        let orig = unsafe { read_volatile(corner_ptr) };
+        let probe = (orig ^ 0x005A_A53C) & 0x00FF_FFFF;
+        unsafe { write_volatile(corner_ptr, probe) };
+        fence(Ordering::SeqCst);
+        let mut rd = [0u8; 4];
+        let dl_res = st.download_bytes_from_vram(gop_va + last_idx * 4, &mut rd);
+        unsafe { write_volatile(corner_ptr, orig) };
+        fence(Ordering::SeqCst);
+        dl_res?;
+        let got = u32::from_le_bytes(rd) & 0x00FF_FFFF;
+        if got != probe {
+            return Err(format!(
+                "corner XOR proof failed: expected={:#010x} got={:#010x}",
+                probe, got
+            ));
+        }
+
+        Ok(UiGpuState {
+            gop_va,
+            shadow_va,
+            width: info.width,
+            height: info.height,
+            stride_px: info.stride,
+            is_bgrx: info.is_bgrx,
+            aurora_prog: st.kernels.ui_aurora_1080p,
+            vram_off,
+        })
+    });
+
+    match res {
+        Ok(ui) => {
+            let msg = format!(
+                "RTX 2070 DMA {}x{} @vram+{:#x} (verified)",
+                ui.width, ui.height, ui.vram_off
+            );
+            kprintln!("[nvgpu-ui] attached: {} (0 MiB model VRAM)", msg);
+            unsafe {
+                UI_GPU = Some(ui);
+            }
+            UI_GPU_READY.store(true, Ordering::Release);
+            msg
+        }
+        Err(e) => {
+            kprintln!("[nvgpu-ui] fallback to AVX2 WC: {}", e);
+            format!("avx2-fallback({})", e)
+        }
+    }
+}
+
+/// Detaches GPU UI DMA presenter cleanly (must run before `nvgpu_exec::teardown()`).
+pub fn detach() {
+    UI_GPU_READY.store(false, Ordering::Release);
+    unsafe {
+        UI_GPU = None;
+    }
+}
+
+/// Attempts a hardware 2D-pitch DMA present from `fb::Framebuffer::shadow` to GOP VRAM.
+/// Returns `false` immediately if GPU UI is not attached or if Copy Engine is busy with LLM DMA.
+pub fn try_present_rect(x: u32, y: u32, w: u32, h: u32) -> bool {
+    if !UI_GPU_READY.load(Ordering::Acquire) || w == 0 || h == 0 {
+        return false;
+    }
+    let Some(ui) = (unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }) else {
+        return false;
+    };
+    if x >= ui.width || y >= ui.height {
+        return false;
+    }
+    let cw = w.min(ui.width - x);
+    let ch = h.min(ui.height - y);
+    let src_pitch = ui.width * 4;
+    let dst_pitch = ui.stride_px * 4;
+    let src_off = (y as u64) * (src_pitch as u64) + (x as u64) * 4;
+    let dst_off = (y as u64) * (dst_pitch as u64) + (x as u64) * 4;
+    let ok = nvgpu_exec::with_compute(|st| {
+        if !st.is_copy_idle() {
+            return Ok(false);
+        }
+        st.dma_copy_2d_sync(
+            ui.gop_va + dst_off,
+            dst_pitch,
+            ui.shadow_va + src_off,
+            src_pitch,
+            cw * 4,
+            ch,
+        )?;
+        st.fb_flush();
+        Ok(true)
+    });
+    matches!(ok, Ok(true))
+}
+
+fn launch_aurora(st: &mut ComputeState, ui: &UiGpuState, frame_idx: u32) -> Result<(), String> {
+    let mut p = [0u8; 28];
+    p[0..8].copy_from_slice(&ui.gop_va.to_le_bytes());
+    p[8..12].copy_from_slice(&ui.width.to_le_bytes());
+    p[12..16].copy_from_slice(&ui.height.to_le_bytes());
+    p[16..20].copy_from_slice(&ui.stride_px.to_le_bytes());
+    p[20..24].copy_from_slice(&frame_idx.to_le_bytes());
+    p[24..28].copy_from_slice(&(if ui.is_bgrx { 1u32 } else { 0u32 }).to_le_bytes());
+    let grid_x = ui.width.saturating_mul(ui.height).div_ceil(256);
+    st.launch_single_sync(
+        &nvgpu_ui_kernels::K_UI_AURORA_1080P,
+        ui.aurora_prog,
+        grid_x,
+        256,
+        &p,
+    )?;
+    st.fb_flush();
+    Ok(())
+}
+
+/// Renders one `sm_75` procedural aurora frame directly in GDDR6 GOP VRAM.
+/// If `sync_shadow` is true, downloads the rendered frame into `fb::shadow` for `/screen.bmp`.
+pub fn render_aurora_frame(frame_idx: u32, sync_shadow: bool) -> Result<u64, String> {
+    if !is_ready() {
+        return Err(String::from("RTX 2070 UI engine not attached (init GPU first)"));
+    }
+    let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
+        .ok_or_else(|| String::from("UI GPU state missing"))?;
+    let t0 = cpu::now_nanos();
+    nvgpu_exec::with_compute(|st| {
+        launch_aurora(st, ui, frame_idx)?;
+        if sync_shadow {
+            let row_bytes = (ui.width as usize) * 4;
+            if ui.stride_px == ui.width {
+                let mut tmp = vec![0u8; row_bytes * (ui.height as usize)];
+                st.download_bytes_from_vram(ui.gop_va, &mut tmp)?;
+                let px = unsafe {
+                    core::slice::from_raw_parts(
+                        tmp.as_ptr() as *const u32,
+                        (ui.width as usize) * (ui.height as usize),
+                    )
+                };
+                fb::write_shadow_pixels(px);
+            } else {
+                let mut tmp = vec![0u8; (ui.stride_px as usize) * (ui.height as usize) * 4];
+                st.download_bytes_from_vram(ui.gop_va, &mut tmp)?;
+                let mut packed = vec![0u32; (ui.width as usize) * (ui.height as usize)];
+                let sp = ui.stride_px as usize;
+                let w = ui.width as usize;
+                for y in 0..(ui.height as usize) {
+                    let src = unsafe {
+                        core::slice::from_raw_parts(
+                            (tmp.as_ptr() as *const u32).add(y * sp),
+                            w,
+                        )
+                    };
+                    packed[y * w..(y + 1) * w].copy_from_slice(src);
+                }
+                fb::write_shadow_pixels(&packed);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(cpu::now_nanos().saturating_sub(t0) / 1000)
+}
+
+/// Interactive full-screen live `sm_75` aurora shader demo in GOP GDDR6 (exit on key or click).
+pub fn run_aurora_demo() -> String {
+    if !is_ready() {
+        return String::from("RTX 2070 UI not attached. Run Init GPU in Models & GPU first.");
+    }
+    let Some(ui) = (unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }) else {
+        return String::from("RTX 2070 UI state unavailable.");
+    };
+    // Drain stale input events before starting the loop.
+    ps2::poll();
+    xhci::poll();
+    input::poll_serial();
+    while input::pop().is_some() {}
+
+    let t_start = cpu::now_nanos();
+    let mut frames = 0u32;
+    loop {
+        if let Err(e) = nvgpu_exec::with_compute(|st| launch_aurora(st, ui, frames)) {
+            return format!("rtxdemo error after {} frames: {}", frames, e);
+        }
+        frames = frames.wrapping_add(1);
+        // Poll input every 8 frames so GPU shader frames run at full speed.
+        if (frames & 7) == 0 {
+            ps2::poll();
+            xhci::poll();
+            input::poll_serial();
+            net::poll();
+            let mut stop = false;
+            while let Some(ev) = input::pop() {
+                if matches!(
+                    ev,
+                    InputEvent::KeyDown { .. } | InputEvent::MouseButton { pressed: true, .. }
+                ) {
+                    stop = true;
+                }
+            }
+            if stop {
+                break;
+            }
+            power::tick(true);
+        }
+    }
+    let elapsed_ns = cpu::now_nanos().saturating_sub(t_start).max(1);
+    let fps = ((frames as u128) * 1_000_000_000 / (elapsed_ns as u128)) as u64;
+    let ms = elapsed_ns / 1_000_000;
+    format!(
+        "RTX 2070 sm_75 ui_aurora_1080p: {} frames ({}x{}) in {} ms ({} FPS)",
+        frames, ui.width, ui.height, ms, fps
+    )
+}
+
+/// Paired live full-screen UI present & shader benchmark (`POST /gpu/ui_bench`).
+/// Compares CPU Scalar BAR1, CPU AVX2 WC (`vmovntdq`), RTX 2070 2D-pitch DMA, and
+/// `sm_75` `ui_aurora_1080p`, then restores the exact original `fb::shadow` frame to GOP.
+pub fn run_ui_bench() -> Result<String, String> {
+    let info = fb::live_fb_info().ok_or_else(|| String::from("no live framebuffer"))?;
+    let bytes = (info.width as u64) * (info.height as u64) * 4;
+    let (scalar_us, avx2_us) = fb::bench_cpu_present_bar1(4)
+        .ok_or_else(|| String::from("CPU framebuffer bench failed"))?;
+    let to_mbs = |us: u64| -> u64 { ((bytes as u128) / (us.max(1) as u128)) as u64 };
+    let sc_mbs = to_mbs(scalar_us);
+    let av_mbs = to_mbs(avx2_us);
+    let sp_avx2_x10 = (scalar_us.saturating_mul(10)) / avx2_us.max(1);
+
+    let (mut gpu_dma_us, mut gpu_dma_mbs, mut sp_dma_x10) = (0u64, 0u64, 0u64);
+    let (mut aurora_us, mut aurora_fps, mut aurora_gbs_x10) = (0u64, 0u64, 0u64);
+    let gpu_attached = is_ready();
+
+    if gpu_attached
+        && let Some(ui) = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
+    {
+        let src_pitch = ui.width * 4;
+        let dst_pitch = ui.stride_px * 4;
+        let line_bytes = ui.width * 4;
+        let line_count = ui.height;
+        // Ensure any pre-init cached shadow pixels are visible in RAM before GPU DMA reads shadow.
+        nvgpu::flush_dma_pub(info.shadow_ptr, info.shadow_len_px * 4);
+        nvgpu_exec::with_compute(|st| {
+            // Warmup + 6 iterations of TURING_DMA_COPY_A present (shadow -> GOP VRAM).
+            st.dma_copy_2d_sync(ui.gop_va, dst_pitch, ui.shadow_va, src_pitch, line_bytes, line_count)?;
+            let iters_d = 6u64;
+            let td = cpu::now_nanos();
+            for _ in 0..iters_d {
+                st.dma_copy_2d_sync(
+                    ui.gop_va,
+                    dst_pitch,
+                    ui.shadow_va,
+                    src_pitch,
+                    line_bytes,
+                    line_count,
+                )?;
+            }
+            st.fb_flush();
+            let dt_d_ns = cpu::now_nanos().saturating_sub(td).max(1);
+            gpu_dma_us = (dt_d_ns / (iters_d * 1000)).max(1);
+            gpu_dma_mbs = ((bytes as u128) * (iters_d as u128) * 1000 / (dt_d_ns as u128)) as u64;
+            sp_dma_x10 = (scalar_us.saturating_mul(10)) / gpu_dma_us.max(1);
+
+            // Warmup + 20 iterations of live sm_75 ui_aurora_1080p directly in GOP GDDR6.
+            launch_aurora(st, ui, 0)?;
+            let iters_a = 20u64;
+            let ta = cpu::now_nanos();
+            for i in 1..=iters_a {
+                launch_aurora(st, ui, i as u32)?;
+            }
+            let dt_a_ns = cpu::now_nanos().saturating_sub(ta).max(1);
+            aurora_us = (dt_a_ns / (iters_a * 1000)).max(1);
+            aurora_fps = ((iters_a as u128) * 1_000_000_000 / (dt_a_ns as u128)) as u64;
+            aurora_gbs_x10 = ((bytes as u128) * (iters_a as u128) * 10 / (dt_a_ns as u128)) as u64;
+
+            // Restore exact original desktop frame from shadow to GOP VRAM!
+            st.dma_copy_2d_sync(ui.gop_va, dst_pitch, ui.shadow_va, src_pitch, line_bytes, line_count)?;
+            st.fb_flush();
+            Ok(())
+        })?;
+    }
+
+    let st_now = fb::ui_present_stats();
+    let json = format!(
+        "{{\"ok\":true,\"mode\":\"{}\",\"gpu_attached\":{},\"avx2\":{},\"width\":{},\"height\":{},\"bytes\":{},\"scalar_us\":{},\"scalar_mbs\":{},\"avx2_us\":{},\"avx2_mbs\":{},\"speedup_avx2\":{}.{},\"gpu_dma_us\":{},\"gpu_dma_mbs\":{},\"speedup_dma\":{}.{},\"aurora_us\":{},\"aurora_fps\":{},\"aurora_gbs\":{}.{},\"last_us\":{},\"avg_us\":{},\"gpu_blits\":{},\"cpu_blits\":{}}}\n",
+        st_now.mode,
+        gpu_attached,
+        fb::has_avx2(),
+        info.width,
+        info.height,
+        bytes,
+        scalar_us,
+        sc_mbs,
+        avx2_us,
+        av_mbs,
+        sp_avx2_x10 / 10,
+        sp_avx2_x10 % 10,
+        gpu_dma_us,
+        gpu_dma_mbs,
+        sp_dma_x10 / 10,
+        sp_dma_x10 % 10,
+        aurora_us,
+        aurora_fps,
+        aurora_gbs_x10 / 10,
+        aurora_gbs_x10 % 10,
+        st_now.last_us,
+        st_now.avg_us,
+        st_now.gpu_blits,
+        st_now.cpu_blits,
+    );
+    kprintln!(
+        "[nvgpu-ui-bench] {}x{} ({}B): scalar={}us ({}MB/s) avx2={}us ({}MB/s) dma={}us ({}MB/s) aurora={}us ({} FPS, {}.{}GB/s)",
+        info.width,
+        info.height,
+        bytes,
+        scalar_us,
+        sc_mbs,
+        avx2_us,
+        av_mbs,
+        gpu_dma_us,
+        gpu_dma_mbs,
+        aurora_us,
+        aurora_fps,
+        aurora_gbs_x10 / 10,
+        aurora_gbs_x10 % 10,
+    );
+    Ok(json)
+}

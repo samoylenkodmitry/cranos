@@ -1324,7 +1324,11 @@ pub fn format_desktop_state_json(d: &DesktopState) -> String {
             w.rect.h as i32
         ));
     }
-    out.push_str("]}\n");
+    let ps = crate::fb::ui_present_stats();
+    out.push_str(&alloc::format!(
+        "],\"ui_present\":{{\"mode\":\"{}\",\"last_us\":{},\"avg_us\":{},\"gpu_blits\":{},\"cpu_blits\":{},\"total_bytes\":{}}}}}\n",
+        ps.mode, ps.last_us, ps.avg_us, ps.gpu_blits, ps.cpu_blits, ps.total_bytes
+    ));
     out
 }
 
@@ -1339,7 +1343,7 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         return (
             2,
             String::from(
-                "Commands: help | clear | sys | smart | zims | ls <path> | cat <path> | ping <host> | asm <x86_64> | <CranScript code>",
+                "Commands: help | clear | sys | smart | zims | uibench | rtxdemo | ls <path> | cat <path> | ping <host> | asm <x86_64> | <CranScript code>",
             ),
             false,
             false,
@@ -1351,7 +1355,7 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         return (
             2,
             alloc::format!(
-                "CranOS v0.18 | CPU {}c | RAM {} MiB (used {} MiB, arena {}/{} MiB) | NVMe {} | SATA: {} | Kiwix: {} | temp CPU={:?}C GPU={:?}C | {}",
+                "CranOS v0.19 | CPU {}c | RAM {} MiB (used {} MiB, arena {}/{} MiB) | NVMe {} | SATA: {} | Kiwix: {} | temp CPU={:?}C GPU={:?}C | {}",
                 crate::smp::physical_cores(),
                 m.total_bytes / (1024 * 1024),
                 m.allocated_bytes / (1024 * 1024),
@@ -1373,6 +1377,17 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         s.push('\n');
         s.push_str(&crate::ahci::smart_report());
         return (0, s, false, false);
+    }
+    if trimmed.eq_ignore_ascii_case("rtxdemo") {
+        let ok = crate::nvgpu_ui::is_ready();
+        let msg = crate::nvgpu_ui::run_aurora_demo();
+        return (if ok { 2 } else { 3 }, msg, ok, ok);
+    }
+    if trimmed.eq_ignore_ascii_case("uibench") {
+        return match crate::nvgpu_ui::run_ui_bench() {
+            Ok(j) => (2, j.trim().into(), false, false),
+            Err(e) => (3, alloc::format!("uibench error: {}", e), false, false),
+        };
     }
     if trimmed.eq_ignore_ascii_case("zims") {
         let list = crate::zim::discover(false);

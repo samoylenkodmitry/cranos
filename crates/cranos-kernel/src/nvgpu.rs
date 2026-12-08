@@ -1927,6 +1927,10 @@ pub(crate) fn gpu_bar0() -> Option<u64> {
     unsafe { (*core::ptr::addr_of!(GPU_STATE)).as_ref().map(|s| s.bar0) }
 }
 
+pub(crate) fn gpu_bar1_phys() -> Option<u64> {
+    unsafe { (*core::ptr::addr_of!(GPU_STATE)).as_ref().map(|s| s.pci.bar1) }
+}
+
 pub(crate) fn gpu_temp_c() -> i32 {
     if let Some(gt) = crate::power::snapshot().gpu_temp_c {
         return gt as i32;
@@ -2708,11 +2712,13 @@ pub fn init_gsp() -> Result<String, String> {
         }
     };
     GPU_READY.store(true, Ordering::Release);
-    Ok(format!("{} | {}", msg, compute_note))
+    let ui_note = crate::nvgpu_ui::attach();
+    Ok(format!("{} | {} | ui={}", msg, compute_note, ui_note))
 }
 
 /// Cleanly stops GSP-RM and tears down WPR2 (`POST /gpu/unload` and `cpu::reboot()`).
 pub fn unload_gsp() -> Result<String, String> {
+    crate::nvgpu_ui::detach();
     crate::nvgpu_llm::unload_active();
     crate::nvgpu_exec::teardown();
     let st = match unsafe { (*core::ptr::addr_of_mut!(GPU_STATE)).as_mut() } {

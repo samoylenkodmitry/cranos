@@ -73,6 +73,7 @@ const NVC5B5_SET_SEMAPHORE_A: u32 = 0x0240;
 const NVC5B5_LAUNCH_DMA: u32 = 0x0300;
 const NVC5B5_OFFSET_IN_UPPER: u32 = 0x0400;
 const NVC5B5_LINE_LENGTH_IN: u32 = 0x0418;
+const NVC5B5_LAUNCH_DMA_MULTI_LINE_ENABLE: u32 = 1 << 9;
 
 const NVC5C0_SET_OBJECT: u32 = 0x0000;
 const NVC5C0_SET_SHADER_SHARED_MEMORY_WINDOW_A: u32 = 0x02A0;
@@ -744,6 +745,7 @@ pub struct LoadedKernels {
     pub rope_kv_store_f16: u64,
     pub gqa_attn_f16_hd128: u64,
     pub argmax_f32: u64,
+    pub ui_aurora_1080p: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -798,6 +800,26 @@ impl ComputeState {
 
     pub fn alloc_sysmem_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
         self.mmu.valloc_sysmem(size, align)
+    }
+
+    /// Maps an existing reserved UEFI GOP VRAM range inside `[0 .. GOP_VRAM_RESERVE)` without
+    /// advancing the LLM model VRAM allocation cursor.
+    pub fn map_vram_fixed(&mut self, phys: u64, size: u64, uncached: bool) -> Result<u64, String> {
+        let sz = align_up(size.max(1), 0x1000);
+        if (phys & 0xFFF) != 0 || phys.saturating_add(sz) > GOP_VRAM_RESERVE {
+            return Err(format!(
+                "map_vram_fixed out of GOP reserve: phys={:#x} sz={:#x}",
+                phys, sz
+            ));
+        }
+        let align = if (phys & ((2 << 20) - 1)) == 0 && sz >= (2 << 20) {
+            2 << 20
+        } else {
+            0x1000
+        };
+        let va = self.mmu.alloc_va(sz, align);
+        self.mmu.map_range(va, phys, sz, false, uncached, false, false)?;
+        Ok(va)
     }
 
     /// Maps an existing physically contiguous RAM range (e.g. the 2 MiB-aligned GGUF Model Arena)
@@ -965,6 +987,67 @@ impl ComputeState {
         }
         let target = self.dma_copy_batch_async(copies);
         self.copy_ch.wait_sem(self.bar0, target, 4000, "dma_batch")
+    }
+
+    /// Non-blocking check whether all submitted Copy Engine transfers have finished.
+    #[inline]
+    pub fn is_copy_idle(&self) -> bool {
+        self.poll_copy_sem(self.copy_ch.sem_seq)
+    }
+
+    /// Flushes GPU L2/write pipelines to GDDR6 framebuffer memory for display scanout visibility.
+    #[inline]
+    pub fn fb_flush(&self) {
+        fb_flush(self.bar0);
+    }
+
+    /// Executes a single-command 2D-pitch hardware DMA copy via `TURING_DMA_COPY_A (0xC5B5)`
+    /// with zero heap allocation on the UI present path.
+    pub fn dma_copy_2d_sync(
+        &mut self,
+        dst_va: u64,
+        dst_pitch: u32,
+        src_va: u64,
+        src_pitch: u32,
+        line_bytes: u32,
+        line_count: u32,
+    ) -> Result<(), String> {
+        if line_bytes == 0 || line_count == 0 {
+            return Ok(());
+        }
+        if line_count == 1 || (dst_pitch == line_bytes && src_pitch == line_bytes) {
+            return self.dma_copy_sync(
+                dst_va,
+                src_va,
+                (line_bytes as usize).saturating_mul(line_count as usize),
+            );
+        }
+        self.copy_ch.sem_seq = self.copy_ch.sem_seq.wrapping_add(1);
+        let target = self.copy_ch.sem_seq;
+        let sem_va = self.copy_ch.sem_va;
+        // Methods 0x0400..=0x041C are 8 contiguous dwords:
+        // OFFSET_IN_UPPER/LOWER, OFFSET_OUT_UPPER/LOWER, PITCH_IN, PITCH_OUT, LINE_LENGTH_IN, LINE_COUNT.
+        let pb = [
+            nvm_hdr(4, NVC5B5_OFFSET_IN_UPPER, 8),
+            (src_va >> 32) as u32,
+            src_va as u32,
+            (dst_va >> 32) as u32,
+            dst_va as u32,
+            src_pitch,
+            dst_pitch,
+            line_bytes,
+            line_count,
+            nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
+            2 | (1 << 2) | (1 << 7) | (1 << 8) | NVC5B5_LAUNCH_DMA_MULTI_LINE_ENABLE,
+            nvm_hdr(4, NVC5B5_SET_SEMAPHORE_A, 3),
+            (sem_va >> 32) as u32,
+            sem_va as u32,
+            target,
+            nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
+            (1 << 2) | (1 << 3),
+        ];
+        self.copy_ch.submit(self.bar0, &pb);
+        self.copy_ch.wait_sem(self.bar0, target, 2000, "dma_copy_2d")
     }
 
     /// Non-blocking poll of an async copy-engine semaphore target.
@@ -1590,6 +1673,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         rope_kv_store_f16: upload_kernel(&mut mmu, &nvgpu_kernels::K_ROPE_KV_STORE_F16)?,
         gqa_attn_f16_hd128: upload_kernel(&mut mmu, &nvgpu_kernels::K_GQA_ATTN_F16_HD128)?,
         argmax_f32: upload_kernel(&mut mmu, &nvgpu_kernels::K_ARGMAX_F32)?,
+        ui_aurora_1080p: upload_kernel(&mut mmu, &crate::nvgpu_ui_kernels::K_UI_AURORA_1080P)?,
     };
 
     let (scratch_qmd_va, scratch_qmd_pa) = mmu.valloc_sysmem(0x1000, 0x1000)?;
@@ -1652,7 +1736,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
 
     let free_mib = VRAM_ALLOC_LIMIT.saturating_sub(mmu.vram_cur) >> 20;
     let note = format!(
-        "compute=0xC5C0(tok={:#x},get={}) copy=0xC5B5(tok={:#x},get={}) pstate={:#x}->{:#x} free_vram={}MiB kernels=11",
+        "compute=0xC5C0(tok={:#x},get={}) copy=0xC5B5(tok={:#x},get={}) pstate={:#x}->{:#x} free_vram={}MiB kernels=12",
         compute_ch.token,
         compute_ch.gp_get(bar0),
         copy_ch.token,

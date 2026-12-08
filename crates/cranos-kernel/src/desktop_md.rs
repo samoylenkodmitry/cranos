@@ -1,4 +1,4 @@
-//! Pure-Rust bare-metal Markdown parser and Cranpose renderer for CranOS v0.18.
+//! Pure-Rust bare-metal Markdown parser and Cranpose renderer for CranOS v0.19.
 //!
 //! Renders headings, inline-cleaned paragraphs, bold-lead bullet and numbered lists,
 //! blockquotes, horizontal rules, aligned tables, and syntax-tinted fenced code cards

@@ -1,4 +1,4 @@
-//! CranOS v0.18 Bare-Metal Desktop Environment Shell rendered natively via Cranpose.
+//! CranOS v0.19 Bare-Metal Desktop Environment Shell rendered natively via Cranpose.
 //!
 //! Renders a themed ambient dark wallpaper, 38 px top bar (App Launcher, virtual
 //! workspace switcher `1`/`2`, active app/model telemetry, Float/Tile toggle, thermal
@@ -89,6 +89,7 @@ pub enum UiAction {
     UnloadModel,
     GpuInit,
     GpuUnload,
+    RtxAuroraDemo,
     ToggleTriage,
     RefreshTriage,
     DiagnoseTriageWithLlm,
@@ -826,6 +827,20 @@ fn ModelsWindowView(
                         ),
                         Modifier::empty(),
                         de_txt(text_muted, 12.0),
+                    );
+                    let ps = crate::fb::ui_present_stats();
+                    Text(
+                        format!(
+                            "UI Present: {}  |  last {} us  |  avg {} us  |  GPU {} / CPU {} blits  |  {} MiB",
+                            ps.mode,
+                            ps.last_us,
+                            ps.avg_us,
+                            ps.gpu_blits,
+                            ps.cpu_blits,
+                            ps.total_bytes >> 20,
+                        ),
+                        Modifier::empty(),
+                        de_txt(if ps.gpu_blits > 0 { accent_cyan } else { text_muted }, 12.0),
                     );
                     Text(
                         format!("Network: {}  |  Audio: {}", sys_c.net_summary, sys_c.audio_summary),
@@ -1661,7 +1676,7 @@ pub fn CranosApp(handle: UiHandle) {
                             .vertical_arrangement(LinearArrangement::spaced_by(6.0)),
                         move || {
                             Text(
-                                "CranOS v0.18",
+                                "CranOS v0.19",
                                 Modifier::empty(),
                                 de_txt(Color::from_rgb_u8(148, 163, 184).with_alpha(0.28), 34.0),
                             );
@@ -2169,6 +2184,44 @@ pub fn CranosApp(handle: UiHandle) {
                                     },
                                 );
                                 Text(net_s.clone(), Modifier::empty(), de_txt(text_muted, 11.0));
+                                let ps_qs = crate::fb::ui_present_stats();
+                                let s_rtx = Rc::clone(&s_pm);
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        Text(
+                                            format!(
+                                                "UI: {} ({}us avg, {} GPU)",
+                                                ps_qs.mode, ps_qs.avg_us, ps_qs.gpu_blits
+                                            ),
+                                            Modifier::empty().weight(1.0),
+                                            de_txt(
+                                                if crate::nvgpu_ui::is_ready() {
+                                                    accent_cyan
+                                                } else {
+                                                    text_muted
+                                                },
+                                                10.5,
+                                            ),
+                                        );
+                                        if crate::nvgpu_ui::is_ready() {
+                                            let sr_d = Rc::clone(&s_rtx);
+                                            DeChip(
+                                                String::from("RTX Shader"),
+                                                false,
+                                                accent_cyan,
+                                                move || {
+                                                    sr_d.borrow_mut()
+                                                        .actions
+                                                        .push(UiAction::RtxAuroraDemo);
+                                                },
+                                            );
+                                        }
+                                    },
+                                );
                                 Text(
                                     "WALLPAPER THEME",
                                     Modifier::empty(),

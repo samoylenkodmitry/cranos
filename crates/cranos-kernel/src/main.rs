@@ -32,6 +32,8 @@ mod nvgpu_qwen4;
 mod nvgpu_qwen4_b_kernels;
 mod nvgpu_qwen4_cache;
 mod nvgpu_qwen4_v2_kernels;
+mod nvgpu_ui;
+mod nvgpu_ui_kernels;
 mod nvme;
 mod openai;
 mod pal;
@@ -450,7 +452,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n======================================================");
-    kprintln!("  CranOS v0.18 — Bare-Metal Desktop, Code Studio, Kiwix & AI");
+    kprintln!("  CranOS v0.19 — Bare-Metal Desktop, RTX 2070 LLM+UI & Kiwix");
     kprintln!("======================================================");
 
     gdt::init();
@@ -1336,6 +1338,19 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                                 s.actions.push(UiAction::EditorRun);
                                 s.notify();
                             }
+                            "rtx_aurora" => {
+                                let frame = tools::extract_json_u64(&payload, "frame").unwrap_or(24) as u32;
+                                let _ = nvgpu_ui::render_aurora_frame(frame, true);
+                                let body = desktop::format_desktop_state_json(&shared.borrow().desktop);
+                                net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                                continue;
+                            }
+                            "repaint" => {
+                                repaint_full_cranpose(&mut ui, &mut hw_fb, &mut rgba_scratch, false);
+                                let body = desktop::format_desktop_state_json(&shared.borrow().desktop);
+                                net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                                continue;
+                            }
                             _ => {}
                         }
                         input_triggered_render = true;
@@ -1984,7 +1999,11 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         Ok(_) => {
                             let mut s = shared.borrow_mut();
                             s.gpu_ready = true;
-                            s.gpu_status = String::from("RTX GPU Ready");
+                            s.gpu_status = if nvgpu_ui::is_ready() {
+                                String::from("RTX 2070 Ready (DMA UI)")
+                            } else {
+                                String::from("RTX GPU Ready")
+                            };
                             s.load_error = None;
                             s.notify();
                         }
@@ -2009,6 +2028,15 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     s.active_model_idx = None;
                     s.gpu_ready = nvgpu::is_ready();
                     s.gpu_status = String::from("CPU mode");
+                    s.notify();
+                }
+                UiAction::RtxAuroraDemo => {
+                    let msg = nvgpu_ui::run_aurora_demo();
+                    need_full_repaint = true;
+                    let mut s = shared.borrow_mut();
+                    s.desktop.power_menu_open = false;
+                    s.desktop.show_toast(msg.clone(), cpu::now_nanos());
+                    s.terminal.push(2, msg);
                     s.notify();
                 }
                 UiAction::RescanModels => {

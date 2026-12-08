@@ -888,7 +888,82 @@ def main() -> None:
         assert st_ul == 200, f"unload failed: {st_ul}"
         st_ld, body_ld = post_json("/models/load", {"index": 0}, timeout=20)
         assert st_ld == 200 and '"ok":true' in body_ld, f"remote model load failed: {st_ld} {body_ld}"
-        print(f"[v0.11-verify] ALL endpoints verified (Ring-3 W^X+NX+timeout sandbox, triage, F9 UI, bundle, boot_entries, tool, script, pcap={len(pcap)}B, fs, ntfs res+nonres, disk/raw, esp write+BAK, bench=2MiB, cranos_ctl, models reload)", flush=True)
+
+        # Verify atomic compile-before-swap hot-reload (/ram/reload) for .cs and .asm
+        st_cs_ok, _ = post_json("/ram/reload", {"path": "/ram/hot.cs", "content": "let x = 21 * 2; return x;"})
+        assert st_cs_ok == 200, f"valid .cs reload failed: {st_cs_ok}"
+        st_cs_bad, body_cs_bad = post_json("/ram/reload", {"path": "/ram/hot.cs", "content": "let x = (;;;"})
+        assert st_cs_bad == 422 and '"kept_prior":true' in body_cs_bad, f"broken .cs reload was not rejected: {st_cs_bad} {body_cs_bad}"
+        kept_cs = urllib.request.urlopen("http://127.0.0.1:18080/ram/read?path=/ram/hot.cs", timeout=4).read().decode("utf-8")
+        assert kept_cs == "let x = 21 * 2; return x;", f"broken .cs clobbered prior file: {kept_cs!r}"
+
+        st_asm_ok, _ = post_json("/ram/reload", {"path": "/ram/hot.asm", "content": "mov rax, 42\nret"})
+        assert st_asm_ok == 200, f"valid .asm reload failed: {st_asm_ok}"
+        st_asm_bad, _ = post_json("/ram/reload", {"path": "/ram/hot.asm", "content": "not_a_real_opcode_xyz 1, 2"})
+        assert st_asm_bad == 422, f"broken .asm reload was not rejected: {st_asm_bad}"
+        kept_asm = urllib.request.urlopen("http://127.0.0.1:18080/ram/read?path=/ram/hot.asm", timeout=4).read().decode("utf-8")
+        assert "mov rax, 42" in kept_asm, f"broken .asm clobbered prior file: {kept_asm!r}"
+
+        # Verify register_tool rejects broken syntax and preserves prior tool
+        st_t1, b_t1 = post_json("/tool", {"name": "register_tool", "args": {"name": "hr_sum", "description": "good", "script": "return 7;"}})
+        assert st_t1 == 200 and "active immediately" in b_t1, f"good register_tool failed: {st_t1} {b_t1}"
+        st_t2, b_t2 = post_json("/tool", {"name": "register_tool", "args": {"name": "hr_sum", "description": "bad", "script": "fn broken( { return;"}})
+        assert st_t2 == 200 and "error:" in b_t2, f"bad register_tool was not rejected: {st_t2} {b_t2}"
+        st_t3, b_t3 = post_json("/tool", {"name": "hr_sum"})
+        assert st_t3 == 200 and "7" in b_t3, f"prior custom tool hr_sum not preserved: {st_t3} {b_t3}"
+
+        # Verify crash-safe persistent user store (/esp/CRANOS.DAT CRC32 + roundtrip)
+        st_ps, b_ps = post_json("/persist/save", {})
+        assert st_ps == 200 and '"ok":true' in b_ps, f"/persist/save failed: {st_ps} {b_ps}"
+        post_json("/ram/delete", {"path": "/ram/hot.cs"})
+        st_pl, b_pl = post_json("/persist/load", {})
+        assert st_pl == 200 and '"ok":true' in b_pl, f"/persist/load failed: {st_pl} {b_pl}"
+        restored_cs = urllib.request.urlopen("http://127.0.0.1:18080/ram/read?path=/ram/hot.cs", timeout=4).read().decode("utf-8")
+        assert restored_cs == "let x = 21 * 2; return x;", f"/persist/load did not restore hot.cs: {restored_cs!r}"
+        p_status = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/persist/status", timeout=4).read().decode("utf-8"))
+        assert p_status["exists"] is True and p_status["valid"] is True, f"unexpected /persist/status: {p_status}"
+
+        # Verify compact GPU HAL probe + multi-arch class table + VRAM arbiter endpoints
+        hal_info = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/gpu/hal", timeout=4).read().decode("utf-8"))
+        assert hal_info["gsp_rm"] == "570.144" and "sm_89" in hal_info["supported_arches"], f"unexpected /gpu/hal: {hal_info}"
+        arb_info = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/gpu/vram_arbiter", timeout=4).read().decode("utf-8"))
+        assert arb_info["mode"] == "llm_loaded" and arb_info["opt_in_ui_pool_mib"] == 0, f"unexpected /gpu/vram_arbiter: {arb_info}"
+        st_arb, b_arb = post_json("/gpu/vram_arbiter?ui_pool_mib=16", {})
+        assert st_arb == 200 and '"opt_in_ui_pool_mib":16' in b_arb, f"set ui_pool_mib failed: {st_arb} {b_arb}"
+        post_json("/gpu/vram_arbiter?ui_pool_mib=0", {})
+
+        # Verify static ELF64 Ring-3 loader (valid PIE add rax=rdi+rsi and W^X PF_W|PF_X rejection)
+        def make_tiny_elf64(code_bytes: bytes, p_flags: int) -> str:
+            ehdr = bytearray(64)
+            ehdr[0:4] = b"\x7fELF"
+            ehdr[4], ehdr[5], ehdr[6] = 2, 1, 1  # ELF64, LE, EV_CURRENT
+            struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16, 3, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+            phdr = struct.pack("<IIQQQQQQ", 1, p_flags, 120, 0, 0, len(code_bytes), len(code_bytes), 16)
+            return (bytes(ehdr) + phdr + code_bytes).hex()
+
+        # mov rax, rdi; add rax, rsi; ret
+        elf_ok_hex = make_tiny_elf64(b"\x48\x89\xf8\x48\x01\xf0\xc3", 5)  # PF_R|PF_X
+        st_eo, b_eo = post_json("/elf/exec?a0=19&a1=23", {"hex": elf_ok_hex})
+        assert st_eo == 200 and '"rax":42' in b_eo, f"valid ELF64 Ring-3 exec failed: {st_eo} {b_eo}"
+        elf_wx_hex = make_tiny_elf64(b"\x48\x89\xf8\xc3", 7)  # PF_R|PF_W|PF_X (must reject!)
+        st_ewx, b_ewx = post_json("/elf/exec", {"hex": elf_wx_hex})
+        assert st_ewx == 422 and "W^X" in b_ewx, f"W^X ELF64 was not rejected: {st_ewx} {b_ewx}"
+
+        # If built with desktop-demo feature, open Liquid + Room CPU fallback tabs and verify frame
+        st_do, b_do = post_json("/demo/open?tab=liquid", {}, timeout=20)
+        if st_do == 200:
+            demo_bmp = urllib.request.urlopen("http://127.0.0.1:18080/screen.bmp?scale=2", timeout=10).read()
+            assert len(demo_bmp) > 100000 and any(b != 0 for b in demo_bmp[54:4096]), "empty desktop-demo liquid frame"
+            st_dr, _ = post_json("/demo/open?tab=room", {}, timeout=20)
+            assert st_dr == 200, f"desktop-demo room tab failed: {st_dr}"
+            post_json("/input", {"type": "mouse", "x": 400, "y": 300, "action": "click"})
+            st_dc, _ = post_json("/demo/close", {}, timeout=10)
+            assert st_dc == 200, f"desktop-demo close failed: {st_dc}"
+            print(f"[desktop-demo-verify] LIVE bare-metal desktop-demo verified in QEMU (liquid+room bmp={len(demo_bmp)}B)", flush=True)
+        else:
+            assert st_do == 501, f"unexpected /demo/open status without desktop-demo feature: {st_do} {b_do}"
+
+        print(f"[v0.11-verify] ALL endpoints verified (Ring-3 W^X+NX+timeout sandbox, ELF64 Ring-3+W^X, triage, F9 UI, bundle, boot_entries, tool, script, pcap={len(pcap)}B, fs, ntfs res+nonres, disk/raw, esp write+BAK, bench=2MiB, cranos_ctl, models reload, hot-reload, persist, gpu-hal, vram-arbiter)", flush=True)
 
         assert "[nvme] PCI scan:" in full, "kernel bare-metal NVMe driver did not initialize"
         assert "[ahci] Ready:" in full and "1 SATA drive(s)" in full, "kernel bare-metal SATA AHCI driver did not attach disk"

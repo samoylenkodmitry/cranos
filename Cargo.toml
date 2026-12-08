@@ -12,6 +12,9 @@ default-members = ["crates/cranos-boot-info", "crates/cranos-llm"]
 
 [patch.crates-io]
 web-time = { path = "crates/cranos-web-time" }
+cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose.git", branch = "main" }
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose.git", branch = "main" }
+cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose.git", branch = "main" }
 
 [workspace.package]
 version = "0.1.0"

@@ -89,6 +89,32 @@ pub enum SandboxError {
     Fault(SandboxFault),
 }
 
+/// Strips `;` comment text from multi-line assembly and joins non-empty statements with `; `.
+pub fn clean_asm_source(src: &str) -> String {
+    let cleaned: Vec<&str> = src
+        .lines()
+        .map(|l| l.split(';').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    cleaned.join("; ")
+}
+
+/// Validates and assembles Ring-3 x86_64 source without touching executable sandbox memory.
+/// Returns the assembled byte length on success so callers can swap active artifacts atomically.
+pub fn validate_x86_ring3(source: &str) -> Result<usize, String> {
+    let joined = clean_asm_source(source);
+    if joined.is_empty() {
+        return Err(String::from("assembly source contains no instructions"));
+    }
+    let bytes = ring0::assemble_x86_64(&joined)?;
+    if bytes.len() > SANDBOX_CODE_SIZE - 32 {
+        return Err(String::from(
+            "assembled code exceeds 64 KiB Ring-3 code region",
+        ));
+    }
+    Ok(bytes.len())
+}
+
 pub fn is_ready() -> bool {
     SANDBOX_READY.load(Ordering::Acquire)
 }
@@ -320,6 +346,163 @@ pub fn init(pml4_phys: u64) {
     }
 }
 
+fn run_prepared_ring3(
+    entry_va: u64,
+    code_phys: u64,
+    data_phys: u64,
+    stack_phys: u64,
+    code_bytes: usize,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    timeout_ms: u64,
+) -> Result<SandboxRun, SandboxError> {
+    let clamped_timeout = timeout_ms.clamp(10, MAX_TIMEOUT_MS);
+    unsafe {
+        // Place `SANDBOX_EXIT_STUB_VA` as the System V return address at top of user stack.
+        let ret_slot = (stack_phys + SANDBOX_STACK_SIZE as u64 - 8) as *mut u64;
+        ret_slot.write_volatile(SANDBOX_EXIT_STUB_VA);
+    }
+    SANDBOX_RUNS.fetch_add(1, Ordering::Relaxed);
+    let user_rsp = SANDBOX_STACK_TOP_VA - 8;
+    let t0 = cpu::now_nanos();
+    let res = unsafe {
+        idt::try_call_ring3(
+            entry_va,
+            user_rsp,
+            a0,
+            a1,
+            a2,
+            a3,
+            SANDBOX_DATA_VA,
+            SANDBOX_DATA_SIZE as u64,
+            clamped_timeout,
+        )
+    };
+    let elapsed_ns = cpu::now_nanos().saturating_sub(t0);
+
+    match res {
+        Ok(rax) => {
+            let mut scratch_nonzero = Vec::new();
+            let qwords = unsafe {
+                core::slice::from_raw_parts(data_phys as *const u64, SANDBOX_DATA_SIZE / 8)
+            };
+            for (idx, &v) in qwords.iter().enumerate() {
+                if v != 0 {
+                    scratch_nonzero.push((idx * 8, v));
+                    if scratch_nonzero.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+            Ok(SandboxRun {
+                rax,
+                elapsed_ns,
+                code_bytes,
+                code_va: entry_va,
+                scratch_va: SANDBOX_DATA_VA,
+                scratch_nonzero_qwords: scratch_nonzero,
+            })
+        }
+        Err(fault) => {
+            SANDBOX_FAULTS.fetch_add(1, Ordering::Relaxed);
+            let code_end = SANDBOX_EXIT_STUB_VA + SANDBOX_CODE_SIZE as u64;
+            let code_offset = if fault.rip >= entry_va && fault.rip < code_end {
+                Some((fault.rip - entry_va) as usize)
+            } else {
+                None
+            };
+            let faulting_bytes_hex = if fault.rip >= SANDBOX_EXIT_STUB_VA && fault.rip < code_end {
+                let off = (fault.rip - SANDBOX_EXIT_STUB_VA) as usize;
+                let end = (off + 8).min(SANDBOX_CODE_SIZE);
+                let slice = unsafe {
+                    core::slice::from_raw_parts((code_phys as *const u8).add(off), end - off)
+                };
+                format_bytes_hex(slice)
+            } else {
+                String::new()
+            };
+            let pf_reason = if fault.vector == 14 {
+                decode_pf_error(fault.error_code, fault.cr2)
+            } else {
+                String::new()
+            };
+            let patch_hint = build_patch_hint(&fault, &pf_reason);
+            Err(SandboxError::Fault(SandboxFault {
+                fault,
+                elapsed_ns,
+                code_bytes,
+                code_offset,
+                faulting_bytes_hex,
+                pf_reason,
+                patch_hint,
+            }))
+        }
+    }
+}
+
+/// Loads a validated static ELF64 plan (`elf_loader::parse_and_validate`) into hardware
+/// `W^X` (`PML4[1]`) Ring-3 memory and executes from `plan.entry_va`.
+pub fn exec_loaded_elf_ring3(
+    elf: &[u8],
+    plan: &crate::elf_loader::LoadedElfPlan,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    timeout_ms: u64,
+) -> Result<SandboxRun, SandboxError> {
+    if !is_ready() {
+        return Err(SandboxError::NotReady("Ring-3 sandbox not initialized"));
+    }
+    let code_phys = CODE_PHYS.load(Ordering::Acquire);
+    let data_phys = DATA_PHYS.load(Ordering::Acquire);
+    let stack_phys = STACK_PHYS.load(Ordering::Acquire);
+    unsafe {
+        let code_dst = code_phys as *mut u8;
+        let data_dst = data_phys as *mut u8;
+        core::ptr::write_bytes(code_dst, 0xCC, SANDBOX_CODE_SIZE);
+        let stub: [u8; 4] = [0xCD, 0x80, 0x0F, 0x0B];
+        core::ptr::copy_nonoverlapping(stub.as_ptr(), code_dst, stub.len());
+        core::ptr::write_bytes(data_dst, 0, SANDBOX_DATA_SIZE);
+        core::ptr::write_bytes(stack_phys as *mut u8, 0, SANDBOX_STACK_SIZE);
+        for &(file_off, file_sz, dst_off, mem_sz) in &plan.code_segs {
+            if mem_sz > file_sz {
+                core::ptr::write_bytes(code_dst.add(dst_off + file_sz), 0, mem_sz - file_sz);
+            }
+            if file_sz > 0 {
+                core::ptr::copy_nonoverlapping(
+                    elf.as_ptr().add(file_off),
+                    code_dst.add(dst_off),
+                    file_sz,
+                );
+            }
+        }
+        for &(file_off, file_sz, dst_off, _mem_sz) in &plan.data_segs {
+            if file_sz > 0 {
+                core::ptr::copy_nonoverlapping(
+                    elf.as_ptr().add(file_off),
+                    data_dst.add(dst_off),
+                    file_sz,
+                );
+            }
+        }
+    }
+    run_prepared_ring3(
+        plan.entry_va,
+        code_phys,
+        data_phys,
+        stack_phys,
+        plan.total_code_bytes,
+        a0,
+        a1,
+        a2,
+        a3,
+        timeout_ms,
+    )
+}
+
 /// Assembles and executes x86_64 code in hardware-isolated Ring 3 (`CPL=3`) with `W^X` code,
 /// `NX` stack/scratch, 4 unmapped guard pages, and preemptive LAPIC timeout.
 /// Always usable even while the `F8` Ring-0 write lock stays LOCKED.
@@ -343,102 +526,27 @@ pub fn exec_x86_ring3(
             "assembled code exceeds 64 KiB Ring-3 code region",
         )));
     }
-
-    let clamped_timeout = timeout_ms.clamp(10, MAX_TIMEOUT_MS);
-
-    // Populate physical backing buffers via kernel identity map (Ring-3 alias stays R+X only!).
     unsafe {
         let code_dst = code_phys as *mut u8;
-        // Fill entire code region with 0xCC (INT3) so running off the end traps immediately.
         core::ptr::write_bytes(code_dst, 0xCC, SANDBOX_CODE_SIZE);
-        // Install 16-byte Ring-3 exit stub at offset 0 (`SANDBOX_EXIT_STUB_VA`): `int 0x80; ud2`
         let stub: [u8; 4] = [0xCD, 0x80, 0x0F, 0x0B];
         core::ptr::copy_nonoverlapping(stub.as_ptr(), code_dst, stub.len());
-        // Copy assembled machine code at offset 0x10 (`SANDBOX_CODE_ENTRY_VA`)
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), code_dst.add(0x10), bytes.len());
-
-        // Zero user scratch and stack cleanly so runs cannot leak state across invocations.
         core::ptr::write_bytes(data_phys as *mut u8, 0, SANDBOX_DATA_SIZE);
         core::ptr::write_bytes(stack_phys as *mut u8, 0, SANDBOX_STACK_SIZE);
-
-        // Place `SANDBOX_EXIT_STUB_VA` as the System V return address at top of user stack.
-        let ret_slot = (stack_phys + SANDBOX_STACK_SIZE as u64 - 8) as *mut u64;
-        ret_slot.write_volatile(SANDBOX_EXIT_STUB_VA);
     }
-
-    SANDBOX_RUNS.fetch_add(1, Ordering::Relaxed);
-    let user_rsp = SANDBOX_STACK_TOP_VA - 8;
-    let t0 = cpu::now_nanos();
-    let res = unsafe {
-        idt::try_call_ring3(
-            SANDBOX_CODE_ENTRY_VA,
-            user_rsp,
-            a0,
-            a1,
-            a2,
-            a3,
-            SANDBOX_DATA_VA,
-            SANDBOX_DATA_SIZE as u64,
-            clamped_timeout,
-        )
-    };
-    let elapsed_ns = cpu::now_nanos().saturating_sub(t0);
-
-    match res {
-        Ok(rax) => {
-            // Collect up to 8 non-zero 64-bit words written by user code into scratch `[r8]`
-            let mut scratch_nonzero = Vec::new();
-            let qwords = unsafe {
-                core::slice::from_raw_parts(data_phys as *const u64, SANDBOX_DATA_SIZE / 8)
-            };
-            for (idx, &v) in qwords.iter().enumerate() {
-                if v != 0 {
-                    scratch_nonzero.push((idx * 8, v));
-                    if scratch_nonzero.len() >= 8 {
-                        break;
-                    }
-                }
-            }
-            Ok(SandboxRun {
-                rax,
-                elapsed_ns,
-                code_bytes: bytes.len(),
-                code_va: SANDBOX_CODE_ENTRY_VA,
-                scratch_va: SANDBOX_DATA_VA,
-                scratch_nonzero_qwords: scratch_nonzero,
-            })
-        }
-        Err(fault) => {
-            SANDBOX_FAULTS.fetch_add(1, Ordering::Relaxed);
-            let code_end = SANDBOX_CODE_ENTRY_VA + bytes.len() as u64;
-            let code_offset = if fault.rip >= SANDBOX_CODE_ENTRY_VA && fault.rip < code_end {
-                Some((fault.rip - SANDBOX_CODE_ENTRY_VA) as usize)
-            } else {
-                None
-            };
-            let faulting_bytes_hex = if let Some(off) = code_offset {
-                let end = (off + 8).min(bytes.len());
-                format_bytes_hex(&bytes[off..end])
-            } else {
-                String::new()
-            };
-            let pf_reason = if fault.vector == 14 {
-                decode_pf_error(fault.error_code, fault.cr2)
-            } else {
-                String::new()
-            };
-            let patch_hint = build_patch_hint(&fault, &pf_reason);
-            Err(SandboxError::Fault(SandboxFault {
-                fault,
-                elapsed_ns,
-                code_bytes: bytes.len(),
-                code_offset,
-                faulting_bytes_hex,
-                pf_reason,
-                patch_hint,
-            }))
-        }
-    }
+    run_prepared_ring3(
+        SANDBOX_CODE_ENTRY_VA,
+        code_phys,
+        data_phys,
+        stack_phys,
+        bytes.len(),
+        a0,
+        a1,
+        a2,
+        a3,
+        timeout_ms,
+    )
 }
 
 /// Formats a `SandboxResult` as structured JSON suitable for `POST /sandbox` and self-healing

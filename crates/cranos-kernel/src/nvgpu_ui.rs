@@ -33,12 +33,16 @@ pub const GPU_DMA_MIN_BYTES: usize = 32 * 1024;
 
 struct UiGpuState {
     gop_va: u64,
+    scratch_va: u64,
+    scratch_bytes: u64,
     shadow_va: u64,
     width: u32,
     height: u32,
     stride_px: u32,
     is_bgrx: bool,
     aurora_prog: u64,
+    glass_blur_h_prog: u64,
+    glass_blur_v_prog: u64,
     vram_off: u64,
 }
 
@@ -87,6 +91,18 @@ pub fn attach() -> String {
 
     let res = nvgpu_exec::with_compute(|st| {
         let gop_va = st.map_vram_fixed(vram_off, fb_bytes, true)?;
+        // Map the free upper slice of `GOP_VRAM_RESERVE` (~8.09 MiB on 1920x1080) as cached
+        // scratch VRAM for compute glass blur & `wgpu::custom` UI targets (0 MiB LLM cost).
+        let scr_off = (vram_off.saturating_add(fb_bytes) + 0xFFF) & !0xFFFu64;
+        let (scratch_va, scratch_bytes) = if scr_off + 0x1000 <= GOP_VRAM_RESERVE {
+            let sz = (GOP_VRAM_RESERVE - scr_off) & !0xFFFu64;
+            match st.map_vram_fixed(scr_off, sz, false) {
+                Ok(va) => (va, sz),
+                Err(_) => (0, 0),
+            }
+        } else {
+            (0, 0)
+        };
         let sh_page = info.shadow_ptr & !0xFFFu64;
         let sh_off = info.shadow_ptr & 0xFFFu64;
         let sh_map_va = st.map_sysmem_existing_ro(sh_page, sh_off + shadow_bytes)?;
@@ -136,12 +152,16 @@ pub fn attach() -> String {
 
         Ok(UiGpuState {
             gop_va,
+            scratch_va,
+            scratch_bytes,
             shadow_va,
             width: info.width,
             height: info.height,
             stride_px: info.stride,
             is_bgrx: info.is_bgrx,
             aurora_prog: st.kernels.ui_aurora_1080p,
+            glass_blur_h_prog: st.kernels.ui_glass_blur_h,
+            glass_blur_v_prog: st.kernels.ui_glass_blur_v_tint,
             vram_off,
         })
     });
@@ -149,8 +169,11 @@ pub fn attach() -> String {
     match res {
         Ok(ui) => {
             let msg = format!(
-                "RTX 2070 DMA {}x{} @vram+{:#x} (verified)",
-                ui.width, ui.height, ui.vram_off
+                "RTX 2070 DMA {}x{} @vram+{:#x} scratch={}KiB (verified)",
+                ui.width,
+                ui.height,
+                ui.vram_off,
+                ui.scratch_bytes >> 10
             );
             kprintln!("[nvgpu-ui] attached: {} (0 MiB model VRAM)", msg);
             unsafe {
@@ -228,6 +251,126 @@ fn launch_aurora(st: &mut ComputeState, ui: &UiGpuState, frame_idx: u32) -> Resu
     )?;
     st.fb_flush();
     Ok(())
+}
+
+/// Returns `(gpu_va, size_bytes)` of the free upper slice inside `GOP_VRAM_RESERVE`
+/// (`~8.09 MiB` at `1920x1080`, `0 MiB` taken from the LLM model arena).
+#[allow(dead_code)]
+pub fn gop_scratch_region() -> Option<(u64, u64)> {
+    if !is_ready() {
+        return None;
+    }
+    let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }?;
+    (ui.scratch_va != 0 && ui.scratch_bytes > 0).then_some((ui.scratch_va, ui.scratch_bytes))
+}
+
+/// Runs the two-pass separable `sm_75` compute backdrop glass blur + tint + 1 px rim highlight
+/// over rectangle `(x, y, w, h)` directly in GOP VRAM using the free `GOP_VRAM_RESERVE` scratch.
+/// Returns GPU wall time in microseconds, or skips cleanly when GPU DMA is busy with LLM work.
+pub fn apply_glass_blur_rect(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    radius: u32,
+    tint_rgb: u32,
+    alpha_u8: u8,
+    sync_shadow: bool,
+) -> Result<u64, String> {
+    if !is_ready() {
+        return Err(String::from("RTX 2070 UI engine not attached (init GPU first)"));
+    }
+    let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
+        .ok_or_else(|| String::from("UI GPU state missing"))?;
+    if ui.scratch_va == 0 || ui.scratch_bytes == 0 {
+        return Err(String::from("GOP reserve scratch unavailable"));
+    }
+    if x >= ui.width || y >= ui.height || w == 0 || h == 0 {
+        return Err(String::from("glass blur rectangle out of bounds"));
+    }
+    let rw = w.min(ui.width - x);
+    let rh = h.min(ui.height - y);
+    let need = (rw as u64).saturating_mul(rh as u64).saturating_mul(4);
+    if need > ui.scratch_bytes {
+        return Err(format!(
+            "glass blur rect {}x{} ({} KiB) exceeds GOP scratch ({} KiB)",
+            rw,
+            rh,
+            need >> 10,
+            ui.scratch_bytes >> 10
+        ));
+    }
+    let rad = radius.clamp(1, 12);
+    let r = (tint_rgb >> 16) & 0xFF;
+    let g = (tint_rgb >> 8) & 0xFF;
+    let b = tint_rgb & 0xFF;
+    let tint_packed = if ui.is_bgrx {
+        b | (g << 8) | (r << 16)
+    } else {
+        r | (g << 8) | (b << 16)
+    };
+    let grid_x = rw.saturating_mul(rh).div_ceil(256);
+
+    let mut ph = [0u8; 44];
+    ph[0..8].copy_from_slice(&ui.gop_va.to_le_bytes());
+    ph[8..16].copy_from_slice(&ui.scratch_va.to_le_bytes());
+    ph[16..20].copy_from_slice(&x.to_le_bytes());
+    ph[20..24].copy_from_slice(&y.to_le_bytes());
+    ph[24..28].copy_from_slice(&rw.to_le_bytes());
+    ph[28..32].copy_from_slice(&rh.to_le_bytes());
+    ph[32..36].copy_from_slice(&ui.width.to_le_bytes());
+    ph[36..40].copy_from_slice(&ui.stride_px.to_le_bytes());
+    ph[40..44].copy_from_slice(&rad.to_le_bytes());
+
+    let mut pv = [0u8; 48];
+    pv[0..8].copy_from_slice(&ui.scratch_va.to_le_bytes());
+    pv[8..16].copy_from_slice(&ui.gop_va.to_le_bytes());
+    pv[16..20].copy_from_slice(&x.to_le_bytes());
+    pv[20..24].copy_from_slice(&y.to_le_bytes());
+    pv[24..28].copy_from_slice(&rw.to_le_bytes());
+    pv[28..32].copy_from_slice(&rh.to_le_bytes());
+    pv[32..36].copy_from_slice(&ui.stride_px.to_le_bytes());
+    pv[36..40].copy_from_slice(&rad.to_le_bytes());
+    pv[40..44].copy_from_slice(&tint_packed.to_le_bytes());
+    pv[44..48].copy_from_slice(&(alpha_u8 as u32).to_le_bytes());
+
+    if !crate::vram_arbiter::can_submit_ui_gpu() {
+        return Err(String::from("GPU busy with LLM decode/DMA; yielded"));
+    }
+    let t0 = cpu::now_nanos();
+    nvgpu_exec::with_compute(|st| {
+        st.launch_single_sync(
+            &nvgpu_ui_kernels::K_UI_GLASS_BLUR_H,
+            ui.glass_blur_h_prog,
+            grid_x,
+            256,
+            &ph,
+        )?;
+        st.launch_single_sync(
+            &nvgpu_ui_kernels::K_UI_GLASS_BLUR_V_TINT,
+            ui.glass_blur_v_prog,
+            grid_x,
+            256,
+            &pv,
+        )?;
+        st.fb_flush();
+        if sync_shadow {
+            let mut tmp = vec![0u8; (ui.stride_px as usize) * (ui.height as usize) * 4];
+            st.download_bytes_from_vram(ui.gop_va, &mut tmp)?;
+            let mut packed = vec![0u32; (ui.width as usize) * (ui.height as usize)];
+            let sp = ui.stride_px as usize;
+            let fw = ui.width as usize;
+            for row in 0..(ui.height as usize) {
+                let src = unsafe {
+                    core::slice::from_raw_parts((tmp.as_ptr() as *const u32).add(row * sp), fw)
+                };
+                packed[row * fw..(row + 1) * fw].copy_from_slice(src);
+            }
+            fb::write_shadow_pixels(&packed);
+        }
+        Ok(())
+    })?;
+    Ok(cpu::now_nanos().saturating_sub(t0) / 1000)
 }
 
 /// Renders one `sm_75` procedural aurora frame directly in GDDR6 GOP VRAM.

@@ -4,10 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Embed Cranpose's full `desktop-demo` library crate over `PixelsRenderer` + HDA + TLS 1.3.
+desktop-demo = ["dep:desktop-app", "dep:cranpose-services", "dep:cranpose-audio", "dep:getrandom"]
+# Activate Cranpose's `wgpu::custom` external GPU backend dispatch traits without Vulkan.
+wgpu-custom = ["cranpose/wgpu-custom", "dep:wgpu"]
+
 [dependencies]
 cranos-boot-info = { path = "../cranos-boot-info" }
 cranos-llm = { path = "../cranos-llm" }
 cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", branch = "main", default-features = false, features = ["framebuffer", "embedded-default-font", "host-timers"] }
+cranpose-audio = { git = "https://github.com/samoylenkodmitry/Cranpose.git", branch = "main", default-features = false, optional = true }
+cranpose-services = { git = "https://github.com/samoylenkodmitry/Cranpose.git", branch = "main", default-features = false, optional = true }
+desktop-app = { git = "https://github.com/samoylenkodmitry/Cranpose.git", branch = "main", default-features = false, features = ["renderer-pixels"], optional = true }
+getrandom = { version = "0.4.4", optional = true }
+wgpu = { package = "cranpose-wgpu", version = "31.0.1", default-features = false, features = ["std", "custom"], optional = true }
 libm = "0.2"
 lzma-rust2 = { version = "0.26", default-features = false, features = ["xz"] }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }

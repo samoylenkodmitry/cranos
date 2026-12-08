@@ -114,6 +114,8 @@ static LIVE_DX: AtomicI32 = AtomicI32::new(0);
 static LIVE_DY: AtomicI32 = AtomicI32::new(0);
 static LIVE_ABS: AtomicU32 = AtomicU32::new(0);
 static LIVE_MOUSE_BTNS: AtomicU32 = AtomicU32::new(0);
+static LIVE_CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+static PENDING_EVENTS: AtomicU32 = AtomicU32::new(0);
 
 fn lock() {
     while LOCK
@@ -146,12 +148,26 @@ pub fn push(ev: InputEvent) {
                 LIVE_MOUSE_BTNS.fetch_and(!mask, Ordering::Relaxed);
             }
         }
+        InputEvent::KeyDown {
+            key: KeyCode::Escape,
+            ..
+        } => {
+            LIVE_CANCEL_REQUESTED.store(true, Ordering::Release);
+        }
+        InputEvent::KeyDown {
+            key: KeyCode::Char('c' | 'C'),
+            ctrl: true,
+            ..
+        } => {
+            LIVE_CANCEL_REQUESTED.store(true, Ordering::Release);
+        }
         _ => {}
     }
     lock();
     unsafe {
         (*(&raw mut QUEUE)).push(ev);
     }
+    PENDING_EVENTS.fetch_add(1, Ordering::Release);
     unlock();
 }
 
@@ -176,8 +192,28 @@ pub fn live_mouse_buttons() -> u32 {
 pub fn pop() -> Option<InputEvent> {
     lock();
     let ev = unsafe { (*(&raw mut QUEUE)).pop() };
+    if ev.is_some() {
+        let cur = PENDING_EVENTS.load(Ordering::Relaxed);
+        if cur > 0 {
+            PENDING_EVENTS.store(cur - 1, Ordering::Release);
+        }
+    } else {
+        PENDING_EVENTS.store(0, Ordering::Release);
+    }
     unlock();
     ev
+}
+
+pub fn has_pending() -> bool {
+    PENDING_EVENTS.load(Ordering::Acquire) > 0
+}
+
+pub fn take_live_cancel() -> bool {
+    LIVE_CANCEL_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+pub fn clear_live_cancel() {
+    LIVE_CANCEL_REQUESTED.store(false, Ordering::Release);
 }
 
 /// Converts a USB HID Usage ID (Keyboard/Keypad page 0x07) + modifier byte into a KeyCode.

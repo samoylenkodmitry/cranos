@@ -597,7 +597,10 @@ fn resolve_esp(raw: &str) -> Result<(&'static Fat32Volume, String), &'static str
     }
     let trimmed = raw.trim();
     let rel = trimmed
-        .strip_prefix("/esp")
+        .strip_prefix("/esp0/")
+        .or_else(|| (trimmed == "/esp0").then_some("/"))
+        .or_else(|| trimmed.strip_prefix("/esp/"))
+        .or_else(|| (trimmed == "/esp").then_some("/"))
         .or_else(|| trimmed.strip_prefix("esp0:"))
         .or_else(|| trimmed.strip_prefix("esp:"))
         .unwrap_or(trimmed);

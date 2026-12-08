@@ -7,14 +7,18 @@ mod ahci;
 mod block;
 mod cpu;
 mod cranscript;
+#[cfg(feature = "desktop-demo")]
+mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_md;
+mod elf_loader;
 mod ext4;
 mod fat32;
 mod fb;
 mod forensics;
 mod gdt;
+mod gpu_hal;
 mod hda;
 mod idt;
 mod input;
@@ -37,6 +41,7 @@ mod nvgpu_ui_kernels;
 mod nvme;
 mod openai;
 mod pal;
+mod persist;
 mod power;
 mod ps2;
 mod ring0;
@@ -47,7 +52,10 @@ mod smp;
 mod tls;
 mod tools;
 mod ui;
+mod vram_arbiter;
 mod web;
+#[cfg(feature = "wgpu-custom")]
+mod wgpu_custom;
 mod xapian;
 mod xhci;
 mod zim;
@@ -79,6 +87,7 @@ fn render_cranpose_frame(
     rgba_scratch: &mut Vec<u8>,
     show_cursor: bool,
 ) {
+    ui.run_pending_tasks();
     if ui.tick(cpu::now_nanos()) {
         ui.changed_areas(dirty);
         if !dirty.is_empty() {
@@ -158,7 +167,10 @@ fn repaint_full_cranpose(
     rgba_scratch: &mut Vec<u8>,
     show_cursor: bool,
 ) {
+    ui.run_pending_tasks();
     let _ = ui.tick(cpu::now_nanos());
+    let mut areas = Vec::new();
+    ui.changed_areas(&mut areas);
     let full = PixelRect {
         x: 0,
         y: 0,
@@ -352,6 +364,7 @@ fn load_discovered_model(
                 let mut s = shared.borrow_mut();
                 apply_session_summary(&mut s.sys, Some(&sess));
                 net::set_active_model_name(sess.model_name());
+                vram_arbiter::set_llm_loaded(true);
                 s.active_model_idx = Some(idx);
                 s.desktop.close(desktop::AppId::Models);
                 s.desktop.open_or_focus(desktop::AppId::Chat);
@@ -544,6 +557,9 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     sandbox::init(boot_info.pml4_phys_addr);
     let hda_ok = hda::init(boot_info.pml4_phys_addr);
     let esp_vols = fat32::init();
+    if esp_vols > 0 {
+        persist::auto_load_if_present();
+    }
     let ntfs_vols = ntfs::init();
     let ext4_vols = ext4::init();
     let net_ok = net::init(boot_info.pml4_phys_addr, boot_info);
@@ -732,6 +748,8 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     )
     .expect("create Cranpose Framebuffer");
     ui.set_active(true);
+    #[cfg(feature = "desktop-demo")]
+    let mut demo_ui: Option<CranposeFramebuffer> = None;
 
     let mut dirty: Vec<PixelRect> = Vec::new();
     let mut rgba_scratch: Vec<u8> = Vec::new();
@@ -1001,10 +1019,86 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         net::finish_http_response(conn_idx, "404 Not Found", "application/json", body.as_bytes());
                     }
                 }
+                net::PendingHttpAction::DemoMode {
+                    conn_idx,
+                    open,
+                    tab,
+                } => {
+                    #[cfg(feature = "desktop-demo")]
+                    {
+                        if open {
+                            match demo_host::create_demo_framebuffer(
+                                boot_info.fb.width,
+                                boot_info.fb.height,
+                                ui_scale,
+                                tab.as_deref(),
+                            ) {
+                                Ok(mut fb_demo) => {
+                                    repaint_full_cranpose(
+                                        &mut fb_demo,
+                                        &mut hw_fb,
+                                        &mut rgba_scratch,
+                                        cursor_moved,
+                                    );
+                                    demo_ui = Some(fb_demo);
+                                    let t_label = tab.as_deref().unwrap_or("default");
+                                    let body = format!(
+                                        "{{\"ok\":true,\"active\":true,\"tab\":\"{}\"}}\n",
+                                        t_label
+                                    );
+                                    net::finish_http_response(
+                                        conn_idx,
+                                        "200 OK",
+                                        "application/json",
+                                        body.as_bytes(),
+                                    );
+                                }
+                                Err(err) => {
+                                    let body = format!(
+                                        "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                        err.replace('"', "'")
+                                    );
+                                    net::finish_http_response(
+                                        conn_idx,
+                                        "500 Internal Server Error",
+                                        "application/json",
+                                        body.as_bytes(),
+                                    );
+                                }
+                            }
+                        } else {
+                            demo_ui = None;
+                            demo_host::stop_audio();
+                            repaint_full_cranpose(
+                                &mut ui,
+                                &mut hw_fb,
+                                &mut rgba_scratch,
+                                cursor_moved,
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                b"{\"ok\":true,\"active\":false}\n",
+                            );
+                        }
+                    }
+                    #[cfg(not(feature = "desktop-demo"))]
+                    {
+                        let _ = (open, tab);
+                        net::finish_http_response(
+                            conn_idx,
+                            "501 Not Implemented",
+                            "application/json",
+                            b"{\"ok\":false,\"error\":\"rebuild cranos-kernel with --features desktop-demo\"}\n",
+                        );
+                    }
+                }
                 net::PendingHttpAction::UnloadModel { conn_idx } => {
                     if session.is_some() {
                         session = None;
                         mem::release_model_arena();
+                        vram_arbiter::set_llm_loaded(false);
                         net::set_active_model_name("");
                         kprintln!("[llm] Remote HTTP unloaded active model and released Model Arena");
                     }
@@ -1502,6 +1596,72 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         let mut pointer_dirty = false;
         while let Some(ev) = input::pop() {
             watchdog_activity_ns = cpu::now_nanos();
+            #[cfg(feature = "desktop-demo")]
+            if let Some(ref mut d_ui) = demo_ui {
+                match ev {
+                    InputEvent::MouseMove { dx, dy } => {
+                        cursor_x =
+                            (cursor_x + dx as f32).clamp(0.0, (boot_info.fb.width - 1) as f32);
+                        cursor_y =
+                            (cursor_y + dy as f32).clamp(0.0, (boot_info.fb.height - 1) as f32);
+                        cursor_moved = true;
+                        d_ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
+                        input_triggered_render = true;
+                    }
+                    InputEvent::MouseAbs { x, y } => {
+                        cursor_x = ((x as f32) / 32767.0) * (boot_info.fb.width - 1) as f32;
+                        cursor_y = ((y as f32) / 32767.0) * (boot_info.fb.height - 1) as f32;
+                        cursor_moved = true;
+                        d_ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
+                        input_triggered_render = true;
+                    }
+                    InputEvent::MouseButton { button, pressed } => {
+                        let btn = match button {
+                            0 => PointerButton::Primary,
+                            1 => PointerButton::Secondary,
+                            _ => PointerButton::Middle,
+                        };
+                        cursor_moved = true;
+                        d_ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
+                        if pressed {
+                            d_ui.mouse_button_pressed(btn);
+                        } else {
+                            d_ui.mouse_button_released(btn);
+                        }
+                        input_triggered_render = true;
+                    }
+                    InputEvent::MouseWheel { delta } => {
+                        d_ui.mouse_scroll(0.0, (delta as f32) * 48.0);
+                        input_triggered_render = true;
+                    }
+                    InputEvent::KeyDown {
+                        key: KeyCode::F10,
+                        shift: true,
+                        ..
+                    } => {
+                        demo_ui = None;
+                        demo_host::stop_audio();
+                        repaint_full_cranpose(
+                            &mut ui,
+                            &mut hw_fb,
+                            &mut rgba_scratch,
+                            cursor_moved,
+                        );
+                    }
+                    InputEvent::KeyDown {
+                        key,
+                        shift,
+                        ctrl,
+                        alt,
+                    } => {
+                        if demo_host::dispatch_key(d_ui, key, shift, ctrl, alt) {
+                            input_triggered_render = true;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match ev {
                 InputEvent::MouseMove { dx, dy } => {
                     cursor_x = (cursor_x + dx as f32).clamp(0.0, (boot_info.fb.width - 1) as f32);
@@ -2020,6 +2180,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     if session.is_some() {
                         session = None;
                         mem::release_model_arena();
+                        vram_arbiter::set_llm_loaded(false);
                         net::set_active_model_name("");
                     }
                     let _ = nvgpu::unload_gsp();
@@ -2069,6 +2230,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     if session.is_some() {
                         session = None;
                         mem::release_model_arena();
+                        vram_arbiter::set_llm_loaded(false);
                         net::set_active_model_name("");
                         kprintln!("[llm] Unloaded active model and released Model Arena");
                     }
@@ -2413,21 +2575,28 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     } else {
                         format!("/ram/{}", clean)
                     };
-                    match cranscript::ram_write(&target, &src) {
+                    match cranscript::ram_hot_reload(&target, &src) {
                         Ok(n) => {
                             let mut s = shared.borrow_mut();
                             s.editor.dirty = false;
                             s.editor.ram_files = cranscript::ram_list();
-                            s.editor.status = format!("Saved {} ({} B)", target, n);
+                            s.editor.output_ok = true;
+                            s.editor.last_error.clear();
+                            s.editor.status = format!("Reloaded {} ({} B)", target, n);
                             s.desktop.show_toast(
-                                format!("Saved {} ({} B)", target, n),
+                                format!("Hot-reloaded {} ({} B)", target, n),
                                 cpu::now_nanos(),
                             );
                             s.notify();
                         }
                         Err(e) => {
                             let mut s = shared.borrow_mut();
-                            s.editor.status = format!("Save error: {}", e);
+                            s.editor.output = format!(
+                                "Atomic reload rejected (prior /ram file kept):\n{}",
+                                e
+                            );
+                            s.editor.last_error = e;
+                            s.editor.status = String::from("Reload rejected (prior kept)");
                             s.editor.output_ok = false;
                             s.notify();
                         }
@@ -2439,13 +2608,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         (s.editor.text(), s.editor.is_asm)
                     };
                     if is_asm {
-                        // Join lines ignoring ';' comment lines for the Ring-3 W^X assembler.
-                        let cleaned: Vec<&str> = src
-                            .lines()
-                            .map(|l| l.split(';').next().unwrap_or("").trim())
-                            .filter(|l| !l.is_empty())
-                            .collect();
-                        let joined = cleaned.join("; ");
+                        let joined = sandbox::clean_asm_source(&src);
                         match sandbox::exec_x86_ring3(&joined, 0, 0, 0, 0, 250) {
                             Ok(ok) => {
                                 let sc0 = ok
@@ -2659,17 +2822,27 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {
-            if let Some(ref api) = active_api
+            if active_api.is_none() && input::take_live_cancel() {
+                sess.stop();
+                let mut s = shared.borrow_mut();
+                s.phase = SessionPhase::Idle;
+                s.notify();
+                force_render = true;
+            } else if let Some(ref api) = active_api
                 && !net::is_api_conn_alive(api.conn_idx)
             {
                 sess.stop();
                 active_api = None;
             }
+        } else {
+            input::clear_live_cancel();
         }
         if let Some(sess) = session.as_mut()
             && sess.is_busy()
         {
+            vram_arbiter::set_llm_compute_busy(true);
             let mut step = sess.step();
+            vram_arbiter::set_llm_compute_busy(false);
             if let Some(ref mut api) = active_api {
                 for tc in sess.drain_emitted_tool_calls() {
                     if api.stream {
@@ -2888,10 +3061,17 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 s.thermal_pill = power::format_header_pill();
                 s.notify();
                 force_render = true;
-            } else if now.saturating_sub(last_stream_render_ns) >= 33_000_000 {
-                // Cap streaming UI redraws to ~30 Hz so Cranpose CPU drawing
-                // consumes < 2% of inference time on fast 50+ tok/s models.
+            } else if now.saturating_sub(last_stream_render_ns) >= 33_000_000
+                || input::has_pending()
+            {
+                // Cap streaming UI redraws to ~30 Hz (or immediate when live input arrives)
+                // while keeping clock, toasts, and focused app carets responsive during decode.
                 last_stream_render_ns = now;
+                let clk = desktop::format_clock_utc();
+                if s.desktop.clock_text != clk {
+                    s.desktop.clock_text = clk;
+                }
+                let _ = s.desktop.expire_toast(now);
                 s.thermal_pill = power::format_header_pill();
                 s.notify();
                 force_render = true;
@@ -2957,7 +3137,18 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
 
         // 5. Tick Cranpose and blit dirty rects to the PAT WC GOP framebuffer
         hda::poll();
-        if need_full_repaint {
+        #[cfg(feature = "desktop-demo")]
+        demo_host::poll_audio();
+        #[cfg(feature = "desktop-demo")]
+        let active_demo = demo_ui.is_some();
+        #[cfg(not(feature = "desktop-demo"))]
+        let active_demo = false;
+        if active_demo {
+            #[cfg(feature = "desktop-demo")]
+            if let Some(ref mut d_ui) = demo_ui {
+                render_cranpose_frame(d_ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
+            }
+        } else if need_full_repaint {
             if hold_static_canvas {
                 hold_live_canvas_until_input(&mut hw_fb);
             }

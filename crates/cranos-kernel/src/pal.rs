@@ -68,6 +68,39 @@ pub unsafe extern "C" fn sys_rand(recv_buf: *mut u32, words: usize) {
     }
 }
 
+/// Bare-metal `getrandom 0.4` custom backend activated via `--cfg getrandom_backend="custom"`.
+/// Uses x86_64 hardware `RDTSC` mixed with SplitMix64 (matching `sys_rand`, plus atomic counter
+/// so back-to-back calls within one cycle never repeat).
+#[cfg(feature = "desktop-demo")]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn __getrandom_v03_custom(
+    dest: *mut u8,
+    len: usize,
+) -> Result<(), getrandom::Error> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0xA076_1D64_78BD_642F);
+    if dest.is_null() || len == 0 {
+        return Ok(());
+    }
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let ctr = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let mut z = tsc ^ ctr;
+    let mut off = 0usize;
+    while off < len {
+        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut x = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        let bytes = x.to_le_bytes();
+        let take = (len - off).min(8);
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest.add(off), take);
+        }
+        off += take;
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sys_alloc_aligned(nbytes: usize, align: usize) -> *mut u8 {
     let align = align.max(8).next_power_of_two();

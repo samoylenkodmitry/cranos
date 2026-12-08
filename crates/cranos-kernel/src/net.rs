@@ -997,6 +997,11 @@ pub enum PendingHttpAction {
     UnloadModel {
         conn_idx: usize,
     },
+    DemoMode {
+        conn_idx: usize,
+        open: bool,
+        tab: Option<String>,
+    },
     WebSearch {
         conn_idx: usize,
         query: String,
@@ -2095,6 +2100,249 @@ impl NetStack {
         } else if method == "GET" && path_base == "/gpu/qmd_prof" {
             let body = crate::nvgpu_qwen4::qmd_prof_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/gpu/hal" {
+            let body = crate::gpu_hal::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/gpu/wgpu" {
+            #[cfg(feature = "wgpu-custom")]
+            let body = crate::wgpu_custom::status_json();
+            #[cfg(not(feature = "wgpu-custom"))]
+            let body = String::from("{\"enabled\":false}\n");
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/wgpu_probe" {
+            #[cfg(feature = "wgpu-custom")]
+            match crate::wgpu_custom::run_probe() {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "500 Internal Server Error",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
+            #[cfg(not(feature = "wgpu-custom"))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"rebuild cranos-kernel with --features wgpu-custom\"}\n",
+            );
+        } else if method == "POST" && path_base == "/gpu/probe_3d" {
+            match crate::nvgpu_exec::probe_turing_3d() {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                    self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/gpu/vram_arbiter" {
+            let body = crate::vram_arbiter::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/demo/open" {
+            let tab = query_param(path, "tab")
+                .or_else(|| crate::tools::extract_json_str(body_part.trim(), "tab"));
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::DemoMode {
+                conn_idx,
+                open: true,
+                tab,
+            });
+        } else if method == "POST" && path_base == "/demo/close" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::DemoMode {
+                conn_idx,
+                open: false,
+                tab: None,
+            });
+        } else if method == "POST" && path_base == "/gpu/vram_arbiter" {
+            if let Some(mib) = query_param(path, "ui_pool_mib").and_then(|v| v.parse::<u32>().ok())
+            {
+                let _ = crate::vram_arbiter::set_opt_in_ui_pool_mib(mib);
+            }
+            let body = crate::vram_arbiter::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/glass_blur" {
+            let q_u32 = |k: &str, def: u32| {
+                query_param(path, k)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(def)
+            };
+            let x = q_u32("x", 160);
+            let y = q_u32("y", 120);
+            let w = q_u32("w", 800);
+            let h = q_u32("h", 500);
+            let radius = q_u32("radius", 8);
+            let alpha = q_u32("alpha", 72).min(255) as u8;
+            let tint_rgb = query_param(path, "tint")
+                .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0x1E293B);
+            let sync = q_u32("sync", 0) != 0;
+            match crate::nvgpu_ui::apply_glass_blur_rect(x, y, w, h, radius, tint_rgb, alpha, sync)
+            {
+                Ok(us) => {
+                    let body = format!(
+                        "{{\"ok\":true,\"rect\":[{},{},{},{}],\"radius\":{},\"us\":{},\"llm_vram_mib\":0}}\n",
+                        x, y, w, h, radius, us
+                    );
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "503 Service Unavailable",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
+        } else if method == "POST" && path_base == "/ram/reload" {
+            let trimmed = body_part.trim();
+            let file_path = crate::tools::extract_json_str(trimmed, "path")
+                .or_else(|| query_param(path, "path"))
+                .unwrap_or_default();
+            let content = crate::tools::extract_json_str(trimmed, "content").unwrap_or_default();
+            match crate::cranscript::ram_hot_reload(&file_path, &content) {
+                Ok(bytes) => {
+                    let body = format!(
+                        "{{\"ok\":true,\"path\":\"{}\",\"bytes\":{}}}\n",
+                        json_escape(&file_path),
+                        bytes
+                    );
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!(
+                        "{{\"ok\":false,\"kept_prior\":true,\"error\":\"{}\"}}\n",
+                        json_escape(&err)
+                    );
+                    self.send_api_http_response(
+                        conn_idx,
+                        "422 Unprocessable Entity",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
+        } else if method == "GET" && path_base == "/ram/read" {
+            let file_path = query_param(path, "path").unwrap_or_default();
+            match crate::cranscript::ram_read(&file_path) {
+                Some(content) => {
+                    self.send_api_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "text/plain; charset=utf-8",
+                        &content,
+                    );
+                }
+                None => {
+                    self.send_api_http_response(
+                        conn_idx,
+                        "404 Not Found",
+                        "application/json",
+                        "{\"ok\":false,\"error\":\"not found\"}\n",
+                    );
+                }
+            }
+        } else if method == "POST" && path_base == "/ram/delete" {
+            let file_path = crate::tools::extract_json_str(body_part.trim(), "path")
+                .or_else(|| query_param(path, "path"))
+                .unwrap_or_default();
+            let deleted = crate::cranscript::ram_delete(&file_path);
+            let body = format!("{{\"ok\":true,\"deleted\":{}}}\n", deleted);
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/persist/status" {
+            let body = crate::persist::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/persist/save" {
+            match crate::persist::save_ram_state() {
+                Ok(sum) => {
+                    let body = format!(
+                        "{{\"ok\":true,\"files\":{},\"tools\":{},\"bytes\":{},\"note\":\"{}\"}}\n",
+                        sum.files,
+                        sum.tools,
+                        sum.bytes,
+                        json_escape(&sum.note)
+                    );
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "500 Internal Server Error",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
+        } else if method == "POST" && path_base == "/elf/exec" {
+            let trimmed = body_part.trim();
+            let hex = crate::tools::extract_json_str(trimmed, "hex").unwrap_or_default();
+            let a0 = query_param(path, "a0")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let a1 = query_param(path, "a1")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            match crate::elf_loader::decode_hex(&hex) {
+                Ok(elf) => match crate::elf_loader::exec_elf64(&elf, a0, a1, 0, 0, 250) {
+                    Ok(run) => {
+                        let body = format!(
+                            "{{\"ok\":true,\"rax\":{},\"entry_va\":\"{:#x}\",\"code_bytes\":{},\"elapsed_ns\":{}}}\n",
+                            run.rax, run.code_va, run.code_bytes, run.elapsed_ns
+                        );
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                    }
+                    Err(err) => {
+                        let body = format!(
+                            "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                            json_escape(&format!("{:?}", err))
+                        );
+                        self.send_api_http_response(
+                            conn_idx,
+                            "422 Unprocessable Entity",
+                            "application/json",
+                            &body,
+                        );
+                    }
+                },
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "400 Bad Request",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
+        } else if method == "POST" && path_base == "/persist/load" {
+            match crate::persist::load_ram_state() {
+                Ok(sum) => {
+                    let body = format!(
+                        "{{\"ok\":true,\"files\":{},\"tools\":{},\"bytes\":{}}}\n",
+                        sum.files, sum.tools, sum.bytes
+                    );
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "404 Not Found",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
         } else if method == "GET" && path_base == "/gpu/probe" {
             let body = crate::nvgpu::probe_report();
             self.send_api_http_response(conn_idx, "200 OK", "text/plain; charset=utf-8", &body);

@@ -50,6 +50,7 @@ const FERMI_VASPACE_A: u32 = 0x90F1;
 const TURING_CHANNEL_GPFIFO_A: u32 = 0xC46F;
 const TURING_DMA_COPY_A: u32 = 0xC5B5;
 const TURING_COMPUTE_A: u32 = 0xC5C0;
+const TURING_A: u32 = 0xC597;
 
 const CMD_DMA_UNSET_PAGE_DIRECTORY: u32 = 0x0080_1814;
 const CMD_FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
@@ -754,6 +755,8 @@ pub struct LoadedKernels {
     pub gqa_attn_f16_hd128: u64,
     pub argmax_f32: u64,
     pub ui_aurora_1080p: u64,
+    pub ui_glass_blur_h: u64,
+    pub ui_glass_blur_v_tint: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -771,6 +774,10 @@ pub struct ComputeState {
     user_dev: u32,
     user_subdev: u32,
     user_vas: u32,
+    priv_gr_ch: u32,
+    user_gr_ch: u32,
+    next_rm_handle: u32,
+    turing_3d_obj: Option<u32>,
     compute_ch: GpChannel,
     copy_ch: GpChannel,
     pub kernels: LoadedKernels,
@@ -1509,7 +1516,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     nvgpu::rpc_set_page_directory(USER_ROOT, u_dev, u_vas, mmu.root.vram_paddr, 4)?;
     cl.vas_bound = true;
 
-    let mut make_channel = |is_compute: bool, cid: u32, eng_type: u32, runlist: u32| -> Result<GpChannel, String> {
+    let mut make_channel = |is_compute: bool, cid: u32, eng_type: u32, runlist: u32| -> Result<(GpChannel, u32), String> {
         let ring_bytes = (GPFIFO_ENTRIES as u64) * 8;
         let (ring_va, ring_pa) = mmu.valloc_vram(ring_bytes + 0x1000, 0x1000, true, true)?;
         let userd_pa = ring_pa + ring_bytes;
@@ -1642,23 +1649,26 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
             r_userd_u64,
             u64::from_le_bytes(r_gp),
         );
-        Ok(GpChannel {
-            ring_vram_pa: ring_pa,
-            userd_vram_pa: eff_userd_pa,
-            ramfc_vram_pa: ramfc_pa,
-            pb_va,
-            pb_sys_pa,
-            sem_va,
-            sem_sys_pa,
-            sem_seq: 0,
-            put: 0,
-            chid: hw_chid,
-            token,
-        })
+        Ok((
+            GpChannel {
+                ring_vram_pa: ring_pa,
+                userd_vram_pa: eff_userd_pa,
+                ramfc_vram_pa: ramfc_pa,
+                pb_va,
+                pb_sys_pa,
+                sem_va,
+                sem_sys_pa,
+                sem_seq: 0,
+                put: 0,
+                chid: hw_chid,
+                token,
+            },
+            ch_obj,
+        ))
     };
 
-    let mut compute_ch = make_channel(true, 4, 1, gr_runlist)?;
-    let mut copy_ch = make_channel(false, 5, copy_eng, copy_runlist)?;
+    let (mut compute_ch, user_gr_ch) = make_channel(true, 4, 1, gr_runlist)?;
+    let (mut copy_ch, _) = make_channel(false, 5, copy_eng, copy_runlist)?;
 
     // Flush BUS/L2 & TLB after mapping all page tables.
     let _ = nvgpu::rpc_rm_control(USER_ROOT, u_sub, CMD_BUS_FLUSH_WITH_SYSMEMBAR, &[]);
@@ -1682,6 +1692,11 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         gqa_attn_f16_hd128: upload_kernel(&mut mmu, &nvgpu_kernels::K_GQA_ATTN_F16_HD128)?,
         argmax_f32: upload_kernel(&mut mmu, &nvgpu_kernels::K_ARGMAX_F32)?,
         ui_aurora_1080p: upload_kernel(&mut mmu, &crate::nvgpu_ui_kernels::K_UI_AURORA_1080P)?,
+        ui_glass_blur_h: upload_kernel(&mut mmu, &crate::nvgpu_ui_kernels::K_UI_GLASS_BLUR_H)?,
+        ui_glass_blur_v_tint: upload_kernel(
+            &mut mmu,
+            &crate::nvgpu_ui_kernels::K_UI_GLASS_BLUR_V_TINT,
+        )?,
     };
 
     let (scratch_qmd_va, scratch_qmd_pa) = mmu.valloc_sysmem(0x1000, 0x1000)?;
@@ -1762,6 +1777,10 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
             user_dev: u_dev,
             user_subdev: u_sub,
             user_vas: u_vas,
+            priv_gr_ch: p_ch,
+            user_gr_ch,
+            next_rm_handle: nh,
+            turing_3d_obj: None,
             compute_ch,
             copy_ch,
             kernels,
@@ -1782,6 +1801,72 @@ pub fn teardown() {
         let _ = nvgpu::rpc_free_client(USER_ROOT);
         let _ = nvgpu::rpc_free_client(PRIV_ROOT);
     }
+}
+
+/// Opt-in Phase 2 probe: allocates `TURING_A` (`0xC597`) 3D graphics engine on the
+/// existing golden-promoted GR channel via GSP-RM `570.144`, binds subchannel `0`,
+/// and verifies a hardware semaphore release without altering the default boot path.
+pub fn probe_turing_3d() -> Result<String, String> {
+    if !crate::vram_arbiter::can_submit_ui_gpu() {
+        return Err(String::from("GPU busy with LLM decode batch"));
+    }
+    with_compute(|st| {
+        let mut golden_primed = false;
+        let obj = if let Some(existing) = st.turing_3d_obj {
+            existing
+        } else {
+            let h_user = gen_h(&mut st.next_rm_handle);
+            match nvgpu::rpc_rm_alloc(USER_ROOT, st.user_gr_ch, h_user, TURING_A, &[]) {
+                Ok(()) => {
+                    st.turing_3d_obj = Some(h_user);
+                    h_user
+                }
+                Err(first_err) => {
+                    let h_priv = gen_h(&mut st.next_rm_handle);
+                    nvgpu::rpc_rm_alloc(PRIV_ROOT, st.priv_gr_ch, h_priv, TURING_A, &[])
+                        .map_err(|pe| {
+                            format!("user 0xC597 failed ({first_err}); golden 0xC597 failed ({pe})")
+                        })?;
+                    golden_primed = true;
+                    let h_retry = gen_h(&mut st.next_rm_handle);
+                    nvgpu::rpc_rm_alloc(USER_ROOT, st.user_gr_ch, h_retry, TURING_A, &[])
+                        .map_err(|ue| format!("golden 0xC597 ok, user retry failed ({ue})"))?;
+                    st.turing_3d_obj = Some(h_retry);
+                    h_retry
+                }
+            }
+        };
+        st.compute_ch.sem_seq = st.compute_ch.sem_seq.wrapping_add(1);
+        let seq = st.compute_ch.sem_seq;
+        let c_sem = st.compute_ch.sem_va;
+        let pb = [
+            nvm_hdr(0, 0x0000, 1), // NVC597_SET_OBJECT on subchannel 0
+            TURING_A,
+            nvm_hdr(0, NVC46F_SEM_ADDR_LO, 5),
+            c_sem as u32,
+            (c_sem >> 32) as u32,
+            seq,
+            0,
+            0x0110_0001, // RELEASE | WFI_EN | 64BIT
+            nvm_hdr(0, NVC46F_NON_STALL_INTERRUPT, 1),
+            0,
+        ];
+        st.compute_ch.submit(st.bar0, &pb);
+        st.compute_ch.wait_sem(st.bar0, seq, 1000, "turing_3d_init")?;
+        kprintln!(
+            "[nvgpu] TURING_A (0xC597) 3D engine ready on subch 0 (obj={:#x}, golden_primed={}, sem={})",
+            obj,
+            golden_primed,
+            seq
+        );
+        Ok(format!(
+            "{{\"ok\":true,\"class\":\"0xC597\",\"subchannel\":0,\"obj\":\"{:#x}\",\"golden_primed\":{},\"sem\":{},\"gp_get\":{}}}\n",
+            obj,
+            golden_primed,
+            seq,
+            st.compute_ch.gp_get(st.bar0)
+        ))
+    })
 }
 
 /// Runs bare-metal DMA Copy, `vec_add`, dependent QMD chain, and 256 MiB GDDR6 bandwidth benchmarks.

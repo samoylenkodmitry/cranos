@@ -106,11 +106,65 @@ pub fn ram_scripts() -> Vec<String> {
     }
 }
 
+pub fn ram_delete(path: &str) -> bool {
+    let norm = norm_ram_path(path);
+    unsafe {
+        let files = &mut *(&raw mut RAM_FILES);
+        let before = files.len();
+        files.retain(|(p, _)| p != &norm);
+        if files.len() != before {
+            RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+    }
+    false
+}
+
+/// Atomic compile-before-swap write for `/ram/` scripts (`.cs`) and Ring-3 assembly (`.asm`).
+/// On lex, parse, or assembly failure, any existing live `/ram/` file remains untouched in RAM.
+pub fn ram_hot_reload(path: &str, content: &str) -> Result<usize, String> {
+    let norm = norm_ram_path(path);
+    if norm == "/ram/" {
+        return Err(String::from("filename cannot be empty"));
+    }
+    if content.len() > MAX_RAM_FILE_BYTES {
+        return Err(String::from("file exceeds 64 KiB /ram limit"));
+    }
+    if norm.ends_with(".cs") {
+        let _ = check_script(content)?;
+    } else if norm.ends_with(".asm") {
+        let _ = crate::sandbox::validate_x86_ring3(content)?;
+    }
+    ram_write(&norm, content).map_err(String::from)
+}
+
+pub fn ram_snapshot() -> Vec<(String, String)> {
+    unsafe { (*(&raw const RAM_FILES)).clone() }
+}
+
+pub fn restore_state(files: &[(String, String)], tools: &[CustomTool]) -> (usize, usize) {
+    let mut restored_files = 0usize;
+    let mut restored_tools = 0usize;
+    for (path, body) in files {
+        if ram_write(path, body).is_ok() {
+            restored_files += 1;
+        }
+    }
+    for tool in tools {
+        if register_custom_tool(&tool.name, &tool.description, &tool.script).is_ok() {
+            restored_tools += 1;
+        }
+    }
+    (restored_files, restored_tools)
+}
+
 pub fn ram_files_rev() -> u64 {
     RAM_FILES_REV.load(Ordering::Acquire)
 }
 
-pub fn register_custom_tool(name: &str, description: &str, script: &str) -> Result<(), &'static str> {
+/// Registers or atomically hot-reloads a custom CranScript tool after verifying it parses cleanly.
+/// If lexing or parsing fails, any previously registered tool of the same name stays active.
+pub fn register_custom_tool(name: &str, description: &str, script: &str) -> Result<(), String> {
     let clean_name = name.trim();
     if clean_name.is_empty()
         || clean_name.len() > 32
@@ -118,11 +172,14 @@ pub fn register_custom_tool(name: &str, description: &str, script: &str) -> Resu
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        return Err("tool name must be 1..32 ASCII alphanumeric/underscore chars");
+        return Err(String::from(
+            "tool name must be 1..32 ASCII alphanumeric/underscore chars",
+        ));
     }
     if script.trim().is_empty() || script.len() > MAX_RAM_FILE_BYTES {
-        return Err("script must be non-empty and <= 64 KiB");
+        return Err(String::from("script must be non-empty and <= 64 KiB"));
     }
+    let _ = check_script(script)?;
     let clean_desc = if description.trim().is_empty() {
         "Custom CranScript tool"
     } else {
@@ -135,7 +192,7 @@ pub fn register_custom_tool(name: &str, description: &str, script: &str) -> Resu
             existing.script = String::from(script);
         } else {
             if list.len() >= MAX_CUSTOM_TOOLS {
-                return Err("max 16 custom tools registered");
+                return Err(String::from("max 16 custom tools registered"));
             }
             list.push(CustomTool {
                 name: String::from(clean_name),
@@ -1733,6 +1790,14 @@ pub struct ScriptRunError {
     pub message: String,
     pub drew_canvas: bool,
     pub interactive_canvas: bool,
+}
+
+/// Lexes and parses a CranScript program with zero side effects, returning statement count.
+pub fn check_script(code: &str) -> Result<usize, String> {
+    let toks = lex(code)?;
+    let mut parser = Parser { toks, pos: 0 };
+    let stmts = parser.parse_program()?;
+    Ok(stmts.len())
 }
 
 /// Runs a CranScript program with `arg`, `PI`, and `TAU` pre-bound in global scope.

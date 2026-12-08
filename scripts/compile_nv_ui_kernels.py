@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Offline PTX -> NVIDIA Turing (sm_75) SASS compiler & CUDA verifier for CranOS v0.19 UI shaders.
 
-Compiles zero-relocation, zero-local-spill sm_75 UI kernel for direct GDDR6 framebuffer rendering:
+Compiles zero-relocation, zero-local-spill sm_75 UI kernels for direct GDDR6 framebuffer rendering:
   - ui_aurora_1080p: live procedural animated northern-lights aurora shader straight in GOP VRAM.
+  - ui_glass_blur_h: separable horizontal tent-weighted backdrop blur into GOP reserve scratch.
+  - ui_glass_blur_v_tint: separable vertical blur + frosted glass tint + 1px specular border to GOP.
 
 Run on `samarch` with `/usr/lib/libnvidia-ptxjitcompiler.so` and `/usr/lib/libcuda.so`.
 Emits `crates/cranos-kernel/src/nvgpu_ui_kernels.rs`.
@@ -161,6 +163,256 @@ PTX_SOURCE = r"""
 DONE:
     ret;
 }
+
+// 2. ui_glass_blur_h(src, dst, rx, ry, rw, rh, fb_w, src_pitch, radius)
+// Separable horizontal tent-weighted backdrop blur (radius 1..=12) reading from GOP VRAM
+// and writing tightly packed [rh x rw] pixels into the free 8 MiB slice of GOP_VRAM_RESERVE.
+// Channel-order agnostic: operates identically on BGRX8 and RGBX8 byte lanes 0, 1, 2.
+// Launch: grid=div_ceil(rw * rh, 256), block=256.
+.visible .entry ui_glass_blur_h(
+    .param .u64 p_src,
+    .param .u64 p_dst,
+    .param .u32 p_rx,
+    .param .u32 p_ry,
+    .param .u32 p_rw,
+    .param .u32 p_rh,
+    .param .u32 p_fb_w,
+    .param .u32 p_src_pitch,
+    .param .u32 p_radius
+)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<24>;
+    .reg .s32 %s<8>;
+    .reg .b64 %rd<6>;
+
+    ld.param.u32 %r1, [p_rw];
+    ld.param.u32 %r2, [p_rh];
+    mov.u32 %r3, %ctaid.x;
+    shl.b32 %r3, %r3, 8;
+    mov.u32 %r4, %tid.x;
+    add.u32 %r3, %r3, %r4;          // linear rect pixel index
+    mul.lo.u32 %r5, %r1, %r2;
+    setp.ge.u32 %p1, %r3, %r5;
+    @%p1 bra DONE_H;
+
+    div.u32 %r6, %r3, %r1;          // ly
+    rem.u32 %r7, %r3, %r1;          // lx
+
+    ld.param.u64 %rd1, [p_src];
+    ld.param.u32 %r8, [p_rx];
+    ld.param.u32 %r9, [p_ry];
+    ld.param.u32 %r10, [p_fb_w];
+    ld.param.u32 %r11, [p_src_pitch];
+    ld.param.u32 %r12, [p_radius];
+    max.u32 %r12, %r12, 1;
+    min.u32 %r12, %r12, 12;
+
+    add.u32 %r13, %r9, %r6;         // gy = ry + ly
+    mul.lo.u32 %r13, %r13, %r11;    // gy * src_pitch
+    mul.wide.u32 %rd2, %r13, 4;
+    add.u64 %rd1, %rd1, %rd2;       // row base ptr
+
+    add.u32 %r14, %r8, %r7;         // gx = rx + lx
+    sub.u32 %r15, %r10, 1;          // max_x = fb_w - 1
+    add.u32 %r16, %r12, 1;          // w_peak = radius + 1
+
+    mov.u32 %r17, 0;                // acc0
+    mov.u32 %r18, 0;                // acc1
+    mov.u32 %r19, 0;                // acc2
+    neg.s32 %s1, %r12;              // k = -radius
+    mov.s32 %s2, %r12;              // +radius
+
+LOOP_H:
+    setp.gt.s32 %p2, %s1, %s2;
+    @%p2 bra END_H;
+
+    add.s32 %s3, %r14, %s1;         // sx = gx + k
+    max.s32 %s3, %s3, 0;
+    min.s32 %s3, %s3, %r15;
+    mul.wide.u32 %rd3, %s3, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.nc.u32 %r20, [%rd4];
+
+    abs.s32 %s4, %s1;
+    sub.u32 %r21, %r16, %s4;        // w = (radius + 1) - |k|
+
+    and.b32 %r22, %r20, 0xff;
+    mad.lo.u32 %r17, %r22, %r21, %r17;
+    bfe.u32 %r22, %r20, 8, 8;
+    mad.lo.u32 %r18, %r22, %r21, %r18;
+    bfe.u32 %r22, %r20, 16, 8;
+    mad.lo.u32 %r19, %r22, %r21, %r19;
+
+    add.s32 %s1, %s1, 1;
+    bra LOOP_H;
+
+END_H:
+    mul.lo.u32 %r21, %r16, %r16;    // w_sum = (radius + 1)^2
+    shr.u32 %r22, %r21, 1;          // rounding half
+    add.u32 %r17, %r17, %r22;
+    add.u32 %r18, %r18, %r22;
+    add.u32 %r19, %r19, %r22;
+    div.u32 %r17, %r17, %r21;
+    div.u32 %r18, %r18, %r21;
+    div.u32 %r19, %r19, %r21;
+
+    shl.b32 %r18, %r18, 8;
+    shl.b32 %r19, %r19, 16;
+    or.b32 %r17, %r17, %r18;
+    or.b32 %r17, %r17, %r19;
+
+    ld.param.u64 %rd5, [p_dst];
+    mul.wide.u32 %rd3, %r3, 4;
+    add.u64 %rd5, %rd5, %rd3;
+    st.global.u32 [%rd5], %r17;
+DONE_H:
+    ret;
+}
+
+// 3. ui_glass_blur_v_tint(src, dst, rx, ry, rw, rh, dst_pitch, radius, tint_packed, alpha_u8)
+// Vertical pass reading tightly packed [rh x rw] scratch, blending pre-swizzled glass tint
+// (`alpha_u8` in 0..=255), adding a 1px frosted specular border, and writing straight to GOP.
+// Launch: grid=div_ceil(rw * rh, 256), block=256.
+.visible .entry ui_glass_blur_v_tint(
+    .param .u64 p_src,
+    .param .u64 p_dst,
+    .param .u32 p_rx,
+    .param .u32 p_ry,
+    .param .u32 p_rw,
+    .param .u32 p_rh,
+    .param .u32 p_dst_pitch,
+    .param .u32 p_radius,
+    .param .u32 p_tint,
+    .param .u32 p_alpha
+)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p<5>;
+    .reg .b32 %r<28>;
+    .reg .s32 %s<8>;
+    .reg .b64 %rd<6>;
+
+    ld.param.u32 %r1, [p_rw];
+    ld.param.u32 %r2, [p_rh];
+    mov.u32 %r3, %ctaid.x;
+    shl.b32 %r3, %r3, 8;
+    mov.u32 %r4, %tid.x;
+    add.u32 %r3, %r3, %r4;
+    mul.lo.u32 %r5, %r1, %r2;
+    setp.ge.u32 %p1, %r3, %r5;
+    @%p1 bra DONE_V;
+
+    div.u32 %r6, %r3, %r1;          // ly
+    rem.u32 %r7, %r3, %r1;          // lx
+
+    ld.param.u64 %rd1, [p_src];
+    ld.param.u32 %r12, [p_radius];
+    max.u32 %r12, %r12, 1;
+    min.u32 %r12, %r12, 12;
+    sub.u32 %r15, %r2, 1;           // max_y = rh - 1
+    add.u32 %r16, %r12, 1;          // w_peak = radius + 1
+
+    mov.u32 %r17, 0;
+    mov.u32 %r18, 0;
+    mov.u32 %r19, 0;
+    neg.s32 %s1, %r12;
+    mov.s32 %s2, %r12;
+
+LOOP_V:
+    setp.gt.s32 %p2, %s1, %s2;
+    @%p2 bra END_V;
+
+    add.s32 %s3, %r6, %s1;          // sy = ly + k
+    max.s32 %s3, %s3, 0;
+    min.s32 %s3, %s3, %r15;
+    mad.lo.u32 %r20, %s3, %r1, %r7; // sy * rw + lx
+    mul.wide.u32 %rd3, %r20, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.nc.u32 %r20, [%rd4];
+
+    abs.s32 %s4, %s1;
+    sub.u32 %r21, %r16, %s4;
+
+    and.b32 %r22, %r20, 0xff;
+    mad.lo.u32 %r17, %r22, %r21, %r17;
+    bfe.u32 %r22, %r20, 8, 8;
+    mad.lo.u32 %r18, %r22, %r21, %r18;
+    bfe.u32 %r22, %r20, 16, 8;
+    mad.lo.u32 %r19, %r22, %r21, %r19;
+
+    add.s32 %s1, %s1, 1;
+    bra LOOP_V;
+
+END_V:
+    mul.lo.u32 %r21, %r16, %r16;
+    shr.u32 %r22, %r21, 1;
+    add.u32 %r17, %r17, %r22;
+    add.u32 %r18, %r18, %r22;
+    add.u32 %r19, %r19, %r22;
+    div.u32 %r17, %r17, %r21;
+    div.u32 %r18, %r18, %r21;
+    div.u32 %r19, %r19, %r21;
+
+    // Alpha blend with pre-swizzled glass tint: (blur*(255-a) + tint*a + 127) / 255
+    ld.param.u32 %r23, [p_tint];
+    ld.param.u32 %r24, [p_alpha];
+    min.u32 %r24, %r24, 255;
+    sub.u32 %r25, 255, %r24;
+
+    and.b32 %r26, %r23, 0xff;
+    mul.lo.u32 %r17, %r17, %r25;
+    mad.lo.u32 %r17, %r26, %r24, %r17;
+    add.u32 %r17, %r17, 127;
+    div.u32 %r17, %r17, 255;
+
+    bfe.u32 %r26, %r23, 8, 8;
+    mul.lo.u32 %r18, %r18, %r25;
+    mad.lo.u32 %r18, %r26, %r24, %r18;
+    add.u32 %r18, %r18, 127;
+    div.u32 %r18, %r18, 255;
+
+    bfe.u32 %r26, %r23, 16, 8;
+    mul.lo.u32 %r19, %r19, %r25;
+    mad.lo.u32 %r19, %r26, %r24, %r19;
+    add.u32 %r19, %r19, 127;
+    div.u32 %r19, %r19, 255;
+
+    // Subtle 1px liquid-glass rim specular highlight (+32 top edge, +16 side/bottom edge)
+    mov.u32 %r27, 0;
+    setp.eq.u32 %p2, %r6, 0;
+    sub.u32 %r26, %r1, 1;
+    setp.eq.u32 %p3, %r7, 0;
+    setp.eq.u32 %p4, %r7, %r26;
+    or.pred %p3, %p3, %p4;
+    setp.eq.u32 %p4, %r6, %r15;
+    or.pred %p3, %p3, %p4;
+    @%p3 mov.u32 %r27, 16;
+    @%p2 mov.u32 %r27, 32;
+
+    add.u32 %r17, %r17, %r27; min.u32 %r17, %r17, 255;
+    add.u32 %r18, %r18, %r27; min.u32 %r18, %r18, 255;
+    add.u32 %r19, %r19, %r27; min.u32 %r19, %r19, 255;
+
+    shl.b32 %r18, %r18, 8;
+    shl.b32 %r19, %r19, 16;
+    or.b32 %r17, %r17, %r18;
+    or.b32 %r17, %r17, %r19;
+
+    ld.param.u32 %r8, [p_rx];
+    ld.param.u32 %r9, [p_ry];
+    ld.param.u32 %r11, [p_dst_pitch];
+    add.u32 %r8, %r8, %r7;          // gx
+    add.u32 %r9, %r9, %r6;          // gy
+    mad.lo.u32 %r20, %r9, %r11, %r8;
+    ld.param.u64 %rd5, [p_dst];
+    mul.wide.u32 %rd3, %r20, 4;
+    add.u64 %rd5, %rd5, %rd3;
+    st.global.cs.u32 [%rd5], %r17;
+DONE_V:
+    ret;
+}
 """
 
 
@@ -209,6 +461,43 @@ def verify_and_bench(elf: bytes, names: list[str]) -> None:
     pxs = struct.unpack("<4I", bytes(px_buf))
     assert all((p >> 24) == 0 and p != 0 for p in pxs), [hex(p) for p in pxs]
     print(f"[OK] ui_aurora_1080p sample pixels: {[hex(p) for p in pxs]}")
+
+    # Verify & bench separable backdrop glass blur (800x500 panel, radius=8, BGRX8)
+    d_scr = alloc(800 * 500 * 4)
+    fh = gfn("ui_glass_blur_h")
+    fv = gfn("ui_glass_blur_v_tint")
+    rx, ry, rw, rh, rad = 160, 120, 800, 500, 8
+    gxr = (rw * rh + 255) // 256
+    tint = 0x00243044  # subtle cool slate glass tint in BGRX8
+    alpha = 72
+    for _ in range(5):
+        launch(fh, gxr, 256, d_dst, d_scr, ctypes.c_uint32(rx), ctypes.c_uint32(ry), ctypes.c_uint32(rw), ctypes.c_uint32(rh), ctypes.c_uint32(w), ctypes.c_uint32(w), ctypes.c_uint32(rad))
+        launch(fv, gxr, 256, d_scr, d_dst, ctypes.c_uint32(rx), ctypes.c_uint32(ry), ctypes.c_uint32(rw), ctypes.c_uint32(rh), ctypes.c_uint32(w), ctypes.c_uint32(rad), ctypes.c_uint32(tint), ctypes.c_uint32(alpha))
+    chk(cu.cuCtxSynchronize(), "bw")
+    t1 = time.perf_counter()
+    for _ in range(100):
+        launch(fh, gxr, 256, d_dst, d_scr, ctypes.c_uint32(rx), ctypes.c_uint32(ry), ctypes.c_uint32(rw), ctypes.c_uint32(rh), ctypes.c_uint32(w), ctypes.c_uint32(w), ctypes.c_uint32(rad))
+        launch(fv, gxr, 256, d_scr, d_dst, ctypes.c_uint32(rx), ctypes.c_uint32(ry), ctypes.c_uint32(rw), ctypes.c_uint32(rh), ctypes.c_uint32(w), ctypes.c_uint32(rad), ctypes.c_uint32(tint), ctypes.c_uint32(alpha))
+    chk(cu.cuCtxSynchronize(), "bb")
+    bus = (time.perf_counter() - t1) * 1e6 / 100.0
+    print(f"[BENCH] ui_glass_blur 800x500 r={rad} (H+V+tint+rim): {bus:.1f} us ({1e6/bus:.0f} FPS)")
+
+    # Exact constant-color sanity check: solid 0x00204060 blurred + alpha=128 tint 0x00604020 -> 0x00404040
+    solid_n = 16 * 16
+    solid_in = (ctypes.c_uint32 * solid_n)(*([0x00204060] * solid_n))
+    chk(cu.cuMemcpyHtoD_v2(d_dst, solid_in, solid_n * 4), "h2d_solid")
+    launch(fh, 1, 256, d_dst, d_scr, ctypes.c_uint32(0), ctypes.c_uint32(0), ctypes.c_uint32(16), ctypes.c_uint32(16), ctypes.c_uint32(16), ctypes.c_uint32(16), ctypes.c_uint32(4))
+    launch(fv, 1, 256, d_scr, d_dst, ctypes.c_uint32(0), ctypes.c_uint32(0), ctypes.c_uint32(16), ctypes.c_uint32(16), ctypes.c_uint32(16), ctypes.c_uint32(4), ctypes.c_uint32(0x00604020), ctypes.c_uint32(128))
+    chk(cu.cuCtxSynchronize(), "solid_sync")
+    solid_out = (ctypes.c_uint32 * solid_n)()
+    chk(cu.cuMemcpyDtoH_v2(solid_out, d_dst, solid_n * 4), "d2h_solid")
+    mid = solid_out[8 * 16 + 8]
+    top = solid_out[0 * 16 + 8]
+    assert mid == 0x00404040, f"expected interior 0x00404040, got {mid:#010x}"
+    assert top == 0x00606060, f"expected top specular 0x00606060, got {top:#010x}"
+    print(f"[OK] ui_glass_blur exact math check: interior={mid:#010x} top_rim={top:#010x}")
+
+    cu.cuMemFree_v2(d_scr)
     cu.cuMemFree_v2(d_dst)
 
 

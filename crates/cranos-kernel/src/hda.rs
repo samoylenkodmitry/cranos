@@ -1080,6 +1080,40 @@ fn parse_step_event(pitch_spec: &str, ms: u32, wave: WaveKind) -> StepEvent {
     ev
 }
 
+/// Streams interleaved 48 kHz stereo `f32` PCM samples (`[-1.0, 1.0]`) to Intel HDA DMA.
+/// Used by `cranpose-audio`'s bare-metal output backend (`demo_host`) without allocating.
+#[allow(dead_code)]
+pub fn play_pcm_f32_stereo(samples: &[f32]) -> bool {
+    if !is_ready() || samples.len() < 2 {
+        return false;
+    }
+    unsafe {
+        let Some(c) = (*(&raw const HDA_STATE)).as_ref() else {
+            return false;
+        };
+        let max_samples = (PCM_BUF_BYTES / 2) & !1usize;
+        let count = samples.len().min(max_samples) & !1usize;
+        if count == 0 {
+            return false;
+        }
+        c.stop_stream();
+        let dst = c.pcm_phys as *mut i16;
+        for (i, &s) in samples[..count].iter().enumerate() {
+            let clamped = s.clamp(-1.0, 1.0);
+            dst.add(i).write_volatile((clamped * 32767.0) as i16);
+        }
+        let bytes = count * 2;
+        let frames = (count / 2) as u64;
+        let actual_ms = (frames * 1000) / 48_000;
+        c.reset_and_start_stream(bytes);
+        ASYNC_STOP_NS.store(
+            cpu::now_nanos() + (actual_ms + 8) * 1_000_000,
+            Ordering::Release,
+        );
+        true
+    }
+}
+
 /// Fires a non-blocking hardware DMA sound effect (single tone).
 pub fn play_sfx_async(freq_hz: f64, ms: u32, wave: WaveKind) -> bool {
     if !is_ready() {

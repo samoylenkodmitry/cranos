@@ -1309,7 +1309,7 @@ button{background:#0284c7;border-color:#0284c7;cursor:pointer}.row{display:flex;
 .hit{padding:8px 10px;border-bottom:1px solid #1e293b;cursor:pointer}.hit:hover{background:#151d33}
 pre{white-space:pre-wrap;background:#0f172a;border:1px solid #1e293b;padding:14px;border-radius:8px;max-height:70vh;overflow:auto}
 .meta{color:#94a3b8;font-size:12px}</style></head><body>
-<h2>CranOS v0.20 Offline Kiwix Library</h2>
+<h2>CranOS v0.21 Offline Kiwix Library</h2>
 <div class="row"><select id="arch"></select><select id="mode"><option value="auto">Title + Xapian</option><option value="fulltext">Fulltext Xapian</option><option value="prefix">Prefix Binary Search</option></select>
 <input id="q" style="flex:1;min-width:220px" placeholder="Search offline Wikipedia, StackOverflow, ArchWiki..." onkeydown="if(event.key==='Enter')go()">
 <button onclick="go()">Search</button></div>

@@ -30,9 +30,42 @@ use crate::nvgpu_qwen4_v2_kernels as qk2;
 
 const MAX_BLOCK: usize = 8;
 const TOPK_CHUNKS: u32 = 64;
-const INJ_CAP: usize = 24;
-const DFT_BASE: usize = INJ_CAP;
-const DFT_CAP: usize = 136;
+
+struct InjCached {
+    built: bool,
+    last: usize,
+    tap_off: usize,
+    pos_offs: Vec<usize>,
+}
+
+impl InjCached {
+    fn new(n_layers: usize) -> Self {
+        Self {
+            built: false,
+            last: 0,
+            tap_off: 0,
+            pos_offs: Vec::with_capacity(n_layers),
+        }
+    }
+}
+
+struct DftCached {
+    built: bool,
+    last: usize,
+    pos_offs: Vec<usize>,
+    win_offs: Vec<usize>,
+}
+
+impl DftCached {
+    fn new(n_layers: usize) -> Self {
+        Self {
+            built: false,
+            last: 0,
+            pos_offs: Vec::with_capacity(n_layers),
+            win_offs: Vec::with_capacity(n_layers),
+        }
+    }
+}
 
 /// Cached companion drafter GGUF bytes in identity-mapped RAM (survives target model reloads).
 static mut CACHED_DRAFTER: Option<(&'static [u8], String)> = None;
@@ -176,14 +209,10 @@ pub(crate) struct NvGpuDFlash2 {
     graph_vram_va: u64,
     graph_sys_va: u64,
     graph_sys_pa: u64,
-    inj_cached_bt: usize,
-    inj_last: usize,
-    inj_tap_off: usize,
-    inj_pos_offs: Vec<usize>,
-    dft_cached_nd: usize,
-    dft_last: usize,
-    dft_pos_offs: Vec<usize>,
-    dft_win_offs: Vec<usize>,
+    inj_cap: usize,
+    dft_cap: usize,
+    inj_cache: Vec<InjCached>,
+    dft_cache: Vec<DftCached>,
     patch_copies: Vec<(u64, u64, usize)>,
     // Coherent sysmem handoff cluster (emb + gates + top-16 candidates).
     emb_sys_va: u64,
@@ -324,7 +353,13 @@ impl NvGpuDFlash2 {
 
             let mut w_slab = VramSlab::new(st, w_bytes)?;
             let (kv_slab_va, _) = st.alloc_vram_mapped(kv_total, 2 << 20)?;
-            let mut scr = VramSlab::new(st, 2 << 20)?;
+            let n_layers = c.n_layers;
+            let inj_cap = 4 + 2 * n_layers;
+            let dft_cap = 8 + 15 * n_layers;
+            let graph_cap = MAX_BLOCK * (inj_cap + dft_cap);
+            let graph_bytes = graph_cap * SLOT_STRIDE;
+            let scr_bytes = (2 << 20).max(((1 << 20) + graph_bytes as u64 + 0x1F_FFFF) & !0x1F_FFFF);
+            let mut scr = VramSlab::new(st, scr_bytes)?;
             st.flush_tlb();
             st.zero_vram_range(kv_slab_va, kv_total as usize)?;
 
@@ -414,8 +449,6 @@ impl NvGpuDFlash2 {
             let part_ids_va = scr.alloc((MAX_BLOCK * (TOPK_CHUNKS as usize) * 16 * 4) as u64, 256)?;
             let part_vals_va =
                 scr.alloc((MAX_BLOCK * (TOPK_CHUNKS as usize) * 16 * 4) as u64, 256)?;
-            let graph_cap = INJ_CAP + DFT_CAP;
-            let graph_bytes = graph_cap * SLOT_STRIDE;
             let graph_vram_va = scr.alloc(graph_bytes as u64, 256)?;
             let (graph_sys_va, graph_sys_pa) = st.alloc_sysmem_mapped(graph_bytes as u64, 4096)?;
 
@@ -488,14 +521,10 @@ impl NvGpuDFlash2 {
                 graph_vram_va,
                 graph_sys_va,
                 graph_sys_pa,
-                inj_cached_bt: 0,
-                inj_last: 0,
-                inj_tap_off: 0,
-                inj_pos_offs: Vec::with_capacity(8),
-                dft_cached_nd: 0,
-                dft_last: 0,
-                dft_pos_offs: Vec::with_capacity(8),
-                dft_win_offs: Vec::with_capacity(8),
+                inj_cap,
+                dft_cap,
+                inj_cache: (0..MAX_BLOCK).map(|_| InjCached::new(n_layers)).collect(),
+                dft_cache: (0..MAX_BLOCK).map(|_| DftCached::new(n_layers)).collect(),
                 patch_copies: Vec::with_capacity(16),
                 emb_sys_va,
                 emb_sys_pa,
@@ -637,20 +666,16 @@ impl NvGpuDFlash2 {
         let dim = self.embed_dim as u32;
         let enc = self.enc_dim as u32;
         let (sva, target) = st.next_compute_sem();
-        let iv = self.graph_vram_va;
-        let isv = self.graph_sys_va;
-        let isp = self.graph_sys_pa;
-        if self.inj_cached_bt != n_tok {
-            self.inj_pos_offs.clear();
-            let mut cb = ChainBuilder {
-                base_va: iv,
-                base_pa: isp,
-                count: 0,
-                cap: INJ_CAP,
-                chain_open: false,
-            };
+        let slot_idx = n_tok - 1;
+        let inj_off = (slot_idx * self.inj_cap * SLOT_STRIDE) as u64;
+        let iv = self.graph_vram_va + inj_off;
+        let isv = self.graph_sys_va + inj_off;
+        let isp = self.graph_sys_pa + inj_off;
+        if !self.inj_cache[slot_idx].built {
+            let mut pos_offs = Vec::with_capacity(self.layers.len());
+            let mut cb = ChainBuilder::new(iv, isp, self.inj_cap);
             self.push_quant(&mut cb, tap_va, bt == 1 && self.fc.is_q4, bt * (enc / 32));
-            self.inj_tap_off = cb.param_off(0, 0);
+            let tap_off = cb.param_off(0, 0);
             self.push_dense(&mut cb, self.fc, self.hid_a, dim, enc, bt);
             let kv_dsum = if bt == 1 && self.layers.first().is_some_and(|l| l.wqkv.is_q4) {
                 self.act_dsum
@@ -682,28 +707,32 @@ impl NvGpuDFlash2 {
                     128,
                     &rp,
                 );
-                self.inj_pos_offs.push(cb.param_off(sl, 72));
+                pos_offs.push(cb.param_off(sl, 72));
             }
             let last = cb.end_segment();
-            self.inj_last = last;
             patch_qmd_raw(isp + (last * SLOT_STRIDE) as u64, |q| {
                 q.set_release0(sva, target);
             });
             let gbytes = cb.count * SLOT_STRIDE;
             flush_dma_pub(isp, gbytes);
             st.dma_copy_sync(iv, isv, gbytes)?;
-            self.inj_cached_bt = n_tok;
+            let ent = &mut self.inj_cache[slot_idx];
+            ent.last = last;
+            ent.tap_off = tap_off;
+            ent.pos_offs = pos_offs;
+            ent.built = true;
         } else {
+            let ent = &self.inj_cache[slot_idx];
             let pc = &mut self.patch_copies;
             pc.clear();
-            unsafe { write_volatile((isp + self.inj_tap_off as u64) as *mut u64, tap_va) };
-            record_patch(pc, iv, isv, isp, self.inj_tap_off, 8);
+            unsafe { write_volatile((isp + ent.tap_off as u64) as *mut u64, tap_va) };
+            record_patch(pc, iv, isv, isp, ent.tap_off, 8);
             let pos_u = pos0 as u32;
-            for &off in &self.inj_pos_offs {
+            for &off in &ent.pos_offs {
                 unsafe { write_volatile((isp + off as u64) as *mut u32, pos_u) };
                 record_patch(pc, iv, isv, isp, off, 4);
             }
-            let soff = self.inj_last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
+            let soff = ent.last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
             unsafe { write_volatile((isp + soff as u64) as *mut u32, target) };
             record_patch(pc, iv, isv, isp, soff, 4);
             st.dma_copy_batch_sync(pc)?;
@@ -756,20 +785,16 @@ impl NvGpuDFlash2 {
         let win_start = (self.kv_next_pos.saturating_sub(win_len)) % self.win_cap;
 
         let (sva, sem_t) = st.next_compute_sem();
-        let dft_off = (DFT_BASE * SLOT_STRIDE) as u64;
+        let slot_idx = n_draft - 1;
+        let dft_base = MAX_BLOCK * self.inj_cap + slot_idx * self.dft_cap;
+        let dft_off = (dft_base * SLOT_STRIDE) as u64;
         let dv = self.graph_vram_va + dft_off;
         let dsv = self.graph_sys_va + dft_off;
         let dsp = self.graph_sys_pa + dft_off;
-        if self.dft_cached_nd != n_draft {
-            self.dft_pos_offs.clear();
-            self.dft_win_offs.clear();
-            let mut cb = ChainBuilder {
-                base_va: dv,
-                base_pa: dsp,
-                count: 0,
-                cap: DFT_CAP,
-                chain_open: false,
-            };
+        if !self.dft_cache[slot_idx].built {
+            let mut pos_offs = Vec::with_capacity(self.layers.len());
+            let mut win_offs = Vec::with_capacity(self.layers.len());
+            let mut cb = ChainBuilder::new(dv, dsp, self.dft_cap);
 
             for l in &self.layers {
                 // Attention block (bs_u = n_draft + 1 >= 2 uses IMMA without dsum)
@@ -803,21 +828,22 @@ impl NvGpuDFlash2 {
                     128,
                     &rp,
                 );
-                self.dft_pos_offs.push(cb.param_off(sl_rp, 72));
+                pos_offs.push(cb.param_off(sl_rp, 72));
 
-                let mut ap = [0u8; 72];
+                let mut ap = [0u8; 80];
                 wr64(&mut ap, 0, q_va);
                 wr64(&mut ap, 8, l.kc_ring);
                 wr64(&mut ap, 16, l.vc_ring);
                 wr64(&mut ap, 24, k_va);
                 wr64(&mut ap, 32, v_va);
-                wr64(&mut ap, 40, self.norm_va);
-                wr32(&mut ap, 48, win_start as u32);
-                wr32(&mut ap, 52, win_len as u32);
-                wr32(&mut ap, 56, self.win_cap as u32);
-                wr32(&mut ap, 60, bs_u);
-                wr32(&mut ap, 64, self.causal);
-                wrf32(&mut ap, 68, self.attn_scale);
+                wr64(&mut ap, 40, self.act_qs);
+                wr64(&mut ap, 48, self.act_ds);
+                wr32(&mut ap, 56, win_start as u32);
+                wr32(&mut ap, 60, win_len as u32);
+                wr32(&mut ap, 64, self.win_cap as u32);
+                wr32(&mut ap, 68, bs_u);
+                wr32(&mut ap, 72, self.causal);
+                wrf32(&mut ap, 76, self.attn_scale);
                 let sl_ap = cb.push(
                     &qk2::K_Q4_DFLASH2_ATTN_F16,
                     self.k.attn_f16,
@@ -825,9 +851,8 @@ impl NvGpuDFlash2 {
                     256,
                     &ap,
                 );
-                self.dft_win_offs.push(cb.param_off(sl_ap, 48));
+                win_offs.push(cb.param_off(sl_ap, 56));
 
-                self.push_quant(&mut cb, self.norm_va, false, bs_u * (dim_u / 32));
                 self.push_dense(&mut cb, l.wo, self.conv_va, dim_u, dim_u, bs_u);
                 self.push_conv(&mut cb, self.conv_va, l.attn_conv_base, self.hid_a, 0, bs_u, 1);
 
@@ -875,7 +900,6 @@ impl NvGpuDFlash2 {
             cb.push(&qk2::K_Q4_TOPK16_STAGE2, self.k.topk2, nd_u, 32, &t2);
 
             let last = cb.end_segment();
-            self.dft_last = last;
             patch_qmd_raw(dsp + (last * SLOT_STRIDE) as u64, |q| {
                 q.set_release0(sva, sem_t);
             });
@@ -885,19 +909,24 @@ impl NvGpuDFlash2 {
                 (self.hid_a, self.emb_sys_va, emb_bytes),
                 (dv, dsv, gbytes),
             ])?;
-            self.dft_cached_nd = n_draft;
+            let ent = &mut self.dft_cache[slot_idx];
+            ent.last = last;
+            ent.pos_offs = pos_offs;
+            ent.win_offs = win_offs;
+            ent.built = true;
         } else {
+            let ent = &self.dft_cache[slot_idx];
             let pc = &mut self.patch_copies;
             pc.clear();
             pc.push((self.hid_a, self.emb_sys_va, emb_bytes));
             let pos_u = pos0 as u32;
-            for &off in &self.dft_pos_offs {
+            for &off in &ent.pos_offs {
                 unsafe { write_volatile((dsp + off as u64) as *mut u32, pos_u) };
                 record_patch(pc, dv, dsv, dsp, off, 4);
             }
             let ws_u = win_start as u32;
             let wl_u = win_len as u32;
-            for &off in &self.dft_win_offs {
+            for &off in &ent.win_offs {
                 unsafe {
                     let p = (dsp + off as u64) as *mut u32;
                     write_volatile(p, ws_u);
@@ -905,7 +934,7 @@ impl NvGpuDFlash2 {
                 }
                 record_patch(pc, dv, dsv, dsp, off, 8);
             }
-            let soff = self.dft_last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
+            let soff = ent.last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
             unsafe { write_volatile((dsp + soff as u64) as *mut u32, sem_t) };
             record_patch(pc, dv, dsv, dsp, soff, 4);
             st.dma_copy_batch_sync(pc)?;

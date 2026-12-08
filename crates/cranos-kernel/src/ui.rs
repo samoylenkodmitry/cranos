@@ -1,4 +1,4 @@
-//! CranOS v0.20 Bare-Metal Desktop Environment Shell rendered natively via Cranpose.
+//! CranOS v0.21 Bare-Metal Desktop Environment Shell rendered natively via Cranpose.
 //!
 //! Renders a themed ambient dark wallpaper, 38 px top bar (App Launcher, virtual
 //! workspace switcher `1`/`2`, active app/model telemetry, Float/Tile toggle, thermal
@@ -1676,7 +1676,7 @@ pub fn CranosApp(handle: UiHandle) {
                             .vertical_arrangement(LinearArrangement::spaced_by(6.0)),
                         move || {
                             Text(
-                                "CranOS v0.20",
+                                "CranOS v0.21",
                                 Modifier::empty(),
                                 de_txt(Color::from_rgb_u8(148, 163, 184).with_alpha(0.28), 34.0),
                             );

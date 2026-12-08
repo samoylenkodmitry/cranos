@@ -1933,8 +1933,9 @@ DONE:
     ret;
 }
 
-// 6. q4_dflash2_attn_f16(q, k_cache, v_cache, k_cur, v_cur, out, win_start, win_len, win_cap, b_tok, causal, scale)
+// 6. q4_dflash2_attn_f16(q, k_cache, v_cache, k_cur, v_cur, out, out_ds, win_start, win_len, win_cap, b_tok, causal, scale)
 // 16 Q heads, 2 KV heads, head_dim=128. 8 warps/CTA (256 threads, split-K over sliding window + block!).
+// When out_ds != 0, quantizes output directly to Q8_0 (out=i8 qs, out_ds=f32 scales) via 8-lane sub-warp butterfly.
 // Launch: grid=(b_tok * 16), block=256.
 .visible .entry q4_dflash2_attn_f16(
     .param .u64 p_q,
@@ -1943,6 +1944,7 @@ DONE:
     .param .u64 p_kcur,
     .param .u64 p_vcur,
     .param .u64 p_out,
+    .param .u64 p_out_ds,
     .param .u32 p_wstart,
     .param .u32 p_wlen,
     .param .u32 p_wcap,
@@ -1953,11 +1955,12 @@ DONE:
     .shared .align 16 .f32 sm_m[8];
     .shared .align 16 .f32 sm_l[8];
     .shared .align 16 .f32 sm_o[1024]; // 8 warps * 128 floats = 4096B
-    .reg .pred %p<4>;
+    .reg .pred %p<5>;
     .reg .b16 %h<4>;
     .reg .b32 %r<20>, %smp;
+    .reg .s32 %s<4>;
     .reg .f32 %q<4>, %o<4>, %k<4>, %v<4>, %f<14>;
-    .reg .b64 %rd<10>;
+    .reg .b64 %rd<11>;
 
     mov.u32 %r1, %ctaid.x;         // t*16 + hq
     shr.u32 %r2, %r1, 4;           // t
@@ -2120,9 +2123,41 @@ OUT_ST:
     mul.f32 %o0, %o0, %f8; mul.f32 %o1, %o1, %f8;
     mul.f32 %o2, %o2, %f8; mul.f32 %o3, %o3, %f8;
     ld.param.u64 %rd9, [p_out];
+    ld.param.u64 %rd10, [p_out_ds];
     shl.b32 %r7, %r1, 7; add.u32 %r7, %r7, %r6;
+    setp.ne.u64 %p3, %rd10, 0;
+    @%p3 bra DF_QUANT;
     mul.wide.u32 %rd2, %r7, 4; add.u64 %rd9, %rd9, %rd2;
     st.global.v4.f32 [%rd9], {%o0, %o1, %o2, %o3};
+    bra EXIT;
+DF_QUANT:
+    abs.f32 %f9, %o0; abs.f32 %f10, %o1; max.f32 %f9, %f9, %f10;
+    abs.f32 %f10, %o2; max.f32 %f9, %f9, %f10;
+    abs.f32 %f10, %o3; max.f32 %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 4, 31, 0xffffffff; max.f32 %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 2, 31, 0xffffffff; max.f32 %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9, 1, 31, 0xffffffff; max.f32 %f9, %f9, %f10;
+    mov.f32 %f11, 0f42fe0000;
+    div.rn.f32 %f12, %f9, %f11;
+    setp.gt.f32 %p4, %f9, 0.0;
+    mov.f32 %f10, 0.0;
+    @%p4 div.rn.f32 %f10, %f11, %f9;
+    mul.f32 %o0, %o0, %f10; cvt.rni.s32.f32 %s0, %o0; max.s32 %s0, %s0, -127; min.s32 %s0, %s0, 127;
+    mul.f32 %o1, %o1, %f10; cvt.rni.s32.f32 %s1, %o1; max.s32 %s1, %s1, -127; min.s32 %s1, %s1, 127;
+    mul.f32 %o2, %o2, %f10; cvt.rni.s32.f32 %s2, %o2; max.s32 %s2, %s2, -127; min.s32 %s2, %s2, 127;
+    mul.f32 %o3, %o3, %f10; cvt.rni.s32.f32 %s3, %o3; max.s32 %s3, %s3, -127; min.s32 %s3, %s3, 127;
+    and.b32 %r14, %s0, 0xff;
+    and.b32 %r15, %s1, 0xff; shl.b32 %r15, %r15, 8;  or.b32 %r14, %r14, %r15;
+    and.b32 %r15, %s2, 0xff; shl.b32 %r15, %r15, 16; or.b32 %r14, %r14, %r15;
+    and.b32 %r15, %s3, 0xff; shl.b32 %r15, %r15, 24; or.b32 %r14, %r14, %r15;
+    cvt.u64.u32 %rd2, %r7; add.u64 %rd9, %rd9, %rd2;
+    st.global.u32 [%rd9], %r14;
+    and.b32 %r15, %r5, 7;
+    setp.eq.u32 %p4, %r15, 0;
+    @!%p4 bra EXIT;
+    shr.u32 %r14, %r7, 5;
+    mul.wide.u32 %rd2, %r14, 4; add.u64 %rd10, %rd10, %rd2;
+    st.global.f32 [%rd10], %f12;
 EXIT:
     ret;
 }
@@ -2346,10 +2381,11 @@ DONE:
     ret;
 }
 
-// 9. q4_gdn_step_b(conv, z, ba, dt_bias, ssm_a, ssm_norm, state, out, b_tok, commit_n, eps)
+// 9. q4_gdn_step_b(conv, z, ba, dt_bias, ssm_a, ssm_norm, state, out, out_ds, out_dsum, b_tok, commit_n, eps)
 // Fast 16-warp single-read batched Gated DeltaNet across b_tok steps (1..=8) keeping state rows in regs!
 // Hoists beta/decay once per CTA (32x fewer SFU ops!), scales by 1/sqrt(128) (bit-exact with v1!).
 // If out == 0: fast commit-only mode (updates state through commit_n and skips Q dot + RMSNorm!).
+// If out != 0 and out_ds != 0: quantizes directly to Q8_0 (out=i8 qs, out_ds=f32 scales, optional out_dsum).
 // Launch: grid=(32), block=512 (16 warps, 8 rows/warp -> 4x higher SM occupancy on Turing!).
 .visible .entry q4_gdn_step_b(
     .param .u64 p_conv,
@@ -2360,6 +2396,8 @@ DONE:
     .param .u64 p_norm,
     .param .u64 p_state,
     .param .u64 p_out,
+    .param .u64 p_out_ds,
+    .param .u64 p_out_dsum,
     .param .u32 p_btok,
     .param .u32 p_commit,
     .param .f32 p_eps
@@ -2368,8 +2406,9 @@ DONE:
     .shared .align 4 .f32 sm_ss[4];
     .shared .align 4 .f32 sm_beta[8];
     .shared .align 4 .f32 sm_decay[8];
-    .reg .pred %p<5>;
+    .reg .pred %p<6>;
     .reg .b32 %r<16>;
+    .reg .s32 %s<3>;
     .reg .f32 %q<4>, %k<4>, %m<4>, %f<14>;
     .reg .b64 %rd<15>;
     .reg .u32 %smp;
@@ -2537,8 +2576,49 @@ NW:
     mul.f32 %f0, %f0, %f3;
     mul.f32 %f0, %f0, %f13;
     mul.f32 %f0, %f0, %f5;
+    ld.param.u64 %rd9, [p_out_ds];
+    setp.ne.u64 %p5, %rd9, 0;
+    @%p5 bra GDN_QST;
     add.u64 %rd9, %rd14, %rd13;
     st.global.f32 [%rd9], %f0;
+    bra NN;
+GDN_QST:
+    abs.f32 %f1, %f0;
+    shfl.sync.bfly.b32 %f2, %f1, 16, 31, 0xffffffff; max.f32 %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f1,  8, 31, 0xffffffff; max.f32 %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f1,  4, 31, 0xffffffff; max.f32 %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f1,  2, 31, 0xffffffff; max.f32 %f1, %f1, %f2;
+    shfl.sync.bfly.b32 %f2, %f1,  1, 31, 0xffffffff; max.f32 %f1, %f1, %f2;
+    mov.f32 %f4, 0f42fe0000;
+    div.rn.f32 %f6, %f1, %f4;
+    setp.gt.f32 %p5, %f1, 0.0;
+    mov.f32 %f2, 0.0;
+    @%p5 div.rn.f32 %f2, %f4, %f1;
+    mul.f32 %f0, %f0, %f2;
+    cvt.rni.s32.f32 %s0, %f0;
+    max.s32 %s0, %s0, -127;
+    min.s32 %s0, %s0, 127;
+    cvt.u64.u32 %rd13, %r15; add.u64 %rd13, %rd14, %rd13;
+    st.global.s8 [%rd13], %s0;
+    mov.s32 %s1, %s0;
+    shfl.sync.bfly.b32 %s2, %s1, 16, 31, 0xffffffff; add.s32 %s1, %s1, %s2;
+    shfl.sync.bfly.b32 %s2, %s1,  8, 31, 0xffffffff; add.s32 %s1, %s1, %s2;
+    shfl.sync.bfly.b32 %s2, %s1,  4, 31, 0xffffffff; add.s32 %s1, %s1, %s2;
+    shfl.sync.bfly.b32 %s2, %s1,  2, 31, 0xffffffff; add.s32 %s1, %s1, %s2;
+    shfl.sync.bfly.b32 %s2, %s1,  1, 31, 0xffffffff; add.s32 %s1, %s1, %s2;
+    setp.eq.u32 %p5, %r4, 0;
+    @!%p5 bra NN;
+    shr.u32 %r14, %r15, 5;
+    mul.wide.u32 %rd13, %r14, 4;
+    add.u64 %rd9, %rd9, %rd13;
+    st.global.f32 [%rd9], %f6;
+    ld.param.u64 %rd9, [p_out_dsum];
+    setp.ne.u64 %p5, %rd9, 0;
+    @!%p5 bra NN;
+    cvt.rn.f32.s32 %f1, %s1;
+    mul.f32 %f1, %f1, %f6;
+    add.u64 %rd9, %rd9, %rd13;
+    st.global.f32 [%rd9], %f1;
 NN:
     bar.sync 0;
     add.u32 %r13, %r13, 1;
@@ -3052,12 +3132,25 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     dkc = alloc(len(kc_f)*2); h2d(dkc, struct.pack(f"<{len(kc_f)}H", *[f32_to_f16(x) for x in kc_f]))
     dvc = alloc(len(vc_f)*2); h2d(dvc, struct.pack(f"<{len(vc_f)}H", *[f32_to_f16(x) for x in vc_f]))
     dao = alloc(len(q)*4)
+    dao_qs = alloc(len(q)); dao_ds = alloc((len(q)//32)*4)
     launch(get_fn("q4_dflash2_attn_f16"), bt * 16, 256,
            ctypes.c_uint64(dqkv.value + 512*4), dkc, dvc, dqkv, ctypes.c_uint64(dqkv.value + 256*4), dao,
+           ctypes.c_uint64(0),
+           ctypes.c_uint32(wstart), ctypes.c_uint32(wlen), ctypes.c_uint32(wcap),
+           ctypes.c_uint32(bt), ctypes.c_uint32(1), ctypes.c_float(scale))
+    launch(get_fn("q4_dflash2_attn_f16"), bt * 16, 256,
+           ctypes.c_uint64(dqkv.value + 512*4), dkc, dvc, dqkv, ctypes.c_uint64(dqkv.value + 256*4), dao_qs,
+           dao_ds,
            ctypes.c_uint32(wstart), ctypes.c_uint32(wlen), ctypes.c_uint32(wcap),
            ctypes.c_uint32(bt), ctypes.c_uint32(1), ctypes.c_float(scale))
     chk(cu.cuCtxSynchronize(), "df2_attn")
     ga = struct.unpack(f"<{len(q)}f", d2h(dao, len(q) * 4))
+    ref_qs, ref_ds = alloc(len(q)), alloc((len(q)//32)*4)
+    launch(get_fn("q4_quant_q8_0_rows"), (len(q)//32 + 3)//4, 128,
+           dao, ref_qs, ref_ds, ctypes.c_uint64(0), ctypes.c_uint32(len(q)//32))
+    chk(cu.cuCtxSynchronize(), "df2_attn_qref")
+    assert d2h(dao_qs, len(q)) == d2h(ref_qs, len(q)), "df2_attn fused Q8_0 qs mismatch"
+    assert d2h(dao_ds, (len(q)//32)*4) == d2h(ref_ds, (len(q)//32)*4), "df2_attn fused Q8_0 ds mismatch"
     ea = 0.0
     for t in range(bt):
         for hq in (0, 7, 8, 15):
@@ -3074,7 +3167,7 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
                 ref = sum(ex[i] * vs[i][d] for i in range(len(vs))) / sm
                 ea = max(ea, abs(ga[(t*16+hq)*128+d] - ref))
     assert ea < 1e-4, ea
-    print(f"[OK] q4_dflash2_attn_f16 (ring+causal): err={ea:.2e}")
+    print(f"[OK] q4_dflash2_attn_f16 (ring+causal+bit-exact Q8_0 quant): err={ea:.2e}")
 
     # 7. q4_topk16_stage1 + stage2 (248,320 vocab x 7 rows!)
     vocab, nr_t, nchk = 248320, 7, 64
@@ -3114,14 +3207,25 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     dsn = alloc(128*4); h2d(dsn, struct.pack("<128f", *sn))
     dst = alloc(len(st0)*4); h2d(dst, struct.pack(f"<{len(st0)}f", *st0))
     dgo = alloc(bt * 4096 * 4)
+    dgo_qs = alloc(bt * 4096); dgo_ds = alloc(bt * 128 * 4); dgo_dsum = alloc(bt * 128 * 4)
     eps = 1e-6
     launch(get_fn("q4_gdn_step_b"), 32, 512,
-           dcv, dz, dba, ddt, dsa, dsn, dst, dgo,
+           dcv, dz, dba, ddt, dsa, dsn, dst, dgo, ctypes.c_uint64(0), ctypes.c_uint64(0),
            ctypes.c_uint32(bt), ctypes.c_uint32(0), ctypes.c_float(eps))
     chk(cu.cuCtxSynchronize(), "gdn_ro")
     assert d2h(dst, 128*128*4) == struct.pack(f"<{128*128}f", *st0[:128*128]), "commit=0 mutated state!"
     launch(get_fn("q4_gdn_step_b"), 32, 512,
-           dcv, dz, dba, ddt, dsa, dsn, dst, dgo,
+           dcv, dz, dba, ddt, dsa, dsn, dst, dgo_qs, dgo_ds, dgo_dsum,
+           ctypes.c_uint32(bt), ctypes.c_uint32(0), ctypes.c_float(eps))
+    gr_qs, gr_ds, gr_dsum = alloc(bt * 4096), alloc(bt * 128 * 4), alloc(bt * 128 * 4)
+    launch(get_fn("q4_quant_q8_0_rows"), (bt * 128 + 3)//4, 128,
+           dgo, gr_qs, gr_ds, gr_dsum, ctypes.c_uint32(bt * 128))
+    chk(cu.cuCtxSynchronize(), "gdn_qref")
+    assert d2h(dgo_qs, bt * 4096) == d2h(gr_qs, bt * 4096), "gdn fused Q8_0 qs mismatch"
+    assert d2h(dgo_ds, bt * 128 * 4) == d2h(gr_ds, bt * 128 * 4), "gdn fused Q8_0 ds mismatch"
+    assert d2h(dgo_dsum, bt * 128 * 4) == d2h(gr_dsum, bt * 128 * 4), "gdn fused Q8_0 dsum mismatch"
+    launch(get_fn("q4_gdn_step_b"), 32, 512,
+           dcv, dz, dba, ddt, dsa, dsn, dst, dgo, ctypes.c_uint64(0), ctypes.c_uint64(0),
            ctypes.c_uint32(bt), ctypes.c_uint32(3), ctypes.c_float(eps))
     chk(cu.cuCtxSynchronize(), "gdn_c3")
     gout = struct.unpack(f"<{bt*4096}f", d2h(dgo, bt*4096*4))
@@ -3129,7 +3233,7 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     # Verify commit-only (p_out == 0) matches state identically!
     h2d(dst, struct.pack(f"<{len(st0)}f", *st0))
     launch(get_fn("q4_gdn_step_b"), 32, 512,
-           dcv, dz, dba, ddt, dsa, dsn, dst, ctypes.c_uint64(0),
+           dcv, dz, dba, ddt, dsa, dsn, dst, ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
            ctypes.c_uint32(bt), ctypes.c_uint32(3), ctypes.c_float(eps))
     chk(cu.cuCtxSynchronize(), "gdn_co")
     gst_co = struct.unpack(f"<{128*128}f", d2h(dst, 128*128*4))
@@ -3158,7 +3262,7 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
             eg = max(eg, abs(gout[t*4096+r] - oo[r] * inv * sn[r] * sig))
     es = max(abs(a - b) for a, b in zip(gst_h0, S_c3))
     assert eg < 1e-5 and es < 1e-5, (eg, es)
-    print(f"[OK] q4_gdn_step_b (ro+commit=3): out={eg:.2e} state={es:.2e}")
+    print(f"[OK] q4_gdn_step_b (ro+commit=3+bit-exact Q8_0+dsum quant): out={eg:.2e} state={es:.2e}")
 
     # 9. Quick GB/s microbenchmarks at real Qwen4 sizes (lm_head / dense / Q4_K / Q2_K B=1 vs B=8)
     for tag, nr_b, nc_b in [("dense 6144x2048", 6144, 2048), ("lm_head 248320x2048", 248320, 2048)]:
@@ -3231,11 +3335,11 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     fgdn = get_fn("q4_gdn_step_b")
     for tag_g, bt_g, cm_g, out_p in [("B=1", 1, 1, d_go8), ("B=8 ro", 8, 0, d_go8), ("B=8 c8", 8, 8, d_go8), ("commit=5", 5, 5, ctypes.c_uint64(0))]:
         for _ in range(5):
-            launch(fgdn, 32, 512, d_cv8, d_z8, d_ba8, ddt, dsa, dsn, dst, out_p, ctypes.c_uint32(bt_g), ctypes.c_uint32(cm_g), ctypes.c_float(eps))
+            launch(fgdn, 32, 512, d_cv8, d_z8, d_ba8, ddt, dsa, dsn, dst, out_p, ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint32(bt_g), ctypes.c_uint32(cm_g), ctypes.c_float(eps))
         chk(cu.cuCtxSynchronize(), "wg")
         t0 = time.perf_counter()
         for _ in range(50):
-            launch(fgdn, 32, 512, d_cv8, d_z8, d_ba8, ddt, dsa, dsn, dst, out_p, ctypes.c_uint32(bt_g), ctypes.c_uint32(cm_g), ctypes.c_float(eps))
+            launch(fgdn, 32, 512, d_cv8, d_z8, d_ba8, ddt, dsa, dsn, dst, out_p, ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint32(bt_g), ctypes.c_uint32(cm_g), ctypes.c_float(eps))
         chk(cu.cuCtxSynchronize(), "bg")
         dt_g = (time.perf_counter() - t0) / 50
         print(f"[BENCH] q4_gdn_step_b {tag_g:8s}: {dt_g*1e6:5.1f}us | 30L={dt_g*30*1e3:4.2f}ms")
@@ -3243,11 +3347,11 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     fdf = get_fn("q4_dflash2_attn_f16")
     for wl in (128, 2048):
         for _ in range(3):
-            launch(fdf, 8 * 16, 256, ctypes.c_uint64(dqdf.value + 512*4), dkc2, dvc2, dqdf, ctypes.c_uint64(dqdf.value + 256*4), dodf, ctypes.c_uint32(0), ctypes.c_uint32(wl), ctypes.c_uint32(2048), ctypes.c_uint32(8), ctypes.c_uint32(1), ctypes.c_float(1.0 / math.sqrt(128.0)))
+            launch(fdf, 8 * 16, 256, ctypes.c_uint64(dqdf.value + 512*4), dkc2, dvc2, dqdf, ctypes.c_uint64(dqdf.value + 256*4), dodf, ctypes.c_uint64(0), ctypes.c_uint32(0), ctypes.c_uint32(wl), ctypes.c_uint32(2048), ctypes.c_uint32(8), ctypes.c_uint32(1), ctypes.c_float(1.0 / math.sqrt(128.0)))
         chk(cu.cuCtxSynchronize(), "wdf")
         t0 = time.perf_counter()
         for _ in range(50):
-            launch(fdf, 8 * 16, 256, ctypes.c_uint64(dqdf.value + 512*4), dkc2, dvc2, dqdf, ctypes.c_uint64(dqdf.value + 256*4), dodf, ctypes.c_uint32(0), ctypes.c_uint32(wl), ctypes.c_uint32(2048), ctypes.c_uint32(8), ctypes.c_uint32(1), ctypes.c_float(1.0 / math.sqrt(128.0)))
+            launch(fdf, 8 * 16, 256, ctypes.c_uint64(dqdf.value + 512*4), dkc2, dvc2, dqdf, ctypes.c_uint64(dqdf.value + 256*4), dodf, ctypes.c_uint64(0), ctypes.c_uint32(0), ctypes.c_uint32(wl), ctypes.c_uint32(2048), ctypes.c_uint32(8), ctypes.c_uint32(1), ctypes.c_float(1.0 / math.sqrt(128.0)))
         chk(cu.cuCtxSynchronize(), "bdf")
         dt_d = (time.perf_counter() - t0) / 50
         print(f"[BENCH] q4_dflash2_attn_f16 win={wl:4d} B=8: {dt_d*1e6:5.1f}us | 5L={dt_d*5*1e3:4.2f}ms")

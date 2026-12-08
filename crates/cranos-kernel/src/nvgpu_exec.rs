@@ -598,6 +598,14 @@ impl QmdV203 {
         self.set_bits(831, 800, payload as u64);
     }
 
+    pub fn set_release1_timestamp(&mut self, rec_va: u64, tag: u32) {
+        self.set_bits(139, 139, 1); // SEMAPHORE_RELEASE_ENABLE1
+        self.set_bits(863, 832, rec_va & 0xFFFF_FFFF); // RELEASE1_ADDRESS_LOWER
+        self.set_bits(871, 864, (rec_va >> 32) & 0xFF); // RELEASE1_ADDRESS_UPPER
+        self.set_bits(895, 895, 0); // FOUR_WORDS: [tag: u32, 0: u32, gpu_ts_ns: u64]
+        self.set_bits(927, 896, tag as u64); // RELEASE1_PAYLOAD
+    }
+
     pub fn clear_release0(&mut self) {
         self.set_bits(138, 138, 0);
         self.set_bits(369, 368, 3); // CWD_MEMBAR_TYPE = L1_MEMBAR for interior chained QMD
@@ -1274,8 +1282,8 @@ fn unset_page_dir(client: u32, dev: u32, vas: u32) {
 }
 
 fn upload_kernel(mmu: &mut GpuMmu, k: &NvKernelBlob) -> Result<u64, String> {
-    // Include 4 KiB trailing guard zeros so SM instruction prefetch never faults.
-    let alloc_sz = align_up(k.code.len() as u64, 0x1000) + 0x1000;
+    // Include 16 KiB trailing guard zeros so SM instruction prefetch never faults.
+    let alloc_sz = align_up(k.code.len() as u64, 0x1000) + 0x4000;
     let (va, pa) = mmu.valloc_vram(alloc_sz, 0x1000, true, false)?;
     pramin_write(mmu.bar0, pa, k.code);
     Ok(va)

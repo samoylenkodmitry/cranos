@@ -1007,9 +1007,10 @@ EXIT:
     ret;
 }
 
-// 10. q4_qsa_attn_f16_hd256_b(q, q_full, kc, vc, out, sel_idx, sel_stride, pos0, top_pools, kpool, b_tok)
+// 10. q4_qsa_attn_f16_hd256_b(q, q_full, kc, vc, out, out_ds, out_dsum, sel_idx, sel_stride, pos0, top_pools, kpool, b_tok)
 // 8-warp split-K batched QSA attention (n_heads=16, n_kv=2, hd=256, scale=0.0625) + sigmoid gate!
 // Decides dense vs sparse PER TOKEN so batches straddling seq_len=2048 stay 100% exact!
+// When out_ds != 0, quantizes output directly to Q8_0 (out=i8 qs, out_ds=f32 scales, optional out_dsum) via 8-lane sub-warp butterfly.
 // Launch: grid=(b_tok * 16), block=256.
 .visible .entry q4_qsa_attn_f16_hd256_b(
     .param .u64 p_q,
@@ -1017,6 +1018,8 @@ EXIT:
     .param .u64 p_kc,
     .param .u64 p_vc,
     .param .u64 p_out,
+    .param .u64 p_out_ds,
+    .param .u64 p_out_dsum,
     .param .u64 p_sel,
     .param .u32 p_sstr,
     .param .u32 p_pos0,
@@ -1030,6 +1033,7 @@ EXIT:
     .reg .pred %p<5>;
     .reg .b16 %h<8>;
     .reg .b32 %r<20>, %smp;
+    .reg .s32 %s<6>;
     .reg .f32 %q<8>, %a<8>, %f<18>;
     .reg .b64 %rd<12>;
 
@@ -1203,9 +1207,56 @@ GATE:
     mul.f32 %a7, %a7, %f17; mul.f32 %a7, %a7, %q7;
 
     ld.param.u64 %rd4, [p_out];
+    ld.param.u64 %rd10, [p_out_ds];
+    setp.ne.u64 %p3, %rd10, 0;
+    @%p3 bra QSA_QST;
     mul.wide.u32 %rd5, %r6, 4; add.u64 %rd4, %rd4, %rd5;
     st.global.v4.f32 [%rd4], {%a0, %a1, %a2, %a3};
     st.global.v4.f32 [%rd4+512], {%a4, %a5, %a6, %a7};
+    bra EXIT;
+QSA_QST:
+    ld.param.u64 %rd11, [p_out_dsum];
+    cvt.u64.u32 %rd5, %r6; add.u64 %rd4, %rd4, %rd5;
+    and.b32 %r9, %r3, 7;
+    setp.eq.u32 %p4, %r9, 0;
+    shr.u32 %r14, %r6, 5;
+    mul.wide.u32 %rd5, %r14, 4;
+    add.u64 %rd10, %rd10, %rd5;
+    setp.ne.u64 %p2, %rd11, 0;
+    @%p2 add.u64 %rd11, %rd11, %rd5;
+    and.pred %p2, %p2, %p4;
+    mov.f32 %f7, 0f42fe0000;
+    mov.u32 %r15, 0;
+QSA_QL:
+    abs.f32 %f3, %a0; abs.f32 %f4, %a1; max.f32 %f3, %f3, %f4;
+    abs.f32 %f4, %a2; max.f32 %f3, %f3, %f4; abs.f32 %f4, %a3; max.f32 %f3, %f3, %f4;
+    shfl.sync.bfly.b32 %f4, %f3, 4, 31, 0xffffffff; max.f32 %f3, %f3, %f4;
+    shfl.sync.bfly.b32 %f4, %f3, 2, 31, 0xffffffff; max.f32 %f3, %f3, %f4;
+    shfl.sync.bfly.b32 %f4, %f3, 1, 31, 0xffffffff; max.f32 %f3, %f3, %f4;
+    div.rn.f32 %f12, %f3, %f7;
+    setp.gt.f32 %p3, %f3, 0.0; mov.f32 %f4, 0.0; @%p3 div.rn.f32 %f4, %f7, %f3;
+    mul.f32 %a0, %a0, %f4; cvt.rni.s32.f32 %s0, %a0; max.s32 %s0, %s0, -127; min.s32 %s0, %s0, 127;
+    mul.f32 %a1, %a1, %f4; cvt.rni.s32.f32 %s1, %a1; max.s32 %s1, %s1, -127; min.s32 %s1, %s1, 127;
+    mul.f32 %a2, %a2, %f4; cvt.rni.s32.f32 %s2, %a2; max.s32 %s2, %s2, -127; min.s32 %s2, %s2, 127;
+    mul.f32 %a3, %a3, %f4; cvt.rni.s32.f32 %s3, %a3; max.s32 %s3, %s3, -127; min.s32 %s3, %s3, 127;
+    and.b32 %r9, %s0, 0xff;
+    and.b32 %r12, %s1, 0xff; shl.b32 %r12, %r12, 8;  or.b32 %r9, %r9, %r12;
+    and.b32 %r12, %s2, 0xff; shl.b32 %r12, %r12, 16; or.b32 %r9, %r9, %r12;
+    and.b32 %r12, %s3, 0xff; shl.b32 %r12, %r12, 24; or.b32 %r9, %r9, %r12;
+    st.global.u32 [%rd4], %r9;
+    add.s32 %s4, %s0, %s1; add.s32 %s5, %s2, %s3; add.s32 %s4, %s4, %s5;
+    shfl.sync.bfly.b32 %s5, %s4, 4, 31, 0xffffffff; add.s32 %s4, %s4, %s5;
+    shfl.sync.bfly.b32 %s5, %s4, 2, 31, 0xffffffff; add.s32 %s4, %s4, %s5;
+    shfl.sync.bfly.b32 %s5, %s4, 1, 31, 0xffffffff; add.s32 %s4, %s4, %s5;
+    @%p4 st.global.f32 [%rd10], %f12;
+    cvt.rn.f32.s32 %f3, %s4; mul.f32 %f3, %f3, %f12;
+    @%p2 st.global.f32 [%rd11], %f3;
+    setp.ne.u32 %p3, %r15, 0;
+    @%p3 bra EXIT;
+    mov.u32 %r15, 1;
+    mov.f32 %a0, %a4; mov.f32 %a1, %a5; mov.f32 %a2, %a6; mov.f32 %a3, %a7;
+    add.u64 %rd4, %rd4, 128; add.u64 %rd10, %rd10, 16; add.u64 %rd11, %rd11, 16;
+    bra QSA_QL;
 EXIT:
     ret;
 }
@@ -2416,7 +2467,12 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
            ctypes.c_uint32(max_pools), ctypes.c_uint32(pos0_q), ctypes.c_uint32(np_max), ctypes.c_uint32(8), ctypes.c_float(eps))
     launch(fn("q4_idx_top_pools_b"), 8, 256, dsc, ctypes.c_uint32(max_pools), dsel, ctypes.c_uint32(sstr),
            ctypes.c_uint32(pos0_q), ctypes.c_uint32(512), ctypes.c_uint32(4), ctypes.c_uint32(8))
-    launch(fn("q4_qsa_attn_f16_hd256_b"), 8 * 16, 256, dqo, dqf, dkc, dvc, dao, dsel,
+    dao_qs, dao_ds, dao_dsum = alloc(8 * 4096), alloc(8 * 128 * 4), alloc(8 * 128 * 4)
+    launch(fn("q4_qsa_attn_f16_hd256_b"), 8 * 16, 256, dqo, dqf, dkc, dvc, dao,
+           ctypes.c_uint64(0), ctypes.c_uint64(0), dsel,
+           ctypes.c_uint32(sstr), ctypes.c_uint32(pos0_q), ctypes.c_uint32(512), ctypes.c_uint32(4), ctypes.c_uint32(8))
+    launch(fn("q4_qsa_attn_f16_hd256_b"), 8 * 16, 256, dqo, dqf, dkc, dvc, dao_qs,
+           dao_ds, dao_dsum, dsel,
            ctypes.c_uint32(sstr), ctypes.c_uint32(pos0_q), ctypes.c_uint32(512), ctypes.c_uint32(4), ctypes.c_uint32(8))
     chk(cu.cuCtxSynchronize(), "qsa_all")
     # Spot check commit=5 on idx_pool_update_b
@@ -2432,6 +2488,19 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     # Verify t=0 (dense 2047) and t=7 (sparse 512*4 + 2 = 2050) attention output!
     gqo = struct.unpack(f"<{8*4096}f", d2h(dqo, 8*4096*4))
     gao = struct.unpack(f"<{8*4096}f", d2h(dao, 8*4096*4))
+    g_qs = struct.unpack(f"<{8*4096}b", d2h(dao_qs, 8*4096))
+    g_ds = struct.unpack(f"<{8*128}f", d2h(dao_ds, 8*128*4))
+    g_dsum = struct.unpack(f"<{8*128}f", d2h(dao_dsum, 8*128*4))
+    for blk in range(8 * 128):
+        seg = gao[blk*32:(blk+1)*32]
+        am = max(abs(v) for v in seg)
+        d_ref = am / 127.0
+        inv = (127.0 / am) if am > 0.0 else 0.0
+        assert abs(g_ds[blk] - d_ref) <= 1e-7 + 1e-6 * abs(d_ref), (blk, g_ds[blk], d_ref)
+        qs_ref = [max(-127, min(127, int(round(v * inv)))) for v in seg]
+        assert max(abs(a - b) for a, b in zip(g_qs[blk*32:(blk+1)*32], qs_ref)) <= 1, blk
+        dsum_ref = sum(g_qs[blk*32:(blk+1)*32]) * g_ds[blk]
+        assert abs(g_dsum[blk] - dsum_ref) <= 1e-6 + 1e-6 * abs(dsum_ref), (blk, g_dsum[blk], dsum_ref)
     gkc = struct.unpack(f"<{max_seq*512}H", d2h(dkc, max_seq*512*2))
     gvc = struct.unpack(f"<{max_seq*512}H", d2h(dvc, max_seq*512*2))
     gsc = struct.unpack(f"<{8*max_pools}f", d2h(dsc, 8*max_pools*4))
@@ -2553,12 +2622,12 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     fa = fn("q4_qsa_attn_f16_hd256_b")
     for b_ in (1, 8):
         for _ in range(3):
-            launch(fa, b_ * 16, 256, dqo, dqf, dkc, dvc, dao, ctypes.c_uint64(0),
+            launch(fa, b_ * 16, 256, dqo, dqf, dkc, dvc, dao, ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
                    ctypes.c_uint32(sstr), ctypes.c_uint32(2040), ctypes.c_uint32(512), ctypes.c_uint32(4), ctypes.c_uint32(b_))
         chk(cu.cuCtxSynchronize(), "wq")
         t0 = time.perf_counter()
         for _ in range(40):
-            launch(fa, b_ * 16, 256, dqo, dqf, dkc, dvc, dao, ctypes.c_uint64(0),
+            launch(fa, b_ * 16, 256, dqo, dqf, dkc, dvc, dao, ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
                    ctypes.c_uint32(sstr), ctypes.c_uint32(2040), ctypes.c_uint32(512), ctypes.c_uint32(4), ctypes.c_uint32(b_))
         chk(cu.cuCtxSynchronize(), "bq")
         dt = (time.perf_counter() - t0) / 40

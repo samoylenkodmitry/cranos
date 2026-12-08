@@ -28,6 +28,7 @@ mod mem;
 mod net;
 mod ntfs;
 mod nvgpu;
+mod nvgpu_3d;
 mod nvgpu_dflash2;
 mod nvgpu_exec;
 mod nvgpu_kernels;

@@ -2142,6 +2142,16 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
                 }
             }
+        } else if method == "POST" && path_base == "/gpu/3d_clear" {
+            match crate::nvgpu_3d::run_clear_and_tex_probe() {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                    self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/gpu/vram_arbiter" {
             let body = crate::vram_arbiter::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

@@ -891,6 +891,21 @@ impl CranosInstance {
                 transient_saves_memory: Some(false),
                 limit_bucket: None,
             }
+        } else if let Some(&(bus, dev, func, device_id)) = gpu_hal::pci_probe_virtio_gpu().first() {
+            wgpu::AdapterInfo {
+                name: format!("CranOS virtio-gpu (1af4:{device_id:04x})"),
+                vendor: 0x1AF4,
+                device: device_id as u32,
+                device_type: wgpu::DeviceType::VirtualGpu,
+                device_pci_bus_id: format!("0000:{bus:02x}:{dev:02x}.{func}"),
+                driver: String::from("cranos-virtio-gpu-shadow"),
+                driver_info: String::from("virtio-gpu-pci detected; shadow queue fallback"),
+                backend: wgpu::Backend::Noop,
+                subgroup_min_size: 1,
+                subgroup_max_size: 32,
+                transient_saves_memory: Some(false),
+                limit_bucket: None,
+            }
         } else {
             wgpu::AdapterInfo {
                 name: String::from("CranOS Software Shadow Fallback"),

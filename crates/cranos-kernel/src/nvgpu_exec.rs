@@ -1803,45 +1803,48 @@ pub fn teardown() {
     }
 }
 
-/// Opt-in Phase 2 probe: allocates `TURING_A` (`0xC597`) 3D graphics engine on the
-/// existing golden-promoted GR channel via GSP-RM `570.144`, binds subchannel `0`,
-/// and verifies a hardware semaphore release without altering the default boot path.
-pub fn probe_turing_3d() -> Result<String, String> {
-    if !crate::vram_arbiter::can_submit_ui_gpu() {
-        return Err(String::from("GPU busy with LLM decode batch"));
-    }
-    with_compute(|st| {
+impl ComputeState {
+    /// Ensures `TURING_A` (`0xC597`) is allocated on the user GR channel and bound on subchannel `0`.
+    pub fn ensure_turing_3d(&mut self) -> Result<(u32, bool), String> {
+        if let Some(existing) = self.turing_3d_obj {
+            return Ok((existing, false));
+        }
         let mut golden_primed = false;
-        let obj = if let Some(existing) = st.turing_3d_obj {
-            existing
-        } else {
-            let h_user = gen_h(&mut st.next_rm_handle);
-            match nvgpu::rpc_rm_alloc(USER_ROOT, st.user_gr_ch, h_user, TURING_A, &[]) {
-                Ok(()) => {
-                    st.turing_3d_obj = Some(h_user);
-                    h_user
-                }
-                Err(first_err) => {
-                    let h_priv = gen_h(&mut st.next_rm_handle);
-                    nvgpu::rpc_rm_alloc(PRIV_ROOT, st.priv_gr_ch, h_priv, TURING_A, &[])
-                        .map_err(|pe| {
-                            format!("user 0xC597 failed ({first_err}); golden 0xC597 failed ({pe})")
-                        })?;
-                    golden_primed = true;
-                    let h_retry = gen_h(&mut st.next_rm_handle);
-                    nvgpu::rpc_rm_alloc(USER_ROOT, st.user_gr_ch, h_retry, TURING_A, &[])
-                        .map_err(|ue| format!("golden 0xC597 ok, user retry failed ({ue})"))?;
-                    st.turing_3d_obj = Some(h_retry);
-                    h_retry
-                }
+        let h_user = gen_h(&mut self.next_rm_handle);
+        let obj = match nvgpu::rpc_rm_alloc(USER_ROOT, self.user_gr_ch, h_user, TURING_A, &[]) {
+            Ok(()) => h_user,
+            Err(first_err) => {
+                let h_priv = gen_h(&mut self.next_rm_handle);
+                nvgpu::rpc_rm_alloc(PRIV_ROOT, self.priv_gr_ch, h_priv, TURING_A, &[])
+                    .map_err(|pe| {
+                        format!("user 0xC597 failed ({first_err}); golden 0xC597 failed ({pe})")
+                    })?;
+                golden_primed = true;
+                let h_retry = gen_h(&mut self.next_rm_handle);
+                nvgpu::rpc_rm_alloc(USER_ROOT, self.user_gr_ch, h_retry, TURING_A, &[])
+                    .map_err(|ue| format!("golden 0xC597 ok, user retry failed ({ue})"))?;
+                h_retry
             }
         };
-        st.compute_ch.sem_seq = st.compute_ch.sem_seq.wrapping_add(1);
-        let seq = st.compute_ch.sem_seq;
-        let c_sem = st.compute_ch.sem_va;
-        let pb = [
-            nvm_hdr(0, 0x0000, 1), // NVC597_SET_OBJECT on subchannel 0
-            TURING_A,
+        let bind_pb = [nvm_hdr(0, 0x0000, 1), TURING_A];
+        self.submit_gr_sync(&bind_pb, 1000, "turing_3d_bind")?;
+        self.turing_3d_obj = Some(obj);
+        Ok((obj, golden_primed))
+    }
+
+    /// Submits raw pushbuffer words on the GR channel followed by a 64-bit WFI semaphore release.
+    pub fn submit_gr_sync(
+        &mut self,
+        methods: &[u32],
+        timeout_ms: u64,
+        label: &str,
+    ) -> Result<u32, String> {
+        self.compute_ch.sem_seq = self.compute_ch.sem_seq.wrapping_add(1);
+        let seq = self.compute_ch.sem_seq;
+        let c_sem = self.compute_ch.sem_va;
+        let mut pb = Vec::with_capacity(methods.len() + 8);
+        pb.extend_from_slice(methods);
+        pb.extend_from_slice(&[
             nvm_hdr(0, NVC46F_SEM_ADDR_LO, 5),
             c_sem as u32,
             (c_sem >> 32) as u32,
@@ -1850,9 +1853,23 @@ pub fn probe_turing_3d() -> Result<String, String> {
             0x0110_0001, // RELEASE | WFI_EN | 64BIT
             nvm_hdr(0, NVC46F_NON_STALL_INTERRUPT, 1),
             0,
-        ];
-        st.compute_ch.submit(st.bar0, &pb);
-        st.compute_ch.wait_sem(st.bar0, seq, 1000, "turing_3d_init")?;
+        ]);
+        self.compute_ch.submit(self.bar0, &pb);
+        self.compute_ch.wait_sem(self.bar0, seq, timeout_ms, label)?;
+        Ok(seq)
+    }
+}
+
+/// Opt-in Phase 2 probe: allocates `TURING_A` (`0xC597`) 3D graphics engine on the
+/// existing golden-promoted GR channel via GSP-RM `570.144`, binds subchannel `0`,
+/// and verifies a hardware semaphore release without altering the default boot path.
+pub fn probe_turing_3d() -> Result<String, String> {
+    if !crate::vram_arbiter::can_submit_ui_gpu() {
+        return Err(String::from("GPU busy with LLM decode batch"));
+    }
+    with_compute(|st| {
+        let (obj, golden_primed) = st.ensure_turing_3d()?;
+        let seq = st.submit_gr_sync(&[], 1000, "turing_3d_init")?;
         kprintln!(
             "[nvgpu] TURING_A (0xC597) 3D engine ready on subch 0 (obj={:#x}, golden_primed={}, sem={})",
             obj,

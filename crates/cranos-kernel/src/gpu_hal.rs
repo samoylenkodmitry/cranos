@@ -173,9 +173,7 @@ pub fn fill_qmd_v03_00_header(
     Ok(())
 }
 
-/// Scans PCIe buses for NVIDIA display/3D accelerators and reports GSP-RM `570.144` class tables.
-pub fn pci_probe_nvidia() -> Vec<GpuDeviceProbe> {
-    let mut found = Vec::new();
+fn scan_pci(mut visit: impl FnMut(u8, u8, u8, u16, u16)) {
     for bus in 0u8..=255 {
         for dev in 0u8..32 {
             let id0 = ring0::pci_read32(bus, dev, 0, 0x00);
@@ -186,32 +184,52 @@ pub fn pci_probe_nvidia() -> Vec<GpuDeviceProbe> {
             let max_fn = if (hdr & 0x80) != 0 { 8 } else { 1 };
             for func in 0u8..max_fn {
                 let id = ring0::pci_read32(bus, dev, func, 0x00);
-                let vendor_id = (id & 0xFFFF) as u16;
-                if vendor_id != NVIDIA_VENDOR_ID {
-                    continue;
-                }
-                let class_code = (ring0::pci_read32(bus, dev, func, 0x08) >> 24) & 0xFF;
-                if class_code != 0x03 {
-                    continue;
-                }
-                let device_id = ((id >> 16) & 0xFFFF) as u16;
-                let arch = GpuArch::from_pci_device(device_id);
-                found.push(GpuDeviceProbe {
+                visit(
                     bus,
                     dev,
                     func,
-                    vendor_id,
-                    device_id,
-                    arch,
-                    classes: arch.classes(),
-                    compute_driver_ready: arch == GpuArch::TuringSm75,
-                });
+                    (id & 0xFFFF) as u16,
+                    ((id >> 16) & 0xFFFF) as u16,
+                );
             }
         }
-        if bus == 255 {
-            break;
-        }
     }
+}
+
+/// Scans PCIe buses for QEMU/KVM `virtio-gpu-pci` (`0x1AF4:0x1050`) display devices.
+pub fn pci_probe_virtio_gpu() -> Vec<(u8, u8, u8, u16)> {
+    let mut out = Vec::new();
+    scan_pci(|bus, dev, func, vendor, device| {
+        if vendor == 0x1AF4 && device == 0x1050 {
+            out.push((bus, dev, func, device));
+        }
+    });
+    out
+}
+
+/// Scans PCIe buses for NVIDIA display/3D accelerators and reports GSP-RM `570.144` class tables.
+pub fn pci_probe_nvidia() -> Vec<GpuDeviceProbe> {
+    let mut found = Vec::new();
+    scan_pci(|bus, dev, func, vendor_id, device_id| {
+        if vendor_id != NVIDIA_VENDOR_ID {
+            return;
+        }
+        let class_code = (ring0::pci_read32(bus, dev, func, 0x08) >> 24) & 0xFF;
+        if class_code != 0x03 {
+            return;
+        }
+        let arch = GpuArch::from_pci_device(device_id);
+        found.push(GpuDeviceProbe {
+            bus,
+            dev,
+            func,
+            vendor_id,
+            device_id,
+            arch,
+            classes: arch.classes(),
+            compute_driver_ready: arch == GpuArch::TuringSm75,
+        });
+    });
     found
 }
 
@@ -326,13 +344,15 @@ pub fn status_json() -> String {
         ));
     }
     devs_json.push(']');
+    let vgpus = pci_probe_virtio_gpu();
     format!(
-        "{{\"gsp_rm\":\"570.144\",\"ready\":{},\"vram_used_mib\":{},\"vram_free_mib\":{},\"temp_c\":{},\"copy_idle\":{},\"supported_arches\":[\"sm_75\",\"sm_86\",\"sm_89\"],\"devices\":{}}}\n",
+        "{{\"gsp_rm\":\"570.144\",\"ready\":{},\"vram_used_mib\":{},\"vram_free_mib\":{},\"temp_c\":{},\"copy_idle\":{},\"supported_arches\":[\"sm_75\",\"sm_86\",\"sm_89\"],\"virtio_gpu_count\":{},\"devices\":{}}}\n",
         telem.ready,
         telem.vram_used_mib,
         telem.vram_free_mib,
         telem.temp_c,
         telem.copy_idle,
+        vgpus.len(),
         devs_json
     )
 }

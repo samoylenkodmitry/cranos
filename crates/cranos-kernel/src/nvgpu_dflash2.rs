@@ -21,7 +21,8 @@ use crate::nvgpu::flush_dma_pub;
 use crate::nvgpu_exec::ComputeState;
 use crate::nvgpu_qwen4::{
     ChainBuilder, DenseMat, QMD_REL0_PAYLOAD_OFF, SLOT_STRIDE, UploadStage, VramSlab,
-    dense_aligned, f32_aligned, patch_qmd_raw, record_patch, upload_dense_mat, upload_dense_pair,
+    dense_aligned, f32_aligned, patch_qmd_raw, push_mm_dense_qmd, record_patch, upload_dense_group,
+    upload_dense_mat, DenseMmKernels,
     upload_f32, wr32, wr64, wrf32,
 };
 use crate::nvgpu_qwen4_b_kernels as qkb;
@@ -99,14 +100,12 @@ fn as_q4(m: DFlash2Mat<'_>) -> Qwen4Mat<'_> {
 #[derive(Clone, Copy)]
 struct DfKernels {
     quant_q8: u64,
-    mm_q8_b: u64,
-    mm_q4_b: u64,
+    mm: DenseMmKernels,
     rmsnorm_q_b: u64,
     swiglu_ilv_q: u64,
     conv: u64,
     qk_rope_kv: u64,
     attn_f16: u64,
-    f32_add_b: u64,
     topk1: u64,
     topk2: u64,
 }
@@ -116,9 +115,8 @@ struct DfLayerGpu {
     attn_norm: u64,
     attn_conv_base: u64,
     attn_conv_proj: DenseMat,
-    wq: DenseMat,
-    wk: DenseMat,
-    wv: DenseMat,
+    /// Fused `[wk(256); wv(256); wq(2048)]` (`2560` rows); first `512` rows serve `inject` directly.
+    wqkv: DenseMat,
     wo: DenseMat,
     q_norm: u64,
     k_norm: u64,
@@ -168,9 +166,7 @@ pub(crate) struct NvGpuDFlash2 {
     norm_va: u64,
     conv_va: u64,
     dyn_va: u64,
-    q_va: u64,
-    k_va: u64,
-    v_va: u64,
+    qkv_va: u64,
     ffn_gu_va: u64,
     act_qs: u64,
     act_ds: u64,
@@ -219,11 +215,9 @@ impl NvGpuDFlash2 {
         df_q4: bool,
         stg: &mut UploadStage,
         quant_q8: u64,
-        mm_q8_b: u64,
-        mm_q4_b: u64,
+        mm: DenseMmKernels,
         rmsnorm_q_b: u64,
         swiglu_ilv_q: u64,
-        f32_add_b: u64,
     ) -> Option<Self> {
         let (bytes, filename) = load_or_reuse_drafter_bytes()?;
         let gguf = match GgufFile::parse(bytes) {
@@ -242,6 +236,7 @@ impl NvGpuDFlash2 {
         };
         let c = &dm.config;
         if c.embed_dim != target.config.embed_dim
+            || c.embed_dim != 2048
             || c.n_heads != 16
             || c.n_kv_heads != 2
             || c.head_dim != 128
@@ -317,14 +312,12 @@ impl NvGpuDFlash2 {
             let c = &dm.config;
             let k = DfKernels {
                 quant_q8,
-                mm_q8_b,
-                mm_q4_b,
+                mm,
                 rmsnorm_q_b,
                 swiglu_ilv_q,
                 conv: st.upload_kernel_blob(&qk2::K_Q4_DFLASH2_CONV)?,
                 qk_rope_kv: st.upload_kernel_blob(&qkb::K_Q4_DFLASH2_QK_NORM_ROPE_KV)?,
                 attn_f16: st.upload_kernel_blob(&qk2::K_Q4_DFLASH2_ATTN_F16)?,
-                f32_add_b,
                 topk1: st.upload_kernel_blob(&qk2::K_Q4_TOPK16_STAGE1)?,
                 topk2: st.upload_kernel_blob(&qk2::K_Q4_TOPK16_STAGE2)?,
             };
@@ -376,9 +369,13 @@ impl NvGpuDFlash2 {
                         false,
                         stg,
                     )?,
-                    wq: upload_dense_mat(st, &mut w_slab, as_q4(l.wq), df_q4, stg)?,
-                    wk: upload_dense_mat(st, &mut w_slab, as_q4(l.wk), df_q4, stg)?,
-                    wv: upload_dense_mat(st, &mut w_slab, as_q4(l.wv), df_q4, stg)?,
+                    wqkv: upload_dense_group(
+                        st,
+                        &mut w_slab,
+                        &[as_q4(l.wk), as_q4(l.wv), as_q4(l.wq)],
+                        df_q4,
+                        stg,
+                    )?,
                     wo: upload_dense_mat(st, &mut w_slab, as_q4(l.wo), df_q4, stg)?,
                     q_norm: upload_f32(st, &mut w_slab, l.q_norm)?,
                     k_norm: upload_f32(st, &mut w_slab, l.k_norm)?,
@@ -391,11 +388,10 @@ impl NvGpuDFlash2 {
                         false,
                         stg,
                     )?,
-                    ffn_gu: upload_dense_pair(
+                    ffn_gu: upload_dense_group(
                         st,
                         &mut w_slab,
-                        as_q4(l.ffn_gate),
-                        as_q4(l.ffn_up),
+                        &[as_q4(l.ffn_gate), as_q4(l.ffn_up)],
                         df_q4,
                         stg,
                     )?,
@@ -409,9 +405,7 @@ impl NvGpuDFlash2 {
             let norm_va = scr.alloc((MAX_BLOCK * dim * 4) as u64, 256)?;
             let conv_va = scr.alloc((MAX_BLOCK * dim * 4) as u64, 256)?;
             let dyn_va = scr.alloc((MAX_BLOCK * 512 * 4) as u64, 256)?;
-            let q_va = scr.alloc((MAX_BLOCK * dim * 4) as u64, 256)?;
-            let k_va = scr.alloc((MAX_BLOCK * 256 * 4) as u64, 256)?;
-            let v_va = scr.alloc((MAX_BLOCK * 256 * 4) as u64, 256)?;
+            let qkv_va = scr.alloc((MAX_BLOCK * 2560 * 4) as u64, 256)?;
             let ffn_gu_va = scr.alloc((MAX_BLOCK * 2 * ff * 4) as u64, 256)?;
             let max_cols = enc_dim.max(ff).max(dim);
             let act_qs = scr.alloc((MAX_BLOCK * max_cols) as u64, 256)?;
@@ -484,9 +478,7 @@ impl NvGpuDFlash2 {
                 norm_va,
                 conv_va,
                 dyn_va,
-                q_va,
-                k_va,
-                v_va,
+                qkv_va,
                 ffn_gu_va,
                 act_qs,
                 act_ds,
@@ -561,32 +553,18 @@ impl NvGpuDFlash2 {
 
     #[inline]
     fn push_dense(&self, cb: &mut ChainBuilder, mat: DenseMat, out: u64, rows: u32, cols: u32, bt: u32) {
-        if mat.is_q4 {
-            let mut p = [0u8; 60];
-            wr64(&mut p, 0, mat.qs);
-            wr64(&mut p, 8, mat.ds);
-            wr64(&mut p, 16, self.act_qs);
-            wr64(&mut p, 24, self.act_ds);
-            wr64(&mut p, 32, self.act_dsum);
-            wr64(&mut p, 40, out);
-            wr32(&mut p, 48, rows);
-            wr32(&mut p, 52, cols);
-            wr32(&mut p, 56, bt);
-            let gx = if bt == 1 { rows.div_ceil(8) } else { rows.div_ceil(32) };
-            cb.push(&qk2::K_MATMUL_Q4_0_DP4A_B, self.k.mm_q4_b, gx, 128, &p);
-        } else {
-            let mut p = [0u8; 52];
-            wr64(&mut p, 0, mat.qs);
-            wr64(&mut p, 8, mat.ds);
-            wr64(&mut p, 16, self.act_qs);
-            wr64(&mut p, 24, self.act_ds);
-            wr64(&mut p, 32, out);
-            wr32(&mut p, 40, rows);
-            wr32(&mut p, 44, cols);
-            wr32(&mut p, 48, bt);
-            let gx = if bt == 1 { rows.div_ceil(8) } else { rows.div_ceil(16) };
-            cb.push(&qk2::K_MATMUL_Q8_0_DP4A_B, self.k.mm_q8_b, gx, 128, &p);
-        }
+        push_mm_dense_qmd(
+            cb,
+            self.k.mm,
+            mat,
+            self.act_qs,
+            self.act_ds,
+            self.act_dsum,
+            out,
+            rows,
+            cols,
+            bt,
+        );
     }
 
     #[inline]
@@ -625,16 +603,17 @@ impl NvGpuDFlash2 {
     }
 
     #[inline]
-    fn push_conv(&self, cb: &mut ChainBuilder, hid: u64, base: u64, out: u64, bs: u32, side: u32) {
+    fn push_conv(&self, cb: &mut ChainBuilder, hid: u64, base: u64, out: u64, out_ds: u64, bs: u32, side: u32) {
         let dim = self.embed_dim as u32;
-        let mut p = [0u8; 44];
+        let mut p = [0u8; 52];
         wr64(&mut p, 0, hid);
         wr64(&mut p, 8, self.dyn_va);
         wr64(&mut p, 16, base);
         wr64(&mut p, 24, out);
-        wr32(&mut p, 32, dim);
-        wr32(&mut p, 36, bs);
-        wr32(&mut p, 40, side);
+        wr64(&mut p, 32, out_ds);
+        wr32(&mut p, 40, dim);
+        wr32(&mut p, 44, bs);
+        wr32(&mut p, 48, side);
         cb.push(&qk2::K_Q4_DFLASH2_CONV, self.k.conv, (dim * bs).div_ceil(128), 128, &p);
     }
 
@@ -673,19 +652,18 @@ impl NvGpuDFlash2 {
             self.push_quant(&mut cb, tap_va, bt == 1 && self.fc.is_q4, bt * (enc / 32));
             self.inj_tap_off = cb.param_off(0, 0);
             self.push_dense(&mut cb, self.fc, self.hid_a, dim, enc, bt);
-            let kv_dsum = if bt == 1 && self.layers.first().is_some_and(|l| l.wk.is_q4 || l.wv.is_q4) {
+            let kv_dsum = if bt == 1 && self.layers.first().is_some_and(|l| l.wqkv.is_q4) {
                 self.act_dsum
             } else {
                 0
             };
             self.push_rmsnorm_q(&mut cb, self.hid_a, self.enc_output_norm, 0, kv_dsum, dim, bt);
             for l in &self.layers {
-                self.push_dense(&mut cb, l.wk, self.k_va, 256, dim, bt);
-                self.push_dense(&mut cb, l.wv, self.v_va, 256, dim, bt);
+                self.push_dense(&mut cb, l.wqkv, self.qkv_va, 512, dim, bt);
                 let mut rp = [0u8; 92];
                 wr64(&mut rp, 0, 0);
-                wr64(&mut rp, 8, self.k_va);
-                wr64(&mut rp, 16, self.v_va);
+                wr64(&mut rp, 8, self.qkv_va);
+                wr64(&mut rp, 16, self.qkv_va + (256 * 4) as u64);
                 wr64(&mut rp, 24, 0);
                 wr64(&mut rp, 32, l.k_norm);
                 wr64(&mut rp, 40, l.kc_ring);
@@ -797,16 +775,16 @@ impl NvGpuDFlash2 {
                 // Attention block (bs_u = n_draft + 1 >= 2 uses IMMA without dsum)
                 self.push_rmsnorm_q(&mut cb, self.hid_a, l.attn_norm, self.norm_va, 0, dim_u, bs_u);
                 self.push_dense(&mut cb, l.attn_conv_proj, self.dyn_va, 512, dim_u, bs_u);
-                self.push_conv(&mut cb, self.norm_va, l.attn_conv_base, self.conv_va, bs_u, 0);
-                self.push_quant(&mut cb, self.conv_va, false, bs_u * (dim_u / 32));
-                self.push_dense(&mut cb, l.wq, self.q_va, dim_u, dim_u, bs_u);
-                self.push_dense(&mut cb, l.wk, self.k_va, 256, dim_u, bs_u);
-                self.push_dense(&mut cb, l.wv, self.v_va, 256, dim_u, bs_u);
+                self.push_conv(&mut cb, self.norm_va, l.attn_conv_base, self.act_qs, self.act_ds, bs_u, 0);
+                self.push_dense(&mut cb, l.wqkv, self.qkv_va, 2560, dim_u, bs_u);
 
+                let q_va = self.qkv_va + (512 * 4) as u64;
+                let k_va = self.qkv_va;
+                let v_va = self.qkv_va + (256 * 4) as u64;
                 let mut rp = [0u8; 92];
-                wr64(&mut rp, 0, self.q_va);
-                wr64(&mut rp, 8, self.k_va);
-                wr64(&mut rp, 16, self.v_va);
+                wr64(&mut rp, 0, q_va);
+                wr64(&mut rp, 8, k_va);
+                wr64(&mut rp, 16, v_va);
                 wr64(&mut rp, 24, l.q_norm);
                 wr64(&mut rp, 32, l.k_norm);
                 wr64(&mut rp, 40, 0);
@@ -828,11 +806,11 @@ impl NvGpuDFlash2 {
                 self.dft_pos_offs.push(cb.param_off(sl_rp, 72));
 
                 let mut ap = [0u8; 72];
-                wr64(&mut ap, 0, self.q_va);
+                wr64(&mut ap, 0, q_va);
                 wr64(&mut ap, 8, l.kc_ring);
                 wr64(&mut ap, 16, l.vc_ring);
-                wr64(&mut ap, 24, self.k_va);
-                wr64(&mut ap, 32, self.v_va);
+                wr64(&mut ap, 24, k_va);
+                wr64(&mut ap, 32, v_va);
                 wr64(&mut ap, 40, self.norm_va);
                 wr32(&mut ap, 48, win_start as u32);
                 wr32(&mut ap, 52, win_len as u32);
@@ -851,18 +829,12 @@ impl NvGpuDFlash2 {
 
                 self.push_quant(&mut cb, self.norm_va, false, bs_u * (dim_u / 32));
                 self.push_dense(&mut cb, l.wo, self.conv_va, dim_u, dim_u, bs_u);
-                self.push_conv(&mut cb, self.conv_va, l.attn_conv_base, self.norm_va, bs_u, 1);
-                let mut ad = [0u8; 20];
-                wr64(&mut ad, 0, self.hid_a);
-                wr64(&mut ad, 8, self.norm_va);
-                wr32(&mut ad, 16, bs_u * dim_u);
-                cb.push(&qk2::K_Q4_F32_ADD_B, self.k.f32_add_b, (bs_u * dim_u).div_ceil(128), 128, &ad);
+                self.push_conv(&mut cb, self.conv_va, l.attn_conv_base, self.hid_a, 0, bs_u, 1);
 
-                // FFN block (fused [gate; up] + interleaved SwiGLU quant)
+                // FFN block (fused conv0+quant, [gate; up] + interleaved SwiGLU quant, conv1+residual add)
                 self.push_rmsnorm_q(&mut cb, self.hid_a, l.ffn_norm, self.norm_va, 0, dim_u, bs_u);
                 self.push_dense(&mut cb, l.ffn_conv_proj, self.dyn_va, 512, dim_u, bs_u);
-                self.push_conv(&mut cb, self.norm_va, l.ffn_conv_base, self.conv_va, bs_u, 0);
-                self.push_quant(&mut cb, self.conv_va, false, bs_u * (dim_u / 32));
+                self.push_conv(&mut cb, self.norm_va, l.ffn_conv_base, self.act_qs, self.act_ds, bs_u, 0);
                 self.push_dense(&mut cb, l.ffn_gu, self.ffn_gu_va, ff_u * 2, dim_u, bs_u);
                 let nb_ff = bs_u * (ff_u / 32);
                 let mut sp = [0u8; 40];
@@ -874,8 +846,7 @@ impl NvGpuDFlash2 {
                 wr32(&mut sp, 36, bs_u);
                 cb.push(&qk2::K_Q4_SWIGLU_INTERLEAVED_QUANT, self.k.swiglu_ilv_q, nb_ff.div_ceil(4), 128, &sp);
                 self.push_dense(&mut cb, l.ffn_down, self.conv_va, dim_u, ff_u, bs_u);
-                self.push_conv(&mut cb, self.conv_va, l.ffn_conv_base, self.norm_va, bs_u, 1);
-                cb.push(&qk2::K_Q4_F32_ADD_B, self.k.f32_add_b, (bs_u * dim_u).div_ceil(128), 128, &ad);
+                self.push_conv(&mut cb, self.conv_va, l.ffn_conv_base, self.hid_a, 0, bs_u, 1);
             }
 
             // Tail: only mask rows 1..=n_draft (anchor row 0 is unused by DFlash2 selector!).

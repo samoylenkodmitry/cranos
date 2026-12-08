@@ -973,17 +973,67 @@ DONE:
 """
 
 
+def _q4_v4_imma_body(tiles: tuple[str, ...]) -> str:
+    """Shared 4-block interleaved 128-bit v4.u32 IMMA m8n8k16.u8.s8 inner unroll."""
+    out = ""
+    for bi in range(4):
+        xlo = f"%x{(bi & 1) * 2}"
+        xhi = f"%x{(bi & 1) * 2 + 1}"
+        if bi in (0, 2):
+            off = bi * 32
+            out += (
+                "\n    mov.b32 %x0, 0; mov.b32 %x1, 0; mov.b32 %x2, 0; mov.b32 %x3, 0;\n"
+                f"    @%ptc ld.global.nc.v2.u32 {{%x0, %x1}}, [%rd7+{off}];\n"
+                f"    @%ptc ld.global.nc.v2.u32 {{%x2, %x3}}, [%rd7+{off + 32}];"
+            )
+        hidx = bi >> 1
+        hsel = "%h0" if (bi & 1) == 0 else "%h1"
+        out += f"""
+    mov.s32 %s0, 0; mov.s32 %s1, 0;
+    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {{%s0, %s1}}, {{%c_one}}, {{{xlo}}}, {{%s0, %s1}};
+    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {{%s0, %s1}}, {{%c_one}}, {{{xhi}}}, {{%s0, %s1}};
+    shl.b32 %s0, %s0, 3; neg.s32 %s0, %s0; shl.b32 %s1, %s1, 3; neg.s32 %s1, %s1;"""
+        for t in tiles:
+            tl = t.lower()
+            out += f"""
+    and.b32 %w0, %w{tl}{bi}, %c_m15; shr.u32 %w1, %w{tl}{bi}, 4; and.b32 %w1, %w1, %c_m15;
+    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {{%d0, %d1}}, {{%w0}}, {{{xlo}}}, {{%s0, %s1}};
+    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {{%d0, %d1}}, {{%w1}}, {{{xhi}}}, {{%d0, %d1}};
+    mov.b32 {{%h0, %h1}}, %hd{tl}{hidx}; cvt.f32.f16 %f1, {hsel};
+    cvt.rn.f32.s32 %f3, %d0; mul.f32 %f5, %f1, %xd0{bi}; fma.rn.f32 %acc{t}0, %f5, %f3, %acc{t}0;
+    cvt.rn.f32.s32 %f4, %d1; mul.f32 %f6, %f1, %xd1{bi}; fma.rn.f32 %acc{t}1, %f6, %f4, %acc{t}1;"""
+    return out
+
+
 def _gen_matmul_q4_0_b() -> str:
-    """Universal batched B=1..=8 interleaved-pair repacked Q4_0 x Q8_0 GEMM (requires ncols % 64 == 0).
-    Packing from repack_q8_0_to_q4_0: pair p = blk >> 1, b = blk & 1, g = 0..3, i = 0..3:
-      byte[p*32 + g*8 + b*4 + i] = q[blk*32 + g*8 + i] | (q[blk*32 + g*8 + 4 + i] << 4).
-    Each group g stores [blk0.u32[g], blk1.u32[g]] as an 8B-aligned v2.u32 so 4 lanes read one
-    full 32B GDDR6 sector in a single instruction.
-    - B=1: 2-row/warp coalesced v2.u32 dp4a GEMV (335 GB/s GDDR6). Launch: grid=div_ceil(nrows, 8), block=128.
-    - B=2..=8: 4-tile (32 rows/CTA) 4-warp split-K sm_75 IMMA m8n8k16.u8.s8, sm_red[512] (2 KiB),
-      zero local register spills, pre-issued Block-1 activation loads. Launch: grid=div_ceil(nrows, 32), block=128.
+    """Universal 3-tier 4-block quad-interleaved 128-bit v4.u32 repacked Q4_0 x Q8_0 GEMM (ncols % 128 == 0).
+    Packing from repack_q8_0_to_q4_0: quad q = blk >> 2, b = blk & 3, g = 0..3, i = 0..3:
+      byte[q*64 + g*16 + b*4 + i] = q[blk*32 + g*8 + i] | (q[blk*32 + g*8 + 4 + i] << 4).
+    Each group g stores [blk0.u32[g], blk1.u32[g], blk2.u32[g], blk3.u32[g]] as 16B-aligned v4.u32 (LDG.E.128)
+    so 4 lanes load 64 contiguous bytes (2 full 32B GDDR6 sectors) in one instruction.
+    - matmul_q4_0_dp4a_b: B=1 coalesced v4.u32 dp4a GEMV (336 GB/s) + B=2..=8 32r/CTA 4-warp IMMA (265-301 GB/s).
+    - matmul_q4_0_dp4a_b_16r: B=2..=8 16r/CTA 4-warp IMMA (64 regs, 100% occ, optimal for 512 < nrows < 12288).
+    - matmul_q4_0_dp4a_b_8r: B=2..=8 8r/CTA 8-warp (256t) IMMA (54 regs, 4.25x faster on hc_di 288x8192).
     """
-    return r"""
+    b1_body = "".join(f"""
+    ld.global.nc.v2.u32 {{%x0, %x1}}, [%rd7+{bi*32}];
+    and.b32 %w0, %wa{bi}, %c_m15; shr.u32 %w1, %wa{bi}, 4; and.b32 %w1, %w1, %c_m15;
+    mov.s32 %d0, 0; dp4a.u32.s32 %d0, %w0, %x0, %d0; dp4a.u32.s32 %d0, %w1, %x1, %d0;
+    mov.b32 {{%h0, %h1}}, %hda{bi>>1}; cvt.f32.f16 %f1, %h{bi&1};
+    cvt.rn.f32.s32 %f3, %d0; mul.f32 %f5, %f1, %xd0{bi}; fma.rn.f32 %accA0, %f5, %f3, %accA0;
+    @%p4 mul.f32 %f8, %f1, 0fc1000000; @%p4 fma.rn.f32 %accA0, %f8, %xd1{bi}, %accA0;
+    and.b32 %w0, %wb{bi}, %c_m15; shr.u32 %w1, %wb{bi}, 4; and.b32 %w1, %w1, %c_m15;
+    mov.s32 %d1, 0; dp4a.u32.s32 %d1, %w0, %x0, %d1; dp4a.u32.s32 %d1, %w1, %x1, %d1;
+    mov.b32 {{%h0, %h1}}, %hdb{bi>>1}; cvt.f32.f16 %f2, %h{bi&1};
+    cvt.rn.f32.s32 %f4, %d1; mul.f32 %f6, %f2, %xd0{bi}; fma.rn.f32 %accA1, %f6, %f4, %accA1;
+    @%p4 mul.f32 %f8, %f2, 0fc1000000; @%p4 fma.rn.f32 %accA1, %f8, %xd1{bi}, %accA1;""" for bi in range(4))
+
+    red_8w = "\n".join(
+        f"    ld.shared.v2.f32 {{%f3, %f4}}, [%smp+{w*256}]; add.f32 %accA0, %accA0, %f3; add.f32 %accA1, %accA1, %f4;"
+        for w in range(1, 8)
+    )
+
+    k32 = f"""
 .visible .entry matmul_q4_0_dp4a_b(
     .param .u64 p_wqs,
     .param .u64 p_wds,
@@ -996,16 +1046,15 @@ def _gen_matmul_q4_0_b() -> str:
     .param .u32 p_btok
 )
 .maxntid 128, 1, 1
-.minnctapersm 8
-{
+{{
     .shared .align 16 .f32 sm_red[512];
     .reg .pred %p<5>, %prA, %prB, %prC, %prD, %ptc, %pt0, %pt1;
     .reg .b16 %h0, %h1;
-    .reg .b32 %r<19>, %wa0, %wa1, %wb0, %wb1, %wc0, %wc1, %wd0, %wd1, %w0, %w1, %x0, %x1, %x2, %x3;
-    .reg .b32 %hda, %hdb, %hdc, %hdd;
-    .reg .b32 %btok, %c_m15, %c_one, %rloc, %ql, %smp;
+    .reg .b32 %r<19>, %wa<4>, %wb<4>, %wc<4>, %wd<4>, %hda<2>, %hdb<2>, %hdc<2>, %hdd<2>;
+    .reg .b32 %w0, %w1, %x0, %x1, %x2, %x3, %btok, %c_m15, %c_one, %rloc, %ql, %smp;
     .reg .s32 %d0, %d1, %s0, %s1;
-    .reg .f32 %f<10>, %xd0, %xd1, %xd2, %xd3, %accA0, %accA1, %accB0, %accB1, %accC0, %accC1, %accD0, %accD1;
+    .reg .f32 %f<10>, %xd00, %xd01, %xd02, %xd03, %xd10, %xd11, %xd12, %xd13;
+    .reg .f32 %accA0, %accA1, %accB0, %accB1, %accC0, %accC1, %accD0, %accD1;
     .reg .b64 %rd<18>, %rdqC, %rdqD, %rddC, %rddD;
 
     ld.param.u32 %r1, [p_nrows];
@@ -1014,19 +1063,18 @@ def _gen_matmul_q4_0_b() -> str:
     mov.u32 %r3, %tid.x;
     and.b32 %r4, %r3, 31;
     shr.u32 %r5, %r3, 5;
-    shr.u32 %r7, %r2, 5;           // nblk (even)
+    shr.u32 %r7, %r2, 5;           // nblk (multiple of 4)
     shr.u32 %r14, %r2, 1;          // w_qs row bytes = ncols / 2
     min.u32 %c_one, %r1, 1;
-    mul.lo.u32 %c_one, %c_one, 16843009;  // 0x01010101
-    mul.lo.u32 %c_m15, %c_one, 15;        // 0x0f0f0f0f
+    mul.lo.u32 %c_one, %c_one, 16843009;
+    mul.lo.u32 %c_m15, %c_one, 15;
     setp.eq.u32 %p1, %btok, 1;
     @%p1 bra B1_PATH;
 
-    // ---- B=2..=8: 32 rows/CTA (4x8) IMMA m8n8k16.u8.s8 with full 32B v2.u32 weight loads ----
     shr.u32 %rloc, %r4, 2;
     and.b32 %ql, %r4, 3;
-    shl.b32 %r8, %ql, 1;           // t0
-    add.u32 %r13, %r8, 1;          // t1
+    shl.b32 %r8, %ql, 1;
+    add.u32 %r13, %r8, 1;
     mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 5; add.u32 %r6, %r6, %rloc;
     sub.u32 %r16, %r1, 1;
     add.u32 %r17, %r6, 8;  min.u32 %r17, %r17, %r16;
@@ -1037,8 +1085,8 @@ def _gen_matmul_q4_0_b() -> str:
     setp.lt.u32 %pt0, %r8,  %btok;
     setp.lt.u32 %pt1, %r13, %btok;
 
-    shl.b32 %r11, %r5, 1;          // blk = warp * 2, step 8 (interleaved pair p = warp)
-    shl.b32 %r15, %r11, 4; shl.b32 %r18, %ql, 3; add.u32 %r15, %r15, %r18;
+    shl.b32 %r11, %r5, 2;          // blk = warp * 4, step 16 (512 cols/iter)
+    shl.b32 %r15, %r11, 4; shl.b32 %r18, %ql, 4; add.u32 %r15, %r15, %r18;
     ld.param.u64 %rd0, [p_wqs]; cvt.u64.u32 %rd3, %r15; add.u64 %rd0, %rd0, %rd3;
     mul.wide.u32 %rd2, %r16, %r14; add.u64 %rd1,  %rd0, %rd2;
     mul.wide.u32 %rd2, %r17, %r14; add.u64 %rd5,  %rd0, %rd2;
@@ -1051,7 +1099,7 @@ def _gen_matmul_q4_0_b() -> str:
     mul.wide.u32 %rd2, %r9,  %r7; shl.b64 %rd2, %rd2, 1; add.u64 %rddC, %rd0, %rd2;
     mul.wide.u32 %rd2, %r10, %r7; shl.b64 %rd2, %rd2, 1; add.u64 %rddD, %rd0, %rd2;
 
-    shl.b32 %r15, %r11, 5; add.u32 %r15, %r15, %r18;
+    shl.b32 %r15, %r11, 5; shl.b32 %r18, %ql, 3; add.u32 %r15, %r15, %r18;
     ld.param.u64 %rd0, [p_xqs]; cvt.u64.u32 %rd3, %r15; add.u64 %rd0, %rd0, %rd3;
     mul.wide.u32 %rd2, %rloc, %r2; add.u64 %rd7, %rd0, %rd2;
 
@@ -1067,117 +1115,44 @@ def _gen_matmul_q4_0_b() -> str:
 KL_IMMA:
     setp.ge.u32 %p2, %r11, %r7;
     @%p2 bra RED_IMMA;
-    ld.global.nc.v2.u32 {%wa0, %wa1}, [%rd1];
-    ld.global.nc.v2.u32 {%wb0, %wb1}, [%rd5];
-    ld.global.nc.v2.u32 {%wc0, %wc1}, [%rdqC];
-    ld.global.nc.v2.u32 {%wd0, %wd1}, [%rdqD];
-    ld.global.nc.u32 %hda, [%rd4];
-    ld.global.nc.u32 %hdb, [%rd6];
-    ld.global.nc.u32 %hdc, [%rddC];
-    ld.global.nc.u32 %hdd, [%rddD];
-    mov.f32 %xd0, 0.0; mov.f32 %xd2, 0.0;
-    mov.f32 %xd1, 0.0; mov.f32 %xd3, 0.0;
-    @%pt0 ld.global.nc.v2.f32 {%xd0, %xd2}, [%rd8];
-    @%pt1 ld.global.nc.v2.f32 {%xd1, %xd3}, [%rd9];
-    mov.b32 %x0, 0; mov.b32 %x1, 0; mov.b32 %x2, 0; mov.b32 %x3, 0;
-    @%ptc ld.global.nc.v2.u32 {%x0, %x1}, [%rd7];
-    @%ptc ld.global.nc.v2.u32 {%x2, %x3}, [%rd7+32];
-
-    // Block 0
-    mov.s32 %s0, 0; mov.s32 %s1, 0;
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%s0, %s1}, {%c_one}, {%x0}, {%s0, %s1};
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%s0, %s1}, {%c_one}, {%x1}, {%s0, %s1};
-    shl.b32 %s0, %s0, 3; neg.s32 %s0, %s0;
-    shl.b32 %s1, %s1, 3; neg.s32 %s1, %s1;
-
-    and.b32 %w0, %wa0, %c_m15; shr.u32 %w1, %wa0, 4; and.b32 %w1, %w1, %c_m15;
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w0}, {%x0}, {%s0, %s1};
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w1}, {%x1}, {%d0, %d1};
-    mov.b32 {%h0, %h1}, %hda; cvt.f32.f16 %f1, %h0;
-    cvt.rn.f32.s32 %f3, %d0; mul.f32 %f5, %f1, %xd0; fma.rn.f32 %accA0, %f5, %f3, %accA0;
-    cvt.rn.f32.s32 %f4, %d1; mul.f32 %f6, %f1, %xd1; fma.rn.f32 %accA1, %f6, %f4, %accA1;
-
-    and.b32 %w0, %wb0, %c_m15; shr.u32 %w1, %wb0, 4; and.b32 %w1, %w1, %c_m15;
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w0}, {%x0}, {%s0, %s1};
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w1}, {%x1}, {%d0, %d1};
-    mov.b32 {%h0, %h1}, %hdb; cvt.f32.f16 %f1, %h0;
-    cvt.rn.f32.s32 %f3, %d0; mul.f32 %f5, %f1, %xd0; fma.rn.f32 %accB0, %f5, %f3, %accB0;
-    cvt.rn.f32.s32 %f4, %d1; mul.f32 %f6, %f1, %xd1; fma.rn.f32 %accB1, %f6, %f4, %accB1;
-
-    and.b32 %w0, %wc0, %c_m15; shr.u32 %w1, %wc0, 4; and.b32 %w1, %w1, %c_m15;
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w0}, {%x0}, {%s0, %s1};
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w1}, {%x1}, {%d0, %d1};
-    mov.b32 {%h0, %h1}, %hdc; cvt.f32.f16 %f1, %h0;
-    cvt.rn.f32.s32 %f3, %d0; mul.f32 %f5, %f1, %xd0; fma.rn.f32 %accC0, %f5, %f3, %accC0;
-    cvt.rn.f32.s32 %f4, %d1; mul.f32 %f6, %f1, %xd1; fma.rn.f32 %accC1, %f6, %f4, %accC1;
-
-    and.b32 %w0, %wd0, %c_m15; shr.u32 %w1, %wd0, 4; and.b32 %w1, %w1, %c_m15;
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w0}, {%x0}, {%s0, %s1};
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w1}, {%x1}, {%d0, %d1};
-    mov.b32 {%h0, %h1}, %hdd; cvt.f32.f16 %f1, %h0;
-    cvt.rn.f32.s32 %f3, %d0; mul.f32 %f5, %f1, %xd0; fma.rn.f32 %accD0, %f5, %f3, %accD0;
-    cvt.rn.f32.s32 %f4, %d1; mul.f32 %f6, %f1, %xd1; fma.rn.f32 %accD1, %f6, %f4, %accD1;
-
-    // Block 1 (already in %wa1..%wd1 and %x2/%x3!)
-    mov.s32 %s0, 0; mov.s32 %s1, 0;
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%s0, %s1}, {%c_one}, {%x2}, {%s0, %s1};
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%s0, %s1}, {%c_one}, {%x3}, {%s0, %s1};
-    shl.b32 %s0, %s0, 3; neg.s32 %s0, %s0;
-    shl.b32 %s1, %s1, 3; neg.s32 %s1, %s1;
-
-    and.b32 %w0, %wa1, %c_m15; shr.u32 %w1, %wa1, 4; and.b32 %w1, %w1, %c_m15;
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w0}, {%x2}, {%s0, %s1};
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w1}, {%x3}, {%d0, %d1};
-    mov.b32 {%h0, %h1}, %hda; cvt.f32.f16 %f1, %h1;
-    cvt.rn.f32.s32 %f3, %d0; mul.f32 %f5, %f1, %xd2; fma.rn.f32 %accA0, %f5, %f3, %accA0;
-    cvt.rn.f32.s32 %f4, %d1; mul.f32 %f6, %f1, %xd3; fma.rn.f32 %accA1, %f6, %f4, %accA1;
-
-    and.b32 %w0, %wb1, %c_m15; shr.u32 %w1, %wb1, 4; and.b32 %w1, %w1, %c_m15;
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w0}, {%x2}, {%s0, %s1};
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w1}, {%x3}, {%d0, %d1};
-    mov.b32 {%h0, %h1}, %hdb; cvt.f32.f16 %f1, %h1;
-    cvt.rn.f32.s32 %f3, %d0; mul.f32 %f5, %f1, %xd2; fma.rn.f32 %accB0, %f5, %f3, %accB0;
-    cvt.rn.f32.s32 %f4, %d1; mul.f32 %f6, %f1, %xd3; fma.rn.f32 %accB1, %f6, %f4, %accB1;
-
-    and.b32 %w0, %wc1, %c_m15; shr.u32 %w1, %wc1, 4; and.b32 %w1, %w1, %c_m15;
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w0}, {%x2}, {%s0, %s1};
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w1}, {%x3}, {%d0, %d1};
-    mov.b32 {%h0, %h1}, %hdc; cvt.f32.f16 %f1, %h1;
-    cvt.rn.f32.s32 %f3, %d0; mul.f32 %f5, %f1, %xd2; fma.rn.f32 %accC0, %f5, %f3, %accC0;
-    cvt.rn.f32.s32 %f4, %d1; mul.f32 %f6, %f1, %xd3; fma.rn.f32 %accC1, %f6, %f4, %accC1;
-
-    and.b32 %w0, %wd1, %c_m15; shr.u32 %w1, %wd1, 4; and.b32 %w1, %w1, %c_m15;
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w0}, {%x2}, {%s0, %s1};
-    mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%d0, %d1}, {%w1}, {%x3}, {%d0, %d1};
-    mov.b32 {%h0, %h1}, %hdd; cvt.f32.f16 %f1, %h1;
-    cvt.rn.f32.s32 %f3, %d0; mul.f32 %f5, %f1, %xd2; fma.rn.f32 %accD0, %f5, %f3, %accD0;
-    cvt.rn.f32.s32 %f4, %d1; mul.f32 %f6, %f1, %xd3; fma.rn.f32 %accD1, %f6, %f4, %accD1;
-
-    add.u64 %rd1,  %rd1,  128; add.u64 %rd5,  %rd5,  128;
-    add.u64 %rdqC, %rdqC, 128; add.u64 %rdqD, %rdqD, 128;
-    add.u64 %rd4,  %rd4,  16;  add.u64 %rd6,  %rd6,  16;
-    add.u64 %rddC, %rddC, 16;  add.u64 %rddD, %rddD, 16;
-    add.u64 %rd7,  %rd7,  256;
-    add.u64 %rd8,  %rd8,  32;  add.u64 %rd9,  %rd9,  32;
-    add.u32 %r11,  %r11,  8;
+    ld.global.cs.v4.u32 {{%wa0, %wa1, %wa2, %wa3}}, [%rd1];
+    ld.global.cs.v4.u32 {{%wb0, %wb1, %wb2, %wb3}}, [%rd5];
+    ld.global.cs.v4.u32 {{%wc0, %wc1, %wc2, %wc3}}, [%rdqC];
+    ld.global.cs.v4.u32 {{%wd0, %wd1, %wd2, %wd3}}, [%rdqD];
+    ld.global.nc.v2.u32 {{%hda0, %hda1}}, [%rd4];
+    ld.global.nc.v2.u32 {{%hdb0, %hdb1}}, [%rd6];
+    ld.global.nc.v2.u32 {{%hdc0, %hdc1}}, [%rddC];
+    ld.global.nc.v2.u32 {{%hdd0, %hdd1}}, [%rddD];
+    mov.f32 %xd00, 0.0; mov.f32 %xd01, 0.0; mov.f32 %xd02, 0.0; mov.f32 %xd03, 0.0;
+    mov.f32 %xd10, 0.0; mov.f32 %xd11, 0.0; mov.f32 %xd12, 0.0; mov.f32 %xd13, 0.0;
+    @%pt0 ld.global.nc.v4.f32 {{%xd00, %xd01, %xd02, %xd03}}, [%rd8];
+    @%pt1 ld.global.nc.v4.f32 {{%xd10, %xd11, %xd12, %xd13}}, [%rd9];
+{_q4_v4_imma_body(("A", "B", "C", "D"))}
+    add.u64 %rd1,  %rd1,  256; add.u64 %rd5,  %rd5,  256;
+    add.u64 %rdqC, %rdqC, 256; add.u64 %rdqD, %rdqD, 256;
+    add.u64 %rd4,  %rd4,  32;  add.u64 %rd6,  %rd6,  32;
+    add.u64 %rddC, %rddC, 32;  add.u64 %rddD, %rddD, 32;
+    add.u64 %rd7,  %rd7,  512;
+    add.u64 %rd8,  %rd8,  64;  add.u64 %rd9,  %rd9,  64;
+    add.u32 %r11,  %r11,  16;
     bra KL_IMMA;
 
 RED_IMMA:
     shl.b32 %r15, %r5, 7; shl.b32 %r16, %r4, 2; add.u32 %r15, %r15, %r16; shl.b32 %r15, %r15, 2;
     mov.u32 %smp, sm_red; add.u32 %smp, %smp, %r15;
-    st.shared.v4.f32 [%smp], {%accA0, %accA1, %accB0, %accB1};
+    st.shared.v4.f32 [%smp], {{%accA0, %accA1, %accB0, %accB1}};
     bar.sync 0;
     setp.eq.u32 %p3, %r5, 0;
-    @%p3 ld.shared.v4.f32 {%f3, %f4, %f5, %f6}, [%smp+512];  @%p3 add.f32 %accA0, %accA0, %f3; @%p3 add.f32 %accA1, %accA1, %f4; @%p3 add.f32 %accB0, %accB0, %f5; @%p3 add.f32 %accB1, %accB1, %f6;
-    @%p3 ld.shared.v4.f32 {%f3, %f4, %f5, %f6}, [%smp+1024]; @%p3 add.f32 %accA0, %accA0, %f3; @%p3 add.f32 %accA1, %accA1, %f4; @%p3 add.f32 %accB0, %accB0, %f5; @%p3 add.f32 %accB1, %accB1, %f6;
-    @%p3 ld.shared.v4.f32 {%f3, %f4, %f5, %f6}, [%smp+1536]; @%p3 add.f32 %accA0, %accA0, %f3; @%p3 add.f32 %accA1, %accA1, %f4; @%p3 add.f32 %accB0, %accB0, %f5; @%p3 add.f32 %accB1, %accB1, %f6;
+    @%p3 ld.shared.v4.f32 {{%f3, %f4, %f5, %f6}}, [%smp+512];  @%p3 add.f32 %accA0, %accA0, %f3; @%p3 add.f32 %accA1, %accA1, %f4; @%p3 add.f32 %accB0, %accB0, %f5; @%p3 add.f32 %accB1, %accB1, %f6;
+    @%p3 ld.shared.v4.f32 {{%f3, %f4, %f5, %f6}}, [%smp+1024]; @%p3 add.f32 %accA0, %accA0, %f3; @%p3 add.f32 %accA1, %accA1, %f4; @%p3 add.f32 %accB0, %accB0, %f5; @%p3 add.f32 %accB1, %accB1, %f6;
+    @%p3 ld.shared.v4.f32 {{%f3, %f4, %f5, %f6}}, [%smp+1536]; @%p3 add.f32 %accA0, %accA0, %f3; @%p3 add.f32 %accA1, %accA1, %f4; @%p3 add.f32 %accB0, %accB0, %f5; @%p3 add.f32 %accB1, %accB1, %f6;
     bar.sync 0;
-    st.shared.v4.f32 [%smp], {%accC0, %accC1, %accD0, %accD1};
+    st.shared.v4.f32 [%smp], {{%accC0, %accC1, %accD0, %accD1}};
     bar.sync 0;
     @!%p3 bra DONE;
-    ld.shared.v4.f32 {%f3, %f4, %f5, %f6}, [%smp+512];  add.f32 %accC0, %accC0, %f3; add.f32 %accC1, %accC1, %f4; add.f32 %accD0, %accD0, %f5; add.f32 %accD1, %accD1, %f6;
-    ld.shared.v4.f32 {%f3, %f4, %f5, %f6}, [%smp+1024]; add.f32 %accC0, %accC0, %f3; add.f32 %accC1, %accC1, %f4; add.f32 %accD0, %accD0, %f5; add.f32 %accD1, %accD1, %f6;
-    ld.shared.v4.f32 {%f3, %f4, %f5, %f6}, [%smp+1536]; add.f32 %accC0, %accC0, %f3; add.f32 %accC1, %accC1, %f4; add.f32 %accD0, %accD0, %f5; add.f32 %accD1, %accD1, %f6;
+    ld.shared.v4.f32 {{%f3, %f4, %f5, %f6}}, [%smp+512];  add.f32 %accC0, %accC0, %f3; add.f32 %accC1, %accC1, %f4; add.f32 %accD0, %accD0, %f5; add.f32 %accD1, %accD1, %f6;
+    ld.shared.v4.f32 {{%f3, %f4, %f5, %f6}}, [%smp+1024]; add.f32 %accC0, %accC0, %f3; add.f32 %accC1, %accC1, %f4; add.f32 %accD0, %accD0, %f5; add.f32 %accD1, %accD1, %f6;
+    ld.shared.v4.f32 {{%f3, %f4, %f5, %f6}}, [%smp+1536]; add.f32 %accC0, %accC0, %f3; add.f32 %accC1, %accC1, %f4; add.f32 %accD0, %accD0, %f5; add.f32 %accD1, %accD1, %f6;
     ld.param.u64 %rd12, [p_out];
     ld.param.u32 %r1, [p_nrows];
     add.u32 %r9, %r6, 8; add.u32 %r10, %r6, 16; add.u32 %r14, %r6, 24;
@@ -1195,7 +1170,7 @@ RED_IMMA:
     and.pred %p0, %prD, %pt1; @%p0 mad.lo.u32 %r12, %r13, %r1, %r14; @%p0 mul.wide.u32 %rd13, %r12, 4; @%p0 add.u64 %rd13, %rd12, %rd13; @%p0 st.global.f32 [%rd13], %accD1;
     ret;
 
-    // ---- B=1: 2-row/warp coalesced v2.u32 dp4a GEMV on interleaved pairs (335 GB/s GDDR6) ----
+    // ---- B=1: 2-row/warp coalesced v4.u32 dp4a GEMV on interleaved quads (336 GB/s GDDR6) ----
 B1_PATH:
     mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 3; shl.b32 %r16, %r5, 1; add.u32 %r6, %r6, %r16;
     setp.ge.u32 %p1, %r6, %r1;
@@ -1203,59 +1178,37 @@ B1_PATH:
     add.u32 %r16, %r6, 1;
     setp.lt.u32 %p0, %r16, %r1;
     @!%p0 mov.u32 %r16, %r6;
-    shr.u32 %r8, %r4, 2;           // pair 0..7 -> 16 blocks = 512 cols/iter
+    shr.u32 %r8, %r4, 2;           // quad 0..7 -> 32 blocks = 1024 cols/iter
     and.b32 %r13, %r4, 3;          // g = 0..3
     setp.eq.u32 %p4, %r13, 0;
-    shl.b32 %r9, %r4, 3;           // pair*32 + g*8 == lane * 8
+    shl.b32 %r9, %r4, 4;           // quad*64 + g*16 == lane * 16
     ld.param.u64 %rd0, [p_wqs]; cvt.u64.u32 %rd3, %r9;
-    mul.wide.u32 %rd2, %r6, %r14;  add.u64 %rd1, %rd0, %rd2; add.u64 %rd1, %rd1, %rd3;
+    mul.wide.u32 %rd2, %r6,  %r14; add.u64 %rd1, %rd0, %rd2; add.u64 %rd1, %rd1, %rd3;
     mul.wide.u32 %rd2, %r16, %r14; add.u64 %rd5, %rd0, %rd2; add.u64 %rd5, %rd5, %rd3;
-    ld.param.u64 %rd0, [p_wds]; mul.wide.u32 %rd3, %r8, 4;
-    mul.wide.u32 %rd2, %r6, %r7;  shl.b64 %rd2, %rd2, 1; add.u64 %rd4, %rd0, %rd2; add.u64 %rd4, %rd4, %rd3;
+    ld.param.u64 %rd0, [p_wds]; mul.wide.u32 %rd3, %r8, 8;
+    mul.wide.u32 %rd2, %r6,  %r7; shl.b64 %rd2, %rd2, 1; add.u64 %rd4, %rd0, %rd2; add.u64 %rd4, %rd4, %rd3;
     mul.wide.u32 %rd2, %r16, %r7; shl.b64 %rd2, %rd2, 1; add.u64 %rd6, %rd0, %rd2; add.u64 %rd6, %rd6, %rd3;
-    shl.b32 %r15, %r8, 6; shl.b32 %r17, %r13, 3; add.u32 %r15, %r15, %r17;
+    shl.b32 %r15, %r8, 7; shl.b32 %r17, %r13, 3; add.u32 %r15, %r15, %r17;
     ld.param.u64 %rd7, [p_xqs]; cvt.u64.u32 %rd3, %r15; add.u64 %rd7, %rd7, %rd3;
-    ld.param.u64 %rd8, [p_xd];  mul.wide.u32 %rd3, %r8, 8; add.u64 %rd8, %rd8, %rd3;
+    ld.param.u64 %rd8, [p_xd];  mul.wide.u32 %rd3, %r8, 16; add.u64 %rd8, %rd8, %rd3;
     ld.param.u64 %rd9, [p_xdsum]; add.u64 %rd9, %rd9, %rd3;
     mov.f32 %accA0, 0.0; mov.f32 %accA1, 0.0;
-    shl.b32 %r11, %r8, 6;
+    shl.b32 %r11, %r8, 7;
 KL_B1:
     setp.ge.u32 %p2, %r11, %r2;
     @%p2 bra RED_B1;
-    ld.global.cs.v2.u32 {%wa0, %wa1}, [%rd1];
-    ld.global.nc.u32 %hda, [%rd4];
-    ld.global.nc.v2.u32 {%x0, %x1}, [%rd7];
-    ld.global.nc.v2.u32 {%x2, %x3}, [%rd7+32];
-    ld.global.nc.v2.f32 {%xd0, %xd1}, [%rd8];
-    @%p4 ld.global.nc.v2.f32 {%xd2, %xd3}, [%rd9];
-    mov.b32 {%h0, %h1}, %hda;
-    cvt.f32.f16 %f1, %h0; cvt.f32.f16 %f2, %h1;
-    and.b32 %w0, %wa0, %c_m15; shr.u32 %w1, %wa0, 4; and.b32 %w1, %w1, %c_m15;
-    mov.s32 %d0, 0; dp4a.u32.s32 %d0, %w0, %x0, %d0; dp4a.u32.s32 %d0, %w1, %x1, %d0;
-    cvt.rn.f32.s32 %f4, %d0; mul.f32 %f5, %f1, %xd0; fma.rn.f32 %accA0, %f5, %f4, %accA0;
-    @%p4 mul.f32 %f8, %f1, 0fc1000000; @%p4 fma.rn.f32 %accA0, %f8, %xd2, %accA0;
-    and.b32 %w0, %wa1, %c_m15; shr.u32 %w1, %wa1, 4; and.b32 %w1, %w1, %c_m15;
-    mov.s32 %d1, 0; dp4a.u32.s32 %d1, %w0, %x2, %d1; dp4a.u32.s32 %d1, %w1, %x3, %d1;
-    cvt.rn.f32.s32 %f4, %d1; mul.f32 %f5, %f2, %xd1; fma.rn.f32 %accA0, %f5, %f4, %accA0;
-    @%p4 mul.f32 %f8, %f2, 0fc1000000; @%p4 fma.rn.f32 %accA0, %f8, %xd3, %accA0;
-
-    ld.global.cs.v2.u32 {%wb0, %wb1}, [%rd5];
-    ld.global.nc.u32 %hdb, [%rd6];
-    mov.b32 {%h0, %h1}, %hdb;
-    cvt.f32.f16 %f1, %h0; cvt.f32.f16 %f2, %h1;
-    and.b32 %w0, %wb0, %c_m15; shr.u32 %w1, %wb0, 4; and.b32 %w1, %w1, %c_m15;
-    mov.s32 %d0, 0; dp4a.u32.s32 %d0, %w0, %x0, %d0; dp4a.u32.s32 %d0, %w1, %x1, %d0;
-    cvt.rn.f32.s32 %f4, %d0; mul.f32 %f5, %f1, %xd0; fma.rn.f32 %accA1, %f5, %f4, %accA1;
-    @%p4 mul.f32 %f8, %f1, 0fc1000000; @%p4 fma.rn.f32 %accA1, %f8, %xd2, %accA1;
-    and.b32 %w0, %wb1, %c_m15; shr.u32 %w1, %wb1, 4; and.b32 %w1, %w1, %c_m15;
-    mov.s32 %d1, 0; dp4a.u32.s32 %d1, %w0, %x2, %d1; dp4a.u32.s32 %d1, %w1, %x3, %d1;
-    cvt.rn.f32.s32 %f4, %d1; mul.f32 %f5, %f2, %xd1; fma.rn.f32 %accA1, %f5, %f4, %accA1;
-    @%p4 mul.f32 %f8, %f2, 0fc1000000; @%p4 fma.rn.f32 %accA1, %f8, %xd3, %accA1;
-
-    add.u64 %rd1, %rd1, 256; add.u64 %rd5, %rd5, 256;
-    add.u64 %rd4, %rd4, 32;  add.u64 %rd6, %rd6, 32;
-    add.u64 %rd7, %rd7, 512; add.u64 %rd8, %rd8, 64; add.u64 %rd9, %rd9, 64;
-    add.u32 %r11, %r11, 512;
+    ld.global.cs.v4.u32 {{%wa0, %wa1, %wa2, %wa3}}, [%rd1];
+    ld.global.cs.v4.u32 {{%wb0, %wb1, %wb2, %wb3}}, [%rd5];
+    ld.global.nc.v2.u32 {{%hda0, %hda1}}, [%rd4];
+    ld.global.nc.v2.u32 {{%hdb0, %hdb1}}, [%rd6];
+    ld.global.nc.v4.f32 {{%xd00, %xd01, %xd02, %xd03}}, [%rd8];
+    mov.f32 %xd10, 0.0; mov.f32 %xd11, 0.0; mov.f32 %xd12, 0.0; mov.f32 %xd13, 0.0;
+    @%p4 ld.global.nc.v4.f32 {{%xd10, %xd11, %xd12, %xd13}}, [%rd9];
+{b1_body}
+    add.u64 %rd1, %rd1, 512; add.u64 %rd5, %rd5, 512;
+    add.u64 %rd4, %rd4, 64;  add.u64 %rd6, %rd6, 64;
+    add.u64 %rd7, %rd7, 1024; add.u64 %rd8, %rd8, 128; add.u64 %rd9, %rd9, 128;
+    add.u32 %r11, %r11, 1024;
     bra KL_B1;
 RED_B1:
     shfl.sync.bfly.b32 %f6, %accA0, 16, 31, 0xffffffff; add.f32 %accA0, %accA0, %f6;
@@ -1276,8 +1229,170 @@ RED_B1:
     @%p0 st.global.f32 [%rd13+4], %accA1;
 DONE:
     ret;
-}
+}}
 """
+
+    k16 = f"""
+.visible .entry matmul_q4_0_dp4a_b_16r(
+    .param .u64 p_wqs,
+    .param .u64 p_wds,
+    .param .u64 p_xqs,
+    .param .u64 p_xd,
+    .param .u64 p_xdsum,
+    .param .u64 p_out,
+    .param .u32 p_nrows,
+    .param .u32 p_ncols,
+    .param .u32 p_btok
+)
+.maxntid 128, 1, 1
+.minnctapersm 8
+{{
+    .shared .align 16 .f32 sm_red[512];
+    .reg .pred %p<5>, %prA, %prB, %ptc, %pt0, %pt1;
+    .reg .b16 %h0, %h1;
+    .reg .b32 %r<19>, %wa<4>, %wb<4>, %hda<2>, %hdb<2>;
+    .reg .b32 %w0, %w1, %x0, %x1, %x2, %x3, %btok, %c_m15, %c_one, %rloc, %ql, %smp;
+    .reg .s32 %d0, %d1, %s0, %s1;
+    .reg .f32 %f<10>, %xd00, %xd01, %xd02, %xd03, %xd10, %xd11, %xd12, %xd13;
+    .reg .f32 %accA0, %accA1, %accB0, %accB1;
+    .reg .b64 %rd<14>;
+
+    ld.param.u32 %r1, [p_nrows]; ld.param.u32 %r2, [p_ncols]; ld.param.u32 %btok, [p_btok];
+    mov.u32 %r3, %tid.x; and.b32 %r4, %r3, 31; shr.u32 %r5, %r3, 5;
+    shr.u32 %r7, %r2, 5; shr.u32 %r14, %r2, 1;
+    min.u32 %c_one, %r1, 1; mul.lo.u32 %c_one, %c_one, 16843009; mul.lo.u32 %c_m15, %c_one, 15;
+    shr.u32 %rloc, %r4, 2; and.b32 %ql, %r4, 3; shl.b32 %r8, %ql, 1; add.u32 %r13, %r8, 1;
+    mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 4; add.u32 %r6, %r6, %rloc;
+    sub.u32 %r16, %r1, 1; add.u32 %r17, %r6, 8; min.u32 %r17, %r17, %r16; min.u32 %r16, %r6, %r16;
+    setp.lt.u32 %ptc, %rloc, %btok; setp.lt.u32 %pt0, %r8, %btok; setp.lt.u32 %pt1, %r13, %btok;
+
+    shl.b32 %r11, %r5, 2;
+    shl.b32 %r15, %r11, 4; shl.b32 %r18, %ql, 4; add.u32 %r15, %r15, %r18;
+    ld.param.u64 %rd0, [p_wqs]; cvt.u64.u32 %rd3, %r15; add.u64 %rd0, %rd0, %rd3;
+    mul.wide.u32 %rd2, %r16, %r14; add.u64 %rd1, %rd0, %rd2;
+    mul.wide.u32 %rd2, %r17, %r14; add.u64 %rd5, %rd0, %rd2;
+    ld.param.u64 %rd0, [p_wds]; mul.wide.u32 %rd3, %r11, 2; add.u64 %rd0, %rd0, %rd3;
+    mul.wide.u32 %rd2, %r16, %r7; shl.b64 %rd2, %rd2, 1; add.u64 %rd4, %rd0, %rd2;
+    mul.wide.u32 %rd2, %r17, %r7; shl.b64 %rd2, %rd2, 1; add.u64 %rd6, %rd0, %rd2;
+    shl.b32 %r15, %r11, 5; shl.b32 %r18, %ql, 3; add.u32 %r15, %r15, %r18;
+    ld.param.u64 %rd0, [p_xqs]; cvt.u64.u32 %rd3, %r15; add.u64 %rd0, %rd0, %rd3;
+    mul.wide.u32 %rd2, %rloc, %r2; add.u64 %rd7, %rd0, %rd2;
+    shl.b32 %r12, %r7, 2;
+    ld.param.u64 %rd0, [p_xd]; mul.wide.u32 %rd3, %r11, 4; add.u64 %rd0, %rd0, %rd3;
+    mul.wide.u32 %rd2, %r8,  %r12; add.u64 %rd8, %rd0, %rd2;
+    mul.wide.u32 %rd2, %r13, %r12; add.u64 %rd9, %rd0, %rd2;
+    mov.f32 %accA0, 0.0; mov.f32 %accA1, 0.0; mov.f32 %accB0, 0.0; mov.f32 %accB1, 0.0;
+KL:
+    setp.ge.u32 %p2, %r11, %r7; @%p2 bra RED;
+    ld.global.cs.v4.u32 {{%wa0, %wa1, %wa2, %wa3}}, [%rd1];
+    ld.global.cs.v4.u32 {{%wb0, %wb1, %wb2, %wb3}}, [%rd5];
+    ld.global.nc.v2.u32 {{%hda0, %hda1}}, [%rd4];
+    ld.global.nc.v2.u32 {{%hdb0, %hdb1}}, [%rd6];
+    mov.f32 %xd00, 0.0; mov.f32 %xd01, 0.0; mov.f32 %xd02, 0.0; mov.f32 %xd03, 0.0;
+    mov.f32 %xd10, 0.0; mov.f32 %xd11, 0.0; mov.f32 %xd12, 0.0; mov.f32 %xd13, 0.0;
+    @%pt0 ld.global.nc.v4.f32 {{%xd00, %xd01, %xd02, %xd03}}, [%rd8];
+    @%pt1 ld.global.nc.v4.f32 {{%xd10, %xd11, %xd12, %xd13}}, [%rd9];
+{_q4_v4_imma_body(("A", "B"))}
+    add.u64 %rd1, %rd1, 256; add.u64 %rd5, %rd5, 256;
+    add.u64 %rd4, %rd4, 32;  add.u64 %rd6, %rd6, 32;
+    add.u64 %rd7, %rd7, 512; add.u64 %rd8, %rd8, 64; add.u64 %rd9, %rd9, 64;
+    add.u32 %r11, %r11, 16; bra KL;
+RED:
+    shl.b32 %r15, %r5, 7; shl.b32 %r16, %r4, 2; add.u32 %r15, %r15, %r16; shl.b32 %r15, %r15, 2;
+    mov.u32 %smp, sm_red; add.u32 %smp, %smp, %r15;
+    st.shared.v4.f32 [%smp], {{%accA0, %accA1, %accB0, %accB1}};
+    bar.sync 0;
+    setp.ne.u32 %p3, %r5, 0; @%p3 bra DONE;
+    ld.shared.v4.f32 {{%f3, %f4, %f5, %f6}}, [%smp+512];  add.f32 %accA0, %accA0, %f3; add.f32 %accA1, %accA1, %f4; add.f32 %accB0, %accB0, %f5; add.f32 %accB1, %accB1, %f6;
+    ld.shared.v4.f32 {{%f3, %f4, %f5, %f6}}, [%smp+1024]; add.f32 %accA0, %accA0, %f3; add.f32 %accA1, %accA1, %f4; add.f32 %accB0, %accB0, %f5; add.f32 %accB1, %accB1, %f6;
+    ld.shared.v4.f32 {{%f3, %f4, %f5, %f6}}, [%smp+1536]; add.f32 %accA0, %accA0, %f3; add.f32 %accA1, %accA1, %f4; add.f32 %accB0, %accB0, %f5; add.f32 %accB1, %accB1, %f6;
+    ld.param.u64 %rd12, [p_out];
+    add.u32 %r9, %r6, 8;
+    setp.lt.u32 %prA, %r6, %r1; setp.lt.u32 %prB, %r9, %r1;
+    and.pred %p0, %prA, %pt0; @%p0 mad.lo.u32 %r12, %r8,  %r1, %r6; @%p0 mul.wide.u32 %rd13, %r12, 4; @%p0 add.u64 %rd13, %rd12, %rd13; @%p0 st.global.f32 [%rd13], %accA0;
+    and.pred %p0, %prA, %pt1; @%p0 mad.lo.u32 %r12, %r13, %r1, %r6; @%p0 mul.wide.u32 %rd13, %r12, 4; @%p0 add.u64 %rd13, %rd12, %rd13; @%p0 st.global.f32 [%rd13], %accA1;
+    and.pred %p0, %prB, %pt0; @%p0 mad.lo.u32 %r12, %r8,  %r1, %r9; @%p0 mul.wide.u32 %rd13, %r12, 4; @%p0 add.u64 %rd13, %rd12, %rd13; @%p0 st.global.f32 [%rd13], %accB0;
+    and.pred %p0, %prB, %pt1; @%p0 mad.lo.u32 %r12, %r13, %r1, %r9; @%p0 mul.wide.u32 %rd13, %r12, 4; @%p0 add.u64 %rd13, %rd12, %rd13; @%p0 st.global.f32 [%rd13], %accB1;
+DONE:
+    ret;
+}}
+"""
+
+    k8 = f"""
+.visible .entry matmul_q4_0_dp4a_b_8r(
+    .param .u64 p_wqs,
+    .param .u64 p_wds,
+    .param .u64 p_xqs,
+    .param .u64 p_xd,
+    .param .u64 p_xdsum,
+    .param .u64 p_out,
+    .param .u32 p_nrows,
+    .param .u32 p_ncols,
+    .param .u32 p_btok
+)
+.maxntid 256, 1, 1
+.minnctapersm 4
+{{
+    .shared .align 8 .f32 sm_red[512];
+    .reg .pred %p<4>, %prA, %ptc, %pt0, %pt1;
+    .reg .b16 %h0, %h1;
+    .reg .b32 %r<19>, %wa<4>, %hda<2>, %w0, %w1, %x0, %x1, %x2, %x3;
+    .reg .b32 %btok, %c_m15, %c_one, %rloc, %ql, %smp;
+    .reg .s32 %d0, %d1, %s0, %s1;
+    .reg .f32 %f<7>, %xd00, %xd01, %xd02, %xd03, %xd10, %xd11, %xd12, %xd13, %accA0, %accA1;
+    .reg .b64 %rd<14>;
+
+    ld.param.u32 %r1, [p_nrows]; ld.param.u32 %r2, [p_ncols]; ld.param.u32 %btok, [p_btok];
+    mov.u32 %r3, %tid.x; and.b32 %r4, %r3, 31; shr.u32 %r5, %r3, 5;
+    shr.u32 %r7, %r2, 5; shr.u32 %r14, %r2, 1;
+    min.u32 %c_one, %r1, 1; mul.lo.u32 %c_one, %c_one, 16843009; mul.lo.u32 %c_m15, %c_one, 15;
+    shr.u32 %rloc, %r4, 2; and.b32 %ql, %r4, 3; shl.b32 %r8, %ql, 1; add.u32 %r13, %r8, 1;
+    mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 3; add.u32 %r6, %r6, %rloc;
+    sub.u32 %r16, %r1, 1; min.u32 %r16, %r6, %r16;
+    setp.lt.u32 %ptc, %rloc, %btok; setp.lt.u32 %pt0, %r8, %btok; setp.lt.u32 %pt1, %r13, %btok;
+
+    shl.b32 %r11, %r5, 2;
+    shl.b32 %r15, %r11, 4; shl.b32 %r18, %ql, 4; add.u32 %r15, %r15, %r18;
+    ld.param.u64 %rd0, [p_wqs]; cvt.u64.u32 %rd3, %r15; add.u64 %rd0, %rd0, %rd3;
+    mul.wide.u32 %rd2, %r16, %r14; add.u64 %rd1, %rd0, %rd2;
+    ld.param.u64 %rd0, [p_wds]; mul.wide.u32 %rd3, %r11, 2; add.u64 %rd0, %rd0, %rd3;
+    mul.wide.u32 %rd2, %r16, %r7; shl.b64 %rd2, %rd2, 1; add.u64 %rd4, %rd0, %rd2;
+    shl.b32 %r15, %r11, 5; shl.b32 %r18, %ql, 3; add.u32 %r15, %r15, %r18;
+    ld.param.u64 %rd0, [p_xqs]; cvt.u64.u32 %rd3, %r15; add.u64 %rd0, %rd0, %rd3;
+    mul.wide.u32 %rd2, %rloc, %r2; add.u64 %rd7, %rd0, %rd2;
+    shl.b32 %r12, %r7, 2;
+    ld.param.u64 %rd0, [p_xd]; mul.wide.u32 %rd3, %r11, 4; add.u64 %rd0, %rd0, %rd3;
+    mul.wide.u32 %rd2, %r8,  %r12; add.u64 %rd8, %rd0, %rd2;
+    mul.wide.u32 %rd2, %r13, %r12; add.u64 %rd9, %rd0, %rd2;
+    mov.f32 %accA0, 0.0; mov.f32 %accA1, 0.0;
+KL:
+    setp.ge.u32 %p2, %r11, %r7; @%p2 bra RED;
+    ld.global.cs.v4.u32 {{%wa0, %wa1, %wa2, %wa3}}, [%rd1];
+    ld.global.nc.v2.u32 {{%hda0, %hda1}}, [%rd4];
+    mov.f32 %xd00, 0.0; mov.f32 %xd01, 0.0; mov.f32 %xd02, 0.0; mov.f32 %xd03, 0.0;
+    mov.f32 %xd10, 0.0; mov.f32 %xd11, 0.0; mov.f32 %xd12, 0.0; mov.f32 %xd13, 0.0;
+    @%pt0 ld.global.nc.v4.f32 {{%xd00, %xd01, %xd02, %xd03}}, [%rd8];
+    @%pt1 ld.global.nc.v4.f32 {{%xd10, %xd11, %xd12, %xd13}}, [%rd9];
+{_q4_v4_imma_body(("A",))}
+    add.u64 %rd1, %rd1, 512; add.u64 %rd4, %rd4, 64;
+    add.u64 %rd7, %rd7, 1024; add.u64 %rd8, %rd8, 128; add.u64 %rd9, %rd9, 128;
+    add.u32 %r11, %r11, 32; bra KL;
+RED:
+    shl.b32 %r15, %r5, 6; shl.b32 %r16, %r4, 1; add.u32 %r15, %r15, %r16; shl.b32 %r15, %r15, 2;
+    mov.u32 %smp, sm_red; add.u32 %smp, %smp, %r15;
+    st.shared.v2.f32 [%smp], {{%accA0, %accA1}};
+    bar.sync 0;
+    setp.ne.u32 %p3, %r5, 0; @%p3 bra DONE;
+{red_8w}
+    ld.param.u64 %rd12, [p_out];
+    setp.lt.u32 %prA, %r6, %r1;
+    and.pred %p0, %prA, %pt0; @%p0 mad.lo.u32 %r12, %r8,  %r1, %r6; @%p0 mul.wide.u32 %rd13, %r12, 4; @%p0 add.u64 %rd13, %rd12, %rd13; @%p0 st.global.f32 [%rd13], %accA0;
+    and.pred %p0, %prA, %pt1; @%p0 mad.lo.u32 %r12, %r13, %r1, %r6; @%p0 mul.wide.u32 %rd13, %r12, 4; @%p0 add.u64 %rd13, %rd12, %rd13; @%p0 st.global.f32 [%rd13], %accA1;
+DONE:
+    ret;
+}}
+"""
+    return k32 + k16 + k8
 
 
 def _gen_matmul_dense_float_b(is_bf16: bool) -> str:
@@ -1457,11 +1572,11 @@ SK_DS:
     @!%p2 bra DONE;
     shl.b32 %qhi, %qhi, 4;
     or.b32 %packed, %qlo, %qhi;
-    // Interleaved block pairs (requires even n_blocks): pair p = blk >> 1, b = blk & 1, g = lane >> 3, i = lane & 3
-    // byte_off = (p << 5) | (g << 3) | (b << 2) | i -> [blk0.u32[g], blk1.u32[g]] contiguous as 8B v2.u32!
-    shr.u32 %r7, %r5, 1; shl.b32 %r7, %r7, 5;
-    shr.u32 %r8, %r3, 3; shl.b32 %r8, %r8, 3; or.b32 %r7, %r7, %r8;
-    and.b32 %r10, %r5, 1; shl.b32 %r10, %r10, 2; or.b32 %r7, %r7, %r10;
+    // Interleaved 4-block quads (requires n_blocks % 4 == 0): quad q = blk >> 2, b = blk & 3, g = lane >> 3, i = lane & 3
+    // byte_off = (q << 6) | (g << 4) | (b << 2) | i -> [blk0.u32[g]..blk3.u32[g]] contiguous as 16B v4.u32!
+    shr.u32 %r7, %r5, 2; shl.b32 %r7, %r7, 6;
+    shr.u32 %r8, %r3, 3; shl.b32 %r8, %r8, 4; or.b32 %r7, %r7, %r8;
+    and.b32 %r10, %r5, 3; shl.b32 %r10, %r10, 2; or.b32 %r7, %r7, %r10;
     and.b32 %r9, %r3, 3; or.b32 %r7, %r7, %r9;
     ld.param.u64 %rd6, [p_dqs];
     cvt.u64.u32 %rd7, %r7; add.u64 %rd6, %rd6, %rd7;
@@ -1714,24 +1829,27 @@ DONE:
     ret;
 }
 
-// 5. q4_dflash2_conv(hidden, dyn, base, out, dim, block_size, side)
+// 5. q4_dflash2_conv(hidden, dyn, base, out, out_ds, dim, block_size, side)
 // DFlash2 grouped 2-tap dynamic depthwise causal conv inside a block (group_size=16, kernel=2).
-// dyn: [block_size, 2(side), 2(tap), n_groups] (innermost = n_groups=dim/16).
-// base: [2(side), 2(tap), dim] (innermost = dim).
+// - out_ds != 0: fused Q8_0 row quant (side=0 -> out=act_qs int8, out_ds=act_ds f32; requires dim % 32 == 0).
+// - out_ds == 0 && side == 1: fused in-place residual add (out[idx] += conv_val).
+// - out_ds == 0 && side == 0: plain f32 store (out[idx] = conv_val).
 // Launch: grid=div_ceil(dim * block_size, 128), block=128.
 .visible .entry q4_dflash2_conv(
     .param .u64 p_hid,
     .param .u64 p_dyn,
     .param .u64 p_base,
     .param .u64 p_out,
+    .param .u64 p_out_ds,
     .param .u32 p_dim,
     .param .u32 p_bs,
     .param .u32 p_side
 ) {
-    .reg .pred %p<3>;
+    .reg .pred %p<5>;
     .reg .b32 %r<16>;
-    .reg .f32 %f<10>;
-    .reg .b64 %rd<10>;
+    .reg .s32 %s0;
+    .reg .f32 %f<13>;
+    .reg .b64 %rd<11>;
 
     ld.param.u32 %r1, [p_dim];
     ld.param.u32 %r2, [p_bs];
@@ -1778,8 +1896,39 @@ DONE:
     fma.rn.f32 %f6, %f8, %f7, %f6;
 STORE:
     ld.param.u64 %rd9, [p_out];
+    ld.param.u64 %rd10, [p_out_ds];
+    setp.ne.u64 %p3, %rd10, 0;
+    @%p3 bra QUANT_ST;
     mul.wide.u32 %rd8, %r8, 4; add.u64 %rd9, %rd9, %rd8;
+    setp.ne.u32 %p4, %r3, 0;
+    @%p4 ld.global.f32 %f9, [%rd9];
+    @%p4 add.f32 %f6, %f6, %f9;
     st.global.f32 [%rd9], %f6;
+    ret;
+QUANT_ST:
+    abs.f32 %f9, %f6;
+    shfl.sync.bfly.b32 %f10, %f9, 16, 31, 0xffffffff; max.f32 %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9,  8, 31, 0xffffffff; max.f32 %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9,  4, 31, 0xffffffff; max.f32 %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9,  2, 31, 0xffffffff; max.f32 %f9, %f9, %f10;
+    shfl.sync.bfly.b32 %f10, %f9,  1, 31, 0xffffffff; max.f32 %f9, %f9, %f10;
+    mov.f32 %f11, 0f42fe0000;      // 127.0
+    div.rn.f32 %f12, %f9, %f11;    // scale d
+    setp.gt.f32 %p4, %f9, 0.0;
+    mov.f32 %f10, 0.0;
+    @%p4 div.rn.f32 %f10, %f11, %f9;
+    mul.f32 %f6, %f6, %f10;
+    cvt.rni.s32.f32 %s0, %f6;
+    max.s32 %s0, %s0, -127;
+    min.s32 %s0, %s0, 127;
+    cvt.u64.u32 %rd8, %r8; add.u64 %rd9, %rd9, %rd8;
+    st.global.s8 [%rd9], %s0;
+    and.b32 %r15, %r7, 31;
+    setp.eq.u32 %p4, %r15, 0;
+    @!%p4 bra DONE;
+    shr.u32 %r15, %r8, 5;
+    mul.wide.u32 %rd8, %r15, 4; add.u64 %rd10, %rd10, %rd8;
+    st.global.f32 [%rd10], %f12;
 DONE:
     ret;
 }
@@ -1821,7 +1970,7 @@ DONE:
 
     ld.param.f32 %f0, [p_scale];
     ld.param.u64 %rd1, [p_q];
-    shl.b32 %r7, %r1, 7; add.u32 %r7, %r7, %r6;
+    mul.lo.u32 %r7, %r2, 2560; shl.b32 %r15, %r3, 7; add.u32 %r7, %r7, %r15; add.u32 %r7, %r7, %r6;
     mul.wide.u32 %rd2, %r7, 4; add.u64 %rd1, %rd1, %rd2;
     ld.global.nc.v4.f32 {%q0, %q1, %q2, %q3}, [%rd1];
     mul.f32 %q0, %q0, %f0; mul.f32 %q1, %q1, %f0;
@@ -1893,7 +2042,7 @@ CUR_PREP:
 CL:
     setp.ge.u32 %p1, %r14, %r11;
     @%p1 bra MERGE;
-    shl.b32 %r15, %r14, 8; add.u32 %r15, %r15, %r13;
+    mul.lo.u32 %r15, %r14, 2560; add.u32 %r15, %r15, %r13;
     mul.wide.u32 %rd7, %r15, 4;
     add.u64 %rd8, %rd5, %rd7;
     ld.global.nc.v4.f32 {%k0, %k1, %k2, %k3}, [%rd8];
@@ -1971,7 +2120,8 @@ OUT_ST:
     mul.f32 %o0, %o0, %f8; mul.f32 %o1, %o1, %f8;
     mul.f32 %o2, %o2, %f8; mul.f32 %o3, %o3, %f8;
     ld.param.u64 %rd9, [p_out];
-    add.u64 %rd9, %rd9, %rd2;
+    shl.b32 %r7, %r1, 7; add.u32 %r7, %r7, %r6;
+    mul.wide.u32 %rd2, %r7, 4; add.u64 %rd9, %rd9, %rd2;
     st.global.v4.f32 [%rd9], {%o0, %o1, %o2, %o3};
 EXIT:
     ret;
@@ -2567,31 +2717,43 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     dw4q = alloc(nrows * ncols // 2); dw4d = alloc(nrows * nblk_row * 2)
     launch(get_fn("repack_q8_0_to_q4_0"), (nrows * nblk_row + 3) // 4, 128,
            dwqs, dwds, dw4q, dw4d, ctypes.c_uint32(nrows * nblk_row))
-    launch(get_fn("matmul_q4_0_dp4a_b"), (nrows + 31) // 32, 128,
-           dw4q, dw4d, dxq, dxd, dxds, dout, ctypes.c_uint32(nrows), ctypes.c_uint32(ncols), ctypes.c_uint32(btok))
-    chk(cu.cuCtxSynchronize(), "mm_q4_0")
+    chk(cu.cuCtxSynchronize(), "repack_q4")
     w4q_raw = d2h(dw4q, nrows * ncols // 2)
     w4d_raw = d2h(dw4d, nrows * nblk_row * 2)
-    got4 = struct.unpack(f"<{btok*nrows}f", d2h(dout, btok * nrows * 4))
-    max_e4 = 0.0
-    for t in range(btok):
-        for r in range(nrows):
-            ref = 0.0
-            for b in range(nblk_row):
-                wd = f16_to_f32(struct.unpack_from("<H", w4d_raw, (r*nblk_row+b)*2)[0])
-                xd = xd_got[t*nblk_row+b]
-                s = 0
-                for g_ in range(4):
-                    for j in range(4):
-                        gb = r * nblk_row + b
-                        pb = w4q_raw[(gb >> 1) * 32 + g_ * 8 + (gb & 1) * 4 + j]
-                        s += ((pb & 15) - 8) * xq_got[t*ncols+b*32+g_*8+j]
-                        s += ((pb >> 4) - 8) * xq_got[t*ncols+b*32+g_*8+4+j]
-                ref += wd * xd * s
-            max_e4 = max(max_e4, abs(got4[t*nrows+r] - ref))
-    assert max_e4 < 1e-4, f"mm_q4_0 err={max_e4}"
-    print(f"[OK] repack_q8_0_to_q4_0 + matmul_q4_0_dp4a_b (32row IMMA, B=8): err={max_e4:.2e}")
-    # Also verify odd nrows=63 and q4_f32_zero + ncols=256 (hc.up)
+    def _q4_ref(nr_, nc_, bt_):
+        nb_ = nc_ // 32
+        out_r = [0.0] * (bt_ * nr_)
+        for t_ in range(bt_):
+            for r_ in range(nr_):
+                acc = 0.0
+                for b_ in range(nb_):
+                    wd = f16_to_f32(struct.unpack_from("<H", w4d_raw, (r_*nb_+b_)*2)[0])
+                    xd = xd_got[t_*nb_+b_]
+                    gb = r_ * nb_ + b_
+                    q_off = (gb >> 2) * 64 + (gb & 3) * 4
+                    s = 0
+                    for g_ in range(4):
+                        for j in range(4):
+                            pb = w4q_raw[q_off + g_ * 16 + j]
+                            s += ((pb & 15) - 8) * xq_got[t_*nc_+b_*32+g_*8+j]
+                            s += ((pb >> 4) - 8) * xq_got[t_*nc_+b_*32+g_*8+4+j]
+                    acc += wd * xd * s
+                out_r[t_*nr_+r_] = acc
+        return out_r
+    ref_b8 = _q4_ref(nrows, ncols, btok)
+    for kname, rpcta, bx in [
+        ("matmul_q4_0_dp4a_b", 32, 128),
+        ("matmul_q4_0_dp4a_b_16r", 16, 128),
+        ("matmul_q4_0_dp4a_b_8r", 8, 256),
+    ]:
+        launch(get_fn(kname), (nrows + rpcta - 1) // rpcta, bx,
+               dw4q, dw4d, dxq, dxd, dxds, dout, ctypes.c_uint32(nrows), ctypes.c_uint32(ncols), ctypes.c_uint32(btok))
+        chk(cu.cuCtxSynchronize(), kname)
+        got4 = struct.unpack(f"<{btok*nrows}f", d2h(dout, btok * nrows * 4))
+        max_e4 = max(abs(a - b) for a, b in zip(got4, ref_b8))
+        assert max_e4 < 1e-4, f"{kname} err={max_e4}"
+    print(f"[OK] repack_q8_0_to_q4_0 (quad v4.u32) + matmul_q4_0 (32r/16r/8r IMMA, B=8): err={max_e4:.2e}")
+    # Also verify odd nrows=63 and q4_f32_zero + ncols=256 (hc.up) & ncols=128
     launch(get_fn("q4_f32_zero"), (btok * nrows + 127) // 128, 128, dout, ctypes.c_uint32(btok * nrows))
     chk(cu.cuCtxSynchronize(), "zero")
     assert all(v == 0 for v in d2h(dout, btok * nrows * 4)), "q4_f32_zero failed"
@@ -2599,45 +2761,21 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
            dw4q, dw4d, dxq, dxd, dxds, dout, ctypes.c_uint32(63), ctypes.c_uint32(256), ctypes.c_uint32(1))
     chk(cu.cuCtxSynchronize(), "mm_q4_0_256")
     got256 = struct.unpack("<63f", d2h(dout, 63 * 4))
-    e256 = 0.0
-    for r in range(63):
-        ref = 0.0
-        for b in range(8):
-            wd = f16_to_f32(struct.unpack_from("<H", w4d_raw, (r*8+b)*2)[0])
-            xd = xd_got[b]
-            s = 0
-            for g_ in range(4):
-                for j in range(4):
-                    gb = r * 8 + b
-                    pb = w4q_raw[(gb >> 1) * 32 + g_ * 8 + (gb & 1) * 4 + j]
-                    s += ((pb & 15) - 8) * xq_got[b*32+g_*8+j]
-                    s += ((pb >> 4) - 8) * xq_got[b*32+g_*8+4+j]
-            ref += wd * xd * s
-        e256 = max(e256, abs(got256[r] - ref))
+    e256 = max(abs(a - b) for a, b in zip(got256, _q4_ref(63, 256, 1)))
     assert e256 < 1e-4, f"mm_q4_0_256 err={e256}"
-    for _ in range(1):
-        launch(get_fn("matmul_q4_0_dp4a_b"), (63 + 31) // 32, 128,
+    ref_63_5 = _q4_ref(63, 256, 5)
+    for kname, rpcta, bx in [
+        ("matmul_q4_0_dp4a_b", 32, 128),
+        ("matmul_q4_0_dp4a_b_16r", 16, 128),
+        ("matmul_q4_0_dp4a_b_8r", 8, 256),
+    ]:
+        launch(get_fn(kname), (63 + rpcta - 1) // rpcta, bx,
                dw4q, dw4d, dxq, dxd, dxds, dout, ctypes.c_uint32(63), ctypes.c_uint32(256), ctypes.c_uint32(5))
-        chk(cu.cuCtxSynchronize(), "mm_q4_0_256_b5")
+        chk(cu.cuCtxSynchronize(), f"{kname}_256_b5")
         g5 = struct.unpack(f"<{5*63}f", d2h(dout, 5 * 63 * 4))
-        e5 = 0.0
-        for t_ in range(5):
-            for r in range(63):
-                ref = 0.0
-                for b in range(8):
-                    wd = f16_to_f32(struct.unpack_from("<H", w4d_raw, (r*8+b)*2)[0])
-                    xd = xd_got[t_*8+b]
-                    s = 0
-                    for g_ in range(4):
-                        for j in range(4):
-                            gb = r * 8 + b
-                            pb = w4q_raw[(gb >> 1) * 32 + g_ * 8 + (gb & 1) * 4 + j]
-                            s += ((pb & 15) - 8) * xq_got[t_*256+b*32+g_*8+j]
-                            s += ((pb >> 4) - 8) * xq_got[t_*256+b*32+g_*8+4+j]
-                    ref += wd * xd * s
-                e5 = max(e5, abs(g5[t_*63+r] - ref))
-        assert e5 < 1e-4, f"mm_q4_0_256_b5 err={e5}"
-    print(f"[OK] q4_f32_zero + matmul_q4_0_dp4a_b (nrows=63, ncols=256, B=1/5): err={e256:.2e}/{e5:.2e}")
+        e5 = max(abs(a - b) for a, b in zip(g5, ref_63_5))
+        assert e5 < 1e-4, f"{kname}_256_b5 err={e5}"
+    print(f"[OK] q4_f32_zero + matmul_q4_0 (32r/16r/8r, nrows=63, ncols=256, B=1/5): err={e256:.2e}/{e5:.2e}")
 
     # 2. matmul_f32_b & matmul_bf16_b
     wf = [rng.uniform(-1, 1) for _ in range(32 * 256)]
@@ -2855,33 +2993,53 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     chk(cu.cuCtxSynchronize(), "swiglu_ilv_nodsum")
     print(f"[OK] q4_swiglu_interleaved_quant (ff={ff_s}, B={bt_s}, dsum+null): err={max_es:.2e}")
 
-    # 5. q4_dflash2_conv
+    # 5. q4_dflash2_conv (plain side 0, fused Q8_0 quant side 0, fused residual-add side 1)
     dim, bs = 256, 8
     ng = dim // 16
     hid = [rng.uniform(-1, 1) for _ in range(bs * dim)]
+    res0 = [rng.uniform(-1, 1) for _ in range(bs * dim)]
     dyn = [rng.uniform(-0.5, 0.5) for _ in range(bs * 2 * 2 * ng)]
     base = [rng.uniform(-0.5, 0.5) for _ in range(2 * 2 * dim)]
     dh = alloc(len(hid)*4); h2d(dh, struct.pack(f"<{len(hid)}f", *hid))
     dd = alloc(len(dyn)*4); h2d(dd, struct.pack(f"<{len(dyn)}f", *dyn))
     db = alloc(len(base)*4); h2d(db, struct.pack(f"<{len(base)}f", *base))
-    do = alloc(len(hid)*4)
-    for side in (0, 1):
-        launch(get_fn("q4_dflash2_conv"), (dim * bs + 127) // 128, 128,
-               dh, dd, db, do, ctypes.c_uint32(dim), ctypes.c_uint32(bs), ctypes.c_uint32(side))
-        chk(cu.cuCtxSynchronize(), "df2_conv")
-        gc = struct.unpack(f"<{bs*dim}f", d2h(do, bs * dim * 4))
-        ec = 0.0
+    do = alloc(len(hid)*4); do_qs = alloc(len(hid)); do_ds = alloc((len(hid)//32)*4)
+    def _conv_ref(side_):
+        out_ = [0.0] * (bs * dim)
         for t in range(bs):
             for c in range(dim):
                 g = c // 16
-                w0 = base[(side*2+0)*dim+c] + dyn[((t*2+side)*2+0)*ng+g]
-                w1 = base[(side*2+1)*dim+c] + dyn[((t*2+side)*2+1)*ng+g]
-                ref = w0 * hid[t*dim+c] + (w1 * hid[(t-1)*dim+c] if t > 0 else 0.0)
-                ec = max(ec, abs(gc[t*dim+c] - ref))
-        assert ec < 1e-5, ec
-    print(f"[OK] q4_dflash2_conv (side 0 & 1): err={ec:.2e}")
+                w0 = base[(side_*2+0)*dim+c] + dyn[((t*2+side_)*2+0)*ng+g]
+                w1 = base[(side_*2+1)*dim+c] + dyn[((t*2+side_)*2+1)*ng+g]
+                out_[t*dim+c] = w0 * hid[t*dim+c] + (w1 * hid[(t-1)*dim+c] if t > 0 else 0.0)
+        return out_
+    ref0 = _conv_ref(0)
+    launch(get_fn("q4_dflash2_conv"), (dim * bs + 127) // 128, 128,
+           dh, dd, db, do, ctypes.c_uint64(0), ctypes.c_uint32(dim), ctypes.c_uint32(bs), ctypes.c_uint32(0))
+    chk(cu.cuCtxSynchronize(), "df2_conv0")
+    ec = max(abs(a - b) for a, b in zip(struct.unpack(f"<{bs*dim}f", d2h(do, bs*dim*4)), ref0))
+    assert ec < 1e-5, ec
+    launch(get_fn("q4_dflash2_conv"), (dim * bs + 127) // 128, 128,
+           dh, dd, db, do_qs, do_ds, ctypes.c_uint32(dim), ctypes.c_uint32(bs), ctypes.c_uint32(0))
+    chk(cu.cuCtxSynchronize(), "df2_conv0_q")
+    c_qs = struct.unpack(f"<{bs*dim}b", d2h(do_qs, bs*dim))
+    c_ds = struct.unpack(f"<{bs*(dim//32)}f", d2h(do_ds, (bs*dim//32)*4))
+    for blk_i in range(bs * dim // 32):
+        sl = ref0[blk_i*32:(blk_i+1)*32]
+        d_ref = max(abs(v) for v in sl) / 127.0
+        assert abs(c_ds[blk_i] - d_ref) < 1e-5
+        for j in range(32):
+            assert abs(c_qs[blk_i*32+j] * c_ds[blk_i] - sl[j]) <= d_ref * 0.55 + 2e-5
+    h2d(do, struct.pack(f"<{len(res0)}f", *res0))
+    launch(get_fn("q4_dflash2_conv"), (dim * bs + 127) // 128, 128,
+           dh, dd, db, do, ctypes.c_uint64(0), ctypes.c_uint32(dim), ctypes.c_uint32(bs), ctypes.c_uint32(1))
+    chk(cu.cuCtxSynchronize(), "df2_conv1_add")
+    ref1 = [a + b for a, b in zip(res0, _conv_ref(1))]
+    ec1 = max(abs(a - b) for a, b in zip(struct.unpack(f"<{bs*dim}f", d2h(do, bs*dim*4)), ref1))
+    assert ec1 < 1e-5, ec1
+    print(f"[OK] q4_dflash2_conv (side0 plain+Q8_0 quant, side1 residual add): err={max(ec, ec1):.2e}")
 
-    # 6. q4_dflash2_attn_f16 (ring wrap + causal=1)
+    # 6. q4_dflash2_attn_f16 (fused [k(256); v(256); q(2048)] stride 2560, ring wrap + causal=1)
     wcap, wstart, wlen, bt = 32, 24, 20, 8
     scale = 1.0 / math.sqrt(128.0)
     q = [rng.uniform(-0.5, 0.5) for _ in range(bt * 16 * 128)]
@@ -2889,14 +3047,13 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     vc_f = [f16_to_f32(f32_to_f16(rng.uniform(-0.5, 0.5))) for _ in range(wcap * 2 * 128)]
     kcur = [rng.uniform(-0.5, 0.5) for _ in range(bt * 2 * 128)]
     vcur = [rng.uniform(-0.5, 0.5) for _ in range(bt * 2 * 128)]
-    dq = alloc(len(q)*4); h2d(dq, struct.pack(f"<{len(q)}f", *q))
+    qkv_packed = [v for t in range(bt) for v in (kcur[t*256:(t+1)*256] + vcur[t*256:(t+1)*256] + q[t*2048:(t+1)*2048])]
+    dqkv = alloc(len(qkv_packed)*4); h2d(dqkv, struct.pack(f"<{len(qkv_packed)}f", *qkv_packed))
     dkc = alloc(len(kc_f)*2); h2d(dkc, struct.pack(f"<{len(kc_f)}H", *[f32_to_f16(x) for x in kc_f]))
     dvc = alloc(len(vc_f)*2); h2d(dvc, struct.pack(f"<{len(vc_f)}H", *[f32_to_f16(x) for x in vc_f]))
-    dkcu = alloc(len(kcur)*4); h2d(dkcu, struct.pack(f"<{len(kcur)}f", *kcur))
-    dvcu = alloc(len(vcur)*4); h2d(dvcu, struct.pack(f"<{len(vcur)}f", *vcur))
     dao = alloc(len(q)*4)
     launch(get_fn("q4_dflash2_attn_f16"), bt * 16, 256,
-           dq, dkc, dvc, dkcu, dvcu, dao,
+           ctypes.c_uint64(dqkv.value + 512*4), dkc, dvc, dqkv, ctypes.c_uint64(dqkv.value + 256*4), dao,
            ctypes.c_uint32(wstart), ctypes.c_uint32(wlen), ctypes.c_uint32(wcap),
            ctypes.c_uint32(bt), ctypes.c_uint32(1), ctypes.c_float(scale))
     chk(cu.cuCtxSynchronize(), "df2_attn")
@@ -3082,15 +3239,15 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
         chk(cu.cuCtxSynchronize(), "bg")
         dt_g = (time.perf_counter() - t0) / 50
         print(f"[BENCH] q4_gdn_step_b {tag_g:8s}: {dt_g*1e6:5.1f}us | 30L={dt_g*30*1e3:4.2f}ms")
-    dkc2 = alloc(2048 * 256 * 2); dvc2 = alloc(2048 * 256 * 2); dqdf = alloc(8 * 2048 * 4); dkdf = alloc(8 * 256 * 4); dodf = alloc(8 * 2048 * 4)
+    dkc2 = alloc(2048 * 256 * 2); dvc2 = alloc(2048 * 256 * 2); dqdf = alloc(8 * 2560 * 4); dodf = alloc(8 * 2048 * 4)
     fdf = get_fn("q4_dflash2_attn_f16")
     for wl in (128, 2048):
         for _ in range(3):
-            launch(fdf, 8 * 16, 256, dqdf, dkc2, dvc2, dkdf, dkdf, dodf, ctypes.c_uint32(0), ctypes.c_uint32(wl), ctypes.c_uint32(2048), ctypes.c_uint32(8), ctypes.c_uint32(1), ctypes.c_float(1.0 / math.sqrt(128.0)))
+            launch(fdf, 8 * 16, 256, ctypes.c_uint64(dqdf.value + 512*4), dkc2, dvc2, dqdf, ctypes.c_uint64(dqdf.value + 256*4), dodf, ctypes.c_uint32(0), ctypes.c_uint32(wl), ctypes.c_uint32(2048), ctypes.c_uint32(8), ctypes.c_uint32(1), ctypes.c_float(1.0 / math.sqrt(128.0)))
         chk(cu.cuCtxSynchronize(), "wdf")
         t0 = time.perf_counter()
         for _ in range(50):
-            launch(fdf, 8 * 16, 256, dqdf, dkc2, dvc2, dkdf, dkdf, dodf, ctypes.c_uint32(0), ctypes.c_uint32(wl), ctypes.c_uint32(2048), ctypes.c_uint32(8), ctypes.c_uint32(1), ctypes.c_float(1.0 / math.sqrt(128.0)))
+            launch(fdf, 8 * 16, 256, ctypes.c_uint64(dqdf.value + 512*4), dkc2, dvc2, dqdf, ctypes.c_uint64(dqdf.value + 256*4), dodf, ctypes.c_uint32(0), ctypes.c_uint32(wl), ctypes.c_uint32(2048), ctypes.c_uint32(8), ctypes.c_uint32(1), ctypes.c_float(1.0 / math.sqrt(128.0)))
         chk(cu.cuCtxSynchronize(), "bdf")
         dt_d = (time.perf_counter() - t0) / 50
         print(f"[BENCH] q4_dflash2_attn_f16 win={wl:4d} B=8: {dt_d*1e6:5.1f}us | 5L={dt_d*5*1e3:4.2f}ms")

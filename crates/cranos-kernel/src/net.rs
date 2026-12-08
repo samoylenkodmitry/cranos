@@ -1641,7 +1641,7 @@ impl NetStack {
             let esp_info = crate::fat32::summary_line();
             let ntfs_info = crate::ntfs::summary_line();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.19\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.20\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -2063,6 +2063,7 @@ impl NetStack {
                     parse_u("moe_spec"),
                     parse_b("dflash"),
                     parse_b("df_q4"),
+                    parse_b("df_adapt"),
                     parse_u("draft_max"),
                     parse_u("p_min"),
                 );
@@ -2073,7 +2074,7 @@ impl NetStack {
             let c = crate::nvgpu_qwen4::get_config();
             let prof = crate::nvgpu_qwen4::prof_line().unwrap_or_default();
             let body = format!(
-                "{{\"dense_q4\":{},\"promote_min_freq\":{},\"max_promote\":{},\"max_inflight\":{},\"ctx\":{},\"moe_spec\":{},\"dflash\":{},\"df_q4\":{},\"draft_max\":{},\"p_min\":{},\"status\":\"{}\",\"prof\":\"{}\"}}\n",
+                "{{\"dense_q4\":{},\"promote_min_freq\":{},\"max_promote\":{},\"max_inflight\":{},\"ctx\":{},\"moe_spec\":{},\"dflash\":{},\"df_q4\":{},\"df_adapt\":{},\"draft_max\":{},\"p_min\":{},\"status\":\"{}\",\"prof\":\"{}\"}}\n",
                 c.dense_q4,
                 c.promote_min_freq,
                 c.max_promote_per_layer,
@@ -2082,6 +2083,7 @@ impl NetStack {
                 c.moe_spec_budget,
                 c.dflash_enabled,
                 c.dflash_q4,
+                c.dflash_adaptive,
                 c.dflash_draft_max,
                 c.dflash_p_min_x100,
                 json_escape(&crate::nvgpu_llm::status_line()),
@@ -2167,7 +2169,7 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/sys" {
             let mut body = String::new();
-            body.push_str("CranOS v0.19 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
+            body.push_str("CranOS v0.20 Bare-Metal Rescue, Sandbox, Network & KVM Node\n");
             body.push_str(&format!("NIC: {} ({})\n", self.nic.name, format_mac(self.nic.mac)));
             body.push_str(&format!(
                 "IP: {}  Mask: {}  GW: {}  DNS: {}  VNC: :{}\n",

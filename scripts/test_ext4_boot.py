@@ -554,9 +554,9 @@ def main() -> None:
         print(f"[http-verify] /health -> {http_health.strip()}", flush=True)
         print(f"[http-verify] /screen.bmp?scale=2 -> {len(http_bmp)} bytes in {t_bmp_ms}ms", flush=True)
         print(f"[http-verify] /v1/chat/completions -> {http_chat.strip()}", flush=True)
-        assert '"os":"CranOS v0.19"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health and '"sata_disks":1' in http_health and '"zim_archives":1' in http_health, f"unexpected /health response: {http_health}"
+        assert '"os":"CranOS v0.20"' in http_health and '"ip":"10.0.2.15"' in http_health and '"sandbox":true' in http_health and '"sata_disks":1' in http_health and '"zim_archives":1' in http_health, f"unexpected /health response: {http_health}"
         assert "NVMe SMART & Storage Audit" in http_sys and "SMART:" in http_sys and "Ring-3 W^X" in http_sys, f"unexpected /sys response: {http_sys}"
-        assert "CranOS v0.19 KVM" in http_kvm, "unexpected /kvm HTML response"
+        assert "CranOS v0.20 KVM" in http_kvm, "unexpected /kvm HTML response"
         assert "[MODEL_LOADED]" in http_logs and "[net] Ready Intel e1000" in http_logs, "unexpected /logs response"
         assert http_bmp[:2] == b"BM" and len(http_bmp) == 54 + 960 * 540 * 3 and any(http_bmp[54:4096]), f"unexpected /screen.bmp len={len(http_bmp)}"
         assert '"ok":true' in http_inp, f"unexpected /input response: {http_inp}"
@@ -565,12 +565,12 @@ def main() -> None:
 
         # CranOS v0.16 Rescue, Forensics, Ring-3 W^X Sandbox, NTFS, SATA AHCI, Kiwix ZIM, Agent Tool, PCAP, Raw Disk, ext4 Range & FAT32 ESP Rescue checks
         http_triage = urllib.request.urlopen("http://127.0.0.1:18080/triage", timeout=8).read().decode("utf-8", errors="replace")
-        assert "CranOS v0.19 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
+        assert "CranOS v0.20 Autonomous Bare-Metal Triage" in http_triage, f"unexpected /triage: {http_triage[:300]}"
         assert "sata0:" in http_triage, f"missing SATA AHCI entry in /triage: {http_triage[:600]}"
         assert "Error Information Log" in http_triage and "PCIe Link Health" in http_triage and "SMBIOS" in http_triage, "missing forensics sections in /triage"
 
         http_bundle = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/bundle.json", timeout=8).read().decode("utf-8"))
-        assert http_bundle["os"] == "CranOS v0.19" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
+        assert http_bundle["os"] == "CranOS v0.20" and len(http_bundle["models"]) >= 1, f"unexpected /bundle.json keys: {list(http_bundle.keys())}"
 
         http_boot = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/boot/entries", timeout=4).read().decode("utf-8"))
         assert "boot_current" in http_boot and isinstance(http_boot["entries"], list), f"unexpected /boot/entries: {http_boot}"
@@ -728,7 +728,7 @@ def main() -> None:
         sata_gpt = urllib.request.urlopen("http://127.0.0.1:18080/disk/raw?disk=2&lba=1&count=1", timeout=4).read()
         assert sata_gpt[:8] == b"EFI PART", f"SATA AHCI raw GPT read failed: {sata_gpt[:16]!r}"
         zim_browse = urllib.request.urlopen("http://127.0.0.1:18080/zim/browse", timeout=4).read().decode("utf-8")
-        assert "CranOS v0.19 Offline Kiwix Library" in zim_browse, "unexpected /zim/browse HTML"
+        assert "CranOS v0.20 Offline Kiwix Library" in zim_browse, "unexpected /zim/browse HTML"
         zim_cat = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/list", timeout=4).read().decode("utf-8"))
         assert zim_cat["ok"] and zim_cat["count"] == 1 and zim_cat["archives"][0]["title"] == "Test Offline Wiki", f"bad /zim/list: {zim_cat}"
         zim_srch = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/zim/search?archive=test_wiki&q=Rust", timeout=4).read().decode("utf-8"))
@@ -835,7 +835,7 @@ def main() -> None:
         post_json("/desktop", {"action": "open", "app": "chat"})
         print("[v0.18-verify] Workspaces, Code Studio (Ring-3 + /ram), edge snap, theme, and right-click context menu verified", flush=True)
 
-        # CranOS v0.19: verify UI present telemetry, POST /gpu/ui_bench (AVX2 WC path), and df_q4 flag in /gpu/config
+        # CranOS v0.20: verify UI present telemetry, POST /gpu/ui_bench (AVX2 WC path), and df_q4 flag in /gpu/config
         de_st = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=10).read())
         uip = de_st.get("ui_present", {})
         assert uip.get("mode") in ("AVX2 WC", "Scalar WC", "RTX 2070 DMA"), f"unexpected ui_present: {uip}"
@@ -846,12 +846,15 @@ def main() -> None:
         assert ub.get("ok") is True and ub.get("scalar_us", 0) >= 1 and ub.get("avx2_us", 0) >= 1, f"bad ui_bench: {ub}"
         cfg_raw = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/gpu/config", timeout=10).read())
         assert cfg_raw.get("df_q4") is True, f"expected df_q4 default true: {cfg_raw}"
-        st_cf, raw_cf = post_json("/gpu/config?df_q4=0", {})
-        assert st_cf == 200 and json.loads(raw_cf).get("df_q4") is False, f"df_q4 toggle off failed: {raw_cf}"
-        st_cf, raw_cf = post_json("/gpu/config?df_q4=1", {})
-        assert st_cf == 200 and json.loads(raw_cf).get("df_q4") is True, f"df_q4 toggle on failed: {raw_cf}"
+        assert cfg_raw.get("df_adapt") is True, f"expected df_adapt default true: {cfg_raw}"
+        st_cf, raw_cf = post_json("/gpu/config?df_q4=0&df_adapt=0", {})
+        j_cf = json.loads(raw_cf)
+        assert st_cf == 200 and j_cf.get("df_q4") is False and j_cf.get("df_adapt") is False, f"toggle off failed: {raw_cf}"
+        st_cf, raw_cf = post_json("/gpu/config?df_q4=1&df_adapt=1", {})
+        j_cf = json.loads(raw_cf)
+        assert st_cf == 200 and j_cf.get("df_q4") is True and j_cf.get("df_adapt") is True, f"toggle on failed: {raw_cf}"
         print(
-            f"[v0.19-verify] UI present mode={uip['mode']} scalar={ub['scalar_us']}us avx2={ub['avx2_us']}us df_q4=ok",
+            f"[v0.20-verify] UI present mode={uip['mode']} scalar={ub['scalar_us']}us avx2={ub['avx2_us']}us df_q4=ok df_adapt=ok",
             flush=True,
         )
 

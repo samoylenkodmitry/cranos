@@ -80,6 +80,7 @@ static CFG_CTX_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 static CFG_MOE_SPEC_BUDGET: AtomicUsize = AtomicUsize::new(0);
 static CFG_DFLASH_ENABLED: AtomicBool = AtomicBool::new(true);
 static CFG_DFLASH_Q4: AtomicBool = AtomicBool::new(true);
+static CFG_DFLASH_ADAPTIVE: AtomicBool = AtomicBool::new(true);
 static CFG_DFLASH_DRAFT_MAX: AtomicUsize = AtomicUsize::new(7);
 static CFG_DFLASH_P_MIN_X100: AtomicUsize = AtomicUsize::new(0);
 
@@ -92,6 +93,7 @@ pub struct Qwen4ConfigSnapshot {
     pub moe_spec_budget: usize,
     pub dflash_enabled: bool,
     pub dflash_q4: bool,
+    pub dflash_adaptive: bool,
     pub dflash_draft_max: usize,
     pub dflash_p_min_x100: usize,
 }
@@ -106,9 +108,14 @@ pub fn get_config() -> Qwen4ConfigSnapshot {
         moe_spec_budget: CFG_MOE_SPEC_BUDGET.load(Ordering::Relaxed),
         dflash_enabled: CFG_DFLASH_ENABLED.load(Ordering::Relaxed),
         dflash_q4: CFG_DFLASH_Q4.load(Ordering::Relaxed),
+        dflash_adaptive: CFG_DFLASH_ADAPTIVE.load(Ordering::Relaxed),
         dflash_draft_max: CFG_DFLASH_DRAFT_MAX.load(Ordering::Relaxed),
         dflash_p_min_x100: CFG_DFLASH_P_MIN_X100.load(Ordering::Relaxed),
     }
+}
+
+pub fn dflash_adaptive() -> bool {
+    CFG_DFLASH_ADAPTIVE.load(Ordering::Relaxed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -121,6 +128,7 @@ pub fn set_config(
     moe_spec_budget: Option<usize>,
     dflash_enabled: Option<bool>,
     dflash_q4: Option<bool>,
+    dflash_adaptive: Option<bool>,
     dflash_draft_max: Option<usize>,
     dflash_p_min_x100: Option<usize>,
 ) {
@@ -147,6 +155,9 @@ pub fn set_config(
     }
     if let Some(v) = dflash_q4 {
         CFG_DFLASH_Q4.store(v, Ordering::Relaxed);
+    }
+    if let Some(v) = dflash_adaptive {
+        CFG_DFLASH_ADAPTIVE.store(v, Ordering::Relaxed);
     }
     if let Some(v) = dflash_draft_max {
         CFG_DFLASH_DRAFT_MAX.store(v.min(7), Ordering::Relaxed);
@@ -176,6 +187,63 @@ pub(crate) struct DenseMat {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct DenseMmKernels {
+    pub(crate) mm_q8_b: u64,
+    pub(crate) mm_q4_b: u64,
+    pub(crate) mm_q4_16r: u64,
+    pub(crate) mm_q4_8r: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn push_mm_dense_qmd(
+    cb: &mut ChainBuilder,
+    mk: DenseMmKernels,
+    mat: DenseMat,
+    xqs: u64,
+    xds: u64,
+    xdsum: u64,
+    out: u64,
+    rows: u32,
+    cols: u32,
+    b: u32,
+) -> usize {
+    if mat.is_q4 {
+        let mut p = [0u8; 60];
+        wr64(&mut p, 0, mat.qs);
+        wr64(&mut p, 8, mat.ds);
+        wr64(&mut p, 16, xqs);
+        wr64(&mut p, 24, xds);
+        wr64(&mut p, 32, xdsum);
+        wr64(&mut p, 40, out);
+        wr32(&mut p, 48, rows);
+        wr32(&mut p, 52, cols);
+        wr32(&mut p, 56, b);
+        if b == 1 {
+            cb.push(&qk2::K_MATMUL_Q4_0_DP4A_B, mk.mm_q4_b, rows.div_ceil(8), 128, &p)
+        } else if rows <= 512 && cols >= 2048 {
+            cb.push(&qk2::K_MATMUL_Q4_0_DP4A_B_8R, mk.mm_q4_8r, rows.div_ceil(8), 256, &p)
+        } else if rows < 12288 {
+            cb.push(&qk2::K_MATMUL_Q4_0_DP4A_B_16R, mk.mm_q4_16r, rows.div_ceil(16), 128, &p)
+        } else {
+            cb.push(&qk2::K_MATMUL_Q4_0_DP4A_B, mk.mm_q4_b, rows.div_ceil(32), 128, &p)
+        }
+    } else {
+        let gx = if b == 1 { rows.div_ceil(8) } else { rows.div_ceil(16) };
+        let mut p = [0u8; 52];
+        wr64(&mut p, 0, mat.qs);
+        wr64(&mut p, 8, mat.ds);
+        wr64(&mut p, 16, xqs);
+        wr64(&mut p, 24, xds);
+        wr64(&mut p, 32, out);
+        wr32(&mut p, 40, rows);
+        wr32(&mut p, 44, cols);
+        wr32(&mut p, 48, b);
+        cb.push(&qk2::K_MATMUL_Q8_0_DP4A_B, mk.mm_q8_b, gx, 128, &p)
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Q4Kernels {
     init_hc_b: u64,
     hc_norm_q_b: u64,
@@ -184,7 +252,6 @@ struct Q4Kernels {
     hc_combine_b: u64,
     ple_conv_b: u64,
     gdn_conv_b: u64,
-    gdn_l2_b: u64,
     gdn_step_b: u64,
     qsa_norm_rope_b: u64,
     qsa_attn_b: u64,
@@ -196,8 +263,7 @@ struct Q4Kernels {
     rmsnorm_q_b: u64,
     repack_q4: u64,
     quant_q8_rows: u64,
-    mm_q8_b: u64,
-    mm_q4_b: u64,
+    mm: DenseMmKernels,
     mm_f32_b: u64,
     mm_bf16_b: u64,
     moe_q4k_gu: u64,
@@ -226,7 +292,6 @@ impl Q4Kernels {
             hc_combine_b: st.upload_kernel_blob(&qkb::K_Q4_HC_COMBINE_B)?,
             ple_conv_b: st.upload_kernel_blob(&qkb::K_Q4_PLE_GATE_CONV_ADD_B)?,
             gdn_conv_b: st.upload_kernel_blob(&qkb::K_Q4_GDN_CONV_SILU_B)?,
-            gdn_l2_b: st.upload_kernel_blob(&qkb::K_Q4_GDN_L2_NORM_128_B)?,
             gdn_step_b: st.upload_kernel_blob(&qk2::K_Q4_GDN_STEP_B)?,
             qsa_norm_rope_b: st.upload_kernel_blob(&qkb::K_Q4_QSA_NORM_ROPE_KV_B)?,
             qsa_attn_b: st.upload_kernel_blob(&qkb::K_Q4_QSA_ATTN_F16_HD256_B)?,
@@ -238,8 +303,12 @@ impl Q4Kernels {
             rmsnorm_q_b: st.upload_kernel_blob(&qkb::K_Q4_RMSNORM_QUANT_B)?,
             repack_q4: st.upload_kernel_blob(&qk2::K_REPACK_Q8_0_TO_Q4_0)?,
             quant_q8_rows: st.upload_kernel_blob(&qk2::K_Q4_QUANT_Q8_0_ROWS)?,
-            mm_q8_b: st.upload_kernel_blob(&qk2::K_MATMUL_Q8_0_DP4A_B)?,
-            mm_q4_b: st.upload_kernel_blob(&qk2::K_MATMUL_Q4_0_DP4A_B)?,
+            mm: DenseMmKernels {
+                mm_q8_b: st.upload_kernel_blob(&qk2::K_MATMUL_Q8_0_DP4A_B)?,
+                mm_q4_b: st.upload_kernel_blob(&qk2::K_MATMUL_Q4_0_DP4A_B)?,
+                mm_q4_16r: st.upload_kernel_blob(&qk2::K_MATMUL_Q4_0_DP4A_B_16R)?,
+                mm_q4_8r: st.upload_kernel_blob(&qk2::K_MATMUL_Q4_0_DP4A_B_8R)?,
+            },
             mm_f32_b: st.upload_kernel_blob(&qk2::K_MATMUL_F32_B)?,
             mm_bf16_b: st.upload_kernel_blob(&qk2::K_MATMUL_BF16_B)?,
             moe_q4k_gu: st.upload_kernel_blob(&qk2::K_MOE_Q4_K_GU_SLOT)?,
@@ -494,7 +563,7 @@ fn upload_dense_mat_into(
     let blks_per_row = mat.cols / 32;
     let total = mat.rows * blks_per_row;
     let chunk_cap = if use_q4 {
-        stg.chunk_blocks & !1
+        stg.chunk_blocks & !3
     } else {
         stg.chunk_blocks
     };
@@ -580,22 +649,33 @@ fn upload_dense_mat_into(
     Ok(())
 }
 
-pub(crate) fn upload_dense_mat(
+pub(crate) fn upload_dense_group(
     st: &mut ComputeState,
     slab: &mut VramSlab,
-    mat: Qwen4Mat<'_>,
+    mats: &[Qwen4Mat<'_>],
     want_q4: bool,
     stg: &mut UploadStage,
 ) -> Result<DenseMat, String> {
-    if (mat.cols % 32) != 0 {
-        return Err(format!("dense mat cols {} not multiple of 32", mat.cols));
+    let cols = mats.first().ok_or_else(|| String::from("empty dense group"))?.cols;
+    if (cols % 32) != 0 {
+        return Err(format!("dense mat cols {} not multiple of 32", cols));
     }
-    let use_q4 = want_q4 && (mat.cols % 64) == 0;
-    let total = mat.rows * (mat.cols / 32);
+    for m in mats {
+        if m.cols != cols {
+            return Err(format!("dense group incompatible cols {} vs {}", cols, m.cols));
+        }
+    }
+    let use_q4 = want_q4 && (cols % 128) == 0;
+    let blks_per_row = cols / 32;
+    let total: usize = mats.iter().map(|m| m.rows * blks_per_row).sum();
     let qs_stride = if use_q4 { 16u64 } else { 32u64 };
     let qs = slab.alloc((total as u64) * qs_stride, 256)?;
     let ds = slab.alloc((total as u64) * 2, 256)?;
-    upload_dense_mat_into(st, mat, use_q4, qs, ds, 0, stg)?;
+    let mut base_blk = 0usize;
+    for &m in mats {
+        upload_dense_mat_into(st, m, use_q4, qs, ds, base_blk, stg)?;
+        base_blk += m.rows * blks_per_row;
+    }
     Ok(DenseMat {
         qs,
         ds,
@@ -603,34 +683,14 @@ pub(crate) fn upload_dense_mat(
     })
 }
 
-pub(crate) fn upload_dense_pair(
+pub(crate) fn upload_dense_mat(
     st: &mut ComputeState,
     slab: &mut VramSlab,
-    a: Qwen4Mat<'_>,
-    b: Qwen4Mat<'_>,
+    mat: Qwen4Mat<'_>,
     want_q4: bool,
     stg: &mut UploadStage,
 ) -> Result<DenseMat, String> {
-    if a.cols != b.cols || (a.cols % 32) != 0 {
-        return Err(format!(
-            "dense pair incompatible cols {} vs {}",
-            a.cols, b.cols
-        ));
-    }
-    let use_q4 = want_q4 && (a.cols % 64) == 0;
-    let blks_per_row = a.cols / 32;
-    let a_blks = a.rows * blks_per_row;
-    let total = a_blks + b.rows * blks_per_row;
-    let qs_stride = if use_q4 { 16u64 } else { 32u64 };
-    let qs = slab.alloc((total as u64) * qs_stride, 256)?;
-    let ds = slab.alloc((total as u64) * 2, 256)?;
-    upload_dense_mat_into(st, a, use_q4, qs, ds, 0, stg)?;
-    upload_dense_mat_into(st, b, use_q4, qs, ds, a_blks, stg)?;
-    Ok(DenseMat {
-        qs,
-        ds,
-        is_q4: use_q4,
-    })
+    upload_dense_group(st, slab, &[mat], want_q4, stg)
 }
 
 pub(crate) struct ChainBuilder {
@@ -739,9 +799,7 @@ enum MixerGpu {
         save_ba: u64,
     },
     Qsa {
-        wq: DenseMat,
-        wk: DenseMat,
-        wv: DenseMat,
+        wqkv: DenseMat,
         wo: DenseMat,
         qn: u64,
         kn: u64,
@@ -790,8 +848,6 @@ struct ActAddrs {
     ssm_out: u64,
     q_full: u64,
     q_out: u64,
-    k_va: u64,
-    v_va: u64,
     attn_out: u64,
     idx_q_raw: u64,
     idx_scores: u64,
@@ -1194,7 +1250,7 @@ fn check_compat(m: &Qwen4ExpModel<'_>) -> Option<&'static str> {
 }
 
 pub(crate) fn dense_aligned(m: Qwen4Mat<'_>, want_q4: bool) -> u64 {
-    let use_q4 = want_q4 && (m.cols % 64) == 0;
+    let use_q4 = want_q4 && (m.cols % 128) == 0;
     let nb = ((m.rows as u64) * (m.cols as u64)) / 32;
     let qs = if use_q4 { nb * 16 } else { nb * 32 };
     ((qs + 255) & !255) + ((nb * 2 + 255) & !255)
@@ -1266,32 +1322,7 @@ impl NvGpuQwen4 {
                              cols: u32,
                              b: u32|
          -> usize {
-            if mat.is_q4 {
-                let gx = if b == 1 { rows.div_ceil(8) } else { rows.div_ceil(32) };
-                let mut p = [0u8; 60];
-                wr64(&mut p, 0, mat.qs);
-                wr64(&mut p, 8, mat.ds);
-                wr64(&mut p, 16, xqs);
-                wr64(&mut p, 24, xds);
-                wr64(&mut p, 32, xdsum);
-                wr64(&mut p, 40, out);
-                wr32(&mut p, 48, rows);
-                wr32(&mut p, 52, cols);
-                wr32(&mut p, 56, b);
-                cb.push(&qk2::K_MATMUL_Q4_0_DP4A_B, q4k.mm_q4_b, gx, 128, &p)
-            } else {
-                let gx = if b == 1 { rows.div_ceil(8) } else { rows.div_ceil(16) };
-                let mut p = [0u8; 52];
-                wr64(&mut p, 0, mat.qs);
-                wr64(&mut p, 8, mat.ds);
-                wr64(&mut p, 16, xqs);
-                wr64(&mut p, 24, xds);
-                wr64(&mut p, 32, out);
-                wr32(&mut p, 40, rows);
-                wr32(&mut p, 44, cols);
-                wr32(&mut p, 48, b);
-                cb.push(&qk2::K_MATMUL_Q8_0_DP4A_B, q4k.mm_q8_b, gx, 128, &p)
-            }
+            push_mm_dense_qmd(cb, q4k.mm, mat, xqs, xds, xdsum, out, rows, cols, b)
         };
         let push_mm_f32 = |cb: &mut ChainBuilder, w: u64, x: u64, out: u64, rows: u32, cols: u32, b: u32| -> usize {
             let mut p = [0u8; 36];
@@ -1427,7 +1458,7 @@ impl NvGpuQwen4 {
                 } => {
                     push_mm_dense(&mut cb, *qkvz, a.act_qs, a.act_ds, a.act_dsum, *save_qkvz, cdim + zdim, dim, bt);
                     push_mm_f32(&mut cb, *ba, a.cur, *save_ba, 64, dim, bt);
-                    let mut cp = [0u8; 56];
+                    let mut cp = [0u8; 60];
                     wr64(&mut cp, 0, *save_qkvz);
                     wr64(&mut cp, 8, *cstate);
                     wr64(&mut cp, 16, *conv);
@@ -1437,13 +1468,8 @@ impl NvGpuQwen4 {
                     wr32(&mut cp, 44, zdim);
                     wr32(&mut cp, 48, bt);
                     wr32(&mut cp, 52, cm_u);
+                    wrf32(&mut cp, 56, eps);
                     cb.push(&qkb::K_Q4_GDN_CONV_SILU_B, q4k.gdn_conv_b, cdim.div_ceil(128), 128, &cp);
-
-                    let mut lp = [0u8; 16];
-                    wr64(&mut lp, 0, *save_conv);
-                    wr32(&mut lp, 8, bt);
-                    wrf32(&mut lp, 12, eps);
-                    cb.push(&qkb::K_Q4_GDN_L2_NORM_128_B, q4k.gdn_l2_b, bt * 32, 32, &lp);
 
                     let mut gp = [0u8; 76];
                     wr64(&mut gp, 0, *save_conv);
@@ -1463,7 +1489,7 @@ impl NvGpuQwen4 {
                     push_mm_dense(&mut cb, *out, a.act_qs, a.act_ds, a.act_dsum, a.block_out, dim, zdim, bt);
                 }
                 MixerGpu::Qsa {
-                    wq, wk, wv, wo, qn, kn, ik_proj, iq_proj, iq_norm, ik_norm, kc, vc, idx_acc, idx_pool, save_k,
+                    wqkv, wo, qn, kn, ik_proj, iq_proj, iq_norm, ik_norm, kc, vc, idx_acc, idx_pool, save_k,
                 } => {
                     push_mm_bf16(&mut cb, *ik_proj, a.cur, *save_k, 128, dim, bt);
                     let mut ip = [0u8; 64];
@@ -1479,14 +1505,12 @@ impl NvGpuQwen4 {
                     wrf32(&mut ip, 60, eps);
                     let idx_slot = cb.push(&qkb::K_Q4_IDX_POOL_UPDATE_B, q4k.idx_pool_upd_b, 1, 128, &ip);
 
-                    push_mm_dense(&mut cb, *wq, a.act_qs, a.act_ds, a.act_dsum, a.q_full, 8192, dim, bt);
-                    push_mm_dense(&mut cb, *wk, a.act_qs, a.act_ds, a.act_dsum, a.k_va, 512, dim, bt);
-                    push_mm_dense(&mut cb, *wv, a.act_qs, a.act_ds, a.act_dsum, a.v_va, 512, dim, bt);
+                    push_mm_dense(&mut cb, *wqkv, a.act_qs, a.act_ds, a.act_dsum, a.q_full, 9216, dim, bt);
 
                     let mut np = [0u8; 92];
                     wr64(&mut np, 0, a.q_full);
-                    wr64(&mut np, 8, a.k_va);
-                    wr64(&mut np, 16, a.v_va);
+                    wr64(&mut np, 8, a.q_full + (8192 * 4) as u64);
+                    wr64(&mut np, 16, a.q_full + (8704 * 4) as u64);
                     wr64(&mut np, 24, *qn);
                     wr64(&mut np, 32, *kn);
                     wr64(&mut np, 40, a.q_out);
@@ -1921,10 +1945,8 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
         let gdn_save_ba_base = act.alloc((c.n_recr_layers as u64) * gdn_ba_stride, 256)?;
         let idx_k_stride = (MAX_BATCH * 128 * 4) as u64;
         let idx_save_k_base = act.alloc((c.n_attn_layers as u64) * idx_k_stride, 256)?;
-        let q_full = act.alloc((MAX_BATCH * 16 * 512 * 4) as u64, 256)?;
+        let q_full = act.alloc((MAX_BATCH * 9216 * 4) as u64, 256)?;
         let q_out = act.alloc((MAX_BATCH * 16 * 256 * 4) as u64, 256)?;
-        let k_va = act.alloc((MAX_BATCH * 512 * 4) as u64, 256)?;
-        let v_va = act.alloc((MAX_BATCH * 512 * 4) as u64, 256)?;
         let attn_out = act.alloc((MAX_BATCH * 16 * 256 * 4) as u64, 256)?;
         let idx_q_raw = act.alloc((MAX_BATCH * 512 * 4) as u64, 256)?;
         let idx_scores = act.alloc((MAX_BATCH * max_pools * 4) as u64, 256)?;
@@ -1990,7 +2012,7 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
         // Temporary upload staging reclaimed before ExpertVramCache fills remaining VRAM!
         let stage_vram_mark = st.vram_cursor();
         let need_q4_stage = dense_q4 || (cfg.dflash_enabled && cfg.dflash_q4);
-        let chunk_blocks = ((st.stage_bytes.min(8 << 20)) / 34) & !1;
+        let chunk_blocks = ((st.stage_bytes.min(8 << 20)) / 34) & !3;
         let (raw_va, _) = st.alloc_vram_mapped((chunk_blocks * 34) as u64, 2 << 20)?;
         let (q8_qs_va, q8_ds_va) = if need_q4_stage {
             let (q, _) = st.alloc_vram_mapped((chunk_blocks * 32) as u64, 2 << 20)?;
@@ -2068,9 +2090,7 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
                     let slot_base =
                         kv_slab_va + (l.attn_slot as u64) * (2 * kv_layer_bytes + idx_pool_layer_bytes);
                     MixerGpu::Qsa {
-                        wq: upload_dense_mat(st, &mut w_slab, q.wq, dense_q4, &mut stg)?,
-                        wk: upload_dense_mat(st, &mut w_slab, q.wk, dense_q4, &mut stg)?,
-                        wv: upload_dense_mat(st, &mut w_slab, q.wv, dense_q4, &mut stg)?,
+                        wqkv: upload_dense_group(st, &mut w_slab, &[q.wq, q.wk, q.wv], dense_q4, &mut stg)?,
                         wo: upload_dense_mat(st, &mut w_slab, q.wo, dense_q4, &mut stg)?,
                         qn: upload_f32(st, &mut w_slab, &q.q_norm)?,
                         kn: upload_f32(st, &mut w_slab, &q.k_norm)?,
@@ -2088,11 +2108,10 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             };
             let router = upload_as_f32(st, &mut w_slab, l.ffn_gate_inp, &mut stg.row_f32)?;
             let shexp_inp = upload_f32(st, &mut w_slab, l.ffn_gate_inp_shexp.as_ref().unwrap())?;
-            let shexp_gu = upload_dense_pair(
+            let shexp_gu = upload_dense_group(
                 st,
                 &mut w_slab,
-                l.ffn_gate_shexp.unwrap(),
-                l.ffn_up_shexp.unwrap(),
+                &[l.ffn_gate_shexp.unwrap(), l.ffn_up_shexp.unwrap()],
                 dense_q4,
                 &mut stg,
             )?;
@@ -2132,11 +2151,9 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
                 cfg.dflash_q4,
                 &mut stg,
                 q4k.quant_q8_rows,
-                q4k.mm_q8_b,
-                q4k.mm_q4_b,
+                q4k.mm,
                 q4k.rmsnorm_q_b,
                 q4k.swiglu_ilv_q,
-                q4k.f32_add_b,
             )
         } else {
             None
@@ -2204,8 +2221,6 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
                 ssm_out,
                 q_full,
                 q_out,
-                k_va,
-                v_va,
                 attn_out,
                 idx_q_raw,
                 idx_scores,
@@ -2883,7 +2898,7 @@ pub fn commit_batch(k_acc: usize) -> Result<(), String> {
                     MixerGpu::DeltaNet {
                         dt, a: sa, cstate, sstate, save_qkvz, save_conv, save_ba, ..
                     } => {
-                        let mut cp = [0u8; 56];
+                        let mut cp = [0u8; 60];
                         wr64(&mut cp, 0, *save_qkvz);
                         wr64(&mut cp, 8, *cstate);
                         wr64(&mut cp, 16, 0);
@@ -2893,6 +2908,7 @@ pub fn commit_batch(k_acc: usize) -> Result<(), String> {
                         wr32(&mut cp, 44, zdim);
                         wr32(&mut cp, 48, k_u);
                         wr32(&mut cp, 52, k_u);
+                        wrf32(&mut cp, 56, eps);
                         let sl_c = cb.push(&qkb::K_Q4_GDN_CONV_SILU_B, q4k.gdn_conv_b, cdim.div_ceil(128), 128, &cp);
                         g.commit_ku_offs.push(cb.param_off(sl_c, 48));
 

@@ -191,6 +191,7 @@ pub struct LlmSession {
     df2_win_drafted: u32,
     df2_win_accepted: u32,
     df2_cooldown: u8,
+    df2_dyn_draft: u8,
     sampler: Sampler,
     decoder: Utf8StreamDecoder,
     phase: SessionPhase,
@@ -385,6 +386,7 @@ impl LlmSession {
             df2_win_drafted: 0,
             df2_win_accepted: 0,
             df2_cooldown: 0,
+            df2_dyn_draft: 0,
             sampler: Sampler::chat(cpu::now_nanos()),
             decoder: Utf8StreamDecoder::default(),
             phase: SessionPhase::Idle,
@@ -503,6 +505,7 @@ impl LlmSession {
         self.df2_win_drafted = 0;
         self.df2_win_accepted = 0;
         self.df2_cooldown = 0;
+        self.df2_dyn_draft = 0;
     }
 
     /// Drains any newly parsed external OpenAI tool calls (for SSE streaming or final JSON).
@@ -709,6 +712,7 @@ impl LlmSession {
         self.df2_win_drafted = 0;
         self.df2_win_accepted = 0;
         self.df2_cooldown = 0;
+        self.df2_dyn_draft = 0;
         self.prefill_kv_base = self.state.pos();
         self.prefill_is_tool = false;
         self.pending_prompt = tokens;
@@ -860,6 +864,7 @@ impl LlmSession {
         self.df2_win_drafted = 0;
         self.df2_win_accepted = 0;
         self.df2_cooldown = 0;
+        self.df2_dyn_draft = 0;
         self.prefill_kv_base = self.state.pos();
         self.prefill_is_tool = false;
         self.pending_prompt = tokens;
@@ -1331,9 +1336,13 @@ impl LlmSession {
                             .config
                             .max_seq_len
                             .saturating_sub(self.state.pos() + 1);
-                        let max_draft = remaining
-                            .min(max_ctx_left)
-                            .min(crate::nvgpu_qwen4::dflash_max_draft());
+                        let cap = crate::nvgpu_qwen4::dflash_max_draft();
+                        let eff_cap = if crate::nvgpu_qwen4::dflash_adaptive() && self.df2_dyn_draft > 0 {
+                            cap.min(self.df2_dyn_draft as usize)
+                        } else {
+                            cap
+                        };
+                        let max_draft = remaining.min(max_ctx_left).min(eff_cap);
                         if max_draft > 0 {
                             match crate::nvgpu_qwen4::draft_tokens(
                                 q4,
@@ -1498,11 +1507,26 @@ impl LlmSession {
                     } else {
                         0
                     };
-                    // Pause DFlash2 briefly when rolling acceptance falls below 25% (open prose)
-                    // so single-token decode avoids wasting low-yield B=8 verification rounds.
+                    // Adaptive DFlash2 draft depth with two-level hysteresis to avoid wasted
+                    // routed MoE experts on low-acceptance code while keeping k=7 on math/edits.
                     self.df2_win_drafted += self.draft_buf.len() as u32;
                     self.df2_win_accepted += accepted as u32;
-                    if self.df2_win_drafted >= 28 {
+                    if crate::nvgpu_qwen4::dflash_adaptive() {
+                        if self.df2_win_drafted >= 20 {
+                            let acc = self.df2_win_accepted;
+                            let dft = self.df2_win_drafted;
+                            if acc * 5 < dft {
+                                self.df2_cooldown = 12;
+                                self.df2_dyn_draft = 4;
+                            } else if acc * 100 < dft * 35 {
+                                self.df2_dyn_draft = 4;
+                            } else if acc * 100 >= dft * 45 {
+                                self.df2_dyn_draft = 0;
+                            }
+                            self.df2_win_drafted = 0;
+                            self.df2_win_accepted = 0;
+                        }
+                    } else if self.df2_win_drafted >= 28 {
                         if self.df2_win_accepted * 4 < self.df2_win_drafted {
                             self.df2_cooldown = 16;
                         }

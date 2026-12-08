@@ -1355,7 +1355,7 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         return (
             2,
             alloc::format!(
-                "CranOS v0.19 | CPU {}c | RAM {} MiB (used {} MiB, arena {}/{} MiB) | NVMe {} | SATA: {} | Kiwix: {} | temp CPU={:?}C GPU={:?}C | {}",
+                "CranOS v0.20 | CPU {}c | RAM {} MiB (used {} MiB, arena {}/{} MiB) | NVMe {} | SATA: {} | Kiwix: {} | temp CPU={:?}C GPU={:?}C | {}",
                 crate::smp::physical_cores(),
                 m.total_bytes / (1024 * 1024),
                 m.allocated_bytes / (1024 * 1024),

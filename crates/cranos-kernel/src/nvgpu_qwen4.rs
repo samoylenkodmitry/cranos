@@ -38,7 +38,7 @@ use crate::nvgpu_qwen4_cache::ExpertVramCache;
 use crate::nvgpu_qwen4_v2_kernels as qk2;
 
 pub(crate) const SLOT_STRIDE: usize = 768; // 256B QMDV02_03 + 512B cbuf0
-const GRAPH_CACHE_SLOTS: usize = 4;
+const GRAPH_CACHE_SLOTS: usize = 6;
 const HC_COUNT: usize = 4;
 const MAX_BATCH: usize = 8;
 const MAX_UNIQ_EXP: usize = 64;
@@ -274,8 +274,8 @@ struct Q4Kernels {
     repack_q4: u64,
     quant_q8_rows: u64,
     mm: DenseMmKernels,
-    mm_f32_b: u64,
     mm_bf16_b: u64,
+    mm_bf16_b_sk4: u64,
     moe_q4k_gu: u64,
     moe_q4k_dn: u64,
     moe_q5k_gu: u64,
@@ -289,7 +289,6 @@ struct Q4Kernels {
     silu_mul_q_slot: u64,
     swiglu_ilv_q: u64,
     f32_add_b: u64,
-    f32_zero: u64,
 }
 
 impl Q4Kernels {
@@ -319,8 +318,8 @@ impl Q4Kernels {
                 mm_q4_16r: st.upload_kernel_blob(&qk2::K_MATMUL_Q4_0_DP4A_B_16R)?,
                 mm_q4_8r: st.upload_kernel_blob(&qk2::K_MATMUL_Q4_0_DP4A_B_8R)?,
             },
-            mm_f32_b: st.upload_kernel_blob(&qk2::K_MATMUL_F32_B)?,
             mm_bf16_b: st.upload_kernel_blob(&qk2::K_MATMUL_BF16_B)?,
+            mm_bf16_b_sk4: st.upload_kernel_blob(&qk2::K_MATMUL_BF16_B_SK4)?,
             moe_q4k_gu: st.upload_kernel_blob(&qk2::K_MOE_Q4_K_GU_SLOT)?,
             moe_q4k_dn: st.upload_kernel_blob(&qk2::K_MOE_Q4_K_DN_SLOT)?,
             moe_q5k_gu: st.upload_kernel_blob(&qk2::K_MOE_Q5_K_GU_SLOT)?,
@@ -334,7 +333,6 @@ impl Q4Kernels {
             silu_mul_q_slot: st.upload_kernel_blob(&qk2::K_Q4_SILU_MUL_QUANT_SLOT)?,
             swiglu_ilv_q: st.upload_kernel_blob(&qk2::K_Q4_SWIGLU_INTERLEAVED_QUANT)?,
             f32_add_b: st.upload_kernel_blob(&qk2::K_Q4_F32_ADD_B)?,
-            f32_zero: st.upload_kernel_blob(&qk2::K_Q4_F32_ZERO)?,
         })
     }
 
@@ -470,26 +468,17 @@ fn upload_as_bf16(
     Ok(va)
 }
 
-fn upload_as_f32(
+fn upload_f32_as_bf16(
     st: &mut ComputeState,
     slab: &mut VramSlab,
-    mat: Qwen4Mat<'_>,
-    row_f32: &mut Vec<f32>,
+    data: &[f32],
 ) -> Result<u64, String> {
-    if mat.ty == GgmlType::F32 {
-        return upload_raw(st, slab, mat.data);
+    let va = slab.alloc((data.len() as u64) * 2, 256)?;
+    let mut tmp = vec![0u8; data.len() * 2];
+    for (i, &v) in data.iter().enumerate() {
+        tmp[i * 2..i * 2 + 2].copy_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
     }
-    let total = mat.rows * mat.cols;
-    let va = slab.alloc((total as u64) * 4, 256)?;
-    let row_bytes = mat.data.len() / mat.rows.max(1);
-    row_f32.resize(mat.cols, 0.0);
-    let mut tmp = vec![0f32; total];
-    for r in 0..mat.rows {
-        dequantize_row(mat.ty, &mat.data[r * row_bytes..(r + 1) * row_bytes], row_f32);
-        tmp[r * mat.cols..(r + 1) * mat.cols].copy_from_slice(row_f32);
-    }
-    let bytes = unsafe { core::slice::from_raw_parts(tmp.as_ptr() as *const u8, tmp.len() * 4) };
-    st.upload_bytes_to_vram(va, bytes)?;
+    st.upload_bytes_to_vram(va, &tmp)?;
     Ok(va)
 }
 
@@ -1347,8 +1336,8 @@ fn bf16_aligned(m: Qwen4Mat<'_>) -> u64 {
     ((m.rows as u64) * (m.cols as u64) * 2 + 255) & !255
 }
 
-fn f32_mat_aligned(m: Qwen4Mat<'_>) -> u64 {
-    ((m.rows as u64) * (m.cols as u64) * 4 + 255) & !255
+fn bf16_slice_aligned(n: usize) -> u64 {
+    ((n as u64) * 2 + 255) & !255
 }
 
 pub(crate) fn f32_aligned(n: usize) -> u64 {
@@ -1518,25 +1507,41 @@ impl NvGpuQwen4 {
          -> usize {
             push_mm_dense_qmd(cb, q4k.mm, mat, xqs, xds, xdsum, out, rows, cols, b)
         };
-        let push_mm_f32 = |cb: &mut ChainBuilder, w: u64, x: u64, out: u64, rows: u32, cols: u32, b: u32| -> usize {
-            let mut p = [0u8; 36];
-            wr64(&mut p, 0, w);
-            wr64(&mut p, 8, x);
-            wr64(&mut p, 16, out);
-            wr32(&mut p, 24, rows);
-            wr32(&mut p, 28, cols);
-            wr32(&mut p, 32, b);
-            cb.push(&qk2::K_MATMUL_F32_B, q4k.mm_f32_b, rows.div_ceil(4), 128, &p)
+        let push_mm_bf16_ex = |cb: &mut ChainBuilder,
+                               w: u64,
+                               x: u64,
+                               out: u64,
+                               w_extra: u64,
+                               out_extra: u64,
+                               rows: u32,
+                               cols: u32,
+                               b: u32|
+         -> usize {
+            if w_extra != 0 || (cols >= 512 && rows < 512) {
+                let mut p = [0u8; 52];
+                wr64(&mut p, 0, w);
+                wr64(&mut p, 8, x);
+                wr64(&mut p, 16, out);
+                wr64(&mut p, 24, w_extra);
+                wr64(&mut p, 32, out_extra);
+                wr32(&mut p, 40, rows);
+                wr32(&mut p, 44, cols);
+                wr32(&mut p, 48, b);
+                let gx = rows.div_ceil(2) + u32::from(w_extra != 0);
+                cb.push(&qk2::K_MATMUL_BF16_B_SK4, q4k.mm_bf16_b_sk4, gx, 128, &p)
+            } else {
+                let mut p = [0u8; 36];
+                wr64(&mut p, 0, w);
+                wr64(&mut p, 8, x);
+                wr64(&mut p, 16, out);
+                wr32(&mut p, 24, rows);
+                wr32(&mut p, 28, cols);
+                wr32(&mut p, 32, b);
+                cb.push(&qk2::K_MATMUL_BF16_B, q4k.mm_bf16_b, rows.div_ceil(8), 128, &p)
+            }
         };
         let push_mm_bf16 = |cb: &mut ChainBuilder, w: u64, x: u64, out: u64, rows: u32, cols: u32, b: u32| -> usize {
-            let mut p = [0u8; 36];
-            wr64(&mut p, 0, w);
-            wr64(&mut p, 8, x);
-            wr64(&mut p, 16, out);
-            wr32(&mut p, 24, rows);
-            wr32(&mut p, 28, cols);
-            wr32(&mut p, 32, b);
-            cb.push(&qk2::K_MATMUL_BF16_B, q4k.mm_bf16_b, rows.div_ceil(4), 128, &p)
+            push_mm_bf16_ex(cb, w, x, out, 0, 0, rows, cols, b)
         };
         // Fused dsum inside norm/silu/pre_mix eliminates 240 extra quantize QMDs in Q4_0 mode!
         let push_hc_mix = |cb: &mut ChainBuilder, hc: &HcGpu, out_tap: u64, tap_stride: u32| {
@@ -1658,7 +1663,7 @@ impl NvGpuQwen4 {
                     qkvz, ba, conv, dt, a: sa, norm, out, cstate, sstate, save_qkvz, save_conv, save_ba,
                 } => {
                     push_mm_dense(&mut cb, *qkvz, a.act_qs, a.act_ds, a.act_dsum, *save_qkvz, cdim + zdim, dim, bt);
-                    push_mm_f32(&mut cb, *ba, a.cur, *save_ba, 64, dim, bt);
+                    push_mm_bf16(&mut cb, *ba, a.cur, *save_ba, 64, dim, bt);
                     let mut cp = [0u8; 60];
                     wr64(&mut cp, 0, *save_qkvz);
                     wr64(&mut cp, 8, *cstate);
@@ -1793,9 +1798,19 @@ impl NvGpuQwen4 {
 
             push_combine(&mut cb, a.block_out, 0, 0);
 
-            // FFN HC mix (mirrors cur[0..b_tok, 2048] to coherent sysmem for CPU expert misses) + router.
+            // FFN HC mix (mirrors cur[0..b_tok, 2048] to coherent sysmem for CPU expert misses) + fused router & shexp_inp.
             push_hc_mix(&mut cb, &lg.hc_ffn, a.cur_sys_va, dim);
-            push_mm_f32(&mut cb, lg.router, a.cur, a.router, 256, dim, bt);
+            push_mm_bf16_ex(
+                &mut cb,
+                lg.router,
+                a.cur,
+                a.router,
+                lg.shexp_inp,
+                a.shexp_scalar,
+                256,
+                dim,
+                bt,
+            );
             let mut rp = [0u8; 28];
             wr64(&mut rp, 0, a.router);
             wr64(&mut rp, 8, a.top_idx_sys_va);
@@ -1808,22 +1823,20 @@ impl NvGpuQwen4 {
             });
 
             // ASYNC shared-expert segment (chains directly into 4 dynamic sysmem MoE QMDs if cached!).
-            let mut zp = [0u8; 12];
-            wr64(&mut zp, 0, a.block_out);
-            wr32(&mut zp, 8, bt * dim);
-            let shexp_first = cb.push(&qk2::K_Q4_F32_ZERO, q4k.f32_zero, (bt * dim).div_ceil(128), 128, &zp);
-            push_mm_dense(&mut cb, lg.shexp_gu, a.act_qs, a.act_ds, a.act_dsum, a.shexp_gu, 1024, dim, bt);
+            let shexp_first =
+                push_mm_dense(&mut cb, lg.shexp_gu, a.act_qs, a.act_ds, a.act_dsum, a.shexp_gu, 1024, dim, bt);
             let nb_sh = bt * 16;
-            let mut swp = [0u8; 40];
+            let mut swp = [0u8; 52];
             wr64(&mut swp, 0, a.shexp_gu);
             wr64(&mut swp, 8, a.shexp_qs);
             wr64(&mut swp, 16, a.shexp_ds);
             wr64(&mut swp, 24, 0);
-            wr32(&mut swp, 32, 512);
-            wr32(&mut swp, 36, bt);
+            wr64(&mut swp, 32, a.block_out);
+            wr32(&mut swp, 40, (bt * dim) / 4);
+            wr32(&mut swp, 44, 512);
+            wr32(&mut swp, 48, bt);
             cb.push(&qk2::K_Q4_SWIGLU_INTERLEAVED_QUANT, q4k.swiglu_ilv_q, nb_sh.div_ceil(4), 128, &swp);
             push_mm_dense(&mut cb, lg.shexp_d, a.shexp_qs, a.shexp_ds, 0, a.shexp_out, dim, 512, bt);
-            push_mm_f32(&mut cb, lg.shexp_inp, a.cur, a.shexp_scalar, 1, dim, bt);
             let shexp_last = cb.end_segment();
 
             let (mut g_cta, mut u_cta, mut d_cta) = (0u32, 0u32, 0u32);
@@ -2078,7 +2091,7 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             match &l.mixer {
                 Qwen4Mixer::DeltaNet(d) => {
                     w_bytes += dense_aligned(d.qkv_gate.unwrap(), dense_q4)
-                        + f32_mat_aligned(d.beta_alpha.unwrap())
+                        + bf16_aligned(d.beta_alpha.unwrap())
                         + f32_aligned(d.conv1d.len())
                         + f32_aligned(d.dt_bias.len())
                         + f32_aligned(d.ssm_a.len())
@@ -2098,8 +2111,8 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
                         + f32_aligned(q.idx_k_norm.len());
                 }
             }
-            w_bytes += f32_mat_aligned(l.ffn_gate_inp)
-                + f32_aligned(l.ffn_gate_inp_shexp.as_ref().unwrap().len())
+            w_bytes += bf16_aligned(l.ffn_gate_inp)
+                + bf16_slice_aligned(l.ffn_gate_inp_shexp.as_ref().unwrap().len())
                 + dense_aligned(l.ffn_gate_shexp.unwrap(), dense_q4)
                 + dense_aligned(l.ffn_up_shexp.unwrap(), dense_q4)
                 + dense_aligned(l.ffn_down_shexp.unwrap(), false);
@@ -2322,7 +2335,7 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
             let mixer = match &l.mixer {
                 Qwen4Mixer::DeltaNet(d) => MixerGpu::DeltaNet {
                     qkvz: upload_dense_mat(st, &mut w_slab, d.qkv_gate.unwrap(), dense_q4, &mut stg)?,
-                    ba: upload_as_f32(st, &mut w_slab, d.beta_alpha.unwrap(), &mut stg.row_f32)?,
+                    ba: upload_as_bf16(st, &mut w_slab, d.beta_alpha.unwrap(), &mut stg.row_f32)?,
                     conv: upload_f32(st, &mut w_slab, &d.conv1d)?,
                     dt: upload_f32(st, &mut w_slab, &d.dt_bias)?,
                     a: upload_f32(st, &mut w_slab, &d.ssm_a)?,
@@ -2354,8 +2367,8 @@ pub fn try_load(m: &Qwen4ExpModel<'_>) -> Result<bool, String> {
                     }
                 }
             };
-            let router = upload_as_f32(st, &mut w_slab, l.ffn_gate_inp, &mut stg.row_f32)?;
-            let shexp_inp = upload_f32(st, &mut w_slab, l.ffn_gate_inp_shexp.as_ref().unwrap())?;
+            let router = upload_as_bf16(st, &mut w_slab, l.ffn_gate_inp, &mut stg.row_f32)?;
+            let shexp_inp = upload_f32_as_bf16(st, &mut w_slab, l.ffn_gate_inp_shexp.as_ref().unwrap())?;
             let shexp_gu = upload_dense_group(
                 st,
                 &mut w_slab,

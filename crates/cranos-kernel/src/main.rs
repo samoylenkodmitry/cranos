@@ -452,7 +452,7 @@ fn start_prompt(
 fn kernel_main(boot_info_ptr: u64) -> ! {
     serial::init();
     kprintln!("\n======================================================");
-    kprintln!("  CranOS v0.21 — Bare-Metal Desktop, RTX 2070 LLM+UI & Kiwix");
+    kprintln!("  CranOS v0.22 — Bare-Metal Desktop, RTX 2070 LLM+UI & Kiwix");
     kprintln!("======================================================");
 
     gdt::init();

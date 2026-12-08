@@ -862,13 +862,15 @@ impl NvGpuDFlash2 {
                 self.push_conv(&mut cb, self.norm_va, l.ffn_conv_base, self.act_qs, self.act_ds, bs_u, 0);
                 self.push_dense(&mut cb, l.ffn_gu, self.ffn_gu_va, ff_u * 2, dim_u, bs_u);
                 let nb_ff = bs_u * (ff_u / 32);
-                let mut sp = [0u8; 40];
+                let mut sp = [0u8; 52];
                 wr64(&mut sp, 0, self.ffn_gu_va);
                 wr64(&mut sp, 8, self.act_qs);
                 wr64(&mut sp, 16, self.act_ds);
                 wr64(&mut sp, 24, 0);
-                wr32(&mut sp, 32, ff_u);
-                wr32(&mut sp, 36, bs_u);
+                wr64(&mut sp, 32, 0);
+                wr32(&mut sp, 40, 0);
+                wr32(&mut sp, 44, ff_u);
+                wr32(&mut sp, 48, bs_u);
                 cb.push(&qk2::K_Q4_SWIGLU_INTERLEAVED_QUANT, self.k.swiglu_ilv_q, nb_ff.div_ceil(4), 128, &sp);
                 self.push_dense(&mut cb, l.ffn_down, self.conv_va, dim_u, ff_u, bs_u);
                 self.push_conv(&mut cb, self.conv_va, l.ffn_conv_base, self.hid_a, 0, bs_u, 1);

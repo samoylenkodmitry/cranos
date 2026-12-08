@@ -1395,54 +1395,135 @@ DONE:
     return k32 + k16 + k8
 
 
-def _gen_matmul_dense_float_b(is_bf16: bool) -> str:
-    """Vectorized 4-elem/lane (128-bit v4.f32 / 64-bit v2.u32 bf16) batched float GEMM."""
-    name = "matmul_bf16_b" if is_bf16 else "matmul_f32_b"
-    load_w = (
-        """ld.global.cs.v2.u32 {%rw0, %rw1}, [%rd1];
-    shl.b32 %rt, %rw0, 16; mov.b32 %fw0, %rt;
-    and.b32 %rt, %rw0, 0xffff0000; mov.b32 %fw1, %rt;
-    shl.b32 %rt, %rw1, 16; mov.b32 %fw2, %rt;
-    and.b32 %rt, %rw1, 0xffff0000; mov.b32 %fw3, %rt;"""
-        if is_bf16
-        else "ld.global.cs.v4.f32 {%fw0, %fw1, %fw2, %fw3}, [%rd1];"
-    )
-    w_elem = 2 if is_bf16 else 4
-    w_step = 128 * w_elem
-    steps = "".join(
-        f"""
-    setp.le.u32 %p5, %btok, {t};
-    @%p5 bra END_T;
-    ld.global.nc.v4.f32 {{%fx0, %fx1, %fx2, %fx3}}, [%rd14];
-    fma.rn.f32 %acc{t}, %fw0, %fx0, %acc{t};
-    fma.rn.f32 %acc{t}, %fw1, %fx1, %acc{t};
-    fma.rn.f32 %acc{t}, %fw2, %fx2, %acc{t};
-    fma.rn.f32 %acc{t}, %fw3, %fx3, %acc{t};
-    {"add.u64 %rd14, %rd14, %rd16;" if t < 7 else ""}
+def _gen_matmul_bf16_b() -> str:
+    """Two-tier vectorized 2-row/warp BF16 GEMM (r2w4s1 direct + r2w4s4 4-way split-K with optional extra row)."""
+
+    def emit_w_loads(step: int) -> str:
+        out = ""
+        for r in range(2):
+            out += (
+                f"    ld.global.cs.v2.u32 {{%rw0, %rw1}}, [%rdw{r}];\n"
+                f"    shl.b32 %rt, %rw0, 16; mov.b32 %fw{r}_0, %rt;\n"
+                f"    and.b32 %rt, %rw0, 0xffff0000; mov.b32 %fw{r}_1, %rt;\n"
+                f"    shl.b32 %rt, %rw1, 16; mov.b32 %fw{r}_2, %rt;\n"
+                f"    and.b32 %rt, %rw1, 0xffff0000; mov.b32 %fw{r}_3, %rt;\n"
+                f"    add.u64 %rdw{r}, %rdw{r}, {step};\n"
+            )
+        return out
+
+    def emit_fixed_fmas(ntok: int) -> str:
+        s = "    mov.u64 %rd14, %rd7;\n"
+        for t in range(ntok):
+            s += "    ld.global.nc.v4.f32 {%fx0, %fx1, %fx2, %fx3}, [%rd14];\n"
+            if t + 1 < ntok:
+                s += "    add.u64 %rd14, %rd14, %rd16;\n"
+            for r in range(2):
+                s += (
+                    f"    fma.rn.f32 %acc{r}_{t}, %fw{r}_0, %fx0, %acc{r}_{t};\n"
+                    f"    fma.rn.f32 %acc{r}_{t}, %fw{r}_1, %fx1, %acc{r}_{t};\n"
+                    f"    fma.rn.f32 %acc{r}_{t}, %fw{r}_2, %fx2, %acc{r}_{t};\n"
+                    f"    fma.rn.f32 %acc{r}_{t}, %fw{r}_3, %fx3, %acc{r}_{t};\n"
+                )
+        return s
+
+    def emit_gen_fmas() -> str:
+        s = "    mov.u64 %rd14, %rd7;\n"
+        for t in range(8):
+            s += (
+                f"    setp.le.u32 %p5, %btok, {t};\n"
+                f"    @%p5 bra GEND;\n"
+                f"    ld.global.nc.v4.f32 {{%fx0, %fx1, %fx2, %fx3}}, [%rd14];\n"
+            )
+            if t < 7:
+                s += "    add.u64 %rd14, %rd14, %rd16;\n"
+            for r in range(2):
+                s += (
+                    f"    fma.rn.f32 %acc{r}_{t}, %fw{r}_0, %fx0, %acc{r}_{t};\n"
+                    f"    fma.rn.f32 %acc{r}_{t}, %fw{r}_1, %fx1, %acc{r}_{t};\n"
+                    f"    fma.rn.f32 %acc{r}_{t}, %fw{r}_2, %fx2, %acc{r}_{t};\n"
+                    f"    fma.rn.f32 %acc{r}_{t}, %fw{r}_3, %fx3, %acc{r}_{t};\n"
+                )
+        return s
+
+    def emit_loops(w_step: int, x_step: int, k_step: int) -> str:
+        wl = emit_w_loads(w_step)
+        return f"""    setp.eq.u32 %p3, %btok, 8;
+    @!%p3 bra CHK_B5;
+KL8:
+    setp.ge.u32 %p2, %r11, %r2;
+    @%p2 bra RED;
+{wl}{emit_fixed_fmas(8)}    add.u64 %rd7, %rd7, {x_step};
+    add.u32 %r11, %r11, {k_step};
+    bra KL8;
+CHK_B5:
+    setp.eq.u32 %p3, %btok, 5;
+    @!%p3 bra CHK_B1;
+KL5:
+    setp.ge.u32 %p2, %r11, %r2;
+    @%p2 bra RED;
+{wl}{emit_fixed_fmas(5)}    add.u64 %rd7, %rd7, {x_step};
+    add.u32 %r11, %r11, {k_step};
+    bra KL5;
+CHK_B1:
+    setp.eq.u32 %p3, %btok, 1;
+    @!%p3 bra KLG;
+KL1:
+    setp.ge.u32 %p2, %r11, %r2;
+    @%p2 bra RED;
+{wl}{emit_fixed_fmas(1)}    add.u64 %rd7, %rd7, {x_step};
+    add.u32 %r11, %r11, {k_step};
+    bra KL1;
+KLG:
+    setp.ge.u32 %p2, %r11, %r2;
+    @%p2 bra RED;
+{wl}{emit_gen_fmas()}GEND:
+    add.u64 %rd7, %rd7, {x_step};
+    add.u32 %r11, %r11, {k_step};
+    bra KLG;
 """
-        for t in range(8)
-    )
-    reds = "".join(
-        f"""
-    setp.le.u32 %p5, %btok, {t};
-    @%p5 bra DONE;
-    shfl.sync.bfly.b32 %fx0, %acc{t}, 16, 31, 0xffffffff; add.f32 %acc{t}, %acc{t}, %fx0;
-    shfl.sync.bfly.b32 %fx0, %acc{t},  8, 31, 0xffffffff; add.f32 %acc{t}, %acc{t}, %fx0;
-    shfl.sync.bfly.b32 %fx0, %acc{t},  4, 31, 0xffffffff; add.f32 %acc{t}, %acc{t}, %fx0;
-    shfl.sync.bfly.b32 %fx0, %acc{t},  2, 31, 0xffffffff; add.f32 %acc{t}, %acc{t}, %fx0;
-    shfl.sync.bfly.b32 %fx0, %acc{t},  1, 31, 0xffffffff; add.f32 %acc{t}, %acc{t}, %fx0;
-    setp.eq.u32 %p3, %r4, 0;
-    @!%p3 bra RSK{t};
-    mad.lo.u32 %r12, {t}, %r1, %r6;
-    mul.wide.u32 %rd13, %r12, 4;
-    add.u64 %rd13, %rd12, %rd13;
-    st.global.f32 [%rd13], %acc{t};
-RSK{t}:
-"""
-        for t in range(8)
-    )
-    return f"""
-.visible .entry {name}(
+
+    acc_decls = ", ".join(f"%acc{r}_{t}" for r in range(2) for t in range(8))
+    acc_zero = "".join(f"    mov.f32 %acc{r}_{t}, 0.0;\n" for r in range(2) for t in range(8))
+    w_decls = ", ".join(f"%fw{r}_{j}" for r in range(2) for j in range(4))
+
+    red_direct = "    ld.param.u64 %rd12, [p_out];\n"
+    for t in range(8):
+        red_direct += f"    setp.le.u32 %p5, %btok, {t};\n    @%p5 bra DONE;\n"
+        for r in range(2):
+            red_direct += (
+                f"    shfl.sync.bfly.b32 %ft, %acc{r}_{t}, 16, 31, 0xffffffff; add.f32 %acc{r}_{t}, %acc{r}_{t}, %ft;\n"
+                f"    shfl.sync.bfly.b32 %ft, %acc{r}_{t},  8, 31, 0xffffffff; add.f32 %acc{r}_{t}, %acc{r}_{t}, %ft;\n"
+                f"    shfl.sync.bfly.b32 %ft, %acc{r}_{t},  4, 31, 0xffffffff; add.f32 %acc{r}_{t}, %acc{r}_{t}, %ft;\n"
+                f"    shfl.sync.bfly.b32 %ft, %acc{r}_{t},  2, 31, 0xffffffff; add.f32 %acc{r}_{t}, %acc{r}_{t}, %ft;\n"
+                f"    shfl.sync.bfly.b32 %ft, %acc{r}_{t},  1, 31, 0xffffffff; add.f32 %acc{r}_{t}, %acc{r}_{t}, %ft;\n"
+            )
+        red_direct += (
+            f"    @!%p_l0 bra DSK_{t};\n"
+            f"    mad.lo.u32 %r12, {t}, %r1, %row0;\n"
+            f"    mul.wide.u32 %rd13, %r12, 4; add.u64 %rd13, %rd12, %rd13;\n"
+            f"    st.global.f32 [%rd13], %acc0_{t};\n"
+            f"    @%pr1 st.global.f32 [%rd13 + 4], %acc1_{t};\n"
+            f"DSK_{t}:\n"
+        )
+
+    red_sk4 = "    mov.u32 %rsm, sm;\n    shl.b32 %r8, %r5, 6;\n    add.u32 %rsm, %rsm, %r8;\n"
+    for t in range(8):
+        red_sk4 += f"    setp.le.u32 %p5, %btok, {t};\n    @%p5 bra RSYNC;\n"
+        for r in range(2):
+            off = (r * 8 + t) * 4
+            red_sk4 += (
+                f"    shfl.sync.bfly.b32 %ft, %acc{r}_{t}, 16, 31, 0xffffffff; add.f32 %acc{r}_{t}, %acc{r}_{t}, %ft;\n"
+                f"    shfl.sync.bfly.b32 %ft, %acc{r}_{t},  8, 31, 0xffffffff; add.f32 %acc{r}_{t}, %acc{r}_{t}, %ft;\n"
+                f"    shfl.sync.bfly.b32 %ft, %acc{r}_{t},  4, 31, 0xffffffff; add.f32 %acc{r}_{t}, %acc{r}_{t}, %ft;\n"
+                f"    shfl.sync.bfly.b32 %ft, %acc{r}_{t},  2, 31, 0xffffffff; add.f32 %acc{r}_{t}, %acc{r}_{t}, %ft;\n"
+                f"    shfl.sync.bfly.b32 %ft, %acc{r}_{t},  1, 31, 0xffffffff; add.f32 %acc{r}_{t}, %acc{r}_{t}, %ft;\n"
+                f"    @%p_l0 st.shared.f32 [%rsm + {off}], %acc{r}_{t};\n"
+            )
+
+    k_direct = f"""
+// Direct 2-row/warp (8 rows/CTA) BF16 GEMM for short K (cols < 512) or wide nrows (>= 512).
+// Launch: grid=div_ceil(nrows, 8), block=128.
+.visible .entry matmul_bf16_b(
     .param .u64 p_w,
     .param .u64 p_x,
     .param .u64 p_out,
@@ -1450,10 +1531,10 @@ RSK{t}:
     .param .u32 p_ncols,
     .param .u32 p_btok
 ) {{
-    .reg .pred %p<6>;
-    .reg .b32 %r<14>, %rw0, %rw1, %rt, %btok;
-    .reg .f32 %fw<4>, %fx<4>, %acc<8>;
-    .reg .b64 %rd<17>;
+    .reg .pred %p<6>, %p_l0, %pr1;
+    .reg .b32 %r<14>, %row0, %rw0, %rw1, %rt, %btok;
+    .reg .f32 %fx<4>, %ft, {w_decls}, {acc_decls};
+    .reg .b64 %rd<17>, %rdw0, %rdw1;
 
     ld.param.u32 %r1, [p_nrows];
     ld.param.u32 %r2, [p_ncols];
@@ -1461,40 +1542,131 @@ RSK{t}:
     mov.u32 %r3, %tid.x;
     and.b32 %r4, %r3, 31;
     shr.u32 %r5, %r3, 5;
-    mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 2; add.u32 %r6, %r6, %r5;
-    setp.ge.u32 %p1, %r6, %r1;
+    setp.eq.u32 %p_l0, %r4, 0;
+    mov.u32 %r6, %ctaid.x;
+    shl.b32 %row0, %r6, 3;
+    mad.lo.u32 %row0, %r5, 2, %row0;
+    setp.ge.u32 %p1, %row0, %r1;
     @%p1 bra DONE;
 
-    ld.param.u64 %rd1, [p_w];
-    mul.wide.u32 %rd2, %r6, %r2; mul.lo.u64 %rd2, %rd2, {w_elem}; add.u64 %rd1, %rd1, %rd2;
     shl.b32 %r7, %r4, 2;
-    mul.wide.u32 %rd3, %r7, {w_elem}; add.u64 %rd1, %rd1, %rd3;
+    ld.param.u64 %rd1, [p_w];
+    mul.wide.u32 %rd3, %r7, 2; add.u64 %rd1, %rd1, %rd3;
+    mul.wide.u32 %rd2, %row0, %r2; shl.b64 %rd2, %rd2, 1;
+    add.u64 %rdw0, %rd1, %rd2;
+    add.u32 %rt, %row0, 1;
+    setp.lt.u32 %pr1, %rt, %r1;
+    mul.wide.u32 %rd4, %r2, 2;
+    add.u64 %rdw1, %rdw0, %rd4;
+    @!%pr1 mov.u64 %rdw1, %rdw0;
 
     ld.param.u64 %rd7, [p_x];
     mul.wide.u32 %rd3, %r7, 4; add.u64 %rd7, %rd7, %rd3;
     mul.wide.u32 %rd16, %r2, 4;
+{acc_zero}    mov.u32 %r11, %r7;
+{emit_loops(256, 512, 128)}RED:
+{red_direct}DONE:
+    ret;
+}}
+"""
 
-    mov.f32 %acc0, 0.0; mov.f32 %acc1, 0.0; mov.f32 %acc2, 0.0; mov.f32 %acc3, 0.0;
-    mov.f32 %acc4, 0.0; mov.f32 %acc5, 0.0; mov.f32 %acc6, 0.0; mov.f32 %acc7, 0.0;
-    mov.u32 %r11, %r7;
-KL:
-    setp.ge.u32 %p2, %r11, %r2;
-    @%p2 bra RED;
-    {load_w}
-    mov.u64 %rd14, %rd7;
-    {steps}
-END_T:
-    add.u64 %rd1, %rd1, {w_step};
-    add.u64 %rd7, %rd7, 512;
-    add.u32 %r11, %r11, 128;
-    bra KL;
-RED:
+    k_sk4 = f"""
+// 4-way split-K 2-row/CTA BF16 GEMM (512 cols/iter) with optional fused single extra row (e.g. shexp_inp).
+// Launch: grid=div_ceil(nrows, 2) + (w_extra != 0 ? 1 : 0), block=128.
+.visible .entry matmul_bf16_b_sk4(
+    .param .u64 p_w,
+    .param .u64 p_x,
+    .param .u64 p_out,
+    .param .u64 p_w_extra,
+    .param .u64 p_out_extra,
+    .param .u32 p_nrows,
+    .param .u32 p_ncols,
+    .param .u32 p_btok
+) {{
+    .shared .align 16 .b8 sm[256];
+    .reg .pred %p<6>, %p_l0, %pr1, %p_ex;
+    .reg .b32 %r<14>, %row0, %rsm, %rw0, %rw1, %rt, %btok;
+    .reg .f32 %fx<4>, %ft, %fs, {w_decls}, {acc_decls};
+    .reg .b64 %rd<17>, %rdw0, %rdw1;
+
+    ld.param.u32 %r1, [p_nrows];
+    ld.param.u32 %r2, [p_ncols];
+    ld.param.u32 %btok, [p_btok];
+    mov.u32 %r6, %ctaid.x;
+    shl.b32 %row0, %r6, 1;
+    mov.u32 %r3, %tid.x;
+    and.b32 %r4, %r3, 31;
+    shr.u32 %r5, %r3, 5;
+    setp.eq.u32 %p_l0, %r4, 0;
+    shl.b32 %r7, %r3, 2;
+    mul.wide.u32 %rd3, %r7, 2;
+
+    setp.ge.u32 %p1, %row0, %r1;
+    @%p1 bra TRY_EX;
+    setp.eq.u32 %p_ex, %r1, 0;
+    ld.param.u64 %rd1, [p_w];
+    add.u64 %rd1, %rd1, %rd3;
+    mul.wide.u32 %rd2, %row0, %r2; shl.b64 %rd2, %rd2, 1;
+    add.u64 %rdw0, %rd1, %rd2;
+    add.u32 %rt, %row0, 1;
+    setp.lt.u32 %pr1, %rt, %r1;
+    mul.wide.u32 %rd4, %r2, 2;
+    add.u64 %rdw1, %rdw0, %rd4;
+    @!%pr1 mov.u64 %rdw1, %rdw0;
+    bra SETUP_X;
+TRY_EX:
+    add.u32 %rt, %r1, 1;
+    and.b32 %rt, %rt, -2;
+    setp.ne.u32 %p2, %row0, %rt;
+    @%p2 bra DONE;
+    ld.param.u64 %rd1, [p_w_extra];
+    setp.eq.u64 %p2, %rd1, 0;
+    @%p2 bra DONE;
+    add.u64 %rdw0, %rd1, %rd3;
+    mov.u64 %rdw1, %rdw0;
+    setp.ne.u64 %p_ex, %rd1, 0;
+    setp.eq.u64 %pr1, %rd1, 0;
+SETUP_X:
+    ld.param.u64 %rd7, [p_x];
+    mul.wide.u32 %rd3, %r7, 4; add.u64 %rd7, %rd7, %rd3;
+    mul.wide.u32 %rd16, %r2, 4;
+{acc_zero}    mov.u32 %r11, %r7;
+{emit_loops(1024, 2048, 512)}RED:
+{red_sk4}RSYNC:
+    bar.sync 0;
+    setp.ge.u32 %p4, %r3, 16;
+    @%p4 bra DONE;
+    shr.u32 %r9, %r3, 3;
+    and.b32 %r10, %r3, 7;
+    setp.ge.u32 %p4, %r10, %btok;
+    @%p4 bra DONE;
+    mov.u32 %rsm, sm;
+    shl.b32 %r8, %r3, 2;
+    add.u32 %rsm, %rsm, %r8;
+    ld.shared.f32 %fs, [%rsm];
+    ld.shared.f32 %ft, [%rsm + 64]; add.f32 %fs, %fs, %ft;
+    ld.shared.f32 %ft, [%rsm + 128]; add.f32 %fs, %fs, %ft;
+    ld.shared.f32 %ft, [%rsm + 192]; add.f32 %fs, %fs, %ft;
+    @%p_ex bra ST_EX;
+    add.u32 %rt, %row0, %r9;
+    setp.ge.u32 %p4, %rt, %r1;
+    @%p4 bra DONE;
     ld.param.u64 %rd12, [p_out];
-    {reds}
+    mad.lo.u32 %r12, %r10, %r1, %rt;
+    mul.wide.u32 %rd13, %r12, 4; add.u64 %rd13, %rd12, %rd13;
+    st.global.f32 [%rd13], %fs;
+    bra DONE;
+ST_EX:
+    setp.ne.u32 %p4, %r9, 0;
+    @%p4 bra DONE;
+    ld.param.u64 %rd12, [p_out_extra];
+    mul.wide.u32 %rd13, %r10, 4; add.u64 %rd13, %rd12, %rd13;
+    st.global.f32 [%rd13], %fs;
 DONE:
     ret;
 }}
 """
+    return k_direct + k_sk4
 
 
 PTX_SOURCE = (
@@ -1738,16 +1910,19 @@ DONE:
     ret;
 }
 
-// 4. q4_swiglu_interleaved_quant(gu, out_qs, out_d, out_dsum, ff, b_tok)
+// 4. q4_swiglu_interleaved_quant(gu, out_qs, out_d, out_dsum, zero_dst, zero_vec4, ff, b_tok)
 // Reads token-interleaved [b_tok, 2*ff] f32 output from fused [gate; up] GEMM:
 //   token t: gate = gu[t*2*ff .. t*2*ff + ff], up = gu[t*2*ff + ff .. t*2*ff + 2*ff].
 // Writes Q8_0 [b_tok, ff] (out_qs, out_d) and optional out_dsum = d * sum(q) when out_dsum != 0.
+// When zero_dst != 0, also zeroes zero_vec4 16-byte vectors at zero_dst (eliminates separate f32_zero QMD drain).
 // Launch: grid=div_ceil(b_tok * (ff / 32), 4), block=128.
 .visible .entry q4_swiglu_interleaved_quant(
     .param .u64 p_gu,
     .param .u64 p_qs,
     .param .u64 p_d,
     .param .u64 p_dsum,
+    .param .u64 p_zero_dst,
+    .param .u32 p_zero_vec4,
     .param .u32 p_ff,
     .param .u32 p_btok
 ) {
@@ -1757,6 +1932,20 @@ DONE:
     .reg .f32 %f<10>;
     .reg .b64 %rd<9>;
 
+    ld.param.u64 %rd1, [p_zero_dst];
+    setp.eq.u64 %p1, %rd1, 0;
+    @%p1 bra SKIP_ZERO;
+    ld.param.u32 %r1, [p_zero_vec4];
+    mov.u32 %r2, %ctaid.x; shl.b32 %r2, %r2, 7; mov.u32 %r5, %tid.x; add.u32 %r2, %r2, %r5;
+    mov.u32 %r3, %nctaid.x; shl.b32 %r3, %r3, 7;
+ZLOOP:
+    setp.ge.u32 %p1, %r2, %r1;
+    @%p1 bra SKIP_ZERO;
+    mul.wide.u32 %rd2, %r2, 16; add.u64 %rd3, %rd1, %rd2;
+    st.global.v4.u32 [%rd3], {0, 0, 0, 0};
+    add.u32 %r2, %r2, %r3;
+    bra ZLOOP;
+SKIP_ZERO:
     ld.param.u32 %r1, [p_ff];
     ld.param.u32 %r2, [p_btok];
     shr.u32 %r3, %r1, 5;           // blks_per_row = ff / 32
@@ -2653,32 +2842,10 @@ DONE:
 DONE:
     ret;
 }
-
-// 11. q4_f32_zero(dst, n): dst[i] = 0.0
-.visible .entry q4_f32_zero(
-    .param .u64 p_dst,
-    .param .u32 p_n
-) {
-    .reg .pred %p1;
-    .reg .b32 %r<5>;
-    .reg .b64 %rd<3>;
-
-    ld.param.u32 %r1, [p_n];
-    mov.u32 %r2, %ctaid.x; mov.u32 %r3, %ntid.x; mov.u32 %r4, %tid.x;
-    mad.lo.u32 %r2, %r2, %r3, %r4;
-    setp.ge.u32 %p1, %r2, %r1;
-    @%p1 bra DONE;
-    mul.wide.u32 %rd1, %r2, 4;
-    ld.param.u64 %rd2, [p_dst]; add.u64 %rd2, %rd2, %rd1;
-    st.global.u32 [%rd2], 0;
-DONE:
-    ret;
-}
 """
     + _gen_matmul_q8_b()
     + _gen_matmul_q4_0_b()
-    + _gen_matmul_dense_float_b(False)
-    + _gen_matmul_dense_float_b(True)
+    + _gen_matmul_bf16_b()
     + _gen_moe_q4k_kernel(False)
     + _gen_moe_q4k_kernel(True)
     + _gen_moe_q4k_kernel(False, is_q5=True)
@@ -2833,10 +3000,7 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
         max_e4 = max(abs(a - b) for a, b in zip(got4, ref_b8))
         assert max_e4 < 1e-4, f"{kname} err={max_e4}"
     print(f"[OK] repack_q8_0_to_q4_0 (quad v4.u32) + matmul_q4_0 (32r/16r/8r IMMA, B=8): err={max_e4:.2e}")
-    # Also verify odd nrows=63 and q4_f32_zero + ncols=256 (hc.up) & ncols=128
-    launch(get_fn("q4_f32_zero"), (btok * nrows + 127) // 128, 128, dout, ctypes.c_uint32(btok * nrows))
-    chk(cu.cuCtxSynchronize(), "zero")
-    assert all(v == 0 for v in d2h(dout, btok * nrows * 4)), "q4_f32_zero failed"
+    # Also verify odd nrows=63 + ncols=256 (hc.up) & ncols=128
     launch(get_fn("matmul_q4_0_dp4a_b"), (63 + 7) // 8, 128,
            dw4q, dw4d, dxq, dxd, dxds, dout, ctypes.c_uint32(63), ctypes.c_uint32(256), ctypes.c_uint32(1))
     chk(cu.cuCtxSynchronize(), "mm_q4_0_256")
@@ -2857,25 +3021,44 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
         assert e5 < 1e-4, f"{kname}_256_b5 err={e5}"
     print(f"[OK] q4_f32_zero + matmul_q4_0 (32r/16r/8r, nrows=63, ncols=256, B=1/5): err={e256:.2e}/{e5:.2e}")
 
-    # 2. matmul_f32_b & matmul_bf16_b
-    wf = [rng.uniform(-1, 1) for _ in range(32 * 256)]
-    dwf = alloc(len(wf) * 4); h2d(dwf, struct.pack(f"<{len(wf)}f", *wf))
-    dxf = alloc(8 * 256 * 4); xf = [rng.uniform(-1, 1) for _ in range(8 * 256)]
-    h2d(dxf, struct.pack(f"<{len(xf)}f", *xf))
-    launch(get_fn("matmul_f32_b"), 8, 128, dwf, dxf, dout, ctypes.c_uint32(32), ctypes.c_uint32(256), ctypes.c_uint32(8))
-    chk(cu.cuCtxSynchronize(), "mm_f32")
-    gf = struct.unpack("<256f", d2h(dout, 256 * 4))
-    ef = max(abs(gf[t*32+r] - sum(wf[r*256+k]*xf[t*256+k] for k in range(256))) for t in range(8) for r in range(32))
-    assert ef < 1e-4, ef
-    wbf = [struct.unpack("<I", struct.pack("<f", v))[0] >> 16 for v in wf]
-    dwbf = alloc(len(wbf) * 2); h2d(dwbf, struct.pack(f"<{len(wbf)}H", *wbf))
-    launch(get_fn("matmul_bf16_b"), 8, 128, dwbf, dxf, dout, ctypes.c_uint32(32), ctypes.c_uint32(256), ctypes.c_uint32(8))
-    chk(cu.cuCtxSynchronize(), "mm_bf16")
-    gbf = struct.unpack("<256f", d2h(dout, 256 * 4))
-    wbf_f = [struct.unpack("<f", struct.pack("<I", h << 16))[0] for h in wbf]
-    ebf = max(abs(gbf[t*32+r] - sum(wbf_f[r*256+k]*xf[t*256+k] for k in range(256))) for t in range(8) for r in range(32))
-    assert ebf < 1e-4, ebf
-    print(f"[OK] matmul_f32_b ({ef:.2e}) + matmul_bf16_b ({ebf:.2e})")
+    # 2. matmul_bf16_b (r2w4s1) & matmul_bf16_b_sk4 (r2w4s4 + optional extra row) across B=1,3,5,8 and odd nrows
+    max_eb = 0.0
+    max_ex = 0.0
+    for nr_t, nc_t in [(32, 256), (33, 1024), (64, 512)]:
+        wf = [rng.uniform(-1, 1) for _ in range((nr_t + 1) * nc_t)]
+        wbf = [struct.unpack("<I", struct.pack("<f", v))[0] >> 16 for v in wf]
+        wbf_f = [struct.unpack("<f", struct.pack("<I", h << 16))[0] for h in wbf]
+        dwbf = alloc(nr_t * nc_t * 2); h2d(dwbf, struct.pack(f"<{nr_t*nc_t}H", *wbf[:nr_t*nc_t]))
+        dwex = alloc(nc_t * 2); h2d(dwex, struct.pack(f"<{nc_t}H", *wbf[nr_t*nc_t:]))
+        xf = [rng.uniform(-1, 1) for _ in range(8 * nc_t)]
+        dxf = alloc(len(xf) * 4); h2d(dxf, struct.pack(f"<{len(xf)}f", *xf))
+        do_t = alloc(8 * nr_t * 4); do_ex = alloc(8 * 4)
+        for bt_t in (1, 3, 5, 8):
+            ref = [sum(wbf_f[r*nc_t+k]*xf[t*nc_t+k] for k in range(nc_t)) for t in range(bt_t) for r in range(nr_t)]
+            ref_ex = [sum(wbf_f[nr_t*nc_t+k]*xf[t*nc_t+k] for k in range(nc_t)) for t in range(bt_t)]
+            launch(get_fn("matmul_bf16_b"), (nr_t + 7) // 8, 128,
+                   dwbf, dxf, do_t, ctypes.c_uint32(nr_t), ctypes.c_uint32(nc_t), ctypes.c_uint32(bt_t))
+            chk(cu.cuCtxSynchronize(), "mm_bf16")
+            g = struct.unpack(f"<{bt_t*nr_t}f", d2h(do_t, bt_t * nr_t * 4))
+            max_eb = max(max_eb, max(abs(a - b) for a, b in zip(g, ref)))
+            # sk4 without extra row
+            launch(get_fn("matmul_bf16_b_sk4"), (nr_t + 1) // 2, 128,
+                   dwbf, dxf, do_t, ctypes.c_uint64(0), ctypes.c_uint64(0),
+                   ctypes.c_uint32(nr_t), ctypes.c_uint32(nc_t), ctypes.c_uint32(bt_t))
+            chk(cu.cuCtxSynchronize(), "mm_bf16_sk4")
+            g2 = struct.unpack(f"<{bt_t*nr_t}f", d2h(do_t, bt_t * nr_t * 4))
+            max_eb = max(max_eb, max(abs(a - b) for a, b in zip(g2, ref)))
+            # sk4 with fused extra row (shexp_inp)
+            launch(get_fn("matmul_bf16_b_sk4"), (nr_t + 1) // 2 + 1, 128,
+                   dwbf, dxf, do_t, dwex, do_ex,
+                   ctypes.c_uint32(nr_t), ctypes.c_uint32(nc_t), ctypes.c_uint32(bt_t))
+            chk(cu.cuCtxSynchronize(), "mm_bf16_sk4_ex")
+            g3 = struct.unpack(f"<{bt_t*nr_t}f", d2h(do_t, bt_t * nr_t * 4))
+            gex = struct.unpack(f"<{bt_t}f", d2h(do_ex, bt_t * 4))
+            max_eb = max(max_eb, max(abs(a - b) for a, b in zip(g3, ref)))
+            max_ex = max(max_ex, max(abs(a - b) for a, b in zip(gex, ref_ex)))
+    assert max_eb < 2e-4 and max_ex < 2e-4, (max_eb, max_ex)
+    print(f"[OK] matmul_bf16_b + matmul_bf16_b_sk4 (B=1,3,5,8, odd nrows, fused extra): err={max_eb:.2e}/{max_ex:.2e}")
 
     # 3. Verify indirect MoE slot kernels: Q4_K, Q2_K (8 rows/CTA IMMA), Q6_K, raw Q8_0 (4 rows/CTA)
     def test_moe(label, sb_bytes, gu_name, dn_name, deq_fn, n_sb_arg_mul=1, rpc=4, nr=16, bt=8):
@@ -3042,9 +3225,12 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     gu_f = [rng.uniform(-2.0, 2.0) for _ in range(bt_s * 2 * ff_s)]
     dgu = alloc(len(gu_f) * 4); h2d(dgu, struct.pack(f"<{len(gu_f)}f", *gu_f))
     dsq = alloc(bt_s * ff_s); dsd = alloc(nb_s * 4); dsds = alloc(nb_s * 4)
+    dz = alloc(bt_s * 2048 * 4); h2d(dz, b"\x7f" * (bt_s * 2048 * 4))
     launch(get_fn("q4_swiglu_interleaved_quant"), (nb_s + 3) // 4, 128,
-           dgu, dsq, dsd, dsds, ctypes.c_uint32(ff_s), ctypes.c_uint32(bt_s))
+           dgu, dsq, dsd, dsds, dz, ctypes.c_uint32((bt_s * 2048) // 4),
+           ctypes.c_uint32(ff_s), ctypes.c_uint32(bt_s))
     chk(cu.cuCtxSynchronize(), "swiglu_ilv")
+    assert all(v == 0 for v in d2h(dz, bt_s * 2048 * 4)), "swiglu fused zero failed"
     sq_g = struct.unpack(f"<{bt_s*ff_s}b", d2h(dsq, bt_s * ff_s))
     sd_g = struct.unpack(f"<{nb_s}f", d2h(dsd, nb_s * 4))
     sds_g = struct.unpack(f"<{nb_s}f", d2h(dsds, nb_s * 4))
@@ -3069,9 +3255,10 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
             assert abs(sds_g[gb] - exp_ds) < 1e-4, (gb, sds_g[gb], exp_ds)
     assert max_es < 1e-3, f"swiglu_ilv err={max_es}"
     launch(get_fn("q4_swiglu_interleaved_quant"), (nb_s + 3) // 4, 128,
-           dgu, dsq, dsd, ctypes.c_uint64(0), ctypes.c_uint32(ff_s), ctypes.c_uint32(bt_s))
+           dgu, dsq, dsd, ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint32(0),
+           ctypes.c_uint32(ff_s), ctypes.c_uint32(bt_s))
     chk(cu.cuCtxSynchronize(), "swiglu_ilv_nodsum")
-    print(f"[OK] q4_swiglu_interleaved_quant (ff={ff_s}, B={bt_s}, dsum+null): err={max_es:.2e}")
+    print(f"[OK] q4_swiglu_interleaved_quant (ff={ff_s}, B={bt_s}, dsum+null+fused_zero): err={max_es:.2e}")
 
     # 5. q4_dflash2_conv (plain side 0, fused Q8_0 quant side 0, fused residual-add side 1)
     dim, bs = 256, 8

@@ -1,6 +1,6 @@
 # CranOS
 
-CranOS (`v0.21`) is a bare-metal x86_64 operating system written in Rust and assembly (`dist/cranos.efi`, `12.4 MB`). It boots directly from UEFI into a native [Cranpose](https://github.com/samoylenkodmitry/Cranpose) desktop on the GOP framebuffer and runs local LLMs on CPU and NVIDIA Turing GPUs with no Linux kernel, X11/Wayland, `nvidia.ko`, or CUDA runtime.
+CranOS (`v0.22`) is a bare-metal x86_64 operating system written in Rust and assembly (`dist/cranos.efi`, `12.4 MB`). It boots directly from UEFI into a native [Cranpose](https://github.com/samoylenkodmitry/Cranpose) desktop on the GOP framebuffer and runs local LLMs on CPU and NVIDIA Turing GPUs with no Linux kernel, X11/Wayland, `nvidia.ko`, or CUDA runtime.
 
 See the active roadmap in [cranos#1](https://github.com/samoylenkodmitry/cranos/issues/1).
 
@@ -91,14 +91,13 @@ https://github.com/user-attachments/assets/ff6946e1-d90a-491f-a782-d7b3f6d4dc53
 
 | Model | Quant / Size | Backend & Config | Workload | Decode (`tok/s`) | Effective BW | Speedup vs CPU |
 | :--- | :--- | :--- | :--- | ---: | ---: | ---: |
-| **Qwen4-35B-A3B** | `Q2_K` (`25,105 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 Q4_0`, `5,432` slots, `ctx=16384`) | Math (warm) | **175.2** | **435.5 GB/s** | **19.5x** |
-| **Qwen4-35B-A3B** | `Q2_K` (`25,105 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 Q4_0`, `83–89 C` post-CI) | Math (cold, `v0.21`) | **160.7** | **399.6 GB/s** | **17.9x** |
+| **Qwen4-35B-A3B** | `Q2_K` (`25,105 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 Q4_0`, `5,477` slots, `ctx=16384`) | Math (`df_adapt=0` cold / `df_adapt=1` warm) | **183.6** / **182.4** | **456.4 GB/s** | **20.4x** |
 | **Qwen4-35B-A3B** | `Q2_K` (`25,105 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 k=7`, `DF2 95%`) | Rust edit | **151.3** | **376.2 GB/s** | **16.8x** |
-| **Qwen4-35B-A3B** | `Q2_K` (`25,105 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 Q4_0`, `df_adapt=0`) | JSON edit | **113.6** | **282.4 GB/s** | **12.6x** |
-| **Qwen4-35B-A3B** | `Q2_K` (`25,105 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 Q4_0`, `df_adapt=1`) | Rust code (warm) | **90.9** | **226.2 GB/s** | **10.1x** |
+| **Qwen4-35B-A3B** | `Q2_K` (`25,105 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 Q4_0`, `df_adapt=0`) | JSON edit | **118.6** | **295.0 GB/s** | **13.2x** |
+| **Qwen4-35B-A3B** | `Q2_K` (`25,105 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 Q4_0`, `df_adapt=1`) | Rust code | **104.5** | **259.9 GB/s** | **11.6x** |
 | **Qwen4-35B-A3B** | `Q2_K` (`25,105 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `dflash=off`, `92.3%` hit) | Math (`B=1`) | **67.1** | **166.8 GB/s** | **7.5x** |
 | **Qwen4-35B-A3B** | `Q2_K` (`25,105 MiB`) | RTX 2070 + 3950X (`12,091` tok, `188.8 tok/s` prefill, `94.9%` hit) | 12K needle (`EXACT`) | **72.5** | — | **8.1x** |
-| **Qwen4-35B-A3B** | `Q4_K_M` (`35,579 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 Q4_0`, `3,212` slots, `ctx=16384`) | Math (cold) | **80.4** | **252.2 GB/s** | **8.9x** |
+| **Qwen4-35B-A3B** | `Q4_K_M` (`35,579 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 Q4_0`, `3,239` slots, `ctx=16384`) | Math (cold) | **83.5** | **261.9 GB/s** | **9.3x** |
 | **Qwen4-35B-A3B** | `Q4_K_M` (`35,579 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `DFlash2 Q4_0`, `df_adapt=0`) | Rust code (warm) | **42.9** | **134.5 GB/s** | **4.8x** |
 | **Qwen4-35B-A3B** | `Q4_K_M` (`35,579 MiB`) | RTX 2070 + 3950X (`dense=Q4_0`, `8,071` tok, `124.3 tok/s` prefill) | 8K needle (`EXACT`) | **33.7** | — | **3.7x** |
 | **Qwen4-35B-A3B** | `Q4_K_M` (`35,579 MiB`) | RTX 2070 + 3950X (`dense=Q8_0` lossless, `2,569` slots) | Math | **54.0** | **169.6 GB/s** | **6.0x** |
@@ -109,9 +108,9 @@ https://github.com/user-attachments/assets/ff6946e1-d90a-491f-a782-d7b3f6d4dc53
 | **Qwen3-4B** | `Q4_K_M` (`2,375 MiB`) | `samarch-1` QEMU+KVM (`6c` AVX-VNNI) | Decode | `14.9` | `37.1 GB/s` | — |
 | **Qwen3-0.6B** | `Q8_0` (`603 MiB`) | `samarch-1` QEMU+KVM (`6c` AVX-VNNI) | Decode | `58.3` | `36.9 GB/s` | — |
 
-- **Thermal note**: `samarch` core clocks throttle between `84 C` and `89 C` while GDDR6 stays at `5501 MHz`. Under hot `89 C` post-CI load in `v0.21`, `df_adapt=1` beat `df_adapt=0` on `json_edit` (`104.8` vs `102.2 tok/s` pass 1; `91.6` vs `88.1 tok/s` warm), and `Q4_K_M` cold math reached `79.6 tok/s`.
+- **Thermal note**: `samarch` core clocks throttle between `84 C` and `89 C` while GDDR6 stays at `5501 MHz`. In `v0.22` warm paired AB runs at `89 C`, `df_adapt=1` beat `df_adapt=0` on both `rust_code` (`88.4` vs `79.0 tok/s`, `rb=0`) and `json_edit` (`112.5` vs `103.3 tok/s`).
 - **Approximate opt-in (`POST /gpu/config?moe_spec=16`, off by default)**: Non-exact expert capping reaches `189.7 tok/s` (`471.8 GB/s`) on `Q2_K` math, `162.7 tok/s` on `Q2_K` Rust edit, and `73.0 tok/s` on `Q4_K_M` math.
-- **Parity**: `Q4_K_M dense=Q4_0` matches CPU top-1 (`25 == 25`, `271 == 271`, max logit diff `1.35` / `1.92`). `Q2_K dense=Q4_0` matches `pos=1` (`271 == 271`, diff `1.63`) with a documented `pos=0` tie (`25` vs `198`, diff `1.48`). Lossless `dense=Q8_0` matches top-1 with max diff `0.26–0.36`. `ZeroApp-2B` BOS diff is `0.0152` (`5 == 5`).
+- **Parity**: `Q4_K_M dense=Q4_0` matches CPU top-1 (`25 == 25`, `271 == 271`, max logit diff `1.34` / `1.91`). `Q2_K dense=Q4_0` matches `pos=1` (`271 == 271`, diff `1.54`) with a documented `pos=0` tie (`25` vs `198`, diff `1.59`). Lossless `dense=Q8_0` matches top-1 with max diff `0.26–0.36`. `ZeroApp-2B` BOS diff is `0.0152` (`5 == 5`).
 
 ### System, Storage, Knowledge, API, and UI
 
@@ -123,7 +122,7 @@ https://github.com/user-attachments/assets/ff6946e1-d90a-491f-a782-d7b3f6d4dc53
 | GSP-RM `570.144` cold init | **`1,286–1,297 ms`** | 5 firmware blobs, FWSEC-FRTS, SEC2 `booter_load`, GOP BAR1 kept intact |
 | PCIe Gen3 x16 DMA (`H2D` / `D2H`) | **`12.8` / `13.2 GB/s`** | `TURING_DMA_COPY_A` (`0xC5B5`) |
 | Peak `sm_75` GDDR6 kernel BW (`lm_head`) | **`338.8` / `336.6` / `297.4 GB/s`** | `Q8_0 B=1` (`96.3%` peak) / `Q4_0 B=1` / `Q4_0 B=8` (`961.7 us`) |
-| `Qwen4-35B-A3B` VRAM packing | **`7,936 / 7,952 MiB`** | `16 MiB` free; `5,873 MiB` 40L cache + `174 MiB` `DFlash2 Q4_0` + `0 MiB` UI |
+| `Qwen4-35B-A3B` VRAM packing | **`7,936 / 7,952 MiB`** | `16 MiB` free; `5,921 MiB` 40L cache (`5,477` `Q2_K` / `3,239` `Q4_K_M` slots) + `174 MiB` `DFlash2 Q4_0` + `0 MiB` UI |
 | `1920x1080` `ui_aurora_1080p` shader | **`76 us` (`13,128 FPS`)** | `108.8 GB/s`, `2,176 B` SASS, `0 MiB` model VRAM |
 | `1920x1080` RTX 2070 2D-pitch DMA blit | **`643 us` (`12.88 GB/s`)** | `58–64 us` live desktop dirty-rect avg (`< 32 KiB` stays CPU AVX2 WC) |
 | Offline `102 GB` Wikipedia search / read | **`66.4 ms`** warm / **`14.0 ms`** | `24.5M` entries, `3.35 GB` Xapian Glass, Zstd via `ruzstd` |
@@ -133,30 +132,34 @@ https://github.com/user-attachments/assets/ff6946e1-d90a-491f-a782-d7b3f6d4dc53
 | OpenAI SSE turn-2 TTFT (KV prefix hit) | **`106 ms`** (**`14.5x`**) | `394/417` tokens cached vs `1,534 ms` turn 1 |
 | Verified TLS 1.3 fetch / Wikipedia API | **`142 ms`** / **`564 ms`** | Pure-Rust TLS 1.3 + Mozilla `webpki-roots` |
 
-### Live GPU Kernel Profile (`v0.21` `RELEASE1` Timestamps)
+### Live GPU Kernel Profile (`v0.22` `RELEASE1` Timestamps)
 
-Captured via `GET /gpu/qmd_prof` (`14` batches, `106` tokens, `382,037 us` summed GPU time = `27.3 ms/batch` at `1.0 ns/tick`, `0` host syncs). Physical GDDR6 roofline for one `B=8` `Q2_K dense=Q4_0` verify + draft step (`~3.45 GB` across `352 GB/s`) is `9.8 ms`.
+Captured via `GET /gpu/qmd_prof` (`16` batches, `125` tokens, `367,478 us` summed GPU time = `22.97 ms/batch` at `1.0 ns/tick`, `0` host syncs, down `4.32 ms/batch` from `27.29 ms/batch` in `v0.21`). Physical GDDR6 roofline for one `B=8` `Q2_K dense=Q4_0` verify + draft step (`~3.40 GB` across `352 GB/s`) is `9.7 ms`.
 
 | Kernel | Calls | Total GPU Time | Avg / Call | Share | Role |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `moe_q2_k_gu_slot` | `952` | `68,140 us` | `71.5 us` | `17.8%` | Grouped cached `Q2_K` gate + up |
-| `matmul_f32_b` | `1,540` | `52,117 us` | `33.8 us` | `13.6%` | Scalar `f32` (`3.72 ms/step`: `beta_alpha`, `router`, 1-row `shexp_inp`; top `v0.22` target) |
-| `matmul_q4_0_dp4a_b` | `434` | `41,937 us` | `96.6 us` | `10.9%` | `32R` IMMA (`gdn_qkvz`, `lm_head`) |
-| `moe_q2_k_dn_slot` | `504` | `41,045 us` | `81.4 us` | `10.7%` | Grouped cached `Q2_K` down |
-| `matmul_q4_0_dp4a_b_16r` | `2,408` | `40,420 us` | `16.7 us` | `10.5%` | `16R` IMMA (`out`, `wo`, `wqkv`, `hc_up`, `shexp_gu`) |
-| `q4_gdn_step_b` | `420` | `27,695 us` | `65.9 us` | `7.2%` | Batched Gated DeltaNet + fused `Q8_0` quant epilogue |
-| `matmul_bf16_b` | `168` | `7,386 us` | `43.9 us` | `1.9%` | `idx_k_proj` and `out_hc_{down,up}` (secondary `v0.22` target) |
-| `q4_quant_q8_0_rows` | `14` | `133 us` | `9.5 us` | `0.0%` | Standalone quant (`1` call/step after epilogue fusion, down from `41`) |
+| `moe_q2_k_gu_slot` | `1,088` | `79,382 us` | `72.9 us` | `21.6%` | Grouped cached `Q2_K` gate + up |
+| `moe_q2_k_dn_slot` | `576` | `49,159 us` | `85.3 us` | `13.3%` | Grouped cached `Q2_K` down |
+| `matmul_q4_0_dp4a_b` | `496` | `46,035 us` | `92.8 us` | `12.5%` | `32R` IMMA (`gdn_qkvz`, `lm_head`) |
+| `matmul_q4_0_dp4a_b_16r` | `2,112` | `36,417 us` | `17.2 us` | `9.9%` | `16R` IMMA (`out`, `wo`, `wqkv`, `hc_up`, `shexp_gu`) |
+| `q4_gdn_step_b` | `480` | `29,672 us` | `61.8 us` | `8.0%` | Batched Gated DeltaNet + fused `Q8_0` quant epilogue |
+| `moe_q4_k_gu_slot` | `192` | `22,217 us` | `115.7 us` | `6.0%` | Grouped cached `Q4_K` edge layers |
+| `matmul_q4_0_dp4a_b_8r` | `1,280` | `15,855 us` | `12.3 us` | `4.3%` | `8R` 8-warp `hc_di` |
+| `q4_hc_norm_quant_b` | `1,296` | `14,374 us` | `11.0 us` | `3.9%` | Fused RMSNorm + `Q8_0` quant |
+| `matmul_bf16_b_sk4` | `1,296` | `11,954 us` | `9.2 us` | `3.2%` | Two-tier `BF16` split-K (`0.75 ms/step`, down from `4.25 ms/step` `f32+bf16`) |
+| `q4_swiglu_interleaved_quant` | `640` | `2,234 us` | `3.4 us` | `0.6%` | Fused SwiGLU + `Q8_0` quant + `block_out` `v4.u32` zeroing (`-40` drains) |
+| `q4_quant_q8_0_rows` | `16` | `147 us` | `9.2 us` | `0.0%` | Standalone quant (`1` call/step, layer-1 PLE only) |
 
 ## Architecture Decisions
 
 - **Single UEFI binary + single-threaded `std` kernel (`crates/cranos-boot`, `crates/cranos-kernel`, `crates/cranos-llm`)**: Stage 1 embeds the kernel ELF, configures `1 GiB` / `2 MiB` 4-level page tables, exits UEFI Boot Services, and jumps into `cranos-kernel` compiled with `x86_64-cranos.json` (`-Z build-std=std,panic_abort`). Keeping `cranos-llm` `#![no_std] + alloc` decouples GGUF parsing, tokenization, and CPU SIMD kernels from OS hardware state.
 - **Direct GSP-RM `570.144` bring-up with clean host handoff (`nvgpu*.rs`)**: Boots NVIDIA firmware directly via VBIOS `FWSEC-FRTS` and `SEC2` `booter_load`, runs a 5-level Turing MMU VER2 (`48-bit` VA, `2 MiB` huge + `4 KiB` pages), and feeds `TURING_CHANNEL_GPFIFO_A` (`0xC46F`), `TURING_DMA_COPY_A` (`0xC5B5`), and `TURING_COMPUTE_A` (`0xC5C0`) with `QMDV02_03` chains. Leaves `[0 .. 16 MiB)` UEFI GOP BAR1 intact and executes `booter_unload` (`wpr2_hi=0x00000000`) on unload/reboot so Linux `nvidia.ko` resumes without a cold power cycle.
-- **Embedded zero-relocation `sm_75` SASS (`nvgpu_qwen4_*_kernels.rs`, `nvgpu_kernels.rs`, `nvgpu_ui_kernels.rs`)**: `43` Qwen4/`DFlash2` kernels (`238,336 B`), `11` dense `Q8_0` kernels, and `ui_aurora_1080p` (`2,176 B`) compile offline from PTX. Build scripts assert zero `.nv.constant2` relocations and zero local-memory spills (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0`). `upload_kernel` pads every shader with a `16 KiB` trailing zero guard to prevent SM instruction-prefetch faults past page edges.
+- **Embedded zero-relocation `sm_75` SASS (`nvgpu_qwen4_*_kernels.rs`, `nvgpu_kernels.rs`, `nvgpu_ui_kernels.rs`)**: `42` Qwen4/`DFlash2` kernels (`257,024 B`), `11` dense `Q8_0` kernels, and `ui_aurora_1080p` (`2,176 B`) compile offline from PTX. Build scripts assert zero `.nv.constant2` relocations and zero local-memory spills (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0`). `scripts/audit_sass.py` statically checks `sm_75` 128-bit control words across all `54` embedded kernels (`17,864` instructions: barrier allocation/wait pairing, reserved slot checks, `128 B` alignment, `EXIT` presence, and `cbuf0` bounds). `upload_kernel` pads every shader with a `16 KiB` trailing zero guard to prevent SM instruction-prefetch faults past page edges.
+- **Bit-exact `BF16` packing of zero-padded `F32` weights (`nvgpu_qwen4.rs`, `compile_nv_qwen4_v2_kernels.py`)**: All `112/112` `F32` `ffn_gate_inp` (`router`), `ffn_gate_inp_shexp`, and `ssm_beta_alpha` tensors across both `Q2_K` and `Q4_K_M` GGUFs have zero lower 16 mantissa bits. Storing them as `BF16` saves `47.66 MiB` of VRAM (`+45` `Q2_K` and `+27` `Q4_K_M` expert slots) and halves their traffic with zero rounding error. Two-tier `2`-row/warp `BF16` kernels (`matmul_bf16_b_sk4` 4-way split-K + `matmul_bf16_b` direct, unrolled branchless `B=8`/`5`/`1` paths) cut combined `f32+bf16` GPU time `5.4x` (`4.25` to `0.78 ms/step`).
 - **Quad-interleaved `v4.u32` `Q4_0` IMMA with 3-tier dispatch (`compile_nv_qwen4_v2_kernels.py`)**: Packing 4 interleaved `Q4_0` blocks lets `mma.sync.aligned.m8n8k16` load full `32 B` GDDR6 sectors via `ld.global.cs.v4.u32` (`LDG.E.128`) and `.nc` `f16` scales. Selecting `8R` (8-warp narrow rows like `hc_di 288x8192`, `4.25x` faster), `16R` (`.minnctapersm 8`), `32R`, or `B=1` `dp4a` GEMV (`336.6 GB/s`) cuts total dense `Q4_0` `B=8` time from `12.66` to `6.92 ms`. Streaming `.cs` weight loads protect L2 activation reuse (`-5.8%` on `Q4_K` MoE).
-- **Operator fusion targeting `DEPENDENT_QMD` grid drains (`865` per step)**: On Turing, hardware-chained QMD grids drain the whole GPU per dependency edge. Fusing QSA `wqkv`, DeltaNet `conv+L2`, `shexp_gu`/`ffn_gu` SwiGLU, `DFlash2` `wqkv` (sharing a zero-copy `512`-row `inject` prefix) + `conv`, and bit-exact `Q8_0` quantization epilogues (`q4_gdn_step_b`, `q4_qsa_attn_f16_hd256_b`, `q4_dflash2_attn_f16`) removes `175` serial drains per step, shrinks `q4_quant_q8_0_rows` from `41` to `1` call/step, and drops `256 KiB` of intermediate buffers.
-- **Zero-VRAM-cost multi-slot `QMD` graph caching (`nvgpu_qwen4.rs`, `nvgpu_dflash2.rs`)**: Switching batch shapes across prefill chunks, tail, `B=1`, and adaptive draft depths forces descriptor rebuilds without caching. `nvgpu_qwen4.rs` keeps a 4-slot LRU `CachedGraph` pool (`3.52 MiB` inside the existing `40 MiB` `act` slab) and `nvgpu_dflash2.rs` keeps direct-indexed 8-slot `inject` and 8-slot `draft` caches (`582 KiB` inside `2 MiB` `scr`). Warm `rust_code` rebuilds drop `7.5x` (`15` to `2`) with zero lost MoE cache slots.
-- **40/40-layer LFU-LRU MoE VRAM cache + `Q4_0` `DFlash2` drafter (`nvgpu_qwen4_cache.rs`, `nvgpu_dflash2.rs`)**: A zero-hash-table bucketed LFU-LRU slot array spans all 40 layers (`5,432` `Q2_K` or `3,212` `Q4_K_M` slots in `5,873 MiB`) with async Copy Engine promotion from RAM; misses execute on L1D-tiled disjoint cache-line AVX2 worker threads across 16 physical cores (`MONITOR`/`MWAIT` C1 idle). Quantizing `DFlash2` to `Q4_0` (`174 MiB` vs `296 MiB` `Q8_0`) adds `+113` cached expert slots. Adaptive two-level hysteresis (`df_adapt=1`) switches between `k=7`, `k=4`, and pause cooldown over a 20-token acceptance window.
+- **Operator fusion targeting `DEPENDENT_QMD` grid drains (`785` per step)**: On Turing, hardware-chained QMD grids drain the whole GPU per dependency edge. Fusing QSA `wqkv`, DeltaNet `conv+L2`, `shexp_gu`/`ffn_gu` SwiGLU + `block_out` `v4.u32` zeroing (`-40`), `shexp_inp` inside `router` (`-40`), `DFlash2` `wqkv` (sharing a zero-copy `512`-row `inject` prefix) + `conv`, and bit-exact `Q8_0` quantization epilogues (`q4_gdn_step_b`, `q4_qsa_attn_f16_hd256_b`, `q4_dflash2_attn_f16`) removes `255` serial drains per step, shrinks `q4_quant_q8_0_rows` from `41` to `1` call/step, and drops `256 KiB` of intermediate buffers.
+- **Zero-VRAM-cost multi-slot `QMD` graph caching (`nvgpu_qwen4.rs`, `nvgpu_dflash2.rs`)**: Switching batch shapes across prefill chunks, tail, `B=1`, and adaptive draft depths forces descriptor rebuilds without caching. `nvgpu_qwen4.rs` keeps a 6-slot LRU `CachedGraph` pool (`5.27 MiB` inside the existing `40 MiB` `act` slab) and `nvgpu_dflash2.rs` keeps direct-indexed 8-slot `inject` and 8-slot `draft` caches (`582 KiB` inside `2 MiB` `scr`), reaching `rb=0` in steady state with zero lost MoE cache slots.
+- **40/40-layer LFU-LRU MoE VRAM cache + `Q4_0` `DFlash2` drafter (`nvgpu_qwen4_cache.rs`, `nvgpu_dflash2.rs`)**: A zero-hash-table bucketed LFU-LRU slot array spans all 40 layers (`5,477` `Q2_K` or `3,239` `Q4_K_M` slots in `5,921 MiB`) with async Copy Engine promotion from RAM; misses execute on L1D-tiled disjoint cache-line AVX2 worker threads across 16 physical cores (`MONITOR`/`MWAIT` C1 idle, `_MM_HINT_NTA` prefetch verified faster than `_MM_HINT_T0` at `33.45` vs `32.85 GB/s` on Zen 2 DDR4). Quantizing `DFlash2` to `Q4_0` (`174 MiB` vs `296 MiB` `Q8_0`) adds `+113` cached expert slots. Adaptive two-level hysteresis (`df_adapt=1`) switches between `k=7`, `k=4`, and pause cooldown over a 20-token acceptance window.
 - **Zero-sync 4-word `RELEASE1` GPU profiling (`nvgpu_exec.rs`)**: Uses `QMDV02_03` `RELEASE1` (separate from `RELEASE0` sync semaphores) to stamp `[tag, 0, ptimer_ns]` at `1.0 ns/tick` into coherent sysmem when `qmd_prof=1`, with zero overhead when off.
 - **Zero-model-VRAM UI presentation (`nvgpu_ui.rs`, `fb.rs`)**: Maps only the `[0 .. 16 MiB)` UEFI GOP region (validated with 4-pixel readback + 1-corner XOR). Dirty rectangles `>= 32 KiB` dispatch via `TURING_DMA_COPY_A` 2D-pitch DMA when the copy engine is idle; smaller rects use CPU AVX2 `vpshufb` + `vmovntdq` Write-Combining (`2.2x` faster than scalar in QEMU).
 - **Hardware isolation and DMA-safe shutdown (`sandbox.rs`, `acpi.rs`, `power.rs`)**: Agent-submitted machine code runs in a Ring-3 `W^X+NX` sandbox (`#PF`, `#GP`, and timeout preemption verified at every boot). Rebooting quiesces all PCIe DMA (`net`, `hda`, `nvgpu`, `xhci`, `ahci`, NVMe `CC.SHN=1`), restores Clevo EC fan auto control, and writes ACPI FADT `RESET_REG`.
@@ -199,6 +202,9 @@ sudo dd if=dist/cranos-usb.img of=/dev/sdX bs=4M status=progress conv=fsync
 # Install as an independent UEFI entry on an Arch UKI host
 # (stage 5 GSP-RM 570.144 blobs in /cranos/nvfw/*.bin for RTX 2070 compute)
 sudo bash scripts/install-samarch-uefi.sh dist/cranos.efi /path/to/Qwen4-35B-A3B-Q4_K_M.gguf
+
+# Verify embedded sm_75 SASS scoreboards, barriers, alignment, and bounds
+python3 scripts/audit_sass.py
 
 # Optional: regenerate sm_75 SASS kernels on a Turing Linux host
 python3 scripts/compile_nv_kernels.py

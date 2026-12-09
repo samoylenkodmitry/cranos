@@ -24,6 +24,7 @@ mod gpu_hal;
 mod hda;
 mod idt;
 mod input;
+mod iommu;
 mod kvm;
 mod llm_session;
 mod mem;

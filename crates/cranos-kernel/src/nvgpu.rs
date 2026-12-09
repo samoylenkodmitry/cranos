@@ -42,6 +42,8 @@ const NV_PGSP_RISCV_OFFSET: u32 = 0x0000_1000;
 const NV_PGSP_RISCV_ACTIVE: u32 = 0x0000_0240; // relative to NV_PGSP_BASE + 0x1000
 const NV_PGSP_QUEUE_HEAD0: u32 = 0x0011_0C00;
 const NV_PGC6_BSI_SECURE_SCRATCH_14: u32 = 0x0011_80F8;
+const NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK: u32 = 0x0011_8128;
+const NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT: u32 = 0x0011_8234;
 const NV_PFB_PRI_MMU_WPR2_ADDR_LO: u32 = 0x001F_A824;
 const NV_PFB_PRI_MMU_WPR2_ADDR_HI: u32 = 0x001F_A828;
 const NV_PROM_DATA: u32 = 0x0030_0000;
@@ -2255,6 +2257,24 @@ pub fn probe_report() -> String {
 }
 
 /// Initializes TU106M GSP-RM `570.144` bare-metal (`POST /gpu/init`).
+/// Waits for Turing GFW pre-OS devinit completion (matches Nouveau `tu102_devinit_wait`).
+pub(crate) fn wait_gfw_boot_ok(bar0: u64) -> (bool, u64, u32, u32) {
+    let t0 = cpu::now_nanos();
+    let mut plm = 0u32;
+    let mut prog = 0u32;
+    for _ in 0..2050u32 {
+        plm = rd32(bar0, NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK);
+        if (plm & 1) != 0 {
+            prog = rd32(bar0, NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT);
+            if (prog & 0xFF) == 0xFF {
+                return (true, cpu::now_nanos().saturating_sub(t0) / 1_000_000, plm, prog);
+            }
+        }
+        cpu::busy_wait_us(1_000);
+    }
+    (false, cpu::now_nanos().saturating_sub(t0) / 1_000_000, plm, prog)
+}
+
 pub fn init_gsp() -> Result<String, String> {
     if is_ready() {
         return Ok(format!("already initialized: {}", summary_line()));
@@ -2268,12 +2288,23 @@ pub fn init_gsp() -> Result<String, String> {
     // Ensure PCI memory decoding + bus mastering are enabled for DMA.
     ring0::pci_enable_bus_master(pci.bus, pci.dev, pci.func);
 
-    let wpr2_existing = rd32(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI);
-    if wpr2_existing != 0 {
+    let (gfw_ok, gfw_ms, gfw_plm, gfw_prog) = wait_gfw_boot_ok(bar0);
+    if !gfw_ok {
         return Err(format!(
-            "WPR2 already locked ({:#010x}..{:#010x}); reboot before re-init",
+            "GFW devinit timed out after {gfw_ms}ms (plm={gfw_plm:#010x} prog={gfw_prog:#010x})"
+        ));
+    }
+
+    let wpr2_existing = rd32(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI);
+    if (wpr2_existing >> 4) != 0 {
+        return Err(format!(
+            "WPR2 already locked ({:#010x}..{:#010x} pmc={:#010x} vram_reg={:#010x} gfw={}ms/{:#04x}); reboot before re-init",
             rd32(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_LO),
-            wpr2_existing
+            wpr2_existing,
+            rd32(bar0, NV_PMC_ENABLE),
+            rd32(bar0, NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE),
+            gfw_ms,
+            gfw_prog & 0xFF,
         ));
     }
 
@@ -2727,6 +2758,7 @@ pub fn init_gsp() -> Result<String, String> {
 pub fn unload_gsp() -> Result<String, String> {
     crate::nvgpu_ui::detach();
     crate::nvgpu_llm::unload_active();
+    crate::nvgpu_qwen4::unload_active();
     crate::nvgpu_exec::teardown();
     let st = match unsafe { (*core::ptr::addr_of_mut!(GPU_STATE)).as_mut() } {
         Some(s) => s,

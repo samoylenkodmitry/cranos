@@ -28,6 +28,19 @@ pub fn register_rsdp(addr: u64) {
     }
 }
 
+/// Returns a checksum-verified copy of the firmware ACPI table matching `sig`, if advertised.
+pub fn find_table_bytes(sig: &[u8; 4]) -> Option<Vec<u8>> {
+    let rsdp = RSDP_PHYS.load(Ordering::Acquire);
+    let phys = find_sdt(rsdp, sig)?;
+    let hdr = unsafe { core::ptr::read_unaligned(phys as *const SdtHeader) };
+    let len = hdr.length as usize;
+    if len < core::mem::size_of::<SdtHeader>() || len > (1 << 20) || !verify_checksum(phys, len) {
+        return None;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(phys as *const u8, len) };
+    Some(slice.to_vec())
+}
+
 fn parse_fadt_reset(rsdp_addr: u64) -> Option<(u8, u64, u8)> {
     let facp = find_sdt(rsdp_addr, b"FACP")?;
     let hdr = unsafe { core::ptr::read_unaligned(facp as *const SdtHeader) };

@@ -30,11 +30,12 @@ const VIRTIO_DEV_BLK: u32 = 2;
 const VIRTIO_DEV_CONSOLE: u32 = 3;
 const VIRTIO_BLK_F_RO: u32 = 1 << 5;
 const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_GET_ID: u32 = 8;
 const VIRTIO_BLK_S_OK: u8 = 0;
 const VIRTIO_BLK_S_IOERR: u8 = 1;
 const VIRTIO_BLK_S_UNSUPP: u8 = 3;
 
-const MAX_QUEUE_SIZE: u16 = 16;
+const MAX_QUEUE_SIZE: u16 = 64;
 const MAX_CONSOLE_BYTES: usize = 16 * 1024;
 const VRING_DESC_F_NEXT: u16 = 1;
 const VRING_DESC_F_WRITE: u16 = 2;
@@ -227,7 +228,48 @@ fn set_hi(dst: &mut Option<&mut u64>, val: u32) {
     }
 }
 
-/// Guest-visible MMIO peripheral bus backed by disposable slices of host memory.
+/// Read-only backing storage attached to the guest `virtio-blk` device at `0xD000_1000`.
+pub enum BlkBacking<'a> {
+    Slice(&'a [u8]),
+    File(crate::ext4::OpenFile),
+}
+
+impl BlkBacking<'_> {
+    /// Total byte capacity of the read-only disk image.
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Slice(s) => s.len() as u64,
+            Self::File(f) => f.size(),
+        }
+    }
+
+    fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(dst.len() as u64) else {
+            return false;
+        };
+        if end > self.len() {
+            return false;
+        }
+        match self {
+            Self::Slice(s) => {
+                dst.copy_from_slice(&s[offset as usize..end as usize]);
+                true
+            }
+            Self::File(f) => {
+                let mut done = 0usize;
+                while done < dst.len() {
+                    match f.read_at(offset + done as u64, &mut dst[done..]) {
+                        Ok(0) | Err(_) => return false,
+                        Ok(n) => done += n,
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Guest-visible MMIO peripheral bus backed by disposable slices or streamed read-only ext4 files.
 pub struct MmioBus<'a> {
     lapic_tpr: u32,
     lapic_svr: u32,
@@ -237,14 +279,14 @@ pub struct MmioBus<'a> {
     console_out: Vec<u8>,
     console_rx: &'a [u8],
     console_rx_pos: usize,
-    blk_ro: &'a [u8],
+    blk_ro: BlkBacking<'a>,
     blk_reads: u32,
     blk_writes_rejected: u32,
 }
 
 impl<'a> MmioBus<'a> {
-    /// Creates an MMIO bus with optional read-only `virtio-blk` image and console RX input bytes.
-    pub fn new(blk_ro: &'a [u8], console_rx: &'a [u8]) -> Self {
+    /// Creates an MMIO bus with optional read-only `virtio-blk` backing and console RX input bytes.
+    pub fn new(blk_ro: BlkBacking<'a>, console_rx: &'a [u8]) -> Self {
         Self {
             lapic_tpr: 0,
             lapic_svr: 0x0000_01FF,
@@ -274,7 +316,7 @@ impl<'a> MmioBus<'a> {
             return self.console.read32((gpa - VIRTIO_MMIO_BASE) as u32, 0);
         }
         if (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_END).contains(&gpa) {
-            let sectors = (self.blk_ro.len() / 512) as u64;
+            let sectors = self.blk_ro.len() / 512;
             return self.blk.read32((gpa - VIRTIO_BLK_MMIO_BASE) as u32, sectors);
         }
         if (LAPIC_BASE..LAPIC_END).contains(&gpa) {
@@ -351,7 +393,7 @@ impl<'a> MmioBus<'a> {
             let Some(head) = (unsafe { self.blk.queues[0].pop_avail(gbase, ram_bytes) }) else {
                 break;
             };
-            let mut chain = [(0u64, 0u32, 0u16); 4];
+            let mut chain = [(0u64, 0u32, 0u16); MAX_QUEUE_SIZE as usize];
             let mut count = 0usize;
             let mut idx = head;
             while count < chain.len() {
@@ -376,27 +418,50 @@ impl<'a> MmioBus<'a> {
                     let req_type = unsafe { read_guest_u32(gbase, ram_bytes, h_addr) };
                     let sector = unsafe { read_guest_u64(gbase, ram_bytes, h_addr.saturating_add(8)) };
                     let res = match (req_type, sector) {
-                        (Some(VIRTIO_BLK_T_IN), Some(sec)) if count == 3 => {
+                        (Some(VIRTIO_BLK_T_IN), Some(sec)) if count >= 3 => {
+                            let mut cur_off = sec.checked_mul(512);
+                            let mut total_bytes = 0u32;
+                            let mut ok_all = true;
+                            for &(d_addr, d_len, d_flags) in &chain[1..count - 1] {
+                                let d_sz = d_len as usize;
+                                let dst_end = d_addr.checked_add(d_sz as u64);
+                                let Some(off) = cur_off else {
+                                    ok_all = false;
+                                    break;
+                                };
+                                if (d_flags & VRING_DESC_F_WRITE) == 0
+                                    || (d_sz % 512) != 0
+                                    || dst_end.is_none_or(|de| de > ram_bytes as u64)
+                                {
+                                    ok_all = false;
+                                    break;
+                                }
+                                let dst = unsafe { core::slice::from_raw_parts_mut((gbase + d_addr) as *mut u8, d_sz) };
+                                if !self.blk_ro.read_exact_at(off, dst) {
+                                    ok_all = false;
+                                    break;
+                                }
+                                cur_off = off.checked_add(d_sz as u64);
+                                total_bytes = total_bytes.saturating_add(d_len);
+                            }
+                            if ok_all {
+                                self.blk_reads = self.blk_reads.saturating_add(1);
+                                (VIRTIO_BLK_S_OK, total_bytes.saturating_add(1))
+                            } else {
+                                (VIRTIO_BLK_S_IOERR, 1)
+                            }
+                        }
+                        (Some(VIRTIO_BLK_T_GET_ID), _) if count >= 3 => {
+                            const ID: &[u8] = b"cranos-virtio-blk\0";
                             let (d_addr, d_len, d_flags) = chain[1];
-                            let d_sz = d_len as usize;
-                            let off = (sec as usize).checked_mul(512);
-                            let src_end = off.and_then(|o| o.checked_add(d_sz));
-                            let dst_end = d_addr.checked_add(d_sz as u64);
+                            let take = ID.len().min(d_len as usize);
                             if (d_flags & VRING_DESC_F_WRITE) != 0
-                                && (d_sz % 512) == 0
-                                && let (Some(o), Some(se), Some(de)) = (off, src_end, dst_end)
-                                && se <= self.blk_ro.len()
-                                && de <= ram_bytes as u64
+                                && d_addr.checked_add(take as u64).is_some_and(|e| e <= ram_bytes as u64)
                             {
                                 unsafe {
-                                    core::ptr::copy_nonoverlapping(
-                                        self.blk_ro[o..se].as_ptr(),
-                                        (gbase + d_addr) as *mut u8,
-                                        d_sz,
-                                    );
+                                    core::ptr::copy_nonoverlapping(ID.as_ptr(), (gbase + d_addr) as *mut u8, take);
                                 }
-                                self.blk_reads = self.blk_reads.saturating_add(1);
-                                (VIRTIO_BLK_S_OK, d_len.saturating_add(1))
+                                (VIRTIO_BLK_S_OK, (take as u32).saturating_add(1))
                             } else {
                                 (VIRTIO_BLK_S_IOERR, 1)
                             }
@@ -461,6 +526,11 @@ impl<'a> MmioBus<'a> {
     /// Returns completed `virtio-blk` read count, rejected write count, and total queue notifies.
     pub fn virtio_counters(&self) -> (u32, u32, u32) {
         (self.blk_reads, self.blk_writes_rejected, self.console.notifies + self.blk.notifies)
+    }
+
+    /// Returns `true` while the `virtio-blk` device holds an unacknowledged interrupt bit.
+    pub fn blk_irq_pending(&self) -> bool {
+        (self.blk.irq_status & 1) != 0
     }
 }
 

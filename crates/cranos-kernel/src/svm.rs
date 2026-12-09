@@ -92,7 +92,8 @@ const SHARED_FB_GPA: u64 = 0x0010_0000;
 const MAX_SERIAL_BYTES: usize = 64 * 1024;
 const MAX_NPT_PD_PAGES: usize = 4; // Up to 4 GiB via 2 MiB NPT huge pages
 const MAX_BZIMAGE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_GUEST_TSC_CYCLES: u64 = 25_000_000_000;
+const MAX_GUEST_TSC_CYCLES: u64 = 120_000_000_000;
+const VIRTIO_BLK_PIC_IRQ: u8 = 5;
 const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
 
 /// Guest general-purpose registers not stored automatically inside the AMD VMCB.
@@ -305,10 +306,28 @@ unsafe fn write_seg(vmcb: u64, off: usize, selector: u16, attrib: u16, limit: u3
     }
 }
 
-/// Executes one AMD `SVM` `VMRUN` entry/exit cycle, preserving host and guest GPRs plus
-/// `VMLOAD`/`VMSAVE` hidden segment bases (`FS`, `GS`, `TR`, `LDTR`, `STAR`..`KERNEL_GS_BASE`).
+#[repr(C, align(64))]
+struct FxState([u8; 512]);
+
+impl FxState {
+    fn reset_default() -> Self {
+        let mut s = Self([0u8; 512]);
+        s.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
+        s.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+        s
+    }
+}
+
+/// Executes one AMD `SVM` `VMRUN` entry/exit cycle, preserving host and guest GPRs, x87/SSE
+/// (`FXSAVE64`/`FXRSTOR64`), and `VMLOAD`/`VMSAVE` hidden segment bases.
 #[inline(never)]
-unsafe fn execute_vmrun_regs(vmcb_pa: u64, host_vmcb_pa: u64, regs: *mut GuestRegs) {
+unsafe fn execute_vmrun_regs(
+    vmcb_pa: u64,
+    host_vmcb_pa: u64,
+    regs: *mut GuestRegs,
+    host_fx: *mut FxState,
+    guest_fx: *mut FxState,
+) {
     unsafe {
         asm!(
             "push rbx",
@@ -320,11 +339,15 @@ unsafe fn execute_vmrun_regs(vmcb_pa: u64, host_vmcb_pa: u64, regs: *mut GuestRe
             "pushfq",
             "cli",
             "clgi",
+            "fxsave64 [r10]",
+            "fxrstor64 [r11]",
             "mov r9, rax",
             "mov rax, r8",
             "vmsave rax",
             "mov rax, r9",
             "vmload rax",
+            "push r10",
+            "push r11",
             "push r8",
             "push rdi",
             "mov rbx, [rdi + 0]",
@@ -361,6 +384,10 @@ unsafe fn execute_vmrun_regs(vmcb_pa: u64, host_vmcb_pa: u64, regs: *mut GuestRe
             "vmsave rax",
             "pop rax",
             "vmload rax",
+            "pop r11",
+            "fxsave64 [r11]",
+            "pop r10",
+            "fxrstor64 [r10]",
             "stgi",
             "popfq",
             "pop r15",
@@ -372,12 +399,12 @@ unsafe fn execute_vmrun_regs(vmcb_pa: u64, host_vmcb_pa: u64, regs: *mut GuestRe
             inout("rax") vmcb_pa => _,
             inout("r8") host_vmcb_pa => _,
             inout("rdi") regs => _,
+            inout("r10") host_fx => _,
+            inout("r11") guest_fx => _,
             out("rcx") _,
             out("rdx") _,
             out("rsi") _,
             out("r9") _,
-            out("r10") _,
-            out("r11") _,
             options(preserves_flags)
         );
     }
@@ -525,10 +552,12 @@ pub fn run_vmrun_probe() -> Result<String, String> {
         wr_u64(v, SAVE_G_PAT, 0x0007_0406_0007_0406);
 
         let mut regs = GuestRegs::default();
+        let mut host_fx = FxState::reset_default();
+        let mut guest_fx = FxState::reset_default();
         let orig_efer = rdmsr(MSR_EFER);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
-        execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs);
+        execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
         wrmsr(MSR_VM_HSAVE_PA, 0);
         wrmsr(MSR_EFER, orig_efer);
     }
@@ -605,9 +634,10 @@ struct GuestLaunch<'a> {
     linux_gdt: bool,
     image: &'a [u8],
     input_events: &'a [u64],
-    blk_ro: &'a [u8],
+    blk_ro: crate::svm_mmio::BlkBacking<'a>,
     console_rx: &'a [u8],
     max_exits: u32,
+    gpu_iommu: Option<&'a crate::iommu::IommuInfo>,
 }
 
 unsafe fn run_guest_64_ex(
@@ -627,11 +657,16 @@ unsafe fn run_guest_64_ex(
         blk_ro,
         console_rx,
         max_exits,
+        gpu_iommu,
     } = launch;
     let _caps = require_svm_caps()?;
     let pages = get_or_alloc_pages()?;
     let bytes = mem_mib.clamp(4, MAX_NPT_PD_PAGES * 1024) << 20;
     let ram = DisposableGuestRam::allocate(bytes)?;
+    let _iommu_guard = match gpu_iommu {
+        Some(info) => Some(crate::iommu::GpuIsolationGuard::attach(info, ram.phys_base, ram.size_bytes)?),
+        None => None,
+    };
     let arena_bytes_during = mem::vm_arena_used_bytes();
     if load_gpa < 0x8000 || load_gpa.saturating_add(image.len() as u64) > ram.size_bytes as u64 {
         return Err(String::from("64-bit guest image out of disposable RAM bounds"));
@@ -739,13 +774,13 @@ unsafe fn run_guest_64_ex(
         let orig_efer = rdmsr(MSR_EFER);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
-        let inject_pic_irq0 = |vmcb: u64, icw_step: u8, vec_base: u8, imr: u8| -> bool {
+        let inject_pic_irq = |vmcb: u64, icw_step: u8, vec_base: u8, imr: u8, irq: u8| -> bool {
             let can_deliver = icw_step == 0
                 && vec_base >= 0x20
-                && (imr & 1) == 0
+                && (imr & (1u8 << irq)) == 0
                 && (rd_u64(vmcb, SAVE_RFLAGS) & (1 << 9)) != 0;
             if can_deliver && (rd_u64(vmcb, VMCB_EVENTINJ) & (1 << 31)) == 0 {
-                wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | (vec_base as u64));
+                wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | (vec_base.wrapping_add(irq) as u64));
             }
             can_deliver
         };
@@ -753,12 +788,14 @@ unsafe fn run_guest_64_ex(
         let mut pic_has_icw4 = false;
         let mut pic_vec_base = 0u8;
         let mut pic_imr = 0xFFu8;
+        let mut host_fx = FxState::reset_default();
+        let mut guest_fx = FxState::reset_default();
         let start_tsc = core::arch::x86_64::_rdtsc();
 
         while total_exits < max_exits
             && core::arch::x86_64::_rdtsc().wrapping_sub(start_tsc) < MAX_GUEST_TSC_CYCLES
         {
-            execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs);
+            execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
             wr_u8(v, VMCB_TLB_CONTROL, 0);
             total_exits += 1;
             exit_code = rd_u64(v, VMCB_EXITCODE);
@@ -776,10 +813,14 @@ unsafe fn run_guest_64_ex(
                     } else {
                         asm!("nop; nop", options(nomem, nostack));
                     }
-                    // Deliver periodic virtual 8259 IRQ 0 ticks once the guest programs ICW2 so
-                    // unmodified Linux kernels advance `jiffies` under `acpi=off noapic nolapic`.
+                    // Deliver pending `virtio-blk` IRQ 5 ahead of periodic 8259 IRQ 0 ticks.
                     if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
-                        inject_pic_irq0(v, pic_icw_step, pic_vec_base, pic_imr);
+                        let irq = if mmio_bus.blk_irq_pending() && (pic_imr & (1 << VIRTIO_BLK_PIC_IRQ)) == 0 {
+                            VIRTIO_BLK_PIC_IRQ
+                        } else {
+                            0
+                        };
+                        inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq);
                     }
                 }
                 VMEXIT_IOIO => {
@@ -1047,6 +1088,9 @@ unsafe fn run_guest_64_ex(
                         mmio_exits += 1;
                         wr_u64(v, SAVE_RAX, rax);
                         wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
+                        if mmio_bus.blk_irq_pending() && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
+                            inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, VIRTIO_BLK_PIC_IRQ);
+                        }
                     } else {
                         break;
                     }
@@ -1054,7 +1098,12 @@ unsafe fn run_guest_64_ex(
                 VMEXIT_HLT => {
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 1 };
-                    if inject_pic_irq0(v, pic_icw_step, pic_vec_base, pic_imr) {
+                    let irq = if mmio_bus.blk_irq_pending() && (pic_imr & (1 << VIRTIO_BLK_PIC_IRQ)) == 0 {
+                        VIRTIO_BLK_PIC_IRQ
+                    } else {
+                        0
+                    };
+                    if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq) {
                         wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
                         wr_u64(v, SAVE_RIP, next_pc);
                         intr_exits += 1;
@@ -1146,9 +1195,10 @@ pub fn run_guest_64(
                 linux_gdt: false,
                 image,
                 input_events: &[],
-                blk_ro: &[],
+                blk_ro: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits,
+                gpu_iommu: None,
             },
             |_, _| {},
             |_, _| {},
@@ -1182,9 +1232,21 @@ pub fn boot_linux_bzimage_from_ext4(
     mem_mib: usize,
     max_exits: u32,
     cmdline: Option<&str>,
+    gpu_passthrough: bool,
 ) -> Result<String, String> {
     const MAX_BLK_BYTES: usize = 64 * 1024 * 1024;
     let _caps = require_svm_caps()?;
+    let iommu_info = if gpu_passthrough {
+        let info = crate::iommu::probe_ivrs()?;
+        crate::nvgpu_qwen4::unload_active();
+        let _ = crate::nvgpu::unload_gsp()?;
+        crate::vram_arbiter::reset_gop_scratch();
+        #[cfg(feature = "wgpu-custom")]
+        crate::wgpu_custom::reset_gr_fault();
+        Some(info)
+    } else {
+        None
+    };
     let read_vm_file = |p: &str, max: usize| -> Result<Vec<u8>, String> {
         if p.contains(':') {
             crate::ext4::read_file_all(p, max)
@@ -1197,10 +1259,19 @@ pub fn boot_linux_bzimage_from_ext4(
         Some(p) if !p.is_empty() => read_vm_file(p, MAX_INITRD_BYTES)?,
         _ => Vec::new(),
     };
-    let blk = match blk_path {
-        Some(p) if !p.is_empty() => read_vm_file(p, MAX_BLK_BYTES)?,
-        _ => Vec::new(),
+    let fat_blk;
+    let blk_backing = match blk_path {
+        Some(p) if !p.is_empty() && p.contains(':') => {
+            let f = crate::ext4::OpenFile::open(p).map_err(|e| format!("ext4 open {p}: {e}"))?;
+            crate::svm_mmio::BlkBacking::File(f)
+        }
+        Some(p) if !p.is_empty() => {
+            fat_blk = crate::fat32::read_file(p, MAX_BLK_BYTES).map_err(|e| format!("fat32 read {p}: {e}"))?;
+            crate::svm_mmio::BlkBacking::Slice(&fat_blk)
+        }
+        _ => crate::svm_mmio::BlkBacking::Slice(&[]),
     };
+    let blk_bytes = blk_backing.len();
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage (missing HdrS signature at 0x202)"));
     }
@@ -1214,7 +1285,7 @@ pub fn boot_linux_bzimage_from_ext4(
     let payload = &bzimage[payload_off..];
     let min_mib = ((0x0400_0000usize + initrd.len()) >> 20).max(128);
     let mem_mib = mem_mib.clamp(min_mib, 2048);
-    let max_exits = max_exits.clamp(64, 2_000_000);
+    let max_exits = max_exits.clamp(64, 4_000_000);
     let cmd = cmdline.unwrap_or(DEFAULT_LINUX_CMDLINE).as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
@@ -1234,9 +1305,10 @@ pub fn boot_linux_bzimage_from_ext4(
                 linux_gdt: true,
                 image: payload,
                 input_events: &[],
-                blk_ro: &blk,
+                blk_ro: blk_backing,
                 console_rx: &[],
                 max_exits,
+                gpu_iommu: iommu_info.as_ref(),
             },
             |gbase, ram_bytes| {
                 core::ptr::write_bytes((gbase + BOOT_PARAMS_GPA) as *mut u8, 0, 4096);
@@ -1279,19 +1351,26 @@ pub fn boot_linux_bzimage_from_ext4(
             |_, _| {},
         )?
     };
+    if let Some(ref info) = iommu_info
+        && let Some(primary) = info.gpu_funcs.first()
+    {
+        let _ = crate::iommu::pcie_flr(primary.bus, primary.dev, primary.func);
+    }
     let arena_bytes_after = mem::vm_arena_used_bytes();
     let preview = json_escape_bytes(&res.serial_out, 2048);
-    let tail_start = res.serial_out.len().saturating_sub(2048);
-    let tail_preview = json_escape_bytes(&res.serial_out[tail_start..], 2048);
+    let tail_start = res.serial_out.len().saturating_sub(4096);
+    let tail_preview = json_escape_bytes(&res.serial_out[tail_start..], 4096);
     let ok = !res.serial_out.is_empty() && arena_bytes_after == 0 && (initrd.is_empty() || placed_initrd_gpa != 0);
     Ok(format!(
-        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"window_rejected\":{},\"window_size\":\"{}x{}\",\"window_corner\":[{},{},{},{}],\"window_fnv1a64\":\"{:#018x}\",\"serial_len\":{},\"serial\":\"{}\",\"serial_tail\":\"{}\",\"arena_bytes_after\":{}}}\n",
+        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"blk_reads\":{},\"gpu_passthrough\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"window_rejected\":{},\"window_size\":\"{}x{}\",\"window_corner\":[{},{},{},{}],\"window_fnv1a64\":\"{:#018x}\",\"serial_len\":{},\"serial\":\"{}\",\"serial_tail\":\"{}\",\"arena_bytes_after\":{}}}\n",
         ok,
         json_escape_bytes(path.as_bytes(), 256),
         bzimage.len(),
         initrd.len(),
         placed_initrd_gpa,
-        blk.len(),
+        blk_bytes,
+        res.virtio_blk_reads,
+        gpu_passthrough,
         payload.len(),
         setup_sects,
         boot_proto,
@@ -1388,9 +1467,10 @@ pub fn run_window_probe() -> Result<String, String> {
                 linux_gdt: false,
                 image: CODE,
                 input_events: &[TEST_EVENT],
-                blk_ro: &[],
+                blk_ro: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits: 64,
+                gpu_iommu: None,
             },
             |gbase, _| map_virtio_mmio_guest_2m(gbase),
             |_, _| {},
@@ -1540,9 +1620,10 @@ pub fn run_virtio_probe() -> Result<String, String> {
                 linux_gdt: false,
                 image: &code,
                 input_events: &[],
-                blk_ro: &disk,
+                blk_ro: crate::svm_mmio::BlkBacking::Slice(&disk),
                 console_rx: RX_MSG,
                 max_exits: 128,
+                gpu_iommu: None,
             },
             |gbase, _| {
                 map_virtio_mmio_guest_2m(gbase);

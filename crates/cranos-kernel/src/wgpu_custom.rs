@@ -115,6 +115,15 @@ static GR_FAULTED: AtomicBool = AtomicBool::new(false);
 /// Resets the latched `0xC597` channel-fault guard after GPU re-initialization.
 pub fn reset_gr_fault() {
     GR_FAULTED.store(false, Ordering::Release);
+    if let Ok(mut cache) = PACK_CACHE.lock() {
+        cache.clear();
+    }
+    if let Ok(mut scratch) = PASS_SCRATCH.lock() {
+        *scratch = None;
+    }
+    if let Ok(mut slm) = SLM_AREA.lock() {
+        *slm = None;
+    }
 }
 
 /// Loads a precompiled `CRNP` v1 `sm_75` shader archive consumed by `create_shader_module(Wgsl)`.

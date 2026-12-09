@@ -2417,6 +2417,8 @@ impl NetStack {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(50_000);
             let cmdline = crate::tools::extract_json_str(body_part.trim(), "cmdline");
+            let gpu_pt = query_param(path, "gpu_passthrough")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             match crate::svm::boot_linux_bzimage_from_ext4(
                 &img_path,
                 initrd_path.as_deref(),
@@ -2424,10 +2426,39 @@ impl NetStack {
                 mem_mib,
                 max_exits,
                 cmdline.as_deref(),
+                gpu_pt,
             ) {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err(err) => {
-                    let status = if err.contains("AMD SVM") {
+                    let status = if err.contains("AMD SVM") || err.contains("AMD-Vi") {
+                        "501 Not Implemented"
+                    } else {
+                        "422 Unprocessable Entity"
+                    };
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/vm/iommu" {
+            let body = crate::iommu::status_json();
+            let status = if body.contains("\"ok\":true") {
+                "200 OK"
+            } else {
+                "501 Not Implemented"
+            };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/gpu_handoff" {
+            let mem_mib = query_param(path, "mem_mib")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(64);
+            let do_flr = query_param(path, "flr")
+                .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+            let reinit = query_param(path, "reinit")
+                .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+            match crate::iommu::handoff_gpu_roundtrip(mem_mib, do_flr, reinit) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let status = if err.contains("AMD-Vi unavailable") {
                         "501 Not Implemented"
                     } else {
                         "422 Unprocessable Entity"

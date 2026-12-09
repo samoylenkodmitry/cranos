@@ -33,6 +33,7 @@ pub const GPU_DMA_MIN_BYTES: usize = 32 * 1024;
 
 struct UiGpuState {
     gop_va: u64,
+    scratch_phys: u64,
     scratch_va: u64,
     scratch_bytes: u64,
     shadow_va: u64,
@@ -152,6 +153,7 @@ pub fn attach() -> String {
 
         Ok(UiGpuState {
             gop_va,
+            scratch_phys: scr_off,
             scratch_va,
             scratch_bytes,
             shadow_va,
@@ -262,6 +264,17 @@ pub fn gop_scratch_region() -> Option<(u64, u64)> {
     }
     let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }?;
     (ui.scratch_va != 0 && ui.scratch_bytes > 0).then_some((ui.scratch_va, ui.scratch_bytes))
+}
+
+/// Returns `(phys_off, gpu_va, size_bytes)` for the free upper `GOP_VRAM_RESERVE` scratch slice.
+#[allow(dead_code)]
+pub fn gop_scratch_phys_region() -> Option<(u64, u64, u64)> {
+    if !is_ready() {
+        return None;
+    }
+    let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }?;
+    (ui.scratch_va != 0 && ui.scratch_bytes > 0)
+        .then_some((ui.scratch_phys, ui.scratch_va, ui.scratch_bytes))
 }
 
 /// Runs the two-pass separable `sm_75` compute backdrop glass blur + tint + 1 px rim highlight

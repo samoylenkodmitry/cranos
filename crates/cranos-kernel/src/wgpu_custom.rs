@@ -48,8 +48,9 @@ use wgpu::custom::{
 
 use crate::gpu_hal;
 use crate::nvgpu_3d::{
-    self, BEGIN_OP_TRIANGLES, BIND_GROUP_PIXEL, BIND_GROUP_VERTEX, GraphicsPipelineState,
-    SHADER_TYPE_PIXEL, SHADER_TYPE_VERTEX, SamplerAddress, SamplerFilter, TicDesc, TscDesc,
+    self, BEGIN_OP_TRIANGLES, BIND_GROUP_PIXEL, BIND_GROUP_VERTEX, BlendState,
+    GraphicsPipelineState, SHADER_TYPE_PIXEL, SHADER_TYPE_VERTEX, SamplerAddress, SamplerFilter,
+    TicDesc, TscDesc,
 };
 use crate::nvgpu_3d_shaders;
 use crate::nvgpu_exec;
@@ -73,6 +74,7 @@ struct Stats {
     draws: AtomicU64,
     submits: AtomicU64,
     llm_yields: AtomicU64,
+    pack_hits: AtomicU64,
 }
 
 static GLOBAL_STATS: Stats = Stats {
@@ -92,7 +94,100 @@ static GLOBAL_STATS: Stats = Stats {
     draws: AtomicU64::new(0),
     submits: AtomicU64::new(0),
     llm_yields: AtomicU64::new(0),
+    pack_hits: AtomicU64::new(0),
 };
+
+static SHADER_PACK: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+static PACK_CACHE: Mutex<Vec<((u64, u64), UploadedStage)>> = Mutex::new(Vec::new());
+static PASS_SCRATCH: Mutex<Option<UiVramSlice>> = Mutex::new(None);
+static LAST_RENDER_ERR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Loads a precompiled `CRNP` v1 `sm_75` shader archive consumed by `create_shader_module(Wgsl)`.
+pub fn load_shader_pack(bytes: &[u8]) -> Result<usize, &'static str> {
+    let count = nvgpu_3d::crnp_entry_count(bytes).ok_or("invalid CRNP v1 header")?;
+    if let Ok(mut slot) = SHADER_PACK.lock() {
+        *slot = Some(bytes.to_vec());
+    }
+    if let Ok(mut cache) = PACK_CACHE.lock() {
+        cache.clear();
+    }
+    Ok(count)
+}
+
+fn upload_crnv_blob(raw: &[u8]) -> Option<UploadedStage> {
+    if !nvgpu_exec::is_compute_ready() || !vram_arbiter::can_submit_ui_gpu() {
+        return None;
+    }
+    let blob = nvgpu_3d::parse_crnv(raw)?;
+    let need = (128 + ((blob.code.len() + 127) & !127)) as u64;
+    let slice = vram_arbiter::alloc_ui_vram(need, 128).ok()?;
+    let (const_va, const_size) = if !blob.const_data.is_empty() {
+        let cneed = ((blob.const_data.len() + 255) & !255) as u64;
+        let cslice = vram_arbiter::alloc_ui_vram(cneed, 256).ok()?;
+        let mut padded = vec![0u8; cneed as usize];
+        padded[..blob.const_data.len()].copy_from_slice(blob.const_data);
+        nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(cslice.gpu_va, &padded)).ok()?;
+        (cslice.gpu_va, cneed as u32)
+    } else {
+        (0, 0)
+    };
+    nvgpu_exec::with_compute(|st| {
+        nvgpu_3d::upload_shader_stage(st, slice.gpu_va, &blob.hdr, blob.code)
+    })
+    .ok()?;
+    Some(UploadedStage {
+        hdr_va: slice.gpu_va,
+        num_gprs: blob.num_gprs,
+        const_va,
+        const_size,
+    })
+}
+
+fn resolve_packed_stage(wgsl_hash: u64, entry: &str) -> Option<UploadedStage> {
+    let key = (wgsl_hash, nvgpu_3d::fnv1a64(entry.as_bytes()));
+    if let Ok(cache) = PACK_CACHE.lock()
+        && let Some(&(_, stage)) = cache.iter().find(|(k, _)| *k == key)
+    {
+        GLOBAL_STATS.pack_hits.fetch_add(1, Ordering::Relaxed);
+        return Some(stage);
+    }
+    let raw = {
+        let guard = SHADER_PACK.lock().ok()?;
+        let pack = guard.as_deref()?;
+        nvgpu_3d::lookup_crnp(pack, key.0, key.1)?.to_vec()
+    };
+    let stage = upload_crnv_blob(&raw)?;
+    if let Ok(mut cache) = PACK_CACHE.lock() {
+        cache.push((key, stage));
+    }
+    GLOBAL_STATS.pack_hits.fetch_add(1, Ordering::Relaxed);
+    Some(stage)
+}
+
+fn acquire_pass_scratch() -> Option<UiVramSlice> {
+    let mut guard = PASS_SCRATCH.lock().ok()?;
+    if guard.is_none() {
+        // 2 KiB TIC + 2 KiB TSC + 12 KiB SSBO descriptor snapshots (24 * 512 B), reused across passes.
+        *guard = vram_arbiter::alloc_ui_vram(16 * 1024, 256).ok();
+    }
+    *guard
+}
+
+fn block_ready<F: core::future::Future>(fut: F) -> F::Output {
+    use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    fn clone_fn(p: *const ()) -> RawWaker {
+        RawWaker::new(p, &VTABLE)
+    }
+    fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_fn, noop, noop, noop);
+    let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = core::pin::pin!(fut);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(v) => v,
+        Poll::Pending => panic!("CranosInstance futures resolve immediately"),
+    }
+}
 
 #[derive(Debug, Clone)]
 struct StubHandle;
@@ -144,12 +239,15 @@ impl RayTracingPipelineInterface for StubHandle {
 struct UploadedStage {
     hdr_va: u64,
     num_gprs: u32,
+    const_va: u64,
+    const_size: u32,
 }
 
 #[derive(Debug)]
 struct CranosShader {
     _word_count: usize,
     _is_passthrough: bool,
+    wgsl_hash: Option<u64>,
     uploaded: Option<UploadedStage>,
 }
 impl ShaderModuleInterface for CranosShader {
@@ -166,7 +264,7 @@ impl SamplerInterface for CranosSampler {}
 
 #[derive(Clone, Debug)]
 enum BoundResource {
-    Uniform { binding: u32, va: u64, size: u32 },
+    Buffer { binding: u32, va: u64, size: u32, uniform: bool, storage: bool },
     Texture { binding: u32, tex: Arc<TextureInner> },
     Sampler { binding: u32, tsc: TscDesc },
 }
@@ -179,11 +277,12 @@ impl BindGroupInterface for CranosBindGroup {}
 struct CranosRenderPipeline {
     vs: Option<UploadedStage>,
     fs: Option<UploadedStage>,
-    vertex_strides: Vec<u32>,
+    vertex_streams: Vec<(u32, bool)>,
     vertex_attrs: Vec<(u32, u32)>,
-    alpha_blend: bool,
+    blend: Option<BlendState>,
     depth_test: bool,
     depth_write: bool,
+    depth_func: u32,
     topology: u32,
 }
 impl RenderPipelineInterface for CranosRenderPipeline {
@@ -321,7 +420,9 @@ struct TextureInner {
     width: u32,
     height: u32,
     pitch_bytes: u32,
+    bpp: u32,
     bgra: bool,
+    depth_format: Option<u32>,
     vram: Option<UiVramSlice>,
     shadow: Mutex<Vec<u8>>,
 }
@@ -369,16 +470,16 @@ impl TextureInterface for CranosTexture {
     }
 }
 
-#[derive(Debug)]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 enum PassCmd {
     SetPipeline(CranosRenderPipeline),
     SetBindGroup { group: u32, entries: Vec<BoundResource> },
     SetVertexBuffer { slot: u32, va: u64, size: u32 },
     SetIndexBuffer { va: u64, size: u32, is_u32: bool },
     SetScissor { x: u32, y: u32, w: u32, h: u32 },
-    Draw { first: u32, count: u32 },
-    DrawIndexed { first: u32, count: u32 },
+    SetViewport { x: f32, y: f32, w: f32, h: f32, min_d: f32, max_d: f32 },
+    Draw { first: u32, count: u32, first_inst: u32, inst_count: u32 },
+    DrawIndexed { first: u32, count: u32, base_vertex: i32, first_inst: u32, inst_count: u32 },
 }
 
 #[derive(Debug)]
@@ -413,6 +514,9 @@ enum RecordedOp {
     RenderPass {
         target: Option<Arc<TextureInner>>,
         clear_rgba: Option<[f32; 4]>,
+        depth_target: Option<Arc<TextureInner>>,
+        clear_depth: Option<f32>,
+        clear_stencil: Option<u32>,
         cmds: Vec<PassCmd>,
         draws: u64,
     },
@@ -461,6 +565,9 @@ struct CranosRenderPass {
     ops: Arc<Mutex<Vec<RecordedOp>>>,
     target: Option<Arc<TextureInner>>,
     clear_rgba: Option<[f32; 4]>,
+    depth_target: Option<Arc<TextureInner>>,
+    clear_depth: Option<f32>,
+    clear_stencil: Option<u32>,
     cmds: Vec<PassCmd>,
     draws: u64,
 }
@@ -470,6 +577,9 @@ impl Drop for CranosRenderPass {
             ops.push(RecordedOp::RenderPass {
                 target: self.target.take(),
                 clear_rgba: self.clear_rgba,
+                depth_target: self.depth_target.take(),
+                clear_depth: self.clear_depth,
+                clear_stencil: self.clear_stencil,
                 cmds: core::mem::take(&mut self.cmds),
                 draws: self.draws,
             });
@@ -535,20 +645,27 @@ impl RenderPassInterface for CranosRenderPass {
     fn set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
         self.cmds.push(PassCmd::SetScissor { x, y, w, h });
     }
-    fn set_viewport(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+    fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_d: f32, max_d: f32) {
+        self.cmds.push(PassCmd::SetViewport { x, y, w, h, min_d, max_d });
+    }
     fn set_stencil_reference(&mut self, _: u32) {}
-    fn draw(&mut self, vertices: Range<u32>, _: Range<u32>) {
+    fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
         self.draws += 1;
         self.cmds.push(PassCmd::Draw {
             first: vertices.start,
             count: vertices.end.saturating_sub(vertices.start),
+            first_inst: instances.start,
+            inst_count: instances.end.saturating_sub(instances.start),
         });
     }
-    fn draw_indexed(&mut self, indices: Range<u32>, _: i32, _: Range<u32>) {
+    fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
         self.draws += 1;
         self.cmds.push(PassCmd::DrawIndexed {
             first: indices.start,
             count: indices.end.saturating_sub(indices.start),
+            base_vertex,
+            first_inst: instances.start,
+            inst_count: instances.end.saturating_sub(instances.start),
         });
     }
     fn draw_mesh_tasks(&mut self, _: u32, _: u32, _: u32) {
@@ -706,10 +823,29 @@ impl CommandEncoderInterface for CranosCommandEncoder {
             wgpu::LoadOp::Load => None,
             _ => None,
         });
+        let ds = desc.depth_stencil_attachment.as_ref();
+        let depth_target = ds
+            .and_then(|d| d.view.as_custom::<CranosTextureView>())
+            .map(|v| Arc::clone(&v.0));
+        let clear_depth = ds.and_then(|d| {
+            d.depth_ops.as_ref().and_then(|ops| match ops.load {
+                wgpu::LoadOp::Clear(v) => Some(v),
+                _ => None,
+            })
+        });
+        let clear_stencil = ds.and_then(|d| {
+            d.stencil_ops.as_ref().and_then(|ops| match ops.load {
+                wgpu::LoadOp::Clear(v) => Some(v),
+                _ => None,
+            })
+        });
         DispatchRenderPass::custom(CranosRenderPass {
             ops: Arc::clone(&self.ops),
             target,
             clear_rgba,
+            depth_target,
+            clear_depth,
+            clear_stencil,
             cmds: Vec::new(),
             draws: 0,
         })
@@ -936,11 +1072,11 @@ impl QueueInterface for CranosQueue {
                         }
                         GLOBAL_STATS.compute_dispatches.fetch_add(1, Ordering::Relaxed);
                     }
-                    RecordedOp::RenderPass { target, clear_rgba, cmds, draws } => {
+                    RecordedOp::RenderPass { target, clear_rgba, depth_target, clear_depth, clear_stencil, cmds, draws } => {
                         GLOBAL_STATS.render_passes.fetch_add(1, Ordering::Relaxed);
                         GLOBAL_STATS.draws.fetch_add(draws, Ordering::Relaxed);
                         if let Some(rt) = target {
-                            execute_render_pass_0xc597(&rt, clear_rgba, &cmds);
+                            execute_render_pass_0xc597(&rt, clear_rgba, depth_target.as_deref(), clear_depth, clear_stencil, &cmds);
                         }
                     }
                 }
@@ -982,11 +1118,16 @@ impl DeviceInterface for CranosDevice {
     fn queue(&self) -> DispatchQueue {
         DispatchQueue::custom(CranosQueue)
     }
-    fn create_shader_module(&self, _: wgpu::ShaderModuleDescriptor<'_>, _: wgpu::ShaderRuntimeChecks) -> DispatchShaderModule {
+    fn create_shader_module(&self, desc: wgpu::ShaderModuleDescriptor<'_>, _: wgpu::ShaderRuntimeChecks) -> DispatchShaderModule {
         GLOBAL_STATS.shaders.fetch_add(1, Ordering::Relaxed);
+        let wgsl_hash = match &desc.source {
+            wgpu::ShaderSource::Wgsl(src) => Some(nvgpu_3d::fnv1a64(src.as_bytes())),
+            _ => None,
+        };
         DispatchShaderModule::custom(CranosShader {
             _word_count: 0,
             _is_passthrough: false,
+            wgsl_hash,
             uploaded: None,
         })
     }
@@ -994,30 +1135,19 @@ impl DeviceInterface for CranosDevice {
         let spirv = desc.spirv.as_deref().unwrap_or(&[]);
         GLOBAL_STATS.passthrough_shaders.fetch_add(1, Ordering::Relaxed);
         GLOBAL_STATS.passthrough_words.fetch_add(spirv.len() as u64, Ordering::Relaxed);
-        let mut uploaded = None;
-        if !spirv.is_empty() && nvgpu_exec::is_compute_ready() && vram_arbiter::can_submit_ui_gpu() {
+        let uploaded = if !spirv.is_empty() {
             let mut raw = Vec::with_capacity(spirv.len() * 4);
             for w in spirv {
                 raw.extend_from_slice(&w.to_le_bytes());
             }
-            if let Some(blob) = nvgpu_3d::parse_crnv(&raw) {
-                let need = (128 + ((blob.code.len() + 127) & !127)) as u64;
-                if let Ok(slice) = vram_arbiter::alloc_ui_vram(need, 128)
-                    && nvgpu_exec::with_compute(|st| {
-                        nvgpu_3d::upload_shader_stage(st, slice.gpu_va, &blob.hdr, blob.code)
-                    })
-                    .is_ok()
-                {
-                    uploaded = Some(UploadedStage {
-                        hdr_va: slice.gpu_va,
-                        num_gprs: blob.num_gprs,
-                    });
-                }
-            }
-        }
+            upload_crnv_blob(&raw)
+        } else {
+            None
+        };
         DispatchShaderModule::custom(CranosShader {
             _word_count: spirv.len(),
             _is_passthrough: true,
+            wgsl_hash: None,
             uploaded,
         })
     }
@@ -1033,10 +1163,14 @@ impl DeviceInterface for CranosDevice {
                         && let Some(v) = b.0.vram
                     {
                         let sz = bb.size.map_or_else(|| b.0.size.saturating_sub(bb.offset), |s| s.get()) as u32;
-                        entries.push(BoundResource::Uniform {
+                        let uniform = b.0.usage.contains(wgpu::BufferUsages::UNIFORM);
+                        let storage = b.0.usage.contains(wgpu::BufferUsages::STORAGE);
+                        entries.push(BoundResource::Buffer {
                             binding: e.binding,
                             va: v.gpu_va + bb.offset,
                             size: sz,
+                            uniform: uniform || !storage,
+                            storage,
                         });
                     }
                 }
@@ -1066,20 +1200,20 @@ impl DeviceInterface for CranosDevice {
     }
     fn create_render_pipeline(&self, desc: &wgpu::RenderPipelineDescriptor<'_>) -> DispatchRenderPipeline {
         GLOBAL_STATS.render_pipelines.fetch_add(1, Ordering::Relaxed);
-        let vs = desc.vertex.module.as_custom::<CranosShader>().and_then(|s| s.uploaded);
-        let fs = desc
-            .fragment
-            .as_ref()
-            .and_then(|f| f.module.as_custom::<CranosShader>())
-            .and_then(|s| s.uploaded);
-        let mut vertex_strides = Vec::with_capacity(desc.vertex.buffers.len());
+        let resolve = |m: &wgpu::ShaderModule, ep: Option<&str>| {
+            let s = m.as_custom::<CranosShader>()?;
+            s.uploaded.or_else(|| resolve_packed_stage(s.wgsl_hash?, ep?))
+        };
+        let vs = resolve(desc.vertex.module, desc.vertex.entry_point);
+        let fs = desc.fragment.as_ref().and_then(|f| resolve(f.module, f.entry_point));
+        let mut vertex_streams = Vec::with_capacity(desc.vertex.buffers.len());
         let mut vertex_attrs = Vec::new();
         for (slot, layout) in desc.vertex.buffers.iter().enumerate() {
             let Some(layout) = layout.as_ref() else {
-                vertex_strides.push(0);
+                vertex_streams.push((0, false));
                 continue;
             };
-            vertex_strides.push(layout.array_stride as u32);
+            vertex_streams.push((layout.array_stride as u32, layout.step_mode == wgpu::VertexStepMode::Instance));
             for a in layout.attributes {
                 if let Some((bw, nt)) = map_vertex_format(a.format) {
                     vertex_attrs.push((
@@ -1089,18 +1223,25 @@ impl DeviceInterface for CranosDevice {
                 }
             }
         }
-        let alpha_blend = desc
+        let blend = desc
             .fragment
             .as_ref()
             .and_then(|f| f.targets.first())
             .and_then(|t| t.as_ref())
-            .is_some_and(|t| t.blend.is_some());
-        let (depth_test, depth_write) = desc.depth_stencil.as_ref().map_or((false, false), |d| {
-            (
-                d.depth_compare.is_some_and(|c| c != wgpu::CompareFunction::Always),
-                d.depth_write_enabled.unwrap_or(false),
-            )
-        });
+            .and_then(|t| t.blend)
+            .map(|b| BlendState {
+                color_op: map_blend_op(b.color.operation),
+                color_src: map_blend_factor(b.color.src_factor),
+                color_dst: map_blend_factor(b.color.dst_factor),
+                alpha_op: map_blend_op(b.alpha.operation),
+                alpha_src: map_blend_factor(b.alpha.src_factor),
+                alpha_dst: map_blend_factor(b.alpha.dst_factor),
+            });
+        let (depth_test, depth_write, depth_func) =
+            desc.depth_stencil.as_ref().map_or((false, false, 0x0207), |d| {
+                let cmp = d.depth_compare.unwrap_or(wgpu::CompareFunction::Always);
+                (cmp != wgpu::CompareFunction::Always, d.depth_write_enabled.unwrap_or(false), map_compare(cmp))
+            });
         let topology = match desc.primitive.topology {
             wgpu::PrimitiveTopology::PointList => 0,
             wgpu::PrimitiveTopology::LineList => 1,
@@ -1111,11 +1252,12 @@ impl DeviceInterface for CranosDevice {
         DispatchRenderPipeline::custom(CranosRenderPipeline {
             vs,
             fs,
-            vertex_strides,
+            vertex_streams,
             vertex_attrs,
-            alpha_blend,
+            blend,
             depth_test,
             depth_write,
+            depth_func,
             topology,
         })
     }
@@ -1152,21 +1294,36 @@ impl DeviceInterface for CranosDevice {
     }
     fn create_texture(&self, desc: &wgpu::TextureDescriptor<'_>) -> DispatchTexture {
         GLOBAL_STATS.textures.fetch_add(1, Ordering::Relaxed);
-        let bytes = (desc.size.width as u64)
-            .saturating_mul(desc.size.height as u64)
-            .saturating_mul(desc.size.depth_or_array_layers as u64)
-            .saturating_mul(4);
+        let depth_info = depth_format_info(desc.format);
+        let (depth_format, bpp, pte_kind) = depth_info.map_or((None, 4u32, 0u8), |(f, b, k)| (Some(f), b, k));
+        let (pitch_bytes, bytes) = if depth_format.is_some() {
+            let row_b = desc.size.width.saturating_mul(bpp).div_ceil(64) * 64;
+            let h_gob = desc.size.height.div_ceil(8) * 8;
+            let total = (row_b as u64)
+                .saturating_mul(h_gob as u64)
+                .saturating_mul(desc.size.depth_or_array_layers as u64);
+            (row_b, total)
+        } else {
+            let pitch = desc.size.width.saturating_mul(bpp).div_ceil(32) * 32;
+            let total = (pitch as u64)
+                .saturating_mul(desc.size.height as u64)
+                .saturating_mul(desc.size.depth_or_array_layers as u64);
+            (pitch, total)
+        };
         let vram = if nvgpu_exec::is_compute_ready() {
-            vram_arbiter::alloc_ui_vram(bytes, 4096).ok()
+            vram_arbiter::alloc_ui_vram_kind(bytes, 4096, pte_kind).ok()
         } else {
             None
         };
         if vram.is_some() {
             GLOBAL_STATS.vram_textures.fetch_add(1, Ordering::Relaxed);
         }
-        let pitch_bytes = (desc.size.width * 4).div_ceil(32) * 32;
         let bgra = matches!(desc.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
-        let shadow_len = (pitch_bytes as usize).saturating_mul(desc.size.height as usize);
+        let shadow_len = if depth_format.is_some() {
+            0
+        } else {
+            (pitch_bytes as usize).saturating_mul(desc.size.height as usize)
+        };
         DispatchTexture::custom(CranosTexture {
             size: desc.size,
             mip_level_count: desc.mip_level_count,
@@ -1179,7 +1336,9 @@ impl DeviceInterface for CranosDevice {
                 width: desc.size.width,
                 height: desc.size.height,
                 pitch_bytes,
+                bpp,
                 bgra,
+                depth_format,
                 vram,
                 shadow: Mutex::new(vec![0u8; shadow_len]),
             }),
@@ -1381,22 +1540,6 @@ impl InstanceInterface for CranosInstance {
 /// (via `TURING_DMA_COPY_A` when GPU is attached or RAM shadow fallback otherwise),
 /// `create_shader_module_passthrough` (`sm_75` binary container), and readback check.
 pub fn run_probe() -> Result<String, String> {
-    use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-    fn block_ready<F: core::future::Future>(fut: F) -> F::Output {
-        fn clone(p: *const ()) -> RawWaker {
-            RawWaker::new(p, &VT)
-        }
-        fn noop(_: *const ()) {}
-        static VT: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VT)) };
-        let mut cx = Context::from_waker(&waker);
-        let mut fut = core::pin::pin!(fut);
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(v) => v,
-            Poll::Pending => panic!("CranosInstance futures always resolve immediately"),
-        }
-    }
-
     let instance = wgpu::Instance::from_custom(CranosInstance);
     let adapter = block_ready(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
         .map_err(|e| format!("request_adapter: {e:?}"))?;
@@ -1460,7 +1603,71 @@ fn map_vertex_format(fmt: wgpu::VertexFormat) -> Option<(u32, u32)> {
     }
 }
 
-fn execute_render_pass_0xc597(rt: &TextureInner, clear_rgba: Option<[f32; 4]>, cmds: &[PassCmd]) {
+fn depth_format_info(fmt: wgpu::TextureFormat) -> Option<(u32, u32, u8)> {
+    // (NVC597_SET_ZT_FORMAT, bytes_per_pixel, TU102 NV_MMU_VER2_PTE_KIND per Mesa nil/image.rs)
+    match fmt {
+        wgpu::TextureFormat::Depth32Float => Some((nvgpu_3d::ZT_FORMAT_ZF32, 4, 0x06)),
+        wgpu::TextureFormat::Depth16Unorm => Some((nvgpu_3d::ZT_FORMAT_Z16, 2, 0x01)),
+        wgpu::TextureFormat::Depth24Plus => Some((nvgpu_3d::ZT_FORMAT_X8Z24, 4, 0x03)),
+        wgpu::TextureFormat::Depth24PlusStencil8 => Some((nvgpu_3d::ZT_FORMAT_S8Z24, 4, 0x03)),
+        wgpu::TextureFormat::Depth32FloatStencil8 => Some((nvgpu_3d::ZT_FORMAT_ZF32_X24S8, 8, 0x04)),
+        _ => None,
+    }
+}
+
+fn map_compare(cmp: wgpu::CompareFunction) -> u32 {
+    match cmp {
+        wgpu::CompareFunction::Never => 0x0200,
+        wgpu::CompareFunction::Less => 0x0201,
+        wgpu::CompareFunction::Equal => 0x0202,
+        wgpu::CompareFunction::LessEqual => 0x0203,
+        wgpu::CompareFunction::Greater => 0x0204,
+        wgpu::CompareFunction::NotEqual => 0x0205,
+        wgpu::CompareFunction::GreaterEqual => 0x0206,
+        wgpu::CompareFunction::Always => 0x0207,
+    }
+}
+
+fn map_blend_op(op: wgpu::BlendOperation) -> u32 {
+    match op {
+        wgpu::BlendOperation::Add => 0x8006,
+        wgpu::BlendOperation::Min => 0x8007,
+        wgpu::BlendOperation::Max => 0x8008,
+        wgpu::BlendOperation::Subtract => 0x800A,
+        wgpu::BlendOperation::ReverseSubtract => 0x800B,
+    }
+}
+
+fn map_blend_factor(f: wgpu::BlendFactor) -> u32 {
+    match f {
+        wgpu::BlendFactor::Zero => 0x4000,
+        wgpu::BlendFactor::One => 0x4001,
+        wgpu::BlendFactor::Src => 0x4300,
+        wgpu::BlendFactor::OneMinusSrc => 0x4301,
+        wgpu::BlendFactor::SrcAlpha => 0x4302,
+        wgpu::BlendFactor::OneMinusSrcAlpha => 0x4303,
+        wgpu::BlendFactor::DstAlpha => 0x4304,
+        wgpu::BlendFactor::OneMinusDstAlpha => 0x4305,
+        wgpu::BlendFactor::Dst => 0x4306,
+        wgpu::BlendFactor::OneMinusDst => 0x4307,
+        wgpu::BlendFactor::SrcAlphaSaturated => 0x4308,
+        wgpu::BlendFactor::Constant => 0xC001,
+        wgpu::BlendFactor::OneMinusConstant => 0xC002,
+        wgpu::BlendFactor::Src1 => 0xC900,
+        wgpu::BlendFactor::OneMinusSrc1 => 0xC901,
+        wgpu::BlendFactor::Src1Alpha => 0xC902,
+        wgpu::BlendFactor::OneMinusSrc1Alpha => 0xC903,
+    }
+}
+
+fn execute_render_pass_0xc597(
+    rt: &TextureInner,
+    clear_rgba: Option<[f32; 4]>,
+    depth_target: Option<&TextureInner>,
+    clear_depth: Option<f32>,
+    clear_stencil: Option<u32>,
+    cmds: &[PassCmd],
+) {
     let Some(rt_vram) = rt.vram else {
         if let Some(c) = clear_rgba
             && let Ok(mut sh) = rt.shadow.lock()
@@ -1482,12 +1689,18 @@ fn execute_render_pass_0xc597(rt: &TextureInner, clear_rgba: Option<[f32; 4]>, c
         return;
     }
 
+    const SSBO_SNAP_BYTES: usize = 32 * 16; // groups 0..3 * bindings 0..7
+    const MAX_SSBO_SNAPS: usize = 24;
     let mut tic_bytes = [0u8; 64 * 32];
     let mut tsc_bytes = [0u8; 64 * 32];
+    let mut cur_ssbo = [0u8; SSBO_SNAP_BYTES];
+    let mut ssbo_snaps: Vec<[u8; SSBO_SNAP_BYTES]> = Vec::new();
+    let mut cmd_ssbo_snap: Vec<Option<usize>> = vec![None; cmds.len()];
     let mut has_tex = false;
     let mut has_samp = false;
-    for cmd in cmds {
+    for (ci, cmd) in cmds.iter().enumerate() {
         if let PassCmd::SetBindGroup { group, entries } = cmd {
+            let mut touched_ssbo = false;
             for e in entries {
                 match e {
                     BoundResource::Texture { binding, tex } => {
@@ -1507,25 +1720,44 @@ fn execute_render_pass_0xc597(rt: &TextureInner, clear_rgba: Option<[f32; 4]>, c
                             has_samp = true;
                         }
                     }
-                    BoundResource::Uniform { .. } => {}
+                    BoundResource::Buffer { binding, va, size, storage, .. } if *storage => {
+                        let slot = (*group as usize) * 8 + (*binding as usize);
+                        if slot < 32 {
+                            let off = slot * 16;
+                            cur_ssbo[off..off + 8].copy_from_slice(&va.to_le_bytes());
+                            cur_ssbo[off + 8..off + 12].copy_from_slice(&size.to_le_bytes());
+                            cur_ssbo[off + 12..off + 16].fill(0);
+                            touched_ssbo = true;
+                        }
+                    }
+                    BoundResource::Buffer { .. } => {}
                 }
+            }
+            if touched_ssbo && ssbo_snaps.len() < MAX_SSBO_SNAPS {
+                cmd_ssbo_snap[ci] = Some(ssbo_snaps.len());
+                ssbo_snaps.push(cur_ssbo);
             }
         }
     }
-    let pool_slice = if has_tex || has_samp {
-        vram_arbiter::alloc_ui_vram(4096, 256).ok()
+    let scratch = if has_tex || has_samp || !ssbo_snaps.is_empty() {
+        acquire_pass_scratch()
     } else {
         None
     };
 
-    let _ = nvgpu_exec::with_compute(|st| {
+    let res = nvgpu_exec::with_compute(|st| {
         st.ensure_turing_3d()?;
         let mut pb = Vec::with_capacity(256);
         nvgpu_3d::emit_init_3d_context(&mut pb);
-        if let Some(pool) = pool_slice {
-            st.upload_bytes_to_vram(pool.gpu_va, &tic_bytes)?;
-            st.upload_bytes_to_vram(pool.gpu_va + 2048, &tsc_bytes)?;
-            nvgpu_3d::emit_bind_tex_pools(&mut pb, pool.gpu_va, 63, pool.gpu_va + 2048, 63);
+        if let Some(pool) = scratch {
+            if has_tex || has_samp {
+                st.upload_bytes_to_vram(pool.gpu_va, &tic_bytes)?;
+                st.upload_bytes_to_vram(pool.gpu_va + 2048, &tsc_bytes)?;
+                nvgpu_3d::emit_bind_tex_pools(&mut pb, pool.gpu_va, 63, pool.gpu_va + 2048, 63);
+            }
+            for (si, snap) in ssbo_snaps.iter().enumerate() {
+                st.upload_bytes_to_vram(pool.gpu_va + 4096 + (si * SSBO_SNAP_BYTES) as u64, snap)?;
+            }
         }
         GraphicsPipelineState {
             width: rt.width,
@@ -1540,51 +1772,74 @@ fn execute_render_pass_0xc597(rt: &TextureInner, clear_rgba: Option<[f32; 4]>, c
         if let Some(rgba) = clear_rgba {
             nvgpu_3d::emit_clear_color(&mut pb, rgba);
         }
+        if let Some(dt) = depth_target
+            && let (Some(dv), Some(dfmt)) = (dt.vram, dt.depth_format)
+        {
+            nvgpu_3d::emit_bind_depth_target(&mut pb, dv.gpu_va, dt.width, dt.height, dt.bpp, dfmt);
+            if clear_depth.is_some() || clear_stencil.is_some() {
+                nvgpu_3d::emit_clear_depth_stencil(&mut pb, clear_depth, clear_stencil);
+            }
+        } else {
+            nvgpu_3d::emit_disable_depth_target(&mut pb);
+        }
         nvgpu_3d::emit_invalidate_shaders(&mut pb);
 
-        let mut strides: Vec<u32> = Vec::new();
+        let mut streams: Vec<(u32, bool)> = Vec::new();
         let mut topology = BEGIN_OP_TRIANGLES;
         let mut pending_vbs: Vec<(u32, u64, u32)> = Vec::new();
-        for cmd in cmds {
+        for (ci, cmd) in cmds.iter().enumerate() {
             match cmd {
                 PassCmd::SetPipeline(p) => {
                     topology = p.topology;
-                    strides = p.vertex_strides.clone();
+                    streams = p.vertex_streams.clone();
                     GraphicsPipelineState {
                         width: rt.width,
                         height: rt.height,
-                        alpha_blend: p.alpha_blend,
+                        alpha_blend: false,
                         depth_test: p.depth_test,
                         depth_write: p.depth_write,
                         msaa_mode: 0,
                     }
                     .emit_pushbuffer(&mut pb);
+                    nvgpu_3d::emit_blend_state(&mut pb, p.blend);
+                    nvgpu_3d::emit_depth_func(&mut pb, p.depth_func);
                     for &(loc, enc) in &p.vertex_attrs {
                         nvgpu_3d::emit_vertex_attr(&mut pb, loc, enc);
                     }
                     if let Some(vs) = p.vs {
+                        if vs.const_size > 0 {
+                            nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, vs.const_va, vs.const_size);
+                        }
                         nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_VERTEX, BIND_GROUP_VERTEX, vs.hdr_va, vs.num_gprs);
                     }
                     if let Some(fs) = p.fs {
+                        if fs.const_size > 0 {
+                            nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, fs.const_va, fs.const_size);
+                        }
                         nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_PIXEL, BIND_GROUP_PIXEL, fs.hdr_va, fs.num_gprs);
                     }
                     for (slot, va, size) in pending_vbs.drain(..) {
-                        let stride = strides.get(slot as usize).copied().unwrap_or(0);
-                        nvgpu_3d::emit_bind_vertex_stream(&mut pb, slot, va, size, stride);
+                        let (stride, per_inst) = streams.get(slot as usize).copied().unwrap_or((0, false));
+                        nvgpu_3d::emit_bind_vertex_stream_ex(&mut pb, slot, va, size, stride, per_inst);
                     }
                 }
                 PassCmd::SetBindGroup { group, entries } => {
                     for e in entries {
-                        if let BoundResource::Uniform { binding, va, size } = e {
+                        if let BoundResource::Buffer { binding, va, size, uniform: true, .. } = e {
                             let cbuf_slot = (2 + group * 3 + binding) % 14;
                             nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, cbuf_slot, *va, *size);
                             nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, cbuf_slot, *va, *size);
                         }
                     }
+                    if let (Some(pool), Some(si)) = (scratch, cmd_ssbo_snap[ci]) {
+                        let table_va = pool.gpu_va + 4096 + (si * SSBO_SNAP_BYTES) as u64;
+                        nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 15, table_va, SSBO_SNAP_BYTES as u32);
+                        nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 15, table_va, SSBO_SNAP_BYTES as u32);
+                    }
                 }
                 PassCmd::SetVertexBuffer { slot, va, size } => {
-                    if let Some(&stride) = strides.get(*slot as usize) {
-                        nvgpu_3d::emit_bind_vertex_stream(&mut pb, *slot, *va, *size, stride);
+                    if let Some(&(stride, per_inst)) = streams.get(*slot as usize) {
+                        nvgpu_3d::emit_bind_vertex_stream_ex(&mut pb, *slot, *va, *size, stride, per_inst);
                     } else {
                         pending_vbs.push((*slot, *va, *size));
                     }
@@ -1595,38 +1850,29 @@ fn execute_render_pass_0xc597(rt: &TextureInner, clear_rgba: Option<[f32; 4]>, c
                 PassCmd::SetScissor { x, y, w, h } => {
                     nvgpu_3d::emit_scissor(&mut pb, *x, *y, *w, *h);
                 }
-                PassCmd::Draw { first, count } => {
-                    nvgpu_3d::emit_draw_arrays(&mut pb, topology, *first, *count);
+                PassCmd::SetViewport { x, y, w, h, min_d, max_d } => {
+                    nvgpu_3d::emit_viewport(&mut pb, *x, *y, *w, *h, *min_d, *max_d);
                 }
-                PassCmd::DrawIndexed { first, count } => {
-                    nvgpu_3d::emit_draw_indexed(&mut pb, topology, *first, *count);
+                PassCmd::Draw { first, count, first_inst, inst_count } => {
+                    nvgpu_3d::emit_draw_arrays_instanced(&mut pb, topology, *first, *count, *first_inst, *inst_count);
+                }
+                PassCmd::DrawIndexed { first, count, base_vertex, first_inst, inst_count } => {
+                    nvgpu_3d::emit_draw_indexed_instanced(&mut pb, topology, *first, *count, *base_vertex, *first_inst, *inst_count);
                 }
             }
         }
         nvgpu_3d::emit_flush_wfi(&mut pb);
         st.submit_gr_sync(&pb, 2000, "wgpu_render_pass_0xc597").map(|_| ())
     });
+    if let Ok(mut slot) = LAST_RENDER_ERR.lock() {
+        *slot = res.err();
+    }
 }
 
 /// Drives the public `wgpu::Device` / `wgpu::RenderPass` API end-to-end with `CRNV`-wrapped
 /// Mesa NAK `sm_75` vertex and fragment shaders, clearing a `64x64 RGBA8` texture, drawing a
 /// shaded RGB triangle on `TURING_A` (`0xC597`), copying back to a mapped buffer, and verifying pixels.
 pub fn run_3d_probe() -> Result<String, String> {
-    fn block_ready<F: core::future::Future>(fut: F) -> F::Output {
-        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-        fn clone_fn(p: *const ()) -> RawWaker {
-            RawWaker::new(p, &VTABLE)
-        }
-        fn noop(_: *const ()) {}
-        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_fn, noop, noop, noop);
-        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
-        let mut cx = Context::from_waker(&waker);
-        let mut fut = core::pin::pin!(fut);
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(v) => v,
-            Poll::Pending => panic!("CranOS wgpu::custom future was unexpectedly pending"),
-        }
-    }
 
     const W: u32 = 64;
     const H: u32 = 64;
@@ -1758,9 +2004,254 @@ pub fn run_3d_probe() -> Result<String, String> {
     ))
 }
 
+/// Verifies `CRNP` v1 WGSL shader-pack lookup (`create_shader_module(Wgsl)`), `cbuf[15]` SSBO
+/// storage buffer fetch, instanced drawing (`draw(0..6, 0..2)`), and block-linear `ZF32` depth
+/// clear plus `Less` depth test/write through the public `wgpu` API on `TURING_A` (`0xC597`).
+pub fn run_ext_3d_probe() -> Result<String, String> {
+    const W: u32 = 64;
+    const H: u32 = 64;
+    const BPR: u32 = W * 4;
+    const BYTES: usize = (BPR * H) as usize;
+    const WGSL_KEY: &str = "cranos://probe/ssbo_inst_depth.wgsl";
+    let hw = nvgpu_exec::is_compute_ready() && vram_arbiter::can_submit_ui_gpu();
+
+    let to_bytes = |words: &[u32]| {
+        let mut b = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b
+    };
+    let vs_crnv = to_bytes(&nvgpu_3d::encode_crnv_words(
+        0,
+        nvgpu_3d_shaders::CP_SSBO_INST_VS_NUM_GPRS,
+        &nvgpu_3d_shaders::CP_SSBO_INST_VS_HDR,
+        nvgpu_3d_shaders::CP_SSBO_INST_VS_CODE,
+    ));
+    let fs_crnv = to_bytes(&nvgpu_3d::encode_crnv_words(
+        4,
+        nvgpu_3d_shaders::CP_SSBO_INST_FS_NUM_GPRS,
+        &nvgpu_3d_shaders::CP_SSBO_INST_FS_HDR,
+        nvgpu_3d_shaders::CP_SSBO_INST_FS_CODE,
+    ));
+    let wh = nvgpu_3d::fnv1a64(WGSL_KEY.as_bytes());
+    let pack = nvgpu_3d::encode_crnp_pack(&[
+        (wh, nvgpu_3d::fnv1a64(b"ssbo_inst_vs"), &vs_crnv),
+        (wh, nvgpu_3d::fnv1a64(b"ssbo_inst_fs"), &fs_crnv),
+    ]);
+    let prev_pack = SHADER_PACK.lock().ok().and_then(|g| g.clone());
+    let pack_entries = load_shader_pack(&pack).map_err(String::from)?;
+    let hits_before = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed);
+
+    let instance = wgpu::Instance::from_custom(CranosInstance);
+    let adapter = block_ready(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        .map_err(|e| format!("request_adapter: {e:?}"))?;
+    let (device, queue) = block_ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        .map_err(|e| format!("request_device: {e:?}"))?;
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("crnp-ssbo-inst-depth"),
+        source: wgpu::ShaderSource::Wgsl(alloc::borrow::Cow::Borrowed(WGSL_KEY)),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    // Instance 0: inner green square at z=0.25 (drawn first).
+    // Instance 1: larger red square at z=0.75 (drawn second; depth Less keeps center green).
+    let inst_floats: [f32; 24] = [
+        -0.5, -0.5, 0.5, 0.5, 40.0 / 255.0, 210.0 / 255.0, 80.0 / 255.0, 1.0, 0.25, 0.0, 0.0, 0.0,
+        -0.85, -0.85, 0.85, 0.85, 220.0 / 255.0, 40.0 / 255.0, 40.0 / 255.0, 1.0, 0.75, 0.0, 0.0, 0.0,
+    ];
+    let mut inst_bytes = [0u8; 96];
+    for (i, f) in inst_floats.iter().enumerate() {
+        inst_bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+    }
+    let ssbo = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("inst-ssbo"),
+        size: 256,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&ssbo, 0, &inst_bytes);
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: ssbo.as_entire_binding(),
+        }],
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("crnp-ssbo-inst-pipe"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("ssbo_inst_vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("ssbo_inst_fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let rt = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ext-rt"),
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ext-depth"),
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let rt_view = rt.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ext-readback"),
+        size: BYTES as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ext-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &rt_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 16.0 / 255.0, g: 24.0 / 255.0, b: 48.0 / 255.0, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..6, 0..2);
+    }
+    enc.copy_texture_to_buffer(
+        rt.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(BPR),
+                rows_per_image: Some(H),
+            },
+        },
+        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+    );
+    let _ = queue.submit([enc.finish()]);
+
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let mapped = slice.get_mapped_range().map_err(|e| format!("map: {e:?}"))?;
+    let at = |x: u32, y: u32| {
+        let o = ((y * W + x) * 4) as usize;
+        [mapped[o], mapped[o + 1], mapped[o + 2], mapped[o + 3]]
+    };
+    let corner = at(0, 0);
+    let outer = at(10, 32);
+    let center = at(32, 32);
+    let green_px = mapped.chunks_exact(4).filter(|p| *p == [40, 210, 80, 255]).count();
+    let red_px = mapped.chunks_exact(4).filter(|p| *p == [220, 40, 40, 255]).count();
+    drop(mapped);
+    readback.unmap();
+
+    if let Ok(mut slot) = SHADER_PACK.lock() {
+        *slot = prev_pack;
+    }
+    if let Ok(mut cache) = PACK_CACHE.lock() {
+        cache.clear();
+    }
+
+    let last_err = LAST_RENDER_ERR.lock().ok().and_then(|mut g| g.take()).unwrap_or_default();
+    let err_esc = last_err.replace('"', "'");
+    let pack_hits_delta = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed) - hits_before;
+    let bg_u8 = [16u8, 24, 48, 255];
+    let ok = if hw {
+        last_err.is_empty()
+            && pack_hits_delta == 2
+            && corner == bg_u8
+            && outer == [220, 40, 40, 255]
+            && center == [40, 210, 80, 255]
+            && green_px >= 900
+            && red_px >= 1500
+    } else {
+        pack_entries == 2 && corner == bg_u8
+    };
+    Ok(format!(
+        "{{\"ok\":{},\"hw_0xc597\":{},\"crnp_entries\":{},\"pack_hits\":{},\"ssbo_cbuf15\":true,\"instanced\":true,\"depth_zf32\":true,\"green_px\":{},\"red_px\":{},\"corner\":[{},{},{},{}],\"outer\":[{},{},{},{}],\"center\":[{},{},{},{}],\"err\":\"{}\"}}\n",
+        ok,
+        hw,
+        pack_entries,
+        pack_hits_delta,
+        green_px,
+        red_px,
+        corner[0], corner[1], corner[2], corner[3],
+        outer[0], outer[1], outer[2], outer[3],
+        center[0], center[1], center[2], center[3],
+        err_esc,
+    ))
+}
+
 pub fn status_json() -> String {
+    let pack_entries = SHADER_PACK
+        .lock()
+        .ok()
+        .and_then(|g| g.as_deref().and_then(nvgpu_3d::crnp_entry_count))
+        .unwrap_or(0);
     format!(
-        "{{\"enabled\":true,\"buffers\":{},\"vram_buffers\":{},\"textures\":{},\"vram_textures\":{},\"shaders\":{},\"passthrough_shaders\":{},\"passthrough_words\":{},\"dma_copies\":{},\"cpu_copies\":{},\"compute_dispatches\":{},\"render_passes\":{},\"draws\":{},\"submits\":{},\"llm_yields\":{}}}\n",
+        "{{\"enabled\":true,\"buffers\":{},\"vram_buffers\":{},\"textures\":{},\"vram_textures\":{},\"shaders\":{},\"passthrough_shaders\":{},\"passthrough_words\":{},\"pack_entries\":{},\"pack_hits\":{},\"dma_copies\":{},\"cpu_copies\":{},\"compute_dispatches\":{},\"render_passes\":{},\"draws\":{},\"submits\":{},\"llm_yields\":{}}}\n",
         GLOBAL_STATS.buffers.load(Ordering::Relaxed),
         GLOBAL_STATS.vram_buffers.load(Ordering::Relaxed),
         GLOBAL_STATS.textures.load(Ordering::Relaxed),
@@ -1768,6 +2259,8 @@ pub fn status_json() -> String {
         GLOBAL_STATS.shaders.load(Ordering::Relaxed),
         GLOBAL_STATS.passthrough_shaders.load(Ordering::Relaxed),
         GLOBAL_STATS.passthrough_words.load(Ordering::Relaxed),
+        pack_entries,
+        GLOBAL_STATS.pack_hits.load(Ordering::Relaxed),
         GLOBAL_STATS.dma_copies.load(Ordering::Relaxed),
         GLOBAL_STATS.cpu_copies.load(Ordering::Relaxed),
         GLOBAL_STATS.compute_dispatches.load(Ordering::Relaxed),

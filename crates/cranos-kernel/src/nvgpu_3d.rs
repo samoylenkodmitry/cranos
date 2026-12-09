@@ -46,6 +46,8 @@ const NVC597_SET_VIEWPORT_CLIP_HORIZONTAL_0: u32 = 0x0C00;
 const NVC597_SET_VERTEX_ARRAY_START: u32 = 0x0D74;
 const NVC597_SET_VIEWPORT_Z_CLIP: u32 = 0x0D7C;
 const NVC597_SET_COLOR_CLEAR_VALUE_0: u32 = 0x0D80;
+const NVC597_SET_Z_CLEAR_VALUE: u32 = 0x0D90;
+const NVC597_SET_STENCIL_CLEAR_VALUE: u32 = 0x0DA0;
 const NVC597_INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x0DA4;
 const NVC597_SET_FRONT_POLYGON_MODE: u32 = 0x0DAC;
 const NVC597_SET_WINDOW_OFFSET_X: u32 = 0x0DF8;
@@ -53,20 +55,28 @@ const NVC597_SET_SCISSOR_ENABLE_0: u32 = 0x0E00;
 const NVC597_SET_POST_Z_PS_IMASK: u32 = 0x0F1C;
 const NVC597_SET_SINGLE_CT_WRITE_CONTROL: u32 = 0x0F90;
 const NVC597_SET_SAMPLE_MASK_X0_Y0: u32 = 0x0FBC;
+const NVC597_SET_ZT_A: u32 = 0x0FE0;
 const NVC597_SET_SURFACE_CLIP_HORIZONTAL: u32 = 0x0FF4;
 const NVC597_SET_CLEAR_SURFACE_CONTROL: u32 = 0x10F8;
+const NVC597_SET_VERTEX_ID_BASE: u32 = 0x1118;
 const NVC597_FLUSH_PENDING_WRITES: u32 = 0x1144;
 const NVC597_SET_VERTEX_ATTRIBUTE_A_0: u32 = 0x1160;
+const NVC597_SET_ZT_SPARSE: u32 = 0x1208;
 const NVC597_SET_CT_SELECT: u32 = 0x121C;
+const NVC597_SET_ZT_SIZE_A: u32 = 0x1228;
 const NVC597_SET_DEPTH_TEST: u32 = 0x12CC;
 const NVC597_SET_DEPTH_WRITE: u32 = 0x12E8;
 const NVC597_SET_ALPHA_TEST: u32 = 0x12EC;
+const NVC597_SET_DEPTH_FUNC: u32 = 0x130C;
+const NVC597_SET_BLEND_SEPARATE_FOR_ALPHA: u32 = 0x133C;
 const NVC597_SET_BLEND_COLOR_SOURCE_COEFF: u32 = 0x1344;
+const NVC597_SET_BLEND_ALPHA_DEST_COEFF: u32 = 0x1358;
 const NVC597_SET_BLEND_0: u32 = 0x1360;
 const NVC597_SET_STENCIL_TEST: u32 = 0x1380;
 const NVC597_SET_WINDOW_ORIGIN: u32 = 0x13AC;
 const NVC597_INVALIDATE_SAMPLER_CACHE_NO_WFI: u32 = 0x1424;
 const NVC597_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI: u32 = 0x1428;
+const NVC597_SET_GLOBAL_BASE_VERTEX_INDEX: u32 = 0x1434;
 const NVC597_SET_ANTI_ALIAS_ENABLE: u32 = 0x1534;
 const NVC597_SET_ZT_SELECT: u32 = 0x1538;
 const NVC597_SET_RENDER_ENABLE_C: u32 = 0x1558;
@@ -79,6 +89,7 @@ const NVC597_END: u32 = 0x1614;
 const NVC597_BEGIN: u32 = 0x1618;
 const NVC597_SET_DA_OUTPUT: u32 = 0x164C;
 const NVC597_SET_POINT_CENTER_MODE: u32 = 0x165C;
+const NVC597_SET_ZT_LAYER: u32 = 0x179C;
 const NVC597_SET_INDEX_BUFFER_A: u32 = 0x17C8;
 const NVC597_SET_INDEX_BUFFER_E: u32 = 0x17D8;
 const NVC597_SET_INDEX_BUFFER_F: u32 = 0x17DC;
@@ -111,6 +122,86 @@ const ATTR_FMT_R32_G32: u32 = 0x04;
 const ATTR_NUM_FLOAT: u32 = 0x07;
 const INV_SHADER_ALL: u32 = (1 << 0) | (1 << 4) | (1 << 12);
 const CRNV_MAGIC: u32 = 0x564E_5243;
+const CRNP_MAGIC: u32 = 0x504E_5243;
+
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub const ZT_FORMAT_ZF32: u32 = 0x0A;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub const ZT_FORMAT_Z16: u32 = 0x13;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub const ZT_FORMAT_S8Z24: u32 = 0x16;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub const ZT_FORMAT_X8Z24: u32 = 0x15;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub const ZT_FORMAT_ZF32_X24S8: u32 = 0x19;
+
+/// Computes the 64-bit FNV-1a digest matching `scripts/compile_cranpose_shaders.py`.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Validates a packed `CRNP` v1 shader archive header and returns its entry count.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn crnp_entry_count(pack: &[u8]) -> Option<usize> {
+    if pack.len() < 16 {
+        return None;
+    }
+    let rd32 = |o: usize| u32::from_le_bytes([pack[o], pack[o + 1], pack[o + 2], pack[o + 3]]);
+    if rd32(0) != CRNP_MAGIC || rd32(4) != 1 {
+        return None;
+    }
+    let count = rd32(12) as usize;
+    let table_end = 16usize.checked_add(count.checked_mul(24)?)?;
+    (pack.len() >= table_end).then_some(count)
+}
+
+/// Looks up one raw `CRNV` v1 blob inside a `CRNP` v1 archive by `(fnv1a64(wgsl), fnv1a64(entry))`.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn lookup_crnp(pack: &[u8], wgsl_hash: u64, entry_hash: u64) -> Option<&[u8]> {
+    let count = crnp_entry_count(pack)?;
+    for i in 0..count {
+        let base = 16 + i * 24;
+        let wh = u64::from_le_bytes(pack[base..base + 8].try_into().ok()?);
+        let eh = u64::from_le_bytes(pack[base + 8..base + 16].try_into().ok()?);
+        if wh == wgsl_hash && eh == entry_hash {
+            let off = u32::from_le_bytes(pack[base + 16..base + 20].try_into().ok()?) as usize;
+            let len = u32::from_le_bytes(pack[base + 20..base + 24].try_into().ok()?) as usize;
+            let end = off.checked_add(len)?;
+            return pack.get(off..end);
+        }
+    }
+    None
+}
+
+/// Encodes `(wgsl_hash, entry_hash, crnv_bytes)` entries into a `CRNP` v1 `sm_75` archive.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn encode_crnp_pack(entries: &[(u64, u64, &[u8])]) -> Vec<u8> {
+    let header_size = 16 + entries.len() * 24;
+    let mut out = Vec::with_capacity(header_size);
+    for w in [CRNP_MAGIC, 1u32, 75u32, entries.len() as u32] {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut payload = Vec::new();
+    for &(wh, eh, blob) in entries {
+        while payload.len() % 4 != 0 {
+            payload.push(0);
+        }
+        let off = (header_size + payload.len()) as u32;
+        out.extend_from_slice(&wh.to_le_bytes());
+        out.extend_from_slice(&eh.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        payload.extend_from_slice(blob);
+    }
+    out.extend_from_slice(&payload);
+    out
+}
 
 /// Parsed `CRNV` v1 offline shader binary produced by `scripts/cranos_nak_compile.c --crnv`.
 #[derive(Clone, Copy, Debug)]
@@ -346,6 +437,134 @@ impl TscDesc {
     }
 }
 
+/// Turing `0xC597` separate color/alpha ROP blend equation using official `OGL_*` method enums.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub struct BlendState {
+    pub color_op: u32,
+    pub color_src: u32,
+    pub color_dst: u32,
+    pub alpha_op: u32,
+    pub alpha_src: u32,
+    pub alpha_dst: u32,
+}
+
+/// Emits viewport scale, offset, and clip window on viewport 0 for clip depth `[0, 1]`.
+pub fn emit_viewport(
+    pb: &mut Vec<u32>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    min_depth: f32,
+    max_depth: f32,
+) {
+    let half_w = width * 0.5;
+    let half_h = height * 0.5;
+    let xi = (x.max(0.0) as u32) & 0xFFFF;
+    let yi = (y.max(0.0) as u32) & 0xFFFF;
+    let wi = (width.max(0.0) as u32) & 0xFFFF;
+    let hi = (height.max(0.0) as u32) & 0xFFFF;
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_SCALE_X_0, 3),
+        half_w.to_bits(),
+        (-half_h).to_bits(),
+        (max_depth - min_depth).to_bits(),
+        nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_OFFSET_X_0, 3),
+        (x + half_w).to_bits(),
+        (y + half_h).to_bits(),
+        min_depth.to_bits(),
+        nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_CLIP_HORIZONTAL_0, 2),
+        xi | (wi << 16),
+        yi | (hi << 16),
+    ]);
+}
+
+/// Emits separate color/alpha ROP alpha-blending state for color target 0.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn emit_blend_state(pb: &mut Vec<u32>, blend: Option<BlendState>) {
+    match blend {
+        Some(b) => pb.extend_from_slice(&[
+            nvm_hdr(SUBC_3D, NVC597_SET_BLEND_0, 1),
+            1,
+            nvm_hdr(SUBC_3D, NVC597_SET_BLEND_SEPARATE_FOR_ALPHA, 6),
+            1,
+            b.color_op,
+            b.color_src,
+            b.color_dst,
+            b.alpha_op,
+            b.alpha_src,
+            nvm_hdr(SUBC_3D, NVC597_SET_BLEND_ALPHA_DEST_COEFF, 1),
+            b.alpha_dst,
+        ]),
+        None => pb.extend_from_slice(&[nvm_hdr(SUBC_3D, NVC597_SET_BLEND_0, 1), 0]),
+    }
+}
+
+/// Emits Turing `0xC597` block-linear (`1x1x1` GOB) depth/stencil target binding (`zt_va` 512-byte aligned).
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn emit_bind_depth_target(
+    pb: &mut Vec<u32>,
+    zt_va: u64,
+    width: u32,
+    height: u32,
+    bpp: u32,
+    format: u32,
+) {
+    let bpp = bpp.max(2);
+    let row_stride_el = (width.saturating_mul(bpp).div_ceil(64) * 64) / bpp;
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_ZT_A, 5),
+        (zt_va >> 32) as u32,
+        zt_va as u32,
+        format,
+        0, // ONE_GOB width/height/depth block-linear layout
+        0, // array_pitch for single-layer attachment
+        nvm_hdr(SUBC_3D, NVC597_SET_ZT_SELECT, 1),
+        1,
+        nvm_hdr(SUBC_3D, NVC597_SET_ZT_SIZE_A, 3),
+        row_stride_el,
+        height,
+        1, // third_dimension = 1, CONTROL_THIRD_DIMENSION_DEFINES_ARRAY_SIZE
+        nvm_hdr(SUBC_3D, NVC597_SET_ZT_LAYER, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_Z_COMPRESSION, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_ZT_SPARSE, 1),
+        0,
+    ]);
+}
+
+/// Unbinds the depth/stencil attachment (`SET_ZT_SELECT = 0`).
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn emit_disable_depth_target(pb: &mut Vec<u32>) {
+    pb.extend_from_slice(&[nvm_hdr(SUBC_3D, NVC597_SET_ZT_SELECT, 1), 0]);
+}
+
+/// Clears the bound block-linear depth and/or stencil attachment via `CLEAR_SURFACE`.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn emit_clear_depth_stencil(pb: &mut Vec<u32>, z: Option<f32>, stencil: Option<u32>) {
+    let mut mask = 0u32;
+    pb.extend_from_slice(&[nvm_hdr(SUBC_3D, NVC597_SET_CLEAR_SURFACE_CONTROL, 1), 0]);
+    if let Some(zv) = z {
+        pb.extend_from_slice(&[nvm_hdr(SUBC_3D, NVC597_SET_Z_CLEAR_VALUE, 1), zv.to_bits()]);
+        mask |= 1 << 0;
+    }
+    if let Some(sv) = stencil {
+        pb.extend_from_slice(&[nvm_hdr(SUBC_3D, NVC597_SET_STENCIL_CLEAR_VALUE, 1), sv & 0xFF]);
+        mask |= 1 << 1;
+    }
+    if mask != 0 {
+        pb.extend_from_slice(&[nvm_hdr(SUBC_3D, NVC597_CLEAR_SURFACE, 1), mask]);
+    }
+}
+
+/// Sets the depth comparison operator (`OGL_NEVER = 0x200 .. OGL_ALWAYS = 0x207`).
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn emit_depth_func(pb: &mut Vec<u32>, ogl_func: u32) {
+    pb.extend_from_slice(&[nvm_hdr(SUBC_3D, NVC597_SET_DEPTH_FUNC, 1), ogl_func]);
+}
+
 /// Minimal Turing `0xC597` graphics pipeline state snapshot for pushbuffer emission.
 #[derive(Clone, Copy, Debug)]
 pub struct GraphicsPipelineState {
@@ -359,20 +578,8 @@ pub struct GraphicsPipelineState {
 
 impl GraphicsPipelineState {
     pub fn emit_pushbuffer(&self, pb: &mut Vec<u32>) {
-        let half_w = (self.width as f32) * 0.5;
-        let half_h = (self.height as f32) * 0.5;
+        emit_viewport(pb, 0.0, 0.0, self.width as f32, self.height as f32, 0.0, 1.0);
         pb.extend_from_slice(&[
-            nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_SCALE_X_0, 3),
-            half_w.to_bits(),
-            (-half_h).to_bits(),
-            0.5f32.to_bits(),
-            nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_OFFSET_X_0, 3),
-            half_w.to_bits(),
-            half_h.to_bits(),
-            0.5f32.to_bits(),
-            nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_CLIP_HORIZONTAL_0, 2),
-            self.width << 16,
-            self.height << 16,
             nvm_hdr(SUBC_3D, NVC597_SET_SCISSOR_ENABLE_0, 3),
             1,
             self.width << 16,
@@ -577,7 +784,31 @@ pub fn emit_bind_cbuf(pb: &mut Vec<u32>, group: u32, slot: u32, cbuf_va: u64, si
     ]);
 }
 
-/// Emits `0xC597` Turing vertex stream binding using `SET_VERTEX_STREAM_SIZE_A/B`.
+/// Emits `0xC597` Turing vertex stream binding with optional per-instance step divisor 1.
+pub fn emit_bind_vertex_stream_ex(
+    pb: &mut Vec<u32>,
+    stream: u32,
+    vb_va: u64,
+    size_bytes: u32,
+    stride_bytes: u32,
+    per_instance: bool,
+) {
+    let inst = u32::from(per_instance);
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_A_FORMAT_0 + stream * 16, 4),
+        (stride_bytes & 0xFFF) | (1 << 12),
+        (vb_va >> 32) as u32,
+        vb_va as u32,
+        inst,
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_SIZE_A_0 + stream * 8, 2),
+        0,
+        size_bytes,
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_INSTANCE_A_0 + stream * 4, 1),
+        inst,
+    ]);
+}
+
+/// Emits `0xC597` Turing per-vertex stream binding using `SET_VERTEX_STREAM_SIZE_A/B`.
 pub fn emit_bind_vertex_stream(
     pb: &mut Vec<u32>,
     stream: u32,
@@ -585,18 +816,7 @@ pub fn emit_bind_vertex_stream(
     size_bytes: u32,
     stride_bytes: u32,
 ) {
-    pb.extend_from_slice(&[
-        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_A_FORMAT_0 + stream * 16, 4),
-        (stride_bytes & 0xFFF) | (1 << 12),
-        (vb_va >> 32) as u32,
-        vb_va as u32,
-        0, // per-vertex frequency
-        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_SIZE_A_0 + stream * 8, 2),
-        0,
-        size_bytes,
-        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_INSTANCE_A_0 + stream * 4, 1),
-        0,
-    ]);
+    emit_bind_vertex_stream_ex(pb, stream, vb_va, size_bytes, stride_bytes, false);
 }
 
 /// Encodes one active `NVC597_SET_VERTEX_ATTRIBUTE_A(i)` descriptor word.
@@ -607,19 +827,39 @@ pub const fn encode_vertex_attr(stream: u32, offset: u32, bit_widths: u32, num_t
         | ((num_type & 0x7) << 27)
 }
 
-/// Emits a non-indexed `0xC597` single-instance `BEGIN` / `DRAW_VERTEX_ARRAY` / `END` sequence.
-pub fn emit_draw_arrays(pb: &mut Vec<u32>, topology: u32, first_vertex: u32, vertex_count: u32) {
+/// Emits an instanced non-indexed `0xC597` draw sequence matching Mesa NVK `nvk_mme_build_draw`.
+pub fn emit_draw_arrays_instanced(
+    pb: &mut Vec<u32>,
+    topology: u32,
+    first_vertex: u32,
+    vertex_count: u32,
+    first_instance: u32,
+    instance_count: u32,
+) {
+    if vertex_count == 0 || instance_count == 0 {
+        return;
+    }
     pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_GLOBAL_BASE_VERTEX_INDEX, 2),
+        0,
+        first_instance,
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_ID_BASE, 1),
+        0,
         nvm_hdr(SUBC_3D, NVC597_SET_INSTANCE_COUNT, 1),
-        1,
+        instance_count,
         nvm_hdr(SUBC_3D, NVC597_BEGIN, 1),
-        (topology & 0xF) | (1 << 31), // INSTANCE_ITERATE_ENABLE_TRUE (per Mesa NVK)
+        (topology & 0xF) | (1 << 31),
         nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_ARRAY_START, 2),
         first_vertex,
         vertex_count,
         nvm_hdr(SUBC_3D, NVC597_END, 1),
         0,
     ]);
+}
+
+/// Emits a non-indexed `0xC597` single-instance draw sequence.
+pub fn emit_draw_arrays(pb: &mut Vec<u32>, topology: u32, first_vertex: u32, vertex_count: u32) {
+    emit_draw_arrays_instanced(pb, topology, first_vertex, vertex_count, 0, 1);
 }
 
 /// Emits `0xC597` Turing index buffer binding using `SET_INDEX_BUFFER_SIZE_A/B`.
@@ -636,11 +876,28 @@ pub fn emit_bind_index_buffer(pb: &mut Vec<u32>, ib_va: u64, size_bytes: u32, is
     ]);
 }
 
-/// Emits an indexed `0xC597` single-instance `BEGIN` / `DRAW_INDEX_BUFFER` / `END` sequence.
-pub fn emit_draw_indexed(pb: &mut Vec<u32>, topology: u32, first_index: u32, index_count: u32) {
+/// Emits an instanced indexed `0xC597` draw sequence matching Mesa NVK `nvk_mme_build_draw_indexed`.
+pub fn emit_draw_indexed_instanced(
+    pb: &mut Vec<u32>,
+    topology: u32,
+    first_index: u32,
+    index_count: u32,
+    base_vertex: i32,
+    first_instance: u32,
+    instance_count: u32,
+) {
+    if index_count == 0 || instance_count == 0 {
+        return;
+    }
+    let bv = base_vertex as u32;
     pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_GLOBAL_BASE_VERTEX_INDEX, 2),
+        bv,
+        first_instance,
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_ID_BASE, 1),
+        bv,
         nvm_hdr(SUBC_3D, NVC597_SET_INSTANCE_COUNT, 1),
-        1,
+        instance_count,
         nvm_hdr(SUBC_3D, NVC597_BEGIN, 1),
         (topology & 0xF) | (1 << 31),
         nvm_hdr(SUBC_3D, NVC597_SET_INDEX_BUFFER_F, 2),
@@ -649,6 +906,11 @@ pub fn emit_draw_indexed(pb: &mut Vec<u32>, topology: u32, first_index: u32, ind
         nvm_hdr(SUBC_3D, NVC597_END, 1),
         0,
     ]);
+}
+
+/// Emits an indexed `0xC597` single-instance draw sequence.
+pub fn emit_draw_indexed(pb: &mut Vec<u32>, topology: u32, first_index: u32, index_count: u32) {
+    emit_draw_indexed_instanced(pb, topology, first_index, index_count, 0, 0, 1);
 }
 
 /// Emits `0xC597` ROP color target 0 clear (`RGBA`).

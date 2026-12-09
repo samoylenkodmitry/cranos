@@ -362,18 +362,23 @@ impl GpuMmu {
     }
 
     #[inline]
-    fn make_pte(paddr: u64, sysmem: bool, uncached: bool, priv_bit: bool, ro_bit: bool) -> u64 {
-        // NV_MMU_VER2_PTE: valid=1, aper=0(VID)/2(SYS_COH), vol, priv(5), ro(6), kind=0(PITCH)
+    fn make_pte_kind(
+        paddr: u64,
+        sysmem: bool,
+        uncached: bool,
+        priv_bit: bool,
+        ro_bit: bool,
+        kind: u8,
+    ) -> u64 {
+        // NV_MMU_VER2_PTE: valid=1, aper=0(VID)/2(SYS_COH), vol, priv(5), ro(6), kind(63:56).
         let aper = if sysmem { 2u64 } else { 0u64 };
         let vol = if sysmem || uncached { 1u64 } else { 0u64 };
         let prv = if priv_bit { 1u64 << 5 } else { 0 };
         let ro = if ro_bit { 1u64 << 6 } else { 0 };
-        1u64 | (aper << 1) | (vol << 3) | prv | ro | ((paddr & !0xFFFu64) >> 4)
+        1u64 | (aper << 1) | (vol << 3) | prv | ro | ((paddr & !0xFFFu64) >> 4) | ((kind as u64) << 56)
     }
 
-    /// Maps a physically contiguous range (VRAM or coherent sysmem) using 2 MiB huge pages
-    /// where aligned and 4 KiB pages for unaligned edges.
-    fn map_range(
+    fn map_range_kind(
         &mut self,
         va_start: u64,
         pa_start: u64,
@@ -382,6 +387,7 @@ impl GpuMmu {
         uncached: bool,
         priv_bit: bool,
         ro_bit: bool,
+        kind: u8,
     ) -> Result<(), String> {
         let len = align_up(size.max(1), 0x1000);
         let mut off = 0u64;
@@ -396,12 +402,13 @@ impl GpuMmu {
                 let max_run = (256 - i3_start).min((rem / HUGE_2M) as usize);
                 let mut batch = vec![0u8; max_run * 16];
                 for k in 0..max_run {
-                    let pte = Self::make_pte(
+                    let pte = Self::make_pte_kind(
                         pa + (k as u64) * HUGE_2M,
                         sysmem,
                         uncached,
                         priv_bit,
                         ro_bit,
+                        kind,
                     );
                     batch[k * 16..k * 16 + 8].copy_from_slice(&pte.to_le_bytes());
                 }
@@ -413,12 +420,13 @@ impl GpuMmu {
                 let max_run = (512 - i4_start).min((rem / 0x1000) as usize).max(1);
                 let mut batch = vec![0u8; max_run * 8];
                 for k in 0..max_run {
-                    let pte = Self::make_pte(
+                    let pte = Self::make_pte_kind(
                         pa + (k as u64) * 0x1000,
                         sysmem,
                         uncached,
                         priv_bit,
                         ro_bit,
+                        kind,
                     );
                     batch[k * 8..k * 8 + 8].copy_from_slice(&pte.to_le_bytes());
                 }
@@ -427,6 +435,20 @@ impl GpuMmu {
             }
         }
         Ok(())
+    }
+
+    /// Maps a physically contiguous range (VRAM or coherent sysmem) using pitch PTE kind `0`.
+    fn map_range(
+        &mut self,
+        va_start: u64,
+        pa_start: u64,
+        size: u64,
+        sysmem: bool,
+        uncached: bool,
+        priv_bit: bool,
+        ro_bit: bool,
+    ) -> Result<(), String> {
+        self.map_range_kind(va_start, pa_start, size, sysmem, uncached, priv_bit, ro_bit, 0)
     }
 
     fn valloc_vram_flags(
@@ -824,6 +846,29 @@ impl ComputeState {
 
     pub fn alloc_vram_zeroed_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
         self.mmu.valloc_vram(size, align, true, false)
+    }
+
+    /// Allocates zeroed VRAM mapped with an explicit Turing `NV_MMU_VER2_PTE_KIND` (`0x06` for `ZF32`).
+    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+    pub fn alloc_vram_kind_mapped(&mut self, size: u64, align: u64, kind: u8) -> Result<(u64, u64), String> {
+        let a = align.max(0x1000);
+        let sz = align_up(size.max(1), 0x1000);
+        let pa = self.mmu.alloc_vram_zeroed(sz, a)?;
+        let va = self.mmu.alloc_va(sz, a);
+        self.mmu.map_range_kind(va, pa, sz, false, false, false, false, kind)?;
+        Ok((va, pa))
+    }
+
+    /// Maps an alias of reserved UEFI GOP VRAM using an explicit Turing `NV_MMU_VER2_PTE_KIND`.
+    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+    pub fn map_vram_fixed_kind(&mut self, phys: u64, size: u64, kind: u8) -> Result<u64, String> {
+        let sz = align_up(size.max(1), 0x1000);
+        if (phys & 0xFFF) != 0 || phys.saturating_add(sz) > GOP_VRAM_RESERVE {
+            return Err(format!("map_vram_fixed_kind out of GOP reserve: phys={:#x} sz={:#x}", phys, sz));
+        }
+        let va = self.mmu.alloc_va(sz, 0x1000);
+        self.mmu.map_range_kind(va, phys, sz, false, false, false, false, kind)?;
+        Ok(va)
     }
 
     pub fn alloc_sysmem_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {

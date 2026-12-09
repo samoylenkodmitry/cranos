@@ -2109,6 +2109,22 @@ impl NetStack {
             #[cfg(not(feature = "wgpu-custom"))]
             let body = String::from("{\"enabled\":false}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/wgpu_3d_ext_probe" {
+            #[cfg(feature = "wgpu-custom")]
+            match crate::wgpu_custom::run_ext_3d_probe() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
+                }
+            }
+            #[cfg(not(feature = "wgpu-custom"))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
+            );
         } else if method == "POST" && path_base == "/gpu/wgpu_3d_probe" {
             #[cfg(feature = "wgpu-custom")]
             match crate::wgpu_custom::run_3d_probe() {
@@ -2227,6 +2243,28 @@ impl NetStack {
                 Err(err) => {
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
                     self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/vm/boot_linux" {
+            let img_path = query_param(path, "path")
+                .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
+            let mem_mib = query_param(path, "mem_mib")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(256);
+            let max_exits = query_param(path, "max_exits")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(50_000);
+            let cmdline = crate::tools::extract_json_str(body_part.trim(), "cmdline");
+            match crate::svm::boot_linux_bzimage_from_ext4(&img_path, mem_mib, max_exits, cmdline.as_deref()) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let status = if err.contains("AMD SVM") {
+                        "501 Not Implemented"
+                    } else {
+                        "422 Unprocessable Entity"
+                    };
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
                 }
             }
         } else if method == "POST" && path_base == "/vm/probe64" {

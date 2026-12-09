@@ -22,13 +22,16 @@ const MSR_VM_CR: u32 = 0xC001_0114;
 const MSR_VM_HSAVE_PA: u32 = 0xC001_0117;
 const EFER_LME: u64 = 1 << 8;
 const EFER_LMA: u64 = 1 << 10;
+const EFER_NXE: u64 = 1 << 11;
 const EFER_SVME: u64 = 1 << 12;
 const VM_CR_SVMDIS: u64 = 1 << 4;
 
 // VMCB Control Area offsets (AMD APM Vol 2, Table B-1).
+const VMCB_INTERCEPT_EXCEPTIONS: usize = 0x008;
 const VMCB_INTERCEPT_MISC1: usize = 0x00C;
 const VMCB_INTERCEPT_MISC2: usize = 0x010;
 const VMCB_IOPM_BASE_PA: usize = 0x040;
+const VMCB_MSRPM_BASE_PA: usize = 0x048;
 const VMCB_GUEST_ASID: usize = 0x058;
 const VMCB_TLB_CONTROL: usize = 0x05C;
 const VMCB_EXITCODE: usize = 0x070;
@@ -44,6 +47,8 @@ const SAVE_ES: usize = SAVE + 0x000;
 const SAVE_CS: usize = SAVE + 0x010;
 const SAVE_SS: usize = SAVE + 0x020;
 const SAVE_DS: usize = SAVE + 0x030;
+const SAVE_FS_BASE: usize = SAVE + 0x048;
+const SAVE_GS_BASE: usize = SAVE + 0x058;
 const SAVE_GDTR: usize = SAVE + 0x060;
 const SAVE_IDTR: usize = SAVE + 0x080;
 const SAVE_CPL: usize = SAVE + 0x0CB;
@@ -57,15 +62,26 @@ const SAVE_RFLAGS: usize = SAVE + 0x170;
 const SAVE_RIP: usize = SAVE + 0x178;
 const SAVE_RSP: usize = SAVE + 0x1D8;
 const SAVE_RAX: usize = SAVE + 0x1F8;
+const SAVE_STAR: usize = SAVE + 0x200;
+const SAVE_LSTAR: usize = SAVE + 0x208;
+const SAVE_CSTAR: usize = SAVE + 0x210;
+const SAVE_SFMASK: usize = SAVE + 0x218;
+const SAVE_KERNEL_GS_BASE: usize = SAVE + 0x220;
+const SAVE_CR2: usize = SAVE + 0x240;
 const SAVE_G_PAT: usize = SAVE + 0x268;
 
 const VMEXIT_CPUID: u64 = 0x72;
+const VMEXIT_PAUSE: u64 = 0x77;
 const VMEXIT_HLT: u64 = 0x78;
 const VMEXIT_IOIO: u64 = 0x7B;
+const VMEXIT_MSR: u64 = 0x7C;
 const VMEXIT_VMMCALL: u64 = 0x81;
 const SHARED_FB_GPA: u64 = 0x0010_0000;
 const MAX_SERIAL_BYTES: usize = 16 * 1024;
 const MAX_NPT_PD_PAGES: usize = 4; // Up to 4 GiB via 2 MiB NPT huge pages
+const MAX_BZIMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_GUEST_TSC_CYCLES: u64 = 25_000_000_000;
+const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off lpj=2000000 tsc=reliable no_timer_check panic=-1";
 
 /// Guest general-purpose registers not stored automatically inside the AMD VMCB.
 #[repr(C)]
@@ -115,10 +131,18 @@ impl Drop for DisposableGuestRam {
 /// Summary returned when a 64-bit direct-boot micro-VM guest yields or halts.
 pub struct GuestRunResult {
     pub exit_code: u64,
+    pub exit_info1: u64,
+    pub exit_info2: u64,
     pub guest_rax: u64,
     pub guest_rip: u64,
+    pub guest_cr2: u64,
+    pub guest_cr3: u64,
+    pub guest_cr4: u64,
     pub total_exits: u32,
     pub io_exits: u32,
+    pub msr_exits: u32,
+    pub cpuid_exits: u32,
+    pub pause_exits: u32,
     pub serial_out: Vec<u8>,
     pub shared_px: [u8; 4],
     pub arena_bytes_during: usize,
@@ -248,9 +272,10 @@ unsafe fn write_seg(vmcb: u64, off: usize, selector: u16, attrib: u16, limit: u3
     }
 }
 
-/// Executes one AMD `SVM` `VMRUN` entry/exit cycle, preserving both host and guest GPRs.
+/// Executes one AMD `SVM` `VMRUN` entry/exit cycle, preserving host and guest GPRs plus
+/// `VMLOAD`/`VMSAVE` hidden segment bases (`FS`, `GS`, `TR`, `LDTR`, `STAR`..`KERNEL_GS_BASE`).
 #[inline(never)]
-unsafe fn execute_vmrun_regs(vmcb_pa: u64, regs: *mut GuestRegs) {
+unsafe fn execute_vmrun_regs(vmcb_pa: u64, host_vmcb_pa: u64, regs: *mut GuestRegs) {
     unsafe {
         asm!(
             "push rbx",
@@ -261,6 +286,13 @@ unsafe fn execute_vmrun_regs(vmcb_pa: u64, regs: *mut GuestRegs) {
             "push r15",
             "pushfq",
             "cli",
+            "clgi",
+            "mov r9, rax",
+            "mov rax, r8",
+            "vmsave rax",
+            "mov rax, r9",
+            "vmload rax",
+            "push r8",
             "push rdi",
             "mov rbx, [rdi + 0]",
             "mov rcx, [rdi + 8]",
@@ -276,7 +308,6 @@ unsafe fn execute_vmrun_regs(vmcb_pa: u64, regs: *mut GuestRegs) {
             "mov r14, [rdi + 96]",
             "mov r15, [rdi + 104]",
             "mov rdi, [rdi + 32]",
-            "clgi",
             "vmrun rax",
             "xchg rdi, [rsp]",
             "mov [rdi + 0],   rbx",
@@ -294,6 +325,9 @@ unsafe fn execute_vmrun_regs(vmcb_pa: u64, regs: *mut GuestRegs) {
             "mov [rdi + 104], r15",
             "pop rcx",
             "mov [rdi + 32],  rcx",
+            "vmsave rax",
+            "pop rax",
+            "vmload rax",
             "stgi",
             "popfq",
             "pop r15",
@@ -303,11 +337,11 @@ unsafe fn execute_vmrun_regs(vmcb_pa: u64, regs: *mut GuestRegs) {
             "pop rbp",
             "pop rbx",
             inout("rax") vmcb_pa => _,
+            inout("r8") host_vmcb_pa => _,
             inout("rdi") regs => _,
             out("rcx") _,
             out("rdx") _,
             out("rsi") _,
-            out("r8") _,
             out("r9") _,
             out("r10") _,
             out("r11") _,
@@ -316,11 +350,13 @@ unsafe fn execute_vmrun_regs(vmcb_pa: u64, regs: *mut GuestRegs) {
     }
 }
 
-/// Reusable physical control structures (`HSAVE`, `VMCB`, 12 KiB `IOPM`, and `NPT` root tables).
+/// Reusable physical control structures (`HSAVE`, `VMCB`, host save `VMCB`, `IOPM`, `MSRPM`, `NPT`).
 struct SvmProbePages {
     hsave_pa: u64,
     vmcb_pa: u64,
+    host_vmcb_pa: u64,
     iopm_pa: u64,
+    msrpm_pa: u64,
     npt_pml4_pa: u64,
     npt_pdpt_pa: u64,
     npt_pd_pas: [u64; MAX_NPT_PD_PAGES],
@@ -334,7 +370,9 @@ fn get_or_alloc_pages() -> Result<&'static SvmProbePages, String> {
     if slot.is_none() {
         let hsave_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc hsave failed")?;
         let vmcb_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc vmcb failed")?;
+        let host_vmcb_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc host vmcb failed")?;
         let iopm_pa = mem::alloc_dma_zeroed(12288, 4096).ok_or("alloc iopm failed")?;
+        let msrpm_pa = mem::alloc_dma_zeroed(8192, 4096).ok_or("alloc msrpm failed")?;
         let npt_pml4_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc npt pml4 failed")?;
         let npt_pdpt_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc npt pdpt failed")?;
         let mut npt_pd_pas = [0u64; MAX_NPT_PD_PAGES];
@@ -345,7 +383,9 @@ fn get_or_alloc_pages() -> Result<&'static SvmProbePages, String> {
         *slot = Some(SvmProbePages {
             hsave_pa,
             vmcb_pa,
+            host_vmcb_pa,
             iopm_pa,
+            msrpm_pa,
             npt_pml4_pa,
             npt_pdpt_pa,
             npt_pd_pas,
@@ -423,7 +463,8 @@ pub fn run_vmrun_probe() -> Result<String, String> {
         );
 
         let v = pages.vmcb_pa;
-        wr_u32(v, VMCB_INTERCEPT_MISC1, 1 << 24); // INTERCEPT_HLT
+        wr_u32(v, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8); // #DF safety guard
+        wr_u32(v, VMCB_INTERCEPT_MISC1, (1 << 24) | (1 << 31)); // INTERCEPT_HLT | INTERCEPT_SHUTDOWN
         wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1)); // INTERCEPT_VMRUN (mandatory) | VMMCALL
         wr_u32(v, VMCB_GUEST_ASID, 1);
         wr_u8(v, VMCB_TLB_CONTROL, 1); // Flush TLB for clean ASID entry
@@ -453,7 +494,7 @@ pub fn run_vmrun_probe() -> Result<String, String> {
         let orig_efer = rdmsr(MSR_EFER);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
-        execute_vmrun_regs(v, &mut regs);
+        execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs);
         wrmsr(MSR_VM_HSAVE_PA, 0);
         wrmsr(MSR_EFER, orig_efer);
     }
@@ -476,16 +517,59 @@ pub fn run_vmrun_probe() -> Result<String, String> {
     ))
 }
 
-/// Direct-boots a 64-bit long-mode guest binary inside a disposable upper-arena RAM slice
-/// with 4-level identity guest paging, 4-level AMD `NPT`, and `COM1` (`0x3F8..=0x3FF`) `IOPM`
-/// serial interception. All guest RAM is automatically reclaimed before returning.
-pub fn run_guest_64(
+#[derive(Default)]
+struct Uart16550 {
+    ier: u8,
+    lcr: u8,
+    mcr: u8,
+    scr: u8,
+    port61_toggle: u8,
+}
+
+impl Uart16550 {
+    fn read_port(&mut self, port: u16) -> u64 {
+        let dlab = (self.lcr & 0x80) != 0;
+        match port {
+            0x3F8 => 0,
+            0x3F9 => if dlab { 0 } else { self.ier as u64 },
+            0x3FA => 0x01, // no pending interrupt
+            0x3FB => self.lcr as u64,
+            0x3FC => self.mcr as u64,
+            0x3FD => 0x60, // THRE | TEMT
+            0x3FE => 0xB0, // DCD | DSR | CTS
+            0x3FF => self.scr as u64,
+            0x061 => {
+                self.port61_toggle ^= 0x10;
+                self.port61_toggle as u64
+            }
+            0xCFC..=0xCFF => 0xFFFF_FFFF,
+            _ => 0,
+        }
+    }
+
+    fn write_port(&mut self, port: u16, val: u8, out: &mut Vec<u8>) {
+        let dlab = (self.lcr & 0x80) != 0;
+        match port {
+            0x3F8 if !dlab && out.len() < MAX_SERIAL_BYTES => out.push(val),
+            0x3F9 if !dlab => self.ier = val,
+            0x3FB => self.lcr = val,
+            0x3FC => self.mcr = val,
+            0x3FF => self.scr = val,
+            _ => {}
+        }
+    }
+}
+
+unsafe fn run_guest_64_ex(
     mem_mib: usize,
     load_gpa: u64,
     entry_gpa: u64,
     initial_rsi: u64,
+    initial_rsp: u64,
+    linux_gdt: bool,
     image: &[u8],
     max_exits: u32,
+    setup_hook: impl FnOnce(u64, usize),
 ) -> Result<GuestRunResult, String> {
     let _caps = require_svm_caps()?;
     let pages = get_or_alloc_pages()?;
@@ -502,22 +586,38 @@ pub fn run_guest_64(
         ..Default::default()
     };
     let mut serial_out = Vec::new();
+    let mut uart = Uart16550::default();
+    let mut apic_base: u64 = 0xFEE0_0900;
     let mut total_exits = 0u32;
     let mut io_exits = 0u32;
+    let mut msr_exits = 0u32;
+    let mut cpuid_exits = 0u32;
+    let mut pause_exits = 0u32;
     let mut exit_code = 0u64;
+    let mut exit_info1 = 0u64;
+    let mut exit_info2 = 0u64;
 
     unsafe {
         core::ptr::write_bytes(pages.hsave_pa as *mut u8, 0, 4096);
         core::ptr::write_bytes(pages.vmcb_pa as *mut u8, 0, 4096);
-        core::ptr::write_bytes(pages.iopm_pa as *mut u8, 0, 12288);
-        // Intercept COM1 I/O ports 0x3F8..=0x3FF (bit offset 0x3F8 -> byte 0x7F = 0xFF).
-        wr_u8(pages.iopm_pa, 0x3F8 / 8, 0xFF);
+        core::ptr::write_bytes(pages.host_vmcb_pa as *mut u8, 0, 4096);
+        // Intercept all legacy x86 I/O ports (0x0000..=0xFFFF) and MSR bitmap ranges to isolate the host.
+        core::ptr::write_bytes(pages.iopm_pa as *mut u8, 0xFF, 12288);
+        core::ptr::write_bytes(pages.msrpm_pa as *mut u8, 0xFF, 8192);
         map_npt_2mib(pages, gbase, ram.size_bytes);
 
         // Guest GDT at GPA 0x1800, 4-level identity page tables at 0x2000..0x7FFF.
         wr_u64(gbase, 0x1800, 0);
-        wr_u64(gbase, 0x1808, 0x00AF_9A00_0000_FFFF); // 0x08: 64-bit code
-        wr_u64(gbase, 0x1810, 0x00CF_9200_0000_FFFF); // 0x10: 64-bit data
+        let (cs_sel, ds_sel, gdt_lim) = if linux_gdt {
+            wr_u64(gbase, 0x1808, 0);
+            wr_u64(gbase, 0x1810, 0x00AF_9A00_0000_FFFF); // 0x10: Linux __KERNEL_CS
+            wr_u64(gbase, 0x1818, 0x00CF_9200_0000_FFFF); // 0x18: Linux __KERNEL_DS
+            (0x10u16, 0x18u16, 0x1Fu32)
+        } else {
+            wr_u64(gbase, 0x1808, 0x00AF_9A00_0000_FFFF); // 0x08: 64-bit code
+            wr_u64(gbase, 0x1810, 0x00CF_9200_0000_FFFF); // 0x10: 64-bit data
+            (0x08u16, 0x10u16, 0x17u32)
+        };
         wr_u64(gbase, 0x2000, 0x3000 | 0x03);
         let chunks = (ram.size_bytes >> 21).min(MAX_NPT_PD_PAGES * 512);
         let pds = chunks.div_ceil(512);
@@ -531,73 +631,164 @@ pub fn run_guest_64(
         }
 
         core::ptr::copy_nonoverlapping(image.as_ptr(), (gbase + load_gpa) as *mut u8, image.len());
+        setup_hook(gbase, ram.size_bytes);
 
         let v = pages.vmcb_pa;
-        // INTERCEPT_CPUID (bit 18) | INTERCEPT_HLT (bit 24) | INTERCEPT_IOIO (bit 27).
-        wr_u32(v, VMCB_INTERCEPT_MISC1, (1 << 18) | (1 << 24) | (1 << 27));
+        // Intercept #DF (vector 8) before any unhandled fault can escalate to physical shutdown.
+        wr_u32(v, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8);
+        // CPUID (18) | PAUSE (23) | HLT (24) | IOIO_PROT (27) | MSR_PROT (28) | SHUTDOWN (31).
+        wr_u32(
+            v,
+            VMCB_INTERCEPT_MISC1,
+            (1 << 18) | (1 << 23) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31),
+        );
         wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1)); // VMRUN | VMMCALL
         wr_u64(v, VMCB_IOPM_BASE_PA, pages.iopm_pa);
+        wr_u64(v, VMCB_MSRPM_BASE_PA, pages.msrpm_pa);
         wr_u32(v, VMCB_GUEST_ASID, 1);
         wr_u8(v, VMCB_TLB_CONTROL, 1);
         wr_u64(v, VMCB_NP_ENABLE, 1);
         wr_u64(v, VMCB_N_CR3, pages.npt_pml4_pa);
 
-        write_seg(v, SAVE_ES, 0x10, 0x0093, 0xFFFF_FFFF, 0);
-        write_seg(v, SAVE_CS, 0x08, 0x029B, 0xFFFF_FFFF, 0); // 64-bit long mode code (L=1)
-        write_seg(v, SAVE_SS, 0x10, 0x0093, 0xFFFF_FFFF, 0);
-        write_seg(v, SAVE_DS, 0x10, 0x0093, 0xFFFF_FFFF, 0);
-        write_seg(v, SAVE_GDTR, 0, 0, 0x17, 0x1800);
+        write_seg(v, SAVE_ES, ds_sel, 0x0093, 0xFFFF_FFFF, 0);
+        write_seg(v, SAVE_CS, cs_sel, 0x029B, 0xFFFF_FFFF, 0);
+        write_seg(v, SAVE_SS, ds_sel, 0x0093, 0xFFFF_FFFF, 0);
+        write_seg(v, SAVE_DS, ds_sel, 0x0093, 0xFFFF_FFFF, 0);
+        write_seg(v, SAVE_GDTR, 0, 0, gdt_lim, 0x1800);
         write_seg(v, SAVE_IDTR, 0, 0, 0, 0);
         wr_u8(v, SAVE_CPL, 0);
-        wr_u64(v, SAVE_EFER, EFER_SVME | EFER_LMA | EFER_LME);
-        wr_u64(v, SAVE_CR4, (1 << 5) | (1 << 4)); // PAE | PSE
+        wr_u64(v, SAVE_EFER, EFER_SVME | EFER_NXE | EFER_LMA | EFER_LME);
+        wr_u64(v, SAVE_CR4, (1 << 10) | (1 << 9) | (1 << 5) | (1 << 4)); // OSXMMEXCPT | OSFXSR | PAE | PSE
         wr_u64(v, SAVE_CR3, 0x2000);
-        wr_u64(v, SAVE_CR0, (1 << 31) | (1 << 16) | (1 << 4) | 1); // PG | WP | ET | PE
+        wr_u64(v, SAVE_CR0, (1 << 31) | (1 << 4) | 1); // PG | ET | PE
         wr_u64(v, SAVE_DR7, 0x0400);
         wr_u64(v, SAVE_DR6, 0xFFFF_0FF0);
         wr_u64(v, SAVE_RFLAGS, 0x0002);
         wr_u64(v, SAVE_RIP, entry_gpa);
-        wr_u64(v, SAVE_RSP, 0x000F_F000);
+        wr_u64(v, SAVE_RSP, initial_rsp);
         wr_u64(v, SAVE_RAX, 0);
         wr_u64(v, SAVE_G_PAT, 0x0007_0406_0007_0406);
 
         let orig_efer = rdmsr(MSR_EFER);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
+        let start_tsc = core::arch::x86_64::_rdtsc();
 
-        while total_exits < max_exits {
-            execute_vmrun_regs(v, &mut regs);
+        while total_exits < max_exits
+            && core::arch::x86_64::_rdtsc().wrapping_sub(start_tsc) < MAX_GUEST_TSC_CYCLES
+        {
+            execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs);
             wr_u8(v, VMCB_TLB_CONTROL, 0);
             total_exits += 1;
             exit_code = rd_u64(v, VMCB_EXITCODE);
-            let info1 = rd_u64(v, VMCB_EXITINFO1);
-            let info2 = rd_u64(v, VMCB_EXITINFO2);
+            exit_info1 = rd_u64(v, VMCB_EXITINFO1);
+            exit_info2 = rd_u64(v, VMCB_EXITINFO2);
             match exit_code {
                 VMEXIT_IOIO => {
                     io_exits += 1;
-                    let is_in = (info1 & 1) != 0;
-                    let port = ((info1 >> 16) & 0xFFFF) as u16;
-                    let rax = rd_u64(v, SAVE_RAX);
-                    if is_in {
-                        let byte = if port == 0x3FD { 0x60 } else { 0x00 };
-                        wr_u64(v, SAVE_RAX, (rax & !0xFF) | byte);
-                    } else if port == 0x3F8 && serial_out.len() < MAX_SERIAL_BYTES {
-                        serial_out.push((rax & 0xFF) as u8);
+                    let is_in = (exit_info1 & 1) != 0;
+                    let is_str = (exit_info1 & (1 << 2)) != 0;
+                    let port = ((exit_info1 >> 16) & 0xFFFF) as u16;
+                    if is_str {
+                        if !is_in && port == 0x3F8 {
+                            let is_rep = (exit_info1 & (1 << 3)) != 0;
+                            let count = if is_rep { regs.rcx } else { 1 }.min(4096);
+                            for _ in 0..count {
+                                if regs.rsi < ram.size_bytes as u64 {
+                                    let b = core::ptr::read_volatile((gbase + regs.rsi) as *const u8);
+                                    uart.write_port(port, b, &mut serial_out);
+                                }
+                                regs.rsi = regs.rsi.wrapping_add(1);
+                            }
+                            if is_rep {
+                                regs.rcx = regs.rcx.saturating_sub(count);
+                            }
+                        }
+                    } else {
+                        let rax = rd_u64(v, SAVE_RAX);
+                        if is_in {
+                            let val = uart.read_port(port);
+                            let mask = if (exit_info1 & (1 << 6)) != 0 {
+                                0xFFFF_FFFFu64
+                            } else if (exit_info1 & (1 << 5)) != 0 {
+                                0xFFFFu64
+                            } else {
+                                0xFFu64
+                            };
+                            wr_u64(v, SAVE_RAX, (rax & !mask) | (val & mask));
+                        } else {
+                            uart.write_port(port, (rax & 0xFF) as u8, &mut serial_out);
+                        }
                     }
-                    wr_u64(v, SAVE_RIP, info2);
+                    wr_u64(v, SAVE_RIP, exit_info2);
                 }
                 VMEXIT_CPUID => {
+                    cpuid_exits += 1;
                     let leaf = rd_u64(v, SAVE_RAX) as u32;
                     let sub = regs.rcx as u32;
-                    let (a, b, c, d) = if leaf == 0x4000_0000 {
-                        (0x4000_0000, 0x6E61_7243, 0x694D_534F, 0x566F_7263) // "CranOSMicroV"
-                    } else {
-                        ring0::cpuid_read(leaf, sub)
+                    let (a, mut b, mut c, d) = match leaf {
+                        0x4000_0000 => (0x4000_0000, 0x6E61_7243, 0x694D_534F, 0x566F_7263),
+                        0x8000_001F => (0, 0, 0, 0), // Hide AMD SME/SEV encryption bits from micro-VM
+                        _ => ring0::cpuid_read(leaf, sub),
                     };
+                    if leaf == 1 {
+                        // Hide MWAIT, x2APIC, XSAVE, OSXSAVE, AVX, F16C; expose HYPERVISOR.
+                        let hide = (1 << 3) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
+                        c = (c & !hide) | (1 << 31);
+                    } else if leaf == 7 && sub == 0 {
+                        // Hide AVX2 and AVX-512 feature bits matching cleared XSAVE/AVX above.
+                        b &= !((1 << 5) | (1 << 16) | (1 << 17) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 30) | (1 << 31));
+                    } else if leaf == 0x8000_0001 {
+                        c &= !(1 << 2); // Hide nested SVM
+                    }
                     wr_u64(v, SAVE_RAX, a as u64);
                     regs.rbx = b as u64;
                     regs.rcx = c as u64;
                     regs.rdx = d as u64;
+                    let nrip = rd_u64(v, VMCB_NEXT_RIP);
+                    wr_u64(v, SAVE_RIP, if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 2 });
+                }
+                VMEXIT_MSR => {
+                    msr_exits += 1;
+                    let msr = regs.rcx as u32;
+                    let is_write = (exit_info1 & 1) != 0;
+                    if is_write {
+                        let val = (rd_u64(v, SAVE_RAX) & 0xFFFF_FFFF) | (regs.rdx << 32);
+                        match msr {
+                            MSR_EFER => wr_u64(v, SAVE_EFER, val | EFER_SVME),
+                            0x0000_001B => apic_base = val,
+                            0x0000_0277 => wr_u64(v, SAVE_G_PAT, val),
+                            0xC000_0081 => wr_u64(v, SAVE_STAR, val),
+                            0xC000_0082 => wr_u64(v, SAVE_LSTAR, val),
+                            0xC000_0083 => wr_u64(v, SAVE_CSTAR, val),
+                            0xC000_0084 => wr_u64(v, SAVE_SFMASK, val),
+                            0xC000_0100 => wr_u64(v, SAVE_FS_BASE, val),
+                            0xC000_0101 => wr_u64(v, SAVE_GS_BASE, val),
+                            0xC000_0102 => wr_u64(v, SAVE_KERNEL_GS_BASE, val),
+                            _ => {}
+                        }
+                    } else {
+                        let val = match msr {
+                            MSR_EFER => rd_u64(v, SAVE_EFER) & !EFER_SVME,
+                            0x0000_001B => apic_base,
+                            0x0000_0277 => rd_u64(v, SAVE_G_PAT),
+                            0xC000_0081 => rd_u64(v, SAVE_STAR),
+                            0xC000_0082 => rd_u64(v, SAVE_LSTAR),
+                            0xC000_0083 => rd_u64(v, SAVE_CSTAR),
+                            0xC000_0084 => rd_u64(v, SAVE_SFMASK),
+                            0xC000_0100 => rd_u64(v, SAVE_FS_BASE),
+                            0xC000_0101 => rd_u64(v, SAVE_GS_BASE),
+                            0xC000_0102 => rd_u64(v, SAVE_KERNEL_GS_BASE),
+                            _ => 0,
+                        };
+                        wr_u64(v, SAVE_RAX, val & 0xFFFF_FFFF);
+                        regs.rdx = val >> 32;
+                    }
+                    let nrip = rd_u64(v, VMCB_NEXT_RIP);
+                    wr_u64(v, SAVE_RIP, if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 2 });
+                }
+                VMEXIT_PAUSE => {
+                    pause_exits += 1;
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     wr_u64(v, SAVE_RIP, if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 2 });
                 }
@@ -612,6 +803,9 @@ pub fn run_guest_64(
 
     let guest_rax = unsafe { rd_u64(pages.vmcb_pa, SAVE_RAX) };
     let guest_rip = unsafe { rd_u64(pages.vmcb_pa, SAVE_RIP) };
+    let guest_cr2 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR2) };
+    let guest_cr3 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR3) };
+    let guest_cr4 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR4) };
     let mut shared_px = [0u8; 4];
     unsafe {
         core::ptr::copy_nonoverlapping((gbase + SHARED_FB_GPA) as *const u8, shared_px.as_mut_ptr(), 4);
@@ -624,14 +818,171 @@ pub fn run_guest_64(
 
     Ok(GuestRunResult {
         exit_code,
+        exit_info1,
+        exit_info2,
         guest_rax,
         guest_rip,
+        guest_cr2,
+        guest_cr3,
+        guest_cr4,
         total_exits,
         io_exits,
+        msr_exits,
+        cpuid_exits,
+        pause_exits,
         serial_out,
         shared_px,
         arena_bytes_during,
     })
+}
+
+/// Direct-boots a 64-bit long-mode guest binary inside a disposable upper-arena RAM slice
+/// with 4-level identity guest paging, 4-level AMD `NPT`, and full `IOPM`/`MSRPM` isolation.
+/// All guest RAM is automatically reclaimed before returning.
+pub fn run_guest_64(
+    mem_mib: usize,
+    load_gpa: u64,
+    entry_gpa: u64,
+    initial_rsi: u64,
+    image: &[u8],
+    max_exits: u32,
+) -> Result<GuestRunResult, String> {
+    unsafe {
+        run_guest_64_ex(mem_mib, load_gpa, entry_gpa, initial_rsi, 0x000F_F000, false, image, max_exits, |_, _| {})
+    }
+}
+
+fn json_escape_bytes(bytes: &[u8], limit: usize) -> String {
+    let mut out = String::new();
+    for &b in bytes.iter().take(limit) {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7E => out.push(b as char),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Direct-boots a Linux x86-64 `bzImage` read-only from ext4 into `startup_64` (`0x0100_0200`)
+/// inside a disposable upper-arena AMD `SVM` micro-VM, captures `COM1` early console output,
+/// and reclaims 100% of guest RAM immediately on return.
+pub fn boot_linux_bzimage_from_ext4(
+    path: &str,
+    mem_mib: usize,
+    max_exits: u32,
+    cmdline: Option<&str>,
+) -> Result<String, String> {
+    let _caps = require_svm_caps()?;
+    let mut bzimage = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let (chunk, total) = crate::ext4::read_file_range(path, offset, 4 * 1024 * 1024)
+            .map_err(|e| format!("ext4 read {path}: {e}"))?;
+        if total as usize > MAX_BZIMAGE_BYTES {
+            return Err(format!("bzImage exceeds {} MiB limit ({total} bytes)", MAX_BZIMAGE_BYTES >> 20));
+        }
+        if bzimage.is_empty() {
+            bzimage.reserve(total as usize);
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        offset += chunk.len() as u64;
+        bzimage.extend_from_slice(&chunk);
+        if offset >= total {
+            break;
+        }
+    }
+    if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
+        return Err(String::from("invalid Linux bzImage (missing HdrS signature at 0x202)"));
+    }
+    let setup_sects = if bzimage[0x1F1] == 0 { 4 } else { bzimage[0x1F1] as usize };
+    let boot_proto = u16::from_le_bytes([bzimage[0x206], bzimage[0x207]]);
+    let payload_off = (setup_sects + 1) * 512;
+    if payload_off + 0x200 >= bzimage.len() {
+        return Err(String::from("truncated Linux bzImage protected-mode payload"));
+    }
+    let payload = &bzimage[payload_off..];
+    let mem_mib = mem_mib.clamp(128, 2048);
+    let max_exits = max_exits.clamp(64, 500_000);
+    let cmd = cmdline.unwrap_or(DEFAULT_LINUX_CMDLINE).as_bytes();
+    const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
+    const CMDLINE_GPA: u64 = 0x0002_0000;
+    const LOAD_GPA: u64 = 0x0100_0000;
+
+    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
+    let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
+    let res = unsafe {
+        run_guest_64_ex(
+            mem_mib,
+            LOAD_GPA,
+            LOAD_GPA + 0x200,
+            BOOT_PARAMS_GPA,
+            0x0009_0000,
+            true,
+            payload,
+            max_exits,
+            |gbase, ram_bytes| {
+                core::ptr::write_bytes((gbase + BOOT_PARAMS_GPA) as *mut u8, 0, 4096);
+                core::ptr::copy_nonoverlapping(
+                    hdr_slice.as_ptr(),
+                    (gbase + BOOT_PARAMS_GPA + 0x1F1) as *mut u8,
+                    hdr_slice.len(),
+                );
+                wr_u8(gbase + BOOT_PARAMS_GPA, 0x210, 0xFF); // type_of_loader = undefined
+                let lf = core::ptr::read_volatile((gbase + BOOT_PARAMS_GPA + 0x211) as *const u8);
+                wr_u8(gbase + BOOT_PARAMS_GPA, 0x211, lf | 0x80); // CAN_USE_HEAP
+                wr_u16(gbase + BOOT_PARAMS_GPA, 0x224, 0xFE00); // heap_end_ptr
+                wr_u32(gbase + BOOT_PARAMS_GPA, 0x228, CMDLINE_GPA as u32);
+                wr_u8(gbase + BOOT_PARAMS_GPA, 0x1E8, 2); // e820_entries
+                let e820 = (gbase + BOOT_PARAMS_GPA + 0x2D0) as *mut u8;
+                let write_e820 = |idx: usize, addr: u64, size: u64, ty: u32| {
+                    let p = e820.add(idx * 20);
+                    core::ptr::copy_nonoverlapping(addr.to_le_bytes().as_ptr(), p, 8);
+                    core::ptr::copy_nonoverlapping(size.to_le_bytes().as_ptr(), p.add(8), 8);
+                    core::ptr::copy_nonoverlapping(ty.to_le_bytes().as_ptr(), p.add(16), 4);
+                };
+                write_e820(0, 0, 0x0009_FC00, 1);
+                write_e820(1, 0x0010_0000, (ram_bytes as u64).saturating_sub(0x0010_0000), 1);
+                let clen = cmd.len().min(1023);
+                core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
+                wr_u8(gbase + CMDLINE_GPA, clen, 0);
+            },
+        )?
+    };
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+    let preview = json_escape_bytes(&res.serial_out, 2048);
+    let ok = !res.serial_out.is_empty() && arena_bytes_after == 0;
+    Ok(format!(
+        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"serial_len\":{},\"serial\":\"{}\",\"arena_bytes_after\":{}}}\n",
+        ok,
+        json_escape_bytes(path.as_bytes(), 256),
+        bzimage.len(),
+        payload.len(),
+        setup_sects,
+        boot_proto,
+        res.arena_bytes_during >> 20,
+        res.exit_code,
+        res.exit_info1,
+        res.exit_info2,
+        res.guest_rip,
+        res.guest_cr2,
+        res.guest_cr3,
+        res.guest_cr4,
+        res.total_exits,
+        res.io_exits,
+        res.msr_exits,
+        res.cpuid_exits,
+        res.pause_exits,
+        res.serial_out.len(),
+        preview,
+        arena_bytes_after,
+    ))
 }
 
 /// Runs a 64-bit long-mode guest inside a disposable 4 MiB upper-arena slice that writes

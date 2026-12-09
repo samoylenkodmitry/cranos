@@ -891,10 +891,11 @@ pub fn emit_bind_vertex_stream(
     emit_bind_vertex_stream_ex(pb, stream, vb_va, size_bytes, stride_bytes, false);
 }
 
-/// Encodes an inactive `NVC597_SET_VERTEX_ATTRIBUTE_A(i)` slot (`SOURCE_INACTIVE = 1 << 6`).
+/// Encodes an inactive `NVC597_SET_VERTEX_ATTRIBUTE_A(i)` slot matching Mesa NVK
+/// (`SOURCE_INACTIVE | COMPONENT_BIT_WIDTHS_R32_G32_B32_A32 | NUMERICAL_TYPE_NUM_FLOAT`).
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub const fn encode_vertex_attr_inactive() -> u32 {
-    1 << 6
+    (1 << 6) | (0x01 << 21) | (7 << 27)
 }
 
 /// Encodes one active `NVC597_SET_VERTEX_ATTRIBUTE_A(i)` descriptor word.

@@ -569,6 +569,7 @@ impl Uart16550 {
             0x3FD => 0x60, // THRE | TEMT
             0x3FE => 0xB0, // DCD | DSR | CTS
             0x3FF => self.scr as u64,
+            0x060 | 0x064 => 0xFF, // No legacy i8042 PS/2 controller present
             0x061 => {
                 self.port61_toggle ^= 0x10;
                 self.port61_toggle as u64

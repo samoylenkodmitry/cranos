@@ -1986,7 +1986,7 @@ fn depth_format_info(fmt: wgpu::TextureFormat) -> Option<(u32, u32, u8)> {
     match fmt {
         wgpu::TextureFormat::Depth32Float => Some((nvgpu_3d::ZT_FORMAT_ZF32, 4, 0x06)),
         wgpu::TextureFormat::Depth16Unorm => Some((nvgpu_3d::ZT_FORMAT_Z16, 2, 0x01)),
-        wgpu::TextureFormat::Depth24Plus => Some((nvgpu_3d::ZT_FORMAT_X8Z24, 4, 0x05)),
+        wgpu::TextureFormat::Depth24Plus => Some((nvgpu_3d::ZT_FORMAT_X8Z24, 4, 0x03)),
         wgpu::TextureFormat::Depth24PlusStencil8 => Some((nvgpu_3d::ZT_FORMAT_S8Z24, 4, 0x03)),
         wgpu::TextureFormat::Depth32FloatStencil8 => Some((nvgpu_3d::ZT_FORMAT_ZF32_X24S8, 8, 0x04)),
         _ => None,
@@ -2069,87 +2069,54 @@ fn execute_render_pass_0xc597(
 
     const SSBO_SNAP_BYTES: usize = 32 * 16; // groups 0..3 * bindings 0..7
     const MAX_SSBO_SNAPS: usize = 24;
+    let needs_scratch = cmds.iter().any(|c| {
+        matches!(c, PassCmd::SetBindGroup { entries, .. } if entries.iter().any(|e| !matches!(e, BoundResource::Buffer { storage: false, .. })))
+    });
+    let scratch = if needs_scratch { acquire_pass_scratch() } else { None };
     let mut tic_bytes = [0u8; 64 * 32];
     let mut tsc_bytes = [0u8; 64 * 32];
     let mut cur_ssbo = [0u8; SSBO_SNAP_BYTES];
     let mut ssbo_snaps: Vec<[u8; SSBO_SNAP_BYTES]> = Vec::new();
     let mut cmd_ssbo_snap: Vec<Option<usize>> = vec![None; cmds.len()];
-    let mut has_tex = false;
-    let mut has_samp = false;
-    for (ci, cmd) in cmds.iter().enumerate() {
-        if let PassCmd::SetBindGroup { group, entries } = cmd {
-            let mut touched_ssbo = false;
-            for e in entries {
-                match e {
-                    BoundResource::Texture { binding, tex } => {
-                        let slot = (*group as usize) * 16 + (*binding as usize);
-                        if slot < 64 {
-                            let use_bl = tex.active_bl.load(Ordering::Acquire);
-                            let bl_s = if use_bl { tex.bl_vram.lock().ok().and_then(|g| *g) } else { None };
-                            if let Some(tv) = bl_s {
-                                let d = TicDesc::block_linear_2d_rgba8(tv.gpu_va, tex.width, tex.height, 0, tex.bgra);
-                                tic_bytes[slot * 32..slot * 32 + 32].copy_from_slice(&d.to_bytes());
-                                has_tex = true;
-                            } else if let Some(tv) = tex.vram {
-                                let d = if tex.bpp == 1 {
-                                    TicDesc::pitch_2d_r8(tv.gpu_va, tex.width, tex.height, tex.pitch_bytes)
-                                } else {
-                                    TicDesc::pitch_2d_rgba8(tv.gpu_va, tex.width, tex.height, tex.pitch_bytes, tex.bgra)
-                                };
-                                tic_bytes[slot * 32..slot * 32 + 32].copy_from_slice(&d.to_bytes());
-                                has_tex = true;
-                            }
-                        }
-                    }
-                    BoundResource::Sampler { binding, tsc } => {
-                        let slot = (*group as usize) * 16 + (*binding as usize);
-                        if slot < 64 {
-                            tsc_bytes[slot * 32..slot * 32 + 32].copy_from_slice(&tsc.to_bytes());
-                            has_samp = true;
-                        }
-                    }
-                    BoundResource::Buffer { binding, va, size, storage, .. } if *storage => {
-                        let slot = (*group as usize) * 8 + (*binding as usize);
-                        if slot < 32 {
-                            let off = slot * 16;
-                            cur_ssbo[off..off + 8].copy_from_slice(&va.to_le_bytes());
-                            cur_ssbo[off + 8..off + 12].copy_from_slice(&size.to_le_bytes());
-                            cur_ssbo[off + 12..off + 16].fill(0);
-                            touched_ssbo = true;
-                        }
-                    }
-                    BoundResource::Buffer { .. } => {}
-                }
-            }
-            if touched_ssbo && ssbo_snaps.len() < MAX_SSBO_SNAPS {
-                cmd_ssbo_snap[ci] = Some(ssbo_snaps.len());
-                ssbo_snaps.push(cur_ssbo);
-            }
-        }
-    }
-    let scratch = if has_tex || has_samp || !ssbo_snaps.is_empty() {
-        acquire_pass_scratch()
-    } else {
-        None
-    };
 
     if GR_FAULTED.load(Ordering::Acquire) {
         return;
     }
+    let encode_tex_desc = |tex: &TextureInner| -> Option<[u8; 32]> {
+        let use_bl = tex.active_bl.load(Ordering::Acquire);
+        let bl_s = if use_bl { tex.bl_vram.lock().ok().and_then(|g| *g) } else { None };
+        if let Some(tv) = bl_s {
+            Some(TicDesc::block_linear_2d_rgba8(tv.gpu_va, tex.width, tex.height, 0, tex.bgra).to_bytes())
+        } else {
+            tex.vram.map(|tv| {
+                if tex.bpp == 1 {
+                    TicDesc::pitch_2d_r8(tv.gpu_va, tex.width, tex.height, tex.pitch_bytes).to_bytes()
+                } else {
+                    TicDesc::pitch_2d_rgba8(tv.gpu_va, tex.width, tex.height, tex.pitch_bytes, tex.bgra).to_bytes()
+                }
+            })
+        }
+    };
     let res = nvgpu_exec::with_compute(|st| {
         st.ensure_turing_3d()?;
+        let has_depth = depth_target.is_some_and(|dt| dt.vram.is_some() && dt.depth_format.is_some());
+        let bl_target = if has_depth { rt.ensure_bl_vram() } else { None };
+        if bl_target.is_none()
+            && clear_rgba.is_none()
+            && rt.active_bl.load(Ordering::Acquire)
+            && let Some(prev_bl) = rt.bl_vram.lock().ok().and_then(|g| *g)
+        {
+            st.dma_copy_bl_to_pitch_sync(
+                rt_vram.gpu_va,
+                prev_bl.gpu_va,
+                rt.bl_row_stride,
+                rt.pitch_bytes,
+                rt.width * rt.bpp,
+                rt.height,
+            )?;
+        }
         let mut pb = Vec::with_capacity(256);
         nvgpu_3d::emit_init_3d_context(&mut pb);
-        if let Some(pool) = scratch {
-            if has_tex || has_samp {
-                st.upload_bytes_to_vram(pool.gpu_va, &tic_bytes)?;
-                st.upload_bytes_to_vram(pool.gpu_va + 2048, &tsc_bytes)?;
-                nvgpu_3d::emit_bind_tex_pools(&mut pb, pool.gpu_va, 63, pool.gpu_va + 2048, 63);
-            }
-            for (si, snap) in ssbo_snaps.iter().enumerate() {
-                st.upload_bytes_to_vram(pool.gpu_va + 4096 + (si * SSBO_SNAP_BYTES) as u64, snap)?;
-            }
-        }
         GraphicsPipelineState {
             width: rt.width,
             height: rt.height,
@@ -2159,8 +2126,7 @@ fn execute_render_pass_0xc597(
             msaa_mode: 0,
         }
         .emit_pushbuffer(&mut pb);
-        let has_depth = depth_target.is_some_and(|dt| dt.vram.is_some() && dt.depth_format.is_some());
-        if has_depth && let Some(bl) = rt.ensure_bl_vram() {
+        if let Some(bl) = bl_target {
             rt.active_bl.store(true, Ordering::Release);
             nvgpu_3d::emit_bind_color_target_block_linear(&mut pb, bl.gpu_va, rt.width, rt.height, rt.bgra);
         } else {
@@ -2185,106 +2151,219 @@ fn execute_render_pass_0xc597(
         let mut streams: Vec<(u32, bool)> = Vec::new();
         let mut topology = BEGIN_OP_TRIANGLES;
         let mut pipeline_ready = false;
-        let mut pending_vbs: Vec<(u32, u64, u32)> = Vec::new();
-        for (ci, cmd) in cmds.iter().enumerate() {
-            match cmd {
-                PassCmd::SetPipeline(p) => {
-                    pipeline_ready = p.vs.is_some() && p.fs.is_some();
-                    topology = p.topology;
-                    streams = p.vertex_streams.clone();
-                    GraphicsPipelineState {
-                        width: rt.width,
-                        height: rt.height,
-                        alpha_blend: false,
-                        depth_test: p.depth_test,
-                        depth_write: p.depth_write,
-                        msaa_mode: 0,
-                    }
-                    .emit_pushbuffer(&mut pb);
-                    nvgpu_3d::emit_blend_state(&mut pb, p.blend);
-                    nvgpu_3d::emit_depth_func(&mut pb, p.depth_func);
-                    let mut active_mask = 0u32;
-                    for &(loc, enc) in &p.vertex_attrs {
-                        if loc < 32 {
-                            active_mask |= 1u32 << loc;
-                        }
-                        nvgpu_3d::emit_vertex_attr(&mut pb, loc, enc);
-                    }
-                    for loc in 0..16u32 {
-                        if (active_mask & (1u32 << loc)) == 0 {
-                            nvgpu_3d::emit_vertex_attr(&mut pb, loc, nvgpu_3d::encode_vertex_attr_inactive());
-                        }
-                    }
-                    if let Some(vs) = p.vs {
-                        if vs.const_size > 0 {
-                            nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, vs.const_va, vs.const_size);
-                        }
-                        nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_VERTEX, BIND_GROUP_VERTEX, vs.hdr_va, vs.num_gprs);
-                    }
-                    if let Some(fs) = p.fs {
-                        if fs.const_size > 0 {
-                            nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, fs.const_va, fs.const_size);
-                        }
-                        nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_PIXEL, BIND_GROUP_PIXEL, fs.hdr_va, fs.num_gprs);
-                    }
-                    for (slot, va, size) in pending_vbs.drain(..) {
-                        let (stride, per_inst) = streams.get(slot as usize).copied().unwrap_or((0, false));
-                        nvgpu_3d::emit_bind_vertex_stream_ex(&mut pb, slot, va, size, stride, per_inst);
-                    }
-                }
-                PassCmd::SetBindGroup { group, entries } => {
+        let mut bound_vbs: [Option<(u64, u32)>; 16] = [None; 16];
+        let mut cur_viewport: Option<(f32, f32, f32, f32, f32, f32)> = None;
+        let mut cur_scissor: Option<(u32, u32, u32, u32)> = None;
+        let mut start = 0usize;
+        let mut total_words = 0usize;
+        loop {
+            ssbo_snaps.clear();
+            let mut tic_occ = 0u64;
+            let mut tsc_occ = 0u64;
+            let mut tex_dirty = false;
+            let mut end = start;
+            while end < cmds.len() {
+                if let PassCmd::SetBindGroup { group, entries } = &cmds[end] {
+                    let mut conflict = false;
+                    let mut needs_ssbo = false;
                     for e in entries {
-                        if let BoundResource::Buffer { binding, va, size, uniform: true, .. } = e {
-                            let cbuf_slot = (2 + group * 3 + binding) % 14;
-                            nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, cbuf_slot, *va, *size);
-                            nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, cbuf_slot, *va, *size);
+                        match e {
+                            BoundResource::Texture { binding, tex } => {
+                                let slot = (*group as usize) * 16 + (*binding as usize);
+                                if slot < 64
+                                    && let Some(desc) = encode_tex_desc(tex)
+                                    && (tic_occ & (1u64 << slot)) != 0
+                                    && tic_bytes[slot * 32..slot * 32 + 32] != desc
+                                {
+                                    conflict = true;
+                                }
+                            }
+                            BoundResource::Sampler { binding, tsc } => {
+                                let slot = (*group as usize) * 16 + (*binding as usize);
+                                if slot < 64
+                                    && (tsc_occ & (1u64 << slot)) != 0
+                                    && tsc_bytes[slot * 32..slot * 32 + 32] != tsc.to_bytes()
+                                {
+                                    conflict = true;
+                                }
+                            }
+                            BoundResource::Buffer { storage: true, .. } => needs_ssbo = true,
+                            BoundResource::Buffer { .. } => {}
                         }
                     }
-                    if let (Some(pool), Some(si)) = (scratch, cmd_ssbo_snap[ci]) {
-                        let table_va = pool.gpu_va + 4096 + (si * SSBO_SNAP_BYTES) as u64;
-                        nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 15, table_va, SSBO_SNAP_BYTES as u32);
-                        nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 15, table_va, SSBO_SNAP_BYTES as u32);
+                    if end > start && (conflict || (needs_ssbo && ssbo_snaps.len() >= MAX_SSBO_SNAPS)) {
+                        break;
                     }
-                }
-                PassCmd::SetVertexBuffer { slot, va, size } => {
-                    if let Some(&(stride, per_inst)) = streams.get(*slot as usize) {
-                        nvgpu_3d::emit_bind_vertex_stream_ex(&mut pb, *slot, *va, *size, stride, per_inst);
+                    let mut touched_ssbo = false;
+                    for e in entries {
+                        match e {
+                            BoundResource::Texture { binding, tex } => {
+                                let slot = (*group as usize) * 16 + (*binding as usize);
+                                if slot < 64 && let Some(desc) = encode_tex_desc(tex) {
+                                    tic_bytes[slot * 32..slot * 32 + 32].copy_from_slice(&desc);
+                                    tic_occ |= 1u64 << slot;
+                                    tex_dirty = true;
+                                }
+                            }
+                            BoundResource::Sampler { binding, tsc } => {
+                                let slot = (*group as usize) * 16 + (*binding as usize);
+                                if slot < 64 {
+                                    tsc_bytes[slot * 32..slot * 32 + 32].copy_from_slice(&tsc.to_bytes());
+                                    tsc_occ |= 1u64 << slot;
+                                    tex_dirty = true;
+                                }
+                            }
+                            BoundResource::Buffer { binding, va, size, storage: true, .. } => {
+                                let slot = (*group as usize) * 8 + (*binding as usize);
+                                if slot < 32 {
+                                    let off = slot * 16;
+                                    cur_ssbo[off..off + 8].copy_from_slice(&va.to_le_bytes());
+                                    cur_ssbo[off + 8..off + 12].copy_from_slice(&size.to_le_bytes());
+                                    cur_ssbo[off + 12..off + 16].fill(0);
+                                    touched_ssbo = true;
+                                }
+                            }
+                            BoundResource::Buffer { .. } => {}
+                        }
+                    }
+                    cmd_ssbo_snap[end] = if touched_ssbo && ssbo_snaps.len() < MAX_SSBO_SNAPS {
+                        let idx = ssbo_snaps.len();
+                        ssbo_snaps.push(cur_ssbo);
+                        Some(idx)
                     } else {
-                        pending_vbs.push((*slot, *va, *size));
+                        None
+                    };
+                }
+                end += 1;
+            }
+            if let Some(pool) = scratch {
+                if tex_dirty {
+                    st.upload_bytes_to_vram(pool.gpu_va, &tic_bytes)?;
+                    st.upload_bytes_to_vram(pool.gpu_va + 2048, &tsc_bytes)?;
+                    nvgpu_3d::emit_bind_tex_pools(&mut pb, pool.gpu_va, 63, pool.gpu_va + 2048, 63);
+                }
+                for (si, snap) in ssbo_snaps.iter().enumerate() {
+                    st.upload_bytes_to_vram(pool.gpu_va + 4096 + (si * SSBO_SNAP_BYTES) as u64, snap)?;
+                }
+            }
+            for (ci, cmd) in cmds.iter().enumerate().take(end).skip(start) {
+                match cmd {
+                    PassCmd::SetPipeline(p) => {
+                        pipeline_ready = p.vs.is_some() && p.fs.is_some();
+                        topology = p.topology;
+                        streams = p.vertex_streams.clone();
+                        GraphicsPipelineState {
+                            width: rt.width,
+                            height: rt.height,
+                            alpha_blend: false,
+                            depth_test: p.depth_test,
+                            depth_write: p.depth_write,
+                            msaa_mode: 0,
+                        }
+                        .emit_pushbuffer(&mut pb);
+                        if let Some((x, y, w, h, min_d, max_d)) = cur_viewport {
+                            nvgpu_3d::emit_viewport(&mut pb, x, y, w, h, min_d, max_d);
+                        }
+                        if let Some((x, y, w, h)) = cur_scissor {
+                            nvgpu_3d::emit_scissor(&mut pb, x, y, w, h);
+                        }
+                        nvgpu_3d::emit_blend_state(&mut pb, p.blend);
+                        nvgpu_3d::emit_depth_func(&mut pb, p.depth_func);
+                        let mut active_mask = 0u32;
+                        for &(loc, enc) in &p.vertex_attrs {
+                            if loc < 32 {
+                                active_mask |= 1u32 << loc;
+                            }
+                            nvgpu_3d::emit_vertex_attr(&mut pb, loc, enc);
+                        }
+                        for loc in 0..16u32 {
+                            if (active_mask & (1u32 << loc)) == 0 {
+                                nvgpu_3d::emit_vertex_attr(&mut pb, loc, nvgpu_3d::encode_vertex_attr_inactive());
+                            }
+                        }
+                        if let Some(vs) = p.vs {
+                            if vs.const_size > 0 {
+                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, vs.const_va, vs.const_size);
+                            }
+                            nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_VERTEX, BIND_GROUP_VERTEX, vs.hdr_va, vs.num_gprs);
+                        }
+                        if let Some(fs) = p.fs {
+                            if fs.const_size > 0 {
+                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, fs.const_va, fs.const_size);
+                            }
+                            nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_PIXEL, BIND_GROUP_PIXEL, fs.hdr_va, fs.num_gprs);
+                        }
+                        for (slot, &(stride, per_inst)) in streams.iter().enumerate() {
+                            if slot < bound_vbs.len()
+                                && let Some((va, size)) = bound_vbs[slot]
+                            {
+                                nvgpu_3d::emit_bind_vertex_stream_ex(&mut pb, slot as u32, va, size, stride, per_inst);
+                            }
+                        }
                     }
-                }
-                PassCmd::SetIndexBuffer { va, size, is_u32 } => {
-                    nvgpu_3d::emit_bind_index_buffer(&mut pb, *va, *size, *is_u32);
-                }
-                PassCmd::SetScissor { x, y, w, h } => {
-                    nvgpu_3d::emit_scissor(&mut pb, *x, *y, *w, *h);
-                }
-                PassCmd::SetViewport { x, y, w, h, min_d, max_d } => {
-                    nvgpu_3d::emit_viewport(&mut pb, *x, *y, *w, *h, *min_d, *max_d);
-                }
-                PassCmd::Draw { first, count, first_inst, inst_count } => {
-                    if pipeline_ready {
-                        nvgpu_3d::emit_draw_arrays_instanced(&mut pb, topology, *first, *count, *first_inst, *inst_count);
+                    PassCmd::SetBindGroup { group, entries } => {
+                        for e in entries {
+                            if let BoundResource::Buffer { binding, va, size, uniform: true, .. } = e {
+                                let cbuf_slot = (2 + group * 3 + binding) % 14;
+                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, cbuf_slot, *va, *size);
+                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, cbuf_slot, *va, *size);
+                            }
+                        }
+                        if let (Some(pool), Some(si)) = (scratch, cmd_ssbo_snap[ci]) {
+                            let table_va = pool.gpu_va + 4096 + (si * SSBO_SNAP_BYTES) as u64;
+                            nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 15, table_va, SSBO_SNAP_BYTES as u32);
+                            nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 15, table_va, SSBO_SNAP_BYTES as u32);
+                        }
                     }
-                }
-                PassCmd::DrawIndexed { first, count, base_vertex, first_inst, inst_count } => {
-                    if pipeline_ready {
-                        nvgpu_3d::emit_draw_indexed_instanced(&mut pb, topology, *first, *count, *base_vertex, *first_inst, *inst_count);
+                    PassCmd::SetVertexBuffer { slot, va, size } => {
+                        if (*slot as usize) < bound_vbs.len() {
+                            bound_vbs[*slot as usize] = Some((*va, *size));
+                        }
+                        if let Some(&(stride, per_inst)) = streams.get(*slot as usize) {
+                            nvgpu_3d::emit_bind_vertex_stream_ex(&mut pb, *slot, *va, *size, stride, per_inst);
+                        }
+                    }
+                    PassCmd::SetIndexBuffer { va, size, is_u32 } => {
+                        nvgpu_3d::emit_bind_index_buffer(&mut pb, *va, *size, *is_u32);
+                    }
+                    PassCmd::SetScissor { x, y, w, h } => {
+                        cur_scissor = Some((*x, *y, *w, *h));
+                        nvgpu_3d::emit_scissor(&mut pb, *x, *y, *w, *h);
+                    }
+                    PassCmd::SetViewport { x, y, w, h, min_d, max_d } => {
+                        cur_viewport = Some((*x, *y, *w, *h, *min_d, *max_d));
+                        nvgpu_3d::emit_viewport(&mut pb, *x, *y, *w, *h, *min_d, *max_d);
+                    }
+                    PassCmd::Draw { first, count, first_inst, inst_count } => {
+                        if pipeline_ready {
+                            nvgpu_3d::emit_draw_arrays_instanced(&mut pb, topology, *first, *count, *first_inst, *inst_count);
+                        }
+                    }
+                    PassCmd::DrawIndexed { first, count, base_vertex, first_inst, inst_count } => {
+                        if pipeline_ready {
+                            nvgpu_3d::emit_draw_indexed_instanced(&mut pb, topology, *first, *count, *base_vertex, *first_inst, *inst_count);
+                        }
                     }
                 }
             }
+            nvgpu_3d::emit_flush_wfi(&mut pb);
+            total_words += pb.len();
+            st.submit_gr_sync(&pb, 500, "wgpu_render_pass_0xc597")
+                .map(|_| ())
+                .map_err(|e| {
+                    let dfmt = depth_target.and_then(|d| d.depth_format).unwrap_or(0);
+                    format!(
+                        "{e} [rt={}x{}/bgra={}/bl={} depth={:#x} cmds={start}..{end}/{} pb={total_words}]",
+                        rt.width, rt.height, rt.bgra, bl_target.is_some(), dfmt, cmds.len()
+                    )
+                })?;
+            pb.clear();
+            if end >= cmds.len() {
+                break;
+            }
+            start = end;
         }
-        nvgpu_3d::emit_flush_wfi(&mut pb);
-        let pb_words = pb.len();
-        st.submit_gr_sync(&pb, 500, "wgpu_render_pass_0xc597")
-            .map(|_| ())
-            .map_err(|e| {
-                let dfmt = depth_target.and_then(|d| d.depth_format).unwrap_or(0);
-                format!(
-                    "{e} [rt={}x{}/bgra={}/bl={} depth={:#x} cmds={} pb={}]",
-                    rt.width, rt.height, rt.bgra, has_depth, dfmt, cmds.len(), pb_words
-                )
-            })
+        Ok(())
     });
     if let Err(err) = res {
         GR_FAULTED.store(true, Ordering::Release);

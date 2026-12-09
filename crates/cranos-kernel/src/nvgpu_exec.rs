@@ -1944,18 +1944,11 @@ impl ComputeState {
     }
 
     /// Submits raw pushbuffer words on the GR channel followed by a 64-bit WFI semaphore release.
-    pub fn submit_gr_sync(
-        &mut self,
-        methods: &[u32],
-        timeout_ms: u64,
-        label: &str,
-    ) -> Result<u32, String> {
+    fn release_gr_sem(&mut self) -> u32 {
         self.compute_ch.sem_seq = self.compute_ch.sem_seq.wrapping_add(1);
         let seq = self.compute_ch.sem_seq;
         let c_sem = self.compute_ch.sem_va;
-        let mut pb = Vec::with_capacity(methods.len() + 8);
-        pb.extend_from_slice(methods);
-        pb.extend_from_slice(&[
+        let tail = [
             nvm_hdr(0, NVC46F_SEM_ADDR_LO, 5),
             c_sem as u32,
             (c_sem >> 32) as u32,
@@ -1964,8 +1957,49 @@ impl ComputeState {
             0x0110_0001, // RELEASE | WFI_EN | 64BIT
             nvm_hdr(0, NVC46F_NON_STALL_INTERRUPT, 1),
             0,
-        ]);
-        self.compute_ch.submit(self.bar0, &pb);
+        ];
+        self.compute_ch.submit(self.bar0, &tail);
+        seq
+    }
+
+    pub fn submit_gr_sync(
+        &mut self,
+        methods: &[u32],
+        timeout_ms: u64,
+        label: &str,
+    ) -> Result<u32, String> {
+        let mut off = 0usize;
+        let mut submitted_slots = 0usize;
+        while off < methods.len() {
+            let mut end = off;
+            while end < methods.len() {
+                let hdr = methods[end];
+                let step = if (hdr >> 29) == 4 {
+                    1usize
+                } else {
+                    1usize + (((hdr >> 16) & 0x1FFF) as usize)
+                };
+                let next = (end + step).min(methods.len());
+                if next - off > PUSHBUF_DWORDS {
+                    if end == off {
+                        return Err(format!(
+                            "{label}: single NVM packet ({step} dwords) exceeds {PUSHBUF_DWORDS}"
+                        ));
+                    }
+                    break;
+                }
+                end = next;
+            }
+            self.compute_ch.submit(self.bar0, &methods[off..end]);
+            off = end;
+            submitted_slots += 1;
+            if submitted_slots >= (PUSHBUF_SLOTS / 2) && off < methods.len() {
+                let mid = self.release_gr_sem();
+                self.compute_ch.wait_sem(self.bar0, mid, timeout_ms, label)?;
+                submitted_slots = 0;
+            }
+        }
+        let seq = self.release_gr_sem();
         self.compute_ch.wait_sem(self.bar0, seq, timeout_ms, label)?;
         Ok(seq)
     }

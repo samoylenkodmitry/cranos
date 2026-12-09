@@ -5,6 +5,7 @@ extern crate alloc;
 mod acpi;
 mod ahci;
 mod block;
+mod boot_slots;
 mod cpu;
 mod cranscript;
 #[cfg(feature = "desktop-demo")]
@@ -29,6 +30,7 @@ mod net;
 mod ntfs;
 mod nvgpu;
 mod nvgpu_3d;
+mod nvgpu_3d_shaders;
 mod nvgpu_dflash2;
 mod nvgpu_exec;
 mod nvgpu_kernels;
@@ -46,6 +48,7 @@ mod persist;
 mod power;
 mod ps2;
 mod ring0;
+mod svm;
 mod sandbox;
 mod search_index;
 mod serial;
@@ -480,6 +483,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         }
     }
 
+    boot_slots::init(boot_info.active_slot, boot_info.watchdog_secs);
+    kprintln!(
+        "[boot] Active slot={} watchdog={}s",
+        boot_slots::active_slot_label(),
+        boot_info.watchdog_secs
+    );
     fb::register_diag_fb(&boot_info.fb);
     fb::diag_strip(1, 0x0038_BDF8, 6);
 

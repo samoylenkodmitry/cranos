@@ -708,9 +708,15 @@ impl GpChannel {
                 let ccsr1 = rd32_pub(bar0, NV_PCCSR_CHANNEL_INST_BASE + self.chid * 8 + 4);
                 let pfifo_intr = rd32_pub(bar0, 0x002100);
                 let pbdma0_intr = rd32_pub(bar0, 0x040100);
+                let pgr_intr = rd32_pub(bar0, 0x400100);
+                let pgr_exc = rd32_pub(bar0, 0x400108);
+                let pgr_clserr = rd32_pub(bar0, 0x400110);
+                let pgr_stat = rd32_pub(bar0, 0x400700);
+                let pgr_taddr = rd32_pub(bar0, 0x400704);
+                let pgr_tdata = rd32_pub(bar0, 0x400708);
                 let errs = nvgpu::drain_gsp_events();
                 return Err(format!(
-                    "{} timeout: sem={} want={} GPGet={} GPPut={} chid={} tok={:#x} ccsr=({:#x},{:#x}) r_userd={:#x}(want={:#x}) r_gp={:#x} r_gpos={:#x} r_cid={} intr=({:#x},{:#x}) errs={:?}",
+                    "{} timeout: sem={} want={} GPGet={} GPPut={} chid={} tok={:#x} ccsr=({:#x},{:#x}) r_userd={:#x}(want={:#x}) r_gp={:#x} r_gpos={:#x} r_cid={} intr=({:#x},{:#x}) pgr=(intr={:#x},exc={:#x},cls={:#x},st={:#x},mthd={:#x},ta={:#x},td={:#x}) errs={:?}",
                     label,
                     cur,
                     target,
@@ -727,6 +733,13 @@ impl GpChannel {
                     u32::from_le_bytes(r_chid),
                     pfifo_intr,
                     pbdma0_intr,
+                    pgr_intr,
+                    pgr_exc,
+                    pgr_clserr,
+                    pgr_stat,
+                    pgr_taddr & 0x3FFC,
+                    pgr_taddr,
+                    pgr_tdata,
                     errs
                 ));
             }

@@ -19,6 +19,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::nvgpu_3d_shaders;
 use crate::nvgpu_exec::{self, ComputeState, nvm_hdr};
 use crate::nvgpu_ui;
 use crate::vram_arbiter;
@@ -27,6 +28,12 @@ const SUBC_3D: u32 = 0;
 
 // Official `clc597.h` method offsets (Turing `0xC597`).
 const NVC597_WAIT_FOR_IDLE: u32 = 0x0110;
+const NVC597_SET_API_MANDATED_EARLY_Z: u32 = 0x0210;
+const NVC597_SET_INSTANCE_COUNT: u32 = 0x0220;
+const NVC597_SET_RENDER_ENABLE_CONTROL: u32 = 0x030C;
+const NVC597_SET_SUBTILING_PERF_KNOB_A: u32 = 0x0360;
+const NVC597_SET_RASTER_ENABLE: u32 = 0x037C;
+const NVC597_SET_VERTEX_STREAM_SIZE_A_0: u32 = 0x0600;
 const NVC597_SET_COLOR_TARGET_A_0: u32 = 0x0800;
 const NVC597_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8: u32 = 0x0000_00D5;
 #[allow(dead_code)]
@@ -35,22 +42,70 @@ const NVC597_SET_COLOR_TARGET_MEMORY_LAYOUT_PITCH: u32 = 1 << 12;
 const NVC597_SET_VIEWPORT_SCALE_X_0: u32 = 0x0A00;
 const NVC597_SET_VIEWPORT_OFFSET_X_0: u32 = 0x0A0C;
 const NVC597_SET_VIEWPORT_CLIP_HORIZONTAL_0: u32 = 0x0C00;
+const NVC597_SET_VERTEX_ARRAY_START: u32 = 0x0D74;
+const NVC597_SET_VIEWPORT_Z_CLIP: u32 = 0x0D7C;
 const NVC597_SET_COLOR_CLEAR_VALUE_0: u32 = 0x0D80;
+const NVC597_INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x0DA4;
+const NVC597_SET_FRONT_POLYGON_MODE: u32 = 0x0DAC;
+const NVC597_SET_WINDOW_OFFSET_X: u32 = 0x0DF8;
 const NVC597_SET_SCISSOR_ENABLE_0: u32 = 0x0E00;
+const NVC597_SET_POST_Z_PS_IMASK: u32 = 0x0F1C;
+const NVC597_SET_SINGLE_CT_WRITE_CONTROL: u32 = 0x0F90;
+const NVC597_SET_SAMPLE_MASK_X0_Y0: u32 = 0x0FBC;
 const NVC597_SET_SURFACE_CLIP_HORIZONTAL: u32 = 0x0FF4;
 const NVC597_SET_CLEAR_SURFACE_CONTROL: u32 = 0x10F8;
 const NVC597_FLUSH_PENDING_WRITES: u32 = 0x1144;
+const NVC597_SET_VERTEX_ATTRIBUTE_A_0: u32 = 0x1160;
 const NVC597_SET_CT_SELECT: u32 = 0x121C;
 const NVC597_SET_DEPTH_TEST: u32 = 0x12CC;
 const NVC597_SET_DEPTH_WRITE: u32 = 0x12E8;
+const NVC597_SET_ALPHA_TEST: u32 = 0x12EC;
 const NVC597_SET_BLEND_COLOR_SOURCE_COEFF: u32 = 0x1344;
 const NVC597_SET_BLEND_0: u32 = 0x1360;
+const NVC597_SET_STENCIL_TEST: u32 = 0x1380;
+const NVC597_SET_WINDOW_ORIGIN: u32 = 0x13AC;
 const NVC597_INVALIDATE_SAMPLER_CACHE_NO_WFI: u32 = 0x1424;
 const NVC597_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI: u32 = 0x1428;
+const NVC597_SET_ANTI_ALIAS_ENABLE: u32 = 0x1534;
+const NVC597_SET_ZT_SELECT: u32 = 0x1538;
+const NVC597_SET_RENDER_ENABLE_C: u32 = 0x1558;
 const NVC597_SET_TEX_SAMPLER_POOL_A: u32 = 0x155C;
 const NVC597_SET_TEX_HEADER_POOL_A: u32 = 0x1574;
+const NVC597_SET_RT_LAYER: u32 = 0x15CC;
 const NVC597_SET_ANTI_ALIAS: u32 = 0x15D0;
+const NVC597_SET_EDGE_FLAG: u32 = 0x15E4;
+const NVC597_END: u32 = 0x1614;
+const NVC597_BEGIN: u32 = 0x1618;
+const NVC597_SET_DA_OUTPUT: u32 = 0x164C;
+const NVC597_SET_POINT_CENTER_MODE: u32 = 0x165C;
+const NVC597_SET_VERTEX_STREAM_INSTANCE_A_0: u32 = 0x1880;
+const NVC597_OGL_SET_CULL: u32 = 0x1918;
+const NVC597_SET_VIEWPORT_SCALE_OFFSET: u32 = 0x192C;
+const NVC597_SET_VIEWPORT_CLIP_CONTROL: u32 = 0x193C;
+const NVC597_SET_ZCULL_BOUNDS: u32 = 0x196C;
+const NVC597_SET_DEPTH_BOUNDS_TEST: u32 = 0x19BC;
+const NVC597_SET_LOGIC_OP: u32 = 0x19C4;
+const NVC597_SET_Z_COMPRESSION: u32 = 0x19CC;
 const NVC597_CLEAR_SURFACE: u32 = 0x19D0;
+const NVC597_SET_COLOR_COMPRESSION_0: u32 = 0x19E0;
+const NVC597_SET_CT_WRITE_0: u32 = 0x1A00;
+const NVC597_SET_VERTEX_STREAM_A_FORMAT_0: u32 = 0x1C00;
+const NVC597_SET_PIPELINE_SHADER_0: u32 = 0x2000;
+const NVC597_SET_PIPELINE_REGISTER_COUNT_0: u32 = 0x200C;
+const NVC597_SET_PIPELINE_PROGRAM_ADDRESS_A_0: u32 = 0x2014;
+const NVC597_SET_CONSTANT_BUFFER_SELECTOR_A: u32 = 0x2380;
+const NVC597_BIND_GROUP_CONSTANT_BUFFER_0: u32 = 0x2410;
+
+const SHADER_TYPE_VERTEX: u32 = 1;
+const SHADER_TYPE_PIXEL: u32 = 5;
+const BIND_GROUP_VERTEX: u32 = 0;
+const BIND_GROUP_PIXEL: u32 = 4;
+const BEGIN_OP_TRIANGLES: u32 = 4;
+const POLYGON_MODE_FILL: u32 = 0x1B02;
+const ATTR_FMT_R32_G32_B32_A32: u32 = 0x01;
+const ATTR_FMT_R32_G32: u32 = 0x04;
+const ATTR_NUM_FLOAT: u32 = 0x07;
+const INV_SHADER_ALL: u32 = (1 << 0) | (1 << 4) | (1 << 12);
 
 // Official `clc597.h` OGL blend coefficients.
 const OGL_SRC_ALPHA: u32 = 0x4302;
@@ -278,21 +333,14 @@ pub fn emit_bind_tex_pools(
     ]);
 }
 
-/// Issues a hardware `TURING_A` (`0xC597`) `CLEAR_SURFACE` on a pitch-linear `RGBA8` VRAM surface.
-pub fn clear_color_target_pitch(
-    st: &mut ComputeState,
+/// Emits `NVC597` pushbuffer methods binding a pitch-linear `RGBA8` color target 0.
+pub fn emit_bind_color_target_pitch(
+    pb: &mut Vec<u32>,
     dst_va: u64,
     width: u32,
     height: u32,
     pitch_bytes: u32,
-    rgba: [f32; 4],
-    extra_setup: Option<&[u32]>,
-) -> Result<u32, String> {
-    st.ensure_turing_3d()?;
-    let mut pb = Vec::with_capacity(64);
-    if let Some(setup) = extra_setup {
-        pb.extend_from_slice(setup);
-    }
+) {
     pb.extend_from_slice(&[
         nvm_hdr(SUBC_3D, NVC597_SET_SURFACE_CLIP_HORIZONTAL, 2),
         (width & 0xFFFF) << 16,
@@ -309,6 +357,201 @@ pub fn clear_color_target_pitch(
         0, // layer
         nvm_hdr(SUBC_3D, NVC597_SET_CT_SELECT, 1),
         1, // TARGET_COUNT=1, TARGET0=0
+    ]);
+}
+
+/// Emits baseline Turing `0xC597` rasterizer, window, and ROP state matching Mesa NVK defaults.
+pub fn emit_init_3d_context(pb: &mut Vec<u32>) {
+    // Emit only verified Mesa NVK `TURING_A` (`0xC597`) baseline methods; keep golden LMEM intact.
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_RENDER_ENABLE_CONTROL, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_RENDER_ENABLE_C, 1),
+        1,
+        nvm_hdr(SUBC_3D, NVC597_SET_RASTER_ENABLE, 1),
+        1,
+        nvm_hdr(SUBC_3D, NVC597_SET_SINGLE_CT_WRITE_CONTROL, 1),
+        1,
+        nvm_hdr(SUBC_3D, NVC597_SET_CT_WRITE_0, 1),
+        0x1111, // R|G|B|A write enable on target 0
+        nvm_hdr(SUBC_3D, NVC597_SET_Z_COMPRESSION, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_COLOR_COMPRESSION_0, 1),
+        0, // Pitch-linear target has no framebuffer compression
+        nvm_hdr(SUBC_3D, NVC597_SET_ZT_SELECT, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_ALPHA_TEST, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_STENCIL_TEST, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_DEPTH_BOUNDS_TEST, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_LOGIC_OP, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_WINDOW_ORIGIN, 1),
+        0, // MODE_UPPER_LEFT | FLIP_Y_FALSE
+        nvm_hdr(SUBC_3D, NVC597_SET_WINDOW_OFFSET_X, 2),
+        0,
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_SCALE_OFFSET, 1),
+        1,
+        nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_Z_CLIP, 1),
+        1, // ZERO_TO_POSITIVE_W
+        nvm_hdr(SUBC_3D, NVC597_SET_VIEWPORT_CLIP_CONTROL, 1),
+        (1 << 3) | (1 << 4) | (2 << 16), // PIXEL_MIN/MAX_Z_CLAMP | Z_CLIP_RANGE_ZERO_ONE
+        nvm_hdr(SUBC_3D, NVC597_SET_DA_OUTPUT, 1),
+        1 << 12, // VERTEX_ID_USES_ARRAY_START_TRUE
+        nvm_hdr(SUBC_3D, NVC597_SET_FRONT_POLYGON_MODE, 2),
+        POLYGON_MODE_FILL,
+        POLYGON_MODE_FILL,
+        nvm_hdr(SUBC_3D, NVC597_OGL_SET_CULL, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_RT_LAYER, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_EDGE_FLAG, 1),
+        1,
+        nvm_hdr(SUBC_3D, NVC597_SET_POINT_CENTER_MODE, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_ANTI_ALIAS_ENABLE, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_SAMPLE_MASK_X0_Y0, 4),
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        nvm_hdr(SUBC_3D, NVC597_SET_SUBTILING_PERF_KNOB_A, 2),
+        0x2016_4010,
+        0x20,
+        nvm_hdr(SUBC_3D, NVC597_SET_API_MANDATED_EARLY_Z, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_POST_Z_PS_IMASK, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_ZCULL_BOUNDS, 1),
+        0,
+    ]);
+    // Disable unused TCS/TES/GS pipeline stages (idx == hardware stage type).
+    for stage in [2u32, 3, 4] {
+        pb.extend_from_slice(&[
+            nvm_hdr(SUBC_3D, NVC597_SET_PIPELINE_SHADER_0 + stage * 64, 1),
+            stage << 4,
+        ]);
+    }
+}
+
+/// Uploads a 128-byte Turing `0xC597` SPH header followed immediately by `sm_75` SASS bytes.
+/// `dst_va` must be 128-byte aligned so both header and first SASS instruction meet hardware alignment.
+pub fn upload_shader_stage(
+    st: &mut ComputeState,
+    dst_va: u64,
+    hdr: &[u32; 32],
+    code: &[u8],
+) -> Result<(), String> {
+    let padded_code = (code.len() + 127) & !127;
+    let mut blob = Vec::with_capacity(128 + padded_code);
+    for w in hdr {
+        blob.extend_from_slice(&w.to_le_bytes());
+    }
+    blob.extend_from_slice(code);
+    blob.resize(128 + padded_code, 0);
+    st.upload_bytes_to_vram(dst_va, &blob)
+}
+
+/// Emits `0xC597` methods enabling one graphics shader stage (`SHADER_TYPE_VERTEX` or `SHADER_TYPE_PIXEL`).
+pub fn emit_bind_shader_stage(
+    pb: &mut Vec<u32>,
+    stage_type: u32,
+    bind_group: u32,
+    hdr_va: u64,
+    num_gprs: u32,
+) {
+    let stride = stage_type * 64;
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_PIPELINE_SHADER_0 + stride, 1),
+        1 | (stage_type << 4),
+        nvm_hdr(SUBC_3D, NVC597_SET_PIPELINE_REGISTER_COUNT_0 + stride, 2),
+        num_gprs,
+        bind_group & 0x7,
+        nvm_hdr(SUBC_3D, NVC597_SET_PIPELINE_PROGRAM_ADDRESS_A_0 + stride, 2),
+        (hdr_va >> 32) as u32,
+        hdr_va as u32,
+    ]);
+}
+
+/// Emits `0xC597` methods binding a 256-byte-aligned constant buffer to `(group, slot)`.
+pub fn emit_bind_cbuf(pb: &mut Vec<u32>, group: u32, slot: u32, cbuf_va: u64, size_bytes: u32) {
+    let aligned_sz = (size_bytes + 255) & !255;
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_CONSTANT_BUFFER_SELECTOR_A, 3),
+        aligned_sz & 0x1_FFFF,
+        (cbuf_va >> 32) as u32,
+        cbuf_va as u32,
+        nvm_hdr(SUBC_3D, NVC597_BIND_GROUP_CONSTANT_BUFFER_0 + group * 32, 1),
+        1 | ((slot & 0x1F) << 4),
+    ]);
+}
+
+/// Emits `0xC597` Turing vertex stream binding using `SET_VERTEX_STREAM_SIZE_A/B`.
+pub fn emit_bind_vertex_stream(
+    pb: &mut Vec<u32>,
+    stream: u32,
+    vb_va: u64,
+    size_bytes: u32,
+    stride_bytes: u32,
+) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_A_FORMAT_0 + stream * 16, 4),
+        (stride_bytes & 0xFFF) | (1 << 12),
+        (vb_va >> 32) as u32,
+        vb_va as u32,
+        0, // per-vertex frequency
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_SIZE_A_0 + stream * 8, 2),
+        0,
+        size_bytes,
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_INSTANCE_A_0 + stream * 4, 1),
+        0,
+    ]);
+}
+
+/// Encodes one active `NVC597_SET_VERTEX_ATTRIBUTE_A(i)` descriptor word.
+pub const fn encode_vertex_attr(stream: u32, offset: u32, bit_widths: u32, num_type: u32) -> u32 {
+    (stream & 0x1F)
+        | ((offset & 0x3FFF) << 7)
+        | ((bit_widths & 0x3F) << 21)
+        | ((num_type & 0x7) << 27)
+}
+
+/// Emits a non-indexed `0xC597` single-instance `BEGIN` / `DRAW_VERTEX_ARRAY` / `END` sequence.
+pub fn emit_draw_arrays(pb: &mut Vec<u32>, topology: u32, first_vertex: u32, vertex_count: u32) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_INSTANCE_COUNT, 1),
+        1,
+        nvm_hdr(SUBC_3D, NVC597_BEGIN, 1),
+        (topology & 0xF) | (1 << 31), // INSTANCE_ITERATE_ENABLE_TRUE (per Mesa NVK)
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_ARRAY_START, 2),
+        first_vertex,
+        vertex_count,
+        nvm_hdr(SUBC_3D, NVC597_END, 1),
+        0,
+    ]);
+}
+
+/// Issues a hardware `TURING_A` (`0xC597`) `CLEAR_SURFACE` on a pitch-linear `RGBA8` VRAM surface.
+pub fn clear_color_target_pitch(
+    st: &mut ComputeState,
+    dst_va: u64,
+    width: u32,
+    height: u32,
+    pitch_bytes: u32,
+    rgba: [f32; 4],
+    extra_setup: Option<&[u32]>,
+) -> Result<u32, String> {
+    st.ensure_turing_3d()?;
+    let mut pb = Vec::with_capacity(64);
+    if let Some(setup) = extra_setup {
+        pb.extend_from_slice(setup);
+    }
+    emit_bind_color_target_pitch(&mut pb, dst_va, width, height, pitch_bytes);
+    pb.extend_from_slice(&[
         nvm_hdr(SUBC_3D, NVC597_SET_CLEAR_SURFACE_CONTROL, 1),
         0,
         nvm_hdr(SUBC_3D, NVC597_SET_COLOR_CLEAR_VALUE_0, 4),
@@ -409,5 +652,227 @@ pub fn run_clear_and_tex_probe() -> Result<String, String> {
     Ok(format!(
         "{{\"ok\":{},\"class\":\"0xC597\",\"size\":\"{}x{}\",\"tic_entries\":2,\"tsc_entries\":2,\"sem\":{},\"first_rgba\":[{},{},{},{}],\"want_rgba\":[{},{},{},{}],\"mismatches\":{},\"llm_vram_mib\":0}}\n",
         exact, W, H, sem, first[0], first[1], first[2], first[3], want[0], want[1], want[2], want[3], mismatches
+    ))
+}
+
+fn px_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    let off = ((y * w + x) * 4) as usize;
+    [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+}
+
+/// End-to-end hardware-shaded `TURING_A` (`0xC597`) triangle probe inside `GOP_VRAM_RESERVE`
+/// (`0 MiB` LLM cost). Compiles and verifies both:
+/// 1. `TRI_VS` (`gl_VertexIndex` branched RGB triangle) + `TRI_FS` (perspective `ipa.pass`).
+/// 2. `VB_UBO_VS` (hardware vertex stream + `cbuf[2]` uniform scale/offset) + `TRI_FS`.
+pub fn run_triangle_probe() -> Result<String, String> {
+    if !vram_arbiter::can_submit_ui_gpu() {
+        return Err(String::from("GPU busy with LLM decode batch or not initialized"));
+    }
+    let (scratch_va, scratch_bytes) = nvgpu_ui::gop_scratch_region()
+        .ok_or_else(|| String::from("GOP reserve scratch region unavailable"))?;
+    const W: u32 = 64;
+    const H: u32 = 64;
+    const PITCH: u32 = W * 4;
+    const RT_BYTES: usize = (PITCH * H) as usize; // 16 KiB
+    const TOTAL_NEED: u64 = 0xC000; // 48 KiB at tail of GOP scratch
+    if scratch_bytes < TOTAL_NEED + 0x1000 {
+        return Err(String::from("GOP reserve scratch too small for 3D triangle probe"));
+    }
+
+    let base_va = (scratch_va + scratch_bytes - TOTAL_NEED) & !0xFFF;
+    let vs_tri_va = base_va; // 128-byte aligned
+    let vs_vb_va = base_va + 0x0800;
+    let fs_tri_va = base_va + 0x1000;
+    let vb_va = base_va + 0x2000;
+    let ubo_va = base_va + 0x2400; // 256-byte aligned
+    let rt1_va = base_va + 0x4000; // 16 KiB (`TRI_VS`)
+    let rt2_va = base_va + 0x8000; // 16 KiB (`VB_UBO_VS`)
+
+    // Unit triangle scaled by UBO (0.75, 0.75) + (0.0, 0.0) matches `TRI_VS` exactly.
+    let verts: [f32; 18] = [
+        -1.0, -1.0, 1.0, 0.0, 0.0, 1.0, // v0 red
+        1.0, -1.0, 0.0, 1.0, 0.0, 1.0, // v1 green
+        0.0, 1.0, 0.0, 0.0, 1.0, 1.0, // v2 blue
+    ];
+    let mut vb_bytes = [0u8; 72];
+    for (i, f) in verts.iter().enumerate() {
+        vb_bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+    }
+    let mut ubo_bytes = [0u8; 256];
+    let params: [f32; 4] = [0.75, 0.75, 0.0, 0.0];
+    for (i, f) in params.iter().enumerate() {
+        ubo_bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+    }
+
+    let bg_u8: [u8; 4] = [16, 24, 48, 255];
+    let bg_f32: [f32; 4] = [
+        bg_u8[0] as f32 / 255.0,
+        bg_u8[1] as f32 / 255.0,
+        bg_u8[2] as f32 / 255.0,
+        1.0,
+    ];
+    let mut rt1 = vec![0u8; RT_BYTES];
+    let mut rt2 = vec![0u8; RT_BYTES];
+
+    let (sem1, sem2) = nvgpu_exec::with_compute(|st| {
+        st.ensure_turing_3d()?;
+        upload_shader_stage(
+            st,
+            vs_tri_va,
+            &nvgpu_3d_shaders::TRI_VS_HDR,
+            nvgpu_3d_shaders::TRI_VS_CODE,
+        )?;
+        upload_shader_stage(
+            st,
+            vs_vb_va,
+            &nvgpu_3d_shaders::VB_UBO_VS_HDR,
+            nvgpu_3d_shaders::VB_UBO_VS_CODE,
+        )?;
+        upload_shader_stage(
+            st,
+            fs_tri_va,
+            &nvgpu_3d_shaders::TRI_FS_HDR,
+            nvgpu_3d_shaders::TRI_FS_CODE,
+        )?;
+        st.upload_bytes_to_vram(vb_va, &vb_bytes)?;
+        st.upload_bytes_to_vram(ubo_va, &ubo_bytes)?;
+
+        // Pass 1: `TRI_VS` (`gl_VertexIndex`) + `TRI_FS` (staged syncs isolate any fault immediately).
+        let mut pb_ctx = Vec::with_capacity(128);
+        emit_init_3d_context(&mut pb_ctx);
+        GraphicsPipelineState {
+            width: W,
+            height: H,
+            alpha_blend: false,
+            depth_test: false,
+            depth_write: false,
+            msaa_mode: 0,
+        }
+        .emit_pushbuffer(&mut pb_ctx);
+        emit_bind_color_target_pitch(&mut pb_ctx, rt1_va, W, H, PITCH);
+        pb_ctx.extend_from_slice(&[
+            nvm_hdr(SUBC_3D, NVC597_SET_CLEAR_SURFACE_CONTROL, 1),
+            0,
+            nvm_hdr(SUBC_3D, NVC597_SET_COLOR_CLEAR_VALUE_0, 4),
+            bg_f32[0].to_bits(),
+            bg_f32[1].to_bits(),
+            bg_f32[2].to_bits(),
+            bg_f32[3].to_bits(),
+            nvm_hdr(SUBC_3D, NVC597_CLEAR_SURFACE, 1),
+            0x3C,
+        ]);
+        // Submit each context method packet individually in the probe so any illegal method names itself.
+        let mut idx = 0usize;
+        while idx < pb_ctx.len() {
+            let hdr = pb_ctx[idx];
+            let count = ((hdr >> 16) & 0x1FFF) as usize;
+            let mthd = (hdr & 0xFFF) << 2;
+            let end = (idx + 1 + count).min(pb_ctx.len());
+            let tag = format!("tri_ctx_{mthd:#06x}");
+            st.submit_gr_sync(&pb_ctx[idx..end], 500, &tag)?;
+            idx = end;
+        }
+
+        let mut pb_bind = Vec::with_capacity(40);
+        pb_bind.extend_from_slice(&[
+            nvm_hdr(SUBC_3D, NVC597_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
+            INV_SHADER_ALL,
+        ]);
+        emit_bind_shader_stage(
+            &mut pb_bind,
+            SHADER_TYPE_VERTEX,
+            BIND_GROUP_VERTEX,
+            vs_tri_va,
+            nvgpu_3d_shaders::TRI_VS_NUM_GPRS,
+        );
+        emit_bind_shader_stage(
+            &mut pb_bind,
+            SHADER_TYPE_PIXEL,
+            BIND_GROUP_PIXEL,
+            fs_tri_va,
+            nvgpu_3d_shaders::TRI_FS_NUM_GPRS,
+        );
+        st.submit_gr_sync(&pb_bind, 2000, "turing_3d_tri_bind")?;
+
+        let mut pb_draw = Vec::with_capacity(24);
+        emit_draw_arrays(&mut pb_draw, BEGIN_OP_TRIANGLES, 0, 3);
+        pb_draw.extend_from_slice(&[
+            nvm_hdr(SUBC_3D, NVC597_FLUSH_PENDING_WRITES, 1),
+            0,
+            nvm_hdr(SUBC_3D, NVC597_WAIT_FOR_IDLE, 1),
+            0,
+        ]);
+        let s1 = st.submit_gr_sync(&pb_draw, 2000, "turing_3d_tri_vid_draw")?;
+        st.download_bytes_from_vram(rt1_va, &mut rt1)?;
+
+        // Pass 2: `VB_UBO_VS` (vertex stream 0 + `cbuf[2]` UBO) + `TRI_FS`.
+        let mut pb2 = Vec::with_capacity(128);
+        emit_bind_color_target_pitch(&mut pb2, rt2_va, W, H, PITCH);
+        pb2.extend_from_slice(&[
+            nvm_hdr(SUBC_3D, NVC597_CLEAR_SURFACE, 1),
+            0x3C,
+            nvm_hdr(SUBC_3D, NVC597_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
+            INV_SHADER_ALL,
+        ]);
+        emit_bind_vertex_stream(&mut pb2, 0, vb_va, vb_bytes.len() as u32, 24);
+        pb2.extend_from_slice(&[
+            nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_ATTRIBUTE_A_0, 2),
+            encode_vertex_attr(0, 0, ATTR_FMT_R32_G32, ATTR_NUM_FLOAT),
+            encode_vertex_attr(0, 8, ATTR_FMT_R32_G32_B32_A32, ATTR_NUM_FLOAT),
+        ]);
+        emit_bind_cbuf(&mut pb2, BIND_GROUP_VERTEX, 2, ubo_va, 256);
+        emit_bind_shader_stage(
+            &mut pb2,
+            SHADER_TYPE_VERTEX,
+            BIND_GROUP_VERTEX,
+            vs_vb_va,
+            nvgpu_3d_shaders::VB_UBO_VS_NUM_GPRS,
+        );
+        emit_draw_arrays(&mut pb2, BEGIN_OP_TRIANGLES, 0, 3);
+        pb2.extend_from_slice(&[
+            nvm_hdr(SUBC_3D, NVC597_FLUSH_PENDING_WRITES, 1),
+            0,
+            nvm_hdr(SUBC_3D, NVC597_WAIT_FOR_IDLE, 1),
+            0,
+        ]);
+        let s2 = st.submit_gr_sync(&pb2, 2000, "turing_3d_tri_vb_ubo")?;
+        st.download_bytes_from_vram(rt2_va, &mut rt2)?;
+        Ok((s1, s2))
+    })?;
+
+    let corner = px_at(&rt1, W, 0, 0);
+    let center = px_at(&rt1, W, 32, 32);
+    let near_r = px_at(&rt1, W, 12, 54);
+    let near_g = px_at(&rt1, W, 52, 54);
+    let near_b = px_at(&rt1, W, 32, 12);
+    let shaded_px = rt1.chunks_exact(4).filter(|p| *p != bg_u8).count();
+    let vb_diffs = rt1
+        .chunks_exact(4)
+        .zip(rt2.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    let ok = corner == bg_u8
+        && shaded_px > 500
+        && near_r[0] > near_r[1]
+        && near_r[0] > near_r[2]
+        && near_g[1] > near_g[0]
+        && near_g[1] > near_g[2]
+        && near_b[2] > near_b[0]
+        && near_b[2] > near_b[1]
+        && vb_diffs == 0;
+    Ok(format!(
+        "{{\"ok\":{},\"class\":\"0xC597\",\"compiler\":\"mesa-nak-26.0.1\",\"sm\":75,\"size\":\"{}x{}\",\"sem_vid\":{},\"sem_vb_ubo\":{},\"shaded_px\":{},\"vb_ubo_diffs\":{},\"corner\":[{},{},{},{}],\"center\":[{},{},{},{}],\"near_r\":[{},{},{},{}],\"near_g\":[{},{},{},{}],\"near_b\":[{},{},{},{}],\"llm_vram_mib\":0}}\n",
+        ok,
+        W,
+        H,
+        sem1,
+        sem2,
+        shaded_px,
+        vb_diffs,
+        corner[0], corner[1], corner[2], corner[3],
+        center[0], center[1], center[2], center[3],
+        near_r[0], near_r[1], near_r[2], near_r[3],
+        near_g[0], near_g[1], near_g[2], near_g[3],
+        near_b[0], near_b[1], near_b[2], near_b[3],
     ))
 }

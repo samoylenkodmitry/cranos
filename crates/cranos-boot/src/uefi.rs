@@ -24,6 +24,7 @@ pub const EFI_MEMORY_MAPPED_IO: u32 = 11;
 pub const BY_PROTOCOL: u32 = 2;
 
 pub const FILE_MODE_READ: u64 = 1;
+pub const FILE_MODE_WRITE: u64 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -305,7 +306,7 @@ pub struct FileProtocol {
     pub close: extern "efiapi" fn(*mut Self) -> Status,
     pub delete: *const c_void,
     pub read: extern "efiapi" fn(*mut Self, buffer_size: *mut usize, buffer: *mut c_void) -> Status,
-    pub write: *const c_void,
+    pub write: extern "efiapi" fn(*mut Self, buffer_size: *mut usize, buffer: *const c_void) -> Status,
     pub get_position: *const c_void,
     pub set_position: extern "efiapi" fn(*mut Self, position: u64) -> Status,
     pub get_info: extern "efiapi" fn(

@@ -631,7 +631,7 @@ pub fn list_dir(path: &str) -> Result<Vec<(String, bool, u32)>, &'static str> {
 pub fn read_file(path: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
     let (vol, rel) = resolve_esp(path)?;
     let entry = vol.resolve_path(&rel)?.ok_or("cannot read root directory as file")?;
-    vol.read_entry_bytes(&entry, max_bytes.min(4 * 1024 * 1024))
+    vol.read_entry_bytes(&entry, max_bytes.min(64 * 1024 * 1024))
 }
 
 /// Safely writes a rescue config file on the mounted FAT32 EFI System Partition.

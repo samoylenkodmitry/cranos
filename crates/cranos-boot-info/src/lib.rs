@@ -86,7 +86,8 @@ pub struct BootInfo {
     pub has_1gib_pages: u8,
     pub has_static_net: u8,
     pub airgap_mode: u8,
-    pub _pad0: u8,
+    /// Active kernel slot: `0` = immutable embedded Slot A, `1` = ESP Slot B (`CRANOS_B.ELF`).
+    pub active_slot: u8,
     pub boot_current: u16,
     pub _pad1: u16,
     pub watchdog_secs: u32,

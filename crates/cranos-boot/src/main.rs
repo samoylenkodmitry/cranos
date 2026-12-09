@@ -3,6 +3,7 @@
 
 mod elf;
 mod paging;
+mod slot_ab;
 mod uefi;
 
 use core::arch::asm;
@@ -702,7 +703,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     // Keep FAT32 USB `/model.gguf` support for standalone USB boot sticks;
     // NVMe ext4 models are discovered & loaded on demand by cranos-kernel's
     // bare-metal PCIe NVMe driver and Model Chooser UI so boot completes in < 1s!
-    let esp_cfg = load_esp_config(bs, st);
+    let mut esp_cfg = load_esp_config(bs, st);
     let (boot_current, boot_entries_ptr, boot_entries_len) = collect_uefi_boot_entries(bs, st);
 
     let model = try_load_fat_model(bs, st);
@@ -713,17 +714,52 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         );
     }
 
-    let kernel = match elf::load_kernel_elf(bs, KERNEL_ELF) {
-        Ok(k) => k,
-        Err(msg) => {
-            print_ascii(st, "[cranos-boot] FATAL ELF: ");
-            print_ascii(st, msg);
-            print_ascii(st, "\n");
-            loop {
-                unsafe { asm!("hlt") };
+    let slot_b = slot_ab::try_load_slot_b(bs, st);
+    let (kernel, active_slot) = if let Some(ref sb) = slot_b {
+        match elf::load_kernel_elf(bs, sb.as_slice()) {
+            Ok(k) => {
+                if sb.trial_boot && esp_cfg.watchdog_secs == 0 {
+                    esp_cfg.watchdog_secs = 120;
+                    print_ascii(st, "[cranos-boot] Slot B trial safety watchdog armed: 120s\n");
+                }
+                (k, 1u8)
+            }
+            Err(msg) => {
+                print_ascii(st, "[cranos-boot] Slot B ELF failed (");
+                print_ascii(st, msg);
+                print_ascii(st, "); rolling back to Slot A\n");
+                let _ = (bs.free_pages)(sb.phys_addr, sb.pages);
+                match elf::load_kernel_elf(bs, KERNEL_ELF) {
+                    Ok(k) => (k, 0u8),
+                    Err(amsg) => {
+                        print_ascii(st, "[cranos-boot] FATAL ELF: ");
+                        print_ascii(st, amsg);
+                        print_ascii(st, "\n");
+                        loop {
+                            unsafe { asm!("hlt") };
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        match elf::load_kernel_elf(bs, KERNEL_ELF) {
+            Ok(k) => (k, 0u8),
+            Err(msg) => {
+                print_ascii(st, "[cranos-boot] FATAL ELF: ");
+                print_ascii(st, msg);
+                print_ascii(st, "\n");
+                loop {
+                    unsafe { asm!("hlt") };
+                }
             }
         }
     };
+    if let Some(sb) = slot_b
+        && active_slot == 1
+    {
+        let _ = (bs.free_pages)(sb.phys_addr, sb.pages);
+    }
     print_ascii(st, "[cranos-boot] Kernel ELF entry=");
     print_hex(st, kernel.entry_virt);
     print_ascii(st, " phys=");
@@ -896,7 +932,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             has_1gib_pages: u8::from(pt.has_1gib_pages),
             has_static_net: u8::from(esp_cfg.has_static_net),
             airgap_mode: u8::from(esp_cfg.airgap_mode),
-            _pad0: 0,
+            active_slot,
             boot_current,
             _pad1: 0,
             watchdog_secs: esp_cfg.watchdog_secs,

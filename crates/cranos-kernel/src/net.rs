@@ -2152,6 +2152,57 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
                 }
             }
+        } else if method == "POST" && path_base == "/gpu/3d_triangle" {
+            match crate::nvgpu_3d::run_triangle_probe() {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                    self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/boot/slots" {
+            let body = crate::boot_slots::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/boot/arm_b" {
+            let tries = query_param(path, "tries")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
+            match crate::boot_slots::arm_slot_b(tries) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/boot/promote" {
+            match crate::boot_slots::promote_slot_b() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/boot/clear_b" {
+            match crate::boot_slots::clear_slot_b() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                    self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/vm/status" {
+            let body = crate::svm::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/probe" {
+            match crate::svm::run_vmrun_probe() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                    self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/gpu/vram_arbiter" {
             let body = crate::vram_arbiter::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

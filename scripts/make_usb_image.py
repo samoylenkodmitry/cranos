@@ -83,13 +83,16 @@ def build_image(
     token: str | None = None,
     net_cfg: str | None = None,
     watchdog: int | None = None,
+    slot_b: str | None = None,
+    slot_b_meta: str | None = None,
 ) -> None:
     efi_size = os.path.getsize(efi_path)
     model_size = os.path.getsize(model_path) if model_path else 0
+    slot_b_size = os.path.getsize(slot_b) if slot_b else 0
     if model_size >= 0xFFFF_FFFF:
         raise ValueError("FAT32 max single file size is 4 GiB - 1")
 
-    total_payload = efi_size + model_size
+    total_payload = efi_size + model_size + slot_b_size
     # Choose cluster size so total_clusters >= 66000 (strict FAT32 threshold = 65525).
     if total_payload < 1200 * 1024 * 1024:
         spc = 8  # 4 KiB clusters
@@ -135,17 +138,27 @@ def build_image(
         cfg_files.append((b"NET     CFG", (net_cfg.strip() + "\n").encode("utf-8")))
     if watchdog and watchdog > 0:
         cfg_files.append((b"WATCHDOG   ", f"{watchdog}\n".encode("utf-8")))
+    if slot_b_meta:
+        with open(slot_b_meta, "rb") as mf:
+            cfg_files.append((b"SLOTB   MET", mf.read()))
 
     next_cluster = 5
     cranos_dir_cluster = 0
     cfg_allocs: list[tuple[bytes, int, bytes]] = []
-    if cfg_files:
+    if cfg_files or slot_b:
         cranos_dir_cluster = next_cluster
         next_cluster += 1
         for short11, data in cfg_files:
             cl = next_cluster
             next_cluster += 1
             cfg_allocs.append((short11, cl, data))
+
+    slot_b_start = 0
+    slot_b_clusters = 0
+    if slot_b:
+        slot_b_clusters = max(1, (slot_b_size + cluster_bytes - 1) // cluster_bytes)
+        slot_b_start = next_cluster
+        next_cluster += slot_b_clusters
 
     efi_clusters = max(1, (efi_size + cluster_bytes - 1) // cluster_bytes)
     efi_start = next_cluster
@@ -175,6 +188,13 @@ def build_image(
         set_fat(cranos_dir_cluster, 0x0FFF_FFFF)
         for _, cl, _ in cfg_allocs:
             set_fat(cl, 0x0FFF_FFFF)
+
+    if slot_b:
+        for i in range(slot_b_clusters):
+            set_fat(
+                slot_b_start + i,
+                0x0FFF_FFFF if i + 1 == slot_b_clusters else slot_b_start + i + 1,
+            )
 
     for i in range(efi_clusters):
         set_fat(efi_start + i, 0x0FFF_FFFF if i + 1 == efi_clusters else efi_start + i + 1)
@@ -222,6 +242,9 @@ def build_image(
         coff = 64
         for short11, cl, data in cfg_allocs:
             cranos_dir[coff : coff + 32] = make_dir_entry(short11, 0x20, cl, len(data))
+            coff += 32
+        if slot_b:
+            cranos_dir[coff : coff + 32] = make_dir_entry(b"CRANOS_BELF", 0x20, slot_b_start, slot_b_size)
             coff += 32
 
     # Build FAT32 BPB (sector 0 of partition)
@@ -367,6 +390,12 @@ def build_image(
                 f.seek(cluster_off(cl))
                 f.write(data)
 
+        if slot_b:
+            f.seek(cluster_off(slot_b_start))
+            with open(slot_b, "rb") as src:
+                while chunk := src.read(4 * 1024 * 1024):
+                    f.write(chunk)
+
         # Copy BOOTX64.EFI
         f.seek(cluster_off(efi_start))
         with open(efi_path, "rb") as src:
@@ -392,6 +421,8 @@ if __name__ == "__main__":
     p.add_argument("--token", default=None, help="Protect HTTP API/KVM with a Bearer token (/EFI/cranos/token)")
     p.add_argument("--net", default=None, help='Static IPv4 fallback (e.g. "ip=192.168.50.99 mask=255.255.255.0 gw=192.168.50.1 dns=1.1.1.1")')
     p.add_argument("--watchdog", type=int, default=None, help="Optional unattended auto-reboot watchdog in seconds (20..600)")
+    p.add_argument("--slot-b", default=None, help="Optional Slot B kernel ELF to embed as /EFI/cranos/CRANOS_B.ELF")
+    p.add_argument("--slot-b-meta", default=None, help="Optional Slot B metadata file to embed as /EFI/cranos/SLOTB.MET")
     args = p.parse_args()
     build_image(
         args.efi,
@@ -401,4 +432,6 @@ if __name__ == "__main__":
         token=args.token,
         net_cfg=args.net,
         watchdog=args.watchdog,
+        slot_b=args.slot_b,
+        slot_b_meta=args.slot_b_meta,
     )

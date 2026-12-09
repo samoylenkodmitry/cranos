@@ -81,7 +81,9 @@ const NVC597_SET_ZT_SPARSE: u32 = 0x1208;
 const NVC597_SET_CT_SELECT: u32 = 0x121C;
 const NVC597_SET_ZT_SIZE_A: u32 = 0x1228;
 const NVC597_SET_SAMPLER_BINDING: u32 = 0x1234;
-const NVC597_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI: u32 = 0x1288;
+const NVC597_INVALIDATE_SAMPLER_CACHE: u32 = 0x1330;
+const NVC597_INVALIDATE_TEXTURE_HEADER_CACHE: u32 = 0x1334;
+const NVC597_INVALIDATE_TEXTURE_DATA_CACHE: u32 = 0x1338;
 const NVC597_SET_DEPTH_TEST: u32 = 0x12CC;
 const NVC597_SET_DEPTH_WRITE: u32 = 0x12E8;
 const NVC597_SET_ALPHA_TEST: u32 = 0x12EC;
@@ -92,8 +94,6 @@ const NVC597_SET_BLEND_ALPHA_DEST_COEFF: u32 = 0x1358;
 const NVC597_SET_BLEND_0: u32 = 0x1360;
 const NVC597_SET_STENCIL_TEST: u32 = 0x1380;
 const NVC597_SET_WINDOW_ORIGIN: u32 = 0x13AC;
-const NVC597_INVALIDATE_SAMPLER_CACHE_NO_WFI: u32 = 0x1424;
-const NVC597_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI: u32 = 0x1428;
 const NVC597_SET_GLOBAL_BASE_VERTEX_INDEX: u32 = 0x1434;
 const NVC597_SET_PS_WARP_WATERMARKS: u32 = 0x1450;
 const NVC597_SET_ANTI_ALIAS_ENABLE: u32 = 0x1534;
@@ -372,12 +372,15 @@ impl TicDesc {
     fn finalize_2d_header(mut d: Self, width: u32, height: u32, tex_type: u32) -> Self {
         d.set_bits(112, 112, 1); // LOD_ANISO_QUALITY2
         d.set_bits(113, 113, 1); // LOD_ANISO_QUALITY_HIGH
+        d.set_bits(114, 114, 1); // LOD_ISO_QUALITY_HIGH (Mesa nil/descriptor.rs)
         d.set_bits(144, 128, width.saturating_sub(1) & 0x1_FFFF);
         d.set_bits(154, 151, tex_type);
         d.set_bits(156, 155, 1); // SECTOR_PROMOTION = PROMOTE_TO_2_V
         d.set_bits(159, 157, 7); // BORDER_SIZE = BORDER_SAMPLER_COLOR
         d.set_bits(175, 160, height.saturating_sub(1) & 0xFFFF);
         d.set_bits(191, 191, 1); // NORMALIZED_COORDS
+        d.set_bits(216, 215, 2); // ANISO_FINE_SPREAD_FUNC = SPREAD_FUNC_TWO
+        d.set_bits(218, 217, 1); // ANISO_COARSE_SPREAD_FUNC = SPREAD_FUNC_ONE
         d
     }
 
@@ -489,9 +492,10 @@ impl TscDesc {
         let au = addr_u as u32;
         let av = addr_v as u32;
         let ap = SamplerAddress::ClampToEdge as u32;
-        words[0] = au | (av << 3) | (ap << 6);
-        let mip = if mip_linear { 3u32 } else { 1u32 }; // MIP_LINEAR vs MIP_NONE
-        words[1] = (mag as u32) | ((min as u32) << 4) | (mip << 6);
+        // Match Mesa NVK nvk_sampler.c: S_R_G_B_CONVERSION (gated by TIC), FONT_FILTER 2x2, AUTO_SPAN_SEAM.
+        words[0] = au | (av << 3) | (ap << 6) | (1 << 13) | (1 << 14) | (1 << 17);
+        let mip = if mip_linear { 3u32 } else { 2u32 }; // MIP_LINEAR vs MIP_POINT
+        words[1] = (mag as u32) | ((min as u32) << 4) | (mip << 6) | (2 << 8);
         Self { words }
     }
 
@@ -685,22 +689,25 @@ pub fn emit_bind_tex_pools(
     tsc_va: u64,
     tsc_max_index: u32,
 ) {
-    pb.extend_from_slice(&[
-        nvm_hdr(SUBC_3D, NVC597_SET_TEX_HEADER_POOL_A, 3),
-        (tic_va >> 32) as u32,
-        tic_va as u32,
-        tic_max_index & 0x3F_FFFF,
-        nvm_hdr(SUBC_3D, NVC597_SET_TEX_SAMPLER_POOL_A, 3),
-        (tsc_va >> 32) as u32,
-        tsc_va as u32,
-        tsc_max_index & 0xF_FFFF,
-        nvm_hdr(SUBC_3D, NVC597_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_INVALIDATE_SAMPLER_CACHE_NO_WFI, 1),
-        0,
-    ]);
+    // Match Mesa NVK nvk_queue.c: program header/sampler pools on both 0xC5C0 and 0xC597 subchannels.
+    for subc in [SUBC_COMPUTE, SUBC_3D] {
+        pb.extend_from_slice(&[
+            nvm_hdr(subc, NVC597_SET_TEX_HEADER_POOL_A, 3),
+            (tic_va >> 32) as u32,
+            tic_va as u32,
+            tic_max_index & 0x3F_FFFF,
+            nvm_hdr(subc, NVC597_SET_TEX_SAMPLER_POOL_A, 3),
+            (tsc_va >> 32) as u32,
+            tsc_va as u32,
+            tsc_max_index & 0xF_FFFF,
+            nvm_hdr(subc, NVC597_INVALIDATE_TEXTURE_DATA_CACHE, 1),
+            0,
+            nvm_hdr(subc, NVC597_INVALIDATE_TEXTURE_HEADER_CACHE, 1),
+            0,
+            nvm_hdr(subc, NVC597_INVALIDATE_SAMPLER_CACHE, 1),
+            0,
+        ]);
+    }
 }
 
 /// Emits `NVC597` pushbuffer methods binding a pitch-linear `RGBA8` color target 0.
@@ -888,9 +895,15 @@ pub fn emit_init_3d_context(pb: &mut Vec<u32>) {
         nvm_hdr(SUBC_3D, NVC597_SET_ZCULL_BOUNDS, 1),
         0,
     ]);
-    // Disable unused TCS/TES/GS pipeline stages (idx == hardware stage type).
+    // Disable unused TCS/TES/GS pipeline stages and clear stale constant buffer bindings (nvk_cmd_draw.c).
     for stage in [2u32, 3, 4] {
         emit_disable_shader_stage(pb, stage);
+    }
+    for group in 0..5u32 {
+        let mthd = NVC597_BIND_GROUP_CONSTANT_BUFFER_0 + group * 32;
+        for slot in 0..16u32 {
+            pb.extend_from_slice(&[nvm_hdr(SUBC_3D, mthd, 1), slot << 4]);
+        }
     }
 }
 
@@ -1016,6 +1029,11 @@ pub fn emit_vertex_stream_substitute(pb: &mut Vec<u32>, zero_va: u64) {
 pub fn emit_disable_vertex_stream(pb: &mut Vec<u32>, stream: u32) {
     pb.extend_from_slice(&[
         nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_A_FORMAT_0 + stream * 16, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_SIZE_A_0 + stream * 8, 2),
+        0,
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_INSTANCE_A_0 + stream * 4, 1),
         0,
     ]);
 }

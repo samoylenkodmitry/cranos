@@ -169,14 +169,22 @@ fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<Ui
     }
 
     let (gpu_va, _) = nvgpu_exec::with_compute(|st| {
+        let use_dma_zero = zero && st.is_copy_idle();
         let pair = if kind != 0 {
-            st.alloc_vram_kind_mapped(sz, align, kind)?
-        } else if zero {
+            if use_dma_zero {
+                st.alloc_vram_kind_unzeroed_mapped(sz, align, kind)?
+            } else {
+                st.alloc_vram_kind_mapped(sz, align, kind)?
+            }
+        } else if zero && !use_dma_zero {
             st.alloc_vram_zeroed_mapped(sz, align)?
         } else {
             st.alloc_vram_mapped(sz, align)?
         };
         st.flush_tlb();
+        if use_dma_zero {
+            st.zero_vram_range(pair.0, sz as usize)?;
+        }
         Ok(pair)
     })?;
     ARENA_UI_USED_BYTES.fetch_add(sz, Ordering::AcqRel);

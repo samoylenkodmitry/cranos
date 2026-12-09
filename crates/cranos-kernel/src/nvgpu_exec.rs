@@ -191,6 +191,7 @@ impl GpuMmu {
         self.pt_vram_cur = end;
         let zeros = [0u8; 4096];
         pramin_write(self.bar0, pa, &zeros);
+        fb_flush(self.bar0);
         Ok(pa)
     }
 
@@ -501,7 +502,9 @@ impl GpuMmu {
         // Program PDB and invalidate all VA/PDB entries with sysmembar (per tu102_vmm_flush).
         wr32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE_PDB, (self.root.vram_paddr >> 8) as u32);
         wr32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE_PDB_HI, 0);
-        wr32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE, 0x8000_0043);
+        // TRIGGER | ACK_GLOBALLY (1<<7) | SYS_MEMBAR (1<<6) | ALL_PDB | ALL_VA (tu102/dev_vm.h)
+        // so GPC/TPC uTLBs finish invalidating before the next DMA or 3D draw executes.
+        wr32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE, 0x8000_00C3);
         let start = cpu::now_nanos();
         while (rd32_pub(self.bar0, NV_VFN_PRIV_MMU_INVALIDATE) & 0x8000_0000) != 0 {
             if cpu::now_nanos().saturating_sub(start) > 1_000_000_000 {
@@ -793,28 +796,42 @@ impl GpChannel {
 fn dump_mmu_fault_buffers(bar0: u64) -> String {
     let mut out = String::new();
     for i in 0..2u32 {
-        let base = 0x0010_0E24 + i * 20;
+        // NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_BUFFER_LO/HI/GET/PUT/SIZE(i) (tu102/dev_vm.h).
+        let base = 0x00B8_3000 + i * 32;
         let lo = rd32_pub(bar0, base);
         let hi = rd32_pub(bar0, base + 4);
         let get = rd32_pub(bar0, base + 8);
         let put = rd32_pub(bar0, base + 12);
         let sz = rd32_pub(bar0, base + 16);
         let addr = ((hi as u64) << 32) | ((lo as u64) & !0xFFFu64);
+        let aper = (lo >> 1) & 3;
         let entries = sz & 0xF_FFFF;
         let _ = core::fmt::write(
             &mut out,
-            format_args!("fb{i}(lo={lo:#x},a={addr:#x},g={get:#x},p={put:#x},s={sz:#x}"),
+            format_args!("vf{i}(lo={lo:#x},a={addr:#x},g={get:#x},p={put:#x},s={sz:#x}"),
         );
-        if (lo & 1) == 1 && ((lo >> 1) & 3) == 0 && entries > 0 && addr.saturating_add(entries as u64 * 32) <= 0x2_0000_0000 {
-            let p_idx = put & 0xF_FFFF;
-            let idx = (if p_idx > 0 { p_idx - 1 } else { entries - 1 }) as u64;
-            let mut raw = [0u8; 32];
-            pramin_read(bar0, addr + idx * 32, &mut raw);
+        let p_idx = put & 0xF_FFFF;
+        let idx = (if p_idx > 0 { p_idx - 1 } else { entries.saturating_sub(1) }) as u64;
+        let raw = if entries > 0 && addr != 0 && aper == 0 && addr.saturating_add(entries as u64 * 32) <= 0x2_0000_0000 {
+            let mut b = [0u8; 32];
+            pramin_read(bar0, addr + idx * 32, &mut b);
+            Some(b)
+        } else if entries > 0 && addr != 0 && aper >= 2 && addr.saturating_add(entries as u64 * 32) <= 0x10_0000_0000 {
+            let mut b = [0u8; 32];
+            let p = (addr + idx * 32) as *const u8;
+            for (k, dst) in b.iter_mut().enumerate() {
+                *dst = unsafe { read_volatile(p.add(k)) };
+            }
+            Some(b)
+        } else {
+            None
+        };
+        if let Some(raw) = raw {
             let rd = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
             let fva = (rd(8) as u64) | ((rd(12) as u64) << 32);
             let _ = core::fmt::write(
                 &mut out,
-                format_args!(",fva={fva:#x},w6={:#x},w7={:#x}", rd(24), rd(28)),
+                format_args!(",fva={fva:#x},inst={:#x},w4={:#x},w6={:#x},w7={:#x}", (rd(0) as u64) | ((rd(4) as u64) << 32), rd(16), rd(24), rd(28)),
             );
         }
         out.push(')');
@@ -886,6 +903,11 @@ pub fn is_compute_ready() -> bool {
 }
 
 impl ComputeState {
+    #[inline]
+    pub fn bar0(&self) -> u64 {
+        self.bar0
+    }
+
     pub fn alloc_vram_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
         self.mmu.valloc_vram(size, align, false, false)
     }
@@ -894,15 +916,30 @@ impl ComputeState {
         self.mmu.valloc_vram(size, align, true, false)
     }
 
-    /// Allocates zeroed VRAM mapped with an explicit Turing `NV_MMU_VER2_PTE_KIND` (`0x06` for `ZF32`).
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-    pub fn alloc_vram_kind_mapped(&mut self, size: u64, align: u64, kind: u8) -> Result<(u64, u64), String> {
+    fn alloc_vram_kind_inner(&mut self, size: u64, align: u64, kind: u8, zero: bool) -> Result<(u64, u64), String> {
         let a = align.max(0x1000);
         let sz = align_up(size.max(1), 0x1000);
-        let pa = self.mmu.alloc_vram_zeroed(sz, a)?;
+        let pa = if zero {
+            self.mmu.alloc_vram_zeroed(sz, a)?
+        } else {
+            self.mmu.alloc_vram(sz, a)?
+        };
         let va = self.mmu.alloc_va(sz, a);
         self.mmu.map_range_kind(va, pa, sz, false, false, false, false, kind)?;
         Ok((va, pa))
+    }
+
+    /// Allocates zeroed VRAM mapped with an explicit Turing `NV_MMU_VER2_PTE_KIND` (`0x06` for `ZF32`).
+    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+    pub fn alloc_vram_kind_mapped(&mut self, size: u64, align: u64, kind: u8) -> Result<(u64, u64), String> {
+        self.alloc_vram_kind_inner(size, align, kind, true)
+    }
+
+    /// Allocates unzeroed VRAM mapped with an explicit Turing `NV_MMU_VER2_PTE_KIND`.
+    #[allow(dead_code)]
+    pub fn alloc_vram_kind_unzeroed_mapped(&mut self, size: u64, align: u64, kind: u8) -> Result<(u64, u64), String> {
+        self.alloc_vram_kind_inner(size, align, kind, false)
     }
 
     /// Maps an alias of reserved UEFI GOP VRAM using an explicit Turing `NV_MMU_VER2_PTE_KIND`.

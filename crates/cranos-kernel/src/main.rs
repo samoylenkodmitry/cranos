@@ -763,7 +763,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     .expect("create Cranpose Framebuffer");
     ui.set_active(true);
     #[cfg(feature = "desktop-demo")]
-    let mut demo_ui: Option<CranposeFramebuffer> = None;
+    let mut demo_ui: Option<demo_host::DemoSession> = None;
 
     let mut dirty: Vec<PixelRect> = Vec::new();
     let mut rgba_scratch: Vec<u8> = Vec::new();
@@ -1037,28 +1037,33 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     conn_idx,
                     open,
                     tab,
+                    gpu,
                 } => {
                     #[cfg(feature = "desktop-demo")]
                     {
                         if open {
-                            match demo_host::create_demo_framebuffer(
+                            match demo_host::DemoSession::open(
                                 boot_info.fb.width,
                                 boot_info.fb.height,
                                 ui_scale,
                                 tab.as_deref(),
+                                gpu,
                             ) {
-                                Ok(mut fb_demo) => {
-                                    repaint_full_cranpose(
-                                        &mut fb_demo,
-                                        &mut hw_fb,
-                                        &mut rgba_scratch,
-                                        cursor_moved,
-                                    );
-                                    demo_ui = Some(fb_demo);
+                                Ok(mut session) => {
+                                    if let demo_host::DemoSession::Cpu(ref mut fb_demo) = session {
+                                        repaint_full_cranpose(
+                                            fb_demo,
+                                            &mut hw_fb,
+                                            &mut rgba_scratch,
+                                            cursor_moved,
+                                        );
+                                    }
+                                    let is_gpu = session.is_gpu();
+                                    demo_ui = Some(session);
                                     let t_label = tab.as_deref().unwrap_or("default");
                                     let body = format!(
-                                        "{{\"ok\":true,\"active\":true,\"tab\":\"{}\"}}\n",
-                                        t_label
+                                        "{{\"ok\":true,\"active\":true,\"gpu\":{},\"tab\":\"{}\"}}\n",
+                                        is_gpu, t_label
                                     );
                                     net::finish_http_response(
                                         conn_idx,
@@ -1099,7 +1104,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                     #[cfg(not(feature = "desktop-demo"))]
                     {
-                        let _ = (open, tab);
+                        let _ = (open, tab, gpu);
                         net::finish_http_response(
                             conn_idx,
                             "501 Not Implemented",
@@ -1659,11 +1664,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         };
                         cursor_moved = true;
                         d_ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
-                        if pressed {
-                            d_ui.mouse_button_pressed(btn);
-                        } else {
-                            d_ui.mouse_button_released(btn);
-                        }
+                        d_ui.mouse_button(btn, pressed);
                         input_triggered_render = true;
                     }
                     InputEvent::MouseWheel { delta } => {
@@ -1690,7 +1691,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         ctrl,
                         alt,
                     } => {
-                        if demo_host::dispatch_key(d_ui, key, shift, ctrl, alt) {
+                        if d_ui.dispatch_key(key, shift, ctrl, alt) {
                             input_triggered_render = true;
                         }
                     }
@@ -3182,7 +3183,13 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         if active_demo {
             #[cfg(feature = "desktop-demo")]
             if let Some(ref mut d_ui) = demo_ui {
-                render_cranpose_frame(d_ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
+                match d_ui {
+                    demo_host::DemoSession::Cpu(fb_demo) => {
+                        render_cranpose_frame(fb_demo, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
+                    }
+                    #[cfg(feature = "wgpu-custom")]
+                    demo_host::DemoSession::Gpu(gpu_demo) => gpu_demo.tick(),
+                }
             }
         } else if need_full_repaint {
             if hold_static_canvas {

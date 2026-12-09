@@ -45,11 +45,132 @@ struct UiGpuState {
     glass_blur_h_prog: u64,
     glass_blur_v_prog: u64,
     vram_off: u64,
+    active_head: Option<u32>,
 }
 
 static UI_GPU_READY: AtomicBool = AtomicBool::new(false);
 static PRESENT_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_PRESENT_VLINE: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_PRESENT_NS: AtomicU64 = AtomicU64::new(0);
+static VSYNC_DEFERRED_COUNT: AtomicU64 = AtomicU64::new(0);
 static mut UI_GPU: Option<UiGpuState> = None;
+
+/// Non-blocking snapshot of the active Volta/Turing display head scanout raster position
+/// (`nouveau` `gv100_head_rgpos` / `gv100_head_state` BAR0 offsets).
+#[derive(Clone, Copy, Debug)]
+pub struct RasterHeadPos {
+    pub head: u32,
+    pub vline: u16,
+    pub hline: u16,
+    pub vtotal: u16,
+    pub vblanks: u16,
+    pub vblanke: u16,
+    pub pixel_clock_hz: u32,
+    pub in_vblank: bool,
+}
+
+fn read_head_pos(bar0: u64, head: u32) -> Option<RasterHeadPos> {
+    let rg_off = head.checked_mul(0x800)?;
+    let arm_off = 0x8000u32.checked_add(head.checked_mul(0x400)?)?;
+    // Reading vline latches hline atomically on GV100+/TU10x.
+    let vreg = nvgpu::rd32_pub(bar0, 0x0061_6330 + rg_off);
+    let hreg = nvgpu::rd32_pub(bar0, 0x0061_6334 + rg_off);
+    if vreg == u32::MAX {
+        return None;
+    }
+    let total = nvgpu::rd32_pub(bar0, 0x0068_2064 + arm_off);
+    let blanke = nvgpu::rd32_pub(bar0, 0x0068_206C + arm_off);
+    let blanks = nvgpu::rd32_pub(bar0, 0x0068_2070 + arm_off);
+    let pixel_clock_hz = nvgpu::rd32_pub(bar0, 0x0068_200C + arm_off);
+    let vline = (vreg & 0xFFFF) as u16;
+    let hline = (hreg & 0xFFFF) as u16;
+    let vtotal = (total >> 16) as u16;
+    let vblanke = (blanke >> 16) as u16;
+    let vblanks = (blanks >> 16) as u16;
+    let in_vblank = vtotal > 0 && vblanks > vblanke && (vline >= vblanks || vline < vblanke);
+    Some(RasterHeadPos {
+        head,
+        vline,
+        hline,
+        vtotal,
+        vblanks,
+        vblanke,
+        pixel_clock_hz,
+        in_vblank,
+    })
+}
+
+fn probe_active_head(bar0: u64) -> Option<u32> {
+    let mask = nvgpu::rd32_pub(bar0, 0x0061_0060);
+    if mask == u32::MAX {
+        return None;
+    }
+    for head in 0..4u32 {
+        if (mask & (1u32 << head)) == 0 {
+            continue;
+        }
+        if let Some(pos) = read_head_pos(bar0, head)
+            && pos.vtotal > 0
+            && pos.pixel_clock_hz > 0
+        {
+            return Some(head);
+        }
+    }
+    for head in 0..4u32 {
+        if (mask & (1u32 << head)) != 0 && read_head_pos(bar0, head).is_some() {
+            return Some(head);
+        }
+    }
+    None
+}
+
+/// Reads the live Turing display raster position without blocking.
+pub fn raster_head_pos() -> Option<RasterHeadPos> {
+    if !UI_GPU_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let head = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }?.active_head?;
+    nvgpu_exec::with_compute(|st| Ok(read_head_pos(st.bar0(), head)))
+        .ok()
+        .flatten()
+}
+
+/// Returns `true` when UEFI GOP scanout is in vblank, has wrapped to a new frame since the
+/// previous flip, or has no hardware raster head attached (never blocks or sleeps).
+pub fn is_safe_to_flip_now() -> bool {
+    let Some(pos) = raster_head_pos() else {
+        return true;
+    };
+    if pos.vtotal == 0 {
+        return true;
+    }
+    if pos.in_vblank {
+        return true;
+    }
+    let prev_line = LAST_PRESENT_VLINE.load(Ordering::Acquire);
+    let prev_ns = LAST_PRESENT_NS.load(Ordering::Acquire);
+    let now = cpu::now_nanos();
+    prev_line == u64::MAX || (pos.vline as u64) < prev_line || now.saturating_sub(prev_ns) >= 16_666_667
+}
+
+/// Reports active display head raster geometry and a one-shot 2 ms scanline progression check.
+pub fn vsync_status_json() -> String {
+    let presents = PRESENT_COUNT.load(Ordering::Acquire);
+    let deferred = VSYNC_DEFERRED_COUNT.load(Ordering::Acquire);
+    let Some(a) = raster_head_pos() else {
+        return format!(
+            "{{\"ok\":false,\"hw_head\":false,\"presents\":{},\"vsync_deferred\":{}}}\n",
+            presents, deferred
+        );
+    };
+    cpu::busy_wait_us(2000);
+    let b = raster_head_pos().unwrap_or(a);
+    let moving = a.vline != b.vline || a.hline != b.hline;
+    format!(
+        "{{\"ok\":true,\"hw_head\":true,\"head\":{},\"vline_a\":{},\"hline_a\":{},\"vline_b\":{},\"hline_b\":{},\"moving\":{},\"vtotal\":{},\"vblanks\":{},\"vblanke\":{},\"pixel_clock_hz\":{},\"in_vblank\":{},\"presents\":{},\"vsync_deferred\":{}}}\n",
+        a.head, a.vline, a.hline, b.vline, b.hline, moving, a.vtotal, a.vblanks, a.vblanke, a.pixel_clock_hz, b.in_vblank, presents, deferred
+    )
+}
 
 /// Outcome of presenting a completed offscreen VRAM render target to UEFI GOP scanout.
 #[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
@@ -160,6 +281,7 @@ pub fn attach() -> String {
             ));
         }
 
+        let active_head = probe_active_head(st.bar0());
         Ok(UiGpuState {
             gop_va,
             scratch_phys: scr_off,
@@ -174,6 +296,7 @@ pub fn attach() -> String {
             glass_blur_h_prog: st.kernels.ui_glass_blur_h,
             glass_blur_v_prog: st.kernels.ui_glass_blur_v_tint,
             vram_off,
+            active_head,
         })
     });
 
@@ -247,16 +370,28 @@ pub fn try_present_rect(x: u32, y: u32, w: u32, h: u32) -> bool {
 /// Copies a completed offscreen VRAM backbuffer into UEFI GOP scanout via `TURING_DMA_COPY_A`
 /// (`0xC5B5`) without rendering directly into visible VRAM. Yields immediately (`skipped_busy`)
 /// while the copy engine serves LLM DMA instead of blocking the frame loop.
+/// Copies a completed offscreen VRAM backbuffer into UEFI GOP scanout via `TURING_DMA_COPY_A`
+/// (`0xC5B5`). When `pace_vsync` is `true`, skips without blocking while mid-scanout in the same
+/// display refresh frame (`skipped_busy = true`).
 #[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
-pub fn present_vram_to_gop(
+pub fn present_vram_to_gop_paced(
     src_va: u64,
     src_stride_bytes: u32,
     width: u32,
     height: u32,
     block_linear: bool,
+    pace_vsync: bool,
 ) -> Result<PresentStats, String> {
     if !UI_GPU_READY.load(Ordering::Acquire) {
         return Err(String::from("nvgpu_ui not attached"));
+    }
+    if pace_vsync && !is_safe_to_flip_now() {
+        VSYNC_DEFERRED_COUNT.fetch_add(1, Ordering::Relaxed);
+        return Ok(PresentStats {
+            elapsed_us: 0,
+            skipped_busy: true,
+            present_seq: PRESENT_COUNT.load(Ordering::Acquire),
+        });
     }
     let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
         .ok_or_else(|| String::from("nvgpu_ui state missing"))?;
@@ -278,10 +413,16 @@ pub fn present_vram_to_gop(
             st.dma_copy_2d_sync(ui.gop_va, dst_pitch, src_va, src_stride_bytes, line_bytes, ch)?;
         }
         st.fb_flush();
+        if let Some(head) = ui.active_head
+            && let Some(pos) = read_head_pos(st.bar0(), head)
+        {
+            LAST_PRESENT_VLINE.store(pos.vline as u64, Ordering::Release);
+        }
         Ok(true)
     })?;
     let now = cpu::now_nanos();
     let seq = if presented {
+        LAST_PRESENT_NS.store(now, Ordering::Release);
         PRESENT_COUNT.fetch_add(1, Ordering::AcqRel) + 1
     } else {
         PRESENT_COUNT.load(Ordering::Acquire)

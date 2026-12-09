@@ -90,12 +90,19 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Generate a minimal newc initramfs with static ELF64 /init.")
     ap.add_argument("--out", required=True, help="Output cpio archive path")
     ap.add_argument("--message", default="CRANOS_INIT_OK\n", help="Message written to stdout by /init")
+    ap.add_argument("--init-bin", help="Optional prebuilt static ELF64 binary embedded as /init")
     args = ap.parse_args()
-    elf = build_static_init_elf(args.message.encode("utf-8"))
+    if args.init_bin:
+        with open(args.init_bin, "rb") as bf:
+            elf = bf.read()
+    else:
+        elf = build_static_init_elf(args.message.encode("utf-8"))
     archive = (
         cpio_entry(b"dev", b"", 0o040755, 1)
         + cpio_entry(b"dev/console", b"", 0o020600, 2, rdevmajor=5, rdevminor=1)
-        + cpio_entry(b"init", elf, 0o100755, 3)
+        + cpio_entry(b"tmp", b"", 0o041777, 3)
+        + cpio_entry(b"run", b"", 0o040755, 4)
+        + cpio_entry(b"init", elf, 0o100755, 5)
         + cpio_entry(b"TRAILER!!!", b"", 0, 0)
     )
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

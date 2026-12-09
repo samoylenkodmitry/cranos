@@ -147,14 +147,12 @@ pub fn stop_audio() {
     crate::hda::stop();
 }
 
-/// Dispatches a bare-metal PS/2 or USB HID key event into the hosted `desktop-demo` instance.
-pub fn dispatch_key(
-    fb: &mut CranposeFramebuffer,
+fn build_key_event(
     key: crate::input::KeyCode,
     shift: bool,
     ctrl: bool,
     alt: bool,
-) -> bool {
+) -> Option<cranpose::framebuffer::KeyEvent> {
     use crate::input::KeyCode;
     use cranpose::framebuffer::{Key, KeyEvent, KeyEventType, Modifiers};
 
@@ -223,9 +221,153 @@ pub fn dispatch_key(
         KeyCode::End => (Key::MoveEnd, String::new()),
         KeyCode::PageUp => (Key::PageUp, String::new()),
         KeyCode::PageDown => (Key::PageDown, String::new()),
-        _ => return false,
+        _ => return None,
     };
-    fb.key_event(&KeyEvent::new(ckey, text, mods, KeyEventType::KeyDown))
+    Some(KeyEvent::new(ckey, text, mods, KeyEventType::KeyDown))
+}
+
+#[cfg(feature = "wgpu-custom")]
+pub struct GpuDemoSession {
+    view: cranpose::GuestView,
+    target: crate::wgpu_custom::DoubleBufferedTarget,
+    pending_flip: bool,
+}
+
+#[cfg(feature = "wgpu-custom")]
+impl GpuDemoSession {
+    fn open(width: u32, height: u32, scale: f32, tab_slug: Option<&str>) -> Result<Self, String> {
+        if !crate::nvgpu_exec::is_compute_ready() {
+            return Err(String::from("GPU not initialized (POST /gpu/init first)"));
+        }
+        install_platform_backends();
+        let _ = crate::wgpu_custom::load_shader_pack_auto()?;
+        crate::wgpu_custom::clear_last_render_err();
+        let w = width.clamp(64, 1920);
+        let h = height.clamp(64, 1080);
+        let initial_tab = tab_slug.and_then(parse_tab);
+        let (instance, adapter, device, queue) = crate::wgpu_custom::create_gpu_context()?;
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let mut target = crate::wgpu_custom::DoubleBufferedTarget::new(&device, w, h, format);
+        let gpu = cranpose::GpuContext { instance, adapter, device, queue };
+        let mut settings = cranpose::AppSettings::default();
+        settings.fonts = Some(DEMO_FONTS);
+        settings.initial_width = w;
+        settings.initial_height = h;
+        let mut view = cranpose::GuestView::new(
+            &settings,
+            &gpu,
+            format,
+            w,
+            h,
+            scale,
+            move || EmbeddedDemoApp(initial_tab),
+        )
+        .map_err(|e| format!("GuestView::new failed: {e:?}"))?;
+        view.mark_dirty();
+        let (tex, tv) = target.back();
+        let _ = view.draw(tex, tv).map_err(|e| format!("GuestView::draw failed: {e:?}"))?;
+        let _ = target.flip(true)?;
+        Ok(Self { view, target, pending_flip: false })
+    }
+
+    pub fn tick(&mut self) {
+        if self.pending_flip {
+            if let Ok(Some(ps)) = self.target.flip_paced(true, true) {
+                self.pending_flip = ps.skipped_busy;
+            }
+            return;
+        }
+        let (tex, tv) = self.target.back();
+        if let Ok(true) = self.view.draw(tex, tv)
+            && let Ok(Some(ps)) = self.target.flip_paced(true, true)
+        {
+            self.pending_flip = ps.skipped_busy;
+        }
+    }
+}
+
+/// Interactive bare-metal `desktop-demo` host backed by either CPU `PixelsRenderer` or Turing `0xC597`.
+pub enum DemoSession {
+    Cpu(CranposeFramebuffer),
+    #[cfg(feature = "wgpu-custom")]
+    Gpu(GpuDemoSession),
+}
+
+impl DemoSession {
+    pub fn open(width: u32, height: u32, scale: f32, tab_slug: Option<&str>, gpu: bool) -> Result<Self, String> {
+        if gpu {
+            #[cfg(feature = "wgpu-custom")]
+            {
+                return GpuDemoSession::open(width, height, scale, tab_slug).map(Self::Gpu);
+            }
+            #[cfg(not(feature = "wgpu-custom"))]
+            return Err(String::from("built without wgpu-custom feature"));
+        }
+        create_demo_framebuffer(width, height, scale, tab_slug).map(Self::Cpu)
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        match self {
+            Self::Cpu(_) => false,
+            #[cfg(feature = "wgpu-custom")]
+            Self::Gpu(_) => true,
+        }
+    }
+
+    pub fn mouse_move(&mut self, x: f32, y: f32) {
+        match self {
+            Self::Cpu(fb) => {
+                fb.mouse_move(x, y);
+            }
+            #[cfg(feature = "wgpu-custom")]
+            Self::Gpu(g) => {
+                g.view.shell().set_cursor(x, y);
+            }
+        }
+    }
+
+    pub fn mouse_button(&mut self, button: cranpose::framebuffer::PointerButton, pressed: bool) {
+        match self {
+            Self::Cpu(fb) => {
+                if pressed {
+                    fb.mouse_button_pressed(button);
+                } else {
+                    fb.mouse_button_released(button);
+                }
+            }
+            #[cfg(feature = "wgpu-custom")]
+            Self::Gpu(g) => {
+                if pressed {
+                    g.view.shell().primary().mouse_button_pressed(button);
+                } else {
+                    g.view.shell().primary().mouse_button_released(button);
+                }
+            }
+        }
+    }
+
+    pub fn mouse_scroll(&mut self, dx: f32, dy: f32) {
+        match self {
+            Self::Cpu(fb) => {
+                fb.mouse_scroll(dx, dy);
+            }
+            #[cfg(feature = "wgpu-custom")]
+            Self::Gpu(g) => {
+                g.view.shell().pointer_scrolled(dx, dy);
+            }
+        }
+    }
+
+    pub fn dispatch_key(&mut self, key: crate::input::KeyCode, shift: bool, ctrl: bool, alt: bool) -> bool {
+        let Some(ev) = build_key_event(key, shift, ctrl, alt) else {
+            return false;
+        };
+        match self {
+            Self::Cpu(fb) => fb.key_event(&ev),
+            #[cfg(feature = "wgpu-custom")]
+            Self::Gpu(g) => g.view.shell().on_key_event(&ev),
+        }
+    }
 }
 
 /// Parses a tab slug (e.g. `"liquid"`, `"counter"`, `"shaders"`, `"room"`, `"music"`).

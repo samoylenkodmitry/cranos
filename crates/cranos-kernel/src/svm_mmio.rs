@@ -507,7 +507,7 @@ unsafe fn write_guest_u32(gbase: u64, ram_bytes: usize, gpa: u64, val: u32) -> b
     true
 }
 
-unsafe fn translate_gva(gbase: u64, ram_bytes: usize, cr3: u64, gva: u64) -> Option<u64> {
+pub unsafe fn translate_gva(gbase: u64, ram_bytes: usize, cr3: u64, gva: u64) -> Option<u64> {
     const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
     let pml4 = cr3 & ADDR_MASK;
     let e4 = unsafe { read_guest_u64(gbase, ram_bytes, pml4 + ((gva >> 39) & 0x1FF) * 8)? };

@@ -1001,6 +1001,7 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         open: bool,
         tab: Option<String>,
+        gpu: bool,
     },
     RemoteWindow {
         conn_idx: usize,
@@ -2443,17 +2444,23 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/gpu/vsync" {
+            let body = crate::nvgpu_ui::vsync_status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/gpu/vram_arbiter" {
             let body = crate::vram_arbiter::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/demo/open" {
             let tab = query_param(path, "tab")
                 .or_else(|| crate::tools::extract_json_str(body_part.trim(), "tab"));
+            let gpu = query_param(path, "gpu")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::DemoMode {
                 conn_idx,
                 open: true,
                 tab,
+                gpu,
             });
         } else if method == "POST" && path_base == "/demo/close" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
@@ -2461,6 +2468,7 @@ impl NetStack {
                 conn_idx,
                 open: false,
                 tab: None,
+                gpu: false,
             });
         } else if method == "POST" && path_base == "/gpu/vram_arbiter" {
             if let Some(mib) = query_param(path, "ui_pool_mib").and_then(|v| v.parse::<u32>().ok())

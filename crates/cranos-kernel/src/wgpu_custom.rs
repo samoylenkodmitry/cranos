@@ -212,6 +212,9 @@ pub fn create_gpu_context() -> Result<(wgpu::Instance, wgpu::Adapter, Arc<wgpu::
         ..Default::default()
     }))
     .map_err(|e| format!("request_device: {e:?}"))?;
+    if nvgpu_exec::is_compute_ready() {
+        let _ = acquire_pass_scratch();
+    }
     Ok((instance, adapter, Arc::new(device), Arc::new(queue)))
 }
 
@@ -273,7 +276,14 @@ impl DoubleBufferedTarget {
     }
 
     pub fn flip(&mut self, present_gop: bool) -> Result<Option<crate::nvgpu_ui::PresentStats>, String> {
+        self.flip_paced(present_gop, false)
+    }
+
+    pub fn flip_paced(&mut self, present_gop: bool, pace_vsync: bool) -> Result<Option<crate::nvgpu_ui::PresentStats>, String> {
         let completed = self.back_idx;
+        if present_gop && pace_vsync && crate::nvgpu_ui::is_ready() && !crate::nvgpu_ui::is_safe_to_flip_now() {
+            return crate::nvgpu_ui::present_vram_to_gop_paced(0, 0, 0, 0, false, true).map(Some);
+        }
         self.back_idx ^= 1;
         self.flips += 1;
         if !present_gop {
@@ -305,7 +315,7 @@ impl DoubleBufferedTarget {
             };
             (v.gpu_va, ct.inner.pitch_bytes)
         };
-        let stats = crate::nvgpu_ui::present_vram_to_gop(src_va, stride, self.width, self.height, is_bl)?;
+        let stats = crate::nvgpu_ui::present_vram_to_gop_paced(src_va, stride, self.width, self.height, is_bl, pace_vsync)?;
         Ok(Some(stats))
     }
 
@@ -2204,8 +2214,9 @@ fn format_pass_fault(
     depth_target: Option<&TextureInner>,
     meta: (u32, u32, u32, Option<(u64, u64, u32, u64)>, usize, usize, usize),
     cur_pipe: Option<&CranosRenderPipeline>,
-    last_t0: Option<(u64, u64, bool)>,
+    last_t0: Option<(usize, u64, u64, bool)>,
     last_u0: Option<(u64, u32)>,
+    last_vb0: Option<(u64, u32)>,
     pool_va: Option<u64>,
     tic_bytes: &[u8; 64 * 32],
     tsc_bytes: &[u8; 64 * 32],
@@ -2224,8 +2235,9 @@ fn format_pass_fault(
         }
         w
     };
-    let tic0 = rd_words(&tic_bytes[0..32]);
-    let tsc1 = rd_words(&tsc_bytes[32..64]);
+    let tslot = last_t0.map_or(0, |t| t.0).min(62);
+    let tic0 = rd_words(&tic_bytes[tslot * 32..tslot * 32 + 32]);
+    let tsc1 = rd_words(&tsc_bytes[(tslot + 1) * 32..(tslot + 1) * 32 + 32]);
     let pipe_s = match cur_pipe {
         Some(p) => {
             let v = p.vs.map_or((0, 0, 0, 0), |s| (s.hdr_va, s.code_bytes, s.const_va, s.const_size));
@@ -2238,8 +2250,8 @@ fn format_pass_fault(
         None => String::from("none"),
     };
     let mut ptes = Vec::new();
-    if let Some((_, sz, bl)) = last_t0 {
-        ptes.push(format!("t0bl={bl}/sz={sz:#x}"));
+    if let Some((slot, _, sz, bl)) = last_t0 {
+        ptes.push(format!("tslot={slot}/bl={bl}/sz={sz:#x}"));
     }
     let mut add_pte = |tag: &str, va: u64| {
         if va != 0 {
@@ -2248,13 +2260,17 @@ fn format_pass_fault(
     };
     add_pte("rt", rtva);
     add_pte("rtE", rtva.saturating_add(rtsz.saturating_sub(1)));
-    if let Some((va, sz, _)) = last_t0 {
-        add_pte("t0", va);
-        add_pte("t0E", va.saturating_add(sz.saturating_sub(1)));
+    if let Some((_, va, sz, _)) = last_t0 {
+        add_pte("t", va);
+        add_pte("tE", va.saturating_add(sz.saturating_sub(1)));
     }
     if let Some((va, sz)) = last_u0 {
-        add_pte("u0", va);
-        add_pte("u0E", va.saturating_add((sz as u64).saturating_sub(1)));
+        add_pte("u", va);
+        add_pte("uE", va.saturating_add((sz as u64).saturating_sub(1)));
+    }
+    if let Some((va, sz)) = last_vb0 {
+        add_pte("vb0", va);
+        add_pte("vb0E", va.saturating_add((sz as u64).saturating_sub(1)));
     }
     if let Some(p) = cur_pipe {
         if let Some(v) = p.vs {
@@ -2271,7 +2287,7 @@ fn format_pass_fault(
     }
     let trace = describe_pass_cmds(&cmds[0..end]);
     format!(
-        "{err} [rt={pass_w}x{pass_h}/p={rtp}/va={rtva:#x}/bgra={rtbgra}/bl={} depth={dfmt:#x} slm={max_slm}:{slm_binding:#x?} cmds={start}..{end}/{} pb={total_words} pipe=({pipe_s}) tic0={tic0:#x?} tsc1={tsc1:#x?} ptes=({}) trace={trace}]",
+        "{err} [rt={pass_w}x{pass_h}/p={rtp}/va={rtva:#x}/bgra={rtbgra}/bl={} depth={dfmt:#x} slm={max_slm}:{slm_binding:#x?} cmds={start}..{end}/{} pb={total_words} pipe=({pipe_s}) tic0={tic0:x?} tsc1={tsc1:x?} ptes=({}) trace={trace}]",
         bl_target.is_some(),
         cmds.len(),
         ptes.join(" ")
@@ -2281,7 +2297,7 @@ fn format_pass_fault(
 #[cold]
 fn describe_pass_cmds(cmds: &[PassCmd]) -> String {
     let mut out = String::new();
-    for cmd in cmds.iter().take(16) {
+    for cmd in cmds.iter().take(64) {
         if !out.is_empty() {
             out.push(' ');
         }
@@ -2516,8 +2532,9 @@ fn execute_render_pass_0xc597(
         let mut cur_viewport: Option<(f32, f32, f32, f32, f32, f32)> = None;
         let mut cur_scissor: Option<(u32, u32, u32, u32)> = None;
         let mut cur_pipe: Option<&CranosRenderPipeline> = None;
-        let mut last_t0: Option<(u64, u64, bool)> = None;
+        let mut last_t0: Option<(usize, u64, u64, bool)> = None;
         let mut last_u0: Option<(u64, u32)> = None;
+        let mut last_vb0: Option<(u64, u32)> = None;
         let mut start = 0usize;
         let mut total_words = 0usize;
         loop {
@@ -2646,15 +2663,20 @@ fn execute_render_pass_0xc597(
                                 nvgpu_3d::emit_vertex_attr(&mut pb, loc, nvgpu_3d::encode_vertex_attr_inactive());
                             }
                         }
+                        let zero_cb = scratch.map(|s| s.gpu_va + 16 * 1024);
                         if let Some(vs) = p.vs {
                             if vs.const_size > 0 {
                                 nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, vs.const_va, vs.const_size);
+                            } else if let Some(zva) = zero_cb {
+                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, zva, 256);
                             }
                             nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_VERTEX, BIND_GROUP_VERTEX, vs.hdr_va, vs.num_gprs);
                         }
                         if let Some(fs) = p.fs {
                             if fs.const_size > 0 {
                                 nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, fs.const_va, fs.const_size);
+                            } else if let Some(zva) = zero_cb {
+                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, zva, 256);
                             }
                             nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_PIXEL, BIND_GROUP_PIXEL, fs.hdr_va, fs.num_gprs);
                         } else {
@@ -2674,18 +2696,18 @@ fn execute_render_pass_0xc597(
                         for e in entries {
                             match e {
                                 BoundResource::Buffer { binding, va, size, uniform: true, .. } => {
-                                    if *group == 1 && *binding == 0 {
+                                    if *binding == 0 {
                                         last_u0 = Some((*va, *size));
                                     }
                                     let cbuf_slot = (2 + group * 3 + binding) % 14;
                                     nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, cbuf_slot, *va, *size);
                                     nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, cbuf_slot, *va, *size);
                                 }
-                                BoundResource::Texture { binding: 0, tex } if *group == 0 => {
+                                BoundResource::Texture { binding, tex } => {
                                     let bl = tex.active_bl.load(Ordering::Acquire);
                                     let sl = if bl { tex.bl_vram.lock().ok().and_then(|g| *g).or(tex.vram) } else { tex.vram };
                                     if let Some(v) = sl {
-                                        last_t0 = Some((v.gpu_va, v.size, bl));
+                                        last_t0 = Some(((*group as usize) * 16 + (*binding as usize), v.gpu_va, v.size, bl));
                                     }
                                 }
                                 _ => {}
@@ -2698,6 +2720,9 @@ fn execute_render_pass_0xc597(
                         }
                     }
                     PassCmd::SetVertexBuffer { slot, va, size } => {
+                        if *slot == 0 {
+                            last_vb0 = Some((*va, *size));
+                        }
                         if (*slot as usize) < bound_vbs.len() {
                             bound_vbs[*slot as usize] = Some((*va, *size));
                         }
@@ -2742,6 +2767,7 @@ fn execute_render_pass_0xc597(
                     cur_pipe,
                     last_t0,
                     last_u0,
+                    last_vb0,
                     scratch.map(|s| s.gpu_va),
                     &tic_bytes,
                     &tsc_bytes,

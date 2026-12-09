@@ -29,6 +29,7 @@ const MAX_INITRD_BYTES: usize = 64 * 1024 * 1024;
 const HC_WINDOW_PRESENT: u64 = 0xC4A0_0001;
 const HC_WINDOW_POLL_EVENT: u64 = 0xC4A0_0002;
 const HC_SHUTDOWN: u64 = 0xC4A0_0003;
+const HC_WINDOW_PRESENT_GVA: u64 = 0xC4A0_0004;
 const MAX_VM_WINDOW_W: u32 = 1920;
 const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -44,6 +45,8 @@ const VMCB_EXITCODE: usize = 0x070;
 const VMCB_EXITINFO1: usize = 0x078;
 const VMCB_EXITINFO2: usize = 0x080;
 const VMCB_NP_ENABLE: usize = 0x090;
+const VMCB_INT_SHADOW: usize = 0x098;
+const VMCB_EVENTINJ: usize = 0x0A8;
 const VMCB_N_CR3: usize = 0x0B0;
 const VMCB_NEXT_RIP: usize = 0x0C8;
 
@@ -86,7 +89,7 @@ const VMEXIT_MSR: u64 = 0x7C;
 const VMEXIT_VMMCALL: u64 = 0x81;
 const VMEXIT_NPF: u64 = 0x400;
 const SHARED_FB_GPA: u64 = 0x0010_0000;
-const MAX_SERIAL_BYTES: usize = 16 * 1024;
+const MAX_SERIAL_BYTES: usize = 64 * 1024;
 const MAX_NPT_PD_PAGES: usize = 4; // Up to 4 GiB via 2 MiB NPT huge pages
 const MAX_BZIMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GUEST_TSC_CYCLES: u64 = 25_000_000_000;
@@ -571,7 +574,8 @@ impl Uart16550 {
             0x3FF => self.scr as u64,
             0x060 | 0x064 => 0xFF, // No legacy i8042 PS/2 controller present
             0x061 => {
-                self.port61_toggle ^= 0x10;
+                // Toggle both PIT refresh detect (bit 4) and channel 2 output (bit 5) for legacy TSC calibration loops.
+                self.port61_toggle ^= 0x30;
                 self.port61_toggle as u64
             }
             0xCFC..=0xCFF => 0xFFFF_FFFF,
@@ -698,11 +702,12 @@ unsafe fn run_guest_64_ex(
         let v = pages.vmcb_pa;
         // Intercept #DF (vector 8) before any unhandled fault can escalate to physical shutdown.
         wr_u32(v, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8);
-        // INTR (0) | NMI (1) | CPUID (18) | PAUSE (23) | HLT (24) | IOIO (27) | MSR (28) | SHUTDOWN (31).
+        // INTR (0) | NMI (1) | CPUID (18) | HLT (24) | IOIO (27) | MSR (28) | SHUTDOWN (31).
+        // Leave PAUSE (23) unintercepted so Linux delay loops avoid millions of exits; INTR + TSC cap stay active.
         wr_u32(
             v,
             VMCB_INTERCEPT_MISC1,
-            (1 << 0) | (1 << 1) | (1 << 18) | (1 << 23) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31),
+            (1 << 0) | (1 << 1) | (1 << 18) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31),
         );
         wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1)); // VMRUN | VMMCALL
         wr_u64(v, VMCB_IOPM_BASE_PA, pages.iopm_pa);
@@ -734,6 +739,20 @@ unsafe fn run_guest_64_ex(
         let orig_efer = rdmsr(MSR_EFER);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
+        let inject_pic_irq0 = |vmcb: u64, icw_step: u8, vec_base: u8, imr: u8| -> bool {
+            let can_deliver = icw_step == 0
+                && vec_base >= 0x20
+                && (imr & 1) == 0
+                && (rd_u64(vmcb, SAVE_RFLAGS) & (1 << 9)) != 0;
+            if can_deliver && (rd_u64(vmcb, VMCB_EVENTINJ) & (1 << 31)) == 0 {
+                wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | (vec_base as u64));
+            }
+            can_deliver
+        };
+        let mut pic_icw_step = 0u8;
+        let mut pic_has_icw4 = false;
+        let mut pic_vec_base = 0u8;
+        let mut pic_imr = 0xFFu8;
         let start_tsc = core::arch::x86_64::_rdtsc();
 
         while total_exits < max_exits
@@ -756,6 +775,11 @@ unsafe fn run_guest_64_ex(
                         asm!("sti; nop; nop; cli", options(nomem, nostack));
                     } else {
                         asm!("nop; nop", options(nomem, nostack));
+                    }
+                    // Deliver periodic virtual 8259 IRQ 0 ticks once the guest programs ICW2 so
+                    // unmodified Linux kernels advance `jiffies` under `acpi=off noapic nolapic`.
+                    if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
+                        inject_pic_irq0(v, pic_icw_step, pic_vec_base, pic_imr);
                     }
                 }
                 VMEXIT_IOIO => {
@@ -781,7 +805,13 @@ unsafe fn run_guest_64_ex(
                     } else {
                         let rax = rd_u64(v, SAVE_RAX);
                         if is_in {
-                            let val = uart.read_port(port);
+                            let val = if port == 0x21 {
+                                pic_imr as u64
+                            } else if port == 0x20 {
+                                0
+                            } else {
+                                uart.read_port(port)
+                            };
                             let mask = if (exit_info1 & (1 << 6)) != 0 {
                                 0xFFFF_FFFFu64
                             } else if (exit_info1 & (1 << 5)) != 0 {
@@ -796,7 +826,22 @@ unsafe fn run_guest_64_ex(
                                 wr_u64(v, SAVE_RIP, exit_info2);
                                 break;
                             }
-                            uart.write_port(port, byte, &mut serial_out);
+                            if port == 0x20 && (byte & 0x10) != 0 {
+                                pic_icw_step = 1;
+                                pic_has_icw4 = (byte & 1) != 0;
+                            } else if port == 0x21 {
+                                match pic_icw_step {
+                                    1 => {
+                                        pic_vec_base = byte & 0xF8;
+                                        pic_icw_step = 2;
+                                    }
+                                    2 => pic_icw_step = if pic_has_icw4 { 3 } else { 0 },
+                                    3 => pic_icw_step = 0,
+                                    _ => pic_imr = byte,
+                                }
+                            } else {
+                                uart.write_port(port, byte, &mut serial_out);
+                            }
                         }
                     }
                     wr_u64(v, SAVE_RIP, exit_info2);
@@ -919,6 +964,65 @@ unsafe fn run_guest_64_ex(
                             wr_u64(v, SAVE_RAX, ev);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
+                        HC_WINDOW_PRESENT_GVA => {
+                            let base_gva = regs.rbx;
+                            let w = (regs.rcx >> 32) as u32;
+                            let h = regs.rcx as u32;
+                            let stride = regs.rdx as usize;
+                            let row_bytes = (w as usize).saturating_mul(4);
+                            let cr3 = rd_u64(v, SAVE_CR3);
+                            let dims_ok = w >= 1
+                                && w <= MAX_VM_WINDOW_W
+                                && h >= 1
+                                && h <= MAX_VM_WINDOW_H
+                                && stride >= row_bytes
+                                && stride.checked_mul(h as usize).is_some();
+                            let mut copied = false;
+                            if dims_ok {
+                                let mut staging = vec![0u8; row_bytes * h as usize];
+                                let mut ok_rows = true;
+                                'rows: for y in 0..h as usize {
+                                    let Some(row_gva) = base_gva.checked_add((y * stride) as u64) else {
+                                        ok_rows = false;
+                                        break;
+                                    };
+                                    let mut off = 0usize;
+                                    while off < row_bytes {
+                                        let gva = row_gva.wrapping_add(off as u64);
+                                        let page_rem = 0x1000usize - ((gva as usize) & 0xFFF);
+                                        let chunk = (row_bytes - off).min(page_rem);
+                                        let Some(gpa) = crate::svm_mmio::translate_gva(gbase, ram.size_bytes, cr3, gva) else {
+                                            ok_rows = false;
+                                            break 'rows;
+                                        };
+                                        if gpa.checked_add(chunk as u64).is_none_or(|end| end > ram.size_bytes as u64) {
+                                            ok_rows = false;
+                                            break 'rows;
+                                        }
+                                        let src = (gbase + gpa) as *const u8;
+                                        core::ptr::copy_nonoverlapping(src, staging[y * row_bytes + off..].as_mut_ptr(), chunk);
+                                        off += chunk;
+                                    }
+                                }
+                                if ok_rows {
+                                    window_rgba = staging;
+                                    window_w = w;
+                                    window_h = h;
+                                    window_presents += 1;
+                                    LAST_WINDOW_W.store(w as u64, Ordering::Relaxed);
+                                    LAST_WINDOW_H.store(h as u64, Ordering::Relaxed);
+                                    LAST_WINDOW_PRESENTS.fetch_add(1, Ordering::Relaxed);
+                                    copied = true;
+                                }
+                            }
+                            if copied {
+                                wr_u64(v, SAVE_RAX, 0);
+                            } else {
+                                window_rejected += 1;
+                                wr_u64(v, SAVE_RAX, u64::MAX);
+                            }
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
                         HC_SHUTDOWN => {
                             wr_u64(v, SAVE_RIP, next_pc);
                             break;
@@ -947,7 +1051,17 @@ unsafe fn run_guest_64_ex(
                         break;
                     }
                 }
-                VMEXIT_HLT => break,
+                VMEXIT_HLT => {
+                    let nrip = rd_u64(v, VMCB_NEXT_RIP);
+                    let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 1 };
+                    if inject_pic_irq0(v, pic_icw_step, pic_vec_base, pic_imr) {
+                        wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
+                        wr_u64(v, SAVE_RIP, next_pc);
+                        intr_exits += 1;
+                    } else {
+                        break;
+                    }
+                }
                 _ => break,
             }
         }
@@ -1071,13 +1185,20 @@ pub fn boot_linux_bzimage_from_ext4(
 ) -> Result<String, String> {
     const MAX_BLK_BYTES: usize = 64 * 1024 * 1024;
     let _caps = require_svm_caps()?;
-    let bzimage = crate::ext4::read_file_all(path, MAX_BZIMAGE_BYTES)?;
+    let read_vm_file = |p: &str, max: usize| -> Result<Vec<u8>, String> {
+        if p.contains(':') {
+            crate::ext4::read_file_all(p, max)
+        } else {
+            crate::fat32::read_file(p, max).map_err(|e| format!("fat32 read {p}: {e}"))
+        }
+    };
+    let bzimage = read_vm_file(path, MAX_BZIMAGE_BYTES)?;
     let initrd = match initrd_path {
-        Some(p) if !p.is_empty() => crate::ext4::read_file_all(p, MAX_INITRD_BYTES)?,
+        Some(p) if !p.is_empty() => read_vm_file(p, MAX_INITRD_BYTES)?,
         _ => Vec::new(),
     };
     let blk = match blk_path {
-        Some(p) if !p.is_empty() => crate::ext4::read_file_all(p, MAX_BLK_BYTES)?,
+        Some(p) if !p.is_empty() => read_vm_file(p, MAX_BLK_BYTES)?,
         _ => Vec::new(),
     };
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
@@ -1093,7 +1214,7 @@ pub fn boot_linux_bzimage_from_ext4(
     let payload = &bzimage[payload_off..];
     let min_mib = ((0x0400_0000usize + initrd.len()) >> 20).max(128);
     let mem_mib = mem_mib.clamp(min_mib, 2048);
-    let max_exits = max_exits.clamp(64, 500_000);
+    let max_exits = max_exits.clamp(64, 2_000_000);
     let cmd = cmdline.unwrap_or(DEFAULT_LINUX_CMDLINE).as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
@@ -1164,7 +1285,7 @@ pub fn boot_linux_bzimage_from_ext4(
     let tail_preview = json_escape_bytes(&res.serial_out[tail_start..], 2048);
     let ok = !res.serial_out.is_empty() && arena_bytes_after == 0 && (initrd.is_empty() || placed_initrd_gpa != 0);
     Ok(format!(
-        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"serial_len\":{},\"serial\":\"{}\",\"serial_tail\":\"{}\",\"arena_bytes_after\":{}}}\n",
+        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"window_rejected\":{},\"window_size\":\"{}x{}\",\"window_corner\":[{},{},{},{}],\"window_fnv1a64\":\"{:#018x}\",\"serial_len\":{},\"serial\":\"{}\",\"serial_tail\":\"{}\",\"arena_bytes_after\":{}}}\n",
         ok,
         json_escape_bytes(path.as_bytes(), 256),
         bzimage.len(),
@@ -1191,6 +1312,14 @@ pub fn boot_linux_bzimage_from_ext4(
         res.mmio_exits,
         res.virtio_notifies,
         res.window_presents,
+        res.window_rejected,
+        res.window_w,
+        res.window_h,
+        res.window_rgba.first().copied().unwrap_or(0),
+        res.window_rgba.get(1).copied().unwrap_or(0),
+        res.window_rgba.get(2).copied().unwrap_or(0),
+        res.window_rgba.get(3).copied().unwrap_or(0),
+        if res.window_rgba.is_empty() { 0u64 } else { crate::nvgpu_3d::fnv1a64(&res.window_rgba) },
         res.serial_out.len(),
         preview,
         tail_preview,

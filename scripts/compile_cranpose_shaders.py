@@ -4,9 +4,12 @@ NVIDIA CRNV binaries (40-byte header + 128-byte SPH v4 + SASS) via `wgsl2spv`
 (naga 31.0.1) + Mesa NAK, with optional packing into a single CRNP v1 archive."""
 
 import argparse
+import concurrent.futures
 import ctypes
+import itertools
 import json
 import math
+import os
 import pathlib
 import re
 import struct
@@ -222,6 +225,73 @@ def build_swell_wgsl() -> str:
 
 CRNP_MAGIC = 0x504E5243  # "CRNP" LE
 
+# Semantic WGSL pipeline override defaults mirrored verbatim by `wgpu_custom::semantic_entry_key`.
+SEMANTIC_DEFAULTS: dict[str, int] = {
+    "SHAPE_TIER": 0,
+    "SHAPE_TURNS": 0,
+    "SHAPE_ROUNDED_CLIP": 0,
+    "SHAPE_DITHER": 0,
+    "SHAPE_BANDS": 1,
+    "BLUR_BLOCK": 2,
+    "BLUR_TILE_MODE": 0,
+    "BLIT_UNMASKED_NEAREST": 0,
+    "PROJECTIVE_TEXELS": 0,
+    "VIBRANCY_MASK": 0,
+    "CONTROL_FOREGROUND": 0,
+}
+
+
+def entry_override_key(entry: str, overrides: dict[str, int]) -> str:
+    pairs = []
+    dither_on = overrides.get("SHAPE_DITHER", 0) != 0
+    for k, v in sorted(overrides.items()):
+        if k == "SHAPE_SOLID":
+            if dither_on and v != 0:
+                pairs.append(f"{k}={v}")
+            continue
+        default = SEMANTIC_DEFAULTS.get(k)
+        if default is not None and v != default:
+            pairs.append(f"{k}={v}")
+    return entry if not pairs else f"{entry}?{'&'.join(pairs)}"
+
+
+def shape_variants(bands: int) -> list[dict[str, int]]:
+    out = []
+    dither_solid = ((0, 0), (1, 0), (1, 1)) if bands == 1 else ((0, 0),)
+    turns_vals = (0, 1, 2) if bands == 1 else (0, 2)
+    for tier, turns, rounded, (dither, solid) in itertools.product((0, 1, 2), turns_vals, (0, 1), dither_solid):
+        ov = {
+            "SHAPE_TIER": tier,
+            "SHAPE_TURNS": turns,
+            "SHAPE_ROUNDED_CLIP": rounded,
+            "SHAPE_INTERIOR": 0 if rounded else 1,
+            "SHAPE_DITHER": dither,
+            "SHAPE_SOLID": solid,
+            "SHAPE_BANDS": bands,
+        }
+        out.append(ov)
+    return out
+
+
+MODULE_VARIANTS: dict[str, list[dict[str, int]]] = {
+    "SHAPE_STORAGE": shape_variants(1),
+    "SHAPE": [{}] + shape_variants(0),
+    "BLUR": (
+        [{"BLUR_TILE_MODE": m} for m in (0, 1, 2, 3)]
+        + [{"BLUR_BLOCK": b, "BLUR_TILE_MODE": m} for b in (4,) for m in (0, 1, 2, 3)]
+    ),
+    "BLIT": [{}, {"BLIT_UNMASKED_NEAREST": 1}],
+    "PROJECTIVE_BLIT": [{}, {"PROJECTIVE_TEXELS": 1}],
+    "LIQUID_VIBRANCY": [{}, {"VIBRANCY_MASK": 1}],
+    "LIQUID_CONTROL_CONTENT": [{}, {"CONTROL_FOREGROUND": 1}],
+}
+
+
+def filter_entries_for_variant(label: str, ov: dict[str, int]) -> list[str] | None:
+    if label == "BLUR" and entry_override_key("", ov):
+        return ["fullscreen_vs", "blur_downsample_fs"] if ov.get("BLUR_BLOCK", 2) != 2 else ["fullscreen_vs", "blur_fs", "blur_downsample_fs"]
+    return None
+
 
 def fnv1a64(data: bytes) -> int:
     h = 0xCBF29CE484222325
@@ -324,7 +394,9 @@ def main() -> int:
     pack_entries: list[tuple[int, int, bytes]] = []
     with tempfile.TemporaryDirectory(prefix="cranos_pack_src_") as tmp:
         tmp_dir = pathlib.Path(tmp)
-        for label, parts in jobs:
+        tasks: list[tuple[int, str, int, pathlib.Path, int, dict[str, int], pathlib.Path, str | None]] = []
+        seen_mod_keys: set[tuple[str, str]] = set()
+        for mod_idx, (label, parts) in enumerate(jobs):
             exact = assemble_parts(root, parts)
             if exact is None:
                 print(f"  {label:26s} SKIP (missing source part)")
@@ -332,29 +404,67 @@ def main() -> int:
             wgsl_hash = fnv1a64(exact)
             src_file = tmp_dir / f"{label.lower()}.wgsl"
             src_file.write_bytes(exact)
-            cmd = [sys.executable, str(drv), "--sm", str(args.sm), "--out-dir", str(out_dir / label.lower()), str(src_file)]
+            variants = MODULE_VARIANTS.get(label, [{}])
+            for v_idx, ov in enumerate(variants):
+                tag_key = entry_override_key("", ov)
+                if (label, tag_key) in seen_mod_keys:
+                    continue
+                seen_mod_keys.add((label, tag_key))
+                v_dir = out_dir / label.lower() / (f"v{v_idx:02d}" if v_idx > 0 else "base")
+                only = filter_entries_for_variant(label, ov)
+                only_arg = ",".join(only) if only else None
+                tasks.append((mod_idx, label, wgsl_hash, src_file, v_idx, ov, v_dir, only_arg))
+
+        def run_one(t):
+            mod_idx, label, wgsl_hash, src_file, v_idx, ov, v_dir, only_arg = t
+            cmd = [sys.executable, str(drv), "--sm", str(args.sm), "--out-dir", str(v_dir)]
+            for k, v in sorted(ov.items()):
+                cmd += ["--override", f"{k}={v}"]
+            if only_arg:
+                cmd += ["--only-entries", only_arg]
+            cmd.append(str(src_file))
             r = subprocess.run(cmd, capture_output=True, text=True)
+            return t, r
+
+        workers = max(1, min(os.cpu_count() or 4, 16))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            completed = list(pool.map(run_one, tasks))
+
+        mod_summary: dict[str, list[int | list[str]]] = {}
+        seen_pack_keys: set[tuple[int, int]] = set()
+        for (mod_idx, label, wgsl_hash, _src, v_idx, ov, _v_dir, _only), r in completed:
+            acc = mod_summary.setdefault(label, [0, 0, 0, []])
             if r.stdout.strip().startswith("{"):
                 d = json.loads(r.stdout)
                 tot_ok += d["compiled"]
                 tot_fail += d["failed"]
-                mod_bytes = 0
+                acc[0] += d["compiled"]
+                acc[1] += d["failed"]
                 for s in d["shaders"]:
+                    ekey = entry_override_key(s["entry"], ov)
                     s["module"] = label
+                    s["entry_key"] = ekey
                     s["wgsl_fnv1a64"] = f"{wgsl_hash:#018x}"
                     manifest.append(s)
                     if s["ok"]:
                         sz = s["hdr_bytes"] + s["code_bytes"]
                         tot_bytes += sz
-                        mod_bytes += sz
+                        acc[2] += sz
                         tot_spills += s["spills_mem"]
-                        pack_entries.append((wgsl_hash, fnv1a64(s["entry"].encode("utf-8")), pathlib.Path(s["crnv"]).read_bytes()))
-                errs = [f"{s['entry']}:{s['error'][:65]}" for s in d["shaders"] if not s["ok"]]
-                print(f"  {label:26s} ok={d['compiled']:2d} fail={d['failed']:2d} bytes={mod_bytes:6d} {errs[:2]}")
+                        pk = (wgsl_hash, fnv1a64(ekey.encode("utf-8")))
+                        if pk not in seen_pack_keys:
+                            seen_pack_keys.add(pk)
+                            pack_entries.append((pk[0], pk[1], pathlib.Path(s["crnv"]).read_bytes()))
+                acc[3].extend(f"{s['entry']}:{s['error'][:65]}" for s in d["shaders"] if not s["ok"])
             else:
                 tot_fail += 1
+                acc[1] += 1
                 err = " | ".join(r.stderr.strip().splitlines()[-2:])[:120]
-                print(f"  {label:26s} FRONTEND_ERR: {err}")
+                acc[3].append(f"FRONTEND_ERR:{err}")
+        for label, _ in jobs:
+            if label in mod_summary:
+                ok_n, fail_n, mbytes, errs = mod_summary[label]
+                print(f"  {label:26s} ok={ok_n:4d} fail={fail_n:2d} bytes={mbytes:8d} {errs[:2]}")
 
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     pack_msg = ""

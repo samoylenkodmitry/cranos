@@ -2071,6 +2071,13 @@ pub(crate) fn drain_gsp_events() -> Vec<String> {
             if st.last_errors.len() < 16 {
                 st.last_errors.push(s);
             }
+        } else if func == RPC_EV_UCODE_LIBOS_PRINT {
+            let text = core::str::from_utf8(&payload).unwrap_or("<bin>").trim();
+            if !text.is_empty() && st.last_errors.len() < 16 {
+                st.last_errors.push(format!("libos:{text}"));
+            }
+        } else if func != RPC_EV_PERF_BRIDGELESS_INFO_UPDATE && st.last_errors.len() < 16 {
+            st.last_errors.push(format!("ev {:#x} len={}", func, payload.len()));
         }
     }
     st.last_errors.clone()

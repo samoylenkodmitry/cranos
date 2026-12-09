@@ -450,6 +450,7 @@ main(int argc, char **argv)
       NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_opts);
    }
 
+   NIR_PASS(_, nir, nir_opt_large_constants, NULL, 32);
    nak_preprocess_nir(nir, nak);
 
    if (stage == MESA_SHADER_COMPUTE) {
@@ -465,7 +466,6 @@ main(int argc, char **argv)
             nir_address_format_32bit_index_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
-   NIR_PASS(_, nir, nir_opt_large_constants, NULL, 32);
    NIR_PASS(_, nir, nir_shader_tex_pass,
             lower_cranos_tex, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass,

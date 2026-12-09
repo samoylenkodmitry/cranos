@@ -737,8 +737,13 @@ impl GpChannel {
                 let pgr_taddr = rd32_pub(bar0, 0x400704);
                 let pgr_tdata = rd32_pub(bar0, 0x400708);
                 let errs = nvgpu::drain_gsp_events();
+                let fb_dump = dump_mmu_fault_buffers(bar0);
+                let sm_gesr = rd32_pub(bar0, 0x419E44);
+                let sm_wesr = rd32_pub(bar0, 0x419E48);
+                let sm_wpc = rd32_pub(bar0, 0x419E50);
+                let tex_esr = rd32_pub(bar0, 0x419A04);
                 return Err(format!(
-                    "{} timeout: sem={} want={} GPGet={} GPPut={} chid={} tok={:#x} ccsr=({:#x},{:#x}) r_userd={:#x}(want={:#x}) r_gp={:#x} r_gpos={:#x} r_cid={} intr=({:#x},{:#x}) pgr=(intr={:#x},exc={:#x},cls={:#x},st={:#x},mthd={:#x},ta={:#x},td={:#x}) errs={:?}",
+                    "{} timeout: sem={} want={} GPGet={} GPPut={} chid={} tok={:#x} ccsr=({:#x},{:#x}) r_userd={:#x}(want={:#x}) r_gp={:#x} r_gpos={:#x} r_cid={} intr=({:#x},{:#x}) pgr=(intr={:#x},exc={:#x},cls={:#x},st={:#x},mthd={:#x},ta={:#x},td={:#x},sm={:#x}/{:#x}@{:#x},tex={:#x}) fault=({:#x},{:#x},st={:#x},{}) errs={:?}",
                     label,
                     cur,
                     target,
@@ -762,6 +767,14 @@ impl GpChannel {
                     pgr_taddr & 0x3FFC,
                     pgr_taddr,
                     pgr_tdata,
+                    sm_gesr,
+                    sm_wesr,
+                    sm_wpc,
+                    tex_esr,
+                    rd32_pub(bar0, 0x0010_0E4C),
+                    rd32_pub(bar0, 0x0010_0E50),
+                    rd32_pub(bar0, 0x0010_0E60),
+                    fb_dump,
                     errs
                 ));
             }
@@ -774,6 +787,39 @@ impl GpChannel {
         pramin_read(bar0, self.userd_vram_pa + 0x88, &mut b);
         u32::from_le_bytes(b)
     }
+}
+
+#[cold]
+fn dump_mmu_fault_buffers(bar0: u64) -> String {
+    let mut out = String::new();
+    for i in 0..2u32 {
+        let base = 0x0010_0E24 + i * 20;
+        let lo = rd32_pub(bar0, base);
+        let hi = rd32_pub(bar0, base + 4);
+        let get = rd32_pub(bar0, base + 8);
+        let put = rd32_pub(bar0, base + 12);
+        let sz = rd32_pub(bar0, base + 16);
+        let addr = ((hi as u64) << 32) | ((lo as u64) & !0xFFFu64);
+        let entries = sz & 0xF_FFFF;
+        let _ = core::fmt::write(
+            &mut out,
+            format_args!("fb{i}(lo={lo:#x},a={addr:#x},g={get:#x},p={put:#x},s={sz:#x}"),
+        );
+        if (lo & 1) == 1 && ((lo >> 1) & 3) == 0 && entries > 0 && addr.saturating_add(entries as u64 * 32) <= 0x2_0000_0000 {
+            let p_idx = put & 0xF_FFFF;
+            let idx = (if p_idx > 0 { p_idx - 1 } else { entries - 1 }) as u64;
+            let mut raw = [0u8; 32];
+            pramin_read(bar0, addr + idx * 32, &mut raw);
+            let rd = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+            let fva = (rd(8) as u64) | ((rd(12) as u64) << 32);
+            let _ = core::fmt::write(
+                &mut out,
+                format_args!(",fva={fva:#x},w6={:#x},w7={:#x}", rd(24), rd(28)),
+            );
+        }
+        out.push(')');
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -1123,6 +1169,106 @@ impl ComputeState {
         self.copy_ch.wait_sem(self.bar0, target, 2000, "dma_copy_2d")
     }
 
+    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+    #[cold]
+    pub fn dump_pte(&self, va: u64) -> String {
+        let rd64 = |pa: u64| {
+            let mut b = [0u8; 8];
+            pramin_read(self.bar0, pa, &mut b);
+            u64::from_le_bytes(b)
+        };
+        let i0 = ((va >> 47) & 0x3) as u64;
+        let i1 = ((va >> 38) & 0x1FF) as u64;
+        let i2 = ((va >> 29) & 0x1FF) as u64;
+        let i3 = ((va >> 21) & 0xFF) as u64;
+        let i4 = ((va >> 12) & 0x1FF) as u64;
+        let p0 = rd64(self.mmu.root.vram_paddr + i0 * 8);
+        if ((p0 >> 1) & 3) != 1 {
+            return format!("{va:#x}:L0={p0:#x}");
+        }
+        let p1 = rd64(((p0 & !0xFFu64) << 4) + i1 * 8);
+        if ((p1 >> 1) & 3) != 1 {
+            return format!("{va:#x}:L1={p1:#x}");
+        }
+        let p2 = rd64(((p1 & !0xFFu64) << 4) + i2 * 8);
+        if ((p2 >> 1) & 3) != 1 {
+            return format!("{va:#x}:L2={p2:#x}");
+        }
+        let d_lo = rd64(((p2 & !0xFFu64) << 4) + i3 * 16);
+        let d_hi = rd64(((p2 & !0xFFu64) << 4) + i3 * 16 + 8);
+        if (d_lo & 1) != 0 {
+            return format!("{va:#x}:2M={d_lo:#x}");
+        }
+        if ((d_hi >> 1) & 3) != 1 {
+            return format!("{va:#x}:L3=({d_lo:#x},{d_hi:#x})");
+        }
+        let pte = rd64(((d_hi & !0xFFu64) << 4) + i4 * 8);
+        format!("{va:#x}:4K={pte:#x}")
+    }
+
+    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+    fn dma_copy_bl_pitch_sync(
+        &mut self,
+        dst_va: u64,
+        src_va: u64,
+        bl_row_stride_bytes: u32,
+        pitch_bytes: u32,
+        line_bytes: u32,
+        height: u32,
+        to_bl: bool,
+    ) -> Result<(), String> {
+        const SET_DST_BLOCK_SIZE: u32 = 0x070C;
+        const SET_DST_ORIGIN: u32 = 0x0720;
+        const SET_SRC_BLOCK_SIZE: u32 = 0x0728;
+        const SRC_ORIGIN_X: u32 = 0x0744;
+        if line_bytes == 0 || height == 0 {
+            return Ok(());
+        }
+        self.copy_ch.sem_seq = self.copy_ch.sem_seq.wrapping_add(1);
+        let target = self.copy_ch.sem_seq;
+        let sem_va = self.copy_ch.sem_va;
+        let (blk_mthd, pitch_in, pitch_out, layout_bit, tag) = if to_bl {
+            (SET_DST_BLOCK_SIZE, pitch_bytes, bl_row_stride_bytes, 1 << 7, "dma_copy_pitch_to_bl")
+        } else {
+            (SET_SRC_BLOCK_SIZE, bl_row_stride_bytes, pitch_bytes, 1 << 8, "dma_copy_bl_to_pitch")
+        };
+        let mut pb = Vec::with_capacity(28);
+        pb.extend_from_slice(&[
+            nvm_hdr(4, blk_mthd, 5),
+            1 << 12, // ONE_GOB W/H/D | GOB_HEIGHT_FERMI_8
+            bl_row_stride_bytes,
+            height,
+            1, // depth
+            0, // layer
+        ]);
+        if to_bl {
+            pb.extend_from_slice(&[nvm_hdr(4, SET_DST_ORIGIN, 1), 0]);
+        } else {
+            pb.extend_from_slice(&[nvm_hdr(4, SRC_ORIGIN_X, 2), 0, 0]);
+        }
+        pb.extend_from_slice(&[
+            nvm_hdr(4, NVC5B5_OFFSET_IN_UPPER, 8),
+            (src_va >> 32) as u32,
+            src_va as u32,
+            (dst_va >> 32) as u32,
+            dst_va as u32,
+            pitch_in,
+            pitch_out,
+            line_bytes,
+            height,
+            nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
+            2 | (1 << 2) | layout_bit | NVC5B5_LAUNCH_DMA_MULTI_LINE_ENABLE,
+            nvm_hdr(4, NVC5B5_SET_SEMAPHORE_A, 3),
+            (sem_va >> 32) as u32,
+            sem_va as u32,
+            target,
+            nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
+            (1 << 2) | (1 << 3),
+        ]);
+        self.copy_ch.submit(self.bar0, &pb);
+        self.copy_ch.wait_sem(self.bar0, target, 2000, tag)
+    }
+
     /// Detiles a Turing `1x1x1` GOB (`GOB_HEIGHT_FERMI_8`) block-linear 2D VRAM surface into a
     /// pitch-linear VRAM buffer via `TURING_DMA_COPY_A` (`0xC5B5`). Width and line lengths are bytes.
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
@@ -1135,45 +1281,22 @@ impl ComputeState {
         line_bytes: u32,
         height: u32,
     ) -> Result<(), String> {
-        const SET_SRC_BLOCK_SIZE: u32 = 0x0728;
-        const SRC_ORIGIN_X: u32 = 0x0744;
-        if line_bytes == 0 || height == 0 {
-            return Ok(());
-        }
-        self.copy_ch.sem_seq = self.copy_ch.sem_seq.wrapping_add(1);
-        let target = self.copy_ch.sem_seq;
-        let sem_va = self.copy_ch.sem_va;
-        let pb = [
-            nvm_hdr(4, SET_SRC_BLOCK_SIZE, 5),
-            1 << 12, // ONE_GOB W/H/D | GOB_HEIGHT_FERMI_8
-            src_row_stride_bytes,
-            height,
-            1, // depth
-            0, // layer
-            nvm_hdr(4, SRC_ORIGIN_X, 2),
-            0,
-            0,
-            nvm_hdr(4, NVC5B5_OFFSET_IN_UPPER, 8),
-            (src_va >> 32) as u32,
-            src_va as u32,
-            (dst_va >> 32) as u32,
-            dst_va as u32,
-            src_row_stride_bytes,
-            dst_pitch_bytes,
-            line_bytes,
-            height,
-            nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
-            // NON_PIPELINED(2) | FLUSH_ENABLE(1<<2) | SRC_BLOCKLINEAR(0) | DST_PITCH(1<<8) | MULTI_LINE
-            2 | (1 << 2) | (1 << 8) | NVC5B5_LAUNCH_DMA_MULTI_LINE_ENABLE,
-            nvm_hdr(4, NVC5B5_SET_SEMAPHORE_A, 3),
-            (sem_va >> 32) as u32,
-            sem_va as u32,
-            target,
-            nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
-            (1 << 2) | (1 << 3),
-        ];
-        self.copy_ch.submit(self.bar0, &pb);
-        self.copy_ch.wait_sem(self.bar0, target, 2000, "dma_copy_bl_to_pitch")
+        self.dma_copy_bl_pitch_sync(dst_va, src_va, src_row_stride_bytes, dst_pitch_bytes, line_bytes, height, false)
+    }
+
+    /// Tiles a pitch-linear 2D VRAM buffer into a Turing `1x1x1` GOB block-linear VRAM surface
+    /// via `TURING_DMA_COPY_A` (`0xC5B5`). Width and line lengths are bytes.
+    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+    pub fn dma_copy_pitch_to_bl_sync(
+        &mut self,
+        dst_va: u64,
+        src_va: u64,
+        dst_row_stride_bytes: u32,
+        src_pitch_bytes: u32,
+        line_bytes: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.dma_copy_bl_pitch_sync(dst_va, src_va, dst_row_stride_bytes, src_pitch_bytes, line_bytes, height, true)
     }
 
     /// Non-blocking poll of an async copy-engine semaphore target.

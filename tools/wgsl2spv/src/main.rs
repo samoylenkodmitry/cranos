@@ -22,6 +22,7 @@ fn stage_tag(stage: ShaderStage) -> &'static str {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut prepends: Vec<PathBuf> = Vec::new();
+    let mut overrides = naga::back::PipelineConstants::default();
     let mut out_dir: Option<PathBuf> = None;
     let mut input: Option<PathBuf> = None;
     let mut i = 0;
@@ -30,6 +31,19 @@ fn main() {
             "--prepend" => {
                 i += 1;
                 prepends.push(PathBuf::from(&args[i]));
+            }
+            "--override" => {
+                i += 1;
+                let spec = &args[i];
+                let Some((k, v)) = spec.split_once('=') else {
+                    eprintln!("error: --override expects KEY=VALUE, got {spec}");
+                    process::exit(2);
+                };
+                let parsed: f64 = v.parse().unwrap_or_else(|e| {
+                    eprintln!("error: bad --override value '{spec}': {e}");
+                    process::exit(2);
+                });
+                overrides.insert(k.to_string(), parsed);
             }
             "--out-dir" => {
                 i += 1;
@@ -40,7 +54,7 @@ fn main() {
         i += 1;
     }
     let (Some(input), Some(out_dir)) = (input, out_dir) else {
-        eprintln!("usage: wgsl2spv [--prepend file.wgsl]... --out-dir DIR input.wgsl");
+        eprintln!("usage: wgsl2spv [--prepend file.wgsl]... [--override K=V]... --out-dir DIR input.wgsl");
         process::exit(2);
     };
 
@@ -80,7 +94,7 @@ fn main() {
             &module,
             &info,
             Some((ep.stage, ep.name.as_str())),
-            &Default::default(),
+            &overrides,
         )
         .unwrap_or_else(|e| {
             eprintln!("override eval error ({}:{}): {e:?}", input.display(), ep.name);

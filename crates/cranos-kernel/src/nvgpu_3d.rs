@@ -25,6 +25,12 @@ use crate::nvgpu_ui;
 use crate::vram_arbiter;
 
 const SUBC_3D: u32 = 0;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+const SUBC_COMPUTE: u32 = 1;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+const NVC5C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A: u32 = 0x02E4;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+const NVC5C0_SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
 
 // Official `clc597.h` method offsets (Turing `0xC597`).
 const NVC597_WAIT_FOR_IDLE: u32 = 0x0110;
@@ -35,10 +41,16 @@ const NVC597_SET_RENDER_ENABLE_CONTROL: u32 = 0x030C;
 const NVC597_SET_SUBTILING_PERF_KNOB_A: u32 = 0x0360;
 const NVC597_SET_RASTER_ENABLE: u32 = 0x037C;
 const NVC597_SET_VERTEX_STREAM_SIZE_A_0: u32 = 0x0600;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+const NVC597_SET_SHADER_LOCAL_MEMORY_WINDOW: u32 = 0x077C;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+const NVC597_SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
 const NVC597_SET_COLOR_TARGET_A_0: u32 = 0x0800;
 const NVC597_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8: u32 = 0x0000_00D5;
 #[allow(dead_code)]
 const NVC597_SET_COLOR_TARGET_FORMAT_V_A8R8G8B8: u32 = 0x0000_00CF;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+const NVC597_SET_COLOR_TARGET_FORMAT_V_R8: u32 = 0x0000_00F3;
 const NVC597_SET_COLOR_TARGET_MEMORY_LAYOUT_PITCH: u32 = 1 << 12;
 const NVC597_SET_VIEWPORT_SCALE_X_0: u32 = 0x0A00;
 const NVC597_SET_VIEWPORT_OFFSET_X_0: u32 = 0x0A0C;
@@ -53,17 +65,23 @@ const NVC597_SET_FRONT_POLYGON_MODE: u32 = 0x0DAC;
 const NVC597_SET_WINDOW_OFFSET_X: u32 = 0x0DF8;
 const NVC597_SET_SCISSOR_ENABLE_0: u32 = 0x0E00;
 const NVC597_SET_POST_Z_PS_IMASK: u32 = 0x0F1C;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+const NVC597_SET_VERTEX_STREAM_SUBSTITUTE_A: u32 = 0x0F84;
 const NVC597_SET_SINGLE_CT_WRITE_CONTROL: u32 = 0x0F90;
+const NVC597_SET_CT_MRT_ENABLE: u32 = 0x0FAC;
 const NVC597_SET_SAMPLE_MASK_X0_Y0: u32 = 0x0FBC;
 const NVC597_SET_ZT_A: u32 = 0x0FE0;
 const NVC597_SET_SURFACE_CLIP_HORIZONTAL: u32 = 0x0FF4;
 const NVC597_SET_CLEAR_SURFACE_CONTROL: u32 = 0x10F8;
 const NVC597_SET_VERTEX_ID_BASE: u32 = 0x1118;
+const NVC597_SET_POST_PS_INITIAL_COVERAGE: u32 = 0x1138;
 const NVC597_FLUSH_PENDING_WRITES: u32 = 0x1144;
 const NVC597_SET_VERTEX_ATTRIBUTE_A_0: u32 = 0x1160;
 const NVC597_SET_ZT_SPARSE: u32 = 0x1208;
 const NVC597_SET_CT_SELECT: u32 = 0x121C;
 const NVC597_SET_ZT_SIZE_A: u32 = 0x1228;
+const NVC597_SET_SAMPLER_BINDING: u32 = 0x1234;
+const NVC597_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI: u32 = 0x1288;
 const NVC597_SET_DEPTH_TEST: u32 = 0x12CC;
 const NVC597_SET_DEPTH_WRITE: u32 = 0x12E8;
 const NVC597_SET_ALPHA_TEST: u32 = 0x12EC;
@@ -77,6 +95,7 @@ const NVC597_SET_WINDOW_ORIGIN: u32 = 0x13AC;
 const NVC597_INVALIDATE_SAMPLER_CACHE_NO_WFI: u32 = 0x1424;
 const NVC597_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI: u32 = 0x1428;
 const NVC597_SET_GLOBAL_BASE_VERTEX_INDEX: u32 = 0x1434;
+const NVC597_SET_PS_WARP_WATERMARKS: u32 = 0x1450;
 const NVC597_SET_ANTI_ALIAS_ENABLE: u32 = 0x1534;
 const NVC597_SET_ZT_SELECT: u32 = 0x1538;
 const NVC597_SET_RENDER_ENABLE_C: u32 = 0x1558;
@@ -291,8 +310,12 @@ const OGL_ONE_MINUS_SRC_ALPHA: u32 = 0x4303;
 
 // Official `clc597tex.h` constants.
 const TIC_FMT_A8B8G8R8: u32 = 0x08;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+const TIC_FMT_R32: u32 = 0x0F;
 const TIC_FMT_R8: u32 = 0x1D;
 const TIC_TYPE_UNORM: u32 = 0x02;
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+const TIC_TYPE_FLOAT: u32 = 0x07;
 const TIC_SRC_ZERO: u32 = 0x00;
 const TIC_SRC_R: u32 = 0x02;
 const TIC_SRC_G: u32 = 0x03;
@@ -323,13 +346,13 @@ impl TicDesc {
         self.words[wi] = (self.words[wi] & !(mask << shift)) | ((val & mask) << shift);
     }
 
-    fn init_header(fmt: u32, sx: u32, sy: u32, sz: u32, sw: u32) -> Self {
+    fn init_header(fmt: u32, dtype: u32, sx: u32, sy: u32, sz: u32, sw: u32) -> Self {
         let mut d = Self { words: [0u32; 8] };
         d.set_bits(6, 0, fmt);
-        d.set_bits(9, 7, TIC_TYPE_UNORM);
-        d.set_bits(12, 10, TIC_TYPE_UNORM);
-        d.set_bits(15, 13, TIC_TYPE_UNORM);
-        d.set_bits(18, 16, TIC_TYPE_UNORM);
+        d.set_bits(9, 7, dtype);
+        d.set_bits(12, 10, dtype);
+        d.set_bits(15, 13, dtype);
+        d.set_bits(18, 16, dtype);
         d.set_bits(21, 19, sx);
         d.set_bits(24, 22, sy);
         d.set_bits(27, 25, sz);
@@ -343,7 +366,19 @@ impl TicDesc {
         } else {
             (TIC_SRC_R, TIC_SRC_B)
         };
-        Self::init_header(TIC_FMT_A8B8G8R8, x, TIC_SRC_G, z, TIC_SRC_A)
+        Self::init_header(TIC_FMT_A8B8G8R8, TIC_TYPE_UNORM, x, TIC_SRC_G, z, TIC_SRC_A)
+    }
+
+    fn finalize_2d_header(mut d: Self, width: u32, height: u32, tex_type: u32) -> Self {
+        d.set_bits(112, 112, 1); // LOD_ANISO_QUALITY2
+        d.set_bits(113, 113, 1); // LOD_ANISO_QUALITY_HIGH
+        d.set_bits(144, 128, width.saturating_sub(1) & 0x1_FFFF);
+        d.set_bits(154, 151, tex_type);
+        d.set_bits(156, 155, 1); // SECTOR_PROMOTION = PROMOTE_TO_2_V
+        d.set_bits(159, 157, 7); // BORDER_SIZE = BORDER_SAMPLER_COLOR
+        d.set_bits(175, 160, height.saturating_sub(1) & 0xFFFF);
+        d.set_bits(191, 191, 1); // NORMALIZED_COORDS
+        d
     }
 
     fn pitch_2d_with_header(mut d: Self, gpu_va: u64, width: u32, height: u32, pitch_bytes: u32) -> Self {
@@ -351,11 +386,7 @@ impl TicDesc {
         d.set_bits(80, 64, ((gpu_va >> 32) as u32) & 0x0001_FFFF);
         d.set_bits(87, 85, TIC_VER_PITCH);
         d.set_bits(111, 96, (pitch_bytes >> 5) & 0xFFFF);
-        d.set_bits(144, 128, width.saturating_sub(1) & 0x1_FFFF);
-        d.set_bits(154, 151, TIC_TEX_2D_NO_MIPMAP);
-        d.set_bits(175, 160, height.saturating_sub(1) & 0xFFFF);
-        d.set_bits(191, 191, 1); // NORMALIZED_COORDS
-        d
+        Self::finalize_2d_header(d, width, height, TIC_TEX_2D_NO_MIPMAP)
     }
 
     /// Builds a pitch-linear 2D `RGBA8`/`BGRA8` `TIC` v2 descriptor (`gpu_va` and `pitch_bytes` 32-byte aligned).
@@ -372,8 +403,31 @@ impl TicDesc {
     /// Builds a pitch-linear 2D single-channel `R8Unorm` `TIC` v2 descriptor swizzled to `(R, 0, 0, 1)`.
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
     pub fn pitch_2d_r8(gpu_va: u64, width: u32, height: u32, pitch_bytes: u32) -> Self {
-        let h = Self::init_header(TIC_FMT_R8, TIC_SRC_R, TIC_SRC_ZERO, TIC_SRC_ZERO, TIC_SRC_ONE_FLOAT);
+        let h = Self::init_header(TIC_FMT_R8, TIC_TYPE_UNORM, TIC_SRC_R, TIC_SRC_ZERO, TIC_SRC_ZERO, TIC_SRC_ONE_FLOAT);
         Self::pitch_2d_with_header(h, gpu_va, width, height, pitch_bytes)
+    }
+
+    fn block_linear_2d_with_header(
+        mut d: Self,
+        gpu_va: u64,
+        width: u32,
+        height: u32,
+        gob_height_log2: u32,
+    ) -> Self {
+        d.set_bits(63, 41, ((gpu_va as u32) >> 9) & 0x007F_FFFF);
+        d.set_bits(80, 64, ((gpu_va >> 32) as u32) & 0x0001_FFFF);
+        d.set_bits(87, 85, TIC_VER_BLOCKLINEAR);
+        d.set_bits(98, 96, 0); // ONE_GOB width
+        d.set_bits(101, 99, gob_height_log2.min(5));
+        d.set_bits(104, 102, 0); // ONE_GOB depth
+        Self::finalize_2d_header(d, width, height, TIC_TEX_2D)
+    }
+
+    /// Builds a block-linear 2D single-channel `R8Unorm` `TIC` v2 descriptor swizzled to `(R, 0, 0, 1)`.
+    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+    pub fn block_linear_2d_r8(gpu_va: u64, width: u32, height: u32, gob_height_log2: u32) -> Self {
+        let h = Self::init_header(TIC_FMT_R8, TIC_TYPE_UNORM, TIC_SRC_R, TIC_SRC_ZERO, TIC_SRC_ZERO, TIC_SRC_ONE_FLOAT);
+        Self::block_linear_2d_with_header(h, gpu_va, width, height, gob_height_log2)
     }
 
     /// Builds a block-linear 2D `RGBA8`/`BGRA8` `TIC` v2 descriptor (`gpu_va` 512-byte aligned).
@@ -384,18 +438,14 @@ impl TicDesc {
         gob_height_log2: u32,
         bgra_swizzle: bool,
     ) -> Self {
-        let mut d = Self::init_rgba8_header(bgra_swizzle);
-        d.set_bits(63, 41, ((gpu_va as u32) >> 9) & 0x007F_FFFF);
-        d.set_bits(80, 64, ((gpu_va >> 32) as u32) & 0x0001_FFFF);
-        d.set_bits(87, 85, TIC_VER_BLOCKLINEAR);
-        d.set_bits(98, 96, 0); // ONE_GOB width
-        d.set_bits(101, 99, gob_height_log2.min(5));
-        d.set_bits(104, 102, 0); // ONE_GOB depth
-        d.set_bits(144, 128, width.saturating_sub(1) & 0x1_FFFF);
-        d.set_bits(154, 151, TIC_TEX_2D);
-        d.set_bits(175, 160, height.saturating_sub(1) & 0xFFFF);
-        d.set_bits(191, 191, 1); // NORMALIZED_COORDS
-        d
+        Self::block_linear_2d_with_header(Self::init_rgba8_header(bgra_swizzle), gpu_va, width, height, gob_height_log2)
+    }
+
+    /// Builds a block-linear 2D `R32Float` `TIC` v2 descriptor for sampling `Depth32Float` targets.
+    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+    pub fn block_linear_2d_r32f(gpu_va: u64, width: u32, height: u32, gob_height_log2: u32) -> Self {
+        let h = Self::init_header(TIC_FMT_R32, TIC_TYPE_FLOAT, TIC_SRC_R, TIC_SRC_ZERO, TIC_SRC_ZERO, TIC_SRC_ONE_FLOAT);
+        Self::block_linear_2d_with_header(h, gpu_va, width, height, gob_height_log2)
     }
 
     pub fn to_bytes(self) -> [u8; 32] {
@@ -443,6 +493,13 @@ impl TscDesc {
         let mip = if mip_linear { 3u32 } else { 1u32 }; // MIP_LINEAR vs MIP_NONE
         words[1] = (mag as u32) | ((min as u32) << 4) | (mip << 6);
         Self { words }
+    }
+
+    /// Enables hardware shadow depth comparison (`cl9097tex.h` `ZC_NEVER = 0 .. ZC_ALWAYS = 7`).
+    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+    pub fn with_depth_compare(mut self, func: u32) -> Self {
+        self.words[0] |= (1 << 9) | ((func & 0x7) << 10);
+        self
     }
 
     pub fn to_bytes(self) -> [u8; 32] {
@@ -637,6 +694,8 @@ pub fn emit_bind_tex_pools(
         (tsc_va >> 32) as u32,
         tsc_va as u32,
         tsc_max_index & 0xF_FFFF,
+        nvm_hdr(SUBC_3D, NVC597_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 1),
+        0,
         nvm_hdr(SUBC_3D, NVC597_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 1),
         0,
         nvm_hdr(SUBC_3D, NVC597_INVALIDATE_SAMPLER_CACHE_NO_WFI, 1),
@@ -652,24 +711,31 @@ pub fn emit_bind_color_target_pitch(
     height: u32,
     pitch_bytes: u32,
 ) {
-    emit_bind_color_target_pitch_fmt(pb, dst_va, width, height, pitch_bytes, false);
+    emit_bind_color_target_pitch_bpp(pb, dst_va, width, height, pitch_bytes, 4, false);
 }
 
-/// Emits `NVC597` pushbuffer methods binding a pitch-linear `RGBA8` or `BGRA8` color target 0.
+const fn color_target_fmt(bpp: u32, bgra: bool) -> u32 {
+    if bpp == 1 {
+        NVC597_SET_COLOR_TARGET_FORMAT_V_R8
+    } else if bgra {
+        NVC597_SET_COLOR_TARGET_FORMAT_V_A8R8G8B8
+    } else {
+        NVC597_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8
+    }
+}
+
+/// Emits `NVC597` pushbuffer methods binding a pitch-linear `RGBA8`, `BGRA8`, or `R8` color target 0.
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-pub fn emit_bind_color_target_pitch_fmt(
+pub fn emit_bind_color_target_pitch_bpp(
     pb: &mut Vec<u32>,
     dst_va: u64,
     width: u32,
     height: u32,
     pitch_bytes: u32,
+    bpp: u32,
     bgra: bool,
 ) {
-    let fmt = if bgra {
-        NVC597_SET_COLOR_TARGET_FORMAT_V_A8R8G8B8
-    } else {
-        NVC597_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8
-    };
+    let fmt = color_target_fmt(bpp, bgra);
     pb.extend_from_slice(&[
         nvm_hdr(SUBC_3D, NVC597_SET_SURFACE_CLIP_HORIZONTAL, 2),
         (width & 0xFFFF) << 16,
@@ -697,14 +763,12 @@ pub fn emit_bind_color_target_block_linear(
     dst_va: u64,
     width: u32,
     height: u32,
+    bpp: u32,
     bgra: bool,
 ) {
-    let row_stride_el = (width.saturating_mul(4).div_ceil(64) * 64) / 4;
-    let fmt = if bgra {
-        NVC597_SET_COLOR_TARGET_FORMAT_V_A8R8G8B8
-    } else {
-        NVC597_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8
-    };
+    let bpp = bpp.max(1);
+    let row_stride_el = (width.saturating_mul(bpp).div_ceil(64) * 64) / bpp;
+    let fmt = color_target_fmt(bpp, bgra);
     pb.extend_from_slice(&[
         nvm_hdr(SUBC_3D, NVC597_SET_SURFACE_CLIP_HORIZONTAL, 2),
         (width & 0xFFFF) << 16,
@@ -726,6 +790,26 @@ pub fn emit_bind_color_target_block_linear(
     ]);
 }
 
+/// Unbinds all color render targets for depth-only passes while keeping surface clip set.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn emit_disable_color_targets(pb: &mut Vec<u32>, width: u32, height: u32) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_SURFACE_CLIP_HORIZONTAL, 2),
+        (width & 0xFFFF) << 16,
+        (height & 0xFFFF) << 16,
+        nvm_hdr(SUBC_3D, NVC597_SET_CT_SELECT, 1),
+        0,
+    ]);
+}
+
+/// Disables one graphics shader stage (`stage_type` matches hardware pipeline program slot).
+pub fn emit_disable_shader_stage(pb: &mut Vec<u32>, stage_type: u32) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_PIPELINE_SHADER_0 + stage_type * 64, 1),
+        stage_type << 4,
+    ]);
+}
+
 /// Emits baseline Turing `0xC597` rasterizer, window, and ROP state matching Mesa NVK defaults.
 pub fn emit_init_3d_context(pb: &mut Vec<u32>) {
     // Emit only verified Mesa NVK `TURING_A` (`0xC597`) baseline methods; keep golden LMEM intact.
@@ -738,6 +822,15 @@ pub fn emit_init_3d_context(pb: &mut Vec<u32>) {
         1,
         nvm_hdr(SUBC_3D, NVC597_SET_SINGLE_CT_WRITE_CONTROL, 1),
         1,
+        nvm_hdr(SUBC_3D, NVC597_SET_CT_MRT_ENABLE, 1),
+        1,
+        nvm_hdr(SUBC_3D, NVC597_SET_POST_PS_INITIAL_COVERAGE, 1),
+        1,
+        nvm_hdr(SUBC_3D, NVC597_SET_SAMPLER_BINDING, 1),
+        0, // V_INDEPENDENTLY
+        nvm_hdr(SUBC_3D, NVC597_SET_PS_WARP_WATERMARKS, 2),
+        (64 << 16) | 8,
+        (0x1000 << 16) | 0x80,
         nvm_hdr(SUBC_3D, NVC597_SET_CT_WRITE_0, 1),
         0x1111, // R|G|B|A write enable on target 0
         nvm_hdr(SUBC_3D, NVC597_SET_Z_COMPRESSION, 1),
@@ -797,10 +890,7 @@ pub fn emit_init_3d_context(pb: &mut Vec<u32>) {
     ]);
     // Disable unused TCS/TES/GS pipeline stages (idx == hardware stage type).
     for stage in [2u32, 3, 4] {
-        pb.extend_from_slice(&[
-            nvm_hdr(SUBC_3D, NVC597_SET_PIPELINE_SHADER_0 + stage * 64, 1),
-            stage << 4,
-        ]);
+        emit_disable_shader_stage(pb, stage);
     }
 }
 
@@ -820,6 +910,37 @@ pub fn upload_shader_stage(
     blob.extend_from_slice(code);
     blob.resize(128 + padded_code, 0);
     st.upload_bytes_to_vram(dst_va, &blob)
+}
+
+/// Emits shared GR-channel `0xC5C0` + `0xC597` shader local memory state matching Mesa NVK
+/// `nvk_cmd_draw.c` / `nvk_queue.c`.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn emit_bind_shader_local_memory(
+    pb: &mut Vec<u32>,
+    slm_va: u64,
+    slm_size: u64,
+    bytes_per_warp: u32,
+    bytes_per_tpc: u64,
+) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_COMPUTE, NVC5C0_SET_SHADER_LOCAL_MEMORY_A, 2),
+        (slm_va >> 32) as u32,
+        slm_va as u32,
+        nvm_hdr(SUBC_COMPUTE, NVC5C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A, 3),
+        (bytes_per_tpc >> 32) as u32,
+        bytes_per_tpc as u32,
+        0xFF,
+        nvm_hdr(SUBC_3D, NVC597_SET_SHADER_LOCAL_MEMORY_WINDOW, 1),
+        0xFF00_0000,
+        nvm_hdr(SUBC_3D, NVC597_SET_SHADER_LOCAL_MEMORY_A, 5),
+        (slm_va >> 32) as u32,
+        slm_va as u32,
+        (slm_size >> 32) as u32,
+        slm_size as u32,
+        bytes_per_warp & 0x03FF_FFFF,
+        nvm_hdr(SUBC_3D, NVC597_WAIT_FOR_IDLE, 1),
+        0,
+    ]);
 }
 
 /// Emits `0xC597` methods enabling one graphics shader stage (`SHADER_TYPE_VERTEX` or `SHADER_TYPE_PIXEL`).
@@ -877,6 +998,25 @@ pub fn emit_bind_vertex_stream_ex(
         size_bytes,
         nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_INSTANCE_A_0 + stream * 4, 1),
         inst,
+    ]);
+}
+
+/// Points vertex-stream substitute fetches at a zero-filled mapped VRAM page (Mesa NVK default).
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn emit_vertex_stream_substitute(pb: &mut Vec<u32>, zero_va: u64) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_SUBSTITUTE_A, 2),
+        (zero_va >> 32) as u32,
+        zero_va as u32,
+    ]);
+}
+
+/// Disables a Turing vertex stream (`ENABLE = 0`) so subsequent draws do not prefetch stale buffers.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn emit_disable_vertex_stream(pb: &mut Vec<u32>, stream: u32) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_STREAM_A_FORMAT_0 + stream * 16, 1),
+        0,
     ]);
 }
 

@@ -112,7 +112,13 @@ pub fn can_submit_ui_gpu() -> bool {
 /// 2. Falls back to the main GDDR6 arena only in `DesktopOnly` mode or inside `opt_in_ui_pool_mib`.
 #[allow(dead_code)]
 pub fn alloc_ui_vram(size: u64, align: u64) -> Result<UiVramSlice, String> {
-    alloc_ui_vram_kind(size, align, 0)
+    alloc_ui_vram_inner(size, align, 0, true)
+}
+
+/// Allocates aligned unzeroed pitch UI GPU VRAM (used for lazily grown 3D shader local memory).
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn alloc_ui_vram_unzeroed(size: u64, align: u64) -> Result<UiVramSlice, String> {
+    alloc_ui_vram_inner(size, align, 0, false)
 }
 
 /// Allocates aligned UI GPU VRAM mapped with Turing `NV_MMU_VER2_PTE_KIND` (`0` = pitch,
@@ -120,6 +126,10 @@ pub fn alloc_ui_vram(size: u64, align: u64) -> Result<UiVramSlice, String> {
 /// first (`0 MiB` LLM cost).
 #[allow(dead_code)]
 pub fn alloc_ui_vram_kind(size: u64, align: u64, kind: u8) -> Result<UiVramSlice, String> {
+    alloc_ui_vram_inner(size, align, kind, true)
+}
+
+fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<UiVramSlice, String> {
     let min_align = if kind != 0 { 0x1000 } else { 256 };
     let align = align.max(min_align).next_power_of_two();
     let sz = (size.max(min_align) + align - 1) & !(align - 1);
@@ -159,10 +169,12 @@ pub fn alloc_ui_vram_kind(size: u64, align: u64, kind: u8) -> Result<UiVramSlice
     }
 
     let (gpu_va, _) = nvgpu_exec::with_compute(|st| {
-        let pair = if kind == 0 {
+        let pair = if kind != 0 {
+            st.alloc_vram_kind_mapped(sz, align, kind)?
+        } else if zero {
             st.alloc_vram_zeroed_mapped(sz, align)?
         } else {
-            st.alloc_vram_kind_mapped(sz, align, kind)?
+            st.alloc_vram_mapped(sz, align)?
         };
         st.flush_tlb();
         Ok(pair)

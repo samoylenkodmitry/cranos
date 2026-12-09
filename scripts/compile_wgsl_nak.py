@@ -30,6 +30,8 @@ def compile_wgsl(
     out_dir: str,
     *,
     prepends: list[str],
+    overrides: list[str] = (),
+    only_entries: set[str] | None = None,
     sm: int,
     rust_prefix: str | None,
     wgsl2spv: str,
@@ -43,12 +45,16 @@ def compile_wgsl(
         cmd = [wgsl2spv, "--out-dir", tmp]
         for p in prepends:
             cmd += ["--prepend", p]
+        for ov in overrides:
+            cmd += ["--override", ov]
         cmd.append(wgsl_path)
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"wgsl2spv failed for {wgsl_path}:\n{proc.stderr.strip()}")
         for line in proc.stdout.strip().splitlines():
             stage, entry, spv_path = line.split("\t")
+            if only_entries is not None and entry not in only_entries:
+                continue
             crnv_path = out / f"{stem}__{stage}__{entry}.crnv"
             ncmd = [nak, "--sm", str(sm), "--stage", stage, "--entry", entry, "--crnv", str(crnv_path)]
             if rust_prefix:
@@ -70,6 +76,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Compile WGSL entry points to NVIDIA CRNV (SPH v4 + SASS) via naga + Mesa NAK.")
     ap.add_argument("wgsl", nargs="+", help="Input .wgsl files")
     ap.add_argument("--prepend", action="append", default=[], help="WGSL prelude/library file(s) prepended to each input")
+    ap.add_argument("--override", action="append", default=[], help="WGSL pipeline override constant KEY=VALUE")
+    ap.add_argument("--only-entries", default=None, help="Optional comma-separated entry point allowlist")
     ap.add_argument("--out-dir", required=True, help="Output directory for .crnv (and optional .rs) files")
     ap.add_argument("--sm", type=int, default=75, help="Target NVIDIA SM architecture (default: 75)")
     ap.add_argument("--rust-prefix", default=None, help="Optional Rust constant prefix to also emit .rs modules")
@@ -85,6 +93,8 @@ def main() -> int:
             path,
             args.out_dir,
             prepends=args.prepend,
+            overrides=args.override,
+            only_entries=set(args.only_entries.split(",")) if args.only_entries else None,
             sm=args.sm,
             rust_prefix=args.rust_prefix,
             wgsl2spv=args.wgsl2spv,

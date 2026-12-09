@@ -247,6 +247,104 @@ fn apply_session_summary(sys: &mut SystemSummary, session: Option<&LlmSession>) 
 }
 
 #[allow(clippy::too_many_arguments)]
+fn init_gpu_and_update_ui(
+    shared: &Rc<std::cell::RefCell<UiShared>>,
+    ui: &mut CranposeFramebuffer,
+    hw_fb: &mut fb::Framebuffer,
+    dirty: &mut Vec<PixelRect>,
+    rgba_scratch: &mut Vec<u8>,
+    show_cursor: bool,
+    record_error: bool,
+) -> bool {
+    if nvgpu::is_ready() {
+        return true;
+    }
+    {
+        let mut s = shared.borrow_mut();
+        s.gpu_status = String::from("Init RTX GPU...");
+        s.notify();
+    }
+    render_cranpose_frame(ui, hw_fb, dirty, rgba_scratch, show_cursor);
+    let ok = match nvgpu::init_gsp() {
+        Ok(msg) => {
+            #[cfg(feature = "wgpu-custom")]
+            crate::wgpu_custom::reset_gr_fault();
+            kprintln!("[nvgpu] {}", msg);
+            let mut s = shared.borrow_mut();
+            s.gpu_ready = true;
+            s.gpu_status = if nvgpu_ui::is_ready() {
+                String::from("RTX 2070 Ready (DMA UI)")
+            } else {
+                String::from("RTX GPU Ready")
+            };
+            s.load_error = None;
+            s.notify();
+            true
+        }
+        Err(e) => {
+            kprintln!("[nvgpu] init skipped/failed: {}", e);
+            let mut s = shared.borrow_mut();
+            s.gpu_ready = false;
+            s.gpu_status = if record_error {
+                String::from("GPU init failed")
+            } else {
+                String::from("CPU mode")
+            };
+            if record_error {
+                s.load_error = Some(e);
+            }
+            s.notify();
+            false
+        }
+    };
+    render_cranpose_frame(ui, hw_fb, dirty, rgba_scratch, show_cursor);
+    ok
+}
+
+#[cfg(feature = "desktop-demo")]
+#[allow(clippy::too_many_arguments)]
+fn open_demo_session(
+    width: u32,
+    height: u32,
+    ui_scale: f32,
+    tab: Option<&str>,
+    gpu: bool,
+    hw_fb: &mut fb::Framebuffer,
+    rgba_scratch: &mut Vec<u8>,
+    cursor_x: f32,
+    cursor_y: f32,
+    cursor_moved: bool,
+) -> Result<demo_host::DemoSession, String> {
+    let mut session = demo_host::DemoSession::open(width, height, ui_scale, tab, gpu)?;
+    match session {
+        demo_host::DemoSession::Cpu(ref mut fb_demo) => {
+            repaint_full_cranpose(fb_demo, hw_fb, rgba_scratch, cursor_moved);
+        }
+        #[cfg(feature = "wgpu-custom")]
+        demo_host::DemoSession::Gpu(_) => {
+            if cursor_moved {
+                hw_fb.draw_cursor_direct(cursor_x as u32, cursor_y as u32, true);
+            }
+        }
+    }
+    Ok(session)
+}
+
+#[cfg(feature = "desktop-demo")]
+fn close_demo_session(
+    demo_ui: &mut Option<demo_host::DemoSession>,
+    ui: &mut CranposeFramebuffer,
+    hw_fb: &mut fb::Framebuffer,
+    rgba_scratch: &mut Vec<u8>,
+    cursor_moved: bool,
+) {
+    *demo_ui = None;
+    demo_host::stop_audio();
+    #[cfg(feature = "wgpu-custom")]
+    hw_fb.reset_cursor_drawn();
+    repaint_full_cranpose(ui, hw_fb, rgba_scratch, cursor_moved);
+}
+
 fn load_discovered_model(
     idx: usize,
     max_seq_len: usize,
@@ -765,6 +863,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     ui.set_active(true);
     #[cfg(feature = "desktop-demo")]
     let mut demo_ui: Option<demo_host::DemoSession> = None;
+    let mut gpu_user_unloaded = false;
 
     let mut dirty: Vec<PixelRect> = Vec::new();
     let mut rgba_scratch: Vec<u8> = Vec::new();
@@ -788,6 +887,17 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     }
 
     render_cranpose_frame(&mut ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
+    if !power::snapshot().is_hypervisor && nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
+        init_gpu_and_update_ui(
+            &shared,
+            &mut ui,
+            &mut hw_fb,
+            &mut dirty,
+            &mut rgba_scratch,
+            cursor_moved,
+            false,
+        );
+    }
     kprintln!(
         "[CRANOS_READY] boot={}ms model_loaded={}",
         cpu::now_nanos() / 1_000_000,
@@ -924,6 +1034,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         if let Some(mt) = outcome.max_tokens_changed {
                             s.max_gen_tokens = mt;
                         }
+                        #[cfg(feature = "desktop-demo")]
+                        if let Some((tab, gpu)) = outcome.open_demo {
+                            s.actions.push(UiAction::OpenDemo { tab, gpu });
+                        }
+                        #[cfg(not(feature = "desktop-demo"))]
+                        let _ = outcome.open_demo;
                     }
                     let body = format!(
                         "{{\"ok\":true,\"tool\":\"{}\",\"display\":\"{}\",\"result\":\"{}\"}}\n",
@@ -1043,22 +1159,19 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     #[cfg(feature = "desktop-demo")]
                     {
                         if open {
-                            match demo_host::DemoSession::open(
+                            match open_demo_session(
                                 boot_info.fb.width,
                                 boot_info.fb.height,
                                 ui_scale,
                                 tab.as_deref(),
                                 gpu,
+                                &mut hw_fb,
+                                &mut rgba_scratch,
+                                cursor_x,
+                                cursor_y,
+                                cursor_moved,
                             ) {
-                                Ok(mut session) => {
-                                    if let demo_host::DemoSession::Cpu(ref mut fb_demo) = session {
-                                        repaint_full_cranpose(
-                                            fb_demo,
-                                            &mut hw_fb,
-                                            &mut rgba_scratch,
-                                            cursor_moved,
-                                        );
-                                    }
+                                Ok(session) => {
                                     let is_gpu = session.is_gpu();
                                     demo_ui = Some(session);
                                     let t_label = tab.as_deref().unwrap_or("default");
@@ -1087,9 +1200,8 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                                 }
                             }
                         } else {
-                            demo_ui = None;
-                            demo_host::stop_audio();
-                            repaint_full_cranpose(
+                            close_demo_session(
+                                &mut demo_ui,
                                 &mut ui,
                                 &mut hw_fb,
                                 &mut rgba_scratch,
@@ -1673,13 +1785,16 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         input_triggered_render = true;
                     }
                     InputEvent::KeyDown {
+                        key: KeyCode::Escape,
+                        ..
+                    }
+                    | InputEvent::KeyDown {
                         key: KeyCode::F10,
                         shift: true,
                         ..
                     } => {
-                        demo_ui = None;
-                        demo_host::stop_audio();
-                        repaint_full_cranpose(
+                        close_demo_session(
+                            &mut demo_ui,
                             &mut ui,
                             &mut hw_fb,
                             &mut rgba_scratch,
@@ -2056,7 +2171,16 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         fb::sync_live_cursor(cursor_x as u32, cursor_y as u32);
         if cursor_moved || fb::is_live_cursor_active() {
             cursor_moved = true;
-            hw_fb.draw_cursor(cursor_x as u32, cursor_y as u32);
+            #[cfg(all(feature = "desktop-demo", feature = "wgpu-custom"))]
+            let demo_is_gpu = demo_ui.as_ref().is_some_and(demo_host::DemoSession::is_gpu);
+            #[cfg(not(all(feature = "desktop-demo", feature = "wgpu-custom")))]
+            let demo_is_gpu = false;
+            if demo_is_gpu {
+                #[cfg(all(feature = "desktop-demo", feature = "wgpu-custom"))]
+                hw_fb.draw_cursor_direct(cursor_x as u32, cursor_y as u32, false);
+            } else {
+                hw_fb.draw_cursor(cursor_x as u32, cursor_y as u32);
+            }
         }
 
         // 2. Drain UI actions queued by Cranpose button clicks or keyboard shortcuts
@@ -2193,28 +2317,19 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     }
                 }
                 UiAction::GpuInit => {
-                    match nvgpu::init_gsp() {
-                        Ok(_) => {
-                            let mut s = shared.borrow_mut();
-                            s.gpu_ready = true;
-                            s.gpu_status = if nvgpu_ui::is_ready() {
-                                String::from("RTX 2070 Ready (DMA UI)")
-                            } else {
-                                String::from("RTX GPU Ready")
-                            };
-                            s.load_error = None;
-                            s.notify();
-                        }
-                        Err(e) => {
-                            let mut s = shared.borrow_mut();
-                            s.gpu_ready = false;
-                            s.gpu_status = String::from("GPU init failed");
-                            s.load_error = Some(e);
-                            s.notify();
-                        }
-                    }
+                    gpu_user_unloaded = false;
+                    init_gpu_and_update_ui(
+                        &shared,
+                        &mut ui,
+                        &mut hw_fb,
+                        &mut dirty,
+                        &mut rgba_scratch,
+                        cursor_moved,
+                        true,
+                    );
                 }
                 UiAction::GpuUnload => {
+                    gpu_user_unloaded = true;
                     if session.is_some() {
                         session = None;
                         mem::release_model_arena();
@@ -2245,7 +2360,82 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     s.load_error = None;
                     s.notify();
                 }
+                #[cfg(feature = "desktop-demo")]
+                UiAction::OpenDemo { tab, gpu } => {
+                    if gpu && !gpu_user_unloaded && nvgpu::has_supported_gpu() && !nvgpu::is_ready()
+                    {
+                        init_gpu_and_update_ui(
+                            &shared,
+                            &mut ui,
+                            &mut hw_fb,
+                            &mut dirty,
+                            &mut rgba_scratch,
+                            cursor_moved,
+                            false,
+                        );
+                    }
+                    let gpu_free = nvgpu_exec::is_compute_ready()
+                        && vram_arbiter::mode() == vram_arbiter::VramPoolMode::DesktopOnly;
+                    let want_gpu = gpu && gpu_free;
+                    let opened = open_demo_session(
+                        boot_info.fb.width,
+                        boot_info.fb.height,
+                        ui_scale,
+                        tab.as_deref(),
+                        want_gpu,
+                        &mut hw_fb,
+                        &mut rgba_scratch,
+                        cursor_x,
+                        cursor_y,
+                        cursor_moved,
+                    )
+                    .or_else(|err| {
+                        kprintln!("[demo] GPU open failed ({}); falling back to CPU", err);
+                        open_demo_session(
+                            boot_info.fb.width,
+                            boot_info.fb.height,
+                            ui_scale,
+                            tab.as_deref(),
+                            false,
+                            &mut hw_fb,
+                            &mut rgba_scratch,
+                            cursor_x,
+                            cursor_y,
+                            cursor_moved,
+                        )
+                    });
+                    match opened {
+                        Ok(sess) => {
+                            let msg = if sess.is_gpu() {
+                                String::from("Cranpose Demo on RTX GPU (Esc to exit)")
+                            } else if gpu && nvgpu_exec::is_compute_ready() {
+                                String::from("Cranpose Demo on CPU (unload LLM for RTX GPU, Esc exits)")
+                            } else {
+                                String::from("Cranpose Demo on CPU (Esc to exit)")
+                            };
+                            kprintln!("[demo] {}", msg);
+                            demo_ui = Some(sess);
+                            shared.borrow_mut().desktop.show_toast(msg, cpu::now_nanos());
+                        }
+                        Err(err) => {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.show_toast(format!("Demo failed: {}", err), cpu::now_nanos());
+                            s.notify();
+                        }
+                    }
+                }
                 UiAction::LoadModel(idx) => {
+                    if !gpu_user_unloaded && nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
+                        init_gpu_and_update_ui(
+                            &shared,
+                            &mut ui,
+                            &mut hw_fb,
+                            &mut dirty,
+                            &mut rgba_scratch,
+                            cursor_moved,
+                            false,
+                        );
+                    }
                     if let Some(sess) = session.as_mut()
                         && sess.is_busy()
                     {
@@ -2964,6 +3154,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             if let Some(mt) = step.max_tokens_changed {
                 s.max_gen_tokens = mt;
             }
+            #[cfg(feature = "desktop-demo")]
+            if let Some((tab, gpu)) = step.open_demo {
+                s.actions.push(UiAction::OpenDemo { tab, gpu });
+            }
+            #[cfg(not(feature = "desktop-demo"))]
+            let _ = step.open_demo;
             if step.canvas_dirty {
                 need_full_repaint = true;
                 hold_static_canvas = !step.interactive_canvas;
@@ -3189,7 +3385,11 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         render_cranpose_frame(fb_demo, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
                     }
                     #[cfg(feature = "wgpu-custom")]
-                    demo_host::DemoSession::Gpu(gpu_demo) => gpu_demo.tick(),
+                    demo_host::DemoSession::Gpu(gpu_demo) => {
+                        if gpu_demo.tick() && cursor_moved {
+                            hw_fb.draw_cursor_direct(cursor_x as u32, cursor_y as u32, true);
+                        }
+                    }
                 }
             }
         } else if need_full_repaint {

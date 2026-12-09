@@ -138,6 +138,7 @@ pub struct StepResult {
     pub max_tokens_changed: Option<usize>,
     pub canvas_dirty: bool,
     pub interactive_canvas: bool,
+    pub open_demo: Option<(Option<String>, bool)>,
 }
 
 impl StepResult {
@@ -151,6 +152,7 @@ impl StepResult {
             max_tokens_changed: None,
             canvas_dirty: false,
             interactive_canvas: false,
+            open_demo: None,
         }
     }
 }
@@ -810,9 +812,9 @@ impl LlmSession {
                 rc.clear();
             }
             let system = if use_tools {
-                "You are CranOS, a bare-metal Ring-0 Rust AI operating system with zero Linux layer. You have direct hardware and search tools (`sys_info`, `triage`, `hw_diag`, `nvme_smart`, `net_diag`, `web_search`, `web_fetch`, `index_files`, `search_index`, `gpu_info`, `pci_list`, `list_files`, `read_file`, `write_file` in `/ram`, `run_script` in CranScript, `exec_sandbox` Ring-3 W^X x86_64 sandbox, `exec_x86` Ring-0 JIT when F8 unlocked, `register_tool`, and `os_tune`). Be direct, technical, and concise."
+                "You are CranOS, a bare-metal Ring-0 Rust AI operating system built with Cranpose UI and zero always-on Linux daemon. Tools: `sys_info`, `triage`, `hw_diag`, `nvme_smart`, `net_diag`, `web_search`, `web_fetch`, `index_files`, `search_index`, `gpu_info`, `pci_list`, `list_files`, `read_file`, `write_file` (`/ram`), `run_script` (CranScript canvas), `open_demo` (fullscreen Cranpose desktop-demo, RTX GPU shaders when no LLM fills VRAM), `run_linux_vm` (on-demand disposable AMD SVM Linux micro-VM running vmlinuz-linux-lts with 100% RAM reclaim on exit; presets `wayland`, `builder`, `custom`, read-only virtio-blk, 1 vCPU, HTTP `/vm/boot_linux`), `exec_sandbox` (Ring-3 W^X x86_64; persistent store `/esp/CRANOS.MOD`), `exec_x86` (Ring-0 JIT when F8 unlocked), `register_tool`, and `os_tune`. Offline CranOS/Cranpose API docs live at `/cranos/cranos-bootstrap-docs.txt` when staged. CranScript draws raw framebuffer primitives rather than a Cranpose widget tree. Be direct, accurate, and concise."
             } else {
-                "You are CranOS, a bare-metal Rust AI operating system running directly on x86_64 hardware with Cranpose UI and zero Linux overhead. Be clear, technical, and concise."
+                "You are CranOS, a bare-metal Rust AI operating system running directly on x86_64 hardware with Cranpose UI and zero always-on Linux daemon. On-demand disposable AMD SVM Linux micro-VMs and Cranpose desktop-demo are supported when tools are enabled or via the dock. Be clear, technical, and concise."
             };
             let tools_json_owned = if use_tools {
                 Some(tools::build_tools_declare_json())
@@ -1130,6 +1132,7 @@ impl LlmSession {
             max_tokens_changed: outcome.max_tokens_changed,
             canvas_dirty: outcome.canvas_dirty,
             interactive_canvas: outcome.interactive_canvas,
+            open_demo: outcome.open_demo,
         })
     }
 

@@ -2275,6 +2275,11 @@ pub(crate) fn wait_gfw_boot_ok(bar0: u64) -> (bool, u64, u32, u32) {
     (false, cpu::now_nanos().saturating_sub(t0) / 1_000_000, plm, prog)
 }
 
+/// Returns `true` when a supported Turing PCIe GPU is present on the bus.
+pub fn has_supported_gpu() -> bool {
+    find_tu106m().is_ok()
+}
+
 pub fn init_gsp() -> Result<String, String> {
     if is_ready() {
         return Ok(format!("already initialized: {}", summary_line()));

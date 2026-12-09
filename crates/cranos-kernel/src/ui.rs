@@ -89,6 +89,11 @@ pub enum UiAction {
     UnloadModel,
     GpuInit,
     GpuUnload,
+    #[cfg(feature = "desktop-demo")]
+    OpenDemo {
+        tab: Option<String>,
+        gpu: bool,
+    },
     RtxAuroraDemo,
     ToggleTriage,
     RefreshTriage,
@@ -798,6 +803,21 @@ fn ModelsWindowView(
                                             sr.borrow_mut().actions.push(UiAction::RescanModels);
                                         },
                                     );
+                                    #[cfg(feature = "desktop-demo")]
+                                    {
+                                        let sdm = Rc::clone(&sg3);
+                                        DeBtn(
+                                            String::from("Demo"),
+                                            Color::from_rgb_u8(20, 56, 72),
+                                            Color::from_rgb_u8(56, 217, 169),
+                                            move || {
+                                                sdm.borrow_mut().actions.push(UiAction::OpenDemo {
+                                                    tab: None,
+                                                    gpu: true,
+                                                });
+                                            },
+                                        );
+                                    }
                                 },
                             );
                         },
@@ -2518,6 +2538,58 @@ pub fn CranosApp(handle: UiHandle) {
                                                         } else {
                                                             Color::from_rgb_u8(0, 0, 0).with_alpha(0.0)
                                                         })
+                                                        .rounded_corners(2.0),
+                                                    BoxSpec::default(),
+                                                    || {},
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                            #[cfg(feature = "desktop-demo")]
+                            {
+                                let sdm = Rc::clone(&sd);
+                                let ac = Color::from_rgb_u8(56, 217, 169);
+                                Button(
+                                    Modifier::empty()
+                                        .width(76.0)
+                                        .background(Color::from_rgb_u8(16, 28, 42))
+                                        .rounded_corners(10.0)
+                                        .border(
+                                            1.0,
+                                            ac.with_alpha(0.45),
+                                            RoundedCornerShape::uniform(10.0),
+                                        )
+                                        .padding_symmetric(6.0, 4.0),
+                                    ButtonSpec::default(),
+                                    move || {
+                                        sdm.borrow_mut().actions.push(UiAction::OpenDemo {
+                                            tab: None,
+                                            gpu: true,
+                                        });
+                                    },
+                                    move || {
+                                        Column(
+                                            Modifier::empty().fill_max_width(),
+                                            ColumnSpec::default()
+                                                .horizontal_alignment(
+                                                    HorizontalAlignment::CenterHorizontally,
+                                                )
+                                                .vertical_arrangement(LinearArrangement::spaced_by(
+                                                    2.0,
+                                                )),
+                                            move || {
+                                                Text("DM", Modifier::empty(), de_txt(ac, 12.5));
+                                                Text(
+                                                    "Demo",
+                                                    Modifier::empty(),
+                                                    de_txt(text_primary, 10.5),
+                                                );
+                                                Box(
+                                                    Modifier::empty()
+                                                        .size_points(6.0, 3.0)
+                                                        .background(ac.with_alpha(0.65))
                                                         .rounded_corners(2.0),
                                                     BoxSpec::default(),
                                                     || {},

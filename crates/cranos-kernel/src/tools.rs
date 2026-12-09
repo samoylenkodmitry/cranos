@@ -42,10 +42,12 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"List directory entries on mounted ext4 SSDs, Windows NTFS partitions (/ntfs, /ntfs0/...), or /ram workspace.","name":"list_files","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Raw bare-metal Ethernet tool (RTL8168/e1000). action: info, dhcp, dhcp_audit, ping(target), arp_scan, port_scan(target,ports), sniff(ms), pcap(ms), wol(target), http_get(target).","name":"net_diag","parameters":{"properties":{"action":{"type":"string"},"ms":{"type":"integer"},"ports":{"type":"string"},"target":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"NVMe forensics across all SSDs. action: smart (default), error_log (Admin Page 0x01 failing LBAs), self_test_short, self_test_ext, self_test_log (Admin Page 0x06); optional ctrl index.","name":"nvme_smart","parameters":{"properties":{"action":{"type":"string"},"ctrl":{"type":"integer"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Open fullscreen Cranpose desktop-demo (tabs: counter, guide, controls-ui, shaders, shader-rect, liquid-ui, glass-tiles, glass-feed, music, room, xr, backrooms, explainer; Esc exits). Uses RTX 2070 GPU when no LLM fills VRAM.","name":"open_demo","parameters":{"properties":{"gpu":{"type":"boolean"},"tab":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Live-modify OS settings: power_mode, temp_target(80..96), fan_cpu/fan_gpu(0=auto,35..255), prefill_cores, decode_cores, loopcd, accent_color, max_tokens.","name":"os_tune","parameters":{"properties":{"accent_color":{"type":"string"},"decode_cores":{"type":"integer"},"fan_cpu":{"type":"integer"},"fan_gpu":{"type":"integer"},"loopcd":{"type":"string"},"max_tokens":{"type":"integer"},"power_mode":{"type":"string"},"prefill_cores":{"type":"integer"},"temp_target":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"List PCIe hardware devices (compact by default; set all=true for bridges).","name":"pci_list","parameters":{"properties":{"all":{"type":"boolean"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Read UTF-8 text lines from ext4 SSD, Windows NTFS (/ntfs0/...), or /ram file.","name":"read_file","parameters":{"properties":{"max_lines":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Register a CranScript program as a new callable tool in this OS session.","name":"register_tool","parameters":{"properties":{"description":{"type":"string"},"name":{"type":"string"},"script":{"type":"string"}},"required":["name","script"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Boot an on-demand disposable bare-metal AMD SVM Linux micro-VM (zero Linux runs at rest; 100% guest RAM reclaimed on exit). preset: wayland (CRANOSWL.CPO bridge demo), builder (CRANOSBL.CPO + slotb_builder.img offline rustc/Slot-B staging), or custom (kernel, initrd, blk, cmdline, mem_mib, max_exits).","name":"run_linux_vm","parameters":{"properties":{"blk":{"type":"string"},"cmdline":{"type":"string"},"gpu_passthrough":{"type":"boolean"},"initrd":{"type":"string"},"kernel":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"},"preset":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run CranScript (let/fn/if/while/for/+=, PI, push/zeros). Canvas: fb_begin,fb_present,clear,rect,grad_v,line,circle,fill_circle,tri,fill_tri,raycast,text,rgb. Audio: audio_beep/sfx/chord/drum/play. Net/HW: net_ip,net_ping,net_arp_scan,net_sniff,net_http_get,nvme_smart,acpi_audit,temp_cpu/gpu,gpu_bar0,mmio_read32,pci_read32,rdmsr,exec_x86.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Query the RAM-resident NVMe search index built by index_files. mode: bm25 (default ranked words) or substr (trigram exact substring).","name":"search_index","parameters":{"properties":{"limit":{"type":"integer"},"mode":{"type":"string"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, ESP, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
@@ -126,6 +128,7 @@ pub struct ToolOutcome {
     pub max_tokens_changed: Option<usize>,
     pub canvas_dirty: bool,
     pub interactive_canvas: bool,
+    pub open_demo: Option<(Option<String>, bool)>,
 }
 
 impl ToolOutcome {
@@ -142,7 +145,26 @@ impl ToolOutcome {
             max_tokens_changed: None,
             canvas_dirty: false,
             interactive_canvas: false,
+            open_demo: None,
         }
+    }
+}
+
+fn known_pci_name(vendor: u16, device: u16) -> &'static str {
+    match (vendor, device) {
+        (0x10DE, 0x1F14) => " (NVIDIA GeForce RTX 2070 Mobile Refresh TU106M)",
+        (0x10DE, 0x1F10) | (0x10DE, 0x1F11) | (0x10DE, 0x1F15) => " (NVIDIA GeForce RTX 2070 Mobile TU106M)",
+        (0x10DE, 0x10F9) => " (NVIDIA TU106 HD Audio)",
+        (0x10DE, 0x1ADA) => " (NVIDIA TU106 USB 3.1 Host)",
+        (0x10DE, 0x1ADB) => " (NVIDIA TU106 USB Type-C UCSI)",
+        (0x8086, 0x2723) => " (Intel Wi-Fi 6 AX200)",
+        (0x8086, 0x2725) => " (Intel Wi-Fi 6E AX210)",
+        (0x8086, 0x100E) | (0x8086, 0x100F) | (0x8086, 0x10D3) => " (Intel Gigabit Ethernet)",
+        (0x10EC, 0x8168) => " (Realtek RTL8168 Gigabit Ethernet)",
+        (0x10EC, 0x8125) => " (Realtek RTL8125 2.5GbE)",
+        (0x10EC, 0x5287) => " (Realtek RTL8411B Card Reader)",
+        (0x1AF4, 0x1050) => " (VirtIO GPU)",
+        _ => "",
     }
 }
 
@@ -1142,12 +1164,13 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let mut out = format!("PCIe ({}/{} shown):\n", filtered.len(), devs.len());
             for d in filtered.iter().take(24) {
                 out.push_str(&format!(
-                    "  {:02x}:{:02x}.{} {:04x}:{:04x} {} BAR0={:#x}\n",
+                    "  {:02x}:{:02x}.{} {:04x}:{:04x}{} {} BAR0={:#x}\n",
                     d.bus,
                     d.dev,
                     d.func,
                     d.vendor,
                     d.device,
+                    known_pci_name(d.vendor, d.device),
                     d.class_name(),
                     d.bar0
                 ));
@@ -1547,6 +1570,109 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 out.result_text = format!("applied live OS changes: {}", joined);
             }
             out
+        }
+        "open_demo" => {
+            let tab = extract_json_str(json_payload, "tab").filter(|s| !s.is_empty());
+            let want_gpu = extract_json_bool(json_payload, "gpu").unwrap_or(true);
+            #[cfg(feature = "desktop-demo")]
+            {
+                let label = tab.as_deref().unwrap_or("counter");
+                let gpu_free = crate::nvgpu_exec::is_compute_ready()
+                    && crate::vram_arbiter::mode() == crate::vram_arbiter::VramPoolMode::DesktopOnly;
+                let use_gpu = want_gpu && gpu_free;
+                let note = if want_gpu && !gpu_free && crate::nvgpu_exec::is_compute_ready() {
+                    " (CPU renderer because active LLM holds VRAM; unload model for RTX GPU shaders)"
+                } else if use_gpu {
+                    " (RTX 2070 wgpu::custom 0xC597)"
+                } else {
+                    " (CPU PixelsRenderer)"
+                };
+                let mut out = ToolOutcome::plain(
+                    resolved,
+                    format!("[tool open_demo({}) -> queued{}]", label, note),
+                    format!(
+                        "Queued fullscreen Cranpose desktop-demo tab '{}'{} (press Esc or Shift+F10 to return).",
+                        label, note
+                    ),
+                );
+                out.open_demo = Some((tab, use_gpu));
+                out
+            }
+            #[cfg(not(feature = "desktop-demo"))]
+            {
+                let _ = (tab, want_gpu);
+                ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool open_demo -> unavailable]"),
+                    String::from("This EFI was built without desktop-demo,wgpu-custom features."),
+                )
+            }
+        }
+        "run_linux_vm" => {
+            let preset = extract_json_str(json_payload, "preset")
+                .unwrap_or_else(|| String::from("wayland"));
+            let gpu_pt = extract_json_bool(json_payload, "gpu_passthrough").unwrap_or(false);
+            if gpu_pt && crate::nvgpu_llm::is_active() {
+                return ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool run_linux_vm -> blocked (LLM active on GPU)]"),
+                    String::from(
+                        "Cannot pass the RTX GPU through while a model is loaded in VRAM. Call with gpu_passthrough=false or unload the model first.",
+                    ),
+                );
+            }
+            let (def_initrd, def_blk, def_mem, def_exits, def_cmd) = match preset.as_str() {
+                "builder" => (
+                    Some("/EFI/cranos/CRANOSBL.CPO"),
+                    Some("vol0:/cranos/slotb_builder.img"),
+                    768usize,
+                    4_000_000u32,
+                    Some("console=ttyS0 earlycon=uart,io,0x3f8 quiet panic=-1 printk.devkmsg=on"),
+                ),
+                "custom" => (None, None, 256usize, 200_000u32, None),
+                _ => (
+                    Some("/EFI/cranos/CRANOSWL.CPO"),
+                    None,
+                    256usize,
+                    200_000u32,
+                    Some("console=ttyS0 quiet panic=-1"),
+                ),
+            };
+            let kernel = extract_json_str(json_payload, "kernel")
+                .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
+            let initrd = extract_json_str(json_payload, "initrd")
+                .or_else(|| def_initrd.map(String::from));
+            let blk = extract_json_str(json_payload, "blk").or_else(|| def_blk.map(String::from));
+            let cmdline = extract_json_str(json_payload, "cmdline")
+                .or_else(|| def_cmd.map(String::from));
+            let mem_mib = extract_json_usize(json_payload, "mem_mib")
+                .unwrap_or(def_mem)
+                .clamp(64, 2048);
+            let max_exits = (extract_json_usize(json_payload, "max_exits").unwrap_or(def_exits as usize) as u32)
+                .clamp(1_000, 4_000_000);
+            match crate::svm::boot_linux_bzimage_from_ext4(
+                &kernel,
+                initrd.as_deref(),
+                blk.as_deref(),
+                mem_mib,
+                max_exits,
+                cmdline.as_deref(),
+                gpu_pt,
+            ) {
+                Ok(json_res) => {
+                    let trimmed: String = json_res.chars().take(1800).collect();
+                    ToolOutcome::plain(
+                        resolved,
+                        format!("[tool run_linux_vm({}) -> ok]", preset),
+                        trimmed,
+                    )
+                }
+                Err(err) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool run_linux_vm({}) -> error]", preset),
+                    format!("error: {}", err),
+                ),
+            }
         }
         other => {
             if let Some(ct) = cranscript::find_custom_tool(other) {

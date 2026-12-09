@@ -270,19 +270,22 @@ impl GpuDemoSession {
         Ok(Self { view, target, pending_flip: false })
     }
 
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self) -> bool {
         if self.pending_flip {
             if let Ok(Some(ps)) = self.target.flip_paced(true, true) {
                 self.pending_flip = ps.skipped_busy;
+                return !ps.skipped_busy;
             }
-            return;
+            return false;
         }
         let (tex, tv) = self.target.back();
         if let Ok(true) = self.view.draw(tex, tv)
             && let Ok(Some(ps)) = self.target.flip_paced(true, true)
         {
             self.pending_flip = ps.skipped_busy;
+            return !ps.skipped_busy;
         }
+        false
     }
 }
 

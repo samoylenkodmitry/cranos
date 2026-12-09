@@ -2109,6 +2109,22 @@ impl NetStack {
             #[cfg(not(feature = "wgpu-custom"))]
             let body = String::from("{\"enabled\":false}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/wgpu_3d_probe" {
+            #[cfg(feature = "wgpu-custom")]
+            match crate::wgpu_custom::run_3d_probe() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
+                }
+            }
+            #[cfg(not(feature = "wgpu-custom"))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
+            );
         } else if method == "POST" && path_base == "/gpu/wgpu_probe" {
             #[cfg(feature = "wgpu-custom")]
             match crate::wgpu_custom::run_probe() {
@@ -2162,6 +2178,16 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
                 }
             }
+        } else if method == "POST" && path_base == "/gpu/3d_wgsl" {
+            match crate::nvgpu_3d::run_cranpose_wgsl_probe() {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                    self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/boot/slots" {
             let body = crate::boot_slots::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -2197,6 +2223,14 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/vm/probe" {
             match crate::svm::run_vmrun_probe() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                    self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/vm/probe64" {
+            match crate::svm::run_long_mode_probe() {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err(err) => {
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));

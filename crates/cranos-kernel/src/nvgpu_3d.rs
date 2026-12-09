@@ -30,6 +30,7 @@ const SUBC_3D: u32 = 0;
 const NVC597_WAIT_FOR_IDLE: u32 = 0x0110;
 const NVC597_SET_API_MANDATED_EARLY_Z: u32 = 0x0210;
 const NVC597_SET_INSTANCE_COUNT: u32 = 0x0220;
+const NVC597_SET_INDEX_BUFFER_SIZE_A: u32 = 0x0238;
 const NVC597_SET_RENDER_ENABLE_CONTROL: u32 = 0x030C;
 const NVC597_SET_SUBTILING_PERF_KNOB_A: u32 = 0x0360;
 const NVC597_SET_RASTER_ENABLE: u32 = 0x037C;
@@ -78,6 +79,9 @@ const NVC597_END: u32 = 0x1614;
 const NVC597_BEGIN: u32 = 0x1618;
 const NVC597_SET_DA_OUTPUT: u32 = 0x164C;
 const NVC597_SET_POINT_CENTER_MODE: u32 = 0x165C;
+const NVC597_SET_INDEX_BUFFER_A: u32 = 0x17C8;
+const NVC597_SET_INDEX_BUFFER_E: u32 = 0x17D8;
+const NVC597_SET_INDEX_BUFFER_F: u32 = 0x17DC;
 const NVC597_SET_VERTEX_STREAM_INSTANCE_A_0: u32 = 0x1880;
 const NVC597_OGL_SET_CULL: u32 = 0x1918;
 const NVC597_SET_VIEWPORT_SCALE_OFFSET: u32 = 0x192C;
@@ -96,16 +100,99 @@ const NVC597_SET_PIPELINE_PROGRAM_ADDRESS_A_0: u32 = 0x2014;
 const NVC597_SET_CONSTANT_BUFFER_SELECTOR_A: u32 = 0x2380;
 const NVC597_BIND_GROUP_CONSTANT_BUFFER_0: u32 = 0x2410;
 
-const SHADER_TYPE_VERTEX: u32 = 1;
-const SHADER_TYPE_PIXEL: u32 = 5;
-const BIND_GROUP_VERTEX: u32 = 0;
-const BIND_GROUP_PIXEL: u32 = 4;
-const BEGIN_OP_TRIANGLES: u32 = 4;
+pub const SHADER_TYPE_VERTEX: u32 = 1;
+pub const SHADER_TYPE_PIXEL: u32 = 5;
+pub const BIND_GROUP_VERTEX: u32 = 0;
+pub const BIND_GROUP_PIXEL: u32 = 4;
+pub const BEGIN_OP_TRIANGLES: u32 = 4;
 const POLYGON_MODE_FILL: u32 = 0x1B02;
 const ATTR_FMT_R32_G32_B32_A32: u32 = 0x01;
 const ATTR_FMT_R32_G32: u32 = 0x04;
 const ATTR_NUM_FLOAT: u32 = 0x07;
 const INV_SHADER_ALL: u32 = (1 << 0) | (1 << 4) | (1 << 12);
+const CRNV_MAGIC: u32 = 0x564E_5243;
+
+/// Parsed `CRNV` v1 offline shader binary produced by `scripts/cranos_nak_compile.c --crnv`.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub struct CrnvBlob<'a> {
+    pub sm: u32,
+    pub stage: u32,
+    pub num_gprs: u32,
+    pub slm_size: u32,
+    pub hdr: [u32; 32],
+    pub code: &'a [u8],
+    pub const_data: &'a [u8],
+}
+
+/// Decodes a `CRNV` v1 graphics shader payload (40-byte header + 128-byte SPH v4 + SASS).
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn parse_crnv(bytes: &[u8]) -> Option<CrnvBlob<'_>> {
+    if bytes.len() < 40 {
+        return None;
+    }
+    let rd = |off: usize| {
+        u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+    if rd(0) != CRNV_MAGIC || rd(4) != 1 {
+        return None;
+    }
+    let sm = rd(8);
+    let stage = rd(12);
+    let num_gprs = rd(16);
+    let slm_size = rd(20);
+    let hdr_bytes = rd(24) as usize;
+    let code_bytes = rd(28) as usize;
+    let const_bytes = rd(32) as usize;
+    if hdr_bytes != 128 || code_bytes == 0 || (code_bytes % 16) != 0 {
+        return None;
+    }
+    let code_off = 40 + hdr_bytes;
+    let const_off = code_off.checked_add(code_bytes)?;
+    let end = const_off.checked_add(const_bytes)?;
+    if bytes.len() < end {
+        return None;
+    }
+    let mut hdr = [0u32; 32];
+    for (i, slot) in hdr.iter_mut().enumerate() {
+        *slot = rd(40 + i * 4);
+    }
+    Some(CrnvBlob {
+        sm,
+        stage,
+        num_gprs,
+        slm_size,
+        hdr,
+        code: &bytes[code_off..const_off],
+        const_data: &bytes[const_off..end],
+    })
+}
+
+/// Encodes a Turing `sm_75` SPH v4 header and SASS slice into `u32` words suitable for
+/// `wgpu::ShaderModuleDescriptorPassthrough::spirv`.
+#[allow(dead_code)]
+pub fn encode_crnv_words(stage: u32, num_gprs: u32, hdr: &[u32; 32], code: &[u8]) -> Vec<u32> {
+    let mut words = Vec::with_capacity(10 + 32 + code.len().div_ceil(4));
+    words.extend_from_slice(&[
+        CRNV_MAGIC,
+        1,
+        75,
+        stage,
+        num_gprs,
+        0,
+        128,
+        code.len() as u32,
+        0,
+        0,
+    ]);
+    words.extend_from_slice(hdr);
+    for chunk in code.chunks(4) {
+        let mut b = [0u8; 4];
+        b[..chunk.len()].copy_from_slice(chunk);
+        words.push(u32::from_le_bytes(b));
+    }
+    words
+}
 
 // Official `clc597.h` OGL blend coefficients.
 const OGL_SRC_ALPHA: u32 = 0x4302;
@@ -535,6 +622,90 @@ pub fn emit_draw_arrays(pb: &mut Vec<u32>, topology: u32, first_vertex: u32, ver
     ]);
 }
 
+/// Emits `0xC597` Turing index buffer binding using `SET_INDEX_BUFFER_SIZE_A/B`.
+pub fn emit_bind_index_buffer(pb: &mut Vec<u32>, ib_va: u64, size_bytes: u32, is_u32: bool) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_INDEX_BUFFER_A, 2),
+        (ib_va >> 32) as u32,
+        ib_va as u32,
+        nvm_hdr(SUBC_3D, NVC597_SET_INDEX_BUFFER_SIZE_A, 2),
+        0,
+        size_bytes,
+        nvm_hdr(SUBC_3D, NVC597_SET_INDEX_BUFFER_E, 1),
+        if is_u32 { 2 } else { 1 }, // TWO_BYTES=1, FOUR_BYTES=2
+    ]);
+}
+
+/// Emits an indexed `0xC597` single-instance `BEGIN` / `DRAW_INDEX_BUFFER` / `END` sequence.
+pub fn emit_draw_indexed(pb: &mut Vec<u32>, topology: u32, first_index: u32, index_count: u32) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_INSTANCE_COUNT, 1),
+        1,
+        nvm_hdr(SUBC_3D, NVC597_BEGIN, 1),
+        (topology & 0xF) | (1 << 31),
+        nvm_hdr(SUBC_3D, NVC597_SET_INDEX_BUFFER_F, 2),
+        first_index,
+        index_count,
+        nvm_hdr(SUBC_3D, NVC597_END, 1),
+        0,
+    ]);
+}
+
+/// Emits `0xC597` ROP color target 0 clear (`RGBA`).
+pub fn emit_clear_color(pb: &mut Vec<u32>, rgba: [f32; 4]) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_CLEAR_SURFACE_CONTROL, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_COLOR_CLEAR_VALUE_0, 4),
+        rgba[0].to_bits(),
+        rgba[1].to_bits(),
+        rgba[2].to_bits(),
+        rgba[3].to_bits(),
+        nvm_hdr(SUBC_3D, NVC597_CLEAR_SURFACE, 1),
+        0x3C, // R|G|B|A, MRT 0
+    ]);
+}
+
+/// Emits instruction, global-data, and constant shader cache invalidation without WFI.
+pub fn emit_invalidate_shaders(pb: &mut Vec<u32>) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
+        INV_SHADER_ALL,
+    ]);
+}
+
+/// Emits one vertex attribute format word at `location`.
+#[allow(dead_code)]
+pub fn emit_vertex_attr(pb: &mut Vec<u32>, location: u32, encoded: u32) {
+    if location < 32 {
+        pb.extend_from_slice(&[
+            nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_ATTRIBUTE_A_0 + location * 4, 1),
+            encoded,
+        ]);
+    }
+}
+
+/// Emits scissor rectangle `x, y, width, height` on viewport 0.
+#[allow(dead_code)]
+pub fn emit_scissor(pb: &mut Vec<u32>, x: u32, y: u32, width: u32, height: u32) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_SCISSOR_ENABLE_0, 3),
+        1,
+        (x & 0xFFFF) | (((x + width) & 0xFFFF) << 16),
+        (y & 0xFFFF) | (((y + height) & 0xFFFF) << 16),
+    ]);
+}
+
+/// Emits pending-write flush and engine wait-for-idle on subchannel 0.
+pub fn emit_flush_wfi(pb: &mut Vec<u32>) {
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_FLUSH_PENDING_WRITES, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_WAIT_FOR_IDLE, 1),
+        0,
+    ]);
+}
+
 /// Issues a hardware `TURING_A` (`0xC597`) `CLEAR_SURFACE` on a pitch-linear `RGBA8` VRAM surface.
 pub fn clear_color_target_pitch(
     st: &mut ComputeState,
@@ -761,17 +932,8 @@ pub fn run_triangle_probe() -> Result<String, String> {
             nvm_hdr(SUBC_3D, NVC597_CLEAR_SURFACE, 1),
             0x3C,
         ]);
-        // Submit each context method packet individually in the probe so any illegal method names itself.
-        let mut idx = 0usize;
-        while idx < pb_ctx.len() {
-            let hdr = pb_ctx[idx];
-            let count = ((hdr >> 16) & 0x1FFF) as usize;
-            let mthd = (hdr & 0xFFF) << 2;
-            let end = (idx + 1 + count).min(pb_ctx.len());
-            let tag = format!("tri_ctx_{mthd:#06x}");
-            st.submit_gr_sync(&pb_ctx[idx..end], 500, &tag)?;
-            idx = end;
-        }
+        // Submit verified baseline 3D context + clear in a single batch.
+        st.submit_gr_sync(&pb_ctx, 2000, "turing_3d_tri_ctx")?;
 
         let mut pb_bind = Vec::with_capacity(40);
         pb_bind.extend_from_slice(&[
@@ -874,5 +1036,165 @@ pub fn run_triangle_probe() -> Result<String, String> {
         near_r[0], near_r[1], near_r[2], near_r[3],
         near_g[0], near_g[1], near_g[2], near_g[3],
         near_b[0], near_b[1], near_b[2], near_b[3],
+    ))
+}
+
+/// Runs Cranpose's verbatim production `runtime_shader_prelude.wgsl::fullscreen_vs` and
+/// `rounded_alpha_mask.wgsl::effect_fs` (compiled offline via `naga 31.0.1` + Mesa 26.0.1 NAK)
+/// with an indexed 6-index quad (`u16`), `cbuf[5]` 1 KiB uniform table, hardware `TXQ.DIMS`,
+/// and bindless 2D `TIC[0]`/`TSC[1]` TMU sampling inside `GOP_VRAM_RESERVE` (`0 MiB` LLM VRAM).
+pub fn run_cranpose_wgsl_probe() -> Result<String, String> {
+    if !vram_arbiter::can_submit_ui_gpu() {
+        return Err(String::from("GPU busy with LLM decode batch or not initialized"));
+    }
+    let (scratch_va, scratch_bytes) = nvgpu_ui::gop_scratch_region()
+        .ok_or_else(|| String::from("GOP reserve scratch region unavailable"))?;
+    const W: u32 = 64;
+    const H: u32 = 64;
+    const PITCH: u32 = W * 4;
+    const RT_BYTES: usize = (PITCH * H) as usize; // 16 KiB
+    const TOTAL_NEED: u64 = 0xD000; // 52 KiB at tail of GOP scratch
+    if scratch_bytes < TOTAL_NEED + 0x1000 {
+        return Err(String::from("GOP reserve scratch too small for WGSL quad probe"));
+    }
+
+    let base_va = (scratch_va + scratch_bytes - TOTAL_NEED) & !0xFFF;
+    let vs_va = base_va;
+    let fs_va = base_va + 0x0800;
+    let tic_va = base_va + 0x2000;
+    let tsc_va = base_va + 0x2400;
+    let ubo_va = base_va + 0x2800; // 1024 B (`u: array<vec4<f32>, 64>`)
+    let ib_va = base_va + 0x3000;
+    let src_va = base_va + 0x4000; // 16 KiB input texture
+    let dst_va = base_va + 0x8000; // 16 KiB render target
+
+    let orange: [u8; 4] = [240, 140, 60, 255];
+    let cyan: [u8; 4] = [40, 200, 220, 255];
+    let mut src_px = vec![0u8; RT_BYTES];
+    for y in 0..H {
+        for x in 0..W {
+            let off = ((y * W + x) * 4) as usize;
+            let c = if x < W / 2 { orange } else { cyan };
+            src_px[off..off + 4].copy_from_slice(&c);
+        }
+    }
+
+    let tic0 = TicDesc::pitch_2d_rgba8(src_va, W, H, PITCH, false);
+    let tsc_near = TscDesc::new(
+        SamplerAddress::ClampToEdge,
+        SamplerAddress::ClampToEdge,
+        SamplerFilter::Nearest,
+        SamplerFilter::Nearest,
+        false,
+    );
+    let mut tsc_pool = [0u8; 64];
+    tsc_pool[0..32].copy_from_slice(&tsc_near.to_bytes());
+    tsc_pool[32..64].copy_from_slice(&tsc_near.to_bytes());
+
+    let mut u_floats = [0.0f32; 256];
+    u_floats[0] = W as f32;
+    u_floats[1] = H as f32;
+    u_floats[2] = 1.0; // feather_px
+    u_floats[3] = 20.0; // radius TL
+    u_floats[4] = 20.0; // radius TR
+    u_floats[5] = 20.0; // radius BR
+    u_floats[6] = 20.0; // radius BL
+    u_floats[248] = 0.0;
+    u_floats[249] = 0.0;
+    u_floats[250] = W as f32;
+    u_floats[251] = H as f32;
+    let mut ubo_bytes = [0u8; 1024];
+    for (i, f) in u_floats.iter().enumerate() {
+        ubo_bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+    }
+
+    let indices: [u16; 6] = [0, 1, 2, 2, 1, 3];
+    let mut ib_bytes = [0u8; 16];
+    for (i, idx) in indices.iter().enumerate() {
+        ib_bytes[i * 2..i * 2 + 2].copy_from_slice(&idx.to_le_bytes());
+    }
+
+    let mut dst_px = vec![0u8; RT_BYTES];
+    let sem = nvgpu_exec::with_compute(|st| {
+        st.ensure_turing_3d()?;
+        upload_shader_stage(
+            st,
+            vs_va,
+            &nvgpu_3d_shaders::CP_FULLSCREEN_VS_HDR,
+            nvgpu_3d_shaders::CP_FULLSCREEN_VS_CODE,
+        )?;
+        upload_shader_stage(
+            st,
+            fs_va,
+            &nvgpu_3d_shaders::CP_ROUNDED_MASK_FS_HDR,
+            nvgpu_3d_shaders::CP_ROUNDED_MASK_FS_CODE,
+        )?;
+        st.upload_bytes_to_vram(tic_va, &tic0.to_bytes())?;
+        st.upload_bytes_to_vram(tsc_va, &tsc_pool)?;
+        st.upload_bytes_to_vram(ubo_va, &ubo_bytes)?;
+        st.upload_bytes_to_vram(ib_va, &ib_bytes)?;
+        st.upload_bytes_to_vram(src_va, &src_px)?;
+
+        let mut pb = Vec::with_capacity(192);
+        emit_init_3d_context(&mut pb);
+        emit_bind_tex_pools(&mut pb, tic_va, 1, tsc_va, 1);
+        GraphicsPipelineState {
+            width: W,
+            height: H,
+            alpha_blend: false,
+            depth_test: false,
+            depth_write: false,
+            msaa_mode: 0,
+        }
+        .emit_pushbuffer(&mut pb);
+        emit_bind_color_target_pitch(&mut pb, dst_va, W, H, PITCH);
+        emit_clear_color(&mut pb, [0.5, 0.0, 0.5, 1.0]);
+        emit_invalidate_shaders(&mut pb);
+        emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 5, ubo_va, 1024);
+        emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 5, ubo_va, 1024);
+        emit_bind_shader_stage(
+            &mut pb,
+            SHADER_TYPE_VERTEX,
+            BIND_GROUP_VERTEX,
+            vs_va,
+            nvgpu_3d_shaders::CP_FULLSCREEN_VS_NUM_GPRS,
+        );
+        emit_bind_shader_stage(
+            &mut pb,
+            SHADER_TYPE_PIXEL,
+            BIND_GROUP_PIXEL,
+            fs_va,
+            nvgpu_3d_shaders::CP_ROUNDED_MASK_FS_NUM_GPRS,
+        );
+        emit_bind_index_buffer(&mut pb, ib_va, 12, false);
+        emit_draw_indexed(&mut pb, BEGIN_OP_TRIANGLES, 0, 6);
+        emit_flush_wfi(&mut pb);
+        let seq = st.submit_gr_sync(&pb, 2000, "turing_3d_cranpose_wgsl")?;
+        st.download_bytes_from_vram(dst_va, &mut dst_px)?;
+        Ok(seq)
+    })?;
+
+    let c_tl = px_at(&dst_px, W, 0, 0);
+    let c_br = px_at(&dst_px, W, 63, 63);
+    let left = px_at(&dst_px, W, 20, 32);
+    let right = px_at(&dst_px, W, 44, 32);
+    let masked_px = dst_px.chunks_exact(4).filter(|p| *p == [0, 0, 0, 0]).count();
+    let opaque_px = dst_px.chunks_exact(4).filter(|p| p[3] == 255).count();
+    let ok = c_tl == [0, 0, 0, 0]
+        && c_br == [0, 0, 0, 0]
+        && left == orange
+        && right == cyan
+        && masked_px > 200
+        && opaque_px > 3400;
+    Ok(format!(
+        "{{\"ok\":{},\"shader\":\"cranpose/rounded_alpha_mask.wgsl\",\"indexed\":true,\"txq_and_bindless_tmu\":true,\"sem\":{},\"opaque_px\":{},\"masked_px\":{},\"corner_tl\":[{},{},{},{}],\"corner_br\":[{},{},{},{}],\"left\":[{},{},{},{}],\"right\":[{},{},{},{}],\"llm_vram_mib\":0}}\n",
+        ok,
+        sem,
+        opaque_px,
+        masked_px,
+        c_tl[0], c_tl[1], c_tl[2], c_tl[3],
+        c_br[0], c_br[1], c_br[2], c_br[3],
+        left[0], left[1], left[2], left[3],
+        right[0], right[1], right[2], right[3],
     ))
 }

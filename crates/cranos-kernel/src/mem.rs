@@ -243,6 +243,7 @@ pub struct MemoryStats {
 static MODEL_ARENA_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MODEL_ARENA_CAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static MODEL_ARENA_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static VM_ARENA_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 pub fn init(boot_info: &BootInfo) -> MemoryStats {
     let regions = unsafe { boot_info.memory_regions() };
@@ -336,7 +337,8 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
     if base == 0 || cap == 0 {
         return Err("no model arena reserved (insufficient RAM)");
     }
-    if size_bytes > cap {
+    let vm_used = VM_ARENA_USED.load(Ordering::Acquire);
+    if size_bytes > cap.saturating_sub(vm_used) {
         return Err("model exceeds available physical RAM arena");
     }
     MODEL_ARENA_USED.store(size_bytes, Ordering::Release);
@@ -346,6 +348,36 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
 /// Releases the active model arena reservation after dropping `LlmSession`.
 pub fn release_model_arena() {
     MODEL_ARENA_USED.store(0, Ordering::Release);
+}
+
+/// Reserves a disposable 2 MiB-aligned slice from the upper tail of the physical arena
+/// for an on-demand micro-VM without overlapping live model weights.
+pub fn acquire_vm_arena(size_bytes: usize) -> Result<(u64, usize), &'static str> {
+    const ALIGN: usize = 2 << 20;
+    let want = size_bytes.max(ALIGN).div_ceil(ALIGN) * ALIGN;
+    let base = MODEL_ARENA_BASE.load(Ordering::Acquire);
+    let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
+    let llm_used = MODEL_ARENA_USED.load(Ordering::Acquire).div_ceil(ALIGN) * ALIGN;
+    if base == 0 || cap < llm_used.saturating_add(want) {
+        return Err("insufficient free arena RAM for micro-VM");
+    }
+    if VM_ARENA_USED
+        .compare_exchange(0, want, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("disposable micro-VM arena already reserved");
+    }
+    Ok((base + (cap - want) as u64, want))
+}
+
+/// Reclaims 100% of the active disposable micro-VM arena slice.
+pub fn release_vm_arena() {
+    VM_ARENA_USED.store(0, Ordering::Release);
+}
+
+/// Returns bytes currently reserved by an active disposable micro-VM (`0` at rest).
+pub fn vm_arena_used_bytes() -> usize {
+    VM_ARENA_USED.load(Ordering::Acquire)
 }
 
 /// Returns `(phys_base, capacity_bytes)` of the 2 MiB-aligned Model Arena (`(0, 0)` if unreserved).
@@ -362,7 +394,8 @@ pub fn free_arena_range() -> Option<(u64, usize)> {
     let base = MODEL_ARENA_BASE.load(Ordering::Acquire);
     let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
     let used = MODEL_ARENA_USED.load(Ordering::Acquire);
-    if base != 0 && cap >= (16 << 20) && used == 0 {
+    let vm_used = VM_ARENA_USED.load(Ordering::Acquire);
+    if base != 0 && cap >= (16 << 20) && used == 0 && vm_used == 0 {
         Some((base, cap))
     } else {
         None

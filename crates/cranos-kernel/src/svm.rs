@@ -9,6 +9,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::arch::asm;
 use core::ptr::write_volatile;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -19,12 +20,15 @@ use crate::ring0;
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_VM_CR: u32 = 0xC001_0114;
 const MSR_VM_HSAVE_PA: u32 = 0xC001_0117;
+const EFER_LME: u64 = 1 << 8;
+const EFER_LMA: u64 = 1 << 10;
 const EFER_SVME: u64 = 1 << 12;
 const VM_CR_SVMDIS: u64 = 1 << 4;
 
 // VMCB Control Area offsets (AMD APM Vol 2, Table B-1).
 const VMCB_INTERCEPT_MISC1: usize = 0x00C;
 const VMCB_INTERCEPT_MISC2: usize = 0x010;
+const VMCB_IOPM_BASE_PA: usize = 0x040;
 const VMCB_GUEST_ASID: usize = 0x058;
 const VMCB_TLB_CONTROL: usize = 0x05C;
 const VMCB_EXITCODE: usize = 0x070;
@@ -55,7 +59,70 @@ const SAVE_RSP: usize = SAVE + 0x1D8;
 const SAVE_RAX: usize = SAVE + 0x1F8;
 const SAVE_G_PAT: usize = SAVE + 0x268;
 
+const VMEXIT_CPUID: u64 = 0x72;
+const VMEXIT_HLT: u64 = 0x78;
+const VMEXIT_IOIO: u64 = 0x7B;
 const VMEXIT_VMMCALL: u64 = 0x81;
+const SHARED_FB_GPA: u64 = 0x0010_0000;
+const MAX_SERIAL_BYTES: usize = 16 * 1024;
+const MAX_NPT_PD_PAGES: usize = 4; // Up to 4 GiB via 2 MiB NPT huge pages
+
+/// Guest general-purpose registers not stored automatically inside the AMD VMCB.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GuestRegs {
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+}
+
+/// RAII reservation of disposable physical guest RAM reclaimed completely on drop.
+pub struct DisposableGuestRam {
+    pub phys_base: u64,
+    pub size_bytes: usize,
+}
+
+impl DisposableGuestRam {
+    pub fn allocate(size_bytes: usize) -> Result<Self, String> {
+        let (phys_base, granted) = mem::acquire_vm_arena(size_bytes).map_err(String::from)?;
+        unsafe { core::ptr::write_bytes(phys_base as *mut u8, 0, granted.min(2 << 20)) };
+        Ok(Self {
+            phys_base,
+            size_bytes: granted,
+        })
+    }
+}
+
+impl Drop for DisposableGuestRam {
+    fn drop(&mut self) {
+        // Clear initial page-table/header slice before returning 100% of arena RAM.
+        unsafe { core::ptr::write_bytes(self.phys_base as *mut u8, 0, self.size_bytes.min(0x10000)) };
+        mem::release_vm_arena();
+    }
+}
+
+/// Summary returned when a 64-bit direct-boot micro-VM guest yields or halts.
+pub struct GuestRunResult {
+    pub exit_code: u64,
+    pub guest_rax: u64,
+    pub guest_rip: u64,
+    pub total_exits: u32,
+    pub io_exits: u32,
+    pub serial_out: Vec<u8>,
+    pub shared_px: [u8; 4],
+    pub arena_bytes_during: usize,
+}
 
 static PROBE_RUNS: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT_CODE: AtomicU64 = AtomicU64::new(0);
@@ -181,58 +248,82 @@ unsafe fn write_seg(vmcb: u64, off: usize, selector: u16, attrib: u16, limit: u3
     }
 }
 
-/// Executes one AMD `SVM` `VMRUN` entry/exit cycle, preserving host GPRs and flags.
+/// Executes one AMD `SVM` `VMRUN` entry/exit cycle, preserving both host and guest GPRs.
 #[inline(never)]
-unsafe fn execute_vmrun(vmcb_pa: u64) {
+unsafe fn execute_vmrun_regs(vmcb_pa: u64, regs: *mut GuestRegs) {
     unsafe {
         asm!(
-            "pushfq",
-            "cli",
             "push rbx",
             "push rbp",
-            "push rcx",
-            "push rdx",
-            "push rsi",
-            "push rdi",
-            "push r8",
-            "push r9",
-            "push r10",
-            "push r11",
             "push r12",
             "push r13",
             "push r14",
             "push r15",
+            "pushfq",
+            "cli",
+            "push rdi",
+            "mov rbx, [rdi + 0]",
+            "mov rcx, [rdi + 8]",
+            "mov rdx, [rdi + 16]",
+            "mov rsi, [rdi + 24]",
+            "mov rbp, [rdi + 40]",
+            "mov r8,  [rdi + 48]",
+            "mov r9,  [rdi + 56]",
+            "mov r10, [rdi + 64]",
+            "mov r11, [rdi + 72]",
+            "mov r12, [rdi + 80]",
+            "mov r13, [rdi + 88]",
+            "mov r14, [rdi + 96]",
+            "mov r15, [rdi + 104]",
+            "mov rdi, [rdi + 32]",
             "clgi",
             "vmrun rax",
+            "xchg rdi, [rsp]",
+            "mov [rdi + 0],   rbx",
+            "mov [rdi + 8],   rcx",
+            "mov [rdi + 16],  rdx",
+            "mov [rdi + 24],  rsi",
+            "mov [rdi + 40],  rbp",
+            "mov [rdi + 48],  r8",
+            "mov [rdi + 56],  r9",
+            "mov [rdi + 64],  r10",
+            "mov [rdi + 72],  r11",
+            "mov [rdi + 80],  r12",
+            "mov [rdi + 88],  r13",
+            "mov [rdi + 96],  r14",
+            "mov [rdi + 104], r15",
+            "pop rcx",
+            "mov [rdi + 32],  rcx",
             "stgi",
+            "popfq",
             "pop r15",
             "pop r14",
             "pop r13",
             "pop r12",
-            "pop r11",
-            "pop r10",
-            "pop r9",
-            "pop r8",
-            "pop rdi",
-            "pop rsi",
-            "pop rdx",
-            "pop rcx",
             "pop rbp",
             "pop rbx",
-            "popfq",
             inout("rax") vmcb_pa => _,
+            inout("rdi") regs => _,
+            out("rcx") _,
+            out("rdx") _,
+            out("rsi") _,
+            out("r8") _,
+            out("r9") _,
+            out("r10") _,
+            out("r11") _,
             options(preserves_flags)
         );
     }
 }
 
-/// Reusable physical scratch pages for the opt-in `SVM` `VMRUN` self-test.
+/// Reusable physical control structures (`HSAVE`, `VMCB`, 12 KiB `IOPM`, and `NPT` root tables).
 struct SvmProbePages {
     hsave_pa: u64,
     vmcb_pa: u64,
+    iopm_pa: u64,
     npt_pml4_pa: u64,
     npt_pdpt_pa: u64,
-    npt_pd_pa: u64,
+    npt_pd_pas: [u64; MAX_NPT_PD_PAGES],
     guest_pa: u64,
 }
 
@@ -243,26 +334,28 @@ fn get_or_alloc_pages() -> Result<&'static SvmProbePages, String> {
     if slot.is_none() {
         let hsave_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc hsave failed")?;
         let vmcb_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc vmcb failed")?;
+        let iopm_pa = mem::alloc_dma_zeroed(12288, 4096).ok_or("alloc iopm failed")?;
         let npt_pml4_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc npt pml4 failed")?;
         let npt_pdpt_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc npt pdpt failed")?;
-        let npt_pd_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc npt pd failed")?;
+        let mut npt_pd_pas = [0u64; MAX_NPT_PD_PAGES];
+        for entry in &mut npt_pd_pas {
+            *entry = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc npt pd failed")?;
+        }
         let guest_pa = mem::alloc_dma_zeroed(2 << 20, 2 << 20).ok_or("alloc 2MiB guest failed")?;
         *slot = Some(SvmProbePages {
             hsave_pa,
             vmcb_pa,
+            iopm_pa,
             npt_pml4_pa,
             npt_pdpt_pa,
-            npt_pd_pa,
+            npt_pd_pas,
             guest_pa,
         });
     }
     Ok(slot.as_ref().unwrap())
 }
 
-/// Runs a live bare-metal AMD `SVM` + `NPT` `VMRUN` proof:
-/// maps one 2 MiB guest page via 4-level `NPT`, executes `mov eax, 19; add eax, 23; vmmcall`,
-/// checks `exitcode == 0x81` (`VMEXIT_VMMCALL`) and `guest_rax == 42`, and disables `EFER.SVME`.
-pub fn run_vmrun_probe() -> Result<String, String> {
+fn require_svm_caps() -> Result<SvmCaps, String> {
     let caps = probe();
     if !caps.svm_supported {
         let v = core::str::from_utf8(&caps.vendor).unwrap_or("unknown");
@@ -277,21 +370,40 @@ pub fn run_vmrun_probe() -> Result<String, String> {
             caps.npt, caps.nasid
         ));
     }
+    Ok(caps)
+}
 
+unsafe fn map_npt_2mib(pages: &SvmProbePages, guest_hpa: u64, size_bytes: usize) {
+    unsafe {
+        core::ptr::write_bytes(pages.npt_pml4_pa as *mut u8, 0, 4096);
+        core::ptr::write_bytes(pages.npt_pdpt_pa as *mut u8, 0, 4096);
+        wr_u64(pages.npt_pml4_pa, 0, pages.npt_pdpt_pa | 0x07);
+        let max_chunks = MAX_NPT_PD_PAGES * 512;
+        let chunks = size_bytes.div_ceil(2 << 20).min(max_chunks);
+        let pds_needed = chunks.div_ceil(512);
+        for (pd_i, &pd_pa) in pages.npt_pd_pas.iter().take(pds_needed).enumerate() {
+            core::ptr::write_bytes(pd_pa as *mut u8, 0, 4096);
+            wr_u64(pages.npt_pdpt_pa, pd_i * 8, pd_pa | 0x07);
+        }
+        for i in 0..chunks {
+            let pd_pa = pages.npt_pd_pas[i / 512];
+            let slot = i % 512;
+            wr_u64(pd_pa, slot * 8, (guest_hpa + (i as u64) * (2 << 20)) | 0x87);
+        }
+    }
+}
+
+/// Runs a live bare-metal AMD `SVM` + `NPT` `VMRUN` proof:
+/// maps one 2 MiB guest page via 4-level `NPT`, executes `mov eax, 19; add eax, 23; vmmcall`,
+/// checks `exitcode == 0x81` (`VMEXIT_VMMCALL`) and `guest_rax == 42`, and disables `EFER.SVME`.
+pub fn run_vmrun_probe() -> Result<String, String> {
+    let caps = require_svm_caps()?;
     let pages = get_or_alloc_pages()?;
 
-    // Clear VMCB and NPT tables for a clean deterministic run.
     unsafe {
         core::ptr::write_bytes(pages.hsave_pa as *mut u8, 0, 4096);
         core::ptr::write_bytes(pages.vmcb_pa as *mut u8, 0, 4096);
-        core::ptr::write_bytes(pages.npt_pml4_pa as *mut u8, 0, 4096);
-        core::ptr::write_bytes(pages.npt_pdpt_pa as *mut u8, 0, 4096);
-        core::ptr::write_bytes(pages.npt_pd_pa as *mut u8, 0, 4096);
-
-        // AMD NPT treats all guest accesses as user-mode: P | RW | US (0x07), 2 MiB leaf PS (0x87).
-        wr_u64(pages.npt_pml4_pa, 0, pages.npt_pdpt_pa | 0x07);
-        wr_u64(pages.npt_pdpt_pa, 0, pages.npt_pd_pa | 0x07);
-        wr_u64(pages.npt_pd_pa, 0, pages.guest_pa | 0x87);
+        map_npt_2mib(pages, pages.guest_pa, 2 << 20);
 
         // Tiny 16-bit real-mode guest at GPA 0x1000:
         //   mov eax, 19    (66 B8 13 00 00 00)
@@ -337,10 +449,11 @@ pub fn run_vmrun_probe() -> Result<String, String> {
         wr_u64(v, SAVE_RAX, 0);
         wr_u64(v, SAVE_G_PAT, 0x0007_0406_0007_0406);
 
+        let mut regs = GuestRegs::default();
         let orig_efer = rdmsr(MSR_EFER);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
-        execute_vmrun(v);
+        execute_vmrun_regs(v, &mut regs);
         wrmsr(MSR_VM_HSAVE_PA, 0);
         wrmsr(MSR_EFER, orig_efer);
     }
@@ -363,11 +476,210 @@ pub fn run_vmrun_probe() -> Result<String, String> {
     ))
 }
 
+/// Direct-boots a 64-bit long-mode guest binary inside a disposable upper-arena RAM slice
+/// with 4-level identity guest paging, 4-level AMD `NPT`, and `COM1` (`0x3F8..=0x3FF`) `IOPM`
+/// serial interception. All guest RAM is automatically reclaimed before returning.
+pub fn run_guest_64(
+    mem_mib: usize,
+    load_gpa: u64,
+    entry_gpa: u64,
+    initial_rsi: u64,
+    image: &[u8],
+    max_exits: u32,
+) -> Result<GuestRunResult, String> {
+    let _caps = require_svm_caps()?;
+    let pages = get_or_alloc_pages()?;
+    let bytes = mem_mib.clamp(4, MAX_NPT_PD_PAGES * 1024) << 20;
+    let ram = DisposableGuestRam::allocate(bytes)?;
+    let arena_bytes_during = mem::vm_arena_used_bytes();
+    if load_gpa < 0x8000 || load_gpa.saturating_add(image.len() as u64) > ram.size_bytes as u64 {
+        return Err(String::from("64-bit guest image out of disposable RAM bounds"));
+    }
+
+    let gbase = ram.phys_base;
+    let mut regs = GuestRegs {
+        rsi: initial_rsi,
+        ..Default::default()
+    };
+    let mut serial_out = Vec::new();
+    let mut total_exits = 0u32;
+    let mut io_exits = 0u32;
+    let mut exit_code = 0u64;
+
+    unsafe {
+        core::ptr::write_bytes(pages.hsave_pa as *mut u8, 0, 4096);
+        core::ptr::write_bytes(pages.vmcb_pa as *mut u8, 0, 4096);
+        core::ptr::write_bytes(pages.iopm_pa as *mut u8, 0, 12288);
+        // Intercept COM1 I/O ports 0x3F8..=0x3FF (bit offset 0x3F8 -> byte 0x7F = 0xFF).
+        wr_u8(pages.iopm_pa, 0x3F8 / 8, 0xFF);
+        map_npt_2mib(pages, gbase, ram.size_bytes);
+
+        // Guest GDT at GPA 0x1800, 4-level identity page tables at 0x2000..0x7FFF.
+        wr_u64(gbase, 0x1800, 0);
+        wr_u64(gbase, 0x1808, 0x00AF_9A00_0000_FFFF); // 0x08: 64-bit code
+        wr_u64(gbase, 0x1810, 0x00CF_9200_0000_FFFF); // 0x10: 64-bit data
+        wr_u64(gbase, 0x2000, 0x3000 | 0x03);
+        let chunks = (ram.size_bytes >> 21).min(MAX_NPT_PD_PAGES * 512);
+        let pds = chunks.div_ceil(512);
+        for pd_i in 0..pds {
+            let pd_gpa = 0x4000u64 + (pd_i as u64) * 0x1000;
+            wr_u64(gbase, 0x3000 + pd_i * 8, pd_gpa | 0x03);
+        }
+        for i in 0..chunks {
+            let pd_off = 0x4000 + (i / 512) * 0x1000 + (i % 512) * 8;
+            wr_u64(gbase, pd_off, ((i as u64) << 21) | 0x83);
+        }
+
+        core::ptr::copy_nonoverlapping(image.as_ptr(), (gbase + load_gpa) as *mut u8, image.len());
+
+        let v = pages.vmcb_pa;
+        // INTERCEPT_CPUID (bit 18) | INTERCEPT_HLT (bit 24) | INTERCEPT_IOIO (bit 27).
+        wr_u32(v, VMCB_INTERCEPT_MISC1, (1 << 18) | (1 << 24) | (1 << 27));
+        wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1)); // VMRUN | VMMCALL
+        wr_u64(v, VMCB_IOPM_BASE_PA, pages.iopm_pa);
+        wr_u32(v, VMCB_GUEST_ASID, 1);
+        wr_u8(v, VMCB_TLB_CONTROL, 1);
+        wr_u64(v, VMCB_NP_ENABLE, 1);
+        wr_u64(v, VMCB_N_CR3, pages.npt_pml4_pa);
+
+        write_seg(v, SAVE_ES, 0x10, 0x0093, 0xFFFF_FFFF, 0);
+        write_seg(v, SAVE_CS, 0x08, 0x029B, 0xFFFF_FFFF, 0); // 64-bit long mode code (L=1)
+        write_seg(v, SAVE_SS, 0x10, 0x0093, 0xFFFF_FFFF, 0);
+        write_seg(v, SAVE_DS, 0x10, 0x0093, 0xFFFF_FFFF, 0);
+        write_seg(v, SAVE_GDTR, 0, 0, 0x17, 0x1800);
+        write_seg(v, SAVE_IDTR, 0, 0, 0, 0);
+        wr_u8(v, SAVE_CPL, 0);
+        wr_u64(v, SAVE_EFER, EFER_SVME | EFER_LMA | EFER_LME);
+        wr_u64(v, SAVE_CR4, (1 << 5) | (1 << 4)); // PAE | PSE
+        wr_u64(v, SAVE_CR3, 0x2000);
+        wr_u64(v, SAVE_CR0, (1 << 31) | (1 << 16) | (1 << 4) | 1); // PG | WP | ET | PE
+        wr_u64(v, SAVE_DR7, 0x0400);
+        wr_u64(v, SAVE_DR6, 0xFFFF_0FF0);
+        wr_u64(v, SAVE_RFLAGS, 0x0002);
+        wr_u64(v, SAVE_RIP, entry_gpa);
+        wr_u64(v, SAVE_RSP, 0x000F_F000);
+        wr_u64(v, SAVE_RAX, 0);
+        wr_u64(v, SAVE_G_PAT, 0x0007_0406_0007_0406);
+
+        let orig_efer = rdmsr(MSR_EFER);
+        wrmsr(MSR_EFER, orig_efer | EFER_SVME);
+        wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
+
+        while total_exits < max_exits {
+            execute_vmrun_regs(v, &mut regs);
+            wr_u8(v, VMCB_TLB_CONTROL, 0);
+            total_exits += 1;
+            exit_code = rd_u64(v, VMCB_EXITCODE);
+            let info1 = rd_u64(v, VMCB_EXITINFO1);
+            let info2 = rd_u64(v, VMCB_EXITINFO2);
+            match exit_code {
+                VMEXIT_IOIO => {
+                    io_exits += 1;
+                    let is_in = (info1 & 1) != 0;
+                    let port = ((info1 >> 16) & 0xFFFF) as u16;
+                    let rax = rd_u64(v, SAVE_RAX);
+                    if is_in {
+                        let byte = if port == 0x3FD { 0x60 } else { 0x00 };
+                        wr_u64(v, SAVE_RAX, (rax & !0xFF) | byte);
+                    } else if port == 0x3F8 && serial_out.len() < MAX_SERIAL_BYTES {
+                        serial_out.push((rax & 0xFF) as u8);
+                    }
+                    wr_u64(v, SAVE_RIP, info2);
+                }
+                VMEXIT_CPUID => {
+                    let leaf = rd_u64(v, SAVE_RAX) as u32;
+                    let sub = regs.rcx as u32;
+                    let (a, b, c, d) = if leaf == 0x4000_0000 {
+                        (0x4000_0000, 0x6E61_7243, 0x694D_534F, 0x566F_7263) // "CranOSMicroV"
+                    } else {
+                        ring0::cpuid_read(leaf, sub)
+                    };
+                    wr_u64(v, SAVE_RAX, a as u64);
+                    regs.rbx = b as u64;
+                    regs.rcx = c as u64;
+                    regs.rdx = d as u64;
+                    let nrip = rd_u64(v, VMCB_NEXT_RIP);
+                    wr_u64(v, SAVE_RIP, if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 2 });
+                }
+                VMEXIT_HLT | VMEXIT_VMMCALL => break,
+                _ => break,
+            }
+        }
+
+        wrmsr(MSR_VM_HSAVE_PA, 0);
+        wrmsr(MSR_EFER, orig_efer);
+    }
+
+    let guest_rax = unsafe { rd_u64(pages.vmcb_pa, SAVE_RAX) };
+    let guest_rip = unsafe { rd_u64(pages.vmcb_pa, SAVE_RIP) };
+    let mut shared_px = [0u8; 4];
+    unsafe {
+        core::ptr::copy_nonoverlapping((gbase + SHARED_FB_GPA) as *const u8, shared_px.as_mut_ptr(), 4);
+    }
+    drop(ram);
+
+    PROBE_RUNS.fetch_add(1, Ordering::Relaxed);
+    LAST_EXIT_CODE.store(exit_code, Ordering::Relaxed);
+    LAST_GUEST_RAX.store(guest_rax, Ordering::Relaxed);
+
+    Ok(GuestRunResult {
+        exit_code,
+        guest_rax,
+        guest_rip,
+        total_exits,
+        io_exits,
+        serial_out,
+        shared_px,
+        arena_bytes_during,
+    })
+}
+
+/// Runs a 64-bit long-mode guest inside a disposable 4 MiB upper-arena slice that writes
+/// `"CRANOS64_OK\n"` to emulated `COM1` (`0x3F8`), paints a signature RGBA8 pixel into shared
+/// guest RAM at GPA `0x0010_0000`, returns `0xC4A0_0064` via `vmmcall`, and verifies 100% RAM reclaim.
+pub fn run_long_mode_probe() -> Result<String, String> {
+    const CODE: [u8; 54] = [
+        0x48, 0xC7, 0xC6, 0x40, 0x80, 0x00, 0x00, 0xAC, 0x84, 0xC0, 0x74, 0x14, 0x88, 0xC1,
+        0x66, 0xBA, 0xFD, 0x03, 0xEC, 0xA8, 0x20, 0x74, 0xF7, 0x66, 0xBA, 0xF8, 0x03, 0x88,
+        0xC8, 0xEE, 0xEB, 0xE7, 0x48, 0xC7, 0xC7, 0x00, 0x00, 0x10, 0x00, 0xC7, 0x07, 0x66,
+        0xCC, 0x33, 0xFF, 0xB8, 0x64, 0x00, 0xA0, 0xC4, 0x0F, 0x01, 0xD9, 0xF4,
+    ];
+    const MSG: &[u8] = b"CRANOS64_OK\n\0";
+    let mut img = [0u8; 0x60];
+    img[..CODE.len()].copy_from_slice(&CODE);
+    img[0x40..0x40 + MSG.len()].copy_from_slice(MSG);
+
+    let r = run_guest_64(4, 0x8000, 0x8000, 0, &img, 256)?;
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+    let serial = core::str::from_utf8(&r.serial_out).unwrap_or("");
+    let ok = r.exit_code == VMEXIT_VMMCALL
+        && r.guest_rax == 0xC4A0_0064
+        && serial == "CRANOS64_OK\n"
+        && r.io_exits == 24
+        && r.shared_px == [0x66, 0xCC, 0x33, 0xFF]
+        && r.arena_bytes_during == (4 << 20)
+        && arena_bytes_after == 0;
+    let serial_esc = serial.replace('\n', "\\n").replace('"', "'");
+    Ok(format!(
+        "{{\"ok\":{},\"mode\":\"long_64\",\"exit_code\":\"{:#x}\",\"guest_rax\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"serial\":\"{}\",\"shared_px\":[{},{},{},{}],\"arena_mib_during\":{},\"arena_bytes_after\":{}}}\n",
+        ok,
+        r.exit_code,
+        r.guest_rax,
+        r.guest_rip,
+        r.total_exits,
+        r.io_exits,
+        serial_esc,
+        r.shared_px[0], r.shared_px[1], r.shared_px[2], r.shared_px[3],
+        r.arena_bytes_during >> 20,
+        arena_bytes_after,
+    ))
+}
+
 pub fn status_json() -> String {
     let c = probe();
     let vendor = core::str::from_utf8(&c.vendor).unwrap_or("unknown");
     format!(
-        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{}}}\n",
+        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{}}}\n",
         vendor,
         c.is_amd,
         c.svm_supported,
@@ -381,6 +693,7 @@ pub fn status_json() -> String {
         c.flush_by_asid,
         c.decode_assists,
         c.svm_supported && !c.svmdis && c.npt && c.nasid >= 2,
+        mem::vm_arena_used_bytes(),
         PROBE_RUNS.load(Ordering::Relaxed),
         LAST_EXIT_CODE.load(Ordering::Relaxed),
         LAST_GUEST_RAX.load(Ordering::Relaxed)

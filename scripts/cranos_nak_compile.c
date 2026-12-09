@@ -78,12 +78,22 @@ stage_name(mesa_shader_stage st)
 }
 
 /*
- * CranOS direct cbuf binding model for uniform/push/constant data:
+ * CranOS binding model for WGSL/SPIR-V -> Turing (0xC597) hardware execution:
  *   cbuf[0]: shader constant_data (nir->constant_data) when constant_data_size > 0
  *   cbuf[1]: push constants (if any)
- *   cbuf[2 + binding]: UBOs in set 0..3 (direct mapped: set*4 + binding + 2, clamped < 16)
- * Textures/samplers: bindless 32-bit handle packed as tic_idx | (tsc_idx << 20).
+ *   cbuf[2 + set * 3 + binding]: UBOs in groups 0..3 (slots 2..13)
+ *   cbuf[14]: texture dimensions table, 16 B per slot: uvec4(width, height, depth, levels)
+ *   cbuf[15]: SSBO descriptor table, 16 B per slot (set * 8 + binding): { u64 va, u32 size, u32 pad }
+ *   Textures/samplers: bindless 32-bit handle packed as tic_idx | (tsc_idx << 20),
+ *     where tic_idx = set * 16 + binding and tsc_idx = set * 16 + binding.
  */
+static nir_def *
+load_ssbo_base_va(nir_builder *b, nir_def *slot)
+{
+   nir_def *off = nir_ishl_imm(b, slot, 4);
+   return nir_ldc_nv(b, 1, 64, nir_imm_int(b, 15), off, .align_mul = 16, .align_offset = 0);
+}
+
 static bool
 lower_cranos_descriptors(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
 {
@@ -92,7 +102,10 @@ lower_cranos_descriptors(nir_builder *b, nir_intrinsic_instr *intrin, void *data
    case nir_intrinsic_vulkan_resource_index: {
       unsigned set = nir_intrinsic_desc_set(intrin);
       unsigned binding = nir_intrinsic_binding(intrin);
-      unsigned slot = (2u + set * 4u + binding) & 0xFu;
+      unsigned dtype = (unsigned)nir_intrinsic_desc_type(intrin);
+      bool is_ssbo = (dtype == 7u || dtype == 9u);
+      unsigned slot = is_ssbo ? ((set * 8u + binding) & 0x3Fu)
+                              : ((2u + set * 3u + binding) % 14u);
       b->cursor = nir_before_instr(&intrin->instr);
       nir_def *idx = nir_imm_int(b, slot);
       if (intrin->def.num_components == 2) {
@@ -101,6 +114,17 @@ lower_cranos_descriptors(nir_builder *b, nir_intrinsic_instr *intrin, void *data
       } else {
          nir_def_rewrite_uses(&intrin->def, idx);
       }
+      nir_instr_remove(&intrin->instr);
+      return true;
+   }
+   case nir_intrinsic_vulkan_resource_reindex: {
+      b->cursor = nir_before_instr(&intrin->instr);
+      nir_def *base = nir_channel(b, intrin->src[0].ssa, 0);
+      nir_def *sum = nir_iadd(b, base, intrin->src[1].ssa);
+      if (intrin->def.num_components == 2)
+         nir_def_rewrite_uses(&intrin->def, nir_vec2(b, sum, nir_imm_int(b, 0)));
+      else
+         nir_def_rewrite_uses(&intrin->def, sum);
       nir_instr_remove(&intrin->instr);
       return true;
    }
@@ -119,6 +143,39 @@ lower_cranos_descriptors(nir_builder *b, nir_intrinsic_instr *intrin, void *data
                                 .align_mul = nir_intrinsic_align_mul(intrin),
                                 .align_offset = nir_intrinsic_align_offset(intrin));
       nir_def_rewrite_uses(&intrin->def, val);
+      nir_instr_remove(&intrin->instr);
+      return true;
+   }
+   case nir_intrinsic_load_ssbo: {
+      b->cursor = nir_before_instr(&intrin->instr);
+      nir_def *slot = nir_channel(b, intrin->src[0].ssa, 0);
+      nir_def *addr = nir_iadd(b, load_ssbo_base_va(b, slot), nir_u2u64(b, intrin->src[1].ssa));
+      nir_def *val = nir_load_global(b, intrin->num_components, intrin->def.bit_size, addr,
+                                     .access = nir_intrinsic_access(intrin),
+                                     .align_mul = nir_intrinsic_align_mul(intrin),
+                                     .align_offset = nir_intrinsic_align_offset(intrin));
+      nir_def_rewrite_uses(&intrin->def, val);
+      nir_instr_remove(&intrin->instr);
+      return true;
+   }
+   case nir_intrinsic_store_ssbo: {
+      b->cursor = nir_before_instr(&intrin->instr);
+      nir_def *slot = nir_channel(b, intrin->src[1].ssa, 0);
+      nir_def *addr = nir_iadd(b, load_ssbo_base_va(b, slot), nir_u2u64(b, intrin->src[2].ssa));
+      nir_store_global(b, intrin->src[0].ssa, addr,
+                       .write_mask = nir_intrinsic_write_mask(intrin),
+                       .access = nir_intrinsic_access(intrin),
+                       .align_mul = nir_intrinsic_align_mul(intrin),
+                       .align_offset = nir_intrinsic_align_offset(intrin));
+      nir_instr_remove(&intrin->instr);
+      return true;
+   }
+   case nir_intrinsic_get_ssbo_size: {
+      b->cursor = nir_before_instr(&intrin->instr);
+      nir_def *slot = nir_channel(b, intrin->src[0].ssa, 0);
+      nir_def *off = nir_iadd_imm(b, nir_ishl_imm(b, slot, 4), 8);
+      nir_def *sz = nir_ldc_nv(b, 1, 32, nir_imm_int(b, 15), off, .align_mul = 4, .align_offset = 0);
+      nir_def_rewrite_uses(&intrin->def, sz);
       nir_instr_remove(&intrin->instr);
       return true;
    }
@@ -252,6 +309,7 @@ main(int argc, char **argv)
    const char *stage_str = NULL;
    const char *entry = "main";
    const char *out_bin = NULL;
+   const char *out_crnv = NULL;
    const char *out_rust = NULL;
    const char *rust_prefix = "SHADER";
    bool dump_asm = false;
@@ -262,6 +320,7 @@ main(int argc, char **argv)
       { "stage",     required_argument, 0, 's' },
       { "entry",     required_argument, 0, 'e' },
       { "out",       required_argument, 0, 'o' },
+      { "crnv",      required_argument, 0, 'c' },
       { "rust",      required_argument, 0, 'r' },
       { "name",      required_argument, 0, 'n' },
       { "asm",       no_argument,       0, 'a' },
@@ -270,18 +329,19 @@ main(int argc, char **argv)
    };
 
    int ch;
-   while ((ch = getopt_long(argc, argv, "m:s:e:o:r:n:ai", opts, NULL)) != -1) {
+   while ((ch = getopt_long(argc, argv, "m:s:e:o:c:r:n:ai", opts, NULL)) != -1) {
       switch (ch) {
       case 'm': sm = (unsigned)strtoul(optarg, NULL, 10); break;
       case 's': stage_str = optarg; break;
       case 'e': entry = optarg; break;
       case 'o': out_bin = optarg; break;
+      case 'c': out_crnv = optarg; break;
       case 'r': out_rust = optarg; break;
       case 'n': rust_prefix = optarg; break;
       case 'a': dump_asm = true; break;
       case 'i': print_nir = true; break;
       default:
-         fprintf(stderr, "usage: %s --stage vs|fs|cs [--sm 75] [--entry main] [--out file.bin] [--rust file.rs --name PREFIX] [--asm] [--nir] input.spv\n", argv[0]);
+         fprintf(stderr, "usage: %s --stage vs|fs|cs [--sm 75] [--entry main] [--out file.bin] [--crnv file.crnv] [--rust file.rs --name PREFIX] [--asm] [--nir] input.spv\n", argv[0]);
          return 2;
       }
    }
@@ -346,7 +406,7 @@ main(int argc, char **argv)
    struct spirv_to_nir_options spirv_opts = {
       .environment = NIR_SPIRV_VULKAN,
       .ubo_addr_format = nir_address_format_32bit_index_offset,
-      .ssbo_addr_format = nir_address_format_64bit_global_32bit_offset,
+      .ssbo_addr_format = nir_address_format_32bit_index_offset,
       .phys_ssbo_addr_format = nir_address_format_64bit_global,
       .push_const_addr_format = nir_address_format_32bit_offset,
       .shared_addr_format = nir_address_format_32bit_offset,
@@ -382,6 +442,8 @@ main(int argc, char **argv)
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
+            nir_address_format_32bit_index_offset);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
             nir_address_format_32bit_index_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
@@ -427,6 +489,39 @@ main(int argc, char **argv)
          return 1;
       }
       free(buf);
+   }
+
+   if (out_crnv) {
+      /* 40-byte CRNV header consumed verbatim by cranos-kernel wgpu::custom passthrough modules. */
+      uint32_t meta[10] = {
+         0x564E5243u, /* "CRNV" LE */
+         1u,          /* format version */
+         bin->info.sm,
+         (uint32_t)stage,
+         bin->info.num_gprs,
+         bin->info.slm_size,
+         hdr_bytes,
+         bin->code_size,
+         nir->constant_data_size,
+         0u,
+      };
+      size_t total = sizeof(meta) + hdr_bytes + bin->code_size + nir->constant_data_size;
+      uint8_t *buf = malloc(total);
+      if (!buf) return 1;
+      size_t off = 0;
+      memcpy(buf + off, meta, sizeof(meta));
+      off += sizeof(meta);
+      if (hdr_bytes > 0) {
+         memcpy(buf + off, bin->info.hdr, hdr_bytes);
+         off += hdr_bytes;
+      }
+      memcpy(buf + off, bin->code, bin->code_size);
+      off += bin->code_size;
+      if (nir->constant_data_size > 0)
+         memcpy(buf + off, nir->constant_data, nir->constant_data_size);
+      bool ok = write_all(out_crnv, buf, total);
+      free(buf);
+      if (!ok) return 1;
    }
 
    if (out_rust) {

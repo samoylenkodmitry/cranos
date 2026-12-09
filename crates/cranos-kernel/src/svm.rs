@@ -70,6 +70,8 @@ const SAVE_KERNEL_GS_BASE: usize = SAVE + 0x220;
 const SAVE_CR2: usize = SAVE + 0x240;
 const SAVE_G_PAT: usize = SAVE + 0x268;
 
+const VMEXIT_INTR: u64 = 0x60;
+const VMEXIT_NMI: u64 = 0x61;
 const VMEXIT_CPUID: u64 = 0x72;
 const VMEXIT_PAUSE: u64 = 0x77;
 const VMEXIT_HLT: u64 = 0x78;
@@ -143,6 +145,7 @@ pub struct GuestRunResult {
     pub msr_exits: u32,
     pub cpuid_exits: u32,
     pub pause_exits: u32,
+    pub intr_exits: u32,
     pub serial_out: Vec<u8>,
     pub shared_px: [u8; 4],
     pub arena_bytes_during: usize,
@@ -464,7 +467,8 @@ pub fn run_vmrun_probe() -> Result<String, String> {
 
         let v = pages.vmcb_pa;
         wr_u32(v, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8); // #DF safety guard
-        wr_u32(v, VMCB_INTERCEPT_MISC1, (1 << 24) | (1 << 31)); // INTERCEPT_HLT | INTERCEPT_SHUTDOWN
+        // INTR (0) | NMI (1) | HLT (24) | SHUTDOWN (31): keep physical host IRQs on the host.
+        wr_u32(v, VMCB_INTERCEPT_MISC1, (1 << 0) | (1 << 1) | (1 << 24) | (1 << 31));
         wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1)); // INTERCEPT_VMRUN (mandatory) | VMMCALL
         wr_u32(v, VMCB_GUEST_ASID, 1);
         wr_u8(v, VMCB_TLB_CONTROL, 1); // Flush TLB for clean ASID entry
@@ -593,6 +597,7 @@ unsafe fn run_guest_64_ex(
     let mut msr_exits = 0u32;
     let mut cpuid_exits = 0u32;
     let mut pause_exits = 0u32;
+    let mut intr_exits = 0u32;
     let mut exit_code = 0u64;
     let mut exit_info1 = 0u64;
     let mut exit_info2 = 0u64;
@@ -636,11 +641,11 @@ unsafe fn run_guest_64_ex(
         let v = pages.vmcb_pa;
         // Intercept #DF (vector 8) before any unhandled fault can escalate to physical shutdown.
         wr_u32(v, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8);
-        // CPUID (18) | PAUSE (23) | HLT (24) | IOIO_PROT (27) | MSR_PROT (28) | SHUTDOWN (31).
+        // INTR (0) | NMI (1) | CPUID (18) | PAUSE (23) | HLT (24) | IOIO (27) | MSR (28) | SHUTDOWN (31).
         wr_u32(
             v,
             VMCB_INTERCEPT_MISC1,
-            (1 << 18) | (1 << 23) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31),
+            (1 << 0) | (1 << 1) | (1 << 18) | (1 << 23) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31),
         );
         wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1)); // VMRUN | VMMCALL
         wr_u64(v, VMCB_IOPM_BASE_PA, pages.iopm_pa);
@@ -684,6 +689,18 @@ unsafe fn run_guest_64_ex(
             exit_info1 = rd_u64(v, VMCB_EXITINFO1);
             exit_info2 = rd_u64(v, VMCB_EXITINFO2);
             match exit_code {
+                VMEXIT_INTR | VMEXIT_NMI => {
+                    intr_exits += 1;
+                    // Open a brief interrupt window on the host so physical LAPIC timer IRQ 0x40
+                    // is serviced and EOI'd by CranOS instead of latching inside the guest.
+                    let host_if: u64;
+                    asm!("pushfq; pop {}", out(reg) host_if, options(nomem));
+                    if (host_if & 0x200) == 0 {
+                        asm!("sti; nop; nop; cli", options(nomem, nostack));
+                    } else {
+                        asm!("nop; nop", options(nomem, nostack));
+                    }
+                }
                 VMEXIT_IOIO => {
                     io_exits += 1;
                     let is_in = (exit_info1 & 1) != 0;
@@ -830,6 +847,7 @@ unsafe fn run_guest_64_ex(
         msr_exits,
         cpuid_exits,
         pause_exits,
+        intr_exits,
         serial_out,
         shared_px,
         arena_bytes_during,
@@ -959,7 +977,7 @@ pub fn boot_linux_bzimage_from_ext4(
     let preview = json_escape_bytes(&res.serial_out, 2048);
     let ok = !res.serial_out.is_empty() && arena_bytes_after == 0;
     Ok(format!(
-        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"serial_len\":{},\"serial\":\"{}\",\"arena_bytes_after\":{}}}\n",
+        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"serial_len\":{},\"serial\":\"{}\",\"arena_bytes_after\":{}}}\n",
         ok,
         json_escape_bytes(path.as_bytes(), 256),
         bzimage.len(),
@@ -979,6 +997,7 @@ pub fn boot_linux_bzimage_from_ext4(
         res.msr_exits,
         res.cpuid_exits,
         res.pause_exits,
+        res.intr_exits,
         res.serial_out.len(),
         preview,
         arena_bytes_after,

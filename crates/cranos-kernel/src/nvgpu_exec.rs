@@ -1123,6 +1123,59 @@ impl ComputeState {
         self.copy_ch.wait_sem(self.bar0, target, 2000, "dma_copy_2d")
     }
 
+    /// Detiles a Turing `1x1x1` GOB (`GOB_HEIGHT_FERMI_8`) block-linear 2D VRAM surface into a
+    /// pitch-linear VRAM buffer via `TURING_DMA_COPY_A` (`0xC5B5`). Width and line lengths are bytes.
+    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+    pub fn dma_copy_bl_to_pitch_sync(
+        &mut self,
+        dst_va: u64,
+        src_va: u64,
+        src_row_stride_bytes: u32,
+        dst_pitch_bytes: u32,
+        line_bytes: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        const SET_SRC_BLOCK_SIZE: u32 = 0x0728;
+        const SRC_ORIGIN_X: u32 = 0x0744;
+        if line_bytes == 0 || height == 0 {
+            return Ok(());
+        }
+        self.copy_ch.sem_seq = self.copy_ch.sem_seq.wrapping_add(1);
+        let target = self.copy_ch.sem_seq;
+        let sem_va = self.copy_ch.sem_va;
+        let pb = [
+            nvm_hdr(4, SET_SRC_BLOCK_SIZE, 5),
+            1 << 12, // ONE_GOB W/H/D | GOB_HEIGHT_FERMI_8
+            src_row_stride_bytes,
+            height,
+            1, // depth
+            0, // layer
+            nvm_hdr(4, SRC_ORIGIN_X, 2),
+            0,
+            0,
+            nvm_hdr(4, NVC5B5_OFFSET_IN_UPPER, 8),
+            (src_va >> 32) as u32,
+            src_va as u32,
+            (dst_va >> 32) as u32,
+            dst_va as u32,
+            src_row_stride_bytes,
+            dst_pitch_bytes,
+            line_bytes,
+            height,
+            nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
+            // NON_PIPELINED(2) | FLUSH_ENABLE(1<<2) | SRC_BLOCKLINEAR(0) | DST_PITCH(1<<8) | MULTI_LINE
+            2 | (1 << 2) | (1 << 8) | NVC5B5_LAUNCH_DMA_MULTI_LINE_ENABLE,
+            nvm_hdr(4, NVC5B5_SET_SEMAPHORE_A, 3),
+            (sem_va >> 32) as u32,
+            sem_va as u32,
+            target,
+            nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
+            (1 << 2) | (1 << 3),
+        ];
+        self.copy_ch.submit(self.bar0, &pb);
+        self.copy_ch.wait_sem(self.bar0, target, 2000, "dma_copy_bl_to_pitch")
+    }
+
     /// Non-blocking poll of an async copy-engine semaphore target.
     #[inline]
     pub fn poll_copy_sem(&self, target: u32) -> bool {

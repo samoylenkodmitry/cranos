@@ -22,7 +22,7 @@ use core::future::ready;
 use core::ops::Range;
 use core::pin::Pin;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use wgpu::custom::{
@@ -420,11 +420,26 @@ struct TextureInner {
     width: u32,
     height: u32,
     pitch_bytes: u32,
+    bl_row_stride: u32,
     bpp: u32,
     bgra: bool,
     depth_format: Option<u32>,
     vram: Option<UiVramSlice>,
+    bl_vram: Mutex<Option<UiVramSlice>>,
+    active_bl: AtomicBool,
     shadow: Mutex<Vec<u8>>,
+}
+
+impl TextureInner {
+    fn ensure_bl_vram(&self) -> Option<UiVramSlice> {
+        let mut guard = self.bl_vram.lock().ok()?;
+        if guard.is_none() {
+            let h_gob = self.height.div_ceil(8) * 8;
+            let bytes = (self.bl_row_stride as u64).saturating_mul(h_gob as u64);
+            *guard = vram_arbiter::alloc_ui_vram_kind(bytes, 4096, 0x06).ok();
+        }
+        *guard
+    }
 }
 
 #[derive(Debug)]
@@ -1005,11 +1020,22 @@ impl QueueInterface for CranosQueue {
                         let rows = rows as usize;
                         let total = rows * pitch;
                         let mut copied_vram = false;
-                        if let (Some(sv), Some(dv)) = (src.vram, dst.vram)
+                        let src_bl = src.active_bl.load(Ordering::Acquire);
+                        let src_bl_slice = if src_bl { src.bl_vram.lock().ok().and_then(|g| *g) } else { None };
+                        if let (Some(sv), Some(dv)) = (src_bl_slice.or(src.vram), dst.vram)
                             && vram_arbiter::can_submit_ui_gpu()
                         {
                             let res = nvgpu_exec::with_compute(|st| {
-                                if dbpr == pitch {
+                                if src_bl_slice.is_some() {
+                                    st.dma_copy_bl_to_pitch_sync(
+                                        dv.gpu_va + dst_off,
+                                        sv.gpu_va,
+                                        src.bl_row_stride,
+                                        dst_bpr,
+                                        src.width.saturating_mul(src.bpp),
+                                        rows as u32,
+                                    )
+                                } else if dbpr == pitch {
                                     st.dma_copy_sync(dv.gpu_va + dst_off, sv.gpu_va, total)
                                 } else {
                                     let cw = pitch.min(dbpr);
@@ -1336,10 +1362,13 @@ impl DeviceInterface for CranosDevice {
                 width: desc.size.width,
                 height: desc.size.height,
                 pitch_bytes,
+                bl_row_stride: desc.size.width.saturating_mul(bpp).div_ceil(64) * 64,
                 bpp,
                 bgra,
                 depth_format,
                 vram,
+                bl_vram: Mutex::new(None),
+                active_bl: AtomicBool::new(false),
                 shadow: Mutex::new(vec![0u8; shadow_len]),
             }),
         })
@@ -1705,12 +1734,18 @@ fn execute_render_pass_0xc597(
                 match e {
                     BoundResource::Texture { binding, tex } => {
                         let slot = (*group as usize) * 16 + (*binding as usize);
-                        if slot < 64
-                            && let Some(tv) = tex.vram
-                        {
-                            let d = TicDesc::pitch_2d_rgba8(tv.gpu_va, tex.width, tex.height, tex.pitch_bytes, tex.bgra);
-                            tic_bytes[slot * 32..slot * 32 + 32].copy_from_slice(&d.to_bytes());
-                            has_tex = true;
+                        if slot < 64 {
+                            let use_bl = tex.active_bl.load(Ordering::Acquire);
+                            let bl_s = if use_bl { tex.bl_vram.lock().ok().and_then(|g| *g) } else { None };
+                            if let Some(tv) = bl_s {
+                                let d = TicDesc::block_linear_2d_rgba8(tv.gpu_va, tex.width, tex.height, 0, tex.bgra);
+                                tic_bytes[slot * 32..slot * 32 + 32].copy_from_slice(&d.to_bytes());
+                                has_tex = true;
+                            } else if let Some(tv) = tex.vram {
+                                let d = TicDesc::pitch_2d_rgba8(tv.gpu_va, tex.width, tex.height, tex.pitch_bytes, tex.bgra);
+                                tic_bytes[slot * 32..slot * 32 + 32].copy_from_slice(&d.to_bytes());
+                                has_tex = true;
+                            }
                         }
                     }
                     BoundResource::Sampler { binding, tsc } => {
@@ -1768,7 +1803,14 @@ fn execute_render_pass_0xc597(
             msaa_mode: 0,
         }
         .emit_pushbuffer(&mut pb);
-        nvgpu_3d::emit_bind_color_target_pitch(&mut pb, rt_vram.gpu_va, rt.width, rt.height, rt.pitch_bytes);
+        let has_depth = depth_target.is_some_and(|dt| dt.vram.is_some() && dt.depth_format.is_some());
+        if has_depth && let Some(bl) = rt.ensure_bl_vram() {
+            rt.active_bl.store(true, Ordering::Release);
+            nvgpu_3d::emit_bind_color_target_block_linear(&mut pb, bl.gpu_va, rt.width, rt.height, rt.bgra);
+        } else {
+            rt.active_bl.store(false, Ordering::Release);
+            nvgpu_3d::emit_bind_color_target_pitch(&mut pb, rt_vram.gpu_va, rt.width, rt.height, rt.pitch_bytes);
+        }
         if let Some(rgba) = clear_rgba {
             nvgpu_3d::emit_clear_color(&mut pb, rgba);
         }
@@ -2091,6 +2133,27 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
             resource: ssbo.as_entire_binding(),
         }],
     });
+    let pipeline_nd = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("crnp-ssbo-inst-nodepth"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("ssbo_inst_vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("ssbo_inst_fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("crnp-ssbo-inst-pipe"),
         layout: None,
@@ -2149,6 +2212,55 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
         mapped_at_creation: false,
     });
 
+    // Sub-pass A: SSBO cbuf[15] + instanced draw(0..6, 0..2) without depth (red overwrites green).
+    let mut enc_nd = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc_nd.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ext-pass-nd"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &rt_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 16.0 / 255.0, g: 24.0 / 255.0, b: 48.0 / 255.0, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline_nd);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..6, 0..2);
+    }
+    enc_nd.copy_texture_to_buffer(
+        rt.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(BPR),
+                rows_per_image: Some(H),
+            },
+        },
+        wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+    );
+    let _ = queue.submit([enc_nd.finish()]);
+    let nd_err = LAST_RENDER_ERR.lock().ok().and_then(|mut g| g.take()).unwrap_or_default().replace('"', "'");
+    let nd_center = {
+        let s = readback.slice(..);
+        s.map_async(wgpu::MapMode::Read, |_| {});
+        let m = s.get_mapped_range().map_err(|e| format!("map_nd: {e:?}"))?;
+        let o = ((32 * W + 32) * 4) as usize;
+        let px = [m[o], m[o + 1], m[o + 2], m[o + 3]];
+        drop(m);
+        readback.unmap();
+        px
+    };
+
+    // Sub-pass B: same SSBO + instanced draw with block-linear CT + ZF32 depth Less (green wins center).
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     {
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2219,8 +2331,10 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
     let pack_hits_delta = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed) - hits_before;
     let bg_u8 = [16u8, 24, 48, 255];
     let ok = if hw {
-        last_err.is_empty()
-            && pack_hits_delta == 2
+        nd_err.is_empty()
+            && last_err.is_empty()
+            && pack_hits_delta >= 2
+            && nd_center == [220, 40, 40, 255]
             && corner == bg_u8
             && outer == [220, 40, 40, 255]
             && center == [40, 210, 80, 255]
@@ -2230,11 +2344,13 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
         pack_entries == 2 && corner == bg_u8
     };
     Ok(format!(
-        "{{\"ok\":{},\"hw_0xc597\":{},\"crnp_entries\":{},\"pack_hits\":{},\"ssbo_cbuf15\":true,\"instanced\":true,\"depth_zf32\":true,\"green_px\":{},\"red_px\":{},\"corner\":[{},{},{},{}],\"outer\":[{},{},{},{}],\"center\":[{},{},{},{}],\"err\":\"{}\"}}\n",
+        "{{\"ok\":{},\"hw_0xc597\":{},\"crnp_entries\":{},\"pack_hits\":{},\"ssbo_cbuf15\":true,\"instanced\":true,\"depth_zf32\":true,\"nd_center\":[{},{},{},{}],\"nd_err\":\"{}\",\"green_px\":{},\"red_px\":{},\"corner\":[{},{},{},{}],\"outer\":[{},{},{},{}],\"center\":[{},{},{},{}],\"err\":\"{}\"}}\n",
         ok,
         hw,
         pack_entries,
         pack_hits_delta,
+        nd_center[0], nd_center[1], nd_center[2], nd_center[3],
+        nd_err,
         green_px,
         red_px,
         corner[0], corner[1], corner[2], corner[3],

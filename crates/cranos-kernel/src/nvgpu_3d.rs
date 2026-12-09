@@ -654,6 +654,43 @@ pub fn emit_bind_color_target_pitch(
     ]);
 }
 
+/// Emits `NVC597` pushbuffer methods binding a block-linear (`1x1x1` GOB, PTE kind `0x06`) `RGBA8`/`BGRA8`
+/// color target 0, required when attaching a block-linear depth/stencil target (`SET_ZT_SELECT = 1`).
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn emit_bind_color_target_block_linear(
+    pb: &mut Vec<u32>,
+    dst_va: u64,
+    width: u32,
+    height: u32,
+    bgra: bool,
+) {
+    let row_stride_el = (width.saturating_mul(4).div_ceil(64) * 64) / 4;
+    let fmt = if bgra {
+        NVC597_SET_COLOR_TARGET_FORMAT_V_A8R8G8B8
+    } else {
+        NVC597_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8
+    };
+    pb.extend_from_slice(&[
+        nvm_hdr(SUBC_3D, NVC597_SET_SURFACE_CLIP_HORIZONTAL, 2),
+        (width & 0xFFFF) << 16,
+        (height & 0xFFFF) << 16,
+        nvm_hdr(SUBC_3D, NVC597_SET_COLOR_TARGET_A_0, 9),
+        (dst_va >> 32) as u32,
+        dst_va as u32,
+        row_stride_el,
+        height,
+        fmt,
+        0, // ONE_GOB W/H/D | LAYOUT_BLOCKLINEAR | THIRD_DIMENSION_DEFINES_ARRAY_SIZE
+        1, // third_dimension
+        0, // array_pitch
+        0, // layer
+        nvm_hdr(SUBC_3D, NVC597_SET_COLOR_COMPRESSION_0, 1),
+        0,
+        nvm_hdr(SUBC_3D, NVC597_SET_CT_SELECT, 1),
+        1,
+    ]);
+}
+
 /// Emits baseline Turing `0xC597` rasterizer, window, and ROP state matching Mesa NVK defaults.
 pub fn emit_init_3d_context(pb: &mut Vec<u32>) {
     // Emit only verified Mesa NVK `TURING_A` (`0xC597`) baseline methods; keep golden LMEM intact.

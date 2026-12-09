@@ -14,7 +14,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use crate::cpu;
 use crate::fb;
@@ -48,7 +48,16 @@ struct UiGpuState {
 }
 
 static UI_GPU_READY: AtomicBool = AtomicBool::new(false);
+static PRESENT_COUNT: AtomicU64 = AtomicU64::new(0);
 static mut UI_GPU: Option<UiGpuState> = None;
+
+/// Outcome of presenting a completed offscreen VRAM render target to UEFI GOP scanout.
+#[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
+pub struct PresentStats {
+    pub elapsed_us: u64,
+    pub skipped_busy: bool,
+    pub present_seq: u64,
+}
 
 #[inline]
 pub fn is_ready() -> bool {
@@ -233,6 +242,55 @@ pub fn try_present_rect(x: u32, y: u32, w: u32, h: u32) -> bool {
         Ok(true)
     });
     matches!(ok, Ok(true))
+}
+
+/// Copies a completed offscreen VRAM backbuffer into UEFI GOP scanout via `TURING_DMA_COPY_A`
+/// (`0xC5B5`) without rendering directly into visible VRAM. Yields immediately (`skipped_busy`)
+/// while the copy engine serves LLM DMA instead of blocking the frame loop.
+#[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
+pub fn present_vram_to_gop(
+    src_va: u64,
+    src_stride_bytes: u32,
+    width: u32,
+    height: u32,
+    block_linear: bool,
+) -> Result<PresentStats, String> {
+    if !UI_GPU_READY.load(Ordering::Acquire) {
+        return Err(String::from("nvgpu_ui not attached"));
+    }
+    let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
+        .ok_or_else(|| String::from("nvgpu_ui state missing"))?;
+    let cw = width.min(ui.width);
+    let ch = height.min(ui.height);
+    if cw == 0 || ch == 0 {
+        return Err(String::from("empty present extent"));
+    }
+    let dst_pitch = ui.stride_px * 4;
+    let line_bytes = cw * 4;
+    let t0 = cpu::now_nanos();
+    let presented = nvgpu_exec::with_compute(|st| {
+        if !st.is_copy_idle() {
+            return Ok(false);
+        }
+        if block_linear {
+            st.dma_copy_bl_to_pitch_sync(ui.gop_va, src_va, src_stride_bytes, dst_pitch, line_bytes, ch)?;
+        } else {
+            st.dma_copy_2d_sync(ui.gop_va, dst_pitch, src_va, src_stride_bytes, line_bytes, ch)?;
+        }
+        st.fb_flush();
+        Ok(true)
+    })?;
+    let now = cpu::now_nanos();
+    let seq = if presented {
+        PRESENT_COUNT.fetch_add(1, Ordering::AcqRel) + 1
+    } else {
+        PRESENT_COUNT.load(Ordering::Acquire)
+    };
+    Ok(PresentStats {
+        elapsed_us: now.saturating_sub(t0) / 1000,
+        skipped_busy: !presented,
+        present_seq: seq,
+    })
 }
 
 fn launch_aurora(st: &mut ComputeState, ui: &UiGpuState, frame_idx: u32) -> Result<(), String> {

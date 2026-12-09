@@ -190,6 +190,14 @@ lower_cranos_descriptors(nir_builder *b, nir_intrinsic_instr *intrin, void *data
       nir_instr_remove(&intrin->instr);
       return true;
    }
+   case nir_intrinsic_load_base_global_invocation_id:
+   case nir_intrinsic_load_base_workgroup_id: {
+      b->cursor = nir_before_instr(&intrin->instr);
+      nir_def *zero = nir_imm_zero(b, intrin->def.num_components, intrin->def.bit_size);
+      nir_def_rewrite_uses(&intrin->def, zero);
+      nir_instr_remove(&intrin->instr);
+      return true;
+   }
    case nir_intrinsic_load_constant: {
       b->cursor = nir_before_instr(&intrin->instr);
       nir_def *offset = nir_iadd_imm(b, intrin->src[0].ssa, nir_intrinsic_base(intrin));
@@ -437,7 +445,17 @@ main(int argc, char **argv)
             nir_var_shader_in | nir_var_shader_out | nir_var_system_value, NULL);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
+   if (stage == MESA_SHADER_COMPUTE) {
+      nir_lower_compute_system_values_options csv_opts = { .has_base_global_invocation_id = false };
+      NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_opts);
+   }
+
    nak_preprocess_nir(nir, nak);
+
+   if (stage == MESA_SHADER_COMPUTE) {
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
+               nir_address_format_32bit_offset);
+   }
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);

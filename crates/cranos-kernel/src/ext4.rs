@@ -879,6 +879,31 @@ pub fn read_file_range(
     Ok((buf, inode.size))
 }
 
+/// Reads an entire regular ext4 file up to `max_bytes` using 4 MiB chunks.
+pub fn read_file_all(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let (chunk, total) =
+            read_file_range(path, offset, 4 * 1024 * 1024).map_err(|e| alloc::format!("ext4 read {path}: {e}"))?;
+        if total as usize > max_bytes {
+            return Err(alloc::format!("{path} exceeds {max_bytes} byte limit ({total} bytes)"));
+        }
+        if out.is_empty() {
+            out.reserve(total as usize);
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        offset += chunk.len() as u64;
+        out.extend_from_slice(&chunk);
+        if offset >= total {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<String>, &'static str> {
     let (vol, rel) = resolve_vol_and_path(dir)?;
     let start_ino = vol.resolve_path(&rel)?;

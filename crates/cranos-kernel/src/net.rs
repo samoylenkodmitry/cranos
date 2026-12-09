@@ -2109,6 +2109,51 @@ impl NetStack {
             #[cfg(not(feature = "wgpu-custom"))]
             let body = String::from("{\"enabled\":false}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/load_shader_pack" {
+            #[cfg(feature = "wgpu-custom")]
+            {
+                let pack_path = query_param(path, "path")
+                    .unwrap_or_else(|| String::from("/EFI/cranos/SHADERS.CRNP"));
+                match crate::wgpu_custom::load_shader_pack_from_path(&pack_path) {
+                    Ok(entries) => {
+                        let body = format!("{{\"ok\":true,\"path\":\"{}\",\"entries\":{}}}\n", json_escape(&pack_path), entries);
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                    }
+                    Err(err) => {
+                        let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                        self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                    }
+                }
+            }
+            #[cfg(not(feature = "wgpu-custom"))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
+            );
+        } else if method == "POST" && path_base == "/gpu/wgpu_demo_probe" {
+            #[cfg(all(feature = "desktop-demo", feature = "wgpu-custom"))]
+            {
+                let tab = query_param(path, "tab");
+                let w = query_param(path, "w").and_then(|s| s.parse::<u32>().ok()).unwrap_or(640);
+                let h = query_param(path, "h").and_then(|s| s.parse::<u32>().ok()).unwrap_or(360);
+                let present = query_param(path, "present").is_some_and(|v| v == "1" || v == "true");
+                match crate::demo_host::run_wgpu_demo_probe(tab.as_deref(), w, h, present) {
+                    Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                    Err(err) => {
+                        let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                        self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
+                    }
+                }
+            }
+            #[cfg(not(all(feature = "desktop-demo", feature = "wgpu-custom")))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"built without desktop-demo,wgpu-custom features\"}\n",
+            );
         } else if method == "POST" && path_base == "/gpu/wgpu_3d_ext_probe" {
             #[cfg(feature = "wgpu-custom")]
             match crate::wgpu_custom::run_ext_3d_probe() {
@@ -2245,9 +2290,18 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
                 }
             }
+        } else if method == "POST" && path_base == "/vm/window_probe" {
+            match crate::svm::run_window_probe() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
+                }
+            }
         } else if method == "POST" && path_base == "/vm/boot_linux" {
             let img_path = query_param(path, "path")
                 .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
+            let initrd_path = query_param(path, "initrd");
             let mem_mib = query_param(path, "mem_mib")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(256);
@@ -2255,7 +2309,13 @@ impl NetStack {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(50_000);
             let cmdline = crate::tools::extract_json_str(body_part.trim(), "cmdline");
-            match crate::svm::boot_linux_bzimage_from_ext4(&img_path, mem_mib, max_exits, cmdline.as_deref()) {
+            match crate::svm::boot_linux_bzimage_from_ext4(
+                &img_path,
+                initrd_path.as_deref(),
+                mem_mib,
+                max_exits,
+                cmdline.as_deref(),
+            ) {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err(err) => {
                     let status = if err.contains("AMD SVM") {
@@ -2482,6 +2542,8 @@ impl NetStack {
         } else if method == "POST" && path_base == "/gpu/init" {
             match crate::nvgpu::init_gsp() {
                 Ok(msg) => {
+                    #[cfg(feature = "wgpu-custom")]
+                    crate::wgpu_custom::reset_gr_fault();
                     let body = format!("{{\"ok\":true,\"status\":\"{}\"}}\n", json_escape(&msg));
                     self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
                 }

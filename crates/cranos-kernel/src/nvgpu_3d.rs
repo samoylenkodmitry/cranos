@@ -291,11 +291,14 @@ const OGL_ONE_MINUS_SRC_ALPHA: u32 = 0x4303;
 
 // Official `clc597tex.h` constants.
 const TIC_FMT_A8B8G8R8: u32 = 0x08;
+const TIC_FMT_R8: u32 = 0x1D;
 const TIC_TYPE_UNORM: u32 = 0x02;
+const TIC_SRC_ZERO: u32 = 0x00;
 const TIC_SRC_R: u32 = 0x02;
 const TIC_SRC_G: u32 = 0x03;
 const TIC_SRC_B: u32 = 0x04;
 const TIC_SRC_A: u32 = 0x05;
+const TIC_SRC_ONE_FLOAT: u32 = 0x07;
 const TIC_VER_PITCH: u32 = 0x02;
 const TIC_VER_BLOCKLINEAR: u32 = 0x03;
 const TIC_TEX_2D: u32 = 0x01;
@@ -320,22 +323,38 @@ impl TicDesc {
         self.words[wi] = (self.words[wi] & !(mask << shift)) | ((val & mask) << shift);
     }
 
-    fn init_rgba8_header(bgra_swizzle: bool) -> Self {
+    fn init_header(fmt: u32, sx: u32, sy: u32, sz: u32, sw: u32) -> Self {
         let mut d = Self { words: [0u32; 8] };
-        d.set_bits(6, 0, TIC_FMT_A8B8G8R8);
+        d.set_bits(6, 0, fmt);
         d.set_bits(9, 7, TIC_TYPE_UNORM);
         d.set_bits(12, 10, TIC_TYPE_UNORM);
         d.set_bits(15, 13, TIC_TYPE_UNORM);
         d.set_bits(18, 16, TIC_TYPE_UNORM);
+        d.set_bits(21, 19, sx);
+        d.set_bits(24, 22, sy);
+        d.set_bits(27, 25, sz);
+        d.set_bits(30, 28, sw);
+        d
+    }
+
+    fn init_rgba8_header(bgra_swizzle: bool) -> Self {
         let (x, z) = if bgra_swizzle {
             (TIC_SRC_B, TIC_SRC_R)
         } else {
             (TIC_SRC_R, TIC_SRC_B)
         };
-        d.set_bits(21, 19, x);
-        d.set_bits(24, 22, TIC_SRC_G);
-        d.set_bits(27, 25, z);
-        d.set_bits(30, 28, TIC_SRC_A);
+        Self::init_header(TIC_FMT_A8B8G8R8, x, TIC_SRC_G, z, TIC_SRC_A)
+    }
+
+    fn pitch_2d_with_header(mut d: Self, gpu_va: u64, width: u32, height: u32, pitch_bytes: u32) -> Self {
+        d.set_bits(63, 37, ((gpu_va as u32) >> 5) & 0x07FF_FFFF);
+        d.set_bits(80, 64, ((gpu_va >> 32) as u32) & 0x0001_FFFF);
+        d.set_bits(87, 85, TIC_VER_PITCH);
+        d.set_bits(111, 96, (pitch_bytes >> 5) & 0xFFFF);
+        d.set_bits(144, 128, width.saturating_sub(1) & 0x1_FFFF);
+        d.set_bits(154, 151, TIC_TEX_2D_NO_MIPMAP);
+        d.set_bits(175, 160, height.saturating_sub(1) & 0xFFFF);
+        d.set_bits(191, 191, 1); // NORMALIZED_COORDS
         d
     }
 
@@ -347,16 +366,14 @@ impl TicDesc {
         pitch_bytes: u32,
         bgra_swizzle: bool,
     ) -> Self {
-        let mut d = Self::init_rgba8_header(bgra_swizzle);
-        d.set_bits(63, 37, ((gpu_va as u32) >> 5) & 0x07FF_FFFF);
-        d.set_bits(80, 64, ((gpu_va >> 32) as u32) & 0x0001_FFFF);
-        d.set_bits(87, 85, TIC_VER_PITCH);
-        d.set_bits(111, 96, (pitch_bytes >> 5) & 0xFFFF);
-        d.set_bits(144, 128, width.saturating_sub(1) & 0x1_FFFF);
-        d.set_bits(154, 151, TIC_TEX_2D_NO_MIPMAP);
-        d.set_bits(175, 160, height.saturating_sub(1) & 0xFFFF);
-        d.set_bits(191, 191, 1); // NORMALIZED_COORDS
-        d
+        Self::pitch_2d_with_header(Self::init_rgba8_header(bgra_swizzle), gpu_va, width, height, pitch_bytes)
+    }
+
+    /// Builds a pitch-linear 2D single-channel `R8Unorm` `TIC` v2 descriptor swizzled to `(R, 0, 0, 1)`.
+    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+    pub fn pitch_2d_r8(gpu_va: u64, width: u32, height: u32, pitch_bytes: u32) -> Self {
+        let h = Self::init_header(TIC_FMT_R8, TIC_SRC_R, TIC_SRC_ZERO, TIC_SRC_ZERO, TIC_SRC_ONE_FLOAT);
+        Self::pitch_2d_with_header(h, gpu_va, width, height, pitch_bytes)
     }
 
     /// Builds a block-linear 2D `RGBA8`/`BGRA8` `TIC` v2 descriptor (`gpu_va` 512-byte aligned).
@@ -635,6 +652,24 @@ pub fn emit_bind_color_target_pitch(
     height: u32,
     pitch_bytes: u32,
 ) {
+    emit_bind_color_target_pitch_fmt(pb, dst_va, width, height, pitch_bytes, false);
+}
+
+/// Emits `NVC597` pushbuffer methods binding a pitch-linear `RGBA8` or `BGRA8` color target 0.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn emit_bind_color_target_pitch_fmt(
+    pb: &mut Vec<u32>,
+    dst_va: u64,
+    width: u32,
+    height: u32,
+    pitch_bytes: u32,
+    bgra: bool,
+) {
+    let fmt = if bgra {
+        NVC597_SET_COLOR_TARGET_FORMAT_V_A8R8G8B8
+    } else {
+        NVC597_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8
+    };
     pb.extend_from_slice(&[
         nvm_hdr(SUBC_3D, NVC597_SET_SURFACE_CLIP_HORIZONTAL, 2),
         (width & 0xFFFF) << 16,
@@ -644,7 +679,7 @@ pub fn emit_bind_color_target_pitch(
         dst_va as u32,
         pitch_bytes, // Pitch-linear width field takes byte stride on Turing 0xC597
         height,
-        NVC597_SET_COLOR_TARGET_FORMAT_V_A8B8G8R8,
+        fmt,
         NVC597_SET_COLOR_TARGET_MEMORY_LAYOUT_PITCH,
         1, // third_dimension
         0, // array_pitch
@@ -810,10 +845,10 @@ pub fn emit_bind_shader_stage(
 
 /// Emits `0xC597` methods binding a 256-byte-aligned constant buffer to `(group, slot)`.
 pub fn emit_bind_cbuf(pb: &mut Vec<u32>, group: u32, slot: u32, cbuf_va: u64, size_bytes: u32) {
-    let aligned_sz = (size_bytes + 255) & !255;
+    let aligned_sz = ((size_bytes.saturating_add(255)) & !255).clamp(256, 65_536);
     pb.extend_from_slice(&[
         nvm_hdr(SUBC_3D, NVC597_SET_CONSTANT_BUFFER_SELECTOR_A, 3),
-        aligned_sz & 0x1_FFFF,
+        aligned_sz,
         (cbuf_va >> 32) as u32,
         cbuf_va as u32,
         nvm_hdr(SUBC_3D, NVC597_BIND_GROUP_CONSTANT_BUFFER_0 + group * 32, 1),
@@ -854,6 +889,12 @@ pub fn emit_bind_vertex_stream(
     stride_bytes: u32,
 ) {
     emit_bind_vertex_stream_ex(pb, stream, vb_va, size_bytes, stride_bytes, false);
+}
+
+/// Encodes an inactive `NVC597_SET_VERTEX_ATTRIBUTE_A(i)` slot (`SOURCE_INACTIVE = 1 << 6`).
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub const fn encode_vertex_attr_inactive() -> u32 {
+    1 << 6
 }
 
 /// Encodes one active `NVC597_SET_VERTEX_ATTRIBUTE_A(i)` descriptor word.

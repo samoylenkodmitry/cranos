@@ -4,8 +4,11 @@ NVIDIA CRNV binaries (40-byte header + 128-byte SPH v4 + SASS) via `wgsl2spv`
 (naga 31.0.1) + Mesa NAK, with optional packing into a single CRNP v1 archive."""
 
 import argparse
+import ctypes
 import json
+import math
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -65,7 +68,157 @@ DEMO_MODULES: list[tuple[str, list[str]]] = [
     ("DEMO_CORD", MESH_PRE + [f"{EXP}/noise.wgsl", f"{EXP}/sheet_paper.wgsl", f"{EXP}/cord.wgsl"]),
     ("DEMO_COTTON", MESH_PRE + [f"{EXP}/noise.wgsl", f"{EXP}/cotton.wgsl"]),
     ("DEMO_MARIGOLD", MESH_PRE + [f"{EXP}/noise.wgsl", f"{EXP}/marigold.wgsl"]),
+    ("DEMO_POOL", MESH_PRE + [f"{EXP}/noise.wgsl", "swell_wgsl:", f"{EXP}/pool.wgsl"]),
+    ("DEMO_FIRE_HALO", RT_PRE + [
+        f"rs_const:{DEMO}/shader_rect.rs:WGSL_HELPERS",
+        f"rs_env:{DEMO}/shader_rect.rs:FIRE_FIELD_WGSL",
+        f"rs_fmt:{DEMO}/shader_rect.rs:fire_halo_wgsl",
+    ]),
+    ("DEMO_HALO_BORDER", RT_PRE + [
+        f"rs_const:{DEMO}/shader_rect.rs:WGSL_HELPERS",
+        f"rs_fmt:{DEMO}/shader_rect.rs:halo_border_wgsl",
+    ]),
+    ("DEMO_PET", RT_PRE + [
+        f"rs_const:{DEMO}/shader_rect.rs:WGSL_HELPERS",
+        f"rs_const:{DEMO}/shader_rect.rs:FIRE_FIELD_WGSL",
+        f"rs_const:{DEMO}/pet.rs:PET_FRAGMENT_WGSL",
+    ]),
+    ("DEMO_ROOM_FLAMES", RT_PRE + [
+        f"rs_const:{DEMO}/shader_rect.rs:WGSL_HELPERS",
+        f"rs_fmt:{DEMO}/room/balls.rs:flames_wgsl",
+    ]),
+    ("DEMO_VIDEO_PRISM", RT_PRE + ["inline:\n", f"rs_const:{DEMO}/video_playground/shaders.rs:PRISM_FS"]),
+    ("DEMO_VIDEO_WAVE", RT_PRE + ["inline:\n", f"rs_const:{DEMO}/video_playground/shaders.rs:WAVE_FS"]),
+    ("DEMO_VIDEO_CINEMA", RT_PRE + ["inline:\n", f"rs_const:{DEMO}/video_playground/shaders.rs:CINEMA_FS"]),
 ]
+
+EXTRA_FRAMEWORK_MODULES: list[tuple[str, list[str]]] = [
+    ("SHAPE_STORAGE", ["shape_storage:"]),
+    ("SHAPE_FILLING", ["shape_storage:", f"{FW}/arc_trig_fill.wgsl"]),
+    ("MESH_FALLBACK", ["rs_const:crates/cranpose-render/wgpu/src/mesh_fallback.rs:MESH_WGSL"]),
+]
+
+
+def strip_wgsl(text: str) -> str:
+    # Mirrors `cranpose-ui-graphics/build.rs::strip` and `cranpose-macros/src/include_wgsl.rs::strip_into`.
+    if text.endswith("\n"):
+        text = text[:-1]
+    out = []
+    for line in text.split("\n"):
+        if line.endswith("\r"):
+            line = line[:-1]
+        code = line.split("//", 1)[0].strip()
+        out.append(code + "\n")
+    return "".join(out)
+
+
+def build_storage_shape_wgsl(root: pathlib.Path) -> str | None:
+    p = root / FW / "shape.wgsl"
+    if not p.exists():
+        return None
+    source = strip_wgsl(p.read_text(encoding="utf-8"))
+    sig = "fn placement_at(index: u32) -> Placement {"
+    if sig not in source:
+        return None
+    before, rest = source.split(sig, 1)
+    _, after = rest.split("\n}\n", 1)
+    source = before + after
+    for old, new in (
+        ("var<uniform> brush_words: array<vec4<u32>, 768>;", "var<storage, read> brush_words: array<vec4<u32>>;"),
+        ("var<uniform> gradient_stop_words: array<vec4<f32>, 512>;", "var<storage, read> gradient_stop_words: array<vec4<f32>>;"),
+        ("var<uniform> placement_words: array<vec4<f32>, 640>;", "var<storage, read> placements: array<Placement>;"),
+        ("return placement_at(record.placement);", "return placements[record.placement];"),
+    ):
+        source = source.replace(old, new)
+    return source
+
+
+def _extract_rust_raw_str(text: str, start: int) -> str | None:
+    m = re.search(r'r(#*)"', text[start:])
+    if not m:
+        return None
+    hashes = m.group(1)
+    body_start = start + m.end()
+    body_end = text.find('"' + hashes, body_start)
+    return None if body_end < 0 else text[body_start:body_end]
+
+
+def extract_rs_const(path: pathlib.Path, ident: str) -> str | None:
+    if not path.exists():
+        return None
+    text = path.read_text(encoding="utf-8")
+    m = re.search(rf'\bconst\s+{re.escape(ident)}\s*:\s*&str\s*=', text)
+    return _extract_rust_raw_str(text, m.end()) if m else None
+
+
+def extract_rs_fmt(path: pathlib.Path, fn_name: str, env: dict[str, str]) -> str | None:
+    if not path.exists():
+        return None
+    text = path.read_text(encoding="utf-8")
+    m = re.search(rf'\bfn\s+{re.escape(fn_name)}\s*\(', text)
+    if not m:
+        return None
+    fpos = text.find("format!(", m.end())
+    if fpos < 0:
+        return None
+    raw = _extract_rust_raw_str(text, fpos + len("format!("))
+    if raw is None:
+        return None
+    # Strip the leading `{IDENT}` prefix placeholders already emitted by prior entries.
+    raw = re.sub(r'^(\{[A-Z0-9_]+\})+', "", raw)
+    for k, v in env.items():
+        raw = raw.replace("{" + k + "}", v)
+    return raw.replace("{{", "{").replace("}}", "}")
+
+
+def build_swell_wgsl() -> str:
+    # Mirrors `apps/desktop-demo/src/app/explainer/swell.rs::Swell::new().wgsl()` in IEEE f32.
+    def _f32(v: float) -> float:
+        return struct.unpack("<f", struct.pack("<f", v))[0]
+
+    try:
+        libm = ctypes.CDLL("libm.so.6" if sys.platform.startswith("linux") else "libSystem.B.dylib")
+        sinf, cosf, powf, sqrtf = libm.sinf, libm.cosf, libm.powf, libm.sqrtf
+        for fn in (sinf, cosf, sqrtf):
+            fn.argtypes = [ctypes.c_float]
+            fn.restype = ctypes.c_float
+        powf.argtypes = [ctypes.c_float, ctypes.c_float]
+        powf.restype = ctypes.c_float
+    except OSError:
+        sinf = lambda x: _f32(math.sin(x))
+        cosf = lambda x: _f32(math.cos(x))
+        powf = lambda a, b: _f32(math.pow(a, b))
+        sqrtf = lambda x: _f32(math.sqrt(x))
+
+    def seeded(i: int) -> float:
+        x = math.sin(float(i) * 127.1 + 311.7) * 43758.5453
+        return _f32(x - math.floor(x))
+
+    tau = _f32(math.tau)
+    long_headings = [_f32(2.2), _f32(0.5), _f32(4.0)]
+    travel, crest = [], []
+    for i in range(20):
+        share = _f32(float(i) / 16.0)
+        if i >= 17:
+            length = _f32(430.0 + _f32(130.0 * float(i - 17)))
+            heading = long_headings[i - 17]
+            depth_rate, slope, gusty = _f32(300.0), _f32(0.052), 0.0
+        else:
+            length = _f32(_f32(40.0 * powf(_f32(6.2), share)) * _f32(0.92 + _f32(0.16 * seeded(i))))
+            heading = _f32(_f32(float(i) * _f32(2.39996)) + _f32(0.5 * seeded(i + 40)))
+            depth_rate, slope, gusty = _f32(520.0), _f32(_f32(0.0052) + _f32(_f32(0.0125) * share)), 1.0
+        number = _f32(tau / length)
+        dx, dy = _f32(cosf(heading)), _f32(sinf(heading))
+        speed = _f32(sqrtf(_f32(depth_rate * number)) * _f32(0.9 + _f32(0.2 * seeded(i + 9))))
+        phase = _f32(seeded(i + 80) * tau)
+        travel.append(f"    vec4<f32>({_f32(dx * number):.7f}, {_f32(dy * number):.7f}, {speed:.7f}, {phase:.7f}),\n")
+        crest.append(f"    vec4<f32>({_f32(dx * slope):.7f}, {_f32(dy * slope):.7f}, {gusty:.1f}, 0.0),\n")
+    return (
+        "const SWELL_WAVES: u32 = 20u;\n"
+        "const SWELL_GUST_RATE: f32 = 0.11;\n"
+        f"const SWELL_TRAVEL: array<vec4<f32>, 20> = array<vec4<f32>, 20>(\n{''.join(travel)});\n"
+        f"const SWELL_CREST: array<vec4<f32>, 20> = array<vec4<f32>, 20>(\n{''.join(crest)});\n"
+    )
 
 CRNP_MAGIC = 0x504E5243  # "CRNP" LE
 
@@ -102,14 +255,43 @@ def write_crnp_pack(pack_path: pathlib.Path, sm: int, entries: list[tuple[int, i
 
 def assemble_parts(root: pathlib.Path, parts: list[str]) -> bytes | None:
     chunks: list[bytes] = []
+    env: dict[str, str] = {}
     for part in parts:
         if part.startswith("inline:"):
             chunks.append(part[len("inline:"):].encode("utf-8"))
+        elif part == "swell_wgsl:":
+            chunks.append(build_swell_wgsl().encode("utf-8"))
+        elif part == "shape_storage:":
+            val = build_storage_shape_wgsl(root)
+            if val is None:
+                return None
+            chunks.append(val.encode("utf-8"))
+        elif part.startswith("rs_const:"):
+            _, rel, ident = part.split(":", 2)
+            val = extract_rs_const(root / rel, ident)
+            if val is None:
+                return None
+            chunks.append(val.encode("utf-8"))
+        elif part.startswith("rs_env:"):
+            _, rel, ident = part.split(":", 2)
+            val = extract_rs_const(root / rel, ident)
+            if val is None:
+                return None
+            env[ident] = val
+        elif part.startswith("rs_fmt:"):
+            _, rel, fn_name = part.split(":", 2)
+            val = extract_rs_fmt(root / rel, fn_name, env)
+            if val is None:
+                return None
+            chunks.append(val.encode("utf-8"))
         else:
             p = root / part
             if not p.exists():
                 return None
-            chunks.append(p.read_bytes())
+            if p.suffix == ".wgsl":
+                chunks.append(strip_wgsl(p.read_text(encoding="utf-8")).encode("utf-8"))
+            else:
+                chunks.append(p.read_bytes())
     return b"".join(chunks)
 
 
@@ -130,7 +312,7 @@ def main() -> int:
     jobs: list[tuple[str, list[str]]] = [
         (label, [f"{FW}/{p}" for p in pres] + [f"{FW}/{name}"])
         for label, name, pres in FRAMEWORK_MODULES
-    ]
+    ] + list(EXTRA_FRAMEWORK_MODULES)
     if args.include_demo:
         jobs.extend(DEMO_MODULES)
 

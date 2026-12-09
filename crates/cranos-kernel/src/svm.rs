@@ -25,6 +25,12 @@ const EFER_LMA: u64 = 1 << 10;
 const EFER_NXE: u64 = 1 << 11;
 const EFER_SVME: u64 = 1 << 12;
 const VM_CR_SVMDIS: u64 = 1 << 4;
+const MAX_INITRD_BYTES: usize = 64 * 1024 * 1024;
+const HC_WINDOW_PRESENT: u64 = 0xC4A0_0001;
+const HC_WINDOW_POLL_EVENT: u64 = 0xC4A0_0002;
+const HC_SHUTDOWN: u64 = 0xC4A0_0003;
+const MAX_VM_WINDOW_W: u32 = 1920;
+const MAX_VM_WINDOW_H: u32 = 1080;
 
 // VMCB Control Area offsets (AMD APM Vol 2, Table B-1).
 const VMCB_INTERCEPT_EXCEPTIONS: usize = 0x008;
@@ -146,10 +152,22 @@ pub struct GuestRunResult {
     pub cpuid_exits: u32,
     pub pause_exits: u32,
     pub intr_exits: u32,
+    pub window_presents: u32,
+    pub window_rejected: u32,
+    pub window_w: u32,
+    pub window_h: u32,
+    pub window_rgba: Vec<u8>,
+    pub guest_r8: u64,
+    pub guest_r9: u64,
+    pub guest_r10: u64,
     pub serial_out: Vec<u8>,
     pub shared_px: [u8; 4],
     pub arena_bytes_during: usize,
 }
+
+static LAST_WINDOW_W: AtomicU64 = AtomicU64::new(0);
+static LAST_WINDOW_H: AtomicU64 = AtomicU64::new(0);
+static LAST_WINDOW_PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 static PROBE_RUNS: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT_CODE: AtomicU64 = AtomicU64::new(0);
@@ -572,6 +590,7 @@ unsafe fn run_guest_64_ex(
     initial_rsp: u64,
     linux_gdt: bool,
     image: &[u8],
+    input_events: &[u64],
     max_exits: u32,
     setup_hook: impl FnOnce(u64, usize),
 ) -> Result<GuestRunResult, String> {
@@ -598,6 +617,12 @@ unsafe fn run_guest_64_ex(
     let mut cpuid_exits = 0u32;
     let mut pause_exits = 0u32;
     let mut intr_exits = 0u32;
+    let mut window_presents = 0u32;
+    let mut window_rejected = 0u32;
+    let mut window_w = 0u32;
+    let mut window_h = 0u32;
+    let mut window_rgba = Vec::new();
+    let mut event_cursor = 0usize;
     let mut exit_code = 0u64;
     let mut exit_info1 = 0u64;
     let mut exit_info2 = 0u64;
@@ -809,7 +834,62 @@ unsafe fn run_guest_64_ex(
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     wr_u64(v, SAVE_RIP, if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 2 });
                 }
-                VMEXIT_HLT | VMEXIT_VMMCALL => break,
+                VMEXIT_VMMCALL => {
+                    let hc = rd_u64(v, SAVE_RAX);
+                    let nrip = rd_u64(v, VMCB_NEXT_RIP);
+                    let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 3 };
+                    match hc {
+                        HC_WINDOW_PRESENT => {
+                            let gpa = regs.rbx;
+                            let w = (regs.rcx >> 32) as u32;
+                            let h = regs.rcx as u32;
+                            let stride = regs.rdx as usize;
+                            let row_bytes = (w as usize).saturating_mul(4);
+                            let span = stride.checked_mul(h as usize);
+                            let valid = w >= 1
+                                && w <= MAX_VM_WINDOW_W
+                                && h >= 1
+                                && h <= MAX_VM_WINDOW_H
+                                && stride >= row_bytes
+                                && span.and_then(|s| gpa.checked_add(s as u64)).is_some_and(|end| end <= ram.size_bytes as u64);
+                            if valid {
+                                window_rgba.resize(row_bytes * h as usize, 0);
+                                for y in 0..h as usize {
+                                    let src = (gbase + gpa + (y * stride) as u64) as *const u8;
+                                    core::ptr::copy_nonoverlapping(src, window_rgba[y * row_bytes..].as_mut_ptr(), row_bytes);
+                                }
+                                window_w = w;
+                                window_h = h;
+                                window_presents += 1;
+                                LAST_WINDOW_W.store(w as u64, Ordering::Relaxed);
+                                LAST_WINDOW_H.store(h as u64, Ordering::Relaxed);
+                                LAST_WINDOW_PRESENTS.fetch_add(1, Ordering::Relaxed);
+                                wr_u64(v, SAVE_RAX, 0);
+                            } else {
+                                window_rejected += 1;
+                                wr_u64(v, SAVE_RAX, u64::MAX);
+                            }
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_WINDOW_POLL_EVENT => {
+                            let ev = if event_cursor < input_events.len() {
+                                let e = input_events[event_cursor];
+                                event_cursor += 1;
+                                e
+                            } else {
+                                0
+                            };
+                            wr_u64(v, SAVE_RAX, ev);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_SHUTDOWN => {
+                            wr_u64(v, SAVE_RIP, next_pc);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                VMEXIT_HLT => break,
                 _ => break,
             }
         }
@@ -848,6 +928,14 @@ unsafe fn run_guest_64_ex(
         cpuid_exits,
         pause_exits,
         intr_exits,
+        window_presents,
+        window_rejected,
+        window_w,
+        window_h,
+        window_rgba,
+        guest_r8: regs.r8,
+        guest_r9: regs.r9,
+        guest_r10: regs.r10,
         serial_out,
         shared_px,
         arena_bytes_during,
@@ -866,7 +954,7 @@ pub fn run_guest_64(
     max_exits: u32,
 ) -> Result<GuestRunResult, String> {
     unsafe {
-        run_guest_64_ex(mem_mib, load_gpa, entry_gpa, initial_rsi, 0x000F_F000, false, image, max_exits, |_, _| {})
+        run_guest_64_ex(mem_mib, load_gpa, entry_gpa, initial_rsi, 0x000F_F000, false, image, &[], max_exits, |_, _| {})
     }
 }
 
@@ -886,53 +974,42 @@ fn json_escape_bytes(bytes: &[u8], limit: usize) -> String {
     out
 }
 
-/// Direct-boots a Linux x86-64 `bzImage` read-only from ext4 into `startup_64` (`0x0100_0200`)
-/// inside a disposable upper-arena AMD `SVM` micro-VM, captures `COM1` early console output,
-/// and reclaims 100% of guest RAM immediately on return.
+/// Direct-boots a Linux x86-64 `bzImage` (with optional initramfs `initrd_path`) read-only
+/// from ext4 into `startup_64` (`0x0100_0200`) inside a disposable upper-arena AMD `SVM`
+/// micro-VM, captures `COM1` early console output, and reclaims 100% of guest RAM on return.
 pub fn boot_linux_bzimage_from_ext4(
     path: &str,
+    initrd_path: Option<&str>,
     mem_mib: usize,
     max_exits: u32,
     cmdline: Option<&str>,
 ) -> Result<String, String> {
     let _caps = require_svm_caps()?;
-    let mut bzimage = Vec::new();
-    let mut offset = 0u64;
-    loop {
-        let (chunk, total) = crate::ext4::read_file_range(path, offset, 4 * 1024 * 1024)
-            .map_err(|e| format!("ext4 read {path}: {e}"))?;
-        if total as usize > MAX_BZIMAGE_BYTES {
-            return Err(format!("bzImage exceeds {} MiB limit ({total} bytes)", MAX_BZIMAGE_BYTES >> 20));
-        }
-        if bzimage.is_empty() {
-            bzimage.reserve(total as usize);
-        }
-        if chunk.is_empty() {
-            break;
-        }
-        offset += chunk.len() as u64;
-        bzimage.extend_from_slice(&chunk);
-        if offset >= total {
-            break;
-        }
-    }
+    let bzimage = crate::ext4::read_file_all(path, MAX_BZIMAGE_BYTES)?;
+    let initrd = match initrd_path {
+        Some(p) if !p.is_empty() => crate::ext4::read_file_all(p, MAX_INITRD_BYTES)?,
+        _ => Vec::new(),
+    };
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage (missing HdrS signature at 0x202)"));
     }
     let setup_sects = if bzimage[0x1F1] == 0 { 4 } else { bzimage[0x1F1] as usize };
     let boot_proto = u16::from_le_bytes([bzimage[0x206], bzimage[0x207]]);
+    let initrd_addr_max = u32::from_le_bytes([bzimage[0x22C], bzimage[0x22D], bzimage[0x22E], bzimage[0x22F]]) as u64;
     let payload_off = (setup_sects + 1) * 512;
     if payload_off + 0x200 >= bzimage.len() {
         return Err(String::from("truncated Linux bzImage protected-mode payload"));
     }
     let payload = &bzimage[payload_off..];
-    let mem_mib = mem_mib.clamp(128, 2048);
+    let min_mib = ((0x0400_0000usize + initrd.len()) >> 20).max(128);
+    let mem_mib = mem_mib.clamp(min_mib, 2048);
     let max_exits = max_exits.clamp(64, 500_000);
     let cmd = cmdline.unwrap_or(DEFAULT_LINUX_CMDLINE).as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
 
+    let mut placed_initrd_gpa = 0u64;
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
     let res = unsafe {
@@ -944,6 +1021,7 @@ pub fn boot_linux_bzimage_from_ext4(
             0x0009_0000,
             true,
             payload,
+            &[],
             max_exits,
             |gbase, ram_bytes| {
                 core::ptr::write_bytes((gbase + BOOT_PARAMS_GPA) as *mut u8, 0, 4096);
@@ -957,6 +1035,18 @@ pub fn boot_linux_bzimage_from_ext4(
                 wr_u8(gbase + BOOT_PARAMS_GPA, 0x211, lf | 0x80); // CAN_USE_HEAP
                 wr_u16(gbase + BOOT_PARAMS_GPA, 0x224, 0xFE00); // heap_end_ptr
                 wr_u32(gbase + BOOT_PARAMS_GPA, 0x228, CMDLINE_GPA as u32);
+                if !initrd.is_empty() {
+                    let cap = (ram_bytes as u64).min(if initrd_addr_max != 0 { initrd_addr_max + 1 } else { 0x37FF_FFFF });
+                    let gpa = cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
+                    if gpa > LOAD_GPA + payload.len() as u64 {
+                        core::ptr::copy_nonoverlapping(initrd.as_ptr(), (gbase + gpa) as *mut u8, initrd.len());
+                        wr_u32(gbase + BOOT_PARAMS_GPA, 0x218, gpa as u32);
+                        wr_u32(gbase + BOOT_PARAMS_GPA, 0x21C, initrd.len() as u32);
+                        wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C0, (gpa >> 32) as u32);
+                        wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C4, (initrd.len() as u64 >> 32) as u32);
+                        placed_initrd_gpa = gpa;
+                    }
+                }
                 wr_u8(gbase + BOOT_PARAMS_GPA, 0x1E8, 2); // e820_entries
                 let e820 = (gbase + BOOT_PARAMS_GPA + 0x2D0) as *mut u8;
                 let write_e820 = |idx: usize, addr: u64, size: u64, ty: u32| {
@@ -975,12 +1065,14 @@ pub fn boot_linux_bzimage_from_ext4(
     };
     let arena_bytes_after = mem::vm_arena_used_bytes();
     let preview = json_escape_bytes(&res.serial_out, 2048);
-    let ok = !res.serial_out.is_empty() && arena_bytes_after == 0;
+    let ok = !res.serial_out.is_empty() && arena_bytes_after == 0 && (initrd.is_empty() || placed_initrd_gpa != 0);
     Ok(format!(
-        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"serial_len\":{},\"serial\":\"{}\",\"arena_bytes_after\":{}}}\n",
+        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"window_presents\":{},\"serial_len\":{},\"serial\":\"{}\",\"arena_bytes_after\":{}}}\n",
         ok,
         json_escape_bytes(path.as_bytes(), 256),
         bzimage.len(),
+        initrd.len(),
+        placed_initrd_gpa,
         payload.len(),
         setup_sects,
         boot_proto,
@@ -998,8 +1090,88 @@ pub fn boot_linux_bzimage_from_ext4(
         res.cpuid_exits,
         res.pause_exits,
         res.intr_exits,
+        res.window_presents,
         res.serial_out.len(),
         preview,
+        arena_bytes_after,
+    ))
+}
+
+/// Runs a disposable 64-bit guest that paints a `64x64` RGBA8 app window in shared RAM,
+/// presents it via `HC_WINDOW_PRESENT`, polls an injected input event via `HC_WINDOW_POLL_EVENT`,
+/// checks that an out-of-bounds surface GPA is rejected (`u64::MAX`), and exits via `HC_SHUTDOWN`.
+pub fn run_window_probe() -> Result<String, String> {
+    const TEST_EVENT: u64 = 0x0001_0000_0000_0041;
+    #[rustfmt::skip]
+    const CODE: &[u8] = &[
+        // Fill 64x64 = 4096 pixels at GPA 0x0010_0000 with [32, 160, 240, 255].
+        0xBF, 0x00, 0x00, 0x10, 0x00,
+        0xB8, 0x20, 0xA0, 0xF0, 0xFF,
+        0xB9, 0x00, 0x10, 0x00, 0x00,
+        0xFC,
+        0xF3, 0xAB,
+        // Paint 32x32 center box (x=16..48, y=16..48) with [240, 180, 48, 255].
+        0xBF, 0x40, 0x10, 0x10, 0x00,
+        0xB8, 0xF0, 0xB4, 0x30, 0xFF,
+        0xBE, 0x20, 0x00, 0x00, 0x00,
+        0xB9, 0x20, 0x00, 0x00, 0x00,
+        0xF3, 0xAB,
+        0x81, 0xC7, 0x80, 0x00, 0x00, 0x00,
+        0xFF, 0xCE,
+        0x75, 0xEF,
+        // Valid HC_WINDOW_PRESENT (0xC4A0_0001) -> r8 = 0.
+        0xB8, 0x01, 0x00, 0xA0, 0xC4,
+        0xBB, 0x00, 0x00, 0x10, 0x00,
+        0x48, 0xB9, 0x40, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
+        0xBA, 0x00, 0x01, 0x00, 0x00,
+        0x0F, 0x01, 0xD9,
+        0x49, 0x89, 0xC0,
+        // HC_WINDOW_POLL_EVENT (0xC4A0_0002) -> r9 = TEST_EVENT.
+        0xB8, 0x02, 0x00, 0xA0, 0xC4,
+        0x0F, 0x01, 0xD9,
+        0x49, 0x89, 0xC1,
+        // Out-of-bounds HC_WINDOW_PRESENT (GPA 8 MiB > 4 MiB RAM) -> r10 = u64::MAX.
+        0xB8, 0x01, 0x00, 0xA0, 0xC4,
+        0xBB, 0x00, 0x00, 0x80, 0x00,
+        0x48, 0xB9, 0x40, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
+        0xBA, 0x00, 0x01, 0x00, 0x00,
+        0x0F, 0x01, 0xD9,
+        0x49, 0x89, 0xC2,
+        // HC_SHUTDOWN (0xC4A0_0003).
+        0xB8, 0x03, 0x00, 0xA0, 0xC4,
+        0x0F, 0x01, 0xD9,
+        0xF4,
+    ];
+    let r = unsafe { run_guest_64_ex(4, 0x8000, 0x8000, 0, 0x000F_F000, false, &CODE, &[TEST_EVENT], 64, |_, _| {}) }?;
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+    let corner = r.window_rgba.get(0..4).unwrap_or(&[0; 4]);
+    let center_off = (32 * 64 + 32) * 4;
+    let center = r.window_rgba.get(center_off..center_off + 4).unwrap_or(&[0; 4]);
+    let hash = crate::nvgpu_3d::fnv1a64(&r.window_rgba);
+    let ok = r.exit_code == VMEXIT_VMMCALL
+        && r.window_presents == 1
+        && r.window_rejected == 1
+        && r.window_w == 64
+        && r.window_h == 64
+        && r.guest_r8 == 0
+        && r.guest_r9 == TEST_EVENT
+        && r.guest_r10 == u64::MAX
+        && corner == [32, 160, 240, 255]
+        && center == [240, 180, 48, 255]
+        && arena_bytes_after == 0;
+    Ok(format!(
+        "{{\"ok\":{},\"size\":\"{}x{}\",\"window_presents\":{},\"window_rejected\":{},\"present_rc\":{},\"polled_event\":\"{:#x}\",\"oob_rejected\":{},\"corner\":[{},{},{},{}],\"center\":[{},{},{},{}],\"fnv1a64\":\"{:#018x}\",\"arena_bytes_after\":{}}}\n",
+        ok,
+        r.window_w,
+        r.window_h,
+        r.window_presents,
+        r.window_rejected,
+        r.guest_r8,
+        r.guest_r9,
+        r.guest_r10 == u64::MAX,
+        corner[0], corner[1], corner[2], corner[3],
+        center[0], center[1], center[2], center[3],
+        hash,
         arena_bytes_after,
     ))
 }
@@ -1049,7 +1221,7 @@ pub fn status_json() -> String {
     let c = probe();
     let vendor = core::str::from_utf8(&c.vendor).unwrap_or("unknown");
     format!(
-        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{}}}\n",
+        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{}}}\n",
         vendor,
         c.is_amd,
         c.svm_supported,
@@ -1066,6 +1238,9 @@ pub fn status_json() -> String {
         mem::vm_arena_used_bytes(),
         PROBE_RUNS.load(Ordering::Relaxed),
         LAST_EXIT_CODE.load(Ordering::Relaxed),
-        LAST_GUEST_RAX.load(Ordering::Relaxed)
+        LAST_GUEST_RAX.load(Ordering::Relaxed),
+        LAST_WINDOW_W.load(Ordering::Relaxed),
+        LAST_WINDOW_H.load(Ordering::Relaxed),
+        LAST_WINDOW_PRESENTS.load(Ordering::Relaxed)
     )
 }

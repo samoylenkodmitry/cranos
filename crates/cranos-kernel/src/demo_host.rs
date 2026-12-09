@@ -269,3 +269,122 @@ pub fn create_demo_framebuffer(
     fb.set_active(true);
     Ok(fb)
 }
+
+/// Renders `desktop-app`'s `EmbeddedDemoApp` through Cranpose's `GuestView` (`WgpuRenderer`)
+/// backed by CranOS's `wgpu::custom` Turing (`0xC597`) stack, a `CRNP` v1 shader archive,
+/// and a double-buffered offscreen target (`DoubleBufferedTarget`).
+#[cfg(feature = "wgpu-custom")]
+pub fn run_wgpu_demo_probe(
+    tab_slug: Option<&str>,
+    width: u32,
+    height: u32,
+    present_gop: bool,
+) -> Result<String, String> {
+    install_platform_backends();
+    let w = width.clamp(64, 1920);
+    let h = height.clamp(64, 1080);
+    let initial_tab = tab_slug.and_then(parse_tab);
+    let (pack_entries, pack_source) = match crate::wgpu_custom::load_shader_pack_auto() {
+        Ok(info) => info,
+        Err(_) => (0, "none"),
+    };
+    crate::wgpu_custom::clear_pack_miss_log();
+    crate::wgpu_custom::clear_last_render_err();
+    let (hits0, misses0, naga0, _) = crate::wgpu_custom::shader_pack_telemetry();
+    let (sh0, pipe0, pass0, draw0, _) = crate::wgpu_custom::stats_counters();
+
+    let (instance, adapter, device, queue) = crate::wgpu_custom::create_gpu_context()?;
+    let hw = crate::nvgpu_exec::is_compute_ready();
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut target = crate::wgpu_custom::DoubleBufferedTarget::new(&device, w, h, format);
+    let gpu = cranpose::GpuContext {
+        instance,
+        adapter,
+        device,
+        queue,
+    };
+    let mut settings = cranpose::AppSettings::default();
+    settings.fonts = Some(DEMO_FONTS);
+    settings.initial_width = w;
+    settings.initial_height = h;
+    let t0 = crate::cpu::now_nanos();
+    let mut view = cranpose::GuestView::new(
+        &settings,
+        &gpu,
+        format,
+        w,
+        h,
+        1.0,
+        move || EmbeddedDemoApp(initial_tab),
+    )
+    .map_err(|e| format!("GuestView::new failed: {e:?}"))?;
+
+    let mut drew_frames = 0u32;
+    let mut last_present_us = 0u64;
+    let mut last_present_seq = 0u64;
+    let mut skipped_busy = false;
+    for _ in 0..2 {
+        view.mark_dirty();
+        let (tex, tv) = target.back();
+        if view.draw(tex, tv).map_err(|e| format!("GuestView::draw failed: {e:?}"))? {
+            drew_frames += 1;
+            if let Some(ps) = target.flip(present_gop)? {
+                last_present_us = ps.elapsed_us;
+                last_present_seq = ps.present_seq;
+                skipped_busy = ps.skipped_busy;
+            }
+        }
+    }
+    let elapsed_ms = crate::cpu::now_nanos().saturating_sub(t0) / 1_000_000;
+    let px = target.readback_front_pixels();
+    let mut non_zero_px = 0u64;
+    for chunk in px.chunks_exact(4) {
+        if chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0 || chunk[3] != 0 {
+            non_zero_px += 1;
+        }
+    }
+    let corner = px.get(0..4).unwrap_or(&[0; 4]);
+    let center_off = ((h as usize / 2) * w as usize + (w as usize / 2)) * 4;
+    let center = px.get(center_off..center_off + 4).unwrap_or(&[0; 4]);
+    let hash = crate::nvgpu_3d::fnv1a64(&px);
+
+    let (hits1, misses1, naga1, misses) = crate::wgpu_custom::shader_pack_telemetry();
+    let (sh1, pipe1, pass1, draw1, render_err) = crate::wgpu_custom::stats_counters();
+    let misses_json = misses
+        .iter()
+        .map(|m| format!("\"{}\"", m.replace('"', "'")))
+        .collect::<Vec<_>>()
+        .join(",");
+    let err_esc = render_err.replace('\\', "\\\\").replace('"', "'");
+    let ok = drew_frames > 0 && render_err.is_empty();
+    Ok(format!(
+        "{{\"ok\":{},\"hw_0xc597\":{},\"tab\":\"{}\",\"size\":\"{}x{}\",\"drew_frames\":{},\"flips\":{},\"present_gop\":{},\"present_us\":{},\"present_seq\":{},\"skipped_busy\":{},\"elapsed_ms\":{},\"pack_entries\":{},\"pack_source\":\"{}\",\"shaders\":{},\"naga_shaders\":{},\"pipelines\":{},\"render_passes\":{},\"draws\":{},\"pack_hits\":{},\"pack_misses\":{},\"misses\":[{}],\"non_zero_px\":{},\"corner\":[{},{},{},{}],\"center\":[{},{},{},{}],\"fnv1a64\":\"{:#018x}\",\"err\":\"{}\"}}\n",
+        ok,
+        hw,
+        tab_slug.unwrap_or("default").replace('"', ""),
+        w,
+        h,
+        drew_frames,
+        target.flips(),
+        present_gop,
+        last_present_us,
+        last_present_seq,
+        skipped_busy,
+        elapsed_ms,
+        pack_entries,
+        pack_source,
+        sh1.saturating_sub(sh0),
+        naga1.saturating_sub(naga0),
+        pipe1.saturating_sub(pipe0),
+        pass1.saturating_sub(pass0),
+        draw1.saturating_sub(draw0),
+        hits1.saturating_sub(hits0),
+        misses1.saturating_sub(misses0),
+        misses_json,
+        non_zero_px,
+        corner[0], corner[1], corner[2], corner[3],
+        center[0], center[1], center[2], center[3],
+        hash,
+        err_esc,
+    ))
+}

@@ -275,7 +275,18 @@ impl DoubleBufferedTarget {
         let completed = self.back_idx;
         self.back_idx ^= 1;
         self.flips += 1;
-        if !present_gop || !crate::nvgpu_ui::is_ready() {
+        if !present_gop {
+            return Ok(None);
+        }
+        if !crate::nvgpu_ui::is_ready() {
+            let px = self.readback_front_pixels();
+            if let Ok(elapsed_us) = crate::virtio_gpu::present_2d(self.width, self.height, &px, true) {
+                return Ok(Some(crate::nvgpu_ui::PresentStats {
+                    elapsed_us,
+                    skipped_busy: false,
+                    present_seq: self.flips,
+                }));
+            }
             return Ok(None);
         }
         let Some(ct) = self.textures[completed].as_custom::<CranosTexture>() else {

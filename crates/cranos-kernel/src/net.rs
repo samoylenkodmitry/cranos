@@ -2109,6 +2109,35 @@ impl NetStack {
             #[cfg(not(feature = "wgpu-custom"))]
             let body = String::from("{\"enabled\":false}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/virtio_probe" {
+            match crate::virtio_gpu::run_probe() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/demo/gpu_screenshot" {
+            #[cfg(all(feature = "desktop-demo", feature = "wgpu-custom"))]
+            {
+                let tab = query_param(path, "tab");
+                let w = query_param(path, "w").and_then(|s| s.parse::<u32>().ok()).unwrap_or(640);
+                let h = query_param(path, "h").and_then(|s| s.parse::<u32>().ok()).unwrap_or(360);
+                match crate::demo_host::render_wgpu_demo_bmp(tab.as_deref(), w, h) {
+                    Ok(bmp) => self.send_api_http_bytes(conn_idx, "200 OK", "image/bmp", &bmp),
+                    Err(err) => {
+                        let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                        self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
+                    }
+                }
+            }
+            #[cfg(not(all(feature = "desktop-demo", feature = "wgpu-custom")))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"built without desktop-demo,wgpu-custom features\"}\n",
+            );
         } else if method == "POST" && path_base == "/gpu/load_shader_pack" {
             #[cfg(feature = "wgpu-custom")]
             {
@@ -2474,6 +2503,44 @@ impl NetStack {
                         "application/json",
                         &body,
                     );
+                }
+            }
+        } else if method == "GET" && path_base == "/sandbox/modules" {
+            let body = crate::elf_store::list_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/sandbox/install" {
+            let name = query_param(path, "name").unwrap_or_default();
+            let a0 = query_param(path, "a0").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let a1 = query_param(path, "a1").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let expect_rax = query_param(path, "expect_rax").and_then(|v| v.parse::<u64>().ok());
+            let hex = crate::tools::extract_json_str(body_part.trim(), "hex").unwrap_or_default();
+            let res = crate::elf_loader::decode_hex(&hex)
+                .and_then(|elf| crate::elf_store::install_verified(&name, &elf, a0, a1, expect_rax));
+            match res {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/sandbox/run" {
+            let name = query_param(path, "name").unwrap_or_default();
+            let a0 = query_param(path, "a0").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let a1 = query_param(path, "a1").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            match crate::elf_store::run_module(&name, a0, a1) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "404 Not Found", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/sandbox/remove" {
+            let name = query_param(path, "name").unwrap_or_default();
+            match crate::elf_store::remove_module(&name) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "404 Not Found", "application/json", &body);
                 }
             }
         } else if method == "POST" && path_base == "/elf/exec" {

@@ -84,6 +84,7 @@ const VMEXIT_HLT: u64 = 0x78;
 const VMEXIT_IOIO: u64 = 0x7B;
 const VMEXIT_MSR: u64 = 0x7C;
 const VMEXIT_VMMCALL: u64 = 0x81;
+const VMEXIT_NPF: u64 = 0x400;
 const SHARED_FB_GPA: u64 = 0x0010_0000;
 const MAX_SERIAL_BYTES: usize = 16 * 1024;
 const MAX_NPT_PD_PAGES: usize = 4; // Up to 4 GiB via 2 MiB NPT huge pages
@@ -152,6 +153,8 @@ pub struct GuestRunResult {
     pub cpuid_exits: u32,
     pub pause_exits: u32,
     pub intr_exits: u32,
+    pub mmio_exits: u32,
+    pub virtio_status: u32,
     pub window_presents: u32,
     pub window_rejected: u32,
     pub window_w: u32,
@@ -160,6 +163,8 @@ pub struct GuestRunResult {
     pub guest_r8: u64,
     pub guest_r9: u64,
     pub guest_r10: u64,
+    pub guest_r11: u64,
+    pub guest_r12: u64,
     pub serial_out: Vec<u8>,
     pub shared_px: [u8; 4],
     pub arena_bytes_during: usize,
@@ -617,6 +622,8 @@ unsafe fn run_guest_64_ex(
     let mut cpuid_exits = 0u32;
     let mut pause_exits = 0u32;
     let mut intr_exits = 0u32;
+    let mut mmio_exits = 0u32;
+    let mut mmio_bus = crate::svm_mmio::MmioBus::default();
     let mut window_presents = 0u32;
     let mut window_rejected = 0u32;
     let mut window_w = 0u32;
@@ -889,6 +896,27 @@ unsafe fn run_guest_64_ex(
                         _ => break,
                     }
                 }
+                VMEXIT_NPF => {
+                    let cr3 = rd_u64(v, SAVE_CR3);
+                    let rip = rd_u64(v, SAVE_RIP);
+                    let mut rax = rd_u64(v, SAVE_RAX);
+                    if let Some(ilen) = crate::svm_mmio::emulate_npf(
+                        &mut mmio_bus,
+                        gbase,
+                        ram.size_bytes,
+                        cr3,
+                        rip,
+                        exit_info2,
+                        &mut rax,
+                        &mut regs,
+                    ) {
+                        mmio_exits += 1;
+                        wr_u64(v, SAVE_RAX, rax);
+                        wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
+                    } else {
+                        break;
+                    }
+                }
                 VMEXIT_HLT => break,
                 _ => break,
             }
@@ -928,6 +956,8 @@ unsafe fn run_guest_64_ex(
         cpuid_exits,
         pause_exits,
         intr_exits,
+        mmio_exits,
+        virtio_status: mmio_bus.virtio_status(),
         window_presents,
         window_rejected,
         window_w,
@@ -936,6 +966,8 @@ unsafe fn run_guest_64_ex(
         guest_r8: regs.r8,
         guest_r9: regs.r9,
         guest_r10: regs.r10,
+        guest_r11: regs.r11,
+        guest_r12: regs.r12,
         serial_out,
         shared_px,
         arena_bytes_during,
@@ -1067,7 +1099,7 @@ pub fn boot_linux_bzimage_from_ext4(
     let preview = json_escape_bytes(&res.serial_out, 2048);
     let ok = !res.serial_out.is_empty() && arena_bytes_after == 0 && (initrd.is_empty() || placed_initrd_gpa != 0);
     Ok(format!(
-        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"window_presents\":{},\"serial_len\":{},\"serial\":\"{}\",\"arena_bytes_after\":{}}}\n",
+        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"window_presents\":{},\"serial_len\":{},\"serial\":\"{}\",\"arena_bytes_after\":{}}}\n",
         ok,
         json_escape_bytes(path.as_bytes(), 256),
         bzimage.len(),
@@ -1090,6 +1122,7 @@ pub fn boot_linux_bzimage_from_ext4(
         res.cpuid_exits,
         res.pause_exits,
         res.intr_exits,
+        res.mmio_exits,
         res.window_presents,
         res.serial_out.len(),
         preview,
@@ -1137,12 +1170,25 @@ pub fn run_window_probe() -> Result<String, String> {
         0xBA, 0x00, 0x01, 0x00, 0x00,
         0x0F, 0x01, 0xD9,
         0x49, 0x89, 0xC2,
+        // Probe virtio-mmio v2 registers at GPA 0xD000_0000 via trapped VMEXIT_NPF.
+        0xBF, 0x00, 0x00, 0x00, 0xD0,
+        0x44, 0x8B, 0x1F,
+        0x44, 0x8B, 0x67, 0x0C,
+        0xC7, 0x47, 0x70, 0x01, 0x00, 0x00, 0x00,
         // HC_SHUTDOWN (0xC4A0_0003).
         0xB8, 0x03, 0x00, 0xA0, 0xC4,
         0x0F, 0x01, 0xD9,
         0xF4,
     ];
-    let r = unsafe { run_guest_64_ex(4, 0x8000, 0x8000, 0, 0x000F_F000, false, &CODE, &[TEST_EVENT], 64, |_, _| {}) }?;
+    let r = unsafe {
+        run_guest_64_ex(4, 0x8000, 0x8000, 0, 0x000F_F000, false, CODE, &[TEST_EVENT], 64, |gbase, _| {
+            // Identity-map the 2 MiB window covering VIRTIO_MMIO_BASE (0xD000_0000) in guest paging only (left unmapped in NPT to trap).
+            let base = crate::svm_mmio::VIRTIO_MMIO_BASE;
+            wr_u64(gbase, 0x3000 + 3 * 8, 0x7000 | 0x03);
+            let idx = ((base - 0xC000_0000) >> 21) as usize;
+            wr_u64(gbase, 0x7000 + idx * 8, base | 0x83);
+        })
+    }?;
     let arena_bytes_after = mem::vm_arena_used_bytes();
     let corner = r.window_rgba.get(0..4).unwrap_or(&[0; 4]);
     let center_off = (32 * 64 + 32) * 4;
@@ -1156,11 +1202,15 @@ pub fn run_window_probe() -> Result<String, String> {
         && r.guest_r8 == 0
         && r.guest_r9 == TEST_EVENT
         && r.guest_r10 == u64::MAX
+        && r.guest_r11 == 0x7472_6976
+        && r.guest_r12 == 0x4352_414E
+        && r.virtio_status == 1
+        && r.mmio_exits == 3
         && corner == [32, 160, 240, 255]
         && center == [240, 180, 48, 255]
         && arena_bytes_after == 0;
     Ok(format!(
-        "{{\"ok\":{},\"size\":\"{}x{}\",\"window_presents\":{},\"window_rejected\":{},\"present_rc\":{},\"polled_event\":\"{:#x}\",\"oob_rejected\":{},\"corner\":[{},{},{},{}],\"center\":[{},{},{},{}],\"fnv1a64\":\"{:#018x}\",\"arena_bytes_after\":{}}}\n",
+        "{{\"ok\":{},\"size\":\"{}x{}\",\"window_presents\":{},\"window_rejected\":{},\"present_rc\":{},\"polled_event\":\"{:#x}\",\"oob_rejected\":{},\"virtio_magic\":\"{:#x}\",\"virtio_vendor\":\"{:#x}\",\"virtio_status\":{},\"mmio_exits\":{},\"corner\":[{},{},{},{}],\"center\":[{},{},{},{}],\"fnv1a64\":\"{:#018x}\",\"arena_bytes_after\":{}}}\n",
         ok,
         r.window_w,
         r.window_h,
@@ -1169,6 +1219,10 @@ pub fn run_window_probe() -> Result<String, String> {
         r.guest_r8,
         r.guest_r9,
         r.guest_r10 == u64::MAX,
+        r.guest_r11,
+        r.guest_r12,
+        r.virtio_status,
+        r.mmio_exits,
         corner[0], corner[1], corner[2], corner[3],
         center[0], center[1], center[2], center[3],
         hash,

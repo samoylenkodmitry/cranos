@@ -1002,6 +1002,10 @@ pub enum PendingHttpAction {
         open: bool,
         tab: Option<String>,
     },
+    RemoteWindow {
+        conn_idx: usize,
+        cmd: crate::remote_window::RemoteWindowCmd,
+    },
     WebSearch {
         conn_idx: usize,
         query: String,
@@ -2327,10 +2331,84 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
                 }
             }
+        } else if method == "POST" && path_base == "/vm/virtio_probe" {
+            match crate::svm::run_virtio_probe() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/remote/status" {
+            let body = crate::remote_window::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/remote/screenshot" {
+            if let Some(bmp) = crate::remote_window::screenshot_bmp() {
+                self.send_api_http_bytes(conn_idx, "200 OK", "image/bmp", &bmp);
+            } else {
+                self.send_api_http_response(
+                    conn_idx,
+                    "404 Not Found",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"no remote window frame captured\"}\n",
+                );
+            }
+        } else if method == "POST" && path_base == "/remote/connect" {
+            let host = query_param(path, "host").unwrap_or_default();
+            let port = query_param(path, "port").and_then(|s| s.parse::<u16>().ok()).unwrap_or(5920);
+            let x = query_param(path, "x").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let y = query_param(path, "y").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            if let Some(ip) = parse_ipv4(&host) {
+                self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+                self.pending_http_actions.push(PendingHttpAction::RemoteWindow {
+                    conn_idx,
+                    cmd: crate::remote_window::RemoteWindowCmd::Connect { ip, port, x, y },
+                });
+            } else {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"invalid IPv4 host parameter\"}\n",
+                );
+            }
+        } else if method == "POST" && path_base == "/remote/pull" {
+            let present = query_param(path, "present").as_deref() == Some("1");
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::RemoteWindow {
+                conn_idx,
+                cmd: crate::remote_window::RemoteWindowCmd::Pull { present },
+            });
+        } else if method == "POST" && path_base == "/remote/input" {
+            let kind = query_param(path, "kind").and_then(|s| crate::remote_window::parse_input_kind(&s));
+            let flags = query_param(path, "flags").and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+            let a = query_param(path, "a").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let b = query_param(path, "b").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            if let Some(kind) = kind {
+                self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+                self.pending_http_actions.push(PendingHttpAction::RemoteWindow {
+                    conn_idx,
+                    cmd: crate::remote_window::RemoteWindowCmd::Input { kind, flags, a, b },
+                });
+            } else {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"kind must be move(2), button(3), or key(4)\"}\n",
+                );
+            }
+        } else if method == "POST" && path_base == "/remote/disconnect" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::RemoteWindow {
+                conn_idx,
+                cmd: crate::remote_window::RemoteWindowCmd::Disconnect,
+            });
         } else if method == "POST" && path_base == "/vm/boot_linux" {
             let img_path = query_param(path, "path")
                 .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
             let initrd_path = query_param(path, "initrd");
+            let blk_path = query_param(path, "blk");
             let mem_mib = query_param(path, "mem_mib")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(256);
@@ -2341,6 +2419,7 @@ impl NetStack {
             match crate::svm::boot_linux_bzimage_from_ext4(
                 &img_path,
                 initrd_path.as_deref(),
+                blk_path.as_deref(),
                 mem_mib,
                 max_exits,
                 cmdline.as_deref(),

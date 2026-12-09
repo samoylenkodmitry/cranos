@@ -58,6 +58,7 @@ mod smp;
 mod tls;
 mod tools;
 mod ui;
+mod remote_window;
 mod virtio_gpu;
 mod vram_arbiter;
 mod web;
@@ -1105,6 +1106,28 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                             "application/json",
                             b"{\"ok\":false,\"error\":\"rebuild cranos-kernel with --features desktop-demo\"}\n",
                         );
+                    }
+                }
+                net::PendingHttpAction::RemoteWindow { conn_idx, cmd } => {
+                    match remote_window::execute(cmd, &mut hw_fb) {
+                        Ok(body) => net::finish_http_response(
+                            conn_idx,
+                            "200 OK",
+                            "application/json",
+                            body.as_bytes(),
+                        ),
+                        Err(err) => {
+                            let body = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&err)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "502 Bad Gateway",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
                     }
                 }
                 net::PendingHttpAction::UnloadModel { conn_idx } => {

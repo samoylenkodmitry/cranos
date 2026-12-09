@@ -1394,6 +1394,45 @@ pub fn screen_frame_seq() -> u64 {
     }
 }
 
+/// Encodes a tightly packed `width x height` 32-bit `BGRA8` or `RGBA8` buffer into a
+/// top-down 24-bit BGR BMP image.
+pub fn encode_topdown_bmp(width: u32, height: u32, pixels: &[u8], is_bgra: bool) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let row_stride = (w * 3 + 3) & !3;
+    let img_bytes = row_stride * h;
+    let file_size = 54 + img_bytes;
+    let mut bmp = alloc::vec![0u8; file_size];
+    bmp[0..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+    bmp[22..26].copy_from_slice(&(-(height as i32)).to_le_bytes());
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+    bmp[34..38].copy_from_slice(&(img_bytes as u32).to_le_bytes());
+    let src_row = w * 4;
+    for y in 0..h {
+        let s = y * src_row;
+        let d = 54 + y * row_stride;
+        for x in 0..w {
+            let sp = s + x * 4;
+            let dp = d + x * 3;
+            if sp + 3 <= pixels.len() {
+                if is_bgra {
+                    bmp[dp..dp + 3].copy_from_slice(&pixels[sp..sp + 3]);
+                } else {
+                    bmp[dp] = pixels[sp + 2];
+                    bmp[dp + 1] = pixels[sp + 1];
+                    bmp[dp + 2] = pixels[sp];
+                }
+            }
+        }
+    }
+    bmp
+}
+
 /// Encodes the current RAM shadow framebuffer (with cursor composited) into a standard
 /// bottom-up 24-bit BGR BMP image at `scale` (1 = full native, 2 = half-res, 4 = quarter-res).
 pub fn encode_screen_bmp(scale: u32) -> Option<Vec<u8>> {

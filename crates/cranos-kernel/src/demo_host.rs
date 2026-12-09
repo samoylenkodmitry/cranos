@@ -390,32 +390,7 @@ fn capture_wgpu_demo(
 #[cfg(feature = "wgpu-custom")]
 pub fn render_wgpu_demo_bmp(tab_slug: Option<&str>, width: u32, height: u32) -> Result<Vec<u8>, String> {
     let cap = capture_wgpu_demo(tab_slug, width, height, false)?;
-    let row_stride = (cap.w as usize * 3 + 3) & !3;
-    let img_bytes = row_stride * cap.h as usize;
-    let file_size = 54 + img_bytes;
-    let mut bmp = vec![0u8; file_size];
-    bmp[0..2].copy_from_slice(b"BM");
-    bmp[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
-    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
-    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
-    bmp[18..22].copy_from_slice(&(cap.w as i32).to_le_bytes());
-    bmp[22..26].copy_from_slice(&(-(cap.h as i32)).to_le_bytes());
-    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
-    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
-    bmp[34..38].copy_from_slice(&(img_bytes as u32).to_le_bytes());
-    let src_row = cap.w as usize * 4;
-    for y in 0..cap.h as usize {
-        let s = y * src_row;
-        let d = 54 + y * row_stride;
-        for x in 0..cap.w as usize {
-            let sp = s + x * 4;
-            let dp = d + x * 3;
-            if sp + 3 <= cap.bgra.len() {
-                bmp[dp..dp + 3].copy_from_slice(&cap.bgra[sp..sp + 3]);
-            }
-        }
-    }
-    Ok(bmp)
+    Ok(crate::fb::encode_topdown_bmp(cap.w, cap.h, &cap.bgra, true))
 }
 
 /// Renders `desktop-app`'s `EmbeddedDemoApp` through Cranpose's `GuestView` (`WgpuRenderer`)

@@ -155,6 +155,10 @@ pub struct GuestRunResult {
     pub intr_exits: u32,
     pub mmio_exits: u32,
     pub virtio_status: u32,
+    pub virtio_console_out: Vec<u8>,
+    pub virtio_blk_reads: u32,
+    pub virtio_blk_writes_rejected: u32,
+    pub virtio_notifies: u32,
     pub window_presents: u32,
     pub window_rejected: u32,
     pub window_w: u32,
@@ -587,18 +591,38 @@ impl Uart16550 {
     }
 }
 
-unsafe fn run_guest_64_ex(
+struct GuestLaunch<'a> {
     mem_mib: usize,
     load_gpa: u64,
     entry_gpa: u64,
     initial_rsi: u64,
     initial_rsp: u64,
     linux_gdt: bool,
-    image: &[u8],
-    input_events: &[u64],
+    image: &'a [u8],
+    input_events: &'a [u64],
+    blk_ro: &'a [u8],
+    console_rx: &'a [u8],
     max_exits: u32,
+}
+
+unsafe fn run_guest_64_ex(
+    launch: GuestLaunch<'_>,
     setup_hook: impl FnOnce(u64, usize),
+    inspect_hook: impl FnOnce(u64, usize),
 ) -> Result<GuestRunResult, String> {
+    let GuestLaunch {
+        mem_mib,
+        load_gpa,
+        entry_gpa,
+        initial_rsi,
+        initial_rsp,
+        linux_gdt,
+        image,
+        input_events,
+        blk_ro,
+        console_rx,
+        max_exits,
+    } = launch;
     let _caps = require_svm_caps()?;
     let pages = get_or_alloc_pages()?;
     let bytes = mem_mib.clamp(4, MAX_NPT_PD_PAGES * 1024) << 20;
@@ -623,7 +647,7 @@ unsafe fn run_guest_64_ex(
     let mut pause_exits = 0u32;
     let mut intr_exits = 0u32;
     let mut mmio_exits = 0u32;
-    let mut mmio_bus = crate::svm_mmio::MmioBus::default();
+    let mut mmio_bus = crate::svm_mmio::MmioBus::new(blk_ro, console_rx);
     let mut window_presents = 0u32;
     let mut window_rejected = 0u32;
     let mut window_w = 0u32;
@@ -935,7 +959,9 @@ unsafe fn run_guest_64_ex(
     unsafe {
         core::ptr::copy_nonoverlapping((gbase + SHARED_FB_GPA) as *const u8, shared_px.as_mut_ptr(), 4);
     }
+    inspect_hook(gbase, ram.size_bytes);
     drop(ram);
+    let (virtio_blk_reads, virtio_blk_writes_rejected, virtio_notifies) = mmio_bus.virtio_counters();
 
     PROBE_RUNS.fetch_add(1, Ordering::Relaxed);
     LAST_EXIT_CODE.store(exit_code, Ordering::Relaxed);
@@ -958,6 +984,10 @@ unsafe fn run_guest_64_ex(
         intr_exits,
         mmio_exits,
         virtio_status: mmio_bus.virtio_status(),
+        virtio_console_out: mmio_bus.console_out().to_vec(),
+        virtio_blk_reads,
+        virtio_blk_writes_rejected,
+        virtio_notifies,
         window_presents,
         window_rejected,
         window_w,
@@ -986,7 +1016,23 @@ pub fn run_guest_64(
     max_exits: u32,
 ) -> Result<GuestRunResult, String> {
     unsafe {
-        run_guest_64_ex(mem_mib, load_gpa, entry_gpa, initial_rsi, 0x000F_F000, false, image, &[], max_exits, |_, _| {})
+        run_guest_64_ex(
+            GuestLaunch {
+                mem_mib,
+                load_gpa,
+                entry_gpa,
+                initial_rsi,
+                initial_rsp: 0x000F_F000,
+                linux_gdt: false,
+                image,
+                input_events: &[],
+                blk_ro: &[],
+                console_rx: &[],
+                max_exits,
+            },
+            |_, _| {},
+            |_, _| {},
+        )
     }
 }
 
@@ -1012,14 +1058,20 @@ fn json_escape_bytes(bytes: &[u8], limit: usize) -> String {
 pub fn boot_linux_bzimage_from_ext4(
     path: &str,
     initrd_path: Option<&str>,
+    blk_path: Option<&str>,
     mem_mib: usize,
     max_exits: u32,
     cmdline: Option<&str>,
 ) -> Result<String, String> {
+    const MAX_BLK_BYTES: usize = 64 * 1024 * 1024;
     let _caps = require_svm_caps()?;
     let bzimage = crate::ext4::read_file_all(path, MAX_BZIMAGE_BYTES)?;
     let initrd = match initrd_path {
         Some(p) if !p.is_empty() => crate::ext4::read_file_all(p, MAX_INITRD_BYTES)?,
+        _ => Vec::new(),
+    };
+    let blk = match blk_path {
+        Some(p) if !p.is_empty() => crate::ext4::read_file_all(p, MAX_BLK_BYTES)?,
         _ => Vec::new(),
     };
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
@@ -1046,15 +1098,19 @@ pub fn boot_linux_bzimage_from_ext4(
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
     let res = unsafe {
         run_guest_64_ex(
-            mem_mib,
-            LOAD_GPA,
-            LOAD_GPA + 0x200,
-            BOOT_PARAMS_GPA,
-            0x0009_0000,
-            true,
-            payload,
-            &[],
-            max_exits,
+            GuestLaunch {
+                mem_mib,
+                load_gpa: LOAD_GPA,
+                entry_gpa: LOAD_GPA + 0x200,
+                initial_rsi: BOOT_PARAMS_GPA,
+                initial_rsp: 0x0009_0000,
+                linux_gdt: true,
+                image: payload,
+                input_events: &[],
+                blk_ro: &blk,
+                console_rx: &[],
+                max_exits,
+            },
             |gbase, ram_bytes| {
                 core::ptr::write_bytes((gbase + BOOT_PARAMS_GPA) as *mut u8, 0, 4096);
                 core::ptr::copy_nonoverlapping(
@@ -1093,18 +1149,20 @@ pub fn boot_linux_bzimage_from_ext4(
                 core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
                 wr_u8(gbase + CMDLINE_GPA, clen, 0);
             },
+            |_, _| {},
         )?
     };
     let arena_bytes_after = mem::vm_arena_used_bytes();
     let preview = json_escape_bytes(&res.serial_out, 2048);
     let ok = !res.serial_out.is_empty() && arena_bytes_after == 0 && (initrd.is_empty() || placed_initrd_gpa != 0);
     Ok(format!(
-        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"window_presents\":{},\"serial_len\":{},\"serial\":\"{}\",\"arena_bytes_after\":{}}}\n",
+        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"serial_len\":{},\"serial\":\"{}\",\"arena_bytes_after\":{}}}\n",
         ok,
         json_escape_bytes(path.as_bytes(), 256),
         bzimage.len(),
         initrd.len(),
         placed_initrd_gpa,
+        blk.len(),
         payload.len(),
         setup_sects,
         boot_proto,
@@ -1123,6 +1181,7 @@ pub fn boot_linux_bzimage_from_ext4(
         res.pause_exits,
         res.intr_exits,
         res.mmio_exits,
+        res.virtio_notifies,
         res.window_presents,
         res.serial_out.len(),
         preview,
@@ -1181,13 +1240,23 @@ pub fn run_window_probe() -> Result<String, String> {
         0xF4,
     ];
     let r = unsafe {
-        run_guest_64_ex(4, 0x8000, 0x8000, 0, 0x000F_F000, false, CODE, &[TEST_EVENT], 64, |gbase, _| {
-            // Identity-map the 2 MiB window covering VIRTIO_MMIO_BASE (0xD000_0000) in guest paging only (left unmapped in NPT to trap).
-            let base = crate::svm_mmio::VIRTIO_MMIO_BASE;
-            wr_u64(gbase, 0x3000 + 3 * 8, 0x7000 | 0x03);
-            let idx = ((base - 0xC000_0000) >> 21) as usize;
-            wr_u64(gbase, 0x7000 + idx * 8, base | 0x83);
-        })
+        run_guest_64_ex(
+            GuestLaunch {
+                mem_mib: 4,
+                load_gpa: 0x8000,
+                entry_gpa: 0x8000,
+                initial_rsi: 0,
+                initial_rsp: 0x000F_F000,
+                linux_gdt: false,
+                image: CODE,
+                input_events: &[TEST_EVENT],
+                blk_ro: &[],
+                console_rx: &[],
+                max_exits: 64,
+            },
+            |gbase, _| map_virtio_mmio_guest_2m(gbase),
+            |_, _| {},
+        )
     }?;
     let arena_bytes_after = mem::vm_arena_used_bytes();
     let corner = r.window_rgba.get(0..4).unwrap_or(&[0; 4]);
@@ -1226,6 +1295,195 @@ pub fn run_window_probe() -> Result<String, String> {
         corner[0], corner[1], corner[2], corner[3],
         center[0], center[1], center[2], center[3],
         hash,
+        arena_bytes_after,
+    ))
+}
+
+/// Identity-maps the 2 MiB guest range covering `virtio-console` (`0xD000_0000`) and
+/// `virtio-blk` (`0xD000_1000`) in guest page tables while leaving it unmapped in AMD NPT.
+unsafe fn map_virtio_mmio_guest_2m(gbase: u64) {
+    let base = crate::svm_mmio::VIRTIO_MMIO_BASE;
+    unsafe {
+        wr_u64(gbase, 0x3000 + 3 * 8, 0x7000 | 0x03);
+        let idx = ((base - 0xC000_0000) >> 21) as usize;
+        wr_u64(gbase, 0x7000 + idx * 8, base | 0x83);
+    }
+}
+
+/// Runs a disposable 4 MiB AMD `SVM` guest exercising `virtio-mmio` v2 split virtqueues on
+/// `virtio-console` (`0xD000_0000` RX queue 0 + TX queue 1) and read-only `virtio-blk`
+/// (`0xD000_1000` sector read + read-only write rejection + interrupt acknowledge).
+pub fn run_virtio_probe() -> Result<String, String> {
+    const TX_MSG: &[u8] = b"VIRTIO_CON_OK\n";
+    const RX_MSG: &[u8] = b"HOST_RX";
+    const BLK_SIG: &[u8] = b"CRANOS_BLK_OK_512!";
+
+    let mut disk = alloc::vec![0u8; 1024];
+    disk[512..512 + BLK_SIG.len()].copy_from_slice(BLK_SIG);
+
+    let mut code = Vec::with_capacity(256);
+    let mov_edi = |c: &mut Vec<u8>, v: u32| {
+        c.push(0xBF);
+        c.extend_from_slice(&v.to_le_bytes());
+    };
+    let wr_mmio = |c: &mut Vec<u8>, off: u32, val: u32| {
+        c.extend_from_slice(&[0xC7, 0x87]);
+        c.extend_from_slice(&off.to_le_bytes());
+        c.extend_from_slice(&val.to_le_bytes());
+    };
+    let rd_mmio = |c: &mut Vec<u8>, reg: u8, off: u32| {
+        c.extend_from_slice(&[0x44, 0x8B, 0x80 | ((reg - 8) << 3) | 7]);
+        c.extend_from_slice(&off.to_le_bytes());
+    };
+
+    // Configure virtio-console (0xD000_0000): RX queue 0 + TX queue 1.
+    mov_edi(&mut code, crate::svm_mmio::VIRTIO_MMIO_BASE as u32);
+    wr_mmio(&mut code, 0x70, 0);
+    wr_mmio(&mut code, 0x70, 15);
+    wr_mmio(&mut code, 0x30, 0);
+    wr_mmio(&mut code, 0x38, 16);
+    wr_mmio(&mut code, 0x80, 0x24000);
+    wr_mmio(&mut code, 0x90, 0x25000);
+    wr_mmio(&mut code, 0xA0, 0x26000);
+    wr_mmio(&mut code, 0x44, 1);
+    wr_mmio(&mut code, 0x50, 0);
+    wr_mmio(&mut code, 0x30, 1);
+    wr_mmio(&mut code, 0x38, 16);
+    wr_mmio(&mut code, 0x80, 0x20000);
+    wr_mmio(&mut code, 0x90, 0x21000);
+    wr_mmio(&mut code, 0xA0, 0x22000);
+    wr_mmio(&mut code, 0x44, 1);
+    wr_mmio(&mut code, 0x50, 1);
+    rd_mmio(&mut code, 8, 0x60);
+    wr_mmio(&mut code, 0x64, 1);
+
+    // Configure read-only virtio-blk (0xD000_1000): queue 0 with sector 1 read + write reject.
+    mov_edi(&mut code, crate::svm_mmio::VIRTIO_BLK_MMIO_BASE as u32);
+    rd_mmio(&mut code, 9, 0x08);
+    rd_mmio(&mut code, 10, 0x100);
+    wr_mmio(&mut code, 0x70, 0);
+    wr_mmio(&mut code, 0x70, 15);
+    wr_mmio(&mut code, 0x30, 0);
+    wr_mmio(&mut code, 0x38, 16);
+    wr_mmio(&mut code, 0x80, 0x30000);
+    wr_mmio(&mut code, 0x90, 0x31000);
+    wr_mmio(&mut code, 0xA0, 0x32000);
+    wr_mmio(&mut code, 0x44, 1);
+    wr_mmio(&mut code, 0x50, 0);
+    rd_mmio(&mut code, 11, 0x60);
+    wr_mmio(&mut code, 0x64, 1);
+    rd_mmio(&mut code, 12, 0x60);
+    code.extend_from_slice(&[0xB8, 0x03, 0x00, 0xA0, 0xC4, 0x0F, 0x01, 0xD9, 0xF4]);
+
+    let write_desc = |gbase: u64, table: u64, idx: u64, addr: u64, len: u32, flags: u16, next: u16| unsafe {
+        let off = (table + idx * 16) as usize;
+        wr_u64(gbase, off, addr);
+        wr_u32(gbase, off + 8, len);
+        wr_u16(gbase, off + 12, flags);
+        wr_u16(gbase, off + 14, next);
+    };
+
+    let mut rx_used = 0u16;
+    let mut tx_used = 0u16;
+    let mut blk_used = 0u16;
+    let mut rx_got = [0u8; RX_MSG.len()];
+    let mut blk_got = [0u8; BLK_SIG.len()];
+    let mut blk_st_in = 0xFFu8;
+    let mut blk_st_out = 0xFFu8;
+
+    let r = unsafe {
+        run_guest_64_ex(
+            GuestLaunch {
+                mem_mib: 4,
+                load_gpa: 0x8000,
+                entry_gpa: 0x8000,
+                initial_rsi: 0,
+                initial_rsp: 0x000F_F000,
+                linux_gdt: false,
+                image: &code,
+                input_events: &[],
+                blk_ro: &disk,
+                console_rx: RX_MSG,
+                max_exits: 128,
+            },
+            |gbase, _| {
+                map_virtio_mmio_guest_2m(gbase);
+                core::ptr::write_bytes((gbase + 0x20000) as *mut u8, 0, 0x18000);
+                // Console TX descriptor (queue 1).
+                core::ptr::copy_nonoverlapping(TX_MSG.as_ptr(), (gbase + 0x23000) as *mut u8, TX_MSG.len());
+                write_desc(gbase, 0x20000, 0, 0x23000, TX_MSG.len() as u32, 0, 0);
+                wr_u16(gbase, 0x21002, 1);
+                // Console RX descriptor (queue 0).
+                write_desc(gbase, 0x24000, 0, 0x27000, 16, 2, 0);
+                wr_u16(gbase, 0x25002, 1);
+                // Block IN request for sector 1 (head 0).
+                wr_u32(gbase, 0x33000, 0);
+                wr_u64(gbase, 0x33008, 1);
+                wr_u8(gbase, 0x35000, 0xFF);
+                write_desc(gbase, 0x30000, 0, 0x33000, 16, 1, 1);
+                write_desc(gbase, 0x30000, 1, 0x34000, 512, 3, 2);
+                write_desc(gbase, 0x30000, 2, 0x35000, 1, 2, 0);
+                // Block OUT request for sector 0 (head 3, must return UNSUPP = 3).
+                wr_u32(gbase, 0x33040, 1);
+                wr_u64(gbase, 0x33048, 0);
+                wr_u8(gbase, 0x35001, 0xFF);
+                write_desc(gbase, 0x30000, 3, 0x33040, 16, 1, 4);
+                write_desc(gbase, 0x30000, 4, 0x34200, 512, 1, 5);
+                write_desc(gbase, 0x30000, 5, 0x35001, 1, 2, 0);
+                wr_u16(gbase, 0x31004, 0);
+                wr_u16(gbase, 0x31006, 3);
+                wr_u16(gbase, 0x31002, 2);
+            },
+            |gbase, _| {
+                tx_used = core::ptr::read_volatile((gbase + 0x22002) as *const u16);
+                rx_used = core::ptr::read_volatile((gbase + 0x26002) as *const u16);
+                blk_used = core::ptr::read_volatile((gbase + 0x32002) as *const u16);
+                core::ptr::copy_nonoverlapping((gbase + 0x27000) as *const u8, rx_got.as_mut_ptr(), rx_got.len());
+                core::ptr::copy_nonoverlapping((gbase + 0x34000) as *const u8, blk_got.as_mut_ptr(), blk_got.len());
+                blk_st_in = core::ptr::read_volatile((gbase + 0x35000) as *const u8);
+                blk_st_out = core::ptr::read_volatile((gbase + 0x35001) as *const u8);
+            },
+        )
+    }?;
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+    let ok = r.exit_code == VMEXIT_VMMCALL
+        && r.virtio_console_out == TX_MSG
+        && rx_got == RX_MSG
+        && blk_got == BLK_SIG
+        && rx_used == 1
+        && tx_used == 1
+        && blk_used == 2
+        && blk_st_in == 0
+        && blk_st_out == 3
+        && r.virtio_blk_reads == 1
+        && r.virtio_blk_writes_rejected == 1
+        && r.virtio_notifies == 3
+        && r.guest_r8 == 1
+        && r.guest_r9 == 2
+        && r.guest_r10 == 2
+        && r.guest_r11 == 1
+        && r.guest_r12 == 0
+        && arena_bytes_after == 0;
+    Ok(format!(
+        "{{\"ok\":{},\"console_tx\":\"{}\",\"console_rx\":\"{}\",\"blk_sig\":\"{}\",\"rx_used\":{},\"tx_used\":{},\"blk_used\":{},\"blk_status_in\":{},\"blk_status_out\":{},\"blk_dev_id\":{},\"blk_sectors\":{},\"blk_reads\":{},\"blk_writes_rejected\":{},\"con_irq\":{},\"blk_irq_before\":{},\"blk_irq_after\":{},\"mmio_exits\":{},\"notifies\":{},\"arena_bytes_after\":{}}}\n",
+        ok,
+        json_escape_bytes(&r.virtio_console_out, 64),
+        json_escape_bytes(&rx_got, 64),
+        json_escape_bytes(&blk_got, 64),
+        rx_used,
+        tx_used,
+        blk_used,
+        blk_st_in,
+        blk_st_out,
+        r.guest_r9,
+        r.guest_r10,
+        r.virtio_blk_reads,
+        r.virtio_blk_writes_rejected,
+        r.guest_r8,
+        r.guest_r11,
+        r.guest_r12,
+        r.mmio_exits,
+        r.virtio_notifies,
         arena_bytes_after,
     ))
 }

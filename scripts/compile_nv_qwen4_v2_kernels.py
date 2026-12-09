@@ -31,9 +31,9 @@ def _gen_moe_q4k_kernel(is_down: bool, is_q5: bool = False) -> str:
     sb_bytes = 176 if is_q5 else 144
     qs_off = 48 if is_q5 else 16
     extra_param = "    .param .u64 p_tokw,\n" if is_down else ""
-    qh_decls = ", %qh0, %qh1, %ht0, %qhsh" if is_q5 else ""
+    qh_decls = ", %qh0, %qh1, %ht0, %qhsh, %c_m16" if is_q5 else ""
     qh_setup = (
-        "    add.u32 %r26, %r26, 16; cvt.u64.u32 %rd17, %r26; shl.b32 %qhsh, %r8, 1;\n"
+        "    add.u32 %r26, %r26, 16; cvt.u64.u32 %rd17, %r26; shl.b32 %qhsh, %r8, 1; mov.b32 %c_m16, 0x10101010;\n"
         if is_q5 else ""
     )
     def _st(acc: str, row_r: str, tok_r: str, tw_off: int) -> str:
@@ -48,13 +48,13 @@ def _gen_moe_q4k_kernel(is_down: bool, is_q5: bool = False) -> str:
             if is_q5 else ""
         )
         qh_lo = (
-            "    and.b32 %ht0, %qh0, %c_one; shl.b32 %ht0, %ht0, 4; or.b32 %w0, %w0, %ht0;\n"
-            "    and.b32 %ht0, %qh1, %c_one; shl.b32 %ht0, %ht0, 4; or.b32 %w1, %w1, %ht0;\n"
+            "    shl.b32 %ht0, %qh0, 4; lop3.b32 %w0, %ht0, %c_m16, %w0, 0xea;\n"
+            "    shl.b32 %ht0, %qh1, 4; lop3.b32 %w1, %ht0, %c_m16, %w1, 0xea;\n"
             if is_q5 else ""
         )
         qh_hi = (
-            "    shr.u32 %qh0, %qh0, 1; and.b32 %ht0, %qh0, %c_one; shl.b32 %ht0, %ht0, 4; or.b32 %w0, %w0, %ht0;\n"
-            "    shr.u32 %qh1, %qh1, 1; and.b32 %ht0, %qh1, %c_one; shl.b32 %ht0, %ht0, 4; or.b32 %w1, %w1, %ht0;\n"
+            "    shl.b32 %ht0, %qh0, 3; lop3.b32 %w0, %ht0, %c_m16, %w0, 0xea;\n"
+            "    shl.b32 %ht0, %qh1, 3; lop3.b32 %w1, %ht0, %c_m16, %w1, 0xea;\n"
             if is_q5 else ""
         )
         return f"""
@@ -779,6 +779,205 @@ REDUCE:
     ld.param.u64 %rd12, [p_out];
     {"ld.param.u64 %rd14, [p_tokw]; shl.b32 %r35, %r4, 3; mul.wide.u32 %rd15, %r35, 4; add.u64 %rd14, %rd14, %rd15;" if is_down else "mul.lo.u32 %r35, %r4, %r32;"}
     {"".join(_moe_reduce_store(t, is_down) for t in range(8))}
+DONE:
+    ret;
+}}
+"""
+
+
+def _gen_moe_iq4xs_kernel(is_down: bool) -> str:
+    """sm_75 INT8 Tensor Core (mma.sync.m8n8k16.s8.s8) grouped IQ4_XS MoE kernel (16 rows/CTA).
+    Decodes KVALUES_IQ4NL via branchless register PRMT + LOP3.LUT (zero shared-memory LUT traffic).
+    Launch: grid=(div_ceil(nrows, 16) * n_exp), block=128.
+    """
+    kvals = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
+    lut0, lut1, lut2, lut3 = struct.unpack("<4I", struct.pack("<16b", *kvals))
+    name = "moe_iq4_xs_dn_slot" if is_down else "moe_iq4_xs_gu_slot"
+    extra_param = "    .param .u64 p_tokw,\n" if is_down else ""
+    def _st(acc: str, row_r: str, tok_r: str, tw_off: int) -> str:
+        if is_down:
+            return f"ld.global.nc.f32 %f14, [%rd14+{tw_off}]; mul.f32 {acc}, {acc}, %f14; mad.lo.u32 %r20, {tok_r}, %r1, {row_r}; mul.wide.u32 %rd13, %r20, 4; add.u64 %rd13, %rd12, %rd13; red.global.add.f32 [%rd13], {acc};"
+        return f"add.u32 %r20, %r35, {tok_r}; mad.lo.u32 %r20, %r20, %r1, {row_r}; mul.wide.u32 %rd13, %r20, 4; add.u64 %rd13, %rd12, %rd13; st.global.f32 [%rd13], {acc};"
+    def _lut4(src: str, dst: str) -> str:
+        return (
+            f"    and.b32 %lt0, {src}, 0x07000700; shr.u32 %lt0, %lt0, 4;\n"
+            f"    lop3.b32 %lt0, {src}, 0x00070007, %lt0, 0xea;\n"
+            f"    prmt.b32 %lsel, %lt0, 0, 0x0020;\n"
+            f"    prmt.b32 %llo, %lut0, %lut1, %lsel;\n"
+            f"    prmt.b32 %lhi, %lut2, %lut3, %lsel;\n"
+            f"    and.b32 %lt0, {src}, 0x08080808; shr.u32 %lt0, %lt0, 3; mul.lo.u32 %lt0, %lt0, 255;\n"
+            f"    lop3.b32 {dst}, %llo, %lhi, %lt0, 0xd8;\n"
+        )
+    def _tile(ptr: str, acc0: str, acc1: str) -> str:
+        return (
+            f"    ld.global.nc.v2.u32 {{%hw0, %hw1}}, [{ptr}];\n"
+            f"    mov.b32 {{%h0, %h1}}, %hw0;\n"
+            f"    cvt.f32.f16 %f1, %h0;\n"
+            f"    cvt.u32.u16 %r22, %h1;\n"
+            f"    shr.u32 %r20, %hw1, %lsh; and.b32 %r20, %r20, 15;\n"
+            f"    shr.u32 %r24, %r22, %hsh; and.b32 %r24, %r24, 3; shl.b32 %r24, %r24, 4; or.b32 %r20, %r20, %r24;\n"
+            f"    sub.s32 %s0, %r20, 32; cvt.rn.f32.s32 %f5, %s0; mul.f32 %f5, %f1, %f5;\n"
+            f"    add.u32 %r23, %lsh, 4; shr.u32 %r21, %hw1, %r23; and.b32 %r21, %r21, 15;\n"
+            f"    add.u32 %r23, %hsh, 2; shr.u32 %r25, %r22, %r23; and.b32 %r25, %r25, 3; shl.b32 %r25, %r25, 4; or.b32 %r21, %r21, %r25;\n"
+            f"    sub.s32 %s1, %r21, 32; cvt.rn.f32.s32 %f7, %s1; mul.f32 %f7, %f1, %f7;\n"
+            f"    add.u64 %rd13, {ptr}, %rd9;\n"
+            f"    ld.global.cs.u32 %wp0, [%rd13];\n"
+            f"    ld.global.cs.u32 %wp1, [%rd13+16];\n"
+            + _lut4("%wp0", "%w0")
+            + "    shr.u32 %wph, %wp0, 4;\n"
+            + _lut4("%wph", "%w1")
+            + "    mov.s32 %d0, 0; mov.s32 %d1, 0;\n"
+            + "    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d0, %d1}, {%w0}, {%x0}, {%d0, %d1};\n"
+            + "    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d0, %d1}, {%w1}, {%x1}, {%d0, %d1};\n"
+            + f"    cvt.rn.f32.s32 %f9, %d0; mul.f32 %f13, %f5, %f9; fma.rn.f32 {acc0}, %f13, %xd00, {acc0};\n"
+            + f"    cvt.rn.f32.s32 %f9, %d1; mul.f32 %f13, %f5, %f9; fma.rn.f32 {acc1}, %f13, %xd10, {acc1};\n"
+            + _lut4("%wp1", "%w0")
+            + "    shr.u32 %wph, %wp1, 4;\n"
+            + _lut4("%wph", "%w1")
+            + "    mov.s32 %d0, 0; mov.s32 %d1, 0;\n"
+            + "    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d0, %d1}, {%w0}, {%x2}, {%d0, %d1};\n"
+            + "    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d0, %d1}, {%w1}, {%x3}, {%d0, %d1};\n"
+            + f"    cvt.rn.f32.s32 %f9, %d0; mul.f32 %f13, %f7, %f9; fma.rn.f32 {acc0}, %f13, %xd01, {acc0};\n"
+            + f"    cvt.rn.f32.s32 %f9, %d1; mul.f32 %f13, %f7, %f9; fma.rn.f32 {acc1}, %f13, %xd11, {acc1};\n"
+        )
+    return f"""
+.visible .entry {name}(
+    .param .u64 p_slot_va,
+    .param .u64 p_mask,
+{extra_param}    .param .u64 p_xqs,
+    .param .u64 p_xd,
+    .param .u64 p_out,
+    .param .u32 p_nrows,
+    .param .u32 p_nsb,
+    .param .u32 p_btok
+) {{
+    .shared .align 16 .f32 sm_red[512];
+    .reg .pred %p<5>, %prA, %prB, %ptc, %pt0, %pt1;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<36>, %r9B, %hw0, %hw1, %wp0, %wp1, %wph, %w0, %w1;
+    .reg .b32 %x0, %x1, %x2, %x3, %lsh, %hsh, %rloc, %ql, %t0, %t1, %smp, %mask;
+    .reg .b32 %lut0, %lut1, %lut2, %lut3, %lt0, %lsel, %llo, %lhi;
+    .reg .s32 %d0, %d1, %s0, %s1;
+    .reg .f32 %f<16>, %xd00, %xd01, %xd10, %xd11, %accA0, %accA1, %accB0, %accB1;
+    .reg .b64 %rd<18>, %rd3B;
+
+    ld.param.u32 %r1, [p_nrows];
+    ld.param.u32 %r11, [p_nsb];
+    ld.param.u32 %r32, [p_btok];
+    add.u32 %r2, %r1, 15; shr.u32 %r2, %r2, 4;
+    mov.u32 %r3, %ctaid.x;
+    div.u32 %r4, %r3, %r2;
+    rem.u32 %r5, %r3, %r2;
+
+    ld.param.u64 %rd1, [p_mask];
+    mul.wide.u32 %rd2, %r4, 4; add.u64 %rd2, %rd1, %rd2;
+    ld.global.nc.u32 %mask, [%rd2];
+    setp.eq.u32 %p4, %mask, 0;
+    @%p4 bra DONE;
+
+    mov.b32 %lut0, 0x{lut0:08x};
+    mov.b32 %lut1, 0x{lut1:08x};
+    mov.b32 %lut2, 0x{lut2:08x};
+    mov.b32 %lut3, 0x{lut3:08x};
+
+    mov.u32 %r6, %tid.x;
+    and.b32 %r7, %r6, 31;
+    shr.u32 %r8, %r6, 5;
+    shr.u32 %rloc, %r7, 2;
+    and.b32 %ql, %r7, 3;
+    shl.b32 %t0, %ql, 1;
+    add.u32 %t1, %t0, 1;
+    shl.b32 %lsh, %r8, 3;
+    shl.b32 %hsh, %r8, 2;
+
+    shl.b32 %r9, %r5, 4; add.u32 %r9, %r9, %rloc;
+    add.u32 %r9B, %r9, 8;
+    setp.lt.u32 %prA, %r9, %r1;
+    setp.lt.u32 %prB, %r9B, %r1;
+    sub.u32 %r10, %r1, 1;
+    min.u32 %r14, %r9B, %r10;
+    min.u32 %r10, %r9, %r10;
+
+    shr.u32 %r26, %mask, %rloc; and.b32 %r26, %r26, 1; setp.ne.u32 %ptc, %r26, 0;
+    shr.u32 %r26, %mask, %t0;   and.b32 %r26, %r26, 1; setp.ne.u32 %pt0, %r26, 0;
+    shr.u32 %r26, %mask, %t1;   and.b32 %r26, %r26, 1; setp.ne.u32 %pt1, %r26, 0;
+
+    ld.param.u64 %rd0, [p_slot_va];
+    mul.wide.u32 %rd2, %r4, 8; add.u64 %rd2, %rd0, %rd2;
+    ld.global.nc.u64 %rd0, [%rd2];
+    mul.lo.u32 %r12, %r11, 136;
+    mul.wide.u32 %rd6, %r10, %r12; add.u64 %rd3, %rd0, %rd6;
+    mul.wide.u32 %rd6, %r14, %r12; add.u64 %rd3B, %rd0, %rd6;
+
+    shl.b32 %r15, %r8, 5; shl.b32 %r26, %ql, 2; add.u32 %r15, %r15, %r26; add.u32 %r15, %r15, 8;
+    cvt.u64.u32 %rd9, %r15;
+
+    shl.b32 %r33, %r11, 8;
+    shl.b32 %r34, %r11, 5;
+    ld.param.u64 %rd7, [p_xqs];
+    ld.param.u64 %rd8, [p_xd];
+    {"mul.lo.u32 %r35, %r4, %r32; mul.wide.u32 %rd10, %r35, %r33; add.u64 %rd7, %rd7, %rd10; mul.wide.u32 %rd11, %r35, %r34; add.u64 %rd8, %rd8, %rd11;" if is_down else ""}
+    shl.b32 %r16, %r8, 6; add.u32 %r16, %r16, %r26;
+    mul.wide.u32 %rd10, %rloc, %r33; add.u64 %rd7, %rd7, %rd10;
+    cvt.u64.u32 %rd10, %r16; add.u64 %rd7, %rd7, %rd10;
+
+    shl.b32 %r17, %r8, 3; cvt.u64.u32 %rd10, %r17; add.u64 %rd8, %rd8, %rd10;
+    mul.wide.u32 %rd10, %t0, %r34; add.u64 %rd15, %rd8, %rd10;
+    mul.wide.u32 %rd10, %t1, %r34; add.u64 %rd16, %rd8, %rd10;
+
+    mov.f32 %accA0, 0.0; mov.f32 %accA1, 0.0;
+    mov.f32 %accB0, 0.0; mov.f32 %accB1, 0.0;
+    mov.u32 %r19, 0;
+SB_LOOP:
+    setp.ge.u32 %p2, %r19, %r11;
+    @%p2 bra REDUCE;
+
+    mov.b32 %x0, 0; mov.b32 %x1, 0; mov.b32 %x2, 0; mov.b32 %x3, 0;
+    @%ptc ld.global.nc.u32 %x0, [%rd7];
+    @%ptc ld.global.nc.u32 %x1, [%rd7+16];
+    @%ptc ld.global.nc.u32 %x2, [%rd7+32];
+    @%ptc ld.global.nc.u32 %x3, [%rd7+48];
+    mov.f32 %xd00, 0.0; mov.f32 %xd01, 0.0;
+    mov.f32 %xd10, 0.0; mov.f32 %xd11, 0.0;
+    @%pt0 ld.global.nc.v2.f32 {{%xd00, %xd01}}, [%rd15];
+    @%pt1 ld.global.nc.v2.f32 {{%xd10, %xd11}}, [%rd16];
+
+{_tile("%rd3", "%accA0", "%accA1")}
+{_tile("%rd3B", "%accB0", "%accB1")}
+
+    add.u64 %rd3, %rd3, 136;
+    add.u64 %rd3B, %rd3B, 136;
+    add.u64 %rd7, %rd7, 256;
+    add.u64 %rd15, %rd15, 32;
+    add.u64 %rd16, %rd16, 32;
+    add.u32 %r19, %r19, 1;
+    bra SB_LOOP;
+
+REDUCE:
+    shl.b32 %r26, %r8, 7; shl.b32 %r25, %r7, 2; add.u32 %r26, %r26, %r25; shl.b32 %r26, %r26, 2;
+    mov.u32 %smp, sm_red; add.u32 %smp, %smp, %r26;
+    st.shared.v4.f32 [%smp], {{%accA0, %accA1, %accB0, %accB1}};
+    bar.sync 0;
+    setp.ne.u32 %p3, %r8, 0;
+    @%p3 bra DONE;
+    ld.shared.v4.f32 {{%f5, %f6, %f7, %f8}}, [%smp+512];  add.f32 %accA0, %accA0, %f5; add.f32 %accA1, %accA1, %f6; add.f32 %accB0, %accB0, %f7; add.f32 %accB1, %accB1, %f8;
+    ld.shared.v4.f32 {{%f5, %f6, %f7, %f8}}, [%smp+1024]; add.f32 %accA0, %accA0, %f5; add.f32 %accA1, %accA1, %f6; add.f32 %accB0, %accB0, %f7; add.f32 %accB1, %accB1, %f8;
+    ld.shared.v4.f32 {{%f5, %f6, %f7, %f8}}, [%smp+1536]; add.f32 %accA0, %accA0, %f5; add.f32 %accA1, %accA1, %f6; add.f32 %accB0, %accB0, %f7; add.f32 %accB1, %accB1, %f8;
+    ld.param.u64 %rd12, [p_out];
+    {"ld.param.u64 %rd14, [p_tokw]; shl.b32 %r35, %r4, 3; add.u32 %r35, %r35, %t0; mul.wide.u32 %rd15, %r35, 4; add.u64 %rd14, %rd14, %rd15;" if is_down else "mul.lo.u32 %r35, %r4, %r32;"}
+    @!%prA bra STB;
+    @!%pt0 bra STA1;
+    {_st("%accA0", "%r9", "%t0", 0)}
+STA1:
+    @!%pt1 bra STB;
+    {_st("%accA1", "%r9", "%t1", 4)}
+STB:
+    @!%prB bra DONE;
+    @!%pt0 bra STB1;
+    {_st("%accB0", "%r9B", "%t0", 0)}
+STB1:
+    @!%pt1 bra DONE;
+    {_st("%accB1", "%r9B", "%t1", 4)}
 DONE:
     ret;
 }}
@@ -2856,6 +3055,8 @@ DONE:
     + _gen_moe_q6k_kernel(True)
     + _gen_moe_q8raw_kernel(False)
     + _gen_moe_q8raw_kernel(True)
+    + _gen_moe_iq4xs_kernel(False)
+    + _gen_moe_iq4xs_kernel(True)
 )
 
 
@@ -3217,7 +3418,26 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     test_moe("Q2_K", 84, "moe_q2_k_gu_slot", "moe_q2_k_dn_slot", mk_q2k, rpc=16)
     test_moe("Q2_K_odd", 84, "moe_q2_k_gu_slot", "moe_q2_k_dn_slot", mk_q2k, rpc=16, nr=21, bt=5)
     test_moe("Q6_K", 210, "moe_q6_k_gu_slot", "moe_q6_k_dn_slot", mk_q6k, rpc=4)
+    def mk_iq4xs(r):
+        kvals = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
+        d = f16_to_f32(f32_to_f16(r.uniform(0.002, 0.01)))
+        sh = r.randint(0, 65535)
+        sl = bytes(r.randint(0, 255) for _ in range(4))
+        qs = bytes(r.randint(0, 255) for _ in range(128))
+        blk = struct.pack("<HH", f32_to_f16(d), sh) + sl + qs
+        vals = [0.0] * 256
+        for ib in range(8):
+            ls = ((sl[ib // 2] >> (4 * (ib & 1))) & 15) | (((sh >> (2 * ib)) & 3) << 4)
+            dl = d * (ls - 32)
+            for j in range(16):
+                b = qs[ib * 16 + j]
+                vals[ib * 32 + j] = dl * kvals[b & 15]
+                vals[ib * 32 + j + 16] = dl * kvals[b >> 4]
+        return blk, vals
+
     test_moe("Q8_0_raw", 34, "moe_q8_0_raw_gu_slot", "moe_q8_0_raw_dn_slot", mk_q8raw, n_sb_arg_mul=8, rpc=4)
+    test_moe("IQ4_XS", 136, "moe_iq4_xs_gu_slot", "moe_iq4_xs_dn_slot", mk_iq4xs, rpc=16)
+    test_moe("IQ4_XS_odd", 136, "moe_iq4_xs_gu_slot", "moe_iq4_xs_dn_slot", mk_iq4xs, rpc=16, nr=21, bt=5)
 
     # 4. q4_swiglu_interleaved_quant (fused [gate; up] token-interleaved output, with & without dsum)
     ff_s, bt_s = 512, 5
@@ -3490,7 +3710,9 @@ def verify_and_bench_cuda(elf: bytes, kernel_names: list[str] | None = None) -> 
     d_sva = alloc(64 * 8); d_msk = alloc(64 * 4); d_tw = alloc(64 * 8 * 4)
     d_mxq = alloc(64 * 8 * 2048); d_mxd = alloc(64 * 8 * 64 * 4); d_mout = alloc(64 * 8 * 2048 * 4)
     for tag_m, gu_n, dn_n, sb_b in [("Q4_K", "moe_q4_k_gu_slot", "moe_q4_k_dn_slot", 144),
-                                    ("Q2_K", "moe_q2_k_gu_slot", "moe_q2_k_dn_slot", 84)]:
+                                    ("Q5_K", "moe_q5_k_gu_slot", "moe_q5_k_dn_slot", 176),
+                                    ("Q2_K", "moe_q2_k_gu_slot", "moe_q2_k_dn_slot", 84),
+                                    ("IQ4_XS", "moe_iq4_xs_gu_slot", "moe_iq4_xs_dn_slot", 136)]:
         eb_gu = 512 * 8 * sb_b
         eb_dn = 2048 * 2 * sb_b
         d_ew = alloc(24 * max(eb_gu, eb_dn))

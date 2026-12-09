@@ -1044,17 +1044,22 @@ mod simd_x86 {
                         let qb = _mm256_loadu_si256(ptrs[$r].add(qoff) as *const __m256i);
                         let q_lo = _mm256_and_si256(qb, mask_low);
                         let q_hi = _mm256_and_si256(_mm256_srli_epi16::<4>(qb), mask_low);
-                        let (p_lo, p_hi) = if use_vnni {
+                        let (s_lo, s_hi) = if use_vnni {
                             let z = _mm256_setzero_si256();
-                            (dpbusd_vnni(z, q_lo, x_lo), dpbusd_vnni(z, q_hi, x_hi))
-                        } else {
                             (
-                                dot_u8_i8_avx2(q_lo, x_lo, ones),
-                                dot_u8_i8_avx2(q_hi, x_hi, ones),
+                                _mm256_mullo_epi32(dpbusd_vnni(z, q_lo, x_lo), _mm256_set1_epi32(sc[$r][2 * j])),
+                                _mm256_mullo_epi32(dpbusd_vnni(z, q_hi, x_hi), _mm256_set1_epi32(sc[$r][2 * j + 1])),
+                            )
+                        } else {
+                            // max |q * x * 2| = 2 * 15 * 128 = 3,840, well within signed i16 range.
+                            let _ = ones;
+                            let p16_lo = _mm256_maddubs_epi16(q_lo, x_lo);
+                            let p16_hi = _mm256_maddubs_epi16(q_hi, x_hi);
+                            (
+                                _mm256_madd_epi16(p16_lo, _mm256_set1_epi16(sc[$r][2 * j] as i16)),
+                                _mm256_madd_epi16(p16_hi, _mm256_set1_epi16(sc[$r][2 * j + 1] as i16)),
                             )
                         };
-                        let s_lo = _mm256_mullo_epi32(p_lo, _mm256_set1_epi32(sc[$r][2 * j]));
-                        let s_hi = _mm256_mullo_epi32(p_hi, _mm256_set1_epi32(sc[$r][2 * j + 1]));
                         $iacc = _mm256_add_epi32($iacc, _mm256_add_epi32(s_lo, s_hi));
                     };
                 }
@@ -1138,80 +1143,163 @@ mod simd_x86 {
         total
     }
 
-    pub unsafe fn dot_q6_k(w: *const u8, x_q: &[BlockQ8K], use_vnni: bool) -> f32 {
+    #[inline(always)]
+    unsafe fn q6_k_block_iacc(
+        blk: *const u8,
+        x_vecs: &[__m256i; 8],
+        bs16: __m256i,
+        mask_lo4: __m256i,
+        mask_hi2: __m256i,
+    ) -> (f32, __m256i) {
+        let ql_base = blk;
+        let qh_base = blk.add(128);
+        let sc_base = blk.add(192) as *const i8;
+        let d = f16_bits_to_f32((blk.add(208) as *const u16).read_unaligned());
+        let sc_bytes = _mm_loadu_si128(sc_base as *const __m128i);
+        let sc16 = _mm256_cvtepi8_epi16(sc_bytes);
+        let mut iacc = _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_slli_epi32::<5>(_mm256_madd_epi16(sc16, bs16)));
+        for half in 0..2usize {
+            let ql0 = _mm256_loadu_si256(ql_base.add(half * 64) as *const __m256i);
+            let ql1 = _mm256_loadu_si256(ql_base.add(half * 64 + 32) as *const __m256i);
+            let qh = _mm256_loadu_si256(qh_base.add(half * 32) as *const __m256i);
+            let qs_arr = [
+                _mm256_or_si256(_mm256_and_si256(ql0, mask_lo4), _mm256_slli_epi16::<4>(_mm256_and_si256(qh, mask_hi2))),
+                _mm256_or_si256(_mm256_and_si256(ql1, mask_lo4), _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<2>(qh), mask_hi2))),
+                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql0), mask_lo4), _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<4>(qh), mask_hi2))),
+                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql1), mask_lo4), _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<6>(qh), mask_hi2))),
+            ];
+            let sc_off = half * 8;
+            let x_off = half * 4;
+            for g in 0..4usize {
+                // max |q * x * 2| = 2 * 63 * 128 = 16,128, guaranteed free of signed i16 overflow.
+                let p16 = _mm256_maddubs_epi16(qs_arr[g], x_vecs[x_off + g]);
+                let s_lo = _mm_set1_epi16(*sc_base.add(sc_off + g * 2) as i16);
+                let s_hi = _mm_set1_epi16(*sc_base.add(sc_off + g * 2 + 1) as i16);
+                let sc_vec = _mm256_set_m128i(s_hi, s_lo);
+                iacc = _mm256_add_epi32(iacc, _mm256_madd_epi16(p16, sc_vec));
+            }
+        }
+        (d, iacc)
+    }
+
+    pub unsafe fn matvec4_q6_k(
+        w0: *const u8,
+        w1: *const u8,
+        w2: *const u8,
+        w3: *const u8,
+        x_q: &[BlockQ8K],
+        _use_vnni: bool,
+    ) -> [f32; 4] {
         let mask_lo4 = _mm256_set1_epi8(0x0F);
         let mask_hi2 = _mm256_set1_epi8(0x03);
-        let ones = _mm256_set1_epi16(1);
-        let mut total = 0.0f32;
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
         let nb = x_q.len();
-
         for b in 0..nb {
-            let blk = w.add(b * 210);
+            let boff = b * 210;
+            if b + 2 < nb {
+                let pf = (b + 2) * 210;
+                _mm_prefetch::<_MM_HINT_NTA>(w0.add(pf) as *const i8);
+                _mm_prefetch::<_MM_HINT_NTA>(w1.add(pf) as *const i8);
+                _mm_prefetch::<_MM_HINT_NTA>(w2.add(pf) as *const i8);
+                _mm_prefetch::<_MM_HINT_NTA>(w3.add(pf) as *const i8);
+            }
+            let xb = x_q.get_unchecked(b);
+            let xp = xb.qs.as_ptr() as *const __m256i;
+            let x_vecs = [
+                _mm256_load_si256(xp),
+                _mm256_load_si256(xp.add(1)),
+                _mm256_load_si256(xp.add(2)),
+                _mm256_load_si256(xp.add(3)),
+                _mm256_load_si256(xp.add(4)),
+                _mm256_load_si256(xp.add(5)),
+                _mm256_load_si256(xp.add(6)),
+                _mm256_load_si256(xp.add(7)),
+            ];
+            let bs16 = _mm256_loadu_si256(xb.bsums.as_ptr() as *const __m256i);
+            let (d0, i0) = q6_k_block_iacc(w0.add(boff), &x_vecs, bs16, mask_lo4, mask_hi2);
+            let (d1, i1) = q6_k_block_iacc(w1.add(boff), &x_vecs, bs16, mask_lo4, mask_hi2);
+            let (d2, i2) = q6_k_block_iacc(w2.add(boff), &x_vecs, bs16, mask_lo4, mask_hi2);
+            let (d3, i3) = q6_k_block_iacc(w3.add(boff), &x_vecs, bs16, mask_lo4, mask_hi2);
+            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * xb.d), _mm256_cvtepi32_ps(i0), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * xb.d), _mm256_cvtepi32_ps(i1), acc1);
+            acc2 = _mm256_fmadd_ps(_mm256_set1_ps(d2 * xb.d), _mm256_cvtepi32_ps(i2), acc2);
+            acc3 = _mm256_fmadd_ps(_mm256_set1_ps(d3 * xb.d), _mm256_cvtepi32_ps(i3), acc3);
+        }
+        [hsum_ps(acc0), hsum_ps(acc1), hsum_ps(acc2), hsum_ps(acc3)]
+    }
+
+    pub unsafe fn dot_q5_k(w: *const u8, x_q: &[BlockQ8K]) -> f32 {
+        let mask_low = _mm256_set1_epi8(0x0F);
+        let bit1 = _mm256_set1_epi8(0x01);
+        let mut acc = _mm256_setzero_ps();
+        let mut min_tot = 0.0f32;
+        let nb = x_q.len();
+        for b in 0..nb {
+            let blk = w.add(b * 176);
+            if b + 2 < nb {
+                _mm_prefetch::<_MM_HINT_NTA>(w.add((b + 2) * 176) as *const i8);
+            }
+            let xb = x_q.get_unchecked(b);
+            let d = f16_bits_to_f32((blk as *const u16).read_unaligned()) * xb.d;
+            let dmin = f16_bits_to_f32((blk.add(2) as *const u16).read_unaligned()) * xb.d;
+            let scales = core::slice::from_raw_parts(blk.add(4), 12);
+            let mut qh = _mm256_loadu_si256(blk.add(16) as *const __m256i);
+            let qs_base = blk.add(48);
+            let x_ptr = xb.qs.as_ptr() as *const __m256i;
+            let mut iacc = _mm256_setzero_si256();
+            let mut msum = 0i32;
+            for j in 0..4usize {
+                let (sc1, m1) = get_scale_min_k4(2 * j, scales);
+                let (sc2, m2) = get_scale_min_k4(2 * j + 1, scales);
+                msum += (m1 as i32) * (xb.bsums[4 * j] as i32 + xb.bsums[4 * j + 1] as i32);
+                msum += (m2 as i32) * (xb.bsums[4 * j + 2] as i32 + xb.bsums[4 * j + 3] as i32);
+                let qb = _mm256_loadu_si256(qs_base.add(j * 32) as *const __m256i);
+                let h1 = _mm256_slli_epi16::<4>(_mm256_and_si256(qh, bit1));
+                qh = _mm256_srli_epi16::<1>(qh);
+                let h2 = _mm256_slli_epi16::<4>(_mm256_and_si256(qh, bit1));
+                qh = _mm256_srli_epi16::<1>(qh);
+                let q1 = _mm256_or_si256(_mm256_and_si256(qb, mask_low), h1);
+                let q2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(qb), mask_low), h2);
+                let p1 = _mm256_maddubs_epi16(q1, _mm256_load_si256(x_ptr.add(2 * j)));
+                let p2 = _mm256_maddubs_epi16(q2, _mm256_load_si256(x_ptr.add(2 * j + 1)));
+                iacc = _mm256_add_epi32(iacc, _mm256_madd_epi16(p1, _mm256_set1_epi16(sc1 as i16)));
+                iacc = _mm256_add_epi32(iacc, _mm256_madd_epi16(p2, _mm256_set1_epi16(sc2 as i16)));
+            }
+            min_tot -= dmin * (msum as f32);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(iacc), acc);
+        }
+        hsum_ps(acc) + min_tot
+    }
+
+    pub unsafe fn dot_q6_k(w: *const u8, x_q: &[BlockQ8K], _use_vnni: bool) -> f32 {
+        let mask_lo4 = _mm256_set1_epi8(0x0F);
+        let mask_hi2 = _mm256_set1_epi8(0x03);
+        let mut acc = _mm256_setzero_ps();
+        let nb = x_q.len();
+        for b in 0..nb {
             if b + 2 < nb {
                 _mm_prefetch::<_MM_HINT_NTA>(w.add((b + 2) * 210) as *const i8);
             }
             let xb = x_q.get_unchecked(b);
-            let ql_base = blk;
-            let qh_base = blk.add(128);
-            let sc_base = blk.add(192) as *const i8;
-            let d = f16_bits_to_f32((blk.add(208) as *const u16).read_unaligned()) * xb.d;
-            let x_ptr = xb.qs.as_ptr() as *const __m256i;
-
-            let mut block_sum = 0i32;
-            for half in 0..2usize {
-                let ql0 = _mm256_loadu_si256(ql_base.add(half * 64) as *const __m256i);
-                let ql1 = _mm256_loadu_si256(ql_base.add(half * 64 + 32) as *const __m256i);
-                let qh = _mm256_loadu_si256(qh_base.add(half * 32) as *const __m256i);
-
-                // Extract 4 unsigned 6-bit [0..63] vectors of 32 bytes each.
-                let q1 = _mm256_or_si256(
-                    _mm256_and_si256(ql0, mask_lo4),
-                    _mm256_slli_epi16::<4>(_mm256_and_si256(qh, mask_hi2)),
-                );
-                let q2 = _mm256_or_si256(
-                    _mm256_and_si256(ql1, mask_lo4),
-                    _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<2>(qh), mask_hi2)),
-                );
-                let q3 = _mm256_or_si256(
-                    _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), mask_lo4),
-                    _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<4>(qh), mask_hi2)),
-                );
-                let q4 = _mm256_or_si256(
-                    _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), mask_lo4),
-                    _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<6>(qh), mask_hi2)),
-                );
-
-                let qs_arr = [q1, q2, q3, q4];
-                let sc_off = half * 8;
-                let x_off = half * 4;
-
-                for g in 0..4usize {
-                    let xv = _mm256_load_si256(x_ptr.add(x_off + g));
-                    let p32 = if use_vnni {
-                        dpbusd_vnni(_mm256_setzero_si256(), qs_arr[g], xv)
-                    } else {
-                        dot_u8_i8_avx2(qs_arr[g], xv, ones)
-                    };
-                    // Low 128-bit lane = first 16 elements (scale sc[sc_off + g*2 + 0])
-                    // High 128-bit lane = next 16 elements (scale sc[sc_off + g*2 + 1])
-                    let lo128 = _mm256_castsi256_si128(p32);
-                    let hi128 = _mm256_extracti128_si256::<1>(p32);
-                    let hsum128 = |v: __m128i| -> i32 {
-                        let a = _mm_add_epi32(v, _mm_unpackhi_epi64(v, v));
-                        let b = _mm_add_epi32(a, _mm_shuffle_epi32::<0x55>(a));
-                        _mm_cvtsi128_si32(b)
-                    };
-                    let s_lo = *sc_base.add(sc_off + g * 2) as i32;
-                    let s_hi = *sc_base.add(sc_off + g * 2 + 1) as i32;
-                    let b_idx = half * 8 + g * 2;
-                    let sum_lo = hsum128(lo128) - 32 * (xb.bsums[b_idx] as i32);
-                    let sum_hi = hsum128(hi128) - 32 * (xb.bsums[b_idx + 1] as i32);
-                    block_sum += s_lo * sum_lo + s_hi * sum_hi;
-                }
-            }
-            total += d * (block_sum as f32);
+            let xp = xb.qs.as_ptr() as *const __m256i;
+            let x_vecs = [
+                _mm256_load_si256(xp),
+                _mm256_load_si256(xp.add(1)),
+                _mm256_load_si256(xp.add(2)),
+                _mm256_load_si256(xp.add(3)),
+                _mm256_load_si256(xp.add(4)),
+                _mm256_load_si256(xp.add(5)),
+                _mm256_load_si256(xp.add(6)),
+                _mm256_load_si256(xp.add(7)),
+            ];
+            let bs16 = _mm256_loadu_si256(xb.bsums.as_ptr() as *const __m256i);
+            let (d, iacc) = q6_k_block_iacc(w.add(b * 210), &x_vecs, bs16, mask_lo4, mask_hi2);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(d * xb.d), _mm256_cvtepi32_ps(iacc), acc);
         }
-        total
+        hsum_ps(acc)
     }
 
     /// 4-row unrolled IQ4_NL x Q8_0 matvec using AVX2 `vpshufb` LUT decode + VNNI/AVX2.
@@ -2115,7 +2203,34 @@ pub fn matvec_row_range(
                 }
                 return;
             }
+            GgmlType::Q5K => {
+                while r < row_end {
+                    let w = unsafe { weights.as_ptr().add(r * row_stride) };
+                    out[r - row_start] = unsafe { simd_x86::dot_q5_k(w, &x_q.q8_k) };
+                    r += 1;
+                }
+                return;
+            }
             GgmlType::Q6K => {
+                while r + 4 <= row_end {
+                    let base = weights.as_ptr();
+                    let res = unsafe {
+                        simd_x86::matvec4_q6_k(
+                            base.add(r * row_stride),
+                            base.add((r + 1) * row_stride),
+                            base.add((r + 2) * row_stride),
+                            base.add((r + 3) * row_stride),
+                            &x_q.q8_k,
+                            use_vnni,
+                        )
+                    };
+                    let oi = r - row_start;
+                    out[oi] = res[0];
+                    out[oi + 1] = res[1];
+                    out[oi + 2] = res[2];
+                    out[oi + 3] = res[3];
+                    r += 4;
+                }
                 while r < row_end {
                     let w = unsafe { weights.as_ptr().add(r * row_stride) };
                     out[r - row_start] = unsafe { simd_x86::dot_q6_k(w, &x_q.q8_k, use_vnni) };

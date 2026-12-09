@@ -152,6 +152,14 @@ pub struct Qwen4Layer<'a> {
     pub ffn_down_shexp: Option<Qwen4Mat<'a>>,
 }
 
+pub struct Qwen4MtpWeights<'a> {
+    pub layer: Qwen4Layer<'a>,
+    pub eh_proj: Qwen4Mat<'a>,
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub hc_head: Qwen4HcWeights<'a>,
+}
+
 pub struct Qwen4ExpModel<'a> {
     pub config: Qwen4ExpConfig,
     pub caps: SimdCaps,
@@ -161,6 +169,7 @@ pub struct Qwen4ExpModel<'a> {
     pub output_hc: Qwen4HcWeights<'a>,
     pub output: Qwen4Mat<'a>,
     pub layers: Vec<Qwen4Layer<'a>>,
+    pub mtp: Option<Qwen4MtpWeights<'a>>,
     pub rope_cos: Vec<f32>, // [max_seq_len * (rope_dim / 2)]
     pub rope_sin: Vec<f32>,
 }
@@ -246,10 +255,23 @@ pub struct Qwen4ExpState {
 
 impl Qwen4ExpState {
     pub fn new(c: &Qwen4ExpConfig) -> Self {
+        Self::new_with_counts(c, c.n_recr_layers, c.n_attn_layers, c.ple_layer.is_some())
+    }
+
+    pub fn new_mtp(c: &Qwen4ExpConfig) -> Self {
+        Self::new_with_counts(c, 0, 1, false)
+    }
+
+    fn new_with_counts(
+        c: &Qwen4ExpConfig,
+        n_recr_layers: usize,
+        n_attn_layers: usize,
+        has_ple: bool,
+    ) -> Self {
         let conv_hist = c.ssm_d_conv.saturating_sub(1);
         let kv_dim = c.n_kv_heads * c.head_dim;
         let q_dim = c.n_heads * c.head_dim;
-        let ple_hist_len = if c.ple_layer.is_some() {
+        let ple_hist_len = if has_ple {
             c.ple_conv_kernel.saturating_sub(1) * c.ple_ngram_size
         } else {
             0
@@ -261,25 +283,26 @@ impl Qwen4ExpState {
         };
         let max_q_dim = c
             .hc_dim
+            .max(c.embed_dim * 2)
             .max(c.ssm_d_inner)
             .max(q_dim)
             .max(c.embed_dim)
             .max(c.ff_shexp);
         Self {
             pos: 0,
-            token_history: Vec::with_capacity(c.max_seq_len.min(64)),
-            conv_states: vec![0.0; c.n_recr_layers * c.ssm_conv_dim * conv_hist],
+            token_history: Vec::with_capacity(if has_ple { c.max_seq_len.min(64) } else { 0 }),
+            conv_states: vec![0.0; n_recr_layers * c.ssm_conv_dim * conv_hist],
             ssm_states: vec![
                 0.0;
-                c.n_recr_layers * c.ssm_n_v_heads * c.ssm_d_state * c.ssm_d_state
+                n_recr_layers * c.ssm_n_v_heads * c.ssm_d_state * c.ssm_d_state
             ],
             ple_hist: vec![0.0; ple_hist_len * c.hc_dim],
             ple_hist_pos: 0,
             ple_hist_len,
-            k_cache: vec![0u16; c.n_attn_layers * c.max_seq_len * kv_dim],
-            v_cache: vec![0u16; c.n_attn_layers * c.max_seq_len * kv_dim],
-            idx_pool_acc: vec![0.0; c.n_attn_layers * c.idx_head_dim],
-            idx_pooled_k: vec![0u16; c.n_attn_layers * max_pools * c.idx_head_dim],
+            k_cache: vec![0u16; n_attn_layers * c.max_seq_len * kv_dim],
+            v_cache: vec![0u16; n_attn_layers * c.max_seq_len * kv_dim],
+            idx_pool_acc: vec![0.0; n_attn_layers * c.idx_head_dim],
+            idx_pooled_k: vec![0u16; n_attn_layers * max_pools * c.idx_head_dim],
             max_pools,
             res_hc: vec![0.0; c.hc_dim],
             hc_xn: vec![0.0; c.hc_dim],
@@ -327,6 +350,177 @@ impl Qwen4ExpState {
         self.ple_hist_pos = 0;
         self.idx_pool_acc.fill(0.0);
     }
+
+    pub fn res_hc(&self) -> &[f32] {
+        &self.res_hc
+    }
+
+    pub fn idx_pool_acc(&self) -> &[f32] {
+        &self.idx_pool_acc
+    }
+
+    pub fn restore_idx_pool_acc(&mut self, saved: &[f32]) {
+        self.idx_pool_acc.copy_from_slice(saved);
+    }
+}
+
+fn load_layer<'a>(
+    gguf: &GgufFile<'a>,
+    il: usize,
+    is_recr_layer: bool,
+    has_ple: bool,
+    recr_slot: usize,
+    attn_slot: usize,
+    compress_ratio: usize,
+) -> Result<(Qwen4Layer<'a>, u64), &'static str> {
+    let mut layer_bytes = 0u64;
+    let hc_attn = load_hc(gguf, &format!("blk.{il}.hc_attn"), true)?;
+    let hc_ffn = load_hc(gguf, &format!("blk.{il}.hc_ffn"), true)?;
+    for hc in [&hc_attn, &hc_ffn] {
+        layer_bytes += hc.up.data.len() as u64
+            + hc.down_inject.map_or(0, |m| m.data.len() as u64)
+            + hc.down.map_or(0, |m| m.data.len() as u64)
+            + hc.inject.map_or(0, |m| m.data.len() as u64);
+    }
+
+    let ple = if has_ple {
+        let key = load_mat(gguf, &format!("blk.{il}.ple_key.weight"))?;
+        let value = load_mat(gguf, &format!("blk.{il}.ple_value.weight"))?;
+        layer_bytes += (key.data.len() + value.data.len()) as u64;
+        Some(Qwen4PleWeights {
+            key,
+            value,
+            norm_key: load_f32_all(gguf, &format!("blk.{il}.ple_norm_key.weight"))?,
+            norm_query: load_f32_all(gguf, &format!("blk.{il}.ple_norm_query.weight"))?,
+            norm_conv: load_f32_all(gguf, &format!("blk.{il}.ple_norm_conv.weight"))?,
+            conv1d: load_f32_all(gguf, &format!("blk.{il}.ple_conv1d.weight"))?,
+        })
+    } else {
+        None
+    };
+
+    let mixer = if is_recr_layer {
+        let (qkv_gate, qkv, gate) =
+            if let Some(m) = load_opt_mat(gguf, &format!("blk.{il}.attn_qkv_gate.weight")) {
+                (Some(m), None, None)
+            } else {
+                (
+                    None,
+                    Some(load_mat(gguf, &format!("blk.{il}.attn_qkv.weight"))?),
+                    Some(load_mat(gguf, &format!("blk.{il}.attn_gate.weight"))?),
+                )
+            };
+        let (beta_alpha, beta, alpha) =
+            if let Some(m) = load_opt_mat(gguf, &format!("blk.{il}.ssm_beta_alpha.weight")) {
+                (Some(m), None, None)
+            } else {
+                (
+                    None,
+                    Some(load_mat(gguf, &format!("blk.{il}.ssm_beta.weight"))?),
+                    Some(load_mat(gguf, &format!("blk.{il}.ssm_alpha.weight"))?),
+                )
+            };
+        let conv1d = load_f32_all(gguf, &format!("blk.{il}.ssm_conv1d.weight"))?;
+        let dt_bias = load_f32_all(gguf, &format!("blk.{il}.ssm_dt.bias"))?;
+        let ssm_a = load_f32_all(gguf, &format!("blk.{il}.ssm_a"))?;
+        let ssm_norm = load_f32_all(gguf, &format!("blk.{il}.ssm_norm.weight"))?;
+        let ssm_out = load_mat(gguf, &format!("blk.{il}.ssm_out.weight"))?;
+        layer_bytes += qkv_gate.map_or(0, |m| m.data.len() as u64)
+            + qkv.map_or(0, |m| m.data.len() as u64)
+            + gate.map_or(0, |m| m.data.len() as u64)
+            + beta_alpha.map_or(0, |m| m.data.len() as u64)
+            + beta.map_or(0, |m| m.data.len() as u64)
+            + alpha.map_or(0, |m| m.data.len() as u64)
+            + ssm_out.data.len() as u64;
+        Qwen4Mixer::DeltaNet(Qwen4DeltaNetWeights {
+            qkv_gate,
+            qkv,
+            gate,
+            beta_alpha,
+            beta,
+            alpha,
+            conv1d,
+            dt_bias,
+            ssm_a,
+            ssm_norm,
+            ssm_out,
+        })
+    } else {
+        let wq = load_mat(gguf, &format!("blk.{il}.attn_q.weight"))?;
+        let wk = load_mat(gguf, &format!("blk.{il}.attn_k.weight"))?;
+        let wv = load_mat(gguf, &format!("blk.{il}.attn_v.weight"))?;
+        let wo = load_mat(gguf, &format!("blk.{il}.attn_output.weight"))?;
+        let q_norm = load_f32_all(gguf, &format!("blk.{il}.attn_q_norm.weight"))?;
+        let k_norm = load_f32_all(gguf, &format!("blk.{il}.attn_k_norm.weight"))?;
+        let idx_q_proj = load_opt_mat(gguf, &format!("blk.{il}.indexer.q_proj.weight"));
+        let idx_k_proj = load_opt_mat(gguf, &format!("blk.{il}.indexer.k_proj.weight"));
+        let idx_q_norm = if idx_q_proj.is_some() {
+            load_f32_all(gguf, &format!("blk.{il}.indexer.q_norm.weight"))?
+        } else {
+            Vec::new()
+        };
+        let idx_k_norm = if idx_k_proj.is_some() {
+            load_f32_all(gguf, &format!("blk.{il}.indexer.k_norm.weight"))?
+        } else {
+            Vec::new()
+        };
+        layer_bytes += (wq.data.len() + wk.data.len() + wv.data.len() + wo.data.len()) as u64
+            + idx_q_proj.map_or(0, |m| m.data.len() as u64)
+            + idx_k_proj.map_or(0, |m| m.data.len() as u64);
+        Qwen4Mixer::Qsa(Qwen4QsaWeights {
+            wq,
+            wk,
+            wv,
+            wo,
+            q_norm,
+            k_norm,
+            idx_q_proj,
+            idx_k_proj,
+            idx_q_norm,
+            idx_k_norm,
+            compress_ratio,
+        })
+    };
+
+    let ffn_gate_inp = load_mat(gguf, &format!("blk.{il}.ffn_gate_inp.weight"))?;
+    let ffn_gate_exps = load_exp3d(gguf, &format!("blk.{il}.ffn_gate_exps.weight"))?;
+    let ffn_up_exps = load_exp3d(gguf, &format!("blk.{il}.ffn_up_exps.weight"))?;
+    let ffn_down_exps = load_exp3d(gguf, &format!("blk.{il}.ffn_down_exps.weight"))?;
+    let ffn_gate_shexp = load_opt_mat(gguf, &format!("blk.{il}.ffn_gate_shexp.weight"));
+    let ffn_up_shexp = load_opt_mat(gguf, &format!("blk.{il}.ffn_up_shexp.weight"));
+    let ffn_down_shexp = load_opt_mat(gguf, &format!("blk.{il}.ffn_down_shexp.weight"));
+    let ffn_gate_inp_shexp = if ffn_gate_shexp.is_some() {
+        Some(load_f32_all(gguf, &format!("blk.{il}.ffn_gate_inp_shexp.weight"))?)
+    } else {
+        None
+    };
+    layer_bytes += (ffn_gate_inp.data.len()
+        + ffn_gate_exps.data.len()
+        + ffn_up_exps.data.len()
+        + ffn_down_exps.data.len()) as u64
+        + ffn_gate_shexp.map_or(0, |m| m.data.len() as u64)
+        + ffn_up_shexp.map_or(0, |m| m.data.len() as u64)
+        + ffn_down_shexp.map_or(0, |m| m.data.len() as u64);
+
+    Ok((
+        Qwen4Layer {
+            hc_attn,
+            hc_ffn,
+            ple,
+            mixer,
+            recr_slot,
+            attn_slot,
+            ffn_gate_inp,
+            ffn_gate_exps,
+            ffn_up_exps,
+            ffn_down_exps,
+            ffn_gate_inp_shexp,
+            ffn_gate_shexp,
+            ffn_up_shexp,
+            ffn_down_shexp,
+        },
+        layer_bytes,
+    ))
 }
 
 fn load_mat<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<Qwen4Mat<'a>, &'static str> {
@@ -656,168 +850,38 @@ impl<'a> Qwen4ExpModel<'a> {
         let mut n_attn_layers = 0usize;
 
         for il in 0..n_layers {
-            let hc_attn = load_hc(gguf, &format!("blk.{il}.hc_attn"), true)?;
-            let hc_ffn = load_hc(gguf, &format!("blk.{il}.hc_ffn"), true)?;
-            for hc in [&hc_attn, &hc_ffn] {
-                total_weight_bytes += hc.up.data.len() as u64
-                    + hc.down_inject.map_or(0, |m| m.data.len() as u64)
-                    + hc.down.map_or(0, |m| m.data.len() as u64)
-                    + hc.inject.map_or(0, |m| m.data.len() as u64);
-            }
-
-            let ple = if ple_layer == Some(il) {
-                let key = load_mat(gguf, &format!("blk.{il}.ple_key.weight"))?;
-                let value = load_mat(gguf, &format!("blk.{il}.ple_value.weight"))?;
-                total_weight_bytes += (key.data.len() + value.data.len()) as u64;
-                Some(Qwen4PleWeights {
-                    key,
-                    value,
-                    norm_key: load_f32_all(gguf, &format!("blk.{il}.ple_norm_key.weight"))?,
-                    norm_query: load_f32_all(gguf, &format!("blk.{il}.ple_norm_query.weight"))?,
-                    norm_conv: load_f32_all(gguf, &format!("blk.{il}.ple_norm_conv.weight"))?,
-                    conv1d: load_f32_all(gguf, &format!("blk.{il}.ple_conv1d.weight"))?,
-                })
-            } else {
-                None
-            };
-
-            let (mixer, recr_slot, attn_slot) = if is_recr[il] {
-                let slot = n_recr_layers;
+            let (recr_slot, attn_slot) = if is_recr[il] {
+                let s = n_recr_layers;
                 n_recr_layers += 1;
-                let (qkv_gate, qkv, gate) =
-                    if let Some(m) = load_opt_mat(gguf, &format!("blk.{il}.attn_qkv_gate.weight")) {
-                        (Some(m), None, None)
-                    } else {
-                        (
-                            None,
-                            Some(load_mat(gguf, &format!("blk.{il}.attn_qkv.weight"))?),
-                            Some(load_mat(gguf, &format!("blk.{il}.attn_gate.weight"))?),
-                        )
-                    };
-                let (beta_alpha, beta, alpha) = if let Some(m) =
-                    load_opt_mat(gguf, &format!("blk.{il}.ssm_beta_alpha.weight"))
-                {
-                    (Some(m), None, None)
-                } else {
-                    (
-                        None,
-                        Some(load_mat(gguf, &format!("blk.{il}.ssm_beta.weight"))?),
-                        Some(load_mat(gguf, &format!("blk.{il}.ssm_alpha.weight"))?),
-                    )
-                };
-                let conv1d = load_f32_all(gguf, &format!("blk.{il}.ssm_conv1d.weight"))?;
-                let dt_bias = load_f32_all(gguf, &format!("blk.{il}.ssm_dt.bias"))?;
-                let ssm_a = load_f32_all(gguf, &format!("blk.{il}.ssm_a"))?;
-                let ssm_norm = load_f32_all(gguf, &format!("blk.{il}.ssm_norm.weight"))?;
-                let ssm_out = load_mat(gguf, &format!("blk.{il}.ssm_out.weight"))?;
-                total_weight_bytes += qkv_gate.map_or(0, |m| m.data.len() as u64)
-                    + qkv.map_or(0, |m| m.data.len() as u64)
-                    + gate.map_or(0, |m| m.data.len() as u64)
-                    + beta_alpha.map_or(0, |m| m.data.len() as u64)
-                    + beta.map_or(0, |m| m.data.len() as u64)
-                    + alpha.map_or(0, |m| m.data.len() as u64)
-                    + ssm_out.data.len() as u64;
-                (
-                    Qwen4Mixer::DeltaNet(Qwen4DeltaNetWeights {
-                        qkv_gate,
-                        qkv,
-                        gate,
-                        beta_alpha,
-                        beta,
-                        alpha,
-                        conv1d,
-                        dt_bias,
-                        ssm_a,
-                        ssm_norm,
-                        ssm_out,
-                    }),
-                    slot,
-                    0,
-                )
+                (s, 0)
             } else {
-                let slot = n_attn_layers;
+                let s = n_attn_layers;
                 n_attn_layers += 1;
-                let wq = load_mat(gguf, &format!("blk.{il}.attn_q.weight"))?;
-                let wk = load_mat(gguf, &format!("blk.{il}.attn_k.weight"))?;
-                let wv = load_mat(gguf, &format!("blk.{il}.attn_v.weight"))?;
-                let wo = load_mat(gguf, &format!("blk.{il}.attn_output.weight"))?;
-                let q_norm = load_f32_all(gguf, &format!("blk.{il}.attn_q_norm.weight"))?;
-                let k_norm = load_f32_all(gguf, &format!("blk.{il}.attn_k_norm.weight"))?;
-                let idx_q_proj = load_opt_mat(gguf, &format!("blk.{il}.indexer.q_proj.weight"));
-                let idx_k_proj = load_opt_mat(gguf, &format!("blk.{il}.indexer.k_proj.weight"));
-                let idx_q_norm = if idx_q_proj.is_some() {
-                    load_f32_all(gguf, &format!("blk.{il}.indexer.q_norm.weight"))?
-                } else {
-                    Vec::new()
-                };
-                let idx_k_norm = if idx_k_proj.is_some() {
-                    load_f32_all(gguf, &format!("blk.{il}.indexer.k_norm.weight"))?
-                } else {
-                    Vec::new()
-                };
-                total_weight_bytes += (wq.data.len() + wk.data.len() + wv.data.len() + wo.data.len())
-                    as u64
-                    + idx_q_proj.map_or(0, |m| m.data.len() as u64)
-                    + idx_k_proj.map_or(0, |m| m.data.len() as u64);
-                (
-                    Qwen4Mixer::Qsa(Qwen4QsaWeights {
-                        wq,
-                        wk,
-                        wv,
-                        wo,
-                        q_norm,
-                        k_norm,
-                        idx_q_proj,
-                        idx_k_proj,
-                        idx_q_norm,
-                        idx_k_norm,
-                        compress_ratio: compress_ratios.get(il).copied().unwrap_or(0) as usize,
-                    }),
-                    0,
-                    slot,
-                )
+                (0, s)
             };
-
-            let ffn_gate_inp = load_mat(gguf, &format!("blk.{il}.ffn_gate_inp.weight"))?;
-            let ffn_gate_exps = load_exp3d(gguf, &format!("blk.{il}.ffn_gate_exps.weight"))?;
-            let ffn_up_exps = load_exp3d(gguf, &format!("blk.{il}.ffn_up_exps.weight"))?;
-            let ffn_down_exps = load_exp3d(gguf, &format!("blk.{il}.ffn_down_exps.weight"))?;
-            let ffn_gate_shexp = load_opt_mat(gguf, &format!("blk.{il}.ffn_gate_shexp.weight"));
-            let ffn_up_shexp = load_opt_mat(gguf, &format!("blk.{il}.ffn_up_shexp.weight"));
-            let ffn_down_shexp = load_opt_mat(gguf, &format!("blk.{il}.ffn_down_shexp.weight"));
-            let ffn_gate_inp_shexp = if ffn_gate_shexp.is_some() {
-                Some(load_f32_all(
-                    gguf,
-                    &format!("blk.{il}.ffn_gate_inp_shexp.weight"),
-                )?)
-            } else {
-                None
-            };
-            total_weight_bytes += (ffn_gate_inp.data.len()
-                + ffn_gate_exps.data.len()
-                + ffn_up_exps.data.len()
-                + ffn_down_exps.data.len()) as u64
-                + ffn_gate_shexp.map_or(0, |m| m.data.len() as u64)
-                + ffn_up_shexp.map_or(0, |m| m.data.len() as u64)
-                + ffn_down_shexp.map_or(0, |m| m.data.len() as u64);
-
-            layers.push(Qwen4Layer {
-                hc_attn,
-                hc_ffn,
-                ple,
-                mixer,
-                recr_slot,
-                attn_slot,
-                ffn_gate_inp,
-                ffn_gate_exps,
-                ffn_up_exps,
-                ffn_down_exps,
-                ffn_gate_inp_shexp,
-                ffn_gate_shexp,
-                ffn_up_shexp,
-                ffn_down_shexp,
-            });
+            let cr = compress_ratios.get(il).copied().unwrap_or(0) as usize;
+            let (layer, layer_bytes) =
+                load_layer(gguf, il, is_recr[il], ple_layer == Some(il), recr_slot, attn_slot, cr)?;
+            total_weight_bytes += layer_bytes;
+            layers.push(layer);
         }
+
+        let mtp = if let Some(eh_proj) = load_opt_mat(gguf, &format!("blk.{n_layers}.nextn.eh_proj.weight")) {
+            let cr = compress_ratios.get(n_layers).copied().unwrap_or(idx_kpool as u32) as usize;
+            let (layer, _) = load_layer(gguf, n_layers, false, false, 0, 0, cr)?;
+            let enorm = load_f32_all(gguf, &format!("blk.{n_layers}.nextn.enorm.weight"))?;
+            let hnorm = load_f32_all(gguf, &format!("blk.{n_layers}.nextn.hnorm.weight"))?;
+            let hc_head = load_hc(gguf, &format!("blk.{n_layers}.nextn.hc_head"), false)?;
+            Some(Qwen4MtpWeights {
+                layer,
+                eh_proj,
+                enorm,
+                hnorm,
+                hc_head,
+            })
+        } else {
+            None
+        };
 
         // Precompute partial NeoX IMRoPE table for 1D text positions (p_t == p_h == p_w == pos).
         let half = rope_dim / 2;
@@ -893,6 +957,7 @@ impl<'a> Qwen4ExpModel<'a> {
             output_hc,
             output,
             layers,
+            mtp,
             rope_cos,
             rope_sin,
         })
@@ -1014,7 +1079,20 @@ impl<'a> Qwen4ExpModel<'a> {
         runner: &dyn ParallelRunner,
         scratch: &mut Qwen4MoeScratch,
     ) {
-        let l = &self.layers[layer_idx];
+        self.eval_routed_experts_layer(&self.layers[layer_idx], cur, top_idx, top_w, out, runner, scratch);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_routed_experts_layer(
+        &self,
+        l: &Qwen4Layer<'_>,
+        cur: &[f32],
+        top_idx: &[usize],
+        top_w: &[f32],
+        out: &mut [f32],
+        runner: &dyn ParallelRunner,
+        scratch: &mut Qwen4MoeScratch,
+    ) {
         let embed = self.config.embed_dim;
         let ff = self.config.ff_exp;
         let k = top_idx.len();
@@ -1036,66 +1114,40 @@ impl<'a> Qwen4ExpModel<'a> {
             return;
         }
         let workers = runner.worker_count().max(1);
-        // Dynamically split each missed expert across `parts` workers so all physical cores stay
-        // saturated even when the VRAM expert cache hits 6/8 or 7/8 experts!
-        let mut parts = (workers / k).clamp(1, 16);
-        while parts > 1 && (ff % parts != 0 || embed % parts != 0) {
-            parts -= 1;
-        }
-        if parts >= 2 {
-            let chunk_ff = ff / parts;
-            let chunk_emb = embed / parts;
-            let active = parts * k;
-            runner.run_parallel(&|wid, _total| {
-                if wid >= active {
-                    return;
-                }
-                let slot = wid / parts;
-                let part = wid % parts;
-                let eid = top_idx[slot];
-                let r0 = part * chunk_ff;
-                let r1 = r0 + chunk_ff;
-                let g_dst = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        (gates_addr as *mut f32).add(slot * ff + r0),
-                        chunk_ff,
-                    )
-                };
-                let u_dst = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        (ups_addr as *mut f32).add(slot * ff + r0),
-                        chunk_ff,
-                    )
-                };
-                matvec_row_range(
-                    gate_exps.ty,
-                    gate_exps.expert_slice(eid),
-                    embed,
-                    r0,
-                    r1,
-                    cur,
-                    cur_q,
-                    g_dst,
-                    caps,
-                );
-                matvec_row_range(
-                    up_exps.ty,
-                    up_exps.expert_slice(eid),
-                    embed,
-                    r0,
-                    r1,
-                    cur,
-                    cur_q,
-                    u_dst,
-                    caps,
-                );
-                for i in 0..chunk_ff {
-                    g_dst[i] = silu(g_dst[i]) * u_dst[i];
+        // Flatten `(expert_slot, 16-row tile)` contiguously across every worker so all physical
+        // cores stay active for every partial miss count `k` (1..=8), not only divisors of `workers`.
+        if workers >= 2 && k < workers {
+            const TILE: usize = 16;
+            let ff_tiles = ff.div_ceil(TILE);
+            let total_ff = k * ff_tiles;
+            runner.run_parallel(&|wid, total| {
+                let n_w = total.max(1);
+                let t_lo = wid * total_ff / n_w;
+                let t_hi = (wid + 1) * total_ff / n_w;
+                let mut cur_t = t_lo;
+                while cur_t < t_hi {
+                    let slot = cur_t / ff_tiles;
+                    let slot_end = ((slot + 1) * ff_tiles).min(t_hi);
+                    let r0 = (cur_t % ff_tiles) * TILE;
+                    let r1 = ((slot_end - slot * ff_tiles) * TILE).min(ff);
+                    let len = r1 - r0;
+                    let eid = top_idx[slot];
+                    let g_dst = unsafe {
+                        core::slice::from_raw_parts_mut((gates_addr as *mut f32).add(slot * ff + r0), len)
+                    };
+                    let u_dst = unsafe {
+                        core::slice::from_raw_parts_mut((ups_addr as *mut f32).add(slot * ff + r0), len)
+                    };
+                    matvec_row_range(gate_exps.ty, gate_exps.expert_slice(eid), embed, r0, r1, cur, cur_q, g_dst, caps);
+                    matvec_row_range(up_exps.ty, up_exps.expert_slice(eid), embed, r0, r1, cur, cur_q, u_dst, caps);
+                    for i in 0..len {
+                        g_dst[i] = silu(g_dst[i]) * u_dst[i];
+                    }
+                    cur_t = slot_end;
                 }
             });
-            // Quantize all k SwiGLU vectors in parallel before down projection!
             let gates_ro = scratch.gates.as_ptr() as usize;
-            if k >= 2 {
+            if k >= 4 {
                 runner.run_parallel(&|wid, _total| {
                     if wid < k {
                         let g_full = unsafe {
@@ -1106,40 +1158,36 @@ impl<'a> Qwen4ExpModel<'a> {
                     }
                 });
             } else {
-                let g_full = &scratch.gates[..ff];
-                prepare_quant(g_full, &mut scratch.slot_qs[0], &[down_exps.ty]);
+                for slot in 0..k {
+                    let g_full = &scratch.gates[slot * ff..(slot + 1) * ff];
+                    prepare_quant(g_full, &mut scratch.slot_qs[slot], &[down_exps.ty]);
+                }
             }
             let slot_qs_ro = scratch.slot_qs.as_ptr() as usize;
-            runner.run_parallel(&|wid, _total| {
-                if wid >= active {
-                    return;
+            let emb_tiles = embed.div_ceil(TILE);
+            let total_emb = k * emb_tiles;
+            runner.run_parallel(&|wid, total| {
+                let n_w = total.max(1);
+                let t_lo = wid * total_emb / n_w;
+                let t_hi = (wid + 1) * total_emb / n_w;
+                let mut cur_t = t_lo;
+                while cur_t < t_hi {
+                    let slot = cur_t / emb_tiles;
+                    let slot_end = ((slot + 1) * emb_tiles).min(t_hi);
+                    let r0 = (cur_t % emb_tiles) * TILE;
+                    let r1 = ((slot_end - slot * emb_tiles) * TILE).min(embed);
+                    let len = r1 - r0;
+                    let eid = top_idx[slot];
+                    let g_full = unsafe {
+                        core::slice::from_raw_parts((gates_ro as *const f32).add(slot * ff), ff)
+                    };
+                    let sq = unsafe { &*(slot_qs_ro as *const QuantInput).add(slot) };
+                    let o_dst = unsafe {
+                        core::slice::from_raw_parts_mut((outs_addr as *mut f32).add(slot * embed + r0), len)
+                    };
+                    matvec_row_range(down_exps.ty, down_exps.expert_slice(eid), ff, r0, r1, g_full, sq, o_dst, caps);
+                    cur_t = slot_end;
                 }
-                let slot = wid / parts;
-                let part = wid % parts;
-                let eid = top_idx[slot];
-                let r0 = part * chunk_emb;
-                let r1 = r0 + chunk_emb;
-                let g_full = unsafe {
-                    core::slice::from_raw_parts((gates_ro as *const f32).add(slot * ff), ff)
-                };
-                let sq = unsafe { &*(slot_qs_ro as *const QuantInput).add(slot) };
-                let o_dst = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        (outs_addr as *mut f32).add(slot * embed + r0),
-                        chunk_emb,
-                    )
-                };
-                matvec_row_range(
-                    down_exps.ty,
-                    down_exps.expert_slice(eid),
-                    ff,
-                    r0,
-                    r1,
-                    g_full,
-                    sq,
-                    o_dst,
-                    caps,
-                );
             });
         } else {
             // One expert per worker: single SMP barrier for gate + up + SwiGLU + down!
@@ -2056,11 +2104,10 @@ impl<'a> Qwen4ExpModel<'a> {
 
     fn run_moe_ffn(
         &self,
-        layer_idx: usize,
+        l: &Qwen4Layer<'_>,
         state: &mut Qwen4ExpState,
         runner: &dyn ParallelRunner,
     ) {
-        let l = &self.layers[layer_idx];
         let c = &self.config;
         let ne = c.n_experts;
         let k = c.n_experts_used;
@@ -2127,8 +2174,8 @@ impl<'a> Qwen4ExpModel<'a> {
             top_w[i] *= scale;
         }
 
-        self.eval_routed_experts(
-            layer_idx,
+        self.eval_routed_experts_layer(
+            l,
             &state.cur,
             &top_idx[..k],
             &top_w[..k],
@@ -2235,7 +2282,7 @@ impl<'a> Qwen4ExpModel<'a> {
                 runner,
             );
 
-            self.run_moe_ffn(il, state, runner);
+            self.run_moe_ffn(layer, state, runner);
 
             self.run_hc_combine(&mut state.res_hc, &state.block_out, &inject[..c.hc_count]);
         }
@@ -2265,6 +2312,90 @@ impl<'a> Qwen4ExpModel<'a> {
             );
         }
 
+        Ok(())
+    }
+
+    /// Advances the optional built-in `blk.{n_layers}` NextN/MTP QSA block for `(token, prev_res_hc)`
+    /// at KV position `pos`, updating `state.res_hc` for chaining and optionally collapsing to `out_cur`.
+    pub fn mtp_step_hidden(
+        &self,
+        token: u32,
+        prev_res_hc: &[f32],
+        pos: usize,
+        state: &mut Qwen4ExpState,
+        runner: &dyn ParallelRunner,
+        out_cur: Option<&mut [f32]>,
+    ) -> Result<(), &'static str> {
+        let mtp = self.mtp.as_ref().ok_or("model has no MTP layer")?;
+        let c = &self.config;
+        let dim = c.embed_dim;
+        if c.hc_count < 2 || prev_res_hc.len() < c.hc_dim {
+            return Err("invalid MTP residual width");
+        }
+        if pos >= c.max_seq_len {
+            return Err("MTP KV cache context window full");
+        }
+        let eps = c.rms_norm_eps;
+        rms_norm_slice(&prev_res_hc[..c.hc_dim], &mtp.hnorm, eps, &mut state.hc_xn[..c.hc_dim]);
+        self.lookup_token_embd(token, &mut state.cur[..dim]);
+        rms_norm_in_place(&mut state.cur[..dim], &mtp.enorm, eps);
+        for s in 0..c.hc_count {
+            let eh_in = &mut state.hc_gate[..2 * dim];
+            eh_in[..dim].copy_from_slice(&state.cur[..dim]);
+            eh_in[dim..2 * dim].copy_from_slice(&state.hc_xn[s * dim..(s + 1) * dim]);
+            prepare_quant(eh_in, &mut state.quant_in, &[mtp.eh_proj.ty]);
+            matvec_par(
+                mtp.eh_proj,
+                eh_in,
+                &state.quant_in,
+                &mut state.res_hc[s * dim..(s + 1) * dim],
+                self.caps,
+                runner,
+            );
+        }
+        let mut inject = [0.0f32; 8];
+        self.run_hc_mix(
+            &mtp.layer.hc_attn,
+            &state.res_hc,
+            &mut state.hc_xn,
+            &mut state.hc_lo_inj,
+            &mut state.hc_gate,
+            &mut state.cur,
+            Some(&mut inject[..c.hc_count]),
+            &mut state.quant_in,
+            runner,
+        );
+        let Qwen4Mixer::Qsa(qsa) = &mtp.layer.mixer else {
+            return Err("MTP mixer is not QSA");
+        };
+        self.run_qsa(qsa, 0, pos, state, runner);
+        self.run_hc_combine(&mut state.res_hc, &state.block_out, &inject[..c.hc_count]);
+        self.run_hc_mix(
+            &mtp.layer.hc_ffn,
+            &state.res_hc,
+            &mut state.hc_xn,
+            &mut state.hc_lo_inj,
+            &mut state.hc_gate,
+            &mut state.cur,
+            Some(&mut inject[..c.hc_count]),
+            &mut state.quant_in,
+            runner,
+        );
+        self.run_moe_ffn(&mtp.layer, state, runner);
+        self.run_hc_combine(&mut state.res_hc, &state.block_out, &inject[..c.hc_count]);
+        if let Some(dst) = out_cur {
+            self.run_hc_mix(
+                &mtp.hc_head,
+                &state.res_hc,
+                &mut state.hc_xn,
+                &mut state.hc_lo_inj,
+                &mut state.hc_gate,
+                &mut dst[..dim],
+                None,
+                &mut state.quant_in,
+                runner,
+            );
+        }
         Ok(())
     }
 }

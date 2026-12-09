@@ -807,6 +807,7 @@ fn inkling2_mini_inference_parity_and_bench() {
         kv_last,
         "sys_info",
         "temp_tctl=53C; pstate=P0 (3500 MHz); fan=18% (duty 46/255)",
+        false,
     );
     cur = 0;
     while cur < tool_resp_delta.len() {

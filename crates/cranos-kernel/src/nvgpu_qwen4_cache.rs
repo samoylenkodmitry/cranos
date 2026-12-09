@@ -22,7 +22,12 @@ pub const INVALID_SLOT: i16 = -1;
 pub fn is_gpu_expert_ty(ty: GgmlType) -> bool {
     matches!(
         ty,
-        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q2K | GgmlType::Q6K | GgmlType::Q8_0
+        GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q2K
+            | GgmlType::Q6K
+            | GgmlType::Q8_0
+            | GgmlType::Iq4Xs
     )
 }
 

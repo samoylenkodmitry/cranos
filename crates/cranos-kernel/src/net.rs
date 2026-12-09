@@ -2076,6 +2076,9 @@ impl NetStack {
                     dflash_adaptive: parse_b("df_adapt"),
                     dflash_draft_max: parse_u("draft_max"),
                     dflash_p_min_x100: parse_u("p_min"),
+                    mtp_enabled: parse_b("mtp"),
+                    mtp_draft_max: parse_u("mtp_k"),
+                    cpu_workers: parse_u("cpu_workers"),
                     qmd_prof: parse_b("qmd_prof"),
                 });
                 if parse_b("reset_prof") == Some(true) {
@@ -2085,7 +2088,7 @@ impl NetStack {
             let c = crate::nvgpu_qwen4::get_config();
             let prof = crate::nvgpu_qwen4::prof_line().unwrap_or_default();
             let body = format!(
-                "{{\"dense_q4\":{},\"promote_min_freq\":{},\"max_promote\":{},\"max_inflight\":{},\"ctx\":{},\"moe_spec\":{},\"dflash\":{},\"df_q4\":{},\"df_adapt\":{},\"draft_max\":{},\"p_min\":{},\"qmd_prof\":{},\"status\":\"{}\",\"prof\":\"{}\"}}\n",
+                "{{\"dense_q4\":{},\"promote_min_freq\":{},\"max_promote\":{},\"max_inflight\":{},\"ctx\":{},\"moe_spec\":{},\"dflash\":{},\"df_q4\":{},\"df_adapt\":{},\"draft_max\":{},\"p_min\":{},\"mtp\":{},\"mtp_k\":{},\"cpu_workers\":{},\"qmd_prof\":{},\"status\":\"{}\",\"prof\":\"{}\"}}\n",
                 c.dense_q4,
                 c.promote_min_freq,
                 c.max_promote_per_layer,
@@ -2097,6 +2100,9 @@ impl NetStack {
                 c.dflash_adaptive,
                 c.dflash_draft_max,
                 c.dflash_p_min_x100,
+                c.mtp_enabled,
+                c.mtp_draft_max,
+                c.cpu_workers,
                 c.qmd_prof,
                 json_escape(&crate::nvgpu_llm::status_line()),
                 json_escape(&prof),

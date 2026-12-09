@@ -66,11 +66,18 @@ def build_static_init_elf(message: bytes) -> bytes:
     return ehdr + phdr + payload
 
 
-def cpio_entry(name: bytes, data: bytes, mode: int, ino: int) -> bytes:
+def cpio_entry(
+    name: bytes,
+    data: bytes,
+    mode: int,
+    ino: int,
+    rdevmajor: int = 0,
+    rdevminor: int = 0,
+) -> bytes:
     name_z = name + b"\x00"
     hdr = (
         f"070701{ino:08x}{mode:08x}{0:08x}{0:08x}{1:08x}{0:08x}"
-        f"{len(data):08x}{0:08x}{0:08x}{0:08x}{0:08x}{len(name_z):08x}{0:08x}"
+        f"{len(data):08x}{0:08x}{0:08x}{rdevmajor:08x}{rdevminor:08x}{len(name_z):08x}{0:08x}"
     ).encode("ascii")
     out = hdr + name_z
     out += b"\x00" * ((4 - (len(out) % 4)) % 4)
@@ -85,7 +92,12 @@ def main() -> int:
     ap.add_argument("--message", default="CRANOS_INIT_OK\n", help="Message written to stdout by /init")
     args = ap.parse_args()
     elf = build_static_init_elf(args.message.encode("utf-8"))
-    archive = cpio_entry(b"init", elf, 0o100755, 1) + cpio_entry(b"TRAILER!!!", b"", 0, 0)
+    archive = (
+        cpio_entry(b"dev", b"", 0o040755, 1)
+        + cpio_entry(b"dev/console", b"", 0o020600, 2, rdevmajor=5, rdevminor=1)
+        + cpio_entry(b"init", elf, 0o100755, 3)
+        + cpio_entry(b"TRAILER!!!", b"", 0, 0)
+    )
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "wb") as fh:
         fh.write(archive)

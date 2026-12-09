@@ -90,7 +90,7 @@ const MAX_SERIAL_BYTES: usize = 16 * 1024;
 const MAX_NPT_PD_PAGES: usize = 4; // Up to 4 GiB via 2 MiB NPT huge pages
 const MAX_BZIMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GUEST_TSC_CYCLES: u64 = 25_000_000_000;
-const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off lpj=2000000 tsc=reliable no_timer_check panic=-1";
+const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
 
 /// Guest general-purpose registers not stored automatically inside the AMD VMCB.
 #[repr(C)]
@@ -791,7 +791,12 @@ unsafe fn run_guest_64_ex(
                             };
                             wr_u64(v, SAVE_RAX, (rax & !mask) | (val & mask));
                         } else {
-                            uart.write_port(port, (rax & 0xFF) as u8, &mut serial_out);
+                            let byte = (rax & 0xFF) as u8;
+                            if (port == 0x064 && byte == 0xFE) || (port == 0x0CF9 && (byte & 0x04) != 0) {
+                                wr_u64(v, SAVE_RIP, exit_info2);
+                                break;
+                            }
+                            uart.write_port(port, byte, &mut serial_out);
                         }
                     }
                     wr_u64(v, SAVE_RIP, exit_info2);
@@ -1155,9 +1160,11 @@ pub fn boot_linux_bzimage_from_ext4(
     };
     let arena_bytes_after = mem::vm_arena_used_bytes();
     let preview = json_escape_bytes(&res.serial_out, 2048);
+    let tail_start = res.serial_out.len().saturating_sub(2048);
+    let tail_preview = json_escape_bytes(&res.serial_out[tail_start..], 2048);
     let ok = !res.serial_out.is_empty() && arena_bytes_after == 0 && (initrd.is_empty() || placed_initrd_gpa != 0);
     Ok(format!(
-        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"serial_len\":{},\"serial\":\"{}\",\"arena_bytes_after\":{}}}\n",
+        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"serial_len\":{},\"serial\":\"{}\",\"serial_tail\":\"{}\",\"arena_bytes_after\":{}}}\n",
         ok,
         json_escape_bytes(path.as_bytes(), 256),
         bzimage.len(),
@@ -1186,6 +1193,7 @@ pub fn boot_linux_bzimage_from_ext4(
         res.window_presents,
         res.serial_out.len(),
         preview,
+        tail_preview,
         arena_bytes_after,
     ))
 }

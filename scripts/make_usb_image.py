@@ -74,6 +74,27 @@ def make_dir_entry(short_11: bytes, attr: int, first_cluster: int, size: int) ->
     )
 
 
+def format_short_83(name: str, seq: int) -> tuple[bytes, bool]:
+    """Returns `(short_11, needs_lfn)` for a FAT32 directory entry filename."""
+    stem, dot, ext = name.partition(".")
+    extra_dots = "." in ext
+    valid_chars = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'()-@^_`{}~")
+    if (
+        not extra_dots
+        and 1 <= len(stem) <= 8
+        and len(ext) <= 3
+        and set(stem).issubset(valid_chars)
+        and set(ext).issubset(valid_chars)
+        and (dot == "" or len(ext) > 0)
+    ):
+        return (stem.ljust(8) + ext.ljust(3)).encode("ascii"), False
+    clean_stem = "".join(c for c in stem.upper() if c.isalnum()) or "FILE"
+    clean_ext = "".join(c for c in ext.rsplit(".", 1)[-1].upper() if c.isalnum())[:3]
+    suffix = f"~{seq}"
+    short_stem = (clean_stem[: 8 - len(suffix)] + suffix).ljust(8)
+    return (short_stem + clean_ext.ljust(3)).encode("ascii"), True
+
+
 def build_image(
     efi_path: str,
     out_path: str,
@@ -85,26 +106,40 @@ def build_image(
     watchdog: int | None = None,
     slot_b: str | None = None,
     slot_b_meta: str | None = None,
+    extra_esp_files: list[tuple[str, str]] | None = None,
+    compact_fat32: bool = False,
+    raw_partition_only: bool = False,
 ) -> None:
     efi_size = os.path.getsize(efi_path)
     model_size = os.path.getsize(model_path) if model_path else 0
     slot_b_size = os.path.getsize(slot_b) if slot_b else 0
+    extras = [(name, path, os.path.getsize(path)) for name, path in (extra_esp_files or [])]
+    extra_size = sum(sz for _, _, sz in extras)
     if model_size >= 0xFFFF_FFFF:
         raise ValueError("FAT32 max single file size is 4 GiB - 1")
+    for name, _, sz in extras:
+        if sz >= 0xFFFF_FFFF:
+            raise ValueError(f"FAT32 max single file size is 4 GiB - 1 ({name})")
 
-    total_payload = efi_size + model_size + slot_b_size
+    total_payload = efi_size + model_size + slot_b_size + extra_size
     # Choose cluster size so total_clusters >= 66000 (strict FAT32 threshold = 65525).
-    if total_payload < 1200 * 1024 * 1024:
+    if compact_fat32 and total_payload < 240 * 1024 * 1024:
+        spc = 2  # 1 KiB clusters for compact El Torito efiboot.img
+        min_part_bytes = 70 * 1024 * 1024
+        slack_bytes = 8 * 1024 * 1024
+    elif total_payload < 1200 * 1024 * 1024:
         spc = 8  # 4 KiB clusters
         min_part_bytes = 300 * 1024 * 1024
+        slack_bytes = 96 * 1024 * 1024
     else:
         spc = 32  # 16 KiB clusters
         min_part_bytes = 1200 * 1024 * 1024
+        slack_bytes = 96 * 1024 * 1024
 
     cluster_bytes = spc * SECTOR
-    # Add generous overhead for FATs + alignment + slack
-    part_bytes = max(min_part_bytes, total_payload + 96 * 1024 * 1024)
-    part_sectors = ((part_bytes + cluster_bytes - 1) // cluster_bytes) * spc
+    part_bytes = max(min_part_bytes, total_payload + slack_bytes)
+    align_sectors = max(spc, 4)  # Keep 2048-byte ISO 9660 / El Torito sector alignment
+    part_sectors = ((part_bytes + align_sectors * SECTOR - 1) // (align_sectors * SECTOR)) * align_sectors
 
     reserved_sectors = 32
     num_fats = 2
@@ -145,13 +180,21 @@ def build_image(
     next_cluster = 5
     cranos_dir_cluster = 0
     cfg_allocs: list[tuple[bytes, int, bytes]] = []
-    if cfg_files or slot_b:
+    extra_allocs: list[tuple[str, bytes, bool, int, int, str, int]] = []
+    if cfg_files or slot_b or extras:
         cranos_dir_cluster = next_cluster
         next_cluster += 1
         for short11, data in cfg_files:
+            n_cl = max(1, (len(data) + cluster_bytes - 1) // cluster_bytes)
             cl = next_cluster
-            next_cluster += 1
+            next_cluster += n_cl
             cfg_allocs.append((short11, cl, data))
+        for seq, (name, path, sz) in enumerate(extras, 1):
+            short11, needs_lfn = format_short_83(name, seq)
+            n_cl = max(1, (sz + cluster_bytes - 1) // cluster_bytes)
+            cl = next_cluster
+            next_cluster += n_cl
+            extra_allocs.append((name, short11, needs_lfn, cl, n_cl, path, sz))
 
     slot_b_start = 0
     slot_b_clusters = 0
@@ -186,8 +229,13 @@ def build_image(
     set_fat(4, 0x0FFF_FFFF)  # /EFI/BOOT
     if cranos_dir_cluster:
         set_fat(cranos_dir_cluster, 0x0FFF_FFFF)
-        for _, cl, _ in cfg_allocs:
-            set_fat(cl, 0x0FFF_FFFF)
+        for _, cl, data in cfg_allocs:
+            n_cl = max(1, (len(data) + cluster_bytes - 1) // cluster_bytes)
+            for i in range(n_cl):
+                set_fat(cl + i, 0x0FFF_FFFF if i + 1 == n_cl else cl + i + 1)
+        for _, _, _, cl, n_cl, _, _ in extra_allocs:
+            for i in range(n_cl):
+                set_fat(cl + i, 0x0FFF_FFFF if i + 1 == n_cl else cl + i + 1)
 
     if slot_b:
         for i in range(slot_b_clusters):
@@ -246,6 +294,14 @@ def build_image(
         if slot_b:
             cranos_dir[coff : coff + 32] = make_dir_entry(b"CRANOS_BELF", 0x20, slot_b_start, slot_b_size)
             coff += 32
+        for name, short11, needs_lfn, cl, _, _, sz in extra_allocs:
+            if needs_lfn:
+                lfn = encode_lfn_entries(name, short11)
+                cranos_dir[coff : coff + len(lfn)] = lfn
+                coff += len(lfn)
+            cranos_dir[coff : coff + 32] = make_dir_entry(short11, 0x20, cl, sz)
+            coff += 32
+        assert coff <= cluster_bytes, "too many files in /EFI/cranos directory cluster"
 
     # Build FAT32 BPB (sector 0 of partition)
     bpb = bytearray(SECTOR)
@@ -261,7 +317,8 @@ def build_image(
     struct.pack_into("<H", bpb, 22, 0)
     struct.pack_into("<H", bpb, 24, 63)
     struct.pack_into("<H", bpb, 26, 255)
-    struct.pack_into("<I", bpb, 28, PART_START_LBA)
+    hidden_lba = 0 if raw_partition_only else PART_START_LBA
+    struct.pack_into("<I", bpb, 28, hidden_lba)
     struct.pack_into("<I", bpb, 32, part_sectors)
     struct.pack_into("<I", bpb, 36, fat_sectors)
     struct.pack_into("<H", bpb, 40, 0)
@@ -345,25 +402,27 @@ def build_image(
     backup_gpt = make_gpt_header(total_lbas - 1, 1, total_lbas - 33)
 
     # Write disk image directly with sparse pre-allocation + streaming file copies
-    part_byte_off = PART_START_LBA * SECTOR
+    part_byte_off = 0 if raw_partition_only else PART_START_LBA * SECTOR
+    out_bytes = part_sectors * SECTOR if raw_partition_only else total_lbas * SECTOR
     data_start_byte = part_byte_off + (reserved_sectors + num_fats * fat_sectors) * SECTOR
 
     def cluster_off(cl: int) -> int:
         return data_start_byte + (cl - 2) * cluster_bytes
 
     with open(out_path, "wb") as f:
-        f.truncate(total_lbas * SECTOR)
-        # GPT + Protective MBR
-        f.seek(0)
-        f.write(mbr)
-        f.seek(1 * SECTOR)
-        f.write(primary_gpt)
-        f.seek(2 * SECTOR)
-        f.write(part_entries)
-        f.seek((total_lbas - 33) * SECTOR)
-        f.write(part_entries)
-        f.seek((total_lbas - 1) * SECTOR)
-        f.write(backup_gpt)
+        f.truncate(out_bytes)
+        if not raw_partition_only:
+            # GPT + Protective MBR
+            f.seek(0)
+            f.write(mbr)
+            f.seek(1 * SECTOR)
+            f.write(primary_gpt)
+            f.seek(2 * SECTOR)
+            f.write(part_entries)
+            f.seek((total_lbas - 33) * SECTOR)
+            f.write(part_entries)
+            f.seek((total_lbas - 1) * SECTOR)
+            f.write(backup_gpt)
 
         # FAT32 BPB, backup BPB, FSInfo, FAT1, FAT2
         f.seek(part_byte_off)
@@ -389,6 +448,11 @@ def build_image(
             for _, cl, data in cfg_allocs:
                 f.seek(cluster_off(cl))
                 f.write(data)
+            for _, _, _, cl, _, src_path, _ in extra_allocs:
+                f.seek(cluster_off(cl))
+                with open(src_path, "rb") as src:
+                    while chunk := src.read(4 * 1024 * 1024):
+                        f.write(chunk)
 
         if slot_b:
             f.seek(cluster_off(slot_b_start))

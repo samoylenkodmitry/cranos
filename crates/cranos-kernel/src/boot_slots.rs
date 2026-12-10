@@ -105,6 +105,18 @@ fn inspect_slot_b_elf() -> Result<(u64, String), String> {
     Ok((bytes.len() as u64, sha256_hex(&bytes)))
 }
 
+/// Writes a validated 64-bit little-endian kernel ELF to Slot B and arms trial boot (`tries`).
+pub fn stage_and_arm_slot_b(elf: &[u8], tries: u32) -> Result<String, String> {
+    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
+        return Err(String::from("artifact is not a valid 64-bit little-endian ELF"));
+    }
+    if elf.len() > MAX_READ_BYTES {
+        return Err(format!("artifact exceeds {} MiB Slot B limit", MAX_READ_BYTES >> 20));
+    }
+    let _ = fat32::write_file_safe(BIN_PATH, elf).map_err(String::from)?;
+    arm_slot_b(tries)
+}
+
 /// Validates `/esp/EFI/cranos/CRANOS_B.ELF` and arms one-shot trial boot (`tries`).
 pub fn arm_slot_b(tries: u32) -> Result<String, String> {
     let tries = tries.clamp(1, 3);

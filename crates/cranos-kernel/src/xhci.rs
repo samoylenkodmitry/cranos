@@ -227,6 +227,22 @@ enum ProbeOutcome {
     Empty,       // port disconnected
 }
 
+/// Descriptor summary captured for any USB device connected to an xHCI root port.
+#[derive(Clone, Debug)]
+pub struct UsbDeviceInfo {
+    pub controller_pci: (u8, u8, u8),
+    pub port: u8,
+    pub speed: u8,
+    pub vendor: u16,
+    pub product: u16,
+    pub bcd_usb: u16,
+    pub dev_class: u8,
+    pub dev_subclass: u8,
+    pub dev_proto: u8,
+    pub interfaces: Vec<(u8, u8, u8, u8)>,
+    pub endpoints: Vec<(u8, u8, u16, u8)>,
+}
+
 struct XhciController {
     pci_loc: (u8, u8, u8),
     cap_base: u64,
@@ -241,6 +257,7 @@ struct XhciController {
     evt_deq: usize,
     evt_cycle: bool,
     hid_devices: Vec<HidDevice>,
+    usb_devices: Vec<UsbDeviceInfo>,
     port_bound_slot: [u8; MAX_PORTS_TRACKED],
     port_probe_attempts: [u8; MAX_PORTS_TRACKED],
     port_next_retry_ns: [u64; MAX_PORTS_TRACKED],
@@ -421,6 +438,7 @@ impl XhciController {
         let idx = (port as usize).min(MAX_PORTS_TRACKED - 1);
         let prev_count = self.hid_devices.len();
         self.hid_devices.retain(|d| d.port != port);
+        self.usb_devices.retain(|d| d.port != port);
         let slot = self.port_bound_slot[idx];
         if slot != 0 {
             self.disable_slot(slot);
@@ -542,6 +560,37 @@ impl XhciController {
                 | ((w_len as u64) << 48)
         };
 
+        // Best-effort GET_DESCRIPTOR(Device=1, index=0), 18 bytes for generic bus inventory.
+        let mut usb_info = UsbDeviceInfo {
+            controller_pci: self.pci_loc,
+            port,
+            speed: speed as u8,
+            vendor: 0,
+            product: 0,
+            bcd_usb: 0,
+            dev_class: 0,
+            dev_subclass: 0,
+            dev_proto: 0,
+            interfaces: Vec::new(),
+            endpoints: Vec::new(),
+        };
+        if self.control_transfer(
+            slot_id,
+            &mut ep0_ring,
+            make_setup(0x80, 6, 0x0100, 0, 18),
+            Some((desc_buf, 18, true)),
+        ) {
+            let dd = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, 18) };
+            if dd[0] >= 14 && dd[1] == 1 {
+                usb_info.bcd_usb = u16::from_le_bytes([dd[2], dd[3]]);
+                usb_info.dev_class = dd[4];
+                usb_info.dev_subclass = dd[5];
+                usb_info.dev_proto = dd[6];
+                usb_info.vendor = u16::from_le_bytes([dd[8], dd[9]]);
+                usb_info.product = u16::from_le_bytes([dd[10], dd[11]]);
+            }
+        }
+
         // GET_DESCRIPTOR(Configuration=2, index=0), 9 bytes
         if !self.control_transfer(
             slot_id,
@@ -594,6 +643,9 @@ impl XhciController {
                 let cls = cfg[pos + 5];
                 let sub = cfg[pos + 6];
                 let proto = cfg[pos + 7];
+                if usb_info.interfaces.len() < 16 {
+                    usb_info.interfaces.push((iface_num, cls, sub, proto));
+                }
                 if cls == 9 {
                     is_hub = true;
                     cur_hid = None;
@@ -606,6 +658,13 @@ impl XhciController {
                 }
             } else if dtype == 5 && len >= 7 {
                 // Endpoint Descriptor
+                let ep_addr_raw = cfg[pos + 2];
+                let attrs_raw = cfg[pos + 3];
+                let mps_raw = u16::from_le_bytes([cfg[pos + 4], cfg[pos + 5]]) & 0x7FF;
+                let interval_raw = cfg[pos + 6];
+                if usb_info.endpoints.len() < 24 {
+                    usb_info.endpoints.push((ep_addr_raw, attrs_raw, mps_raw, interval_raw));
+                }
                 if let Some((kind, iface_num, boot_proto)) = cur_hid {
                     let ep_addr = cfg[pos + 2];
                     let attrs = cfg[pos + 3];
@@ -633,6 +692,11 @@ impl XhciController {
                 }
             }
             pos += len;
+        }
+
+        self.usb_devices.retain(|d| d.port != port);
+        if usb_info.vendor != 0 || !usb_info.interfaces.is_empty() {
+            self.usb_devices.push(usb_info);
         }
 
         if found.is_empty() {
@@ -1120,6 +1184,7 @@ fn init_one(pci: PciXhci, pml4_phys: u64) -> Option<XhciController> {
         evt_deq: 0,
         evt_cycle: true,
         hid_devices: Vec::new(),
+        usb_devices: Vec::new(),
         port_bound_slot: [0; MAX_PORTS_TRACKED],
         port_probe_attempts: [0; MAX_PORTS_TRACKED],
         port_next_retry_ns: [0; MAX_PORTS_TRACKED],
@@ -1329,4 +1394,15 @@ pub fn hid_device_count() -> usize {
             .map(|c| c.hid_devices.len())
             .sum()
     }
+}
+
+/// Returns descriptor summaries for all USB devices enumerated across active xHCI root ports.
+pub fn list_devices() -> Vec<UsbDeviceInfo> {
+    let mut out = Vec::new();
+    unsafe {
+        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+            out.extend(ctrl.usb_devices.iter().cloned());
+        }
+    }
+    out
 }

@@ -7,9 +7,11 @@
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::acpi;
@@ -29,8 +31,8 @@ use crate::xhci;
 // In-RAM Virtual Filesystem (`/ram/...`) & Self-Registered Dynamic Tools
 // ============================================================================
 
-const MAX_RAM_FILES: usize = 64;
-const MAX_RAM_FILE_BYTES: usize = 64 * 1024;
+const MAX_RAM_FILES: usize = 128;
+const MAX_RAM_FILE_BYTES: usize = 256 * 1024;
 const MAX_CUSTOM_TOOLS: usize = 16;
 
 #[derive(Clone, Debug)]
@@ -61,7 +63,7 @@ pub fn ram_write(path: &str, content: &str) -> Result<usize, &'static str> {
         return Err("filename cannot be empty");
     }
     if content.len() > MAX_RAM_FILE_BYTES {
-        return Err("file exceeds 64 KiB /ram limit");
+        return Err("file exceeds 256 KiB /ram limit");
     }
     unsafe {
         let files = &mut *(&raw mut RAM_FILES);
@@ -71,7 +73,7 @@ pub fn ram_write(path: &str, content: &str) -> Result<usize, &'static str> {
             return Ok(body.len());
         }
         if files.len() >= MAX_RAM_FILES {
-            return Err("/ram directory full (max 64 files)");
+            return Err("/ram directory full (max 128 files)");
         }
         files.push((norm, String::from(content)));
     }
@@ -92,6 +94,20 @@ pub fn ram_list() -> Vec<(String, usize)> {
         let files = &*(&raw const RAM_FILES);
         files.iter().map(|(p, c)| (p.clone(), c.len())).collect()
     }
+}
+
+pub fn ram_remove(path: &str) -> bool {
+    let norm = norm_ram_path(path);
+    unsafe {
+        let files = &mut *(&raw mut RAM_FILES);
+        let before = files.len();
+        files.retain(|(p, _)| p != &norm);
+        if files.len() != before {
+            RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+    }
+    false
 }
 
 /// Lists all `.cs` CranScript programs created by the LLM in `/ram` during this session.
@@ -251,6 +267,7 @@ enum Tok {
     RBracket,
     Comma,
     Semi,
+    Dot,
     DotDot,
     Plus,
     Minus,
@@ -403,6 +420,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         let next = b.get(i + 1).copied();
         let (tok, adv) = match (c, next) {
             (b'.', Some(b'.')) => (Tok::DotDot, 2),
+            (b'.', _) => (Tok::Dot, 1),
             (b'=', Some(b'=')) => (Tok::EqEq, 2),
             (b'!', Some(b'=')) => (Tok::BangEq, 2),
             (b'<', Some(b'=')) => (Tok::Le, 2),
@@ -485,6 +503,21 @@ enum Expr {
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
+    MethodCall(Box<Expr>, String, Vec<Expr>),
+    Field(Box<Expr>, String),
+    Closure(Vec<String>, Rc<Vec<Stmt>>),
+    If(Box<Expr>, Vec<Stmt>, Vec<Stmt>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ScriptProgram {
+    stmts: Vec<Stmt>,
+}
+
+impl ScriptProgram {
+    pub(crate) fn stmt_count(&self) -> usize {
+        self.stmts.len()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -841,12 +874,40 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_primary()?;
-        while self.eat(&Tok::LBracket) {
-            let idx = self.parse_expr()?;
-            self.expect(&Tok::RBracket)?;
-            expr = Expr::Index(Box::new(expr), Box::new(idx));
+        loop {
+            if self.eat(&Tok::LBracket) {
+                let idx = self.parse_expr()?;
+                self.expect(&Tok::RBracket)?;
+                expr = Expr::Index(Box::new(expr), Box::new(idx));
+            } else if self.eat(&Tok::Dot) {
+                let member = self.expect_ident()?;
+                if self.eat(&Tok::LParen) {
+                    let mut args = Vec::new();
+                    while *self.peek() != Tok::RParen && *self.peek() != Tok::Eof {
+                        args.push(self.parse_expr()?);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::RParen)?;
+                    expr = Expr::MethodCall(Box::new(expr), member, args);
+                } else {
+                    expr = Expr::Field(Box::new(expr), member);
+                }
+            } else {
+                break;
+            }
         }
         Ok(expr)
+    }
+
+    fn parse_closure_body(&mut self) -> Result<Rc<Vec<Stmt>>, String> {
+        let body = if *self.peek() == Tok::LBrace {
+            self.parse_block()?
+        } else {
+            vec![Stmt::Expr(self.parse_expr()?)]
+        };
+        Ok(Rc::new(body))
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
@@ -873,6 +934,32 @@ impl Parser {
                 self.expect(&Tok::RBracket)?;
                 Ok(Expr::List(items))
             }
+            Tok::OrOr => Ok(Expr::Closure(Vec::new(), self.parse_closure_body()?)),
+            Tok::Pipe => {
+                let mut params = Vec::new();
+                while *self.peek() != Tok::Pipe && *self.peek() != Tok::Eof {
+                    params.push(self.expect_ident()?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Tok::Pipe)?;
+                Ok(Expr::Closure(params, self.parse_closure_body()?))
+            }
+            Tok::KwIf => {
+                let cond = self.parse_expr()?;
+                let then_b = self.parse_block()?;
+                let else_b = if self.eat(&Tok::KwElse) {
+                    if *self.peek() == Tok::KwIf {
+                        vec![Stmt::Expr(self.parse_primary()?)]
+                    } else {
+                        self.parse_block()?
+                    }
+                } else {
+                    Vec::new()
+                };
+                Ok(Expr::If(Box::new(cond), then_b, else_b))
+            }
             Tok::Ident(name) => {
                 if self.eat(&Tok::LParen) {
                     let mut args = Vec::new();
@@ -898,17 +985,34 @@ impl Parser {
 // ============================================================================
 
 #[derive(Clone, Debug)]
-enum Val {
+pub(crate) struct ScriptClosure {
+    params: Vec<String>,
+    body: Rc<Vec<Stmt>>,
+    captured: Vec<(String, Val)>,
+    funcs: Rc<Vec<(String, Vec<String>, Vec<Stmt>)>>,
+}
+
+pub(crate) trait ScriptHost {
+    fn resolve_global(&mut self, name: &str) -> Option<Val>;
+    fn call(&mut self, name: &str, args: Vec<Val>) -> Option<Result<Val, String>>;
+    fn method(&mut self, recv: Val, name: &str, args: Vec<Val>) -> Result<Val, String>;
+    fn field(&mut self, recv: Val, name: &str) -> Result<Val, String>;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Val {
     Int(i64),
     Float(f64),
     Bool(bool),
     Str(String),
     List(Vec<Val>),
+    Opaque(u32),
+    Closure(ScriptClosure),
     Null,
 }
 
 impl Val {
-    fn as_i64(&self) -> Result<i64, String> {
+    pub(crate) fn as_i64(&self) -> Result<i64, String> {
         match self {
             Val::Int(v) => Ok(*v),
             Val::Float(v) => Ok(*v as i64),
@@ -917,7 +1021,7 @@ impl Val {
         }
     }
 
-    fn as_f64(&self) -> Result<f64, String> {
+    pub(crate) fn as_f64(&self) -> Result<f64, String> {
         match self {
             Val::Float(v) => Ok(*v),
             Val::Int(v) => Ok(*v as f64),
@@ -925,18 +1029,37 @@ impl Val {
         }
     }
 
-    fn is_truthy(&self) -> bool {
+    pub(crate) fn as_f32(&self) -> Result<f32, String> {
+        self.as_f64().map(|v| v as f32)
+    }
+
+    pub(crate) fn as_opaque(&self) -> Option<u32> {
+        match self {
+            Val::Opaque(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_closure(&self) -> Option<ScriptClosure> {
+        match self {
+            Val::Closure(c) => Some(c.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_truthy(&self) -> bool {
         match self {
             Val::Bool(b) => *b,
             Val::Int(v) => *v != 0,
             Val::Float(v) => *v != 0.0,
             Val::Str(s) => !s.is_empty(),
             Val::List(v) => !v.is_empty(),
+            Val::Opaque(_) | Val::Closure(_) => true,
             Val::Null => false,
         }
     }
 
-    fn to_display(&self) -> String {
+    pub(crate) fn to_display(&self) -> String {
         match self {
             Val::Int(v) => format!("{}", v),
             Val::Float(v) => format!("{:.6}", v)
@@ -949,6 +1072,8 @@ impl Val {
                 let parts: Vec<String> = items.iter().map(Val::to_display).collect();
                 format!("[{}]", parts.join(", "))
             }
+            Val::Opaque(id) => format!("<handle:{id}>"),
+            Val::Closure(_) => String::from("<closure>"),
             Val::Null => String::from("null"),
         }
     }
@@ -966,7 +1091,9 @@ struct Vm {
     funcs: Vec<(String, Vec<String>, Vec<Stmt>)>,
     output: String,
     steps: usize,
+    shared_steps: Option<Rc<Cell<usize>>>,
     max_steps: usize,
+    pump_live: bool,
     depth: usize,
     rng_state: u64,
     interactive_frames: u64,
@@ -980,11 +1107,37 @@ impl Vm {
             funcs: Vec::new(),
             output: String::new(),
             steps: 0,
+            shared_steps: None,
             max_steps,
+            pump_live: true,
             depth: 0,
             rng_state: if seed == 0 { 0xCAFE_BABE } else { seed },
             interactive_frames: 0,
         }
+    }
+
+    fn new_hosted(max_steps: usize, shared_steps: Rc<Cell<usize>>) -> Self {
+        let mut vm = Self::new(max_steps);
+        vm.shared_steps = Some(shared_steps);
+        vm.pump_live = false;
+        vm.set_local(String::from("PI"), Val::Float(core::f64::consts::PI));
+        vm.set_local(String::from("pi"), Val::Float(core::f64::consts::PI));
+        vm.set_local(String::from("TAU"), Val::Float(core::f64::consts::TAU));
+        vm
+    }
+
+    fn capture_env(&self) -> Vec<(String, Val)> {
+        let mut flat: Vec<(String, Val)> = Vec::new();
+        for scope in &self.scopes {
+            for (k, v) in scope {
+                if let Some((_, slot)) = flat.iter_mut().find(|(n, _)| n == k) {
+                    *slot = v.clone();
+                } else {
+                    flat.push((k.clone(), v.clone()));
+                }
+            }
+        }
+        flat
     }
 
     fn next_rand(&mut self) -> u64 {
@@ -997,11 +1150,18 @@ impl Vm {
     }
 
     fn tick(&mut self) -> Result<(), String> {
-        self.steps += 1;
-        if (self.steps & 0x1FFF) == 0 {
+        let cur = if let Some(ref shared) = self.shared_steps {
+            let next = shared.get().saturating_add(1);
+            shared.set(next);
+            next
+        } else {
+            self.steps += 1;
+            self.steps
+        };
+        if self.pump_live && (cur & 0x1FFF) == 0 {
             fb::pump_live_mid_inference();
         }
-        if self.steps > self.max_steps {
+        if cur > self.max_steps {
             return Err(format!("step limit exceeded ({} steps)", self.max_steps));
         }
         Ok(())
@@ -1036,13 +1196,18 @@ impl Vm {
         Err(format!("undefined variable '{}'", name))
     }
 
-    fn exec_block(&mut self, stmts: &[Stmt], new_scope: bool) -> Result<Flow, String> {
+    fn exec_block<'h>(
+        &mut self,
+        stmts: &[Stmt],
+        new_scope: bool,
+        mut host: Option<&mut (dyn ScriptHost + 'h)>,
+    ) -> Result<Flow, String> {
         if new_scope {
             self.scopes.push(Vec::new());
         }
         let mut last = Val::Null;
         for st in stmts {
-            match self.exec_stmt(st)? {
+            match self.exec_stmt(st, host.as_deref_mut())? {
                 Flow::Normal(v) => last = v,
                 other => {
                     if new_scope {
@@ -1058,22 +1223,22 @@ impl Vm {
         Ok(Flow::Normal(last))
     }
 
-    fn exec_stmt(&mut self, st: &Stmt) -> Result<Flow, String> {
+    fn exec_stmt<'h>(&mut self, st: &Stmt, mut host: Option<&mut (dyn ScriptHost + 'h)>) -> Result<Flow, String> {
         self.tick()?;
         match st {
             Stmt::Let(name, expr) => {
-                let v = self.eval(expr)?;
+                let v = self.eval(expr, host)?;
                 self.set_local(name.clone(), v);
                 Ok(Flow::Normal(Val::Null))
             }
             Stmt::Assign(name, expr) => {
-                let v = self.eval(expr)?;
+                let v = self.eval(expr, host)?;
                 self.assign_var(name, v);
                 Ok(Flow::Normal(Val::Null))
             }
             Stmt::IndexAssign(name, idx_e, val_e) => {
-                let idx = self.eval(idx_e)?.as_i64()?;
-                let val = self.eval(val_e)?;
+                let idx = self.eval(idx_e, host.as_deref_mut())?.as_i64()?;
+                let val = self.eval(val_e, host)?;
                 for scope in self.scopes.iter_mut().rev() {
                     if let Some((_, Val::List(items))) = scope.iter_mut().find(|(n, _)| n == name) {
                         if idx < 0 || (idx as usize) >= items.len() {
@@ -1085,20 +1250,20 @@ impl Vm {
                 }
                 Err(format!("'{}' is not a list", name))
             }
-            Stmt::Expr(expr) => Ok(Flow::Normal(self.eval(expr)?)),
+            Stmt::Expr(expr) => Ok(Flow::Normal(self.eval(expr, host)?)),
             Stmt::If(cond, then_b, else_b) => {
-                if self.eval(cond)?.is_truthy() {
-                    self.exec_block(then_b, true)
+                if self.eval(cond, host.as_deref_mut())?.is_truthy() {
+                    self.exec_block(then_b, true, host)
                 } else if !else_b.is_empty() {
-                    self.exec_block(else_b, true)
+                    self.exec_block(else_b, true, host)
                 } else {
                     Ok(Flow::Normal(Val::Null))
                 }
             }
             Stmt::While(cond, body) => {
-                while self.eval(cond)?.is_truthy() {
+                while self.eval(cond, host.as_deref_mut())?.is_truthy() {
                     self.tick()?;
-                    match self.exec_block(body, true)? {
+                    match self.exec_block(body, true, host.as_deref_mut())? {
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
                         Flow::Continue | Flow::Normal(_) => {}
@@ -1107,13 +1272,13 @@ impl Vm {
                 Ok(Flow::Normal(Val::Null))
             }
             Stmt::ForRange(var, start_e, end_e, body) => {
-                let start = self.eval(start_e)?.as_i64()?;
-                let end = self.eval(end_e)?.as_i64()?;
+                let start = self.eval(start_e, host.as_deref_mut())?.as_i64()?;
+                let end = self.eval(end_e, host.as_deref_mut())?.as_i64()?;
                 let mut cur = start;
                 while cur < end {
                     self.tick()?;
                     self.scopes.push(vec![(var.clone(), Val::Int(cur))]);
-                    let res = self.exec_block(body, false);
+                    let res = self.exec_block(body, false, host.as_deref_mut());
                     self.scopes.pop();
                     match res? {
                         Flow::Break => break,
@@ -1135,7 +1300,7 @@ impl Vm {
             }
             Stmt::Return(opt) => {
                 let v = match opt {
-                    Some(e) => self.eval(e)?,
+                    Some(e) => self.eval(e, host)?,
                     None => Val::Null,
                 };
                 Ok(Flow::Return(v))
@@ -1145,7 +1310,7 @@ impl Vm {
         }
     }
 
-    fn eval(&mut self, expr: &Expr) -> Result<Val, String> {
+    fn eval<'h>(&mut self, expr: &Expr, mut host: Option<&mut (dyn ScriptHost + 'h)>) -> Result<Val, String> {
         self.tick()?;
         match expr {
             Expr::Int(v) => Ok(Val::Int(*v)),
@@ -1153,17 +1318,21 @@ impl Vm {
             Expr::Str(s) => Ok(Val::Str(s.clone())),
             Expr::Bool(b) => Ok(Val::Bool(*b)),
             Expr::Null => Ok(Val::Null),
-            Expr::Var(n) => self.get_var(n),
+            Expr::Var(n) => self.get_var(n).or_else(|err| {
+                host.as_deref_mut()
+                    .and_then(|h| h.resolve_global(n))
+                    .ok_or(err)
+            }),
             Expr::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
-                    out.push(self.eval(it)?);
+                    out.push(self.eval(it, host.as_deref_mut())?);
                 }
                 Ok(Val::List(out))
             }
             Expr::Index(base_e, idx_e) => {
-                let base = self.eval(base_e)?;
-                let idx = self.eval(idx_e)?.as_i64()?;
+                let base = self.eval(base_e, host.as_deref_mut())?;
+                let idx = self.eval(idx_e, host)?.as_i64()?;
                 match base {
                     Val::List(v) => {
                         if idx < 0 || (idx as usize) >= v.len() {
@@ -1181,7 +1350,7 @@ impl Vm {
                 }
             }
             Expr::Unary(op, inner) => {
-                let v = self.eval(inner)?;
+                let v = self.eval(inner, host)?;
                 match op {
                     UnOp::Neg => match v {
                         Val::Int(x) => Ok(Val::Int(x.wrapping_neg())),
@@ -1193,23 +1362,64 @@ impl Vm {
             }
             Expr::Binary(op, l_e, r_e) => {
                 if matches!(op, BinOp::And) {
-                    let l = self.eval(l_e)?;
-                    return Ok(Val::Bool(l.is_truthy() && self.eval(r_e)?.is_truthy()));
+                    let l = self.eval(l_e, host.as_deref_mut())?;
+                    return Ok(Val::Bool(l.is_truthy() && self.eval(r_e, host)?.is_truthy()));
                 }
                 if matches!(op, BinOp::Or) {
-                    let l = self.eval(l_e)?;
-                    return Ok(Val::Bool(l.is_truthy() || self.eval(r_e)?.is_truthy()));
+                    let l = self.eval(l_e, host.as_deref_mut())?;
+                    return Ok(Val::Bool(l.is_truthy() || self.eval(r_e, host)?.is_truthy()));
                 }
-                let l = self.eval(l_e)?;
-                let r = self.eval(r_e)?;
+                let l = self.eval(l_e, host.as_deref_mut())?;
+                let r = self.eval(r_e, host)?;
                 self.eval_binary(*op, l, r)
             }
             Expr::Call(name, arg_exprs) => {
                 let mut args = Vec::with_capacity(arg_exprs.len());
                 for a in arg_exprs {
-                    args.push(self.eval(a)?);
+                    args.push(self.eval(a, host.as_deref_mut())?);
                 }
-                self.eval_call(name, args)
+                self.eval_call(name, args, host)
+            }
+            Expr::MethodCall(recv_e, name, arg_exprs) => {
+                let recv = self.eval(recv_e, host.as_deref_mut())?;
+                let mut args = Vec::with_capacity(arg_exprs.len());
+                for a in arg_exprs {
+                    args.push(self.eval(a, host.as_deref_mut())?);
+                }
+                match recv {
+                    Val::List(ref items) if name == "len" => Ok(Val::Int(items.len() as i64)),
+                    Val::Str(ref s) if name == "len" => Ok(Val::Int(s.len() as i64)),
+                    other => match host {
+                        Some(h) => h.method(other, name, args),
+                        None => Err(format!("method '.{name}()' requires host object support")),
+                    },
+                }
+            }
+            Expr::Field(recv_e, name) => {
+                let recv = self.eval(recv_e, host.as_deref_mut())?;
+                match host {
+                    Some(h) => h.field(recv, name),
+                    None => Err(format!("field '.{name}' requires host object support")),
+                }
+            }
+            Expr::Closure(params, body) => Ok(Val::Closure(ScriptClosure {
+                params: params.clone(),
+                body: Rc::clone(body),
+                captured: self.capture_env(),
+                funcs: Rc::new(self.funcs.clone()),
+            })),
+            Expr::If(cond, then_b, else_b) => {
+                let flow = if self.eval(cond, host.as_deref_mut())?.is_truthy() {
+                    self.exec_block(then_b, true, host)?
+                } else if !else_b.is_empty() {
+                    self.exec_block(else_b, true, host)?
+                } else {
+                    Flow::Normal(Val::Null)
+                };
+                match flow {
+                    Flow::Normal(v) | Flow::Return(v) => Ok(v),
+                    Flow::Break | Flow::Continue => Ok(Val::Null),
+                }
             }
         }
     }
@@ -1305,8 +1515,19 @@ impl Vm {
         String::new()
     }
 
-    fn eval_call(&mut self, name: &str, args: Vec<Val>) -> Result<Val, String> {
-        // 1. User-defined functions
+    fn eval_call<'h>(
+        &mut self,
+        name: &str,
+        args: Vec<Val>,
+        mut host: Option<&mut (dyn ScriptHost + 'h)>,
+    ) -> Result<Val, String> {
+        // 0. Host dispatch override (e.g. Jetpack Compose live runtime)
+        if let Some(h) = host.as_deref_mut()
+            && let Some(res) = h.call(name, args.clone())
+        {
+            return res;
+        }
+        // 1. User-defined functions or local closures
         if let Some((_, params, body)) = self.funcs.iter().find(|(n, _, _)| n == name).cloned() {
             if self.depth >= 32 {
                 return Err(String::from("recursion depth exceeded"));
@@ -1317,9 +1538,28 @@ impl Vm {
                 frame.push((p.clone(), args.get(i).cloned().unwrap_or(Val::Null)));
             }
             self.scopes.push(frame);
-            let res = self.exec_block(&body, false);
+            let res = self.exec_block(&body, false, host);
             self.scopes.pop();
             self.depth -= 1;
+            return match res? {
+                Flow::Return(v) | Flow::Normal(v) => Ok(v),
+                Flow::Break | Flow::Continue => Ok(Val::Null),
+            };
+        }
+        if let Ok(Val::Closure(cl)) = self.get_var(name) {
+            if self.depth >= 32 {
+                return Err(String::from("recursion depth exceeded"));
+            }
+            let saved_scopes = core::mem::replace(&mut self.scopes, vec![cl.captured]);
+            let mut frame = Vec::new();
+            for (i, p) in cl.params.iter().enumerate() {
+                frame.push((p.clone(), args.get(i).cloned().unwrap_or(Val::Null)));
+            }
+            self.scopes.push(frame);
+            self.depth += 1;
+            let res = self.exec_block(&cl.body, false, host);
+            self.depth -= 1;
+            self.scopes = saved_scopes;
             return match res? {
                 Flow::Return(v) | Flow::Normal(v) => Ok(v),
                 Flow::Break | Flow::Continue => Ok(Val::Null),
@@ -1792,12 +2032,58 @@ pub struct ScriptRunError {
     pub interactive_canvas: bool,
 }
 
-/// Lexes and parses a CranScript program with zero side effects, returning statement count.
-pub fn check_script(code: &str) -> Result<usize, String> {
+/// Lexes and parses a CranScript program into a reusable AST.
+pub(crate) fn parse_program(code: &str) -> Result<Rc<ScriptProgram>, String> {
     let toks = lex(code)?;
     let mut parser = Parser { toks, pos: 0 };
     let stmts = parser.parse_program()?;
-    Ok(stmts.len())
+    Ok(Rc::new(ScriptProgram { stmts }))
+}
+
+/// Evaluates a parsed CranScript program against a custom host runtime, invoking `App()` if defined.
+pub(crate) fn exec_program_hosted(
+    program: &ScriptProgram,
+    max_steps: usize,
+    shared_steps: Rc<Cell<usize>>,
+    host: &mut dyn ScriptHost,
+) -> Result<Val, String> {
+    let mut vm = Vm::new_hosted(max_steps, shared_steps);
+    let flow = vm.exec_block(&program.stmts, false, Some(host))?;
+    if vm.funcs.iter().any(|(n, _, _)| n == "App") {
+        return vm.eval_call("App", Vec::new(), Some(host));
+    }
+    Ok(match flow {
+        Flow::Normal(v) | Flow::Return(v) => v,
+        Flow::Break | Flow::Continue => Val::Null,
+    })
+}
+
+/// Invokes a captured `ScriptClosure` against a custom host runtime with a shared step budget.
+pub(crate) fn invoke_closure_hosted(
+    closure: &ScriptClosure,
+    args: Vec<Val>,
+    max_steps: usize,
+    shared_steps: Rc<Cell<usize>>,
+    host: &mut dyn ScriptHost,
+) -> Result<Val, String> {
+    let mut vm = Vm::new_hosted(max_steps, shared_steps);
+    vm.funcs = (*closure.funcs).clone();
+    vm.scopes = vec![closure.captured.clone()];
+    let mut frame = Vec::with_capacity(closure.params.len());
+    for (i, p) in closure.params.iter().enumerate() {
+        frame.push((p.clone(), args.get(i).cloned().unwrap_or(Val::Null)));
+    }
+    vm.scopes.push(frame);
+    let flow = vm.exec_block(&closure.body, false, Some(host))?;
+    Ok(match flow {
+        Flow::Normal(v) | Flow::Return(v) => v,
+        Flow::Break | Flow::Continue => Val::Null,
+    })
+}
+
+/// Lexes and parses a CranScript program with zero side effects, returning statement count.
+pub fn check_script(code: &str) -> Result<usize, String> {
+    parse_program(code).map(|p| p.stmt_count())
 }
 
 /// Runs a CranScript program with `arg`, `PI`, and `TAU` pre-bound in global scope.
@@ -1824,7 +2110,7 @@ pub fn run_script(code: &str, arg_str: Option<&str>) -> Result<ScriptRunResult, 
     vm.set_local(String::from("TAU"), Val::Float(core::f64::consts::TAU));
     fb::canvas_begin_script();
     let t0 = cpu::now_nanos();
-    let flow_res = vm.exec_block(&stmts, false);
+    let flow_res = vm.exec_block(&stmts, false, None);
     hda::stop();
     let elapsed_us = cpu::now_nanos().saturating_sub(t0) / 1_000;
     let (drew_canvas, interactive_canvas) = fb::canvas_end_script();

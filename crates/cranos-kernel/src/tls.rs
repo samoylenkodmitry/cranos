@@ -519,8 +519,8 @@ fn exchange_with_suite<CS: TlsCipherSuite + 'static>(
         inner: tcp,
         timeout_ms,
     };
-    let mut rx_rec = vec![0u8; 24_576];
-    let mut tx_rec = vec![0u8; 4_096];
+    let mut rx_rec = vec![0u8; 32_768];
+    let mut tx_rec = vec![0u8; 8_192];
     let config = TlsConfig::new()
         .with_server_name(host)
         .enable_rsa_signatures();
@@ -580,10 +580,9 @@ pub fn https_exchange(
 ) -> Result<Vec<u8>, String> {
     match exchange_with_suite::<Aes128GcmSha256>(ip, host, port, request, max_bytes, timeout_ms) {
         Ok(data) => Ok(data),
-        Err(TlsError::InvalidCipherSuite | TlsError::HandshakeAborted(_, _)) => {
+        Err(first_err) => {
             exchange_with_suite::<Aes256GcmSha384>(ip, host, port, request, max_bytes, timeout_ms)
-                .map_err(|e| format!("TLS 1.3 (AES-256) failed for {}: {:?}", host, e))
+                .map_err(|e| format!("TLS 1.3 failed for {} (aes128={:?}, aes256={:?})", host, first_err, e))
         }
-        Err(e) => Err(format!("TLS 1.3 failed for {}: {:?}", host, e)),
     }
 }

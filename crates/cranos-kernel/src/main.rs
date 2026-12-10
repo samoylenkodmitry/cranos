@@ -6,8 +6,10 @@ mod acpi;
 mod ahci;
 mod block;
 mod boot_slots;
+mod compose_rt;
 mod cpu;
 mod cranscript;
+mod crash_log;
 #[cfg(feature = "desktop-demo")]
 mod demo_host;
 mod desktop;
@@ -22,6 +24,7 @@ mod forensics;
 mod gdt;
 mod gpu_hal;
 mod hda;
+mod hwids;
 mod idt;
 mod input;
 mod iommu;
@@ -608,6 +611,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         power::restore_auto_fans();
         let msg = format!("CRANOS RUST PANIC\n{}", info);
         kprintln!("\n=== {} ===", msg);
+        crash_log::record(&msg);
         fb::diag_panic_banner(&msg);
         cpu::busy_wait_us(12_000_000);
         cpu::reboot();
@@ -1040,6 +1044,10 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         }
                         #[cfg(not(feature = "desktop-demo"))]
                         let _ = outcome.open_demo;
+                        if outcome.open_compose_app {
+                            s.actions.push(UiAction::WinOpen(desktop::AppId::ComposeApp));
+                            s.notify();
+                        }
                     }
                     let body = format!(
                         "{{\"ok\":true,\"tool\":\"{}\",\"display\":\"{}\",\"result\":\"{}\"}}\n",
@@ -3160,6 +3168,11 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             }
             #[cfg(not(feature = "desktop-demo"))]
             let _ = step.open_demo;
+            if step.open_compose_app {
+                s.actions.push(UiAction::WinOpen(desktop::AppId::ComposeApp));
+                s.notify();
+                force_render = true;
+            }
             if step.canvas_dirty {
                 need_full_repaint = true;
                 hold_static_canvas = !step.interactive_canvas;
@@ -3365,6 +3378,28 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 s.thermal_pill = pill;
                 if !busy_streaming {
                     s.notify();
+                }
+            }
+        }
+
+        if compose_rt::take_needs_recompose() {
+            shared.borrow_mut().notify();
+            force_render = true;
+        } else if compose_rt::has_active_animations() {
+            static LAST_COMPOSE_ANIM_NS: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            let now_anim = cpu::now_nanos();
+            let prev = LAST_COMPOSE_ANIM_NS.load(core::sync::atomic::Ordering::Relaxed);
+            if now_anim.saturating_sub(prev) >= 16_000_000 {
+                LAST_COMPOSE_ANIM_NS.store(now_anim, core::sync::atomic::Ordering::Relaxed);
+                let visible = {
+                    let s = shared.borrow();
+                    let w = &s.desktop.windows[desktop::AppId::ComposeApp.index()];
+                    w.open && !w.minimized && w.workspace == s.desktop.active_ws
+                };
+                if visible {
+                    shared.borrow_mut().notify();
+                    force_render = true;
                 }
             }
         }

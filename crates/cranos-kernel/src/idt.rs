@@ -535,6 +535,7 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame) -> u64 {
         frame.rdx
     );
     crate::fb::diag_panic_banner(&msg);
+    crate::crash_log::record(&msg);
     kprintln!("Auto-rebooting in 12s...");
     crate::cpu::busy_wait_us(12_000_000);
     crate::cpu::reboot();

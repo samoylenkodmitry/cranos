@@ -29,8 +29,11 @@ use crate::xhci;
 
 /// Compact canonical JSON entries for built-in bare-metal specialist tools (`sort_keys=true`).
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
+    r#"{"description":"List firmware ACPI tables with checksum audit, or hex-dump up to 2 KiB of a named 4-character table (sig, e.g. MCFG, FACP, APIC, IVRS, DMAR, HPET).","name":"acpi_tables","parameters":{"properties":{"sig":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Play polyphonic chords, drums (K/S/H/P/T), and melodies on Intel HDA speakers or freq+ms+wave.","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Manage A/B UEFI kernel boot slots with watchdog rollback and inspect persistent crash logs. action: status, arm_last (stage last vm_exec 64-bit ELF to Slot B; optional tries=1..3), promote, clear, last_crash.","name":"boot_slots","parameters":{"properties":{"action":{"type":"string"},"tries":{"type":"integer"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Evaluate math (+,-,*,/,%,^,**,sqrt,abs,sin,cos,tan,ln,log10,exp,floor,ceil,pi,e,0x,0b).","name":"calc","parameters":{"properties":{"expr":{"type":"string"}},"required":["expr"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Build and run live Jetpack-Compose-style Cranpose GUI apps (Modifier chains, remember, mutable_state, animatable, spring, tween, animate_float, animate_color, launched_effect, Brush gradients, graphics_layer, Canvas, Slider, Switch, Checkbox, TextField, LazyColumn). action: docs, run(name,code), check(code), list, open(name), remove(name).","name":"compose_app","parameters":{"properties":{"action":{"type":"string"},"code":{"type":"string"},"name":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect or safely repair files on the FAT32 EFI System Partition (auto .BAK backup on write; writes need F8 unlock) and list UEFI boot entries. action: list(path), read(path), write(path,content), boot_entries.","name":"esp_rescue","parameters":{"properties":{"action":{"type":"string"},"content":{"type":"string"},"path":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Assemble and run x86_64 asm or hex in hardware Ring-3 W^X+NX sandbox (r8=64KiB scratch, r9=65536, 4 guard pages, preemptive timeout; always usable without F8 unlock).","name":"exec_sandbox","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["code"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Assemble and run Ring-0 x86_64 asm or hex/byte list in JIT_CODE_ARENA with fault trapping (needs F8 unlock).","name":"exec_x86","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}"#,
@@ -38,20 +41,24 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Inspect PCIe GPUs (BAR0/1/3, live NVIDIA PMC/THERM/VRAM/Falcon status, and SSD firmware blobs).","name":"gpu_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Search filenames or full-text grep UTF-8 configs/logs under an ext4 directory (e.g. /etc, /var/log, /boot).","name":"grep_files","parameters":{"properties":{"mode":{"type":"string"},"path":{"type":"string"},"pattern":{"type":"string"}},"required":["path","pattern"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Audit CPU MCA crash banks, PCIe link/AER health, SMBIOS DIMM inventory, ACPI checksums, and optional multi-core DDR torture (memtest_mb=8..4096).","name":"hw_diag","parameters":{"properties":{"memtest_mb":{"type":"integer"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Query standard pci.ids or usb.ids databases from mounted storage by hex vendor/device/subsys or substring query (bus: pci or usb; optional vendor, device, subsys 'vvvv:dddd', query, limit).","name":"hw_lookup","parameters":{"properties":{"bus":{"type":"string"},"device":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"},"subsys":{"type":"string"},"vendor":{"type":"string"}},"required":["bus"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Build or refresh the RAM-resident trigram and Okapi BM25 search index over an ext4 or Windows NTFS directory (e.g. /home, /etc, /ntfs0/Users).","name":"index_files","parameters":{"properties":{"max_files":{"type":"integer"},"max_mb":{"type":"integer"},"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"List directory entries on mounted ext4 SSDs, Windows NTFS partitions (/ntfs, /ntfs0/...), or /ram workspace.","name":"list_files","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Raw bare-metal Ethernet tool (RTL8168/e1000). action: info, dhcp, dhcp_audit, ping(target), arp_scan, port_scan(target,ports), sniff(ms), pcap(ms), wol(target), http_get(target).","name":"net_diag","parameters":{"properties":{"action":{"type":"string"},"ms":{"type":"integer"},"ports":{"type":"string"},"target":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"NVMe forensics across all SSDs. action: smart (default), error_log (Admin Page 0x01 failing LBAs), self_test_short, self_test_ext, self_test_log (Admin Page 0x06); optional ctrl index.","name":"nvme_smart","parameters":{"properties":{"action":{"type":"string"},"ctrl":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Open fullscreen Cranpose desktop-demo (tabs: counter, guide, controls-ui, shaders, shader-rect, liquid-ui, glass-tiles, glass-feed, music, room, xr, backrooms, explainer; Esc exits). Uses RTX 2070 GPU when no LLM fills VRAM.","name":"open_demo","parameters":{"properties":{"gpu":{"type":"boolean"},"tab":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Live-modify OS settings: power_mode, temp_target(80..96), fan_cpu/fan_gpu(0=auto,35..255), prefill_cores, decode_cores, loopcd, accent_color, max_tokens.","name":"os_tune","parameters":{"properties":{"accent_color":{"type":"string"},"decode_cores":{"type":"integer"},"fan_cpu":{"type":"integer"},"fan_gpu":{"type":"integer"},"loopcd":{"type":"string"},"max_tokens":{"type":"integer"},"power_mode":{"type":"string"},"prefill_cores":{"type":"integer"},"temp_target":{"type":"integer"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"List PCIe hardware devices (compact by default; set all=true for bridges).","name":"pci_list","parameters":{"properties":{"all":{"type":"boolean"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"List PCI/PCIe devices with names resolved dynamically from installed pci.ids (all=true includes bridges), or inspect full BAR0..BAR5 and capability linked list for one device via bdf (e.g. '00:1f.0').","name":"pci_list","parameters":{"properties":{"all":{"type":"boolean"},"bdf":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Read UTF-8 text lines from ext4 SSD, Windows NTFS (/ntfs0/...), or /ram file.","name":"read_file","parameters":{"properties":{"max_lines":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Register a CranScript program as a new callable tool in this OS session.","name":"register_tool","parameters":{"properties":{"description":{"type":"string"},"name":{"type":"string"},"script":{"type":"string"}},"required":["name","script"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Boot an on-demand disposable bare-metal AMD SVM Linux micro-VM (zero Linux runs at rest; 100% guest RAM reclaimed on exit). preset: wayland (CRANOSWL.CPO bridge demo), builder (CRANOSBL.CPO + slotb_builder.img offline rustc/Slot-B staging), or custom (kernel, initrd, blk, cmdline, mem_mib, max_exits).","name":"run_linux_vm","parameters":{"properties":{"blk":{"type":"string"},"cmdline":{"type":"string"},"gpu_passthrough":{"type":"boolean"},"initrd":{"type":"string"},"kernel":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"},"preset":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run CranScript (let/fn/if/while/for/+=, PI, push/zeros). Canvas: fb_begin,fb_present,clear,rect,grad_v,line,circle,fill_circle,tri,fill_tri,raycast,text,rgb. Audio: audio_beep/sfx/chord/drum/play. Net/HW: net_ip,net_ping,net_arp_scan,net_sniff,net_http_get,nvme_smart,acpi_audit,temp_cpu/gpu,gpu_bar0,mmio_read32,pci_read32,rdmsr,exec_x86.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Test and persist Ring-3 W^X ELF64 binaries compiled by vm_exec. action: list, run_last(a0..a3), install_last(name,a0,a1,expect_rax), run(name,a0,a1), remove(name).","name":"sandbox_elf","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"action":{"type":"string"},"expect_rax":{"type":"integer"},"name":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Query the RAM-resident NVMe search index built by index_files. mode: bm25 (default ranked words) or substr (trigram exact substring).","name":"search_index","parameters":{"properties":{"limit":{"type":"integer"},"mode":{"type":"string"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, ESP, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run a full non-destructive bare-metal triage sweep (NVMe SMART + Error Logs, CPU MCA, PCIe links/AER, SMBIOS DIMMs, ACPI, GPU, Network, UEFI Boot Entries).","name":"triage","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"List all USB devices detected across active xHCI root ports with VID:PID, class/subclass/protocol, interface descriptors, and endpoints resolved dynamically from usb.ids.","name":"usb_list","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Run a shell command inside a disposable bare-metal AMD SVM Linux micro-VM with all /ram files unpacked into /work. Files written to /work/out return to /ram/out (text) and cache the produced binary for sandbox_elf or boot_slots; 100% of guest RAM is reclaimed on exit.","name":"vm_exec","parameters":{"properties":{"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"kernel":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"required":["cmd"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Fetch an http:// or https:// URL over bare-metal TLS 1.3 (Mozilla root CA verified) and extract clean Markdown text.","name":"web_fetch","parameters":{"properties":{"max_chars":{"type":"integer"},"url":{"type":"string"}},"required":["url"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Search the live web over bare-metal TLS 1.3. engine: auto (default), ddg, wikipedia, github, or searxng.","name":"web_search","parameters":{"properties":{"engine":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
@@ -129,6 +136,7 @@ pub struct ToolOutcome {
     pub canvas_dirty: bool,
     pub interactive_canvas: bool,
     pub open_demo: Option<(Option<String>, bool)>,
+    pub open_compose_app: bool,
 }
 
 impl ToolOutcome {
@@ -146,25 +154,51 @@ impl ToolOutcome {
             canvas_dirty: false,
             interactive_canvas: false,
             open_demo: None,
+            open_compose_app: false,
         }
     }
 }
 
-fn known_pci_name(vendor: u16, device: u16) -> &'static str {
-    match (vendor, device) {
-        (0x10DE, 0x1F14) => " (NVIDIA GeForce RTX 2070 Mobile Refresh TU106M)",
-        (0x10DE, 0x1F10) | (0x10DE, 0x1F11) | (0x10DE, 0x1F15) => " (NVIDIA GeForce RTX 2070 Mobile TU106M)",
-        (0x10DE, 0x10F9) => " (NVIDIA TU106 HD Audio)",
-        (0x10DE, 0x1ADA) => " (NVIDIA TU106 USB 3.1 Host)",
-        (0x10DE, 0x1ADB) => " (NVIDIA TU106 USB Type-C UCSI)",
-        (0x8086, 0x2723) => " (Intel Wi-Fi 6 AX200)",
-        (0x8086, 0x2725) => " (Intel Wi-Fi 6E AX210)",
-        (0x8086, 0x100E) | (0x8086, 0x100F) | (0x8086, 0x10D3) => " (Intel Gigabit Ethernet)",
-        (0x10EC, 0x8168) => " (Realtek RTL8168 Gigabit Ethernet)",
-        (0x10EC, 0x8125) => " (Realtek RTL8125 2.5GbE)",
-        (0x10EC, 0x5287) => " (Realtek RTL8411B Card Reader)",
-        (0x1AF4, 0x1050) => " (VirtIO GPU)",
-        _ => "",
+fn parse_opt_hex16(raw: Option<String>) -> Option<u16> {
+    let s = raw?;
+    let t = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
+    u16::from_str_radix(t, 16).ok()
+}
+
+fn parse_opt_subsys(raw: Option<String>) -> Option<(u16, u16)> {
+    let s = raw?;
+    let (v, d) = s.trim().split_once(':')?;
+    Some((parse_opt_hex16(Some(String::from(v)))?, parse_opt_hex16(Some(String::from(d)))?))
+}
+
+fn format_vm_serial(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let body = text.find("CRANOS_BUILDER_INIT").map_or(text.as_ref(), |i| &text[i..]);
+    let mut lines = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = if trimmed.starts_with('[')
+            && let Some(pos) = trimmed.find("] ")
+            && pos <= 15
+        {
+            &trimmed[pos + 2..]
+        } else {
+            trimmed
+        };
+        lines.push(cleaned);
+    }
+    let joined = lines.join("\n");
+    if joined.len() > 3200 {
+        let mut start = joined.len() - 3200;
+        while !joined.is_char_boundary(start) {
+            start += 1;
+        }
+        format!("...{}", &joined[start..])
+    } else {
+        joined
     }
 }
 
@@ -202,6 +236,17 @@ pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
                         b't' => out.push('\t'),
                         b'"' => out.push('"'),
                         b'\\' => out.push('\\'),
+                        b'u' if i + 5 <= bytes.len() => {
+                            if let Ok(hex_str) = core::str::from_utf8(&bytes[i + 1..i + 5])
+                                && let Ok(code) = u32::from_str_radix(hex_str, 16)
+                                && let Some(ch) = char::from_u32(code)
+                            {
+                                out.push(ch);
+                                i += 4;
+                            } else {
+                                out.push('u');
+                            }
+                        }
                         _ => out.push(b as char),
                     }
                     escaped = false;
@@ -1149,38 +1194,372 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             ToolOutcome::plain(resolved, display, report)
         }
         "pci_list" => {
+            if let Some(bdf) = extract_json_str(json_payload, "bdf").filter(|s| !s.trim().is_empty()) {
+                return match crate::hwids::inspect_pci_bdf(&bdf) {
+                    Ok(report) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool pci_list(bdf={}) -> ok]", bdf.trim()),
+                        report,
+                    ),
+                    Err(err) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool pci_list(bdf={}) -> error]", bdf.trim()),
+                        format!("error: {err}"),
+                    ),
+                };
+            }
             let show_all = extract_json_bool(json_payload, "all").unwrap_or(false);
             let devs = nvme::pci_devices();
             let filtered: Vec<_> = devs
                 .iter()
-                .filter(|d| {
-                    show_all
-                        || matches!(
-                            d.class,
-                            0x01 | 0x02 | 0x03 | 0x04 | 0x0C
-                        )
-                })
+                .filter(|d| show_all || d.class != 0x06)
                 .collect();
-            let mut out = format!("PCIe ({}/{} shown):\n", filtered.len(), devs.len());
-            for d in filtered.iter().take(24) {
+            let db_src = crate::hwids::pci_db_source()
+                .unwrap_or_else(|| String::from("none (place pci.ids in /cranos/refs/pci.ids)"));
+            let mut out = format!("PCI/PCIe ({}/{} shown, db: {db_src}):\n", filtered.len(), devs.len());
+            for d in filtered.iter().take(48) {
+                let hdr = ((crate::ring0::pci_read32(d.bus, d.dev, d.func, 0x0C) >> 16) & 0x7F) as u8;
+                let subsys = if hdr == 0 {
+                    let s = crate::ring0::pci_read32(d.bus, d.dev, d.func, 0x2C);
+                    Some(((s & 0xFFFF) as u16, (s >> 16) as u16))
+                } else {
+                    None
+                };
+                let label = crate::hwids::lookup_pci(d.vendor, d.device, subsys)
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default();
+                let cls = crate::hwids::lookup_pci_class(d.class, d.subclass)
+                    .unwrap_or_else(|| String::from(d.class_name()));
                 out.push_str(&format!(
-                    "  {:02x}:{:02x}.{} {:04x}:{:04x}{} {} BAR0={:#x}\n",
-                    d.bus,
-                    d.dev,
-                    d.func,
-                    d.vendor,
-                    d.device,
-                    known_pci_name(d.vendor, d.device),
-                    d.class_name(),
-                    d.bar0
+                    "  {:02x}:{:02x}.{} {:04x}:{:04x}{} [{}] BAR0={:#x}\n",
+                    d.bus, d.dev, d.func, d.vendor, d.device, label, cls, d.bar0
                 ));
             }
             let display = format!(
-                "[tool pci_list -> {}/{} PCIe devices]",
-                filtered.len().min(24),
+                "[tool pci_list -> {}/{} PCI devices]",
+                filtered.len().min(48),
                 devs.len()
             );
             ToolOutcome::plain(resolved, display, out)
+        }
+        "usb_list" => {
+            let devs = crate::xhci::list_devices();
+            let db_src = crate::hwids::usb_db_source()
+                .unwrap_or_else(|| String::from("none (place usb.ids in /cranos/refs/usb.ids)"));
+            let mut out = format!(
+                "USB ({} device(s) across {} xHCI controller(s), db: {db_src}):\n",
+                devs.len(),
+                crate::xhci::controller_count()
+            );
+            for d in &devs {
+                let speed = match d.speed {
+                    1 => "FS-12M",
+                    2 => "LS-1.5M",
+                    3 => "HS-480M",
+                    4 => "SS-5G",
+                    5 => "SSP-10G",
+                    _ => "?",
+                };
+                let name = crate::hwids::lookup_usb(d.vendor, d.product)
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default();
+                let dcls = crate::hwids::lookup_usb_class(d.dev_class, d.dev_subclass)
+                    .unwrap_or_else(|| format!("{:02x}.{:02x}.{:02x}", d.dev_class, d.dev_subclass, d.dev_proto));
+                out.push_str(&format!(
+                    "  xhci {:02x}:{:02x}.{} port={} {} usb={:x}.{:02x} {:04x}:{:04x}{} dev=[{}]\n",
+                    d.controller_pci.0,
+                    d.controller_pci.1,
+                    d.controller_pci.2,
+                    d.port,
+                    speed,
+                    d.bcd_usb >> 8,
+                    d.bcd_usb & 0xFF,
+                    d.vendor,
+                    d.product,
+                    name,
+                    dcls
+                ));
+                if !d.interfaces.is_empty() {
+                    let ifaces: Vec<String> = d
+                        .interfaces
+                        .iter()
+                        .map(|&(num, c, s, p)| {
+                            let cn = crate::hwids::lookup_usb_class(c, s)
+                                .map(|t| format!(" {t}"))
+                                .unwrap_or_default();
+                            format!("if{num}={c:02x}.{s:02x}.{p:02x}{cn}")
+                        })
+                        .collect();
+                    out.push_str(&format!("    interfaces: {}\n", ifaces.join(", ")));
+                }
+                if !d.endpoints.is_empty() {
+                    let eps: Vec<String> = d
+                        .endpoints
+                        .iter()
+                        .map(|&(addr, attrs, mps, iv)| {
+                            let dir = if (addr & 0x80) != 0 { "IN" } else { "OUT" };
+                            let ty = match attrs & 0x3 {
+                                0 => "ctrl",
+                                1 => "iso",
+                                2 => "bulk",
+                                _ => "intr",
+                            };
+                            format!("{addr:#04x}({dir}/{ty} mps={mps} iv={iv})")
+                        })
+                        .collect();
+                    out.push_str(&format!("    endpoints: {}\n", eps.join(", ")));
+                }
+            }
+            ToolOutcome::plain(
+                resolved,
+                format!("[tool usb_list -> {} USB device(s)]", devs.len()),
+                out,
+            )
+        }
+        "acpi_tables" => {
+            if let Some(sig) = extract_json_str(json_payload, "sig").filter(|s| s.trim().len() == 4) {
+                let s = sig.trim().as_bytes();
+                let tag = [s[0], s[1], s[2], s[3]];
+                return match crate::acpi::find_table_bytes(&tag) {
+                    Some(bytes) => {
+                        let shown = bytes.len().min(2048);
+                        let mut out = format!("ACPI '{}' ({} bytes, showing {}):\n", sig.trim(), bytes.len(), shown);
+                        for (row, chunk) in bytes[..shown].chunks(16).enumerate() {
+                            out.push_str(&format!("{:04x}: ", row * 16));
+                            for b in chunk {
+                                out.push_str(&format!("{b:02x} "));
+                            }
+                            out.push('\n');
+                        }
+                        ToolOutcome::plain(
+                            resolved,
+                            format!("[tool acpi_tables({}) -> {}B]", sig.trim(), bytes.len()),
+                            out,
+                        )
+                    }
+                    None => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool acpi_tables({}) -> missing]", sig.trim()),
+                        format!("ACPI table '{}' not found or checksum invalid.", sig.trim()),
+                    ),
+                };
+            }
+            let report = crate::acpi::audit_tables_report();
+            ToolOutcome::plain(resolved, String::from("[tool acpi_tables -> ok]"), report)
+        }
+        "hw_lookup" => {
+            let bus = extract_json_str(json_payload, "bus").unwrap_or_else(|| String::from("pci"));
+            let vendor = parse_opt_hex16(extract_json_str(json_payload, "vendor"));
+            let device = parse_opt_hex16(extract_json_str(json_payload, "device"));
+            let subsys = parse_opt_subsys(extract_json_str(json_payload, "subsys"));
+            let query = extract_json_str(json_payload, "query");
+            let limit = extract_json_usize(json_payload, "limit").unwrap_or(15);
+            let text = crate::hwids::query_ids(&bus, vendor, device, subsys, query.as_deref(), limit);
+            ToolOutcome::plain(resolved, format!("[tool hw_lookup({bus}) -> ok]"), text)
+        }
+        "vm_exec" => {
+            let Some(cmd) = extract_json_str(json_payload, "cmd").filter(|s| !s.trim().is_empty()) else {
+                return ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool vm_exec -> error]"),
+                    String::from("error: missing required 'cmd' string"),
+                );
+            };
+            let kernel = extract_json_str(json_payload, "kernel")
+                .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
+            let initrd = extract_json_str(json_payload, "initrd")
+                .unwrap_or_else(|| String::from("/EFI/cranos/CRANOSBL.CPO"));
+            let blk = extract_json_str(json_payload, "blk")
+                .or_else(|| Some(String::from("vol0:/cranos/slotb_builder.img")));
+            let mem_mib = extract_json_usize(json_payload, "mem_mib").unwrap_or(768);
+            let disk_mib = extract_json_usize(json_payload, "disk_mib").unwrap_or(8);
+            let max_exits = extract_json_usize(json_payload, "max_exits").unwrap_or(6_000_000) as u32;
+            let script_body = format!("#!/usr/bin/bash\n{cmd}\n");
+            let snap = crate::cranscript::ram_snapshot();
+            let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(snap.len() + 1);
+            owned_entries.push((String::from(".cmd.sh"), script_body.into_bytes()));
+            for (path, body) in snap {
+                let rel = path.strip_prefix("/ram/").unwrap_or(&path);
+                if !rel.is_empty() && !rel.starts_with("out/") && rel != ".cmd.sh" {
+                    owned_entries.push((String::from(rel), body.into_bytes()));
+                }
+            }
+            let file_refs: Vec<(&str, &[u8])> = owned_entries
+                .iter()
+                .map(|(p, b)| (p.as_str(), b.as_slice()))
+                .collect();
+            match crate::svm::exec_workspace_in_linux_vm(
+                &kernel,
+                &initrd,
+                blk.as_deref(),
+                mem_mib,
+                disk_mib,
+                max_exits,
+                &file_refs,
+            ) {
+                Ok(res) => {
+                    let mut artifact_summary = Vec::new();
+                    let mut best_elf: Option<usize> = None;
+                    let mut best_any: Option<usize> = None;
+                    let mut vm_log: Option<String> = None;
+                    let mut vm_status: Option<String> = None;
+                    for (idx, (rel, data)) in res.out_files.iter().enumerate() {
+                        if rel == ".vm_log.txt" {
+                            let s = String::from_utf8_lossy(data);
+                            let clipped = if s.len() > 6000 {
+                                let mut start = s.len() - 6000;
+                                while !s.is_char_boundary(start) {
+                                    start += 1;
+                                }
+                                format!("...{}", &s[start..])
+                            } else {
+                                s.into_owned()
+                            };
+                            vm_log = Some(clipped);
+                            continue;
+                        }
+                        if rel == ".vm_status.txt" {
+                            vm_status = Some(String::from_utf8_lossy(data).trim().into());
+                            continue;
+                        }
+                        let is_elf = data.starts_with(b"\x7fELF");
+                        let saved_ram = if !is_elf && !data.contains(&0) {
+                            core::str::from_utf8(data)
+                                .ok()
+                                .and_then(|txt| crate::cranscript::ram_write(&format!("/ram/out/{rel}"), txt).ok())
+                                .is_some()
+                        } else {
+                            false
+                        };
+                        if is_elf && best_elf.is_none_or(|b| data.len() > res.out_files[b].1.len()) {
+                            best_elf = Some(idx);
+                        }
+                        if best_any.is_none_or(|b| data.len() > res.out_files[b].1.len()) {
+                            best_any = Some(idx);
+                        }
+                        let note = if saved_ram {
+                            " -> /ram/out"
+                        } else if is_elf {
+                            " (ELF)"
+                        } else {
+                            ""
+                        };
+                        artifact_summary.push(format!("  {rel} ({} bytes{note})", data.len()));
+                    }
+                    let cached = best_elf.or(best_any).map(|idx| {
+                        let (ref name, ref bytes) = res.out_files[idx];
+                        crate::svm::set_last_vm_artifact(name.clone(), bytes.clone());
+                        format!("{name} ({} bytes)", bytes.len())
+                    });
+                    let out_text = vm_log
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format_vm_serial(&res.serial_out));
+                    let status_str = vm_status.as_deref().unwrap_or("?");
+                    let mut report = format!(
+                        "exit_status={status_str} vm_exit={:#x} exits={} blk_reads={} arena_bytes_after={}\n",
+                        res.exit_code, res.total_exits, res.blk_reads, res.arena_bytes_after
+                    );
+                    if !artifact_summary.is_empty() {
+                        report.push_str(&format!("out_files ({}):\n{}\n", artifact_summary.len(), artifact_summary.join("\n")));
+                    }
+                    if let Some(c) = cached {
+                        report.push_str(&format!("cached_artifact: {c}\n"));
+                    }
+                    report.push_str("output:\n");
+                    report.push_str(&out_text);
+                    ToolOutcome::plain(
+                        resolved,
+                        format!("[tool vm_exec(rc={status_str}) -> {} out file(s)]", artifact_summary.len()),
+                        report,
+                    )
+                }
+                Err(err) => ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool vm_exec -> error]"),
+                    format!("error: {err}"),
+                ),
+            }
+        }
+        "sandbox_elf" => {
+            let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("list"));
+            let a0 = extract_json_u64(json_payload, "a0").unwrap_or(0);
+            let a1 = extract_json_u64(json_payload, "a1").unwrap_or(0);
+            let a2 = extract_json_u64(json_payload, "a2").unwrap_or(0);
+            let a3 = extract_json_u64(json_payload, "a3").unwrap_or(0);
+            let res = match action.as_str() {
+                "list" => Ok(crate::elf_store::list_json()),
+                "run_last" => match crate::svm::last_vm_artifact() {
+                    Some((name, bytes)) => crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
+                        .map(|r| {
+                            format!(
+                                "{{\"ok\":true,\"artifact\":\"{}\",\"bytes\":{},\"rax\":{},\"code_bytes\":{},\"elapsed_ns\":{}}}\n",
+                                json_escape(&name),
+                                bytes.len(),
+                                r.rax,
+                                r.code_bytes,
+                                r.elapsed_ns
+                            )
+                        })
+                        .map_err(|e| format!("{e:?}")),
+                    None => Err(String::from("no cached vm_exec binary artifact")),
+                },
+                "install_last" => match (extract_json_str(json_payload, "name"), crate::svm::last_vm_artifact()) {
+                    (Some(name), Some((_, bytes))) => {
+                        let expect = extract_json_u64(json_payload, "expect_rax");
+                        crate::elf_store::install_verified(&name, &bytes, a0, a1, expect)
+                    }
+                    (None, _) => Err(String::from("missing 'name'")),
+                    (_, None) => Err(String::from("no cached vm_exec binary artifact")),
+                },
+                "run" => match extract_json_str(json_payload, "name") {
+                    Some(name) => crate::elf_store::run_module(&name, a0, a1),
+                    None => Err(String::from("missing 'name'")),
+                },
+                "remove" => match extract_json_str(json_payload, "name") {
+                    Some(name) => crate::elf_store::remove_module(&name),
+                    None => Err(String::from("missing 'name'")),
+                },
+                other => Err(format!("unknown action '{other}'")),
+            };
+            match res {
+                Ok(body) => ToolOutcome::plain(resolved, format!("[tool sandbox_elf({action}) -> ok]"), body),
+                Err(err) => ToolOutcome::plain(resolved, format!("[tool sandbox_elf({action}) -> error]"), format!("error: {err}")),
+            }
+        }
+        "boot_slots" => {
+            let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("status"));
+            let res = match action.as_str() {
+                "status" => Ok(crate::boot_slots::status_json()),
+                "last_crash" => Ok(crate::crash_log::read_last()),
+                "arm_last" => {
+                    let tries = extract_json_usize(json_payload, "tries").unwrap_or(1) as u32;
+                    match crate::svm::last_vm_artifact() {
+                        Some((_, bytes)) => crate::boot_slots::stage_and_arm_slot_b(&bytes, tries),
+                        None => Err(String::from("no cached vm_exec ELF artifact")),
+                    }
+                }
+                "promote" => crate::boot_slots::promote_slot_b(),
+                "clear" => crate::boot_slots::clear_slot_b(),
+                other => Err(format!("unknown action '{other}'")),
+            };
+            match res {
+                Ok(body) => ToolOutcome::plain(resolved, format!("[tool boot_slots({action}) -> ok]"), body),
+                Err(err) => ToolOutcome::plain(resolved, format!("[tool boot_slots({action}) -> error]"), format!("error: {err}")),
+            }
+        }
+        "compose_app" => {
+            let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("list"));
+            let name = extract_json_str(json_payload, "name");
+            let code = extract_json_str(json_payload, "code");
+            let (result, open_win) = crate::compose_rt::handle_tool(&action, name.as_deref(), code.as_deref());
+            match result {
+                Ok(body) => {
+                    let mut out = ToolOutcome::plain(resolved, format!("[tool compose_app({action}) -> ok]"), body);
+                    out.open_compose_app = open_win;
+                    out
+                }
+                Err(err) => ToolOutcome::plain(resolved, format!("[tool compose_app({action}) -> error]"), format!("error: {err}")),
+            }
         }
         "get_time" => {
             let rtc = power::rtc_utc();

@@ -2292,6 +2292,9 @@ impl NetStack {
         } else if method == "GET" && path_base == "/boot/slots" {
             let body = crate::boot_slots::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/boot/last_crash" {
+            let body = crate::crash_log::read_last();
+            self.send_api_http_response(conn_idx, "200 OK", "text/plain; charset=utf-8", &body);
         } else if method == "POST" && path_base == "/boot/arm_b" {
             let tries = query_param(path, "tries")
                 .and_then(|s| s.parse::<u32>().ok())

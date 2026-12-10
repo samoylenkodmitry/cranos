@@ -1197,10 +1197,11 @@ pub fn CranosApp(handle: UiHandle) {
     let sc5 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc6 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc7 = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let sc8 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_kw_list = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_fs_prev = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_ed_list = remember(|| ScrollState::new(0.0)).with(|s| *s);
-    let win_scrolls = [sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7];
+    let win_scrolls: [ScrollState; APP_COUNT] = [sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7, sc8];
 
     {
         let mut s = shared.borrow_mut();
@@ -1765,6 +1766,7 @@ pub fn CranosApp(handle: UiHandle) {
                             }
                             AppId::Triage => String::from("NVMe + SATA SMART & Forensics"),
                             AppId::Terminal => String::from("CranScript & Ring-3 Sandbox"),
+                            AppId::ComposeApp => crate::compose_rt::active_app_name(),
                         };
 
                         let s_win = Rc::clone(&s_ws);
@@ -1988,6 +1990,22 @@ pub fn CranosApp(handle: UiHandle) {
                                             sc,
                                             Rc::clone(&sh),
                                         );
+                                    },
+                                );
+                            }
+                            AppId::ComposeApp => {
+                                let (ar, ag, ab) = id.accent_rgb();
+                                let win_accent = Color::from_rgb_u8(ar, ag, ab);
+                                WindowFrame(
+                                    id,
+                                    rect,
+                                    subtitle,
+                                    is_foc,
+                                    floating,
+                                    is_max,
+                                    s_win,
+                                    move || {
+                                        crate::compose_rt::ComposeAppsView(win_accent, rev.get());
                                     },
                                 );
                             }
@@ -2366,6 +2384,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     ("Open Code Studio", UiAction::WinOpen(AppId::Editor)),
                                     ("Open Files & Search", UiAction::WinOpen(AppId::Files)),
                                     ("Open Terminal", UiAction::WinOpen(AppId::Terminal)),
+                                    ("Open Cranpose Apps", UiAction::WinOpen(AppId::ComposeApp)),
                                     (
                                         if layout_mode == LayoutMode::Tiled {
                                             "Switch to Floating"

@@ -139,6 +139,7 @@ pub struct StepResult {
     pub canvas_dirty: bool,
     pub interactive_canvas: bool,
     pub open_demo: Option<(Option<String>, bool)>,
+    pub open_compose_app: bool,
 }
 
 impl StepResult {
@@ -153,6 +154,7 @@ impl StepResult {
             canvas_dirty: false,
             interactive_canvas: false,
             open_demo: None,
+            open_compose_app: false,
         }
     }
 }
@@ -812,7 +814,7 @@ impl LlmSession {
                 rc.clear();
             }
             let system = if use_tools {
-                "You are CranOS, a bare-metal Ring-0 Rust AI operating system built with Cranpose UI and zero always-on Linux daemon. Tools: `sys_info`, `triage`, `hw_diag`, `nvme_smart`, `net_diag`, `web_search`, `web_fetch`, `index_files`, `search_index`, `gpu_info`, `pci_list`, `list_files`, `read_file`, `write_file` (`/ram`), `run_script` (CranScript canvas), `open_demo` (fullscreen Cranpose desktop-demo, RTX GPU shaders when no LLM fills VRAM), `run_linux_vm` (on-demand disposable AMD SVM Linux micro-VM running vmlinuz-linux-lts with 100% RAM reclaim on exit; presets `wayland`, `builder`, `custom`, read-only virtio-blk, 1 vCPU, HTTP `/vm/boot_linux`), `exec_sandbox` (Ring-3 W^X x86_64; persistent store `/esp/CRANOS.MOD`), `exec_x86` (Ring-0 JIT when F8 unlocked), `register_tool`, and `os_tune`. Offline CranOS/Cranpose API docs live at `/cranos/cranos-bootstrap-docs.txt` when staged. CranScript draws raw framebuffer primitives rather than a Cranpose widget tree. Be direct, accurate, and concise."
+                "You are CranOS, a bare-metal Ring-0 Rust AI operating system built with Cranpose UI and zero always-on Linux daemon. Hardware and knowledge discovery: `pci_list` (dynamic pci.ids lookup plus `bdf` BAR/capability decoding for any PCI/PCIe device), `usb_list` (all xHCI root USB devices with VID:PID, class, interfaces, and endpoints via dynamic usb.ids), `acpi_tables` (audit or hex-dump any table), `hw_lookup` (query pci.ids/usb.ids), `gpu_info`, `nvme_smart`, `net_diag`, `hw_diag`, `triage`, `sys_info`, `list_files`, `read_file`, `grep_files`, `index_files`, `search_index` (inspect mounted `/usr/src`, `/lib/firmware`, `/cranos/refs`, and `/cranos/cranos-bootstrap-docs.txt`), `zim_list`/`zim_search`/`zim_read`, and `web_search`/`web_fetch` (TLS 1.3). Build and driver loop: `write_file` (up to 256 KiB per file in `/ram`), `vm_exec` (on-demand disposable AMD SVM Linux micro-VM that unpacks `/ram/*` into `/work`, runs bash/toolchain commands, copies `/work/out/*` back to `/ram/out`, caches the produced binary, and reclaims 100% of guest RAM), `sandbox_elf` (test and persist Ring-3 W^X ELF64 binaries in `/esp/CRANOS.MOD`), `exec_sandbox`, `exec_x86` (fault-trapped Ring-0 PCI/MMIO/IO/MSR JIT when F8 unlocked), `boot_slots` (A/B UEFI kernel slots with rollback plus `last_crash` log), and `run_linux_vm`. Live UI: `compose_app` runs real Jetpack-Compose-style Cranpose apps (`Modifier`, `remember`, `mutable_state`, `animatable`, `spring`, `tween`, `animate_float`, `animate_color`, `launched_effect`, `Brush`, `graphics_layer`, `Canvas`, `Slider`, `Switch`, `Checkbox`, `TextField`, `LazyColumn`) persisted under `/ram/apps/*.cp.cs`; call `compose_app(action='docs')` for exact signatures. `open_demo` launches fullscreen Cranpose desktop-demo, `run_script` runs canvas CranScript, `register_tool` registers custom tools, and `os_tune` tunes host knobs. Never guess hardware IDs or register layouts; inspect live descriptors and documentation first. Be direct, accurate, and concise."
             } else {
                 "You are CranOS, a bare-metal Rust AI operating system running directly on x86_64 hardware with Cranpose UI and zero always-on Linux daemon. On-demand disposable AMD SVM Linux micro-VMs and Cranpose desktop-demo are supported when tools are enabled or via the dock. Be clear, technical, and concise."
             };
@@ -1133,6 +1135,7 @@ impl LlmSession {
             canvas_dirty: outcome.canvas_dirty,
             interactive_canvas: outcome.interactive_canvas,
             open_demo: outcome.open_demo,
+            open_compose_app: outcome.open_compose_app,
         })
     }
 

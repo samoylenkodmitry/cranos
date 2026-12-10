@@ -68,8 +68,17 @@ def main() -> int:
     parts = [
         "# CranOS Offline Self-Bootstrap Reference Pack\n",
         "Architecture: pure bare-metal Type-1 UEFI host (no always-on Linux).\n",
+        "Hardware discovery: pci_list (dynamic pci.ids + bdf BAR/cap dump), usb_list (all xHCI root devices via usb.ids), acpi_tables (audit + hex dump), hw_lookup (pci.ids/usb.ids).\n",
+        "Build/run/verify loop: write_file (/ram, up to 128 files x 256 KiB) -> vm_exec (disposable AMD SVM Linux micro-VM with rw CRWS0001 workspace disk at 0xD000_2000 IRQ 6; inputs in /work, outputs from /work/out) -> sandbox_elf (Ring-3 W^X ELF64) or boot_slots (A/B UEFI slots + /esp/EFI/cranos/LASTCRASH.TXT rollback log).\n",
         "Self-update safety: A/B UEFI slots (/esp/EFI/cranos/SLOTB.MET + CRANOS_B.ELF, SHA-256 + trial decrement + watchdog rollback).\n\n",
     ]
+    compose_rt = repo / "crates" / "cranos-kernel" / "src" / "compose_rt.rs"
+    if compose_rt.is_file():
+        src_rt = compose_rt.read_text(encoding="utf-8", errors="replace")
+        m_doc = re.search(r'const API_DOCS: &str = r#+"(.*?)"#+;', src_rt, re.S)
+        if m_doc:
+            parts.append("# Live Jetpack Compose Runtime API (`compose_app`)\n")
+            parts.append(m_doc.group(1).strip() + "\n\n")
     parts.extend(index_rust_tree(repo / "crates", "CranOS Crates Public Index"))
     if args.clc597 and os.path.isfile(args.clc597):
         parts.extend(index_clc597(Path(args.clc597)))

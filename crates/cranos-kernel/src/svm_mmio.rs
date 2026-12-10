@@ -4,6 +4,7 @@
 //! I/O APIC, and AMD FCH PM stubs, and VirtIO 1.2 `virtio-mmio` v2 split-virtqueue devices:
 //! - `0xD000_0000`: `virtio-console` (device ID `3`, RX queue `0`, TX queue `1`)
 //! - `0xD000_1000`: read-only `virtio-blk` (device ID `2`, queue `0`, `VIRTIO_BLK_F_RO`)
+//! - `0xD000_2000`: optional read-write `virtio-blk` workspace disk (device ID `2`, queue `0`)
 
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
@@ -16,6 +17,9 @@ const VIRTIO_CON_END: u64 = VIRTIO_MMIO_BASE + 0x200;
 /// Base GPA of the read-only `virtio-blk` MMIO v2 register window.
 pub const VIRTIO_BLK_MMIO_BASE: u64 = 0xD000_1000;
 const VIRTIO_BLK_END: u64 = VIRTIO_BLK_MMIO_BASE + 0x200;
+/// Base GPA of the read-write workspace `virtio-blk` MMIO v2 register window.
+pub const VIRTIO_BLK_RW_MMIO_BASE: u64 = 0xD000_2000;
+const VIRTIO_BLK_RW_END: u64 = VIRTIO_BLK_RW_MMIO_BASE + 0x200;
 
 const IOAPIC_BASE: u64 = 0xFEC0_0000;
 const IOAPIC_END: u64 = IOAPIC_BASE + 0x1000;
@@ -30,6 +34,8 @@ const VIRTIO_DEV_BLK: u32 = 2;
 const VIRTIO_DEV_CONSOLE: u32 = 3;
 const VIRTIO_BLK_F_RO: u32 = 1 << 5;
 const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_OUT: u32 = 1;
+const VIRTIO_BLK_T_FLUSH: u32 = 4;
 const VIRTIO_BLK_T_GET_ID: u32 = 8;
 const VIRTIO_BLK_S_OK: u8 = 0;
 const VIRTIO_BLK_S_IOERR: u8 = 1;
@@ -228,19 +234,25 @@ fn set_hi(dst: &mut Option<&mut u64>, val: u32) {
     }
 }
 
-/// Read-only backing storage attached to the guest `virtio-blk` device at `0xD000_1000`.
+/// Backing storage attached to a guest `virtio-blk` MMIO device.
 pub enum BlkBacking<'a> {
     Slice(&'a [u8]),
+    RamRw(&'a mut [u8]),
     File(crate::ext4::OpenFile),
 }
 
 impl BlkBacking<'_> {
-    /// Total byte capacity of the read-only disk image.
+    /// Total byte capacity of the disk image.
     pub fn len(&self) -> u64 {
         match self {
             Self::Slice(s) => s.len() as u64,
+            Self::RamRw(s) => s.len() as u64,
             Self::File(f) => f.size(),
         }
+    }
+
+    fn is_writable(&self) -> bool {
+        matches!(self, Self::RamRw(_))
     }
 
     fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> bool {
@@ -252,6 +264,10 @@ impl BlkBacking<'_> {
         }
         match self {
             Self::Slice(s) => {
+                dst.copy_from_slice(&s[offset as usize..end as usize]);
+                true
+            }
+            Self::RamRw(s) => {
                 dst.copy_from_slice(&s[offset as usize..end as usize]);
                 true
             }
@@ -267,6 +283,19 @@ impl BlkBacking<'_> {
             }
         }
     }
+
+    fn write_exact_at(&mut self, offset: u64, src: &[u8]) -> bool {
+        let Some(end) = offset.checked_add(src.len() as u64) else {
+            return false;
+        };
+        match self {
+            Self::RamRw(s) if end <= s.len() as u64 => {
+                s[offset as usize..end as usize].copy_from_slice(src);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Guest-visible MMIO peripheral bus backed by disposable slices or streamed read-only ext4 files.
@@ -276,28 +305,40 @@ pub struct MmioBus<'a> {
     lapic_lvt: [u32; 6],
     console: VirtioMmioDev,
     blk: VirtioMmioDev,
+    blk_rw: VirtioMmioDev,
     console_out: Vec<u8>,
     console_rx: &'a [u8],
     console_rx_pos: usize,
     blk_ro: BlkBacking<'a>,
+    blk_rw_backing: BlkBacking<'a>,
     blk_reads: u32,
+    blk_writes: u32,
     blk_writes_rejected: u32,
 }
 
 impl<'a> MmioBus<'a> {
     /// Creates an MMIO bus with optional read-only `virtio-blk` backing and console RX input bytes.
     pub fn new(blk_ro: BlkBacking<'a>, console_rx: &'a [u8]) -> Self {
+        Self::new_with_rw(blk_ro, BlkBacking::Slice(&[]), console_rx)
+    }
+
+    /// Creates an MMIO bus with read-only (`0xD000_1000`) and optional read-write (`0xD000_2000`) disks.
+    pub fn new_with_rw(blk_ro: BlkBacking<'a>, blk_rw_backing: BlkBacking<'a>, console_rx: &'a [u8]) -> Self {
+        let rw_feat = if blk_rw_backing.is_writable() { 0 } else { VIRTIO_BLK_F_RO };
         Self {
             lapic_tpr: 0,
             lapic_svr: 0x0000_01FF,
             lapic_lvt: [0x0001_0000; 6],
             console: VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2),
             blk: VirtioMmioDev::new(VIRTIO_DEV_BLK, VIRTIO_BLK_F_RO, 1),
+            blk_rw: VirtioMmioDev::new(VIRTIO_DEV_BLK, rw_feat, 1),
             console_out: Vec::new(),
             console_rx,
             console_rx_pos: 0,
             blk_ro,
+            blk_rw_backing,
             blk_reads: 0,
+            blk_writes: 0,
             blk_writes_rejected: 0,
         }
     }
@@ -306,6 +347,7 @@ impl<'a> MmioBus<'a> {
     pub fn handles(gpa: u64) -> bool {
         (VIRTIO_MMIO_BASE..VIRTIO_CON_END).contains(&gpa)
             || (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_END).contains(&gpa)
+            || (VIRTIO_BLK_RW_MMIO_BASE..VIRTIO_BLK_RW_END).contains(&gpa)
             || (IOAPIC_BASE..IOAPIC_END).contains(&gpa)
             || (FCH_PM_BASE..FCH_PM_END).contains(&gpa)
             || (LAPIC_BASE..LAPIC_END).contains(&gpa)
@@ -318,6 +360,10 @@ impl<'a> MmioBus<'a> {
         if (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_END).contains(&gpa) {
             let sectors = self.blk_ro.len() / 512;
             return self.blk.read32((gpa - VIRTIO_BLK_MMIO_BASE) as u32, sectors);
+        }
+        if (VIRTIO_BLK_RW_MMIO_BASE..VIRTIO_BLK_RW_END).contains(&gpa) {
+            let sectors = self.blk_rw_backing.len() / 512;
+            return self.blk_rw.read32((gpa - VIRTIO_BLK_RW_MMIO_BASE) as u32, sectors);
         }
         if (LAPIC_BASE..LAPIC_END).contains(&gpa) {
             let off = (gpa - LAPIC_BASE) as u32;
@@ -386,109 +432,6 @@ impl<'a> MmioBus<'a> {
         }
     }
 
-    unsafe fn service_blk(&mut self, gbase: u64, ram_bytes: usize) {
-        let mut budget = MAX_QUEUE_SIZE;
-        while budget > 0 {
-            budget -= 1;
-            let Some(head) = (unsafe { self.blk.queues[0].pop_avail(gbase, ram_bytes) }) else {
-                break;
-            };
-            let mut chain = [(0u64, 0u32, 0u16); MAX_QUEUE_SIZE as usize];
-            let mut count = 0usize;
-            let mut idx = head;
-            while count < chain.len() {
-                let Some((addr, len, flags, next)) =
-                    (unsafe { self.blk.queues[0].read_desc(gbase, ram_bytes, idx) })
-                else {
-                    break;
-                };
-                chain[count] = (addr, len, flags);
-                count += 1;
-                if (flags & VRING_DESC_F_NEXT) == 0 {
-                    break;
-                }
-                idx = next;
-            }
-            let (status, written) = if count >= 2 {
-                let (h_addr, h_len, h_flags) = chain[0];
-                let (s_addr, s_len, s_flags) = chain[count - 1];
-                let hdr_ok = (h_flags & VRING_DESC_F_WRITE) == 0 && h_len >= 16;
-                let st_ok = (s_flags & VRING_DESC_F_WRITE) != 0 && s_len >= 1;
-                if hdr_ok && st_ok {
-                    let req_type = unsafe { read_guest_u32(gbase, ram_bytes, h_addr) };
-                    let sector = unsafe { read_guest_u64(gbase, ram_bytes, h_addr.saturating_add(8)) };
-                    let res = match (req_type, sector) {
-                        (Some(VIRTIO_BLK_T_IN), Some(sec)) if count >= 3 => {
-                            let mut cur_off = sec.checked_mul(512);
-                            let mut total_bytes = 0u32;
-                            let mut ok_all = true;
-                            for &(d_addr, d_len, d_flags) in &chain[1..count - 1] {
-                                let d_sz = d_len as usize;
-                                let dst_end = d_addr.checked_add(d_sz as u64);
-                                let Some(off) = cur_off else {
-                                    ok_all = false;
-                                    break;
-                                };
-                                if (d_flags & VRING_DESC_F_WRITE) == 0
-                                    || (d_sz % 512) != 0
-                                    || dst_end.is_none_or(|de| de > ram_bytes as u64)
-                                {
-                                    ok_all = false;
-                                    break;
-                                }
-                                let dst = unsafe { core::slice::from_raw_parts_mut((gbase + d_addr) as *mut u8, d_sz) };
-                                if !self.blk_ro.read_exact_at(off, dst) {
-                                    ok_all = false;
-                                    break;
-                                }
-                                cur_off = off.checked_add(d_sz as u64);
-                                total_bytes = total_bytes.saturating_add(d_len);
-                            }
-                            if ok_all {
-                                self.blk_reads = self.blk_reads.saturating_add(1);
-                                (VIRTIO_BLK_S_OK, total_bytes.saturating_add(1))
-                            } else {
-                                (VIRTIO_BLK_S_IOERR, 1)
-                            }
-                        }
-                        (Some(VIRTIO_BLK_T_GET_ID), _) if count >= 3 => {
-                            const ID: &[u8] = b"cranos-virtio-blk\0";
-                            let (d_addr, d_len, d_flags) = chain[1];
-                            let take = ID.len().min(d_len as usize);
-                            if (d_flags & VRING_DESC_F_WRITE) != 0
-                                && d_addr.checked_add(take as u64).is_some_and(|e| e <= ram_bytes as u64)
-                            {
-                                unsafe {
-                                    core::ptr::copy_nonoverlapping(ID.as_ptr(), (gbase + d_addr) as *mut u8, take);
-                                }
-                                (VIRTIO_BLK_S_OK, (take as u32).saturating_add(1))
-                            } else {
-                                (VIRTIO_BLK_S_IOERR, 1)
-                            }
-                        }
-                        (Some(_), Some(_)) => {
-                            self.blk_writes_rejected = self.blk_writes_rejected.saturating_add(1);
-                            (VIRTIO_BLK_S_UNSUPP, 1)
-                        }
-                        _ => (VIRTIO_BLK_S_IOERR, 1),
-                    };
-                    if s_addr < ram_bytes as u64 {
-                        unsafe { core::ptr::write_volatile((gbase + s_addr) as *mut u8, res.0) };
-                    }
-                    res
-                } else {
-                    (VIRTIO_BLK_S_IOERR, 0)
-                }
-            } else {
-                (VIRTIO_BLK_S_IOERR, 0)
-            };
-            let _ = status;
-            if unsafe { self.blk.queues[0].push_used(gbase, ram_bytes, head, written) } {
-                self.blk.irq_status |= 1;
-            }
-        }
-    }
-
     unsafe fn write32(&mut self, gpa: u64, val: u32, gbase: u64, ram_bytes: usize) {
         if (VIRTIO_MMIO_BASE..VIRTIO_CON_END).contains(&gpa) {
             if let Some(qidx) = self.console.write32((gpa - VIRTIO_MMIO_BASE) as u32, val) {
@@ -498,7 +441,35 @@ impl<'a> MmioBus<'a> {
         }
         if (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_END).contains(&gpa) {
             if self.blk.write32((gpa - VIRTIO_BLK_MMIO_BASE) as u32, val).is_some() {
-                unsafe { self.service_blk(gbase, ram_bytes) };
+                unsafe {
+                    service_blk_dev(
+                        &mut self.blk,
+                        &mut self.blk_ro,
+                        b"cranos-virtio-blk\0",
+                        &mut self.blk_reads,
+                        &mut self.blk_writes,
+                        &mut self.blk_writes_rejected,
+                        gbase,
+                        ram_bytes,
+                    );
+                }
+            }
+            return;
+        }
+        if (VIRTIO_BLK_RW_MMIO_BASE..VIRTIO_BLK_RW_END).contains(&gpa) {
+            if self.blk_rw.write32((gpa - VIRTIO_BLK_RW_MMIO_BASE) as u32, val).is_some() {
+                unsafe {
+                    service_blk_dev(
+                        &mut self.blk_rw,
+                        &mut self.blk_rw_backing,
+                        b"cranos-blk-rw\0",
+                        &mut self.blk_reads,
+                        &mut self.blk_writes,
+                        &mut self.blk_writes_rejected,
+                        gbase,
+                        ram_bytes,
+                    );
+                }
             }
             return;
         }
@@ -525,12 +496,164 @@ impl<'a> MmioBus<'a> {
 
     /// Returns completed `virtio-blk` read count, rejected write count, and total queue notifies.
     pub fn virtio_counters(&self) -> (u32, u32, u32) {
-        (self.blk_reads, self.blk_writes_rejected, self.console.notifies + self.blk.notifies)
+        (
+            self.blk_reads,
+            self.blk_writes_rejected,
+            self.console.notifies + self.blk.notifies + self.blk_rw.notifies,
+        )
     }
 
-    /// Returns `true` while the `virtio-blk` device holds an unacknowledged interrupt bit.
+    /// Returns `true` while the read-only `virtio-blk` device holds an unacknowledged interrupt bit.
     pub fn blk_irq_pending(&self) -> bool {
         (self.blk.irq_status & 1) != 0
+    }
+
+    /// Returns `true` while the read-write workspace `virtio-blk` device holds an unacknowledged interrupt bit.
+    pub fn blk_rw_irq_pending(&self) -> bool {
+        (self.blk_rw.irq_status & 1) != 0
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+unsafe fn service_blk_dev(
+    dev: &mut VirtioMmioDev,
+    backing: &mut BlkBacking<'_>,
+    dev_id: &[u8],
+    reads: &mut u32,
+    writes: &mut u32,
+    rejected: &mut u32,
+    gbase: u64,
+    ram_bytes: usize,
+) {
+    let mut budget = MAX_QUEUE_SIZE;
+    while budget > 0 {
+        budget -= 1;
+        let Some(head) = (unsafe { dev.queues[0].pop_avail(gbase, ram_bytes) }) else {
+            break;
+        };
+        let mut chain = [(0u64, 0u32, 0u16); MAX_QUEUE_SIZE as usize];
+        let mut count = 0usize;
+        let mut idx = head;
+        while count < chain.len() {
+            let Some((addr, len, flags, next)) =
+                (unsafe { dev.queues[0].read_desc(gbase, ram_bytes, idx) })
+            else {
+                break;
+            };
+            chain[count] = (addr, len, flags);
+            count += 1;
+            if (flags & VRING_DESC_F_NEXT) == 0 {
+                break;
+            }
+            idx = next;
+        }
+        let written = if count >= 2 {
+            let (h_addr, h_len, h_flags) = chain[0];
+            let (s_addr, s_len, s_flags) = chain[count - 1];
+            let hdr_ok = (h_flags & VRING_DESC_F_WRITE) == 0 && h_len >= 16;
+            let st_ok = (s_flags & VRING_DESC_F_WRITE) != 0 && s_len >= 1;
+            if hdr_ok && st_ok {
+                let req_type = unsafe { read_guest_u32(gbase, ram_bytes, h_addr) };
+                let sector = unsafe { read_guest_u64(gbase, ram_bytes, h_addr.saturating_add(8)) };
+                let res = match (req_type, sector) {
+                    (Some(VIRTIO_BLK_T_IN), Some(sec)) if count >= 3 => {
+                        let mut cur_off = sec.checked_mul(512);
+                        let mut total_bytes = 0u32;
+                        let mut ok_all = true;
+                        for &(d_addr, d_len, d_flags) in &chain[1..count - 1] {
+                            let d_sz = d_len as usize;
+                            let dst_end = d_addr.checked_add(d_sz as u64);
+                            let Some(off) = cur_off else {
+                                ok_all = false;
+                                break;
+                            };
+                            if (d_flags & VRING_DESC_F_WRITE) == 0
+                                || (d_sz % 512) != 0
+                                || dst_end.is_none_or(|de| de > ram_bytes as u64)
+                            {
+                                ok_all = false;
+                                break;
+                            }
+                            let dst = unsafe { core::slice::from_raw_parts_mut((gbase + d_addr) as *mut u8, d_sz) };
+                            if !backing.read_exact_at(off, dst) {
+                                ok_all = false;
+                                break;
+                            }
+                            cur_off = off.checked_add(d_sz as u64);
+                            total_bytes = total_bytes.saturating_add(d_len);
+                        }
+                        if ok_all {
+                            *reads = reads.saturating_add(1);
+                            (VIRTIO_BLK_S_OK, total_bytes.saturating_add(1))
+                        } else {
+                            (VIRTIO_BLK_S_IOERR, 1)
+                        }
+                    }
+                    (Some(VIRTIO_BLK_T_OUT), Some(sec)) if backing.is_writable() && count >= 3 => {
+                        let mut cur_off = sec.checked_mul(512);
+                        let mut ok_all = true;
+                        for &(d_addr, d_len, d_flags) in &chain[1..count - 1] {
+                            let d_sz = d_len as usize;
+                            let src_end = d_addr.checked_add(d_sz as u64);
+                            let Some(off) = cur_off else {
+                                ok_all = false;
+                                break;
+                            };
+                            if (d_flags & VRING_DESC_F_WRITE) != 0
+                                || (d_sz % 512) != 0
+                                || src_end.is_none_or(|se| se > ram_bytes as u64)
+                            {
+                                ok_all = false;
+                                break;
+                            }
+                            let src = unsafe { core::slice::from_raw_parts((gbase + d_addr) as *const u8, d_sz) };
+                            if !backing.write_exact_at(off, src) {
+                                ok_all = false;
+                                break;
+                            }
+                            cur_off = off.checked_add(d_sz as u64);
+                        }
+                        if ok_all {
+                            *writes = writes.saturating_add(1);
+                            (VIRTIO_BLK_S_OK, 1)
+                        } else {
+                            (VIRTIO_BLK_S_IOERR, 1)
+                        }
+                    }
+                    (Some(VIRTIO_BLK_T_FLUSH), _) => (VIRTIO_BLK_S_OK, 1),
+                    (Some(VIRTIO_BLK_T_GET_ID), _) if count >= 3 => {
+                        let (d_addr, d_len, d_flags) = chain[1];
+                        let take = dev_id.len().min(d_len as usize);
+                        if (d_flags & VRING_DESC_F_WRITE) != 0
+                            && d_addr.checked_add(take as u64).is_some_and(|e| e <= ram_bytes as u64)
+                        {
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(dev_id.as_ptr(), (gbase + d_addr) as *mut u8, take);
+                            }
+                            (VIRTIO_BLK_S_OK, (take as u32).saturating_add(1))
+                        } else {
+                            (VIRTIO_BLK_S_IOERR, 1)
+                        }
+                    }
+                    (Some(_), Some(_)) => {
+                        *rejected = rejected.saturating_add(1);
+                        (VIRTIO_BLK_S_UNSUPP, 1)
+                    }
+                    _ => (VIRTIO_BLK_S_IOERR, 1),
+                };
+                if s_addr < ram_bytes as u64 {
+                    unsafe { core::ptr::write_volatile((gbase + s_addr) as *mut u8, res.0) };
+                }
+                res.1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if unsafe { dev.queues[0].push_used(gbase, ram_bytes, head, written) } {
+            dev.irq_status |= 1;
+        }
     }
 }
 

@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::ptr::write_volatile;
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use crate::mem;
 use crate::ring0;
@@ -94,6 +95,47 @@ const MAX_NPT_PD_PAGES: usize = 4; // Up to 4 GiB via 2 MiB NPT huge pages
 const MAX_BZIMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GUEST_TSC_CYCLES: u64 = 120_000_000_000;
 const VIRTIO_BLK_PIC_IRQ: u8 = 5;
+const VIRTIO_BLK_RW_PIC_IRQ: u8 = 6;
+const WORKSPACE_MAGIC: &[u8; 8] = b"CRWS0001";
+const WORKSPACE_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
+
+static LAST_VM_ARTIFACT: Mutex<Option<(String, Vec<u8>)>> = Mutex::new(None);
+
+/// Stores the most recent artifact returned by `exec_workspace_in_linux_vm`.
+pub fn set_last_vm_artifact(name: String, bytes: Vec<u8>) {
+    let mut guard = LAST_VM_ARTIFACT.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((name, bytes));
+}
+
+/// Returns a cloned copy of the most recent binary artifact emitted by `vm_exec`.
+pub fn last_vm_artifact() -> Option<(String, Vec<u8>)> {
+    let guard = LAST_VM_ARTIFACT.lock().unwrap_or_else(|e| e.into_inner());
+    guard.clone()
+}
+
+fn pending_blk_irq(bus: &crate::svm_mmio::MmioBus<'_>, pic_imr: u8, toggle: &mut bool) -> Option<u8> {
+    let ro = bus.blk_irq_pending() && (pic_imr & (1 << VIRTIO_BLK_PIC_IRQ)) == 0;
+    let rw = bus.blk_rw_irq_pending() && (pic_imr & (1 << VIRTIO_BLK_RW_PIC_IRQ)) == 0;
+    match (ro, rw) {
+        (true, true) => {
+            *toggle = !*toggle;
+            Some(if *toggle { VIRTIO_BLK_PIC_IRQ } else { VIRTIO_BLK_RW_PIC_IRQ })
+        }
+        (true, false) => Some(VIRTIO_BLK_PIC_IRQ),
+        (false, true) => Some(VIRTIO_BLK_RW_PIC_IRQ),
+        (false, false) => None,
+    }
+}
+
+/// Output produced by executing a workspace script inside a disposable AMD SVM Linux micro-VM.
+pub struct VmExecOutput {
+    pub exit_code: u64,
+    pub total_exits: u32,
+    pub blk_reads: u32,
+    pub arena_bytes_after: usize,
+    pub serial_out: Vec<u8>,
+    pub out_files: Vec<(String, Vec<u8>)>,
+}
 const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
 
 /// Guest general-purpose registers not stored automatically inside the AMD VMCB.
@@ -635,6 +677,7 @@ struct GuestLaunch<'a> {
     image: &'a [u8],
     input_events: &'a [u64],
     blk_ro: crate::svm_mmio::BlkBacking<'a>,
+    blk_rw: crate::svm_mmio::BlkBacking<'a>,
     console_rx: &'a [u8],
     max_exits: u32,
     gpu_iommu: Option<&'a crate::iommu::IommuInfo>,
@@ -655,6 +698,7 @@ unsafe fn run_guest_64_ex(
         image,
         input_events,
         blk_ro,
+        blk_rw,
         console_rx,
         max_exits,
         gpu_iommu,
@@ -687,7 +731,8 @@ unsafe fn run_guest_64_ex(
     let mut pause_exits = 0u32;
     let mut intr_exits = 0u32;
     let mut mmio_exits = 0u32;
-    let mut mmio_bus = crate::svm_mmio::MmioBus::new(blk_ro, console_rx);
+    let mut mmio_bus = crate::svm_mmio::MmioBus::new_with_rw(blk_ro, blk_rw, console_rx);
+    let mut blk_irq_toggle = false;
     let mut window_presents = 0u32;
     let mut window_rejected = 0u32;
     let mut window_w = 0u32;
@@ -813,13 +858,9 @@ unsafe fn run_guest_64_ex(
                     } else {
                         asm!("nop; nop", options(nomem, nostack));
                     }
-                    // Deliver pending `virtio-blk` IRQ 5 ahead of periodic 8259 IRQ 0 ticks.
+                    // Deliver pending `virtio-blk` IRQ 5/6 ahead of periodic 8259 IRQ 0 ticks.
                     if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
-                        let irq = if mmio_bus.blk_irq_pending() && (pic_imr & (1 << VIRTIO_BLK_PIC_IRQ)) == 0 {
-                            VIRTIO_BLK_PIC_IRQ
-                        } else {
-                            0
-                        };
+                        let irq = pending_blk_irq(&mmio_bus, pic_imr, &mut blk_irq_toggle).unwrap_or(0);
                         inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq);
                     }
                 }
@@ -1088,8 +1129,10 @@ unsafe fn run_guest_64_ex(
                         mmio_exits += 1;
                         wr_u64(v, SAVE_RAX, rax);
                         wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
-                        if mmio_bus.blk_irq_pending() && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
-                            inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, VIRTIO_BLK_PIC_IRQ);
+                        if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
+                            && let Some(irq) = pending_blk_irq(&mmio_bus, pic_imr, &mut blk_irq_toggle)
+                        {
+                            inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq);
                         }
                     } else {
                         break;
@@ -1098,11 +1141,7 @@ unsafe fn run_guest_64_ex(
                 VMEXIT_HLT => {
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 1 };
-                    let irq = if mmio_bus.blk_irq_pending() && (pic_imr & (1 << VIRTIO_BLK_PIC_IRQ)) == 0 {
-                        VIRTIO_BLK_PIC_IRQ
-                    } else {
-                        0
-                    };
+                    let irq = pending_blk_irq(&mmio_bus, pic_imr, &mut blk_irq_toggle).unwrap_or(0);
                     if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq) {
                         wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
                         wr_u64(v, SAVE_RIP, next_pc);
@@ -1196,6 +1235,7 @@ pub fn run_guest_64(
                 image,
                 input_events: &[],
                 blk_ro: crate::svm_mmio::BlkBacking::Slice(&[]),
+                blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits,
                 gpu_iommu: None,
@@ -1248,7 +1288,9 @@ pub fn boot_linux_bzimage_from_ext4(
         None
     };
     let read_vm_file = |p: &str, max: usize| -> Result<Vec<u8>, String> {
-        if p.contains(':') {
+        if let Some(esp_rel) = p.strip_prefix("esp:").or_else(|| p.strip_prefix("esp0:")) {
+            crate::fat32::read_file(esp_rel, max).map_err(|e| format!("fat32 read {p}: {e}"))
+        } else if p.contains(':') {
             crate::ext4::read_file_all(p, max)
         } else {
             crate::fat32::read_file(p, max).map_err(|e| format!("fat32 read {p}: {e}"))
@@ -1306,6 +1348,7 @@ pub fn boot_linux_bzimage_from_ext4(
                 image: payload,
                 input_events: &[],
                 blk_ro: blk_backing,
+                blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits,
                 gpu_iommu: iommu_info.as_ref(),
@@ -1406,6 +1449,187 @@ pub fn boot_linux_bzimage_from_ext4(
     ))
 }
 
+fn pack_crws_disk(files: &[(&str, &[u8])], disk: &mut [u8]) -> Result<(), String> {
+    if disk.len() < 12 {
+        return Err(String::from("workspace disk too small"));
+    }
+    disk[..8].copy_from_slice(WORKSPACE_MAGIC);
+    let count = files.len().min(128) as u32;
+    disk[8..12].copy_from_slice(&count.to_le_bytes());
+    let mut pos = 12usize;
+    for &(rel, data) in files.iter().take(count as usize) {
+        let pb = rel.as_bytes();
+        let need = 8usize
+            .checked_add(pb.len())
+            .and_then(|n| n.checked_add(data.len()))
+            .ok_or("workspace size overflow")?;
+        if pos + need > disk.len() {
+            return Err(format!("workspace exceeds {} MiB disk capacity", disk.len() >> 20));
+        }
+        disk[pos..pos + 4].copy_from_slice(&(pb.len() as u32).to_le_bytes());
+        disk[pos + 4..pos + 8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        pos += 8;
+        disk[pos..pos + pb.len()].copy_from_slice(pb);
+        pos += pb.len();
+        disk[pos..pos + data.len()].copy_from_slice(data);
+        pos += data.len();
+    }
+    Ok(())
+}
+
+fn unpack_crws_disk(disk: &[u8]) -> Vec<(String, Vec<u8>)> {
+    if disk.len() < 12 || &disk[..8] != WORKSPACE_MAGIC {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([disk[8], disk[9], disk[10], disk[11]]).min(128) as usize;
+    let mut pos = 12usize;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        if pos + 8 > disk.len() {
+            break;
+        }
+        let plen = u32::from_le_bytes([disk[pos], disk[pos + 1], disk[pos + 2], disk[pos + 3]]) as usize;
+        let dlen = u32::from_le_bytes([disk[pos + 4], disk[pos + 5], disk[pos + 6], disk[pos + 7]]) as usize;
+        pos += 8;
+        let Some(end) = pos.checked_add(plen).and_then(|n| n.checked_add(dlen)) else {
+            break;
+        };
+        if end > disk.len() || plen == 0 || plen > 240 {
+            break;
+        }
+        if let Ok(path) = core::str::from_utf8(&disk[pos..pos + plen])
+            && !path.starts_with('/')
+            && !path.split('/').any(|s| s.is_empty() || s == "..")
+        {
+            out.push((String::from(path), disk[pos + plen..end].to_vec()));
+        }
+        pos = end;
+    }
+    out
+}
+
+/// Boots a disposable AMD `SVM` Linux micro-VM with a read-write `CRWS0001` workspace block disk
+/// at `0xD000_2000` (IRQ 6), passes `files` into `/work`, executes `/work/.cmd.sh`, collects
+/// files written to `/work/out`, and reclaims 100% of guest RAM on return.
+#[expect(clippy::too_many_arguments)]
+pub fn exec_workspace_in_linux_vm(
+    kernel_path: &str,
+    initrd_path: &str,
+    blk_ro_path: Option<&str>,
+    mem_mib: usize,
+    disk_mib: usize,
+    max_exits: u32,
+    files: &[(&str, &[u8])],
+) -> Result<VmExecOutput, String> {
+    let _caps = require_svm_caps()?;
+    let read_vm_file = |p: &str, max: usize| -> Result<Vec<u8>, String> {
+        if let Some(esp_rel) = p.strip_prefix("esp:").or_else(|| p.strip_prefix("esp0:")) {
+            crate::fat32::read_file(esp_rel, max).map_err(|e| format!("fat32 read {p}: {e}"))
+        } else if p.contains(':') {
+            crate::ext4::read_file_all(p, max)
+        } else {
+            crate::fat32::read_file(p, max).map_err(|e| format!("fat32 read {p}: {e}"))
+        }
+    };
+    let bzimage = read_vm_file(kernel_path, MAX_BZIMAGE_BYTES)?;
+    let initrd = read_vm_file(initrd_path, MAX_INITRD_BYTES)?;
+    let blk_ro = match blk_ro_path {
+        Some(p) if !p.is_empty() => {
+            let f = crate::ext4::OpenFile::open(p).map_err(|e| format!("ext4 open {p}: {e}"))?;
+            crate::svm_mmio::BlkBacking::File(f)
+        }
+        _ => crate::svm_mmio::BlkBacking::Slice(&[]),
+    };
+    if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
+        return Err(String::from("invalid Linux bzImage"));
+    }
+    let setup_sects = if bzimage[0x1F1] == 0 { 4 } else { bzimage[0x1F1] as usize };
+    let initrd_addr_max = u32::from_le_bytes([bzimage[0x22C], bzimage[0x22D], bzimage[0x22E], bzimage[0x22F]]) as u64;
+    let payload_off = (setup_sects + 1) * 512;
+    if payload_off + 0x200 >= bzimage.len() {
+        return Err(String::from("truncated Linux bzImage payload"));
+    }
+    let payload = &bzimage[payload_off..];
+    let min_mib = ((0x0400_0000usize + initrd.len()) >> 20).max(128);
+    let mem_mib = mem_mib.clamp(min_mib, 4096);
+    let max_exits = max_exits.clamp(10_000, 20_000_000);
+    let disk_bytes = disk_mib.clamp(2, 32) << 20;
+    let mut ws_disk = alloc::vec![0u8; disk_bytes];
+    pack_crws_disk(files, &mut ws_disk)?;
+
+    let cmd = WORKSPACE_LINUX_CMDLINE.as_bytes();
+    const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
+    const CMDLINE_GPA: u64 = 0x0002_0000;
+    const LOAD_GPA: u64 = 0x0100_0000;
+    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
+    let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
+    let res = unsafe {
+        run_guest_64_ex(
+            GuestLaunch {
+                mem_mib,
+                load_gpa: LOAD_GPA,
+                entry_gpa: LOAD_GPA + 0x200,
+                initial_rsi: BOOT_PARAMS_GPA,
+                initial_rsp: 0x0009_0000,
+                linux_gdt: true,
+                image: payload,
+                input_events: &[],
+                blk_ro,
+                blk_rw: crate::svm_mmio::BlkBacking::RamRw(&mut ws_disk),
+                console_rx: &[],
+                max_exits,
+                gpu_iommu: None,
+            },
+            |gbase, ram_bytes| {
+                core::ptr::write_bytes((gbase + BOOT_PARAMS_GPA) as *mut u8, 0, 4096);
+                core::ptr::copy_nonoverlapping(
+                    hdr_slice.as_ptr(),
+                    (gbase + BOOT_PARAMS_GPA + 0x1F1) as *mut u8,
+                    hdr_slice.len(),
+                );
+                wr_u8(gbase + BOOT_PARAMS_GPA, 0x210, 0xFF);
+                let lf = core::ptr::read_volatile((gbase + BOOT_PARAMS_GPA + 0x211) as *const u8);
+                wr_u8(gbase + BOOT_PARAMS_GPA, 0x211, lf | 0x80);
+                wr_u16(gbase + BOOT_PARAMS_GPA, 0x224, 0xFE00);
+                wr_u32(gbase + BOOT_PARAMS_GPA, 0x228, CMDLINE_GPA as u32);
+                let cap = (ram_bytes as u64).min(if initrd_addr_max != 0 { initrd_addr_max + 1 } else { 0x37FF_FFFF });
+                let gpa = cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
+                if gpa > LOAD_GPA + payload.len() as u64 {
+                    core::ptr::copy_nonoverlapping(initrd.as_ptr(), (gbase + gpa) as *mut u8, initrd.len());
+                    wr_u32(gbase + BOOT_PARAMS_GPA, 0x218, gpa as u32);
+                    wr_u32(gbase + BOOT_PARAMS_GPA, 0x21C, initrd.len() as u32);
+                    wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C0, (gpa >> 32) as u32);
+                    wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C4, (initrd.len() as u64 >> 32) as u32);
+                }
+                wr_u8(gbase + BOOT_PARAMS_GPA, 0x1E8, 2);
+                let e820 = (gbase + BOOT_PARAMS_GPA + 0x2D0) as *mut u8;
+                let write_e820 = |idx: usize, addr: u64, size: u64, ty: u32| {
+                    let p = e820.add(idx * 20);
+                    core::ptr::copy_nonoverlapping(addr.to_le_bytes().as_ptr(), p, 8);
+                    core::ptr::copy_nonoverlapping(size.to_le_bytes().as_ptr(), p.add(8), 8);
+                    core::ptr::copy_nonoverlapping(ty.to_le_bytes().as_ptr(), p.add(16), 4);
+                };
+                write_e820(0, 0, 0x0009_FC00, 1);
+                write_e820(1, 0x0010_0000, (ram_bytes as u64).saturating_sub(0x0010_0000), 1);
+                let clen = cmd.len().min(1023);
+                core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
+                wr_u8(gbase + CMDLINE_GPA, clen, 0);
+            },
+            |_, _| {},
+        )?
+    };
+    let out_files = unpack_crws_disk(&ws_disk);
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+    Ok(VmExecOutput {
+        exit_code: res.exit_code,
+        total_exits: res.total_exits,
+        blk_reads: res.virtio_blk_reads,
+        arena_bytes_after,
+        serial_out: res.serial_out,
+        out_files,
+    })
+}
+
 /// Runs a disposable 64-bit guest that paints a `64x64` RGBA8 app window in shared RAM,
 /// presents it via `HC_WINDOW_PRESENT`, polls an injected input event via `HC_WINDOW_POLL_EVENT`,
 /// checks that an out-of-bounds surface GPA is rejected (`u64::MAX`), and exits via `HC_SHUTDOWN`.
@@ -1468,6 +1692,7 @@ pub fn run_window_probe() -> Result<String, String> {
                 image: CODE,
                 input_events: &[TEST_EVENT],
                 blk_ro: crate::svm_mmio::BlkBacking::Slice(&[]),
+                blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits: 64,
                 gpu_iommu: None,
@@ -1621,6 +1846,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
                 image: &code,
                 input_events: &[],
                 blk_ro: crate::svm_mmio::BlkBacking::Slice(&disk),
+                blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: RX_MSG,
                 max_exits: 128,
                 gpu_iommu: None,

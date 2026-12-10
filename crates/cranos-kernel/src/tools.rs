@@ -44,13 +44,13 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Audit CPU MCA crash banks, PCIe link/AER health, SMBIOS DIMM inventory, ACPI checksums, and optional multi-core DDR torture (memtest_mb=8..4096).","name":"hw_diag","parameters":{"properties":{"memtest_mb":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Query standard pci.ids or usb.ids databases from mounted storage by hex vendor/device/subsys or substring query (bus: pci or usb; optional vendor, device, subsys 'vvvv:dddd', query, limit).","name":"hw_lookup","parameters":{"properties":{"bus":{"type":"string"},"device":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"},"subsys":{"type":"string"},"vendor":{"type":"string"}},"required":["bus"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Build or refresh the RAM-resident trigram and Okapi BM25 search index over an ext4 or Windows NTFS directory (e.g. /home, /etc, /ntfs0/Users).","name":"index_files","parameters":{"properties":{"max_files":{"type":"integer"},"max_mb":{"type":"integer"},"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"List directory entries on mounted ext4 SSDs, Windows NTFS partitions (/ntfs, /ntfs0/...), or /ram workspace.","name":"list_files","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"List directory entries on mounted ext4 SSDs, NTFS (/ntfs0/...), exFAT/Ventoy USB (/exfat0/...), ISO 9660 (/iso0/...), or /ram workspace.","name":"list_files","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Raw bare-metal Ethernet tool (RTL8168/e1000). action: info, dhcp, dhcp_audit, ping(target), arp_scan, port_scan(target,ports), sniff(ms), pcap(ms), wol(target), http_get(target).","name":"net_diag","parameters":{"properties":{"action":{"type":"string"},"ms":{"type":"integer"},"ports":{"type":"string"},"target":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"NVMe forensics across all SSDs. action: smart (default), error_log (Admin Page 0x01 failing LBAs), self_test_short, self_test_ext, self_test_log (Admin Page 0x06); optional ctrl index.","name":"nvme_smart","parameters":{"properties":{"action":{"type":"string"},"ctrl":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Open fullscreen Cranpose desktop-demo (tabs: counter, guide, controls-ui, shaders, shader-rect, liquid-ui, glass-tiles, glass-feed, music, room, xr, backrooms, explainer; Esc exits). Uses RTX 2070 GPU when no LLM fills VRAM.","name":"open_demo","parameters":{"properties":{"gpu":{"type":"boolean"},"tab":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Live-modify OS settings: power_mode, temp_target(80..96), fan_cpu/fan_gpu(0=auto,35..255), prefill_cores, decode_cores, loopcd, accent_color, max_tokens.","name":"os_tune","parameters":{"properties":{"accent_color":{"type":"string"},"decode_cores":{"type":"integer"},"fan_cpu":{"type":"integer"},"fan_gpu":{"type":"integer"},"loopcd":{"type":"string"},"max_tokens":{"type":"integer"},"power_mode":{"type":"string"},"prefill_cores":{"type":"integer"},"temp_target":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"List PCI/PCIe devices with names resolved dynamically from installed pci.ids (all=true includes bridges), or inspect full BAR0..BAR5 and capability linked list for one device via bdf (e.g. '00:1f.0').","name":"pci_list","parameters":{"properties":{"all":{"type":"boolean"},"bdf":{"type":"string"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Read UTF-8 text lines from ext4 SSD, Windows NTFS (/ntfs0/...), or /ram file.","name":"read_file","parameters":{"properties":{"max_lines":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Read UTF-8 text lines from ext4 SSD, NTFS (/ntfs0/...), exFAT/Ventoy USB (/exfat0/...), ISO 9660 (/iso0/...), or /ram file.","name":"read_file","parameters":{"properties":{"max_lines":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Register or remove a CranScript program as a persistent callable tool saved to /esp/CRANOS.DAT. Pass name+script (and description), or name+remove=true.","name":"register_tool","parameters":{"properties":{"description":{"type":"string"},"name":{"type":"string"},"remove":{"type":"boolean"},"script":{"type":"string"}},"required":["name"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Boot an on-demand disposable bare-metal AMD SVM Linux micro-VM (zero Linux runs at rest; 100% guest RAM reclaimed on exit). preset: wayland (CRANOSWL.CPO bridge demo), builder (CRANOSBL.CPO + slotb_builder.img offline rustc/Slot-B staging), or custom (kernel, initrd, blk, cmdline, mem_mib, max_exits).","name":"run_linux_vm","parameters":{"properties":{"blk":{"type":"string"},"cmdline":{"type":"string"},"gpu_passthrough":{"type":"boolean"},"initrd":{"type":"string"},"kernel":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"},"preset":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run CranScript (code or /ram path) with canvas, audio, ext4, Ring-0 PCI/MMIO/mem/IO/MSR/ACPI/DMA, raw xHCI USB, and ELF builtins. Pass arg='hw_docs' with no code for full hardware primitive signatures.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
@@ -1457,6 +1457,27 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     out.push('\n');
                 }
             }
+            let usb_disks = crate::xhci::disk_count();
+            if usb_disks > 0 {
+                out.push_str("USB disks:\n");
+                for ui in 0..usb_disks {
+                    if let Some(d) = crate::xhci::disk_info(ui) {
+                        let gib = d.total_sectors.saturating_mul(d.sector_size as u64)
+                            / (1024 * 1024 * 1024);
+                        out.push_str(&format!(
+                            "  usb{ui}: xhci {:02x}:{:02x}.{} port={} '{}' {} GiB ({} x {}B)\n",
+                            d.controller_pci.0,
+                            d.controller_pci.1,
+                            d.controller_pci.2,
+                            d.port,
+                            d.vendor_product,
+                            gib,
+                            d.total_sectors,
+                            d.sector_size,
+                        ));
+                    }
+                }
+            }
             ToolOutcome::plain(
                 resolved,
                 format!("[tool usb_list -> {} USB device(s)]", devs.len()),
@@ -1766,6 +1787,49 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     out,
                 );
             }
+            if trimmed.starts_with("/exfat")
+                || trimmed.starts_with("exfat")
+                || trimmed.starts_with("/iso")
+                || trimmed.starts_with("iso")
+            {
+                let is_iso = trimmed.starts_with("/iso") || trimmed.starts_with("iso");
+                let label = if is_iso { "ISO" } else { "exFAT" };
+                let rows: Result<Vec<(String, bool, u64)>, &'static str> = if is_iso {
+                    crate::iso9660::list_dir(trimmed)
+                        .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
+                } else {
+                    crate::exfat::list_dir(trimmed)
+                        .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
+                };
+                return match rows {
+                    Ok(entries) => {
+                        let total = entries.len();
+                        let mut out = format!("{label} dir {trimmed} ({total} entries):\n");
+                        for (name, is_dir, size) in entries.iter().take(60) {
+                            if *is_dir {
+                                out.push_str(&format!("  [DIR]  {name}/\n"));
+                            } else if *size >= 1024 * 1024 {
+                                out.push_str(&format!("  [FILE] {name} ({} MiB)\n", size / (1024 * 1024)));
+                            } else {
+                                out.push_str(&format!("  [FILE] {name} ({size} B)\n"));
+                            }
+                        }
+                        if total > 60 {
+                            out.push_str(&format!("  ... ({} more omitted)\n", total - 60));
+                        }
+                        ToolOutcome::plain(
+                            resolved,
+                            format!("[tool list_files({trimmed}) -> {total} {label} entries]"),
+                            out,
+                        )
+                    }
+                    Err(e) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool list_files({trimmed}) -> error: {e}]"),
+                        format!("error: {e}"),
+                    ),
+                };
+            }
             if trimmed.starts_with("/ntfs") || trimmed.starts_with("ntfs") {
                 return match ntfs::list_dir(trimmed) {
                     Ok(entries) => {
@@ -1852,6 +1916,33 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         resolved,
                         format!("[tool read_file({}) -> not found]", trimmed),
                         format!("error: '{}' not found in /ram", trimmed),
+                    ),
+                };
+            }
+            if trimmed.starts_with("/exfat")
+                || trimmed.starts_with("exfat")
+                || trimmed.starts_with("/iso")
+                || trimmed.starts_with("iso")
+            {
+                let start_line = extract_json_usize(json_payload, "start_line").unwrap_or(1);
+                let max_lines = extract_json_usize(json_payload, "max_lines").unwrap_or(60);
+                let is_iso = trimmed.starts_with("/iso") || trimmed.starts_with("iso");
+                let label = if is_iso { "ISO" } else { "exFAT" };
+                let res = if is_iso {
+                    crate::iso9660::read_text_file(trimmed, start_line, max_lines, 4096)
+                } else {
+                    crate::exfat::read_text_file(trimmed, start_line, max_lines, 4096)
+                };
+                return match res {
+                    Ok(text) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool read_file({trimmed}, L{start_line}) -> {} {label} lines]", text.lines().count()),
+                        text,
+                    ),
+                    Err(e) => ToolOutcome::plain(
+                        resolved,
+                        format!("[tool read_file({trimmed}) -> error: {e}]"),
+                        format!("error: {e}"),
                     ),
                 };
             }

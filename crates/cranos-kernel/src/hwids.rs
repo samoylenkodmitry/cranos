@@ -44,6 +44,33 @@ fn load_first_db(paths: &[&str]) -> CachedIds {
             };
         }
     }
+    let fname = paths
+        .first()
+        .and_then(|p| p.rsplit('/').next())
+        .unwrap_or("");
+    for (prefix, count, is_iso) in [
+        ("exfat", crate::exfat::volume_count(), false),
+        ("iso", crate::iso9660::volume_count(), true),
+    ] {
+        for idx in 0..count {
+            for rel in ["/cranos/refs/", "/cranos/", "/"] {
+                let full = format!("/{prefix}{idx}{rel}{fname}");
+                let res = if is_iso {
+                    crate::iso9660::read_file_range(&full, 0, MAX_IDS_BYTES)
+                } else {
+                    crate::exfat::read_file_range(&full, 0, MAX_IDS_BYTES)
+                };
+                if let Ok((raw, _)) = res
+                    && !raw.is_empty()
+                {
+                    return CachedIds {
+                        source: Some(full),
+                        text: String::from_utf8_lossy(&raw).into_owned(),
+                    };
+                }
+            }
+        }
+    }
     CachedIds {
         source: None,
         text: String::new(),

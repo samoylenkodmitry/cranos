@@ -520,6 +520,72 @@ fn load_esp_config(bs: &BootServices, st: &SystemTable) -> EspConfig {
     cfg
 }
 
+const VENTOY_GUID: crate::uefi::Guid = crate::uefi::Guid {
+    data1: 0x7777_2020,
+    data2: 0x2e77,
+    data3: 0x6576,
+    data4: [0x6e, 0x74, 0x6f, 0x79, 0x2e, 0x6e, 0x65, 0x74],
+};
+
+/// Captures Ventoy's `VentoyOsParam` UEFI variable and its referenced `ventoy_image_location`
+/// disk-extent table into `EFI_LOADER_DATA` pages before `ExitBootServices`.
+fn collect_ventoy_os_param(bs: &BootServices, st: &SystemTable) -> (u64, u32, u64, u32) {
+    if st.runtime_services.is_null() {
+        return (0, 0, 0, 0);
+    }
+    let rt = unsafe { &*st.runtime_services };
+    let mut name_buf = [0u16; 64];
+    let mut raw = [0u8; 512];
+    let mut sz = raw.len();
+    let mut attr = 0u32;
+    let status = (rt.get_variable)(
+        ascii_to_utf16("VentoyOsParam", &mut name_buf),
+        &VENTOY_GUID,
+        &mut attr,
+        &mut sz,
+        raw.as_mut_ptr() as *mut c_void,
+    );
+    if status != EFI_SUCCESS || sz != 512 {
+        return (0, 0, 0, 0);
+    }
+    let sum = raw.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    if sum != 0 {
+        return (0, 0, 0, 0);
+    }
+    let mut param_phys = 0u64;
+    if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, 1, &mut param_phys) != EFI_SUCCESS {
+        return (0, 0, 0, 0);
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(raw.as_ptr(), param_phys as *mut u8, 512);
+    }
+    let loc_src = u64::from_le_bytes([
+        raw[437], raw[438], raw[439], raw[440], raw[441], raw[442], raw[443], raw[444],
+    ]);
+    let loc_len = u32::from_le_bytes([raw[445], raw[446], raw[447], raw[448]]);
+    let mut loc_phys = 0u64;
+    let mut saved_loc_len = 0u32;
+    if loc_src != 0 && (28..=262_144).contains(&loc_len) {
+        let pages = (loc_len as usize).div_ceil(4096);
+        if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &mut loc_phys)
+            == EFI_SUCCESS
+        {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    loc_src as *const u8,
+                    loc_phys as *mut u8,
+                    loc_len as usize,
+                );
+            }
+            saved_loc_len = loc_len;
+        }
+    }
+    print_ascii(st, "[cranos-boot] VentoyOsParam captured (loc_len=");
+    print_u64(st, saved_loc_len as u64);
+    print_ascii(st, ")\r\n");
+    (param_phys, 512, loc_phys, saved_loc_len)
+}
+
 /// Reads UEFI `BootCurrent`, `BootOrder`, and `BootXXXX` labels via Runtime Services before
 /// `ExitBootServices` so the kernel can list boot targets cleanly without touching firmware later.
 fn collect_uefi_boot_entries(bs: &BootServices, st: &SystemTable) -> (u16, u64, u32) {
@@ -705,6 +771,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     // bare-metal PCIe NVMe driver and Model Chooser UI so boot completes in < 1s!
     let mut esp_cfg = load_esp_config(bs, st);
     let (boot_current, boot_entries_ptr, boot_entries_len) = collect_uefi_boot_entries(bs, st);
+    let (ventoy_os_param_addr, ventoy_os_param_len, ventoy_img_loc_addr, ventoy_img_loc_len) =
+        collect_ventoy_os_param(bs, st);
 
     let model = try_load_fat_model(bs, st);
     if model.is_none() {
@@ -946,6 +1014,10 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             static_mask: esp_cfg.static_mask,
             static_gw: esp_cfg.static_gw,
             static_dns: esp_cfg.static_dns,
+            ventoy_os_param_addr,
+            ventoy_os_param_len,
+            ventoy_img_loc_len,
+            ventoy_img_loc_addr,
         };
     }
 

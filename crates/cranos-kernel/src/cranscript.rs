@@ -265,10 +265,14 @@ pub const HW_PRIMITIVES_DOCS: &str = r##"CranScript Low-Level Hardware, Storage,
   usb_controllers() -> [[bus, dev, func, cap_base, max_ports, [connected_ports...]], ...]
   usb_control_in(ctrl_idx, port, bm_req, b_req, w_val, w_idx, len) -> [byte, ...]  (bm_req bit 7 set, len <= 1024)
   usb_control_out(ctrl_idx, port, bm_req, b_req, w_val, w_idx, [byte, ...]) -> bool  (F8 unlock required)
-- Ring-3 ELF64 Modules & Storage:
+- Ring-3 ELF64 Modules & Raw/Filesystem Storage:
   elf_run(name, a0=0, a1=0) -> json_str  (installed module in /esp/CRANOS.MOD)
   elf_run_last(a0=0, a1=0, a2=0, a3=0) -> rax  (latest artifact from vm_exec)
-  ssd_list(path) -> [name, ...]
+  block_disks() -> [[idx, name, sector_size, total_sectors], ...]  (NVMe + SATA + USB BOT)
+  block_read(disk_idx, byte_offset, len) -> [byte, ...]  (raw bytes, len <= 16384)
+  usb_disks() -> [[idx, bus, dev, func, port, label, sector_size, total_sectors], ...]
+  ventoy_info() -> str  (active Ventoy ISO mount details, or "none")
+  ssd_list(path) -> [name, ...]  (supports ext4, /exfat0/..., /iso0/...)
   ssd_read(path, start_line=1, max_lines=40) -> str  (up to 500 lines / 16 KiB)
   ssd_read_range(path, offset=0, len=4096) -> str  (UTF-8 lossy slice up to 16 KiB)
 Save any CranScript tool across reboots via register_tool(name, description, script).
@@ -1728,25 +1732,97 @@ impl Vm {
             }
             "ssd_list" => {
                 let p = args.first().map(Val::to_display).unwrap_or_else(|| String::from("/"));
-                let entries = ext4::list_dir(&p).map_err(String::from)?;
-                Ok(Val::List(
-                    entries.into_iter().take(64).map(|e| Val::Str(e.name)).collect(),
-                ))
+                let names: Vec<String> = if p.starts_with("/exfat") {
+                    crate::exfat::list_dir(&p)
+                        .map_err(String::from)?
+                        .into_iter()
+                        .take(64)
+                        .map(|e| e.name)
+                        .collect()
+                } else if p.starts_with("/iso") {
+                    crate::iso9660::list_dir(&p)
+                        .map_err(String::from)?
+                        .into_iter()
+                        .take(64)
+                        .map(|e| e.name)
+                        .collect()
+                } else {
+                    ext4::list_dir(&p)
+                        .map_err(String::from)?
+                        .into_iter()
+                        .take(64)
+                        .map(|e| e.name)
+                        .collect()
+                };
+                Ok(Val::List(names.into_iter().map(Val::Str).collect()))
             }
             "ssd_read" => {
                 let p = args.first().ok_or("ssd_read(path)")?.to_display();
                 let start = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(1).max(1) as usize;
                 let max_l = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(40).clamp(1, 500) as usize;
-                let text = ext4::read_text_file(&p, start, max_l, 16_384).map_err(String::from)?;
+                let text = if p.starts_with("/exfat") {
+                    crate::exfat::read_text_file(&p, start, max_l, 16_384).map_err(String::from)?
+                } else if p.starts_with("/iso") {
+                    crate::iso9660::read_text_file(&p, start, max_l, 16_384).map_err(String::from)?
+                } else {
+                    ext4::read_text_file(&p, start, max_l, 16_384).map_err(String::from)?
+                };
                 Ok(Val::Str(text))
             }
             "ssd_read_range" => {
                 let p = args.first().ok_or("ssd_read_range(path,offset,len)")?.to_display();
                 let offset = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(0).max(0) as u64;
                 let len = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(4096).clamp(1, 16_384) as usize;
-                let (bytes, _) = ext4::read_file_range(&p, offset, len).map_err(String::from)?;
+                let (bytes, _) = if p.starts_with("/exfat") {
+                    crate::exfat::read_file_range(&p, offset, len).map_err(String::from)?
+                } else if p.starts_with("/iso") {
+                    crate::iso9660::read_file_range(&p, offset, len).map_err(String::from)?
+                } else {
+                    ext4::read_file_range(&p, offset, len).map_err(String::from)?
+                };
                 Ok(Val::Str(String::from_utf8_lossy(&bytes).into_owned()))
             }
+            "block_disks" => {
+                let mut rows = Vec::new();
+                for i in 0..crate::block::disk_count() {
+                    if let Some(d) = crate::block::disk_info(i) {
+                        rows.push(Val::List(vec![
+                            Val::Int(i as i64),
+                            Val::Str(d.name),
+                            Val::Int(d.sector_size as i64),
+                            Val::Int(d.total_sectors as i64),
+                        ]));
+                    }
+                }
+                Ok(Val::List(rows))
+            }
+            "block_read" => {
+                let idx = args.first().ok_or("block_read(disk_idx,byte_offset,len)")?.as_i64()?.max(0) as usize;
+                let off = args.get(1).ok_or("block_read")?.as_i64()?.max(0) as u64;
+                let len = args.get(2).ok_or("block_read")?.as_i64()?.clamp(0, 16_384) as usize;
+                let mut buf = vec![0u8; len];
+                crate::block::read_bytes(idx, off, &mut buf).map_err(String::from)?;
+                Ok(Val::List(buf.into_iter().map(|b| Val::Int(b as i64)).collect()))
+            }
+            "usb_disks" => {
+                let mut rows = Vec::new();
+                for i in 0..xhci::disk_count() {
+                    if let Some(d) = xhci::disk_info(i) {
+                        rows.push(Val::List(vec![
+                            Val::Int(i as i64),
+                            Val::Int(d.controller_pci.0 as i64),
+                            Val::Int(d.controller_pci.1 as i64),
+                            Val::Int(d.controller_pci.2 as i64),
+                            Val::Int(d.port as i64),
+                            Val::Str(d.vendor_product),
+                            Val::Int(d.sector_size as i64),
+                            Val::Int(d.total_sectors as i64),
+                        ]));
+                    }
+                }
+                Ok(Val::List(rows))
+            }
+            "ventoy_info" => Ok(Val::Str(crate::iso9660::ventoy_status())),
             // Direct Ring-0 hardware & GPU bring-up bindings (all fault-trapped!)
             "gpu_bar0" => Ok(Val::Int(ring0::primary_gpu_bars().map(|b| b.0).unwrap_or(0) as i64)),
             "gpu_bar1" => Ok(Val::Int(ring0::primary_gpu_bars().map(|b| b.1).unwrap_or(0) as i64)),

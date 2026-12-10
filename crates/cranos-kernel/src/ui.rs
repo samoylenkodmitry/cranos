@@ -965,9 +965,8 @@ fn ModelsWindowView(
                     m.title.clone()
                 };
                 let meta = format!(
-                    "vol{}:{}  |  {}  |  arch: {}",
-                    m.vol_idx,
-                    m.path,
+                    "{}  |  {}  |  arch: {}",
+                    m.display_path(),
                     fmt_size_gib(m.size_bytes),
                     if m.arch.is_empty() { "unknown" } else { &m.arch }
                 );

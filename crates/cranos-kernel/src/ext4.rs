@@ -47,8 +47,16 @@ pub struct FsDirEntry {
     pub size: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelSource {
+    Ext4,
+    Exfat,
+    Iso,
+}
+
 #[derive(Clone, Debug)]
 pub struct DiscoveredModel {
+    pub source: ModelSource,
     pub vol_idx: usize,
     pub inode: u32,
     pub path: String,
@@ -56,6 +64,17 @@ pub struct DiscoveredModel {
     pub size_bytes: u64,
     pub arch: String,
     pub title: String,
+}
+
+impl DiscoveredModel {
+    /// Returns the canonical volume-qualified path (`volN:/...`, `/exfatN/...`, or `/isoN/...`).
+    pub fn display_path(&self) -> String {
+        match self.source {
+            ModelSource::Ext4 => format!("vol{}:{}", self.vol_idx, self.path),
+            ModelSource::Exfat => format!("/exfat{}{}", self.vol_idx, self.path),
+            ModelSource::Iso => format!("/iso{}{}", self.vol_idx, self.path),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -507,25 +526,20 @@ fn probe_ext4_super(disk_idx: usize, part_byte_start: u64) -> Option<(Ext4Super,
     ))
 }
 
-/// Peeks just the first 32 KiB of a `.gguf` file to read `general.name` and `general.architecture`
-/// without loading the multi-gigabyte weights!
-fn peek_gguf_metadata(vol: &Ext4Volume, inode: &Inode) -> (String, String) {
-    let Ok(hdr) = vol.read_inode_prefix(inode, 32 * 1024) else {
-        return (String::new(), String::new());
-    };
+/// Extracts `general.name` and `general.architecture` from the leading bytes of a `.gguf` header.
+pub fn peek_gguf_metadata_bytes(hdr: &[u8]) -> (String, String) {
     if hdr.len() < 24 || &hdr[0..4] != b"GGUF" {
         return (String::new(), String::new());
     }
     let extract_str = |key: &[u8]| -> Option<String> {
-        // Search for `<u64 len><key><u32 type=8><u64 vlen><vbytes>` inside header
         let klen = (key.len() as u64).to_le_bytes();
         let mut i = 24usize;
         while i + 8 + key.len() + 12 <= hdr.len() {
             if hdr[i..i + 8] == klen && &hdr[i + 8..i + 8 + key.len()] == key {
                 let off = i + 8 + key.len();
-                let vtype = le32(&hdr, off);
+                let vtype = le32(hdr, off);
                 if vtype == 8 {
-                    let vlen = le64(&hdr, off + 4) as usize;
+                    let vlen = le64(hdr, off + 4) as usize;
                     if vlen <= 128 && off + 12 + vlen <= hdr.len() {
                         if let Ok(s) = core::str::from_utf8(&hdr[off + 12..off + 12 + vlen]) {
                             return Some(String::from(s.trim()));
@@ -542,6 +556,13 @@ fn peek_gguf_metadata(vol: &Ext4Volume, inode: &Inode) -> (String, String) {
     (name, arch)
 }
 
+fn peek_gguf_metadata(vol: &Ext4Volume, inode: &Inode) -> (String, String) {
+    let Ok(hdr) = vol.read_inode_prefix(inode, 32 * 1024) else {
+        return (String::new(), String::new());
+    };
+    peek_gguf_metadata_bytes(&hdr)
+}
+
 static mut EXT4_VOLUMES: Vec<Ext4Volume> = Vec::new();
 
 /// Scans all NVMe and SATA AHCI disks for GPT partitions (and raw ext4 filesystems)
@@ -555,55 +576,29 @@ pub fn init() -> usize {
             continue;
         };
         let ss = info.sector_size as u64;
-        let mut gpt_hdr = vec![0u8; info.sector_size.max(512)];
-        let mut found_gpt = false;
-
-        if block::read_bytes(disk_idx, ss, &mut gpt_hdr).is_ok() && &gpt_hdr[0..8] == b"EFI PART" {
-            found_gpt = true;
-            let entries_lba = le64(&gpt_hdr, 72);
-            let num_entries = (le32(&gpt_hdr, 80) as usize).min(128);
-            let entry_size = (le32(&gpt_hdr, 84) as usize).max(128).min(512);
-            let table_bytes = num_entries * entry_size;
-            let mut table = vec![0u8; table_bytes];
-            if block::read_bytes(disk_idx, entries_lba * ss, &mut table).is_ok() {
-                for p in 0..num_entries {
-                    let off = p * entry_size;
-                    if off + 56 > table.len() {
-                        break;
-                    }
-                    let type_guid = &table[off..off + 16];
-                    if type_guid.iter().all(|&b| b == 0) {
-                        continue;
-                    }
-                    let first_lba = le64(&table, off + 32);
-                    let last_lba = le64(&table, off + 40);
-                    if first_lba == 0 || last_lba <= first_lba {
-                        continue;
-                    }
-                    let byte_start = first_lba * ss;
-                    let byte_len = (last_lba - first_lba + 1) * ss;
-                    if let Some((sb, label)) = probe_ext4_super(disk_idx, byte_start) {
-                        let vol_idx = vols.len();
-                        kprintln!(
-                            "[ext4] Mounted vol{} ({}p{}, {} GiB, bs={}, label='{}')",
-                            vol_idx,
-                            info.name,
-                            p + 1,
-                            byte_len / (1024 * 1024 * 1024),
-                            sb.block_size,
-                            label
-                        );
-                        vols.push(Ext4Volume {
-                            vol_idx,
-                            disk_idx,
-                            part_num: p + 1,
-                            part_byte_start: byte_start,
-                            part_bytes: byte_len,
-                            label,
-                            sb,
-                        });
-                    }
-                }
+        let parts = block::disk_partitions(disk_idx);
+        let found_gpt = !parts.is_empty();
+        for (part_num, byte_start, byte_len) in parts {
+            if let Some((sb, label)) = probe_ext4_super(disk_idx, byte_start) {
+                let vol_idx = vols.len();
+                kprintln!(
+                    "[ext4] Mounted vol{} ({}p{}, {} GiB, bs={}, label='{}')",
+                    vol_idx,
+                    info.name,
+                    part_num,
+                    byte_len / (1024 * 1024 * 1024),
+                    sb.block_size,
+                    label
+                );
+                vols.push(Ext4Volume {
+                    vol_idx,
+                    disk_idx,
+                    part_num,
+                    part_byte_start: byte_start,
+                    part_bytes: byte_len,
+                    label,
+                    sb,
+                });
             }
         }
 
@@ -684,6 +679,7 @@ fn scan_dir_for_gguf(vol: &Ext4Volume, dir_path: &str, out: &mut Vec<DiscoveredM
         }
         let (title, arch) = peek_gguf_metadata(vol, &inode);
         out.push(DiscoveredModel {
+            source: ModelSource::Ext4,
             vol_idx: vol.vol_idx,
             inode: e.inode,
             path: full_path,
@@ -718,6 +714,8 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
             }
         }
     }
+    found.extend(crate::exfat::discover_models());
+    found.extend(crate::iso9660::discover_models());
     // Separate companion DFlash/DFlash2 speculative drafters from standalone chat models.
     let mut chat_models = Vec::with_capacity(found.len());
     let mut drafters = Vec::new();
@@ -781,6 +779,25 @@ pub fn load_model_to_phys(
     dst_phys: u64,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), &'static str> {
+    match model.source {
+        ModelSource::Exfat => {
+            let full = model.display_path();
+            let f = crate::exfat::open_file(&full)?;
+            if f.size != model.size_bytes {
+                return Err("exFAT model file size changed");
+            }
+            return f.stream_to_phys(dst_phys, on_progress);
+        }
+        ModelSource::Iso => {
+            let full = model.display_path();
+            let f = crate::iso9660::open_file(&full)?;
+            if f.size() != model.size_bytes {
+                return Err("ISO model file size changed");
+            }
+            return f.stream_to_phys(dst_phys, on_progress);
+        }
+        ModelSource::Ext4 => {}
+    }
     let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
     let vol = vols.get(model.vol_idx).ok_or("invalid ext4 volume")?;
     let inode = vol.read_inode(model.inode)?;

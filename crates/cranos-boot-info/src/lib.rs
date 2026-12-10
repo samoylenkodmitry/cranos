@@ -101,6 +101,12 @@ pub struct BootInfo {
     pub static_mask: [u8; 4],
     pub static_gw: [u8; 4],
     pub static_dns: [u8; 4],
+    /// Identity-mapped copy of Ventoy's 512-byte `VentoyOsParam` UEFI variable, or `0`.
+    pub ventoy_os_param_addr: u64,
+    pub ventoy_os_param_len: u32,
+    pub ventoy_img_loc_len: u32,
+    /// Identity-mapped copy of Ventoy's `ventoy_image_location` disk region table, or `0`.
+    pub ventoy_img_loc_addr: u64,
 }
 
 impl BootInfo {

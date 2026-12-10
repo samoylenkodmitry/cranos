@@ -1650,8 +1650,10 @@ impl NetStack {
             let (sw, sh) = fb::screen_dims();
             let esp_info = crate::fat32::summary_line();
             let ntfs_info = crate::ntfs::summary_line();
+            let exfat_info = crate::exfat::summary_line();
+            let ventoy_info = crate::iso9660::ventoy_status();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -1668,9 +1670,14 @@ impl NetStack {
                 crate::nvgpu::is_ready(),
                 crate::nvgpu_llm::is_active(),
                 crate::ahci::disk_count(),
+                crate::xhci::disk_count(),
+                crate::exfat::volume_count(),
+                crate::iso9660::volume_count(),
                 crate::zim::archive_count(),
                 json_escape(&esp_info),
                 json_escape(&ntfs_info),
+                json_escape(&exfat_info),
+                json_escape(&ventoy_info),
                 crate::sandbox::is_ready(),
                 !self.auth_token.is_empty(),
                 is_airgap(),
@@ -1812,12 +1819,11 @@ impl NetStack {
                     body.push(',');
                 }
                 body.push_str(&format!(
-                    "{{\"index\":{},\"title\":\"{}\",\"filename\":\"{}\",\"path\":\"vol{}:{}\",\"arch\":\"{}\",\"size_mib\":{}}}",
+                    "{{\"index\":{},\"title\":\"{}\",\"filename\":\"{}\",\"path\":\"{}\",\"arch\":\"{}\",\"size_mib\":{}}}",
                     i,
                     json_escape(&m.title),
                     json_escape(&m.filename),
-                    m.vol_idx,
-                    json_escape(&m.path),
+                    json_escape(&m.display_path()),
                     json_escape(&m.arch),
                     m.size_bytes / (1024 * 1024)
                 ));

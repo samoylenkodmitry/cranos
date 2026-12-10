@@ -65,12 +65,20 @@ pub struct ZimArticle {
 
 enum BackingFile {
     Ext4(ext4::OpenFile),
+    Exfat(crate::exfat::ExfatFile),
+    Iso(crate::iso9660::IsoFile),
     Ntfs { path: String, size: u64 },
 }
 
 impl BackingFile {
     fn open(path: &str) -> Result<Self, String> {
-        if path.starts_with("/ntfs") {
+        if path.starts_with("/exfat") {
+            let f = crate::exfat::open_file(path).map_err(String::from)?;
+            Ok(Self::Exfat(f))
+        } else if path.starts_with("/iso") {
+            let f = crate::iso9660::open_file(path).map_err(String::from)?;
+            Ok(Self::Iso(f))
+        } else if path.starts_with("/ntfs") {
             let (_, sz) = ntfs::read_file_range(path, 0, 1).map_err(String::from)?;
             Ok(Self::Ntfs {
                 path: String::from(path),
@@ -85,6 +93,8 @@ impl BackingFile {
     fn size(&self) -> u64 {
         match self {
             Self::Ext4(f) => f.size(),
+            Self::Exfat(f) => f.size,
+            Self::Iso(f) => f.size(),
             Self::Ntfs { size, .. } => *size,
         }
     }
@@ -98,6 +108,20 @@ impl BackingFile {
                 let got = f.read_at(offset, dst).map_err(String::from)?;
                 if got < dst.len() {
                     return Err(String::from("unexpected EOF in ext4 ZIM file"));
+                }
+                Ok(())
+            }
+            Self::Exfat(f) => {
+                let got = f.read_at(offset, dst).map_err(String::from)?;
+                if got < dst.len() {
+                    return Err(String::from("unexpected EOF in exFAT ZIM file"));
+                }
+                Ok(())
+            }
+            Self::Iso(f) => {
+                let got = f.read_at(offset, dst).map_err(String::from)?;
+                if got < dst.len() {
+                    return Err(String::from("unexpected EOF in ISO ZIM file"));
                 }
                 Ok(())
             }
@@ -1004,6 +1028,16 @@ pub fn discover(force: bool) -> Vec<ZimArchiveInfo> {
         for sub in ["/kiwix", "/zim"] {
             let p = format!("/ntfs{}{}", ni, sub);
             scan_ntfs_dir_for_zim(&p, &mut found);
+        }
+    }
+    for (full_path, name) in crate::exfat::discover_zims()
+        .into_iter()
+        .chain(crate::iso9660::discover_zims())
+    {
+        if !found.iter().any(|z| z.path == full_path)
+            && let Ok(mut oz) = OpenZim::open(&full_path, &name)
+        {
+            found.push(oz.info());
         }
     }
     found.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));

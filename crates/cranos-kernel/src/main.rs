@@ -17,6 +17,7 @@ mod desktop_apps;
 mod desktop_md;
 mod elf_loader;
 mod elf_store;
+mod exfat;
 mod ext4;
 mod fat32;
 mod fb;
@@ -28,6 +29,7 @@ mod hwids;
 mod idt;
 mod input;
 mod iommu;
+mod iso9660;
 mod kvm;
 mod llm_session;
 mod mem;
@@ -398,20 +400,19 @@ fn load_discovered_model(
         s.load_error = None;
         s.loading_progress = Some(ModelLoadProgress {
             title: title.clone(),
-            path: format!("vol{}:{}", model.vol_idx, model.path),
+            path: model.display_path(),
             done_bytes: 0,
             total_bytes: model.size_bytes,
             mb_per_sec: 0,
-            stage: String::from("Streaming from NVMe SSD via DMA..."),
+            stage: String::from("Streaming model via block DMA..."),
         });
         s.notify();
     }
     render_cranpose_frame(ui, hw_fb, dirty, rgba_scratch, show_cursor);
 
     kprintln!(
-        "[llm] Streaming vol{}:{} ({} MiB) -> arena {:#x}...",
-        model.vol_idx,
-        model.path,
+        "[llm] Streaming {} ({} MiB) -> arena {:#x}...",
+        model.display_path(),
         model.size_bytes / (1024 * 1024),
         arena_phys
     );
@@ -679,6 +680,15 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     }
     let ntfs_vols = ntfs::init();
     let ext4_vols = ext4::init();
+    let exfat_vols = exfat::init();
+    let iso_vols = iso9660::init(boot_info);
+    kprintln!(
+        "[storage] usb_disks={} exfat={} iso={} ventoy={}",
+        xhci::disk_count(),
+        exfat_vols,
+        iso_vols,
+        iso9660::ventoy_status()
+    );
     let net_ok = net::init(boot_info.pml4_phys_addr, boot_info);
     let discovered_models = ext4::discover_models();
     let discovered_zims = zim::discover(false);

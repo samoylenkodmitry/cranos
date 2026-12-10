@@ -1037,7 +1037,13 @@ pub fn discover(force: bool) -> Vec<ZimArchiveInfo> {
         if !found.iter().any(|z| z.path == full_path)
             && let Ok(mut oz) = OpenZim::open(&full_path, &name)
         {
-            found.push(oz.info());
+            let info = oz.info();
+            let dup = found
+                .iter()
+                .any(|z| z.filename.eq_ignore_ascii_case(&info.filename) && z.size_bytes == info.size_bytes);
+            if !dup {
+                found.push(info);
+            }
         }
     }
     found.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));

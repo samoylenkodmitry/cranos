@@ -35,9 +35,31 @@ COREBOOT_SUBDIRS = ("src/superio", "src/ec", "src/soc", "src/cpu", "src/southbri
 NVIDIA_SUBDIRS = ("src/common/sdk/nvidia/inc", "src/nvidia/arch", "src/nvidia/generated")
 MESA_SUBDIRS = ("src/amd/registers", "src/intel/genxml", "src/nouveau/headers")
 
-PCI_PAIR_RE = re.compile(r"PCI_DEVICE\s*\(\s*0x([0-9a-fA-F]{4})\s*,\s*0x([0-9a-fA-F]{4})\s*\)")
-USB_PAIR_RE = re.compile(r"USB_DEVICE(?:_INFO|_AND_INTERFACE_INFO)?\s*\(\s*0x([0-9a-fA-F]{4})\s*,\s*0x([0-9a-fA-F]{4})")
+UPSTREAM_REPOS = (
+    ("linux", "https://github.com/torvalds/linux.git", LINUX_SUBDIRS),
+    ("coreboot", "https://github.com/coreboot/coreboot.git", COREBOOT_SUBDIRS),
+    ("nvidia-open", "https://github.com/NVIDIA/open-gpu-kernel-modules.git", NVIDIA_SUBDIRS),
+    ("mesa", "https://gitlab.freedesktop.org/mesa/mesa.git", MESA_SUBDIRS),
+)
+
+PCI_PAIR_RE = re.compile(r"PCI_DEVICE(?:_SUB|_DATA)?\s*\(\s*0x([0-9a-fA-F]{4})\s*,\s*0x([0-9a-fA-F]{4})\s*[,)]")
+USB_PAIR_RE = re.compile(r"(?:USB_DEVICE(?:_INFO|_AND_INTERFACE_INFO)?|HID_USB_DEVICE)\s*\(\s*0x([0-9a-fA-F]{4})\s*,\s*0x([0-9a-fA-F]{4})")
 ACPI_HID_RE = re.compile(r'"((?:PNP|ACPI|INT|INTC|AMD|AMDI|SYNA|ELAN|MSFT|LEN|DELL|HPQ|ASUS|NVDA|REAL)[0-9A-F]{3,5})"')
+
+
+def fetch_sparse_repo(dest: Path, url: str, subdirs: tuple[str, ...]) -> Path:
+    if (dest / ".git").exists():
+        print(f"[build_hw_corpus_zim] reusing {dest}", flush=True)
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    print(f"[build_hw_corpus_zim] sparse-cloning {url} -> {dest}", flush=True)
+    subprocess.run(
+        ["git", "clone", "--depth=1", "--filter=blob:none", "--no-checkout", "--single-branch", url, str(dest)],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(dest), "sparse-checkout", "set", "--cone", *subdirs], check=True)
+    subprocess.run(["git", "-C", str(dest), "checkout", "--quiet"], check=True)
+    return dest
 
 
 def extract_hw_tags(text: str, limit: int = 48) -> list[str]:
@@ -99,7 +121,9 @@ def render_article(rel_path: str, text: str) -> tuple[str, str]:
     return title, body
 
 
-def write_with_libzim(entries: list[tuple[str, Path]], out_zim: Path, title: str, name: str) -> None:
+def write_with_libzim(
+    entries: list[tuple[str, Path]], out_zim: Path, title: str, name: str, workers: int
+) -> None:
     from libzim.writer import Creator, Hint, Item, StringProvider  # type: ignore
 
     class HtmlItem(Item):
@@ -125,7 +149,12 @@ def write_with_libzim(entries: list[tuple[str, Path]], out_zim: Path, title: str
             return {Hint.FRONT_ARTICLE: True}
 
     out_zim.parent.mkdir(parents=True, exist_ok=True)
-    creator = Creator(str(out_zim)).config_indexing(True, "eng").config_clustersize(2 * 1024 * 1024)
+    creator = (
+        Creator(str(out_zim))
+        .config_indexing(True, "eng")
+        .config_clustersize(2 * 1024 * 1024)
+        .config_nbworkers(max(1, workers))
+    )
     with creator:
         creator.set_mainpath("index.html")
         creator.add_metadata("Name", name)
@@ -136,19 +165,23 @@ def write_with_libzim(entries: list[tuple[str, Path]], out_zim: Path, title: str
         creator.add_metadata("Date", dt.date.today().isoformat())
         creator.add_metadata("Description", "Offline hardware, chipset, firmware, GPU, and driver source corpus")
         index_links: list[str] = []
-        for rel_path, src in entries:
-            text = src.read_text(encoding="utf-8", errors="replace")
+        total = len(entries)
+        for idx, (rel_path, src) in enumerate(entries, 1):
+            text = src.read_text(encoding="utf-8", errors="replace").replace("\x00", "")
             item_title, doc = render_article(rel_path, text)
             art_path = f"doc/{rel_path}.html"
             creator.add_item(HtmlItem(art_path, item_title, doc))
             if len(index_links) < 2000:
                 index_links.append(f"<li><a href=\"{html.escape(art_path)}\">{html.escape(rel_path)}</a></li>")
+            if idx % 10000 == 0 or idx == total:
+                print(f"[build_hw_corpus_zim] queued {idx}/{total}", flush=True)
         index_html = (
             f"<!doctype html><html><head><meta charset=\"utf-8\"><title>{html.escape(title)}</title></head>"
-            f"<body><h1>{html.escape(title)}</h1><p>{len(entries)} indexed source files.</p>"
+            f"<body><h1>{html.escape(title)}</h1><p>{total} indexed source files.</p>"
             f"<ul>{''.join(index_links)}</ul></body></html>"
         )
         creator.add_item(HtmlItem("index.html", title, index_html))
+        print("[build_hw_corpus_zim] finalizing Xapian index and ZIM clusters...", flush=True)
 
 
 def stage_html(entries: list[tuple[str, Path]], stage_dir: Path, title: str) -> None:
@@ -176,6 +209,8 @@ def main() -> int:
     ap.add_argument("--coreboot", type=Path, help="Path to upstream coreboot checkout")
     ap.add_argument("--nvidia-open", type=Path, help="Path to NVIDIA open-gpu-kernel-modules checkout")
     ap.add_argument("--mesa", type=Path, help="Path to upstream Mesa checkout")
+    ap.add_argument("--fetch-dir", type=Path, help="Sparse-clone missing upstream repos (linux, coreboot, nvidia-open, mesa) under this directory")
+    ap.add_argument("--workers", type=int, default=min(os.cpu_count() or 1, 8), help="libzim indexing/compression worker threads")
     ap.add_argument("--extra", action="append", default=[], help="Extra label=path tree (repeatable)")
     ap.add_argument("--name", default="cranos_hw_corpus_en", help="ZIM metadata Name")
     ap.add_argument("--title", default="CranOS Hardware & Driver Corpus", help="ZIM display Title")
@@ -183,13 +218,20 @@ def main() -> int:
     ap.add_argument("--stage-only", type=Path, help="Emit staged HTML directory without running libzim")
     args = ap.parse_args()
 
+    roots = {
+        "linux": args.linux,
+        "coreboot": args.coreboot,
+        "nvidia-open": args.nvidia_open,
+        "mesa": args.mesa,
+    }
+    if args.fetch_dir is not None:
+        for label, url, subdirs in UPSTREAM_REPOS:
+            if roots[label] is None:
+                roots[label] = fetch_sparse_repo(args.fetch_dir / label, url, subdirs)
+
     entries: list[tuple[str, Path]] = []
-    for label, path, subdirs in (
-        ("linux", args.linux, LINUX_SUBDIRS),
-        ("coreboot", args.coreboot, COREBOOT_SUBDIRS),
-        ("nvidia-open", args.nvidia_open, NVIDIA_SUBDIRS),
-        ("mesa", args.mesa, MESA_SUBDIRS),
-    ):
+    for label, _, subdirs in UPSTREAM_REPOS:
+        path = roots[label]
         if path is not None:
             entries.extend(iter_tree_files(label, path, subdirs))
     for spec in args.extra:
@@ -211,7 +253,7 @@ def main() -> int:
 
     try:
         import libzim  # noqa: F401
-        write_with_libzim(entries, args.out, args.title, args.name)
+        write_with_libzim(entries, args.out, args.title, args.name, args.workers)
     except ImportError:
         zimwriterfs = shutil.which("zimwriterfs")
         if not zimwriterfs:

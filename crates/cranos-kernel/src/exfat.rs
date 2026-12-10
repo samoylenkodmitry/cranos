@@ -8,6 +8,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use crate::block;
 use crate::ext4::{self, DiscoveredModel, ModelSource};
@@ -15,6 +16,7 @@ use crate::kprintln;
 
 const MAX_DIR_BYTES: usize = 4 * 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const CHECKPOINT_STRIDE: u64 = 1024;
 
 #[derive(Clone, Debug)]
 pub struct ExfatEntry {
@@ -33,6 +35,7 @@ pub struct ExfatFile {
     pub valid_size: u64,
     pub first_cluster: u32,
     pub no_fat_chain: bool,
+    checkpoints: RefCell<Vec<u32>>,
 }
 
 struct ExfatVolume {
@@ -115,6 +118,7 @@ impl ExfatVolume {
         &self,
         first_cluster: u32,
         no_fat_chain: bool,
+        checkpoints: Option<&RefCell<Vec<u32>>>,
         mut offset: u64,
         mut remaining: u64,
         mut emit: impl FnMut(u64, u64) -> Result<(), &'static str>,
@@ -131,11 +135,37 @@ impl ExfatVolume {
         }
         let cs = self.cluster_size;
         let mut cache = FatCache::new();
-        let mut cur = first_cluster;
-        let skip_clusters = offset / cs;
+        let target_cluster = offset / cs;
         offset %= cs;
-        for _ in 0..skip_clusters {
+        let (mut cur_idx, mut cur) = if let Some(cp_cell) = checkpoints {
+            let cp = cp_cell.borrow();
+            let want_slot = (target_cluster / CHECKPOINT_STRIDE) as usize;
+            if want_slot > 0 && !cp.is_empty() {
+                let slot = want_slot.min(cp.len()) - 1;
+                (((slot as u64) + 1) * CHECKPOINT_STRIDE, cp[slot])
+            } else {
+                (0, first_cluster)
+            }
+        } else {
+            (0, first_cluster)
+        };
+        let mut new_cps: Vec<(usize, u32)> = Vec::new();
+        while cur_idx < target_cluster {
             cur = cache.next_cluster(self, cur).ok_or("exFAT chain ended early")?;
+            cur_idx += 1;
+            if checkpoints.is_some() && cur_idx % CHECKPOINT_STRIDE == 0 {
+                new_cps.push(((cur_idx / CHECKPOINT_STRIDE) as usize - 1, cur));
+            }
+        }
+        if let Some(cp_cell) = checkpoints
+            && !new_cps.is_empty()
+        {
+            let mut cp = cp_cell.borrow_mut();
+            for (slot, cl) in new_cps {
+                if slot == cp.len() {
+                    cp.push(cl);
+                }
+            }
         }
         while remaining > 0 {
             let run_start = cur;
@@ -460,6 +490,7 @@ fn open_on_volume(vol_idx: usize, rel: &str) -> Result<ExfatFile, &'static str> 
         valid_size: entry.valid_size,
         first_cluster: entry.first_cluster,
         no_fat_chain: entry.no_fat_chain,
+        checkpoints: RefCell::new(Vec::new()),
     })
 }
 
@@ -477,6 +508,7 @@ impl ExfatFile {
             vol.for_each_extent(
                 self.first_cluster,
                 self.no_fat_chain,
+                Some(&self.checkpoints),
                 offset,
                 valid_end as u64,
                 |disk_off, len| {
@@ -506,6 +538,7 @@ impl ExfatFile {
             vol.for_each_extent(
                 self.first_cluster,
                 self.no_fat_chain,
+                None,
                 0,
                 self.valid_size,
                 |mut disk_off, mut len| {

@@ -1213,11 +1213,12 @@ impl Framebuffer {
                 if CURSOR_MASK[row][col] != 0 {
                     let px = self.saved_under[row * CURSOR_W + col];
                     unsafe {
-                        self.ptr.add(y * self.stride as usize + x).write(px);
+                        self.ptr.add(y * self.stride as usize + x).write_volatile(px);
                     }
                 }
             }
         }
+        unsafe { core::arch::x86_64::_mm_sfence() };
         self.cursor_drawn = false;
     }
 
@@ -1273,11 +1274,12 @@ impl Framebuffer {
                         unsafe { p.read() }
                     };
                     unsafe {
-                        p.write(if m == 1 { black } else { white });
+                        p.write_volatile(if m == 1 { black } else { white });
                     }
                 }
             }
         }
+        unsafe { core::arch::x86_64::_mm_sfence() };
         self.cursor_drawn = true;
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }

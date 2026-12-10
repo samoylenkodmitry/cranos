@@ -144,7 +144,7 @@ pub fn ram_hot_reload(path: &str, content: &str) -> Result<usize, String> {
         return Err(String::from("filename cannot be empty"));
     }
     if content.len() > MAX_RAM_FILE_BYTES {
-        return Err(String::from("file exceeds 64 KiB /ram limit"));
+        return Err(String::from("file exceeds 256 KiB /ram limit"));
     }
     if norm.ends_with(".cs") {
         let _ = check_script(content)?;
@@ -193,7 +193,7 @@ pub fn register_custom_tool(name: &str, description: &str, script: &str) -> Resu
         ));
     }
     if script.trim().is_empty() || script.len() > MAX_RAM_FILE_BYTES {
-        return Err(String::from("script must be non-empty and <= 64 KiB"));
+        return Err(String::from("script must be non-empty and <= 256 KiB"));
     }
     let _ = check_script(script)?;
     let clean_desc = if description.trim().is_empty() {
@@ -220,6 +220,59 @@ pub fn register_custom_tool(name: &str, description: &str, script: &str) -> Resu
     CUSTOM_TOOLS_REV.fetch_add(1, Ordering::AcqRel);
     Ok(())
 }
+
+pub fn remove_custom_tool(name: &str) -> bool {
+    let clean_name = name.trim();
+    unsafe {
+        let list = &mut *(&raw mut CUSTOM_TOOLS);
+        let before = list.len();
+        list.retain(|t| t.name != clean_name);
+        if list.len() != before {
+            CUSTOM_TOOLS_REV.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+    }
+    false
+}
+
+/// Concise reference returned by `run_script(arg="hw_docs")` for building bus tools and drivers in CranScript.
+pub const HW_PRIMITIVES_DOCS: &str = r##"CranScript Low-Level Hardware, Storage, USB & Module Primitives:
+- PCI / ECAM:
+  pci_ecam() -> [base, start_bus, end_bus]  (from ACPI MCFG, or [0,0,0])
+  pci_read32(bus, dev, func, off) -> u32  (off 0..4095; >= 256 uses PCIe ECAM)
+  pci_write32(bus, dev, func, off, val) -> bool  (off 0..4095; F8 unlock required)
+- Firmware, Motherboard & Physical Memory (fault-trapped):
+  acpi_rsdp() -> phys_addr  (walk XSDT/RSDT -> FACP -> DSDT and SSDT AML tables)
+  smbios_addr() -> phys_addr  (SMBIOS 2.1/3.0 entry point: BIOS, board, CPU, caches, slots, TPM, DIMMs)
+  efi_mmap() -> [[start, len, kind], ...]  (0=usable,1=reserved,2=acpi,3=mmio,4=kernel,5=model,6=boot)
+  gop_info() -> [fb_phys, size, width, height, stride_pixels, format]
+  cpu_regs() -> [cr0, cr2, cr3, cr4, efer, xcr0, apic_base]
+  mem_read8(phys) / mem_read16(phys) / mem_read32(phys) / mem_read64(phys) -> int
+  mem_write64(phys, val) -> bool  (F8 unlock required)
+  mmio_map_uc(phys, size) -> bool
+  mmio_read32(phys) -> u32
+  mmio_write32(phys, val) -> bool  (F8 unlock required)
+  gpu_bar0() / gpu_bar1() / gpu_bar3() / jit_arena() -> phys_addr
+- DMA, Ring-0 Lock, Port I/O, CPUID & MSR:
+  ring0_unlocked() -> bool
+  dma_alloc(size, align=4096) -> phys_addr  (zeroed; max 1 MiB/call, 8 MiB total; F8 unlock required)
+  io_in8(port) / io_in16(port) / io_in32(port) -> int
+  io_out8(port, val) / io_out16(port, val) / io_out32(port, val) -> bool  (F8 unlock required)
+  rdmsr(msr) -> u64; wrmsr(msr, val) -> bool  (F8 unlock required)
+  cpuid(leaf, sub=0) -> [eax, ebx, ecx, edx]
+  exec_x86(asm_or_hex, a0..a3) -> rax  (F8 unlock required)
+- Raw xHCI USB (refuses to disturb live bound HID ports):
+  usb_controllers() -> [[bus, dev, func, cap_base, max_ports, [connected_ports...]], ...]
+  usb_control_in(ctrl_idx, port, bm_req, b_req, w_val, w_idx, len) -> [byte, ...]  (bm_req bit 7 set, len <= 1024)
+  usb_control_out(ctrl_idx, port, bm_req, b_req, w_val, w_idx, [byte, ...]) -> bool  (F8 unlock required)
+- Ring-3 ELF64 Modules & Storage:
+  elf_run(name, a0=0, a1=0) -> json_str  (installed module in /esp/CRANOS.MOD)
+  elf_run_last(a0=0, a1=0, a2=0, a3=0) -> rax  (latest artifact from vm_exec)
+  ssd_list(path) -> [name, ...]
+  ssd_read(path, start_line=1, max_lines=40) -> str  (up to 500 lines / 16 KiB)
+  ssd_read_range(path, offset=0, len=4096) -> str  (UTF-8 lossy slice up to 16 KiB)
+Save any CranScript tool across reboots via register_tool(name, description, script).
+"##;
 
 pub fn custom_tools() -> Vec<CustomTool> {
     unsafe { (*(&raw const CUSTOM_TOOLS)).clone() }
@@ -1683,9 +1736,16 @@ impl Vm {
             "ssd_read" => {
                 let p = args.first().ok_or("ssd_read(path)")?.to_display();
                 let start = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(1).max(1) as usize;
-                let max_l = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(40).clamp(1, 120) as usize;
-                let text = ext4::read_text_file(&p, start, max_l, 2400).map_err(String::from)?;
+                let max_l = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(40).clamp(1, 500) as usize;
+                let text = ext4::read_text_file(&p, start, max_l, 16_384).map_err(String::from)?;
                 Ok(Val::Str(text))
+            }
+            "ssd_read_range" => {
+                let p = args.first().ok_or("ssd_read_range(path,offset,len)")?.to_display();
+                let offset = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(0).max(0) as u64;
+                let len = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(4096).clamp(1, 16_384) as usize;
+                let (bytes, _) = ext4::read_file_range(&p, offset, len).map_err(String::from)?;
+                Ok(Val::Str(String::from_utf8_lossy(&bytes).into_owned()))
             }
             // Direct Ring-0 hardware & GPU bring-up bindings (all fault-trapped!)
             "gpu_bar0" => Ok(Val::Int(ring0::primary_gpu_bars().map(|b| b.0).unwrap_or(0) as i64)),
@@ -1696,16 +1756,16 @@ impl Vm {
                 let b = args.first().ok_or("pci_read32(b,d,f,off)")?.as_i64()? as u8;
                 let d = args.get(1).ok_or("pci_read32(b,d,f,off)")?.as_i64()? as u8;
                 let f = args.get(2).ok_or("pci_read32(b,d,f,off)")?.as_i64()? as u8;
-                let o = args.get(3).ok_or("pci_read32(b,d,f,off)")?.as_i64()? as u8;
-                Ok(Val::Int(ring0::pci_read32(b, d, f, o) as i64))
+                let o = args.get(3).ok_or("pci_read32(b,d,f,off)")?.as_i64()? as u16;
+                Ok(Val::Int(ring0::pci_read32_ext(b, d, f, o) as i64))
             }
             "pci_write32" => {
                 let b = args.first().ok_or("pci_write32(b,d,f,off,val)")?.as_i64()? as u8;
                 let d = args.get(1).ok_or("pci_write32")?.as_i64()? as u8;
                 let f = args.get(2).ok_or("pci_write32")?.as_i64()? as u8;
-                let o = args.get(3).ok_or("pci_write32")?.as_i64()? as u8;
+                let o = args.get(3).ok_or("pci_write32")?.as_i64()? as u16;
                 let v = args.get(4).ok_or("pci_write32")?.as_i64()? as u32;
-                ring0::pci_write32(b, d, f, o, v).map_err(String::from)?;
+                ring0::pci_write32_ext(b, d, f, o, v).map_err(String::from)?;
                 Ok(Val::Bool(true))
             }
             "mmio_map_uc" => {
@@ -1783,6 +1843,138 @@ impl Vm {
                 let a3 = args.get(4).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let (rax, _, _) = ring0::exec_x86(&code, a0, a1, a2, a3)?;
                 Ok(Val::Int(rax as i64))
+            }
+            "acpi_rsdp" => Ok(Val::Int(acpi::rsdp_phys() as i64)),
+            "smbios_addr" => Ok(Val::Int(crate::forensics::smbios_phys() as i64)),
+            "efi_mmap" => {
+                let rows = crate::forensics::memory_map_snapshot()
+                    .into_iter()
+                    .map(|(start, len, kind)| {
+                        Val::List(vec![
+                            Val::Int(start as i64),
+                            Val::Int(len as i64),
+                            Val::Int(kind as i64),
+                        ])
+                    })
+                    .collect();
+                Ok(Val::List(rows))
+            }
+            "gop_info" => {
+                let (phys, size, w, h, stride, fmt) = crate::forensics::gop_framebuffer_info();
+                Ok(Val::List(vec![
+                    Val::Int(phys as i64),
+                    Val::Int(size as i64),
+                    Val::Int(w as i64),
+                    Val::Int(h as i64),
+                    Val::Int(stride as i64),
+                    Val::Int(fmt as i64),
+                ]))
+            }
+            "cpu_regs" => {
+                let regs = ring0::cpu_control_regs();
+                Ok(Val::List(regs.into_iter().map(|r| Val::Int(r as i64)).collect()))
+            }
+            "pci_ecam" => {
+                let (base, start_bus, end_bus) = acpi::find_mcfg_ecam_base().unwrap_or((0, 0, 0));
+                Ok(Val::List(vec![
+                    Val::Int(base as i64),
+                    Val::Int(start_bus as i64),
+                    Val::Int(end_bus as i64),
+                ]))
+            }
+            "mem_read8" => {
+                let p = args.first().ok_or("mem_read8(phys)")?.as_i64()? as u64;
+                Ok(Val::Int(ring0::safe_mem_read_le(p, 1)? as i64))
+            }
+            "mem_read16" => {
+                let p = args.first().ok_or("mem_read16(phys)")?.as_i64()? as u64;
+                Ok(Val::Int(ring0::safe_mem_read_le(p, 2)? as i64))
+            }
+            "mem_read32" => {
+                let p = args.first().ok_or("mem_read32(phys)")?.as_i64()? as u64;
+                Ok(Val::Int(ring0::safe_mem_read_le(p, 4)? as i64))
+            }
+            "io_in16" => {
+                let p = args.first().ok_or("io_in16(port)")?.as_i64()? as u16;
+                Ok(Val::Int(ring0::safe_io_in(p, 2)? as i64))
+            }
+            "io_out16" => {
+                let p = args.first().ok_or("io_out16(port,val)")?.as_i64()? as u16;
+                let v = args.get(1).ok_or("io_out16(port,val)")?.as_i64()? as u32;
+                ring0::safe_io_out(p, 2, v)?;
+                Ok(Val::Bool(true))
+            }
+            "dma_alloc" => {
+                let sz = args.first().ok_or("dma_alloc(size,align?)")?.as_i64()?.max(0) as usize;
+                let align = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(4096).max(1) as usize;
+                Ok(Val::Int(ring0::alloc_script_dma(sz, align)? as i64))
+            }
+            "ring0_unlocked" => Ok(Val::Bool(ring0::is_write_unlocked())),
+            "usb_controllers" => {
+                let list = xhci::controllers_info()
+                    .into_iter()
+                    .map(|(b, d, f, cap, max_p, ports)| {
+                        Val::List(vec![
+                            Val::Int(b as i64),
+                            Val::Int(d as i64),
+                            Val::Int(f as i64),
+                            Val::Int(cap as i64),
+                            Val::Int(max_p as i64),
+                            Val::List(ports.into_iter().map(|p| Val::Int(p as i64)).collect()),
+                        ])
+                    })
+                    .collect();
+                Ok(Val::List(list))
+            }
+            "usb_control_in" => {
+                let ctrl = args.first().ok_or("usb_control_in(ctrl,port,bm,b,val,idx,len)")?.as_i64()?.max(0) as usize;
+                let port = args.get(1).ok_or("usb_control_in")?.as_i64()? as u8;
+                let bm = args.get(2).ok_or("usb_control_in")?.as_i64()? as u8;
+                let br = args.get(3).ok_or("usb_control_in")?.as_i64()? as u8;
+                let wv = args.get(4).ok_or("usb_control_in")?.as_i64()? as u16;
+                let wi = args.get(5).ok_or("usb_control_in")?.as_i64()? as u16;
+                let len = args.get(6).ok_or("usb_control_in")?.as_i64()?.clamp(0, 1024) as u16;
+                if (bm & 0x80) == 0 {
+                    return Err(String::from("usb_control_in requires bm_req bit 7 set (IN)"));
+                }
+                let bytes = xhci::raw_control_transfer(ctrl, port, bm, br, wv, wi, &[], len)?;
+                Ok(Val::List(bytes.into_iter().map(|b| Val::Int(b as i64)).collect()))
+            }
+            "usb_control_out" => {
+                let ctrl = args.first().ok_or("usb_control_out(ctrl,port,bm,b,val,idx,bytes)")?.as_i64()?.max(0) as usize;
+                let port = args.get(1).ok_or("usb_control_out")?.as_i64()? as u8;
+                let bm = args.get(2).ok_or("usb_control_out")?.as_i64()? as u8;
+                let br = args.get(3).ok_or("usb_control_out")?.as_i64()? as u8;
+                let wv = args.get(4).ok_or("usb_control_out")?.as_i64()? as u16;
+                let wi = args.get(5).ok_or("usb_control_out")?.as_i64()? as u16;
+                if (bm & 0x80) != 0 {
+                    return Err(String::from("usb_control_out requires bm_req bit 7 clear (OUT)"));
+                }
+                let mut payload = Vec::new();
+                if let Some(Val::List(items)) = args.get(6) {
+                    for it in items {
+                        payload.push(it.as_i64()? as u8);
+                    }
+                }
+                let _ = xhci::raw_control_transfer(ctrl, port, bm, br, wv, wi, &payload, 0)?;
+                Ok(Val::Bool(true))
+            }
+            "elf_run" => {
+                let name = args.first().ok_or("elf_run(name,a0?,a1?)")?.to_display();
+                let a0 = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let a1 = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                Ok(Val::Str(crate::elf_store::run_module(&name, a0, a1)?))
+            }
+            "elf_run_last" => {
+                let a0 = args.first().and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let a1 = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let a2 = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let a3 = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let (_, bytes) = crate::svm::last_vm_artifact()
+                    .ok_or_else(|| String::from("no cached ELF artifact from vm_exec"))?;
+                let run = crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(Val::Int(run.rax as i64))
             }
             // Live GOP Framebuffer Canvas primitives (with short aliases for LLM scripts!)
             "fb_width" | "width" => Ok(Val::Int(fb::canvas_dims().0 as i64)),

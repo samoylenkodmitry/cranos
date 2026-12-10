@@ -29,14 +29,15 @@ use crate::xhci;
 
 /// Compact canonical JSON entries for built-in bare-metal specialist tools (`sort_keys=true`).
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
-    r#"{"description":"List firmware ACPI tables with checksum audit, or hex-dump up to 2 KiB of a named 4-character table (sig, e.g. MCFG, FACP, APIC, IVRS, DMAR, HPET).","name":"acpi_tables","parameters":{"properties":{"sig":{"type":"string"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"List firmware ACPI tables (including DSDT and indexed SSDTs) with checksum audit, or hex-dump up to 2 KiB of a named 4-character table (sig, optional index for repeated SSDTs, optional byte offset).","name":"acpi_tables","parameters":{"properties":{"index":{"type":"integer"},"offset":{"type":"integer"},"sig":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Play polyphonic chords, drums (K/S/H/P/T), and melodies on Intel HDA speakers or freq+ms+wave.","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Manage A/B UEFI kernel boot slots with watchdog rollback and inspect persistent crash logs. action: status, arm_last (stage last vm_exec 64-bit ELF to Slot B; optional tries=1..3), promote, clear, last_crash.","name":"boot_slots","parameters":{"properties":{"action":{"type":"string"},"tries":{"type":"integer"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Evaluate math (+,-,*,/,%,^,**,sqrt,abs,sin,cos,tan,ln,log10,exp,floor,ceil,pi,e,0x,0b).","name":"calc","parameters":{"properties":{"expr":{"type":"string"}},"required":["expr"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Build and run live Jetpack-Compose-style Cranpose GUI apps (Modifier chains, remember, mutable_state, animatable, spring, tween, animate_float, animate_color, launched_effect, Brush gradients, graphics_layer, Canvas, Slider, Switch, Checkbox, TextField, LazyColumn). action: docs, run(name,code), check(code), list, open(name), remove(name).","name":"compose_app","parameters":{"properties":{"action":{"type":"string"},"code":{"type":"string"},"name":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Build and run live Jetpack-Compose-style Cranpose GUI apps (action: docs, run(name,code), check(code), list, open(name), remove(name)).","name":"compose_app","parameters":{"properties":{"action":{"type":"string"},"code":{"type":"string"},"name":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect or safely repair files on the FAT32 EFI System Partition (auto .BAK backup on write; writes need F8 unlock) and list UEFI boot entries. action: list(path), read(path), write(path,content), boot_entries.","name":"esp_rescue","parameters":{"properties":{"action":{"type":"string"},"content":{"type":"string"},"path":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Assemble and run x86_64 asm or hex in hardware Ring-3 W^X+NX sandbox (r8=64KiB scratch, r9=65536, 4 guard pages, preemptive timeout; always usable without F8 unlock).","name":"exec_sandbox","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["code"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Assemble and run Ring-0 x86_64 asm or hex/byte list in JIT_CODE_ARENA with fault trapping (needs F8 unlock).","name":"exec_x86","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Discover extra built-in and custom saved tools (categories: hw, storage, net, web, zim, system, ui, vm, audio, boot, custom). Pass query, category, names (comma-separated for exact JSON schemas), or all=true. Any discovered tool can be called directly by name.","name":"find_tools","parameters":{"properties":{"all":{"type":"boolean"},"category":{"type":"string"},"names":{"type":"string"},"query":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Read CMOS RTC UTC time and uptime.","name":"get_time","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect PCIe GPUs (BAR0/1/3, live NVIDIA PMC/THERM/VRAM/Falcon status, and SSD firmware blobs).","name":"gpu_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Search filenames or full-text grep UTF-8 configs/logs under an ext4 directory (e.g. /etc, /var/log, /boot).","name":"grep_files","parameters":{"properties":{"mode":{"type":"string"},"path":{"type":"string"},"pattern":{"type":"string"}},"required":["path","pattern"],"type":"object"},"type":"function"}"#,
@@ -50,9 +51,9 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Live-modify OS settings: power_mode, temp_target(80..96), fan_cpu/fan_gpu(0=auto,35..255), prefill_cores, decode_cores, loopcd, accent_color, max_tokens.","name":"os_tune","parameters":{"properties":{"accent_color":{"type":"string"},"decode_cores":{"type":"integer"},"fan_cpu":{"type":"integer"},"fan_gpu":{"type":"integer"},"loopcd":{"type":"string"},"max_tokens":{"type":"integer"},"power_mode":{"type":"string"},"prefill_cores":{"type":"integer"},"temp_target":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"List PCI/PCIe devices with names resolved dynamically from installed pci.ids (all=true includes bridges), or inspect full BAR0..BAR5 and capability linked list for one device via bdf (e.g. '00:1f.0').","name":"pci_list","parameters":{"properties":{"all":{"type":"boolean"},"bdf":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Read UTF-8 text lines from ext4 SSD, Windows NTFS (/ntfs0/...), or /ram file.","name":"read_file","parameters":{"properties":{"max_lines":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Register a CranScript program as a new callable tool in this OS session.","name":"register_tool","parameters":{"properties":{"description":{"type":"string"},"name":{"type":"string"},"script":{"type":"string"}},"required":["name","script"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Register or remove a CranScript program as a persistent callable tool saved to /esp/CRANOS.DAT. Pass name+script (and description), or name+remove=true.","name":"register_tool","parameters":{"properties":{"description":{"type":"string"},"name":{"type":"string"},"remove":{"type":"boolean"},"script":{"type":"string"}},"required":["name"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Boot an on-demand disposable bare-metal AMD SVM Linux micro-VM (zero Linux runs at rest; 100% guest RAM reclaimed on exit). preset: wayland (CRANOSWL.CPO bridge demo), builder (CRANOSBL.CPO + slotb_builder.img offline rustc/Slot-B staging), or custom (kernel, initrd, blk, cmdline, mem_mib, max_exits).","name":"run_linux_vm","parameters":{"properties":{"blk":{"type":"string"},"cmdline":{"type":"string"},"gpu_passthrough":{"type":"boolean"},"initrd":{"type":"string"},"kernel":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"},"preset":{"type":"string"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Run CranScript (let/fn/if/while/for/+=, PI, push/zeros). Canvas: fb_begin,fb_present,clear,rect,grad_v,line,circle,fill_circle,tri,fill_tri,raycast,text,rgb. Audio: audio_beep/sfx/chord/drum/play. Net/HW: net_ip,net_ping,net_arp_scan,net_sniff,net_http_get,nvme_smart,acpi_audit,temp_cpu/gpu,gpu_bar0,mmio_read32,pci_read32,rdmsr,exec_x86.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Run CranScript (code or /ram path) with canvas, audio, ext4, Ring-0 PCI/MMIO/mem/IO/MSR/ACPI/DMA, raw xHCI USB, and ELF builtins. Pass arg='hw_docs' with no code for full hardware primitive signatures.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Test and persist Ring-3 W^X ELF64 binaries compiled by vm_exec. action: list, run_last(a0..a3), install_last(name,a0,a1,expect_rax), run(name,a0,a1), remove(name).","name":"sandbox_elf","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"action":{"type":"string"},"expect_rax":{"type":"integer"},"name":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Query the RAM-resident NVMe search index built by index_files. mode: bm25 (default ranked words) or substr (trigram exact substring).","name":"search_index","parameters":{"properties":{"limit":{"type":"integer"},"mode":{"type":"string"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, ESP, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
@@ -83,13 +84,43 @@ pub(crate) fn json_escape(s: &str) -> String {
     out
 }
 
-/// Builds the active Inkling-2 compact tool JSON array, merging built-ins and
-/// any LLM-created custom tools registered via `register_tool`.
-pub fn build_tools_declare_json() -> String {
-    let mut entries: Vec<(String, String)> = Vec::new();
+const CORE_TOOL_NAMES: &[&str] = &[
+    "compose_app",
+    "find_tools",
+    "list_files",
+    "read_file",
+    "register_tool",
+    "run_script",
+    "sandbox_elf",
+    "vm_exec",
+    "write_file",
+];
+
+fn tool_category(name: &str) -> &'static str {
+    match name {
+        "acpi_tables" | "exec_x86" | "gpu_info" | "hw_diag" | "hw_lookup" | "nvme_smart"
+        | "pci_list" | "triage" | "usb_list" => "hw",
+        "grep_files" | "index_files" | "list_files" | "read_file" | "search_index"
+        | "write_file" => "storage",
+        "net_diag" => "net",
+        "web_fetch" | "web_search" => "web",
+        "zim_list" | "zim_read" | "zim_search" => "zim",
+        "calc" | "exec_sandbox" | "find_tools" | "get_time" | "os_tune" | "register_tool"
+        | "run_script" | "sandbox_elf" | "sys_info" => "system",
+        "compose_app" | "open_demo" => "ui",
+        "run_linux_vm" | "vm_exec" => "vm",
+        "audio_play" => "audio",
+        "boot_slots" | "esp_rescue" => "boot",
+        _ => "custom",
+    }
+}
+
+fn all_tool_entries() -> Vec<(String, &'static str, String)> {
+    let mut entries: Vec<(String, &'static str, String)> = Vec::new();
     for &raw in BUILTIN_TOOLS_ENTRIES {
         let name = extract_json_str(raw, "name").unwrap_or_default();
-        entries.push((name, String::from(raw)));
+        let cat = tool_category(&name);
+        entries.push((name, cat, String::from(raw)));
     }
     for ct in cranscript::custom_tools() {
         let desc = json_escape(&ct.description);
@@ -98,11 +129,15 @@ pub fn build_tools_declare_json() -> String {
             r#"{{"description":"{}","name":"{}","parameters":{{"properties":{{"arg":{{"type":"string"}}}},"type":"object"}},"type":"function"}}"#,
             desc, name
         );
-        entries.push((ct.name, json));
+        entries.push((ct.name, "custom", json));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+fn join_tool_json(items: impl IntoIterator<Item = String>) -> String {
     let mut out = String::from("[");
-    for (i, (_, js)) in entries.into_iter().enumerate() {
+    for (i, js) in items.into_iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -110,6 +145,21 @@ pub fn build_tools_declare_json() -> String {
     }
     out.push(']');
     out
+}
+
+/// Builds the full compact tool JSON array, merging built-ins and custom tools.
+pub fn build_tools_declare_json() -> String {
+    join_tool_json(all_tool_entries().into_iter().map(|(_, _, js)| js))
+}
+
+/// Builds the minimal core tool JSON array injected into LLM chat prompts by default.
+pub fn build_core_tools_declare_json() -> String {
+    join_tool_json(
+        all_tool_entries()
+            .into_iter()
+            .filter(|(name, _, _)| CORE_TOOL_NAMES.contains(&name.as_str()))
+            .map(|(_, _, js)| js),
+    )
 }
 
 pub struct ToolContext<'a> {
@@ -1072,6 +1122,95 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 ),
             }
         }
+        "find_tools" => {
+            let entries = all_tool_entries();
+            let names_raw = extract_json_str(json_payload, "names").unwrap_or_default();
+            let query_raw = extract_json_str(json_payload, "query").unwrap_or_default();
+            let cat_raw = extract_json_str(json_payload, "category").unwrap_or_default();
+            let want_names: Vec<String> = names_raw
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let query = query_raw.trim().to_ascii_lowercase();
+            let cat_filter = cat_raw.trim().to_ascii_lowercase();
+
+            if !want_names.is_empty() {
+                let matched: Vec<String> = entries
+                    .into_iter()
+                    .filter(|(n, _, _)| want_names.iter().any(|w| w == &n.to_ascii_lowercase()))
+                    .map(|(_, _, js)| js)
+                    .collect();
+                let count = matched.len();
+                let body = if count == 0 {
+                    String::from("No matching tools found.")
+                } else {
+                    format!(
+                        "Matched {count} tool schema(s) (call directly by name):\n{}",
+                        matched.join("\n")
+                    )
+                };
+                ToolOutcome::plain(resolved, format!("[tool find_tools -> {count} schema(s)]"), body)
+            } else if !cat_filter.is_empty() && cat_filter != "all" {
+                let matched: Vec<String> = entries
+                    .into_iter()
+                    .filter(|(_, c, _)| *c == cat_filter.as_str())
+                    .map(|(_, _, js)| js)
+                    .collect();
+                let count = matched.len();
+                let body = if count == 0 {
+                    format!("No tools in category '{cat_filter}'. Categories: hw, storage, net, web, zim, system, ui, vm, audio, boot, custom.")
+                } else {
+                    format!(
+                        "Category '{cat_filter}' ({count} tool(s), call directly by name):\n{}",
+                        matched.join("\n")
+                    )
+                };
+                ToolOutcome::plain(resolved, format!("[tool find_tools({cat_filter}) -> {count}]"), body)
+            } else if !query.is_empty() {
+                let matched: Vec<String> = entries
+                    .into_iter()
+                    .filter(|(n, c, js)| {
+                        n.to_ascii_lowercase().contains(&query)
+                            || c.contains(query.as_str())
+                            || js.to_ascii_lowercase().contains(&query)
+                    })
+                    .take(8)
+                    .map(|(_, _, js)| js)
+                    .collect();
+                let count = matched.len();
+                let body = if count == 0 {
+                    format!("No tools matching '{query_raw}'. Call find_tools with all=true to list every category.")
+                } else {
+                    format!(
+                        "Top {count} tool schema(s) for '{query_raw}' (call directly by name):\n{}",
+                        matched.join("\n")
+                    )
+                };
+                ToolOutcome::plain(resolved, format!("[tool find_tools('{query_raw}') -> {count}]"), body)
+            } else {
+                const CATS: &[&str] = &[
+                    "hw", "storage", "net", "web", "zim", "system", "ui", "vm", "audio", "boot",
+                    "custom",
+                ];
+                let total = entries.len();
+                let mut out = format!(
+                    "Available tools ({total} total; {} core loaded). Pass query, category, or names='a,b' for full JSON schemas:\n",
+                    CORE_TOOL_NAMES.len()
+                );
+                for &cat in CATS {
+                    let names: Vec<&str> = entries
+                        .iter()
+                        .filter(|(_, c, _)| *c == cat)
+                        .map(|(n, _, _)| n.as_str())
+                        .collect();
+                    if !names.is_empty() {
+                        out.push_str(&format!("  {cat}: {}\n", names.join(", ")));
+                    }
+                }
+                ToolOutcome::plain(resolved, format!("[tool find_tools -> {total} listed]"), out)
+            }
+        }
         "audio_play" => {
             let wave_s = extract_json_str(json_payload, "wave").unwrap_or_else(|| String::from("sine"));
             let wave = hda::WaveKind::parse(&wave_s);
@@ -1310,6 +1449,14 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     out.push_str(&format!("    endpoints: {}\n", eps.join(", ")));
                 }
             }
+            let hid_lines = crate::xhci::hid_status_lines();
+            if !hid_lines.is_empty() {
+                out.push_str("HID rings:\n");
+                for line in hid_lines {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
             ToolOutcome::plain(
                 resolved,
                 format!("[tool usb_list -> {} USB device(s)]", devs.len()),
@@ -1320,12 +1467,22 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             if let Some(sig) = extract_json_str(json_payload, "sig").filter(|s| s.trim().len() == 4) {
                 let s = sig.trim().as_bytes();
                 let tag = [s[0], s[1], s[2], s[3]];
-                return match crate::acpi::find_table_bytes(&tag) {
+                let index = extract_json_usize(json_payload, "index").unwrap_or(0);
+                let offset = extract_json_usize(json_payload, "offset").unwrap_or(0);
+                return match crate::acpi::find_table_bytes_nth(&tag, index) {
                     Some(bytes) => {
-                        let shown = bytes.len().min(2048);
-                        let mut out = format!("ACPI '{}' ({} bytes, showing {}):\n", sig.trim(), bytes.len(), shown);
-                        for (row, chunk) in bytes[..shown].chunks(16).enumerate() {
-                            out.push_str(&format!("{:04x}: ", row * 16));
+                        let start = offset.min(bytes.len());
+                        let end = start.saturating_add(2048).min(bytes.len());
+                        let mut out = format!(
+                            "ACPI '{}'[{}] ({} bytes, showing {}..{}):\n",
+                            sig.trim(),
+                            index,
+                            bytes.len(),
+                            start,
+                            end
+                        );
+                        for (row, chunk) in bytes[start..end].chunks(16).enumerate() {
+                            out.push_str(&format!("{:04x}: ", start + row * 16));
                             for b in chunk {
                                 out.push_str(&format!("{b:02x} "));
                             }
@@ -1333,7 +1490,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         }
                         ToolOutcome::plain(
                             resolved,
-                            format!("[tool acpi_tables({}) -> {}B]", sig.trim(), bytes.len()),
+                            format!("[tool acpi_tables({}[{}]) -> {}B]", sig.trim(), index, bytes.len()),
                             out,
                         )
                     }
@@ -1775,11 +1932,17 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         );
                     }
                 }
+            } else if arg.as_deref().map(str::trim) == Some("hw_docs") {
+                return ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool run_script(hw_docs)]"),
+                    String::from(cranscript::HW_PRIMITIVES_DOCS),
+                );
             } else {
                 return ToolOutcome::plain(
                     resolved,
                     String::from("[tool run_script -> missing code or path]"),
-                    String::from("error: pass 'code' or '/ram/...' 'path'"),
+                    String::from("error: pass 'code', '/ram/...' 'path', or arg='hw_docs'"),
                 );
             };
             format_script_result("run_script", cranscript::run_script(&code, arg.as_deref()))
@@ -1856,20 +2019,53 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
         }
         "register_tool" => {
             let name = extract_json_str(json_payload, "name").unwrap_or_default();
+            let remove = extract_json_str(json_payload, "remove")
+                .map(|s| s.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if remove {
+                if cranscript::remove_custom_tool(&name) {
+                    let persist_note = match crate::persist::save_ram_state() {
+                        Ok(s) => format!("saved to /esp/CRANOS.DAT ({} B)", s.bytes),
+                        Err(e) => format!("session only: {e}"),
+                    };
+                    return ToolOutcome::plain(
+                        resolved,
+                        format!("[tool register_tool('{}') -> removed]", name),
+                        format!(
+                            "removed custom tool '{}' ({}; total custom tools={})",
+                            name,
+                            persist_note,
+                            cranscript::custom_tools().len()
+                        ),
+                    );
+                }
+                return ToolOutcome::plain(
+                    resolved,
+                    format!("[tool register_tool('{}') -> not found]", name),
+                    format!("error: custom tool '{}' not found", name),
+                );
+            }
             let desc = extract_json_str(json_payload, "description").unwrap_or_default();
             let script = extract_json_str(json_payload, "script")
                 .or_else(|| extract_json_str(json_payload, "code"))
                 .unwrap_or_default();
             match cranscript::register_custom_tool(&name, &desc, &script) {
-                Ok(()) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool register_tool('{}') -> active]", name),
-                    format!(
-                        "registered custom CranScript tool '{}' (active immediately; total custom tools={})",
-                        name,
-                        cranscript::custom_tools().len()
-                    ),
-                ),
+                Ok(()) => {
+                    let persist_note = match crate::persist::save_ram_state() {
+                        Ok(s) => format!("saved to /esp/CRANOS.DAT ({} B)", s.bytes),
+                        Err(e) => format!("session only: {e}"),
+                    };
+                    ToolOutcome::plain(
+                        resolved,
+                        format!("[tool register_tool('{}') -> active]", name),
+                        format!(
+                            "registered custom CranScript tool '{}' (active immediately; {}; total custom tools={})",
+                            name,
+                            persist_note,
+                            cranscript::custom_tools().len()
+                        ),
+                    )
+                }
                 Err(e) => ToolOutcome::plain(
                     resolved,
                     format!("[tool register_tool -> error: {}]", e),

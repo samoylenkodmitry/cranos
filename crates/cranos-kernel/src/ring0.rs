@@ -107,6 +107,70 @@ pub fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) -> Result<(
     Ok(())
 }
 
+fn ecam_config_addr(bus: u8, dev: u8, func: u8, offset: u16) -> Option<u64> {
+    if dev >= 32 || func >= 8 || offset >= 4096 {
+        return None;
+    }
+    let (base, start_bus, end_bus) = crate::acpi::find_mcfg_ecam_base()?;
+    if bus < start_bus || bus > end_bus {
+        return None;
+    }
+    let phys = base
+        + (((bus - start_bus) as u64) << 20)
+        + ((dev as u64) << 15)
+        + ((func as u64) << 12)
+        + ((offset as u64) & 0xFFC);
+    if !(start_bus == 0 && bus < 16) {
+        map_mmio_uc(phys & !0xFFF, 4096).ok()?;
+    }
+    Some(phys)
+}
+
+/// Reads a 32-bit PCI/PCIe config dword across legacy (`0x00..=0xFC`) and ECAM (`0x100..=0xFFC`) space.
+pub fn pci_read32_ext(bus: u8, dev: u8, func: u8, offset: u16) -> u32 {
+    if offset < 256 {
+        return pci_read32(bus, dev, func, offset as u8);
+    }
+    ecam_config_addr(bus, dev, func, offset)
+        .and_then(|phys| safe_mmio_read32(phys).ok())
+        .unwrap_or(0xFFFF_FFFF)
+}
+
+/// Writes a 32-bit PCI/PCIe config dword across legacy or ECAM space (requires F8 Ring-0 unlock).
+pub fn pci_write32_ext(bus: u8, dev: u8, func: u8, offset: u16, val: u32) -> Result<(), &'static str> {
+    if offset < 256 {
+        return pci_write32(bus, dev, func, offset as u8, val);
+    }
+    if !is_write_unlocked() {
+        return Err("Ring-0 writes are LOCKED (press F8 or click Ring-0 to unlock)");
+    }
+    let phys = ecam_config_addr(bus, dev, func, offset).ok_or("PCIe ECAM address unavailable")?;
+    safe_mmio_write32(phys, val).map_err(|_| "PCIe ECAM write faulted")
+}
+
+/// Reads `[cr0, cr2, cr3, cr4, efer, xcr0, apic_base]` on the executing CPU core.
+pub fn cpu_control_regs() -> [u64; 7] {
+    let (cr0, cr2, cr3, cr4): (u64, u64, u64, u64);
+    unsafe {
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+    let efer = safe_rdmsr(0xC000_0080).unwrap_or(0);
+    let xcr0 = if (cr4 & (1 << 18)) != 0 {
+        let (lo, hi): (u32, u32);
+        unsafe {
+            asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+        }
+        ((hi as u64) << 32) | (lo as u64)
+    } else {
+        0
+    };
+    let apic_base = safe_rdmsr(0x1B).unwrap_or(0);
+    [cr0, cr2, cr3, cr4, efer, xcr0, apic_base]
+}
+
 fn read_pci_bar(bus: u8, dev: u8, func: u8, reg: u8) -> u64 {
     let lo = pci_read32(bus, dev, func, reg);
     if lo == 0 || lo == 0xFFFF_FFFF {
@@ -335,6 +399,54 @@ pub fn safe_mmio_write32(phys: u64, val: u32) -> Result<(), String> {
 
 pub fn safe_mem_read64(phys: u64) -> Result<u64, String> {
     unsafe { idt::try_call_u64(helper_read64, phys, 0, 0, 0) }.map_err(|f| f.format_short())
+}
+
+/// Reads an unaligned 1-, 2-, or 4-byte little-endian integer from normal physical memory using fault-trapped reads.
+pub fn safe_mem_read_le(phys: u64, width: u8) -> Result<u64, String> {
+    let aligned = phys & !7;
+    let shift = ((phys & 7) * 8) as u32;
+    let w_bytes = width as u64;
+    let mask = match width {
+        1 => 0xFFu64,
+        2 => 0xFFFFu64,
+        4 => 0xFFFF_FFFFu64,
+        _ => return Err(String::from("width must be 1, 2, or 4")),
+    };
+    let lo = safe_mem_read64(aligned)?;
+    if (phys & 7) + w_bytes <= 8 {
+        Ok((lo >> shift) & mask)
+    } else {
+        let hi = safe_mem_read64(aligned.checked_add(8).ok_or("address overflow")?)?;
+        Ok(((lo >> shift) | (hi << (64 - shift))) & mask)
+    }
+}
+
+/// Allocates zeroed physically contiguous DMA memory for unlocked scripts (max 1 MiB/call, 8 MiB total).
+pub fn alloc_script_dma(size: usize, align: usize) -> Result<u64, String> {
+    const MAX_CALL: usize = 1024 * 1024;
+    const MAX_TOTAL: usize = 8 * 1024 * 1024;
+    static USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    if !is_write_unlocked() {
+        return Err(String::from(
+            "DMA allocation requires Ring-0 unlock (press F8 or click Ring-0)",
+        ));
+    }
+    if size == 0 || size > MAX_CALL {
+        return Err(String::from("dma_alloc size must be 1..=1048576"));
+    }
+    let align = align.clamp(64, 4096);
+    if !align.is_power_of_two() {
+        return Err(String::from("dma_alloc align must be a power of two"));
+    }
+    let prev = USED.fetch_add(size, core::sync::atomic::Ordering::AcqRel);
+    if prev.saturating_add(size) > MAX_TOTAL {
+        USED.fetch_sub(size, core::sync::atomic::Ordering::AcqRel);
+        return Err(String::from("dma_alloc exceeded 8 MiB cumulative budget"));
+    }
+    crate::mem::alloc_dma_zeroed(size, align).ok_or_else(|| {
+        USED.fetch_sub(size, core::sync::atomic::Ordering::AcqRel);
+        String::from("dma_alloc out of DMA memory")
+    })
 }
 
 pub fn safe_mem_write64(phys: u64, val: u64) -> Result<(), String> {

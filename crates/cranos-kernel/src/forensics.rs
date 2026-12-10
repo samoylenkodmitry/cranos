@@ -35,6 +35,23 @@ static BOOT_CURRENT: AtomicU16 = AtomicU16::new(0);
 static ECAM_BASE: AtomicU64 = AtomicU64::new(0);
 static ECAM_BUS_END: AtomicUsize = AtomicUsize::new(0);
 static mut UEFI_BOOT_ENTRIES: Vec<UefiBootEntry> = Vec::new();
+static mut MEMORY_MAP_SNAPSHOT: Vec<(u64, u64, u32)> = Vec::new();
+static mut GOP_FB_INFO: (u64, u64, u32, u32, u32, u32) = (0, 0, 0, 0, 0, 0);
+
+/// Returns the physical address of the firmware SMBIOS 2.1/3.0 entry point table, or `0`.
+pub fn smbios_phys() -> u64 {
+    SMBIOS_ADDR.load(Ordering::Acquire)
+}
+
+/// Returns `(start, len, kind)` entries captured from the UEFI memory map at boot.
+pub fn memory_map_snapshot() -> Vec<(u64, u64, u32)> {
+    unsafe { (*(&raw const MEMORY_MAP_SNAPSHOT)).clone() }
+}
+
+/// Returns `(phys_addr, size, width, height, stride_pixels, format)` of the boot GOP framebuffer.
+pub fn gop_framebuffer_info() -> (u64, u64, u32, u32, u32, u32) {
+    unsafe { *(&raw const GOP_FB_INFO) }
+}
 
 #[repr(C)]
 struct EfiGuid {
@@ -86,8 +103,22 @@ pub fn init(boot_info: &BootInfo) {
     BOOT_CURRENT.store(boot_info.boot_current, Ordering::Release);
 
     let entries = unsafe { boot_info.uefi_boot_entries() };
+    let regions = unsafe { boot_info.memory_regions() };
     unsafe {
         UEFI_BOOT_ENTRIES = entries.to_vec();
+        MEMORY_MAP_SNAPSHOT = regions
+            .iter()
+            .take(512)
+            .map(|r| (r.start, r.len, r.kind as u32))
+            .collect();
+        GOP_FB_INFO = (
+            boot_info.fb.phys_addr,
+            boot_info.fb.size,
+            boot_info.fb.width,
+            boot_info.fb.height,
+            boot_info.fb.stride_pixels,
+            boot_info.fb.format as u32,
+        );
     }
 
     if let Some((base, start_bus, end_bus)) = acpi::find_mcfg_ecam_base()

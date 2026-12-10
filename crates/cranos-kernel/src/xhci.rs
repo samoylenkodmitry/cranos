@@ -140,6 +140,8 @@ const TRB_TYPE_ENABLE_SLOT: u32 = 9;
 const TRB_TYPE_DISABLE_SLOT: u32 = 10;
 const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
 const TRB_TYPE_CONFIGURE_EP: u32 = 12;
+const TRB_TYPE_RESET_EP: u32 = 14;
+const TRB_TYPE_SET_TR_DEQ: u32 = 16;
 const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
 const TRB_TYPE_CMD_COMPLETION: u32 = 33;
 const TRB_TYPE_PORT_STATUS_CHANGE: u32 = 34;
@@ -203,13 +205,14 @@ enum HidKind {
     AbsMouse,
 }
 
-const HID_IN_SLOTS: usize = 4;
+const HID_IN_SLOTS: usize = 16;
 
 struct HidDevice {
     port: u8,
     slot_id: u8,
     dci: u8,
     kind: HidKind,
+    mps: u16,
     report_len: u16,
     ring: TrbRing,
     buf_phys: u64,
@@ -217,6 +220,9 @@ struct HidDevice {
     rx_tail: usize,
     prev_keys: [u8; 6],
     prev_mouse_btns: u8,
+    events: u64,
+    errors: u32,
+    halted: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,6 +268,19 @@ struct XhciController {
     port_probe_attempts: [u8; MAX_PORTS_TRACKED],
     port_next_retry_ns: [u64; MAX_PORTS_TRACKED],
     last_port_scan_ns: u64,
+    pending_hotplug: Vec<u8>,
+    raw_dev_ctx: u64,
+    raw_in_ctx: u64,
+    raw_ep0_phys: u64,
+    raw_buf: u64,
+}
+
+fn make_setup(bm_req: u8, b_req: u8, w_val: u16, w_idx: u16, w_len: u16) -> u64 {
+    (bm_req as u64)
+        | ((b_req as u64) << 8)
+        | ((w_val as u64) << 16)
+        | ((w_idx as u64) << 32)
+        | ((w_len as u64) << 48)
 }
 
 impl XhciController {
@@ -346,6 +365,188 @@ impl XhciController {
         Some(trb)
     }
 
+    fn stash_hotplug_event(&mut self, ev: Trb) {
+        let port = ((ev.param >> 24) & 0xFF) as u8;
+        if port >= 1 && port <= self.max_ports && !self.pending_hotplug.contains(&port) {
+            self.pending_hotplug.push(port);
+        }
+    }
+
+    fn dispatch_transfer_event(&mut self, ev: Trb) {
+        let slot_id = ((ev.control >> 24) & 0xFF) as u8;
+        let dci = ((ev.control >> 16) & 0x1F) as u8;
+        let cc = (ev.status >> 24) & 0xFF;
+        let residual = (ev.status & 0x00FF_FFFF) as usize;
+
+        let mut requeue: Option<(u8, u8)> = None;
+        for dev in &mut self.hid_devices {
+            if dev.slot_id != slot_id || dev.dci != dci {
+                continue;
+            }
+            if dev.halted {
+                return;
+            }
+            let cur_buf = dev.buf_phys + (dev.rx_head as u64) * 64;
+            dev.rx_head = (dev.rx_head + 1) % HID_IN_SLOTS;
+            if cc == 1 || cc == 13 {
+                dev.events = dev.events.saturating_add(1);
+                let got_len = (dev.report_len as usize).saturating_sub(residual);
+                let data = unsafe { core::slice::from_raw_parts(cur_buf as *const u8, got_len) };
+                match dev.kind {
+                    HidKind::Keyboard if data.len() >= 8 => {
+                        let mods = data[0];
+                        let shift = (mods & 0x22) != 0;
+                        let ctrl = (mods & 0x11) != 0;
+                        let alt = (mods & 0x44) != 0;
+                        let keys = &data[2..8];
+
+                        for &old in &dev.prev_keys {
+                            if old >= 4 && !keys.contains(&old) {
+                                if let Some(kc) = input::hid_usage_to_keycode(old, shift) {
+                                    input::push(InputEvent::KeyUp { key: kc });
+                                }
+                            }
+                        }
+                        for &k in keys {
+                            if k >= 4 && !dev.prev_keys.contains(&k) {
+                                if let Some(kc) = input::hid_usage_to_keycode(k, shift) {
+                                    input::push(InputEvent::KeyDown {
+                                        key: kc,
+                                        shift,
+                                        ctrl,
+                                        alt,
+                                    });
+                                }
+                            }
+                        }
+                        dev.prev_keys.copy_from_slice(keys);
+                    }
+                    HidKind::Mouse if data.len() >= 3 => {
+                        let btns = data[0] & 0x07;
+                        let dx = data[1] as i8 as i32;
+                        let dy = data[2] as i8 as i32;
+                        let wheel = if data.len() >= 4 { data[3] as i8 } else { 0 };
+                        if dx != 0 || dy != 0 {
+                            input::push(InputEvent::MouseMove { dx, dy });
+                        }
+                        let changed = btns ^ dev.prev_mouse_btns;
+                        for bit in 0..3u8 {
+                            if (changed & (1 << bit)) != 0 {
+                                input::push(InputEvent::MouseButton {
+                                    button: bit,
+                                    pressed: (btns & (1 << bit)) != 0,
+                                });
+                            }
+                        }
+                        dev.prev_mouse_btns = btns;
+                        if wheel != 0 {
+                            input::push(InputEvent::MouseWheel { delta: wheel });
+                        }
+                    }
+                    HidKind::AbsMouse if data.len() >= 5 => {
+                        let btns = data[0] & 0x07;
+                        let x = u16::from_le_bytes([data[1], data[2]]).min(32767);
+                        let y = u16::from_le_bytes([data[3], data[4]]).min(32767);
+                        input::push(InputEvent::MouseAbs { x, y });
+                        let changed = btns ^ dev.prev_mouse_btns;
+                        for bit in 0..3u8 {
+                            if (changed & (1 << bit)) != 0 {
+                                input::push(InputEvent::MouseButton {
+                                    button: bit,
+                                    pressed: (btns & (1 << bit)) != 0,
+                                });
+                            }
+                        }
+                        dev.prev_mouse_btns = btns;
+                    }
+                    _ => {}
+                }
+            } else if !matches!(cc, 26..=28) {
+                dev.errors = dev.errors.saturating_add(1);
+                if dev.errors <= 8 {
+                    kprintln!(
+                        "[xhci] HID port={} slot={} dci={} err cc={}",
+                        dev.port,
+                        dev.slot_id,
+                        dev.dci,
+                        cc
+                    );
+                }
+                if matches!(cc, 3 | 4 | 6) {
+                    dev.halted = true;
+                    return;
+                }
+            }
+
+            let next_buf = dev.buf_phys + (dev.rx_tail as u64) * 64;
+            dev.rx_tail = (dev.rx_tail + 1) % HID_IN_SLOTS;
+            dev.ring.push(
+                next_buf,
+                dev.report_len as u32,
+                (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
+            );
+            requeue = Some((dev.slot_id, dev.dci));
+            break;
+        }
+        if let Some((s, d)) = requeue {
+            self.ring_doorbell(s, d as u32);
+        }
+    }
+
+    fn wait_us_draining(&mut self, us: u64) {
+        let deadline = cpu::now_nanos().saturating_add(us.saturating_mul(1000));
+        while cpu::now_nanos() < deadline {
+            if let Some(ev) = self.pop_event() {
+                match (ev.control >> 10) & 0x3F {
+                    TRB_TYPE_TRANSFER_EVENT => self.dispatch_transfer_event(ev),
+                    TRB_TYPE_PORT_STATUS_CHANGE => self.stash_hotplug_event(ev),
+                    _ => {}
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    fn recover_halted_hid(&mut self) {
+        let targets: Vec<(usize, u8, u8)> = self
+            .hid_devices
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.halted)
+            .map(|(i, d)| (i, d.slot_id, d.dci))
+            .collect();
+        for (idx, slot_id, dci) in targets {
+            let ep_ctrl = ((dci as u32) << 16) | ((slot_id as u32) << 24);
+            if self.send_command(0, (TRB_TYPE_RESET_EP << 10) | ep_ctrl).is_none() {
+                continue;
+            }
+            let Some(deq_ptr) = self.hid_devices.get(idx).map(|d| {
+                (d.ring.phys + (d.ring.enq as u64) * 16) | u64::from(d.ring.cycle)
+            }) else {
+                continue;
+            };
+            let _ = self.send_command(deq_ptr, (TRB_TYPE_SET_TR_DEQ << 10) | ep_ctrl);
+            if let Some(dev) = self.hid_devices.get_mut(idx) {
+                if dev.slot_id != slot_id || dev.dci != dci {
+                    continue;
+                }
+                dev.halted = false;
+                dev.rx_head = 0;
+                dev.rx_tail = 0;
+                for slot_idx in 0..HID_IN_SLOTS {
+                    let slot_buf = dev.buf_phys + (slot_idx as u64) * 64;
+                    dev.ring.push(
+                        slot_buf,
+                        dev.report_len as u32,
+                        (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
+                    );
+                }
+            }
+            self.ring_doorbell(slot_id, dci as u32);
+        }
+    }
+
     fn wait_event(&mut self, want_type: u32, timeout_ms: u64) -> Option<Trb> {
         let deadline = cpu::now_nanos() + timeout_ms * 1_000_000;
         while cpu::now_nanos() < deadline {
@@ -353,6 +554,11 @@ impl XhciController {
                 let ty = (ev.control >> 10) & 0x3F;
                 if ty == want_type {
                     return Some(ev);
+                }
+                if ty == TRB_TYPE_TRANSFER_EVENT {
+                    self.dispatch_transfer_event(ev);
+                } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
+                    self.stash_hotplug_event(ev);
                 }
             }
             core::hint::spin_loop();
@@ -368,36 +574,36 @@ impl XhciController {
         if cc == 1 { Some(ev) } else { None }
     }
 
-    fn control_transfer(
+    fn control_transfer_len(
         &mut self,
         slot_id: u8,
         ep0_ring: &mut TrbRing,
         setup_packet: u64,
-        data_buf: Option<(u64, u16, bool)>, // (phys, len, dir_in)
-    ) -> bool {
+        data_buf: Option<(u64, u16, bool)>,
+    ) -> Option<usize> {
         let trt = match data_buf {
             None => 0u32,
-            Some((_, _, true)) => 3u32,  // IN Data Stage
-            Some((_, _, false)) => 2u32, // OUT Data Stage
+            Some((_, _, true)) => 3u32,
+            Some((_, _, false)) => 2u32,
         };
-        // Setup Stage TRB (IDT = bit 6)
         ep0_ring.push(
             setup_packet,
             8,
             (TRB_TYPE_SETUP << 10) | (1 << 6) | (trt << 16),
         );
-        if let Some((buf, len, dir_in)) = data_buf {
-            let dir = if dir_in { 1u32 << 16 } else { 0 };
-            ep0_ring.push(buf, len as u32, (TRB_TYPE_DATA << 10) | dir);
-        }
-        // Status Stage TRB (IOC = bit 5; direction opposite of data, or IN when no data)
+        let data_trb = data_buf.map(|(buf, len, dir_in)| {
+            let flags = if dir_in { (1u32 << 16) | (1u32 << 2) } else { 0 };
+            let addr = ep0_ring.push(buf, len as u32, (TRB_TYPE_DATA << 10) | flags);
+            (addr, len as usize)
+        });
         let status_dir = match data_buf {
             Some((_, _, true)) => 0u32,
             _ => 1u32 << 16,
         };
         ep0_ring.push(0, 0, (TRB_TYPE_STATUS << 10) | (1 << 5) | status_dir);
-        self.ring_doorbell(slot_id, 1); // EP0 DCI = 1
+        self.ring_doorbell(slot_id, 1);
 
+        let mut data_got = data_buf.map_or(0, |(_, l, _)| l as usize);
         let deadline = cpu::now_nanos() + 500_000_000;
         while cpu::now_nanos() < deadline {
             if let Some(ev) = self.pop_event() {
@@ -407,14 +613,37 @@ impl XhciController {
                     let ev_dci = ((ev.control >> 16) & 0x1F) as u8;
                     if ev_slot == slot_id && ev_dci == 1 {
                         let cc = (ev.status >> 24) & 0xFF;
-                        // 1 = Success, 13 = Short Packet (acceptable for descriptor reads)
-                        return cc == 1 || cc == 13;
+                        if let Some((d_addr, d_len)) = data_trb
+                            && ev.param == d_addr
+                        {
+                            if cc == 1 || cc == 13 {
+                                let residual = (ev.status & 0x00FF_FFFF) as usize;
+                                data_got = d_len.saturating_sub(residual);
+                                continue;
+                            }
+                            return None;
+                        }
+                        return if cc == 1 || cc == 13 { Some(data_got) } else { None };
                     }
+                    self.dispatch_transfer_event(ev);
+                } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
+                    self.stash_hotplug_event(ev);
                 }
             }
             core::hint::spin_loop();
         }
-        false
+        None
+    }
+
+    fn control_transfer(
+        &mut self,
+        slot_id: u8,
+        ep0_ring: &mut TrbRing,
+        setup_packet: u64,
+        data_buf: Option<(u64, u16, bool)>,
+    ) -> bool {
+        self.control_transfer_len(slot_id, ep0_ring, setup_packet, data_buf)
+            .is_some()
     }
 
     fn ctx_ptr(&self, base: u64, index: usize) -> *mut u32 {
@@ -449,81 +678,77 @@ impl XhciController {
         }
     }
 
-    fn probe_port(&mut self, port: u8) -> ProbeOutcome {
+    fn setup_port_ep0(
+        &mut self,
+        port: u8,
+        force_reset: bool,
+        dev_ctx: u64,
+        in_ctx: u64,
+        ep0_phys: u64,
+    ) -> Result<(u8, u32, TrbRing), (ProbeOutcome, &'static str, u32)> {
         let paddr = self.portsc_addr(port);
         let sc = self.rd32(paddr);
         if (sc & 1) == 0 {
-            return ProbeOutcome::Empty; // Not connected
+            return Err((ProbeOutcome::Empty, "disconnected", sc));
         }
-
-        // Preserve PP (bit 9), clear RW1C status bits, assert PR (bit 4) for USB2 ports
-        // (USB3 ports transition to U0 automatically; reset only if not already PED=1).
-        if (sc & (1 << 1)) == 0 {
-            let reset_val = (sc & 0x0E01_C3E0) | (1 << 4);
+        if force_reset || (sc & (1 << 1)) == 0 {
+            let reset_val = (sc & 0x0E00_C200) | (1 << 4) | (1 << 21);
             self.wr32(paddr, reset_val);
-            let deadline = cpu::now_nanos() + 200_000_000;
+            if force_reset {
+                self.wait_us_draining(15_000);
+            }
+            let deadline = cpu::now_nanos() + 300_000_000;
             while cpu::now_nanos() < deadline {
                 let cur = self.rd32(paddr);
-                if (cur & (1 << 4)) == 0 && (cur & (1 << 1)) != 0 {
+                let pr_done = (cur & (1 << 4)) == 0 && (cur & (1 << 1)) != 0;
+                let prc_seen = !force_reset || (cur & (1 << 21)) != 0;
+                if pr_done && prc_seen {
                     break;
                 }
-                cpu::busy_wait_us(1000);
+                self.wait_us_draining(1000);
             }
         }
         let sc = self.rd32(paddr);
         if (sc & 1) == 0 {
-            return ProbeOutcome::Empty;
+            return Err((ProbeOutcome::Empty, "disconnected_post_reset", sc));
         }
         if (sc & (1 << 1)) == 0 {
-            return ProbeOutcome::Retryable; // Port not yet enabled
+            return Err((ProbeOutcome::Retryable, "not_enabled", sc));
         }
-        // Clear any change bits (RW1C bits 17..23) and wait USB 2.0 TRSTRCY recovery window.
-        self.wr32(paddr, (sc & 0x0E01_C3E0) | (sc & 0x00FE_0000));
-        cpu::busy_wait_us(20_000);
+        self.wr32(paddr, (sc & 0x0E00_C200) | (sc & 0x00FE_0000));
+        self.wait_us_draining(if force_reset { 50_000 } else { 20_000 });
 
         let speed = (sc >> 10) & 0xF;
         let ep0_mps: u32 = match speed {
-            1 | 2 => 8,   // Full / Low speed
-            3 => 64,      // High speed
-            4..=6 => 512, // SuperSpeed
+            1 | 2 => 8,
+            3 => 64,
+            4..=6 => 512,
             _ => 64,
         };
 
-        // 1. Enable Slot
         let Some(ev) = self.send_command(0, TRB_TYPE_ENABLE_SLOT << 10) else {
-            return ProbeOutcome::Retryable;
+            return Err((ProbeOutcome::Retryable, "enable_slot", sc));
         };
         let slot_id = ((ev.control >> 24) & 0xFF) as u8;
         if slot_id == 0 {
-            return ProbeOutcome::Retryable;
+            return Err((ProbeOutcome::Retryable, "slot_zero", sc));
         }
 
-        // 2. Allocate Device Context, Input Context, EP0 Transfer Ring
-        let Some(dev_ctx) = mem::alloc_dma_zeroed(32 * self.ctx_size, 4096) else {
-            self.disable_slot(slot_id);
-            return ProbeOutcome::Retryable;
-        };
-        let Some(in_ctx) = mem::alloc_dma_zeroed(33 * self.ctx_size, 4096) else {
-            self.disable_slot(slot_id);
-            return ProbeOutcome::Retryable;
-        };
-        let Some(mut ep0_ring) = TrbRing::new() else {
-            self.disable_slot(slot_id);
-            return ProbeOutcome::Retryable;
+        let ep0_ring = TrbRing {
+            phys: ep0_phys,
+            enq: 0,
+            cycle: true,
         };
         unsafe {
+            core::ptr::write_bytes(dev_ctx as *mut u8, 0, 32 * self.ctx_size);
+            core::ptr::write_bytes(in_ctx as *mut u8, 0, 33 * self.ctx_size);
+            core::ptr::write_bytes(ep0_phys as *mut u8, 0, RING_LEN * 16);
             ((self.dcbaa + (slot_id as u64) * 8) as *mut u64).write_volatile(dev_ctx);
-        }
-
-        // Input Control Context (index 0): Add Slot (bit 0) + EP0 (bit 1)
-        unsafe {
             let icc = self.ctx_ptr(in_ctx, 0);
             icc.add(1).write_volatile(0x3);
-            // Slot Context (index 1): Context Entries = 1, Speed, Root Hub Port Number
             let slot_c = self.ctx_ptr(in_ctx, 1);
             slot_c.add(0).write_volatile((1 << 27) | (speed << 20));
             slot_c.add(1).write_volatile((port as u32) << 16);
-            // EP0 Context (index 2): CErr=3, EPType=4 (Control), MPS, TR Dequeue | DCS=1
             let ep0_c = self.ctx_ptr(in_ctx, 2);
             ep0_c
                 .add(1)
@@ -531,33 +756,70 @@ impl XhciController {
             let deq = ep0_ring.phys | 1;
             ep0_c.add(2).write_volatile(deq as u32);
             ep0_c.add(3).write_volatile((deq >> 32) as u32);
-            ep0_c.add(4).write_volatile(8); // Avg TRB len
+            ep0_c.add(4).write_volatile(8);
         }
 
-        // 3. Address Device
-        if self
-            .send_command(
-                in_ctx,
-                (TRB_TYPE_ADDRESS_DEVICE << 10) | ((slot_id as u32) << 24),
-            )
-            .is_none()
-        {
+        let _ = self.cmd_ring.push(
+            in_ctx,
+            0,
+            (TRB_TYPE_ADDRESS_DEVICE << 10) | ((slot_id as u32) << 24),
+        );
+        self.ring_doorbell(0, 0);
+        let addr_cc = self
+            .wait_event(TRB_TYPE_CMD_COMPLETION, 500)
+            .map(|e| (e.status >> 24) & 0xFF)
+            .unwrap_or(0xFF);
+        if addr_cc != 1 {
             self.disable_slot(slot_id);
-            return ProbeOutcome::Retryable;
+            return Err((ProbeOutcome::Retryable, "address_device", addr_cc));
         }
-        cpu::busy_wait_us(10_000);
+        self.wait_us_draining(15_000);
+        Ok((slot_id, speed, ep0_ring))
+    }
 
-        // 4. Read Configuration Descriptor (first 9 bytes, then full config up to 1024 bytes)
+    fn ensure_raw_buffers(&mut self) -> Result<(), String> {
+        if self.raw_dev_ctx == 0 {
+            self.raw_dev_ctx = mem::alloc_dma_zeroed(32 * self.ctx_size, 4096)
+                .ok_or_else(|| String::from("xHCI DMA alloc failed (dev_ctx)"))?;
+        }
+        if self.raw_in_ctx == 0 {
+            self.raw_in_ctx = mem::alloc_dma_zeroed(33 * self.ctx_size, 4096)
+                .ok_or_else(|| String::from("xHCI DMA alloc failed (in_ctx)"))?;
+        }
+        if self.raw_ep0_phys == 0 {
+            self.raw_ep0_phys = mem::alloc_dma_zeroed(RING_LEN * 16, 4096)
+                .ok_or_else(|| String::from("xHCI DMA alloc failed (ep0_ring)"))?;
+        }
+        if self.raw_buf == 0 {
+            self.raw_buf = mem::alloc_dma_zeroed(4096, 4096)
+                .ok_or_else(|| String::from("xHCI DMA alloc failed (data_buf)"))?;
+        }
+        Ok(())
+    }
+
+    fn probe_port(&mut self, port: u8) -> ProbeOutcome {
+        let sc = self.rd32(self.portsc_addr(port));
+        if (sc & 1) == 0 {
+            return ProbeOutcome::Empty;
+        }
+        let Some(dev_ctx) = mem::alloc_dma_zeroed(32 * self.ctx_size, 4096) else {
+            return ProbeOutcome::Retryable;
+        };
+        let Some(in_ctx) = mem::alloc_dma_zeroed(33 * self.ctx_size, 4096) else {
+            return ProbeOutcome::Retryable;
+        };
+        let Some(ep0_phys) = mem::alloc_dma_zeroed(RING_LEN * 16, 4096) else {
+            return ProbeOutcome::Retryable;
+        };
+        let (slot_id, speed, mut ep0_ring) =
+            match self.setup_port_ep0(port, false, dev_ctx, in_ctx, ep0_phys) {
+                Ok(v) => v,
+                Err((outcome, _, _)) => return outcome,
+            };
+
         let Some(desc_buf) = mem::alloc_dma_zeroed(4096, 4096) else {
             self.disable_slot(slot_id);
             return ProbeOutcome::Retryable;
-        };
-        let make_setup = |bm_req: u8, b_req: u8, w_val: u16, w_idx: u16, w_len: u16| -> u64 {
-            (bm_req as u64)
-                | ((b_req as u64) << 8)
-                | ((w_val as u64) << 16)
-                | ((w_idx as u64) << 32)
-                | ((w_len as u64) << 48)
         };
 
         // Best-effort GET_DESCRIPTOR(Device=1, index=0), 18 bytes for generic bus inventory.
@@ -774,11 +1036,9 @@ impl XhciController {
                 }
                 _ => (hid.interval as u32).saturating_sub(1).clamp(0, 15),
             };
-            let report_len = match hid.kind {
-                HidKind::Keyboard => 8u16.min(hid.mps),
-                HidKind::Mouse => 4u16.min(hid.mps),
-                HidKind::AbsMouse => 5u16.min(hid.mps),
-            };
+            // Request the full endpoint MPS (up to the 64-byte DMA slot) so devices sending
+            // extra trailing report bytes complete cleanly instead of halting with Babble (cc=3).
+            let report_len = hid.mps.clamp(4, 64);
             pending.push(PendingEp {
                 kind: hid.kind,
                 dci,
@@ -875,6 +1135,7 @@ impl XhciController {
                 slot_id,
                 dci: ep.dci,
                 kind: ep.kind,
+                mps: ep.mps,
                 report_len: ep.report_len,
                 ring: ep.ring,
                 buf_phys: ep.buf_phys,
@@ -882,6 +1143,9 @@ impl XhciController {
                 rx_tail: 0,
                 prev_keys: [0; 6],
                 prev_mouse_btns: 0,
+                events: 0,
+                errors: 0,
+                halted: false,
             });
         }
 
@@ -971,126 +1235,19 @@ impl XhciController {
     }
 
     fn poll_events_inner(&mut self, scan_hotplug: bool) {
-        let mut hotplug_ports: Vec<u8> = Vec::new();
         for _ in 0..64 {
             let Some(ev) = self.pop_event() else {
                 break;
             };
-            let ty = (ev.control >> 10) & 0x3F;
-            if ty == TRB_TYPE_PORT_STATUS_CHANGE {
-                let port = ((ev.param >> 24) & 0xFF) as u8;
-                if port >= 1 && port <= self.max_ports && !hotplug_ports.contains(&port) {
-                    hotplug_ports.push(port);
-                }
-                continue;
-            }
-            if ty != TRB_TYPE_TRANSFER_EVENT {
-                continue;
-            }
-            let slot_id = ((ev.control >> 24) & 0xFF) as u8;
-            let dci = ((ev.control >> 16) & 0x1F) as u8;
-            let cc = (ev.status >> 24) & 0xFF;
-
-            let mut requeue: Option<(u8, u8)> = None;
-            for dev in &mut self.hid_devices {
-                if dev.slot_id == slot_id && dev.dci == dci {
-                    let cur_buf = dev.buf_phys + (dev.rx_head as u64) * 64;
-                    dev.rx_head = (dev.rx_head + 1) % HID_IN_SLOTS;
-                    if cc == 1 || cc == 13 {
-                        let data = unsafe {
-                            core::slice::from_raw_parts(
-                                cur_buf as *const u8,
-                                dev.report_len as usize,
-                            )
-                        };
-                        match dev.kind {
-                            HidKind::Keyboard if data.len() >= 8 => {
-                                let mods = data[0];
-                                let shift = (mods & 0x22) != 0;
-                                let ctrl = (mods & 0x11) != 0;
-                                let alt = (mods & 0x44) != 0;
-                                let keys = &data[2..8];
-
-                                for &old in &dev.prev_keys {
-                                    if old >= 4 && !keys.contains(&old) {
-                                        if let Some(kc) = input::hid_usage_to_keycode(old, shift) {
-                                            input::push(InputEvent::KeyUp { key: kc });
-                                        }
-                                    }
-                                }
-                                for &k in keys {
-                                    if k >= 4 && !dev.prev_keys.contains(&k) {
-                                        if let Some(kc) = input::hid_usage_to_keycode(k, shift) {
-                                            input::push(InputEvent::KeyDown {
-                                                key: kc,
-                                                shift,
-                                                ctrl,
-                                                alt,
-                                            });
-                                        }
-                                    }
-                                }
-                                dev.prev_keys.copy_from_slice(keys);
-                            }
-                            HidKind::Mouse if data.len() >= 3 => {
-                                let btns = data[0] & 0x07;
-                                let dx = data[1] as i8 as i32;
-                                let dy = data[2] as i8 as i32;
-                                let wheel = if data.len() >= 4 { data[3] as i8 } else { 0 };
-                                if dx != 0 || dy != 0 {
-                                    input::push(InputEvent::MouseMove { dx, dy });
-                                }
-                                let changed = btns ^ dev.prev_mouse_btns;
-                                for bit in 0..3u8 {
-                                    if (changed & (1 << bit)) != 0 {
-                                        input::push(InputEvent::MouseButton {
-                                            button: bit,
-                                            pressed: (btns & (1 << bit)) != 0,
-                                        });
-                                    }
-                                }
-                                dev.prev_mouse_btns = btns;
-                                if wheel != 0 {
-                                    input::push(InputEvent::MouseWheel { delta: wheel });
-                                }
-                            }
-                            HidKind::AbsMouse if data.len() >= 5 => {
-                                let btns = data[0] & 0x07;
-                                let x = u16::from_le_bytes([data[1], data[2]]).min(32767);
-                                let y = u16::from_le_bytes([data[3], data[4]]).min(32767);
-                                input::push(InputEvent::MouseAbs { x, y });
-                                let changed = btns ^ dev.prev_mouse_btns;
-                                for bit in 0..3u8 {
-                                    if (changed & (1 << bit)) != 0 {
-                                        input::push(InputEvent::MouseButton {
-                                            button: bit,
-                                            pressed: (btns & (1 << bit)) != 0,
-                                        });
-                                    }
-                                }
-                                dev.prev_mouse_btns = btns;
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    // Re-queue completed buffer slot into the pipelined Interrupt IN ring.
-                    let next_buf = dev.buf_phys + (dev.rx_tail as u64) * 64;
-                    dev.rx_tail = (dev.rx_tail + 1) % HID_IN_SLOTS;
-                    dev.ring.push(
-                        next_buf,
-                        dev.report_len as u32,
-                        (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
-                    );
-                    requeue = Some((dev.slot_id, dev.dci));
-                    break;
-                }
-            }
-            if let Some((s, d)) = requeue {
-                self.ring_doorbell(s, d as u32);
+            match (ev.control >> 10) & 0x3F {
+                TRB_TYPE_PORT_STATUS_CHANGE => self.stash_hotplug_event(ev),
+                TRB_TYPE_TRANSFER_EVENT => self.dispatch_transfer_event(ev),
+                _ => {}
             }
         }
         if scan_hotplug {
+            self.recover_halted_hid();
+            let hotplug_ports = core::mem::take(&mut self.pending_hotplug);
             self.scan_hotplug_ports(cpu::now_nanos(), &hotplug_ports);
         }
     }
@@ -1189,6 +1346,11 @@ fn init_one(pci: PciXhci, pml4_phys: u64) -> Option<XhciController> {
         port_probe_attempts: [0; MAX_PORTS_TRACKED],
         port_next_retry_ns: [0; MAX_PORTS_TRACKED],
         last_port_scan_ns: cpu::now_nanos(),
+        pending_hotplug: Vec::new(),
+        raw_dev_ctx: 0,
+        raw_in_ctx: 0,
+        raw_ep0_phys: 0,
+        raw_buf: 0,
     };
 
     ctrl.bios_handoff(xecp);
@@ -1402,6 +1564,142 @@ pub fn list_devices() -> Vec<UsbDeviceInfo> {
     unsafe {
         for ctrl in &*(&raw const XHCI_CONTROLLERS) {
             out.extend(ctrl.usb_devices.iter().cloned());
+        }
+    }
+    out
+}
+
+/// Returns `(bus, dev, func, cap_base, max_ports, connected_ports)` for each initialized xHCI controller.
+pub fn controllers_info() -> Vec<(u8, u8, u8, u64, u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    unsafe {
+        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+            let mut connected = Vec::new();
+            let limit = ctrl.max_ports.min((MAX_PORTS_TRACKED - 1) as u8);
+            for port in 1..=limit {
+                if (ctrl.rd32(ctrl.portsc_addr(port)) & 1) != 0 {
+                    connected.push(port);
+                }
+            }
+            out.push((
+                ctrl.pci_loc.0,
+                ctrl.pci_loc.1,
+                ctrl.pci_loc.2,
+                ctrl.cap_base,
+                ctrl.max_ports,
+                connected,
+            ));
+        }
+    }
+    out
+}
+
+/// Executes a raw USB EP0 control transfer against an unbound connected root port.
+pub fn raw_control_transfer(
+    ctrl_idx: usize,
+    port: u8,
+    bm_req: u8,
+    b_req: u8,
+    w_val: u16,
+    w_idx: u16,
+    data_out: &[u8],
+    in_len: u16,
+) -> Result<Vec<u8>, String> {
+    let dir_in = (bm_req & 0x80) != 0;
+    if !dir_in && !crate::ring0::is_write_unlocked() {
+        return Err(String::from(
+            "USB OUT control transfer locked (press F8 to unlock Ring-0 writes)",
+        ));
+    }
+    let xfer_len = if dir_in {
+        in_len as usize
+    } else {
+        data_out.len()
+    };
+    if xfer_len > 1024 {
+        return Err(String::from("USB control transfer exceeds 1024 bytes"));
+    }
+    let ctrl = unsafe {
+        (&mut *(&raw mut XHCI_CONTROLLERS))
+            .get_mut(ctrl_idx)
+            .ok_or_else(|| alloc::format!("invalid xHCI controller index {ctrl_idx}"))?
+    };
+    let limit = ctrl.max_ports.min((MAX_PORTS_TRACKED - 1) as u8);
+    if port == 0 || port > limit {
+        return Err(alloc::format!("invalid root port {port} (max {limit})"));
+    }
+    if ctrl.port_bound_slot[port as usize] != 0 {
+        return Err(alloc::format!(
+            "port {port} is bound to an active HID device; refusing raw EP0 reset"
+        ));
+    }
+    ctrl.ensure_raw_buffers()?;
+    let (dev_ctx, in_ctx, ep0_phys, raw_buf) =
+        (ctrl.raw_dev_ctx, ctrl.raw_in_ctx, ctrl.raw_ep0_phys, ctrl.raw_buf);
+    let (slot_id, _speed, mut ep0_ring) = ctrl
+        .setup_port_ep0(port, true, dev_ctx, in_ctx, ep0_phys)
+        .map_err(|(_, step, detail)| {
+            alloc::format!("port {port} xHCI setup failed at {step} (info={detail:#x})")
+        })?;
+    if xfer_len > 0 {
+        unsafe {
+            if dir_in {
+                core::ptr::write_bytes(raw_buf as *mut u8, 0, xfer_len);
+            } else {
+                core::ptr::copy_nonoverlapping(data_out.as_ptr(), raw_buf as *mut u8, xfer_len);
+            }
+        }
+    }
+    let data_arg = if xfer_len > 0 {
+        Some((raw_buf, xfer_len as u16, dir_in))
+    } else {
+        None
+    };
+    let setup = make_setup(bm_req, b_req, w_val, w_idx, xfer_len as u16);
+    let res = ctrl.control_transfer_len(slot_id, &mut ep0_ring, setup, data_arg);
+    let out = if let Some(got) = res {
+        if dir_in {
+            let n = got.min(xfer_len);
+            Ok(unsafe { core::slice::from_raw_parts(raw_buf as *const u8, n) }.to_vec())
+        } else {
+            Ok(Vec::new())
+        }
+    } else {
+        Err(alloc::format!(
+            "USB control transfer failed on ctrl={ctrl_idx} port={port}"
+        ))
+    };
+    ctrl.disable_slot(slot_id);
+    out
+}
+
+/// Returns live Interrupt IN ring diagnostics for every bound USB HID endpoint.
+pub fn hid_status_lines() -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+            for dev in &ctrl.hid_devices {
+                let kind = match dev.kind {
+                    HidKind::Keyboard => "keyboard",
+                    HidKind::Mouse => "mouse",
+                    HidKind::AbsMouse => "abs_mouse",
+                };
+                out.push(alloc::format!(
+                    "  xhci {:02x}:{:02x}.{} port={} slot={} dci={} {} mps={} report_len={} events={} errors={} halted={}",
+                    ctrl.pci_loc.0,
+                    ctrl.pci_loc.1,
+                    ctrl.pci_loc.2,
+                    dev.port,
+                    dev.slot_id,
+                    dev.dci,
+                    kind,
+                    dev.mps,
+                    dev.report_len,
+                    dev.events,
+                    dev.errors,
+                    dev.halted,
+                ));
+            }
         }
     }
     out

@@ -68,7 +68,7 @@ def main() -> int:
     parts = [
         "# CranOS Offline Self-Bootstrap Reference Pack\n",
         "Architecture: pure bare-metal Type-1 UEFI host (no always-on Linux).\n",
-        "Hardware discovery: pci_list (dynamic pci.ids + bdf BAR/cap dump), usb_list (all xHCI root devices via usb.ids), acpi_tables (audit + hex dump), hw_lookup (pci.ids/usb.ids).\n",
+        "Hardware discovery: find_tools exposes core + deferred tools (hw, storage, net, web, zim, system, ui, vm, audio, boot, custom). Built-ins include pci_list (dynamic pci.ids + bdf BAR/cap dump), usb_list (all xHCI root devices + HID ring counters via usb.ids), acpi_tables (audit + hex dump), hw_lookup (pci.ids/usb.ids). Raw self-authored bus tools run via CranScript (`run_script(arg='hw_docs')`) and persist to /esp/CRANOS.DAT via `register_tool`.\n",
         "Build/run/verify loop: write_file (/ram, up to 128 files x 256 KiB) -> vm_exec (disposable AMD SVM Linux micro-VM with rw CRWS0001 workspace disk at 0xD000_2000 IRQ 6; inputs in /work, outputs from /work/out) -> sandbox_elf (Ring-3 W^X ELF64) or boot_slots (A/B UEFI slots + /esp/EFI/cranos/LASTCRASH.TXT rollback log).\n",
         "Self-update safety: A/B UEFI slots (/esp/EFI/cranos/SLOTB.MET + CRANOS_B.ELF, SHA-256 + trial decrement + watchdog rollback).\n\n",
     ]
@@ -79,6 +79,13 @@ def main() -> int:
         if m_doc:
             parts.append("# Live Jetpack Compose Runtime API (`compose_app`)\n")
             parts.append(m_doc.group(1).strip() + "\n\n")
+    cranscript = repo / "crates" / "cranos-kernel" / "src" / "cranscript.rs"
+    if cranscript.is_file():
+        src_cs = cranscript.read_text(encoding="utf-8", errors="replace")
+        m_hw = re.search(r'pub const HW_PRIMITIVES_DOCS: &str = r#+"(.*?)"#+;', src_cs, re.S)
+        if m_hw:
+            parts.append("# CranScript Raw Hardware Primitives (`run_script(arg='hw_docs')`)\n")
+            parts.append(m_hw.group(1).strip() + "\n\n")
     parts.extend(index_rust_tree(repo / "crates", "CranOS Crates Public Index"))
     if args.clc597 and os.path.isfile(args.clc597):
         parts.extend(index_clc597(Path(args.clc597)))

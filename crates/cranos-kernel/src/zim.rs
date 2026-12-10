@@ -985,7 +985,7 @@ pub fn discover(force: bool) -> Vec<ZimArchiveInfo> {
     let mut found = Vec::new();
     let n_ext4 = ext4::volume_count();
     for vi in 0..n_ext4 {
-        for base in ["/kiwix", "/zim", "/"] {
+        for base in ["/kiwix", "/zim", "/cranos/kiwix", "/cranos/zim", "/"] {
             scan_ext4_dir_for_zim(vi, base, &mut found);
         }
         if let Ok(users) = ext4::list_dir(&format!("vol{}:/home", vi)) {

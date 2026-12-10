@@ -1692,7 +1692,11 @@ impl NetStack {
             let logs = crate::serial::recent_logs(49152);
             self.send_api_http_response(conn_idx, "200 OK", "text/plain; charset=utf-8", &logs);
         } else if method == "GET" && path_base == "/tools" {
-            let tools_json = crate::tools::build_tools_declare_json();
+            let tools_json = if query_param(path, "scope").as_deref() == Some("core") {
+                crate::tools::build_core_tools_declare_json()
+            } else {
+                crate::tools::build_tools_declare_json()
+            };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &tools_json);
         } else if method == "POST" && path_base == "/tool" {
             let name = crate::tools::extract_json_str(body_part, "name")

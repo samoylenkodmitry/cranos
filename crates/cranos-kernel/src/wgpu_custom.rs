@@ -104,7 +104,29 @@ static GLOBAL_STATS: Stats = Stats {
 const MAX_SHADER_PACK_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PACK_MISS_LOG: usize = 24;
 
-static SHADER_PACK: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+/// Precedence layer for a registered `CRNP` shader archive (higher overrides lower).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+#[allow(dead_code)]
+pub enum ShaderPackScope {
+    Base = 0,
+    App = 1,
+    Session = 2,
+}
+
+/// Revocable handle for a registered `CRNP` shader archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShaderPackId(u64);
+
+struct RegisteredShaderPack {
+    id: ShaderPackId,
+    scope: ShaderPackScope,
+    entry_count: usize,
+    bytes: Vec<u8>,
+}
+
+static NEXT_SHADER_PACK_ID: AtomicU64 = AtomicU64::new(1);
+static SHADER_PACKS: Mutex<Vec<RegisteredShaderPack>> = Mutex::new(Vec::new());
 static PACK_CACHE: Mutex<Vec<((u64, u64), UploadedStage)>> = Mutex::new(Vec::new());
 static PACK_MISS_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PASS_SCRATCH: Mutex<Option<UiVramSlice>> = Mutex::new(None);
@@ -126,16 +148,61 @@ pub fn reset_gr_fault() {
     }
 }
 
-/// Loads a precompiled `CRNP` v1 `sm_75` shader archive consumed by `create_shader_module(Wgsl)`.
-pub fn load_shader_pack(bytes: &[u8]) -> Result<usize, &'static str> {
-    let count = nvgpu_3d::crnp_entry_count(bytes).ok_or("invalid CRNP v1 header")?;
-    if let Ok(mut slot) = SHADER_PACK.lock() {
-        *slot = Some(bytes.to_vec());
-    }
+fn clear_pack_cache() {
     if let Ok(mut cache) = PACK_CACHE.lock() {
         cache.clear();
     }
-    Ok(count)
+}
+
+/// Registers a `CRNP` v1 shader archive in `scope`, preserving packs in other scopes.
+pub fn register_shader_pack(
+    scope: ShaderPackScope,
+    bytes: &[u8],
+) -> Result<(ShaderPackId, usize), &'static str> {
+    let entry_count = nvgpu_3d::crnp_entry_count(bytes).ok_or("invalid CRNP v1 header")?;
+    let id = ShaderPackId(NEXT_SHADER_PACK_ID.fetch_add(1, Ordering::Relaxed));
+    let mut packs = SHADER_PACKS.lock().map_err(|_| "shader pack registry lock poisoned")?;
+    packs.push(RegisteredShaderPack {
+        id,
+        scope,
+        entry_count,
+        bytes: bytes.to_vec(),
+    });
+    drop(packs);
+    clear_pack_cache();
+    Ok((id, entry_count))
+}
+
+/// Removes a previously registered `CRNP` v1 shader archive by handle.
+pub fn unregister_shader_pack(id: ShaderPackId) -> bool {
+    let removed = if let Ok(mut packs) = SHADER_PACKS.lock() {
+        let before = packs.len();
+        packs.retain(|pack| pack.id != id);
+        packs.len() != before
+    } else {
+        false
+    };
+    if removed {
+        clear_pack_cache();
+    }
+    removed
+}
+
+/// Replaces the `Base` scope `CRNP` v1 shader archive while preserving app and session packs.
+pub fn load_shader_pack(bytes: &[u8]) -> Result<usize, &'static str> {
+    let entry_count = nvgpu_3d::crnp_entry_count(bytes).ok_or("invalid CRNP v1 header")?;
+    let id = ShaderPackId(NEXT_SHADER_PACK_ID.fetch_add(1, Ordering::Relaxed));
+    let mut packs = SHADER_PACKS.lock().map_err(|_| "shader pack registry lock poisoned")?;
+    packs.retain(|pack| pack.scope != ShaderPackScope::Base);
+    packs.push(RegisteredShaderPack {
+        id,
+        scope: ShaderPackScope::Base,
+        entry_count,
+        bytes: bytes.to_vec(),
+    });
+    drop(packs);
+    clear_pack_cache();
+    Ok(entry_count)
 }
 
 /// Loads a `CRNP` v1 shader archive from an ext4 volume (`vol0:...`) or ESP FAT32 path.
@@ -152,11 +219,15 @@ pub fn load_shader_pack_from_path(path: &str) -> Result<usize, String> {
 /// Ensures a `CRNP` v1 shader pack is loaded, probing ESP then ext4 defaults when empty.
 #[cfg_attr(not(feature = "desktop-demo"), allow(dead_code))]
 pub fn load_shader_pack_auto() -> Result<(usize, &'static str), String> {
-    if let Ok(g) = SHADER_PACK.lock()
-        && let Some(count) = g.as_deref().and_then(nvgpu_3d::crnp_entry_count)
-        && count > 2
-    {
-        return Ok((count, "cached"));
+    if let Ok(packs) = SHADER_PACKS.lock() {
+        let base_entries: usize = packs
+            .iter()
+            .filter(|pack| pack.scope == ShaderPackScope::Base)
+            .map(|pack| pack.entry_count)
+            .sum();
+        if base_entries > 2 {
+            return Ok((base_entries, "cached"));
+        }
     }
     for (src, path) in [
         ("esp", "/EFI/cranos/SHADERS.CRNP"),
@@ -597,9 +668,24 @@ fn resolve_packed_stage(label: &str, wgsl_hash: u64, entry: &str, constants: &[(
         return Some(stage);
     }
     let raw = {
-        let guard = SHADER_PACK.lock().ok()?;
-        let pack = guard.as_deref()?;
-        match nvgpu_3d::lookup_crnp(pack, key.0, key.1) {
+        let packs = SHADER_PACKS.lock().ok()?;
+        if packs.is_empty() {
+            return None;
+        }
+        let found = [
+            ShaderPackScope::Session,
+            ShaderPackScope::App,
+            ShaderPackScope::Base,
+        ]
+        .into_iter()
+        .find_map(|scope| {
+            packs
+                .iter()
+                .rev()
+                .filter(|pack| pack.scope == scope)
+                .find_map(|pack| nvgpu_3d::lookup_crnp(&pack.bytes, key.0, key.1))
+        });
+        match found {
             Some(blob) => blob.to_vec(),
             None => {
                 record_pack_miss(label, wgsl_hash, &entry_key);
@@ -3266,8 +3352,8 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
         (wh, nvgpu_3d::fnv1a64(b"ssbo_inst_vs"), &vs_crnv),
         (wh, nvgpu_3d::fnv1a64(b"ssbo_inst_fs"), &fs_crnv),
     ]);
-    let prev_pack = SHADER_PACK.lock().ok().and_then(|g| g.clone());
-    let pack_entries = load_shader_pack(&pack).map_err(String::from)?;
+    let (pack_id, pack_entries) =
+        register_shader_pack(ShaderPackScope::Session, &pack).map_err(String::from)?;
     let hits_before = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed);
 
     let instance = wgpu::Instance::from_custom(CranosInstance);
@@ -3504,12 +3590,7 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
     drop(mapped);
     readback.unmap();
 
-    if let Ok(mut slot) = SHADER_PACK.lock() {
-        *slot = prev_pack;
-    }
-    if let Ok(mut cache) = PACK_CACHE.lock() {
-        cache.clear();
-    }
+    let _ = unregister_shader_pack(pack_id);
 
     let last_err = LAST_RENDER_ERR.lock().ok().and_then(|mut g| g.take()).unwrap_or_default();
     let err_esc = last_err.replace('"', "'");
@@ -3546,13 +3627,13 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
 }
 
 pub fn status_json() -> String {
-    let pack_entries = SHADER_PACK
+    let (pack_count, pack_entries) = SHADER_PACKS
         .lock()
         .ok()
-        .and_then(|g| g.as_deref().and_then(nvgpu_3d::crnp_entry_count))
-        .unwrap_or(0);
+        .map(|packs| (packs.len(), packs.iter().map(|pack| pack.entry_count).sum()))
+        .unwrap_or((0, 0));
     format!(
-        "{{\"enabled\":true,\"buffers\":{},\"vram_buffers\":{},\"textures\":{},\"vram_textures\":{},\"shaders\":{},\"naga_shaders\":{},\"passthrough_shaders\":{},\"passthrough_words\":{},\"pack_entries\":{},\"pack_hits\":{},\"pack_misses\":{},\"dma_copies\":{},\"cpu_copies\":{},\"compute_dispatches\":{},\"render_passes\":{},\"draws\":{},\"submits\":{},\"llm_yields\":{}}}\n",
+        "{{\"enabled\":true,\"buffers\":{},\"vram_buffers\":{},\"textures\":{},\"vram_textures\":{},\"shaders\":{},\"naga_shaders\":{},\"passthrough_shaders\":{},\"passthrough_words\":{},\"pack_count\":{},\"pack_entries\":{},\"pack_hits\":{},\"pack_misses\":{},\"dma_copies\":{},\"cpu_copies\":{},\"compute_dispatches\":{},\"render_passes\":{},\"draws\":{},\"submits\":{},\"llm_yields\":{}}}\n",
         GLOBAL_STATS.buffers.load(Ordering::Relaxed),
         GLOBAL_STATS.vram_buffers.load(Ordering::Relaxed),
         GLOBAL_STATS.textures.load(Ordering::Relaxed),
@@ -3561,6 +3642,7 @@ pub fn status_json() -> String {
         GLOBAL_STATS.naga_shaders.load(Ordering::Relaxed),
         GLOBAL_STATS.passthrough_shaders.load(Ordering::Relaxed),
         GLOBAL_STATS.passthrough_words.load(Ordering::Relaxed),
+        pack_count,
         pack_entries,
         GLOBAL_STATS.pack_hits.load(Ordering::Relaxed),
         GLOBAL_STATS.pack_misses.load(Ordering::Relaxed),

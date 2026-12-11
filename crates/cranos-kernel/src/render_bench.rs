@@ -31,10 +31,77 @@ struct KeyBenchReport {
     keys: usize,
     full_cold: BenchLegStats,
     full_static: BenchLegStats,
-    full_anim: BenchLegStats,
+    recompose_anim: BenchLegStats,
+    uniform_anim: BenchLegStats,
     raw_wgpu: BenchLegStats,
     raw_wgpu_rebind: BenchLegStats,
     direct_0xc597: BenchLegStats,
+}
+
+fn build_key_grid_host(
+    keys: usize,
+    read_phase_in_layer: bool,
+) -> Result<(CranposeWgpuHost, Rc<Cell<Option<MutableState<f32>>>>), String> {
+    let phase_cell = Rc::new(Cell::new(None::<MutableState<f32>>));
+    let phase_ref = Rc::clone(&phase_cell);
+    let cols = 10usize;
+    let rows = keys.div_ceil(cols);
+    let host = CranposeWgpuHost::new(800, 320, 1.0, SystemTheme::Dark, &[], move || {
+        let phase = cranpose::rememberMutableStateOf(|| 0.0f32);
+        phase_ref.set(Some(phase));
+        let root_phase = if read_phase_in_layer { 0.0 } else { phase.get() };
+        Column(
+            Modifier::empty()
+                .fill_max_size()
+                .background(Color::from_rgb_u8(12, 16, 24))
+                .padding(12.0),
+            ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(4.0)),
+            move || {
+                for r in 0..rows {
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default()
+                            .horizontal_arrangement(LinearArrangement::spaced_by(4.0)),
+                        move || {
+                            for c in 0..cols {
+                                let idx = r * cols + c;
+                                if idx >= keys {
+                                    break;
+                                }
+                                let base_radius = 6.0 + ((idx % 5) as f32);
+                                let bg = Color::from_rgb_u8(
+                                    (40 + (idx * 5) % 140) as u8,
+                                    (60 + (idx * 7) % 120) as u8,
+                                    (110 + (idx * 3) % 120) as u8,
+                                );
+                                Box(
+                                    Modifier::empty()
+                                        .size_points(72.0, 56.0)
+                                        .graphics_layer_block(move |layer| {
+                                            let p = if read_phase_in_layer {
+                                                phase.get()
+                                            } else {
+                                                root_phase
+                                            };
+                                            layer.render_effect = Some(rounded_alpha_mask_effect(
+                                                72.0,
+                                                56.0,
+                                                base_radius + p,
+                                                1.5,
+                                            ));
+                                        })
+                                        .background(bg),
+                                    BoxSpec::default(),
+                                    || {},
+                                );
+                            }
+                        },
+                    );
+                }
+            },
+        );
+    })?;
+    Ok((host, phase_cell))
 }
 
 fn measure_host_frames(
@@ -76,67 +143,25 @@ fn run(keys: usize, frames: usize) -> Result<KeyBenchReport, String> {
         None
     };
 
-    let phase_cell = Rc::new(Cell::new(None::<MutableState<f32>>));
-    let phase_ref = Rc::clone(&phase_cell);
-    let cols = 10usize;
-    let rows = keys.div_ceil(cols);
-    let mut host = CranposeWgpuHost::new(800, 320, 1.0, SystemTheme::Dark, &[], move || {
-        let phase = cranpose::rememberMutableStateOf(|| 0.0f32);
-        phase_ref.set(Some(phase));
-        let p = phase.get();
-        Column(
-            Modifier::empty()
-                .fill_max_size()
-                .background(Color::from_rgb_u8(12, 16, 24))
-                .padding(12.0),
-            ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(4.0)),
-            move || {
-                for r in 0..rows {
-                    Row(
-                        Modifier::empty(),
-                        RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::spaced_by(4.0)),
-                        move || {
-                            for c in 0..cols {
-                                let idx = r * cols + c;
-                                if idx >= keys {
-                                    break;
-                                }
-                                let radius = 6.0 + ((idx % 5) as f32) + p;
-                                let effect = rounded_alpha_mask_effect(72.0, 56.0, radius, 1.5);
-                                let bg = Color::from_rgb_u8(
-                                    (40 + (idx * 5) % 140) as u8,
-                                    (60 + (idx * 7) % 120) as u8,
-                                    (110 + (idx * 3) % 120) as u8,
-                                );
-                                Box(
-                                    Modifier::empty()
-                                        .size_points(72.0, 56.0)
-                                        .graphics_layer_block(move |layer| {
-                                            layer.render_effect = Some(effect.clone());
-                                        })
-                                        .background(bg),
-                                    BoxSpec::default(),
-                                    || {},
-                                );
-                            }
-                        },
-                    );
-                }
-            },
-        );
-    })?;
-
+    let (mut host, phase_cell) = build_key_grid_host(keys, false)?;
     let base_ns = crate::cpu::now_nanos();
     let full_cold = measure_host_frames(&mut host, 1, |_| base_ns)?;
     let full_static = measure_host_frames(&mut host, frames, |i| {
         base_ns + ((i + 1) as u64) * 16_000_000
     })?;
-    let full_anim = measure_host_frames(&mut host, frames, |i| {
+    let recompose_anim = measure_host_frames(&mut host, frames, |i| {
         if let Some(st) = phase_cell.get() {
             st.set(((i + 1) as f32) * 0.25);
         }
         base_ns + ((frames + i + 2) as u64) * 16_000_000
+    })?;
+    let (mut layer_host, layer_phase) = build_key_grid_host(keys, true)?;
+    let _ = measure_host_frames(&mut layer_host, 1, |_| base_ns)?;
+    let uniform_anim = measure_host_frames(&mut layer_host, frames, |i| {
+        if let Some(st) = layer_phase.get() {
+            st.set(((i + 1) as f32) * 0.25);
+        }
+        base_ns + ((i + 1) as u64) * 16_000_000
     })?;
     let raw_wgpu = bench_raw_wgpu_keys(keys, frames, false)?;
     let raw_wgpu_rebind = bench_raw_wgpu_keys(keys, frames, true)?;
@@ -147,7 +172,8 @@ fn run(keys: usize, frames: usize) -> Result<KeyBenchReport, String> {
         keys,
         full_cold,
         full_static,
-        full_anim,
+        recompose_anim,
+        uniform_anim,
         raw_wgpu,
         raw_wgpu_rebind,
         direct_0xc597,
@@ -188,12 +214,13 @@ fn fmt_leg_line(name: &str, s: BenchLegStats) -> String {
 pub fn run_json(keys: usize, frames: usize) -> Result<String, String> {
     let r = run(keys, frames)?;
     Ok(format!(
-        "{{\"ok\":true,\"hw_0xc597\":{},\"keys\":{},\"full_cold\":{},\"full_static\":{},\"full_anim\":{},\"raw_wgpu\":{},\"raw_wgpu_rebind\":{},\"direct_0xc597\":{}}}\n",
+        "{{\"ok\":true,\"hw_0xc597\":{},\"keys\":{},\"full_cold\":{},\"full_static\":{},\"recompose_anim\":{},\"uniform_anim\":{},\"raw_wgpu\":{},\"raw_wgpu_rebind\":{},\"direct_0xc597\":{}}}\n",
         r.hw_0xc597,
         r.keys,
         fmt_leg_json(r.full_cold),
         fmt_leg_json(r.full_static),
-        fmt_leg_json(r.full_anim),
+        fmt_leg_json(r.recompose_anim),
+        fmt_leg_json(r.uniform_anim),
         fmt_leg_json(r.raw_wgpu),
         fmt_leg_json(r.raw_wgpu_rebind),
         fmt_leg_json(r.direct_0xc597),
@@ -203,12 +230,13 @@ pub fn run_json(keys: usize, frames: usize) -> Result<String, String> {
 pub fn log_default() {
     match run(40, 8) {
         Ok(r) => crate::kprintln!(
-            "[bench] render_keys ok=true hw={} keys={} {} {} {} {} {} {}",
+            "[bench] render_keys ok=true hw={} keys={} {} {} {} {} {} {} {}",
             r.hw_0xc597,
             r.keys,
             fmt_leg_line("full_cold", r.full_cold),
             fmt_leg_line("full_static", r.full_static),
-            fmt_leg_line("full_anim", r.full_anim),
+            fmt_leg_line("recompose_anim", r.recompose_anim),
+            fmt_leg_line("uniform_anim", r.uniform_anim),
             fmt_leg_line("raw_wgpu", r.raw_wgpu),
             fmt_leg_line("raw_rebind", r.raw_wgpu_rebind),
             fmt_leg_line("direct_0xc597", r.direct_0xc597),

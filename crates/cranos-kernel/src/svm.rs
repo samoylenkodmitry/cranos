@@ -738,6 +738,7 @@ unsafe fn run_guest_64_ex(
     let mut window_w = 0u32;
     let mut window_h = 0u32;
     let mut window_rgba = Vec::new();
+    let mut window_staging = Vec::new();
     let mut event_cursor = 0usize;
     let mut exit_code = 0u64;
     let mut exit_info1 = 0u64;
@@ -1061,7 +1062,7 @@ unsafe fn run_guest_64_ex(
                                 && stride.checked_mul(h as usize).is_some();
                             let mut copied = false;
                             if dims_ok {
-                                let mut staging = vec![0u8; row_bytes * h as usize];
+                                window_staging.resize(row_bytes * h as usize, 0);
                                 let mut ok_rows = true;
                                 'rows: for y in 0..h as usize {
                                     let Some(row_gva) = base_gva.checked_add((y * stride) as u64) else {
@@ -1082,12 +1083,12 @@ unsafe fn run_guest_64_ex(
                                             break 'rows;
                                         }
                                         let src = (gbase + gpa) as *const u8;
-                                        core::ptr::copy_nonoverlapping(src, staging[y * row_bytes + off..].as_mut_ptr(), chunk);
+                                        core::ptr::copy_nonoverlapping(src, window_staging[y * row_bytes + off..].as_mut_ptr(), chunk);
                                         off += chunk;
                                     }
                                 }
                                 if ok_rows {
-                                    window_rgba = staging;
+                                    core::mem::swap(&mut window_rgba, &mut window_staging);
                                     window_w = w;
                                     window_h = h;
                                     window_presents += 1;

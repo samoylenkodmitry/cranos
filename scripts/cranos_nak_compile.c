@@ -35,7 +35,7 @@ sm_to_eng3d(unsigned sm)
    case 90:  return 0xCB97; /* HOPPER_A */
    case 100: return 0xCD97; /* BLACKWELL_A */
    case 120: return 0xCE97; /* BLACKWELL_B */
-   default:  return 0xC597;
+   default:  return 0;
    }
 }
 
@@ -50,7 +50,7 @@ sm_to_compute(unsigned sm)
    case 90:  return 0xCBC0; /* HOPPER_COMPUTE_A */
    case 100: return 0xCDC0; /* BLACKWELL_COMPUTE_A */
    case 120: return 0xCEC0; /* BLACKWELL_COMPUTE_B */
-   default:  return 0xC5C0;
+   default:  return 0;
    }
 }
 
@@ -339,7 +339,16 @@ main(int argc, char **argv)
    int ch;
    while ((ch = getopt_long(argc, argv, "m:s:e:o:c:r:n:ai", opts, NULL)) != -1) {
       switch (ch) {
-      case 'm': sm = (unsigned)strtoul(optarg, NULL, 10); break;
+      case 'm': {
+         char *end = NULL;
+         unsigned long parsed = strtoul(optarg, &end, 10);
+         if (!optarg[0] || *end != '\0' || parsed > 255ul) {
+            fprintf(stderr, "error: invalid --sm '%s'\n", optarg);
+            return 2;
+         }
+         sm = (unsigned)parsed;
+         break;
+      }
       case 's': stage_str = optarg; break;
       case 'e': entry = optarg; break;
       case 'o': out_bin = optarg; break;
@@ -396,6 +405,11 @@ main(int argc, char **argv)
    dev.sm = (uint8_t)sm;
    dev.cls_eng3d = sm_to_eng3d(sm);
    dev.cls_compute = sm_to_compute(sm);
+   if (!dev.cls_eng3d || !dev.cls_compute) {
+      fprintf(stderr, "error: unsupported NVIDIA SM target '%u'\n", sm);
+      free(spv_words);
+      return 2;
+   }
    dev.cls_copy = 0xC5B5;
    dev.max_warps_per_mp = (sm == 75) ? 32 : 48;
    dev.mp_per_tpc = 2;

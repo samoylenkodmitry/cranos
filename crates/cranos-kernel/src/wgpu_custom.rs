@@ -121,8 +121,19 @@ pub struct ShaderPackId(u64);
 struct RegisteredShaderPack {
     id: ShaderPackId,
     scope: ShaderPackScope,
+    sm: u32,
     entry_count: usize,
     bytes: Vec<u8>,
+}
+
+fn validate_crnp_for_host(bytes: &[u8]) -> Result<nvgpu_3d::CrnpHeader, &'static str> {
+    let header = nvgpu_3d::crnp_header(bytes).ok_or("invalid CRNP v1 header or unsupported SM")?;
+    if let Some(active_sm) = crate::gpu_hal::active_nvidia_sm()
+        && header.sm != active_sm
+    {
+        return Err("CRNP SM target does not match active NVIDIA GPU");
+    }
+    Ok(header)
 }
 
 static NEXT_SHADER_PACK_ID: AtomicU64 = AtomicU64::new(1);
@@ -159,18 +170,19 @@ pub fn register_shader_pack(
     scope: ShaderPackScope,
     bytes: &[u8],
 ) -> Result<(ShaderPackId, usize), &'static str> {
-    let entry_count = nvgpu_3d::crnp_entry_count(bytes).ok_or("invalid CRNP v1 header")?;
+    let header = validate_crnp_for_host(bytes)?;
     let id = ShaderPackId(NEXT_SHADER_PACK_ID.fetch_add(1, Ordering::Relaxed));
     let mut packs = SHADER_PACKS.lock().map_err(|_| "shader pack registry lock poisoned")?;
     packs.push(RegisteredShaderPack {
         id,
         scope,
-        entry_count,
+        sm: header.sm,
+        entry_count: header.entry_count,
         bytes: bytes.to_vec(),
     });
     drop(packs);
     clear_pack_cache();
-    Ok((id, entry_count))
+    Ok((id, header.entry_count))
 }
 
 /// Removes a previously registered `CRNP` v1 shader archive by handle.
@@ -190,30 +202,127 @@ pub fn unregister_shader_pack(id: ShaderPackId) -> bool {
 
 /// Replaces the `Base` scope `CRNP` v1 shader archive while preserving app and session packs.
 pub fn load_shader_pack(bytes: &[u8]) -> Result<usize, &'static str> {
-    let entry_count = nvgpu_3d::crnp_entry_count(bytes).ok_or("invalid CRNP v1 header")?;
+    let header = validate_crnp_for_host(bytes)?;
     let id = ShaderPackId(NEXT_SHADER_PACK_ID.fetch_add(1, Ordering::Relaxed));
     let mut packs = SHADER_PACKS.lock().map_err(|_| "shader pack registry lock poisoned")?;
     packs.retain(|pack| pack.scope != ShaderPackScope::Base);
     packs.push(RegisteredShaderPack {
         id,
         scope: ShaderPackScope::Base,
-        entry_count,
+        sm: header.sm,
+        entry_count: header.entry_count,
         bytes: bytes.to_vec(),
     });
     drop(packs);
     clear_pack_cache();
-    Ok(entry_count)
+    Ok(header.entry_count)
+}
+
+fn read_volume_or_esp(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if path.contains(':') {
+        crate::ext4::read_file_all(path, max_bytes)
+    } else {
+        crate::fat32::read_file(path, max_bytes).map_err(|e| format!("fat32 read {path}: {e}"))
+    }
 }
 
 /// Loads a `CRNP` v1 shader archive from an ext4 volume (`vol0:...`) or ESP FAT32 path.
 pub fn load_shader_pack_from_path(path: &str) -> Result<usize, String> {
-    let bytes = if path.contains(':') {
-        crate::ext4::read_file_all(path, MAX_SHADER_PACK_BYTES)?
-    } else {
-        crate::fat32::read_file(path, MAX_SHADER_PACK_BYTES)
-            .map_err(|e| format!("fat32 read {path}: {e}"))?
-    };
+    let bytes = read_volume_or_esp(path, MAX_SHADER_PACK_BYTES)?;
     load_shader_pack(&bytes).map_err(String::from)
+}
+
+fn validate_compile_request(
+    stage: &str,
+    entry: &str,
+    requested_sm: Option<u32>,
+) -> Result<u32, String> {
+    if !matches!(stage, "vs" | "fs" | "cs") {
+        return Err(String::from("stage must be one of vs, fs, cs"));
+    }
+    if entry.is_empty()
+        || entry.len() > 128
+        || !entry.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(String::from("entry must be a non-empty ASCII identifier"));
+    }
+    let active_sm = crate::gpu_hal::active_nvidia_sm();
+    let target_sm = requested_sm.or(active_sm).unwrap_or(75);
+    if !nvgpu_3d::is_supported_sm(target_sm) {
+        return Err(format!("unsupported SM target {target_sm}"));
+    }
+    if let Some(gpu_sm) = active_sm
+        && target_sm != gpu_sm
+    {
+        return Err(format!(
+            "requested SM {target_sm} does not match active GPU SM {gpu_sm}"
+        ));
+    }
+    Ok(target_sm)
+}
+
+/// Compiles one SPIR-V shader binary inside an ephemeral Linux SVM guest via
+/// `cranos-nak-compile`, verifies the returned `CRNV` header and SM target,
+/// wraps it into a `CRNP` archive, and registers it in `ShaderPackScope::Session`.
+pub fn compile_spirv_in_builder_guest(
+    wgsl_hash: u64,
+    stage: &str,
+    entry: &str,
+    requested_sm: Option<u32>,
+    spirv: &[u8],
+) -> Result<(u64, u32, usize), String> {
+    const SPIRV_MAGIC: u32 = 0x0723_0203;
+    let target_sm = validate_compile_request(stage, entry, requested_sm)?;
+    if spirv.len() < 20 || spirv.len() % 4 != 0 {
+        return Err(String::from("invalid SPIR-V byte length"));
+    }
+    let magic = u32::from_le_bytes([spirv[0], spirv[1], spirv[2], spirv[3]]);
+    if magic != SPIRV_MAGIC {
+        return Err(String::from("invalid SPIR-V magic header"));
+    }
+    let script = format!(
+        "#!/usr/bin/bash\nset -euo pipefail\nmkdir -p /work/out\nexec cranos-nak-compile --sm {target_sm} --stage {stage} --entry {entry} --crnv /work/out/stage.crnv /work/stage.spv\n"
+    );
+    let files = [(".cmd.sh", script.as_bytes()), ("stage.spv", spirv)];
+    let output = crate::svm::exec_workspace_in_linux_vm(
+        "vol0:/boot/vmlinuz-linux-lts",
+        "/EFI/cranos/CRANOSBL.CPO",
+        Some("vol0:/cranos/slotb_builder.img"),
+        768,
+        8,
+        6_000_000,
+        &files,
+    )?;
+    let (_, crnv) = output
+        .out_files
+        .iter()
+        .find(|(rel, _)| rel == "stage.crnv")
+        .ok_or_else(|| String::from("builder guest did not emit stage.crnv"))?;
+    let parsed = nvgpu_3d::parse_crnv(crnv)
+        .ok_or_else(|| String::from("builder guest emitted malformed CRNV binary"))?;
+    if parsed.sm != target_sm {
+        return Err(format!(
+            "builder guest emitted SM {} instead of requested SM {target_sm}",
+            parsed.sm
+        ));
+    }
+    let entry_hash = nvgpu_3d::fnv1a64(entry.as_bytes());
+    let pack = nvgpu_3d::encode_crnp_pack_for_sm(target_sm, &[(wgsl_hash, entry_hash, crnv)]);
+    let (pack_id, _) = register_shader_pack(ShaderPackScope::Session, &pack)?;
+    Ok((pack_id.0, target_sm, crnv.len()))
+}
+
+/// Reads a SPIR-V shader file from ext4 or ESP and compiles it in the ephemeral builder guest.
+pub fn compile_spirv_from_path(
+    path: &str,
+    wgsl_hash: u64,
+    stage: &str,
+    entry: &str,
+    requested_sm: Option<u32>,
+) -> Result<(u64, u32, usize), String> {
+    let target_sm = validate_compile_request(stage, entry, requested_sm)?;
+    let spirv = read_volume_or_esp(path, MAX_SHADER_PACK_BYTES)?;
+    compile_spirv_in_builder_guest(wgsl_hash, stage, entry, Some(target_sm), &spirv)
 }
 
 /// Ensures a `CRNP` v1 shader pack is loaded, probing ESP then ext4 defaults when empty.
@@ -573,6 +682,14 @@ fn upload_crnv_blob(raw: &[u8]) -> Option<UploadedStage> {
         return None;
     }
     let blob = nvgpu_3d::parse_crnv(raw)?;
+    if !nvgpu_3d::is_supported_sm(blob.sm) {
+        return None;
+    }
+    if let Some(active_sm) = crate::gpu_hal::active_nvidia_sm()
+        && blob.sm != active_sm
+    {
+        return None;
+    }
     // Trailing 256 B guard keeps Turing SM instruction prefetch within mapped VRAM.
     let need = (128 + ((blob.code.len() + 127) & !127) + 256) as u64;
     let slice = vram_arbiter::alloc_ui_vram(need, 128).ok()?;
@@ -672,6 +789,7 @@ fn resolve_packed_stage(label: &str, wgsl_hash: u64, entry: &str, constants: &[(
         if packs.is_empty() {
             return None;
         }
+        let active_sm = crate::gpu_hal::active_nvidia_sm();
         let found = [
             ShaderPackScope::Session,
             ShaderPackScope::App,
@@ -682,7 +800,7 @@ fn resolve_packed_stage(label: &str, wgsl_hash: u64, entry: &str, constants: &[(
             packs
                 .iter()
                 .rev()
-                .filter(|pack| pack.scope == scope)
+                .filter(|pack| pack.scope == scope && active_sm.is_none_or(|sm| pack.sm == sm))
                 .find_map(|pack| nvgpu_3d::lookup_crnp(&pack.bytes, key.0, key.1))
         });
         match found {

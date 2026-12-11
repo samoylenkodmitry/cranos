@@ -165,9 +165,23 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Validates a packed `CRNP` v1 shader archive header and returns its entry count.
+/// Returns `true` when `sm` names an NVIDIA SM generation handled by `scripts/cranos_nak_compile.c`.
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-pub fn crnp_entry_count(pack: &[u8]) -> Option<usize> {
+pub const fn is_supported_sm(sm: u32) -> bool {
+    matches!(sm, 75 | 80 | 86 | 89 | 90 | 100 | 120)
+}
+
+/// Validated `CRNP` v1 packed shader archive header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub struct CrnpHeader {
+    pub sm: u32,
+    pub entry_count: usize,
+}
+
+/// Validates a packed `CRNP` v1 shader archive header and returns its target SM and entry count.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn crnp_header(pack: &[u8]) -> Option<CrnpHeader> {
     if pack.len() < 16 {
         return None;
     }
@@ -175,9 +189,19 @@ pub fn crnp_entry_count(pack: &[u8]) -> Option<usize> {
     if rd32(0) != CRNP_MAGIC || rd32(4) != 1 {
         return None;
     }
-    let count = rd32(12) as usize;
-    let table_end = 16usize.checked_add(count.checked_mul(24)?)?;
-    (pack.len() >= table_end).then_some(count)
+    let sm = rd32(8);
+    if !is_supported_sm(sm) {
+        return None;
+    }
+    let entry_count = rd32(12) as usize;
+    let table_end = 16usize.checked_add(entry_count.checked_mul(24)?)?;
+    (pack.len() >= table_end).then_some(CrnpHeader { sm, entry_count })
+}
+
+/// Validates a packed `CRNP` v1 shader archive header and returns its entry count.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn crnp_entry_count(pack: &[u8]) -> Option<usize> {
+    crnp_header(pack).map(|hdr| hdr.entry_count)
 }
 
 /// Looks up one raw `CRNV` v1 blob inside a `CRNP` v1 archive by `(fnv1a64(wgsl), fnv1a64(entry))`.
@@ -198,12 +222,12 @@ pub fn lookup_crnp(pack: &[u8], wgsl_hash: u64, entry_hash: u64) -> Option<&[u8]
     None
 }
 
-/// Encodes `(wgsl_hash, entry_hash, crnv_bytes)` entries into a `CRNP` v1 `sm_75` archive.
+/// Encodes `(wgsl_hash, entry_hash, crnv_bytes)` entries into a `CRNP` v1 archive for `sm`.
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-pub fn encode_crnp_pack(entries: &[(u64, u64, &[u8])]) -> Vec<u8> {
+pub fn encode_crnp_pack_for_sm(sm: u32, entries: &[(u64, u64, &[u8])]) -> Vec<u8> {
     let header_size = 16 + entries.len() * 24;
     let mut out = Vec::with_capacity(header_size);
-    for w in [CRNP_MAGIC, 1u32, 75u32, entries.len() as u32] {
+    for w in [CRNP_MAGIC, 1u32, sm, entries.len() as u32] {
         out.extend_from_slice(&w.to_le_bytes());
     }
     let mut payload = Vec::new();
@@ -220,6 +244,12 @@ pub fn encode_crnp_pack(entries: &[(u64, u64, &[u8])]) -> Vec<u8> {
     }
     out.extend_from_slice(&payload);
     out
+}
+
+/// Encodes `(wgsl_hash, entry_hash, crnv_bytes)` entries into a `CRNP` v1 `sm_75` archive.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn encode_crnp_pack(entries: &[(u64, u64, &[u8])]) -> Vec<u8> {
+    encode_crnp_pack_for_sm(75, entries)
 }
 
 /// Parsed `CRNV` v1 offline shader binary produced by `scripts/cranos_nak_compile.c --crnv`.

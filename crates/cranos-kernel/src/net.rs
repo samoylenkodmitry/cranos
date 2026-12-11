@@ -2182,6 +2182,81 @@ impl NetStack {
                 "application/json",
                 "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
             );
+        } else if method == "POST" && path_base == "/gpu/compile_spirv" {
+            #[cfg(feature = "wgpu-custom")]
+            {
+                let spv_path = query_param(path, "path").unwrap_or_default();
+                let stage = query_param(path, "stage").unwrap_or_default();
+                let entry = query_param(path, "entry").unwrap_or_else(|| String::from("main"));
+                let sm = match query_param(path, "sm") {
+                    Some(raw) => match raw.parse::<u32>() {
+                        Ok(val) => Some(val),
+                        Err(_) => {
+                            self.send_api_http_response(
+                                conn_idx,
+                                "422 Unprocessable Entity",
+                                "application/json",
+                                "{\"ok\":false,\"error\":\"invalid sm parameter\"}\n",
+                            );
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                let hash_raw = query_param(path, "wgsl_hash").unwrap_or_default();
+                let hash_hex = hash_raw.strip_prefix("0x").unwrap_or(&hash_raw);
+                let wgsl_hash = match u64::from_str_radix(hash_hex, 16) {
+                    Ok(val) => val,
+                    Err(_) => {
+                        self.send_api_http_response(
+                            conn_idx,
+                            "422 Unprocessable Entity",
+                            "application/json",
+                            "{\"ok\":false,\"error\":\"invalid hex wgsl_hash parameter\"}\n",
+                        );
+                        return;
+                    }
+                };
+                if spv_path.is_empty() {
+                    self.send_api_http_response(
+                        conn_idx,
+                        "422 Unprocessable Entity",
+                        "application/json",
+                        "{\"ok\":false,\"error\":\"missing path parameter\"}\n",
+                    );
+                    return;
+                }
+                match crate::wgpu_custom::compile_spirv_from_path(
+                    &spv_path,
+                    wgsl_hash,
+                    &stage,
+                    &entry,
+                    sm,
+                ) {
+                    Ok((pack_id, target_sm, crnv_bytes)) => {
+                        let body = format!(
+                            "{{\"ok\":true,\"pack_id\":{pack_id},\"sm\":{target_sm},\"crnv_bytes\":{crnv_bytes}}}\n"
+                        );
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                    }
+                    Err(err) => {
+                        let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                        self.send_api_http_response(
+                            conn_idx,
+                            "422 Unprocessable Entity",
+                            "application/json",
+                            &body,
+                        );
+                    }
+                }
+            }
+            #[cfg(not(feature = "wgpu-custom"))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
+            );
         } else if method == "POST" && path_base == "/gpu/bench_keys" {
             #[cfg(feature = "wgpu-custom")]
             {

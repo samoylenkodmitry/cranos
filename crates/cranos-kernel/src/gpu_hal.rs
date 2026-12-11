@@ -35,6 +35,15 @@ impl GpuArch {
         }
     }
 
+    pub const fn sm_number(self) -> Option<u32> {
+        match self {
+            Self::TuringSm75 => Some(75),
+            Self::AmpereSm86 => Some(86),
+            Self::AdaSm89 => Some(89),
+            Self::Other => None,
+        }
+    }
+
     pub const fn from_pci_device(device_id: u16) -> Self {
         match device_id {
             0x1E00..=0x21FF => Self::TuringSm75,
@@ -231,6 +240,12 @@ pub fn pci_probe_nvidia() -> Vec<GpuDeviceProbe> {
         });
     });
     found
+}
+
+/// Returns the SM architecture number (e.g. `75`, `86`, `89`) of the first supported PCIe NVIDIA GPU.
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn active_nvidia_sm() -> Option<u32> {
+    pci_probe_nvidia().into_iter().find_map(|dev| dev.arch.sm_number())
 }
 
 /// Turing `sm_75` (`TU106M`) HAL backed by `nvgpu` + `nvgpu_exec`.

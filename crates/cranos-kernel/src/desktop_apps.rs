@@ -10,8 +10,12 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::RefCell;
 
-use cranpose::{WindowConfig, WindowModifierExt, WindowResizeDirection, prelude::*, text::TextUnit};
+use cranpose::{
+    WindowConfig, WindowModifierExt, WindowResizeDirection, prelude::*, rememberWindowStateAt,
+    text::TextUnit,
+};
 use cranpose_foundation::PointerButton;
+use cranpose_ui::{Point, Size};
 
 use crate::desktop::{
     AppId, EDITOR_TEMPLATES, EditorUiState, FilesUiState, InputTarget, KiwixUiState, MIN_WIN_H,
@@ -189,24 +193,51 @@ pub fn WindowFrame(
     };
     let body_bg = Color::from_rgb_u8(11, 17, 29).with_alpha(0.97);
 
+    let win_state = rememberWindowStateAt(rect.x, TOP_BAR_H + rect.y, rect.w, rect.h);
+    let layout_rev = shared.borrow().desktop.layout_rev;
+    let applied_rev = cranpose::rememberMutableStateOf(|| layout_rev);
+    if applied_rev.get_non_reactive() != layout_rev {
+        applied_rev.set(layout_rev);
+        win_state.set_position(Some(Point::new(rect.x, TOP_BAR_H + rect.y)));
+        win_state.set_size(Size::new(rect.w, rect.h));
+    }
+    let cur_size = win_state.size();
+    let cur_w = cur_size.width;
+    let cur_h = cur_size.height;
+    let drag_active = cranpose::rememberMutableStateOf(|| false);
+
     let s_min = Rc::clone(&shared);
     let s_max = Rc::clone(&shared);
     let s_cls = Rc::clone(&shared);
     let s_dbl = Rc::clone(&shared);
+    let s_drop = Rc::clone(&shared);
+    let s_focus = Rc::clone(&shared);
     let s_move = Rc::clone(&shared);
     let s_res = Rc::clone(&shared);
     let s_req_close = Rc::clone(&shared);
     let content_rc = Rc::new(content);
     let can_float_edit = floating && !maximized;
-    let win_cfg = WindowConfig::borderless(id.title(), rect.w, rect.h)
-        .with_position(rect.x, TOP_BAR_H + rect.y)
+    let win_cfg = WindowConfig::borderless_for_state(id.title(), win_state)
         .with_transparent(true)
         .with_shadow(can_float_edit)
         .with_resizable(can_float_edit)
         .with_min_size(MIN_WIN_W, MIN_WIN_H)
         .on_moved(move |sx, sy| {
             let mut s = s_move.borrow_mut();
-            if s.desktop.sync_window_moved(id, sx, sy) {
+            let mut changed = s.desktop.sync_window_moved(id, sx, sy);
+            if drag_active.get_non_reactive() {
+                let (cx, cy) = crate::fb::live_cursor_pos();
+                let (sw, _) = crate::fb::screen_dims();
+                let scale = (sw as f32 / s.desktop.screen_w).max(0.5);
+                let zone = s
+                    .desktop
+                    .snap_zone_for(cx as f32 / scale, cy as f32 / scale);
+                if s.desktop.snap_preview != zone {
+                    s.desktop.snap_preview = zone;
+                    changed = true;
+                }
+            }
+            if changed {
                 s.notify();
             }
         })
@@ -221,13 +252,15 @@ pub fn WindowFrame(
         });
 
     Box(
-        Modifier::empty().window(win_cfg).size_points(rect.w, rect.h),
+        Modifier::empty().window(win_cfg).size_points(cur_w, cur_h),
         BoxSpec::default(),
         move || {
             let s_min = Rc::clone(&s_min);
             let s_max = Rc::clone(&s_max);
             let s_cls = Rc::clone(&s_cls);
             let s_dbl = Rc::clone(&s_dbl);
+            let s_drop = Rc::clone(&s_drop);
+            let s_foc = Rc::clone(&s_focus);
             let sub_outer = subtitle.clone();
             let content_inner = Rc::clone(&content_rc);
             Column(
@@ -240,13 +273,35 @@ pub fn WindowFrame(
                         border_col,
                         RoundedCornerShape::uniform(11.0),
                     )
-                    .clip_to_bounds(),
+                    .clip_to_bounds()
+                    .pointer_input(("win_focus", id), move |scope| {
+                        let s_foc = Rc::clone(&s_foc);
+                        async move {
+                            scope
+                                .await_pointer_event_scope(|await_scope| async move {
+                                    loop {
+                                        let ev = await_scope.await_pointer_event().await;
+                                        if matches!(
+                                            ev.kind,
+                                            PointerEventKind::Down | PointerEventKind::ButtonDown(_)
+                                        ) {
+                                            let mut st = s_foc.borrow_mut();
+                                            if st.desktop.focus_and_dismiss_popovers(id) {
+                                                st.notify();
+                                            }
+                                        }
+                                    }
+                                })
+                                .await;
+                        }
+                    }),
                 ColumnSpec::default(),
                 move || {
                     let s_min2 = Rc::clone(&s_min);
                     let s_max2 = Rc::clone(&s_max);
                     let s_cls2 = Rc::clone(&s_cls);
                     let s_dbl2 = Rc::clone(&s_dbl);
+                    let s_drop2 = Rc::clone(&s_drop);
                     let sub = sub_outer.clone();
                     Row(
                         Modifier::empty()
@@ -261,7 +316,22 @@ pub fn WindowFrame(
                             let sub_l = sub.clone();
                             let mut drag_mod = Modifier::empty().weight(1.0).fill_max_height();
                             if can_float_edit {
-                                drag_mod = drag_mod.window_drag_area(|| {}, || {});
+                                let s_fin = Rc::clone(&s_drop2);
+                                drag_mod = drag_mod.window_drag_area(
+                                    move || drag_active.set(true),
+                                    move || {
+                                        drag_active.set(false);
+                                        let mut s = s_fin.borrow_mut();
+                                        if let Some(zone) = s.desktop.snap_preview.take() {
+                                            s.desktop.snap_window(id, zone);
+                                            s.desktop.show_toast(
+                                                format!("Snapped: {}", zone.label()),
+                                                crate::cpu::now_nanos(),
+                                            );
+                                            s.notify();
+                                        }
+                                    },
+                                );
                             }
                             if floating {
                                 let sd = Rc::clone(&s_dbl2);
@@ -373,15 +443,18 @@ pub fn WindowFrame(
                         Modifier::empty().fill_max_width().weight(1.0).clip_to_bounds(),
                         BoxSpec::default(),
                         move || {
-                            body_content();
+                            let inner_body = Rc::clone(&body_content);
+                            cranpose_ui::widgets::PopupHost(move || {
+                                inner_body();
+                            });
                             if can_float_edit {
                                 let grip_col = if focused {
                                     accent.with_alpha(0.55)
                                 } else {
                                     Color::from_rgb_u8(90, 108, 138).with_alpha(0.35)
                                 };
-                                let gw = (rect.w - 14.0).max(0.0);
-                                let gh = (rect.h - TITLE_BAR_H - 14.0).max(0.0);
+                                let gw = (cur_w - 14.0).max(0.0);
+                                let gh = (cur_h - TITLE_BAR_H - 14.0).max(0.0);
                                 Box(
                                     Modifier::empty()
                                         .absolute_offset(gw + 6.0, gh + 9.0)
@@ -410,21 +483,21 @@ pub fn WindowFrame(
                 const EDGE: f32 = 4.0;
                 const CORNER: f32 = 10.0;
                 const SE_CORNER: f32 = 18.0;
-                let h_span = (rect.w - CORNER * 2.0).max(0.0);
-                let b_span = (rect.w - CORNER - SE_CORNER).max(0.0);
-                let l_span = (rect.h - CORNER * 2.0).max(0.0);
-                let r_span = (rect.h - CORNER - SE_CORNER).max(0.0);
+                let h_span = (cur_w - CORNER * 2.0).max(0.0);
+                let b_span = (cur_w - CORNER - SE_CORNER).max(0.0);
+                let l_span = (cur_h - CORNER * 2.0).max(0.0);
+                let r_span = (cur_h - CORNER - SE_CORNER).max(0.0);
                 let zones = [
                     (CORNER, 0.0, h_span, EDGE, WindowResizeDirection::North),
-                    (CORNER, rect.h - EDGE, b_span, EDGE, WindowResizeDirection::South),
+                    (CORNER, cur_h - EDGE, b_span, EDGE, WindowResizeDirection::South),
                     (0.0, CORNER, EDGE, l_span, WindowResizeDirection::West),
-                    (rect.w - EDGE, CORNER, EDGE, r_span, WindowResizeDirection::East),
+                    (cur_w - EDGE, CORNER, EDGE, r_span, WindowResizeDirection::East),
                     (0.0, 0.0, CORNER, CORNER, WindowResizeDirection::NorthWest),
-                    (rect.w - 8.0, 0.0, 8.0, 8.0, WindowResizeDirection::NorthEast),
-                    (0.0, rect.h - CORNER, CORNER, CORNER, WindowResizeDirection::SouthWest),
+                    (cur_w - 8.0, 0.0, 8.0, 8.0, WindowResizeDirection::NorthEast),
+                    (0.0, cur_h - CORNER, CORNER, CORNER, WindowResizeDirection::SouthWest),
                     (
-                        rect.w - SE_CORNER,
-                        rect.h - SE_CORNER,
+                        cur_w - SE_CORNER,
+                        cur_h - SE_CORNER,
                         SE_CORNER,
                         SE_CORNER,
                         WindowResizeDirection::SouthEast,

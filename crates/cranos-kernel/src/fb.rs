@@ -1165,6 +1165,14 @@ impl Framebuffer {
     }
 
     #[inline]
+    pub fn shadow_rgb(&self, x: u32, y: u32) -> (u8, u8, u8) {
+        let fb_w = self.width as usize;
+        let idx = (y as usize).saturating_mul(fb_w).saturating_add(x as usize);
+        let px = self.shadow.get(idx).copied().unwrap_or(0);
+        unpack_rgb_px(px, self.format == PixelFormat::Bgrx8)
+    }
+
+    #[inline]
     pub fn pack_rgb(&self, r: u8, g: u8, b: u8) -> u32 {
         match self.format {
             PixelFormat::Bgrx8 => (b as u32) | ((g as u32) << 8) | ((r as u32) << 16),

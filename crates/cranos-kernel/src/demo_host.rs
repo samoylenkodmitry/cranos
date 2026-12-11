@@ -149,10 +149,61 @@ pub fn stop_audio() {
 }
 
 #[cfg(feature = "wgpu-custom")]
+struct GpuWindowTarget {
+    id: cranpose_core::NodeId,
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+#[cfg(feature = "wgpu-custom")]
+impl GpuWindowTarget {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        id: cranpose_core::NodeId,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("cranos_window_surface"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            id,
+            width: width.max(1),
+            height: height.max(1),
+            texture,
+            view,
+        }
+    }
+}
+
+#[cfg(feature = "wgpu-custom")]
 pub struct GpuDemoSession {
     view: cranpose::GuestView,
     router: WindowRouter,
+    device: std::sync::Arc<wgpu::Device>,
+    format: wgpu::TextureFormat,
+    scale: f32,
     target: crate::wgpu_custom::DoubleBufferedTarget,
+    win_targets: Vec<GpuWindowTarget>,
     pending_flip: bool,
 }
 
@@ -170,8 +221,14 @@ impl GpuDemoSession {
         let initial_tab = tab_slug.and_then(parse_tab);
         let (instance, adapter, device, queue) = crate::wgpu_custom::create_gpu_context()?;
         let format = wgpu::TextureFormat::Bgra8Unorm;
-        let mut target = crate::wgpu_custom::DoubleBufferedTarget::new(&device, w, h, format);
-        let gpu = cranpose::GpuContext { instance, adapter, device, queue };
+        let target = crate::wgpu_custom::DoubleBufferedTarget::new(&device, w, h, format);
+        let dev_ref = std::sync::Arc::clone(&device);
+        let gpu = cranpose::GpuContext {
+            instance,
+            adapter,
+            device,
+            queue,
+        };
         let mut settings = cranpose::AppSettings::default();
         settings.fonts = Some(DEMO_FONTS);
         settings.initial_width = w;
@@ -191,16 +248,96 @@ impl GpuDemoSession {
                 )
             })
             .map_err(|e| format!("GuestView::new failed: {e:?}"))?;
-        view.shell()
-            .primary()
-            .set_pointer_source(cranpose_foundation::PointerSource::Mouse);
-        view.mark_dirty();
-        let (tex, tv) = target.back();
-        let _ = router
-            .in_scope(|| view.draw(tex, tv))
+        {
+            let mut primary = view.shell().primary();
+            primary.set_pointer_source(cranpose_foundation::PointerSource::Mouse);
+            primary.set_screen_origin(Some(cranpose_ui::Point::ZERO));
+        }
+        let mut sess = Self {
+            view,
+            router,
+            device: dev_ref,
+            format,
+            scale,
+            target,
+            win_targets: Vec::new(),
+            pending_flip: false,
+        };
+        sess.sync_windows();
+        sess.view.mark_dirty();
+        sess.render_frame()?;
+        let _ = sess.target.flip(true)?;
+        Ok(sess)
+    }
+
+    fn sync_windows(&mut self) -> bool {
+        let scale = self.scale;
+        let sync = self.router.sync_windows(
+            &mut self.view,
+            cranpose::GuestView::shell,
+            |view, id, px_size, _logical, _transparent| {
+                let _ = view.open_window(id, px_size, scale);
+            },
+            cranpose::GuestView::close_window,
+        );
+        if !sync.removed.is_empty() {
+            self.win_targets.retain(|wt| !sync.removed.contains(&wt.id));
+        }
+        sync.layout_changed
+    }
+
+    fn render_frame(&mut self) -> Result<bool, String> {
+        let (tex, tv) = self.target.back();
+        let drew = self
+            .router
+            .in_scope(|| self.view.draw(tex, tv))
             .map_err(|e| format!("GuestView::draw failed: {e:?}"))?;
-        let _ = target.flip(true)?;
-        Ok(Self { view, router, target, pending_flip: false })
+        let changed = self.sync_windows();
+        let visible = self.router.visible_windows();
+        if !drew && !changed && visible.is_empty() {
+            return Ok(false);
+        }
+        let (back_tex, _) = self.target.back();
+        for win in visible {
+            let slot = if let Some(idx) = self.win_targets.iter().position(|wt| wt.id == win.id) {
+                if self.win_targets[idx].width != win.content_w_px
+                    || self.win_targets[idx].height != win.content_h_px
+                {
+                    self.win_targets[idx] = GpuWindowTarget::new(
+                        &self.device,
+                        self.format,
+                        win.id,
+                        win.content_w_px,
+                        win.content_h_px,
+                    );
+                }
+                &self.win_targets[idx]
+            } else {
+                self.win_targets.push(GpuWindowTarget::new(
+                    &self.device,
+                    self.format,
+                    win.id,
+                    win.content_w_px,
+                    win.content_h_px,
+                ));
+                self.win_targets.last().expect("pushed window target")
+            };
+            if self
+                .router
+                .in_scope(|| self.view.draw_window(win.id, &slot.texture, &slot.view, None))
+                .is_ok()
+            {
+                crate::wgpu_custom::composite_texture_over(
+                    back_tex,
+                    &slot.texture,
+                    win.content_x_px,
+                    win.content_y_px,
+                    win.transparent,
+                );
+                self.router.mark_presented(win.id);
+            }
+        }
+        Ok(true)
     }
 
     pub fn tick(&mut self) -> bool {
@@ -211,8 +348,7 @@ impl GpuDemoSession {
             }
             return false;
         }
-        let (tex, tv) = self.target.back();
-        if let Ok(true) = self.router.in_scope(|| self.view.draw(tex, tv))
+        if let Ok(true) = self.render_frame()
             && let Ok(Some(ps)) = self.target.flip_paced(true, true)
         {
             self.pending_flip = ps.skipped_busy;

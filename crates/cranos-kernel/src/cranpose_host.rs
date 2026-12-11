@@ -1,10 +1,15 @@
-//! Unified Cranpose host compositor for CranOS.
+//! Bare-metal CranOS window compositor over Cranpose's `AppShell` and `WindowHost`.
 //!
-//! Drives `cranpose_app_shell::AppShell` paired with `cranpose::window_host::WindowHost`
-//! so `Modifier::window`, `Modifier::window_drag_area`, `Modifier::window_resize_area`,
-//! mouse hover transitions across surfaces, modifier-aware mouse wheel routing, and
-//! full keyboard press/release events share one code path across the CranOS desktop
-//! shell and embedded `desktop-demo` sessions (CPU `PixelsRenderer` and `wgpu-custom`).
+//! Wires `AppShell`'s full multi-window contract directly: shared `TextFonts`,
+//! `PixelsRenderer::set_transparent_background`, `surface.set_screen_origin`
+//! (populating `PointerEvent::screen_position` for cross-window drag/tear-off),
+//! initial `WindowState::position` seeding, `.with_visible(bool)` focus/hover
+//! eviction, `PointerSource::Mouse`, `!has_active_pointer_gesture()` leave guards,
+//! `pointer_released_at_position` on primary release, `AppShell::wheel_scrolled_at`
+//! with held `Modifiers`, and `AppShell::on_key_event` for `KeyDown` and `KeyUp`.
+//! CPU `CranposeHost` composites `PixelsRenderer` surfaces directly into
+//! `fb::Framebuffer::shadow`; GPU `GpuDemoSession` reuses `WindowRouter` alongside
+//! `GuestView::open_window`, `draw_window`, and `close_window`.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -20,7 +25,7 @@ use cranpose_app_shell::{AppShell, RootId, WheelScroll, default_root_key};
 use cranpose_core::NodeId;
 pub use cranpose_foundation::PointerButton;
 use cranpose_foundation::PointerSource;
-use cranpose_render_common::Renderer;
+use cranpose_render_common::{Renderer, text_fonts::TextFonts};
 use cranpose_render_pixels::{Picture, PixelRect, PixelsRenderer};
 use cranpose_services::{SystemTheme, set_platform_system_theme};
 pub use cranpose_ui::{Key, KeyEvent, KeyEventType, Modifiers};
@@ -41,22 +46,16 @@ const SHADOW_PAD_TOP: i32 = 2;
 const SHADOW_PAD_RIGHT: i32 = 10;
 const SHADOW_PAD_BOTTOM: i32 = 12;
 
-/// Metadata supplied to the host press hook whenever a mouse button presses a surface.
-pub struct RootPressInfo {
-    pub root: RootId,
-    pub title: Option<String>,
-    pub level: Option<WindowLevel>,
-    pub button: PointerButton,
-    pub screen_y: f32,
-}
-
-/// Optional shell integration hooks layered atop generic `WindowHost` routing.
-#[derive(Default)]
-pub struct HostHooks {
-    pub on_root_pressed: Option<Box<dyn FnMut(RootPressInfo)>>,
-    pub on_drag_move: Option<Box<dyn FnMut(&str, f32, f32)>>,
-    pub on_drag_end: Option<Box<dyn FnMut(&str, f32, f32)>>,
-    pub clamp_move: Option<Box<dyn FnMut(&str, f32, f32, f32, f32) -> (f32, f32)>>,
+/// Geometry snapshot of one visible declarative window surface in back-to-front order.
+#[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub struct VisibleWindow {
+    pub id: NodeId,
+    pub content_x_px: i32,
+    pub content_y_px: i32,
+    pub content_w_px: u32,
+    pub content_h_px: u32,
+    pub transparent: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -198,8 +197,12 @@ impl ManagedWindow {
     }
 
     fn sync_bounds_from_host_window(&mut self, hw: &HostWindow) {
-        self.min_w = hw.min_size().map_or(MIN_SURFACE_DIM, |s| s.width.max(MIN_SURFACE_DIM));
-        self.min_h = hw.min_size().map_or(MIN_SURFACE_DIM, |s| s.height.max(MIN_SURFACE_DIM));
+        self.min_w = hw
+            .min_size()
+            .map_or(MIN_SURFACE_DIM, |s| s.width.max(MIN_SURFACE_DIM));
+        self.min_h = hw
+            .min_size()
+            .map_or(MIN_SURFACE_DIM, |s| s.height.max(MIN_SURFACE_DIM));
         self.max_w = hw.max_size().map_or(f32::INFINITY, |s| s.width);
         self.max_h = hw.max_size().map_or(f32::INFINITY, |s| s.height);
     }
@@ -239,8 +242,14 @@ fn union_rect(acc: Option<PixelRect>, next: PixelRect) -> Option<PixelRect> {
         Some(cur) => {
             let x0 = cur.x.min(next.x);
             let y0 = cur.y.min(next.y);
-            let x1 = cur.x.saturating_add(cur.width).max(next.x.saturating_add(next.width));
-            let y1 = cur.y.saturating_add(cur.height).max(next.y.saturating_add(next.height));
+            let x1 = cur
+                .x
+                .saturating_add(cur.width)
+                .max(next.x.saturating_add(next.width));
+            let y1 = cur
+                .y
+                .saturating_add(cur.height)
+                .max(next.y.saturating_add(next.height));
             Some(PixelRect {
                 x: x0,
                 y: y0,
@@ -254,8 +263,14 @@ fn union_rect(acc: Option<PixelRect>, next: PixelRect) -> Option<PixelRect> {
 fn intersect_rect(a: PixelRect, b: PixelRect) -> Option<PixelRect> {
     let x0 = a.x.max(b.x);
     let y0 = a.y.max(b.y);
-    let x1 = a.x.saturating_add(a.width).min(b.x.saturating_add(b.width));
-    let y1 = a.y.saturating_add(a.height).min(b.y.saturating_add(b.height));
+    let x1 = a
+        .x
+        .saturating_add(a.width)
+        .min(b.x.saturating_add(b.width));
+    let y1 = a
+        .y
+        .saturating_add(a.height)
+        .min(b.y.saturating_add(b.height));
     if x1 <= x0 || y1 <= y0 {
         None
     } else {
@@ -291,12 +306,31 @@ fn button_bit(button: PointerButton) -> u8 {
     }
 }
 
+fn sync_surface_screen_origin<R: Renderer<Error: core::fmt::Debug>>(
+    shell: &mut AppShell<R>,
+    win: &ManagedWindow,
+) {
+    let (cx, cy) = win.content_origin();
+    if let Some(mut surface) = shell.surface(RootId::Window(win.id)) {
+        surface.set_screen_origin(Some(Point::new(cx, cy)));
+    }
+}
+
+/// Request returned by `WindowRouter::sync_windows` when opening or tearing down surfaces.
+pub struct SyncWindowChanges {
+    pub removed: Vec<NodeId>,
+    pub transparency_changed: Vec<(NodeId, bool)>,
+    pub layout_changed: bool,
+}
+
 /// Renderer-agnostic declarative window manager and input router over `AppShell<R>`.
 pub struct WindowRouter {
     window_host: WindowHost,
     windows: Vec<ManagedWindow>,
     screen_w: f32,
     screen_h: f32,
+    work_area_top: f32,
+    work_area_bottom: f32,
     scale: f32,
     cursor_x: f32,
     cursor_y: f32,
@@ -310,7 +344,7 @@ pub struct WindowRouter {
     removed_damage: Vec<PixelRect>,
     z_dirty: bool,
     cascade_idx: u32,
-    hooks: HostHooks,
+    on_primary_press: Option<Box<dyn FnMut(PointerButton, f32)>>,
 }
 
 impl WindowRouter {
@@ -322,6 +356,8 @@ impl WindowRouter {
             windows: Vec::new(),
             screen_w,
             screen_h,
+            work_area_top: 0.0,
+            work_area_bottom: 0.0,
             scale,
             cursor_x: screen_w * 0.5,
             cursor_y: screen_h * 0.5,
@@ -335,12 +371,17 @@ impl WindowRouter {
             removed_damage: Vec::new(),
             z_dirty: false,
             cascade_idx: 0,
-            hooks: HostHooks::default(),
+            on_primary_press: None,
         }
     }
 
-    pub fn set_hooks(&mut self, hooks: HostHooks) {
-        self.hooks = hooks;
+    pub fn set_work_area(&mut self, top: f32, bottom: f32) {
+        self.work_area_top = top.max(0.0);
+        self.work_area_bottom = bottom.max(0.0);
+    }
+
+    pub fn set_on_primary_press(&mut self, callback: impl FnMut(PointerButton, f32) + 'static) {
+        self.on_primary_press = Some(Box::new(callback));
     }
 
     pub fn in_scope<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -351,12 +392,55 @@ impl WindowRouter {
         self.modifiers
     }
 
-    pub fn set_modifiers<R: Renderer<Error: core::fmt::Debug>>(&mut self, shell: &mut AppShell<R>, modifiers: Modifiers) {
+    pub fn active_root(&self) -> RootId {
+        self.active_root
+    }
+
+    pub fn hovered_root(&self) -> RootId {
+        self.hovered_root
+    }
+
+    pub fn set_modifiers<R: Renderer<Error: core::fmt::Debug>>(
+        &mut self,
+        shell: &mut AppShell<R>,
+        modifiers: Modifiers,
+    ) {
         if self.modifiers == modifiers {
             return;
         }
         self.modifiers = modifiers;
         self.window_host.in_scope(|| shell.set_modifiers(modifiers));
+    }
+
+    #[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
+    pub fn visible_windows(&self) -> Vec<VisibleWindow> {
+        let scale = self.scale;
+        self.windows
+            .iter()
+            .filter(|w| w.visible)
+            .map(|w| {
+                let (cx, cy) = w.content_origin();
+                let (cw_px, ch_px) = w.content_pixel_size(scale);
+                VisibleWindow {
+                    id: w.id,
+                    content_x_px: libm::roundf(cx * scale) as i32,
+                    content_y_px: libm::roundf(cy * scale) as i32,
+                    content_w_px: cw_px,
+                    content_h_px: ch_px,
+                    transparent: w.transparent,
+                }
+            })
+            .collect()
+    }
+
+    #[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
+    pub fn mark_presented(&mut self, id: NodeId) {
+        if let Some(idx) = self.window_index(id)
+            && !self.windows[idx].presented
+        {
+            self.windows[idx].window.set_presented(true);
+            self.windows[idx].presented = true;
+        }
     }
 
     pub fn hit_test(&self, lx: f32, ly: f32) -> RootId {
@@ -379,6 +463,39 @@ impl WindowRouter {
         }
     }
 
+    fn detach_interaction<R: Renderer<Error: core::fmt::Debug>>(
+        &mut self,
+        shell: &mut AppShell<R>,
+        id: NodeId,
+    ) {
+        if self.hovered_root == RootId::Window(id) {
+            self.hovered_root = RootId::Primary;
+        }
+        if self.pressed_root == Some(RootId::Window(id)) {
+            self.pressed_root = None;
+            self.pressed_buttons = 0;
+        }
+        if matches!(
+            self.active_drag,
+            Some(ActiveDrag::Move { id: did, .. } | ActiveDrag::Resize { id: did, .. })
+                if did == id
+        ) {
+            self.active_drag = None;
+        }
+        if self.active_root == RootId::Window(id) {
+            let next_active = self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.id != id && w.visible && w.focus != WindowFocus::Never)
+                .map_or(RootId::Primary, |w| RootId::Window(w.id));
+            self.active_root = next_active;
+            self.window_host
+                .in_scope(|| shell.set_active_root(next_active));
+            self.z_dirty = true;
+        }
+    }
+
     fn insert_order_index(&self, level: WindowLevel) -> usize {
         let rank = level_rank(level);
         self.windows
@@ -391,7 +508,11 @@ impl WindowRouter {
         self.windows.sort_by_key(|w| level_rank(w.level));
     }
 
-    pub fn raise_window<R: Renderer<Error: core::fmt::Debug>>(&mut self, shell: &mut AppShell<R>, id: NodeId) -> bool {
+    pub fn raise_window<R: Renderer<Error: core::fmt::Debug>>(
+        &mut self,
+        shell: &mut AppShell<R>,
+        id: NodeId,
+    ) -> bool {
         let Some(idx) = self.window_index(id) else {
             return false;
         };
@@ -432,22 +553,21 @@ impl WindowRouter {
         self.raise_window(shell, id)
     }
 
-    fn leave_root<R: Renderer<Error: core::fmt::Debug>>(&mut self, shell: &mut AppShell<R>, root: RootId) -> bool {
-        self.window_host.in_scope(|| match shell.surface(root) {
-            Some(mut surface) => surface.set_cursor(-1.0, -1.0),
-            None => false,
-        })
-    }
-
-    fn deliver_cursor<R: Renderer<Error: core::fmt::Debug>>(
+    fn leave_root<R: Renderer<Error: core::fmt::Debug>>(
         &mut self,
         shell: &mut AppShell<R>,
         root: RootId,
-        lx: f32,
-        ly: f32,
-        force_local: bool,
     ) -> bool {
-        let coords = match root {
+        self.window_host.in_scope(|| match shell.surface(root) {
+            Some(mut surface) if !surface.has_active_pointer_gesture() => {
+                surface.set_cursor(-1.0, -1.0)
+            }
+            _ => false,
+        })
+    }
+
+    fn local_coords(&self, root: RootId, lx: f32, ly: f32, force_local: bool) -> Option<(f32, f32)> {
+        match root {
             RootId::Primary => Some((lx, ly)),
             RootId::Window(id) => self.window_index(id).and_then(|idx| {
                 let win = &self.windows[idx];
@@ -458,8 +578,18 @@ impl WindowRouter {
                     win.content_local(lx, ly)
                 }
             }),
-        };
-        let (tx, ty) = coords.unwrap_or((-1.0, -1.0));
+        }
+    }
+
+    fn deliver_cursor<R: Renderer<Error: core::fmt::Debug>>(
+        &mut self,
+        shell: &mut AppShell<R>,
+        root: RootId,
+        lx: f32,
+        ly: f32,
+        force_local: bool,
+    ) -> bool {
+        let (tx, ty) = self.local_coords(root, lx, ly, force_local).unwrap_or((-1.0, -1.0));
         let mut new_icon = None;
         let dirty = self.window_host.in_scope(|| {
             let Some(mut surface) = shell.surface(root) else {
@@ -476,20 +606,28 @@ impl WindowRouter {
         dirty
     }
 
-    fn clamp_window_position(&mut self, idx: usize, x: f32, y: f32) -> (f32, f32) {
-        let (ow, oh) = self.windows[idx].outer_size();
-        if let Some(ref mut clamp_fn) = self.hooks.clamp_move {
-            let title = self.windows[idx].title.clone();
-            clamp_fn(&title, x, y, ow, oh)
+    fn clamp_drag_position(&self, idx: usize, x: f32, y: f32) -> (f32, f32) {
+        let win = &self.windows[idx];
+        let (ow, _) = win.outer_size();
+        let min_y = if !win.decorations && win.level == WindowLevel::Normal {
+            self.work_area_top
         } else {
-            (
-                x.clamp(-ow + 64.0, (self.screen_w - 64.0).max(0.0)),
-                y.clamp(0.0, (self.screen_h - DECOR_TITLE_H).max(0.0)),
-            )
-        }
+            0.0
+        };
+        let max_y = (self.screen_h - self.work_area_bottom - DECOR_TITLE_H).max(min_y);
+        let margin = 64.0f32.min(ow * 0.5);
+        (
+            x.clamp(-ow + margin, (self.screen_w - margin).max(0.0)),
+            y.clamp(min_y, max_y),
+        )
     }
 
-    fn apply_active_drag<R: Renderer<Error: core::fmt::Debug>>(&mut self, shell: &mut AppShell<R>, lx: f32, ly: f32) -> bool {
+    fn apply_active_drag<R: Renderer<Error: core::fmt::Debug>>(
+        &mut self,
+        shell: &mut AppShell<R>,
+        lx: f32,
+        ly: f32,
+    ) -> bool {
         let Some(drag) = self.active_drag else {
             return false;
         };
@@ -503,16 +641,13 @@ impl WindowRouter {
                     self.active_drag = None;
                     return false;
                 };
-                let (nx, ny) = self.clamp_window_position(idx, lx - grab_dx, ly - grab_dy);
-                let title = self.windows[idx].title.clone();
+                let (nx, ny) = self.clamp_drag_position(idx, lx - grab_dx, ly - grab_dy);
                 let hw = self.windows[idx].window.clone();
                 self.windows[idx].outer_x = nx;
                 self.windows[idx].outer_y = ny;
                 self.windows[idx].host_position = Some((nx, ny));
+                sync_surface_screen_origin(shell, &self.windows[idx]);
                 self.window_host.in_scope(|| hw.notify_moved(nx, ny));
-                if let Some(ref mut hook) = self.hooks.on_drag_move {
-                    hook(&title, lx, ly);
-                }
                 true
             }
             ActiveDrag::Resize {
@@ -580,7 +715,7 @@ impl WindowRouter {
                 } else {
                     orig_outer_y
                 };
-                let (nx, ny) = self.clamp_window_position(idx, nx, ny);
+                let (nx, ny) = self.clamp_drag_position(idx, nx, ny);
                 let moved = (nx - self.windows[idx].outer_x).abs() >= 0.1
                     || (ny - self.windows[idx].outer_y).abs() >= 0.1;
                 self.windows[idx].outer_x = nx;
@@ -591,6 +726,7 @@ impl WindowRouter {
                 self.windows[idx].host_size = Some((ncw, nch));
                 let (now, noh) = self.windows[idx].outer_size();
                 let (cw_px, ch_px) = self.windows[idx].content_pixel_size(self.scale);
+                let (cx, cy) = self.windows[idx].content_origin();
                 let hw = self.windows[idx].window.clone();
                 self.window_host.in_scope(|| {
                     hw.set_frame_size(Size::new(now, noh));
@@ -599,6 +735,7 @@ impl WindowRouter {
                     }
                     hw.notify_resized(ncw, nch);
                     if let Some(mut surface) = shell.surface(RootId::Window(id)) {
+                        surface.set_screen_origin(Some(Point::new(cx, cy)));
                         surface.set_viewport(ncw, nch);
                         surface.set_buffer_size(cw_px, ch_px);
                     }
@@ -608,7 +745,12 @@ impl WindowRouter {
         }
     }
 
-    pub fn pointer_move<R: Renderer<Error: core::fmt::Debug>>(&mut self, shell: &mut AppShell<R>, lx: f32, ly: f32) -> bool {
+    pub fn pointer_move<R: Renderer<Error: core::fmt::Debug>>(
+        &mut self,
+        shell: &mut AppShell<R>,
+        lx: f32,
+        ly: f32,
+    ) -> bool {
         self.cursor_x = lx;
         self.cursor_y = ly;
         if self.active_drag.is_some() {
@@ -644,31 +786,21 @@ impl WindowRouter {
                 let _ = self.leave_root(shell, self.hovered_root);
                 self.hovered_root = target;
             }
-            let (title, level) = match target {
+            match target {
                 RootId::Window(id) => {
                     self.raise_window(shell, id);
-                    self.window_index(id)
-                        .map(|i| (Some(self.windows[i].title.clone()), Some(self.windows[i].level)))
-                        .unwrap_or((None, None))
                 }
-                _ => {
+                RootId::Primary => {
                     if self.active_root != RootId::Primary {
                         self.active_root = RootId::Primary;
                         self.window_host
                             .in_scope(|| shell.set_active_root(RootId::Primary));
                         self.z_dirty = true;
                     }
-                    (None, None)
+                    if let Some(ref mut cb) = self.on_primary_press {
+                        cb(button, self.cursor_y);
+                    }
                 }
-            };
-            if let Some(ref mut hook) = self.hooks.on_root_pressed {
-                hook(RootPressInfo {
-                    root: target,
-                    title,
-                    level,
-                    button,
-                    screen_y: self.cursor_y,
-                });
             }
             if let RootId::Window(id) = target
                 && button == PointerButton::Primary
@@ -683,7 +815,8 @@ impl WindowRouter {
                     self.window_host.in_scope(|| hw.notify_close_requested());
                     return true;
                 }
-                if let Some(dir) = self.windows[idx].decor_resize_dir(self.cursor_x, self.cursor_y) {
+                if let Some(dir) = self.windows[idx].decor_resize_dir(self.cursor_x, self.cursor_y)
+                {
                     let w = &self.windows[idx];
                     self.active_drag = Some(ActiveDrag::Resize {
                         id,
@@ -770,15 +903,8 @@ impl WindowRouter {
             true
         } else {
             self.pressed_buttons &= !bit;
-            if button == PointerButton::Primary
-                && let Some(drag) = self.active_drag.take()
-                && let ActiveDrag::Move { id, .. } = drag
-                && let Some(idx) = self.window_index(id)
-            {
-                let title = self.windows[idx].title.clone();
-                if let Some(ref mut hook) = self.hooks.on_drag_end {
-                    hook(&title, self.cursor_x, self.cursor_y);
-                }
+            if button == PointerButton::Primary {
+                self.active_drag = None;
             }
             let target = self
                 .pressed_root
@@ -787,9 +913,17 @@ impl WindowRouter {
             if self.pressed_buttons == 0 {
                 self.pressed_root = None;
             }
+            let (tx, ty) = self
+                .local_coords(target, self.cursor_x, self.cursor_y, true)
+                .unwrap_or((-1.0, -1.0));
             self.window_host.in_scope(|| {
                 if let Some(mut surface) = shell.surface(target) {
-                    let _ = surface.mouse_button_released(button);
+                    surface.set_pointer_source(PointerSource::Mouse);
+                    if button == PointerButton::Primary {
+                        let _ = surface.pointer_released_at_position(tx, ty);
+                    } else {
+                        let _ = surface.mouse_button_released(button);
+                    }
                 }
             });
             if self.pressed_buttons == 0 {
@@ -812,12 +946,7 @@ impl WindowRouter {
         uptime_ms: u64,
     ) -> bool {
         let target = self.hit_test(self.cursor_x, self.cursor_y);
-        let Some((tx, ty)) = (match target {
-            RootId::Primary => Some((self.cursor_x, self.cursor_y)),
-            RootId::Window(id) => self
-                .window_index(id)
-                .and_then(|idx| self.windows[idx].content_local(self.cursor_x, self.cursor_y)),
-        }) else {
+        let Some((tx, ty)) = self.local_coords(target, self.cursor_x, self.cursor_y, false) else {
             return false;
         };
         let mods = self.modifiers;
@@ -845,14 +974,16 @@ impl WindowRouter {
     }
 
     /// Reconciles `WindowHost` declarations against `AppShell`'s secondary surfaces.
-    /// Returns the removed window IDs and whether any surface was added or resized.
-    pub fn sync_windows<R: Renderer<Error: core::fmt::Debug>>(
+    pub fn sync_windows<R: Renderer<Error: core::fmt::Debug>, H>(
         &mut self,
-        shell: &mut AppShell<R>,
-        mut make_renderer: impl FnMut() -> R,
-    ) -> (Vec<NodeId>, bool) {
+        host_ctx: &mut H,
+        mut shell_of: impl FnMut(&mut H) -> &mut AppShell<R>,
+        mut open_surface: impl FnMut(&mut H, NodeId, (u32, u32), (f32, f32), bool),
+        mut close_surface: impl FnMut(&mut H, NodeId),
+    ) -> SyncWindowChanges {
         let requests = self.window_host.windows();
-        let mut removed_ids = Vec::new();
+        let mut removed = Vec::new();
+        let mut transparency_changed = Vec::new();
         let mut layout_changed = false;
 
         let mut i = 0;
@@ -867,39 +998,15 @@ impl WindowRouter {
             if let Some(prev) = gone.prev_damage {
                 self.removed_damage.push(prev);
             }
-            self.window_host.in_scope(|| {
-                let _ = shell.remove_window_surface(id);
-            });
-            if self.hovered_root == RootId::Window(id) {
-                self.hovered_root = RootId::Primary;
-            }
-            if self.pressed_root == Some(RootId::Window(id)) {
-                self.pressed_root = None;
-            }
-            if matches!(
-                self.active_drag,
-                Some(ActiveDrag::Move { id: did, .. } | ActiveDrag::Resize { id: did, .. })
-                    if did == id
-            ) {
-                self.active_drag = None;
-            }
-            if self.active_root == RootId::Window(id) {
-                self.active_root = self
-                    .windows
-                    .iter()
-                    .rev()
-                    .find(|w| w.visible && w.focus != WindowFocus::Never)
-                    .map_or(RootId::Primary, |w| RootId::Window(w.id));
-                let next_active = self.active_root;
-                self.window_host
-                    .in_scope(|| shell.set_active_root(next_active));
-            }
-            removed_ids.push(id);
+            self.detach_interaction(shell_of(host_ctx), id);
+            self.window_host.in_scope(|| close_surface(host_ctx, id));
+            removed.push(id);
             layout_changed = true;
             self.z_dirty = true;
         }
 
         let mut level_changed = false;
+        let mut reveal_ids = Vec::new();
         for req in requests {
             let id = req.id();
             if let Some(idx) = self.window_index(id) {
@@ -907,6 +1014,7 @@ impl WindowRouter {
                     continue;
                 }
                 let prev_decor = self.windows[idx].decorations;
+                let prev_transparent = self.windows[idx].transparent;
                 let prev_level = self.windows[idx].level;
                 let prev_vis = self.windows[idx].visible;
                 let req_pos = req.requested_position();
@@ -930,13 +1038,17 @@ impl WindowRouter {
                 win.focus = req.focus();
                 win.sync_bounds_from_host_window(&req);
 
+                let mut moved = prev_decor != win.decorations;
                 if !is_dragging
                     && req_pos != win.last_req_pos
                     && !approx_pt(req_pos, win.host_position)
                     && let Some(p) = req_pos
                 {
-                    win.outer_x = p.x;
-                    win.outer_y = p.y;
+                    if (p.x - win.outer_x).abs() >= 0.1 || (p.y - win.outer_y).abs() >= 0.1 {
+                        win.outer_x = p.x;
+                        win.outer_y = p.y;
+                        moved = true;
+                    }
                     win.host_position = None;
                 }
                 let mut resized = prev_decor != win.decorations;
@@ -955,30 +1067,48 @@ impl WindowRouter {
                 win.last_req_pos = req_pos;
                 win.last_req_size = req_size;
 
-                if resized {
-                    let (cw, ch) = (win.content_w, win.content_h);
-                    let (now, noh) = win.outer_size();
-                    let (cw_px, ch_px) = win.content_pixel_size(self.scale);
-                    let hw = win.window.clone();
+                let (cx, cy) = win.content_origin();
+                let (cw, ch) = (win.content_w, win.content_h);
+                let (now, noh) = win.outer_size();
+                let (cw_px, ch_px) = win.content_pixel_size(self.scale);
+                let transparent = win.transparent;
+                let now_vis = win.visible;
+                let level_now = win.level;
+
+                if prev_transparent != transparent {
+                    transparency_changed.push((id, transparent));
+                }
+                if moved || resized {
+                    let hw = req.clone();
+                    let shell = shell_of(host_ctx);
                     self.window_host.in_scope(|| {
-                        hw.set_layout_size(Size::new(cw, ch));
-                        hw.set_frame_size(Size::new(now, noh));
+                        if resized {
+                            hw.set_layout_size(Size::new(cw, ch));
+                            hw.set_frame_size(Size::new(now, noh));
+                        }
                         if let Some(mut surface) = shell.surface(RootId::Window(id)) {
-                            surface.set_viewport(cw, ch);
-                            surface.set_buffer_size(cw_px, ch_px);
+                            surface.set_screen_origin(Some(Point::new(cx, cy)));
+                            if resized {
+                                surface.set_viewport(cw, ch);
+                                surface.set_buffer_size(cw_px, ch_px);
+                            }
                         }
                     });
-                    layout_changed = true;
+                    layout_changed |= resized;
                 }
-                if prev_level != self.windows[idx].level {
+                if prev_level != level_now {
                     level_changed = true;
                 }
-                if prev_vis && !self.windows[idx].visible {
+                if prev_vis && !now_vis {
                     if let Some(prev) = self.windows[idx].prev_damage.take() {
                         self.removed_damage.push(prev);
                     }
                     self.windows[idx].window.set_presented(false);
                     self.windows[idx].presented = false;
+                    self.detach_interaction(shell_of(host_ctx), id);
+                } else if !prev_vis && now_vis {
+                    sync_surface_screen_origin(shell_of(host_ctx), &self.windows[idx]);
+                    reveal_ids.push(id);
                 }
                 if prev_decor != self.windows[idx].decorations {
                     self.z_dirty = true;
@@ -989,11 +1119,18 @@ impl WindowRouter {
             let req_size = req.requested_size();
             let req_pos = req.requested_position();
             let (ox, oy) = match req_pos {
+                Some(p) if req.is_host_relative() => (
+                    p.x.clamp(0.0, (self.screen_w - MIN_SURFACE_DIM).max(0.0)),
+                    p.y.clamp(0.0, (self.screen_h - MIN_SURFACE_DIM).max(0.0)),
+                ),
                 Some(p) => (p.x, p.y),
                 None => {
                     let step = (self.cascade_idx % 8) as f32;
                     self.cascade_idx = self.cascade_idx.wrapping_add(1);
-                    (80.0 + step * 32.0, 56.0 + step * 28.0)
+                    (
+                        80.0 + step * 32.0,
+                        self.work_area_top + 18.0 + step * 28.0,
+                    )
                 }
             };
             let mut managed = ManagedWindow {
@@ -1016,9 +1153,9 @@ impl WindowRouter {
                 outer_y: oy,
                 content_w: req_size.width.max(MIN_SURFACE_DIM),
                 content_h: req_size.height.max(MIN_SURFACE_DIM),
-                last_req_pos: req_pos,
+                last_req_pos: req_pos.or(Some(Point::new(ox, oy))),
                 last_req_size: req_size,
-                host_position: None,
+                host_position: Some((ox, oy)),
                 host_size: None,
                 prev_damage: None,
                 presented: false,
@@ -1028,23 +1165,31 @@ impl WindowRouter {
             managed.content_w = cw;
             managed.content_h = ch;
             let (now, noh) = managed.outer_size();
+            let (cx, cy) = managed.content_origin();
             let (cw_px, ch_px) = managed.content_pixel_size(self.scale);
             let focus = managed.focus;
             let visible = managed.visible;
             let level = managed.level;
-            let renderer = make_renderer();
+            let transparent = managed.transparent;
             self.window_host.in_scope(|| {
+                if let Some(state) = req.state()
+                    && state.position_non_reactive().is_none()
+                {
+                    state.set_position(Some(Point::new(ox, oy)));
+                }
                 req.set_layout_size(Size::new(cw, ch));
                 req.set_frame_size(Size::new(now, noh));
-                shell.add_window_surface(id, renderer, (cw_px, ch_px), (cw, ch));
-                if let Some(mut surface) = shell.surface(RootId::Window(id)) {
+                open_surface(host_ctx, id, (cw_px, ch_px), (cw, ch), transparent);
+                if let Some(mut surface) = shell_of(host_ctx).surface(RootId::Window(id)) {
                     surface.set_pointer_source(PointerSource::Mouse);
+                    surface.set_screen_origin(Some(Point::new(cx, cy)));
                 }
             });
             let pos = self.insert_order_index(level);
             self.windows.insert(pos, managed);
             if visible && focus != WindowFocus::Never {
                 self.active_root = RootId::Window(id);
+                let shell = shell_of(host_ctx);
                 self.window_host
                     .in_scope(|| shell.set_active_root(RootId::Window(id)));
             }
@@ -1056,7 +1201,14 @@ impl WindowRouter {
             self.sort_by_level();
             self.z_dirty = true;
         }
-        (removed_ids, layout_changed)
+        for id in reveal_ids {
+            self.raise_window(shell_of(host_ctx), id);
+        }
+        SyncWindowChanges {
+            removed,
+            transparency_changed,
+            layout_changed,
+        }
     }
 
     pub fn debug_summary(&self) -> String {
@@ -1073,7 +1225,13 @@ impl WindowRouter {
             }
             out.push_str(&format!(
                 "{:?}@({:.0},{:.0},{:.0}x{:.0},d={},v={})",
-                w.title, w.outer_x, w.outer_y, w.content_w, w.content_h, w.decorations as u8, w.visible as u8
+                w.title,
+                w.outer_x,
+                w.outer_y,
+                w.content_w,
+                w.content_h,
+                w.decorations as u8,
+                w.visible as u8
             ));
         }
         out.push(']');
@@ -1115,42 +1273,25 @@ impl CachedSurface {
         renderer: &mut PixelsRenderer,
         scale: f32,
         areas: &mut Vec<PixelRect>,
-        patch: &mut Vec<u8>,
     ) -> Option<PixelRect> {
         areas.clear();
         renderer.update_picture(&mut self.picture, self.width, self.height, scale, areas);
         let mut changed = None;
-        let stride = self.width as usize * 4;
         for &area in areas.iter() {
             if area.width == 0 || area.height == 0 {
                 continue;
             }
             changed = union_rect(changed, area);
-            if area.x == 0 && area.width == self.width {
-                let start = area.y as usize * stride;
-                let end = start + area.height as usize * stride;
-                if end <= self.rgba.len() {
-                    renderer.draw_picture_area(&self.picture, area, &mut self.rgba[start..end]);
-                }
-                continue;
-            }
-            let row_bytes = area.width as usize * 4;
-            let need = row_bytes * area.height as usize;
-            if patch.len() < need {
-                patch.resize(need, 0);
-            }
-            renderer.draw_picture_area(&self.picture, area, &mut patch[..need]);
-            for row in 0..area.height as usize {
-                let dst_off = (area.y as usize + row) * stride + area.x as usize * 4;
-                let src_off = row * row_bytes;
-                if dst_off + row_bytes <= self.rgba.len() {
-                    self.rgba[dst_off..dst_off + row_bytes]
-                        .copy_from_slice(&patch[src_off..src_off + row_bytes]);
-                }
-            }
+            renderer.draw_picture_area_in_frame(&self.picture, area, &mut self.rgba, self.width);
         }
         changed
     }
+}
+
+fn new_pixels_renderer(fonts: &TextFonts, transparent: bool) -> PixelsRenderer {
+    let mut renderer = PixelsRenderer::with_text_fonts(fonts.clone());
+    renderer.set_transparent_background(transparent);
+    renderer
 }
 
 /// CPU `PixelsRenderer` host that renders primary and `Modifier::window` surfaces
@@ -1158,13 +1299,12 @@ impl CachedSurface {
 pub struct CranposeHost {
     shell: AppShell<PixelsRenderer>,
     router: WindowRouter,
-    fonts: &'static [&'static [u8]],
+    text_fonts: TextFonts,
     width_px: u32,
     height_px: u32,
     primary: CachedSurface,
     window_surfaces: Vec<(NodeId, CachedSurface)>,
     areas_scratch: Vec<PixelRect>,
-    patch_scratch: Vec<u8>,
     needs_initial_paint: bool,
 }
 
@@ -1175,16 +1315,17 @@ impl CranposeHost {
         height_px: u32,
         scale: f32,
         theme: SystemTheme,
-        fonts: &'static [&'static [u8]],
+        fonts: &[&'static [u8]],
         content: impl FnMut() + 'static,
     ) -> Self {
         set_platform_system_theme(theme);
+        let text_fonts = TextFonts::from_fonts_or_default(fonts);
         let window_host = WindowHost::new();
         let logical_w = width_px as f32 / scale;
         let logical_h = height_px as f32 / scale;
         let mut shell = window_host.in_scope(|| {
             AppShell::new_with_size_and_density(
-                PixelsRenderer::with_fonts(fonts),
+                new_pixels_renderer(&text_fonts, false),
                 default_root_key(),
                 content,
                 (width_px, height_px),
@@ -1192,16 +1333,31 @@ impl CranposeHost {
                 scale,
             )
         });
-        shell.primary().set_pointer_source(PointerSource::Mouse);
-        shell.primary().set_cursor(logical_w * 0.5, logical_h * 0.5);
+        {
+            let mut primary = shell.primary();
+            primary.set_pointer_source(PointerSource::Mouse);
+            primary.set_screen_origin(Some(Point::ZERO));
+            primary.set_cursor(logical_w * 0.5, logical_h * 0.5);
+        }
         let mut router = WindowRouter::new(window_host, width_px, height_px, scale);
         let mut window_surfaces = Vec::new();
-        let (_, changed) = router.sync_windows(&mut shell, || PixelsRenderer::with_fonts(fonts));
+        let fonts_ref = &text_fonts;
+        let sync = router.sync_windows(
+            &mut shell,
+            |s| s,
+            |s, id, px_size, logical_size, transparent| {
+                let renderer = new_pixels_renderer(fonts_ref, transparent);
+                s.add_window_surface(id, renderer, px_size, logical_size);
+            },
+            |s, id| {
+                let _ = s.remove_window_surface(id);
+            },
+        );
         for w in &router.windows {
             let (cw, ch) = w.content_pixel_size(scale);
             window_surfaces.push((w.id, CachedSurface::new(cw, ch)));
         }
-        if changed {
+        if sync.layout_changed {
             router.in_scope(|| {
                 let _ = shell.update_without_frame();
             });
@@ -1209,19 +1365,22 @@ impl CranposeHost {
         Self {
             shell,
             router,
-            fonts,
+            text_fonts,
             width_px,
             height_px,
             primary: CachedSurface::new(width_px, height_px),
             window_surfaces,
             areas_scratch: Vec::new(),
-            patch_scratch: Vec::new(),
             needs_initial_paint: true,
         }
     }
 
-    pub fn set_hooks(&mut self, hooks: HostHooks) {
-        self.router.set_hooks(hooks);
+    pub fn set_work_area(&mut self, top: f32, bottom: f32) {
+        self.router.set_work_area(top, bottom);
+    }
+
+    pub fn set_on_primary_press(&mut self, callback: impl FnMut(PointerButton, f32) + 'static) {
+        self.router.set_on_primary_press(callback);
     }
 
     pub fn set_modifiers(&mut self, modifiers: Modifiers) {
@@ -1257,17 +1416,39 @@ impl CranposeHost {
         self.router.windows.len()
     }
 
+    pub fn active_root(&self) -> RootId {
+        self.router.active_root()
+    }
+
+    pub fn hovered_root(&self) -> RootId {
+        self.router.hovered_root()
+    }
+
     pub fn debug_summary(&self) -> String {
         self.router.debug_summary()
     }
 
     fn sync_window_surfaces(&mut self) -> bool {
-        let fonts = self.fonts;
-        let (removed, changed) = self
-            .router
-            .sync_windows(&mut self.shell, || PixelsRenderer::with_fonts(fonts));
-        if !removed.is_empty() {
-            self.window_surfaces.retain(|(id, _)| !removed.contains(id));
+        let fonts = &self.text_fonts;
+        let sync = self.router.sync_windows(
+            &mut self.shell,
+            |s| s,
+            |s, id, px_size, logical_size, transparent| {
+                let renderer = new_pixels_renderer(fonts, transparent);
+                s.add_window_surface(id, renderer, px_size, logical_size);
+            },
+            |s, id| {
+                let _ = s.remove_window_surface(id);
+            },
+        );
+        if !sync.removed.is_empty() {
+            self.window_surfaces
+                .retain(|(id, _)| !sync.removed.contains(id));
+        }
+        for (id, transparent) in sync.transparency_changed {
+            if let Some(mut surface) = self.shell.surface(RootId::Window(id)) {
+                surface.with_renderer(|r| r.set_transparent_background(transparent));
+            }
         }
         let scale = self.router.scale;
         for w in &self.router.windows {
@@ -1278,7 +1459,7 @@ impl CranposeHost {
                 self.window_surfaces.push((w.id, CachedSurface::new(cw, ch)));
             }
         }
-        changed
+        sync.layout_changed
     }
 
     pub fn tick_and_present(
@@ -1296,7 +1477,6 @@ impl CranposeHost {
             self.router.in_scope(|| {
                 let _ = self.shell.update_without_frame();
             });
-            // Handle windows declared during the secondary pass of a newly opened window.
             let _ = self.sync_window_surfaces();
         }
 
@@ -1320,11 +1500,10 @@ impl CranposeHost {
 
         let primary = &mut self.primary;
         let areas = &mut self.areas_scratch;
-        let patch = &mut self.patch_scratch;
         if let Some(p_dirty) = self
             .shell
             .primary()
-            .with_renderer(|r| primary.update_from_renderer(r, scale, areas, patch))
+            .with_renderer(|r| primary.update_from_renderer(r, scale, areas))
         {
             damage = union_rect(damage, p_dirty);
         }
@@ -1351,7 +1530,7 @@ impl CranposeHost {
             };
             let resized = cached.ensure_size(cw_px, ch_px);
             let w_dirty = self.shell.surface(RootId::Window(win.id)).and_then(|mut s| {
-                s.with_renderer(|r| cached.update_from_renderer(r, scale, areas, patch))
+                s.with_renderer(|r| cached.update_from_renderer(r, scale, areas))
             });
             let (cx, cy) = win.content_origin();
             let cx_px = libm::roundf(cx * scale) as i32;

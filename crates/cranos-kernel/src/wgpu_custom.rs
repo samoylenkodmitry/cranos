@@ -330,47 +330,138 @@ impl DoubleBufferedTarget {
 
     pub fn readback_front_pixels(&self) -> Vec<u8> {
         let front = self.back_idx ^ 1;
-        let Some(ct) = self.textures[front].as_custom::<CranosTexture>() else {
-            return Vec::new();
-        };
-        let inner = &ct.inner;
-        let row_bytes = (inner.width * inner.bpp) as usize;
-        let total = row_bytes * inner.height as usize;
-        let mut out = vec![0u8; total];
-        if nvgpu_exec::is_compute_ready()
-            && vram_arbiter::can_submit_ui_gpu()
-            && let Some(pitch_slice) = inner.vram
+        read_texture_bgra(&self.textures[front])
+    }
+}
+
+#[cfg_attr(not(feature = "desktop-demo"), allow(dead_code))]
+fn read_texture_bgra(tex: &wgpu::Texture) -> Vec<u8> {
+    let Some(ct) = tex.as_custom::<CranosTexture>() else {
+        return Vec::new();
+    };
+    let inner = &ct.inner;
+    let row_bytes = (inner.width * inner.bpp) as usize;
+    let total = row_bytes * inner.height as usize;
+    let mut out = vec![0u8; total];
+    if nvgpu_exec::is_compute_ready()
+        && vram_arbiter::can_submit_ui_gpu()
+        && let Some(pitch_slice) = inner.vram
+    {
+        if inner.active_bl.load(Ordering::Acquire)
+            && let Some(bl) = inner.bl_vram.lock().ok().and_then(|g| *g)
         {
-            if inner.active_bl.load(Ordering::Acquire)
-                && let Some(bl) = inner.bl_vram.lock().ok().and_then(|g| *g)
+            let _ = nvgpu_exec::with_compute(|st| {
+                st.dma_copy_bl_to_pitch_sync(
+                    pitch_slice.gpu_va,
+                    bl.gpu_va,
+                    inner.bl_row_stride,
+                    inner.pitch_bytes,
+                    row_bytes as u32,
+                    inner.height,
+                )
+            });
+        }
+        let pitch_total = inner.pitch_bytes as usize * inner.height as usize;
+        let mut raw = vec![0u8; pitch_total];
+        if nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(pitch_slice.gpu_va, &mut raw))
+            .is_ok()
+        {
+            for y in 0..inner.height as usize {
+                let s = y * inner.pitch_bytes as usize;
+                let d = y * row_bytes;
+                out[d..d + row_bytes].copy_from_slice(&raw[s..s + row_bytes]);
+            }
+            return out;
+        }
+    }
+    if let Ok(sh) = inner.shadow.lock() {
+        let n = out.len().min(sh.len());
+        out[..n].copy_from_slice(&sh[..n]);
+    }
+    out
+}
+
+/// Composites a secondary `GuestView` BGRA8 premultiplied window texture onto `dst`.
+#[cfg(feature = "desktop-demo")]
+pub fn composite_texture_over(
+    dst: &wgpu::Texture,
+    src: &wgpu::Texture,
+    dst_x: i32,
+    dst_y: i32,
+    transparent: bool,
+) {
+    let (Some(dct), Some(sct)) = (
+        dst.as_custom::<CranosTexture>(),
+        src.as_custom::<CranosTexture>(),
+    ) else {
+        return;
+    };
+    let (dw, dh) = (dct.inner.width as i32, dct.inner.height as i32);
+    let (sw, sh) = (sct.inner.width as i32, sct.inner.height as i32);
+    let x0 = dst_x.max(0).min(dw);
+    let y0 = dst_y.max(0).min(dh);
+    let x1 = dst_x.saturating_add(sw).max(0).min(dw);
+    let y1 = dst_y.saturating_add(sh).max(0).min(dh);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let src_px = read_texture_bgra(src);
+    let mut dst_px = read_texture_bgra(dst);
+    let d_stride = dw as usize * 4;
+    let s_stride = sw as usize * 4;
+    for y in y0..y1 {
+        let sy = (y - dst_y) as usize;
+        for x in x0..x1 {
+            let sx = (x - dst_x) as usize;
+            let so = sy * s_stride + sx * 4;
+            let doff = y as usize * d_stride + x as usize * 4;
+            if so + 4 > src_px.len() || doff + 4 > dst_px.len() {
+                continue;
+            }
+            let sp = &src_px[so..so + 4];
+            let dp = &mut dst_px[doff..doff + 4];
+            if !transparent || sp[3] == 255 {
+                dp.copy_from_slice(sp);
+            } else if sp[3] > 0 {
+                let inv = 255 - sp[3] as u32;
+                dp[0] = (sp[0] as u32 + (dp[0] as u32 * inv + 127) / 255).min(255) as u8;
+                dp[1] = (sp[1] as u32 + (dp[1] as u32 * inv + 127) / 255).min(255) as u8;
+                dp[2] = (sp[2] as u32 + (dp[2] as u32 * inv + 127) / 255).min(255) as u8;
+                dp[3] = (sp[3] as u32 + (dp[3] as u32 * inv + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+    if let Ok(mut sh_buf) = dct.inner.shadow.lock() {
+        let n = sh_buf.len().min(dst_px.len());
+        sh_buf[..n].copy_from_slice(&dst_px[..n]);
+    }
+    if nvgpu_exec::is_compute_ready()
+        && vram_arbiter::can_submit_ui_gpu()
+        && let Some(pitch_slice) = dct.inner.vram
+    {
+        let pitch = dct.inner.pitch_bytes as usize;
+        let mut raw = vec![0u8; pitch * dh as usize];
+        for y in 0..dh as usize {
+            let s = y * d_stride;
+            let d = y * pitch;
+            raw[d..d + d_stride].copy_from_slice(&dst_px[s..s + d_stride]);
+        }
+        let _ = nvgpu_exec::with_compute(|st| {
+            st.upload_bytes_to_vram(pitch_slice.gpu_va, &raw)?;
+            if dct.inner.active_bl.load(Ordering::Acquire)
+                && let Some(bl) = dct.inner.bl_vram.lock().ok().and_then(|g| *g)
             {
-                let _ = nvgpu_exec::with_compute(|st| {
-                    st.dma_copy_bl_to_pitch_sync(
-                        pitch_slice.gpu_va,
-                        bl.gpu_va,
-                        inner.bl_row_stride,
-                        inner.pitch_bytes,
-                        row_bytes as u32,
-                        inner.height,
-                    )
-                });
+                st.dma_copy_pitch_to_bl_sync(
+                    bl.gpu_va,
+                    pitch_slice.gpu_va,
+                    dct.inner.bl_row_stride,
+                    dct.inner.pitch_bytes,
+                    d_stride as u32,
+                    dct.inner.height,
+                )?;
             }
-            let pitch_total = inner.pitch_bytes as usize * inner.height as usize;
-            let mut raw = vec![0u8; pitch_total];
-            if nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(pitch_slice.gpu_va, &mut raw)).is_ok() {
-                for y in 0..inner.height as usize {
-                    let s = y * inner.pitch_bytes as usize;
-                    let d = y * row_bytes;
-                    out[d..d + row_bytes].copy_from_slice(&raw[s..s + row_bytes]);
-                }
-                return out;
-            }
-        }
-        if let Ok(sh) = inner.shadow.lock() {
-            let n = out.len().min(sh.len());
-            out[..n].copy_from_slice(&sh[..n]);
-        }
-        out
+            Ok::<(), String>(())
+        });
     }
 }
 

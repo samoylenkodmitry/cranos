@@ -324,6 +324,7 @@ pub struct DesktopState {
     pub toast_until_ns: u64,
     pub active_input: InputTarget,
     pub clock_text: String,
+    pub layout_rev: u64,
     last_title_click_ns: u64,
     last_title_click_app: Option<AppId>,
 }
@@ -390,6 +391,7 @@ impl DesktopState {
             toast_until_ns: 0,
             active_input: initial.default_input(),
             clock_text: String::from("--:-- UTC"),
+            layout_rev: 0,
             last_title_click_ns: 0,
             last_title_click_app: None,
         }
@@ -494,6 +496,9 @@ impl DesktopState {
         self.z_order.retain(|&x| x != id);
         self.z_order.push(id);
         self.active_input = id.default_input();
+        if self.layout == LayoutMode::Tiled {
+            self.layout_rev = self.layout_rev.wrapping_add(1);
+        }
         self.close_popovers();
     }
 
@@ -511,6 +516,9 @@ impl DesktopState {
         w.minimized = false;
         w.maximized = false;
         self.z_order.retain(|&x| x != id);
+        if self.layout == LayoutMode::Tiled {
+            self.layout_rev = self.layout_rev.wrapping_add(1);
+        }
         self.active_input = self
             .focused()
             .map(AppId::default_input)
@@ -521,6 +529,9 @@ impl DesktopState {
         let w = &mut self.windows[id.index()];
         if w.open {
             w.minimized = true;
+            if self.layout == LayoutMode::Tiled {
+                self.layout_rev = self.layout_rev.wrapping_add(1);
+            }
         }
         self.active_input = self
             .focused()
@@ -560,6 +571,7 @@ impl DesktopState {
             };
             w.maximized = true;
         }
+        self.layout_rev = self.layout_rev.wrapping_add(1);
         self.z_order.retain(|&x| x != id);
         self.z_order.push(id);
         self.active_input = id.default_input();
@@ -578,6 +590,7 @@ impl DesktopState {
             w: rw,
             h: rh,
         };
+        self.layout_rev = self.layout_rev.wrapping_add(1);
     }
 
     pub fn snap_window(&mut self, id: AppId, zone: SnapZone) {
@@ -596,6 +609,7 @@ impl DesktopState {
         }
         w.maximized = zone == SnapZone::Maximize;
         w.rect = zone.rect_for(ws_w, ws_h);
+        self.layout_rev = self.layout_rev.wrapping_add(1);
         self.z_order.retain(|&x| x != id);
         self.z_order.push(id);
         self.active_input = id.default_input();
@@ -608,6 +622,7 @@ impl DesktopState {
             LayoutMode::Tiled => LayoutMode::Floating,
         };
         self.ws_layouts[self.active_ws as usize] = self.layout;
+        self.layout_rev = self.layout_rev.wrapping_add(1);
         self.snap_preview = None;
         self.close_popovers();
     }
@@ -697,14 +712,20 @@ impl DesktopState {
         out
     }
 
-    pub fn focus_window(&mut self, id: AppId) -> bool {
-        if !self.is_visible(id) || self.is_focused(id) {
-            return false;
+    pub fn focus_and_dismiss_popovers(&mut self, id: AppId) -> bool {
+        let had_popover = self.launcher_open || self.power_menu_open || self.context_menu.is_some();
+        if had_popover {
+            self.close_popovers();
         }
-        self.z_order.retain(|&x| x != id);
-        self.z_order.push(id);
-        self.active_input = id.default_input();
-        true
+        let focused = if self.is_visible(id) && !self.is_focused(id) {
+            self.z_order.retain(|&x| x != id);
+            self.z_order.push(id);
+            self.active_input = id.default_input();
+            true
+        } else {
+            false
+        };
+        had_popover || focused
     }
 
     pub fn sync_window_moved(&mut self, id: AppId, screen_x: f32, screen_y: f32) -> bool {
@@ -781,10 +802,6 @@ impl DesktopState {
         } else {
             None
         }
-    }
-
-    pub fn app_by_title(title: &str) -> Option<AppId> {
-        ALL_APPS.into_iter().find(|id| id.title() == title)
     }
 }
 

@@ -121,24 +121,47 @@ pub struct ShaderPackId(u64);
 struct RegisteredShaderPack {
     id: ShaderPackId,
     scope: ShaderPackScope,
+    version: u32,
     sm: u32,
+    compiler_id: u64,
     entry_count: usize,
     bytes: Vec<u8>,
 }
 
 fn validate_crnp_for_host(bytes: &[u8]) -> Result<nvgpu_3d::CrnpHeader, &'static str> {
-    let header = nvgpu_3d::crnp_header(bytes).ok_or("invalid CRNP v1 header or unsupported SM")?;
+    let header = nvgpu_3d::crnp_header(bytes).ok_or("invalid CRNP header or unsupported SM")?;
     if let Some(active_sm) = crate::gpu_hal::active_nvidia_sm()
         && header.sm != active_sm
     {
         return Err("CRNP SM target does not match active NVIDIA GPU");
     }
+    let expected_compiler = EXPECTED_COMPILER_ID.load(Ordering::Acquire);
+    if expected_compiler != 0 && header.compiler_id != expected_compiler {
+        return Err("CRNP compiler_id does not match active shader compiler");
+    }
     Ok(header)
 }
 
+static EXPECTED_COMPILER_ID: AtomicU64 = AtomicU64::new(0);
+static TRUSTED_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
 static NEXT_SHADER_PACK_ID: AtomicU64 = AtomicU64::new(1);
 static SHADER_PACKS: Mutex<Vec<RegisteredShaderPack>> = Mutex::new(Vec::new());
-static PACK_CACHE: Mutex<Vec<((u64, u64), UploadedStage)>> = Mutex::new(Vec::new());
+static PACK_CACHE: Mutex<Vec<((u64, u64, u64), UploadedStage)>> = Mutex::new(Vec::new());
+
+struct TrustedPassthroughGuard;
+
+impl TrustedPassthroughGuard {
+    fn enter() -> Self {
+        TRUSTED_PASSTHROUGH.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for TrustedPassthroughGuard {
+    fn drop(&mut self) {
+        TRUSTED_PASSTHROUGH.store(false, Ordering::Release);
+    }
+}
 static PACK_MISS_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PASS_SCRATCH: Mutex<Option<UiVramSlice>> = Mutex::new(None);
 static SLM_AREA: Mutex<Option<(UiVramSlice, u32, u64)>> = Mutex::new(None);
@@ -176,7 +199,9 @@ pub fn register_shader_pack(
     packs.push(RegisteredShaderPack {
         id,
         scope,
+        version: header.version,
         sm: header.sm,
+        compiler_id: header.compiler_id,
         entry_count: header.entry_count,
         bytes: bytes.to_vec(),
     });
@@ -209,7 +234,9 @@ pub fn load_shader_pack(bytes: &[u8]) -> Result<usize, &'static str> {
     packs.push(RegisteredShaderPack {
         id,
         scope: ShaderPackScope::Base,
+        version: header.version,
         sm: header.sm,
+        compiler_id: header.compiler_id,
         entry_count: header.entry_count,
         bytes: bytes.to_vec(),
     });
@@ -306,8 +333,13 @@ pub fn compile_spirv_in_builder_guest(
             parsed.sm
         ));
     }
-    let entry_hash = nvgpu_3d::fnv1a64(entry.as_bytes());
-    let pack = nvgpu_3d::encode_crnp_pack_for_sm(target_sm, &[(wgsl_hash, entry_hash, crnv)]);
+    let stage_key = nvgpu_3d::CrnpStageKey {
+        source_hash: wgsl_hash,
+        overrides_hash: 0,
+        entry_hash: nvgpu_3d::fnv1a64(entry.as_bytes()),
+    };
+    let compiler_id = EXPECTED_COMPILER_ID.load(Ordering::Acquire);
+    let pack = nvgpu_3d::encode_crnp_v2_pack(target_sm, compiler_id, &[(stage_key, crnv)]);
     let (pack_id, _) = register_shader_pack(ShaderPackScope::Session, &pack)?;
     Ok((pack_id.0, target_sm, crnv.len()))
 }
@@ -776,10 +808,22 @@ fn record_pack_miss(label: &str, wgsl_hash: u64, entry: &str) {
 }
 
 fn resolve_packed_stage(label: &str, wgsl_hash: u64, entry: &str, constants: &[(&str, f64)]) -> Option<UploadedStage> {
+    let overrides_hash = nvgpu_3d::canonical_overrides_hash(constants);
+    let raw_entry_hash = nvgpu_3d::fnv1a64(entry.as_bytes());
+    let v2_key = nvgpu_3d::CrnpStageKey {
+        source_hash: wgsl_hash,
+        overrides_hash,
+        entry_hash: raw_entry_hash,
+    };
     let entry_key = semantic_entry_key(entry, constants);
-    let key = (wgsl_hash, nvgpu_3d::fnv1a64(entry_key.as_bytes()));
+    let v1_key = nvgpu_3d::CrnpStageKey {
+        source_hash: wgsl_hash,
+        overrides_hash: 0,
+        entry_hash: nvgpu_3d::fnv1a64(entry_key.as_bytes()),
+    };
+    let cache_key = (wgsl_hash, overrides_hash, raw_entry_hash);
     if let Ok(cache) = PACK_CACHE.lock()
-        && let Some(&(_, stage)) = cache.iter().find(|(k, _)| *k == key)
+        && let Some(&(_, stage)) = cache.iter().find(|(k, _)| *k == cache_key)
     {
         GLOBAL_STATS.pack_hits.fetch_add(1, Ordering::Relaxed);
         return Some(stage);
@@ -790,6 +834,7 @@ fn resolve_packed_stage(label: &str, wgsl_hash: u64, entry: &str, constants: &[(
             return None;
         }
         let active_sm = crate::gpu_hal::active_nvidia_sm();
+        let expected_compiler = EXPECTED_COMPILER_ID.load(Ordering::Acquire);
         let found = [
             ShaderPackScope::Session,
             ShaderPackScope::App,
@@ -800,8 +845,15 @@ fn resolve_packed_stage(label: &str, wgsl_hash: u64, entry: &str, constants: &[(
             packs
                 .iter()
                 .rev()
-                .filter(|pack| pack.scope == scope && active_sm.is_none_or(|sm| pack.sm == sm))
-                .find_map(|pack| nvgpu_3d::lookup_crnp(&pack.bytes, key.0, key.1))
+                .filter(|pack| {
+                    pack.scope == scope
+                        && active_sm.is_none_or(|sm| pack.sm == sm)
+                        && (expected_compiler == 0 || pack.compiler_id == expected_compiler)
+                })
+                .find_map(|pack| {
+                    let lookup = if pack.version == 2 { v2_key } else { v1_key };
+                    nvgpu_3d::lookup_crnp_key(&pack.bytes, lookup)
+                })
         });
         match found {
             Some(blob) => blob.to_vec(),
@@ -817,7 +869,7 @@ fn resolve_packed_stage(label: &str, wgsl_hash: u64, entry: &str, constants: &[(
     }
     let stage = upload_crnv_blob(&raw)?;
     if let Ok(mut cache) = PACK_CACHE.lock() {
-        cache.push((key, stage));
+        cache.push((cache_key, stage));
     }
     GLOBAL_STATS.pack_hits.fetch_add(1, Ordering::Relaxed);
     Some(stage)
@@ -2086,7 +2138,7 @@ impl DeviceInterface for CranosDevice {
         let spirv = desc.spirv.as_deref().unwrap_or(&[]);
         GLOBAL_STATS.passthrough_shaders.fetch_add(1, Ordering::Relaxed);
         GLOBAL_STATS.passthrough_words.fetch_add(spirv.len() as u64, Ordering::Relaxed);
-        let uploaded = if !spirv.is_empty() {
+        let uploaded = if !spirv.is_empty() && TRUSTED_PASSTHROUGH.load(Ordering::Acquire) {
             let mut raw = Vec::with_capacity(spirv.len() * 4);
             for w in spirv {
                 raw.extend_from_slice(&w.to_le_bytes());
@@ -3322,6 +3374,7 @@ pub fn run_3d_probe() -> Result<String, String> {
 
     let vs_words = nvgpu_3d::encode_crnv_words(0, nvgpu_3d_shaders::TRI_VS_NUM_GPRS, &nvgpu_3d_shaders::TRI_VS_HDR, nvgpu_3d_shaders::TRI_VS_CODE);
     let fs_words = nvgpu_3d::encode_crnv_words(4, nvgpu_3d_shaders::TRI_FS_NUM_GPRS, &nvgpu_3d_shaders::TRI_FS_HDR, nvgpu_3d_shaders::TRI_FS_CODE);
+    let _trusted = TrustedPassthroughGuard::enter();
     let vs_mod = unsafe {
         device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
             label: Some("crnv-tri-vs"),
@@ -3336,6 +3389,7 @@ pub fn run_3d_probe() -> Result<String, String> {
             ..Default::default()
         })
     };
+    drop(_trusted);
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("crnv-tri-pipe"),
         layout: None,
@@ -3466,10 +3520,28 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
         nvgpu_3d_shaders::CP_SSBO_INST_FS_CODE,
     ));
     let wh = nvgpu_3d::fnv1a64(WGSL_KEY.as_bytes());
-    let pack = nvgpu_3d::encode_crnp_pack(&[
-        (wh, nvgpu_3d::fnv1a64(b"ssbo_inst_vs"), &vs_crnv),
-        (wh, nvgpu_3d::fnv1a64(b"ssbo_inst_fs"), &fs_crnv),
-    ]);
+    let pack = nvgpu_3d::encode_crnp_v2_pack(
+        crate::gpu_hal::active_nvidia_sm().unwrap_or(75),
+        EXPECTED_COMPILER_ID.load(Ordering::Acquire),
+        &[
+            (
+                nvgpu_3d::CrnpStageKey {
+                    source_hash: wh,
+                    overrides_hash: 0,
+                    entry_hash: nvgpu_3d::fnv1a64(b"ssbo_inst_vs"),
+                },
+                &vs_crnv,
+            ),
+            (
+                nvgpu_3d::CrnpStageKey {
+                    source_hash: wh,
+                    overrides_hash: 0,
+                    entry_hash: nvgpu_3d::fnv1a64(b"ssbo_inst_fs"),
+                },
+                &fs_crnv,
+            ),
+        ],
+    );
     let (pack_id, pack_entries) =
         register_shader_pack(ShaderPackScope::Session, &pack).map_err(String::from)?;
     let hits_before = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed);

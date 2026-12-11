@@ -171,50 +171,122 @@ pub const fn is_supported_sm(sm: u32) -> bool {
     matches!(sm, 75 | 80 | 86 | 89 | 90 | 100 | 120)
 }
 
-/// Validated `CRNP` v1 packed shader archive header.
+/// Validated `CRNP` v1 or v2 packed shader archive header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub struct CrnpHeader {
+    pub version: u32,
     pub sm: u32,
+    pub compiler_id: u64,
     pub entry_count: usize,
 }
 
-/// Validates a packed `CRNP` v1 shader archive header and returns its target SM and entry count.
+/// Unified lookup key for one compiled shader stage inside a `CRNP` archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub struct CrnpStageKey {
+    pub source_hash: u64,
+    pub overrides_hash: u64,
+    pub entry_hash: u64,
+}
+
+/// Computes the canonical sorted FNV-1a-64 override hash matching
+/// `cranpose_ui_graphics::runtime_shader_overrides_hash` (`0` when empty).
+#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+pub fn canonical_overrides_hash(constants: &[(&str, f64)]) -> u64 {
+    if constants.is_empty() {
+        return 0;
+    }
+    let mut sorted: Vec<(&str, f64)> = Vec::with_capacity(constants.len());
+    for &(name, value) in constants {
+        match sorted.binary_search_by_key(&name, |&(existing, _)| existing) {
+            Ok(idx) => sorted[idx].1 = value,
+            Err(idx) => sorted.insert(idx, (name, value)),
+        }
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (name, value) in sorted {
+        for byte in name
+            .bytes()
+            .chain(core::iter::once(0u8))
+            .chain(value.to_bits().to_le_bytes())
+        {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Validates a packed `CRNP` v1 or v2 shader archive header.
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub fn crnp_header(pack: &[u8]) -> Option<CrnpHeader> {
     if pack.len() < 16 {
         return None;
     }
     let rd32 = |o: usize| u32::from_le_bytes([pack[o], pack[o + 1], pack[o + 2], pack[o + 3]]);
-    if rd32(0) != CRNP_MAGIC || rd32(4) != 1 {
+    if rd32(0) != CRNP_MAGIC {
         return None;
     }
+    let version = rd32(4);
     let sm = rd32(8);
     if !is_supported_sm(sm) {
         return None;
     }
     let entry_count = rd32(12) as usize;
-    let table_end = 16usize.checked_add(entry_count.checked_mul(24)?)?;
-    (pack.len() >= table_end).then_some(CrnpHeader { sm, entry_count })
+    let (header_bytes, entry_bytes, compiler_id) = match version {
+        1 => (16usize, 24usize, 0u64),
+        2 => {
+            let cid_slice: [u8; 8] = pack.get(16..24)?.try_into().ok()?;
+            (24usize, 32usize, u64::from_le_bytes(cid_slice))
+        }
+        _ => return None,
+    };
+    let table_end = header_bytes.checked_add(entry_count.checked_mul(entry_bytes)?)?;
+    (pack.len() >= table_end).then_some(CrnpHeader {
+        version,
+        sm,
+        compiler_id,
+        entry_count,
+    })
 }
 
-/// Validates a packed `CRNP` v1 shader archive header and returns its entry count.
+/// Validates a packed `CRNP` shader archive header and returns its entry count.
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn crnp_entry_count(pack: &[u8]) -> Option<usize> {
     crnp_header(pack).map(|hdr| hdr.entry_count)
 }
 
-/// Looks up one raw `CRNV` v1 blob inside a `CRNP` v1 archive by `(fnv1a64(wgsl), fnv1a64(entry))`.
+/// Looks up one raw `CRNV` v1 blob inside a `CRNP` v1 or v2 archive by unified stage key.
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-pub fn lookup_crnp(pack: &[u8], wgsl_hash: u64, entry_hash: u64) -> Option<&[u8]> {
-    let count = crnp_entry_count(pack)?;
-    for i in 0..count {
-        let base = 16 + i * 24;
-        let wh = u64::from_le_bytes(pack[base..base + 8].try_into().ok()?);
-        let eh = u64::from_le_bytes(pack[base + 8..base + 16].try_into().ok()?);
-        if wh == wgsl_hash && eh == entry_hash {
-            let off = u32::from_le_bytes(pack[base + 16..base + 20].try_into().ok()?) as usize;
-            let len = u32::from_le_bytes(pack[base + 20..base + 24].try_into().ok()?) as usize;
+pub fn lookup_crnp_key(pack: &[u8], key: CrnpStageKey) -> Option<&[u8]> {
+    let hdr = crnp_header(pack)?;
+    if hdr.version == 1 {
+        if key.overrides_hash != 0 {
+            return None;
+        }
+        for i in 0..hdr.entry_count {
+            let base = 16 + i * 24;
+            let wh = u64::from_le_bytes(pack[base..base + 8].try_into().ok()?);
+            let eh = u64::from_le_bytes(pack[base + 8..base + 16].try_into().ok()?);
+            if wh == key.source_hash && eh == key.entry_hash {
+                let off = u32::from_le_bytes(pack[base + 16..base + 20].try_into().ok()?) as usize;
+                let len = u32::from_le_bytes(pack[base + 20..base + 24].try_into().ok()?) as usize;
+                let end = off.checked_add(len)?;
+                return pack.get(off..end);
+            }
+        }
+        return None;
+    }
+    for i in 0..hdr.entry_count {
+        let base = 24 + i * 32;
+        let sh = u64::from_le_bytes(pack[base..base + 8].try_into().ok()?);
+        let oh = u64::from_le_bytes(pack[base + 8..base + 16].try_into().ok()?);
+        let eh = u64::from_le_bytes(pack[base + 16..base + 24].try_into().ok()?);
+        if sh == key.source_hash && oh == key.overrides_hash && eh == key.entry_hash {
+            let off = u32::from_le_bytes(pack[base + 24..base + 28].try_into().ok()?) as usize;
+            let len = u32::from_le_bytes(pack[base + 28..base + 32].try_into().ok()?) as usize;
             let end = off.checked_add(len)?;
             return pack.get(off..end);
         }
@@ -222,34 +294,30 @@ pub fn lookup_crnp(pack: &[u8], wgsl_hash: u64, entry_hash: u64) -> Option<&[u8]
     None
 }
 
-/// Encodes `(wgsl_hash, entry_hash, crnv_bytes)` entries into a `CRNP` v1 archive for `sm`.
+/// Encodes `(CrnpStageKey, crnv_bytes)` entries into a `CRNP` v2 archive bound to `sm` and `compiler_id`.
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-pub fn encode_crnp_pack_for_sm(sm: u32, entries: &[(u64, u64, &[u8])]) -> Vec<u8> {
-    let header_size = 16 + entries.len() * 24;
+pub fn encode_crnp_v2_pack(sm: u32, compiler_id: u64, entries: &[(CrnpStageKey, &[u8])]) -> Vec<u8> {
+    let header_size = 24 + entries.len() * 32;
     let mut out = Vec::with_capacity(header_size);
-    for w in [CRNP_MAGIC, 1u32, sm, entries.len() as u32] {
+    for w in [CRNP_MAGIC, 2u32, sm, entries.len() as u32] {
         out.extend_from_slice(&w.to_le_bytes());
     }
+    out.extend_from_slice(&compiler_id.to_le_bytes());
     let mut payload = Vec::new();
-    for &(wh, eh, blob) in entries {
+    for &(key, blob) in entries {
         while payload.len() % 4 != 0 {
             payload.push(0);
         }
         let off = (header_size + payload.len()) as u32;
-        out.extend_from_slice(&wh.to_le_bytes());
-        out.extend_from_slice(&eh.to_le_bytes());
+        out.extend_from_slice(&key.source_hash.to_le_bytes());
+        out.extend_from_slice(&key.overrides_hash.to_le_bytes());
+        out.extend_from_slice(&key.entry_hash.to_le_bytes());
         out.extend_from_slice(&off.to_le_bytes());
         out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
         payload.extend_from_slice(blob);
     }
     out.extend_from_slice(&payload);
     out
-}
-
-/// Encodes `(wgsl_hash, entry_hash, crnv_bytes)` entries into a `CRNP` v1 `sm_75` archive.
-#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-pub fn encode_crnp_pack(entries: &[(u64, u64, &[u8])]) -> Vec<u8> {
-    encode_crnp_pack_for_sm(75, entries)
 }
 
 /// Parsed `CRNV` v1 offline shader binary produced by `scripts/cranos_nak_compile.c --crnv`.

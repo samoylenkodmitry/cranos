@@ -299,6 +299,7 @@ struct HidDevice {
     rx_head: usize,
     rx_tail: usize,
     prev_keys: [u8; 6],
+    prev_mods: u8,
     prev_mouse_btns: u8,
     events: u64,
     errors: u32,
@@ -537,6 +538,16 @@ impl XhciController {
                         let shift = (mods & 0x22) != 0;
                         let ctrl = (mods & 0x11) != 0;
                         let alt = (mods & 0x44) != 0;
+                        let meta = (mods & 0x88) != 0;
+                        if mods != dev.prev_mods {
+                            dev.prev_mods = mods;
+                            input::push(InputEvent::ModifiersChanged {
+                                shift,
+                                ctrl,
+                                alt,
+                                meta,
+                            });
+                        }
                         let keys = &data[2..8];
 
                         for &old in &dev.prev_keys {
@@ -597,6 +608,12 @@ impl XhciController {
                             }
                         }
                         dev.prev_mouse_btns = btns;
+                        if data.len() >= 6 {
+                            let wheel = data[5] as i8;
+                            if wheel != 0 {
+                                input::push(InputEvent::MouseWheel { delta: wheel });
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -2139,6 +2156,7 @@ impl XhciController {
                 rx_head: 0,
                 rx_tail: 0,
                 prev_keys: [0; 6],
+                prev_mods: 0,
                 prev_mouse_btns: 0,
                 events: 0,
                 errors: 0,

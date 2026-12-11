@@ -17,8 +17,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use cranpose::{
-    BasicTextField, CornerRadii, DrawScope, GraphicsLayer, Stroke, TextFieldState, prelude::*,
-    rememberMutableStateOf,
+    BasicTextField, CornerRadii, DrawScope, GraphicsLayer, Stroke, TextFieldState, WindowConfig,
+    WindowModifierExt, WindowResizeDirection, prelude::*, rememberMutableStateOf,
     text::{FontWeight, TextUnit},
 };
 
@@ -1063,6 +1063,78 @@ impl ComposeHost {
                 let cl = args.first().and_then(Val::as_closure).ok_or("draw_with_content expects |c| closure")?;
                 let cb = self.make_draw_callback(cl);
                 base.draw_with_content(move |scope| cb(scope))
+            }
+            "window" => {
+                let title = args
+                    .first()
+                    .map(Val::to_display)
+                    .unwrap_or_else(|| String::from("Window"));
+                let w = req_f(1)?;
+                let h = req_f(2)?;
+                let decorated = args.get(3).is_none_or(Val::is_truthy);
+                let cfg = if decorated {
+                    WindowConfig::new(title, w, h)
+                } else {
+                    WindowConfig::borderless(title, w, h)
+                };
+                base.window(cfg)
+            }
+            "window_drag_area" => base.window_drag_area(|| {}, || {}),
+            "window_resize_area" => {
+                let dir_s = args.first().map(Val::to_display).unwrap_or_default();
+                let dir = match dir_s.to_ascii_lowercase().as_str() {
+                    "n" | "north" => WindowResizeDirection::North,
+                    "s" | "south" => WindowResizeDirection::South,
+                    "e" | "east" => WindowResizeDirection::East,
+                    "w" | "west" => WindowResizeDirection::West,
+                    "ne" | "northeast" => WindowResizeDirection::NorthEast,
+                    "nw" | "northwest" => WindowResizeDirection::NorthWest,
+                    "sw" | "southwest" => WindowResizeDirection::SouthWest,
+                    _ => WindowResizeDirection::SouthEast,
+                };
+                base.window_resize_area(dir)
+            }
+            "on_hover" => {
+                let cl = args.first().and_then(Val::as_closure).ok_or("on_hover expects |hovered| closure")?;
+                let cb = self.make_event_callback(cl);
+                base.pointer_input((), move |scope| {
+                    let cb = Rc::clone(&cb);
+                    async move {
+                        scope
+                            .await_pointer_event_scope(|await_scope| async move {
+                                loop {
+                                    match await_scope.await_pointer_event().await.kind {
+                                        PointerEventKind::Enter => cb(vec![Val::Bool(true)]),
+                                        PointerEventKind::Exit => cb(vec![Val::Bool(false)]),
+                                        _ => {}
+                                    }
+                                }
+                            })
+                            .await;
+                    }
+                })
+            }
+            "on_scroll" => {
+                let cl = args.first().and_then(Val::as_closure).ok_or("on_scroll expects |dx, dy| closure")?;
+                let cb = self.make_event_callback(cl);
+                base.pointer_input((), move |scope| {
+                    let cb = Rc::clone(&cb);
+                    async move {
+                        scope
+                            .await_pointer_event_scope(|await_scope| async move {
+                                loop {
+                                    let ev = await_scope.await_pointer_event().await;
+                                    if ev.kind == PointerEventKind::Scroll {
+                                        cb(vec![
+                                            Val::Float(ev.scroll_delta.x as f64),
+                                            Val::Float(ev.scroll_delta.y as f64),
+                                        ]);
+                                    }
+                                }
+                            })
+                            .await;
+                    }
+                })
             }
             _ => return Err(format!("unknown Modifier.{name}()")),
         };

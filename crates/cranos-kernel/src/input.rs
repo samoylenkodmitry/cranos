@@ -39,6 +39,12 @@ pub enum InputEvent {
     KeyUp {
         key: KeyCode,
     },
+    ModifiersChanged {
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        meta: bool,
+    },
     MouseMove {
         dx: i32,
         dy: i32,

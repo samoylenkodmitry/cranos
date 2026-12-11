@@ -10,11 +10,12 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::RefCell;
 
-use cranpose::{prelude::*, text::TextUnit};
+use cranpose::{WindowConfig, WindowModifierExt, WindowResizeDirection, prelude::*, text::TextUnit};
+use cranpose_foundation::PointerButton;
 
 use crate::desktop::{
-    AppId, EDITOR_TEMPLATES, EditorUiState, FilesUiState, InputTarget, KiwixUiState, TITLE_BAR_H,
-    TerminalUiState, WebUiState, WinRect,
+    AppId, EDITOR_TEMPLATES, EditorUiState, FilesUiState, InputTarget, KiwixUiState, MIN_WIN_H,
+    MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, TerminalUiState, WebUiState, WinRect,
 };
 use crate::desktop_md::{MarkdownView, code_line_color};
 use crate::ui::{UiAction, UiShared};
@@ -188,163 +189,260 @@ pub fn WindowFrame(
     };
     let body_bg = Color::from_rgb_u8(11, 17, 29).with_alpha(0.97);
 
-    // Subtle soft drop shadow behind floating non-maximized windows
-    if floating && !maximized {
-        Box(
-            Modifier::empty()
-                .absolute_offset(rect.x + 4.0, rect.y + 8.0)
-                .size_points(rect.w, rect.h)
-                .background(Color::from_rgb_u8(0, 0, 0).with_alpha(0.45))
-                .rounded_corners(12.0),
-            BoxSpec::default(),
-            || {},
-        );
-    }
-
     let s_min = Rc::clone(&shared);
     let s_max = Rc::clone(&shared);
     let s_cls = Rc::clone(&shared);
+    let s_dbl = Rc::clone(&shared);
+    let s_move = Rc::clone(&shared);
+    let s_res = Rc::clone(&shared);
+    let s_req_close = Rc::clone(&shared);
     let content_rc = Rc::new(content);
-    Column(
-        Modifier::empty()
-            .absolute_offset(rect.x, rect.y)
-            .size_points(rect.w, rect.h)
-            .background(body_bg)
-            .rounded_corners(11.0)
-            .border(if focused { 1.5 } else { 1.0 }, border_col, RoundedCornerShape::uniform(11.0))
-            .clip_to_bounds(),
-        ColumnSpec::default(),
+    let can_float_edit = floating && !maximized;
+    let win_cfg = WindowConfig::borderless(id.title(), rect.w, rect.h)
+        .with_position(rect.x, TOP_BAR_H + rect.y)
+        .with_transparent(true)
+        .with_shadow(can_float_edit)
+        .with_resizable(can_float_edit)
+        .with_min_size(MIN_WIN_W, MIN_WIN_H)
+        .on_moved(move |sx, sy| {
+            let mut s = s_move.borrow_mut();
+            if s.desktop.sync_window_moved(id, sx, sy) {
+                s.notify();
+            }
+        })
+        .on_resized(move |w, h| {
+            let mut s = s_res.borrow_mut();
+            if s.desktop.sync_window_resized(id, w, h) {
+                s.notify();
+            }
+        })
+        .on_close_requested(move || {
+            s_req_close.borrow_mut().actions.push(UiAction::WinClose(id));
+        });
+
+    Box(
+        Modifier::empty().window(win_cfg).size_points(rect.w, rect.h),
+        BoxSpec::default(),
         move || {
-            // Window Titlebar (draggable in floating mode)
-            let s_min2 = Rc::clone(&s_min);
-            let s_max2 = Rc::clone(&s_max);
-            let s_cls2 = Rc::clone(&s_cls);
-            let sub = subtitle.clone();
-            Row(
+            let s_min = Rc::clone(&s_min);
+            let s_max = Rc::clone(&s_max);
+            let s_cls = Rc::clone(&s_cls);
+            let s_dbl = Rc::clone(&s_dbl);
+            let sub_outer = subtitle.clone();
+            let content_inner = Rc::clone(&content_rc);
+            Column(
                 Modifier::empty()
-                    .fill_max_width()
-                    .height(TITLE_BAR_H)
-                    .background(title_bg)
-                    .padding_symmetric(12.0, 0.0),
-                RowSpec::default()
-                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                    .fill_max_size()
+                    .background(body_bg)
+                    .rounded_corners(11.0)
+                    .border(
+                        if focused { 1.5 } else { 1.0 },
+                        border_col,
+                        RoundedCornerShape::uniform(11.0),
+                    )
+                    .clip_to_bounds(),
+                ColumnSpec::default(),
                 move || {
-                    let sub_l = sub.clone();
+                    let s_min2 = Rc::clone(&s_min);
+                    let s_max2 = Rc::clone(&s_max);
+                    let s_cls2 = Rc::clone(&s_cls);
+                    let s_dbl2 = Rc::clone(&s_dbl);
+                    let sub = sub_outer.clone();
                     Row(
-                        Modifier::empty(),
+                        Modifier::empty()
+                            .fill_max_width()
+                            .height(TITLE_BAR_H)
+                            .background(title_bg)
+                            .padding_symmetric(12.0, 0.0),
                         RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
                             .vertical_alignment(VerticalAlignment::CenterVertically),
                         move || {
-                            Box(
-                                Modifier::empty()
-                                    .background(accent.with_alpha(0.22))
-                                    .rounded_corners(5.0)
-                                    .border(1.0, accent.with_alpha(0.6), RoundedCornerShape::uniform(5.0))
-                                    .padding_symmetric(6.0, 2.0),
-                                BoxSpec::default(),
+                            let sub_l = sub.clone();
+                            let mut drag_mod = Modifier::empty().weight(1.0).fill_max_height();
+                            if can_float_edit {
+                                drag_mod = drag_mod.window_drag_area(|| {}, || {});
+                            }
+                            if floating {
+                                let sd = Rc::clone(&s_dbl2);
+                                drag_mod = drag_mod.pointer_input(id, move |scope| {
+                                    let sd = Rc::clone(&sd);
+                                    async move {
+                                        scope
+                                            .await_pointer_event_scope(|await_scope| async move {
+                                                loop {
+                                                    let ev = await_scope.await_pointer_event().await;
+                                                    if ev.kind == PointerEventKind::Down
+                                                        && ev.buttons.contains(PointerButton::Primary)
+                                                    {
+                                                        let now = crate::cpu::now_nanos();
+                                                        let mut st = sd.borrow_mut();
+                                                        if st.desktop.record_title_click_is_double(id, now) {
+                                                            st.actions.push(UiAction::WinMaximize(id));
+                                                        }
+                                                    }
+                                                }
+                                            })
+                                            .await;
+                                    }
+                                });
+                            }
+                            Row(
+                                drag_mod,
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
                                 move || {
-                                    Text(id.badge(), Modifier::empty(), de_txt(accent, 10.5));
+                                    Box(
+                                        Modifier::empty()
+                                            .background(accent.with_alpha(0.22))
+                                            .rounded_corners(5.0)
+                                            .border(
+                                                1.0,
+                                                accent.with_alpha(0.6),
+                                                RoundedCornerShape::uniform(5.0),
+                                            )
+                                            .padding_symmetric(6.0, 2.0),
+                                        BoxSpec::default(),
+                                        move || {
+                                            Text(id.badge(), Modifier::empty(), de_txt(accent, 10.5));
+                                        },
+                                    );
+                                    Text(
+                                        id.title(),
+                                        Modifier::empty(),
+                                        de_txt(
+                                            if focused {
+                                                Color::from_rgb_u8(241, 245, 249)
+                                            } else {
+                                                Color::from_rgb_u8(164, 178, 200)
+                                            },
+                                            13.0,
+                                        ),
+                                    );
+                                    if !sub_l.is_empty() {
+                                        Text(
+                                            sub_l.clone(),
+                                            Modifier::empty(),
+                                            de_txt(Color::from_rgb_u8(116, 134, 162), 11.5),
+                                        );
+                                    }
                                 },
                             );
-                            Text(
-                                id.title(),
+                            let sm = Rc::clone(&s_min2);
+                            let sx = Rc::clone(&s_max2);
+                            let sc = Rc::clone(&s_cls2);
+                            Row(
                                 Modifier::empty(),
-                                de_txt(
-                                    if focused {
-                                        Color::from_rgb_u8(241, 245, 249)
-                                    } else {
-                                        Color::from_rgb_u8(164, 178, 200)
-                                    },
-                                    13.0,
-                                ),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::spaced_by(7.0))
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    let sm_c = Rc::clone(&sm);
+                                    let sx_c = Rc::clone(&sx);
+                                    let sc_c = Rc::clone(&sc);
+                                    TrafficDot("-", Color::from_rgb_u8(245, 158, 11), move || {
+                                        sm_c.borrow_mut().actions.push(UiAction::WinMinimize(id));
+                                    });
+                                    TrafficDot(
+                                        if maximized { "=" } else { "+" },
+                                        Color::from_rgb_u8(34, 197, 94),
+                                        move || {
+                                            sx_c.borrow_mut().actions.push(UiAction::WinMaximize(id));
+                                        },
+                                    );
+                                    TrafficDot("x", Color::from_rgb_u8(244, 63, 94), move || {
+                                        sc_c.borrow_mut().actions.push(UiAction::WinClose(id));
+                                    });
+                                },
                             );
-                            if !sub_l.is_empty() {
-                                Text(
-                                    sub_l.clone(),
-                                    Modifier::empty(),
-                                    de_txt(Color::from_rgb_u8(116, 134, 162), 11.5),
+                        },
+                    );
+
+                    Box(
+                        Modifier::empty()
+                            .fill_max_width()
+                            .height(1.0)
+                            .background(Color::from_rgb_u8(30, 42, 64)),
+                        BoxSpec::default(),
+                        || {},
+                    );
+
+                    let body_content = Rc::clone(&content_inner);
+                    Box(
+                        Modifier::empty().fill_max_width().weight(1.0).clip_to_bounds(),
+                        BoxSpec::default(),
+                        move || {
+                            body_content();
+                            if can_float_edit {
+                                let grip_col = if focused {
+                                    accent.with_alpha(0.55)
+                                } else {
+                                    Color::from_rgb_u8(90, 108, 138).with_alpha(0.35)
+                                };
+                                let gw = (rect.w - 14.0).max(0.0);
+                                let gh = (rect.h - TITLE_BAR_H - 14.0).max(0.0);
+                                Box(
+                                    Modifier::empty()
+                                        .absolute_offset(gw + 6.0, gh + 9.0)
+                                        .size_points(6.0, 2.0)
+                                        .background(grip_col)
+                                        .rounded_corners(1.0),
+                                    BoxSpec::default(),
+                                    || {},
+                                );
+                                Box(
+                                    Modifier::empty()
+                                        .absolute_offset(gw + 10.0, gh + 5.0)
+                                        .size_points(2.0, 6.0)
+                                        .background(grip_col)
+                                        .rounded_corners(1.0),
+                                    BoxSpec::default(),
+                                    || {},
                                 );
                             }
                         },
                     );
-                    let sm = Rc::clone(&s_min2);
-                    let sx = Rc::clone(&s_max2);
-                    let sc = Rc::clone(&s_cls2);
-                    Row(
-                        Modifier::empty(),
-                        RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::spaced_by(7.0))
-                            .vertical_alignment(VerticalAlignment::CenterVertically),
-                        move || {
-                            let sm_c = Rc::clone(&sm);
-                            let sx_c = Rc::clone(&sx);
-                            let sc_c = Rc::clone(&sc);
-                            TrafficDot("-", Color::from_rgb_u8(245, 158, 11), move || {
-                                sm_c.borrow_mut().actions.push(UiAction::WinMinimize(id));
-                            });
-                            TrafficDot(
-                                if maximized { "=" } else { "+" },
-                                Color::from_rgb_u8(34, 197, 94),
-                                move || {
-                                    sx_c.borrow_mut().actions.push(UiAction::WinMaximize(id));
-                                },
-                            );
-                            TrafficDot("x", Color::from_rgb_u8(244, 63, 94), move || {
-                                sc_c.borrow_mut().actions.push(UiAction::WinClose(id));
-                            });
-                        },
-                    );
                 },
             );
 
-            // Titlebar divider
-            Box(
-                Modifier::empty()
-                    .fill_max_width()
-                    .height(1.0)
-                    .background(Color::from_rgb_u8(30, 42, 64)),
-                BoxSpec::default(),
-                || {},
-            );
-
-            // Window Body (+ subtle corner resize grip cue on floating non-maximized windows)
-            let body_content = Rc::clone(&content_rc);
-            Box(
-                Modifier::empty().fill_max_width().weight(1.0).clip_to_bounds(),
-                BoxSpec::default(),
-                move || {
-                    body_content();
-                    if floating && !maximized {
-                        let grip_col = if focused {
-                            accent.with_alpha(0.55)
-                        } else {
-                            Color::from_rgb_u8(90, 108, 138).with_alpha(0.35)
-                        };
-                        let gw = (rect.w - 14.0).max(0.0);
-                        let gh = (rect.h - TITLE_BAR_H - 14.0).max(0.0);
+            if can_float_edit {
+                const EDGE: f32 = 4.0;
+                const CORNER: f32 = 10.0;
+                const SE_CORNER: f32 = 18.0;
+                let h_span = (rect.w - CORNER * 2.0).max(0.0);
+                let b_span = (rect.w - CORNER - SE_CORNER).max(0.0);
+                let l_span = (rect.h - CORNER * 2.0).max(0.0);
+                let r_span = (rect.h - CORNER - SE_CORNER).max(0.0);
+                let zones = [
+                    (CORNER, 0.0, h_span, EDGE, WindowResizeDirection::North),
+                    (CORNER, rect.h - EDGE, b_span, EDGE, WindowResizeDirection::South),
+                    (0.0, CORNER, EDGE, l_span, WindowResizeDirection::West),
+                    (rect.w - EDGE, CORNER, EDGE, r_span, WindowResizeDirection::East),
+                    (0.0, 0.0, CORNER, CORNER, WindowResizeDirection::NorthWest),
+                    (rect.w - 8.0, 0.0, 8.0, 8.0, WindowResizeDirection::NorthEast),
+                    (0.0, rect.h - CORNER, CORNER, CORNER, WindowResizeDirection::SouthWest),
+                    (
+                        rect.w - SE_CORNER,
+                        rect.h - SE_CORNER,
+                        SE_CORNER,
+                        SE_CORNER,
+                        WindowResizeDirection::SouthEast,
+                    ),
+                ];
+                for (zx, zy, zw, zh, dir) in zones {
+                    if zw > 0.0 && zh > 0.0 {
                         Box(
                             Modifier::empty()
-                                .absolute_offset(gw + 6.0, gh + 9.0)
-                                .size_points(6.0, 2.0)
-                                .background(grip_col)
-                                .rounded_corners(1.0),
-                            BoxSpec::default(),
-                            || {},
-                        );
-                        Box(
-                            Modifier::empty()
-                                .absolute_offset(gw + 10.0, gh + 5.0)
-                                .size_points(2.0, 6.0)
-                                .background(grip_col)
-                                .rounded_corners(1.0),
+                                .absolute_offset(zx, zy)
+                                .size_points(zw, zh)
+                                .window_resize_area(dir),
                             BoxSpec::default(),
                             || {},
                         );
                     }
-                },
-            );
+                }
+            }
         },
     );
 }

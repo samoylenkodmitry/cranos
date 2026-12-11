@@ -8,6 +8,7 @@ mod block;
 mod boot_slots;
 mod compose_rt;
 mod cpu;
+mod cranpose_host;
 mod cranscript;
 mod crash_log;
 #[cfg(feature = "desktop-demo")]
@@ -79,8 +80,14 @@ use core::arch::asm;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_boot_info::{BOOT_INFO_MAGIC, BootInfo};
-use cranpose::framebuffer::{Framebuffer as CranposeFramebuffer, PixelRect, PointerButton};
-use cranpose::prelude::SystemTheme;
+use cranpose::WindowLevel;
+use cranpose_app_shell::RootId;
+use cranpose_services::SystemTheme;
+
+use crate::cranpose_host::{
+    CranposeHost, HostHooks, KeyEventType, Modifiers, PointerButton, RootPressInfo,
+    WHEEL_PX_PER_NOTCH,
+};
 
 use crate::input::{InputEvent, KeyCode};
 use crate::llm_session::{LlmSession, PerfMetrics, SessionPhase};
@@ -94,38 +101,161 @@ pub extern "C" fn _start(boot_info_ptr: u64) -> ! {
     kernel_main(boot_info_ptr)
 }
 
-fn render_cranpose_frame(
-    ui: &mut CranposeFramebuffer,
-    hw_fb: &mut fb::Framebuffer,
-    dirty: &mut Vec<PixelRect>,
-    rgba_scratch: &mut Vec<u8>,
-    show_cursor: bool,
-) {
-    ui.run_pending_tasks();
-    if ui.tick(cpu::now_nanos()) {
-        ui.changed_areas(dirty);
-        if !dirty.is_empty() {
-            hw_fb.hide_cursor();
-            for area in dirty.iter() {
-                let need = area.width as usize * area.height as usize * 4;
-                if rgba_scratch.len() < need {
-                    rgba_scratch.resize(need, 0);
-                }
-                ui.draw_area(*area, &mut rgba_scratch[..need]);
-                hw_fb.blit_rgba_rect(
-                    area.x,
-                    area.y,
-                    area.width,
-                    area.height,
-                    &rgba_scratch[..need],
-                );
+trait InteractiveHost {
+    fn set_modifiers(&mut self, modifiers: Modifiers);
+    fn modifiers(&self) -> Modifiers;
+    fn pointer_move(&mut self, x: f32, y: f32) -> bool;
+    fn pointer_button(&mut self, button: PointerButton, pressed: bool) -> bool;
+    fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool;
+    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool;
+}
+
+impl InteractiveHost for CranposeHost {
+    fn set_modifiers(&mut self, modifiers: Modifiers) {
+        CranposeHost::set_modifiers(self, modifiers);
+    }
+    fn modifiers(&self) -> Modifiers {
+        CranposeHost::modifiers(self)
+    }
+    fn pointer_move(&mut self, x: f32, y: f32) -> bool {
+        CranposeHost::pointer_move(self, x, y)
+    }
+    fn pointer_button(&mut self, button: PointerButton, pressed: bool) -> bool {
+        CranposeHost::pointer_button(self, button, pressed)
+    }
+    fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool {
+        CranposeHost::pointer_wheel(self, dx, dy, uptime_ms)
+    }
+    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
+        CranposeHost::key_event(self, key, event_type)
+    }
+}
+
+#[cfg(feature = "desktop-demo")]
+impl InteractiveHost for demo_host::DemoSession {
+    fn set_modifiers(&mut self, modifiers: Modifiers) {
+        demo_host::DemoSession::set_modifiers(self, modifiers);
+    }
+    fn modifiers(&self) -> Modifiers {
+        demo_host::DemoSession::modifiers(self)
+    }
+    fn pointer_move(&mut self, x: f32, y: f32) -> bool {
+        demo_host::DemoSession::pointer_move(self, x, y)
+    }
+    fn pointer_button(&mut self, button: PointerButton, pressed: bool) -> bool {
+        demo_host::DemoSession::pointer_button(self, button, pressed)
+    }
+    fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool {
+        demo_host::DemoSession::pointer_wheel(self, dx, dy, uptime_ms)
+    }
+    fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
+        demo_host::DemoSession::key_event(self, key, event_type)
+    }
+}
+
+enum RoutedInput {
+    Consumed(bool),
+    WheelConsumed(bool),
+    UnhandledKeyDown {
+        key: KeyCode,
+        ctrl: bool,
+        alt: bool,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_host_input<H: InteractiveHost>(
+    host: &mut H,
+    ev: InputEvent,
+    fb_w: u32,
+    fb_h: u32,
+    ui_scale: f32,
+    cursor_x: &mut f32,
+    cursor_y: &mut f32,
+    cursor_moved: &mut bool,
+    pointer_dirty: &mut bool,
+) -> RoutedInput {
+    match ev {
+        InputEvent::MouseMove { dx, dy } => {
+            *cursor_x = (*cursor_x + dx as f32).clamp(0.0, (fb_w - 1) as f32);
+            *cursor_y = (*cursor_y + dy as f32).clamp(0.0, (fb_h - 1) as f32);
+            *cursor_moved = true;
+            *pointer_dirty = true;
+            RoutedInput::Consumed(false)
+        }
+        InputEvent::MouseAbs { x, y } => {
+            *cursor_x = ((x as f32) / 32767.0) * (fb_w - 1) as f32;
+            *cursor_y = ((y as f32) / 32767.0) * (fb_h - 1) as f32;
+            *cursor_moved = true;
+            *pointer_dirty = true;
+            RoutedInput::Consumed(false)
+        }
+        InputEvent::MouseButton { button, pressed } => {
+            let btn = match button {
+                0 => PointerButton::Primary,
+                1 => PointerButton::Secondary,
+                _ => PointerButton::Middle,
+            };
+            *cursor_moved = true;
+            let lx = *cursor_x / ui_scale;
+            let ly = *cursor_y / ui_scale;
+            if *pointer_dirty {
+                let _ = host.pointer_move(lx, ly);
+                *pointer_dirty = false;
             }
-            if show_cursor || fb::is_live_cursor_active() {
-                let (cx, cy) = fb::live_cursor_pos();
-                hw_fb.draw_cursor(cx, cy);
+            let dirty = host.pointer_button(btn, pressed);
+            RoutedInput::Consumed(dirty)
+        }
+        InputEvent::MouseWheel { delta } => {
+            if *pointer_dirty {
+                let _ = host.pointer_move(*cursor_x / ui_scale, *cursor_y / ui_scale);
+                *pointer_dirty = false;
+            }
+            let dy = (delta as f32) * WHEEL_PX_PER_NOTCH;
+            let uptime_ms = cpu::now_nanos() / 1_000_000;
+            RoutedInput::WheelConsumed(host.pointer_wheel(0.0, dy, uptime_ms))
+        }
+        InputEvent::ModifiersChanged {
+            shift,
+            ctrl,
+            alt,
+            meta,
+        } => {
+            host.set_modifiers(Modifiers {
+                shift,
+                ctrl,
+                alt,
+                meta,
+            });
+            RoutedInput::Consumed(false)
+        }
+        InputEvent::KeyDown {
+            key,
+            shift,
+            ctrl,
+            alt,
+        } => {
+            let cur = host.modifiers();
+            host.set_modifiers(Modifiers {
+                shift,
+                ctrl,
+                alt,
+                meta: cur.meta,
+            });
+            if host.key_event(key, KeyEventType::KeyDown) {
+                RoutedInput::Consumed(true)
+            } else {
+                RoutedInput::UnhandledKeyDown { key, ctrl, alt }
             }
         }
+        InputEvent::KeyUp { key } => {
+            RoutedInput::Consumed(host.key_event(key, KeyEventType::KeyUp))
+        }
     }
+}
+
+fn render_cranpose_frame(ui: &mut CranposeHost, hw_fb: &mut fb::Framebuffer, show_cursor: bool) {
+    let _ = ui.tick_and_present(cpu::now_nanos(), hw_fb, false, show_cursor);
 }
 
 fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
@@ -175,33 +305,234 @@ fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
     }
 }
 
-fn repaint_full_cranpose(
-    ui: &mut CranposeFramebuffer,
-    hw_fb: &mut fb::Framebuffer,
-    rgba_scratch: &mut Vec<u8>,
-    show_cursor: bool,
-) {
-    ui.run_pending_tasks();
-    let _ = ui.tick(cpu::now_nanos());
-    let mut areas = Vec::new();
-    ui.changed_areas(&mut areas);
-    let full = PixelRect {
-        x: 0,
-        y: 0,
-        width: hw_fb.width,
-        height: hw_fb.height,
+fn repaint_full_cranpose(ui: &mut CranposeHost, hw_fb: &mut fb::Framebuffer, show_cursor: bool) {
+    let _ = ui.tick_and_present(cpu::now_nanos(), hw_fb, true, show_cursor);
+}
+
+fn run_cranpose_host_selftest(hw_fb: &mut fb::Framebuffer) {
+    use core::cell::{Cell, RefCell};
+    use cranpose::{
+        WindowConfig, WindowModifierExt, WindowResizeDirection, prelude::*, rememberScrollState,
     };
-    let need = full.width as usize * full.height as usize * 4;
-    if rgba_scratch.len() < need {
-        rgba_scratch.resize(need, 0);
-    }
-    hw_fb.hide_cursor();
-    ui.draw_area(full, &mut rgba_scratch[..need]);
-    hw_fb.blit_rgba_rect(0, 0, full.width, full.height, &rgba_scratch[..need]);
-    if show_cursor || fb::is_live_cursor_active() {
-        let (cx, cy) = fb::live_cursor_pos();
-        hw_fb.draw_cursor(cx, cy);
-    }
+
+    let events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let moved = Rc::new(Cell::new((0.0f32, 0.0f32)));
+    let resized = Rc::new(Cell::new((0.0f32, 0.0f32)));
+    let closed = Rc::new(Cell::new(false));
+    let v_scroll = Rc::new(Cell::new(None::<ScrollState>));
+    let h_scroll = Rc::new(Cell::new(None::<ScrollState>));
+
+    let ev_r = Rc::clone(&events);
+    let mv_r = Rc::clone(&moved);
+    let rs_r = Rc::clone(&resized);
+    let cl_r = Rc::clone(&closed);
+    let vs_r = Rc::clone(&v_scroll);
+    let hs_r = Rc::clone(&h_scroll);
+    let mut host = CranposeHost::new(
+        hw_fb.width,
+        hw_fb.height,
+        1.0,
+        SystemTheme::Dark,
+        &[],
+        move || {
+            let ev_p = Rc::clone(&ev_r);
+            Box(
+                Modifier::empty()
+                    .fill_max_size()
+                    .background(Color::from_rgb_u8(8, 12, 20))
+                    .pointer_input((), move |scope| {
+                        let ev_p = Rc::clone(&ev_p);
+                        async move {
+                            scope
+                                .await_pointer_event_scope(|a| async move {
+                                    loop {
+                                        match a.await_pointer_event().await.kind {
+                                            PointerEventKind::Enter => ev_p.borrow_mut().push("p:in"),
+                                            PointerEventKind::Exit => ev_p.borrow_mut().push("p:out"),
+                                            _ => {}
+                                        }
+                                    }
+                                })
+                                .await;
+                        }
+                    }),
+                BoxSpec::default(),
+                || {},
+            );
+            let mv_c = Rc::clone(&mv_r);
+            let rs_c = Rc::clone(&rs_r);
+            let ev_w = Rc::clone(&ev_r);
+            let vs_c = Rc::clone(&vs_r);
+            let hs_c = Rc::clone(&hs_r);
+            let cfg = WindowConfig::borderless("STMain", 260.0, 200.0)
+                .with_position(100.0, 80.0)
+                .with_resizable(true)
+                .with_shadow(true)
+                .on_moved(move |x, y| mv_c.set((x, y)))
+                .on_resized(move |w, h| rs_c.set((w, h)));
+            Column(
+                Modifier::empty()
+                    .window(cfg)
+                    .size_points(260.0, 200.0)
+                    .background(Color::from_rgb_u8(20, 30, 50)),
+                ColumnSpec::default(),
+                move || {
+                    let e0 = Rc::clone(&ev_w);
+                    let e1 = Rc::clone(&ev_w);
+                    let eh = Rc::clone(&ev_w);
+                    Box(
+                        Modifier::empty()
+                            .fill_max_width()
+                            .height(32.0)
+                            .window_drag_area(
+                                move || e0.borrow_mut().push("d:start"),
+                                move || e1.borrow_mut().push("d:end"),
+                            )
+                            .pointer_input((), move |scope| {
+                                let eh = Rc::clone(&eh);
+                                async move {
+                                    scope
+                                        .await_pointer_event_scope(|a| async move {
+                                            loop {
+                                                match a.await_pointer_event().await.kind {
+                                                    PointerEventKind::Enter => eh.borrow_mut().push("w:in"),
+                                                    PointerEventKind::Exit => eh.borrow_mut().push("w:out"),
+                                                    _ => {}
+                                                }
+                                            }
+                                        })
+                                        .await;
+                                }
+                            }),
+                        BoxSpec::default(),
+                        || {},
+                    );
+                    let vs = rememberScrollState!(0.0);
+                    let hs = rememberScrollState!(0.0);
+                    vs_c.set(Some(vs));
+                    hs_c.set(Some(hs));
+                    Row(
+                        Modifier::empty()
+                            .fill_max_width()
+                            .height(140.0)
+                            .horizontal_scroll(hs, false),
+                        RowSpec::default(),
+                        move || {
+                            Column(
+                                Modifier::empty()
+                                    .width(600.0)
+                                    .height(140.0)
+                                    .vertical_scroll(vs, false),
+                                ColumnSpec::default(),
+                                || {
+                                    Box(
+                                        Modifier::empty().size_points(600.0, 500.0),
+                                        BoxSpec::default(),
+                                        || {},
+                                    );
+                                },
+                            );
+                        },
+                    );
+                    Box(
+                        Modifier::empty()
+                            .fill_max_width()
+                            .height(28.0)
+                            .window_resize_area(WindowResizeDirection::SouthEast),
+                        BoxSpec::default(),
+                        || {},
+                    );
+                },
+            );
+            let decor_open = cranpose::rememberMutableStateOf(|| true);
+            if decor_open.get() {
+                let cl_c = Rc::clone(&cl_r);
+                let dcfg = WindowConfig::new("STDecor", 200.0, 120.0)
+                    .with_position(420.0, 120.0)
+                    .on_close_requested(move || {
+                        cl_c.set(true);
+                        decor_open.set(false);
+                    });
+                Box(
+                    Modifier::empty()
+                        .window(dcfg)
+                        .size_points(200.0, 120.0)
+                        .background(Color::from_rgb_u8(30, 44, 70)),
+                    BoxSpec::default(),
+                    || {},
+                );
+            }
+        },
+    );
+
+    let t0 = cpu::now_nanos();
+    let _ = host.tick_and_present(t0, hw_fb, true, false);
+    let initial_count = host.window_count();
+    let _ = host.pointer_move(20.0, 20.0);
+    let _ = host.pointer_move(140.0, 96.0);
+    let _ = host.pointer_button(PointerButton::Primary, true);
+    let _ = host.pointer_move(190.0, 136.0);
+    let _ = host.pointer_button(PointerButton::Primary, false);
+    let _ = host.tick_and_present(t0 + 16_000_000, hw_fb, false, false);
+
+    // Resize STMain via window_resize_area(SouthEast) (now at 150, 120, size 260x200).
+    let _ = host.pointer_move(280.0, 306.0);
+    let _ = host.pointer_button(PointerButton::Primary, true);
+    let _ = host.pointer_move(340.0, 356.0);
+    let _ = host.pointer_button(PointerButton::Primary, false);
+    let _ = host.tick_and_present(t0 + 32_000_000, hw_fb, false, false);
+
+    // Vertical scroll + Alt+wheel horizontal scroll inside STMain content area.
+    let _ = host.pointer_move(240.0, 210.0);
+    let v_ok = host.pointer_wheel(0.0, -WHEEL_PX_PER_NOTCH, 48);
+    host.set_modifiers(Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    });
+    let h_ok = host.pointer_wheel(0.0, -WHEEL_PX_PER_NOTCH, 64);
+    host.set_modifiers(Modifiers::default());
+    let _ = host.tick_and_present(t0 + 200_000_000, hw_fb, false, false);
+
+    // Leave STMain onto Primary, then click STDecor's host close button (outer at 420,120, ow=202).
+    let _ = host.pointer_move(10.0, 10.0);
+    let _ = host.pointer_move(612.0, 132.0);
+    let _ = host.pointer_button(PointerButton::Primary, true);
+    let _ = host.pointer_button(PointerButton::Primary, false);
+    let _ = host.tick_and_present(t0 + 220_000_000, hw_fb, false, false);
+
+    let evs = events.borrow();
+    let v_val = v_scroll.get().map_or(0.0, |s| s.value_non_reactive());
+    let h_val = h_scroll.get().map_or(0.0, |s| s.value_non_reactive());
+    let final_count = host.window_count();
+    let ok = initial_count == 2
+        && final_count == 1
+        && moved.get() == (150.0, 120.0)
+        && resized.get() == (320.0, 250.0)
+        && v_ok
+        && v_val > 0.0
+        && h_ok
+        && h_val > 0.0
+        && closed.get()
+        && evs.contains(&"p:in")
+        && evs.contains(&"p:out")
+        && evs.contains(&"w:in")
+        && evs.contains(&"w:out")
+        && evs.contains(&"d:start")
+        && evs.contains(&"d:end");
+    kprintln!(
+        "[selftest] cranpose_window_host ok={} count={}->{} moved={:?} resized={:?} vscroll=({},{:.1}) hscroll=({},{:.1}) decor_closed={} events={:?}",
+        ok,
+        initial_count,
+        final_count,
+        moved.get(),
+        resized.get(),
+        v_ok,
+        v_val,
+        h_ok,
+        h_val,
+        closed.get(),
+        *evs,
+    );
 }
 
 fn apply_session_summary(sys: &mut SystemSummary, session: Option<&LlmSession>) {
@@ -251,13 +582,10 @@ fn apply_session_summary(sys: &mut SystemSummary, session: Option<&LlmSession>) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn init_gpu_and_update_ui(
     shared: &Rc<std::cell::RefCell<UiShared>>,
-    ui: &mut CranposeFramebuffer,
+    ui: &mut CranposeHost,
     hw_fb: &mut fb::Framebuffer,
-    dirty: &mut Vec<PixelRect>,
-    rgba_scratch: &mut Vec<u8>,
     show_cursor: bool,
     record_error: bool,
 ) -> bool {
@@ -269,7 +597,7 @@ fn init_gpu_and_update_ui(
         s.gpu_status = String::from("Init RTX GPU...");
         s.notify();
     }
-    render_cranpose_frame(ui, hw_fb, dirty, rgba_scratch, show_cursor);
+    render_cranpose_frame(ui, hw_fb, show_cursor);
     let ok = match nvgpu::init_gsp() {
         Ok(msg) => {
             #[cfg(feature = "wgpu-custom")]
@@ -302,7 +630,7 @@ fn init_gpu_and_update_ui(
             false
         }
     };
-    render_cranpose_frame(ui, hw_fb, dirty, rgba_scratch, show_cursor);
+    render_cranpose_frame(ui, hw_fb, show_cursor);
     ok
 }
 
@@ -315,15 +643,14 @@ fn open_demo_session(
     tab: Option<&str>,
     gpu: bool,
     hw_fb: &mut fb::Framebuffer,
-    rgba_scratch: &mut Vec<u8>,
     cursor_x: f32,
     cursor_y: f32,
     cursor_moved: bool,
 ) -> Result<demo_host::DemoSession, String> {
     let mut session = demo_host::DemoSession::open(width, height, ui_scale, tab, gpu)?;
     match session {
-        demo_host::DemoSession::Cpu(ref mut fb_demo) => {
-            repaint_full_cranpose(fb_demo, hw_fb, rgba_scratch, cursor_moved);
+        demo_host::DemoSession::Cpu(ref mut demo_host) => {
+            repaint_full_cranpose(demo_host, hw_fb, cursor_moved);
         }
         #[cfg(feature = "wgpu-custom")]
         demo_host::DemoSession::Gpu(_) => {
@@ -332,33 +659,33 @@ fn open_demo_session(
             }
         }
     }
+    #[cfg(not(feature = "wgpu-custom"))]
+    let _ = (cursor_x, cursor_y);
     Ok(session)
 }
 
 #[cfg(feature = "desktop-demo")]
 fn close_demo_session(
     demo_ui: &mut Option<demo_host::DemoSession>,
-    ui: &mut CranposeFramebuffer,
+    ui: &mut CranposeHost,
     hw_fb: &mut fb::Framebuffer,
-    rgba_scratch: &mut Vec<u8>,
     cursor_moved: bool,
 ) {
     *demo_ui = None;
     demo_host::stop_audio();
     #[cfg(feature = "wgpu-custom")]
     hw_fb.reset_cursor_drawn();
-    repaint_full_cranpose(ui, hw_fb, rgba_scratch, cursor_moved);
+    repaint_full_cranpose(ui, hw_fb, cursor_moved);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_discovered_model(
     idx: usize,
     max_seq_len: usize,
     shared: &Rc<std::cell::RefCell<UiShared>>,
     session: &mut Option<LlmSession>,
-    ui: &mut CranposeFramebuffer,
+    ui: &mut CranposeHost,
     hw_fb: &mut fb::Framebuffer,
-    dirty: &mut Vec<PixelRect>,
-    rgba_scratch: &mut Vec<u8>,
     show_cursor: bool,
 ) {
     let Some(model) = shared.borrow().discovered_models.get(idx).cloned() else {
@@ -408,7 +735,7 @@ fn load_discovered_model(
         });
         s.notify();
     }
-    render_cranpose_frame(ui, hw_fb, dirty, rgba_scratch, show_cursor);
+    render_cranpose_frame(ui, hw_fb, show_cursor);
 
     kprintln!(
         "[llm] Streaming {} ({} MiB) -> arena {:#x}...",
@@ -437,7 +764,7 @@ fn load_discovered_model(
                 s.thermal_pill = power::format_header_pill();
                 s.notify();
             }
-            render_cranpose_frame(ui, hw_fb, dirty, rgba_scratch, show_cursor);
+            render_cranpose_frame(ui, hw_fb, show_cursor);
         }
     });
 
@@ -460,7 +787,7 @@ fn load_discovered_model(
         }
         s.notify();
     }
-    render_cranpose_frame(ui, hw_fb, dirty, rgba_scratch, show_cursor);
+    render_cranpose_frame(ui, hw_fb, show_cursor);
 
     match unsafe { LlmSession::load_from_phys(arena_phys, model.size_bytes, max_seq_len) } {
         Ok(sess) => {
@@ -865,29 +1192,106 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     }
     let shared_for_ui = Rc::clone(&shared);
     let mut hw_fb = fb::Framebuffer::new(boot_info.fb);
-    let mut ui = CranposeFramebuffer::new(
+    let mut ui = CranposeHost::new(
         boot_info.fb.width,
         boot_info.fb.height,
         ui_scale,
         SystemTheme::Dark,
         &[],
         move || CranosApp(UiHandle(Rc::clone(&shared_for_ui))),
-    )
-    .expect("create Cranpose Framebuffer");
-    ui.set_active(true);
+    );
+    {
+        let s_press = Rc::clone(&shared);
+        let s_clamp = Rc::clone(&shared);
+        let s_drag = Rc::clone(&shared);
+        let s_drop = Rc::clone(&shared);
+        ui.set_hooks(HostHooks {
+            on_root_pressed: Some(Box::new(move |info: RootPressInfo| {
+                let mut s = s_press.borrow_mut();
+                let mut changed = false;
+                let had_popover = s.desktop.launcher_open
+                    || s.desktop.power_menu_open
+                    || s.desktop.context_menu.is_some();
+                match info.root {
+                    RootId::Window(_) if info.level == Some(WindowLevel::Normal) => {
+                        if let Some(ref title) = info.title
+                            && let Some(id) = desktop::DesktopState::app_by_title(title)
+                        {
+                            changed |= s.desktop.focus_window(id);
+                        }
+                        if had_popover {
+                            s.desktop.close_popovers();
+                            changed = true;
+                        }
+                    }
+                    RootId::Primary
+                        if info.button == PointerButton::Primary
+                            && had_popover
+                            && info.screen_y >= desktop::TOP_BAR_H
+                            && info.screen_y < logical_h - desktop::DOCK_AREA_H =>
+                    {
+                        s.desktop.close_popovers();
+                        changed = true;
+                    }
+                    _ => {}
+                }
+                if changed {
+                    s.notify();
+                }
+            })),
+            clamp_move: Some(Box::new(move |title, x, y, ow, _oh| {
+                let s = s_clamp.borrow();
+                let ws_w = s.desktop.workspace_w();
+                let ws_h = s.desktop.workspace_h();
+                if desktop::DesktopState::app_by_title(title).is_some() {
+                    (
+                        x.clamp(-ow + 120.0, (ws_w - 120.0).max(0.0)),
+                        y.clamp(
+                            desktop::TOP_BAR_H,
+                            desktop::TOP_BAR_H + (ws_h - desktop::TITLE_BAR_H).max(0.0),
+                        ),
+                    )
+                } else {
+                    (
+                        x.clamp(-ow + 64.0, (ws_w - 64.0).max(0.0)),
+                        y.clamp(0.0, (logical_h - 26.0).max(0.0)),
+                    )
+                }
+            })),
+            on_drag_move: Some(Box::new(move |title, lx, ly| {
+                if desktop::DesktopState::app_by_title(title).is_some() {
+                    let mut s = s_drag.borrow_mut();
+                    let zone = s.desktop.snap_zone_for(lx, ly);
+                    if s.desktop.snap_preview != zone {
+                        s.desktop.snap_preview = zone;
+                        s.notify();
+                    }
+                }
+            })),
+            on_drag_end: Some(Box::new(move |title, _lx, _ly| {
+                if let Some(id) = desktop::DesktopState::app_by_title(title) {
+                    let mut s = s_drop.borrow_mut();
+                    if let Some(zone) = s.desktop.snap_preview.take() {
+                        s.desktop.snap_window(id, zone);
+                        s.desktop.show_toast(
+                            format!("Snapped: {}", zone.label()),
+                            cpu::now_nanos(),
+                        );
+                        s.notify();
+                    }
+                }
+            })),
+        });
+    }
     #[cfg(feature = "desktop-demo")]
     let mut demo_ui: Option<demo_host::DemoSession> = None;
     let mut gpu_user_unloaded = false;
 
-    let mut dirty: Vec<PixelRect> = Vec::new();
-    let mut rgba_scratch: Vec<u8> = Vec::new();
     let mut cursor_x = (boot_info.fb.width as f32) * 0.5;
     let mut cursor_y = (boot_info.fb.height as f32) * 0.5;
     let mut cursor_moved = xhci_hids > 0;
     let mut last_usb_hids = xhci_hids;
     fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
-    // In hypervisor CI/QEMU, run a tiny inline primitive self-test verifying 2D/3D canvas
-    // double-buffering, raycaster, filled triangles, short aliases, and HDA ready state.
     if power::snapshot().is_hypervisor {
         let prim_ok = cranscript::run_script(
             "fb_begin(); clear(0x0A1020); fill_tri(10,10,80,20,40,90,0x38BDF8); raycast(1.5,1.5,0.0,'11111..11..11111',4,4,0,0,320,200); fb_present(); return audio_ready();",
@@ -898,19 +1302,15 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
         if prim_ok {
             kprintln!("[selftest] 3D/canvas/HDA primitives verified");
         }
+        run_cranpose_host_selftest(&mut hw_fb);
     }
 
-    render_cranpose_frame(&mut ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
+    repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
+    if power::snapshot().is_hypervisor {
+        kprintln!("[cranpose-host] desktop {}", ui.debug_summary());
+    }
     if !power::snapshot().is_hypervisor && nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
-        init_gpu_and_update_ui(
-            &shared,
-            &mut ui,
-            &mut hw_fb,
-            &mut dirty,
-            &mut rgba_scratch,
-            cursor_moved,
-            false,
-        );
+        init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
     }
     kprintln!(
         "[CRANOS_READY] boot={}ms model_loaded={}",
@@ -929,6 +1329,11 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
     let mut last_net_check_ns = cpu::now_nanos();
     let mut watchdog_activity_ns = cpu::now_nanos();
     let mut last_ram_rev = cranscript::ram_files_rev();
+    let mut last_host_diag = if power::snapshot().is_hypervisor {
+        ui.debug_summary()
+    } else {
+        String::new()
+    };
     struct ActiveApiStream {
         conn_idx: usize,
         req_id: String,
@@ -1138,8 +1543,6 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                             &mut session,
                             &mut ui,
                             &mut hw_fb,
-                            &mut dirty,
-                            &mut rgba_scratch,
                             cursor_moved,
                         );
                         if let Some(sess) = session.as_ref() {
@@ -1184,7 +1587,6 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                                 tab.as_deref(),
                                 gpu,
                                 &mut hw_fb,
-                                &mut rgba_scratch,
                                 cursor_x,
                                 cursor_y,
                                 cursor_moved,
@@ -1218,13 +1620,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                                 }
                             }
                         } else {
-                            close_demo_session(
-                                &mut demo_ui,
-                                &mut ui,
-                                &mut hw_fb,
-                                &mut rgba_scratch,
-                                cursor_moved,
-                            );
+                            close_demo_session(&mut demo_ui, &mut ui, &mut hw_fb, cursor_moved);
                             net::finish_http_response(
                                 conn_idx,
                                 "200 OK",
@@ -1612,7 +2008,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                                 continue;
                             }
                             "repaint" => {
-                                repaint_full_cranpose(&mut ui, &mut hw_fb, &mut rgba_scratch, false);
+                                repaint_full_cranpose(&mut ui, &mut hw_fb, false);
                                 let body = desktop::format_desktop_state_json(&shared.borrow().desktop);
                                 net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
                                 continue;
@@ -1770,176 +2166,86 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             watchdog_activity_ns = cpu::now_nanos();
             #[cfg(feature = "desktop-demo")]
             if let Some(ref mut d_ui) = demo_ui {
-                match ev {
-                    InputEvent::MouseMove { dx, dy } => {
-                        cursor_x =
-                            (cursor_x + dx as f32).clamp(0.0, (boot_info.fb.width - 1) as f32);
-                        cursor_y =
-                            (cursor_y + dy as f32).clamp(0.0, (boot_info.fb.height - 1) as f32);
-                        cursor_moved = true;
-                        d_ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
-                        input_triggered_render = true;
-                    }
-                    InputEvent::MouseAbs { x, y } => {
-                        cursor_x = ((x as f32) / 32767.0) * (boot_info.fb.width - 1) as f32;
-                        cursor_y = ((y as f32) / 32767.0) * (boot_info.fb.height - 1) as f32;
-                        cursor_moved = true;
-                        d_ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
-                        input_triggered_render = true;
-                    }
-                    InputEvent::MouseButton { button, pressed } => {
-                        let btn = match button {
-                            0 => PointerButton::Primary,
-                            1 => PointerButton::Secondary,
-                            _ => PointerButton::Middle,
-                        };
-                        cursor_moved = true;
-                        d_ui.mouse_move(cursor_x / ui_scale, cursor_y / ui_scale);
-                        d_ui.mouse_button(btn, pressed);
-                        input_triggered_render = true;
-                    }
-                    InputEvent::MouseWheel { delta } => {
-                        d_ui.mouse_scroll(0.0, (delta as f32) * 48.0);
-                        input_triggered_render = true;
-                    }
+                if matches!(
+                    ev,
                     InputEvent::KeyDown {
                         key: KeyCode::Escape,
                         ..
-                    }
-                    | InputEvent::KeyDown {
+                    } | InputEvent::KeyDown {
                         key: KeyCode::F10,
                         shift: true,
                         ..
-                    } => {
-                        close_demo_session(
-                            &mut demo_ui,
-                            &mut ui,
-                            &mut hw_fb,
-                            &mut rgba_scratch,
-                            cursor_moved,
-                        );
                     }
-                    InputEvent::KeyDown {
-                        key,
-                        shift,
-                        ctrl,
-                        alt,
-                    } => {
-                        if d_ui.dispatch_key(key, shift, ctrl, alt) {
-                            input_triggered_render = true;
-                        }
+                ) {
+                    close_demo_session(&mut demo_ui, &mut ui, &mut hw_fb, cursor_moved);
+                    pointer_dirty = false;
+                    input_triggered_render = true;
+                    continue;
+                }
+                match route_host_input(
+                    d_ui,
+                    ev,
+                    boot_info.fb.width,
+                    boot_info.fb.height,
+                    ui_scale,
+                    &mut cursor_x,
+                    &mut cursor_y,
+                    &mut cursor_moved,
+                    &mut pointer_dirty,
+                ) {
+                    RoutedInput::Consumed(dirty) | RoutedInput::WheelConsumed(dirty) => {
+                        input_triggered_render |= dirty;
                     }
-                    _ => {}
+                    RoutedInput::UnhandledKeyDown { .. } => {}
                 }
                 continue;
             }
-            match ev {
-                InputEvent::MouseMove { dx, dy } => {
-                    cursor_x = (cursor_x + dx as f32).clamp(0.0, (boot_info.fb.width - 1) as f32);
-                    cursor_y = (cursor_y + dy as f32).clamp(0.0, (boot_info.fb.height - 1) as f32);
-                    cursor_moved = true;
-                    pointer_dirty = true;
-                }
-                InputEvent::MouseAbs { x, y } => {
-                    cursor_x = ((x as f32) / 32767.0) * (boot_info.fb.width - 1) as f32;
-                    cursor_y = ((y as f32) / 32767.0) * (boot_info.fb.height - 1) as f32;
-                    cursor_moved = true;
-                    pointer_dirty = true;
-                }
-                InputEvent::MouseButton { button, pressed } => {
-                    cursor_moved = true;
+            if let InputEvent::KeyDown { key, ctrl, alt, .. } = ev {
+                if (key == KeyCode::Delete && ctrl && alt) || key == KeyCode::F10 {
+                    shared.borrow_mut().actions.push(UiAction::Reboot);
                     input_triggered_render = true;
-                    let btn = match button {
-                        0 => PointerButton::Primary,
-                        1 => PointerButton::Secondary,
-                        _ => continue,
-                    };
-                    let lx = cursor_x / ui_scale;
-                    let ly = cursor_y / ui_scale;
-                    if pointer_dirty {
-                        if shared.borrow_mut().desktop.handle_pointer_move(lx, ly) {
-                            shared.borrow_mut().notify();
+                    continue;
+                }
+            }
+            match route_host_input(
+                &mut ui,
+                ev,
+                boot_info.fb.width,
+                boot_info.fb.height,
+                ui_scale,
+                &mut cursor_x,
+                &mut cursor_y,
+                &mut cursor_moved,
+                &mut pointer_dirty,
+            ) {
+                RoutedInput::Consumed(dirty) => {
+                    input_triggered_render |= dirty;
+                }
+                RoutedInput::WheelConsumed(consumed) => {
+                    input_triggered_render |= consumed;
+                    if consumed {
+                        let chat_scroll = shared.borrow().win_scrolls[desktop::AppId::Chat.index()];
+                        if let Some(st) = chat_scroll {
+                            let max = st.max_value();
+                            let val = st.value_non_reactive();
+                            shared.borrow_mut().pin_to_bottom = (max - val) <= 36.0;
                         }
-                        pointer_dirty = false;
                     }
-                    ui.mouse_move(lx, ly);
-                    if pressed {
-                        if btn == PointerButton::Primary {
-                            let res = shared.borrow_mut().desktop.handle_pointer_down(
-                                lx,
-                                ly,
-                                cpu::now_nanos(),
-                            );
-                            match res {
-                                desktop::PointerDownResult::Captured => {
-                                    shared.borrow_mut().notify();
-                                }
-                                desktop::PointerDownResult::RaisedPassThrough => {
-                                    shared.borrow_mut().notify();
-                                    render_cranpose_frame(
-                                        &mut ui,
-                                        &mut hw_fb,
-                                        &mut dirty,
-                                        &mut rgba_scratch,
-                                        cursor_moved,
-                                    );
-                                    ui.mouse_move(lx, ly);
-                                    ui.mouse_button_pressed(btn);
-                                }
-                                desktop::PointerDownResult::PassThrough => {
-                                    ui.mouse_button_pressed(btn);
-                                }
-                            }
-                        } else if btn == PointerButton::Secondary {
-                            if shared.borrow_mut().desktop.handle_secondary_down(lx, ly) {
-                                shared.borrow_mut().notify();
-                            } else {
-                                ui.mouse_button_pressed(btn);
-                            }
-                        } else {
-                            ui.mouse_button_pressed(btn);
-                        }
-                    } else {
-                        let drag_end = if btn == PointerButton::Primary {
-                            shared.borrow_mut().desktop.handle_pointer_up()
-                        } else {
-                            None
-                        };
-                        if let Some(snapped) = drag_end {
-                            let mut s = shared.borrow_mut();
-                            if let Some(zone) = snapped {
-                                s.desktop.show_toast(
-                                    format!("Snapped: {}", zone.label()),
-                                    cpu::now_nanos(),
-                                );
-                            }
-                            s.notify();
-                        } else {
-                            ui.mouse_button_released(btn);
-                        }
+                    if power::snapshot().is_hypervisor {
+                        let s = shared.borrow();
+                        let foc = s.desktop.focused();
+                        let val = foc
+                            .and_then(|id| s.win_scrolls[id.index()])
+                            .map_or(-1.0, |st| st.value_non_reactive());
+                        kprintln!(
+                            "[cranpose-host] wheel consumed={} focused={:?} scroll_y={:.1}",
+                            consumed,
+                            foc,
+                            val
+                        );
                     }
                 }
-                InputEvent::MouseWheel { delta } => {
-                    input_triggered_render = true;
-                    let dy = (delta as f32) * 48.0;
-                    let lx = cursor_x / ui_scale;
-                    let ly = cursor_y / ui_scale;
-                    let consumed = ui.mouse_scroll(0.0, dy);
-                    if !consumed {
-                        let target = shared.borrow().desktop.window_at(lx, ly).map(|(id, _)| id);
-                        let mut s = shared.borrow_mut();
-                        if let Some(id) = target {
-                            s.scroll_app_by(id, -dy);
-                        } else {
-                            s.scroll_by(-dy);
-                        }
-                    } else if let Some(st) = shared.borrow().win_scrolls[desktop::AppId::Chat.index()] {
-                        let max = st.max_value();
-                        let val = st.value_non_reactive();
-                        shared.borrow_mut().pin_to_bottom = (max - val) <= 36.0;
-                    }
-                }
-                InputEvent::KeyDown { key, ctrl, alt, .. } => {
+                RoutedInput::UnhandledKeyDown { key, ctrl, alt } => {
                     input_triggered_render = true;
                     let (in_chooser, in_triage, active_input) = {
                         let s = shared.borrow();
@@ -1950,12 +2256,6 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         )
                     };
                     match key {
-                        KeyCode::Delete if ctrl && alt => {
-                            shared.borrow_mut().actions.push(UiAction::Reboot);
-                        }
-                        KeyCode::F10 => {
-                            shared.borrow_mut().actions.push(UiAction::Reboot);
-                        }
                         KeyCode::F9 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTriage);
                         }
@@ -2063,7 +2363,8 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                             shared.borrow_mut().scroll_to_top();
                         }
                         KeyCode::End => {
-                            if let Some(fid) = shared.borrow().desktop.focused() {
+                            let focused = shared.borrow().desktop.focused();
+                            if let Some(fid) = focused {
                                 shared.borrow_mut().scroll_app_to_end(fid);
                             }
                         }
@@ -2171,20 +2472,22 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         _ => {}
                     }
                 }
-                InputEvent::KeyUp { .. } => {}
             }
         }
-        // Coalesce cursor draw and active window drag/resize once per event batch.
+        // Coalesce cursor hover/drag updates once per event batch and honor the returned dirty flag.
         let _ = input::take_live_pointer_delta();
         if pointer_dirty {
             let lx = cursor_x / ui_scale;
             let ly = cursor_y / ui_scale;
-            if shared.borrow_mut().desktop.handle_pointer_move(lx, ly) {
-                shared.borrow_mut().notify();
-                input_triggered_render = true;
+            #[cfg(feature = "desktop-demo")]
+            let moved_dirty = if let Some(ref mut d_ui) = demo_ui {
+                d_ui.pointer_move(lx, ly)
             } else {
-                ui.mouse_move(lx, ly);
-            }
+                ui.pointer_move(lx, ly)
+            };
+            #[cfg(not(feature = "desktop-demo"))]
+            let moved_dirty = ui.pointer_move(lx, ly);
+            input_triggered_render |= moved_dirty;
         }
         fb::sync_live_cursor(cursor_x as u32, cursor_y as u32);
         if cursor_moved || fb::is_live_cursor_active() {
@@ -2320,11 +2623,14 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     s.notify();
                 }
                 UiAction::OpenModelChooser => {
-                    let mut s = shared.borrow_mut();
-                    s.desktop.open_or_focus(desktop::AppId::Models);
-                    s.load_error = None;
-                    s.scroll_app_to_top(desktop::AppId::Models);
-                    s.notify();
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.open_or_focus(desktop::AppId::Models);
+                        s.load_error = None;
+                        s.scroll_app_to_top(desktop::AppId::Models);
+                        s.notify();
+                    }
+                    let _ = ui.raise_window_by_title(desktop::AppId::Models.title());
                 }
                 UiAction::CloseModelChooser => {
                     let mut s = shared.borrow_mut();
@@ -2336,15 +2642,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 }
                 UiAction::GpuInit => {
                     gpu_user_unloaded = false;
-                    init_gpu_and_update_ui(
-                        &shared,
-                        &mut ui,
-                        &mut hw_fb,
-                        &mut dirty,
-                        &mut rgba_scratch,
-                        cursor_moved,
-                        true,
-                    );
+                    init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, true);
                 }
                 UiAction::GpuUnload => {
                     gpu_user_unloaded = true;
@@ -2382,15 +2680,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 UiAction::OpenDemo { tab, gpu } => {
                     if gpu && !gpu_user_unloaded && nvgpu::has_supported_gpu() && !nvgpu::is_ready()
                     {
-                        init_gpu_and_update_ui(
-                            &shared,
-                            &mut ui,
-                            &mut hw_fb,
-                            &mut dirty,
-                            &mut rgba_scratch,
-                            cursor_moved,
-                            false,
-                        );
+                        init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
                     }
                     let gpu_free = nvgpu_exec::is_compute_ready()
                         && vram_arbiter::mode() == vram_arbiter::VramPoolMode::DesktopOnly;
@@ -2402,7 +2692,6 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         tab.as_deref(),
                         want_gpu,
                         &mut hw_fb,
-                        &mut rgba_scratch,
                         cursor_x,
                         cursor_y,
                         cursor_moved,
@@ -2416,7 +2705,6 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                             tab.as_deref(),
                             false,
                             &mut hw_fb,
-                            &mut rgba_scratch,
                             cursor_x,
                             cursor_y,
                             cursor_moved,
@@ -2444,15 +2732,7 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 }
                 UiAction::LoadModel(idx) => {
                     if !gpu_user_unloaded && nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
-                        init_gpu_and_update_ui(
-                            &shared,
-                            &mut ui,
-                            &mut hw_fb,
-                            &mut dirty,
-                            &mut rgba_scratch,
-                            cursor_moved,
-                            false,
-                        );
+                        init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
                     }
                     if let Some(sess) = session.as_mut()
                         && sess.is_busy()
@@ -2467,8 +2747,6 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                         &mut session,
                         &mut ui,
                         &mut hw_fb,
-                        &mut dirty,
-                        &mut rgba_scratch,
                         cursor_moved,
                     );
                 }
@@ -2537,17 +2815,26 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     if id == desktop::AppId::Triage && shared.borrow().triage_report.is_empty() {
                         shared.borrow_mut().triage_report = forensics::triage_report();
                     }
-                    let mut s = shared.borrow_mut();
-                    s.desktop.open_or_focus(id);
-                    s.notify();
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.open_or_focus(id);
+                        s.notify();
+                    }
+                    let _ = ui.raise_window_by_title(id.title());
                 }
                 UiAction::WinDockClick(id) => {
                     if id == desktop::AppId::Triage && shared.borrow().triage_report.is_empty() {
                         shared.borrow_mut().triage_report = forensics::triage_report();
                     }
-                    let mut s = shared.borrow_mut();
-                    s.desktop.dock_click(id);
-                    s.notify();
+                    let now_focused = {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.dock_click(id);
+                        s.notify();
+                        s.desktop.is_focused(id)
+                    };
+                    if now_focused {
+                        let _ = ui.raise_window_by_title(id.title());
+                    }
                 }
                 UiAction::WinClose(id) => {
                     let mut s = shared.borrow_mut();
@@ -2560,9 +2847,12 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     s.notify();
                 }
                 UiAction::WinMaximize(id) => {
-                    let mut s = shared.borrow_mut();
-                    s.desktop.toggle_maximize(id);
-                    s.notify();
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.toggle_maximize(id);
+                        s.notify();
+                    }
+                    let _ = ui.raise_window_by_title(id.title());
                 }
                 UiAction::WinMinimizeAll => {
                     let mut s = shared.borrow_mut();
@@ -2570,13 +2860,16 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                     s.notify();
                 }
                 UiAction::WinSnap(id, zone) => {
-                    let mut s = shared.borrow_mut();
-                    s.desktop.snap_window(id, zone);
-                    s.desktop.show_toast(
-                        format!("Snapped {} ({})", id.dock_label(), zone.label()),
-                        cpu::now_nanos(),
-                    );
-                    s.notify();
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.snap_window(id, zone);
+                        s.desktop.show_toast(
+                            format!("Snapped {} ({})", id.dock_label(), zone.label()),
+                            cpu::now_nanos(),
+                        );
+                        s.notify();
+                    }
+                    let _ = ui.raise_window_by_title(id.title());
                 }
                 UiAction::SwitchWorkspace(ws) => {
                     let mut s = shared.borrow_mut();
@@ -3426,8 +3719,8 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             #[cfg(feature = "desktop-demo")]
             if let Some(ref mut d_ui) = demo_ui {
                 match d_ui {
-                    demo_host::DemoSession::Cpu(fb_demo) => {
-                        render_cranpose_frame(fb_demo, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
+                    demo_host::DemoSession::Cpu(demo_host) => {
+                        render_cranpose_frame(demo_host, &mut hw_fb, cursor_moved);
                     }
                     #[cfg(feature = "wgpu-custom")]
                     demo_host::DemoSession::Gpu(gpu_demo) => {
@@ -3441,9 +3734,9 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
             if hold_static_canvas {
                 hold_live_canvas_until_input(&mut hw_fb);
             }
-            repaint_full_cranpose(&mut ui, &mut hw_fb, &mut rgba_scratch, cursor_moved);
+            repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
         } else if !busy_streaming || force_render {
-            render_cranpose_frame(&mut ui, &mut hw_fb, &mut dirty, &mut rgba_scratch, cursor_moved);
+            render_cranpose_frame(&mut ui, &mut hw_fb, cursor_moved);
             let need_scroll = {
                 let mut s = shared.borrow_mut();
                 if s.auto_scroll_requested {
@@ -3454,13 +3747,14 @@ fn kernel_main(boot_info_ptr: u64) -> ! {
                 }
             };
             if need_scroll {
-                render_cranpose_frame(
-                    &mut ui,
-                    &mut hw_fb,
-                    &mut dirty,
-                    &mut rgba_scratch,
-                    cursor_moved,
-                );
+                render_cranpose_frame(&mut ui, &mut hw_fb, cursor_moved);
+            }
+            if power::snapshot().is_hypervisor {
+                let diag = ui.debug_summary();
+                if diag != last_host_diag {
+                    kprintln!("[cranpose-host] desktop {}", diag);
+                    last_host_diag = diag;
+                }
             }
         }
 

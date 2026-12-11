@@ -12,7 +12,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use cranpose::prelude::*;
+use cranpose::{WindowConfig, WindowFocus, WindowLevel, WindowModifierExt, key, prelude::*};
+use cranpose_foundation::PointerButton;
 
 use crate::desktop::{
     ALL_APPS, ALL_THEMES, APP_COUNT, AppId, DOCK_AREA_H, DesktopState, EditorUiState, FilesUiState,
@@ -1633,11 +1634,32 @@ pub fn CranosApp(handle: UiHandle) {
             let toast_ws = toast_text.clone();
             let glows = theme.glow_rgbs();
 
+            let s_bg = Rc::clone(&s_ws);
             Box(
                 Modifier::empty()
                     .fill_max_width()
                     .weight(1.0)
-                    .clip_to_bounds(),
+                    .clip_to_bounds()
+                    .pointer_input((), move |scope| {
+                        let s_bg = Rc::clone(&s_bg);
+                        async move {
+                            scope
+                                .await_pointer_event_scope(|await_scope| async move {
+                                    loop {
+                                        let ev = await_scope.await_pointer_event().await;
+                                        if ev.kind == PointerEventKind::ButtonDown(PointerButton::Secondary) {
+                                            let mut st = s_bg.borrow_mut();
+                                            st.desktop.open_context_menu(
+                                                ev.global_position.x,
+                                                ev.global_position.y,
+                                            );
+                                            st.notify();
+                                        }
+                                    }
+                                })
+                                .await;
+                        }
+                    }),
                 BoxSpec::default(),
                 move || {
                     // Ambient geometric themed dark desktop wallpaper glows
@@ -1711,9 +1733,15 @@ pub fn CranosApp(handle: UiHandle) {
                     // Translucent ghost preview while dragging a window into an edge snap zone
                     if let Some(zone) = snap_preview {
                         let sr = zone.rect_for(ws_w, ws_h);
+                        let snap_cfg = WindowConfig::borderless("__snap_preview", sr.w, sr.h)
+                            .with_position(sr.x, TOP_BAR_H + sr.y)
+                            .with_transparent(true)
+                            .with_shadow(false)
+                            .with_level(WindowLevel::AlwaysOnTop)
+                            .with_focus(WindowFocus::Never);
                         Box(
                             Modifier::empty()
-                                .absolute_offset(sr.x, sr.y)
+                                .window(snap_cfg)
                                 .size_points(sr.w, sr.h)
                                 .background(accent_cyan.with_alpha(0.14))
                                 .rounded_corners(12.0)
@@ -1770,7 +1798,7 @@ pub fn CranosApp(handle: UiHandle) {
 
                         let s_win = Rc::clone(&s_ws);
                         let sc = win_scrolls[id.index()];
-                        match id {
+                        key(id.index() as u64, || match id {
                             AppId::Chat => {
                                 let mc = msgs_ws.clone();
                                 let scc = scr_ws.clone();
@@ -2008,15 +2036,20 @@ pub fn CranosApp(handle: UiHandle) {
                                     },
                                 );
                             }
-                        }
+                        });
                     }
 
-                    // Floating App Launcher Popover (top-left)
+                    // Floating App Launcher Popover (top-left, AlwaysOnTop window surface)
                     if launcher_open {
                         let s_menu = Rc::clone(&s_ws);
+                        let launcher_cfg = WindowConfig::borderless("__launcher", 326.0, 520.0)
+                            .with_position(12.0, TOP_BAR_H + 8.0)
+                            .with_transparent(true)
+                            .with_shadow(false)
+                            .with_level(WindowLevel::AlwaysOnTop);
                         Column(
                             Modifier::empty()
-                                .absolute_offset(12.0, 8.0)
+                                .window(launcher_cfg)
                                 .width(326.0)
                                 .background(Color::from_rgb_u8(13, 20, 35).with_alpha(0.98))
                                 .rounded_corners(12.0)
@@ -2144,14 +2177,19 @@ pub fn CranosApp(handle: UiHandle) {
                         );
                     }
 
-                    // Floating Quick Settings / Power Popover (top-right)
+                    // Floating Quick Settings / Power Popover (top-right, AlwaysOnTop window surface)
                     if power_menu_open {
                         let s_pm = Rc::clone(&s_ws);
                         let pwr_cur = pwr_ws.clone();
                         let net_s = sys_ws.net_summary.clone();
+                        let pm_cfg = WindowConfig::borderless("__quick_settings", 306.0, 410.0)
+                            .with_position((ws_w - 318.0).max(12.0), TOP_BAR_H + 8.0)
+                            .with_transparent(true)
+                            .with_shadow(false)
+                            .with_level(WindowLevel::AlwaysOnTop);
                         Column(
                             Modifier::empty()
-                                .absolute_offset((ws_w - 318.0).max(12.0), 8.0)
+                                .window(pm_cfg)
                                 .width(306.0)
                                 .background(Color::from_rgb_u8(13, 20, 35).with_alpha(0.98))
                                 .rounded_corners(12.0)
@@ -2354,12 +2392,17 @@ pub fn CranosApp(handle: UiHandle) {
                         );
                     }
 
-                    // Right-click desktop wallpaper context menu
+                    // Right-click desktop wallpaper context menu (AlwaysOnTop window surface)
                     if let Some((cx, cy)) = context_menu {
                         let s_ctx = Rc::clone(&s_ws);
+                        let ctx_cfg = WindowConfig::borderless("__context_menu", 228.0, 324.0)
+                            .with_position(cx, TOP_BAR_H + cy)
+                            .with_transparent(true)
+                            .with_shadow(false)
+                            .with_level(WindowLevel::AlwaysOnTop);
                         Column(
                             Modifier::empty()
-                                .absolute_offset(cx, cy)
+                                .window(ctx_cfg)
                                 .width(228.0)
                                 .background(Color::from_rgb_u8(13, 20, 36).with_alpha(0.98))
                                 .rounded_corners(11.0)
@@ -2440,12 +2483,18 @@ pub fn CranosApp(handle: UiHandle) {
                         );
                     }
 
-                    // Auto-fading non-intrusive toast pill (top-right inside workspace)
+                    // Auto-fading non-intrusive toast pill (top-right Overlay window surface)
                     if !toast_ws.is_empty() && !power_menu_open {
                         let tw = toast_ws.clone();
+                        let toast_cfg = WindowConfig::borderless("__toast", 292.0, 40.0)
+                            .with_position((ws_w - 310.0).max(16.0), TOP_BAR_H + 12.0)
+                            .with_transparent(true)
+                            .with_shadow(false)
+                            .with_level(WindowLevel::Overlay)
+                            .with_focus(WindowFocus::Never);
                         Box(
                             Modifier::empty()
-                                .absolute_offset((ws_w - 310.0).max(16.0), 12.0)
+                                .window(toast_cfg)
                                 .width(292.0)
                                 .background(Color::from_rgb_u8(14, 28, 46).with_alpha(0.95))
                                 .rounded_corners(9.0)

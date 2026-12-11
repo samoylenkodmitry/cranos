@@ -12,12 +12,13 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use cranpose::SystemTheme;
-use cranpose::framebuffer::Framebuffer as CranposeFramebuffer;
+use crate::cranpose_host::{CranposeHost, KeyEventType, Modifiers, PointerButton};
+#[cfg(feature = "wgpu-custom")]
+use crate::cranpose_host::WindowRouter;
 use cranpose_audio::backend::{AudioOutputBackend, AudioSink, Renderer, set_platform_output};
 use cranpose_services::{
     AudioError, BytesBody, HttpClient, HttpControl, HttpError, HttpFuture, HttpRequest,
-    HttpResponse, http_body_ref, set_platform_http_client,
+    HttpResponse, SystemTheme, http_body_ref, set_platform_http_client,
 };
 use desktop_app::{DEMO_FONTS, EmbeddedDemoApp, app::DemoTab};
 
@@ -147,88 +148,10 @@ pub fn stop_audio() {
     crate::hda::stop();
 }
 
-fn build_key_event(
-    key: crate::input::KeyCode,
-    shift: bool,
-    ctrl: bool,
-    alt: bool,
-) -> Option<cranpose::framebuffer::KeyEvent> {
-    use crate::input::KeyCode;
-    use cranpose::framebuffer::{Key, KeyEvent, KeyEventType, Modifiers};
-
-    let mods = Modifiers {
-        shift,
-        ctrl,
-        alt,
-        meta: false,
-    };
-    let (ckey, text) = match key {
-        KeyCode::Char(c) => {
-            let mut s = String::new();
-            s.push(c);
-            let k = match c.to_ascii_uppercase() {
-                ' ' => Key::Spacebar,
-                'A' => Key::A,
-                'B' => Key::B,
-                'C' => Key::C,
-                'D' => Key::D,
-                'E' => Key::E,
-                'F' => Key::F,
-                'G' => Key::G,
-                'H' => Key::H,
-                'I' => Key::I,
-                'J' => Key::J,
-                'K' => Key::K,
-                'L' => Key::L,
-                'M' => Key::M,
-                'N' => Key::N,
-                'O' => Key::O,
-                'P' => Key::P,
-                'Q' => Key::Q,
-                'R' => Key::R,
-                'S' => Key::S,
-                'T' => Key::T,
-                'U' => Key::U,
-                'V' => Key::V,
-                'W' => Key::W,
-                'X' => Key::X,
-                'Y' => Key::Y,
-                'Z' => Key::Z,
-                '0' => Key::Zero,
-                '1' => Key::One,
-                '2' => Key::Two,
-                '3' => Key::Three,
-                '4' => Key::Four,
-                '5' => Key::Five,
-                '6' => Key::Six,
-                '7' => Key::Seven,
-                '8' => Key::Eight,
-                '9' => Key::Nine,
-                _ => Key::Unknown,
-            };
-            (k, if ctrl || alt { String::new() } else { s })
-        }
-        KeyCode::Enter => (Key::Enter, String::new()),
-        KeyCode::Backspace => (Key::Backspace, String::new()),
-        KeyCode::Delete => (Key::Delete, String::new()),
-        KeyCode::Tab => (Key::Tab, String::new()),
-        KeyCode::Escape => (Key::Escape, String::new()),
-        KeyCode::Left => (Key::DirectionLeft, String::new()),
-        KeyCode::Right => (Key::DirectionRight, String::new()),
-        KeyCode::Up => (Key::DirectionUp, String::new()),
-        KeyCode::Down => (Key::DirectionDown, String::new()),
-        KeyCode::Home => (Key::MoveHome, String::new()),
-        KeyCode::End => (Key::MoveEnd, String::new()),
-        KeyCode::PageUp => (Key::PageUp, String::new()),
-        KeyCode::PageDown => (Key::PageDown, String::new()),
-        _ => return None,
-    };
-    Some(KeyEvent::new(ckey, text, mods, KeyEventType::KeyDown))
-}
-
 #[cfg(feature = "wgpu-custom")]
 pub struct GpuDemoSession {
     view: cranpose::GuestView,
+    router: WindowRouter,
     target: crate::wgpu_custom::DoubleBufferedTarget,
     pending_flip: bool,
 }
@@ -253,21 +176,31 @@ impl GpuDemoSession {
         settings.fonts = Some(DEMO_FONTS);
         settings.initial_width = w;
         settings.initial_height = h;
-        let mut view = cranpose::GuestView::new(
-            &settings,
-            &gpu,
-            format,
-            w,
-            h,
-            scale,
-            move || EmbeddedDemoApp(initial_tab),
-        )
-        .map_err(|e| format!("GuestView::new failed: {e:?}"))?;
+        let window_host = cranpose::window_host::WindowHost::new();
+        let router = WindowRouter::new(window_host, w, h, scale);
+        let mut view = router
+            .in_scope(|| {
+                cranpose::GuestView::new(
+                    &settings,
+                    &gpu,
+                    format,
+                    w,
+                    h,
+                    scale,
+                    move || EmbeddedDemoApp(initial_tab),
+                )
+            })
+            .map_err(|e| format!("GuestView::new failed: {e:?}"))?;
+        view.shell()
+            .primary()
+            .set_pointer_source(cranpose_foundation::PointerSource::Mouse);
         view.mark_dirty();
         let (tex, tv) = target.back();
-        let _ = view.draw(tex, tv).map_err(|e| format!("GuestView::draw failed: {e:?}"))?;
+        let _ = router
+            .in_scope(|| view.draw(tex, tv))
+            .map_err(|e| format!("GuestView::draw failed: {e:?}"))?;
         let _ = target.flip(true)?;
-        Ok(Self { view, target, pending_flip: false })
+        Ok(Self { view, router, target, pending_flip: false })
     }
 
     pub fn tick(&mut self) -> bool {
@@ -279,7 +212,7 @@ impl GpuDemoSession {
             return false;
         }
         let (tex, tv) = self.target.back();
-        if let Ok(true) = self.view.draw(tex, tv)
+        if let Ok(true) = self.router.in_scope(|| self.view.draw(tex, tv))
             && let Ok(Some(ps)) = self.target.flip_paced(true, true)
         {
             self.pending_flip = ps.skipped_busy;
@@ -289,9 +222,9 @@ impl GpuDemoSession {
     }
 }
 
-/// Interactive bare-metal `desktop-demo` host backed by either CPU `PixelsRenderer` or Turing `0xC597`.
+/// Interactive bare-metal `desktop-demo` host backed by either CPU `CranposeHost` or Turing `0xC597`.
 pub enum DemoSession {
-    Cpu(CranposeFramebuffer),
+    Cpu(CranposeHost),
     #[cfg(feature = "wgpu-custom")]
     Gpu(GpuDemoSession),
 }
@@ -306,7 +239,7 @@ impl DemoSession {
             #[cfg(not(feature = "wgpu-custom"))]
             return Err(String::from("built without wgpu-custom feature"));
         }
-        create_demo_framebuffer(width, height, scale, tab_slug).map(Self::Cpu)
+        Ok(Self::Cpu(create_demo_host(width, height, scale, tab_slug)))
     }
 
     pub fn is_gpu(&self) -> bool {
@@ -317,58 +250,51 @@ impl DemoSession {
         }
     }
 
-    pub fn mouse_move(&mut self, x: f32, y: f32) {
+    pub fn modifiers(&self) -> Modifiers {
         match self {
-            Self::Cpu(fb) => {
-                fb.mouse_move(x, y);
-            }
+            Self::Cpu(host) => host.modifiers(),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(g) => {
-                g.view.shell().set_cursor(x, y);
-            }
+            Self::Gpu(g) => g.router.modifiers(),
         }
     }
 
-    pub fn mouse_button(&mut self, button: cranpose::framebuffer::PointerButton, pressed: bool) {
+    pub fn set_modifiers(&mut self, modifiers: Modifiers) {
         match self {
-            Self::Cpu(fb) => {
-                if pressed {
-                    fb.mouse_button_pressed(button);
-                } else {
-                    fb.mouse_button_released(button);
-                }
-            }
+            Self::Cpu(host) => host.set_modifiers(modifiers),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(g) => {
-                if pressed {
-                    g.view.shell().primary().mouse_button_pressed(button);
-                } else {
-                    g.view.shell().primary().mouse_button_released(button);
-                }
-            }
+            Self::Gpu(g) => g.router.set_modifiers(g.view.shell(), modifiers),
         }
     }
 
-    pub fn mouse_scroll(&mut self, dx: f32, dy: f32) {
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         match self {
-            Self::Cpu(fb) => {
-                fb.mouse_scroll(dx, dy);
-            }
+            Self::Cpu(host) => host.pointer_move(x, y),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(g) => {
-                g.view.shell().pointer_scrolled(dx, dy);
-            }
+            Self::Gpu(g) => g.router.pointer_move(g.view.shell(), x, y),
         }
     }
 
-    pub fn dispatch_key(&mut self, key: crate::input::KeyCode, shift: bool, ctrl: bool, alt: bool) -> bool {
-        let Some(ev) = build_key_event(key, shift, ctrl, alt) else {
-            return false;
-        };
+    pub fn pointer_button(&mut self, button: PointerButton, pressed: bool) -> bool {
         match self {
-            Self::Cpu(fb) => fb.key_event(&ev),
+            Self::Cpu(host) => host.pointer_button(button, pressed),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(g) => g.view.shell().on_key_event(&ev),
+            Self::Gpu(g) => g.router.pointer_button(g.view.shell(), button, pressed),
+        }
+    }
+
+    pub fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool {
+        match self {
+            Self::Cpu(host) => host.pointer_wheel(dx, dy, uptime_ms),
+            #[cfg(feature = "wgpu-custom")]
+            Self::Gpu(g) => g.router.pointer_wheel(g.view.shell(), dx, dy, uptime_ms),
+        }
+    }
+
+    pub fn key_event(&mut self, key: crate::input::KeyCode, event_type: KeyEventType) -> bool {
+        match self {
+            Self::Cpu(host) => host.key_event(key, event_type),
+            #[cfg(feature = "wgpu-custom")]
+            Self::Gpu(g) => g.router.key_event(g.view.shell(), key, event_type),
         }
     }
 }
@@ -393,16 +319,16 @@ pub fn parse_tab(slug: &str) -> Option<DemoTab> {
     None
 }
 
-/// Creates a live windowless `CranposeFramebuffer` hosting `desktop-app`'s `EmbeddedDemoApp`.
-pub fn create_demo_framebuffer(
+/// Creates a live `CranposeHost` supporting `Modifier::window` for `EmbeddedDemoApp`.
+pub fn create_demo_host(
     width: u32,
     height: u32,
     scale: f32,
     tab_slug: Option<&str>,
-) -> Result<CranposeFramebuffer, String> {
+) -> CranposeHost {
     install_platform_backends();
     let initial_tab = tab_slug.and_then(parse_tab);
-    let mut fb = CranposeFramebuffer::new(
+    CranposeHost::new(
         width,
         height,
         scale,
@@ -410,9 +336,6 @@ pub fn create_demo_framebuffer(
         DEMO_FONTS,
         move || EmbeddedDemoApp(initial_tab),
     )
-    .map_err(|e| format!("create desktop-demo framebuffer failed: {e:?}"))?;
-    fb.set_active(true);
-    Ok(fb)
 }
 
 #[cfg(feature = "wgpu-custom")]

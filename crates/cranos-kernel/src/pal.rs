@@ -111,6 +111,11 @@ pub unsafe extern "C" fn sys_alloc_aligned(nbytes: usize, align: usize) -> *mut 
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sys_alloc_words(nwords: usize) -> *mut u32 {
+    unsafe { sys_alloc_aligned(nwords.saturating_mul(4), 4).cast::<u32>() }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn sys_getenv(
     _recv_buf: *mut u32,
     _words: usize,

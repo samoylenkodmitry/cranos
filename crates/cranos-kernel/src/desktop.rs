@@ -17,14 +17,12 @@ use crate::zim::{ZimArchiveInfo, ZimSearchHit};
 pub const TOP_BAR_H: f32 = 38.0;
 pub const DOCK_AREA_H: f32 = 66.0;
 pub const TITLE_BAR_H: f32 = 34.0;
-pub const WIN_CTRL_W: f32 = 104.0; // reserved right edge on titlebar for min/max/close buttons
-pub const RESIZE_GRIP: f32 = 22.0;
 pub const MIN_WIN_W: f32 = 460.0;
 pub const MIN_WIN_H: f32 = 300.0;
 pub const TILE_GAP: f32 = 10.0;
 pub const WORKSPACE_PAD: f32 = 12.0;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AppId {
     Chat = 0,
     Kiwix = 1,
@@ -299,12 +297,6 @@ pub struct WinRect {
     pub h: f32,
 }
 
-impl WinRect {
-    pub fn contains(self, px: f32, py: f32) -> bool {
-        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct WindowState {
     pub open: bool,
@@ -313,28 +305,6 @@ pub struct WindowState {
     pub workspace: u8,
     pub rect: WinRect,
     pub saved_rect: WinRect,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum DragOp {
-    Move {
-        id: AppId,
-        grab_dx: f32,
-        grab_dy: f32,
-    },
-    Resize {
-        id: AppId,
-        start_px: f32,
-        start_py: f32,
-        start_w: f32,
-        start_h: f32,
-    },
-}
-
-pub enum PointerDownResult {
-    PassThrough,
-    Captured,
-    RaisedPassThrough,
 }
 
 pub struct DesktopState {
@@ -354,7 +324,6 @@ pub struct DesktopState {
     pub toast_until_ns: u64,
     pub active_input: InputTarget,
     pub clock_text: String,
-    drag: Option<DragOp>,
     last_title_click_ns: u64,
     last_title_click_app: Option<AppId>,
 }
@@ -421,7 +390,6 @@ impl DesktopState {
             toast_until_ns: 0,
             active_input: initial.default_input(),
             clock_text: String::from("--:-- UTC"),
-            drag: None,
             last_title_click_ns: 0,
             last_title_click_app: None,
         }
@@ -455,7 +423,6 @@ impl DesktopState {
         }
         self.active_ws = target;
         self.layout = self.ws_layouts[target as usize];
-        self.drag = None;
         self.snap_preview = None;
         self.close_popovers();
         self.active_input = self
@@ -730,188 +697,94 @@ impl DesktopState {
         out
     }
 
-    /// Returns the topmost visible window containing screen-logical coordinate `(sx, sy)`.
-    pub fn window_at(&self, sx: f32, sy: f32) -> Option<(AppId, WinRect)> {
-        if sy < TOP_BAR_H || sy >= self.screen_h - DOCK_AREA_H {
-            return None;
-        }
-        let wx = sx;
-        let wy = sy - TOP_BAR_H;
-        let rects = self.visible_rects();
-        for (id, r) in rects.into_iter().rev() {
-            if r.contains(wx, wy) {
-                return Some((id, r));
-            }
-        }
-        None
-    }
-
-    pub fn handle_secondary_down(&mut self, sx: f32, sy: f32) -> bool {
-        if sy < TOP_BAR_H || sy >= self.screen_h - DOCK_AREA_H {
-            self.close_popovers();
-            return true;
-        }
-        if self.window_at(sx, sy).is_none() {
-            self.open_context_menu(sx, sy);
-            return true;
-        }
-        if self.context_menu.is_some() {
-            self.context_menu = None;
-            return true;
-        }
-        false
-    }
-
-    pub fn handle_pointer_down(&mut self, sx: f32, sy: f32, now_ns: u64) -> PointerDownResult {
-        // Let clicks inside open popovers pass directly to Cranpose buttons.
-        if self.launcher_open && sx <= 350.0 && sy >= TOP_BAR_H && sy <= TOP_BAR_H + 550.0 {
-            return PointerDownResult::PassThrough;
-        }
-        if self.power_menu_open
-            && sx >= self.screen_w - 310.0
-            && sy >= TOP_BAR_H
-            && sy <= TOP_BAR_H + 410.0
-        {
-            return PointerDownResult::PassThrough;
-        }
-        if let Some((cx, cy)) = self.context_menu {
-            let wy = sy - TOP_BAR_H;
-            if sx >= cx && sx <= cx + 238.0 && wy >= cy && wy <= cy + 330.0 {
-                return PointerDownResult::PassThrough;
-            }
-        }
-        // Top bar and bottom dock are handled by Cranpose button widgets.
-        if sy < TOP_BAR_H || sy >= self.screen_h - DOCK_AREA_H {
-            return PointerDownResult::PassThrough;
-        }
-        let had_popover = self.launcher_open || self.power_menu_open || self.context_menu.is_some();
-        self.close_popovers();
-
-        let wy = sy - TOP_BAR_H;
-        let Some((id, rect)) = self.window_at(sx, sy) else {
-            return if had_popover {
-                PointerDownResult::Captured
-            } else {
-                PointerDownResult::PassThrough
-            };
-        };
-
-        let was_focused = self.is_focused(id);
-        if !was_focused {
-            self.z_order.retain(|&x| x != id);
-            self.z_order.push(id);
-            self.active_input = id.default_input();
-        }
-
-        if self.layout == LayoutMode::Floating {
-            // Bottom-right corner resize handle
-            if !self.windows[id.index()].maximized
-                && sx >= rect.x + rect.w - RESIZE_GRIP
-                && wy >= rect.y + rect.h - RESIZE_GRIP
-            {
-                self.drag = Some(DragOp::Resize {
-                    id,
-                    start_px: sx,
-                    start_py: wy,
-                    start_w: rect.w,
-                    start_h: rect.h,
-                });
-                return PointerDownResult::Captured;
-            }
-            // Titlebar drag area (left of min/max/close traffic-light controls)
-            if wy <= rect.y + TITLE_BAR_H && sx < rect.x + rect.w - WIN_CTRL_W {
-                let is_dbl = self.last_title_click_app == Some(id)
-                    && now_ns.saturating_sub(self.last_title_click_ns) < 400_000_000;
-                self.last_title_click_app = Some(id);
-                self.last_title_click_ns = now_ns;
-                if is_dbl {
-                    self.toggle_maximize(id);
-                    return PointerDownResult::Captured;
-                }
-                if !self.windows[id.index()].maximized {
-                    self.drag = Some(DragOp::Move {
-                        id,
-                        grab_dx: sx - rect.x,
-                        grab_dy: wy - rect.y,
-                    });
-                    return PointerDownResult::Captured;
-                }
-            }
-        }
-
-        if !was_focused || had_popover {
-            PointerDownResult::RaisedPassThrough
-        } else {
-            PointerDownResult::PassThrough
-        }
-    }
-
-    pub fn handle_pointer_move(&mut self, sx: f32, sy: f32) -> bool {
-        let Some(op) = self.drag else {
+    pub fn focus_window(&mut self, id: AppId) -> bool {
+        if !self.is_visible(id) || self.is_focused(id) {
             return false;
-        };
-        let ws_w = self.workspace_w();
-        let ws_h = self.workspace_h();
-        let wy = (sy - TOP_BAR_H).clamp(0.0, ws_h);
-        match op {
-            DragOp::Move {
-                id,
-                grab_dx,
-                grab_dy,
-            } => {
-                let win = &mut self.windows[id.index()];
-                win.rect.x = (sx - grab_dx).clamp(-win.rect.w + 120.0, ws_w - 120.0);
-                win.rect.y = (wy - grab_dy).clamp(0.0, (ws_h - TITLE_BAR_H).max(0.0));
-                // Detect edge-snap preview zones while dragging floating titlebars.
-                const EDGE: f32 = 18.0;
-                self.snap_preview = if sx <= EDGE {
-                    if wy <= 80.0 {
-                        Some(SnapZone::TopLeft)
-                    } else if wy >= ws_h - 80.0 {
-                        Some(SnapZone::BottomLeft)
-                    } else {
-                        Some(SnapZone::Left)
-                    }
-                } else if sx >= ws_w - EDGE {
-                    if wy <= 80.0 {
-                        Some(SnapZone::TopRight)
-                    } else if wy >= ws_h - 80.0 {
-                        Some(SnapZone::BottomRight)
-                    } else {
-                        Some(SnapZone::Right)
-                    }
-                } else if wy <= 6.0 {
-                    Some(SnapZone::Maximize)
-                } else {
-                    None
-                };
-            }
-            DragOp::Resize {
-                id,
-                start_px,
-                start_py,
-                start_w,
-                start_h,
-            } => {
-                self.snap_preview = None;
-                let win = &mut self.windows[id.index()];
-                let max_w = (ws_w - win.rect.x).max(MIN_WIN_W);
-                let max_h = (ws_h - win.rect.y).max(MIN_WIN_H);
-                win.rect.w = (start_w + (sx - start_px)).clamp(MIN_WIN_W, max_w);
-                win.rect.h = (start_h + (wy - start_py)).clamp(MIN_WIN_H, max_h);
-            }
         }
+        self.z_order.retain(|&x| x != id);
+        self.z_order.push(id);
+        self.active_input = id.default_input();
         true
     }
 
-    pub fn handle_pointer_up(&mut self) -> Option<Option<SnapZone>> {
-        let op = self.drag.take()?;
-        let snapped = self.snap_preview.take();
-        if let (DragOp::Move { id, .. }, Some(zone)) = (op, snapped) {
-            self.snap_window(id, zone);
-            return Some(Some(zone));
+    pub fn sync_window_moved(&mut self, id: AppId, screen_x: f32, screen_y: f32) -> bool {
+        if self.layout != LayoutMode::Floating {
+            return false;
         }
-        Some(None)
+        let ws_w = self.workspace_w();
+        let ws_h = self.workspace_h();
+        let win = &mut self.windows[id.index()];
+        if win.maximized {
+            return false;
+        }
+        let nx = screen_x.clamp(-win.rect.w + 120.0, ws_w - 120.0);
+        let ny = (screen_y - TOP_BAR_H).clamp(0.0, (ws_h - TITLE_BAR_H).max(0.0));
+        if (win.rect.x - nx).abs() < 0.01 && (win.rect.y - ny).abs() < 0.01 {
+            return false;
+        }
+        win.rect.x = nx;
+        win.rect.y = ny;
+        true
+    }
+
+    pub fn sync_window_resized(&mut self, id: AppId, width: f32, height: f32) -> bool {
+        if self.layout != LayoutMode::Floating {
+            return false;
+        }
+        let ws_w = self.workspace_w();
+        let ws_h = self.workspace_h();
+        let win = &mut self.windows[id.index()];
+        if win.maximized {
+            return false;
+        }
+        let nw = width.clamp(MIN_WIN_W, ws_w);
+        let nh = height.clamp(MIN_WIN_H, ws_h);
+        if (win.rect.w - nw).abs() < 0.01 && (win.rect.h - nh).abs() < 0.01 {
+            return false;
+        }
+        win.rect.w = nw;
+        win.rect.h = nh;
+        true
+    }
+
+    pub fn record_title_click_is_double(&mut self, id: AppId, now_ns: u64) -> bool {
+        let is_dbl = self.last_title_click_app == Some(id)
+            && now_ns.saturating_sub(self.last_title_click_ns) < 400_000_000;
+        self.last_title_click_app = Some(id);
+        self.last_title_click_ns = now_ns;
+        is_dbl
+    }
+
+    pub fn snap_zone_for(&self, sx: f32, sy: f32) -> Option<SnapZone> {
+        let ws_w = self.workspace_w();
+        let ws_h = self.workspace_h();
+        let wy = (sy - TOP_BAR_H).clamp(0.0, ws_h);
+        const EDGE: f32 = 18.0;
+        if sx <= EDGE {
+            if wy <= 80.0 {
+                Some(SnapZone::TopLeft)
+            } else if wy >= ws_h - 80.0 {
+                Some(SnapZone::BottomLeft)
+            } else {
+                Some(SnapZone::Left)
+            }
+        } else if sx >= ws_w - EDGE {
+            if wy <= 80.0 {
+                Some(SnapZone::TopRight)
+            } else if wy >= ws_h - 80.0 {
+                Some(SnapZone::BottomRight)
+            } else {
+                Some(SnapZone::Right)
+            }
+        } else if wy <= 6.0 {
+            Some(SnapZone::Maximize)
+        } else {
+            None
+        }
+    }
+
+    pub fn app_by_title(title: &str) -> Option<AppId> {
+        ALL_APPS.into_iter().find(|id| id.title() == title)
     }
 }
 

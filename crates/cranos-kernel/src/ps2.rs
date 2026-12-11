@@ -8,7 +8,19 @@ static mut PRESENT: bool = false;
 static mut SHIFT: bool = false;
 static mut CTRL: bool = false;
 static mut ALT: bool = false;
+static mut META: bool = false;
 static mut EXTENDED: bool = false;
+
+unsafe fn push_modifiers() {
+    unsafe {
+        input::push(InputEvent::ModifiersChanged {
+            shift: SHIFT,
+            ctrl: CTRL,
+            alt: ALT,
+            meta: META,
+        });
+    }
+}
 
 pub fn init() {
     let status = unsafe { inb(STATUS_PORT) };
@@ -125,17 +137,37 @@ pub fn poll() {
 
             let released = (byte & 0x80) != 0;
             let code = byte & 0x7F;
-            match code {
-                0x2A | 0x36 => {
-                    SHIFT = !released;
+            match (ext, code) {
+                (false, 0x2A | 0x36) => {
+                    let next = !released;
+                    if SHIFT != next {
+                        SHIFT = next;
+                        push_modifiers();
+                    }
                     continue;
                 }
-                0x1D => {
-                    CTRL = !released;
+                (_, 0x1D) => {
+                    let next = !released;
+                    if CTRL != next {
+                        CTRL = next;
+                        push_modifiers();
+                    }
                     continue;
                 }
-                0x38 => {
-                    ALT = !released;
+                (_, 0x38) => {
+                    let next = !released;
+                    if ALT != next {
+                        ALT = next;
+                        push_modifiers();
+                    }
+                    continue;
+                }
+                (true, 0x5B | 0x5C) => {
+                    let next = !released;
+                    if META != next {
+                        META = next;
+                        push_modifiers();
+                    }
                     continue;
                 }
                 _ => {}

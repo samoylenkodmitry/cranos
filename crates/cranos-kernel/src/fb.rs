@@ -112,6 +112,15 @@ fn pack_rgba_px(src: &[u8], bgrx: bool) -> u32 {
 }
 
 #[inline]
+fn unpack_rgb_px(px: u32, bgrx: bool) -> (u8, u8, u8) {
+    if bgrx {
+        (((px >> 16) & 0xFF) as u8, ((px >> 8) & 0xFF) as u8, (px & 0xFF) as u8)
+    } else {
+        ((px & 0xFF) as u8, ((px >> 8) & 0xFF) as u8, ((px >> 16) & 0xFF) as u8)
+    }
+}
+
+#[inline]
 unsafe fn clflush_line(addr: usize) {
     unsafe {
         asm!("clflush [{}]", in(reg) (addr & !63usize), options(nostack, preserves_flags));
@@ -1388,6 +1397,259 @@ impl Framebuffer {
             }
         }
 
+        let dt_us = crate::cpu::now_nanos().saturating_sub(t0) / 1000;
+        UI_LAST_US.store(dt_us, Ordering::Relaxed);
+        UI_TOTAL_US.fetch_add(dt_us, Ordering::Relaxed);
+        UI_TOTAL_BYTES.fetch_add(rect_bytes as u64, Ordering::Relaxed);
+        if presented_gpu {
+            UI_GPU_BLITS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            UI_CPU_BLITS.fetch_add(1, Ordering::Relaxed);
+        }
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+    }
+
+    /// Straight-alpha blends a solid rectangle into the RAM shadow buffer without flushing VRAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_shadow_rect_alpha(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8,
+    ) {
+        if w <= 0 || h <= 0 || a == 0 {
+            return;
+        }
+        let fb_w = self.width as usize;
+        if self.shadow.len() != fb_w * (self.height as usize) {
+            return;
+        }
+        let x0 = x.max(0).min(self.width as i32) as usize;
+        let y0 = y.max(0).min(self.height as i32) as usize;
+        let x1 = x.saturating_add(w).max(0).min(self.width as i32) as usize;
+        let y1 = y.saturating_add(h).max(0).min(self.height as i32) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        if a == 255 {
+            let packed = self.pack_rgb(r, g, b);
+            for row in y0..y1 {
+                let start = row * fb_w + x0;
+                self.shadow[start..row * fb_w + x1].fill(packed);
+            }
+            return;
+        }
+        let sa = a as u32;
+        let inv = 255 - sa;
+        let sr = r as u32 * sa;
+        let sg = g as u32 * sa;
+        let sb = b as u32 * sa;
+        let bgrx = self.format == PixelFormat::Bgrx8;
+        for row in y0..y1 {
+            let line = &mut self.shadow[row * fb_w + x0..row * fb_w + x1];
+            for dst in line.iter_mut() {
+                let (dr, dg, db) = unpack_rgb_px(*dst, bgrx);
+                let or = ((sr + dr as u32 * inv + 127) / 255) as u8;
+                let og = ((sg + dg as u32 * inv + 127) / 255) as u8;
+                let ob = ((sb + db as u32 * inv + 127) / 255) as u8;
+                *dst = if bgrx {
+                    (ob as u32) | ((og as u32) << 8) | ((or as u32) << 16)
+                } else {
+                    (or as u32) | ((og as u32) << 8) | ((ob as u32) << 16)
+                };
+            }
+        }
+    }
+
+    /// Draws single-scale 5x7 ASCII text clipped to `clip` inside the RAM shadow buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_shadow_text(
+        &mut self,
+        x: i32,
+        y: i32,
+        clip_x0: i32,
+        clip_y0: i32,
+        clip_x1: i32,
+        clip_y1: i32,
+        text: &str,
+        r: u8,
+        g: u8,
+        b: u8,
+    ) {
+        let fb_w = self.width as usize;
+        if self.shadow.len() != fb_w * (self.height as usize) {
+            return;
+        }
+        let cx0 = clip_x0.max(0).min(self.width as i32);
+        let cy0 = clip_y0.max(0).min(self.height as i32);
+        let cx1 = clip_x1.max(0).min(self.width as i32);
+        let cy1 = clip_y1.max(0).min(self.height as i32);
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let packed = self.pack_rgb(r, g, b);
+        let mut pen_x = x;
+        for ch in text.bytes() {
+            if pen_x >= cx1 {
+                break;
+            }
+            if pen_x + 5 > cx0 {
+                let rows = glyph_5x7(ch);
+                for (ry, bits) in rows.iter().enumerate() {
+                    let py = y + ry as i32;
+                    if py < cy0 || py >= cy1 {
+                        continue;
+                    }
+                    let row_off = (py as usize) * fb_w;
+                    for rx in 0..5i32 {
+                        if (bits & (1 << (4 - rx))) != 0 {
+                            let px = pen_x + rx;
+                            if px >= cx0 && px < cx1 {
+                                self.shadow[row_off + px as usize] = packed;
+                            }
+                        }
+                    }
+                }
+            }
+            pen_x += 6;
+        }
+    }
+
+    /// Composites a sub-rectangle of row-major straight-alpha RGBA8 pixels into `self.shadow`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_rgba_rect(
+        &mut self,
+        dst_x: i32,
+        dst_y: i32,
+        w: u32,
+        h: u32,
+        src_x: u32,
+        src_y: u32,
+        src_stride_px: u32,
+        rgba: &[u8],
+        transparent: bool,
+    ) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let fb_w = self.width as usize;
+        if self.shadow.len() != fb_w * (self.height as usize) {
+            return;
+        }
+        let x0 = dst_x.max(0).min(self.width as i32);
+        let y0 = dst_y.max(0).min(self.height as i32);
+        let x1 = dst_x.saturating_add(w as i32).max(0).min(self.width as i32);
+        let y1 = dst_y.saturating_add(h as i32).max(0).min(self.height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let skip_x = (x0 - dst_x) as usize;
+        let skip_y = (y0 - dst_y) as usize;
+        let copy_w = (x1 - x0) as usize;
+        let copy_h = (y1 - y0) as usize;
+        let stride_bytes = (src_stride_px as usize) * 4;
+        let bgrx = self.format == PixelFormat::Bgrx8;
+        let avx2 = has_avx2();
+        for row in 0..copy_h {
+            let sy = src_y as usize + skip_y + row;
+            let sx = src_x as usize + skip_x;
+            let src_off = sy * stride_bytes + sx * 4;
+            if src_off + copy_w * 4 > rgba.len() {
+                break;
+            }
+            let sh_off = (y0 as usize + row) * fb_w + x0 as usize;
+            if !transparent {
+                if avx2 {
+                    unsafe {
+                        convert_rgba_row_avx2(
+                            rgba.as_ptr().add(src_off),
+                            self.shadow.as_mut_ptr().add(sh_off),
+                            copy_w,
+                            bgrx,
+                            false,
+                        );
+                    }
+                } else {
+                    let src_row = &rgba[src_off..src_off + copy_w * 4];
+                    for col in 0..copy_w {
+                        self.shadow[sh_off + col] = pack_rgba_px(&src_row[col * 4..], bgrx);
+                    }
+                }
+            } else {
+                let src_row = &rgba[src_off..src_off + copy_w * 4];
+                let dst_row = &mut self.shadow[sh_off..sh_off + copy_w];
+                for col in 0..copy_w {
+                    let p = &src_row[col * 4..col * 4 + 4];
+                    let a = p[3];
+                    if a == 0 {
+                        continue;
+                    }
+                    if a == 255 {
+                        dst_row[col] = pack_rgba_px(p, bgrx);
+                        continue;
+                    }
+                    let sa = a as u32;
+                    let inv = 255 - sa;
+                    let (dr, dg, db) = unpack_rgb_px(dst_row[col], bgrx);
+                    let or = ((p[0] as u32 * sa + dr as u32 * inv + 127) / 255) as u8;
+                    let og = ((p[1] as u32 * sa + dg as u32 * inv + 127) / 255) as u8;
+                    let ob = ((p[2] as u32 * sa + db as u32 * inv + 127) / 255) as u8;
+                    dst_row[col] = if bgrx {
+                        (ob as u32) | ((og as u32) << 8) | ((or as u32) << 16)
+                    } else {
+                        (or as u32) | ((og as u32) << 8) | ((ob as u32) << 16)
+                    };
+                }
+            }
+        }
+    }
+
+    /// Presents a pre-composited rectangle from `self.shadow` to GOP VRAM via RTX DMA or AVX2 WC.
+    pub fn flush_shadow_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        if w == 0 || h == 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let fb_w = self.width as usize;
+        if self.shadow.len() != fb_w * (self.height as usize) {
+            return;
+        }
+        let copy_w = w.min(self.width - x) as usize;
+        let copy_h = h.min(self.height - y) as usize;
+        let stride = self.stride as usize;
+        let rect_bytes = copy_w * copy_h * 4;
+        let avx2 = has_avx2();
+        let try_gpu = rect_bytes >= crate::nvgpu_ui::GPU_DMA_MIN_BYTES && crate::nvgpu_ui::is_ready();
+        let t0 = crate::cpu::now_nanos();
+        let mut presented_gpu = false;
+        if try_gpu {
+            for row in 0..copy_h {
+                let sh_ptr = unsafe { self.shadow.as_ptr().add((y as usize + row) * fb_w + x as usize) };
+                crate::nvgpu::flush_dma_pub(sh_ptr as u64, copy_w * 4);
+            }
+            if crate::nvgpu_ui::try_present_rect(x, y, copy_w as u32, copy_h as u32) {
+                presented_gpu = true;
+            }
+        }
+        if !presented_gpu {
+            for row in 0..copy_h {
+                let sh_off = (y as usize + row) * fb_w + x as usize;
+                let src_ptr = unsafe { self.shadow.as_ptr().add(sh_off) };
+                let dst_ptr = unsafe { self.ptr.add((y as usize + row) * stride + x as usize) };
+                if avx2 {
+                    unsafe { stream_u32_row_avx2(src_ptr, dst_ptr, copy_w) };
+                } else {
+                    unsafe { core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, copy_w) };
+                }
+            }
+            if avx2 {
+                unsafe { sfence_avx2() };
+            }
+        }
         let dt_us = crate::cpu::now_nanos().saturating_sub(t0) / 1000;
         UI_LAST_US.store(dt_us, Ordering::Relaxed);
         UI_TOTAL_US.fetch_add(dt_us, Ordering::Relaxed);

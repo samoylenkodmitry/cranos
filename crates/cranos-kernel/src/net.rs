@@ -2182,6 +2182,32 @@ impl NetStack {
                 "application/json",
                 "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
             );
+        } else if method == "POST" && path_base == "/gpu/bench_keys" {
+            #[cfg(feature = "wgpu-custom")]
+            {
+                let keys = query_param(path, "keys")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(40)
+                    .clamp(1, 200);
+                let frames = query_param(path, "frames")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(8)
+                    .clamp(1, 64);
+                match crate::render_bench::run_json(keys, frames) {
+                    Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                    Err(err) => {
+                        let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                        self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
+                    }
+                }
+            }
+            #[cfg(not(feature = "wgpu-custom"))]
+            self.send_api_http_response(
+                conn_idx,
+                "501 Not Implemented",
+                "application/json",
+                "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
+            );
         } else if method == "POST" && path_base == "/gpu/wgpu_demo_probe" {
             #[cfg(all(feature = "desktop-demo", feature = "wgpu-custom"))]
             {

@@ -8,8 +8,8 @@
 //! `pointer_released_at_position` on primary release, `AppShell::wheel_scrolled_at`
 //! with held `Modifiers`, and `AppShell::on_key_event` for `KeyDown` and `KeyUp`.
 //! CPU `CranposeHost` composites `PixelsRenderer` surfaces directly into
-//! `fb::Framebuffer::shadow`; GPU `GpuDemoSession` reuses `WindowRouter` alongside
-//! `GuestView::open_window`, `draw_window`, and `close_window`.
+//! `fb::Framebuffer::shadow`; GPU `CranposeWgpuHost` reuses `WindowRouter` directly
+//! over `AppShell<WgpuRenderer>`.
 
 use alloc::boxed::Box;
 use alloc::format;

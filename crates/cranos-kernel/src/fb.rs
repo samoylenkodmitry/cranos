@@ -1244,7 +1244,7 @@ impl Framebuffer {
         self.cursor_drawn = false;
     }
 
-    #[cfg(all(feature = "desktop-demo", feature = "wgpu-custom"))]
+    #[cfg(feature = "wgpu-custom")]
     pub fn draw_cursor_direct(&mut self, x: u32, y: u32, after_flip: bool) {
         if after_flip {
             self.cursor_drawn = false;

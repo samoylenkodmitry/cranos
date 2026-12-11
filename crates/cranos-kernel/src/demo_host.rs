@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::cranpose_host::{CranposeHost, KeyEventType, Modifiers, PointerButton};
 #[cfg(feature = "wgpu-custom")]
-use crate::cranpose_host::WindowRouter;
+use crate::wgpu_host::CranposeWgpuHost;
 use cranpose_audio::backend::{AudioOutputBackend, AudioSink, Renderer, set_platform_output};
 use cranpose_services::{
     AudioError, BytesBody, HttpClient, HttpControl, HttpError, HttpFuture, HttpRequest,
@@ -149,220 +149,36 @@ pub fn stop_audio() {
 }
 
 #[cfg(feature = "wgpu-custom")]
-struct GpuWindowTarget {
-    id: cranpose_core::NodeId,
+fn open_gpu_demo(
     width: u32,
     height: u32,
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-}
-
-#[cfg(feature = "wgpu-custom")]
-impl GpuWindowTarget {
-    fn new(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        id: cranpose_core::NodeId,
-        width: u32,
-        height: u32,
-    ) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("cranos_window_surface"),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Self {
-            id,
-            width: width.max(1),
-            height: height.max(1),
-            texture,
-            view,
-        }
-    }
-}
-
-#[cfg(feature = "wgpu-custom")]
-pub struct GpuDemoSession {
-    view: cranpose::GuestView,
-    router: WindowRouter,
-    device: std::sync::Arc<wgpu::Device>,
-    format: wgpu::TextureFormat,
     scale: f32,
-    target: crate::wgpu_custom::DoubleBufferedTarget,
-    win_targets: Vec<GpuWindowTarget>,
-    pending_flip: bool,
+    tab_slug: Option<&str>,
+) -> Result<CranposeWgpuHost, String> {
+    if !crate::nvgpu_exec::is_compute_ready() {
+        return Err(String::from("GPU not initialized (POST /gpu/init first)"));
+    }
+    install_platform_backends();
+    let _ = crate::wgpu_custom::load_shader_pack_auto()?;
+    crate::wgpu_custom::clear_last_render_err();
+    let w = width.clamp(64, 1920);
+    let h = height.clamp(64, 1080);
+    let initial_tab = tab_slug.and_then(parse_tab);
+    let mut host = CranposeWgpuHost::new(w, h, scale, SystemTheme::Dark, DEMO_FONTS, move || {
+        EmbeddedDemoApp(initial_tab);
+    })?;
+    host.mark_dirty();
+    host.render_frame()?;
+    let _ = host.flip(true)?;
+    Ok(host)
 }
 
-#[cfg(feature = "wgpu-custom")]
-impl GpuDemoSession {
-    fn open(width: u32, height: u32, scale: f32, tab_slug: Option<&str>) -> Result<Self, String> {
-        if !crate::nvgpu_exec::is_compute_ready() {
-            return Err(String::from("GPU not initialized (POST /gpu/init first)"));
-        }
-        install_platform_backends();
-        let _ = crate::wgpu_custom::load_shader_pack_auto()?;
-        crate::wgpu_custom::clear_last_render_err();
-        let w = width.clamp(64, 1920);
-        let h = height.clamp(64, 1080);
-        let initial_tab = tab_slug.and_then(parse_tab);
-        let (instance, adapter, device, queue) = crate::wgpu_custom::create_gpu_context()?;
-        let format = wgpu::TextureFormat::Bgra8Unorm;
-        let target = crate::wgpu_custom::DoubleBufferedTarget::new(&device, w, h, format);
-        let dev_ref = std::sync::Arc::clone(&device);
-        let gpu = cranpose::GpuContext {
-            instance,
-            adapter,
-            device,
-            queue,
-        };
-        let mut settings = cranpose::AppSettings::default();
-        settings.fonts = Some(DEMO_FONTS);
-        settings.initial_width = w;
-        settings.initial_height = h;
-        let window_host = cranpose::window_host::WindowHost::new();
-        let router = WindowRouter::new(window_host, w, h, scale);
-        let mut view = router
-            .in_scope(|| {
-                cranpose::GuestView::new(
-                    &settings,
-                    &gpu,
-                    format,
-                    w,
-                    h,
-                    scale,
-                    move || EmbeddedDemoApp(initial_tab),
-                )
-            })
-            .map_err(|e| format!("GuestView::new failed: {e:?}"))?;
-        {
-            let mut primary = view.shell().primary();
-            primary.set_pointer_source(cranpose_foundation::PointerSource::Mouse);
-            primary.set_screen_origin(Some(cranpose_ui::Point::ZERO));
-        }
-        let mut sess = Self {
-            view,
-            router,
-            device: dev_ref,
-            format,
-            scale,
-            target,
-            win_targets: Vec::new(),
-            pending_flip: false,
-        };
-        sess.sync_windows();
-        sess.view.mark_dirty();
-        sess.render_frame()?;
-        let _ = sess.target.flip(true)?;
-        Ok(sess)
-    }
-
-    fn sync_windows(&mut self) -> bool {
-        let scale = self.scale;
-        let sync = self.router.sync_windows(
-            &mut self.view,
-            cranpose::GuestView::shell,
-            |view, id, px_size, _logical, _transparent| {
-                let _ = view.open_window(id, px_size, scale);
-            },
-            cranpose::GuestView::close_window,
-        );
-        if !sync.removed.is_empty() {
-            self.win_targets.retain(|wt| !sync.removed.contains(&wt.id));
-        }
-        sync.layout_changed
-    }
-
-    fn render_frame(&mut self) -> Result<bool, String> {
-        let (tex, tv) = self.target.back();
-        let drew = self
-            .router
-            .in_scope(|| self.view.draw(tex, tv))
-            .map_err(|e| format!("GuestView::draw failed: {e:?}"))?;
-        let changed = self.sync_windows();
-        let visible = self.router.visible_windows();
-        if !drew && !changed && visible.is_empty() {
-            return Ok(false);
-        }
-        let (back_tex, _) = self.target.back();
-        for win in visible {
-            let slot = if let Some(idx) = self.win_targets.iter().position(|wt| wt.id == win.id) {
-                if self.win_targets[idx].width != win.content_w_px
-                    || self.win_targets[idx].height != win.content_h_px
-                {
-                    self.win_targets[idx] = GpuWindowTarget::new(
-                        &self.device,
-                        self.format,
-                        win.id,
-                        win.content_w_px,
-                        win.content_h_px,
-                    );
-                }
-                &self.win_targets[idx]
-            } else {
-                self.win_targets.push(GpuWindowTarget::new(
-                    &self.device,
-                    self.format,
-                    win.id,
-                    win.content_w_px,
-                    win.content_h_px,
-                ));
-                self.win_targets.last().expect("pushed window target")
-            };
-            if self
-                .router
-                .in_scope(|| self.view.draw_window(win.id, &slot.texture, &slot.view, None))
-                .is_ok()
-            {
-                crate::wgpu_custom::composite_texture_over(
-                    back_tex,
-                    &slot.texture,
-                    win.content_x_px,
-                    win.content_y_px,
-                    win.transparent,
-                );
-                self.router.mark_presented(win.id);
-            }
-        }
-        Ok(true)
-    }
-
-    pub fn tick(&mut self) -> bool {
-        if self.pending_flip {
-            if let Ok(Some(ps)) = self.target.flip_paced(true, true) {
-                self.pending_flip = ps.skipped_busy;
-                return !ps.skipped_busy;
-            }
-            return false;
-        }
-        if let Ok(true) = self.render_frame()
-            && let Ok(Some(ps)) = self.target.flip_paced(true, true)
-        {
-            self.pending_flip = ps.skipped_busy;
-            return !ps.skipped_busy;
-        }
-        false
-    }
-}
-
-/// Interactive bare-metal `desktop-demo` host backed by either CPU `CranposeHost` or Turing `0xC597`.
+/// Interactive bare-metal `desktop-demo` host backed by either CPU `CranposeHost`
+/// (`AppShell<PixelsRenderer>`) or direct `CranposeWgpuHost` (`AppShell<WgpuRenderer>`).
 pub enum DemoSession {
     Cpu(CranposeHost),
     #[cfg(feature = "wgpu-custom")]
-    Gpu(GpuDemoSession),
+    Gpu(CranposeWgpuHost),
 }
 
 impl DemoSession {
@@ -370,7 +186,7 @@ impl DemoSession {
         if gpu {
             #[cfg(feature = "wgpu-custom")]
             {
-                return GpuDemoSession::open(width, height, scale, tab_slug).map(Self::Gpu);
+                return open_gpu_demo(width, height, scale, tab_slug).map(Self::Gpu);
             }
             #[cfg(not(feature = "wgpu-custom"))]
             return Err(String::from("built without wgpu-custom feature"));
@@ -390,7 +206,7 @@ impl DemoSession {
         match self {
             Self::Cpu(host) => host.modifiers(),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(g) => g.router.modifiers(),
+            Self::Gpu(host) => host.modifiers(),
         }
     }
 
@@ -398,7 +214,7 @@ impl DemoSession {
         match self {
             Self::Cpu(host) => host.set_modifiers(modifiers),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(g) => g.router.set_modifiers(g.view.shell(), modifiers),
+            Self::Gpu(host) => host.set_modifiers(modifiers),
         }
     }
 
@@ -406,7 +222,7 @@ impl DemoSession {
         match self {
             Self::Cpu(host) => host.pointer_move(x, y),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(g) => g.router.pointer_move(g.view.shell(), x, y),
+            Self::Gpu(host) => host.pointer_move(x, y),
         }
     }
 
@@ -414,7 +230,7 @@ impl DemoSession {
         match self {
             Self::Cpu(host) => host.pointer_button(button, pressed),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(g) => g.router.pointer_button(g.view.shell(), button, pressed),
+            Self::Gpu(host) => host.pointer_button(button, pressed),
         }
     }
 
@@ -422,7 +238,7 @@ impl DemoSession {
         match self {
             Self::Cpu(host) => host.pointer_wheel(dx, dy, uptime_ms),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(g) => g.router.pointer_wheel(g.view.shell(), dx, dy, uptime_ms),
+            Self::Gpu(host) => host.pointer_wheel(dx, dy, uptime_ms),
         }
     }
 
@@ -430,7 +246,7 @@ impl DemoSession {
         match self {
             Self::Cpu(host) => host.key_event(key, event_type),
             #[cfg(feature = "wgpu-custom")]
-            Self::Gpu(g) => g.router.key_event(g.view.shell(), key, event_type),
+            Self::Gpu(host) => host.key_event(key, event_type),
         }
     }
 }
@@ -519,42 +335,21 @@ fn capture_wgpu_demo(
     let (hits0, misses0, naga0, _) = crate::wgpu_custom::shader_pack_telemetry();
     let (sh0, pipe0, pass0, draw0, _) = crate::wgpu_custom::stats_counters();
 
-    let (instance, adapter, device, queue) = crate::wgpu_custom::create_gpu_context()?;
     let hw = crate::nvgpu_exec::is_compute_ready();
-    let format = wgpu::TextureFormat::Bgra8Unorm;
-    let mut target = crate::wgpu_custom::DoubleBufferedTarget::new(&device, w, h, format);
-    let gpu = cranpose::GpuContext {
-        instance,
-        adapter,
-        device,
-        queue,
-    };
-    let mut settings = cranpose::AppSettings::default();
-    settings.fonts = Some(DEMO_FONTS);
-    settings.initial_width = w;
-    settings.initial_height = h;
     let t0 = crate::cpu::now_nanos();
-    let mut view = cranpose::GuestView::new(
-        &settings,
-        &gpu,
-        format,
-        w,
-        h,
-        1.0,
-        move || EmbeddedDemoApp(initial_tab),
-    )
-    .map_err(|e| format!("GuestView::new failed: {e:?}"))?;
+    let mut host = CranposeWgpuHost::new(w, h, 1.0, SystemTheme::Dark, DEMO_FONTS, move || {
+        EmbeddedDemoApp(initial_tab);
+    })?;
 
     let mut drew_frames = 0u32;
     let mut present_us = 0u64;
     let mut present_seq = 0u64;
     let mut skipped_busy = false;
     for _ in 0..2 {
-        view.mark_dirty();
-        let (tex, tv) = target.back();
-        if view.draw(tex, tv).map_err(|e| format!("GuestView::draw failed: {e:?}"))? {
+        host.mark_dirty();
+        if host.render_frame()? {
             drew_frames += 1;
-            if let Some(ps) = target.flip(present_gop)? {
+            if let Some(ps) = host.flip(present_gop)? {
                 present_us = ps.elapsed_us;
                 present_seq = ps.present_seq;
                 skipped_busy = ps.skipped_busy;
@@ -562,7 +357,7 @@ fn capture_wgpu_demo(
         }
     }
     let elapsed_ms = crate::cpu::now_nanos().saturating_sub(t0) / 1_000_000;
-    let bgra = target.readback_front_pixels();
+    let bgra = host.readback_front_pixels();
     let (hits1, misses1, naga1, misses) = crate::wgpu_custom::shader_pack_telemetry();
     let (sh1, pipe1, pass1, draw1, render_err) = crate::wgpu_custom::stats_counters();
     Ok(WgpuDemoCapture {
@@ -570,7 +365,7 @@ fn capture_wgpu_demo(
         h,
         hw,
         drew_frames,
-        flips: target.flips(),
+        flips: host.flips(),
         present_us,
         present_seq,
         skipped_busy,
@@ -590,14 +385,14 @@ fn capture_wgpu_demo(
     })
 }
 
-/// Renders `desktop-app` through Cranpose's `GuestView` and encodes the front buffer as a 24-bit top-down BMP.
+/// Renders `desktop-app` through direct `CranposeWgpuHost` (`AppShell<WgpuRenderer>`) as a 24-bit top-down BMP.
 #[cfg(feature = "wgpu-custom")]
 pub fn render_wgpu_demo_bmp(tab_slug: Option<&str>, width: u32, height: u32) -> Result<Vec<u8>, String> {
     let cap = capture_wgpu_demo(tab_slug, width, height, false)?;
     Ok(crate::fb::encode_topdown_bmp(cap.w, cap.h, &cap.bgra, true))
 }
 
-/// Renders `desktop-app`'s `EmbeddedDemoApp` through Cranpose's `GuestView` (`WgpuRenderer`)
+/// Renders `desktop-app`'s `EmbeddedDemoApp` through direct `CranposeWgpuHost` (`AppShell<WgpuRenderer>`)
 /// backed by CranOS's `wgpu::custom` Turing (`0xC597`) stack, a `CRNP` v1 shader archive,
 /// and a double-buffered offscreen target (`DoubleBufferedTarget`).
 #[cfg(feature = "wgpu-custom")]

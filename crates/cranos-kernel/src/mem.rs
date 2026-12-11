@@ -221,6 +221,11 @@ unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.lock.lock();
         let ptr = unsafe { (*self.inner.get()).alloc(layout) };
+        #[cfg(feature = "wgpu-custom")]
+        if !ptr.is_null() {
+            ALLOC_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(layout.size() as u64, core::sync::atomic::Ordering::Relaxed);
+        }
         self.lock.unlock();
         ptr
     }
@@ -244,6 +249,18 @@ static MODEL_ARENA_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::Ato
 static MODEL_ARENA_CAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static MODEL_ARENA_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static VM_ARENA_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "wgpu-custom")]
+static ALLOC_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "wgpu-custom")]
+static ALLOC_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "wgpu-custom")]
+pub fn alloc_counters() -> (u64, u64) {
+    (
+        ALLOC_COUNT.load(core::sync::atomic::Ordering::Relaxed),
+        ALLOC_BYTES.load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
 
 pub fn init(boot_info: &BootInfo) -> MemoryStats {
     let regions = unsafe { boot_info.memory_regions() };

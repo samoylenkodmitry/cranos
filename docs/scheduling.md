@@ -11,7 +11,10 @@ A launch returns an activation ID and an optional view ID as soon as the host ac
 | yields | Timer interruptions that returned control to the desktop |
 | cpu_ns | Total elapsed time inside the user dispatch boundary |
 | longest_ns | Longest user dispatch in this run |
-| service_ns | Time spent in synchronous service calls |
+| service_ns | Time inside service calls and file polls, excluding waits between polls |
+| io_ns | Total elapsed time for completed private file requests, including waits |
+| io_polls | Scheduler polls of private file requests |
+| waiting_for_io | True while a private file request awaits a reply |
 | frames | Complete frames from the process |
 | published | Frames delivered to the current view |
 | presented | Distinct frame sequences in a completed framebuffer update of this view |
@@ -29,7 +32,7 @@ The [scheduler](../crates/cranos-runtime/src/scheduler.rs) rotates through runna
 
 The kernel saves the complete user interrupt frame and the x87 and SSE state. It also saves AVX state on a supported processor with AVX enabled. A suspended process keeps its own saved context. The host restores its page table before it touches a service. A resume continues at the interrupted instruction with the same stack. A new entry starts with a clean floating-point state.
 
-The startup budget is 350 ms of dispatch time. A later frame has a 50 ms budget. Suspension leaves the remaining budget intact. A service continuation spends the same budget. The process loses its activation after it exhausts the budget. A stop drops pending computation and releases all service grants.
+The startup budget is 350 ms of dispatch time. A later frame has a 50 ms budget. Suspension leaves the remaining budget intact. A service continuation spends the same budget. A pending file request keeps its own continuation. Each poll returns to the desktop before the process resumes. File waiting time does not consume the user CPU budget. The process loses its activation after it exhausts the budget. A stop drops pending computation and releases all service grants.
 
 This first scheduler targets standalone applications on one core. An image load or a blocking device operation can still delay the desktop. The bootstrap runner retains its synchronous deadline.
 

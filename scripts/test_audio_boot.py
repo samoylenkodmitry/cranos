@@ -29,34 +29,46 @@ def exercise(port, capture, phase):
         assert not result.startswith("error:"), result
         return json.loads(result)
 
-    def color(label, bgr):
-        data = d.screen(label)
+    def presented(run):
+        end = time.monotonic() + 10
+        while not app("metrics", run)["published"]:
+            assert time.monotonic() < end, "no playback acknowledgement"
+
+    def check_pixels(data, label, bgr, x):
         off, _, width, height = struct.unpack_from("<IIii", data, 10)
         pitch = (width * 3 + 3) & ~3
         row = height - 1 - 246 if height > 0 else 246
-        start = off + row * pitch + 260 * 3
-        assert data[start:start + 60] == bgr * 20, (label, data[start:start + 3])
+        start = off + row * pitch + x * 3
+        assert data[start:start + 60] == bgr * 20, (label, x, data[start:start + 3])
+
+    def color(label, bgr):
+        check_pixels(d.screen(label), label, bgr, 260)
 
     first, second, revoked = [a for a in app("list") if a["kind"] == "Process"]
     if phase == "denied":
         denied = app("open", revoked)
+        presented(denied)
         color("denied", bytes.fromhex("0000ff"))
         app("stop", denied)
         return
     run = app("open", first)
+    # Only the first installation has a file grant. Its initial read can
+    # finish after the second process has already requested playback.
+    presented(run)
     if phase == "unavailable":
         color("unavailable", bytes.fromhex("00ffff"))
     if phase == "cut":
-        end = time.monotonic() + 5
-        while not app("metrics", run)["published"]:
-            assert time.monotonic() < end, "no playback acknowledgement"
         time.sleep(0.20)
         app("stop", run)
         time.sleep(1.35)
         return
     if phase == "busy":
         other = app("open", second)
-        color("busy", bytes.fromhex("ff0000"))
+        presented(other)
+        data = d.screen("busy")
+        # Use a strip unique to each window. Their titles and center overlap.
+        check_pixels(data, "owner", bytes.fromhex("00ff00"), 116)
+        check_pixels(data, "busy", bytes.fromhex("ff0000"), 370)
         app("stop", other)
         time.sleep(1.4)
     if phase == "change":

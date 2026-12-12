@@ -1,7 +1,7 @@
 //! One service set per process. All entry points run after the return to
 //! supervisor mappings. A request never contains an address or a run ID.
 use crate::{fat32, hda, private_volume::PrivateFiles};
-use cranos_runtime::{audio, files, service};
+use cranos_runtime::{audio, service};
 
 fn reply(result: Result<(), hda::OutputError>) -> service::Result<u64> {
     use hda::OutputError;
@@ -32,12 +32,20 @@ impl Services {
             audio,
         }
     }
-    pub fn request(&mut self, op: u64, len: usize, buf: &mut [u8]) -> u64 {
+    pub fn file_request(
+        &self,
+        op: u64,
+        len: usize,
+        buf: &[u8],
+    ) -> service::Result<crate::private_volume::Request> {
+        self.files
+            .as_ref()
+            .map(|files| files.request(op, len, buf))
+            .map_err(|error| *error)
+    }
+
+    pub fn audio_request(&mut self, op: u64, len: usize, buf: &mut [u8]) -> u64 {
         let result = match op {
-            files::READ | files::WRITE => match &mut self.files {
-                Ok(files) => files.request(op, len, &mut buf[..files::FRAME]),
-                Err(error) => Err(*error),
-            },
             audio::PLAY | audio::STOP => match &mut self.audio {
                 None => Err(service::DENIED),
                 Some(output) if op == audio::PLAY => {

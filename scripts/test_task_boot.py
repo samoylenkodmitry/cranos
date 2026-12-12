@@ -130,7 +130,7 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, virtual_clock=False, audio_capture=None):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, virtual_clock=False, audio_capture=None, disk_bps=None):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -162,7 +162,8 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         "-serial", f"file:{log}", "-monitor", "none", "-no-reboot",
     ]
     if model_disk is not None:
-        cmd.extend(["-drive", f"id=models,if=none,format=raw,file={model_disk}",
+        throttle = f",throttling.bps-total={int(disk_bps)}" if disk_bps else ""
+        cmd.extend(["-drive", f"id=models,if=none,format=raw,file={model_disk}{throttle}",
                     "-device", "nvme,drive=models,serial=MODELS"])
     if audio_capture is not None:
         cmd.extend(["-audiodev", f"wav,id=record,out.frequency=48000,path={audio_capture}",

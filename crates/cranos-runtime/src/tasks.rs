@@ -1,5 +1,6 @@
 //! Bounded, read-only tasks. A revision describes the view. A sampler runs even
 //! when there is no composition or model. Only an explicit start acquires a source.
+use crate::lifecycle::{Grant, Lifecycle, Status};
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use core::fmt::Write;
 
@@ -116,14 +117,13 @@ struct Revision {
 }
 #[derive(Clone, Debug)]
 struct Instance {
-    id: u64,
+    source: Grant<Sensor>,
     next_ms: u64,
     samples: VecDeque<Option<u32>>,
     // Count successful reads over the lifetime of this instance. The rolling
     // window also contains gaps and stops growing when it reaches capacity.
     readings: u64,
     peak: Option<u32>,
-    surface: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -132,6 +132,7 @@ pub struct Task {
     current: Revision,
     previous: Option<Revision>,
     instance: Option<Instance>,
+    life: Lifecycle,
     pinned: bool,
 }
 
@@ -145,11 +146,14 @@ impl Task {
     pub fn revision(&self) -> u64 {
         self.current.id
     }
+    pub fn status(&self) -> Status {
+        self.life.status()
+    }
     pub fn instance(&self) -> Option<u64> {
-        self.instance.as_ref().map(|i| i.id)
+        self.life.status().run
     }
     pub fn surface(&self) -> Option<u64> {
-        self.instance.as_ref().and_then(|i| i.surface)
+        self.life.status().surface
     }
     pub fn peak(&self) -> Option<u32> {
         self.instance.as_ref()?.peak
@@ -328,6 +332,7 @@ impl Registry {
                     },
                     previous: None,
                     instance: None,
+                    life: Lifecycle::register(),
                     pinned: false,
                 });
             }
@@ -336,31 +341,25 @@ impl Registry {
         let task = &mut self.tasks[idx];
         match action {
             Action::Run(_) | Action::Start | Action::Open => {
+                task.life.start();
                 if task.instance.is_none() {
-                    self.serial += 1;
                     task.instance = Some(Instance {
-                        id: self.serial,
+                        source: task.life.grant(task.program().sensor).unwrap(),
                         next_ms: now,
                         samples: VecDeque::with_capacity(task.program().count),
                         readings: 0,
                         peak: None,
-                        surface: None,
                     });
                 }
-                if matches!(action, Action::Open)
-                    && let Some(i) = task.instance.as_mut()
-                    && i.surface.is_none()
-                {
-                    self.serial += 1;
-                    i.surface = Some(self.serial);
+                if matches!(action, Action::Open) {
+                    task.life.attach();
                 }
             }
-            Action::Close => {
-                if let Some(i) = &mut task.instance {
-                    i.surface = None
-                }
+            Action::Close => task.life.detach(),
+            Action::Stop => {
+                task.life.stop();
+                task.instance = None;
             }
-            Action::Stop => task.instance = None,
             Action::Pin(pin) => task.pinned = pin,
             Action::Remove => {
                 self.tasks.remove(idx);
@@ -390,7 +389,10 @@ impl Registry {
                 }
                 i.samples.push_back(None);
             }
-            let v = read(p.sensor);
+            let Some(source) = t.life.resolve(i.source) else {
+                continue;
+            };
+            let v = read(source);
             if v.is_some() {
                 i.readings = i.readings.saturating_add(1);
             }
@@ -399,7 +401,7 @@ impl Registry {
                 i.samples.pop_front();
             }
             i.samples.push_back(v);
-            redraw |= i.surface.is_some();
+            redraw |= t.life.status().surface.is_some();
         }
         redraw
     }

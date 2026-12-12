@@ -67,6 +67,7 @@ mod smp;
 mod tls;
 mod tasks;
 mod interactive;
+mod applications;
 mod tools;
 mod ui;
 mod remote_window;

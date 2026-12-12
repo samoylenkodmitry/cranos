@@ -3,6 +3,7 @@ extern crate alloc;
 pub mod application;
 pub mod builder;
 pub mod interactive;
+pub mod lifecycle;
 pub mod saved_apps;
 pub mod surface;
 pub mod tasks;

@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Boot disposable UEFI sessions and exercise the live task service and compositor."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+from urllib.request import Request, urlopen
+
+from make_usb_image import build_image
+from test_ext4_boot import build_gpt_ext4_disk
+
+ROOT = Path(__file__).resolve().parents[1]
+MODEL = "vol0:/cranos/absent.gguf"
+NAME = "qemu_heat"
+SOURCE = "gpu_c 250 60 1 line"
+
+
+def fixture_gguf():
+    """One small deterministic transformer. Exercises real GGUF, prefill and
+    decoding without fetching model weights or testing model intelligence."""
+    def string(value):
+        raw = value.encode()
+        return struct.pack("<Q", len(raw)) + raw
+
+    vocab = ["<|im_end|>", "<|im_start|>", "READY", "Ġ", "Ċ"]
+    vocab.extend(chr(i) for i in range(33, 127))
+    vocab.extend(f"unused{i}" for i in range(128 - len(vocab)))
+    metadata = [
+        string("general.architecture") + struct.pack("<I", 8) + string("qwen3"),
+        string("general.name") + struct.pack("<I", 8) + string("CranOS-Probe"),
+        string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(vocab))
+        + b"".join(map(string, vocab)),
+    ]
+    for key, value in [("block_count", 1), ("embedding_length", 64),
+                       ("feed_forward_length", 64), ("attention.head_count", 1)]:
+        metadata.append(string("qwen3." + key) + struct.pack("<II", 4, value))
+    info = []
+    data = bytearray()
+
+    def tensor(name, shape, values):
+        info.append(string(name + ".weight") + struct.pack("<I", len(shape))
+                    + b"".join(struct.pack("<Q", dim) for dim in shape)
+                    + struct.pack("<IQ", 0, len(data)))
+        data.extend(struct.pack(f"<{len(values)}f", *values))
+
+    # Identical token embeddings, zero residuals and one nonzero output row.
+    tensor("token_embd", [64, 128], [1.] * (64 * 128))
+    output = [0.] * (64 * 128)
+    output[128:192] = [1.] * 64
+    tensor("output", [64, 128], output)
+    for name in ("output_norm", "blk.0.attn_norm", "blk.0.ffn_norm"):
+        tensor(name, [64], [1.] * 64)
+    for name in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"):
+        tensor("blk.0." + name, [64, 64], [0.] * 4096)
+    header = (struct.pack("<4sIQQ", b"GGUF", 3, len(info), len(metadata))
+              + b"".join(metadata) + b"".join(info))
+    # Discovery ignores files smaller than one MiB.
+    return (header + bytes(-len(header) % 32) + data).ljust(1 << 20, b"\0")
+
+
+def probe(tmp, image, second=False, model_disk=None, preloaded=False):
+    code, template = next(
+        (Path(folder) / code, Path(folder) / variables)
+        for folder, code, variables in [
+            ("/usr/share/OVMF", "OVMF_CODE_4M.fd", "OVMF_VARS_4M.fd"),
+            ("/usr/share/OVMF", "OVMF_CODE.fd", "OVMF_VARS.fd"),
+            ("/usr/share/edk2/x64", "OVMF_CODE.4m.fd", "OVMF_VARS.4m.fd"),
+        ] if (Path(folder) / code).exists()
+    )
+    variables = tmp / "vars.fd"
+    shutil.copyfile(template, variables)
+    log = tmp / "serial.log"
+    log.write_text("")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.R_OK | os.W_OK) else ["-cpu", "max"]
+    cmd = [
+        "qemu-system-x86_64", "-machine", "q35", *accel, "-m", "4096", "-smp", "2",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+        "-drive", f"if=pflash,format=raw,file={variables}",
+        "-drive", f"id=esp,if=none,format=raw,file={image}",
+        "-device", "nvme,drive=esp,serial=TASKTEST",
+        "-netdev", f"user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:8080",
+        "-device", "e1000,netdev=n", "-vga", "std", "-display", "none",
+        "-serial", f"file:{log}", "-monitor", "none", "-no-reboot",
+    ]
+    if model_disk is not None:
+        cmd.extend(["-drive", f"id=models,if=none,format=raw,file={model_disk}",
+                    "-device", "nvme,drive=models,serial=MODELS"])
+    proc = subprocess.Popen(cmd)
+
+    def wait_for(condition, timeout=35):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end and proc.poll() is None:
+            text = log.read_text(errors="replace")
+            if condition(text):
+                return text
+            time.sleep(0.1)
+        raise RuntimeError("Missing expected kernel state")
+
+    def request(path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = Request(f"http://127.0.0.1:{port}{path}", data,
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, timeout=30) as response:
+            return json.load(response)
+
+    def task(action, source="", invalid=False):
+        reply = request("/tool", {"name": "task", "args": {
+            "action": action, "id": NAME, "source": source}})
+        result = reply["result"]
+        print(action, result, flush=True)
+        assert result.startswith("error:") == invalid, result
+        return result
+
+    def window(visible):
+        def matches(text):
+            lines = [line for line in text.splitlines() if "[cranpose-host] desktop " in line]
+            return lines and ((f'"{NAME}"@(' in lines[-1]) == visible)
+        wait_for(matches)
+
+    try:
+        text = wait_for(lambda t: "[CRANOS_READY]" in t, 180)
+        ready = re.search(r"\[CRANOS_READY\].*model_loaded=(\w+)", text)
+        assert ready and ready.group(1) == ("true" if model_disk or preloaded else "false"), text[-1200:]
+        assert ("[MODEL_RECOVERY] Configured model unavailable" in text) == second
+        assert request("/health")["status"] == "ok"
+        assert "[sandbox] Ring-3 W^X hardware isolation verified" in text
+        if model_disk or preloaded:
+            assert ("Parsing preloaded GGUF" in text) == preloaded
+            assert "[MODEL_READY]" in text and "backend=cpu" in text
+            assert request("/models")["active"] == "CranOS-Probe"
+            answer = request("/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "probe"}], "max_tokens": 1,
+                "temperature": 0.0,
+            })
+            assert answer["choices"][0]["message"]["content"] == "READY", answer
+            wait_for(lambda t: "[FIRST_TOKEN]" in t)
+            original = task("run", SOURCE)
+            request("/models/unload", {})
+            assert request("/models")["active"] == ""
+            assert re.search(r"instance=(\d+)", original).group() in task("open")
+            window(True)
+            task("remove")
+            return
+        if second:
+            restored = task("query")
+            assert "pinned=true" in restored and "instance=stopped" in restored
+            assert SOURCE in restored and "samples=0" in restored
+            task("open")
+            window(True)
+            task("remove")
+            window(False)
+            return
+        assert "gpu_c=" in task("sources")
+        # No compiler image is installed. Both automatic waits and detached
+        # requests must surface failure without publishing an ELF or hanging.
+        def vm(**args):
+            return request("/tool", {"name": "vm_exec", "args": args})["result"]
+        assert vm(cmd="true").startswith("error:")
+        ticket = vm(action="start", cmd="true")
+        build_id = int(re.search(r"build_id=(\d+)", ticket)[1])
+        assert vm(action="status", build_id=build_id).startswith("error:")
+        for action in ("check", "run"):
+            bad = request("/tool", {"name": "compose_app", "args": {
+                "action": action, "name": "bad", "code": "fn App(){Column(||{NoSuchControl();});}"}})
+            assert "unknown control" in bad["result"], bad
+        started = task("run", SOURCE)
+        assert "visible=false" in started
+        instance = re.search(r"instance=(\d+)", started).group()
+        window(False)
+        task("open")
+        window(True)
+        edit = task("run", "gpu_c 250 60 5 bars")
+        assert instance in edit and "5 bars" in edit
+        task("run", "gpu_c 250 60 999 bars", invalid=True)
+        assert "5 bars" in task("query")
+        assert SOURCE in task("undo")
+        task("close")
+        window(False)
+        time.sleep(1)
+        hidden = task("query")
+        assert instance in hidden and int(re.search(r"samples=(\d+)", hidden)[1]) >= 2
+        result = request("/script", {"code": "return task_value('qemu_heat','peak');"})
+        assert result["ok"] and "return" in result
+        assert "pinned=true" in task("pin")
+        assert "instance=stopped" in task("stop")
+        assert request("/esp/write", {"path": "/EFI/cranos/MODEL.CFG",
+                                      "content": MODEL, "confirm": True})["ok"]
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        print(log.read_text(errors="replace")[-4500:])
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        image = tmp / "esp.img"
+        build_image(str(ROOT / "dist/cranos.efi"), str(image), None,
+                    net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
+        probe(tmp, image, False)
+        probe(tmp, image, True)
+        gguf = tmp / "probe.gguf"
+        gguf.write_bytes(fixture_gguf())
+        disk = tmp / "models.img"
+        build_gpt_ext4_disk(str(gguf), str(disk), str(tmp / "tree"))
+        configured = tmp / "configured.img"
+        build_image(str(ROOT / "dist/cranos.efi"), str(configured), None,
+                    boot_model="vol0:/cranos/probe.gguf")
+        preloaded = tmp / "preload.img"
+        build_image(str(ROOT / "dist/cranos.efi"), str(preloaded), str(gguf))
+        errors = []
+        for kind, esp, options in [("ext4", configured, {"model_disk": disk}),
+                                   ("firmware", preloaded, {"preloaded": True})]:
+            try:
+                probe(tmp, esp, **options)
+            except Exception as error:
+                error.add_note(kind)
+                errors.append(error)
+        if errors:
+            raise ExceptionGroup("Inference boot checks", errors)
+        print("PASS manual boot, live task, recovery, pin, ext4 and firmware first tokens")

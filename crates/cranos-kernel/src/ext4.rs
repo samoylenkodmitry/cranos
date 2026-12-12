@@ -123,6 +123,27 @@ fn le64(b: &[u8], off: usize) -> u64 {
     ])
 }
 
+/// Logical holes have no disk extent. The destination can be a reused
+/// model arena, so zero only the uncovered bytes, including a sparse tail.
+fn zero_gap(
+    dst_phys: u64,
+    done: &mut u64,
+    until: u64,
+    total: u64,
+    on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if until < *done || until > total {
+        return Err("inconsistent ext4 extent order");
+    }
+    while *done < until {
+        let step = (until - *done).min(8 * 1024 * 1024);
+        unsafe { core::ptr::write_bytes((dst_phys + *done) as *mut u8, 0, step as usize) };
+        *done += step;
+        on_progress(*done, total)?;
+    }
+    Ok(())
+}
+
 impl Ext4Volume {
     fn read_bytes(&self, rel_off: u64, dst: &mut [u8]) -> Result<(), &'static str> {
         block::read_bytes(self.disk_idx, self.part_byte_start + rel_off, dst)
@@ -182,12 +203,15 @@ impl Ext4Volume {
         dst_phys: u64,
         done: &mut u64,
         total: u64,
-        on_progress: &mut dyn FnMut(u64, u64),
+        on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         if node.len() < 12 || le16(node, 0) != EXT4_EXT_MAGIC {
             return Err("bad ext4 extent header");
         }
         let entries = le16(node, 2) as usize;
+        if entries > (node.len() - 12) / 12 {
+            return Err("truncated ext4 extent node");
+        }
         let depth = le16(node, 6);
         let bs = self.sb.block_size;
 
@@ -213,6 +237,7 @@ impl Ext4Volume {
                     continue;
                 }
 
+                zero_gap(dst_phys, done, ov_start - range_start, total, on_progress)?;
                 let mut cur = ov_start;
                 while cur < ov_end {
                     let step = (ov_end - cur).min(8 * 1024 * 1024) as usize;
@@ -228,7 +253,7 @@ impl Ext4Volume {
                     }
                     cur += step as u64;
                     *done = done.saturating_add(step as u64);
-                    on_progress(*done, total);
+                    on_progress(*done, total)?;
                 }
             }
             return Ok(());
@@ -275,7 +300,7 @@ impl Ext4Volume {
         offset: u64,
         len: usize,
         dst_phys: u64,
-        on_progress: &mut dyn FnMut(u64, u64),
+        on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
     ) -> Result<usize, &'static str> {
         if offset >= inode.size || len == 0 {
             return Ok(0);
@@ -302,11 +327,11 @@ impl Ext4Volume {
                 }
                 copied += take;
             }
-            on_progress(actual_len as u64, actual_len as u64);
+            on_progress(actual_len as u64, actual_len as u64)?;
             return Ok(actual_len);
         }
 
-        // Zero destination tail/holes before reading extents
+        // Track logical progress across leaves, including sparse ranges.
         let mut done = 0u64;
         self.read_extent_node_range(
             &inode.block_data,
@@ -317,13 +342,14 @@ impl Ext4Volume {
             actual_len as u64,
             on_progress,
         )?;
+        zero_gap(dst_phys, &mut done, actual_len as u64, actual_len as u64, on_progress)?;
         Ok(actual_len)
     }
 
     fn read_inode_prefix(&self, inode: &Inode, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
         let len = (inode.size as usize).min(max_bytes);
         let mut buf = vec![0u8; len];
-        let mut noop = |_, _| {};
+        let mut noop = |_, _| Ok(());
         self.read_inode_range_phys(inode, 0, len, buf.as_mut_ptr() as u64, &mut noop)?;
         Ok(buf)
     }
@@ -777,7 +803,7 @@ pub fn discovered_drafters() -> Vec<DiscoveredModel> {
 pub fn load_model_to_phys(
     model: &DiscoveredModel,
     dst_phys: u64,
-    on_progress: &mut dyn FnMut(u64, u64),
+    on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     match model.source {
         ModelSource::Exfat => {
@@ -890,7 +916,7 @@ pub fn read_file_range(
     let cap = max_len.min(4 * 1024 * 1024);
     let take = ((inode.size - offset) as usize).min(cap);
     let mut buf = vec![0u8; take];
-    let mut noop = |_, _| {};
+    let mut noop = |_, _| Ok(());
     let got = vol.read_inode_range_phys(&inode, offset, take, buf.as_mut_ptr() as u64, &mut noop)?;
     buf.truncate(got);
     Ok((buf, inode.size))
@@ -1198,7 +1224,7 @@ impl OpenFile {
         let vol = vols.get(self.vol_idx).ok_or("invalid ext4 volume")?;
         let want = (dst.len() as u64).min(self.inode.size - offset) as usize;
         if (self.inode.flags & EXT4_EXTENTS_FL) == 0 {
-            let mut noop = |_, _| {};
+            let mut noop = |_, _| Ok(());
             return vol.read_inode_range_phys(
                 &self.inode,
                 offset,

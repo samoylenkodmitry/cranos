@@ -6,6 +6,7 @@ mod acpi;
 mod ahci;
 mod block;
 mod boot_slots;
+mod build_job;
 mod compose_rt;
 mod cpu;
 mod cranpose_host;
@@ -63,6 +64,7 @@ mod search_index;
 mod serial;
 mod smp;
 mod tls;
+mod tasks;
 mod tools;
 mod ui;
 mod remote_window;
@@ -751,6 +753,7 @@ fn apply_session_summary(sys: &mut SystemSummary, session: Option<&LlmSession>) 
                 )
             };
             sys.model_name = format!("{} ({} MiB)", s.model_name(), s.model_size_mib());
+            sys.model_detail.push_str(&format!("  |  {}", s.backend()));
             sys.has_model = true;
             sys.is_looped = s.is_looped();
             sys.has_routecrack = s.has_routecrack();
@@ -865,6 +868,37 @@ fn close_demo_session(
     repaint_full_cranpose(ui, hw_fb, cursor_moved);
 }
 
+/// Every session publishes the same model, capability and resource state.
+fn activate_session(s: &mut UiShared, sess: &LlmSession, idx: Option<usize>) {
+    apply_session_summary(&mut s.sys, Some(sess));
+    net::set_active_model_name(sess.model_name());
+    vram_arbiter::set_llm_loaded(true);
+    s.active_model_idx = idx;
+    s.loading_progress = None;
+    s.load_error = None;
+    s.tools_enabled = sess.supports_tools();
+    s.loopcd_label = "OFF";
+    s.messages.clear();
+    s.draft.clear();
+    s.perf = PerfMetrics::default();
+    s.phase = SessionPhase::Idle;
+    s.scroll_to_top();
+    s.pin_to_bottom = true;
+    s.thermal_pill = power::format_header_pill();
+    kprintln!("[MODEL_READY] boot_ms={} model='{}' backend={} tools={}",
+        cpu::now_nanos() / 1_000_000, sess.model_name(), sess.backend(), s.tools_enabled);
+    if s.tools_enabled {
+        kprintln!("[TOOLS_READY] boot_ms={}", cpu::now_nanos() / 1_000_000);
+    }
+    s.notify();
+}
+
+fn show_chat(s: &mut UiShared) {
+    s.desktop.close(desktop::AppId::Models);
+    s.desktop.open_or_focus(desktop::AppId::Chat);
+    s.notify();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_discovered_model(
     idx: usize,
@@ -883,6 +917,8 @@ fn load_discovered_model(
     if session.is_some() {
         *session = None;
         mem::release_model_arena();
+        net::set_active_model_name("");
+        vram_arbiter::set_llm_loaded(false);
         let mut s = shared.borrow_mut();
         apply_session_summary(&mut s.sys, None);
         s.active_model_idx = None;
@@ -918,7 +954,7 @@ fn load_discovered_model(
             done_bytes: 0,
             total_bytes: model.size_bytes,
             mb_per_sec: 0,
-            stage: String::from("Streaming model via block DMA..."),
+            stage: String::from("Streaming model via block DMA (Esc to cancel)"),
         });
         s.notify();
     }
@@ -934,8 +970,13 @@ fn load_discovered_model(
     power::tick(true);
     let t_start = cpu::now_nanos();
     let mut last_ui_ns = t_start;
+    input::clear_live_cancel();
     let load_res = ext4::load_model_to_phys(&model, arena_phys, &mut |done, total| {
         fb::pump_live_mid_inference();
+        input::poll_serial();
+        if input::take_live_cancel() {
+            return Err("Model load cancelled");
+        }
         let now = cpu::now_nanos();
         if now.saturating_sub(last_ui_ns) >= 50_000_000 || done == total {
             last_ui_ns = now;
@@ -953,13 +994,14 @@ fn load_discovered_model(
             }
             render_cranpose_frame(ui, hw_fb, show_cursor);
         }
+        Ok(())
     });
 
     if let Err(err) = load_res {
         mem::release_model_arena();
-        kprintln!("[llm] NVMe/ext4 stream failed for {}: {}", model.path, err);
+        kprintln!("[llm] Model stream stopped for {}: {}", model.path, err);
         let mut s = shared.borrow_mut();
-        s.load_error = Some(format!("NVMe/ext4 read failed: {}", err));
+        s.load_error = Some(String::from(err));
         s.loading_progress = None;
         s.notify();
         return;
@@ -987,24 +1029,8 @@ fn load_discovered_model(
             );
             {
                 let mut s = shared.borrow_mut();
-                apply_session_summary(&mut s.sys, Some(&sess));
-                net::set_active_model_name(sess.model_name());
-                vram_arbiter::set_llm_loaded(true);
-                s.active_model_idx = Some(idx);
-                s.desktop.close(desktop::AppId::Models);
-                s.desktop.open_or_focus(desktop::AppId::Chat);
-                s.loading_progress = None;
-                s.load_error = None;
-                s.tools_enabled = sess.supports_tools();
-                s.loopcd_label = "OFF";
-                s.messages.clear();
-                s.draft.clear();
-                s.perf = PerfMetrics::default();
-                s.phase = SessionPhase::Idle;
-                s.scroll_to_top();
-                s.pin_to_bottom = true;
-                s.thermal_pill = power::format_header_pill();
-                s.notify();
+                activate_session(&mut s, &sess, Some(idx));
+                show_chat(&mut s);
             }
             *session = Some(sess);
         }
@@ -1017,6 +1043,16 @@ fn load_discovered_model(
             s.notify();
         }
     }
+}
+
+fn finish_tool_http(conn_idx: usize, outcome: &tools::ToolOutcome) {
+    let body = format!(
+        "{{\"ok\":true,\"tool\":\"{}\",\"display\":\"{}\",\"result\":\"{}\"}}\n",
+        tools::json_escape(&outcome.resolved_name),
+        tools::json_escape(&outcome.display_line),
+        tools::json_escape(&outcome.result_text)
+    );
+    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
 }
 
 fn start_prompt(
@@ -1156,6 +1192,15 @@ fn run_external_app(
     #[cfg(not(feature = "wgpu-custom"))]
     let _ = app.shader_pack;
 
+    #[cfg(feature = "wgpu-custom")]
+    if app.prefer_gpu && !power::snapshot().is_hypervisor && nvgpu::has_supported_gpu()
+        && !nvgpu::is_ready()
+    {
+        match nvgpu::init_gsp() {
+            Ok(_) => wgpu_custom::reset_gr_fault(),
+            Err(err) => kprintln!("[app] GPU unavailable, using CPU: {}", err),
+        }
+    }
     let content = app.content;
     let mut host = {
         #[cfg(feature = "wgpu-custom")]
@@ -1347,6 +1392,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
     let esp_vols = fat32::init();
     if esp_vols > 0 {
         persist::auto_load_if_present();
+        tasks::restore();
     }
     let ntfs_vols = ntfs::init();
     let ext4_vols = ext4::init();
@@ -1361,7 +1407,15 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
     );
     let net_ok = net::init(boot_info.pml4_phys_addr, boot_info);
     let discovered_models = ext4::discover_models();
-    let discovered_zims = zim::discover(false);
+    let model_cfg = fat32::read_file("/esp/EFI/cranos/MODEL.CFG", 1025).ok();
+    let selection = cranos_runtime::boot_model(
+        boot_info.model_phys_addr != 0 && boot_info.model_size != 0,
+        model_cfg.as_deref(),
+        discovered_models.iter().map(|m| m.display_path()),
+    );
+    // Keep optional archive scanning out of the configured cold-start path.
+    let mut defer_zims = !matches!(selection, Ok(cranos_runtime::BootModel::Manual));
+    let discovered_zims = if defer_zims { Vec::new() } else { zim::discover(false) };
     if ext4_vols > 0 {
         let list_ok = ext4::list_dir("/cranos").map(|v| v.len()).unwrap_or(0);
         let script_ok = cranscript::run_script(
@@ -1438,31 +1492,8 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         2048
     };
 
-    // Optional FAT32 USB preloaded model; NVMe SSD models load on demand from the Model Chooser.
-    let mut session: Option<LlmSession> =
-        if boot_info.model_phys_addr != 0 && boot_info.model_size > 0 {
-            kprintln!(
-                "[llm] Parsing preloaded USB GGUF '{}' ({} MiB) @ {:#x}...",
-                boot_info.model_name_str(),
-                boot_info.model_size / (1024 * 1024),
-                boot_info.model_phys_addr
-            );
-            match unsafe {
-                LlmSession::load_from_phys(
-                    boot_info.model_phys_addr,
-                    boot_info.model_size,
-                    max_seq_len,
-                )
-            } {
-                Ok(s) => Some(s),
-                Err(err) => {
-                    kprintln!("[llm] Failed to parse preloaded GGUF: {}", err);
-                    None
-                }
-            }
-        } else {
-            None
-        };
+    // The session decides GPU attachment at construction time.
+    let mut session: Option<LlmSession> = None;
 
     let simd_label = if feats.avx_vnni {
         String::from("AVX-VNNI + AVX2")
@@ -1503,7 +1534,6 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         boot_ms,
     };
     apply_session_summary(&mut sys, session.as_ref());
-    let has_model = sys.has_model;
 
     let ui_scale: f32 = if boot_info.fb.width >= 3000 {
         1.75
@@ -1597,13 +1627,49 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
     if power::snapshot().is_hypervisor {
         kprintln!("[cranpose-host] desktop {}", ui.debug_summary());
     }
+    kprintln!("[DESKTOP_FRAME] boot_ms={}", cpu::now_nanos() / 1_000_000);
     if !power::snapshot().is_hypervisor && nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
         init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
+    }
+    use cranos_runtime::BootModel;
+    let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
+    let boot_error = match selection {
+        Ok(BootModel::Manual) => None,
+        Ok(BootModel::Preloaded) => {
+            kprintln!("[llm] Parsing preloaded GGUF '{}'", boot_info.model_name_str());
+            match unsafe {
+                LlmSession::load_from_phys(boot_info.model_phys_addr, boot_info.model_size, load_ctx)
+            } {
+                Ok(sess) => {
+                    let mut s = shared.borrow_mut();
+                    activate_session(&mut s, &sess, None);
+                    show_chat(&mut s);
+                    session = Some(sess);
+                    None
+                }
+                Err(err) => Some(format!("Preloaded GGUF failed: {}", err)),
+            }
+        }
+        Ok(BootModel::Discovered(idx)) => {
+            load_discovered_model(idx, load_ctx, &shared, &mut session, &mut ui, &mut hw_fb, cursor_moved);
+            shared.borrow().load_error.clone()
+        }
+        Err(err) => Some(String::from(err)),
+    };
+    if let Some(err) = boot_error {
+        kprintln!("[MODEL_RECOVERY] {}", err);
+        let mut s = shared.borrow_mut();
+        s.load_error = Some(err);
+        s.desktop.open_or_focus(desktop::AppId::Models);
+        s.notify();
+    }
+    if defer_zims {
+        repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
     }
     kprintln!(
         "[CRANOS_READY] boot={}ms model_loaded={}",
         cpu::now_nanos() / 1_000_000,
-        has_model
+        session.is_some()
     );
 
     let watchdog_secs = boot_info.watchdog_secs;
@@ -1648,6 +1714,22 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         xhci::poll();
         input::poll_serial();
         net::poll();
+
+        if defer_zims && shared.borrow().desktop.is_visible(desktop::AppId::Kiwix) {
+            defer_zims = false;
+            let list = zim::discover(false);
+            let mut s = shared.borrow_mut();
+            s.kiwix.status = format!("{} archive(s) found", list.len());
+            s.kiwix.catalog = list;
+            s.notify();
+        }
+
+        // Poll once per pass. Guest state lives in the job, independently of
+        // the HTTP connection, model, chat history or foreground window.
+        let builder_busy = tools::poll_build();
+        while let Some((conn_idx, outcome)) = net::take_completed_build() {
+            finish_tool_http(conn_idx, &outcome);
+        }
 
         // Dispatch deferred bare-metal HTTP rescue/tool/script/PCAP/model actions safely outside NET_STATE borrow
         while let Some(http_act) = net::take_pending_http_action() {
@@ -1722,7 +1804,11 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         prefill_cores,
                         decode_cores,
                     };
-                    let outcome = tools::execute_tool(&name, &payload, &ctx);
+                    let mut outcome = tools::execute_tool(&name, &payload, &ctx);
+                    if let Some(ticket) = outcome.wait_for_build.take() {
+                        net::await_build(conn_idx, ticket);
+                        continue;
+                    }
                     {
                         let mut s = shared.borrow_mut();
                         if outcome.power_changed {
@@ -1742,7 +1828,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                             s.max_gen_tokens = mt;
                         }
                         #[cfg(feature = "desktop-demo")]
-                        if let Some((tab, gpu)) = outcome.open_demo {
+                        if let Some((tab, gpu)) = outcome.open_demo.take() {
                             s.actions.push(UiAction::OpenDemo { tab, gpu });
                         }
                         #[cfg(not(feature = "desktop-demo"))]
@@ -1752,13 +1838,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                             s.notify();
                         }
                     }
-                    let body = format!(
-                        "{{\"ok\":true,\"tool\":\"{}\",\"display\":\"{}\",\"result\":\"{}\"}}\n",
-                        tools::json_escape(&outcome.resolved_name),
-                        tools::json_escape(&outcome.display_line),
-                        tools::json_escape(&outcome.result_text)
-                    );
-                    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                    finish_tool_http(conn_idx, &outcome);
                 }
                 net::PendingHttpAction::Script { conn_idx, code, arg } => {
                     match cranscript::run_script(&code, arg.as_deref()) {
@@ -1823,6 +1903,9 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         }
                     };
                     if let Some(idx) = chosen_idx {
+                        if !gpu_user_unloaded && nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
+                            init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
+                        }
                         let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
                         load_discovered_model(
                             idx,
@@ -3211,6 +3294,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                     }
                 }
                 UiAction::KiwixRescan => {
+                    defer_zims = false;
                     let list = zim::discover(true);
                     let mut s = shared.borrow_mut();
                     s.kiwix.status = format!("{} archive(s) found", list.len());
@@ -3973,7 +4057,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
             }
         }
 
-        if compose_rt::take_needs_recompose() {
+        if tasks::poll() || compose_rt::take_needs_recompose() {
             shared.borrow_mut().notify();
             force_render = true;
         } else if compose_rt::has_active_animations() {
@@ -4056,7 +4140,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                     smp::idle_wait_tick();
                 }
             }
-        } else if !net::has_pending_tx() {
+        } else if !builder_busy && !net::has_pending_tx() {
             smp::idle_wait_tick();
         }
     }

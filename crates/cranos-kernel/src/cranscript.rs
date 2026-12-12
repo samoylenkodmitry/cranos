@@ -575,6 +575,73 @@ impl ScriptProgram {
     pub(crate) fn stmt_count(&self) -> usize {
         self.stmts.len()
     }
+
+    /// Resolve direct constructor calls without evaluating any script or hardware
+    /// primitive. A callback parameter or local closure can also be callable.
+    /// Ordinary CranScript primitives are lowercase and resolve at runtime.
+    pub(crate) fn check_constructors(&self, known: &[&str]) -> Result<(), String> {
+        use alloc::collections::BTreeSet;
+        #[derive(Default)]
+        struct Names<'a> {
+            bound: BTreeSet<&'a str>,
+            called: BTreeSet<&'a str>,
+        }
+        impl<'a> Names<'a> {
+            fn block(&mut self, body: &'a [Stmt]) {
+                for stmt in body {
+                    match stmt {
+                        Stmt::FnDef(name, args, body) => {
+                            self.bound.insert(name);
+                            self.bound.extend(args.iter().map(String::as_str));
+                            self.block(body);
+                        }
+                        Stmt::Let(name, e) | Stmt::Assign(name, e) => {
+                            self.bound.insert(name);
+                            self.expr(e);
+                        }
+                        Stmt::Expr(e) | Stmt::Return(Some(e)) => self.expr(e),
+                        Stmt::IndexAssign(_, a, b) => { self.expr(a); self.expr(b); }
+                        Stmt::If(e, a, b) => { self.expr(e); self.block(a); self.block(b); }
+                        Stmt::While(e, body) => { self.expr(e); self.block(body); }
+                        Stmt::ForRange(_, a, b, body) => { self.expr(a); self.expr(b); self.block(body); }
+                        Stmt::Return(None) | Stmt::Break | Stmt::Continue => {}
+                    }
+                }
+            }
+            fn expr(&mut self, expr: &'a Expr) {
+                match expr {
+                    Expr::Call(name, args) => {
+                        if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                            self.called.insert(name);
+                        }
+                        for e in args { self.expr(e); }
+                    }
+                    Expr::MethodCall(receiver, _, args) => {
+                        self.expr(receiver);
+                        for e in args { self.expr(e); }
+                    }
+                    Expr::List(items) => { for e in items { self.expr(e); } }
+                    Expr::Closure(params, body) => {
+                        self.bound.extend(params.iter().map(String::as_str));
+                        self.block(body);
+                    }
+                    Expr::Unary(_, e) | Expr::Field(e, _) => self.expr(e),
+                    Expr::Index(a, b) | Expr::Binary(_, a, b) => { self.expr(a); self.expr(b); }
+                    Expr::If(e, a, b) => { self.expr(e); self.block(a); self.block(b); }
+                    Expr::Var(_) | Expr::Int(_) | Expr::Float(_) | Expr::Str(_)
+                    | Expr::Bool(_) | Expr::Null => {}
+                }
+            }
+        }
+        let mut names = Names::default();
+        names.block(&self.stmts);
+        for name in names.called.difference(&names.bound) {
+            if !known.contains(name) {
+                return Err(format!("unknown control '{name}'"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2046,8 +2113,7 @@ impl Vm {
                 let a1 = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a2 = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a3 = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
-                let (_, bytes) = crate::svm::last_vm_artifact()
-                    .ok_or_else(|| String::from("no cached ELF artifact from vm_exec"))?;
+                let (_, bytes) = crate::svm::build_output(None, None, false)?;
                 let run = crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
                     .map_err(|e| format!("{e:?}"))?;
                 Ok(Val::Int(run.rax as i64))
@@ -2223,6 +2289,11 @@ impl Vm {
                 Ok(Val::Null)
             }
             // Live hardware telemetry & math helpers
+            "task_value" => {
+                let name = args.first().ok_or("task_value(name, field)")?.to_display();
+                let field = args.get(1).ok_or("expected peak or latest")?.to_display();
+                Ok(crate::tasks::value(&name, &field)?.map_or(Val::Null, |v| Val::Int(v as i64)))
+            }
             "temp_cpu" => Ok(Val::Int(power::snapshot().temp_c.unwrap_or(0) as i64)),
             "temp_gpu" => Ok(Val::Int(power::snapshot().gpu_temp_c.unwrap_or(0) as i64)),
             "cpu_mhz" => Ok(Val::Int(power::snapshot().pstate_mhz as i64)),

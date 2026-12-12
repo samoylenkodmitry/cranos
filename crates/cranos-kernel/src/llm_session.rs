@@ -182,6 +182,7 @@ pub struct LlmSession {
     tool_name: String,
     tool_json_buf: String,
     pending_tool_call: Option<(String, String)>,
+    pending_build: Option<tools::BuildReceipt>,
     external_tools: bool,
     emitted_tool_calls: Vec<crate::openai::EmittedToolCall>,
     emitted_tc_count: usize,
@@ -377,6 +378,7 @@ impl LlmSession {
             tool_name: String::new(),
             tool_json_buf: String::new(),
             pending_tool_call: None,
+            pending_build: None,
             external_tools: false,
             emitted_tool_calls: Vec::new(),
             emitted_tc_count: 0,
@@ -424,6 +426,16 @@ impl LlmSession {
 
     pub fn is_moe(&self) -> bool {
         self.model.config.is_moe
+    }
+
+    pub fn backend(&self) -> &'static str {
+        if self.gpu_active && crate::nvgpu_qwen4::is_active() {
+            "hybrid"
+        } else if self.gpu_active && crate::nvgpu_llm::is_active() {
+            "gpu"
+        } else {
+            "cpu"
+        }
     }
 
     pub fn supports_tools(&self) -> bool {
@@ -479,6 +491,9 @@ impl LlmSession {
     }
 
     pub fn stop(&mut self) {
+        if let Some(ticket) = self.pending_build.take() {
+            tools::cancel_build(ticket.id);
+        }
         self.phase = SessionPhase::Idle;
         self.pending_tool_call = None;
     }
@@ -500,6 +515,7 @@ impl LlmSession {
         self.tool_name.clear();
         self.tool_json_buf.clear();
         self.pending_tool_call = None;
+        self.pending_build = None;
         self.external_tools = false;
         self.emitted_tool_calls.clear();
         self.emitted_tc_count = 0;
@@ -545,6 +561,7 @@ impl LlmSession {
         self.tool_name.clear();
         self.tool_json_buf.clear();
         self.pending_tool_call = None;
+        self.pending_build = None;
         self.emitted_tool_calls.clear();
         self.emitted_tc_count = 0;
         self.hit_length = false;
@@ -757,6 +774,7 @@ impl LlmSession {
         self.tool_name.clear();
         self.tool_json_buf.clear();
         self.pending_tool_call = None;
+        self.pending_build = None;
         self.external_tools = false;
         self.emitted_tool_calls.clear();
         self.emitted_tc_count = 0;
@@ -814,7 +832,7 @@ impl LlmSession {
                 rc.clear();
             }
             let system = if use_tools {
-                "You are CranOS, a bare-metal Rust AI OS on x86_64 with Cranpose UI and zero always-on Linux. Your core tools cover files, CranScript raw hardware access (call run_script with arg='hw_docs' for PCI/MMIO/mem/IO/MSR/ACPI/DMA/USB/ELF primitives and register_tool to save your own persistent tools), vm_exec plus sandbox_elf (disposable AMD SVM Linux compiler micro-VM and Ring-3 W^X ELF64), and compose_app (action='docs' for Jetpack-Compose-style live UI). Call find_tools to discover and fetch schemas for extra built-in or custom tools (hw, storage, net, web, zim, system, ui, vm, audio, boot, custom). Offline docs sit at /cranos/cranos-bootstrap-docs.txt. Inspect live hardware and docs before answering."
+                "You are CranOS, a bare-metal Rust AI OS on x86_64 with Cranpose UI and zero always-on Linux. For monitoring use task: list and reuse existing samplers, run for background collection, open for a graph, query for latest or peak. Your core tools cover files, CranScript raw hardware access (call run_script with arg='hw_docs' for PCI/MMIO/mem/IO/MSR/ACPI/DMA/USB/ELF primitives and register_tool to save your own persistent tools), vm_exec plus sandbox_elf (disposable AMD SVM Linux compiler micro-VM and Ring-3 W^X ELF64), and compose_app (action='docs' for Jetpack-Compose-style live UI). Call find_tools to discover and fetch schemas for extra built-in or custom tools (hw, storage, net, web, zim, system, ui, vm, audio, boot, custom). Offline docs sit at /cranos/cranos-bootstrap-docs.txt. Inspect live hardware and docs before answering."
             } else {
                 "You are CranOS, a bare-metal Rust AI operating system running directly on x86_64 hardware with Cranpose UI and zero always-on Linux daemon. On-demand disposable AMD SVM Linux micro-VMs and Cranpose desktop-demo are supported when tools are enabled or via the dock. Be clear, technical, and concise."
             };
@@ -1067,9 +1085,20 @@ impl LlmSession {
             prefill_cores: self.prefill_runner.worker_count(),
             decode_cores: self.decode_runner.worker_count(),
         };
-        let outcome = tools::execute_tool(&name, &json, &ctx);
+        let mut outcome = tools::execute_tool(&name, &json, &ctx);
+        if let Some(receipt) = outcome.wait_for_build.take() {
+            self.pending_build = Some(receipt);
+            let mut step = StepResult::empty();
+            piece.push_str(&outcome.display_line);
+            piece.push('\n');
+            step.piece = Some(core::mem::take(piece));
+            return Some(step);
+        }
         kprintln!("[tool] {}({}) -> {}", outcome.resolved_name, json, outcome.result_text);
+        self.complete_tool(piece, outcome)
+    }
 
+    fn complete_tool(&mut self, piece: &mut String, outcome: tools::ToolOutcome) -> Option<StepResult> {
         if let Some(new_lcd) = outcome.loopcd_changed {
             self.state.set_loopcd_mode(new_lcd);
             self.active_loopcd = new_lcd;
@@ -1096,38 +1125,49 @@ impl LlmSession {
             &outcome.result_text,
             self.active_thinking,
         );
-        if self.kv_tokens.len() + delta.len() + 48 > self.model.config.max_seq_len {
-            return None;
-        }
-
-        if let Some(rc) = &mut self.routecrack {
-            rc.observe_tokens(&delta);
-        }
+        // Commit an executed tool exactly once, even when its result cannot
+        // be fed back into this turn. All decode paths consume this completion.
         self.tool_hops += 1;
         self.metrics.tool_calls += 1;
-        self.stream_mode = if self.model.tokenizer.inkling2_user_id.is_some() {
-            InklingStreamMode::Header
+        let fits = cranos_runtime::continuation_fits(
+            self.model.config.max_seq_len,
+            self.kv_tokens.len(),
+            delta.len(),
+        );
+        if fits {
+            if let Some(rc) = &mut self.routecrack {
+                rc.observe_tokens(&delta);
+            }
+            self.stream_mode = if self.model.tokenizer.inkling2_user_id.is_some() {
+                InklingStreamMode::Header
+            } else {
+                InklingStreamMode::Text
+            };
+            self.header_buf.clear();
+            self.prefill_kv_base = self.state.pos();
+            self.prefill_is_tool = true;
+            self.pending_prompt = delta;
+            self.prompt_cursor = 0;
+            self.phase = SessionPhase::Prefilling {
+                done: 0,
+                total: self.pending_prompt.len(),
+                kv_base: self.prefill_kv_base,
+                is_tool: true,
+            };
         } else {
-            InklingStreamMode::Text
-        };
-        self.header_buf.clear();
-        self.prefill_kv_base = self.state.pos();
-        self.prefill_is_tool = true;
-        self.pending_prompt = delta;
-        self.prompt_cursor = 0;
-        self.phase = SessionPhase::Prefilling {
-            done: 0,
-            total: self.pending_prompt.len(),
-            kv_base: self.prefill_kv_base,
-            is_tool: true,
-        };
+            piece.push_str("[Tool completed. Context full. Turn ended.]\n");
+            self.hit_length = true;
+            self.finish_generation();
+            // A prefix ending inside a tool exchange is invalid on the next turn.
+            self.kv_tokens.clear();
+        }
         Some(StepResult {
             piece: if piece.is_empty() {
                 None
             } else {
                 Some(core::mem::take(piece))
             },
-            finished: false,
+            finished: !fits,
             power_changed: outcome.power_changed,
             loopcd_changed: outcome.loopcd_changed,
             accent_rgb_changed: outcome.accent_rgb_changed,
@@ -1143,6 +1183,13 @@ impl LlmSession {
     /// direct/RouteCrack 2.0 speculative decode round) so Core 0 keeps input polling
     /// and Cranpose UI rendering live and responsive at all times.
     pub fn step(&mut self) -> StepResult {
+        if let Some(ticket) = &self.pending_build {
+            let Some(result) = tools::completed_build(ticket) else {
+                return StepResult::empty();
+            };
+            self.pending_build = None;
+            return self.complete_tool(&mut String::new(), result).unwrap_or_else(StepResult::empty);
+        }
         match self.phase {
             SessionPhase::Idle => StepResult::empty(),
             SessionPhase::Prefilling {
@@ -1290,6 +1337,11 @@ impl LlmSession {
                 self.generated_tokens.push(tok);
                 self.metrics.tokens_generated = self.generated_tokens.len();
                 self.metrics.total_tokens_ever += 1;
+                if self.generated_tokens.len() == 1 {
+                    let now = cpu::now_nanos();
+                    kprintln!("[FIRST_TOKEN] boot_ms={} request_ms={} backend={}",
+                        now / 1_000_000, now.saturating_sub(self.t_start_ns) / 1_000_000, self.backend());
+                }
 
                 let mut piece = String::new();
                 let tool_ready = self.consume_generated_token(tok, &mut piece);

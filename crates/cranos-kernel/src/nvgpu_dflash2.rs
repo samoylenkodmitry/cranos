@@ -100,7 +100,7 @@ fn load_or_reuse_drafter_bytes() -> Option<(&'static [u8], String)> {
         return None;
     }
     let t0 = cpu::now_nanos();
-    let mut noop = |_, _| {};
+    let mut noop = |_, _| Ok(());
     if let Err(e) = ext4::load_model_to_phys(picked, ptr as u64, &mut noop) {
         kprintln!("[nvgpu-dflash2] NVMe load '{}' failed: {}", picked.filename, e);
         unsafe { alloc::alloc::dealloc(ptr, layout) };

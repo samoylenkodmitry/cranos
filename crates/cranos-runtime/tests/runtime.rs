@@ -1,0 +1,293 @@
+use cranos_runtime::{
+    builder::{Builds, decode_output},
+    continuation_fits,
+};
+
+fn disk(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut d = b"CRWS0001".to_vec();
+    d.extend((files.len() as u32).to_le_bytes());
+    for (path, data) in files {
+        d.extend((path.len() as u32).to_le_bytes());
+        d.extend((data.len() as u32).to_le_bytes());
+        d.extend(path.as_bytes());
+        d.extend(*data);
+    }
+    d
+}
+#[test]
+fn failed_build_clears_candidate_and_keeps_diagnostics() {
+    let mut builds = Builds::new();
+    let id = builds.begin();
+    let good = disk(&[(".vm_status.txt", b"0\n"), ("app", b"\x7fELF")]);
+    builds
+        .publish(id, decode_output(&good, Some(0)).unwrap(), None)
+        .unwrap();
+    assert_eq!(builds.select(None, None, false).unwrap().0, "app");
+    builds.begin();
+    let bad = disk(&[
+        (".vm_status.txt", b"1"),
+        (".vm_log.txt", b"bad input"),
+        ("app", b"\x7fELF"),
+    ]);
+    assert!(
+        decode_output(&bad, Some(2))
+            .unwrap_err()
+            .contains("bad input")
+    );
+    assert!(builds.select(None, None, false).is_err());
+    assert!(
+        builds
+            .publish(id, decode_output(&good, Some(0)).unwrap(), None)
+            .is_err()
+    );
+}
+#[test]
+fn incomplete_transfers_never_publish_partial_output() {
+    let good = disk(&[(".vm_status.txt", b"0\n"), ("app", b"\x7fELF")]);
+    for n in 0..good.len() {
+        assert!(decode_output(&good[..n], Some(0)).is_err());
+    }
+    assert!(decode_output(&good, None).is_err());
+    assert!(decode_output(&good, Some(3)).is_err());
+    for bad in [
+        disk(&[("app", b"\x7fELF")]),
+        disk(&[(".vm_status.txt", b"0"), (".vm_status.txt", b"1")]),
+        disk(&[(".vm_status.txt", b"invalid")]),
+        disk(&[(".vm_status.txt", b"0"), ("../app", b"")]),
+    ] {
+        assert!(decode_output(&bad, Some(0)).is_err());
+    }
+}
+#[test]
+fn explicit_artifacts_separate_kernels_from_apps() {
+    let mut builds = Builds::new();
+    let id = builds.begin();
+    let outputs = disk(&[
+        (".vm_status.txt", b"0"),
+        ("app", b"\x7fELF"),
+        ("helper", b"\x7fELF larger"),
+        ("kernel", b"\x7fELF"),
+        ("readme", b"hello"),
+    ]);
+    builds
+        .publish(
+            id,
+            decode_output(&outputs, Some(0)).unwrap(),
+            Some("kernel".into()),
+        )
+        .unwrap();
+    assert!(builds.select(None, None, false).is_err());
+    assert_eq!(
+        builds.select(Some(id), Some("app"), false).unwrap().0,
+        "app"
+    );
+    assert!(builds.select(Some(id), Some("readme"), false).is_err());
+    assert!(builds.select(Some(id), Some("app"), true).is_err());
+    assert!(builds.select(Some(id), None, true).is_err());
+    assert!(builds.select(Some(id), Some("kernel"), false).is_err());
+    assert!(builds.select(Some(id), Some("kernel"), true).is_ok());
+    assert!(builds.select(Some(id + 1), Some("app"), false).is_err());
+}
+#[test]
+fn tool_result_context_boundary() {
+    assert!(continuation_fits(1024, 944, 32));
+    assert!(!continuation_fits(1024, 945, 32));
+    assert!(!continuation_fits(1024, 945, usize::MAX));
+}
+
+use cranos_runtime::tasks::{Action, MAX_TASKS, Registry, Sensor};
+
+fn edit(r: &mut Registry, id: &str, action: Action<'_>) {
+    r.apply(id, action, 0, |_| panic!("unexpected persistence"))
+        .unwrap();
+}
+
+#[test]
+fn headless_to_window_and_back_preserves_one_sampler() {
+    let mut r = Registry::new();
+    edit(&mut r, "heat", Action::Run("gpu_c 1000 60 1 line"));
+    let id = r.get("heat").unwrap().instance().unwrap();
+    for (ms, v) in [(0, 60), (1000, 80), (2000, 70)] {
+        assert!(!r.tick(ms, |s| {
+            assert_eq!(s, Sensor::Gpu);
+            Some(v)
+        }));
+        r.tick(ms + 1, |_| panic!("double sample"));
+    }
+    edit(&mut r, "heat", Action::Open);
+    let surface = r.get("heat").unwrap().surface().unwrap();
+    edit(&mut r, "heat", Action::Run("gpu_c 1000 60 2 bars"));
+    edit(&mut r, "heat", Action::Open);
+    let t = r.get("heat").unwrap();
+    assert_eq!(t.series(), vec![Some(60.), Some(70.), Some(75.)]);
+    assert_eq!(t.instance(), Some(id));
+    assert_eq!(t.surface(), Some(surface));
+    assert_eq!(t.peak(), Some(80));
+    let revision = t.revision();
+    for bad in [
+        "gpu_c 1000 60 2 bogus",
+        "cpu_c 1000 60 2 line",
+        "gpu_c 1000 60 2 line extra",
+    ] {
+        assert!(r.apply("heat", Action::Run(bad), 0, |_| Ok(())).is_err());
+        assert_eq!(r.get("heat").unwrap().revision(), revision);
+    }
+    edit(&mut r, "heat", Action::Undo);
+    assert_eq!(
+        r.get("heat").unwrap().series(),
+        vec![Some(60.), Some(80.), Some(70.)]
+    );
+    edit(&mut r, "heat", Action::Close);
+    assert!(!r.tick(3000, |_| Some(85)));
+    assert_eq!(r.get("heat").unwrap().peak(), Some(85));
+    edit(&mut r, "heat", Action::Open);
+    assert_ne!(r.get("heat").unwrap().surface(), Some(surface));
+    assert_eq!(r.get("heat").unwrap().instance(), Some(id));
+    edit(&mut r, "heat", Action::Stop);
+    assert_eq!(r.get("heat").unwrap().surface(), None);
+    r.tick(5000, |_| panic!("stopped sampler"));
+}
+#[test]
+fn pins_are_transactional_and_restore_dormant() {
+    let mut r = Registry::new();
+    edit(&mut r, "heat", Action::Run("gpu_c 1000 60 1 line"));
+    edit(&mut r, "other", Action::Run("cpu_c 1000 60 1 line"));
+    let mut disk = String::new();
+    r.apply("heat", Action::Pin(true), 0, |s| {
+        disk = s.to_owned();
+        Ok(())
+    })
+    .unwrap();
+    r.tick(0, |_| Some(75));
+    assert!(
+        r.apply("heat", Action::Run("gpu_c 1000 60 5 bars"), 1, |_| Err(
+            "full"
+        ))
+        .is_err()
+    );
+    assert_eq!(r.get("heat").unwrap().peak(), Some(75));
+    assert_eq!(r.snapshot(), disk);
+    let mut restored = Registry::restore(&disk).unwrap();
+    assert_eq!(restored.tasks().len(), 1);
+    restored.tick(0, |_| panic!("autostart"));
+    edit(&mut restored, "heat", Action::Open);
+    assert!(restored.tick(0, |_| Some(33)));
+    assert_eq!(restored.get("heat").unwrap().peak(), Some(33));
+    assert!(Registry::restore("CRANTASK1\nheat bad\n").is_err());
+}
+#[test]
+fn missing_sensor_and_clock_gaps_are_not_zero_or_invented_samples() {
+    let mut r = Registry::new();
+    edit(&mut r, "absent", Action::Run("gpu_c 250 4 2 bars"));
+    r.tick(0, |_| None);
+    assert_eq!(r.get("absent").unwrap().peak(), None);
+    r.tick(250, |_| Some(100));
+    r.tick(500, |_| Some(40));
+    assert_eq!(
+        r.get("absent").unwrap().series(),
+        vec![None, None, Some(70.)]
+    );
+    let mut reads = 0;
+    r.tick(50_000, |_| {
+        reads += 1;
+        Some(42)
+    });
+    let t = r.get("absent").unwrap();
+    assert_eq!(reads, 1);
+    assert_eq!(t.series(), vec![None; 4]);
+    assert_eq!(t.latest(), Some(42));
+    assert_eq!(t.peak(), Some(100));
+}
+#[test]
+fn bounded_instances_route_independently() {
+    let mut r = Registry::new();
+    let src = Action::Run("cpu_mhz 500 60 1 bars");
+    for i in 0..MAX_TASKS {
+        let name = format!("clock{i}");
+        edit(&mut r, &name, src);
+        edit(&mut r, &name, Action::Open);
+    }
+    assert!(r.apply("overflow", src, 0, |_| Ok(())).is_err());
+    let other = r.get("clock1").unwrap().surface().unwrap();
+    assert_ne!(r.get("clock0").unwrap().surface(), Some(other));
+    edit(&mut r, "clock0", Action::Remove);
+    assert_eq!(r.get("clock1").unwrap().surface(), Some(other));
+    edit(&mut r, "clock0", src);
+    for s in [
+        "gpu_c 1 60 1 line",
+        "cpu_c 250 12345 1 line",
+        "cpu_c 250 3 0 bars",
+        "cpu_c 250 3 4 bars",
+        "bad 250 3 2 line",
+    ] {
+        let mut probe = Registry::new();
+        assert!(
+            probe
+                .apply("invalid", Action::Run(s), 1, |_| Ok(()))
+                .is_err()
+        );
+        assert!(probe.tasks().is_empty());
+    }
+}
+
+#[test]
+fn boot_requires_a_unique_exact_path_and_preserves_manual_and_preload_modes() {
+    use cranos_runtime::{BootModel::*, boot_model};
+    let a = "vol0:/models/small.gguf";
+    let b = "vol1:/models/small.gguf";
+    let select = |v: &[u8]| boot_model(false, Some(v), [a, b].into_iter());
+    assert_eq!(boot_model(false, None, [a].into_iter()), Ok(Manual));
+    assert_eq!(
+        boot_model(true, Some(b"missing"), [a].into_iter()),
+        Ok(Preloaded)
+    );
+    assert_eq!(select(format!("{b}\r\n").as_bytes()), Ok(Discovered(1)));
+    assert_eq!(
+        boot_model(false, Some(b.as_bytes()), [b, a].into_iter()),
+        Ok(Discovered(0))
+    );
+    assert!(boot_model(false, Some(a.as_bytes()), [a, a].into_iter()).is_err());
+    for bad in [
+        "0",
+        "small.gguf",
+        "vol1:/models/Small.gguf",
+        "",
+        "missing",
+        "a\nb",
+    ] {
+        assert!(select(bad.as_bytes()).is_err());
+    }
+    assert!(select(&[0xff]).is_err());
+    assert!(select(format!("{a}{}", " ".repeat(1024)).as_bytes()).is_err());
+}
+
+#[test]
+fn cooperative_guest_retains_state_and_drops_it_on_cancel() {
+    use cranos_runtime::{checkpoint, drive};
+    let mut polls = 0;
+    let work = async {
+        let mut counter = 0;
+        for _ in 0..3 {
+            counter += 1;
+            checkpoint().await;
+        }
+        counter
+    };
+    assert_eq!(
+        drive(work, || {
+            polls += 1;
+            Ok(())
+        }),
+        3
+    );
+    assert_eq!(polls, 3);
+    let mut owned = Some(1);
+    let work = async {
+        let _borrow = owned.take();
+        checkpoint().await;
+        owned = Some(2);
+        100
+    };
+    assert_eq!(drive(work, || Err(7)), 7);
+    assert!(owned.is_none());
+}

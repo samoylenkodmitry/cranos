@@ -134,6 +134,18 @@ pub fn list_saved_apps() -> Vec<String> {
     names
 }
 
+/// Check direct control names before publishing a new revision or writing RAM.
+/// Include user functions and callbacks, without invoking their bodies in preview.
+fn parse_app(code: &str) -> Result<Rc<ScriptProgram>, String> {
+    let program = parse_program(code)?;
+    program.check_constructors(&[
+        "Modifier", "TextStyle", "Column", "Row", "Box", "Card", "Surface",
+        "Spacer", "Divider", "Text", "Button", "TextField", "ProgressBar",
+        "Slider", "Switch", "Checkbox", "Canvas", "LazyColumn",
+    ])?;
+    Ok(program)
+}
+
 /// Activates the built-in showcase or a named app stored in `/ram/apps/<name>.cp.cs`.
 pub fn select_app(name: &str) -> Result<(), String> {
     let code = if name == "showcase" && cranscript::ram_read(&app_ram_path("showcase")).is_none() {
@@ -143,6 +155,7 @@ pub fn select_app(name: &str) -> Result<(), String> {
         cranscript::ram_read(&app_ram_path(&clean))
             .ok_or_else(|| format!("compose app '{clean}' not found"))?
     };
+    parse_app(&code)?;
     let rev = SOURCE_REV.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let mut guard = ACTIVE_APP.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(ActiveAppSource {
@@ -166,7 +179,7 @@ pub fn handle_tool(
             let Some(src) = code else {
                 return (Err(String::from("missing 'code'")), false);
             };
-            let res = parse_program(src).map(|p| format!("ok: parsed {} top-level statements", p.stmt_count()));
+            let res = parse_app(src).map(|p| format!("ok: parsed {} top-level statements", p.stmt_count()));
             (res, false)
         }
         "list" => {
@@ -214,7 +227,7 @@ pub fn handle_tool(
                 Ok(c) => c,
                 Err(e) => return (Err(e), false),
             };
-            let stmts = match parse_program(src) {
+            let stmts = match parse_app(src) {
                 Ok(p) => p.stmt_count(),
                 Err(e) => return (Err(format!("parse error: {e}")), false),
             };
@@ -232,7 +245,7 @@ pub fn handle_tool(
             NEEDS_RECOMPOSE.store(true, Ordering::Release);
             (
                 Ok(format!(
-                    "running compose app '{clean}' ({stmts} statements, saved to {path}); opened Cranpose Apps window."
+                    "validated '{clean}' ({stmts} statements), saved to {path}, requested Cranpose Apps window."
                 )),
                 true,
             )
@@ -445,7 +458,7 @@ impl PersistentStore {
         self.start_ns = now;
         self.last_frame_ns = now;
         self.frame_time_s = 0.0;
-        match parse_program(code) {
+        match parse_app(code) {
             Ok(prog) => {
                 self.program = Some(prog);
                 self.last_error = None;
@@ -2295,6 +2308,7 @@ pub fn ComposeAppsView(accent: Color, host_rev: u64) {
             horizontal_alignment: HorizontalAlignment::Start,
         },
         move || {
+            crate::tasks::TaskLauncher(accent, crate::tasks::view_revision());
             let tabs_row = tabs.clone();
             let active_row = active_name.clone();
             let store_reset = Rc::clone(&store);
@@ -2515,7 +2529,8 @@ fn App() {
 }
 "##;
 
-const API_DOCS: &str = r##"Cranpose Live Compose Runtime (`compose_app` tool, files in `/ram/apps/<name>.cp.cs`):
+const API_DOCS: &str = r##"Use task_value("name","peak") or task_value("name","latest") to read a task (number or null).
+Cranpose Live Compose Runtime (`compose_app` tool, files in `/ram/apps/<name>.cp.cs`):
 Define `fn App() { ... }` using Jetpack-Compose-style declarative CranScript (supports `.` method chaining, `|| { ... }` / `|x| expr` closures, and `if cond { a } else { b }` expressions).
 
 State & Lifecycle (keys are optional; positional Compose slot keys are assigned automatically):

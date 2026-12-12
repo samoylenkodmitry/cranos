@@ -1,0 +1,404 @@
+//! Bounded, read-only tasks. A revision describes the view. A sampler runs even
+//! when there is no composition or model. Only an explicit start acquires a source.
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
+use core::fmt::Write;
+
+pub const MAX_TASKS: usize = 8;
+pub type Result<T> = core::result::Result<T, &'static str>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sensor {
+    Cpu,
+    Gpu,
+    CpuFan,
+    GpuFan,
+    Clock,
+}
+
+impl Sensor {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu_c",
+            Self::Gpu => "gpu_c",
+            Self::CpuFan => "cpu_fan_pct",
+            Self::GpuFan => "gpu_fan_pct",
+            Self::Clock => "cpu_mhz",
+        }
+    }
+    pub fn unit(self) -> &'static str {
+        match self {
+            Self::Cpu | Self::Gpu => "°C",
+            Self::CpuFan | Self::GpuFan => "%",
+            Self::Clock => "MHz",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plot {
+    Line,
+    Bars,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Program {
+    pub sensor: Sensor,
+    period_ms: u64,
+    count: usize,
+    pub mean: usize,
+    pub plot: Plot,
+}
+
+pub const SYNTAX: &str = "Expected <cpu_c|gpu_c|cpu_fan_pct|gpu_fan_pct|cpu_mhz> <period_ms 250..60000> <samples 2..600> <mean 1..samples> <line|bars>";
+
+impl Program {
+    pub fn parse(source: &str) -> Result<Self> {
+        let mut fields = source.split_ascii_whitespace();
+        let sensor = match fields.next() {
+            Some("cpu_c") => Sensor::Cpu,
+            Some("gpu_c") => Sensor::Gpu,
+            Some("cpu_fan_pct") => Sensor::CpuFan,
+            Some("gpu_fan_pct") => Sensor::GpuFan,
+            Some("cpu_mhz") => Sensor::Clock,
+            _ => return Err(SYNTAX),
+        };
+        let period_ms = fields
+            .next()
+            .and_then(|s| s.parse().ok())
+            .filter(|n| (250..=60_000).contains(n))
+            .ok_or(SYNTAX)?;
+        let count = fields
+            .next()
+            .and_then(|s| s.parse().ok())
+            .filter(|n| (2..=600).contains(n))
+            .ok_or(SYNTAX)?;
+        let mean = fields
+            .next()
+            .and_then(|s| s.parse().ok())
+            .filter(|n| (1..=count).contains(n))
+            .ok_or(SYNTAX)?;
+        let plot = match fields.next() {
+            Some("line") => Plot::Line,
+            Some("bars") => Plot::Bars,
+            _ => return Err(SYNTAX),
+        };
+        if fields.next().is_some() {
+            return Err(SYNTAX);
+        }
+        Ok(Self {
+            sensor,
+            period_ms,
+            count,
+            mean,
+            plot,
+        })
+    }
+    pub fn source(self) -> String {
+        format!(
+            "{} {} {} {} {}",
+            self.sensor.key(),
+            self.period_ms,
+            self.count,
+            self.mean,
+            if self.plot == Plot::Line {
+                "line"
+            } else {
+                "bars"
+            }
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Revision {
+    id: u64,
+    program: Program,
+}
+#[derive(Clone, Debug)]
+struct Instance {
+    id: u64,
+    next_ms: u64,
+    samples: VecDeque<Option<u32>>,
+    peak: Option<u32>,
+    surface: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Task {
+    name: String,
+    current: Revision,
+    previous: Option<Revision>,
+    instance: Option<Instance>,
+    pinned: bool,
+}
+
+impl Task {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn program(&self) -> Program {
+        self.current.program
+    }
+    pub fn revision(&self) -> u64 {
+        self.current.id
+    }
+    pub fn instance(&self) -> Option<u64> {
+        self.instance.as_ref().map(|i| i.id)
+    }
+    pub fn surface(&self) -> Option<u64> {
+        self.instance.as_ref().and_then(|i| i.surface)
+    }
+    pub fn peak(&self) -> Option<u32> {
+        self.instance.as_ref()?.peak
+    }
+    pub fn latest(&self) -> Option<u32> {
+        self.instance.as_ref()?.samples.back().copied().flatten()
+    }
+    pub fn pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Use a gap for any missing observation in the rolling window.
+    pub fn series(&self) -> Vec<Option<f32>> {
+        let Some(i) = &self.instance else {
+            return Vec::new();
+        };
+        let width = self.program().mean;
+        let mut out = Vec::with_capacity(i.samples.len());
+        let (mut sum, mut missing) = (0u64, 0usize);
+        for (idx, &v) in i.samples.iter().enumerate() {
+            sum += v.unwrap_or_default() as u64;
+            missing += usize::from(v.is_none());
+            if idx >= width {
+                let prev = i.samples[idx - width];
+                sum -= prev.unwrap_or_default() as u64;
+                missing -= usize::from(prev.is_none());
+            }
+            out.push((missing == 0).then(|| sum as f32 / width.min(idx + 1) as f32));
+        }
+        out
+    }
+    pub fn report(&self) -> String {
+        let value =
+            |v: Option<u32>| v.map_or_else(|| String::from("unavailable"), |v| format!("{v}"));
+        format!(
+            "{} rev={} instance={} visible={} pinned={} source='{}' latest={} peak={} samples={}",
+            self.name,
+            self.revision(),
+            self.instance()
+                .map_or_else(|| String::from("stopped"), |id| format!("{id}")),
+            self.surface().is_some(),
+            self.pinned,
+            self.program().source(),
+            value(self.latest()),
+            value(self.peak()),
+            self.instance.as_ref().map_or(0, |i| i.samples.len())
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Action<'a> {
+    Run(&'a str),
+    Start,
+    Open,
+    Close,
+    Stop,
+    Undo,
+    Remove,
+    Pin(bool),
+}
+
+#[derive(Clone, Debug)]
+pub struct Registry {
+    tasks: Vec<Task>,
+    serial: u64,
+}
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Registry {
+    pub const fn new() -> Self {
+        Self {
+            tasks: Vec::new(),
+            serial: 0,
+        }
+    }
+    pub fn tasks(&self) -> &[Task] {
+        &self.tasks
+    }
+    pub fn get(&self, name: &str) -> Result<&Task> {
+        self.tasks
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or("task not found")
+    }
+
+    /// Changes to a pinned definition only take effect after the backing store
+    /// accepted the candidate. Sampling and view attachment never write to disk.
+    pub fn apply(
+        &mut self,
+        name: &str,
+        action: Action<'_>,
+        now: u64,
+        save: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
+        let disk = matches!(action, Action::Pin(_))
+            || (matches!(action, Action::Run(_) | Action::Undo | Action::Remove)
+                && self.get(name).is_ok_and(Task::pinned));
+        if disk {
+            let mut next = self.clone();
+            next.change(name, action, now)?;
+            let data = next.snapshot();
+            if data != self.snapshot() {
+                save(&data)?;
+            }
+            *self = next;
+            Ok(())
+        } else {
+            self.change(name, action, now)
+        }
+    }
+
+    fn change(&mut self, name: &str, action: Action<'_>, now: u64) -> Result<()> {
+        if name.is_empty()
+            || name.len() > 32
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err("task name must be 1..32 ASCII letters, digits, - or _");
+        }
+        let mut index = self.tasks.iter().position(|t| t.name == name);
+        if let Action::Run(source) = action {
+            let program = Program::parse(source)?;
+            if let Some(idx) = index {
+                let task = &mut self.tasks[idx];
+                let old = task.program();
+                if (old.sensor, old.period_ms, old.count)
+                    != (program.sensor, program.period_ms, program.count)
+                {
+                    return Err("new sampler requires a new name; existing data retained");
+                }
+                if old != program {
+                    self.serial += 1;
+                    task.previous = Some(task.current);
+                    task.current = Revision {
+                        id: self.serial,
+                        program,
+                    };
+                }
+            } else {
+                if self.tasks.len() >= MAX_TASKS {
+                    return Err("task registry full");
+                }
+                self.serial += 1;
+                index = Some(self.tasks.len());
+                self.tasks.push(Task {
+                    name: name.into(),
+                    current: Revision {
+                        id: self.serial,
+                        program,
+                    },
+                    previous: None,
+                    instance: None,
+                    pinned: false,
+                });
+            }
+        }
+        let idx = index.ok_or("task not found")?;
+        let task = &mut self.tasks[idx];
+        match action {
+            Action::Run(_) | Action::Start | Action::Open => {
+                if task.instance.is_none() {
+                    self.serial += 1;
+                    task.instance = Some(Instance {
+                        id: self.serial,
+                        next_ms: now,
+                        samples: VecDeque::with_capacity(task.program().count),
+                        peak: None,
+                        surface: None,
+                    });
+                }
+                if matches!(action, Action::Open)
+                    && let Some(i) = task.instance.as_mut()
+                    && i.surface.is_none()
+                {
+                    self.serial += 1;
+                    i.surface = Some(self.serial);
+                }
+            }
+            Action::Close => {
+                if let Some(i) = &mut task.instance {
+                    i.surface = None
+                }
+            }
+            Action::Stop => task.instance = None,
+            Action::Pin(pin) => task.pinned = pin,
+            Action::Remove => {
+                self.tasks.remove(idx);
+            }
+            Action::Undo => {
+                let prev = task.previous.as_mut().ok_or("no previous revision")?;
+                core::mem::swap(prev, &mut task.current);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn tick(&mut self, now: u64, mut read: impl FnMut(Sensor) -> Option<u32>) -> bool {
+        let mut redraw = false;
+        for t in &mut self.tasks {
+            let p = t.program();
+            let Some(i) = &mut t.instance else { continue };
+            if now < i.next_ms {
+                continue;
+            }
+            // Bound catch-up even after a long suspension. Never backfill stale data.
+            let skipped = (now - i.next_ms) / p.period_ms;
+            i.next_ms = now.saturating_add(p.period_ms - (now - i.next_ms) % p.period_ms);
+            for _ in 0..skipped.min(p.count as u64) {
+                if i.samples.len() == p.count {
+                    i.samples.pop_front();
+                }
+                i.samples.push_back(None);
+            }
+            let v = read(p.sensor);
+            i.peak = i.peak.max(v);
+            if i.samples.len() == p.count {
+                i.samples.pop_front();
+            }
+            i.samples.push_back(v);
+            redraw |= i.surface.is_some();
+        }
+        redraw
+    }
+
+    pub fn snapshot(&self) -> String {
+        let mut out = String::from("CRANTASK1\n");
+        for t in self.tasks.iter().filter(|t| t.pinned) {
+            let _ = writeln!(out, "{} {}", t.name, t.program().source());
+        }
+        out
+    }
+    /// Restored tasks stay dormant until a user or agent explicitly starts them.
+    pub fn restore(data: &str) -> Result<Self> {
+        let mut lines = data.lines();
+        if lines.next() != Some("CRANTASK1") {
+            return Err("unsupported task store");
+        }
+        let mut r = Self::new();
+        for line in lines {
+            let (name, source) = line.split_once(' ').ok_or("bad task record")?;
+            if r.get(name).is_ok() {
+                return Err("duplicate task");
+            }
+            r.change(name, Action::Run(source), 0)?;
+            r.change(name, Action::Stop, 0)?;
+            r.change(name, Action::Pin(true), 0)?;
+        }
+        Ok(r)
+    }
+}

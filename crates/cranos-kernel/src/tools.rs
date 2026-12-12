@@ -29,9 +29,10 @@ use crate::xhci;
 
 /// Compact canonical JSON entries for built-in bare-metal specialist tools (`sort_keys=true`).
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
+    r#"{"description":"Generate a background telemetry task. sources reports sensor availability. run(id,source) starts or revises it. Example source: gpu_c 1000 60 1 line. Fields: cpu_c|gpu_c|cpu_mhz|cpu_fan_pct|gpu_fan_pct, period ms 250..60000, count 2..600, moving average width 1..count, line|bars. Use open for a graph; query returns latest and peak. pin saves the definition for manual start on reboot.","name":"task","parameters":{"properties":{"action":{"enum":["sources","run","start","query","list","open","close","undo","pin","unpin","stop","remove"],"type":"string"},"id":{"type":"string"},"source":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"List firmware ACPI tables (including DSDT and indexed SSDTs) with checksum audit, or hex-dump up to 2 KiB of a named 4-character table (sig, optional index for repeated SSDTs, optional byte offset).","name":"acpi_tables","parameters":{"properties":{"index":{"type":"integer"},"offset":{"type":"integer"},"sig":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Play polyphonic chords, drums (K/S/H/P/T), and melodies on Intel HDA speakers or freq+ms+wave.","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Manage A/B UEFI kernel boot slots with watchdog rollback and inspect persistent crash logs. action: status, arm_last (stage last vm_exec 64-bit ELF to Slot B; optional tries=1..3), promote, clear, last_crash.","name":"boot_slots","parameters":{"properties":{"action":{"type":"string"},"tries":{"type":"integer"}},"required":["action"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Manage A/B UEFI kernel boot slots with watchdog rollback and inspect persistent crash logs. action: status, arm_last (stage last vm_exec 64-bit ELF to Slot B; optional tries=1..3), promote, clear, last_crash. arm_last requires build_id and artifact matching kernel_output.","name":"boot_slots","parameters":{"properties":{"action":{"type":"string"},"artifact":{"type":"string"},"build_id":{"type":"integer"},"tries":{"type":"integer"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Evaluate math (+,-,*,/,%,^,**,sqrt,abs,sin,cos,tan,ln,log10,exp,floor,ceil,pi,e,0x,0b).","name":"calc","parameters":{"properties":{"expr":{"type":"string"}},"required":["expr"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Build and run live Jetpack-Compose-style Cranpose GUI apps (action: docs, run(name,code), check(code), list, open(name), remove(name)).","name":"compose_app","parameters":{"properties":{"action":{"type":"string"},"code":{"type":"string"},"name":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect or safely repair files on the FAT32 EFI System Partition (auto .BAK backup on write; writes need F8 unlock) and list UEFI boot entries. action: list(path), read(path), write(path,content), boot_entries.","name":"esp_rescue","parameters":{"properties":{"action":{"type":"string"},"content":{"type":"string"},"path":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
@@ -54,12 +55,12 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Register or remove a CranScript program as a persistent callable tool saved to /esp/CRANOS.DAT. Pass name+script (and description), or name+remove=true.","name":"register_tool","parameters":{"properties":{"description":{"type":"string"},"name":{"type":"string"},"remove":{"type":"boolean"},"script":{"type":"string"}},"required":["name"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Boot an on-demand disposable bare-metal AMD SVM Linux micro-VM (zero Linux runs at rest; 100% guest RAM reclaimed on exit). preset: wayland (CRANOSWL.CPO bridge demo), builder (CRANOSBL.CPO + slotb_builder.img offline rustc/Slot-B staging), or custom (kernel, initrd, blk, cmdline, mem_mib, max_exits).","name":"run_linux_vm","parameters":{"properties":{"blk":{"type":"string"},"cmdline":{"type":"string"},"gpu_passthrough":{"type":"boolean"},"initrd":{"type":"string"},"kernel":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"},"preset":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run CranScript (code or /ram path) with canvas, audio, ext4, Ring-0 PCI/MMIO/mem/IO/MSR/ACPI/DMA, raw xHCI USB, and ELF builtins. Pass arg='hw_docs' with no code for full hardware primitive signatures.","name":"run_script","parameters":{"properties":{"arg":{"type":"string"},"code":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Test and persist Ring-3 W^X ELF64 binaries compiled by vm_exec. action: list, run_last(a0..a3), install_last(name,a0,a1,expect_rax), run(name,a0,a1), remove(name).","name":"sandbox_elf","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"action":{"type":"string"},"expect_rax":{"type":"integer"},"name":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Test and persist Ring-3 W^X ELF64 binaries compiled by vm_exec. action: list, run_last(a0..a3), install_last(name,a0,a1,expect_rax), run(name,a0,a1), remove(name). Specify build_id and artifact for multiple outputs.","name":"sandbox_elf","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"action":{"type":"string"},"artifact":{"type":"string"},"build_id":{"type":"integer"},"expect_rax":{"type":"integer"},"name":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Query the RAM-resident NVMe search index built by index_files. mode: bm25 (default ranked words) or substr (trigram exact substring).","name":"search_index","parameters":{"properties":{"limit":{"type":"integer"},"mode":{"type":"string"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, ESP, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run a full non-destructive bare-metal triage sweep (NVMe SMART + Error Logs, CPU MCA, PCIe links/AER, SMBIOS DIMMs, ACPI, GPU, Network, UEFI Boot Entries).","name":"triage","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"List all USB devices detected across active xHCI root ports with VID:PID, class/subclass/protocol, interface descriptors, and endpoints resolved dynamically from usb.ids.","name":"usb_list","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Run a shell command inside a disposable bare-metal AMD SVM Linux micro-VM with all /ram files unpacked into /work. Files written to /work/out return to /ram/out (text) and cache the produced binary for sandbox_elf or boot_slots; 100% of guest RAM is reclaimed on exit.","name":"vm_exec","parameters":{"properties":{"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"kernel":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"required":["cmd"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Run cmd in a disposable Linux VM. action=run waits, start detaches, status/cancel require build_id. inputs: newline-separated relative /ram paths (default all). Returns build_id and /work/out files with SHA256. Declare kernel_output only for an explicit kernel build.","name":"vm_exec","parameters":{"properties":{"action":{"type":"string","enum":["run","start","status","cancel"]},"build_id":{"type":"integer"},"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"inputs":{"type":"string"},"kernel":{"type":"string"},"kernel_output":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Fetch an http:// or https:// URL over bare-metal TLS 1.3 (Mozilla root CA verified) and extract clean Markdown text.","name":"web_fetch","parameters":{"properties":{"max_chars":{"type":"integer"},"url":{"type":"string"}},"required":["url"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Search the live web over bare-metal TLS 1.3. engine: auto (default), ddg, wikipedia, github, or searxng.","name":"web_search","parameters":{"properties":{"engine":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
@@ -86,6 +87,7 @@ pub(crate) fn json_escape(s: &str) -> String {
 
 const CORE_TOOL_NAMES: &[&str] = &[
     "compose_app",
+    "task",
     "find_tools",
     "list_files",
     "read_file",
@@ -107,7 +109,7 @@ fn tool_category(name: &str) -> &'static str {
         "zim_list" | "zim_read" | "zim_search" => "zim",
         "calc" | "exec_sandbox" | "find_tools" | "get_time" | "os_tune" | "register_tool"
         | "run_script" | "sandbox_elf" | "sys_info" => "system",
-        "compose_app" | "open_demo" => "ui",
+        "compose_app" | "task" | "open_demo" => "ui",
         "run_linux_vm" | "vm_exec" => "vm",
         "audio_play" => "audio",
         "boot_slots" | "esp_rescue" => "boot",
@@ -173,7 +175,36 @@ pub struct ToolContext<'a> {
     pub decode_cores: usize,
 }
 
+pub type BuildReceipt = crate::build_job::Receipt<(String, String)>;
+type BuildSlot = crate::build_job::Slot<(String, String)>;
+static BUILDER: std::sync::Mutex<BuildSlot> = std::sync::Mutex::new(BuildSlot::new());
+
+fn builder() -> std::sync::MutexGuard<'static, BuildSlot> {
+    BUILDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn poll_build() -> bool {
+    let mut slot = builder();
+    slot.tick(cpu::now_nanos);
+    slot.busy()
+}
+
+pub fn cancel_build(id: u64) {
+    builder().cancel(id, || cancelled(id));
+}
+
+fn cancelled(id: u64) -> (String, String) {
+    (format!("[vm_exec {id} cancelled]"),
+     format!("error: build_id={id} cancelled arena_bytes_after={}", mem::vm_arena_used_bytes()))
+}
+
+pub fn completed_build(receipt: &BuildReceipt) -> Option<ToolOutcome> {
+    let (display, body) = receipt.result()?;
+    Some(ToolOutcome::plain("vm_exec".into(), display.clone(), body.clone()))
+}
+
 pub struct ToolOutcome {
+    pub wait_for_build: Option<BuildReceipt>,
     pub resolved_name: String,
     pub display_line: String,
     pub result_text: String,
@@ -192,6 +223,7 @@ pub struct ToolOutcome {
 impl ToolOutcome {
     fn plain(resolved: String, display_line: String, result_text: String) -> Self {
         Self {
+            wait_for_build: None,
             resolved_name: resolved,
             display_line,
             result_text,
@@ -207,6 +239,15 @@ impl ToolOutcome {
             open_compose_app: false,
         }
     }
+}
+
+fn selected_output(payload: &str, kernel: bool) -> Result<(String, Vec<u8>), String> {
+    let id = extract_json_u64(payload, "build_id");
+    let name = extract_json_str(payload, "artifact");
+    if (payload.contains("\"build_id\"") && id.is_none()) || (payload.contains("\"artifact\"") && name.is_none()) {
+        return Err(String::from("invalid build_id or artifact"));
+    }
+    crate::svm::build_output(id, name.as_deref(), kernel)
 }
 
 fn parse_opt_hex16(raw: Option<String>) -> Option<u16> {
@@ -1535,129 +1576,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let text = crate::hwids::query_ids(&bus, vendor, device, subsys, query.as_deref(), limit);
             ToolOutcome::plain(resolved, format!("[tool hw_lookup({bus}) -> ok]"), text)
         }
-        "vm_exec" => {
-            let Some(cmd) = extract_json_str(json_payload, "cmd").filter(|s| !s.trim().is_empty()) else {
-                return ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool vm_exec -> error]"),
-                    String::from("error: missing required 'cmd' string"),
-                );
-            };
-            let kernel = extract_json_str(json_payload, "kernel")
-                .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
-            let initrd = extract_json_str(json_payload, "initrd")
-                .unwrap_or_else(|| String::from("/EFI/cranos/CRANOSBL.CPO"));
-            let blk = extract_json_str(json_payload, "blk")
-                .or_else(|| Some(String::from("vol0:/cranos/slotb_builder.img")));
-            let mem_mib = extract_json_usize(json_payload, "mem_mib").unwrap_or(768);
-            let disk_mib = extract_json_usize(json_payload, "disk_mib").unwrap_or(8);
-            let max_exits = extract_json_usize(json_payload, "max_exits").unwrap_or(6_000_000) as u32;
-            let script_body = format!("#!/usr/bin/bash\n{cmd}\n");
-            let snap = crate::cranscript::ram_snapshot();
-            let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(snap.len() + 1);
-            owned_entries.push((String::from(".cmd.sh"), script_body.into_bytes()));
-            for (path, body) in snap {
-                let rel = path.strip_prefix("/ram/").unwrap_or(&path);
-                if !rel.is_empty() && !rel.starts_with("out/") && rel != ".cmd.sh" {
-                    owned_entries.push((String::from(rel), body.into_bytes()));
-                }
-            }
-            let file_refs: Vec<(&str, &[u8])> = owned_entries
-                .iter()
-                .map(|(p, b)| (p.as_str(), b.as_slice()))
-                .collect();
-            match crate::svm::exec_workspace_in_linux_vm(
-                &kernel,
-                &initrd,
-                blk.as_deref(),
-                mem_mib,
-                disk_mib,
-                max_exits,
-                &file_refs,
-            ) {
-                Ok(res) => {
-                    let mut artifact_summary = Vec::new();
-                    let mut best_elf: Option<usize> = None;
-                    let mut best_any: Option<usize> = None;
-                    let mut vm_log: Option<String> = None;
-                    let mut vm_status: Option<String> = None;
-                    for (idx, (rel, data)) in res.out_files.iter().enumerate() {
-                        if rel == ".vm_log.txt" {
-                            let s = String::from_utf8_lossy(data);
-                            let clipped = if s.len() > 6000 {
-                                let mut start = s.len() - 6000;
-                                while !s.is_char_boundary(start) {
-                                    start += 1;
-                                }
-                                format!("...{}", &s[start..])
-                            } else {
-                                s.into_owned()
-                            };
-                            vm_log = Some(clipped);
-                            continue;
-                        }
-                        if rel == ".vm_status.txt" {
-                            vm_status = Some(String::from_utf8_lossy(data).trim().into());
-                            continue;
-                        }
-                        let is_elf = data.starts_with(b"\x7fELF");
-                        let saved_ram = if !is_elf && !data.contains(&0) {
-                            core::str::from_utf8(data)
-                                .ok()
-                                .and_then(|txt| crate::cranscript::ram_write(&format!("/ram/out/{rel}"), txt).ok())
-                                .is_some()
-                        } else {
-                            false
-                        };
-                        if is_elf && best_elf.is_none_or(|b| data.len() > res.out_files[b].1.len()) {
-                            best_elf = Some(idx);
-                        }
-                        if best_any.is_none_or(|b| data.len() > res.out_files[b].1.len()) {
-                            best_any = Some(idx);
-                        }
-                        let note = if saved_ram {
-                            " -> /ram/out"
-                        } else if is_elf {
-                            " (ELF)"
-                        } else {
-                            ""
-                        };
-                        artifact_summary.push(format!("  {rel} ({} bytes{note})", data.len()));
-                    }
-                    let cached = best_elf.or(best_any).map(|idx| {
-                        let (ref name, ref bytes) = res.out_files[idx];
-                        crate::svm::set_last_vm_artifact(name.clone(), bytes.clone());
-                        format!("{name} ({} bytes)", bytes.len())
-                    });
-                    let out_text = vm_log
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format_vm_serial(&res.serial_out));
-                    let status_str = vm_status.as_deref().unwrap_or("?");
-                    let mut report = format!(
-                        "exit_status={status_str} vm_exit={:#x} exits={} blk_reads={} arena_bytes_after={}\n",
-                        res.exit_code, res.total_exits, res.blk_reads, res.arena_bytes_after
-                    );
-                    if !artifact_summary.is_empty() {
-                        report.push_str(&format!("out_files ({}):\n{}\n", artifact_summary.len(), artifact_summary.join("\n")));
-                    }
-                    if let Some(c) = cached {
-                        report.push_str(&format!("cached_artifact: {c}\n"));
-                    }
-                    report.push_str("output:\n");
-                    report.push_str(&out_text);
-                    ToolOutcome::plain(
-                        resolved,
-                        format!("[tool vm_exec(rc={status_str}) -> {} out file(s)]", artifact_summary.len()),
-                        report,
-                    )
-                }
-                Err(err) => ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool vm_exec -> error]"),
-                    format!("error: {err}"),
-                ),
-            }
-        }
+        "vm_exec" => submit_build(json_payload),
         "sandbox_elf" => {
             let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("list"));
             let a0 = extract_json_u64(json_payload, "a0").unwrap_or(0);
@@ -1666,8 +1585,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let a3 = extract_json_u64(json_payload, "a3").unwrap_or(0);
             let res = match action.as_str() {
                 "list" => Ok(crate::elf_store::list_json()),
-                "run_last" => match crate::svm::last_vm_artifact() {
-                    Some((name, bytes)) => crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
+                "run_last" => match selected_output(json_payload, false) {
+                    Ok((name, bytes)) => crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
                         .map(|r| {
                             format!(
                                 "{{\"ok\":true,\"artifact\":\"{}\",\"bytes\":{},\"rax\":{},\"code_bytes\":{},\"elapsed_ns\":{}}}\n",
@@ -1679,15 +1598,15 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                             )
                         })
                         .map_err(|e| format!("{e:?}")),
-                    None => Err(String::from("no cached vm_exec binary artifact")),
+                    Err(err) => Err(err),
                 },
-                "install_last" => match (extract_json_str(json_payload, "name"), crate::svm::last_vm_artifact()) {
-                    (Some(name), Some((_, bytes))) => {
+                "install_last" => match (extract_json_str(json_payload, "name"), selected_output(json_payload, false)) {
+                    (Some(name), Ok((_, bytes))) => {
                         let expect = extract_json_u64(json_payload, "expect_rax");
                         crate::elf_store::install_verified(&name, &bytes, a0, a1, expect)
                     }
                     (None, _) => Err(String::from("missing 'name'")),
-                    (_, None) => Err(String::from("no cached vm_exec binary artifact")),
+                    (_, Err(err)) => Err(err),
                 },
                 "run" => match extract_json_str(json_payload, "name") {
                     Some(name) => crate::elf_store::run_module(&name, a0, a1),
@@ -1711,9 +1630,9 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 "last_crash" => Ok(crate::crash_log::read_last()),
                 "arm_last" => {
                     let tries = extract_json_usize(json_payload, "tries").unwrap_or(1) as u32;
-                    match crate::svm::last_vm_artifact() {
-                        Some((_, bytes)) => crate::boot_slots::stage_and_arm_slot_b(&bytes, tries),
-                        None => Err(String::from("no cached vm_exec ELF artifact")),
+                    match selected_output(json_payload, true) {
+                        Ok((_, bytes)) => crate::boot_slots::stage_and_arm_slot_b(&bytes, tries),
+                        Err(err) => Err(err),
                     }
                 }
                 "promote" => crate::boot_slots::promote_slot_b(),
@@ -1723,6 +1642,15 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             match res {
                 Ok(body) => ToolOutcome::plain(resolved, format!("[tool boot_slots({action}) -> ok]"), body),
                 Err(err) => ToolOutcome::plain(resolved, format!("[tool boot_slots({action}) -> error]"), format!("error: {err}")),
+            }
+        }
+        "task" => {
+            let action = extract_json_str(json_payload, "action").unwrap_or_default();
+            let id = extract_json_str(json_payload, "id").unwrap_or_default();
+            let source = extract_json_str(json_payload, "source").unwrap_or_default();
+            match crate::tasks::handle(&action, &id, &source) {
+                Ok(report) => ToolOutcome::plain(resolved, format!("[task {action} {id} -> ok]"), report),
+                Err(e) => ToolOutcome::plain(resolved, format!("[task {action} -> error]"), format!("error: {e}")),
             }
         }
         "compose_app" => {
@@ -2352,5 +2280,171 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 format!("error: unknown tool '{}'", resolved),
             )
         }
+    }
+}
+
+
+fn submit_build(json: &str) -> ToolOutcome {
+    let action = extract_json_str(json, "action").unwrap_or_else(|| String::from("run"));
+    let error = |msg: &str| ToolOutcome::plain(
+        "vm_exec".into(), "[vm_exec error]".into(), format!("error: {msg}"));
+    let mut slot = builder();
+    match action.as_str() {
+        "cancel" | "status" => {
+            let Some(id) = extract_json_u64(json, "build_id") else {
+                return error("expected build_id");
+            };
+            if action == "cancel" {
+                slot.cancel(id, || cancelled(id));
+            }
+            let Some(ticket) = slot.lookup(id) else {
+                return error("unknown or expired build_id");
+            };
+            completed_build(ticket).unwrap_or_else(|| ToolOutcome::plain(
+                "vm_exec".into(), format!("[vm_exec {id} running]"),
+                format!("build_id={id} running polls={} longest_us={}", slot.polls, slot.longest_ns / 1000),
+            ))
+        }
+        "run" | "start" => {
+            let receipt = match slot.start(|| {
+                let id = crate::svm::begin_build();
+                let payload = String::from(json);
+                let files = crate::cranscript::ram_snapshot();
+                (id, async move {
+                    let result = run_build(id, &payload, files).await;
+                    (result.display_line, result.result_text)
+                })
+            }) {
+                Ok(r) => r,
+                Err(msg) => return error(msg),
+            };
+            let mut accepted = ToolOutcome::plain(
+                "vm_exec".into(), format!("[vm_exec {} queued]", receipt.id),
+                format!("build_id={} queued", receipt.id),
+            );
+            if action == "run" {
+                accepted.wait_for_build = Some(receipt);
+            }
+            accepted
+        }
+        _ => error("expected run, start, status or cancel"),
+    }
+}
+
+async fn run_build(build_id: u64, json_payload: &str, snap: Vec<(String, String)>) -> ToolOutcome {
+    let resolved = String::from("vm_exec");
+    let kernel_output = extract_json_str(json_payload, "kernel_output");
+    let inputs = extract_json_str(json_payload, "inputs");
+    let Some(cmd) = extract_json_str(json_payload, "cmd").filter(|s| !s.trim().is_empty()) else {
+        return ToolOutcome::plain(
+            resolved,
+            String::from("[tool vm_exec -> error]"),
+            String::from("error: missing required 'cmd' string"),
+        );
+    };
+    let kernel = extract_json_str(json_payload, "kernel")
+        .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
+    let initrd = extract_json_str(json_payload, "initrd")
+        .unwrap_or_else(|| String::from("/EFI/cranos/CRANOSBL.CPO"));
+    let blk = extract_json_str(json_payload, "blk")
+        .or_else(|| Some(String::from("vol0:/cranos/slotb_builder.img")));
+    let mem_mib = extract_json_usize(json_payload, "mem_mib").unwrap_or(768);
+    let disk_mib = extract_json_usize(json_payload, "disk_mib").unwrap_or(8);
+    let max_exits = extract_json_usize(json_payload, "max_exits").unwrap_or(6_000_000) as u32;
+    let script_body = format!("#!/usr/bin/bash\n{cmd}\n");
+    let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(snap.len() + 1);
+    owned_entries.push((String::from(".cmd.sh"), script_body.into_bytes()));
+    for (path, body) in snap {
+        let rel = path.strip_prefix("/ram/").unwrap_or(&path);
+        if inputs.as_ref().is_some_and(|paths| !paths.lines().any(|p| p == rel)) {
+            continue;
+        }
+        if !rel.is_empty() && !rel.starts_with("out/") && rel != ".cmd.sh" {
+            owned_entries.push((String::from(rel), body.into_bytes()));
+        }
+    }
+    let file_refs: Vec<(&str, &[u8])> = owned_entries
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    match crate::svm::workspace_job(
+        &kernel,
+        &initrd,
+        blk.as_deref(),
+        mem_mib,
+        disk_mib,
+        max_exits,
+        &file_refs,
+    ).await {
+        Ok(res) => {
+            let mut artifact_summary = Vec::new();
+            let mut vm_log: Option<String> = None;
+            let mut vm_status: Option<String> = None;
+            for (rel, data) in &res.out_files {
+                if rel == ".vm_log.txt" {
+                    let s = String::from_utf8_lossy(data);
+                    let clipped = if s.len() > 6000 {
+                        let mut start = s.len() - 6000;
+                        while !s.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        format!("...{}", &s[start..])
+                    } else {
+                        s.into_owned()
+                    };
+                    vm_log = Some(clipped);
+                    continue;
+                }
+                if rel == ".vm_status.txt" {
+                    vm_status = Some(String::from_utf8_lossy(data).trim().into());
+                    continue;
+                }
+                let is_elf = data.starts_with(b"\x7fELF");
+                let saved_ram = if !is_elf && !data.contains(&0) {
+                    core::str::from_utf8(data)
+                        .ok()
+                        .and_then(|txt| crate::cranscript::ram_write(&format!("/ram/out/{rel}"), txt).ok())
+                        .is_some()
+                } else {
+                    false
+                };
+                let note = if saved_ram {
+                    " -> /ram/out"
+                } else if is_elf {
+                    " (ELF)"
+                } else {
+                    ""
+                };
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(data);
+                artifact_summary.push(format!("  {rel} ({} bytes{note}) sha256={digest:x}", data.len()));
+            }
+            if let Err(err) = crate::svm::publish_build(build_id, res.out_files, kernel_output) {
+                return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), format!("error: {err}"));
+            }
+            let out_text = vm_log
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format_vm_serial(&res.serial_out));
+            let status_str = vm_status.as_deref().unwrap_or("?");
+            let mut report = format!(
+                "build_id={build_id} exit_status={status_str} vm_exit={:#x} exits={} blk_reads={} arena_bytes_after={}\n",
+                res.exit_code, res.total_exits, res.blk_reads, res.arena_bytes_after
+            );
+            if !artifact_summary.is_empty() {
+                report.push_str(&format!("out_files ({}):\n{}\n", artifact_summary.len(), artifact_summary.join("\n")));
+            }
+            report.push_str("output:\n");
+            report.push_str(&out_text);
+            ToolOutcome::plain(
+                resolved,
+                format!("[tool vm_exec(rc={status_str}) -> {} out file(s)]", artifact_summary.len()),
+                report,
+            )
+        }
+        Err(err) => ToolOutcome::plain(
+            resolved,
+            String::from("[tool vm_exec -> error]"),
+            format!("error: build_id={build_id} {err}"),
+        ),
     }
 }

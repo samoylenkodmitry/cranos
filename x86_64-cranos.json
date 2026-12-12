@@ -13,7 +13,6 @@
   "metadata": {
     "description": "CranOS bare-metal x86_64 kernel target with hardware SSE2 and Rust std PAL",
     "host_tools": false,
-    "std": true,
     "tier": 3
   },
   "os": "zkvm",

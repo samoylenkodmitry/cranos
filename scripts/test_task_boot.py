@@ -165,7 +165,9 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
     def wait_for(condition, timeout=35):
         end = time.monotonic() + timeout
         while time.monotonic() < end and proc.poll() is None:
-            text = log.read_text(errors="replace")
+            # QEMU can flush a serial line between the ready marker and
+            # model_loaded, or midway through the desktop window list.
+            text = log.read_bytes().rpartition(b"\n")[0].decode(errors="replace")
             if condition(text):
                 return text
             time.sleep(0.1)
@@ -261,6 +263,14 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         ticket = vm(action="start", cmd="true")
         build_id = int(re.search(r"build_id=(\d+)", ticket)[1])
         assert vm(action="status", build_id=build_id).startswith("error:")
+        # A failed launch must retire its surface even before the first frame.
+        ticket = vm(action="window")
+        assert "surface_id=" in ticket, ticket
+        build_id = int(re.search(r"build_id=(\d+)", ticket)[1])
+        assert vm(action="status", build_id=build_id).startswith("error:")
+        assert not request("/vm/window")["active"]
+        assert request("/vm/status")["vm_arena_used_bytes"] == 0
+        assert not next(w for w in request("/desktop")["windows"] if w["app"] == "guest")["open"]
         for action in ("check", "run"):
             bad = request("/tool", {"name": "compose_app", "args": {
                 "action": action, "name": "bad", "code": "fn App(){Column(||{NoSuchControl();});}"}})

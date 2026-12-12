@@ -7,6 +7,7 @@ mod ahci;
 mod block;
 mod boot_slots;
 mod build_job;
+mod live_window;
 mod compose_rt;
 mod cpu;
 mod cranpose_host;
@@ -293,7 +294,11 @@ fn route_host_input<H: InteractiveHost>(
 }
 
 fn render_cranpose_frame(ui: &mut CranposeHost, hw_fb: &mut fb::Framebuffer, show_cursor: bool) {
-    let _ = ui.tick_and_present(cpu::now_nanos(), hw_fb, false, show_cursor);
+    if ui.tick_and_present(cpu::now_nanos(), hw_fb, false, show_cursor)
+        && ui.active_window_is(desktop::AppId::Guest.title())
+    {
+        live_window::presented();
+    }
 }
 
 fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
@@ -2015,7 +2020,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                     }
                 }
                 net::PendingHttpAction::RemoteWindow { conn_idx, cmd } => {
-                    match remote_window::execute(cmd, &mut hw_fb) {
+                    match remote_window::execute(cmd) {
                         Ok(body) => net::finish_http_response(
                             conn_idx,
                             "200 OK",
@@ -2179,6 +2184,13 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                             .to_ascii_lowercase();
                         let app_opt = tools::extract_json_str(&payload, "app")
                             .and_then(|a| desktop::AppId::parse(&a));
+                        if app_opt == Some(desktop::AppId::Guest)
+                            && tools::extract_json_u64(&payload, "surface_id").unwrap_or(0) != live_window::surface()
+                        {
+                            net::finish_http_response(conn_idx, "409 Conflict", "application/json",
+                                br#"{"error":"missing or expired surface_id"}"#);
+                            continue;
+                        }
                         match act.as_str() {
                             "open" | "focus" => {
                                 if let Some(id) = app_opt {
@@ -2190,6 +2202,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                                     }
                                     let mut s = shared.borrow_mut();
                                     s.desktop.open_or_focus(id);
+                                    let _ = ui.raise_window_by_title(id.title());
                                     if let (Some(x), Some(y), Some(w), Some(h)) = (
                                         tools::extract_json_u64(&payload, "x"),
                                         tools::extract_json_u64(&payload, "y"),
@@ -2204,6 +2217,9 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                             "close" => {
                                 if let Some(id) = app_opt {
                                     let mut s = shared.borrow_mut();
+                                    if id == desktop::AppId::Guest {
+                                        live_window::close(live_window::surface());
+                                    }
                                     s.desktop.close(id);
                                     s.notify();
                                 }
@@ -2580,6 +2596,12 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                     input_triggered_render = true;
                     continue;
                 }
+            }
+            if matches!(ev, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. })
+                && ui.active_window_is(desktop::AppId::Guest.title())
+                && live_window::keyboard(&shared.borrow().desktop, ev)
+            {
+                continue;
             }
             match route_host_input(
                 &mut ui,
@@ -3208,6 +3230,22 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                     };
                     if now_focused {
                         let _ = ui.raise_window_by_title(id.title());
+                    }
+                }
+                UiAction::StartSketch => {
+                    let result = tools::start_sketch();
+                    if result.starts_with("error:") {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.show_toast(result, cpu::now_nanos());
+                        s.notify();
+                    }
+                }
+                UiAction::CloseGuest(surface) => {
+                    if surface == live_window::surface() {
+                        live_window::close(surface);
+                        let mut s = shared.borrow_mut();
+                        s.desktop.close(desktop::AppId::Guest);
+                        s.notify();
                     }
                 }
                 UiAction::WinClose(id) => {
@@ -4061,6 +4099,9 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
             }
         }
 
+        if live_window::sync(&mut shared.borrow_mut()) {
+            force_render = true;
+        }
         if tasks::poll() || compose_rt::take_needs_recompose() {
             shared.borrow_mut().notify();
             force_render = true;

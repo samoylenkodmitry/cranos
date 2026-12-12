@@ -2,15 +2,15 @@
 //!
 //! Connects to a companion host streamer (such as `scripts/mac_window_stream.py` on an
 //! Apple Silicon Mac), pulls bounded `BGRA8`/`RGBA8` window frames into a single reused
-//! buffer, forwards pointer and keyboard input events, presents frames through the live
-//! framebuffer (`TURING_DMA_COPY_A` or AVX2 WC), and releases 100% of frame memory on close.
+//! buffer, forwards pointer and keyboard input events, presents frames through the Cranpose
+//! guest window, and releases 100% of frame memory on close.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::cpu;
-use crate::fb::Framebuffer;
+use crate::live_window::{self, Lease};
 use crate::net::{NetTcpStream, format_ip};
 
 const REQ_MAGIC: [u8; 4] = *b"CRNW";
@@ -55,6 +55,7 @@ struct Session {
     events_sent: u64,
     last_pull_us: u64,
     frame_rgba: Vec<u8>,
+    display: Option<Lease>,
 }
 
 static mut SESSION: Option<Session> = None;
@@ -98,7 +99,7 @@ pub fn parse_input_kind(raw: &str) -> Option<u8> {
     }
 }
 
-fn close_active(notify_peer: bool) {
+pub fn close_active(notify_peer: bool) {
     let prev = unsafe { (*(&raw mut SESSION)).take() };
     if let Some(mut s) = prev {
         if notify_peer {
@@ -129,12 +130,13 @@ fn connect(ip: [u8; 4], port: u16, x: u32, y: u32) -> Result<String, String> {
             events_sent: 0,
             last_pull_us: 0,
             frame_rgba: Vec::new(),
+            display: None,
         });
     }
     Ok(status_json())
 }
 
-fn pull(hw_fb: &mut Framebuffer, present: bool) -> Result<String, String> {
+fn pull(present: bool) -> Result<String, String> {
     let s = unsafe { (*(&raw mut SESSION)).as_mut() }
         .ok_or_else(|| String::from("no active remote window session"))?;
     let t0 = cpu::now_nanos();
@@ -196,7 +198,13 @@ fn pull(hw_fb: &mut Framebuffer, present: bool) -> Result<String, String> {
     s.frames = s.frames.saturating_add(1);
     s.last_pull_us = cpu::now_nanos().saturating_sub(t0) / 1_000;
     if present {
-        hw_fb.blit_rgba_rect(s.dst_x, s.dst_y, w, h, &s.frame_rgba);
+        if s.display.is_none() {
+            s.display = Some(Lease::attach(0, Some((s.dst_x, s.dst_y)))?);
+        }
+        let id = s.display.as_ref().unwrap().0;
+        if !live_window::publish(id, w, h, &mut s.frame_rgba.clone()) {
+            return Err("remote surface retired".into());
+        }
     }
     let corner = s.frame_rgba.get(0..4).unwrap_or(&[0; 4]);
     let center_off = ((h as usize / 2) * w as usize + (w as usize / 2)) * 4;
@@ -236,10 +244,10 @@ fn send_input(kind: u8, flags: u16, a: i32, b: i32) -> Result<String, String> {
 }
 
 /// Runs a queued [`RemoteWindowCmd`] outside `NetStack`'s borrow.
-pub fn execute(cmd: RemoteWindowCmd, hw_fb: &mut Framebuffer) -> Result<String, String> {
+pub fn execute(cmd: RemoteWindowCmd) -> Result<String, String> {
     match cmd {
         RemoteWindowCmd::Connect { ip, port, x, y } => connect(ip, port, x, y),
-        RemoteWindowCmd::Pull { present } => pull(hw_fb, present),
+        RemoteWindowCmd::Pull { present } => pull(present),
         RemoteWindowCmd::Input { kind, flags, a, b } => send_input(kind, flags, a, b),
         RemoteWindowCmd::Disconnect => {
             close_active(true);

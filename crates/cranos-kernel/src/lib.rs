@@ -30,6 +30,7 @@ mod gpu_hal;
 mod hda;
 mod hwids;
 mod idt;
+mod i2c_hid;
 mod input;
 mod iommu;
 mod iso9660;
@@ -328,12 +329,14 @@ fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
     // Drain any stale pre-canvas keystrokes/clicks first so the canvas stays visible.
     ps2::poll();
     xhci::poll();
+    i2c_hid::poll();
     input::poll_serial();
     while input::pop().is_some() {}
 
     loop {
         ps2::poll();
         xhci::poll();
+        i2c_hid::poll();
         input::poll_serial();
         net::poll();
         let mut exit = false;
@@ -1397,6 +1400,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
     );
 
     ps2::init();
+    i2c_hid::init(boot_info.pml4_phys_addr);
     let (xhci_ctrls, xhci_hids) = xhci::init(boot_info.pml4_phys_addr);
     let nvme_disks = nvme::init(boot_info.pml4_phys_addr);
     let _sata_disks = ahci::init(boot_info.pml4_phys_addr);
@@ -1729,6 +1733,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         let mut input_triggered_render = false;
         ps2::poll();
         xhci::poll();
+        i2c_hid::poll();
         input::poll_serial();
         net::poll();
 

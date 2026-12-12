@@ -6,7 +6,7 @@ The **Guest** button opens a list of installed applications. CranOS boots Linux 
 
 The [image builder](../scripts/linux_app/build.py) copies the local Google Chrome installation into a private ext4 image. The optional Kiwix server serves a ZIM archive over guest loopback. The optional XCalc package exercises the same interface with another X11 client. The builder leaves the host browser profile and display alone. Keep the resulting image private.
 
-An x86-64 Arch Linux machine needs Chrome under `/opt/google/chrome`, GCC, e2fsprogs, iproute2, Xvfb, xkbcomp, libXtst, GTK 3 and DejaVu fonts. The example also needs kiwix-serve, xcalc and the X11 misc and 75dpi fonts. A regular user can run the builder. The output directory must be new.
+An x86-64 Arch Linux machine needs Chrome under `/opt/google/chrome`, GCC, e2fsprogs, iproute2, Xvfb, xkbcomp, libXtst, libXdamage, GTK 3 and DejaVu fonts. The example also needs kiwix-serve, xcalc and the X11 misc and 75dpi fonts. A regular user can run the builder. The output directory must be new.
 
 ```sh
 mkdir -p dist/linux
@@ -23,7 +23,7 @@ desktop calc Calculator
 
 The first field selects `vol0:/cranos/<image>.img`. The second field selects `/mnt/apps/<program>.sh` inside the guest. The optional `+web` suffix grants network access. The optional `+ram=M` suffix sets guest memory in MiB. The parser accepts even values from 256 through 3072. Each identifier starts with an ASCII letter or digit and allows letters, digits, underscores and hyphens up to 48 bytes. The remaining text supplies a display label of up to 36 characters. A catalog holds up to four distinct entries in 4096 bytes. Duplicate labels or targets invalidate the catalog. The boot loader and image require trusted storage.
 
-The guest mounts the image read-only and receives an empty workspace. The session starts Xvfb and the selected application as UID 1000. Chrome uses a new profile and its normal sandbox flags. The [bridge](../scripts/linux_app/x11.c) sends changed frames to CranOS and forwards keyboard input and primary clicks through XTest. The pointer handler forwards wheel events in both directions. The keyboard bridge preserves US punctuation and modifier chords. The image uses a fixed 1120 by 700 software display and a default allocation of 1344 MiB of guest RAM. The shared memory arena accepts one guest at a time. Installed applications keep separate state from compiler jobs. Opening an application preserves the last build result. The compiler cannot cancel the application through a build ID. The guest currently lacks persistent profile storage and accelerated graphics.
+The guest mounts the image read-only and receives an empty workspace. The session starts Xvfb and the selected application as UID 1000. Chrome uses a new profile and its normal sandbox flags. The [bridge](../scripts/linux_app/x11.c) sends changed frames to CranOS and forwards keyboard input and primary clicks through XTest. The pointer handler forwards wheel events from a mouse or [touchpad](touchpad.md) in both directions. The keyboard bridge preserves US punctuation and modifier chords. The image uses a fixed 1120 by 700 software display and a default allocation of 1344 MiB of guest RAM. The shared memory arena accepts one guest at a time. Installed applications keep separate state from compiler jobs. Opening an application preserves the last build result. The compiler cannot cancel the application through a build ID. The guest currently lacks persistent profile storage and accelerated graphics.
 
 The host timer interrupts the guest between desktop updates. Each installed client needs to deliver its first valid frame within the startup budget. An empty event poll after that frame yields the guest to the desktop and renews the allowance. A guest that stops polling can exhaust its remaining time or VM exits. A compiler job keeps its original finite allowance even when it has a window. Closing the active surface drops the session between slices.
 
@@ -102,6 +102,7 @@ A Linux program uses the existing x86-64 `vmmcall` interface. The program puts t
 | RAX | Operation |
 | --- | --- |
 | `0xc4a00004` | RBX holds the guest virtual address of RGBA8 pixels. The high 32 bits of RCX hold the width. The low 32 bits hold the height. RDX holds the byte stride. |
+| `0xc4a00008` | An installed application can submit little-endian XRGB8888 pixels with the same dimensions and stride as the RGBA call. The byte order is blue, green, red and padding. |
 | `0xc4a00001` | The same operation uses a guest physical address in RBX. |
 | `0xc4a00002` | RAX returns one input event. An empty queue returns zero and yields the guest to the desktop. |
 
@@ -135,6 +136,14 @@ The test measures the interval from host input routing to the end of the first f
 
 ## Graphics checks
 
+The launcher advertises native XRGB support through `CRANOS_XRGB=1`. Older images still send RGBA. A new image keeps the RGBA path when an older host launches it. The X11 bridge uses XDamage notifications and periodically checks for missing updates.
+
+CranOS validates each guest page and copies the rows into host memory. The NVIDIA copy engine converts the channels and sets alpha to 255 in a pair of bounded host buffers. The first transfer of each surface must match a CPU reference for every pixel. A busy or unavailable device uses the CPU path. A failed transfer disables the conversion until driver reinitialization. The guest receives no DMA address.
+
+The `/vm/window` response reports `gpu_imports` and `cpu_imports`. The `import_us` field measures the last conversion in microseconds. The `--expect-import cpu` test option checks fallback on KVM. A hardware test can pass `expect_import="gpu"` to `check` to require a GPU conversion for each client.
+
 The launcher allows Chrome to probe for a GPU. The current guest uses Xvfb with no hardware render device. The web test scrolls the Chromium page in both directions. It sends Ctrl+L and types `chrome://gpu`. The test saves the feature status page for inspection. The offline test scrolls a longer article. A working desktop copy engine only verifies the final display transfer.
 
 The hardware test in `scripts/test_demo_button.py` requires a disposable desktop at 1920 by 1080 with no active guest. The test uses the `CRANOS_TOKEN` environment variable and accepts `--host`. The dock opens Demo with the desktop pixel renderer. The explicit GPU demo endpoint remains available for driver testing.
+
+A guest yields to the desktop after polling an empty input queue. The host waits 16 ms before resuming an idle guest. It skips that delay during startup and for 250 ms after input. The normal execution budget still applies.

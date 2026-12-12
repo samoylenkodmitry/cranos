@@ -35,6 +35,7 @@ const HC_WINDOW_PRESENT_GVA: u64 = 0xC4A0_0004;
 const HC_NET_CLOCK: u64 = 0xC4A0_0005;
 const HC_NET_SEND: u64 = 0xC4A0_0006;
 const HC_NET_RECV: u64 = 0xC4A0_0007;
+const HC_WINDOW_XRGB_GVA: u64 = 0xC4A0_0008;
 const MAX_VM_WINDOW_W: u32 = 1920;
 const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -1150,14 +1151,15 @@ async unsafe fn run_guest_sliced(
                             wr_u64(v, SAVE_RAX, ev);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
-                        HC_WINDOW_PRESENT_GVA => {
+                        HC_WINDOW_PRESENT_GVA | HC_WINDOW_XRGB_GVA => {
                             let base_gva = regs.rbx;
                             let w = (regs.rcx >> 32) as u32;
                             let h = regs.rcx as u32;
                             let stride = regs.rdx as usize;
                             let row_bytes = (w as usize).saturating_mul(4);
                             let cr3 = rd_u64(v, SAVE_CR3);
-                            let dims_ok = w >= 1
+                            let dims_ok = (hc != HC_WINDOW_XRGB_GVA || matches!(window, Some(Window::Application(_))))
+                                && w >= 1
                                 && w <= MAX_VM_WINDOW_W
                                 && h >= 1
                                 && h <= MAX_VM_WINDOW_H
@@ -1194,6 +1196,9 @@ async unsafe fn run_guest_sliced(
                                     }
                                 }
                                 if ok_rows {
+                                    if hc == HC_WINDOW_XRGB_GVA && let Some(id) = surface {
+                                        crate::live_window::import_xrgb(id, w, h, &mut window_staging);
+                                    }
                                     core::mem::swap(&mut window_rgba, &mut window_staging);
                                     if let Some(id) = surface {
                                         crate::live_window::publish(id, w, h, &mut window_rgba);

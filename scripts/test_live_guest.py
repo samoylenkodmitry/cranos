@@ -133,8 +133,13 @@ def check(client, capture=None, chat=False):
     try:
         first = ready(job)
         assert "busy" in vm("start", cmd="true")
+        # A previous remote connection can leave Guest anywhere on the desktop.
+        # Establish the same overlap before sampling the visible pixel counts.
+        layout = post("/desktop", dict(action="focus", app="guest", surface_id=surface,
+                                       x=100, y=84, w=768, h=483))
+        guest = next(w for w in layout["windows"] if w["app"] == "guest")
+        wait(lambda s: s["focused"] and s["viewport"] == [768, 448])
         initial = frame("first")
-        guest = next(w for w in get("/desktop")["windows"] if w["app"] == "guest")
         mouse = dict(type="mouse", action="click", x=guest["x"] + 114, y=guest["y"] + 38 + 35 + 80)
         post("/input", mouse)
         changed = wait(lambda s: s["input_frames"] > first["input_frames"])
@@ -146,7 +151,8 @@ def check(client, capture=None, chat=False):
         visible = painted.count(mint)
         assert visible > 10000, visible
         print("status after click", changed)
-        assert post("/desktop", dict(action="focus", app="chat"))["focused"] == "Chat"
+        assert post("/desktop", dict(action="focus", app="chat", x=240, y=24,
+                                     w=930, h=655))["focused"] == "Chat"
         wait(lambda s: not s["focused"])
         if chat:
             talk()

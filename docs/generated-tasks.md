@@ -72,3 +72,13 @@ python3 scripts/test_task_boot.py
 ```
 
 The boot test uses QEMU, OVMF and `mkfs.ext4` on Linux. It creates disposable disks, forwards HTTP only to loopback and runs without downloaded model weights. The one-layer synthetic GGUF verifies the inference path by returning a fixed token. Hardware validation still needs a real sensor, a tool-capable model, the Turing backend and an AMD SVM builder image.
+
+### Live compiler test
+
+The live test needs an idle CranOS test machine with AMD SVM. The default builder uses `vol0:/boot/vmlinuz-linux-lts` with the matching virtio module in `/EFI/cranos/CRANOSBL.CPO`. The read-only disk at `vol0:/cranos/slotb_builder.img` supplies Rust and the sandbox linker script. The client reads `CRANOS_TOKEN` when the node requires authentication.
+
+```sh
+python3 scripts/test_live_builder.py HOST --port 8080
+```
+
+The test replaces the current transient build selection. It sends an empty input list so the guest receives no files from `/ram`. It cancels a running guest and checks that CranOS releases the guest memory. A successful compile returns 42 in the sandbox. A subsequent compiler error leaves a partial executable in the guest. The test checks that CranOS rejects both the partial output and the previous build. The retry produces two executables with different return values. The final command prints a log and leaves no executable selected.

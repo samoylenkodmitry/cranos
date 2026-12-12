@@ -4,12 +4,14 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import struct
 import subprocess
 import tempfile
 import time
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from make_usb_image import build_image
@@ -130,7 +132,7 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -146,6 +148,12 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+        extra = ""
+        if console_token is not None:
+            with socket.socket() as vnc:
+                vnc.bind(("127.0.0.1", 0))
+                vnc_port = vnc.getsockname()[1]
+                extra = f",hostfwd=tcp:127.0.0.1:{vnc_port}-:5900"
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.R_OK | os.W_OK) else ["-cpu", "max"]
     if virtual_clock and "-enable-kvm" not in accel:
         # Charge emulated instruction time instead of host translation time
@@ -158,7 +166,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         "-drive", f"if=pflash,format=raw,file={variables}",
         "-drive", f"id=esp,if=none,format=raw,file={image}{esp_limit}",
         "-device", "nvme,drive=esp,serial=TASKTEST",
-        "-netdev", f"user,id=n,restrict={'off' if allow_web else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080",
+        "-netdev", f"user,id=n,restrict={'off' if allow_web else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080{extra}",
         "-device", "e1000,netdev=n", "-vga", "std", "-display", "none",
         "-serial", f"file:{log}", "-monitor", "none", "-no-reboot",
     ]
@@ -206,6 +214,30 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
     try:
         text = wait_for(lambda t: "[CRANOS_READY]" in t, 180)
         ready = re.search(r"\[CRANOS_READY\].*model_loaded=(\w+)", text)
+        if console_token is not None:
+            # QEMU accepts the TCP connection even if CranOS drops the SYN.
+            # Test the actual greeting on both open and protected boots.
+            with socket.create_connection(("127.0.0.1", vnc_port), timeout=3) as vnc:
+                try:
+                    banner = vnc.recv(12, socket.MSG_WAITALL)
+                except (TimeoutError, ConnectionResetError):
+                    banner = b""
+            assert banner == (b"" if console_token else b"RFB 003.008\n"), banner
+            health = request("/health")
+            assert health["auth_required"] == bool(console_token)
+            assert health["vnc_port"] == (0 if console_token else 5900)
+            if console_token:
+                try:
+                    request("/desktop")
+                except HTTPError as error:
+                    assert error.code == 401
+                else:
+                    raise AssertionError("Desktop exposed without a token")
+                req = Request(f"http://127.0.0.1:{port}/desktop",
+                              headers={"Authorization": f"Bearer {console_token}"})
+                with urlopen(req, timeout=10) as response:
+                    assert "windows" in json.load(response)
+                print("PASS authenticated desktop with VNC disabled")
         if exercise is not None:
             assert ready and ready.group(1) == "false", text[-1200:]
             return exercise(port)
@@ -367,8 +399,13 @@ if __name__ == "__main__":
         image = tmp / "esp.img"
         build_image(str(ROOT / "dist/cranos.efi"), str(image), None,
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-        probe(tmp, image, False)
+        probe(tmp, image, False, console_token="")
         probe(tmp, image, True)
+        protected = tmp / "protected.img"
+        token = secrets.token_hex(32)
+        build_image(str(ROOT / "dist/cranos.efi"), str(protected), None, token=token,
+                    net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
+        probe(tmp, protected, exercise=lambda port: None, console_token=token)
         gguf = tmp / "probe.gguf"
         gguf.write_bytes(fixture_gguf())
         disk = tmp / "models.img"

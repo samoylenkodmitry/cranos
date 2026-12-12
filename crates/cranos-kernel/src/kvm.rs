@@ -774,7 +774,7 @@ function nextFrame() {
 }
 function refreshHealth() {
   fetch('/health').then(r => r.json()).then(d => {
-    stat.textContent = `${d.ip} | CPU ${d.cpu_c}C ${d.cpu_mhz}MHz | GPU ${d.gpu_c}C | ${d.model || 'Model Chooser'} | VNC :5900`;
+    stat.textContent = `${d.ip} | CPU ${d.cpu_c}C ${d.cpu_mhz}MHz | GPU ${d.gpu_c}C | ${d.model || 'Model Chooser'} | ${d.vnc_port ? "VNC :" + d.vnc_port : "VNC off"}`;
   }).catch(() => { stat.textContent = 'reconnecting...'; });
 }
 function refreshLogs() {

@@ -1493,6 +1493,12 @@ impl NetStack {
         self.pump_tx(conn_idx);
     }
 
+    // RFB has no bearer authentication. Never expose a second, open console
+    // on a boot that requires authentication for remote access.
+    fn vnc_port(&self) -> u16 {
+        if self.auth_token.is_empty() { VNC_PORT } else { 0 }
+    }
+
     fn check_bearer_auth(&self, req_headers: &str, path: &str) -> bool {
         if self.auth_token.is_empty() {
             return true;
@@ -1671,7 +1677,7 @@ impl NetStack {
                 mst.total_bytes / (1024 * 1024),
                 sw,
                 sh,
-                VNC_PORT,
+                self.vnc_port(),
                 json_escape(&self.active_model_name),
                 inference_json(self.inference),
                 crate::nvgpu::is_ready(),
@@ -2943,7 +2949,7 @@ impl NetStack {
                 format_ip(self.mask),
                 format_ip(self.gw),
                 format_ip(self.dns),
-                VNC_PORT
+                self.vnc_port()
             ));
             body.push_str(&format!("ESP: {}\n", crate::fat32::summary_line()));
             body.push_str(&format!("NTFS: {}\n", crate::ntfs::summary_line()));
@@ -3173,7 +3179,7 @@ impl NetStack {
         }
         let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
         let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-        if dst_port != API_PORT && dst_port != VNC_PORT {
+        if dst_port != API_PORT && (dst_port == 0 || dst_port != self.vnc_port()) {
             return;
         }
         let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
@@ -3774,7 +3780,7 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         if stack.gw != [0; 4] { format_ip(stack.gw) } else { String::from("-") },
         if stack.auth_token.is_empty() { "open" } else { "bearer" },
         API_PORT,
-        VNC_PORT
+        stack.vnc_port()
     );
 
     unsafe {
@@ -3843,7 +3849,7 @@ pub fn summary_line() -> String {
                     mbps,
                     format_ip(st.ip),
                     API_PORT,
-                    VNC_PORT
+                    st.vnc_port()
                 )
             } else {
                 format!(
@@ -3897,7 +3903,7 @@ pub fn poll() {
                         format_ip(st.ip),
                         format_ip(st.gw),
                         API_PORT,
-                        VNC_PORT
+                        st.vnc_port()
                     );
                 }
             }
@@ -3910,7 +3916,7 @@ pub fn poll() {
                 "CRANOS v0.10 ip={} http={} vnc={} mac={} link={}({}) nic={}\n",
                 format_ip(st.ip),
                 API_PORT,
-                VNC_PORT,
+                st.vnc_port(),
                 format_mac(st.nic.mac),
                 if up { "UP" } else { "DOWN" },
                 mbps,
@@ -4206,7 +4212,7 @@ pub fn info_report() -> String {
             API_PORT,
             st.api_requests_served,
             format_ip(st.ip),
-            VNC_PORT,
+            st.vnc_port(),
             st.nic.tx_packets,
             st.nic.rx_packets,
             arp_cnt

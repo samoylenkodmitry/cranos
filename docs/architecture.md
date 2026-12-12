@@ -46,6 +46,8 @@ The first hardware test opened an offline archive in Chrome. Installed applicati
 
 ### 4. Steam and graphics
 
+The [Wine guest](windows.md) uses the existing Linux launcher. The boot catalog sets a memory limit for each application. The network grant can include a short range of public ports. The guest image supplies Wine and the Windows client. Each session writes to its own temporary overlay. A fresh launch loses the Steam session. The next test requires the owner to sign in through Steam Guard and launch a game through the library.
+
 Prove graphics ownership on a machine with one GPU. Reserve desktop memory and bound inference submissions. Exercise model eviction and cancellation while the display stays responsive. Verify recovery after a lost GPU context. A reset round trip alone cannot demonstrate usable guest graphics.
 
 Separate the persistent game library from disposable guest memory. Run a Vulkan test in a guest under CranOS. Render into a buffer with explicit ownership and completion signals. Pass it to a hardware encoder without copying full frames through CPU memory. Measure submission delays and reclaim all allocations on guest failure. Keep the host in control of display recovery. Require working DMA isolation before any direct device assignment.

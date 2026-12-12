@@ -21,9 +21,9 @@ desktop chrome Google Chrome
 desktop calc Calculator
 ```
 
-The first field selects `vol0:/cranos/<image>.img`. The second field selects `/mnt/apps/<program>.sh` inside the guest. The optional `+web` suffix grants network access. Each identifier starts with an ASCII letter or digit and allows letters, digits, underscores and hyphens up to 48 bytes. The remaining text supplies a display label of up to 36 characters. A catalog holds up to four distinct entries in 4096 bytes. Duplicate labels or targets invalidate the catalog. The boot loader and image require trusted storage.
+The first field selects `vol0:/cranos/<image>.img`. The second field selects `/mnt/apps/<program>.sh` inside the guest. The optional `+web` suffix grants network access. The optional `+ram=M` suffix sets guest memory in MiB. The parser accepts even values from 256 through 3072. Each identifier starts with an ASCII letter or digit and allows letters, digits, underscores and hyphens up to 48 bytes. The remaining text supplies a display label of up to 36 characters. A catalog holds up to four distinct entries in 4096 bytes. Duplicate labels or targets invalidate the catalog. The boot loader and image require trusted storage.
 
-The guest mounts the image read-only and receives an empty workspace. The session starts Xvfb and the selected application as UID 1000. Chrome uses a new profile and its normal sandbox flags. The [bridge](../scripts/linux_app/x11.c) sends changed frames to CranOS and returns keyboard and left mouse button events through XTest. The image uses a fixed 1120 by 700 software display and 1344 MiB of guest RAM. The shared memory arena accepts one guest at a time. Installed applications keep separate state from compiler jobs. Opening an application preserves the last build result. The compiler cannot cancel the application through a build ID. The guest currently lacks persistent profile storage and accelerated graphics.
+The guest mounts the image read-only and receives an empty workspace. The session starts Xvfb and the selected application as UID 1000. Chrome uses a new profile and its normal sandbox flags. The [bridge](../scripts/linux_app/x11.c) sends changed frames to CranOS and returns keyboard and left mouse button events through XTest. The image uses a fixed 1120 by 700 software display and a default allocation of 1344 MiB of guest RAM. The shared memory arena accepts one guest at a time. Installed applications keep separate state from compiler jobs. Opening an application preserves the last build result. The compiler cannot cancel the application through a build ID. The guest currently lacks persistent profile storage and accelerated graphics.
 
 The host timer interrupts the guest between desktop updates. Each installed client needs to deliver its first valid frame within the startup budget. An empty event poll after that frame yields the guest to the desktop and renews the allowance. A guest that stops polling can exhaust its remaining time or VM exits. A compiler job keeps its original finite allowance even when it has a window. Closing the active surface drops the session between slices.
 
@@ -60,7 +60,18 @@ The guest loads its own Linux TUN module. The [packet bridge](../scripts/linux_a
 
 Each grant owns up to 128 mappings and a queue of 2048 packets. Incoming traffic wakes an idle guest before the next display poll. The host accepts replies only for a matching flow. A change to the host IP configuration invalidates the route on the next transfer. Closing the window drops the mappings and queued packets. The next guest receives cleared memory. The airgap setting prevents a web launch. The VM command interface cannot request this grant.
 
-The `web` field of an active `GET /vm/window` response reports packet counters or null. The router counts allowed outgoing packets as sent. The dropped counter includes packets that could not enter the transmit queue. The current interface lacks IPv6, general UDP traffic and handling of IP fragments. Steam networking will need additional work. A fresh profile discards logins when the window closes.
+The `web` field of an active `GET /vm/window` response reports packet counters or null. The router counts allowed outgoing packets as sent. The dropped counter includes packets that could not enter the transmit queue. The current interface lacks IPv6 and handling of IP fragments. A fresh profile discards logins when the window closes.
+
+## Extra ports and Windows applications
+
+A row with `+web` can add one `+ports=FIRST-LAST` range. A range covers up to 64 consecutive TCP and UDP destination ports from 1024 through 65535. It permits outbound traffic to any public IPv4 address on those ports. The same checks on incoming replies and local addresses still apply. The parser rejects repeated or unknown options. A catalog with an invalid row cannot launch any application.
+
+```text
+desktop wine Wine configuration
+desktop steam+web+ports=27015-27050+ram=3072 Steam for Windows
+```
+
+The [Windows guest guide](windows.md) covers Wine and Steam. The current guest uses software rendering. Closing the surface discards changes to the Wine prefix.
 
 ## Compiler fixture
 

@@ -24,7 +24,7 @@ The compiler itself is a good measure of how far there is to go. For now, CranOS
 
 The local model can now [build an interactive timer or counter](docs/rust-apps.md) from a chat request. Linux compiles the Rust button handlers. CranOS runs them in its native sandbox and keeps the clock active while the model revises the controls. Saved apps reopen from the CranOS menu after reboot without Linux or a model.
 
-The [Guest launcher](docs/linux-window.md) starts installed Linux applications in a disposable AMD SVM virtual machine. Google Chrome can browse public HTTPS sites with a web grant or open a local ZIM archive through Kiwix. CranOS owns the display and routes input. Closing the window discards the browser profile and releases guest memory. The current guest uses software rendering. The network defaults to loopback.
+The [Guest launcher](docs/linux-window.md) starts installed Linux applications in a disposable AMD SVM virtual machine. Google Chrome can browse public HTTPS sites with a web grant or open a local ZIM archive through Kiwix. CranOS owns the display and routes input. Closing the window discards the browser profile and releases guest memory. The current guest uses software rendering. The network defaults to loopback. The [Windows guest guide](docs/windows.md) covers Wine and the experimental Steam client.
 
 [Daily driver architecture and acceptance tests](docs/architecture.md)
 
@@ -108,7 +108,7 @@ https://github.com/user-attachments/assets/ff6946e1-d90a-491f-a782-d7b3f6d4dc53
 - **Offline knowledge (`Kiwix OpenZIM`)**: Auto-discovers `.zim` archives (`v5.0`, `v6.0`, `v6.1`) across mounted NVMe and SATA drives (`ext4` and `NTFS`), searches via single-file Xapian Glass B-trees or `O(log N)` title binary search, decompresses Zstd and XZ/LZMA2 articles directly to Markdown, and serves a browser UI at `GET /zim/browse`.
 - **Verified HTTPS and microsecond file search**: Pure-Rust TLS 1.3 client verified against Mozilla root CAs and RTC UTC time (`auto`, `wikipedia`, `github`, `ddg`, optional `searxng`). RAM-resident 24-bit ASCII trigram and Okapi BM25 search across read-only `ext4` and Windows `NTFS`.
 - **Hardware rescue and forensics**: NVMe and SATA SMART/error-log auditing, read-only `ext4`/`NTFS` access, backup-first FAT32 ESP writer, AMD SMCA crash banks, PCIe AER links, ACPI checksum checks, USB xHCI hot-plug HID, PS/2 and COM1 serial input, Intel HDA audio, and clean ACPI reboot.
-- **OpenAI API and remote control**: Serves `POST /v1/chat/completions` over Gigabit Ethernet (chunked SSE streaming, `tools`/`tool_calls`, `stop` sequences, client-disconnect cancellation, incremental KV prefix cache), browser HTTP KVM (`:8080/kvm`), VNC (`:5900`), Wireshark `.pcap` capture, UDP `:9999` discovery, optional Bearer token (`/EFI/cranos/token`), CLI (`scripts/cranos_ctl.py`), and stdio MCP server (`scripts/cranos_mcp.py`).
+- **OpenAI API and remote control**: Serves `POST /v1/chat/completions` over Gigabit Ethernet (chunked SSE streaming, `tools`/`tool_calls`, `stop` sequences, client-disconnect cancellation, incremental KV prefix cache), browser HTTP KVM (`:8080/kvm`), VNC on open boots (`:5900`), Wireshark `.pcap` capture, UDP `:9999` discovery, optional Bearer token (`/EFI/cranos/token`), CLI (`scripts/cranos_ctl.py`), and stdio MCP server (`scripts/cranos_mcp.py`).
 
 ## Benchmarks (Latest SOTA)
 
@@ -241,7 +241,7 @@ python3 scripts/compile_nv_qwen4_v2_kernels.py
 python3 scripts/compile_nv_ui_kernels.py
 ```
 
-- **HTTP (`:8080`) & VNC (`:5900`)**: Optional Bearer auth via `/EFI/cranos/token`. Clients: `scripts/cranos_ctl.py` (CLI) and `scripts/cranos_mcp.py` (stdio MCP using `CRANOS_HOST`, `CRANOS_PORT`, `CRANOS_TOKEN`).
+- **HTTP (`:8080`) & VNC (`:5900`)**: A nonempty `/EFI/cranos/token` protects HTTP requests except health checks. It disables the unauthenticated VNC console. Open boots allow both consoles. HTTP uses plaintext. Keep remote control on a trusted network. Clients include `scripts/cranos_ctl.py` (CLI) and `scripts/cranos_mcp.py` (stdio MCP using `CRANOS_HOST`, `CRANOS_PORT`, `CRANOS_TOKEN`).
 - **Key endpoints**: `GET /health`, `GET/POST /desktop`, `GET /kvm`, `GET /screen.bmp`, `GET /triage`, `GET /bundle.json`, `GET /capture.pcap`, `GET /models`, `POST /models/{load,unload}`, `GET /gpu/probe`, `POST /gpu/{init,unload,bench,ui_bench}`, `GET/POST /gpu/config`, `GET /gpu/qmd_prof`, `POST /sandbox`, `POST /tool`, `GET /search/{web,fetch,files,status}`, `GET/POST /search/config`, `POST /search/index`, `GET /zim/{list,search,read,browse}`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /reboot`.
 
 ### Active inference status

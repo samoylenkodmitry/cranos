@@ -5,6 +5,7 @@ The guest has no access to host profiles or the host X display. The web
 option grants public HTTP and HTTPS access to the catalog browser.
 """
 import argparse
+import os
 from pathlib import Path
 import platform
 import re
@@ -63,22 +64,75 @@ class Image:
         self.write("etc/group", "root:x:0:\napp:x:1000:\n")
         self.write("etc/hosts", "127.0.0.1 localhost\n")
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files\n")
+        for font in Path("/usr/share/fonts/TTF").glob("DejaVu*.ttf"):
+            self.put(font)
+        self.write("etc/fonts/fonts.conf",
+                   "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>")
+
+    def software_graphics(self, mesa):
+        for lib in ("libGL.so.1", "libGLX_mesa.so.0", "libEGL.so.1", "libEGL_mesa.so.0",
+                    "libGLU.so.1", "dri/swrast_dri.so", "gbm/dri_gbm.so"):
+            self.binary("/usr/lib/" + lib)
+        gallium, = Path("/usr/lib").glob("libgallium-*.so")
+        self.binary(gallium)
+        self.put("/usr/share/glvnd/egl_vendor.d/50_mesa.json")
+        self.binary("/usr/bin/glxinfo")
+        if mesa:
+            self.binary(mesa / "lib/libvulkan_lvp.so", "usr/lib/libvulkan_lvp.so")
+            self.put(mesa / "share/vulkan/icd.d/lvp_icd.json", "usr/share/vulkan/icd.d/lvp_icd.json")
+            self.binary("/usr/bin/vulkaninfo")
+
+    def wine(self, release, steam, game, fonts):
+        # Initialize the prefix before importing any Windows program.
+        if os.getuid() != 1000:
+            raise ValueError("The Wine image needs the guest UID 1000 for its overlay files")
+        self.module(release, "overlay")
+        for program in ("wine", "wineserver", "insmod"):
+            self.binary("/usr/bin/" + program)
+        for lib in ("libXext.so.6", "libXi.so.6", "libXcursor.so.1", "libXfixes.so.3", "libXrandr.so.2",
+                    "libXinerama.so.1", "libXcomposite.so.1", "libXrender.so.1", "libgnutls.so.30",
+                    "libvulkan.so.1", "libdbus-1.so.3", "libunwind.so.8", "libgssapi_krb5.so.2",
+                    "libXxf86vm.so.1", "libfontconfig.so.1", "libfreetype.so.6", "libz.so.1", "libudev.so.1"):
+            self.binary("/usr/lib/" + lib)
+        self.directory("/usr/lib/wine")
+        for name in ("nls", "fonts", "winmd"):
+            self.directory("/usr/share/wine/" + name)
+        self.put("/usr/share/wine/wine.inf")
+        self.put(HERE / "wine.sh", "apps/wine.sh")
+        # Wine registers external faces during prefix creation.
+        for font in fonts:
+            if font.suffix.lower() != ".ttf" or not font.is_file():
+                raise ValueError("Use one trusted TrueType file per --wine-font")
+            self.put(font, "usr/share/fonts/extra/" + font.name)
+        subprocess.run(["bash", HERE / "prepare.sh", self.root], check=True, timeout=150)
+        if steam:
+            from steam_client import install, install_game
+            client = self.root / "prefix/drive_c/Program Files (x86)/Steam"
+            install(steam, client)
+            if game:
+                install_game(game, client)
+            self.put(HERE / "steam.sh", "apps/steam.sh")
+
+    def module(self, release, name):
+        module = subprocess.check_output(
+            ["modinfo", "-k", release, "-F", "filename", name], text=True).strip()
+        target = self.root / (name + ".ko")
+        if module.endswith(".zst"):
+            subprocess.run(["zstd", "-dq", module, "-o", target], check=True)
+        else:
+            self.put(module, target.name)
 
     def network(self, build, release, url):
         bridge = build / "net"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "net.c",
                         "-o", bridge], check=True)
         self.binary(bridge, "net")
-        module = subprocess.check_output(
-            ["modinfo", "-k", release, "-F", "filename", "tun"], text=True).strip()
-        if module.endswith(".zst"):
-            subprocess.run(["zstd", "-dq", module, "-o", self.root / "tun.ko"], check=True)
-        else:
-            self.put(module, "tun.ko")
+        self.module(release, "tun")
         self.put("/etc/ssl/certs/ca-certificates.crt")
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n")
         self.write("etc/resolv.conf", "nameserver 10.77.0.1\n")
-        self.write("url", url + "\n")
+        if url:
+            self.write("url", url + "\n")
 
     def browser(self, book, article):
         self.put(HERE / "chrome.sh", "apps/chrome.sh")
@@ -97,10 +151,6 @@ class Image:
         for lib in Path("/usr/lib").glob("libxcb-*.so.[0-9]"):
             self.binary(lib)
         self.directory("/usr/share/glib-2.0/schemas")
-        for font in Path("/usr/share/fonts/TTF").glob("DejaVu*.ttf"):
-            self.put(font)
-        self.write("etc/fonts/fonts.conf",
-                   "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>")
         if book:
             self.binary("/usr/bin/kiwix-serve")
             self.put(book, "library.zim")
@@ -125,7 +175,30 @@ def main():
     parser.add_argument("--web", metavar="KERNEL_RELEASE",
                         help="grant public web access and include the TUN module for this Linux guest release")
     parser.add_argument("--url", help="initial public HTTPS page for --web")
+    parser.add_argument("--wine", metavar="KERNEL_RELEASE", help="include Wine and its configuration tool")
+    parser.add_argument("--wine-font", type=Path, action="append", default=[],
+                        help="register a local TrueType font during Wine setup (repeatable)")
+    parser.add_argument("--steam", type=Path, help="trusted Windows Steam directory with a Win64 manifest")
+    parser.add_argument("--steam-no-cef-sandbox", action="store_true",
+                        help="experimental Wine workaround that disables Steam's internal browser sandbox")
+    parser.add_argument("--no-chrome", action="store_true", help="omit Chrome when building for Wine")
+    parser.add_argument("--lavapipe", type=Path, help="trusted Mesa package directory containing lib and share")
+    parser.add_argument("--game", type=Path, help="one appmanifest file in a trusted Windows library")
     args = parser.parse_args()
+    if args.game and not args.steam:
+        parser.error("--game needs --steam")
+    if args.steam_no_cef_sandbox and not args.steam:
+        parser.error("--steam-no-cef-sandbox needs --steam")
+    if args.lavapipe and not (args.wine or args.steam):
+        parser.error("--lavapipe needs --wine or --steam")
+    if args.wine_font and not (args.wine or args.steam):
+        parser.error("--wine-font needs --wine or --steam")
+    if args.steam and not args.web:
+        parser.error("--steam needs --web with the guest kernel release")
+    if args.wine and args.web and args.wine != args.web:
+        parser.error("--wine and --web need the same kernel release")
+    if args.no_chrome and (args.zim or args.url or not (args.wine or args.steam)):
+        parser.error("--no-chrome needs a Windows application and excludes --zim and --url")
     if args.url and (not args.web or not re.fullmatch(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9_.%/-]*)?", args.url)):
         parser.error("--url needs --web and a public HTTPS URL without credentials")
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
@@ -139,14 +212,27 @@ def main():
         tree = temp / "tree"
         image = Image(tree)
         image.base(temp)
-        image.browser(args.zim, args.article)
-        catalog = "desktop chrome Google Chrome\n"
+        catalog = ""
         if args.web:
-            image.network(temp, args.web, args.url or "https://example.org/")
-            catalog = "desktop chrome+web Google Chrome (Web)\n"
+            image.network(temp, args.web, None if args.no_chrome else args.url or "https://example.org/")
+        if not args.no_chrome:
+            image.browser(args.zim, args.article)
+            catalog += ("desktop chrome+web Google Chrome (Web)\n" if args.web
+                        else "desktop chrome Google Chrome\n")
         if args.calculator:
             image.calculator()
             catalog += "desktop calc Calculator\n"
+        if args.wine or args.steam:
+            image.software_graphics(args.lavapipe)
+            image.wine(args.wine or args.web, args.steam, args.game, args.wine_font)
+            catalog += "desktop wine Wine configuration\n"
+        if args.steam:
+            label = "Steam for Windows"
+            if args.steam_no_cef_sandbox:
+                print("Warning: Steam will run without its internal CEF sandbox in this image")
+                image.write("steam-no-cef-sandbox", "1\n")
+                label = "Steam (CEF sandbox off)"
+            catalog += f"desktop steam+web+ports=27015-27050+ram=3072 {label}\n"
         files = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file())
         size = files + max(192 << 20, files // 8)
         result = temp / "output"

@@ -1,5 +1,6 @@
 //! A boot-owned list of Linux launch targets. Names carry no authority.
 //! Each entry selects a read-only image and one entry point inside that image.
+use crate::guest_net::Ports;
 use alloc::{format, string::String, vec::Vec};
 
 pub const MAX_BYTES: usize = 4096;
@@ -11,6 +12,8 @@ pub struct Entry {
     program: String,
     pub label: String,
     pub web: bool,
+    pub extra: Option<Ports>,
+    pub memory_mib: usize,
 }
 
 impl Entry {
@@ -58,8 +61,43 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             .trim_start()
             .split_once(' ')
             .ok_or("missing Linux label")?;
-        let web = program.ends_with("+web");
-        let program = program.strip_suffix("+web").unwrap_or(program);
+        let mut parameters = program.split('+');
+        let program = parameters.next().unwrap_or_default();
+        let mut web = false;
+        let mut extra = None;
+        let mut memory = None;
+        for parameter in parameters {
+            let decimal = |value: &str| {
+                if !value.bytes().all(|c| c.is_ascii_digit()) {
+                    return Err("invalid application parameter");
+                }
+                value
+                    .parse::<u16>()
+                    .map_err(|_| "invalid application parameter")
+            };
+            match parameter.split_once('=') {
+                None if parameter == "web" && !web => web = true,
+                Some(("ports", value)) if extra.is_none() => {
+                    let (first, last) = value.split_once('-').ok_or("missing port range")?;
+                    extra = Some(
+                        Ports::new(decimal(first)?, decimal(last)?)
+                            .ok_or("invalid public port range")?,
+                    );
+                }
+                Some(("ram", value)) if memory.is_none() => {
+                    let mib = decimal(value)? as usize;
+                    // Keep guest RAM below the virtual device windows at 0xd0000000.
+                    if !(256..=3072).contains(&mib) || mib % 2 != 0 {
+                        return Err("invalid guest memory size");
+                    }
+                    memory = Some(mib);
+                }
+                _ => return Err("unknown or repeated Linux application option"),
+            }
+        }
+        if extra.is_some() && !web {
+            return Err("additional ports require a network grant");
+        }
         let label = label.trim();
         if !identifier(image)
             || !identifier(program)
@@ -83,6 +121,8 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             program: program.into(),
             label: label.into(),
             web,
+            extra,
+            memory_mib: memory.unwrap_or(1344),
         });
     }
     Ok(entries)
@@ -110,11 +150,39 @@ mod tests {
     }
 
     #[test]
+    fn additional_ports_are_local_to_the_requested_client() {
+        let entries =
+            parse(b"disk shop+web+ports=27015-27050+ram=3072 Store\ndisk browser+web Web").unwrap();
+        assert_eq!(entries[0].extra, Ports::new(27015, 27050));
+        assert!(entries[0].web && entries[1].web);
+        assert!(entries[1].extra.is_none());
+        assert_eq!(entries[0].memory_mib, 3072);
+        assert_eq!(entries[1].memory_mib, 1344);
+        let offline = parse(b"disk calc+ram=512 Calculator").unwrap();
+        assert_eq!(offline[0].memory_mib, 512);
+        assert!(!offline[0].web);
+        assert!(!entries[0].script().contains("27015"));
+    }
+
+    #[test]
     fn bad_rows_reject_the_entire_catalog() {
         for row in [
             "../root a A",
             "disk a;id A",
             "disk a+unknown A",
+            "disk x+ram=4096 A",
+            "disk x+ram=255 A",
+            "disk x+ram=511 A",
+            "disk x+ram=512+ram=1024 A",
+            "disk x+ram= A",
+            "disk x++web A",
+            "disk x+ports=27015-27050 A",
+            "disk x+web+ports=1023-1024 A",
+            "disk x+web+ports=27050-27015 A",
+            "disk x+web+ports=1024-1088 A",
+            "disk x+web+ports=65535-65536 A",
+            "disk x+web+ports=9- A",
+            "disk x+web+ports=1024-1024+ports=1024-1024 A",
             "disk a+web+web A",
             "disk a+web Alias",
             "disk -x A",

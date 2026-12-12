@@ -1629,13 +1629,13 @@ pub async fn run_installed(
         return Err("Linux applications need the host preemption timer".into());
     }
     let _network = if target.web {
-        Some(crate::net::guest::Lease::open(id)?)
+        Some(crate::net::guest::Lease::open(id, target.extra)?)
     } else { None };
     workspace_job(
         "vol0:/boot/vmlinuz-linux-lts",
         "/EFI/cranos/CRANOSBL.CPO",
         Some(&target.disk()),
-        1344,
+        target.memory_mib,
         8,
         6_000_000,
         &[(".cmd.sh", target.script().as_bytes())],

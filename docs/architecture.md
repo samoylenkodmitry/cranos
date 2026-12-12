@@ -1,0 +1,57 @@
+# CranOS as a daily driver
+
+CranOS boots the machine and owns the devices throughout a session. The desktop must work with no model loaded and no guest running. A user can launch an installed app, edit a file and recover work after a failed update. A user can also start a game that requires SteamVR and return to that same desktop.
+
+The [roadmap](https://github.com/samoylenkodmitry/cranos/issues/1) tracks delivery. This document specifies design targets. Each milestone below defines an observable result.
+
+## Ownership
+
+| Owner | Contract | Failure boundary |
+| --- | --- | --- |
+| Kernel | Address spaces, CPU time, interrupt delivery, mappings and access checks | A faulting program loses its mappings. The desktop and other apps keep running. |
+| System services | Typed requests over versioned messages. Each instance receives explicit rights to specific resources. | The supervisor revokes handles at exit. A restarted service rejects stale handles. |
+| Application runtime | Package identity and immutable revisions, running instances, durable storage and recovery | A failed upgrade preserves the last working code and compatible data. |
+| Application | Domain logic, data schema and migration, views and background actions | A closed view releases its surface. The app can continue without a view. |
+| Cranpose | Composition and input inside the app. The platform supplies surfaces and service providers. | A stalled producer cannot block the compositor. |
+| Local model | Discover actions and request them through the same interface as other clients | The system records the outcome independently of chat. Unloading a model leaves the work intact. |
+| Compatibility service | Start a guest on demand. Grant only the devices and files needed for that session. | Cancellation releases memory and returns device ownership to CranOS. |
+
+Kernel-linked code is a bootstrap technique. A native program must eventually run as a separately installed process. Rust objects, callbacks and raw pointers stay inside their owning process. The portable interface uses bounded messages with explicit versions. A request names an instance, an operation and any required resource handles. The receiver validates lengths and rights. Identity comes from the caller's execution context. A display label conveys no authority.
+
+## Ordered work and evidence
+
+### 1. Independent applications
+
+The monitor, timer and guest window currently have separate lifecycles. The saved timer format even specifies which numbers an app can store. The [first milestone](https://github.com/samoylenkodmitry/cranos/issues/7) replaces these assumptions in small steps.
+
+1. Store bounded application bytes with an explicit schema. Keep revision selection independent of data. Read existing saved timers without rewriting them at boot. Reject unknown formats without reusing the slot. Preserve the prior pair on a failed write.
+2. Install a text editor and a timer on the same image. Each owns its data. A change to the text handler requires no kernel change. A failed update and a reboot must preserve edited Unicode text. Reopen both without the model or builder. The editor is an acceptance test.
+3. Unify identities and lifecycle across the monitor and interactive programs. Route launcher actions and chat to the same instance. Detach a view without losing background work. Stop the instance and verify that no service can still use its grants. Reject an incompatible update until a tested migration can retain a rollback copy.
+
+The EFI partition is transitional storage for small records. A separate data volume must support private namespaces and quotas before storing personal files. The recovery suite must cover full media, torn writes, upgrade and rollback. A checksum detects damage. It provides no publisher identity.
+
+### 2. Native applications and services
+
+Run a separately compiled Cranpose app in user mode with the same application source as its desktop build. Start with input and a bounded surface queue. Give each surface an instance ID and generation. Test two windows with the same title. Reject input after close and reclaim every buffer after a fault.
+
+Move one resource at a time behind a revocable service interface. Start with read-only telemetry. Add private files with explicit user grants for shared files. Test revocation during an in-flight request. Exercise the audio service with playback from an existing app. Keep private app source out of the public tree. The [isolation backlog](https://github.com/samoylenkodmitry/cranos/issues/2) covers driver mediation and process separation.
+
+### 3. A recoverable work session
+
+Boot a known-good slot. Edit and save a real document while playing audio. Disconnect storage, restore the connection and recover without corrupting the last saved file. Test sleep and resume, a failed system update and a restart without network access. Verify the backup on a separate volume. Keep a working recovery path until this passes. Record dropped audio, time to resume and any lost work.
+
+### 4. Graphics and compatibility
+
+Prove graphics ownership on a machine with one GPU. Reserve desktop memory and bound inference submissions. Exercise model eviction and cancellation while the display stays responsive. Verify recovery after a lost GPU context. A reset round trip alone cannot demonstrate usable guest graphics.
+
+Separate the persistent game library from disposable guest memory. Run a Vulkan test in a guest under CranOS. Render into a buffer with explicit ownership and completion signals. Pass it to a hardware encoder without copying full frames through CPU memory. Measure submission delays and reclaim all allocations on guest failure. Keep the host in control of display recovery. Require working DMA isolation before any direct device assignment.
+
+### 5. Quest and SteamVR
+
+Keep the existing CranVR headset client and protocol. Separate the host's platform-specific frame source and encoder from tracking and transport. Use a real headset to measure a native test scene before introducing a game. Test network streaming first. Test USB networking with the same protocol next. Treat a launch from another host OS as a comparison measurement only.
+
+The final test starts in the CranOS launcher. SteamVR runs in an isolated compatibility session under CranOS. Play a game with stereo video, sound, head tracking, controller input and haptics. Test both Wi-Fi and USB. Record headset refresh rate, missed frames, pose-to-display percentiles and audio dropouts. Disconnect and reconnect. Quit the game and verify desktop recovery, unchanged documents and released guest memory. Repeat with the model initially loaded. A missing headset leaves the hardware result pending.
+
+## Change review
+
+Each platform change names a second consumer and a failure that the test can detect. The pull request records the last verified boundary. Tests distinguish a host simulation from an EFI boot and a physical device run. An untested milestone stays open. Existing app formats retain a reader or a tested migration path.

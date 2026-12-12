@@ -1,26 +1,22 @@
 # CranOS
 
-CranOS is my experiment in building a **post-ASI operating system**. If a local model can write software for you and the machine in front of you, why should you have to find an app before you can use your hardware?
+CranOS is my experiment in building a **post-ASI operating system**. I want owning a computer to mean owning every layer of software that runs on it, down to the code that talks to the hardware. The goal is to run **no third-party software at all**.
 
-> Watch the GPU temperature while I run this model. Remember the peak. If I ask how hot it got, show me the last minute.
+That includes drivers. If I connect a new device to the CPU, I want to be able to give the machine the device specification and tell it what I want to do. A local language model should be able to write the driver, build the tools to test it, and write the application that uses it. All of that should happen inside CranOS, on the machine the code is for.
 
-I want the model to be ready as soon as the machine boots. In that design, the local language model runs on bare metal and owns the system’s main loop. You describe the job. The model works out which devices are available, writes the app for those devices, and runs it. In this example the app starts with no window. You only need a graph when you ask to see one. Close it and the job keeps running.
+In this design the model runs on bare metal, ready at boot. It manages the system on your behalf. You can inspect the code it writes, ask it to change any layer, and keep using the hardware for as long as you own it.
 
-## What works today
+## What runs today
 
-CranOS (`v0.22`) is a bare-metal x86_64 operating system written in Rust and assembly (`dist/cranos.efi`, `12.4 MB`). It boots from UEFI into a native [Cranpose](https://samoylenkodmitry.github.io/Cranpose/) desktop on the GOP framebuffer. It runs local models on the CPU and NVIDIA Turing GPUs without a Linux host, X11, Wayland, `nvidia.ko`, or the CUDA runtime.
+CranOS (`v0.22`) is a bare-metal x86_64 operating system written in Rust and assembly (`dist/cranos.efi`, `12.4 MB`). It boots from UEFI into a native [Cranpose](https://samoylenkodmitry.github.io/Cranpose/) desktop on the GOP framebuffer. A configured image loads a local model at boot.
 
-A configured image loads a local model at boot. A model with tool support can already create the temperature monitor above using a small telemetry language. Ask for bars and a five-sample average, and CranOS changes the view while the same sampler keeps its readings and peak. You can undo the edit or pin the definition for the next boot.
+Inference runs on the CPU and on NVIDIA Turing GPUs. CranOS brings up the GPU with its own driver and runs compute kernels without a Linux host, `nvidia.ko`, or the CUDA runtime. It still loads NVIDIA firmware. The model can already [create and edit small tasks](docs/generated-tasks.md) using a limited language. Generating arbitrary drivers and applications on the running system is the goal.
 
-[Run the example and inspect the task API](docs/generated-tasks.md)
+## Building software from inside CranOS
 
-## Where this is going
+I develop [Cranpose](https://github.com/samoylenkodmitry/Cranpose) alongside CranOS as its Rust app framework. Today I compile the built-in apps with the OS. I want the model to be able to write a new composable, compile and register it locally, then open a window without rebuilding CranOS. A background task could run without ever opening one.
 
-**[Cranpose](https://github.com/samoylenkodmitry/Cranpose) is the app framework.** I develop it alongside CranOS. The built-in apps compile with the OS today. The goal is to let the model write a new Rust composable, compile it on the running machine, register it, and invoke it without rebuilding CranOS. A task can stay in the background and attach a Cranpose window whenever it has something to show.
-
-**Existing software still has a place.** Rewriting `rustc` would be a poor first use of a local model. CranOS already runs the compiler in a disposable Linux VM. Some apps, like Steam, also need their original client. The longer-term plan is to give those apps an isolated Linux, Windows, macOS, Android, or iOS environment as needed.
-
-I’m building against the models that run on my hardware now. The bet is that as local models get faster and more capable, the set of apps you need to install will shrink.
+The compiler itself is a good measure of how far there is to go. For now, CranOS runs `rustc` in a disposable Linux VM. Isolation also gives us a way to accommodate software that requires a particular vendor’s client, such as Steam, while keeping it outside the native system.
 
 [Follow the roadmap](https://github.com/samoylenkodmitry/cranos/issues/1)
 

@@ -10,11 +10,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-unknown-uefi
       - run: python3 scripts/audit_sass.py
-      - run: cargo +nightly test -p cranos-runtime -p cranos-llm --test quant_simd_parity --test runtime
+      - run: cargo +nightly test -p cranos-runtime
+      - run: cargo +nightly test -p cranos-llm --test quant_simd_parity
+      - run: clang --target=x86_64-unknown-linux-gnu -ffreestanding -fsyntax-only scripts/cranos_builder_init.c
       - run: bash scripts/build.sh
       - run: CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh

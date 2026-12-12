@@ -5,6 +5,7 @@ const INPUT_LIMIT: usize = 128;
 pub const MOTION: u16 = 1;
 pub const BUTTON: u16 = 2;
 pub const KEY: u16 = 3;
+pub const WHEEL: u16 = 4;
 pub const RESIZE: u16 = 5;
 pub const FOCUS: u16 = 6;
 pub const TICK: u16 = 7;
@@ -93,7 +94,7 @@ impl Channel {
             return 0;
         };
         self.consumed += 1;
-        if matches!((event >> 48) as u16, BUTTON | KEY) && event & 0xffffff != 0 {
+        if matches!((event >> 48) as u16, BUTTON | KEY | WHEEL) && event & 0xffffff != 0 {
             self.input_ns.get_or_insert(now);
         }
         event

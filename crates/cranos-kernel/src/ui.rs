@@ -816,7 +816,7 @@ fn ModelsWindowView(
                                             move || {
                                                 sdm.borrow_mut().actions.push(UiAction::OpenDemo {
                                                     tab: None,
-                                                    gpu: true,
+                                                    gpu: false,
                                                 });
                                             },
                                         );
@@ -2694,7 +2694,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     move || {
                                         sdm.borrow_mut().actions.push(UiAction::OpenDemo {
                                             tab: None,
-                                            gpu: true,
+                                            gpu: false,
                                         });
                                     },
                                     move || {

@@ -23,7 +23,7 @@ desktop calc Calculator
 
 The first field selects `vol0:/cranos/<image>.img`. The second field selects `/mnt/apps/<program>.sh` inside the guest. The optional `+web` suffix grants network access. The optional `+ram=M` suffix sets guest memory in MiB. The parser accepts even values from 256 through 3072. Each identifier starts with an ASCII letter or digit and allows letters, digits, underscores and hyphens up to 48 bytes. The remaining text supplies a display label of up to 36 characters. A catalog holds up to four distinct entries in 4096 bytes. Duplicate labels or targets invalidate the catalog. The boot loader and image require trusted storage.
 
-The guest mounts the image read-only and receives an empty workspace. The session starts Xvfb and the selected application as UID 1000. Chrome uses a new profile and its normal sandbox flags. The [bridge](../scripts/linux_app/x11.c) sends changed frames to CranOS and returns keyboard and left mouse button events through XTest. The image uses a fixed 1120 by 700 software display and a default allocation of 1344 MiB of guest RAM. The shared memory arena accepts one guest at a time. Installed applications keep separate state from compiler jobs. Opening an application preserves the last build result. The compiler cannot cancel the application through a build ID. The guest currently lacks persistent profile storage and accelerated graphics.
+The guest mounts the image read-only and receives an empty workspace. The session starts Xvfb and the selected application as UID 1000. Chrome uses a new profile and its normal sandbox flags. The [bridge](../scripts/linux_app/x11.c) sends changed frames to CranOS and forwards keyboard input and primary clicks through XTest. The pointer handler forwards wheel events in both directions. The keyboard bridge preserves US punctuation and modifier chords. The image uses a fixed 1120 by 700 software display and a default allocation of 1344 MiB of guest RAM. The shared memory arena accepts one guest at a time. Installed applications keep separate state from compiler jobs. Opening an application preserves the last build result. The compiler cannot cancel the application through a build ID. The guest currently lacks persistent profile storage and accelerated graphics.
 
 The host timer interrupts the guest between desktop updates. Each installed client needs to deliver its first valid frame within the startup budget. An empty event poll after that frame yields the guest to the desktop and renews the allowance. A guest that stops polling can exhaust its remaining time or VM exits. A compiler job keeps its original finite allowance even when it has a window. Closing the active surface drops the session between slices.
 
@@ -114,6 +114,7 @@ Each input event uses the high 16 bits for the kind. The next 24 bits hold A. Th
 | 1 | X pixel | Y pixel |
 | 2 | Primary button code 272 | 1 for press or 0 for release |
 | 3 | Linux key code for a supported US key | 1 for press or 0 for release |
+| 4 | Wheel button 4 up, 5 down, 6 left or 7 right | Count from 1 to 32 |
 | 5 | Client width in logical pixels | Client height in logical pixels |
 | 6 | 1 for focus or 0 for blur | 0 |
 
@@ -130,3 +131,10 @@ python3 scripts/test_live_guest.py HOST --capture NEW_DIRECTORY --chat
 ```
 
 The test measures the interval from host input routing to the end of the first focused compositor presentation with a corresponding guest frame. The reported p95 covers 20 arrow keys. It excludes network transit and physical scanout. The `max_tick_us` statistic measures the largest interval between desktop passes during the session. That interval includes time spent in HTTP handlers and inference.
+
+
+## Graphics checks
+
+The launcher allows Chrome to probe for a GPU. The current guest uses Xvfb with no hardware render device. The web test scrolls the Chromium page in both directions. It sends Ctrl+L and types `chrome://gpu`. The test saves the feature status page for inspection. The offline test scrolls a longer article. A working desktop copy engine only verifies the final display transfer.
+
+The hardware test in `scripts/test_demo_button.py` requires a disposable desktop at 1920 by 1080 with no active guest. The test uses the `CRANOS_TOKEN` environment variable and accepts `--host`. The dock opens Demo with the desktop pixel renderer. The explicit GPU demo endpoint remains available for driver testing.

@@ -44,11 +44,13 @@ The [Linux launcher](linux-window.md) selects a read-only image and an entry poi
 
 The first hardware test opened an offline archive in Chrome. Installed applications have separate lifetimes from compiler jobs. A running client renews its execution allowance when it yields after presenting a frame. The machine still has one guest arena. A boot catalog grant enables public HTTP and HTTPS through the CranOS network stack. Closing the session releases the network mappings. Bind a writable profile volume to an installation identity. Verify restart, crash recovery and revocation. Keep private profiles separate from read-only system images. Use an ordinary browsing session as the acceptance test.
 
+A durable home belongs to an installed application identity. The launcher should offer a temporary home as an explicit choice. A user may choose a group of trusted applications for one shared guest and home. Independent applications need concurrent guests with separate homes and network grants. Closing a window must leave unrelated guests running. The storage test must cover a reboot and an interrupted write.
+
 ### 4. Steam and graphics
 
 The [Wine guest](windows.md) uses the existing Linux launcher. The boot catalog sets a memory limit for each application. The network grant can include a short range of public ports. The guest image supplies Wine and the Windows client. Each session writes to its own temporary overlay. A fresh launch loses the Steam session. The next test requires the owner to sign in through Steam Guard and launch a game through the library.
 
-Prove graphics ownership on a machine with one GPU. Reserve desktop memory and bound inference submissions. Exercise model eviction and cancellation while the display stays responsive. Verify recovery after a lost GPU context. A reset round trip alone cannot demonstrate usable guest graphics.
+Prove graphics ownership on a machine with one GPU. Chrome must report accelerated compositing and rasterization. Verify the renderer with actual GPU work in the guest. Count host desktop copies separately. Reserve desktop memory and bound inference submissions. Exercise model eviction and cancellation while the display stays responsive. Verify recovery after a lost GPU context. A reset round trip alone cannot demonstrate usable guest graphics.
 
 Separate the persistent game library from disposable guest memory. Run a Vulkan test in a guest under CranOS. Render into a buffer with explicit ownership and completion signals. Pass it to a hardware encoder without copying full frames through CPU memory. Measure submission delays and reclaim all allocations on guest failure. Keep the host in control of display recovery. Require working DMA isolation before any direct device assignment.
 

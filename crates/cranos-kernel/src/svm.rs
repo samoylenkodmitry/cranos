@@ -542,6 +542,10 @@ unsafe fn map_npt_2mib(pages: &SvmProbePages, guest_hpa: u64, size_bytes: usize)
 /// maps one 2 MiB guest page via 4-level `NPT`, executes `mov eax, 19; add eax, 23; vmmcall`,
 /// checks `exitcode == 0x81` (`VMEXIT_VMMCALL`) and `guest_rax == 42`, and disables `EFER.SVME`.
 pub fn run_vmrun_probe() -> Result<String, String> {
+    // The probe bypasses arena allocation but uses the same VMCB and NPT.
+    if mem::vm_arena_used_bytes() != 0 {
+        return Err(String::from("guest busy"));
+    }
     let caps = require_svm_caps()?;
     let pages = get_or_alloc_pages()?;
 
@@ -691,6 +695,20 @@ unsafe fn run_guest_64_ex(
     setup_hook: impl FnOnce(u64, usize),
     inspect_hook: impl FnOnce(u64, usize),
 ) -> Result<GuestRunResult, String> {
+    // Only workspace jobs can suspend. Keep one implementation of the exit
+    // loop for the direct-boot, probe and workspace paths.
+    cranos_runtime::drive(
+        unsafe { run_guest_sliced(launch, setup_hook, inspect_hook, false) },
+        || Ok(()),
+    )
+}
+
+async unsafe fn run_guest_sliced(
+    launch: GuestLaunch<'_>,
+    setup_hook: impl FnOnce(u64, usize),
+    inspect_hook: impl FnOnce(u64, usize),
+    cooperative: bool,
+) -> Result<GuestRunResult, String> {
     let GuestLaunch {
         mem_mib,
         load_gpa,
@@ -822,6 +840,7 @@ unsafe fn run_guest_64_ex(
         wr_u64(v, SAVE_G_PAT, 0x0007_0406_0007_0406);
 
         let orig_efer = rdmsr(MSR_EFER);
+        let orig_hsave = rdmsr(MSR_VM_HSAVE_PA);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
         let inject_pic_irq = |vmcb: u64, icw_step: u8, vec_base: u8, imr: u8, irq: u8| -> bool {
@@ -840,11 +859,26 @@ unsafe fn run_guest_64_ex(
         let mut pic_imr = 0xFFu8;
         let mut host_fx = FxState::reset_default();
         let mut guest_fx = FxState::reset_default();
-        let start_tsc = core::arch::x86_64::_rdtsc();
-
-        while total_exits < max_exits
-            && core::arch::x86_64::_rdtsc().wrapping_sub(start_tsc) < MAX_GUEST_TSC_CYCLES
-        {
+        let slice_cycles = (crate::cpu::tsc_hz() / 250).max(1);
+        let mut remaining = MAX_GUEST_TSC_CYCLES;
+        let mut slice_start = core::arch::x86_64::_rdtsc();
+        while total_exits < max_exits {
+            let elapsed = core::arch::x86_64::_rdtsc().wrapping_sub(slice_start);
+            if elapsed >= remaining {
+                break;
+            }
+            if cooperative && elapsed >= slice_cycles {
+                // VMEXIT has already restored host FP state. Never suspend
+                // with the guest HSAVE page or SVME installed. Dropping the
+                // suspended future releases its arena via DisposableGuestRam.
+                wrmsr(MSR_VM_HSAVE_PA, orig_hsave);
+                wrmsr(MSR_EFER, orig_efer);
+                remaining -= elapsed;
+                cranos_runtime::checkpoint().await;
+                wrmsr(MSR_EFER, orig_efer | EFER_SVME);
+                wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
+                slice_start = core::arch::x86_64::_rdtsc();
+            }
             execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
             wr_u8(v, VMCB_TLB_CONTROL, 0);
             total_exits += 1;
@@ -1160,7 +1194,7 @@ unsafe fn run_guest_64_ex(
             }
         }
 
-        wrmsr(MSR_VM_HSAVE_PA, 0);
+        wrmsr(MSR_VM_HSAVE_PA, orig_hsave);
         wrmsr(MSR_EFER, orig_efer);
     }
 
@@ -1498,6 +1532,30 @@ pub fn exec_workspace_in_linux_vm(
     max_exits: u32,
     files: &[(&str, &[u8])],
 ) -> Result<VmExecOutput, String> {
+    crate::input::clear_live_cancel();
+    cranos_runtime::drive(
+        workspace_job(kernel_path, initrd_path, blk_ro_path, mem_mib, disk_mib, max_exits, files),
+        || {
+            crate::fb::pump_live_without_net();
+            crate::input::poll_serial();
+            if crate::input::take_live_cancel() {
+                Err(Err(String::from("workspace cancelled")))
+            } else {
+                Ok(())
+            }
+        },
+    )
+}
+
+pub async fn workspace_job(
+    kernel_path: &str,
+    initrd_path: &str,
+    blk_ro_path: Option<&str>,
+    mem_mib: usize,
+    disk_mib: usize,
+    max_exits: u32,
+    files: &[(&str, &[u8])],
+) -> Result<VmExecOutput, String> {
     let _caps = require_svm_caps()?;
     let read_vm_file = |p: &str, max: usize| -> Result<Vec<u8>, String> {
         if let Some(esp_rel) = p.strip_prefix("esp:").or_else(|| p.strip_prefix("esp0:")) {
@@ -1541,7 +1599,7 @@ pub fn exec_workspace_in_linux_vm(
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
     let res = unsafe {
-        run_guest_64_ex(
+        run_guest_sliced(
             GuestLaunch {
                 mem_mib,
                 load_gpa: LOAD_GPA,
@@ -1593,7 +1651,8 @@ pub fn exec_workspace_in_linux_vm(
                 wr_u8(gbase + CMDLINE_GPA, clen, 0);
             },
             |_, _| {},
-        )?
+            true,
+        ).await?
     };
     let out_files = cranos_runtime::builder::decode_output(&ws_disk, res.shutdown)
         .map_err(|e| format!("{e} arena_bytes_after={}", mem::vm_arena_used_bytes()))?;

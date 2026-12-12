@@ -1,7 +1,7 @@
 //! Hardware Ring-3 (`CPL=3`) `W^X` + `NX` + guard-page user-mode sandbox for untrusted
 //! LLM-generated native x86_64 code.
 //!
-//! Virtual address layout inside dedicated `PML4[1]` (`0x0000_0080_0000_0000`, completely
+//! Virtual address layout inside `PML4[1].PDPT[0]` (`0x0000_0080_0000_0000`, completely
 //! disjoint from the supervisor-only `[0..512 GiB)` identity map and higher-half kernel):
 //! - `0x80_0000_0000` (4 KiB):  UNMAPPED guard page
 //! - `0x80_0000_1000` (64 KiB): CODE (`P | U`, `W=0`, `NX=0`) — hardware read+execute only (`W^X`)
@@ -204,7 +204,7 @@ fn format_bytes_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Initializes dedicated `PML4[1]` Ring-3 `W^X` + `NX` + guard-page memory and runs a 5-point
+/// Initializes dedicated `PML4[1].PDPT[0]` Ring-3 `W^X` + `NX` + guard-page memory and runs a 5-point
 /// bare-metal hardware isolation self-test (valid exec, W^X, NX, kernel/priv isolation, timeout).
 pub fn init(pml4_phys: u64) {
     if pml4_phys == 0 {
@@ -214,7 +214,21 @@ pub fn init(pml4_phys: u64) {
     SANDBOX_NX_ENABLED.store(nx_ok, Ordering::Release);
     let nx_flag = if nx_ok { PTE_NX } else { 0 };
 
-    let Some(pdpt_phys) = mem::alloc_zeroed_page_phys() else {
+    // Firmware may place 64-bit PCI BARs in this 512 GiB slot. Keep the
+    // supervisor-only sibling PDPT entries created during device discovery.
+    // Never replace a live mapping at the sandbox's fixed ABI address.
+    let parent = unsafe { (*(pml4_phys as *const [u64; 512]))[1] };
+    let pdpt_phys = if parent & PTE_PRESENT != 0 {
+        let phys = parent & 0x000F_FFFF_FFFF_F000;
+        let table = unsafe { &*(phys as *const [u64; 512]) };
+        if table[0] & PTE_PRESENT != 0 || table.iter().any(|e| e & PTE_USER != 0) {
+            kprintln!("[sandbox] Address space occupied, leaving existing mappings intact");
+            return;
+        }
+        phys
+    } else if let Some(phys) = mem::alloc_zeroed_page_phys() {
+        phys
+    } else {
         kprintln!("[sandbox] Failed to allocate PDPT");
         return;
     };
@@ -266,7 +280,7 @@ pub fn init(pml4_phys: u64) {
 
         pd[0] = pt_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
         pdpt[0] = pd_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
-        pml4[1] = pdpt_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        pml4[1] = parent | pdpt_phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
 
         // Flush CR3 so PML4[1] mappings are immediately active.
         let cr3: u64;

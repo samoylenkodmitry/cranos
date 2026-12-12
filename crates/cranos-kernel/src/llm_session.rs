@@ -182,6 +182,7 @@ pub struct LlmSession {
     tool_name: String,
     tool_json_buf: String,
     pending_tool_call: Option<(String, String)>,
+    pending_build: Option<tools::BuildReceipt>,
     external_tools: bool,
     emitted_tool_calls: Vec<crate::openai::EmittedToolCall>,
     emitted_tc_count: usize,
@@ -377,6 +378,7 @@ impl LlmSession {
             tool_name: String::new(),
             tool_json_buf: String::new(),
             pending_tool_call: None,
+            pending_build: None,
             external_tools: false,
             emitted_tool_calls: Vec::new(),
             emitted_tc_count: 0,
@@ -489,6 +491,9 @@ impl LlmSession {
     }
 
     pub fn stop(&mut self) {
+        if let Some(ticket) = self.pending_build.take() {
+            tools::cancel_build(ticket.id);
+        }
         self.phase = SessionPhase::Idle;
         self.pending_tool_call = None;
     }
@@ -510,6 +515,7 @@ impl LlmSession {
         self.tool_name.clear();
         self.tool_json_buf.clear();
         self.pending_tool_call = None;
+        self.pending_build = None;
         self.external_tools = false;
         self.emitted_tool_calls.clear();
         self.emitted_tc_count = 0;
@@ -555,6 +561,7 @@ impl LlmSession {
         self.tool_name.clear();
         self.tool_json_buf.clear();
         self.pending_tool_call = None;
+        self.pending_build = None;
         self.emitted_tool_calls.clear();
         self.emitted_tc_count = 0;
         self.hit_length = false;
@@ -767,6 +774,7 @@ impl LlmSession {
         self.tool_name.clear();
         self.tool_json_buf.clear();
         self.pending_tool_call = None;
+        self.pending_build = None;
         self.external_tools = false;
         self.emitted_tool_calls.clear();
         self.emitted_tc_count = 0;
@@ -1077,9 +1085,20 @@ impl LlmSession {
             prefill_cores: self.prefill_runner.worker_count(),
             decode_cores: self.decode_runner.worker_count(),
         };
-        let outcome = tools::execute_tool(&name, &json, &ctx);
+        let mut outcome = tools::execute_tool(&name, &json, &ctx);
+        if let Some(receipt) = outcome.wait_for_build.take() {
+            self.pending_build = Some(receipt);
+            let mut step = StepResult::empty();
+            piece.push_str(&outcome.display_line);
+            piece.push('\n');
+            step.piece = Some(core::mem::take(piece));
+            return Some(step);
+        }
         kprintln!("[tool] {}({}) -> {}", outcome.resolved_name, json, outcome.result_text);
+        self.complete_tool(piece, outcome)
+    }
 
+    fn complete_tool(&mut self, piece: &mut String, outcome: tools::ToolOutcome) -> Option<StepResult> {
         if let Some(new_lcd) = outcome.loopcd_changed {
             self.state.set_loopcd_mode(new_lcd);
             self.active_loopcd = new_lcd;
@@ -1164,6 +1183,13 @@ impl LlmSession {
     /// direct/RouteCrack 2.0 speculative decode round) so Core 0 keeps input polling
     /// and Cranpose UI rendering live and responsive at all times.
     pub fn step(&mut self) -> StepResult {
+        if let Some(ticket) = &self.pending_build {
+            let Some(result) = tools::completed_build(ticket) else {
+                return StepResult::empty();
+            };
+            self.pending_build = None;
+            return self.complete_tool(&mut String::new(), result).unwrap_or_else(StepResult::empty);
+        }
         match self.phase {
             SessionPhase::Idle => StepResult::empty(),
             SessionPhase::Prefilling {

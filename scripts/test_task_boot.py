@@ -82,6 +82,7 @@ def probe(tmp, image, second):
         text = wait_for(lambda t: re.search(r"\[CRANOS_READY\].*model_loaded=false", t), 180)
         assert ("[MODEL_RECOVERY] Configured model unavailable" in text) == second
         assert request("/health")["status"] == "ok"
+        assert "[sandbox] Ring-3 W^X hardware isolation verified" in text
         if second:
             restored = task("query")
             assert "pinned=true" in restored and "instance=stopped" in restored

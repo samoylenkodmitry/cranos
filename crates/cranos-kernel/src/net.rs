@@ -893,6 +893,7 @@ enum ApiConnState {
 }
 
 struct ApiConn {
+    build: Option<crate::tools::BuildReceipt>,
     kind: ConnKind,
     state: ApiConnState,
     local_port: u16,
@@ -917,6 +918,7 @@ struct ApiConn {
 impl ApiConn {
     fn new() -> Self {
         Self {
+            build: None,
             kind: ConnKind::Http,
             state: ApiConnState::Free,
             local_port: API_PORT,
@@ -940,6 +942,7 @@ impl ApiConn {
     }
 
     fn reset(&mut self) {
+        self.build = None;
         self.state = ApiConnState::Free;
         self.rx_buf.clear();
         self.tx_buf.clear();
@@ -3230,6 +3233,7 @@ impl NetStack {
             let peer_seq = seq.wrapping_add(1);
             let kind = if dst_port == VNC_PORT { ConnKind::Vnc } else { ConnKind::Http };
             self.api_conns[idx] = ApiConn {
+                build: None,
                 kind,
                 state: ApiConnState::SynRecvd,
                 local_port: dst_port,
@@ -4000,6 +4004,31 @@ pub fn finish_http_response_extra(
         }
         st.send_api_http_bytes_extra(conn_idx, status, content_type, extra_hdrs, body);
     }
+}
+
+/// A connection owns its receipt so a recycled TCP slot never receives
+/// an earlier client's response. The builder can outlive a disconnect.
+pub fn await_build(idx: usize, receipt: crate::tools::BuildReceipt) {
+    unsafe {
+        if let Some(conn) = (*(&raw mut NET_STATE)).as_mut().and_then(|st| st.api_conns.get_mut(idx))
+            && conn.state == ApiConnState::WaitingLlm
+        {
+            conn.build = Some(receipt);
+        }
+    }
+}
+
+pub fn take_completed_build() -> Option<(usize, crate::tools::ToolOutcome)> {
+    let st = unsafe { (*(&raw mut NET_STATE)).as_mut()? };
+    for (idx, conn) in st.api_conns.iter_mut().enumerate() {
+        if conn.state == ApiConnState::WaitingLlm
+            && let Some(outcome) = conn.build.as_ref().and_then(crate::tools::completed_build)
+        {
+            conn.build = None;
+            return Some((idx, outcome));
+        }
+    }
+    None
 }
 
 pub fn take_pending_api_prompt() -> Option<(usize, crate::openai::OpenAiChatRequest)> {

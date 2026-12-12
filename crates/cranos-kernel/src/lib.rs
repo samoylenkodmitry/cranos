@@ -6,6 +6,7 @@ mod acpi;
 mod ahci;
 mod block;
 mod boot_slots;
+mod build_job;
 mod compose_rt;
 mod cpu;
 mod cranpose_host;
@@ -1044,6 +1045,16 @@ fn load_discovered_model(
     }
 }
 
+fn finish_tool_http(conn_idx: usize, outcome: &tools::ToolOutcome) {
+    let body = format!(
+        "{{\"ok\":true,\"tool\":\"{}\",\"display\":\"{}\",\"result\":\"{}\"}}\n",
+        tools::json_escape(&outcome.resolved_name),
+        tools::json_escape(&outcome.display_line),
+        tools::json_escape(&outcome.result_text)
+    );
+    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+}
+
 fn start_prompt(
     shared: &Rc<std::cell::RefCell<UiShared>>,
     session: &mut Option<LlmSession>,
@@ -1713,6 +1724,13 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
             s.notify();
         }
 
+        // Poll once per pass. Guest state lives in the job, independently of
+        // the HTTP connection, model, chat history or foreground window.
+        let builder_busy = tools::poll_build();
+        while let Some((conn_idx, outcome)) = net::take_completed_build() {
+            finish_tool_http(conn_idx, &outcome);
+        }
+
         // Dispatch deferred bare-metal HTTP rescue/tool/script/PCAP/model actions safely outside NET_STATE borrow
         while let Some(http_act) = net::take_pending_http_action() {
             watchdog_activity_ns = cpu::now_nanos();
@@ -1786,7 +1804,11 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         prefill_cores,
                         decode_cores,
                     };
-                    let outcome = tools::execute_tool(&name, &payload, &ctx);
+                    let mut outcome = tools::execute_tool(&name, &payload, &ctx);
+                    if let Some(ticket) = outcome.wait_for_build.take() {
+                        net::await_build(conn_idx, ticket);
+                        continue;
+                    }
                     {
                         let mut s = shared.borrow_mut();
                         if outcome.power_changed {
@@ -1816,13 +1838,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                             s.notify();
                         }
                     }
-                    let body = format!(
-                        "{{\"ok\":true,\"tool\":\"{}\",\"display\":\"{}\",\"result\":\"{}\"}}\n",
-                        tools::json_escape(&outcome.resolved_name),
-                        tools::json_escape(&outcome.display_line),
-                        tools::json_escape(&outcome.result_text)
-                    );
-                    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                    finish_tool_http(conn_idx, &outcome);
                 }
                 net::PendingHttpAction::Script { conn_idx, code, arg } => {
                     match cranscript::run_script(&code, arg.as_deref()) {
@@ -4124,7 +4140,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                     smp::idle_wait_tick();
                 }
             }
-        } else if !net::has_pending_tx() {
+        } else if !builder_busy && !net::has_pending_tx() {
             smp::idle_wait_tick();
         }
     }

@@ -60,7 +60,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, ESP, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run a full non-destructive bare-metal triage sweep (NVMe SMART + Error Logs, CPU MCA, PCIe links/AER, SMBIOS DIMMs, ACPI, GPU, Network, UEFI Boot Entries).","name":"triage","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"List all USB devices detected across active xHCI root ports with VID:PID, class/subclass/protocol, interface descriptors, and endpoints resolved dynamically from usb.ids.","name":"usb_list","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Run cmd in a disposable Linux VM. inputs: newline-separated relative /ram paths (default all). Returns build_id and /work/out files with SHA256. Declare kernel_output only for an explicit kernel build.","name":"vm_exec","parameters":{"properties":{"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"inputs":{"type":"string"},"kernel":{"type":"string"},"kernel_output":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"required":["cmd"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Run cmd in a disposable Linux VM. action=run waits, start detaches, status/cancel require build_id. inputs: newline-separated relative /ram paths (default all). Returns build_id and /work/out files with SHA256. Declare kernel_output only for an explicit kernel build.","name":"vm_exec","parameters":{"properties":{"action":{"type":"string","enum":["run","start","status","cancel"]},"build_id":{"type":"integer"},"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"inputs":{"type":"string"},"kernel":{"type":"string"},"kernel_output":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Fetch an http:// or https:// URL over bare-metal TLS 1.3 (Mozilla root CA verified) and extract clean Markdown text.","name":"web_fetch","parameters":{"properties":{"max_chars":{"type":"integer"},"url":{"type":"string"}},"required":["url"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Search the live web over bare-metal TLS 1.3. engine: auto (default), ddg, wikipedia, github, or searxng.","name":"web_search","parameters":{"properties":{"engine":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
@@ -175,7 +175,36 @@ pub struct ToolContext<'a> {
     pub decode_cores: usize,
 }
 
+pub type BuildReceipt = crate::build_job::Receipt<(String, String)>;
+type BuildSlot = crate::build_job::Slot<(String, String)>;
+static BUILDER: std::sync::Mutex<BuildSlot> = std::sync::Mutex::new(BuildSlot::new());
+
+fn builder() -> std::sync::MutexGuard<'static, BuildSlot> {
+    BUILDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn poll_build() -> bool {
+    let mut slot = builder();
+    slot.tick(cpu::now_nanos);
+    slot.busy()
+}
+
+pub fn cancel_build(id: u64) {
+    builder().cancel(id, || cancelled(id));
+}
+
+fn cancelled(id: u64) -> (String, String) {
+    (format!("[vm_exec {id} cancelled]"),
+     format!("error: build_id={id} cancelled arena_bytes_after={}", mem::vm_arena_used_bytes()))
+}
+
+pub fn completed_build(receipt: &BuildReceipt) -> Option<ToolOutcome> {
+    let (display, body) = receipt.result()?;
+    Some(ToolOutcome::plain("vm_exec".into(), display.clone(), body.clone()))
+}
+
 pub struct ToolOutcome {
+    pub wait_for_build: Option<BuildReceipt>,
     pub resolved_name: String,
     pub display_line: String,
     pub result_text: String,
@@ -194,6 +223,7 @@ pub struct ToolOutcome {
 impl ToolOutcome {
     fn plain(resolved: String, display_line: String, result_text: String) -> Self {
         Self {
+            wait_for_build: None,
             resolved_name: resolved,
             display_line,
             result_text,
@@ -1546,124 +1576,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let text = crate::hwids::query_ids(&bus, vendor, device, subsys, query.as_deref(), limit);
             ToolOutcome::plain(resolved, format!("[tool hw_lookup({bus}) -> ok]"), text)
         }
-        "vm_exec" => {
-            let build_id = crate::svm::begin_build();
-            let kernel_output = extract_json_str(json_payload, "kernel_output");
-            let inputs = extract_json_str(json_payload, "inputs");
-            let Some(cmd) = extract_json_str(json_payload, "cmd").filter(|s| !s.trim().is_empty()) else {
-                return ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool vm_exec -> error]"),
-                    String::from("error: missing required 'cmd' string"),
-                );
-            };
-            let kernel = extract_json_str(json_payload, "kernel")
-                .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
-            let initrd = extract_json_str(json_payload, "initrd")
-                .unwrap_or_else(|| String::from("/EFI/cranos/CRANOSBL.CPO"));
-            let blk = extract_json_str(json_payload, "blk")
-                .or_else(|| Some(String::from("vol0:/cranos/slotb_builder.img")));
-            let mem_mib = extract_json_usize(json_payload, "mem_mib").unwrap_or(768);
-            let disk_mib = extract_json_usize(json_payload, "disk_mib").unwrap_or(8);
-            let max_exits = extract_json_usize(json_payload, "max_exits").unwrap_or(6_000_000) as u32;
-            let script_body = format!("#!/usr/bin/bash\n{cmd}\n");
-            let snap = crate::cranscript::ram_snapshot();
-            let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(snap.len() + 1);
-            owned_entries.push((String::from(".cmd.sh"), script_body.into_bytes()));
-            for (path, body) in snap {
-                let rel = path.strip_prefix("/ram/").unwrap_or(&path);
-                if inputs.as_ref().is_some_and(|paths| !paths.lines().any(|p| p == rel)) {
-                    continue;
-                }
-                if !rel.is_empty() && !rel.starts_with("out/") && rel != ".cmd.sh" {
-                    owned_entries.push((String::from(rel), body.into_bytes()));
-                }
-            }
-            let file_refs: Vec<(&str, &[u8])> = owned_entries
-                .iter()
-                .map(|(p, b)| (p.as_str(), b.as_slice()))
-                .collect();
-            match crate::svm::exec_workspace_in_linux_vm(
-                &kernel,
-                &initrd,
-                blk.as_deref(),
-                mem_mib,
-                disk_mib,
-                max_exits,
-                &file_refs,
-            ) {
-                Ok(res) => {
-                    let mut artifact_summary = Vec::new();
-                    let mut vm_log: Option<String> = None;
-                    let mut vm_status: Option<String> = None;
-                    for (rel, data) in &res.out_files {
-                        if rel == ".vm_log.txt" {
-                            let s = String::from_utf8_lossy(data);
-                            let clipped = if s.len() > 6000 {
-                                let mut start = s.len() - 6000;
-                                while !s.is_char_boundary(start) {
-                                    start += 1;
-                                }
-                                format!("...{}", &s[start..])
-                            } else {
-                                s.into_owned()
-                            };
-                            vm_log = Some(clipped);
-                            continue;
-                        }
-                        if rel == ".vm_status.txt" {
-                            vm_status = Some(String::from_utf8_lossy(data).trim().into());
-                            continue;
-                        }
-                        let is_elf = data.starts_with(b"\x7fELF");
-                        let saved_ram = if !is_elf && !data.contains(&0) {
-                            core::str::from_utf8(data)
-                                .ok()
-                                .and_then(|txt| crate::cranscript::ram_write(&format!("/ram/out/{rel}"), txt).ok())
-                                .is_some()
-                        } else {
-                            false
-                        };
-                        let note = if saved_ram {
-                            " -> /ram/out"
-                        } else if is_elf {
-                            " (ELF)"
-                        } else {
-                            ""
-                        };
-                        use sha2::{Digest, Sha256};
-                        let digest = Sha256::digest(data);
-                        artifact_summary.push(format!("  {rel} ({} bytes{note}) sha256={digest:x}", data.len()));
-                    }
-                    if let Err(err) = crate::svm::publish_build(build_id, res.out_files, kernel_output) {
-                        return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), String::from(err));
-                    }
-                    let out_text = vm_log
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format_vm_serial(&res.serial_out));
-                    let status_str = vm_status.as_deref().unwrap_or("?");
-                    let mut report = format!(
-                        "build_id={build_id} exit_status={status_str} vm_exit={:#x} exits={} blk_reads={} arena_bytes_after={}\n",
-                        res.exit_code, res.total_exits, res.blk_reads, res.arena_bytes_after
-                    );
-                    if !artifact_summary.is_empty() {
-                        report.push_str(&format!("out_files ({}):\n{}\n", artifact_summary.len(), artifact_summary.join("\n")));
-                    }
-                    report.push_str("output:\n");
-                    report.push_str(&out_text);
-                    ToolOutcome::plain(
-                        resolved,
-                        format!("[tool vm_exec(rc={status_str}) -> {} out file(s)]", artifact_summary.len()),
-                        report,
-                    )
-                }
-                Err(err) => ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool vm_exec -> error]"),
-                    format!("error: {err}"),
-                ),
-            }
-        }
+        "vm_exec" => submit_build(json_payload),
         "sandbox_elf" => {
             let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("list"));
             let a0 = extract_json_u64(json_payload, "a0").unwrap_or(0);
@@ -2367,5 +2280,171 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 format!("error: unknown tool '{}'", resolved),
             )
         }
+    }
+}
+
+
+fn submit_build(json: &str) -> ToolOutcome {
+    let action = extract_json_str(json, "action").unwrap_or_else(|| String::from("run"));
+    let error = |msg: &str| ToolOutcome::plain(
+        "vm_exec".into(), "[vm_exec error]".into(), format!("error: {msg}"));
+    let mut slot = builder();
+    match action.as_str() {
+        "cancel" | "status" => {
+            let Some(id) = extract_json_u64(json, "build_id") else {
+                return error("expected build_id");
+            };
+            if action == "cancel" {
+                slot.cancel(id, || cancelled(id));
+            }
+            let Some(ticket) = slot.lookup(id) else {
+                return error("unknown or expired build_id");
+            };
+            completed_build(ticket).unwrap_or_else(|| ToolOutcome::plain(
+                "vm_exec".into(), format!("[vm_exec {id} running]"),
+                format!("build_id={id} running polls={} longest_us={}", slot.polls, slot.longest_ns / 1000),
+            ))
+        }
+        "run" | "start" => {
+            let receipt = match slot.start(|| {
+                let id = crate::svm::begin_build();
+                let payload = String::from(json);
+                let files = crate::cranscript::ram_snapshot();
+                (id, async move {
+                    let result = run_build(id, &payload, files).await;
+                    (result.display_line, result.result_text)
+                })
+            }) {
+                Ok(r) => r,
+                Err(msg) => return error(msg),
+            };
+            let mut accepted = ToolOutcome::plain(
+                "vm_exec".into(), format!("[vm_exec {} queued]", receipt.id),
+                format!("build_id={} queued", receipt.id),
+            );
+            if action == "run" {
+                accepted.wait_for_build = Some(receipt);
+            }
+            accepted
+        }
+        _ => error("expected run, start, status or cancel"),
+    }
+}
+
+async fn run_build(build_id: u64, json_payload: &str, snap: Vec<(String, String)>) -> ToolOutcome {
+    let resolved = String::from("vm_exec");
+    let kernel_output = extract_json_str(json_payload, "kernel_output");
+    let inputs = extract_json_str(json_payload, "inputs");
+    let Some(cmd) = extract_json_str(json_payload, "cmd").filter(|s| !s.trim().is_empty()) else {
+        return ToolOutcome::plain(
+            resolved,
+            String::from("[tool vm_exec -> error]"),
+            String::from("error: missing required 'cmd' string"),
+        );
+    };
+    let kernel = extract_json_str(json_payload, "kernel")
+        .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
+    let initrd = extract_json_str(json_payload, "initrd")
+        .unwrap_or_else(|| String::from("/EFI/cranos/CRANOSBL.CPO"));
+    let blk = extract_json_str(json_payload, "blk")
+        .or_else(|| Some(String::from("vol0:/cranos/slotb_builder.img")));
+    let mem_mib = extract_json_usize(json_payload, "mem_mib").unwrap_or(768);
+    let disk_mib = extract_json_usize(json_payload, "disk_mib").unwrap_or(8);
+    let max_exits = extract_json_usize(json_payload, "max_exits").unwrap_or(6_000_000) as u32;
+    let script_body = format!("#!/usr/bin/bash\n{cmd}\n");
+    let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(snap.len() + 1);
+    owned_entries.push((String::from(".cmd.sh"), script_body.into_bytes()));
+    for (path, body) in snap {
+        let rel = path.strip_prefix("/ram/").unwrap_or(&path);
+        if inputs.as_ref().is_some_and(|paths| !paths.lines().any(|p| p == rel)) {
+            continue;
+        }
+        if !rel.is_empty() && !rel.starts_with("out/") && rel != ".cmd.sh" {
+            owned_entries.push((String::from(rel), body.into_bytes()));
+        }
+    }
+    let file_refs: Vec<(&str, &[u8])> = owned_entries
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    match crate::svm::workspace_job(
+        &kernel,
+        &initrd,
+        blk.as_deref(),
+        mem_mib,
+        disk_mib,
+        max_exits,
+        &file_refs,
+    ).await {
+        Ok(res) => {
+            let mut artifact_summary = Vec::new();
+            let mut vm_log: Option<String> = None;
+            let mut vm_status: Option<String> = None;
+            for (rel, data) in &res.out_files {
+                if rel == ".vm_log.txt" {
+                    let s = String::from_utf8_lossy(data);
+                    let clipped = if s.len() > 6000 {
+                        let mut start = s.len() - 6000;
+                        while !s.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        format!("...{}", &s[start..])
+                    } else {
+                        s.into_owned()
+                    };
+                    vm_log = Some(clipped);
+                    continue;
+                }
+                if rel == ".vm_status.txt" {
+                    vm_status = Some(String::from_utf8_lossy(data).trim().into());
+                    continue;
+                }
+                let is_elf = data.starts_with(b"\x7fELF");
+                let saved_ram = if !is_elf && !data.contains(&0) {
+                    core::str::from_utf8(data)
+                        .ok()
+                        .and_then(|txt| crate::cranscript::ram_write(&format!("/ram/out/{rel}"), txt).ok())
+                        .is_some()
+                } else {
+                    false
+                };
+                let note = if saved_ram {
+                    " -> /ram/out"
+                } else if is_elf {
+                    " (ELF)"
+                } else {
+                    ""
+                };
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(data);
+                artifact_summary.push(format!("  {rel} ({} bytes{note}) sha256={digest:x}", data.len()));
+            }
+            if let Err(err) = crate::svm::publish_build(build_id, res.out_files, kernel_output) {
+                return ToolOutcome::plain(resolved, String::from("[tool vm_exec -> error]"), format!("error: {err}"));
+            }
+            let out_text = vm_log
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format_vm_serial(&res.serial_out));
+            let status_str = vm_status.as_deref().unwrap_or("?");
+            let mut report = format!(
+                "build_id={build_id} exit_status={status_str} vm_exit={:#x} exits={} blk_reads={} arena_bytes_after={}\n",
+                res.exit_code, res.total_exits, res.blk_reads, res.arena_bytes_after
+            );
+            if !artifact_summary.is_empty() {
+                report.push_str(&format!("out_files ({}):\n{}\n", artifact_summary.len(), artifact_summary.join("\n")));
+            }
+            report.push_str("output:\n");
+            report.push_str(&out_text);
+            ToolOutcome::plain(
+                resolved,
+                format!("[tool vm_exec(rc={status_str}) -> {} out file(s)]", artifact_summary.len()),
+                report,
+            )
+        }
+        Err(err) => ToolOutcome::plain(
+            resolved,
+            String::from("[tool vm_exec -> error]"),
+            format!("error: build_id={build_id} {err}"),
+        ),
     }
 }

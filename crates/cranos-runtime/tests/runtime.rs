@@ -260,3 +260,34 @@ fn boot_requires_a_unique_exact_path_and_preserves_manual_and_preload_modes() {
     assert!(select(&[0xff]).is_err());
     assert!(select(format!("{a}{}", " ".repeat(1024)).as_bytes()).is_err());
 }
+
+#[test]
+fn cooperative_guest_retains_state_and_drops_it_on_cancel() {
+    use cranos_runtime::{checkpoint, drive};
+    let mut polls = 0;
+    let work = async {
+        let mut counter = 0;
+        for _ in 0..3 {
+            counter += 1;
+            checkpoint().await;
+        }
+        counter
+    };
+    assert_eq!(
+        drive(work, || {
+            polls += 1;
+            Ok(())
+        }),
+        3
+    );
+    assert_eq!(polls, 3);
+    let mut owned = Some(1);
+    let work = async {
+        let _borrow = owned.take();
+        checkpoint().await;
+        owned = Some(2);
+        100
+    };
+    assert_eq!(drive(work, || Err(7)), 7);
+    assert!(owned.is_none());
+}

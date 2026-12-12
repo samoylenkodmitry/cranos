@@ -45,3 +45,37 @@ pub fn boot_model(
     }
     Ok(BootModel::Discovered(idx))
 }
+
+/// The BSP polls a suspended job once per desktop iteration. A checkpoint
+/// always returns Pending exactly once, including when polled immediately.
+pub async fn checkpoint() {
+    let mut suspended = false;
+    core::future::poll_fn(move |cx| {
+        if suspended {
+            core::task::Poll::Ready(())
+        } else {
+            suspended = true;
+            cx.waker().wake_by_ref();
+            core::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+/// For synchronous callers of the same guest engine. Each Pending is a point
+/// where the guest has already restored the host's CPU state.
+pub fn drive<T>(
+    job: impl core::future::Future<Output = T>,
+    mut service: impl FnMut() -> Result<(), T>,
+) -> T {
+    let mut job = core::pin::pin!(job);
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    loop {
+        if let core::task::Poll::Ready(result) = job.as_mut().poll(&mut cx) {
+            return result;
+        }
+        if let Err(cancelled) = service() {
+            return cancelled;
+        }
+    }
+}

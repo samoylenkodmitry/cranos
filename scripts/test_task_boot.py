@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Boot two disposable UEFI sessions and exercise the live task service and compositor."""
+"""Boot disposable UEFI sessions and exercise the live task service and compositor."""
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import time
 from urllib.request import Request, urlopen
 
 from make_usb_image import build_image
+from test_ext4_boot import build_gpt_ext4_disk
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "vol0:/cranos/absent.gguf"
@@ -19,7 +21,50 @@ NAME = "qemu_heat"
 SOURCE = "gpu_c 250 60 1 line"
 
 
-def probe(tmp, image, second):
+def fixture_gguf():
+    """One small deterministic transformer. Exercises real GGUF, prefill and
+    decoding without fetching model weights or testing model intelligence."""
+    def string(value):
+        raw = value.encode()
+        return struct.pack("<Q", len(raw)) + raw
+
+    vocab = ["<|im_end|>", "<|im_start|>", "READY", "Ġ", "Ċ"]
+    vocab.extend(chr(i) for i in range(33, 127))
+    vocab.extend(f"unused{i}" for i in range(128 - len(vocab)))
+    metadata = [
+        string("general.architecture") + struct.pack("<I", 8) + string("qwen3"),
+        string("general.name") + struct.pack("<I", 8) + string("CranOS-Probe"),
+        string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(vocab))
+        + b"".join(map(string, vocab)),
+    ]
+    for key, value in [("block_count", 1), ("embedding_length", 64),
+                       ("feed_forward_length", 64), ("attention.head_count", 1)]:
+        metadata.append(string("qwen3." + key) + struct.pack("<II", 4, value))
+    info = []
+    data = bytearray()
+
+    def tensor(name, shape, values):
+        info.append(string(name + ".weight") + struct.pack("<I", len(shape))
+                    + b"".join(struct.pack("<Q", dim) for dim in shape)
+                    + struct.pack("<IQ", 0, len(data)))
+        data.extend(struct.pack(f"<{len(values)}f", *values))
+
+    # Identical token embeddings, zero residuals and one nonzero output row.
+    tensor("token_embd", [64, 128], [1.] * (64 * 128))
+    output = [0.] * (64 * 128)
+    output[128:192] = [1.] * 64
+    tensor("output", [64, 128], output)
+    for name in ("output_norm", "blk.0.attn_norm", "blk.0.ffn_norm"):
+        tensor(name, [64], [1.] * 64)
+    for name in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"):
+        tensor("blk.0." + name, [64, 64], [0.] * 4096)
+    header = (struct.pack("<4sIQQ", b"GGUF", 3, len(info), len(metadata))
+              + b"".join(metadata) + b"".join(info))
+    # Discovery ignores files smaller than one MiB.
+    return (header + bytes(-len(header) % 32) + data).ljust(1 << 20, b"\0")
+
+
+def probe(tmp, image, second=False, model_disk=None):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -46,6 +91,9 @@ def probe(tmp, image, second):
         "-device", "e1000,netdev=n", "-vga", "std", "-display", "none",
         "-serial", f"file:{log}", "-monitor", "none", "-no-reboot",
     ]
+    if model_disk is not None:
+        cmd.extend(["-drive", f"id=models,if=none,format=raw,file={model_disk}",
+                    "-device", "nvme,drive=models,serial=MODELS"])
     proc = subprocess.Popen(cmd)
 
     def wait_for(condition, timeout=35):
@@ -79,10 +127,28 @@ def probe(tmp, image, second):
         wait_for(matches)
 
     try:
-        text = wait_for(lambda t: re.search(r"\[CRANOS_READY\].*model_loaded=false", t), 180)
+        text = wait_for(lambda t: "[CRANOS_READY]" in t, 180)
+        ready = re.search(r"\[CRANOS_READY\].*model_loaded=(\w+)", text)
+        assert ready and ready.group(1) == ("true" if model_disk else "false"), text[-1200:]
         assert ("[MODEL_RECOVERY] Configured model unavailable" in text) == second
         assert request("/health")["status"] == "ok"
         assert "[sandbox] Ring-3 W^X hardware isolation verified" in text
+        if model_disk:
+            assert "[MODEL_READY]" in text and "backend=cpu" in text
+            assert request("/models")["active"] == "CranOS-Probe"
+            answer = request("/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "probe"}], "max_tokens": 1,
+                "temperature": 0.0,
+            })
+            assert answer["choices"][0]["message"]["content"] == "READY", answer
+            wait_for(lambda t: "[FIRST_TOKEN]" in t)
+            original = task("run", SOURCE)
+            request("/models/unload", {})
+            assert request("/models")["active"] == ""
+            assert re.search(r"instance=(\d+)", original).group() in task("open")
+            window(True)
+            task("remove")
+            return
         if second:
             restored = task("query")
             assert "pinned=true" in restored and "instance=stopped" in restored
@@ -92,6 +158,19 @@ def probe(tmp, image, second):
             task("remove")
             window(False)
             return
+        assert "gpu_c=" in task("sources")
+        # No compiler image is installed. Both automatic waits and detached
+        # requests must surface failure without publishing an ELF or hanging.
+        def vm(**args):
+            return request("/tool", {"name": "vm_exec", "args": args})["result"]
+        assert vm(cmd="true").startswith("error:")
+        ticket = vm(action="start", cmd="true")
+        build_id = int(re.search(r"build_id=(\d+)", ticket)[1])
+        assert vm(action="status", build_id=build_id).startswith("error:")
+        for action in ("check", "run"):
+            bad = request("/tool", {"name": "compose_app", "args": {
+                "action": action, "name": "bad", "code": "fn App(){Column(||{NoSuchControl();});}"}})
+            assert "unknown control" in bad["result"], bad
         started = task("run", SOURCE)
         assert "visible=false" in started
         instance = re.search(r"instance=(\d+)", started).group()
@@ -132,4 +211,12 @@ if __name__ == "__main__":
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         probe(tmp, image, False)
         probe(tmp, image, True)
-        print("PASS manual boot, live Cranpose task, recovery boot and pinned relaunch")
+        gguf = tmp / "probe.gguf"
+        gguf.write_bytes(fixture_gguf())
+        disk = tmp / "models.img"
+        build_gpt_ext4_disk(str(gguf), str(disk), str(tmp / "tree"))
+        configured = tmp / "configured.img"
+        build_image(str(ROOT / "dist/cranos.efi"), str(configured), None,
+                    boot_model="vol0:/cranos/probe.gguf")
+        probe(tmp, configured, model_disk=disk)
+        print("PASS manual boot, live task, recovery, pin, configured GGUF and first token")

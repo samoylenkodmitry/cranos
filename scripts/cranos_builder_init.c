@@ -269,36 +269,39 @@ static int unpack_workspace(long ws_fd, uint32_t count) {
 }
 
 static void pack_dir(long ws_fd, const char *dir_path, const char *rel_prefix, int depth, uint32_t *count, uint64_t *pos, int *err) {
-    if (depth > 2 || *err || *count >= MAX_FILES) return;
+    if (*err) return;
+    if (depth > 2) { *err = 1; return; }
     long dfd = sc4(SYS_openat, AT_FDCWD, (long)dir_path, O_RDONLY | O_DIRECTORY, 0);
-    if (dfd < 0) return;
+    if (dfd < 0) { *err = 1; return; }
     uint8_t dbuf[2048];
-    for (;;) {
+    while (!*err) {
         long n = sc3(SYS_getdents64, dfd, (long)dbuf, sizeof(dbuf));
+        if (n < 0) *err = 1;
         if (n <= 0) break;
         long off = 0;
-        while (off < n && !*err && *count < MAX_FILES) {
+        while (off < n && !*err) {
             struct linux_dirent64 *de = (struct linux_dirent64 *)(dbuf + off);
             off += de->d_reclen;
             if (is_dot_entry(de->d_name)) continue;
             char child_full[MAX_PATH + 16];
             char child_rel[MAX_PATH];
-            if (!join_path(child_full, sizeof(child_full), dir_path, de->d_name)) continue;
+            if (!join_path(child_full, sizeof(child_full), dir_path, de->d_name)) { *err = 1; break; }
             if (rel_prefix[0]) {
-                if (!join_path(child_rel, sizeof(child_rel), rel_prefix, de->d_name)) continue;
+                if (!join_path(child_rel, sizeof(child_rel), rel_prefix, de->d_name)) { *err = 1; break; }
             } else {
-                if (!join_path(child_rel, sizeof(child_rel), "", de->d_name)) continue;
+                if (!join_path(child_rel, sizeof(child_rel), "", de->d_name)) { *err = 1; break; }
             }
             if (de->d_type == DT_DIR) {
                 pack_dir(ws_fd, child_full, child_rel, depth + 1, count, pos, err);
             } else if (de->d_type == DT_REG) {
+                if (*count >= MAX_FILES) { *err = 1; break; }
                 long ffd = sc4(SYS_openat, AT_FDCWD, (long)child_full, O_RDONLY, 0);
-                if (ffd < 0) continue;
+                if (ffd < 0) { *err = 1; break; }
                 long sz = sc3(SYS_lseek, ffd, 0, SEEK_END);
-                sc3(SYS_lseek, ffd, 0, SEEK_SET);
-                if (sz < 0 || sz > (32L << 20)) {
+                if (sz < 0 || sz > (32L << 20) || sc3(SYS_lseek, ffd, 0, SEEK_SET) != 0) {
+                    *err = 1;
                     sc1(SYS_close, ffd);
-                    continue;
+                    break;
                 }
                 uint32_t plen = (uint32_t)slen(child_rel);
                 uint32_t dlen = (uint32_t)sz;
@@ -321,6 +324,8 @@ static void pack_dir(long ws_fd, const char *dir_path, const char *rel_prefix, i
                 }
                 sc1(SYS_close, ffd);
                 if (!*err) (*count)++;
+            } else {
+                *err = 1;
             }
         }
     }
@@ -348,8 +353,7 @@ static int pack_workspace(const char *ws_dev) {
         if (!write_exact(ws_fd, io_buf, rem_pad, &pos)) err = 1;
     }
     put_le32(hdr + 8, count);
-    sc3(SYS_lseek, ws_fd, 0, SEEK_SET);
-    if (!write_exact(ws_fd, hdr, 12, NULL)) err = 1;
+    if (sc3(SYS_lseek, ws_fd, 0, SEEK_SET) != 0 || !write_exact(ws_fd, hdr, 12, NULL)) err = 1;
     if (sc1(SYS_fsync, ws_fd) < 0) err = 1;
     sc1(SYS_close, ws_fd);
     sc0(SYS_sync);
@@ -508,9 +512,14 @@ void _start(void) {
         int unpacked = unpack_workspace(ws_fd, ws_count);
         sc1(SYS_close, ws_fd);
         puts_raw("VM_WS_UNPACKED="); put_num(unpacked); puts_raw("\n");
-        sc1(SYS_chdir, (long)"/work");
+        if (ws_count != (uint32_t)unpacked || sc1(SYS_chdir, (long)"/work") < 0) {
+            puts_raw("VM_WORKSPACE_INPUT_FAILED\n");
+            shutdown_vm(3);
+            return;
+        }
         int code = run_bash("/work/.cmd.sh", "HOME=/work", "/work/out/.vm_log.txt");
         long sfd = sc4(SYS_openat, AT_FDCWD, (long)"/work/out/.vm_status.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int status_err = sfd < 0;
         if (sfd >= 0) {
             char sb[16];
             int si = 0;
@@ -527,14 +536,14 @@ void _start(void) {
                 while (ri > 0) sb[si++] = rev[--ri];
             }
             sb[si++] = '\n';
-            sc3(SYS_write, sfd, (long)sb, si);
+            status_err = !write_exact(sfd, (const uint8_t *)sb, si, NULL);
             sc1(SYS_close, sfd);
         }
         puts_raw("VM_EXEC_STATUS="); put_num(code); puts_raw("\n");
         int pack_err = pack_workspace(ws_dev);
         puts_raw("CRANOS_VM_EXEC_DONE\n");
         sleep_ms(20);
-        shutdown_vm(pack_err ? 3 : (code == 0 ? 0 : 2));
+        shutdown_vm((pack_err || status_err) ? 3 : (code == 0 ? 0 : 2));
     }
 
     int code = run_bash("/mnt/run_builder.sh", "HOME=/tmp", NULL);

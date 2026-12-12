@@ -29,7 +29,7 @@ use crate::xhci;
 
 /// Compact canonical JSON entries for built-in bare-metal specialist tools (`sort_keys=true`).
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
-    r#"{"description":"Generate a background telemetry task. run(id,source) starts or revises it. Example source: gpu_c 1000 60 1 line. Fields: cpu_c|gpu_c|cpu_mhz|cpu_fan_pct|gpu_fan_pct, period ms 250..60000, count 2..600, moving average width 1..count, line|bars. Use open for a graph; query returns latest and peak. pin saves the definition for manual start on reboot.","name":"task","parameters":{"properties":{"action":{"enum":["run","start","query","list","open","close","undo","pin","unpin","stop","remove"],"type":"string"},"id":{"type":"string"},"source":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Generate a background telemetry task. sources reports sensor availability. run(id,source) starts or revises it. Example source: gpu_c 1000 60 1 line. Fields: cpu_c|gpu_c|cpu_mhz|cpu_fan_pct|gpu_fan_pct, period ms 250..60000, count 2..600, moving average width 1..count, line|bars. Use open for a graph; query returns latest and peak. pin saves the definition for manual start on reboot.","name":"task","parameters":{"properties":{"action":{"enum":["sources","run","start","query","list","open","close","undo","pin","unpin","stop","remove"],"type":"string"},"id":{"type":"string"},"source":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"List firmware ACPI tables (including DSDT and indexed SSDTs) with checksum audit, or hex-dump up to 2 KiB of a named 4-character table (sig, optional index for repeated SSDTs, optional byte offset).","name":"acpi_tables","parameters":{"properties":{"index":{"type":"integer"},"offset":{"type":"integer"},"sig":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Play polyphonic chords, drums (K/S/H/P/T), and melodies on Intel HDA speakers or freq+ms+wave.","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Manage A/B UEFI kernel boot slots with watchdog rollback and inspect persistent crash logs. action: status, arm_last (stage last vm_exec 64-bit ELF to Slot B; optional tries=1..3), promote, clear, last_crash. arm_last requires build_id and artifact matching kernel_output.","name":"boot_slots","parameters":{"properties":{"action":{"type":"string"},"artifact":{"type":"string"},"build_id":{"type":"integer"},"tries":{"type":"integer"}},"required":["action"],"type":"object"},"type":"function"}"#,
@@ -1645,12 +1645,12 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             }
         }
         "task" => {
-            let action=extract_json_str(json_payload, "action").unwrap_or_default();
-            let id=extract_json_str(json_payload, "id").unwrap_or_default();
-            let source=extract_json_str(json_payload, "source").unwrap_or_default();
-            match crate::tasks::handle(&action,&id,&source) {
-                Ok(report)=>ToolOutcome::plain(resolved, format!("[task {action} {id} -> ok]"),report),
-                Err(e)=>ToolOutcome::plain(resolved, format!("[task {action} -> error]"), format!("error: {e}")),
+            let action = extract_json_str(json_payload, "action").unwrap_or_default();
+            let id = extract_json_str(json_payload, "id").unwrap_or_default();
+            let source = extract_json_str(json_payload, "source").unwrap_or_default();
+            match crate::tasks::handle(&action, &id, &source) {
+                Ok(report) => ToolOutcome::plain(resolved, format!("[task {action} {id} -> ok]"), report),
+                Err(e) => ToolOutcome::plain(resolved, format!("[task {action} -> error]"), format!("error: {e}")),
             }
         }
         "compose_app" => {

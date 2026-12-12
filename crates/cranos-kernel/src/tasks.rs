@@ -118,6 +118,26 @@ pub fn value(name: &str, field: &str) -> Result<Option<u32>, &'static str> {
 
 pub fn handle(action: &str, name: &str, source: &str) -> Result<String, &'static str> {
     let cmd = match action {
+        "sources" => {
+            let sensors = [
+                Sensor::Cpu,
+                Sensor::Gpu,
+                Sensor::Clock,
+                Sensor::CpuFan,
+                Sensor::GpuFan,
+            ];
+            return Ok(sensors
+                .into_iter()
+                .map(|s| {
+                    let reading = sensor(s).map_or_else(
+                        || String::from("unavailable"),
+                        |v| format!("{v} {}", s.unit()),
+                    );
+                    format!("{}={reading}", s.key())
+                })
+                .collect::<Vec<_>>()
+                .join("\n"));
+        }
         "list" => {
             let r = registry();
             if r.tasks().is_empty() {
@@ -146,7 +166,8 @@ pub fn handle(action: &str, name: &str, source: &str) -> Result<String, &'static
 }
 
 #[composable(no_skip)]
-pub fn TaskLauncher(accent: Color) {
+pub fn TaskLauncher(accent: Color, revision: u64) {
+    let _ = revision;
     let tasks: Vec<_> = registry()
         .tasks()
         .iter()

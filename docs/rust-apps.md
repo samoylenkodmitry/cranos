@@ -70,3 +70,9 @@ The second boot needs the same EFI partition without a loaded model. The test ch
 ```sh
 python3 scripts/test_saved_app.py HOST restore --capture saved-test
 ```
+
+### Storage compatibility
+
+The runtime stores bounded bytes under a nonzero schema number. A commit selects a revision from the matching code file. The application adapter owns the conversion between bytes and live data. The current maximum payload is 16 KiB per app. A checkpoint with an unknown revision or a different schema fails before a disk write.
+
+The reader accepts `CRAPP001` and `CRDAT001` from the first timer release. The clock adapter reads those 16 bytes as schema 1. Opening the launcher preserves the existing files. A changed reading writes `CRDAT002` and can still refer to the original executable. A code update writes `CRAPP002`. Older CranOS builds cannot read new records. Keep a backup of the EFI partition before a downgrade.

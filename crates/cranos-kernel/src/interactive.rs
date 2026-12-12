@@ -26,7 +26,8 @@ impl Revision {
     fn image(&self) -> Image<'_> {
         Image {
             build: self.build,
-            program: &self.program,
+            source: &self.program.source,
+            metadata: &self.program.counter,
             elf: &self.bytes,
         }
     }
@@ -89,7 +90,10 @@ fn free() -> MutexGuard<'static, Vec<Journal>> {
 pub fn restore() {
     let mut list = apps();
     for slot in (0..SLOTS).rev() {
-        let loaded = Journal::recover(&Esp, slot, |build, program, bytes| {
+        let loaded = Journal::recover(&Esp, slot, State::restore, |name, image, _| {
+            let program = Program::parse(name, image.source, image.metadata)?;
+            let build = image.build;
+            let bytes = image.elf.to_vec();
             let plan =
                 elf_loader::parse_and_validate(&bytes).map_err(|_| "invalid app executable")?;
             Ok(Revision {
@@ -155,7 +159,11 @@ pub fn checkpoint() {
 impl App {
     fn checkpoint(&mut self) -> Result<(), String> {
         if let Some(journal) = &mut self.saved {
-            journal.checkpoint(&mut Esp, self.current.build, self.clock.read(now()))?;
+            journal.checkpoint(
+                &mut Esp,
+                self.current.build,
+                self.clock.read(now()).snapshot(),
+            )?;
         }
         Ok(())
     }
@@ -174,7 +182,7 @@ impl App {
             self.instance,
             self.current.image(),
             self.previous.as_ref().map(Revision::image),
-            self.clock.read(now()),
+            self.clock.read(now()).snapshot(),
         )?;
         self.saved = slots.pop();
         dirty();
@@ -184,8 +192,7 @@ impl App {
     fn unpin(&mut self) -> Result<(), String> {
         if let Some(slot) = &mut self.saved {
             slot.forget(&mut Esp)?;
-            free().push(*slot);
-            self.saved = None;
+            free().push(self.saved.take().unwrap());
             dirty();
         }
         Ok(())
@@ -196,7 +203,7 @@ impl App {
         let previous = self.previous.as_mut().ok_or("no previous build")?;
         previous.verify(state)?;
         if let Some(journal) = &mut self.saved {
-            journal.checkpoint(&mut Esp, previous.build, state)?;
+            journal.checkpoint(&mut Esp, previous.build, state.snapshot())?;
         }
         core::mem::swap(&mut self.current, previous);
         self.fault = false;
@@ -237,7 +244,11 @@ impl App {
             .press(now(), |s| self.current.invoke(index + 1, s))
             .and_then(|_| {
                 if let Some(journal) = &mut self.saved {
-                    journal.checkpoint(&mut Esp, self.current.build, next.read(now()))?;
+                    journal.checkpoint(
+                        &mut Esp,
+                        self.current.build,
+                        next.read(now()).snapshot(),
+                    )?;
                 }
                 self.clock = next;
                 Ok::<_, String>(())
@@ -377,7 +388,7 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
                 app.instance,
                 next.image(),
                 Some(app.current.image()),
-                live,
+                live.snapshot(),
             )?;
         }
         app.previous = Some(core::mem::replace(&mut app.current, next));

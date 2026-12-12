@@ -1,15 +1,22 @@
 //! Each app has two code files and two small commit records. Publish the record
 //! last. Its digest selects the exact code, including the revision for undo.
-use crate::interactive::{Program, State};
+
 use alloc::{format, string::String, vec::Vec};
 use sha2::{Digest, Sha256};
 
 pub const SLOTS: usize = 4;
 pub const ELF_MAX: usize = 128 * 1024;
-const CODE_MAX: usize = 2 * ELF_MAX + 4096;
-const CODE: &[u8; 8] = b"CRAPP001";
-const DATA: &[u8; 8] = b"CRDAT001";
-const RECORD_SIZE: usize = 8 + 8 + 1 + 32 + 8 + 8 + 8 + 32;
+const CODE_MAX: usize = 2 * (ELF_MAX + 64 * 1024 + 4096) + 1024;
+const OLD_CODE: &[u8; 8] = b"CRAPP001";
+const CODE: &[u8; 8] = b"CRAPP002";
+const OLD_DATA: &[u8; 8] = b"CRDAT001";
+const DATA: &[u8; 8] = b"CRDAT002";
+// Schema 1 is reserved for the original 16-byte payload.
+pub const LEGACY_SCHEMA: u64 = 1;
+pub const PAYLOAD_MAX: usize = 16 * 1024;
+const HEADER: usize = 8 + 8 + 1 + 32 + 8 + 8;
+const RECORD_MAX: usize = HEADER + PAYLOAD_MAX + 32;
+
 type Error = &'static str;
 
 pub trait Disk {
@@ -19,38 +26,70 @@ pub trait Disk {
 
 pub struct Image<'a> {
     pub build: u64,
-    pub program: &'a Program,
+    pub source: &'a str,
+    pub metadata: &'a str,
     pub elf: &'a [u8],
 }
 
-pub struct Loaded<T> {
+/// The caller owns the meaning of the schema and bytes. Zero is a tombstone.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Snapshot {
+    pub schema: u64,
+    pub bytes: Vec<u8>,
+}
+
+impl Snapshot {
+    fn check(&self) -> Result<(), Error> {
+        if self.schema == 0 || self.bytes.len() > PAYLOAD_MAX {
+            return Err("invalid application payload");
+        }
+        Ok(())
+    }
+}
+
+pub struct Loaded<T, S> {
     pub name: String,
     pub instance: u64,
     pub current: T,
     pub previous: Option<T>,
-    pub state: State,
+    pub state: S,
 }
 
 fn code(
     name: &str,
     instance: u64,
+    schema: u64,
     active: Image<'_>,
     undo: Option<Image<'_>>,
 ) -> Result<Vec<u8>, Error> {
     let mut bytes = CODE.to_vec();
+    bytes.extend(schema.to_le_bytes());
     bytes.extend(instance.to_le_bytes());
     fn field(out: &mut Vec<u8>, data: &[u8]) {
         out.extend((data.len() as u32).to_le_bytes());
         out.extend(data);
     }
+    if name.is_empty()
+        || name.len() > 256
+        || instance == 0
+        || undo.as_ref().is_some_and(|rev| rev.build == active.build)
+    {
+        return Err("invalid application identity");
+    }
     field(&mut bytes, name.as_bytes());
     for entry in [Some(active), undo].into_iter().flatten() {
-        if entry.elf.is_empty() || entry.elf.len() > ELF_MAX {
+        if entry.build < instance
+            || entry.build >= u64::MAX / 2
+            || entry.source.len() > 64 * 1024
+            || entry.metadata.len() > 4096
+            || entry.elf.is_empty()
+            || entry.elf.len() > ELF_MAX
+        {
             return Err("invalid app image size");
         }
         bytes.extend(entry.build.to_le_bytes());
-        field(&mut bytes, entry.program.source.as_bytes());
-        field(&mut bytes, entry.program.counter.as_bytes());
+        field(&mut bytes, entry.source.as_bytes());
+        field(&mut bytes, entry.metadata.as_bytes());
         field(&mut bytes, entry.elf);
     }
     if bytes.len() > CODE_MAX {
@@ -78,14 +117,13 @@ impl<'a> Reader<'a> {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct Record {
     sequence: u64,
     bank: u8,
     digest: [u8; 32],
     build: u64,
-    ms: u64,
-    count: u64,
+    payload: Snapshot,
 }
 
 impl Record {
@@ -95,17 +133,22 @@ impl Record {
         data.push(self.bank);
         data.extend(self.digest);
         data.extend(self.build.to_le_bytes());
-        data.extend(self.ms.to_le_bytes());
-        data.extend(self.count.to_le_bytes());
+        data.extend(self.payload.schema.to_le_bytes());
+        data.extend_from_slice(&self.payload.bytes);
         data.extend(Sha256::digest(&data));
         data
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != RECORD_SIZE || !bytes.starts_with(DATA) {
+        let legacy = bytes.starts_with(OLD_DATA);
+        if !(if legacy {
+            bytes.len() == 105
+        } else {
+            bytes.starts_with(DATA) && (HEADER + 32..=RECORD_MAX).contains(&bytes.len())
+        }) {
             return Err("unknown app record");
         }
-        let (data, hash) = bytes.split_at(RECORD_SIZE - 32);
+        let (data, hash) = bytes.split_at(bytes.len() - 32);
         if &Sha256::digest(data)[..] != hash {
             return Err("bad app checksum");
         }
@@ -115,42 +158,73 @@ impl Record {
             bank: r.take(1)?[0],
             digest: r.take(32)?.try_into().unwrap(),
             build: r.number()?,
-            ms: r.number()?,
-            count: r.number()?,
+            payload: Snapshot {
+                schema: if legacy { LEGACY_SCHEMA } else { r.number()? },
+                bytes: r.0.to_vec(),
+            },
         };
-        if rec.sequence == 0 || rec.bank > 1 || rec.ms >= 1 << 40 || rec.count >= 1 << 20 {
+        if rec.sequence == 0 || rec.bank > 1 {
             return Err("invalid app values");
         }
         Ok(rec)
     }
 
-    fn unpack<T>(
+    fn unpack<T, S>(
         &self,
         data: &[u8],
-        mut validate: impl FnMut(u64, Program, Vec<u8>) -> Result<T, Error>,
-    ) -> Result<Loaded<T>, Error> {
-        if !data.starts_with(CODE)
+        decode: impl FnOnce(&Snapshot) -> Result<S, Error>,
+        mut validate: impl FnMut(&str, Image<'_>, &S) -> Result<T, Error>,
+    ) -> Result<(Loaded<T, S>, u64), Error> {
+        if !(data.starts_with(CODE) || data.starts_with(OLD_CODE))
             || data.len() > CODE_MAX
             || Sha256::digest(data)[..] != self.digest
         {
             return Err("unmatched app code");
         }
         let mut r = Reader(&data[8..]);
+        let schema = if data.starts_with(OLD_CODE) {
+            LEGACY_SCHEMA
+        } else {
+            r.number()?
+        };
+        self.payload.check()?;
+        if schema != self.payload.schema {
+            return Err("application schema mismatch");
+        }
+        let state = decode(&self.payload)?;
         let instance = r.number()?;
         let name = r.text()?;
+        if name.is_empty() || name.len() > 256 {
+            return Err("invalid application name");
+        }
         let mut revision = |r: &mut Reader<'_>| {
             let id = r.number()?;
-            let program = Program::parse(name, r.text()?, r.text()?)?;
+            let source = r.text()?;
+            let metadata = r.text()?;
             let elf = r.field()?;
             if instance == 0
                 || id < instance
                 || id >= u64::MAX / 2
+                || source.len() > 64 * 1024
+                || metadata.len() > 4096
                 || elf.is_empty()
                 || elf.len() > ELF_MAX
             {
                 return Err("invalid app revision");
             }
-            Ok((id, validate(id, program, elf.to_vec())?))
+            Ok((
+                id,
+                validate(
+                    name,
+                    Image {
+                        build: id,
+                        source,
+                        metadata,
+                        elf,
+                    },
+                    &state,
+                )?,
+            ))
         };
         let (id, first) = revision(&mut r)?;
         let second = if r.0.is_empty() {
@@ -161,6 +235,11 @@ impl Record {
         if !r.0.is_empty() || second.as_ref().is_some_and(|(b, _)| *b == id) {
             return Err("unexpected app revision");
         }
+        let other = if self.build == id {
+            second.as_ref().map_or(0, |p| p.0)
+        } else {
+            id
+        };
         let (current, previous) = if self.build == id {
             (first, second.map(|(_, v)| v))
         } else if let Some((b, next)) = second
@@ -170,24 +249,23 @@ impl Record {
         } else {
             return Err("unknown active build");
         };
-        Ok(Loaded {
-            name: name.into(),
-            instance,
-            current,
-            previous,
-            state: State {
-                ms: self.ms,
-                count: self.count,
-                running: false,
+        Ok((
+            Loaded {
+                name: name.into(),
+                instance,
+                current,
+                previous,
+                state,
             },
-        })
+            other,
+        ))
     }
 }
 
-#[derive(Clone, Copy, Default)]
 pub struct Journal {
     slot: usize,
     record: Record,
+    alternate: u64,
 }
 
 fn path(slot: usize, code: bool, bank: u8) -> String {
@@ -199,18 +277,19 @@ fn path(slot: usize, code: bool, bank: u8) -> String {
 impl Journal {
     /// Do not reuse a damaged slot for an unrelated app. A missing second
     /// record is normal after the first save. A tombstone retires both images.
-    pub fn recover<T>(
+    pub fn recover<T, S>(
         disk: &impl Disk,
         slot: usize,
-        mut validate: impl FnMut(u64, Program, Vec<u8>) -> Result<T, Error>,
-    ) -> Result<(Self, Option<Loaded<T>>), Error> {
+        mut decode: impl FnMut(&Snapshot) -> Result<S, Error>,
+        mut validate: impl FnMut(&str, Image<'_>, &S) -> Result<T, Error>,
+    ) -> Result<(Self, Option<Loaded<T, S>>), Error> {
         if slot >= SLOTS {
             return Err("invalid app slot");
         }
         let mut candidates = Vec::new();
         let mut present = false;
         for bank in 0..=1 {
-            let data = match disk.read(&path(slot, false, bank), RECORD_SIZE + 1) {
+            let data = match disk.read(&path(slot, false, bank), RECORD_MAX + 1) {
                 Ok(None) => continue,
                 Err(_) => {
                     present = true;
@@ -219,6 +298,13 @@ impl Journal {
                 Ok(Some(data)) => data,
             };
             present = true;
+            if data.starts_with(b"CRDAT")
+                && data.len() >= 8
+                && !data.starts_with(OLD_DATA)
+                && !data.starts_with(DATA)
+            {
+                return Err("unsupported application record version");
+            }
             if let Ok(record) = Record::decode(&data)
                 && record.sequence % 2 == bank as u64
             {
@@ -227,14 +313,27 @@ impl Journal {
         }
         candidates.sort_by_key(|r| core::cmp::Reverse(r.sequence));
         for record in candidates {
-            let journal = Self { slot, record };
             if record.build == 0 {
-                return Ok((journal, None));
+                return Ok((
+                    Self {
+                        slot,
+                        record,
+                        alternate: 0,
+                    },
+                    None,
+                ));
             }
             if let Ok(Some(bytes)) = disk.read(&path(slot, true, record.bank), CODE_MAX + 1)
-                && let Ok(app) = record.unpack(&bytes, &mut validate)
+                && let Ok((app, alternate)) = record.unpack(&bytes, &mut decode, &mut validate)
             {
-                return Ok((journal, Some(app)));
+                return Ok((
+                    Self {
+                        slot,
+                        record,
+                        alternate,
+                    },
+                    Some(app),
+                ));
             }
         }
         if present {
@@ -243,7 +342,8 @@ impl Journal {
             Ok((
                 Self {
                     slot,
-                    ..Self::default()
+                    record: Record::default(),
+                    alternate: 0,
                 },
                 None,
             ))
@@ -271,42 +371,64 @@ impl Journal {
         instance: u64,
         active: Image<'_>,
         undo: Option<Image<'_>>,
-        state: State,
+        payload: Snapshot,
     ) -> Result<(), Error> {
+        payload.check()?;
+        if self.record.build != 0 && self.record.payload.schema != payload.schema {
+            return Err("incompatible application schema");
+        }
         let build = active.build;
-        let bytes = code(name, instance, active, undo)?;
+        let alternate = undo.as_ref().map_or(0, |image| image.build);
+        let bytes = code(name, instance, payload.schema, active, undo)?;
         let bank = 1 - self.record.bank;
         let next = Record {
             bank,
             digest: Sha256::digest(&bytes).into(),
             build,
-            ms: state.ms,
-            count: state.count,
-            ..self.record
+            payload,
+            sequence: 0,
         };
         disk.write(&path(self.slot, true, bank), &bytes)?;
-        self.commit(disk, next)
+        self.commit(disk, next)?;
+        self.alternate = alternate;
+        Ok(())
     }
 
     pub fn checkpoint(
         &mut self,
         disk: &mut impl Disk,
         build: u64,
-        state: State,
+        payload: Snapshot,
     ) -> Result<(), Error> {
-        let next = Record {
-            build,
-            ms: state.ms,
-            count: state.count,
-            ..self.record
-        };
-        if next == self.record {
+        payload.check()?;
+        if build == 0
+            || self.record.build == 0
+            || (build != self.record.build && build != self.alternate)
+            || self.record.payload.schema != payload.schema
+        {
+            return Err("unknown revision or incompatible application schema");
+        }
+        let old = self.record.build;
+        if build == old && payload == self.record.payload {
             return Ok(());
         }
-        self.commit(disk, next)
+        self.commit(
+            disk,
+            Record {
+                build,
+                payload,
+                ..self.record
+            },
+        )?;
+        if build != old {
+            self.alternate = old;
+        }
+        Ok(())
     }
 
     pub fn forget(&mut self, disk: &mut impl Disk) -> Result<(), Error> {
-        self.commit(disk, Record::default())
+        self.commit(disk, Record::default())?;
+        self.alternate = 0;
+        Ok(())
     }
 }

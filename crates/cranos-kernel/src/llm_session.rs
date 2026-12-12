@@ -159,7 +159,7 @@ impl StepResult {
     }
 }
 
-const MAX_TOOL_HOPS_PER_TURN: u8 = 8;
+const MAX_TOOL_HOPS_PER_TURN: u32 = 8;
 
 /// Copyable session metadata for the network stack. GPU teardown can occur
 /// after activation, so resolve the live backend when a client asks for it.
@@ -215,7 +215,6 @@ pub struct LlmSession {
     tool_call_seq: u64,
     hit_length: bool,
     hit_stop_seq: bool,
-    tool_hops: u8,
     inference: InferenceInfo,
     gpu_greedy_tok: Option<u32>,
     qwen4_spec_logits: Vec<f32>,
@@ -423,7 +422,6 @@ impl LlmSession {
             tool_call_seq: 1,
             hit_length: false,
             hit_stop_seq: false,
-            tool_hops: 0,
             inference,
             gpu_greedy_tok: None,
             qwen4_spec_logits: Vec::new(),
@@ -558,6 +556,7 @@ impl LlmSession {
         self.hit_length = false;
         self.hit_stop_seq = false;
         self.metrics.kv_pos = 0;
+        self.metrics.tool_calls = 0;
         self.df2_win_drafted = 0;
         self.df2_win_accepted = 0;
         self.df2_cooldown = 0;
@@ -602,7 +601,7 @@ impl LlmSession {
         self.emitted_tc_count = 0;
         self.hit_length = false;
         self.hit_stop_seq = false;
-        self.tool_hops = 0;
+        self.metrics.tool_calls = 0;
         self.tool_call_seq = self.tool_call_seq.wrapping_add(1);
 
         let is_greedy = req
@@ -816,7 +815,7 @@ impl LlmSession {
         self.emitted_tc_count = 0;
         self.hit_length = false;
         self.hit_stop_seq = false;
-        self.tool_hops = 0;
+        self.metrics.tool_calls = 0;
 
         self.sampler = if greedy {
             Sampler::greedy()
@@ -1106,7 +1105,7 @@ impl LlmSession {
     }
 
     fn dispatch_pending_tool(&mut self, piece: &mut String) -> Option<StepResult> {
-        if self.tool_hops >= MAX_TOOL_HOPS_PER_TURN {
+        if self.metrics.tool_calls >= MAX_TOOL_HOPS_PER_TURN {
             self.pending_tool_call = None;
             return None;
         }
@@ -1163,7 +1162,6 @@ impl LlmSession {
         );
         // Commit an executed tool exactly once, even when its result cannot
         // be fed back into this turn. All decode paths consume this completion.
-        self.tool_hops += 1;
         self.metrics.tool_calls += 1;
         let fits = cranos_runtime::continuation_fits(
             self.model.config.max_seq_len,

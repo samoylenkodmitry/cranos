@@ -70,6 +70,7 @@ const NVC46F_NON_STALL_INTERRUPT: u32 = 0x0020;
 const NVC46F_SEM_ADDR_LO: u32 = 0x005C;
 
 const NVC5B5_SET_OBJECT: u32 = 0x0000;
+const NVC5B5_SET_REMAP_CONST_A: u32 = 0x0700;
 const NVC5B5_SET_SEMAPHORE_A: u32 = 0x0240;
 const NVC5B5_LAUNCH_DMA: u32 = 0x0300;
 const NVC5B5_OFFSET_IN_UPPER: u32 = 0x0400;
@@ -886,6 +887,7 @@ pub struct ComputeState {
     pub stage_sys_va: u64,
     pub stage_sys_pa: u64,
     pub stage_bytes: usize,
+    remap_failed: bool,
     // Cached read-only 2 MiB-huge-page GPU VA mapping of the host physical Model Arena.
     arena_ro_map: Option<(u64, u64, u64)>,
 }
@@ -1155,6 +1157,61 @@ impl ComputeState {
     #[inline]
     pub fn fb_flush(&self) {
         fb_flush(self.bar0);
+    }
+
+    /// Convert a packed little-endian BGRX surface using the C5B5 copy engine.
+    /// Both addresses belong to the driver. No guest memory is mapped for DMA.
+    pub fn import_xrgb(&mut self, pixels: &mut [u8], width: u32, height: u32, verify: bool) -> Result<bool, String> {
+        let half = self.stage_bytes / 2;
+        if self.remap_failed || !self.is_copy_idle()
+            || !(1..=1920).contains(&width) || !(1..=1080).contains(&height)
+            || pixels.len() != width as usize * height as usize * 4 || pixels.len() > half
+        {
+            return Ok(false);
+        }
+        let src = self.stage_sys_va;
+        let dst = src + half as u64;
+        let out = (self.stage_sys_pa + half as u64) as *mut u8;
+        // The staging area is shared with the model uploader. Never publish
+        // bytes left by another use if a transfer completes short.
+        unsafe {
+            core::ptr::copy_nonoverlapping(pixels.as_ptr(), self.stage_sys_pa as *mut u8, pixels.len());
+            core::ptr::write_bytes(out, 0, pixels.len());
+        }
+        flush_dma_pub(self.stage_sys_pa, pixels.len());
+        flush_dma_pub(out as u64, pixels.len());
+
+        // NVC5B5_SET_REMAP_COMPONENTS: four one-byte components in and out.
+        // Select Z,Y,X,CONST_A. In remap mode LINE_LENGTH_IN counts pixels.
+        let components = (3 << 24) | (3 << 20) | (4 << 12) | (1 << 4) | 2;
+        let pitch = width * 4;
+        self.copy_ch.sem_seq = self.copy_ch.sem_seq.wrapping_add(1);
+        let target = self.copy_ch.sem_seq;
+        let sem = self.copy_ch.sem_va;
+        let pb = [
+            nvm_hdr(4, NVC5B5_SET_REMAP_CONST_A, 3),
+            u32::MAX, 0, components,
+            nvm_hdr(4, NVC5B5_OFFSET_IN_UPPER, 8),
+            (src >> 32) as u32, src as u32, (dst >> 32) as u32, dst as u32,
+            pitch, pitch, width, height,
+            nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
+            2 | (1 << 2) | (1 << 7) | (1 << 8) | NVC5B5_LAUNCH_DMA_MULTI_LINE_ENABLE | (1 << 10),
+            nvm_hdr(4, NVC5B5_SET_SEMAPHORE_A, 3),
+            (sem >> 32) as u32, sem as u32, target,
+            nvm_hdr(4, NVC5B5_LAUNCH_DMA, 1),
+            (1 << 2) | (1 << 3),
+        ];
+        self.remap_failed = true;
+        self.copy_ch.submit(self.bar0, &pb);
+        self.copy_ch.wait_sem(self.bar0, target, 100, "xrgb")?;
+        fence(Ordering::Acquire);
+        let result = unsafe { core::slice::from_raw_parts(out, pixels.len()) };
+        if verify && !cranos_runtime::surface::matches_xrgb(pixels, result) {
+            return Err("XRGB copy engine readback mismatch".into());
+        }
+        pixels.copy_from_slice(result);
+        self.remap_failed = false;
+        Ok(true)
     }
 
     /// Executes a single-command 2D-pitch hardware DMA copy via `TURING_DMA_COPY_A (0xC5B5)`
@@ -2060,6 +2117,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
             stage_sys_va,
             stage_sys_pa,
             stage_bytes,
+            remap_failed: false,
             arena_ro_map: None,
         });
     }

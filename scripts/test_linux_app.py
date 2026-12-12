@@ -29,7 +29,8 @@ def region(bmp, x, y, w, h):
     return b"".join(bmp[i:i + 3 * w] for i in rows)
 
 
-def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False):
+def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
+          expect_import=None):
     desktop = Desktop(client, capture)
 
     def job(action, **args):
@@ -83,6 +84,20 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False)
                 return bmp
         raise AssertionError(label)
 
+    def settled(label, predicate):
+        # Chrome animates scrolling. Keep the next command out of a pending
+        # animation by requiring the same page content on consecutive samples.
+        last = None
+
+        def stopped(bmp):
+            nonlocal last
+            page = region(bmp, 275, 252, 1000, 525)
+            matched = predicate(bmp) and page == last
+            last = page
+            return matched
+
+        return wait_for(label, stopped)
+
     def wheel(delta):
         desktop.post("/input", dict(type="mouse", action="wheel", x=845, y=593, delta=delta))
 
@@ -90,6 +105,14 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False)
         status = state()
         assert status["surface_id"] == surface and not status["rejected"]
         print("Closing", status, flush=True)
+        if expect_import:
+            gpu = status["gpu_imports"]
+            cpu = status["cpu_imports"]
+            assert gpu + cpu == status["frames"] > 0, status
+            if expect_import == "gpu":
+                assert gpu > 0, status
+            else:
+                assert cpu > 0 and not gpu, status
         desktop.post("/desktop", dict(action="close", app="guest", surface_id=surface))
         released()
 
@@ -148,6 +171,7 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False)
         wheel(6)
         wait_for("wheel-up", lambda b: thumb(b) == top and chromium(b))
         print("PASS mouse wheel moved the scrollbar and restored its position")
+        print("Last wheel input to presentation (us)", state()["input_to_present_us"])
         traffic = state()["web"]
         assert traffic["sent"] > 5 and traffic["received"] > 5, traffic
         print("PASS public Chromium page", traffic)
@@ -161,7 +185,14 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False)
         time.sleep(.4)
         desktop.post("/input", dict(type="key", code="Enter"))
         # Wait for the bold Graphics Feature Status heading.
-        wait_for("chrome-gpu", lambda b: region(b, 280, 298, 230, 22).count(bytes(3)) > 600)
+        def ready(bmp):
+            heading = region(bmp, 280, 298, 230, 22)
+            # The skeleton displays the same heading before filling in the
+            # feature list. Require the left column of bullet markers too.
+            rows = [region(bmp, 303, 326 + i*19, 9, 7) for i in range(12)]
+            return heading.count(bytes(3)) > 600 and all(row.count(bytes(3)) >= 6 for row in rows)
+
+        wait_for("chrome-gpu", ready)
         close(first)
         second = start(1)
         assert first != second and state()["web"] is None
@@ -183,10 +214,9 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False)
     job("cancel", build_id=state()["instance"])
     assert state()["surface_id"] == first and state()["active"]
     wheel(-8)
-    wait_for("wheel-down", lambda b: b.count(blue) < 60000)
-    time.sleep(.4)
+    settled("wheel-down", lambda b: b.count(blue) < 60000)
     wheel(10)
-    wait_for("wheel-up", lambda b: b.count(blue) > 120000)
+    settled("wheel-up", lambda b: b.count(blue) > 120000)
     print("PASS mouse wheel scrolled the article and returned to the top")
     if browse_seconds:
         started = time.monotonic()
@@ -203,7 +233,7 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False)
         wait_for("return", lambda b: b.count(blue) > 120000)
 
     desktop.post("/input", dict(type="key", code="PageDown"))
-    wait_for("scrolled", lambda b: b.count(green) > 50000)
+    settled("scrolled", lambda b: b.count(green) > 50000)
     desktop.post("/input", dict(type="key", code="Home"))
     wait_for("top", lambda b: b.count(blue) > 120000)
     desktop.click((632, 207))
@@ -247,6 +277,8 @@ def main():
     parser.add_argument("--web", action="store_true", help="enable QEMU internet and test the public Chromium site")
     parser.add_argument("--wine", action="store_true", help="exercise Wine after Chrome and XCalc")
     parser.add_argument("--d3d11", type=Path, help="add the compiled Direct3D test to a temporary initramfs")
+    parser.add_argument("--expect-import", choices=("gpu", "cpu"),
+                        help="require the requested XRGB conversion path for every client")
     args = parser.parse_args()
     if args.d3d11 and not args.wine:
         parser.error("--d3d11 requires --wine")
@@ -273,7 +305,7 @@ def main():
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         probe(tmp, boot, model_disk=disk, allow_web=args.web, console_token=token,
               exercise=lambda port: check(CranosClient("127.0.0.1", port, token=token), args.capture,
-                                          args.browse_seconds, args.web, args.wine, bool(args.d3d11)))
+                                          args.browse_seconds, args.web, args.wine, bool(args.d3d11), args.expect_import))
 
 
 if __name__ == "__main__":

@@ -42,6 +42,7 @@ struct Window {
     focused: bool,
     modifiers: [bool; 3],
     idle_until: u64,
+    active_until: u64,
     seq: u64,
     drawn: u64,
     presented: u64,
@@ -50,6 +51,9 @@ struct Window {
     input_frames: u64,
     last_tick: u64,
     max_tick_us: u64,
+    gpu_imports: u64,
+    cpu_imports: u64,
+    import_us: u64,
 }
 
 fn window() -> MutexGuard<'static, Option<Window>> {
@@ -79,6 +83,7 @@ impl Lease {
             focused: false,
             modifiers: [false; 3],
             idle_until: 0,
+            active_until: 0,
             seq: 0,
             drawn: 0,
             presented: 0,
@@ -87,6 +92,9 @@ impl Lease {
             input_frames: 0,
             last_tick: cpu::now_nanos(),
             max_tick_us: 0,
+            gpu_imports: 0,
+            cpu_imports: 0,
+            import_us: 0,
         });
         Ok(Self(id, None))
     }
@@ -132,6 +140,28 @@ pub fn close(surface: u64) {
     }
 }
 
+/// This is surface format conversion only. The application owns rendering.
+pub fn import_xrgb(id: Binding, width: u32, height: u32, pixels: &mut [u8]) {
+    let mut slot = window();
+    let Some(w) = slot.as_mut().filter(|w| w.channel.id == id) else { return };
+    let start = cpu::now_nanos();
+    let gpu = crate::nvgpu_ui::is_ready()
+        && crate::vram_arbiter::can_submit_ui_gpu()
+        && crate::nvgpu_exec::with_compute(|st| {
+            st.import_xrgb(pixels, width, height, w.gpu_imports == 0)
+        }).unwrap_or_else(|err| {
+            crate::kprintln!("[surface] {err}, switching to CPU conversion");
+            false
+        });
+    if gpu {
+        w.gpu_imports += 1;
+    } else {
+        cranos_runtime::surface::convert_xrgb(pixels);
+        w.cpu_imports += 1;
+    }
+    w.import_us = cpu::now_nanos().saturating_sub(start) / 1000;
+}
+
 pub fn publish(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>) -> bool {
     window()
         .as_mut()
@@ -148,10 +178,13 @@ pub fn poll(id: Binding) -> Option<u64> {
     let mut slot = window();
     let w = slot.as_mut().filter(|w| w.channel.id == id)?;
     let ev = w.channel.poll(id);
-    if ev == 0 {
-        // Sleep only the waiting guest. Fresh input bypasses this deadline.
-        w.idle_until = cpu::now_nanos() + 16_000_000;
-    }
+    // Polling an empty input queue only means the bridge is idle. Give
+    // the X server and client time to handle a delivered event on this
+    // single vCPU. A normal scheduler checkpoint still occurs every poll.
+    let now = cpu::now_nanos();
+    w.idle_until = cranos_runtime::surface::poll_deadline(
+        &mut w.active_until, now, w.channel.frames, ev,
+    );
     Some(ev)
 }
 
@@ -386,7 +419,7 @@ pub fn status_json() -> String {
         concat!(
             r#"{{"active":true,"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
             r#""frames":{},"rejected":{},"presented":{},"pending":{},"frame_bytes":{},"queued":{},"consumed":{},"dropped":{},"#,
-            r#""web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{}}}"#
+            r#""gpu_imports":{},"cpu_imports":{},"import_us":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{}}}"#
         ),
         c.id.instance,
         c.id.surface,
@@ -403,6 +436,9 @@ pub fn status_json() -> String {
         c.queued(),
         c.consumed,
         c.dropped,
+        w.gpu_imports,
+        w.cpu_imports,
+        w.import_us,
         crate::net::guest::status(),
         w.input_frames,
         w.latency_us,

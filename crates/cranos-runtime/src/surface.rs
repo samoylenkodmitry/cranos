@@ -137,3 +137,64 @@ impl Channel {
         self.pending.is_some()
     }
 }
+
+/// Throttle an idle display bridge after startup. Only real input can
+/// extend the short interactive interval. Idle polls cannot renew it.
+pub fn poll_deadline(active_until: &mut u64, now: u64, frames: u64, event: u64) -> u64 {
+    if matches!((event >> 48) as u16, MOTION | KEY | BUTTON | WHEEL) {
+        *active_until = now.saturating_add(250_000_000);
+    }
+    if frames == 0 || event != 0 || now < *active_until {
+        now
+    } else {
+        now.saturating_add(16_000_000)
+    }
+}
+
+/// Expand a little-endian XRGB8888 surface to the desktop RGBA byte order.
+pub fn convert_xrgb(bytes: &mut [u8]) {
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+}
+
+/// Validate a hardware transfer against the source before the first display.
+pub fn matches_xrgb(src: &[u8], rgba: &[u8]) -> bool {
+    !src.is_empty()
+        && src.len() % 4 == 0
+        && src.len() == rgba.len()
+        && src.chunks_exact(4).zip(rgba.chunks_exact(4)).all(|(s, d)| {
+            d == [s[2], s[1], s[0], 255]
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_polls_stop_suspending_the_guest_only_for_startup_or_recent_input() {
+        let mut until = 0;
+        assert_eq!(poll_deadline(&mut until, 5, 0, 0), 5);
+        assert_eq!(poll_deadline(&mut until, 6, 1, 0), 16_000_006);
+        let wheel = (WHEEL as u64) << 48 | 5 << 24 | 1;
+        assert_eq!(poll_deadline(&mut until, 7, 1, wheel), 7);
+        assert_eq!(poll_deadline(&mut until, 250_000_006, 1, 0), 250_000_006);
+        assert_eq!(poll_deadline(&mut until, 250_000_007, 1, 0), 266_000_007);
+    }
+
+    #[test]
+    fn conversion_replaces_unused_bits_and_rejects_stale_output() {
+        let src = [2, 5, 7, 0, 10, 27, 0, 255];
+        let mut out = src;
+        convert_xrgb(&mut out);
+        assert_eq!(out, [7, 5, 2, 255, 0, 27, 10, 255]);
+        assert!(matches_xrgb(&src, &out));
+        assert!(!matches_xrgb(&src, &src));
+        assert!(!matches_xrgb(&src, &out[..4]));
+        assert!(!matches_xrgb(&src[..5], &out[..5]));
+        out[7] = 0;
+        assert!(!matches_xrgb(&src, &out));
+    }
+}

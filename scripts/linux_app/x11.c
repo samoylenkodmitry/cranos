@@ -2,6 +2,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
+#include <X11/extensions/Xdamage.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,30 +30,56 @@ int main(void) {
         return 3;
     Window root = DefaultRootWindow(d);
     size_t n = (size_t)w * h;
-    uint32_t *rgba = calloc(n, 4);
-    if (!rgba)
+    const char *format = getenv("CRANOS_XRGB");
+    int native = format && !strcmp(format, "1");
+    uint32_t *last = calloc(n, sizeof(*last));
+    uint32_t *rgba = native ? NULL : calloc(n, sizeof(*rgba));
+    if (!last || (!native && !rgba))
         return 4;
     unsigned char keys[256] = {0};
     int pressed = 0;
-    // Xvfb emits a blank desktop before its first client maps a window.
+    int damage_event, damage_error;
+    Damage damage = XDamageQueryExtension(d, &damage_event, &damage_error)
+        ? XDamageCreate(d, root, XDamageReportNonEmpty) : None;
     int started = 0;
+    unsigned idle = 0;
     for (;;) {
-        XImage *x = XGetImage(d, root, 0, 0, w, h, AllPlanes, ZPixmap);
-        if (!x || x->bits_per_pixel != 32 || x->bytes_per_line != (int)w * 4 ||
-            x->red_mask != 0xff0000 || x->blue_mask != 0xff || x->byte_order != LSBFirst)
-            return 5;
-        uint32_t *src = (uint32_t *)x->data;
-        int changed = 0;
-        for (size_t i = 0; i < n; ++i) {
-            uint32_t word =
-                0xff000000 | (src[i] & 0xff) << 16 | (src[i] & 0xff00) | ((src[i] >> 16) & 0xff);
-            started |= word != 0xff000000;
-            changed |= word != rgba[i];
-            rgba[i] = word;
+        // Keep polling input when the display is idle. A periodic refresh
+        // covers servers that omit notifications for child windows.
+        int dirty = !damage || !started || ++idle >= 30;
+        while (XPending(d)) {
+            XEvent ev;
+            XNextEvent(d, &ev);
+            if (damage && ev.type == damage_event + XDamageNotify)
+                dirty = 1;
         }
-        XDestroyImage(x);
-        if (started && changed && call(0xc4a00004, (uintptr_t)rgba, ((uint64_t)w << 32) | h, w * 4))
-            return 6;
+        if (dirty) {
+            idle = 0;
+            if (damage)
+                XDamageSubtract(d, damage, None, None);
+            XImage *x = XGetImage(d, root, 0, 0, w, h, AllPlanes, ZPixmap);
+            if (!x || x->bits_per_pixel != 32 || x->bytes_per_line != (int)w * 4 ||
+                x->red_mask != 0xff0000 || x->green_mask != 0xff00 ||
+                x->blue_mask != 0xff || x->byte_order != LSBFirst)
+                return 5;
+            const uint32_t *src = (const uint32_t *)x->data;
+            if (!started) {
+                for (size_t i = 0; i < n && !started; ++i)
+                    started = (src[i] & 0xffffff) != 0;
+            }
+            if (started && memcmp(src, last, n * 4)) {
+                memcpy(last, src, n * 4);
+                if (!native) {
+                    for (size_t i = 0; i < n; ++i)
+                        rgba[i] = 0xff000000 | (src[i] & 0xff) << 16 |
+                                  (src[i] & 0xff00) | ((src[i] >> 16) & 0xff);
+                }
+                if (call(native ? 0xc4a00008 : 0xc4a00004, (uintptr_t)(native ? src : rgba),
+                         ((uint64_t)w << 32) | h, w * 4))
+                    return 6;
+            }
+            XDestroyImage(x);
+        }
         XFlush(d);
         for (;;) {
             uint64_t e = call(0xc4a00002, 0, 0, 0);

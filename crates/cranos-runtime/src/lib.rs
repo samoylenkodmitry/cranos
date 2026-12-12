@@ -19,6 +19,7 @@ pub mod scheduler;
 pub mod service;
 pub mod surface;
 pub mod tasks;
+pub mod touchpad;
 
 /// The caller must deliver the completed effects even when continuation is impossible.
 pub fn continuation_fits(capacity: usize, used: usize, result: usize) -> bool {

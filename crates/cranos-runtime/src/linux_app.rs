@@ -28,7 +28,7 @@ impl Entry {
             ""
         };
         format!(
-            "#!/usr/bin/bash\n{grant}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
@@ -144,7 +144,7 @@ mod tests {
         assert_eq!(entries[0].disk(), entries[1].disk());
         assert_eq!(
             entries[1].script(),
-            "#!/usr/bin/bash\nexec bash /mnt/launch.sh reader\n"
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\nexec bash /mnt/launch.sh reader\n"
         );
         assert_ne!(entries[0].script(), entries[1].script());
     }

@@ -52,6 +52,12 @@ The [Wine guest](windows.md) uses the existing Linux launcher. The boot catalog 
 
 Prove graphics ownership on a machine with one GPU. Chrome must report accelerated compositing and rasterization. Verify the renderer with actual GPU work in the guest. Count host desktop copies separately. Reserve desktop memory and bound inference submissions. Exercise model eviction and cancellation while the display stays responsive. Verify recovery after a lost GPU context. A reset round trip alone cannot demonstrate usable guest graphics.
 
+The [XRGB path](linux-window.md#graphics-checks) performs a bounded image conversion after a client has rendered a frame. The host owns the copy engine and both buffers. Chrome still needs a device and driver inside Linux to accelerate its own drawing. The virtio GPU driver in CranOS currently consumes a display device supplied by QEMU. The Linux guest has no matching graphics device. The AMD IOMMU probe alone supplies no PCI device to Linux.
+
+A shared GPU path should start with a Linux render node and a renderer that can submit work on the physical device. [Mesa Venus](https://docs.mesa3d.org/drivers/venus.html) provides a Vulkan protocol for virtio GPU. It requires a Vulkan implementation on the renderer side. The current native NVIDIA driver exposes a subset of device commands. It cannot serve this protocol yet. An implementation must demonstrate resource bounds and fence handling before accepting client commands.
+
+The first test should draw into an offscreen image from an ordinary Linux graphics client. Check its adapter and compare every pixel to a reference. Run Chrome with its sandbox enabled on the same driver. Verify an accelerated feature status and GPU submissions during scrolling. Cancel a frame in flight. A subsequent client must receive a clean surface.
+
 Separate the persistent game library from disposable guest memory. Run a Vulkan test in a guest under CranOS. Render into a buffer with explicit ownership and completion signals. Pass it to a hardware encoder without copying full frames through CPU memory. Measure submission delays and reclaim all allocations on guest failure. Keep the host in control of display recovery. Require working DMA isolation before any direct device assignment.
 
 ### 5. Quest and SteamVR

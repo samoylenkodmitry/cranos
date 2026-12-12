@@ -48,7 +48,7 @@ class Image:
     def base(self, build):
         bridge = build / "bridge"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "x11.c",
-                        "-o", bridge, "-lX11", "-lXtst"], check=True)
+                        "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         self.binary(bridge, "x11")
         for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount",
                         "setpriv", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):

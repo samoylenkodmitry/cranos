@@ -1,11 +1,11 @@
 //! Private page tables for one native program. The CPU activates these
 //! mappings only for one bounded entry. All allocations belong to the run.
-use crate::{cpu, idt, private_volume::PrivateFiles, sandbox, smp};
+use crate::{cpu, idt, sandbox, services::Services, smp};
 use alloc::alloc::{alloc_zeroed, dealloc};
 use core::alloc::Layout;
 use core::arch::asm;
-use cranos_runtime::files;
 use cranos_runtime::process::{self as abi, BASE, FRAME_CAP};
+use cranos_runtime::{audio, files, service};
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -140,7 +140,7 @@ pub struct Process {
     stack: usize,
     output: usize,
     first: bool,
-    files: files::Result<PrivateFiles>,
+    services: Services,
 }
 
 impl Process {
@@ -172,7 +172,7 @@ impl Process {
             stack,
             output,
             first: true,
-            files: PrivateFiles::open(file, bytes),
+            services: Services::open(file, bytes),
         })
     }
 
@@ -183,7 +183,7 @@ impl Process {
     pub fn frame(&mut self, mut event: u64) -> Result<(u32, u32, Vec<u8>), String> {
         let _owner = sandbox::Invocation::acquire().map_err(|_| "runner unavailable")?;
         let mut budget: u64 = if self.first { 350_000_000 } else { 50_000_000 };
-        for request in 0..=files::MAX_REQUESTS {
+        for request in 0..=service::MAX_REQUESTS {
             if budget == 0 {
                 return Err("user time exhausted".into());
             }
@@ -213,24 +213,19 @@ impl Process {
             let reply = result.map_err(|f| format!("user fault {} at {:#x}", f.vector, f.rip))?;
             budget = budget.saturating_sub(cpu::now_nanos().saturating_sub(now));
             self.first = false;
-            let op = reply & !files::LENGTH;
+            let op = reply & !service::LENGTH;
             let buffer = self.space.regions[self.output].bytes();
-            if !matches!(op, files::READ | files::WRITE) {
+            if !matches!(op, files::READ | files::WRITE | audio::PLAY | audio::STOP) {
                 let (w, h, n) = abi::frame_size(reply).ok_or("invalid user frame")?;
                 return Ok((w, h, buffer[..n].to_vec()));
             }
             // Only time in the user entry consumes its CPU budget. The device
             // uses synchronous I/O and can still delay the host independently.
-            if request == files::MAX_REQUESTS {
+            if request == service::MAX_REQUESTS {
                 break;
             }
-            let len = (reply & files::LENGTH) as usize;
-            event = match &mut self.files {
-                Ok(files) => files
-                    .request(op, len, &mut buffer[..files::FRAME])
-                    .unwrap_or_else(|error| error),
-                Err(error) => *error,
-            };
+            let len = (reply & service::LENGTH) as usize;
+            event = self.services.request(op, len, buffer);
         }
         Err("too many service requests in one frame".into())
     }

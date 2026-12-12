@@ -70,6 +70,7 @@ mod interactive;
 mod applications;
 mod native;
 mod private_volume;
+mod services;
 mod process;
 mod tools;
 mod ui;

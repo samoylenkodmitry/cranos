@@ -42,6 +42,6 @@ The process exports a System V entry point. The host calls it at launch and on e
 | R8 | Address of the process-owned RGBA output buffer |
 | R9 | Buffer capacity in bytes |
 
-A process can request [private file access](private-files.md) before it submits a frame. A frame reply encodes the version and dimensions. The host validates it before copying a frame from the fixed buffer. A malformed response terminates the run. The compositor accepts at most 1920 by 1080 pixels. The page counter includes the process page tables and frame buffer. It excludes compositor allocations and file caches.
+A process can request [private file access](private-files.md) or [audio output](audio.md) before it submits a frame. A frame reply encodes the version and dimensions. The host validates it before copying a frame from the fixed buffer. A malformed response terminates the run. The compositor accepts at most 1920 by 1080 pixels. The page counter includes the process page tables and frame buffer. It excludes compositor allocations and file caches.
 
-The current shell provides a fixed-size surface with pointer input. It has no keyboard service or autonomous animation ticks. The next service work covers audio and shared file selection. The [architecture](architecture.md) tracks the separate personal data volume and recovery tests.
+The current shell provides a fixed-size surface with pointer input. It has no keyboard service or autonomous animation ticks. The next service work covers continuous playback and shared file selection. The [architecture](architecture.md) tracks the separate personal data volume and recovery tests.

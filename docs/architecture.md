@@ -34,7 +34,7 @@ The EFI partition is transitional storage for small records. The [private file s
 
 Run a separately compiled Cranpose app in user mode with the same application source as its desktop build. Start with input and a bounded surface queue. Give each surface an instance ID and generation. Test two windows with the same title. Reject input after close and reclaim every buffer after a fault.
 
-Move one resource at a time behind a revocable service interface. Start with read-only telemetry. Add private files with explicit user grants for shared files. Test revocation during an in-flight request. Exercise the audio service with playback from an existing app. Keep private app source out of the public tree. The [isolation backlog](https://github.com/samoylenkodmitry/cranos/issues/2) covers driver mediation and process separation.
+Move one resource at a time behind a revocable service interface. Start with read-only telemetry. Add private files with explicit user grants for shared files. Test revocation during an in-flight request. The [audio boot test](audio.md) records a short clip from the Cranpose music player. Exercise continuous playback and measure underruns during storage activity. Keep private app source out of the public tree. The [isolation backlog](https://github.com/samoylenkodmitry/cranos/issues/2) covers driver mediation and process separation.
 
 ### 3. A recoverable work session
 

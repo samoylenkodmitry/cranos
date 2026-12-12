@@ -26,7 +26,7 @@ ld -T /mnt/scripts/sandbox.ld -nostdlib -static -o out/probe.elf probe.o
 """
 
 
-def check(client: CranosClient):
+def check(client: CranosClient, max_startup_ms=None):
     def status():
         return json.loads(client.get("/vm/status")[0])
 
@@ -62,9 +62,19 @@ def check(client: CranosClient):
     assert match, ticket
     job = int(match[1])
     try:
+        # The builder can answer requests during image I/O, before it owns
+        # any guest RAM. Wait for a guest so cancellation exercises teardown.
+        deadline = time.monotonic() + 30
+        while status()["vm_arena_used_bytes"] == 0:
+            running = tool("vm_exec", action="status", build_id=job)
+            assert "running polls=" in running, running
+            assert time.monotonic() < deadline, "compiler guest did not start"
+            time.sleep(0.02)
         running = tool("vm_exec", action="status", build_id=job)
-        assert re.search(r"running polls=[1-9]\d*", running), running
-        assert status()["vm_arena_used_bytes"] > 0
+        poll = re.search(r"running polls=[1-9]\d* longest_us=(\d+)", running)
+        assert poll, running
+        if max_startup_ms is not None:
+            assert int(poll[1]) <= max_startup_ms * 1000, running
         assert build("true", action="start") == "error: builder busy"
     finally:
         start = time.monotonic()
@@ -105,5 +115,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", help="CranOS test node")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--max-startup-ms", type=float, help="Limit the longest observed startup poll")
     args = parser.parse_args()
-    check(CranosClient(args.host, args.port))
+    check(CranosClient(args.host, args.port), args.max_startup_ms)

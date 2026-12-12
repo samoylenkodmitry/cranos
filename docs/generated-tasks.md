@@ -94,3 +94,5 @@ python3 scripts/test_live_builder.py HOST --port 8080
 ```
 
 The test replaces the current transient build selection. It sends an empty input list so the guest receives no files from `/ram`. It cancels a running guest and checks that CranOS releases the guest memory. A successful compile returns 42 in the sandbox. A subsequent compiler error leaves a partial executable in the guest. The test checks that CranOS rejects both the partial output and the previous build. The retry produces two executables with different return values. The final command prints a log and leaves no executable selected.
+
+The compiler reads ext4 images in chunks of at most 512 KiB. The desktop can process a cancellation between reads. A running job can report zero guest memory during this stage. The live test waits for the guest memory reservation before it tests teardown. The optional `--max-startup-ms` flag checks the longest observed poll through guest startup. Storage latency can vary by host.

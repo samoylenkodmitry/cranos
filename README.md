@@ -8,7 +8,7 @@ In this design the model runs on bare metal, ready at boot. It manages the syste
 
 ## What runs today
 
-CranOS (`v0.22`) is a bare-metal x86_64 operating system written in Rust and assembly (`dist/cranos.efi`, `12.4 MB`). It boots from UEFI into a native [Cranpose](https://samoylenkodmitry.github.io/Cranpose/) desktop on the GOP framebuffer. A configured image loads a local model at boot.
+CranOS (`v0.22`) is a bare-metal x86_64 operating system written in Rust and assembly (`dist/cranos.efi`). It boots from UEFI into a native [Cranpose](https://samoylenkodmitry.github.io/Cranpose/) desktop on the GOP framebuffer. A configured image loads a local model at boot.
 
 Inference runs on the CPU and on NVIDIA Turing GPUs. CranOS brings up the GPU with its own driver and runs compute kernels without a Linux host, `nvidia.ko`, or the CUDA runtime. It still loads NVIDIA firmware. The model can already [create and edit small tasks](docs/generated-tasks.md) using a limited language. Generating arbitrary drivers and applications on the running system is the goal.
 
@@ -21,6 +21,8 @@ The compiler itself is a good measure of how far there is to go. For now, CranOS
 The local model can now [build an interactive timer or counter](docs/rust-apps.md) from a chat request. Linux compiles the Rust button handlers. CranOS runs them in its native sandbox and keeps the clock active while the model revises the controls. Saved apps reopen from the CranOS menu after reboot without Linux or a model.
 
 The [Guest window](docs/linux-window.md) runs an interactive Linux program on machines with the AMD SVM builder. The sketch pad receives mouse and keyboard events while local chat stays available. Closing its window stops Linux and releases the guest memory.
+
+[Daily driver architecture and acceptance tests](docs/architecture.md)
 
 [Follow the roadmap](https://github.com/samoylenkodmitry/cranos/issues/1)
 

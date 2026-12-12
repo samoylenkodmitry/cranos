@@ -28,7 +28,7 @@ The monitor and native apps share lifecycle controls. The guest window still has
 2. Install a text editor and a timer on the same image. Each owns its data. A change to the text handler requires no kernel change. A failed update and a reboot must preserve edited Unicode text. Reopen both without the model or builder. The editor is an acceptance test.
 3. Unify identities and lifecycle across the monitor and interactive programs. Route launcher actions and chat to the same instance. Detach a view without losing background work. Stop the instance and verify that no service can still use its grants. Require an explicit [schema conversion](rust-apps.md#changing-a-field-schema) for an incompatible update. Test rollback with a full volume.
 
-The EFI partition is transitional storage for small records. A separate data volume must support private namespaces and quotas before storing personal files. The recovery suite must cover full media, torn writes, upgrade and rollback. A checksum detects damage. It provides no publisher identity.
+The EFI partition is transitional storage for small records. The [private file service](private-files.md) exercises a separate volume on disposable media. A separate data volume must support private namespaces and quotas before storing personal files. The recovery suite must cover full media, torn writes, upgrade and rollback. A checksum detects damage. It provides no publisher identity.
 
 ### 2. Native applications and services
 

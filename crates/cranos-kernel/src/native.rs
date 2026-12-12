@@ -102,7 +102,7 @@ impl App {
                 if starting {
                     let path = format!("/esp/EFI/cranos/{}", self.file);
                     let data = fat32::read_file(&path, IMAGE_LIMIT + 1)?;
-                    let process = Process::load(&data)?;
+                    let process = Process::load(&self.file, &data)?;
                     crate::kprintln!(
                         "[process] {} loaded bytes={} private={}",
                         self.file,
@@ -153,14 +153,7 @@ pub fn restore() {
         let Some((file, name)) = line.trim().split_once(' ') else {
             continue;
         };
-        let Some(stem) = file.strip_suffix(".ELF") else {
-            continue;
-        };
-        if stem.is_empty()
-            || stem.len() > 8
-            || !stem
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        if !cranos_runtime::files::valid_filename(file)
             || name.is_empty()
             || name.len() > 32
             || name.chars().any(char::is_control)

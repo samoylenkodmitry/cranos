@@ -277,11 +277,11 @@ impl NvmeController {
         Ok(())
     }
 
-    fn flush_ns(&mut self, nsid: u32) {
+    fn flush_ns(&mut self, nsid: u32) -> Result<(), &'static str> {
         let mut cmd = NvmeCmd::ZERO;
         cmd.cdw0 = 0x00; // NVM Flush
         cmd.nsid = nsid;
-        let _ = self.io_q.submit_and_wait(cmd, 3_000);
+        self.io_q.submit_and_wait(cmd, 3_000).map(|_| ())
     }
 
     fn write_bytes_bounce(
@@ -316,8 +316,7 @@ impl NvmeController {
             byte_off += take as u64;
             src = &src[take..];
         }
-        self.flush_ns(nsid);
-        Ok(())
+        self.flush_ns(nsid)
     }
 
     fn read_bytes_phys(

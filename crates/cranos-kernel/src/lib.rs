@@ -69,6 +69,7 @@ mod tasks;
 mod interactive;
 mod applications;
 mod native;
+mod private_volume;
 mod process;
 mod tools;
 mod ui;

@@ -2222,6 +2222,11 @@ impl Vm {
                 Ok(Val::Null)
             }
             // Live hardware telemetry & math helpers
+            "task_value" => {
+                let name = args.first().ok_or("task_value(name, field)")?.to_display();
+                let field = args.get(1).ok_or("expected peak or latest")?.to_display();
+                Ok(crate::tasks::value(&name, &field)?.map_or(Val::Null, |v| Val::Int(v as i64)))
+            }
             "temp_cpu" => Ok(Val::Int(power::snapshot().temp_c.unwrap_or(0) as i64)),
             "temp_gpu" => Ok(Val::Int(power::snapshot().gpu_temp_c.unwrap_or(0) as i64)),
             "cpu_mhz" => Ok(Val::Int(power::snapshot().pstate_mhz as i64)),

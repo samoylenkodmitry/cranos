@@ -2295,6 +2295,7 @@ pub fn ComposeAppsView(accent: Color, host_rev: u64) {
             horizontal_alignment: HorizontalAlignment::Start,
         },
         move || {
+            crate::tasks::TaskLauncher(accent);
             let tabs_row = tabs.clone();
             let active_row = active_name.clone();
             let store_reset = Rc::clone(&store);
@@ -2515,7 +2516,8 @@ fn App() {
 }
 "##;
 
-const API_DOCS: &str = r##"Cranpose Live Compose Runtime (`compose_app` tool, files in `/ram/apps/<name>.cp.cs`):
+const API_DOCS: &str = r##"Use task_value("name","peak") or task_value("name","latest") to read a task (number or null).
+Cranpose Live Compose Runtime (`compose_app` tool, files in `/ram/apps/<name>.cp.cs`):
 Define `fn App() { ... }` using Jetpack-Compose-style declarative CranScript (supports `.` method chaining, `|| { ... }` / `|x| expr` closures, and `if cond { a } else { b }` expressions).
 
 State & Lifecycle (keys are optional; positional Compose slot keys are assigned automatically):

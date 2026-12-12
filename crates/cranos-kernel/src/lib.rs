@@ -63,6 +63,7 @@ mod search_index;
 mod serial;
 mod smp;
 mod tls;
+mod tasks;
 mod tools;
 mod ui;
 mod remote_window;
@@ -1347,6 +1348,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
     let esp_vols = fat32::init();
     if esp_vols > 0 {
         persist::auto_load_if_present();
+        tasks::restore();
     }
     let ntfs_vols = ntfs::init();
     let ext4_vols = ext4::init();
@@ -3973,7 +3975,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
             }
         }
 
-        if compose_rt::take_needs_recompose() {
+        if tasks::poll() || compose_rt::take_needs_recompose() {
             shared.borrow_mut().notify();
             force_render = true;
         } else if compose_rt::has_active_animations() {

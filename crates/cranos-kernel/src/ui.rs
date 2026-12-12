@@ -2039,6 +2039,8 @@ pub fn CranosApp(handle: UiHandle) {
                         });
                     }
 
+                    crate::tasks::TaskWindows(crate::tasks::view_revision());
+
                     // Floating App Launcher Popover (top-left, AlwaysOnTop window surface)
                     if launcher_open {
                         let s_menu = Rc::clone(&s_ws);

@@ -1,6 +1,7 @@
 #![no_std]
 extern crate alloc;
 pub mod builder;
+pub mod tasks;
 
 /// The caller must deliver the completed effects even when continuation is impossible.
 pub fn continuation_fits(capacity: usize, used: usize, result: usize) -> bool {

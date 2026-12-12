@@ -1,10 +1,28 @@
 # CranOS
 
-CranOS (`v0.22`) is a bare-metal x86_64 operating system written in Rust and assembly (`dist/cranos.efi`, `12.4 MB`). It boots directly from UEFI into a native [Cranpose](https://github.com/samoylenkodmitry/Cranpose) desktop on the GOP framebuffer and runs local LLMs on CPU and NVIDIA Turing GPUs with no Linux kernel, X11/Wayland, `nvidia.ko`, or CUDA runtime.
+CranOS is my experiment in building a **post-ASI operating system**. If a local model can write software for you and the machine in front of you, why should you have to find an app before you can use your hardware?
 
-[Start a background task and open its graph](docs/generated-tasks.md) covers configured model boot, the task API and disposable builds.
+> Watch the GPU temperature while I run this model. Remember the peak. If I ask how hot it got, show me the last minute.
 
-See the active roadmap in [cranos#1](https://github.com/samoylenkodmitry/cranos/issues/1).
+I want the model to be ready as soon as the machine boots. In that design, the local language model runs on bare metal and owns the system’s main loop. You describe the job. The model works out which devices are available, writes the app for those devices, and runs it. In this example the app starts with no window. You only need a graph when you ask to see one. Close it and the job keeps running.
+
+## What works today
+
+CranOS (`v0.22`) is a bare-metal x86_64 operating system written in Rust and assembly (`dist/cranos.efi`, `12.4 MB`). It boots from UEFI into a native [Cranpose](https://samoylenkodmitry.github.io/Cranpose/) desktop on the GOP framebuffer. It runs local models on the CPU and NVIDIA Turing GPUs without a Linux host, X11, Wayland, `nvidia.ko`, or the CUDA runtime.
+
+A configured image loads a local model at boot. A model with tool support can already create the temperature monitor above using a small telemetry language. Ask for bars and a five-sample average, and CranOS changes the view while the same sampler keeps its readings and peak. You can undo the edit or pin the definition for the next boot.
+
+[Run the example and inspect the task API](docs/generated-tasks.md)
+
+## Where this is going
+
+**[Cranpose](https://github.com/samoylenkodmitry/Cranpose) is the app framework.** I develop it alongside CranOS. The built-in apps compile with the OS today. The goal is to let the model write a new Rust composable, compile it on the running machine, register it, and invoke it without rebuilding CranOS. A task can stay in the background and attach a Cranpose window whenever it has something to show.
+
+**Existing software still has a place.** Rewriting `rustc` would be a poor first use of a local model. CranOS already runs the compiler in a disposable Linux VM. Some apps, like Steam, also need their original client. The longer-term plan is to give those apps an isolated Linux, Windows, macOS, Android, or iOS environment as needed.
+
+I’m building against the models that run on my hardware now. The bet is that as local models get faster and more capable, the set of apps you need to install will shrink.
+
+[Follow the roadmap](https://github.com/samoylenkodmitry/cranos/issues/1)
 
 ## Screenshots
 

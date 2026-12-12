@@ -1,9 +1,10 @@
 //! Private page tables for one native program. The CPU activates these
 //! mappings only for one bounded entry. All allocations belong to the run.
-use crate::{cpu, idt, sandbox, smp};
+use crate::{cpu, idt, private_volume::PrivateFiles, sandbox, smp};
 use alloc::alloc::{alloc_zeroed, dealloc};
 use core::alloc::Layout;
 use core::arch::asm;
+use cranos_runtime::files;
 use cranos_runtime::process::{self as abi, BASE, FRAME_CAP};
 
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -139,10 +140,11 @@ pub struct Process {
     stack: usize,
     output: usize,
     first: bool,
+    files: files::Result<PrivateFiles>,
 }
 
 impl Process {
-    pub fn load(bytes: &[u8]) -> Result<Self, String> {
+    pub fn load(file: &str, bytes: &[u8]) -> Result<Self, String> {
         if !smp::lapic_timer_ready() || !sandbox::process_ready() {
             return Err("process requires NX and the preemption timer".into());
         }
@@ -170,6 +172,7 @@ impl Process {
             stack,
             output,
             first: true,
+            files: PrivateFiles::open(file, bytes),
         })
     }
 
@@ -177,34 +180,58 @@ impl Process {
         self.space.bytes()
     }
 
-    pub fn frame(&mut self, event: u64) -> Result<(u32, u32, Vec<u8>), String> {
+    pub fn frame(&mut self, mut event: u64) -> Result<(u32, u32, Vec<u8>), String> {
         let _owner = sandbox::Invocation::acquire().map_err(|_| "runner unavailable")?;
-        let stack = self.space.regions[self.stack].bytes();
-        stack[STACK_LEN - 8..].copy_from_slice(&EXIT.to_ne_bytes());
-        let now = cpu::now_nanos();
-        let root = current_root();
-        let timeout = if self.first { 350 } else { 50 };
-        // The private root retains the host stack, kernel and interrupt
-        // mappings. Restore CR3 before processing any result or dropping pages.
-        let result = unsafe {
-            asm!("mov cr3, {}",in(reg) self.space.root.address,options(nostack,preserves_flags));
-            let result = idt::try_call_ring3(
-                self.entry,
-                STACK + STACK_LEN as u64 - 8,
-                abi::VERSION,
-                now,
-                event,
-                self.first as u64,
-                EXCHANGE,
-                FRAME_CAP as u64,
-                timeout,
-            );
-            asm!("mov cr3, {}",in(reg) root,options(nostack,preserves_flags));
-            result
-        };
-        let reply = result.map_err(|f| format!("user fault {} at {:#x}", f.vector, f.rip))?;
-        let (w, h, n) = abi::frame_size(reply).ok_or("invalid user frame")?;
-        self.first = false;
-        Ok((w, h, self.space.regions[self.output].bytes()[..n].to_vec()))
+        let mut budget: u64 = if self.first { 350_000_000 } else { 50_000_000 };
+        for request in 0..=files::MAX_REQUESTS {
+            if budget == 0 {
+                return Err("user time exhausted".into());
+            }
+            let stack = self.space.regions[self.stack].bytes();
+            stack[STACK_LEN - 8..].copy_from_slice(&EXIT.to_ne_bytes());
+            let now = cpu::now_nanos();
+            let root = current_root();
+            let timeout = budget.div_ceil(1_000_000);
+            // The private root retains the host stack, kernel and interrupt
+            // mappings. Restore CR3 before processing any result or dropping pages.
+            let result = unsafe {
+                asm!("mov cr3, {}",in(reg) self.space.root.address,options(nostack,preserves_flags));
+                let result = idt::try_call_ring3(
+                    self.entry,
+                    STACK + STACK_LEN as u64 - 8,
+                    abi::VERSION,
+                    now,
+                    event,
+                    self.first as u64,
+                    EXCHANGE,
+                    FRAME_CAP as u64,
+                    timeout,
+                );
+                asm!("mov cr3, {}",in(reg) root,options(nostack,preserves_flags));
+                result
+            };
+            let reply = result.map_err(|f| format!("user fault {} at {:#x}", f.vector, f.rip))?;
+            budget = budget.saturating_sub(cpu::now_nanos().saturating_sub(now));
+            self.first = false;
+            let op = reply & !files::LENGTH;
+            let buffer = self.space.regions[self.output].bytes();
+            if !matches!(op, files::READ | files::WRITE) {
+                let (w, h, n) = abi::frame_size(reply).ok_or("invalid user frame")?;
+                return Ok((w, h, buffer[..n].to_vec()));
+            }
+            // Only time in the user entry consumes its CPU budget. The device
+            // uses synchronous I/O and can still delay the host independently.
+            if request == files::MAX_REQUESTS {
+                break;
+            }
+            let len = (reply & files::LENGTH) as usize;
+            event = match &mut self.files {
+                Ok(files) => files
+                    .request(op, len, &mut buffer[..files::FRAME])
+                    .unwrap_or_else(|error| error),
+                Err(error) => *error,
+            };
+        }
+        Err("too many service requests in one frame".into())
     }
 }

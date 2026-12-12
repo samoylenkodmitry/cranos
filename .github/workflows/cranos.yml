@@ -48,6 +48,10 @@ jobs:
           bash scripts/build_user.sh
           python3 scripts/test_process_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"
+      - name: Exercise private files with disposable NVMe storage
+        run: |
+          python3 scripts/test_storage_boot.py --efi dist/cranos.efi --app dist/private.elf \
+            --capture "$RUNNER_TEMP/private"
       - run: CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh
       - name: Verify embedded kernel after switching back to the cached default build
         run: |

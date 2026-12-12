@@ -3,6 +3,7 @@ extern crate alloc;
 pub mod application;
 pub mod builder;
 pub mod elf;
+pub mod files;
 pub mod interactive;
 pub mod lifecycle;
 #[cfg(target_os = "zkvm")]

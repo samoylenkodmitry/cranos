@@ -8,3 +8,4 @@ RUSTFLAGS="-C link-arg=-T$ROOT/crates/cranos-user/app.ld -C code-model=large --c
 mkdir -p "$ROOT/dist"
 cp "$ROOT/target/x86_64-cranos/release/cranos-user" "$ROOT/dist/cranos-user.elf"
 cp "$ROOT/target/x86_64-cranos/release/stalled" "$ROOT/dist/stalled.elf"
+cp "$ROOT/target/x86_64-cranos/release/private" "$ROOT/dist/private.elf"

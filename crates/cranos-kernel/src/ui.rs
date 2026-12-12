@@ -2065,7 +2065,9 @@ pub fn CranosApp(handle: UiHandle) {
                     if launcher_open {
                         let s_menu = Rc::clone(&s_ws);
                         let saved = crate::interactive::saved_names();
-                        let height = 520.0 + 38.0 * saved.len() as f32;
+                        let menu_scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
+                        // Leave room for the layout controls beneath all ten built-in apps.
+                        let height = (620.0 + 40.0 * saved.len() as f32).min(ws_h - 16.0);
                         let launcher_cfg = WindowConfig::borderless("__launcher", 326.0, height)
                             .with_position(12.0, TOP_BAR_H + 8.0)
                             .with_transparent(true)
@@ -2082,6 +2084,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     accent_cyan.with_alpha(0.55),
                                     RoundedCornerShape::uniform(12.0),
                                 )
+                                .vertical_scroll(menu_scroll, false)
                                 .padding(12.0),
                             ColumnSpec::default()
                                 .vertical_arrangement(LinearArrangement::spaced_by(5.0)),

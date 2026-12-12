@@ -1328,6 +1328,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
     fb::diag_strip(1, 0x0038_BDF8, 6);
 
     cpu::enable_simd_on_current_core();
+    idt::init_simd();
     cpu::enable_nxe_on_current_core();
     cpu::configure_pat_wc();
     let feats = cpu::detect_features();

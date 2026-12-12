@@ -63,6 +63,7 @@ struct IdtPointer {
 }
 
 #[repr(C)]
+#[derive(Default, Clone, Copy)]
 pub struct ExceptionFrame {
     pub r15: u64,
     pub r14: u64,
@@ -183,7 +184,14 @@ pub unsafe fn try_call_u64(
 ) -> Result<u64, FaultInfo> {
     let mut out_val = 0u64;
     let faulted = unsafe {
-        try_call_trampoline(func as usize as u64, a0, a1, a2, a3, &mut out_val as *mut u64)
+        try_call_trampoline(
+            func as usize as u64,
+            a0,
+            a1,
+            a2,
+            a3,
+            &mut out_val as *mut u64,
+        )
     };
     if faulted == 0 {
         Ok(out_val)
@@ -262,23 +270,76 @@ static mut RING3_RESUME_RBP: u64 = 0;
 static mut RING3_RET_RAX: u64 = 0;
 static mut RING3_FAULTED: bool = false;
 
-#[repr(C)]
-struct Ring3LaunchCtx {
-    entry_rip: u64,
-    user_rsp: u64,
-    user_rflags: u64,
-    a0: u64,
-    a1: u64,
-    a2: u64,
-    a3: u64,
-    scratch_va: u64,
-    scratch_len: u64,
+/// State owned by one pending call. The pointer is live only while the
+/// desktop core has the invocation guard and is executing the trampoline.
+static ACTIVE_SLICE: core::sync::atomic::AtomicPtr<UserContext> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static USE_XSAVE: AtomicBool = AtomicBool::new(false);
+
+/// Call on the desktop core after enabling SIMD. The standard save area
+/// covers the x87, SSE and AVX components enabled by this kernel.
+pub fn init_simd() {
+    let caps = core::arch::x86_64::__cpuid(1);
+    if caps.ecx & (1 << 27) != 0 {
+        let bits: u32;
+        unsafe {
+            asm!("xgetbv",in("ecx") 0u32,out("eax") bits,out("edx") _,options(nostack,nomem));
+        }
+        USE_XSAVE.store(bits & 7 == 7, Ordering::Release);
+    }
 }
 
-/// Drops Core 0 from Ring 0 into Ring 3 (`CPL=3`) at `entry_rip` with `user_rsp`,
-/// zeroing all non-argument GPRs and arming preemptive LAPIC timer timeout when available.
-/// Returns `Ok(rax)` when Ring-3 code returns via `ret -> INT 0x80`, or `Err(FaultInfo)`
-/// on any hardware exception (`#PF`, `#GP`, `#UD`, `#DE`, `#SS`, `#BP`, `#XM`, or `#TIMEOUT`).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct FxState([u8; 832]);
+const CLEAN: FxState = {
+    let mut state = [0u8; 832];
+    state[0] = 0x7f;
+    state[1] = 0x03;
+    state[24] = 0x80;
+    state[25] = 0x1f;
+    FxState(state)
+};
+static KERNEL_FX: FxState = CLEAN;
+
+#[repr(C)]
+pub struct UserContext {
+    regs: ExceptionFrame,
+    fx: FxState,
+}
+
+impl UserContext {
+    pub fn new(entry: u64, stack: u64, args: [u64; 6]) -> Self {
+        let [rdi, rsi, rdx, rcx, r8, r9] = args;
+        Self {
+            regs: ExceptionFrame {
+                rip: entry,
+                rsp: stack,
+                cs: USER_CS as u64,
+                ss: USER_DS as u64,
+                rflags: 0x202,
+                rdi,
+                rsi,
+                rdx,
+                rcx,
+                r8,
+                r9,
+                ..Default::default()
+            },
+            fx: CLEAN,
+        }
+    }
+    pub fn instruction(&self) -> u64 {
+        self.regs.rip
+    }
+    /// The caller owns the runner, the stack and the active address space.
+    /// A yield copies the live interrupt frame back into this object.
+    pub unsafe fn slice(&mut self) -> Result<Option<u64>, FaultInfo> {
+        unsafe { enter(self, 1, true) }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn try_call_ring3(
     entry_rip: u64,
@@ -291,55 +352,91 @@ pub unsafe fn try_call_ring3(
     scratch_len: u64,
     timeout_ms: u64,
 ) -> Result<u64, FaultInfo> {
-    let can_preempt = crate::smp::lapic_timer_ready() && timeout_ms > 0;
-    let user_rflags = if can_preempt { 0x202u64 } else { 0x002u64 };
-    let deadline = if can_preempt {
+    let mut context = UserContext::new(
+        entry_rip,
+        user_rsp,
+        [a0, a1, a2, a3, scratch_va, scratch_len],
+    );
+    // The bootstrap ABI reports a timer fault directly. It has no scheduler.
+    unsafe { enter(&mut context, timeout_ms, false) }.map(|v| v.expect("bootstrap cannot yield"))
+}
+
+unsafe fn enter(
+    ctx: &mut UserContext,
+    timeout_ms: u64,
+    slice: bool,
+) -> Result<Option<u64>, FaultInfo> {
+    let deadline = if crate::smp::lapic_timer_ready() && timeout_ms > 0 {
         crate::cpu::now_nanos().saturating_add(timeout_ms.saturating_mul(1_000_000))
     } else {
+        ctx.regs.rflags &= !0x200;
         u64::MAX
     };
     RING3_DEADLINE_NS.store(deadline, Ordering::Release);
+    PAUSED.store(false, Ordering::Release);
+    let ptr = core::ptr::from_mut(ctx);
+    if slice {
+        ACTIVE_SLICE.store(ptr, Ordering::Release);
+    }
     unsafe {
         *(&raw mut RING3_RET_RAX) = 0;
         *(&raw mut RING3_FAULTED) = false;
+        try_call_ring3_trampoline(ptr);
     }
-    let ctx = Ring3LaunchCtx {
-        entry_rip,
-        user_rsp,
-        user_rflags,
-        a0,
-        a1,
-        a2,
-        a3,
-        scratch_va,
-        scratch_len,
-    };
-    unsafe {
-        try_call_ring3_trampoline(&ctx as *const Ring3LaunchCtx);
-    }
+    ACTIVE_SLICE.store(core::ptr::null_mut(), Ordering::Release);
     RING3_DEADLINE_NS.store(u64::MAX, Ordering::Release);
-    if unsafe { *(&raw const RING3_FAULTED) } {
+    if PAUSED.load(Ordering::Acquire) {
+        Ok(None)
+    } else if unsafe { *(&raw const RING3_FAULTED) } {
         Err(unsafe { *(&raw const LAST_FAULT) })
     } else {
-        Ok(unsafe { *(&raw const RING3_RET_RAX) })
+        Ok(Some(unsafe { *(&raw const RING3_RET_RAX) }))
     }
 }
 
-// A user call starts with the default x87 environment and clean XMM
-// registers. Keep the host's state on the supervisor stack through faults.
-#[repr(C, align(16))]
-struct FxState([u8; 512]);
-static USER_FX: FxState = {
-    let mut state = [0_u8; 512];
-    state[0] = 0x7f;
-    state[1] = 0x03;
-    state[24] = 0x80;
-    state[25] = 0x1f;
-    FxState(state)
-};
+// Preserve the interrupted SIMD state before the first Rust instruction.
+// XSAVE requires a zeroed header. Clear the full allocation so FXSAVE on an
+// older CPU cannot leave uninitialized bytes in the copied context.
+macro_rules! save_fx {
+    () => {
+        "
+    cld
+    sub rsp, 832
+    and rsp, -64
+    mov rdi, rsp
+    mov ecx, 104
+    xor eax, eax
+    rep stosq
+    cmp byte ptr [rip + {xsave}], 0
+    je 5f
+    mov eax, 7
+    xor edx, edx
+    xsave64 [rsp]
+    jmp 6f
+5:
+    fxsave64 [rsp]
+6:
+"
+    };
+}
+macro_rules! restore_fx {
+    () => {
+        "
+    cmp byte ptr [rip + {xsave}], 0
+    je 7f
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [rsp]
+    jmp 8f
+7:
+    fxrstor64 [rsp]
+8:
+"
+    };
+}
 
 #[unsafe(naked)]
-unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const Ring3LaunchCtx) {
+unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const UserContext) {
     naked_asm!(
         "push rbx",
         "push rbp",
@@ -347,45 +444,51 @@ unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const Ring3LaunchCtx) 
         "push r13",
         "push r14",
         "push r15",
-        "mov rbp, rsp",
-        "sub rsp, 512",
-        "and rsp, -16",
-        "fxsave64 [rsp]",
-        "fxrstor64 [rip + {user_fx}]",
+        "mov rbp,rsp",
+        "mov r11,rdi",
+        save_fx!(),
         "lea rax, [rip + 2f]",
         "mov [rip + {resume_rip}], rax",
         "mov [rip + {resume_rsp}], rsp",
         "mov [rip + {resume_rbp}], rbp",
-        "mov byte ptr [rip + {active}], 1",
-        "mov r10, [rdi + 0]",
-        "mov r11, [rdi + 8]",
-        "mov rax, [rdi + 16]",
-        "mov rsi, [rdi + 32]",
-        "mov rdx, [rdi + 40]",
-        "mov rcx, [rdi + 48]",
-        "mov r8,  [rdi + 56]",
-        "mov r9,  [rdi + 64]",
-        "mov rdi, [rdi + 24]",
-        "push {user_ds}",
-        "push r11",
-        "push rax",
-        "push {user_cs}",
-        "push r10",
+        "cmp byte ptr [rip + {xsave}], 0",
+        "je 3f",
+        "mov eax,7",
+        "xor edx,edx",
+        "xrstor64 [r11 + {fx}]",
+        "jmp 4f",
+        "3:",
+        "fxrstor64 [r11 + {fx}]",
+        "4:",
         "mov ax, {user_ds}",
         "mov ds, ax",
         "mov es, ax",
-        "xor eax, eax",
-        "xor ebx, ebx",
-        "xor ebp, ebp",
-        "xor r10d, r10d",
-        "xor r11d, r11d",
-        "xor r12d, r12d",
-        "xor r13d, r13d",
-        "xor r14d, r14d",
-        "xor r15d, r15d",
+        // Rebuild IRET on the host stack. Never use an application pointer
+        // as the supervisor stack, even for the register pops.
+        "push {user_ds}",
+        "push qword ptr [r11 + {user_rsp}]",
+        "push qword ptr [r11 + {user_flags}]",
+        "push {user_cs}",
+        "push qword ptr [r11 + {user_rip}]",
+        "mov byte ptr [rip + {active}], 1",
+        "mov r15, [r11 + {r15_offset}]",
+        "mov r14, [r11 + {r14_offset}]",
+        "mov r13, [r11 + {r13_offset}]",
+        "mov r12, [r11 + {r12_offset}]",
+        "mov r10, [r11 + {r10_offset}]",
+        "mov r9, [r11 + {r9_offset}]",
+        "mov r8, [r11 + {r8_offset}]",
+        "mov rbp, [r11 + {rbp_offset}]",
+        "mov rdi, [r11 + {rdi_offset}]",
+        "mov rsi, [r11 + {rsi_offset}]",
+        "mov rdx, [r11 + {rdx_offset}]",
+        "mov rcx, [r11 + {rcx_offset}]",
+        "mov rbx, [r11 + {rbx_offset}]",
+        "mov rax, [r11 + {rax_offset}]",
+        "mov r11, [r11 + {r11_offset}]",
         "iretq",
         "2:",
-        "fxrstor64 [rsp]",
+        restore_fx!(),
         "mov rsp, rbp",
         "mov ax, {kern_ds}",
         "mov ds, ax",
@@ -397,7 +500,26 @@ unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const Ring3LaunchCtx) 
         "pop rbp",
         "pop rbx",
         "ret",
-        user_fx = sym USER_FX,
+        r15_offset = const core::mem::offset_of!(ExceptionFrame, r15),
+        r14_offset = const core::mem::offset_of!(ExceptionFrame, r14),
+        r13_offset = const core::mem::offset_of!(ExceptionFrame, r13),
+        r12_offset = const core::mem::offset_of!(ExceptionFrame, r12),
+        r10_offset = const core::mem::offset_of!(ExceptionFrame, r10),
+        r9_offset = const core::mem::offset_of!(ExceptionFrame, r9),
+        r8_offset = const core::mem::offset_of!(ExceptionFrame, r8),
+        rbp_offset = const core::mem::offset_of!(ExceptionFrame, rbp),
+        rdi_offset = const core::mem::offset_of!(ExceptionFrame, rdi),
+        rsi_offset = const core::mem::offset_of!(ExceptionFrame, rsi),
+        rdx_offset = const core::mem::offset_of!(ExceptionFrame, rdx),
+        rcx_offset = const core::mem::offset_of!(ExceptionFrame, rcx),
+        rbx_offset = const core::mem::offset_of!(ExceptionFrame, rbx),
+        rax_offset = const core::mem::offset_of!(ExceptionFrame, rax),
+        r11_offset = const core::mem::offset_of!(ExceptionFrame, r11),
+        xsave = sym USE_XSAVE,
+        fx = const core::mem::offset_of!(UserContext, fx),
+        user_rsp = const core::mem::offset_of!(ExceptionFrame, rsp),
+        user_flags = const core::mem::offset_of!(ExceptionFrame, rflags),
+        user_rip = const core::mem::offset_of!(ExceptionFrame, rip),
         resume_rip = sym RING3_RESUME_RIP,
         resume_rsp = sym RING3_RESUME_RSP,
         resume_rbp = sym RING3_RESUME_RBP,
@@ -408,29 +530,39 @@ unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const Ring3LaunchCtx) 
     );
 }
 
-extern "C" fn exception_dispatch(frame: &mut ExceptionFrame) -> u64 {
+extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) -> u64 {
     // Periodic LAPIC timer tick (vector 0x40): acknowledge EOI and preempt runaway Ring-3 code.
     if frame.vector == 0x40 {
         crate::smp::lapic_eoi();
-        if RING3_SANDBOX_ACTIVE.load(Ordering::Acquire)
+        if frame.cs & 3 == 3
+            && RING3_SANDBOX_ACTIVE.load(Ordering::Acquire)
             && crate::cpu::now_nanos() >= RING3_DEADLINE_NS.load(Ordering::Acquire)
             && RING3_SANDBOX_ACTIVE.swap(false, Ordering::AcqRel)
         {
             unsafe {
-                *(&raw mut LAST_FAULT) = FaultInfo {
-                    vector: 0x40,
-                    error_code: 0,
-                    rip: frame.rip,
-                    cr2: 0,
-                    rsp: frame.rsp,
-                    rax: frame.rax,
-                    rbx: frame.rbx,
-                    rcx: frame.rcx,
-                    rdx: frame.rdx,
-                    rsi: frame.rsi,
-                    rdi: frame.rdi,
-                };
-                *(&raw mut RING3_FAULTED) = true;
+                let target = ACTIVE_SLICE.load(Ordering::Acquire);
+                if !target.is_null() {
+                    target.write(UserContext {
+                        regs: *frame,
+                        fx: *state,
+                    });
+                    PAUSED.store(true, Ordering::Release);
+                } else {
+                    *(&raw mut LAST_FAULT) = FaultInfo {
+                        vector: 0x40,
+                        error_code: 0,
+                        rip: frame.rip,
+                        cr2: 0,
+                        rsp: frame.rsp,
+                        rax: frame.rax,
+                        rbx: frame.rbx,
+                        rcx: frame.rcx,
+                        rdx: frame.rdx,
+                        rsi: frame.rsi,
+                        rdi: frame.rdi,
+                    };
+                    *(&raw mut RING3_FAULTED) = true;
+                }
                 frame.rip = *(&raw const RING3_RESUME_RIP);
                 frame.cs = KERNEL_CS as u64;
                 frame.ss = KERNEL_DS as u64;
@@ -525,7 +657,12 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame) -> u64 {
         frame.rflags,
         frame.error_code
     );
-    kprintln!("  RSP={:#018x} RBP={:#018x} CR2={:#018x}", frame.rsp, frame.rbp, cr2);
+    kprintln!(
+        "  RSP={:#018x} RBP={:#018x} CR2={:#018x}",
+        frame.rsp,
+        frame.rbp,
+        cr2
+    );
     kprintln!(
         "  RAX={:#018x} RBX={:#018x} RCX={:#018x} RDX={:#018x}",
         frame.rax,
@@ -580,9 +717,12 @@ extern "C" fn common_exception_stub() {
         "push r14",
         "push r15",
         "mov rbx, rsp",
-        "mov rdi, rsp",
-        "and rsp, -16",
+        save_fx!(),
+        "fxrstor64 [rip + {clean}]",
+        "mov rsi, rsp",
+        "mov rdi, rbx",
         "call {handler}",
+        restore_fx!(),
         "mov rsp, rbx",
         "pop r15",
         "pop r14",
@@ -602,6 +742,8 @@ extern "C" fn common_exception_stub() {
         "add rsp, 16",
         "iretq",
         handler = sym exception_dispatch,
+        clean = sym KERNEL_FX,
+        xsave = sym USE_XSAVE,
     );
 }
 

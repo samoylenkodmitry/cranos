@@ -18,6 +18,8 @@ use cranpose_ui::ImageBitmap;
 use std::sync::{Mutex, MutexGuard};
 
 static APPS: Mutex<Vec<App>> = Mutex::new(Vec::new());
+static CURSOR: Mutex<cranos_runtime::scheduler::Cursor> =
+    Mutex::new(cranos_runtime::scheduler::Cursor::new());
 static REV: AtomicU64 = AtomicU64::new(0);
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 fn apps() -> MutexGuard<'static, Vec<App>> {
@@ -42,6 +44,9 @@ struct App {
     life: Lifecycle,
     process: Option<Process>,
     view: Option<View>,
+    redraw: bool,
+    target: Option<Binding>,
+    discarded: u64,
 }
 
 impl App {
@@ -64,6 +69,9 @@ impl App {
         self.close();
         self.life.stop();
         self.process = None;
+        self.target = None;
+        self.discarded = 0;
+        self.redraw = false;
         let after = crate::process::allocated();
         crate::kprintln!(
             "[process] {} stopped released={} live={}",
@@ -72,13 +80,32 @@ impl App {
             after
         );
     }
-    fn render(&mut self, event: u64) -> Result<(), String> {
-        let (width, height, mut pixels) = self
-            .process
-            .as_mut()
-            .ok_or("process stopped")?
-            .frame(event)?;
-        if let Some(view) = self.view.as_mut() {
+    fn ready(&self) -> bool {
+        self.process.as_ref().is_some_and(|p| {
+            p.busy() || self.redraw || self.view.as_ref().is_some_and(|v| v.channel.queued() > 0)
+        })
+    }
+    fn advance(&mut self) -> Result<(), String> {
+        let process = self.process.as_mut().ok_or("process stopped")?;
+        if !process.busy() {
+            let event = if core::mem::take(&mut self.redraw) {
+                0
+            } else {
+                let v = self.view.as_mut().ok_or("input without a window")?;
+                v.channel.poll(v.channel.id)
+            };
+            self.target = self.view.as_ref().map(|v| v.channel.id);
+            process.submit(event);
+        }
+        let Some((width, height, mut pixels)) = process.advance()? else {
+            return Ok(());
+        };
+        // A view can close and reopen while the user entry is suspended.
+        // Finish updating its private state but discard the stale picture.
+        let target = self.target.take();
+        if let Some(view) = self.view.as_mut()
+            && target == Some(view.channel.id)
+        {
             let channel = &mut view.channel;
             if !channel.publish(channel.id, width, height, &mut pixels) {
                 return Err("frame rejected".into());
@@ -91,6 +118,8 @@ impl App {
             view.width = width;
             view.height = height;
             dirty();
+        } else if target.is_some() {
+            self.discarded += 1;
         }
         Ok(())
     }
@@ -122,13 +151,7 @@ impl App {
                         height: 0,
                     });
                 }
-                if (starting || opening)
-                    && let Err(err) = self.render(0)
-                {
-                    crate::kprintln!("[process] {} {}", self.file, err);
-                    self.stop();
-                    return Err(err);
-                }
+                self.redraw |= starting || opening;
             }
             Command::Close { .. } => self.close(),
             Command::Stop { .. } => self.stop(),
@@ -167,6 +190,9 @@ pub fn restore() {
             life: Lifecycle::register(),
             process: None,
             view: None,
+            redraw: false,
+            target: None,
+            discarded: 0,
         });
         if list.len() == 4 {
             break;
@@ -178,23 +204,48 @@ pub fn restore() {
 pub fn entries() -> Vec<Entry> {
     apps().iter().map(App::entry).collect()
 }
+pub fn metrics(handle: u64, run: u64) -> Result<String, String> {
+    let list = apps();
+    let app = list
+        .iter()
+        .find(|app| app.life.status().handle == handle)
+        .ok_or("unknown process handle")?;
+    if app.life.status().run != Some(run) {
+        return Err("retired process".into());
+    }
+    let process = app.process.as_ref().ok_or("stopped process")?;
+    let s = &process.stats;
+    let published = app.view.as_ref().map_or(0, |v| v.channel.frames);
+    Ok(format!(
+        r#"{{"turns":{},"yields":{},"frames":{},"published":{},"discarded":{},"pending":{},"cpu_ns":{},"longest_ns":{},"service_ns":{}}}"#,
+        s.turns,
+        s.yields,
+        s.frames,
+        published,
+        app.discarded,
+        app.ready(),
+        s.cpu_ns,
+        s.longest_ns,
+        s.service_ns
+    ))
+}
+
 pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> {
     let mut list = apps();
     let app = list.iter_mut().find(|a| a.life.status().handle == handle)?;
     Some(app.control(cmd))
 }
 
-// A busy producer can consume at most one queued event per desktop tick.
+// Give the compositor a turn between user slices, including on startup.
 pub fn poll() -> bool {
     let mut list = apps();
-    for app in list.iter_mut() {
-        let Some(view) = &mut app.view else {
-            continue;
-        };
-        let event = view.channel.poll(view.channel.id);
-        if event != 0
-            && let Err(err) = app.render(event)
-        {
+    let next = CURSOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .next(list.len(), |i| list[i].ready());
+    if let Some(index) = next {
+        let app = &mut list[index];
+        if let Err(err) = app.advance() {
             crate::kprintln!("[process] {} {}", app.file, err);
             app.stop();
         }

@@ -35,6 +35,13 @@ def check(client, capture):
         assert result.startswith("error:") == fail, result
         return result if fail else json.loads(result)
 
+    def presented(item):
+        end = time.monotonic() + 45
+        while not app("metrics", item)["published"]:
+            if time.monotonic() > end:
+                raise AssertionError(f"no first frame for {item}")
+            time.sleep(0.01)
+
     def wait_pixels(label, predicate, offset=0):
         # A single click includes a press and a release. The desktop can
         # process these in different frames under software emulation.
@@ -58,12 +65,14 @@ def check(client, capture):
     assert d.post("/desktop", {"action": "launcher"})["launcher"]
     d.screen("launcher")
     d.click((85, 96 + row * 39))
-    before = d.screen("first")
     one = catalog()[0]
+    presented(one)
+    before = d.screen("first")
     assert one["surface"], one
     d.click((188, 345))
     after = wait_pixels("clicked", lambda pixels: pixels != counter(before))
     two = app("open", second)
+    presented(two)
     assert two["run"] != one["run"] and two["surface"] != one["surface"]
     assert counter(after) != counter(before)
     wait_pixels("two", lambda pixels: pixels == counter(before), 50)
@@ -71,6 +80,7 @@ def check(client, capture):
     reported = catalog()
     assert reported == [one, two, stalled]
     frozen = app("open", stalled)
+    presented(frozen)
     assert frozen["surface"]
     d.screen("stalled")
     d.click((240, 280))
@@ -87,6 +97,7 @@ def check(client, capture):
     assert "retired" in app("close", frozen, fail=True)
     hidden = app("close", one)
     reopened = app("open", hidden)
+    presented(reopened)
     assert reopened["run"] == one["run"] and reopened["surface"] != one["surface"]
     assert "retired" in app("close", one, fail=True)
     wait_pixels("reopened", lambda pixels: pixels == alive)
@@ -94,6 +105,7 @@ def check(client, capture):
     assert not app("stop", two)["run"]
     assert catalog() == [first, second, stalled]
     fresh = app("open", first)
+    presented(fresh)
     assert fresh["run"] != one["run"]
     wait_pixels("restart", lambda pixels: pixels == counter(before))
     app("stop", fresh)

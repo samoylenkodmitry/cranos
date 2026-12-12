@@ -134,7 +134,26 @@ impl Space {
     }
 }
 
+use cranos_runtime::scheduler::Budget;
+struct Work {
+    budget: Budget,
+    event: u64,
+    context: Option<Box<idt::UserContext>>,
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub turns: u64,
+    pub frames: u64,
+    pub yields: u64,
+    pub cpu_ns: u64,
+    pub longest_ns: u64,
+    pub service_ns: u64,
+}
+
 pub struct Process {
+    pub stats: Stats,
+    work: Option<Work>,
     space: Space,
     entry: u64,
     stack: usize,
@@ -173,6 +192,8 @@ impl Process {
             output,
             first: true,
             services: Services::open(file, bytes),
+            work: None,
+            stats: Stats::default(),
         })
     }
 
@@ -180,53 +201,91 @@ impl Process {
         self.space.bytes()
     }
 
-    pub fn frame(&mut self, mut event: u64) -> Result<(u32, u32, Vec<u8>), String> {
+    pub fn busy(&self) -> bool {
+        self.work.is_some()
+    }
+
+    pub fn submit(&mut self, event: u64) {
+        debug_assert!(!self.busy());
+        self.work = Some(Work {
+            budget: Budget::new(self.first),
+            event,
+            context: None,
+        });
+    }
+
+    /// One dispatch runs up to the next eligible timer tick, the end of the
+    /// frame, or a service request. The next dispatch can select another app.
+    pub fn advance(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
         let _owner = sandbox::Invocation::acquire().map_err(|_| "runner unavailable")?;
-        let mut budget: u64 = if self.first { 350_000_000 } else { 50_000_000 };
-        for request in 0..=service::MAX_REQUESTS {
-            if budget == 0 {
-                return Err("user time exhausted".into());
-            }
+        let work = self.work.as_mut().ok_or("process has no pending frame")?;
+        let context = work.context.get_or_insert_with(|| {
             let stack = self.space.regions[self.stack].bytes();
             stack[STACK_LEN - 8..].copy_from_slice(&EXIT.to_ne_bytes());
-            let now = cpu::now_nanos();
-            let root = current_root();
-            let timeout = budget.div_ceil(1_000_000);
-            // The private root retains the host stack, kernel and interrupt
-            // mappings. Restore CR3 before processing any result or dropping pages.
-            let result = unsafe {
-                asm!("mov cr3, {}",in(reg) self.space.root.address,options(nostack,preserves_flags));
-                let result = idt::try_call_ring3(
-                    self.entry,
-                    STACK + STACK_LEN as u64 - 8,
+            Box::new(idt::UserContext::new(
+                self.entry,
+                STACK + STACK_LEN as u64 - 8,
+                [
                     abi::VERSION,
-                    now,
-                    event,
+                    cpu::now_nanos(),
+                    work.event,
                     self.first as u64,
                     EXCHANGE,
                     FRAME_CAP as u64,
-                    timeout,
-                );
-                asm!("mov cr3, {}",in(reg) root,options(nostack,preserves_flags));
-                result
-            };
-            let reply = result.map_err(|f| format!("user fault {} at {:#x}", f.vector, f.rip))?;
-            budget = budget.saturating_sub(cpu::now_nanos().saturating_sub(now));
-            self.first = false;
-            let op = reply & !service::LENGTH;
-            let buffer = self.space.regions[self.output].bytes();
-            if !matches!(op, files::READ | files::WRITE | audio::PLAY | audio::STOP) {
-                let (w, h, n) = abi::frame_size(reply).ok_or("invalid user frame")?;
-                return Ok((w, h, buffer[..n].to_vec()));
-            }
-            // Only time in the user entry consumes its CPU budget. The device
-            // uses synchronous I/O and can still delay the host independently.
-            if request == service::MAX_REQUESTS {
-                break;
-            }
-            let len = (reply & service::LENGTH) as usize;
-            event = self.services.request(op, len, buffer);
+                ],
+            ))
+        });
+        self.first = false;
+        let root = current_root();
+        let start = cpu::now_nanos();
+        // No Rust reference into the exchange is live across a dispatch.
+        // A paused process never leaves its page table installed.
+        let result = unsafe {
+            asm!("mov cr3, {}",in(reg) self.space.root.address,options(nostack,preserves_flags));
+            let result = context.slice();
+            asm!("mov cr3, {}",in(reg) root,options(nostack,preserves_flags));
+            result
+        };
+        let elapsed = cpu::now_nanos().saturating_sub(start);
+        self.stats.turns += 1;
+        self.stats.longest_ns = self.stats.longest_ns.max(elapsed);
+        self.stats.cpu_ns = self.stats.cpu_ns.saturating_add(elapsed);
+        let result = result.map_err(|f| format!("user fault {} at {:#x}", f.vector, f.rip))?;
+        if !work.budget.charge(elapsed) {
+            return Err(format!(
+                "user fault 64 at {:#x} yields={} charged_ns={} longest_ns={}",
+                context.instruction(),
+                work.budget.yields,
+                work.budget.charged_ns,
+                work.budget.longest_ns
+            ));
         }
-        Err("too many service requests in one frame".into())
+        let Some(reply) = result else {
+            self.stats.yields += 1;
+            work.budget.yields += 1;
+            return Ok(None);
+        };
+        work.context = None;
+        let op = reply & !service::LENGTH;
+        let buffer = self.space.regions[self.output].bytes();
+        if matches!(op, files::READ | files::WRITE | audio::PLAY | audio::STOP) {
+            if !work.budget.request() {
+                return Err("too many service requests in one frame".into());
+            }
+            let start = cpu::now_nanos();
+            work.event = self
+                .services
+                .request(op, (reply & service::LENGTH) as usize, buffer);
+            self.stats.service_ns = self
+                .stats
+                .service_ns
+                .saturating_add(cpu::now_nanos().saturating_sub(start));
+            return Ok(None);
+        }
+        let (w, h, n) = abi::frame_size(reply).ok_or("invalid user frame")?;
+        let frame = buffer[..n].to_vec();
+        self.stats.frames += 1;
+        self.work = None;
+        Ok(Some((w, h, frame)))
     }
 }

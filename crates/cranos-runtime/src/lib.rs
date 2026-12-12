@@ -11,6 +11,7 @@ pub mod lifecycle;
 mod math;
 pub mod process;
 pub mod saved_apps;
+pub mod scheduler;
 pub mod service;
 pub mod surface;
 pub mod tasks;

@@ -66,6 +66,7 @@ mod serial;
 mod smp;
 mod tls;
 mod tasks;
+mod interactive;
 mod tools;
 mod ui;
 mod remote_window;
@@ -4102,7 +4103,8 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         if live_window::sync(&mut shared.borrow_mut()) {
             force_render = true;
         }
-        if tasks::poll() || compose_rt::take_needs_recompose() {
+        let apps_changed = interactive::poll();
+        if tasks::poll() || apps_changed || compose_rt::take_needs_recompose() {
             shared.borrow_mut().notify();
             force_render = true;
         } else if compose_rt::has_active_animations() {

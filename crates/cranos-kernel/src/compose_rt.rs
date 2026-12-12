@@ -2309,6 +2309,7 @@ pub fn ComposeAppsView(accent: Color, host_rev: u64) {
         },
         move || {
             crate::tasks::TaskLauncher(accent, crate::tasks::view_revision());
+            crate::interactive::Launcher(accent, crate::interactive::revision());
             let tabs_row = tabs.clone();
             let active_row = active_name.clone();
             let store_reset = Rc::clone(&store);

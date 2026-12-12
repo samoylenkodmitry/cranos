@@ -16,6 +16,14 @@ jobs:
       - run: rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-unknown-uefi
       - run: python3 scripts/audit_sass.py
       - run: cargo +nightly test -p cranos-runtime
+      - name: Link generated button code at the sandbox address
+        run: |
+          mkdir -p "$RUNNER_TEMP/buttons/out"
+          cargo +nightly run -p cranos-runtime --example buttons > "$RUNNER_TEMP/buttons/app.rs"
+          cd "$RUNNER_TEMP/buttons"
+          echo 'SECTIONS { . = 0x8000001010; .text : { *(.text*) *(.rodata*) } }' > app.ld
+          export RUSTUP_TOOLCHAIN=nightly APP_LINKER_SCRIPT=app.ld
+          APP_SYSROOT=$(rustc --print sysroot) bash "$GITHUB_WORKSPACE/scripts/build_rust_app.sh"
       - name: Link the standalone Linux window application
         run: |
           rustc +nightly --edition 2024 -C panic=abort -C opt-level=2 -C relocation-model=static \

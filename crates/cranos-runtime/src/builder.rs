@@ -3,6 +3,34 @@ use alloc::{format, string::String, vec::Vec};
 
 pub type File = (String, Vec<u8>);
 
+/// Read a boot image directly into its final buffer. Only one chunk is live
+/// per poll. Cancellation drops the buffer before guest RAM is reserved.
+pub async fn read_image(
+    len: u64,
+    limit: usize,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, &'static str>,
+) -> Result<Vec<u8>, &'static str> {
+    const CHUNK: usize = 512 * 1024;
+    if len > limit as u64 {
+        return Err("builder image exceeds size limit");
+    }
+    let len = len as usize;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| "builder image allocation failed")?;
+    while bytes.len() < len {
+        let offset = bytes.len();
+        let end = offset.saturating_add(CHUNK).min(len);
+        bytes.resize(end, 0);
+        if read(offset as u64, &mut bytes[offset..])? != end - offset {
+            return Err("short builder image read");
+        }
+        crate::checkpoint().await;
+    }
+    Ok(bytes)
+}
+
 pub fn decode_output(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File>, String> {
     let code = shutdown.ok_or("builder interrupted before shutdown")?;
     if disk.get(..8) != Some(b"CRWS0001") {

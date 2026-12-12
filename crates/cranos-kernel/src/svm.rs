@@ -1556,17 +1556,23 @@ pub async fn workspace_job(
     files: &[(&str, &[u8])],
 ) -> Result<VmExecOutput, String> {
     let _caps = require_svm_caps()?;
-    let read_vm_file = |p: &str, max: usize| -> Result<Vec<u8>, String> {
-        if let Some(esp_rel) = p.strip_prefix("esp:").or_else(|| p.strip_prefix("esp0:")) {
-            crate::fat32::read_file(esp_rel, max).map_err(|e| format!("fat32 read {p}: {e}"))
-        } else if p.contains(':') {
-            crate::ext4::read_file_all(p, max)
-        } else {
-            crate::fat32::read_file(p, max).map_err(|e| format!("fat32 read {p}: {e}"))
+    async fn read_vm_file(path: &str, max: usize) -> Result<Vec<u8>, String> {
+        let esp_path = path.strip_prefix("esp:").or_else(|| path.strip_prefix("esp0:"));
+        if esp_path.is_some() || !path.contains(':') {
+            let bytes = crate::fat32::read_file(esp_path.unwrap_or(path), max)
+                .map_err(|e| format!("fat32 read {path}: {e}"))?;
+            cranos_runtime::checkpoint().await;
+            return Ok(bytes);
         }
-    };
-    let bzimage = read_vm_file(kernel_path, MAX_BZIMAGE_BYTES)?;
-    let initrd = read_vm_file(initrd_path, MAX_INITRD_BYTES)?;
+        let mut file = crate::ext4::OpenFile::open(path).map_err(|e| format!("ext4 open {path}: {e}"))?;
+        cranos_runtime::builder::read_image(file.size(), max, |offset, chunk| {
+            file.read_at(offset, chunk)
+        })
+        .await
+        .map_err(|e| format!("ext4 read {path}: {e}"))
+    }
+    let bzimage = read_vm_file(kernel_path, MAX_BZIMAGE_BYTES).await?;
+    let initrd = read_vm_file(initrd_path, MAX_INITRD_BYTES).await?;
     let blk_ro = match blk_ro_path {
         Some(p) if !p.is_empty() => {
             let f = crate::ext4::OpenFile::open(p).map_err(|e| format!("ext4 open {p}: {e}"))?;
@@ -1590,6 +1596,7 @@ pub async fn workspace_job(
     let disk_bytes = disk_mib.clamp(2, 32) << 20;
     let mut ws_disk = alloc::vec![0u8; disk_bytes];
     pack_crws_disk(files, &mut ws_disk)?;
+    cranos_runtime::checkpoint().await;
 
     let cmd = WORKSPACE_LINUX_CMDLINE.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;

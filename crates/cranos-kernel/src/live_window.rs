@@ -4,10 +4,30 @@ use crate::desktop::{AppId, DesktopState, TITLE_BAR_H};
 use crate::desktop_apps::{DeBtn, de_txt};
 use crate::input::{InputEvent, KeyCode};
 use crate::{cpu, ui::UiShared};
+use cranos_runtime::linux_app;
 use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE};
 use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+static CATALOG: OnceLock<Vec<linux_app::Entry>> = OnceLock::new();
+
+pub fn restore_catalog() {
+    let Ok(data) = crate::fat32::read_file("/esp/EFI/cranos/LINUX.CFG", linux_app::MAX_BYTES + 1)
+    else {
+        return;
+    };
+    match linux_app::parse(&data) {
+        Ok(entries) => {
+            let _ = CATALOG.set(entries);
+        }
+        Err(reason) => crate::kprintln!("[guest] {reason}"),
+    }
+}
+
+pub fn catalog() -> &'static [linux_app::Entry] {
+    CATALOG.get().map(Vec::as_slice).unwrap_or_default()
+}
 
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 static CLOSED: Mutex<Option<String>> = Mutex::new(None);
@@ -360,7 +380,7 @@ pub fn subtitle() -> String {
 
 #[allow(non_snake_case)]
 #[composable(no_skip)]
-pub fn GuestView(revision: u64, start: impl Fn() + Clone + 'static) {
+pub fn GuestView(revision: u64, start: impl Fn(Option<usize>) + Clone + 'static) {
     let _ = revision;
     let view = window()
         .as_ref()
@@ -396,33 +416,42 @@ pub fn GuestView(revision: u64, start: impl Fn() + Clone + 'static) {
         Modifier::empty().padding(24.0),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(12.)),
         move || {
-            Text(
-                if busy {
-                    "Waiting for the first frame"
-                } else {
-                    "Linux sketch pad"
-                }
-                .to_owned(),
-                Modifier::empty(),
-                de_txt(ink, 20.),
-            );
-            Text(
-                "Drag to draw. Select a color below the canvas or press 1 to 8. The arrow keys move the cursor. Space paints. Escape exits.",
-                Modifier::empty(),
-                de_txt(ink, 14.),
-            );
-            Text(
-                "Linux keeps the drawing in memory. Closing this window ends the session.",
-                Modifier::empty(),
-                de_txt(Color::from_rgb_u8(153, 175, 204), 13.),
-            );
+            let entries = catalog();
+            let title = if busy {
+                "Starting Linux"
+            } else if entries.is_empty() {
+                "Linux sketch pad"
+            } else {
+                "Linux applications"
+            };
+            Text(title.to_owned(), Modifier::empty(), de_txt(ink, 20.));
+            let help = if busy {
+                "The application will appear here. Close the window to cancel."
+            } else if entries.is_empty() {
+                "Drag to draw. Select a color below the canvas or press 1 to 8. The arrow keys move the cursor. Space paints. Escape exits."
+            } else {
+                "Each application starts a new guest. Closing its window discards the session."
+            };
+            Text(help.to_owned(), Modifier::empty(), de_txt(ink, 14.));
             if !busy {
-                DeBtn(
-                    "Start Linux".into(),
-                    Color::from_rgb_u8(33, 88, 149),
-                    ink,
-                    start.clone(),
-                );
+                for (index, entry) in entries.iter().enumerate() {
+                    let launch = start.clone();
+                    DeBtn(
+                        entry.label.clone(),
+                        Color::from_rgb_u8(33, 88, 149),
+                        ink,
+                        move || launch(Some(index)),
+                    );
+                }
+                if entries.is_empty() {
+                    let sketch = start.clone();
+                    DeBtn(
+                        "Start Linux".into(),
+                        Color::from_rgb_u8(33, 88, 149),
+                        ink,
+                        move || sketch(None),
+                    );
+                }
             }
         },
     );

@@ -102,7 +102,7 @@ pub enum UiAction {
     WinOpen(AppId),
     WinDockClick(AppId),
     WinClose(AppId),
-    StartSketch,
+    StartGuest(Option<usize>),
     CloseGuest(u64),
     WinMinimize(AppId),
     WinMaximize(AppId),
@@ -1812,8 +1812,8 @@ pub fn CranosApp(handle: UiHandle) {
                                     id, rect, subtitle, is_foc, floating, is_max, s_win,
                                     move || {
                                         let controls = Rc::clone(&controls);
-                                        crate::live_window::GuestView(rev.get(), move || {
-                                            controls.borrow_mut().actions.push(UiAction::StartSketch);
+                                        crate::live_window::GuestView(rev.get(), move |entry| {
+                                            controls.borrow_mut().actions.push(UiAction::StartGuest(entry));
                                         });
                                     },
                                 );

@@ -1409,6 +1409,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         tasks::restore();
         interactive::restore();
         native::restore();
+        live_window::restore_catalog();
     }
     let ntfs_vols = ntfs::init();
     let ext4_vols = ext4::init();
@@ -3242,8 +3243,8 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         let _ = ui.raise_window_by_title(id.title());
                     }
                 }
-                UiAction::StartSketch => {
-                    let result = tools::start_sketch();
+                UiAction::StartGuest(entry) => {
+                    let result = tools::start_guest(entry);
                     if result.starts_with("error:") {
                         let mut s = shared.borrow_mut();
                         s.desktop.show_toast(result, cpu::now_nanos());

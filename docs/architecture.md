@@ -38,11 +38,13 @@ The [desktop scheduler](scheduling.md) preempts a slow application. A view can r
 
 Move one resource at a time behind a revocable service interface. Start with read-only telemetry. Add private files with explicit user grants for shared files. Test revocation during an in-flight request. The [audio boot test](audio.md) records a short clip from the Cranpose music player. Exercise continuous playback and measure underruns during storage activity. Keep private app source out of the public tree. The [isolation backlog](https://github.com/samoylenkodmitry/cranos/issues/2) covers driver mediation and process separation.
 
-### 3. A recoverable work session
+### 3. Installed Linux applications
 
-Boot a known-good slot. Edit and save a real document while playing audio. Disconnect storage, restore the connection and recover without corrupting the last saved file. Test sleep and resume, a failed system update and a restart without network access. Verify the backup on a separate volume. Keep a working recovery path until this passes. Record dropped audio, time to resume and any lost work.
+The [Linux launcher](linux-window.md) selects a read-only image and an entry point. Google Chrome and XCalc share an X11 bridge inside the guest. The desktop receives a surface with an instance identity. The kernel has no application-specific paths. The installed image contains the application and its userspace dependencies. CranOS supplies the guest kernel and owns the devices.
 
-### 4. Graphics and compatibility
+The first test opens a real offline archive in Chrome and exercises navigation on hardware. The next test needs a long-lived application session independent of the compiler budget. Give the session a revocable network grant. Bind a writable profile volume to an installation identity. Verify restart, crash recovery and revocation. Keep private profiles separate from read-only system images. Use an ordinary browsing session as the acceptance test.
+
+### 4. Steam and graphics
 
 Prove graphics ownership on a machine with one GPU. Reserve desktop memory and bound inference submissions. Exercise model eviction and cancellation while the display stays responsive. Verify recovery after a lost GPU context. A reset round trip alone cannot demonstrate usable guest graphics.
 
@@ -52,7 +54,11 @@ Separate the persistent game library from disposable guest memory. Run a Vulkan 
 
 Keep the existing CranVR headset client and protocol. Separate the host's platform-specific frame source and encoder from tracking and transport. Use a real headset to measure a native test scene before introducing a game. Test network streaming first. Test USB networking with the same protocol next. Treat a launch from another host OS as a comparison measurement only.
 
-The final test starts in the CranOS launcher. SteamVR runs in an isolated compatibility session under CranOS. Play a game with stereo video, sound, head tracking, controller input and haptics. Test both Wi-Fi and USB. Record headset refresh rate, missed frames, pose-to-display percentiles and audio dropouts. Disconnect and reconnect. Quit the game and verify desktop recovery, unchanged documents and released guest memory. Repeat with the model initially loaded. A missing headset leaves the hardware result pending.
+The final test starts in the CranOS launcher. SteamVR runs in an isolated compatibility session under CranOS. Play Beat Saber with stereo video, sound, head tracking, controller input and haptics. Test both Wi-Fi and USB. Record headset refresh rate, missed frames, pose-to-display percentiles and audio dropouts. Disconnect and reconnect. Quit the game and verify desktop recovery, unchanged documents and released guest memory. Repeat with the model initially loaded. A missing headset leaves the hardware result pending.
+
+### 6. A recoverable work session
+
+Boot a known-good slot. Edit and save a real document while playing audio. Disconnect storage, restore the connection and recover without corrupting the last saved file. Test sleep and resume, a failed system update and a restart without network access. Verify the backup on a separate volume. Keep a working recovery path until this passes. Record dropped audio, time to resume and any lost work.
 
 ## Change review
 

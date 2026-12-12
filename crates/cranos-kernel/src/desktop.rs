@@ -357,6 +357,9 @@ fn default_rect(id: AppId, ws_w: f32, ws_h: f32) -> WinRect {
         AppId::Models => clamp(ws_w * 0.16, 30.0, ws_w * 0.68, ws_h - 60.0),
         AppId::Triage => clamp(140.0, 32.0, ws_w * 0.66, ws_h - 68.0),
         AppId::Terminal => clamp(240.0, 74.0, ws_w * 0.56, ws_h - 138.0),
+        AppId::Guest if !crate::live_window::catalog().is_empty() => {
+            clamp((ws_w - 1120.) / 2., (ws_h - 735.) / 2., 1120., 735.)
+        }
         AppId::Guest => clamp(100.0, 84.0, 768.0, 483.0),
         AppId::ComposeApp => clamp(ws_w * 0.16, 34.0, ws_w * 0.68, ws_h - 68.0),
     }

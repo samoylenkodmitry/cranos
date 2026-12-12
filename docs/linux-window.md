@@ -1,10 +1,43 @@
-# A live Linux window
+# Linux applications on the CranOS desktop
 
-The **Guest** button in the CranOS dock opens a launcher. **Start Linux** starts a disposable Linux VM and compiles the [sketch pad](../scripts/linux_sketch.rs) inside it. The sketch pad owns the pixels. Cranpose handles the window on the host.
+The **Guest** button opens a list of installed applications. CranOS boots Linux in a disposable AMD SVM guest for each launch. The desktop owns the window. Closing the window cancels the guest and discards its temporary files. Minimizing the window keeps the guest alive. A language model is optional.
+
+## Installed Linux applications
+
+The [image builder](../scripts/linux_app/build.py) copies the local Google Chrome installation into a private ext4 image. The optional Kiwix server serves a ZIM archive over guest loopback. The optional XCalc package exercises the same interface with another X11 client. The builder leaves the host browser profile and display alone. Keep the resulting image private.
+
+An x86-64 Arch Linux machine needs Chrome under `/opt/google/chrome`, GCC, e2fsprogs, iproute2, Xvfb, xkbcomp, libXtst, GTK 3 and DejaVu fonts. The example also needs kiwix-serve, xcalc and the X11 misc and 75dpi fonts. A regular user can run the builder. The output directory must be new.
+
+```sh
+mkdir -p dist/linux
+python3 scripts/linux_app/build.py --out dist/linux/apps \
+  --zim /path/to/archlinux_en_all_maxi_2026-10.zim --article Steam --calculator
+```
+
+The [Linux builder setup](generated-tasks.md#live-compiler-test) supplies the SVM guest kernel and initramfs. The application image replaces the compiler disk for this launch. The boot volume needs `/EFI/cranos/CRANOSBL.CPO` and the generated `/EFI/cranos/LINUX.CFG`. The first ext4 volume needs `/boot/vmlinuz-linux-lts` and the generated `/cranos/desktop.img`. The catalog selects one application per line.
+
+```text
+desktop chrome Google Chrome
+desktop calc Calculator
+```
+
+The first field selects `vol0:/cranos/<image>.img`. The second selects `/mnt/apps/<program>.sh` inside the guest. Each identifier starts with an ASCII letter or digit and allows letters, digits, underscores and hyphens up to 48 bytes. The remaining text supplies a display label of up to 36 characters. A catalog holds up to four distinct entries in 4096 bytes. Duplicate labels or targets invalidate the catalog. The boot loader and image require trusted storage.
+
+The guest mounts the image read-only and receives an empty workspace. The session starts Xvfb and the selected application as UID 1000. Chrome uses a new profile and its normal sandbox flags. The [bridge](../scripts/linux_app/x11.c) sends changed frames to CranOS and returns keyboard and left mouse button events through XTest. The image uses a fixed 1120 by 700 software display and 1344 MiB of guest RAM. The shared compiler slot still limits the session to one guest and enforces its execution budget. The guest currently lacks external networking, persistent profile storage and accelerated graphics.
+
+The [boot test](../scripts/test_linux_app.py) needs KVM with nested AMD SVM and the example image. It tests scrolling through the Steam article in ArchWiki, address bar input, guest memory release and rejection of stale window commands after a new launch. It also checks input in XCalc.
+
+```sh
+python3 scripts/test_linux_app.py --efi dist/cranos.efi \
+  --kernel /boot/vmlinuz-linux-lts --initrd /path/to/CRANOSBL.CPO \
+  --bundle dist/linux/apps --capture dist/linux/test
+```
+
+## Compiler fixture
+
+The launcher offers **Start Linux** when the catalog has no entries. This button compiles the [sketch pad](../scripts/linux_sketch.rs) inside the builder VM. The same workspace slot accepts a compiler job or an interactive job. Each accepted job invalidates the previous transient ELF selection.
 
 The mouse paints tiles. The bottom row selects the color. Keys 1 through 8 select the same colors. The arrow keys move the cursor. Space paints the selected tile. Escape exits the sketch pad. Closing the Guest window cancels the whole job. Both actions discard the drawing. Minimizing the window keeps the VM alive.
-
-The machine needs the same AMD SVM configuration as the [live compiler](generated-tasks.md#live-compiler-test). A language model is optional. The single workspace slot accepts either a compiler job or an interactive job. Each accepted job invalidates the previous transient ELF selection.
 
 ## Launch from chat or HTTP
 

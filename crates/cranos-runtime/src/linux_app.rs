@@ -10,6 +10,7 @@ pub struct Entry {
     image: String,
     program: String,
     pub label: String,
+    pub web: bool,
 }
 
 impl Entry {
@@ -18,8 +19,13 @@ impl Entry {
     }
 
     pub fn script(&self) -> String {
+        let grant = if self.web {
+            "export CRANOS_WEB=1\n"
+        } else {
+            ""
+        };
         format!(
-            "#!/usr/bin/bash\nexec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\n{grant}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
@@ -52,6 +58,8 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             .trim_start()
             .split_once(' ')
             .ok_or("missing Linux label")?;
+        let web = program.ends_with("+web");
+        let program = program.strip_suffix("+web").unwrap_or(program);
         let label = label.trim();
         if !identifier(image)
             || !identifier(program)
@@ -74,6 +82,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             image: image.into(),
             program: program.into(),
             label: label.into(),
+            web,
         });
     }
     Ok(entries)
@@ -86,7 +95,10 @@ mod tests {
     #[test]
     fn launch_selects_the_installed_image_without_importing_workspace_files() {
         let entries =
-            parse(b"# two clients\r\ndesktop web Web browser\ndesktop reader Documents\n").unwrap();
+            parse(b"# two clients\r\ndesktop web+web Web browser\ndesktop reader Documents\n")
+                .unwrap();
+        assert!(entries[0].web);
+        assert!(!entries[1].web);
         assert_eq!(entries[0].label, "Web browser");
         assert_eq!(entries[0].disk(), "vol0:/cranos/desktop.img");
         assert_eq!(entries[0].disk(), entries[1].disk());
@@ -102,6 +114,9 @@ mod tests {
         for row in [
             "../root a A",
             "disk a;id A",
+            "disk a+unknown A",
+            "disk a+web+web A",
+            "disk a+web Alias",
             "disk -x A",
             "disk a/A A",
             "disk a",

@@ -701,28 +701,42 @@ unsafe fn write_guest_u32(gbase: u64, ram_bytes: usize, gpa: u64, val: u32) -> b
 }
 
 pub unsafe fn translate_gva(gbase: u64, ram_bytes: usize, cr3: u64, gva: u64) -> Option<u64> {
+    unsafe { translate(gbase, ram_bytes, cr3, gva, 1) }
+}
+
+// Guest packet buffers must occupy one resident, writable user page. A
+// single vCPU owns the page tables until the next VMRUN. No mapping lives
+// across a scheduling point.
+pub unsafe fn packet_page(gbase:u64, ram_bytes:usize, cr3:u64, gva:u64) -> Option<u64> {
+    if gva >= 1 << 47 || gva & 4095 != 0 { return None; }
+    let gpa=unsafe { translate(gbase,ram_bytes,cr3,gva,7)? };
+    if gpa.checked_add(4096)? > ram_bytes as u64 { return None; }
+    Some(gpa)
+}
+
+unsafe fn translate(gbase:u64, ram_bytes:usize, cr3:u64, gva:u64, required:u64) -> Option<u64> {
     const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
     let pml4 = cr3 & ADDR_MASK;
     let e4 = unsafe { read_guest_u64(gbase, ram_bytes, pml4 + ((gva >> 39) & 0x1FF) * 8)? };
-    if (e4 & 1) == 0 {
+    if (e4 & required) != required {
         return None;
     }
     let e3 = unsafe { read_guest_u64(gbase, ram_bytes, (e4 & ADDR_MASK) + ((gva >> 30) & 0x1FF) * 8)? };
-    if (e3 & 1) == 0 {
+    if (e3 & required) != required {
         return None;
     }
     if (e3 & (1 << 7)) != 0 {
         return Some((e3 & 0x000F_FFFF_C000_0000) | (gva & 0x3FFF_FFFF));
     }
     let e2 = unsafe { read_guest_u64(gbase, ram_bytes, (e3 & ADDR_MASK) + ((gva >> 21) & 0x1FF) * 8)? };
-    if (e2 & 1) == 0 {
+    if (e2 & required) != required {
         return None;
     }
     if (e2 & (1 << 7)) != 0 {
         return Some((e2 & 0x000F_FFFF_FFE0_0000) | (gva & 0x001F_FFFF));
     }
     let e1 = unsafe { read_guest_u64(gbase, ram_bytes, (e2 & ADDR_MASK) + ((gva >> 12) & 0x1FF) * 8)? };
-    if (e1 & 1) == 0 {
+    if (e1 & required) != required {
         return None;
     }
     Some((e1 & ADDR_MASK) | (gva & 0xFFF))

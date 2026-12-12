@@ -26,7 +26,7 @@ def region(bmp, x, y, w, h):
     return b"".join(bmp[i:i + 3 * w] for i in rows)
 
 
-def check(client, capture, browse_seconds=0):
+def check(client, capture, browse_seconds=0, web=False):
     desktop = Desktop(client, capture)
 
     def job(action, **args):
@@ -95,6 +95,24 @@ def check(client, capture, browse_seconds=0):
     released()
     desktop.post("/desktop", dict(action="workspace", id=2))
     first = start(0)
+    if web:
+        # A DNS response or a browser error page cannot satisfy this check.
+        def chromium(bmp):
+            header = region(bmp, 268, 232, 400, 60)
+            return header.count(bytes.fromhex("cc6600")) > 1200 and header.count(bytes.fromhex("f7f7f7")) > 12000
+
+        wait_for("chromium", chromium)
+        traffic = state()["web"]
+        assert traffic["sent"] > 5 and traffic["received"] > 5, traffic
+        print("PASS public Chromium page", traffic)
+        close(first)
+        second = start(1)
+        assert first != second and state()["web"] is None
+        wait_for("calculator", lambda b: b.count(b"\xff\xff\xff") > 200000)
+        close(second)
+        print("PASS network lease absent on next application")
+        return
+    assert state()["web"] is None
     # The blue notes and green tip are actual rendered ArchWiki content.
     # Neither an empty browser frame nor a successful guest boot satisfies these checks.
     blue = bytes((255, 240, 223))
@@ -159,7 +177,10 @@ def main():
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--browse-seconds", type=int, default=0, help="alternate Page Down and Home")
+    parser.add_argument("--web", action="store_true", help="enable QEMU internet and test the public Chromium site")
     args = parser.parse_args()
+    if args.web and args.browse_seconds:
+        parser.error("--browse-seconds is for the offline test")
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
@@ -171,8 +192,8 @@ def main():
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)),
                                      ("LINUX.CFG", str(args.bundle / "LINUX.CFG"))],
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-        probe(tmp, boot, model_disk=disk,
-              exercise=lambda port: check(CranosClient("127.0.0.1", port), args.capture, args.browse_seconds))
+        probe(tmp, boot, model_disk=disk, allow_web=args.web,
+              exercise=lambda port: check(CranosClient("127.0.0.1", port), args.capture, args.browse_seconds, args.web))
 
 
 if __name__ == "__main__":

@@ -1052,6 +1052,8 @@ pub enum PendingHttpAction {
     },
 }
 
+pub mod guest;
+
 struct NetStack {
     nic: NicHw,
     ip: [u8; 4],
@@ -3453,6 +3455,9 @@ impl NetStack {
             self.arp_insert(src_ip, src_mac);
 
             if self.ip != [0; 4] && dst_ip != self.ip {
+                return;
+            }
+            if guest::incoming(self, &payload[..total_len]) {
                 return;
             }
             let l4 = &payload[ihl..total_len];

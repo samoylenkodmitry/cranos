@@ -18,4 +18,17 @@ chmod 700 /tmp/home /tmp/run
 export XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home LANG=C.UTF-8 DISPLAY=:0
 export XDG_CONFIG_HOME=/tmp/home/config XDG_CACHE_HOME=/tmp/home/cache
 ip link set lo up
+if [[ -e /mnt/net && ${CRANOS_WEB:-0} == 1 ]]; then
+    /mnt/net &
+    network=$!
+    for ((i=0;i<100;i++)); do
+        test -d /sys/class/net/cran0 && break
+        kill -0 "$network" || exit 11
+        sleep .03
+    done
+    ip addr add 10.77.0.2/30 dev cran0
+    ip link set cran0 up
+    ip route add default dev cran0
+    kill -0 "$network"
+fi
 exec setpriv --reuid=1000 --regid=1000 --clear-groups /usr/bin/bash /mnt/session.sh "/mnt/apps/$1.sh"

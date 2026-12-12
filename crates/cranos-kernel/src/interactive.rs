@@ -10,7 +10,7 @@ use crate::{
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::application::{Content, Package, Session};
 use cranos_runtime::lifecycle::{Command, Lifecycle};
-use cranos_runtime::saved_apps::{Disk, ELF_MAX, Image, Journal, SLOTS};
+use cranos_runtime::saved_apps::{Disk, ELF_MAX, Image, Journal, Rollback, SLOTS};
 use cranpose::{
     BasicTextField, TextFieldState, WindowConfig, WindowModifierExt, prelude::*,
     rememberWindowStateAt,
@@ -60,6 +60,7 @@ struct App {
     current: Revision,
     previous: Option<Revision>,
     session: Session,
+    previous_state: Option<Session>,
     draft: Option<String>,
     life: Lifecycle,
     fault: bool,
@@ -132,6 +133,7 @@ pub fn restore() {
                     current: app.current,
                     previous: app.previous,
                     session: app.state,
+                    previous_state: app.previous_state,
                     draft: None,
                     life: Lifecycle::register(),
                     fault: false,
@@ -214,12 +216,15 @@ impl App {
         let slot = slots
             .last_mut()
             .ok_or("no writable app slot on EFI partition")?;
-        slot.save(
+        slot.publish(
             &mut Esp,
             &self.name,
             self.instance,
             self.current.image(),
-            self.previous.as_ref().map(Revision::image),
+            self.previous.as_ref().map(|rev| Rollback {
+                image: rev.image(),
+                separate: self.previous_state.as_ref().map(|s| s.snapshot(now())),
+            }),
             self.session.snapshot(now()),
         )?;
         self.saved = slots.pop();
@@ -237,11 +242,17 @@ impl App {
     }
 
     fn undo(&mut self) -> Result<(), String> {
-        let state = &self.session;
+        if self.previous_state.is_some() && self.draft.is_some() {
+            return Err("finish the pending edit before rollback".into());
+        }
+        let state = self.previous_state.as_ref().unwrap_or(&self.session);
         let previous = self.previous.as_mut().ok_or("no previous build")?;
         previous.verify(state)?;
         if let Some(journal) = &mut self.saved {
             journal.checkpoint(&mut Esp, previous.build, state.snapshot(now()))?;
+        }
+        if let Some(other) = &mut self.previous_state {
+            core::mem::swap(&mut self.session, other);
         }
         core::mem::swap(&mut self.current, previous);
         self.fault = false;
@@ -368,7 +379,7 @@ pub fn prepare(
         .unwrap_or("");
     let program = Package::parse(name, &text, label)?;
     if let Some(app) = old {
-        program.check(&app.session)?;
+        program.check_upgrade(&app.session, app.draft.is_some())?;
     }
     Ok(Candidate {
         name: name.into(),
@@ -415,24 +426,34 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
     if old.as_ref().map(|a| (a.current.build, a.life.status().run)) != candidate.base {
         return Err("app removed or changed during compilation".into());
     }
-    let live = old
-        .as_ref()
-        .map(|a| a.session.clone())
-        .unwrap_or_else(|| next.program.initial());
+    let live = match old.as_ref() {
+        Some(a) => next
+            .program
+            .upgrade(&a.session, a.draft.is_some(), &mut |args, buffer| {
+                next.invoke(args, buffer)
+            })?,
+        None => next.program.initial(),
+    };
     next.verify(&live)?;
     // No mutation before validation. Retain the actual state including all
     // button presses that arrived while rustc ran.
     let app = if let Some(app) = old {
+        let separate = (live.schema() != app.session.schema()).then(|| app.session.clone());
         if let Some(journal) = &mut app.saved {
-            journal.save(
+            journal.publish(
                 &mut Esp,
                 &app.name,
                 app.instance,
                 next.image(),
-                Some(app.current.image()),
+                Some(Rollback {
+                    image: app.current.image(),
+                    separate: separate.as_ref().map(|s| s.snapshot(now())),
+                }),
                 live.snapshot(now()),
             )?;
         }
+        app.previous_state = separate;
+        app.session = live;
         app.previous = Some(core::mem::replace(&mut app.current, next));
         app.fault = false;
         app
@@ -443,6 +464,7 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
             current: next,
             previous: None,
             session: live,
+            previous_state: None,
             draft: None,
             life: Lifecycle::register(),
             fault: false,

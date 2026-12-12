@@ -130,7 +130,7 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -197,6 +197,9 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
     try:
         text = wait_for(lambda t: "[CRANOS_READY]" in t, 180)
         ready = re.search(r"\[CRANOS_READY\].*model_loaded=(\w+)", text)
+        if exercise is not None:
+            assert ready and ready.group(1) == "false", text[-1200:]
+            return exercise(port)
         assert ready and ready.group(1) == ("true" if model_disk or preloaded else "false"), text[-1200:]
         assert ("[MODEL_RECOVERY] Configured model unavailable" in text) == second
         if tool:

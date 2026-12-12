@@ -11,11 +11,12 @@ const OLD_CODE: &[u8; 8] = b"CRAPP001";
 const CODE: &[u8; 8] = b"CRAPP002";
 const OLD_DATA: &[u8; 8] = b"CRDAT001";
 const DATA: &[u8; 8] = b"CRDAT002";
+const PAIR: &[u8; 8] = b"CRDAT003";
 // Schema 1 is reserved for the original 16-byte payload.
 pub const LEGACY_SCHEMA: u64 = 1;
 pub const PAYLOAD_MAX: usize = 16 * 1024;
 const HEADER: usize = 8 + 8 + 1 + 32 + 8 + 8;
-const RECORD_MAX: usize = HEADER + PAYLOAD_MAX + 32;
+const RECORD_MAX: usize = HEADER + 4 + 2 * PAYLOAD_MAX + 8 + 32;
 
 type Error = &'static str;
 
@@ -29,6 +30,11 @@ pub struct Image<'a> {
     pub source: &'a str,
     pub metadata: &'a str,
     pub elf: &'a [u8],
+}
+
+pub struct Rollback<'a> {
+    pub image: Image<'a>,
+    pub separate: Option<Snapshot>,
 }
 
 /// The caller owns the meaning of the schema and bytes. Zero is a tombstone.
@@ -53,6 +59,9 @@ pub struct Loaded<T, S> {
     pub current: T,
     pub previous: Option<T>,
     pub state: S,
+    /// Different schemas keep independent data across Undo. Compatible
+    /// revisions continue to share a single live value.
+    pub previous_state: Option<S>,
 }
 
 fn code(
@@ -124,17 +133,25 @@ struct Record {
     digest: [u8; 32],
     build: u64,
     payload: Snapshot,
+    standby: Option<Snapshot>,
 }
 
 impl Record {
     fn encode(&self) -> Vec<u8> {
-        let mut data = DATA.to_vec();
+        let mut data = if self.standby.is_some() { PAIR } else { DATA }.to_vec();
         data.extend(self.sequence.to_le_bytes());
         data.push(self.bank);
         data.extend(self.digest);
         data.extend(self.build.to_le_bytes());
         data.extend(self.payload.schema.to_le_bytes());
-        data.extend_from_slice(&self.payload.bytes);
+        if let Some(other) = &self.standby {
+            data.extend((self.payload.bytes.len() as u32).to_le_bytes());
+            data.extend_from_slice(&self.payload.bytes);
+            data.extend(other.schema.to_le_bytes());
+            data.extend_from_slice(&other.bytes);
+        } else {
+            data.extend_from_slice(&self.payload.bytes);
+        }
         data.extend(Sha256::digest(&data));
         data
     }
@@ -144,7 +161,8 @@ impl Record {
         if !(if legacy {
             bytes.len() == 105
         } else {
-            bytes.starts_with(DATA) && (HEADER + 32..=RECORD_MAX).contains(&bytes.len())
+            (bytes.starts_with(DATA) || bytes.starts_with(PAIR))
+                && (HEADER + 32..=RECORD_MAX).contains(&bytes.len())
         }) {
             return Err("unknown app record");
         }
@@ -160,9 +178,27 @@ impl Record {
             build: r.number()?,
             payload: Snapshot {
                 schema: if legacy { LEGACY_SCHEMA } else { r.number()? },
-                bytes: r.0.to_vec(),
+                bytes: if bytes.starts_with(PAIR) {
+                    r.field()?.to_vec()
+                } else {
+                    r.0.to_vec()
+                },
+            },
+            standby: if bytes.starts_with(PAIR) {
+                Some(Snapshot {
+                    schema: r.number()?,
+                    bytes: r.0.to_vec(),
+                })
+            } else {
+                None
             },
         };
+        if let Some(old) = &rec.standby {
+            old.check()?;
+            if rec.build == 0 || old.schema == rec.payload.schema {
+                return Err("invalid rollback record");
+            }
+        }
         if rec.sequence == 0 || rec.bank > 1 {
             return Err("invalid app values");
         }
@@ -172,7 +208,7 @@ impl Record {
     fn unpack<T, S>(
         &self,
         data: &[u8],
-        decode: impl FnOnce(&Snapshot) -> Result<S, Error>,
+        mut decode: impl FnMut(&Snapshot) -> Result<S, Error>,
         mut validate: impl FnMut(&str, Image<'_>, &S) -> Result<T, Error>,
     ) -> Result<(Loaded<T, S>, u64), Error> {
         if !(data.starts_with(CODE) || data.starts_with(OLD_CODE))
@@ -188,10 +224,8 @@ impl Record {
             r.number()?
         };
         self.payload.check()?;
-        if schema != self.payload.schema {
-            return Err("application schema mismatch");
-        }
         let state = decode(&self.payload)?;
+        let previous_state = self.standby.as_ref().map(&mut decode).transpose()?;
         let instance = r.number()?;
         let name = r.text()?;
         if name.is_empty() || name.len() > 256 {
@@ -222,7 +256,11 @@ impl Record {
                         metadata,
                         elf,
                     },
-                    &state,
+                    if id == self.build {
+                        &state
+                    } else {
+                        previous_state.as_ref().unwrap_or(&state)
+                    },
                 )?,
             ))
         };
@@ -232,6 +270,15 @@ impl Record {
         } else {
             Some(revision(&mut r)?)
         };
+        // The code header names the first revision's schema, even after undo.
+        let first_payload = if id == self.build {
+            &self.payload
+        } else {
+            self.standby.as_ref().unwrap_or(&self.payload)
+        };
+        if schema != first_payload.schema || (self.standby.is_some() && second.is_none()) {
+            return Err("application schema mismatch");
+        }
         if !r.0.is_empty() || second.as_ref().is_some_and(|(b, _)| *b == id) {
             return Err("unexpected app revision");
         }
@@ -256,6 +303,7 @@ impl Record {
                 current,
                 previous,
                 state,
+                previous_state,
             },
             other,
         ))
@@ -302,6 +350,7 @@ impl Journal {
                 && data.len() >= 8
                 && !data.starts_with(OLD_DATA)
                 && !data.starts_with(DATA)
+                && !data.starts_with(PAIR)
             {
                 return Err("unsupported application record version");
             }
@@ -373,8 +422,46 @@ impl Journal {
         undo: Option<Image<'_>>,
         payload: Snapshot,
     ) -> Result<(), Error> {
+        self.publish(
+            disk,
+            name,
+            instance,
+            active,
+            undo.map(|image| Rollback {
+                image,
+                separate: None,
+            }),
+            payload,
+        )
+    }
+
+    /// Commit the converted data together with a complete rollback point.
+    /// Never replace a live schema without retaining the exact old pair.
+    pub fn publish(
+        &mut self,
+        disk: &mut impl Disk,
+        name: &str,
+        instance: u64,
+        active: Image<'_>,
+        undo: Option<Rollback<'_>>,
+        payload: Snapshot,
+    ) -> Result<(), Error> {
         payload.check()?;
-        if self.record.build != 0 && self.record.payload.schema != payload.schema {
+        let (undo, standby) = match undo {
+            Some(r) => (Some(r.image), r.separate),
+            None => (None, None),
+        };
+        if let Some(other) = &standby {
+            other.check()?;
+            if other.schema == payload.schema {
+                return Err("compatible revisions share data");
+            }
+        }
+        if self.record.build != 0
+            && self.record.payload.schema != payload.schema
+            && (standby.as_ref() != Some(&self.record.payload)
+                || undo.as_ref().map(|i| i.build) != Some(self.record.build))
+        {
             return Err("incompatible application schema");
         }
         let build = active.build;
@@ -386,6 +473,7 @@ impl Journal {
             digest: Sha256::digest(&bytes).into(),
             build,
             payload,
+            standby,
             sequence: 0,
         };
         disk.write(&path(self.slot, true, bank), &bytes)?;
@@ -404,11 +492,22 @@ impl Journal {
         if build == 0
             || self.record.build == 0
             || (build != self.record.build && build != self.alternate)
-            || self.record.payload.schema != payload.schema
         {
             return Err("unknown revision or incompatible application schema");
         }
         let old = self.record.build;
+        let standby = match &self.record.standby {
+            Some(other) if build != old => {
+                if *other != payload {
+                    return Err("invalid rollback payload");
+                }
+                Some(self.record.payload.clone())
+            }
+            _ if self.record.payload.schema != payload.schema => {
+                return Err("incompatible application schema");
+            }
+            _ => self.record.standby.clone(),
+        };
         if build == old && payload == self.record.payload {
             return Ok(());
         }
@@ -417,6 +516,7 @@ impl Journal {
             Record {
                 build,
                 payload,
+                standby,
                 ..self.record
             },
         )?;

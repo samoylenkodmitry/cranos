@@ -130,6 +130,7 @@ impl Session {
 pub struct Package {
     pub source: String,
     controls: Program,
+    migration: Option<(u64, String)>,
     schema: u64,
 }
 
@@ -190,16 +191,44 @@ impl Package {
         } else {
             (LEGACY_SCHEMA, source)
         };
+        let (migration, body) = match body.strip_prefix("@migrate ") {
+            Some(line) if schema != LEGACY_SCHEMA => {
+                let (m, body) = line
+                    .split_once('\n')
+                    .ok_or("missing controls after migration")?;
+                let (from, expr) = m.split_once(':').ok_or("missing migration expression")?;
+                let from = from
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| "invalid prior schema")?;
+                let expr = expr.trim();
+                if !(2..=MAX_SCHEMA).contains(&from)
+                    || from == schema
+                    || expr.is_empty()
+                    || !expr.is_ascii()
+                    || expr.len() > 1536
+                {
+                    return Err("invalid application migration");
+                }
+                (Some((from, String::from(expr))), body)
+            }
+            _ => (None, body),
+        };
         let controls = Program::parse(name, body, metadata)?;
         let source = if schema == LEGACY_SCHEMA {
             controls.source.clone()
         } else {
-            format!("@field {schema}\n{}", controls.source)
+            let directive = migration
+                .as_ref()
+                .map(|(from, expr)| format!("@migrate {from}: {expr}\n"))
+                .unwrap_or_default();
+            format!("@field {schema}\n{directive}{}", controls.source)
         };
         Ok(Self {
             source,
             controls,
             schema,
+            migration,
         })
     }
     pub fn initial(&self) -> Session {
@@ -218,6 +247,39 @@ impl Package {
         }
         Ok(())
     }
+    /// Only a declared predecessor may enter the migration handler.
+    /// A compatible update always reuses the current state without running it.
+    pub fn check_upgrade(&self, session: &Session, draft: bool) -> Result<(), &'static str> {
+        if self.schema == session.schema() {
+            return Ok(());
+        }
+        if self.migration.as_ref().map(|m| m.0) != Some(session.schema()) {
+            return Err("incompatible application schema");
+        }
+        if draft {
+            return Err("finish the pending edit before migration");
+        }
+        Ok(())
+    }
+
+    pub fn upgrade(
+        &self,
+        session: &Session,
+        draft: bool,
+        step: &mut Invoke<'_>,
+    ) -> Result<Session, String> {
+        self.check_upgrade(session, draft)?;
+        if session.schema() == self.schema {
+            return Ok(session.clone());
+        }
+        let old = session.input().ok_or("missing source payload")?;
+        let text = submit(step, usize::MAX, old, "")?;
+        Ok(Session::Field {
+            schema: self.schema,
+            text,
+        })
+    }
+
     pub fn preview(
         &self,
         session: &Session,
@@ -281,6 +343,9 @@ impl Package {
             return self.controls.rust();
         }
         let mut arms = String::new();
+        if let Some((_, expr)) = &self.migration {
+            arms.push_str(&format!("u64::MAX => {{ {expr}\n}},\n"));
+        }
         for (i, line) in self.controls.source.lines().enumerate() {
             let body = line.split_once(':').unwrap().1;
             arms.push_str(&format!("{} => {{ {body}\n}},\n", i + 1));

@@ -4,7 +4,7 @@ use cranos_runtime::application::Package;
 fn main() {
     let package = Package::parse(
         "Editor",
-        "@field 2\nApply: input\nRevert: state\nClear: \"\"",
+        "@field 3\n@migrate 2: state.split('\\n').next().unwrap_or(state)\nApply: input\nRevert: state\nClear: \"\"",
         "",
     )
     .unwrap();

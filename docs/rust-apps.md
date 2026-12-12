@@ -36,7 +36,7 @@ The `build` action supplies the full set of buttons. The `append` action adds bu
 | `running` | `bool` | The clock advances when this value is true. |
 | `count` | `u64` | The counter accepts values from zero through 1,048,575. |
 
-The `list` action reports all instances. The `press` action invokes the named handler. The `close` and `open` actions control visibility. The `undo` action swaps the last two compiled revisions and retains the current data. The `remove` action drops both revisions and the clock.
+The `list` action reports all instances. The `press` action invokes the named handler. The `close` and `open` actions control visibility. The `undo` action swaps the last two compiled revisions. Compatible revisions share the current data. The `remove` action drops both revisions and the clock.
 
 The host sends the generated Rust file and a fixed build script to the compiler. The script links a small static executable. The host checks the ELF layout and runs each button on copies of the data. The test includes the latest live snapshot. The preview rejects an invalid result or a handler that changes none of the test cases. A preview cannot establish that every possible input works. A failed live action leaves the previous state intact.
 
@@ -73,7 +73,7 @@ python3 scripts/test_saved_app.py HOST restore --capture saved-test
 
 ### Storage compatibility
 
-The runtime stores bounded bytes under a nonzero schema number. A commit selects a revision from the matching code file. The application adapter owns the conversion between bytes and live data. The current maximum payload is 16 KiB per app. A checkpoint with an unknown revision or a different schema fails before a disk write.
+The runtime stores bounded bytes under a nonzero schema number. A commit selects a revision from the matching code file. The application adapter owns the conversion between bytes and live data. Each payload can hold 16 KiB. A checkpoint must match a known revision and its schema.
 
 The reader accepts `CRAPP001` and `CRDAT001` from the first timer release. The clock adapter reads those 16 bytes as schema 1. Opening the launcher preserves the existing files. A changed reading writes `CRDAT002` and can still refer to the original executable. A code update writes `CRAPP002`. Older CranOS builds cannot read new records. Keep a backup of the EFI partition before a downgrade.
 
@@ -88,7 +88,7 @@ Revert: state
 Clear: ""
 ```
 
-A click on **Pin** saves the app in the launcher. **Apply** commits the draft. A pinned app also writes that value to disk. **Revert** discards the draft. **Clear** commits an empty string. **Undo** changes the program revision and keeps the current data.
+A click on **Pin** saves the app in the launcher. **Apply** commits the draft. A pinned app also writes that value to disk. **Revert** discards the draft. **Clear** commits an empty string. **Undo** keeps the current data when both revisions use the same schema.
 
 The window marks a pending edit as **Unsaved draft**. Hiding the window keeps that draft in memory. An external button press cannot replace the draft. A reboot loses uncommitted text. The field accepts up to 16 KiB of UTF-8. An update with a different schema requires an explicit migration. The current adapter rejects that update.
 
@@ -97,6 +97,29 @@ The window marks a pending edit as **Unsaved draft**. Hiding the window keeps th
 {"name":"rust_app","args":{"action":"save","name":"Journal"}}
 {"name":"rust_app","args":{"action":"press","name":"Journal","button":"Apply","input":"First entry"}}
 {"name":"rust_app","args":{"action":"append","name":"Journal","source":"Clear: \"\""}}
+```
+
+### Changing a field schema
+
+An update must name the old schema and supply a conversion when it changes the schema number. The conversion runs in the new executable in user mode. The following test program keeps the first line of a schema 2 document.
+
+```text
+@field 3
+@migrate 2: state.split('\n').next().unwrap_or(state)
+Apply: input
+Revert: state
+```
+
+The handler receives the current text as `state`. The runtime reserves selector `u64::MAX` for conversion. The handler returns a string slice under the same size and encoding rules as a normal button. A pending draft blocks conversion. A compatible edit skips conversion. The runtime checks the candidate against the latest value after compilation. An invalid reply or a failed preview leaves the original revision active.
+
+A saved app writes both revisions before it publishes a `CRDAT003` record with two payloads. Each revision now has its own value. **Undo** restores the old program with the old text. A second **Undo** returns to the new program with its most recent edit. The next successful build replaces the inactive revision and its rollback data. The two slots provide one step of history. A user still needs a separate backup for personal files.
+
+The [KVM test](../scripts/test_migration_boot.py) needs a Linux host with nested SVM and the [builder files](generated-tasks.md#live-compiler-test). The test creates temporary disks. It fills a test EFI partition and checks recovery on a separate boot. The final two boots omit the compiler disk and check both directions of the revision change.
+
+```sh
+python3 scripts/test_migration_boot.py --efi dist/cranos_demo_wgpu.efi \
+    --builder /path/to/slotb_builder.img --initrd /path/to/CRANOSBL.CPO \
+    --kernel /path/to/vmlinuz-linux-lts
 ```
 
 ### Execution contract

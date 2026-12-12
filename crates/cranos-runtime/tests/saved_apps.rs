@@ -315,3 +315,87 @@ fn old_image_reopens_without_writes_and_survives_failed_upgrade() {
     assert!(Journal::recover(&unknown, 0, State::restore, |_, _, _| Ok(())).is_err());
     assert_eq!(load(&m).1.unwrap().previous, Some(1));
 }
+
+#[test]
+fn migration_preserves_both_datasets_across_exhaustion_damage_and_undo() {
+    use cranos_runtime::saved_apps::Rollback;
+    let mut m = Memory::default();
+    let (mut j, _) = Journal::recover(&m, 1, State::restore, |_, _, _| Ok(())).unwrap();
+    let old = document("title=Белград".as_bytes());
+    j.save(&mut m, "Diary", 2, revision(2), None, old.clone())
+        .unwrap();
+    let new = Snapshot {
+        schema: 44,
+        bytes: "Белград".as_bytes().to_vec(),
+    };
+    let upgrade = |m: &mut Memory, j: &mut Journal, data: Snapshot| {
+        j.publish(
+            m,
+            "Diary",
+            2,
+            revision(3),
+            Some(Rollback {
+                image: revision(2),
+                separate: Some(data),
+            }),
+            new.clone(),
+        )
+    };
+    let count = m.writes.len();
+    assert!(upgrade(&mut m, &mut j, document(b"different")).is_err());
+    assert_eq!(m.writes.len(), count);
+    for after in [0, 1] {
+        m.fail = Some(m.writes.len() + after);
+        assert_eq!(upgrade(&mut m, &mut j, old.clone()), Err("disk full"));
+        let before = open_document(&m).1;
+        assert_eq!((before.current, &before.state), (2, &old));
+        assert!(before.previous_state.is_none());
+    }
+    m.fail = None;
+    upgrade(&mut m, &mut j, old.clone()).unwrap();
+    let mut broken = m.clone();
+    let record = broken.files.get_mut("/esp/CRDAT1A.DAT").unwrap();
+    assert!(record.starts_with(b"CRDAT003"));
+    record.truncate(record.len() - 1);
+    assert_eq!(open_document(&broken).1.state, old);
+    let (mut j, app) = open_document(&m);
+    assert_eq!(app.state, new);
+    assert_eq!(app.previous_state.as_ref(), Some(&old));
+    let edited = Snapshot {
+        schema: 44,
+        bytes: vec![4; PAYLOAD_MAX],
+    };
+    j.checkpoint(&mut m, 3, edited.clone()).unwrap();
+    assert!(j.checkpoint(&mut m, 2, document(b"forged")).is_err());
+    m.fail = Some(m.writes.len());
+    assert_eq!(j.checkpoint(&mut m, 2, old.clone()), Err("disk full"));
+    assert_eq!(open_document(&m).1.state, edited);
+    m.fail = None;
+    j.checkpoint(&mut m, 2, old.clone()).unwrap();
+    let (mut j, app) = open_document(&m);
+    assert_eq!((app.current, app.previous), (2, Some(3)));
+    assert_eq!(app.state, old);
+    assert_eq!(app.previous_state.as_ref(), Some(&edited));
+    let changed = document(&vec![7; PAYLOAD_MAX]);
+    j.checkpoint(&mut m, 2, changed.clone()).unwrap();
+    let (mut j, app) = open_document(&m);
+    assert_eq!(app.state, changed);
+    j.checkpoint(&mut m, 3, edited.clone()).unwrap();
+    let (mut j, app) = open_document(&m);
+    assert_eq!((app.current, app.previous), (3, Some(2)));
+    assert_eq!(app.state, edited);
+    assert_eq!(app.previous_state, Some(changed));
+    j.save(
+        &mut m,
+        "Diary",
+        2,
+        revision(4),
+        Some(revision(3)),
+        edited.clone(),
+    )
+    .unwrap();
+    let (_, app) = open_document(&m);
+    assert_eq!(app.current, 4);
+    assert_eq!(app.state, edited);
+    assert!(app.previous_state.is_none());
+}

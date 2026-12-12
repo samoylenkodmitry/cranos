@@ -51,7 +51,7 @@ class Image:
                         "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         self.binary(bridge, "x11")
         for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount",
-                        "setpriv", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):
+                        "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):
             self.binary("/usr/bin/" + program)
         self.put("/usr/bin/bash", "usr/bin/sh")
         for script in ("launch.sh", "session.sh"):
@@ -87,7 +87,7 @@ class Image:
         if os.getuid() != 1000:
             raise ValueError("The Wine image needs the guest UID 1000 for its overlay files")
         self.module(release, "overlay")
-        for program in ("wine", "wineserver", "insmod"):
+        for program in ("wine", "wineserver"):
             self.binary("/usr/bin/" + program)
         for lib in ("libXext.so.6", "libXi.so.6", "libXcursor.so.1", "libXfixes.so.3", "libXrandr.so.2",
                     "libXinerama.so.1", "libXcomposite.so.1", "libXrender.so.1", "libgnutls.so.30",

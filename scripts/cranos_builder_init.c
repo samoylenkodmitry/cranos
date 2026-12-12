@@ -1,8 +1,9 @@
 /*
  * Minimal freestanding PID 1 init for CranOS disposable AMD SVM Linux micro-VM.
- * Loads virtio_mmio.ko with two block windows:
+ * Loads virtio_mmio.ko with two block windows and an optional GPU:
  *   - 0xD000_1000 IRQ 5: read-only toolchain/rootfs ext4 image
  *   - 0xD000_2000 IRQ 6: optional read-write raw workspace transport disk (CRWS0001)
+ *   - 0xD000_3000 IRQ 7: headless virtio-gpu when granted by the launcher
  * When the companion disk starts with "CRWS0001", unpacks all files into tmpfs /work,
  * runs /usr/bin/bash /work/.cmd.sh, packs regular files under /work/out (up to depth 2)
  * back to the companion disk as CRWS0001, syncs, and shuts down via vmmcall(HC_SHUTDOWN).
@@ -459,7 +460,7 @@ void _start(void) {
     long mod_fd = sc4(SYS_openat, AT_FDCWD, (long)"/virtio_mmio.ko", O_RDONLY, 0);
     long rc_mod = -1;
     if (mod_fd >= 0) {
-        rc_mod = sc3(SYS_finit_module, mod_fd, (long)"device=4K@0xd0001000:5 device=4K@0xd0002000:6", 0);
+        rc_mod = sc3(SYS_finit_module, mod_fd, (long)"device=4K@0xd0001000:5 device=4K@0xd0002000:6 device=4K@0xd0003000:7", 0);
         sc1(SYS_close, mod_fd);
     }
     puts_raw("VIRTIO_MMIO_MOD fd="); put_num(mod_fd);

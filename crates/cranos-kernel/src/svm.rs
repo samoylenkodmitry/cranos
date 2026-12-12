@@ -126,18 +126,20 @@ pub fn build_output(id: Option<u64>, name: Option<&str>, kernel: bool) -> Result
     builds.select(id, name, kernel).cloned().map_err(String::from)
 }
 
-fn pending_blk_irq(bus: &crate::svm_mmio::MmioBus<'_>, pic_imr: u8, toggle: &mut bool) -> Option<u8> {
-    let ro = bus.blk_irq_pending() && (pic_imr & (1 << VIRTIO_BLK_PIC_IRQ)) == 0;
-    let rw = bus.blk_rw_irq_pending() && (pic_imr & (1 << VIRTIO_BLK_RW_PIC_IRQ)) == 0;
-    match (ro, rw) {
-        (true, true) => {
-            *toggle = !*toggle;
-            Some(if *toggle { VIRTIO_BLK_PIC_IRQ } else { VIRTIO_BLK_RW_PIC_IRQ })
+fn pending_device_irq(bus: &crate::svm_mmio::MmioBus<'_>, pic_imr: u8, next: &mut usize) -> Option<u8> {
+    let lines = [
+        (VIRTIO_BLK_PIC_IRQ, bus.blk_irq_pending()),
+        (VIRTIO_BLK_RW_PIC_IRQ, bus.blk_rw_irq_pending()),
+        (7, bus.render_irq_pending()),
+    ];
+    for _ in 0..lines.len() {
+        let (line, pending) = lines[*next];
+        *next = (*next + 1) % lines.len();
+        if pending && pic_imr & (1 << line) == 0 {
+            return Some(line);
         }
-        (true, false) => Some(VIRTIO_BLK_PIC_IRQ),
-        (false, true) => Some(VIRTIO_BLK_RW_PIC_IRQ),
-        (false, false) => None,
     }
+    None
 }
 
 /// Output produced by executing a workspace script inside a disposable AMD SVM Linux micro-VM.
@@ -782,7 +784,10 @@ async unsafe fn run_guest_sliced(
     let mut intr_exits = 0u32;
     let mut mmio_exits = 0u32;
     let mut mmio_bus = crate::svm_mmio::MmioBus::new_with_rw(blk_ro, blk_rw, console_rx);
-    let mut blk_irq_toggle = false;
+    if let Some(Window::Application(owner, Some(backend))) = window {
+        mmio_bus.enable_render(owner, backend);
+    }
+    let mut next_device_irq = 0;
     let mut shutdown = None;
     let mut window_presents = 0u32;
     let mut window_rejected = 0u32;
@@ -937,7 +942,7 @@ async unsafe fn run_guest_sliced(
                     }
                     // Deliver pending `virtio-blk` IRQ 5/6 ahead of periodic 8259 IRQ 0 ticks.
                     if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
-                        let irq = pending_blk_irq(&mmio_bus, pic_imr, &mut blk_irq_toggle).unwrap_or(0);
+                        let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
                         inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq);
                     }
                 }
@@ -1082,7 +1087,7 @@ async unsafe fn run_guest_sliced(
                     match hc {
                         HC_NET_CLOCK | HC_NET_SEND | HC_NET_RECV => {
                             let result = (|| -> Option<u64> {
-                                let Window::Application(id) = window? else { return None };
+                                let Window::Application(id, _) = window? else { return None };
                                 if hc == HC_NET_CLOCK {
                                     if !crate::net::guest::granted(id) { return None; }
                                     let rtc = crate::power::rtc_utc();
@@ -1158,7 +1163,7 @@ async unsafe fn run_guest_sliced(
                             let stride = regs.rdx as usize;
                             let row_bytes = (w as usize).saturating_mul(4);
                             let cr3 = rd_u64(v, SAVE_CR3);
-                            let dims_ok = (hc != HC_WINDOW_XRGB_GVA || matches!(window, Some(Window::Application(_))))
+                            let dims_ok = (hc != HC_WINDOW_XRGB_GVA || matches!(window, Some(Window::Application(..))))
                                 && w >= 1
                                 && w <= MAX_VM_WINDOW_W
                                 && h >= 1
@@ -1247,7 +1252,7 @@ async unsafe fn run_guest_sliced(
                         wr_u64(v, SAVE_RAX, rax);
                         wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
                         if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
-                            && let Some(irq) = pending_blk_irq(&mmio_bus, pic_imr, &mut blk_irq_toggle)
+                            && let Some(irq) = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq)
                         {
                             inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq);
                         }
@@ -1258,7 +1263,7 @@ async unsafe fn run_guest_sliced(
                 VMEXIT_HLT => {
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 1 };
-                    let irq = pending_blk_irq(&mmio_bus, pic_imr, &mut blk_irq_toggle).unwrap_or(0);
+                    let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
                     if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq) {
                         wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
                         wr_u64(v, SAVE_RIP, next_pc);
@@ -1644,7 +1649,7 @@ pub async fn run_installed(
         8,
         6_000_000,
         &[(".cmd.sh", target.script().as_bytes())],
-        Some(Window::Application(id)),
+        Some(Window::Application(id, target.render)),
     ).await.map(|_| ())
 }
 

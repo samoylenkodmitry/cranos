@@ -1,0 +1,9 @@
+#!/bin/bash
+# A matching guest initramfs supplies this hook and the two stock modules.
+set -euo pipefail
+insmod /virtio_dma_buf.ko
+insmod /virtio_gpu.ko
+chown 1000:1000 /dev/dri/renderD128
+if [[ -x /rendercheck ]]; then
+    setpriv --reuid=1000 --regid=1000 --clear-groups /rendercheck
+fi

@@ -888,6 +888,7 @@ pub struct ComputeState {
     pub stage_sys_pa: u64,
     pub stage_bytes: usize,
     remap_failed: bool,
+    pub(crate) guest_target_va: u64,
     // Cached read-only 2 MiB-huge-page GPU VA mapping of the host physical Model Arena.
     arena_ro_map: Option<(u64, u64, u64)>,
 }
@@ -2028,6 +2029,9 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     };
 
     let (scratch_qmd_va, scratch_qmd_pa) = mmu.valloc_sysmem(0x1000, 0x1000)?;
+    // The render target belongs to the driver for its whole lifetime. Keep
+    // it out of guest memory, model allocations and the desktop framebuffer.
+    let (guest_target_va, _) = mmu.valloc_vram(cranos_runtime::render::MAX_BYTES as u64, 0x1000, true, false)?;
     let stage_bytes: usize = 16 << 20; // 16 MiB coherent DMA staging buffer
     let (stage_sys_va, stage_sys_pa) = mmu.valloc_sysmem(stage_bytes as u64, 2 << 20)?;
     mmu.flush_tlb();
@@ -2118,6 +2122,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
             stage_sys_pa,
             stage_bytes,
             remap_failed: false,
+            guest_target_va,
             arena_ro_map: None,
         });
     }

@@ -1337,6 +1337,31 @@ pub fn clear_color_target_pitch(
     st.submit_gr_sync(&pb, 2000, "turing_3d_clear")
 }
 
+/// Full RGBA8 clear on a fixed driver allocation. Never send partial data
+/// back to a VM, even if the graphics semaphore completed successfully.
+pub fn clear_guest_texture(width: u32, height: u32, color: [u8; 4], pixels: &mut [u8]) -> bool {
+    if !vram_arbiter::can_submit_ui_gpu() || !(16..=1024).contains(&width) || width % 16 != 0
+        || !(1..=1024).contains(&height) || pixels.len() != (width * height * 4) as usize
+        || pixels.len() > cranos_runtime::render::MAX_BYTES
+    {
+        return false;
+    }
+    let result = nvgpu_exec::with_compute(|st| {
+        if !st.is_copy_idle() {
+            return Err(String::from("copy engine busy"));
+        }
+        let va = st.guest_target_va;
+        let mut setup = Vec::with_capacity(64);
+        GraphicsPipelineState {
+            width, height, alpha_blend: false, depth_test: false, depth_write: false, msaa_mode: 0,
+        }.emit_pushbuffer(&mut setup);
+        let rgba = color.map(|v| f32::from(v) / 255.0);
+        clear_color_target_pitch(st, va, width, height, width * 4, rgba, Some(&setup))?;
+        st.download_bytes_from_vram(va, pixels)
+    });
+    result.is_ok() && pixels.chunks_exact(4).all(|p| p == color)
+}
+
 /// End-to-end hardware test inside `GOP_VRAM_RESERVE` (`0 MiB` LLM cost):
 /// binds `TIC` (linear + block-linear) & `TSC` descriptor pools, emits pipeline state,
 /// performs a `64x64` `RGBA8` `0xC597` ROP clear, and checks every pixel via DMA readback.

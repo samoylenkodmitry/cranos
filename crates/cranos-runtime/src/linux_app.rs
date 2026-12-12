@@ -1,6 +1,7 @@
 //! A boot-owned list of Linux launch targets. Names carry no authority.
 //! Each entry selects a read-only image and one entry point inside that image.
 use crate::guest_net::Ports;
+use crate::render::Backend;
 use alloc::{format, string::String, vec::Vec};
 
 pub const MAX_BYTES: usize = 4096;
@@ -12,6 +13,7 @@ pub struct Entry {
     program: String,
     pub label: String,
     pub web: bool,
+    pub render: Option<Backend>,
     pub extra: Option<Ports>,
     pub memory_mib: usize,
 }
@@ -27,8 +29,13 @@ impl Entry {
         } else {
             ""
         };
+        let render = if self.render.is_some() {
+            "bash /render.sh || exit 1\n"
+        } else {
+            ""
+        };
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{render}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
@@ -66,6 +73,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let mut web = false;
         let mut extra = None;
         let mut memory = None;
+        let mut render = None;
         for parameter in parameters {
             let decimal = |value: &str| {
                 if !value.bytes().all(|c| c.is_ascii_digit()) {
@@ -84,6 +92,8 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                             .ok_or("invalid public port range")?,
                     );
                 }
+                Some(("render", "gpu")) if render.is_none() => render = Some(Backend::Hardware),
+                Some(("render", "cpu")) if render.is_none() => render = Some(Backend::Reference),
                 Some(("ram", value)) if memory.is_none() => {
                     let mib = decimal(value)? as usize;
                     // Keep guest RAM below the virtual device windows at 0xd0000000.
@@ -121,6 +131,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             program: program.into(),
             label: label.into(),
             web,
+            render,
             extra,
             memory_mib: memory.unwrap_or(1344),
         });
@@ -147,6 +158,18 @@ mod tests {
             "#!/usr/bin/bash\nexport CRANOS_XRGB=1\nexec bash /mnt/launch.sh reader\n"
         );
         assert_ne!(entries[0].script(), entries[1].script());
+    }
+
+    #[test]
+    fn render_backend_requires_a_single_explicit_grant() {
+        let entries = parse(b"d a+render=gpu A\nd b+render=cpu B\nd c C").unwrap();
+        assert_eq!(entries[0].render, Some(Backend::Hardware));
+        assert_eq!(entries[1].render, Some(Backend::Reference));
+        assert!(entries[1].script().contains("/render.sh"));
+        assert_eq!(entries[2].render, None);
+        assert!(!entries[2].script().contains("/render.sh"));
+        assert!(parse(b"d a+render=cpu+render=gpu A").is_err());
+        assert!(parse(b"d a+render=bad A").is_err());
     }
 
     #[test]

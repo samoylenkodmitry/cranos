@@ -10,6 +10,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
 use crate::svm::GuestRegs;
+use cranos_runtime::render;
+
+mod render_queue;
 
 /// Base GPA of the `virtio-console` MMIO v2 register window.
 pub const VIRTIO_MMIO_BASE: u64 = 0xD000_0000;
@@ -20,6 +23,9 @@ const VIRTIO_BLK_END: u64 = VIRTIO_BLK_MMIO_BASE + 0x200;
 /// Base GPA of the read-write workspace `virtio-blk` MMIO v2 register window.
 pub const VIRTIO_BLK_RW_MMIO_BASE: u64 = 0xD000_2000;
 const VIRTIO_BLK_RW_END: u64 = VIRTIO_BLK_RW_MMIO_BASE + 0x200;
+
+const RENDER_BASE: u64 = 0xD000_3000;
+const RENDER_END: u64 = RENDER_BASE + 0x200;
 
 const IOAPIC_BASE: u64 = 0xFEC0_0000;
 const IOAPIC_END: u64 = IOAPIC_BASE + 0x1000;
@@ -163,6 +169,8 @@ impl VirtioMmioDev {
             0x044 => self.selected_queue().map_or(0, |q| u32::from(q.ready)),
             0x060 => self.irq_status,
             0x070 => self.status,
+            // Virtio MMIO reports an absent shared memory region with all bits set.
+            0x0B0 | 0x0B4 => u32::MAX,
             0x0FC => 0,
             0x100 => cfg_u64 as u32,
             0x104 => (cfg_u64 >> 32) as u32,
@@ -306,6 +314,7 @@ pub struct MmioBus<'a> {
     console: VirtioMmioDev,
     blk: VirtioMmioDev,
     blk_rw: VirtioMmioDev,
+    render: Option<render_queue::Control>,
     console_out: Vec<u8>,
     console_rx: &'a [u8],
     console_rx_pos: usize,
@@ -329,6 +338,7 @@ impl<'a> MmioBus<'a> {
             lapic_tpr: 0,
             lapic_svr: 0x0000_01FF,
             lapic_lvt: [0x0001_0000; 6],
+            render: None,
             console: VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2),
             blk: VirtioMmioDev::new(VIRTIO_DEV_BLK, VIRTIO_BLK_F_RO, 1),
             blk_rw: VirtioMmioDev::new(VIRTIO_DEV_BLK, rw_feat, 1),
@@ -348,12 +358,24 @@ impl<'a> MmioBus<'a> {
         (VIRTIO_MMIO_BASE..VIRTIO_CON_END).contains(&gpa)
             || (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_END).contains(&gpa)
             || (VIRTIO_BLK_RW_MMIO_BASE..VIRTIO_BLK_RW_END).contains(&gpa)
+            || (RENDER_BASE..RENDER_END).contains(&gpa)
             || (IOAPIC_BASE..IOAPIC_END).contains(&gpa)
             || (FCH_PM_BASE..FCH_PM_END).contains(&gpa)
             || (LAPIC_BASE..LAPIC_END).contains(&gpa)
     }
 
+    pub fn enable_render(&mut self, owner: cranos_runtime::surface::Binding, backend: render::Backend) {
+        self.render = Some(render_queue::Control::new(owner, backend));
+    }
+
+    pub fn render_irq_pending(&self) -> bool {
+        self.render.as_ref().is_some_and(|gpu| gpu.dev.irq_status & 1 != 0)
+    }
+
     fn read32(&self, gpa: u64) -> u32 {
+        if (RENDER_BASE..RENDER_END).contains(&gpa) {
+            return self.render.as_ref().map_or(0, |gpu| gpu.dev.read32((gpa - RENDER_BASE) as u32, 0));
+        }
         if (VIRTIO_MMIO_BASE..VIRTIO_CON_END).contains(&gpa) {
             return self.console.read32((gpa - VIRTIO_MMIO_BASE) as u32, 0);
         }
@@ -433,6 +455,12 @@ impl<'a> MmioBus<'a> {
     }
 
     unsafe fn write32(&mut self, gpa: u64, val: u32, gbase: u64, ram_bytes: usize) {
+        if (RENDER_BASE..RENDER_END).contains(&gpa) {
+            if let Some(gpu) = &mut self.render {
+                unsafe { gpu.write((gpa - RENDER_BASE) as u32, val, gbase, ram_bytes) };
+            }
+            return;
+        }
         if (VIRTIO_MMIO_BASE..VIRTIO_CON_END).contains(&gpa) {
             if let Some(qidx) = self.console.write32((gpa - VIRTIO_MMIO_BASE) as u32, val) {
                 unsafe { self.service_console(qidx, gbase, ram_bytes) };

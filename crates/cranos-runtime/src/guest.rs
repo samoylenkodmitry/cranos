@@ -5,13 +5,13 @@ use crate::surface::Binding;
 #[derive(Clone, Copy)]
 pub enum Window {
     Job(Binding),
-    Application(Binding),
+    Application(Binding, Option<crate::render::Backend>),
 }
 
 impl Window {
     pub fn binding(self) -> Binding {
         match self {
-            Self::Job(id) | Self::Application(id) => id,
+            Self::Job(id) | Self::Application(id, _) => id,
         }
     }
 }
@@ -50,7 +50,7 @@ impl Budget {
     /// An idle poll from a live desktop client after its first frame starts
     /// a new allowance. A hung guest cannot accumulate unused cycles.
     pub fn suspend(&mut self, elapsed: u64, idle: bool, has_frame: bool) {
-        if matches!(self.window, Some(Window::Application(_)))
+        if matches!(self.window, Some(Window::Application(..)))
             && idle
             && has_frame
             && self.can_enter(elapsed)
@@ -77,8 +77,8 @@ mod tests {
         for (window, idle, frame) in [
             (None, true, true),
             (Some(Window::Job(ID)), true, true),
-            (Some(Window::Application(ID)), false, true),
-            (Some(Window::Application(ID)), true, false),
+            (Some(Window::Application(ID, None)), false, true),
+            (Some(Window::Application(ID, None)), true, false),
         ] {
             let mut b = Budget::new(window, 10, 2);
             b.exited();
@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn repeated_yields_keep_a_client_alive_without_banking_credit() {
-        let mut b = Budget::new(Some(Window::Application(ID)), 10, 2);
+        let mut b = Budget::new(Some(Window::Application(ID, None)), 10, 2);
         for _ in 0..50 {
             assert!(b.can_enter(9));
             b.exited();

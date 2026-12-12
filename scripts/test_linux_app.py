@@ -30,7 +30,7 @@ def region(bmp, x, y, w, h):
 
 
 def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
-          expect_import=None):
+          expect_import=None, expect_render=None):
     desktop = Desktop(client, capture)
 
     def job(action, **args):
@@ -71,6 +71,15 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
                 assert (info["width"], info["height"]) == (1120, 700)
                 assert desktop.get("/vm/status")["vm_arena_used_bytes"] > 0
                 print(f"Application {index} first frame in {time.monotonic()-launched:.2f}s", flush=True)
+                if expect_render:
+                    stats = info["render"]
+                    if index in (0, 1):
+                        assert stats and stats["backend"] == expect_render, info
+                        assert stats["clears"] == stats["readbacks"] == 2, info
+                        assert stats["fences"] >= 4 and not stats["errors"], info
+                        print("PASS Linux DRM client before application", index, stats, flush=True)
+                    else:
+                        assert stats is None, info
                 return info["surface_id"]
             time.sleep(0.1)
         raise AssertionError("missing first application frame")
@@ -277,6 +286,8 @@ def main():
     parser.add_argument("--web", action="store_true", help="enable QEMU internet and test the public Chromium site")
     parser.add_argument("--wine", action="store_true", help="exercise Wine after Chrome and XCalc")
     parser.add_argument("--d3d11", type=Path, help="add the compiled Direct3D test to a temporary initramfs")
+    parser.add_argument("--expect-render", choices=("cpu", "gpu"),
+                        help="check two DRM clears before each of the first two applications")
     parser.add_argument("--expect-import", choices=("gpu", "cpu"),
                         help="require the requested XRGB conversion path for every client")
     args = parser.parse_args()
@@ -305,7 +316,8 @@ def main():
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         probe(tmp, boot, model_disk=disk, allow_web=args.web, console_token=token,
               exercise=lambda port: check(CranosClient("127.0.0.1", port, token=token), args.capture,
-                                          args.browse_seconds, args.web, args.wine, bool(args.d3d11), args.expect_import))
+                                          args.browse_seconds, args.web, args.wine, bool(args.d3d11),
+                                          args.expect_import, args.expect_render))
 
 
 if __name__ == "__main__":

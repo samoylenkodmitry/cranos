@@ -14,6 +14,7 @@ pub mod linux_app;
 #[cfg(target_os = "zkvm")]
 mod math;
 pub mod process;
+pub mod render;
 pub mod saved_apps;
 pub mod scheduler;
 pub mod service;

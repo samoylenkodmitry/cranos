@@ -10,16 +10,16 @@ if [[ "$PROFILE" == "dev" ]]; then
     TARGET_SUBDIR="debug"
 fi
 
-FEAT_ARGS=()
+# Bash 3.2 treats an empty array as unset under nounset.
+KERNEL_ARGS=(-p cranos-kernel)
 if [[ -n "${CRANOS_FEATURES:-}" ]]; then
-    FEAT_ARGS=(--features "$CRANOS_FEATURES")
+    KERNEL_ARGS+=(--features "$CRANOS_FEATURES")
 fi
 
 echo "==> [1/2] Building cranos-kernel (x86_64-cranos.json, $PROFILE${CRANOS_FEATURES:+, features=$CRANOS_FEATURES})..."
 RUSTFLAGS="-C link-arg=-T$ROOT/crates/cranos-kernel/linker.ld --cfg getrandom_backend=\"custom\"" \
     cargo +nightly build \
-    -p cranos-kernel \
-    "${FEAT_ARGS[@]}" \
+    "${KERNEL_ARGS[@]}" \
     $CARGO_FLAG \
     --target "$ROOT/x86_64-cranos.json" \
     -Z json-target-spec \

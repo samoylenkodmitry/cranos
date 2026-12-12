@@ -6,6 +6,7 @@ A launch returns an activation ID and an optional view ID as soon as the host ac
 
 | Field | Scope |
 | --- | --- |
+| width, height | Last content size in the attached view |
 | turns | User mode entries, including resumes and service continuations |
 | yields | Timer interruptions that returned control to the desktop |
 | cpu_ns | Total elapsed time inside the user dispatch boundary |
@@ -13,8 +14,12 @@ A launch returns an activation ID and an optional view ID as soon as the host ac
 | service_ns | Time spent in synchronous service calls |
 | frames | Complete frames from the process |
 | published | Frames delivered to the current view |
+| presented | Distinct frame sequences in a completed framebuffer update of this view |
+| replaced | Frames superseded before that update |
+| missed | Elapsed 60 Hz periods without an update when the next paced frame arrived |
+| max_gap_ns | Longest interval between completed updates during animation |
 | discarded | Frames that arrived after their view closed |
-| pending | True while the process has unfinished work or queued input |
+| pending | True while the process has unfinished work, queued input or a due animation tick |
 
 The CPU measurements include transitions between user and kernel modes. A virtual machine can lose host CPU time during a measurement. The counters do not measure display scanout.
 
@@ -26,7 +31,7 @@ The kernel saves the complete user interrupt frame and the x87 and SSE state. It
 
 The startup budget is 350 ms of dispatch time. A later frame has a 50 ms budget. Suspension leaves the remaining budget intact. A service continuation spends the same budget. The process loses its activation after it exhausts the budget. A stop drops pending computation and releases all service grants.
 
-This first scheduler targets standalone applications on one core. An image load or a blocking device operation can still delay the desktop. The bootstrap runner retains its synchronous deadline. Window drawing still depends on input. The system needs measurements of actual frame presentation under sustained load.
+This first scheduler targets standalone applications on one core. An image load or a blocking device operation can still delay the desktop. The bootstrap runner retains its synchronous deadline.
 
 ## Regression checks
 
@@ -38,3 +43,18 @@ python3 scripts/test_scheduler_boot.py --efi dist/cranos.efi \
 ```
 
 The [test](../scripts/test_scheduler_boot.py) launches two copies of a [finite computation](../crates/cranos-user/src/bin/schedule.rs). Each holds an independent accumulator in a volatile SIMD register. The program checks the sum before submitting its first frame. The test observes both programs in progress. It also closes a window during execution and rejects a stale query after cancellation. A separate stalled process consumes its CPU budget while the desktop answers requests. The output reports the longest measured dispatch and the number of timer yields.
+
+## Frame delivery
+
+An adaptive process requests another frame with `animation_reply(width, height)`. The [Cranpose adapter](../crates/cranos-user/src/shell.rs) uses this reply for pending animation and transient callbacks. The [stripe test](../crates/cranos-user/src/bin/cadence.rs) uses the same interface without a toolkit. A standard `window_reply` ends the request. A hidden view loses its clock. A new view gets fresh counters.
+
+The scheduler offers one `TICK` event when 16,666,667 ns have elapsed. Pending input takes priority. An input frame can satisfy the same period. Late work skips older ticks. The scheduler preserves the original phase. A steady animation needs no synthetic pointer input.
+
+The compositor tracks each image by view and sequence. The counter advances after the host composites that window and flushes the framebuffer. An unrelated redraw cannot acknowledge an unrendered image. A late update satisfies one target. The counter records the other elapsed targets as missed. A replaced image has its own counter. A stopped view has no outstanding target.
+
+The [boot test](../scripts/test_frame_boot.py) checks movement in two screen captures. It measures completed updates across a process timeout and a write to a separate disposable NVMe image. The storage interval includes opening the writer and at least five updates. The maximum interval covers the entire view lifetime. The test also checks that a hidden process stops drawing. The operating system cannot infer the time of panel scanout or headset latency from these counters. A higher window can cover the completed image.
+
+```sh
+python3 scripts/test_frame_boot.py --efi dist/cranos.efi --app dist/cadence.elf \
+    --stalled dist/stalled.elf --store dist/private.elf --capture dist/frames
+```

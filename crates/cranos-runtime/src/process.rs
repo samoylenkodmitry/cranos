@@ -56,3 +56,29 @@ pub fn image(bytes: &[u8]) -> Result<elf::Image, String> {
     }
     Ok(image)
 }
+
+/// An opt-in frame type enables keyboard and resize events. Existing fixed
+/// producers keep the original type and receive pointer events only.
+const ADAPTIVE: u64 = 0x4352_0002_0000_0000;
+pub const fn window_reply(width: u32, height: u32) -> u64 {
+    ADAPTIVE | ((width as u64) << 16) | height as u64
+}
+pub fn window_size(reply: u64) -> Option<(u32, u32, usize, bool)> {
+    let adaptive = reply >> 32 == ADAPTIVE >> 32 || requests_frame(reply);
+    let (w, h, n) = frame_size(if adaptive {
+        (reply & 0xffff_ffff) | TAG
+    } else {
+        reply
+    })?;
+    Some((w, h, n, adaptive))
+}
+
+/// The next frame request expires when the view closes. A later window_reply
+/// stops animation without changing the window's input capabilities.
+const ANIMATED: u64 = 0x4352_0003_0000_0000;
+pub const fn animation_reply(width: u32, height: u32) -> u64 {
+    ANIMATED | ((width as u64) << 16) | height as u64
+}
+pub fn requests_frame(reply: u64) -> bool {
+    reply >> 32 == ANIMATED >> 32
+}

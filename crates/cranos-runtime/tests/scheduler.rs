@@ -28,3 +28,43 @@ fn service_reentry_and_yields_cannot_renew_a_frame_budget() {
     assert!(startup.charge(349_999_999));
     assert!(!startup.charge(u64::MAX));
 }
+
+use cranos_runtime::scheduler::{FrameClock, PERIOD_NS as P};
+
+#[test]
+fn one_presentation_covers_only_one_overdue_slot() {
+    let mut clock = FrameClock::default();
+    assert!(!clock.ready(0));
+    clock.publish(1, 0, true);
+    clock.present(1, 0);
+    assert!(!clock.ready(P - 1));
+    assert!(clock.ready(P));
+    clock.publish(2, P, true);
+    clock.present(2, P + 10);
+    clock.publish(3, 2 * P, true);
+    clock.present(3, 5 * P + 10);
+    assert_eq!(
+        (clock.presented, clock.missed, clock.max_gap_ns),
+        (3, 3, 4 * P)
+    );
+    assert!(!clock.ready(6 * P - 1));
+    assert!(clock.ready(6 * P));
+}
+
+#[test]
+fn only_the_current_draw_counts_and_idle_time_is_free() {
+    let mut clock = FrameClock::default();
+    clock.publish(1, 0, true);
+    clock.publish(2, 10, true);
+    clock.present(1, 11);
+    assert_eq!((clock.presented, clock.replaced), (0, 1));
+    clock.present(2, 12);
+    clock.present(2, P);
+    assert!(clock.ready(P));
+    clock.publish(3, P, false);
+    clock.present(3, P + 10);
+    assert!(!clock.ready(u64::MAX));
+    clock.publish(4, 50 * P, true);
+    clock.present(4, 50 * P);
+    assert_eq!((clock.presented, clock.missed, clock.max_gap_ns), (3, 0, 0));
+}

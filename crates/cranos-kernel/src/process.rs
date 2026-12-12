@@ -152,6 +152,8 @@ pub struct Stats {
 }
 
 pub struct Process {
+    pub adaptive: bool,
+    pub animate: bool,
     pub stats: Stats,
     work: Option<Work>,
     space: Space,
@@ -194,6 +196,8 @@ impl Process {
             services: Services::open(file, bytes),
             work: None,
             stats: Stats::default(),
+            adaptive: false,
+            animate: false,
         })
     }
 
@@ -282,8 +286,13 @@ impl Process {
                 .saturating_add(cpu::now_nanos().saturating_sub(start));
             return Ok(None);
         }
-        let (w, h, n) = abi::frame_size(reply).ok_or("invalid user frame")?;
+        let (w, h, n, adaptive) = abi::window_size(reply).ok_or("invalid user frame")?;
         let frame = buffer[..n].to_vec();
+        if self.stats.frames != 0 && self.adaptive != adaptive {
+            return Err("changed window protocol during a run".into());
+        }
+        self.adaptive = adaptive;
+        self.animate = abi::requests_frame(reply);
         self.stats.frames += 1;
         self.work = None;
         Ok(Some((w, h, frame)))

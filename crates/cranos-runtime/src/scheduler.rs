@@ -49,3 +49,63 @@ impl Budget {
         true
     }
 }
+
+/// A view requests its next frame one reply at a time. The desktop takes
+/// one turn for an overdue view and never queues a burst of old ticks.
+pub const PERIOD_NS: u64 = 16_666_667;
+
+#[derive(Default)]
+pub struct FrameClock {
+    due: Option<u64>,
+    target: Option<u64>,
+    pending: Option<u64>,
+    last: Option<u64>,
+    pub presented: u64,
+    pub missed: u64,
+    pub replaced: u64,
+    pub max_gap_ns: u64,
+}
+
+impl FrameClock {
+    pub fn ready(&self, now: u64) -> bool {
+        self.due.is_some_and(|due| now >= due)
+    }
+
+    pub fn publish(&mut self, seq: u64, now: u64, again: bool) {
+        if self.pending.replace(seq).is_some() {
+            self.replaced += 1;
+        }
+        if again {
+            let due = *self.due.get_or_insert(now.saturating_add(PERIOD_NS));
+            self.target.get_or_insert(due);
+            if now >= due {
+                self.due = Some(now.saturating_add(PERIOD_NS - (now - due) % PERIOD_NS));
+            }
+        } else {
+            self.due = None;
+            self.target = None;
+            self.last = None;
+        }
+    }
+
+    /// One completed update satisfies one elapsed period. A redraw before
+    /// the next deadline does not move the periodic clock. A late draw
+    /// cannot pay back missed periods by submitting extra frames.
+    pub fn present(&mut self, seq: u64, now: u64) {
+        if self.pending != Some(seq) {
+            return;
+        }
+        self.pending = None;
+        self.presented += 1;
+        let Some(due) = self.target else { return };
+        if let Some(previous) = self.last.replace(now) {
+            self.max_gap_ns = self.max_gap_ns.max(now.saturating_sub(previous));
+        }
+        if now >= due {
+            let missed = (now - due) / PERIOD_NS;
+            self.missed += missed;
+            self.target = Some(now.saturating_add(PERIOD_NS - (now - due) % PERIOD_NS));
+            self.due = self.target;
+        }
+    }
+}

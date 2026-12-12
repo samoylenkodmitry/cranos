@@ -7,6 +7,7 @@ members = [
     "crates/cranos-runtime",
     "crates/cranos-kernel",
     "crates/cranos-user",
+    "crates/cranos-window",
 ]
 # cranos-boot and cranos-kernel compile for different targets, so scripts/build.sh
 # builds each member with its own target.

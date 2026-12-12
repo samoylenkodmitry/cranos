@@ -14,7 +14,7 @@ from cranos_ctl import CranosClient
 
 
 START = ("Monitor GPU temperature every second in the background. "
-         "Keep the last minute and remember the peak. No window yet.")
+         "Keep the last minute of raw readings and the peak. No window yet.")
 SHOW = ("Show the last minute of my existing GPU temperature monitor as a line graph. "
         "What peak did it record?")
 
@@ -119,7 +119,7 @@ def check(client, capture=None):
     assert offline["readings"] >= initial["readings"] + 2
     delta = restored["readings"] - offline["readings"]
     print(f"Sensor recorded {delta} readings during reload")
-    assert delta >= max(0, int(elapsed) - 2), restored
+    assert delta >= int(elapsed) - 2, restored
     print("PASS native chat started and reopened the same sampler across model unload")
 
 

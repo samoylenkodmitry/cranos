@@ -20,10 +20,14 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/buttons/out"
           cargo +nightly run -p cranos-runtime --example buttons > "$RUNNER_TEMP/buttons/app.rs"
+          mkdir -p "$RUNNER_TEMP/field/out"
+          cargo +nightly run -p cranos-runtime --example field > "$RUNNER_TEMP/field/app.rs"
           cd "$RUNNER_TEMP/buttons"
           echo 'SECTIONS { . = 0x8000001010; .text : { *(.text*) *(.rodata*) } }' > app.ld
           export RUSTUP_TOOLCHAIN=nightly APP_LINKER_SCRIPT=app.ld
           APP_SYSROOT=$(rustc --print sysroot) bash "$GITHUB_WORKSPACE/scripts/build_rust_app.sh"
+          cd "$RUNNER_TEMP/field"
+          APP_SYSROOT=$(rustc --print sysroot) APP_LINKER_SCRIPT="$RUNNER_TEMP/buttons/app.ld" bash "$GITHUB_WORKSPACE/scripts/build_rust_app.sh"
       - name: Link the standalone Linux window application
         run: |
           rustc +nightly --edition 2024 -C panic=abort -C opt-level=2 -C relocation-model=static \

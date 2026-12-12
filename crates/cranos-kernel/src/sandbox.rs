@@ -467,12 +467,34 @@ pub fn exec_loaded_elf_ring3(
     a3: u64,
     timeout_ms: u64,
 ) -> Result<SandboxRun, SandboxError> {
+    exec_with_exchange(elf, plan, [a0, a1, a2, a3], &mut [], timeout_ms)
+}
+
+/// Copy a bounded message into the end of the private data mapping. Register
+/// one names this region. The host retains ownership of the destination.
+pub(crate) fn exec_with_exchange(
+    elf: &[u8],
+    plan: &crate::elf_loader::LoadedElfPlan,
+    mut args: [u64; 4],
+    exchange: &mut [u8],
+    timeout_ms: u64,
+) -> Result<SandboxRun, SandboxError> {
     if !is_ready() {
         return Err(SandboxError::NotReady("Ring-3 sandbox not initialized"));
     }
     let code_phys = CODE_PHYS.load(Ordering::Acquire);
     let data_phys = DATA_PHYS.load(Ordering::Acquire);
     let stack_phys = STACK_PHYS.load(Ordering::Acquire);
+    let offset = SANDBOX_DATA_SIZE
+        .checked_sub(exchange.len())
+        .ok_or(SandboxError::NotReady("exchange too large"))?;
+    if !exchange.is_empty() {
+        if plan.data_segs.iter().any(|&(_, _, dest, size)| dest.saturating_add(size) > offset) {
+            return Err(SandboxError::NotReady("exchange overlaps executable data"));
+        }
+        args[1] = SANDBOX_DATA_VA + offset as u64;
+    }
+    let scratch = (data_phys as *mut u8).wrapping_add(offset);
     unsafe {
         let code_dst = code_phys as *mut u8;
         let data_dst = data_phys as *mut u8;
@@ -502,19 +524,32 @@ pub fn exec_loaded_elf_ring3(
                 );
             }
         }
+        if !exchange.is_empty() {
+            core::ptr::copy_nonoverlapping(exchange.as_ptr(), scratch, exchange.len());
+        }
     }
-    run_prepared_ring3(
+    let result = run_prepared_ring3(
         plan.entry_va,
         code_phys,
         data_phys,
         stack_phys,
         plan.total_code_bytes,
-        a0,
-        a1,
-        a2,
-        a3,
+        args[0],
+        args[1],
+        args[2],
+        args[3],
         timeout_ms,
-    )
+    );
+    if !exchange.is_empty() {
+        // Control has returned to the host. Never follow a user pointer.
+        unsafe {
+            if result.is_ok() {
+                core::ptr::copy_nonoverlapping(scratch, exchange.as_mut_ptr(), exchange.len());
+            }
+            core::ptr::write_bytes(scratch, 0, exchange.len());
+        }
+    }
+    result
 }
 
 /// Assembles and executes x86_64 code in hardware-isolated Ring 3 (`CPL=3`) with `W^X` code,

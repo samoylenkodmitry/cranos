@@ -1,5 +1,6 @@
 #![no_std]
 extern crate alloc;
+pub mod application;
 pub mod builder;
 pub mod interactive;
 pub mod saved_apps;

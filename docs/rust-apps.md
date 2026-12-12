@@ -14,7 +14,7 @@ The compiler leaves the old controls active. CranOS keeps the live clock when it
 
 The **Save** button in the app window does the same job. A saved app appears in the main **CranOS** menu after reboot. The launcher opens the compiled app without a model or a Linux builder. The clock reopens paused at its saved reading. **Undo** switches to the previous executable and keeps the current reading.
 
-**Hide** closes the view. A running clock keeps advancing while hidden. **Cranpose Apps** can also reopen an unsaved app until reboot. CranOS currently supports four named apps at once. Each app has one timer and one unsigned counter.
+**Hide** closes the view. A running clock keeps advancing while hidden. **Cranpose Apps** can also reopen an unsaved app until reboot. CranOS currently supports four named apps at once. The timer adapter provides one clock and one unsigned counter. The [field adapter](#editable-input) supports text programs.
 
 ## Tool interface
 
@@ -44,7 +44,7 @@ The host sends the generated Rust file and a fixed build script to the compiler.
 
 The `save` action records both verified revisions and the current data. The report includes `saved` and `undo_build_id`. A zero undo ID means the app has only one revision. The `unpin` action keeps the app in memory for this session and removes its entry from the next boot. The `remove` action also drops the live instance. Backup files can still contain earlier data.
 
-CranOS stores the Rust button source and compiled code in `CRAPP*.DAT` on the EFI partition. Separate `CRDAT*.DAT` records select a code file by SHA-256 and store the clock reading and counter. An update writes the inactive code file first. It publishes the new record after readback. A failed save preserves the previous revision. CranOS checks the files at boot and tries the previous record if the newest pair fails validation. The first use of a restored executable repeats its sandbox preview.
+CranOS stores the Rust button source and compiled code in `CRAPP*.DAT` on the EFI partition. Separate `CRDAT*.DAT` records select a code file by SHA-256 and store the application payload. An update writes the inactive code file first. It publishes the new record after readback. A failed save preserves the previous revision. CranOS checks the files at boot and tries the previous record if the newest pair fails validation. The first use of a restored executable repeats its sandbox preview.
 
 Button presses and accepted edits update saved data. Hiding the app or requesting a clean reboot also saves a running clock. The clock does not write to storage on every tick. A sudden loss of power can lose time since the last save.
 
@@ -76,3 +76,38 @@ python3 scripts/test_saved_app.py HOST restore --capture saved-test
 The runtime stores bounded bytes under a nonzero schema number. A commit selects a revision from the matching code file. The application adapter owns the conversion between bytes and live data. The current maximum payload is 16 KiB per app. A checkpoint with an unknown revision or a different schema fails before a disk write.
 
 The reader accepts `CRAPP001` and `CRDAT001` from the first timer release. The clock adapter reads those 16 bytes as schema 1. Opening the launcher preserves the existing files. A changed reading writes `CRDAT002` and can still refer to the original executable. A code update writes `CRAPP002`. Older CranOS builds cannot read new records. Keep a backup of the EFI partition before a downgrade.
+
+## Editable input
+
+The field adapter uses the same build, save and restore path as the timer. A program can declare a UTF-8 field with a schema number from 2 through 4294967295. Each button supplies a Rust expression that returns a string slice. The value `state` holds the last accepted text. The value `input` holds the draft. This example defines a small editor.
+
+```text
+@field 2
+Apply: input
+Revert: state
+Clear: ""
+```
+
+A click on **Pin** saves the app in the launcher. **Apply** commits the draft. A pinned app also writes that value to disk. **Revert** discards the draft. **Clear** commits an empty string. **Undo** changes the program revision and keeps the current data.
+
+The window marks a pending edit as **Unsaved draft**. Hiding the window keeps that draft in memory. An external button press cannot replace the draft. A reboot loses uncommitted text. The field accepts up to 16 KiB of UTF-8. An update with a different schema requires an explicit migration. The current adapter rejects that update.
+
+```jsonl
+{"name":"rust_app","args":{"action":"build","name":"Journal","source":"@field 2\nApply: input\nRevert: state"}}
+{"name":"rust_app","args":{"action":"save","name":"Journal"}}
+{"name":"rust_app","args":{"action":"press","name":"Journal","button":"Apply","input":"First entry"}}
+{"name":"rust_app","args":{"action":"append","name":"Journal","source":"Clear: \"\""}}
+```
+
+### Execution contract
+
+The runtime supplies a private buffer to each invocation. The first argument selects a button. Button zero returns the current value. The second argument points to the buffer in user space. The remaining arguments hold the lengths of the current value and input. The buffer reserves 16 KiB each for the current value, the input and the candidate output. The host rejects overlap with ELF data segments. It checks the response version and size before it validates UTF-8. It copies the output from a fixed location and clears the exchange after the call. Both the handler and its preview run in Ring 3. The host still owns the Cranpose controls. Full process isolation remains a separate milestone.
+
+### Two-app test
+
+The [test](../scripts/test_application.py) requires one saved timer with a nonzero paused reading and two laps. Both boots use the same EFI partition without a loaded model. The first boot needs the builder. The second can omit its disk. The test creates a new saved app named Notes.
+
+```sh
+python3 scripts/test_application.py HOST write --capture application-test
+python3 scripts/test_application.py HOST reopen --capture application-test
+```

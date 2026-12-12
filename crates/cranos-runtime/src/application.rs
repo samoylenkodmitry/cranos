@@ -1,0 +1,316 @@
+//! Adapters for compiled controls. The host runs an executable and displays
+//! a view. Only an adapter interprets an application's private payload.
+use crate::interactive::{Clock, Program, State};
+use crate::saved_apps::{LEGACY_SCHEMA, PAYLOAD_MAX, Snapshot};
+use alloc::{format, string::String, vec};
+
+/// A nonempty exchange replaces argument 1 with its user-space address.
+/// No address supplied by a program is dereferenced by the host.
+pub type Invoke<'a> = dyn FnMut([u64; 4], &mut [u8]) -> Result<u64, String> + 'a;
+
+#[derive(Clone)]
+pub enum Session {
+    Clock(Clock),
+    Field { schema: u64, text: String },
+}
+
+pub enum Content {
+    Display(String),
+    Input(String),
+}
+
+pub struct View {
+    pub content: Content,
+    pub status: &'static str,
+    pub detail: String,
+    pub active: bool,
+}
+
+fn valid_text(text: &str) -> bool {
+    text.len() <= PAYLOAD_MAX
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+}
+
+impl Session {
+    pub fn restore(data: &Snapshot) -> Result<Self, &'static str> {
+        match data.schema {
+            LEGACY_SCHEMA => Ok(Self::Clock(Clock::paused(State::restore(data)?))),
+            2..=MAX_SCHEMA => {
+                let text = core::str::from_utf8(&data.bytes).map_err(|_| "invalid UTF-8 data")?;
+                if !valid_text(text) {
+                    return Err("invalid field data");
+                }
+                Ok(Self::Field {
+                    schema: data.schema,
+                    text: text.into(),
+                })
+            }
+            _ => Err("unsupported application schema"),
+        }
+    }
+    pub fn schema(&self) -> u64 {
+        match self {
+            Self::Clock(_) => LEGACY_SCHEMA,
+            Self::Field { schema, .. } => *schema,
+        }
+    }
+    pub fn snapshot(&self, now: u64) -> Snapshot {
+        match self {
+            Self::Clock(clock) => clock.read(now).snapshot(),
+            Self::Field { schema, text } => Snapshot {
+                schema: *schema,
+                bytes: text.as_bytes().to_vec(),
+            },
+        }
+    }
+    pub fn input(&self) -> Option<&str> {
+        if let Self::Field { text, .. } = self {
+            Some(text)
+        } else {
+            None
+        }
+    }
+    pub fn ticking(&self, now: u64) -> bool {
+        matches!(self,Self::Clock(clock) if clock.read(now).running)
+    }
+    pub fn view(&self, now: u64, metadata: &str) -> View {
+        match self {
+            Self::Clock(clock) => {
+                let state = clock.read(now);
+                let detail = if !metadata.is_empty() {
+                    format!("{}   {}", metadata, state.count)
+                } else if state.count > 0 {
+                    format!("Count   {}", state.count)
+                } else {
+                    String::new()
+                };
+                let status = if state.running {
+                    "Running"
+                } else if state.ms == 0 {
+                    "Ready"
+                } else {
+                    "Paused"
+                };
+                View {
+                    content: Content::Display(state.time()),
+                    detail,
+                    status,
+                    active: state.running,
+                }
+            }
+            Self::Field { text, .. } => View {
+                content: Content::Input(text.clone()),
+                detail: format!("{} bytes", text.len()),
+                status: "Ready",
+                active: false,
+            },
+        }
+    }
+    pub fn fields(&self, now: u64, metadata: &str, escape: fn(&str) -> String) -> String {
+        match self {
+            Self::Clock(clock) => {
+                let s = clock.read(now);
+                format!(
+                    r#""running":{},"ms":{},"count":{},"counter":"{}""#,
+                    s.running,
+                    s.ms,
+                    s.count,
+                    escape(metadata)
+                )
+            }
+            Self::Field { schema, text } => {
+                format!(r#""schema":{},"text":"{}""#, schema, escape(text))
+            }
+        }
+    }
+}
+
+pub struct Package {
+    pub source: String,
+    controls: Program,
+    schema: u64,
+}
+
+fn scalar(step: &mut Invoke<'_>, index: usize, s: State) -> Result<State, String> {
+    State::decode(step(
+        [index as u64, s.ms, s.count, s.running as u64],
+        &mut [],
+    )?)
+    .map_err(String::from)
+}
+
+// The exchange holds three equally sized, disjoint regions. The executable
+// reads the old value and the input, then writes the candidate value.
+const RESPONSE: u64 = 0x4352_4601_0000_0000;
+const MAX_SCHEMA: u64 = u32::MAX as u64;
+
+fn submit(step: &mut Invoke<'_>, index: usize, old: &str, input: &str) -> Result<String, String> {
+    if !valid_text(old) || !valid_text(input) {
+        return Err("invalid or oversized input".into());
+    }
+    let mut frame = vec![0u8; 3 * PAYLOAD_MAX];
+    frame[..old.len()].copy_from_slice(old.as_bytes());
+    frame[PAYLOAD_MAX..PAYLOAD_MAX + input.len()].copy_from_slice(input.as_bytes());
+    let result = step(
+        [index as u64, 0, old.len() as u64, input.len() as u64],
+        &mut frame,
+    )?;
+    let len = (result ^ RESPONSE) as usize;
+    let bytes = frame[2 * PAYLOAD_MAX..]
+        .get(..len)
+        .ok_or("invalid application reply")?;
+    let text = core::str::from_utf8(bytes).map_err(|_| "invalid application UTF-8")?;
+    if !valid_text(text) {
+        return Err("unsupported control in application reply".into());
+    }
+    Ok(text.into())
+}
+
+impl Package {
+    pub fn metadata(&self) -> &str {
+        &self.controls.counter
+    }
+    pub fn labels(&self) -> &[String] {
+        &self.controls.labels
+    }
+
+    pub fn parse(name: &str, source: &str, metadata: &str) -> Result<Self, &'static str> {
+        let (schema, body) = if let Some(rest) = source.trim_start().strip_prefix("@field ") {
+            let (id, body) = rest.split_once('\n').ok_or("missing field controls")?;
+            let id = id
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "invalid field schema")?;
+            if !(2..=MAX_SCHEMA).contains(&id) || !metadata.is_empty() {
+                return Err("invalid field schema or metadata");
+            }
+            (id, body)
+        } else {
+            (LEGACY_SCHEMA, source)
+        };
+        let controls = Program::parse(name, body, metadata)?;
+        let source = if schema == LEGACY_SCHEMA {
+            controls.source.clone()
+        } else {
+            format!("@field {schema}\n{}", controls.source)
+        };
+        Ok(Self {
+            source,
+            controls,
+            schema,
+        })
+    }
+    pub fn initial(&self) -> Session {
+        if self.schema == LEGACY_SCHEMA {
+            Session::Clock(Clock::default())
+        } else {
+            Session::Field {
+                schema: self.schema,
+                text: String::new(),
+            }
+        }
+    }
+    pub fn check(&self, session: &Session) -> Result<(), &'static str> {
+        if self.schema != session.schema() {
+            return Err("incompatible application schema");
+        }
+        Ok(())
+    }
+    pub fn preview(
+        &self,
+        session: &Session,
+        now: u64,
+        step: &mut Invoke<'_>,
+    ) -> Result<(), String> {
+        self.check(session)?;
+        match session {
+            Session::Clock(clock) => self
+                .controls
+                .preview(clock.read(now), |i, s| scalar(step, i, s)),
+            Session::Field { text, .. } => {
+                for sample in ["", "Aβ\n☀", text] {
+                    if submit(step, 0, sample, "")? != sample {
+                        return Err("read changed state".into());
+                    }
+                    for index in 1..=self.controls.labels.len() {
+                        let next = submit(step, index, sample, "draft λ")?;
+                        if submit(step, 0, &next, "")? != next {
+                            return Err("read changed result".into());
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+    pub fn press(
+        &self,
+        session: &Session,
+        now: u64,
+        index: usize,
+        input: Option<&str>,
+        step: &mut Invoke<'_>,
+    ) -> Result<Session, String> {
+        self.check(session)?;
+        if index >= self.controls.labels.len() {
+            return Err("unknown button".into());
+        }
+        match session {
+            Session::Clock(clock) => {
+                if input.is_some() {
+                    return Err("unexpected text input".into());
+                }
+                let mut next = *clock;
+                next.press(now, |s| scalar(step, index + 1, s))?;
+                Ok(Session::Clock(next))
+            }
+            Session::Field { schema, text } => {
+                let next = submit(step, index + 1, text, input.unwrap_or(text))?;
+                Ok(Session::Field {
+                    schema: *schema,
+                    text: next,
+                })
+            }
+        }
+    }
+
+    pub fn rust(&self) -> String {
+        if self.schema == LEGACY_SCHEMA {
+            return self.controls.rust();
+        }
+        let mut arms = String::new();
+        for (i, line) in self.controls.source.lines().enumerate() {
+            let body = line.split_once(':').unwrap().1;
+            arms.push_str(&format!("{} => {{ {body}\n}},\n", i + 1));
+        }
+        format!(
+            r#"#![no_std]
+#[forbid(unsafe_code)]
+fn handle<'a>(button:u64,state:&'a str,input:&'a str)->&'a str {{
+    match button {{
+        {arms}
+        _ => state,
+    }}
+}}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _start(button:u64, base:*mut u8, old:usize, len:usize)->u64 {{
+    const CAP:usize={PAYLOAD_MAX};
+    if old>CAP || len>CAP {{ return 0; }}
+    // The host supplies validated UTF-8 in two non-overlapping input regions.
+    unsafe {{
+        let state=core::str::from_utf8_unchecked(core::slice::from_raw_parts(base,old));
+        let input=core::str::from_utf8_unchecked(core::slice::from_raw_parts(base.add(CAP),len));
+        let out=handle(button,state,input).as_bytes();
+        if out.len()>CAP {{return 0;}}
+        for (i,b) in out.iter().enumerate() {{
+            base.add(2*CAP+i).write_volatile(*b);
+        }}
+        {RESPONSE}u64 | out.len() as u64
+    }}
+}}
+"#
+        )
+    }
+}

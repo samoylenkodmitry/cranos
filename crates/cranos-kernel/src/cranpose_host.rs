@@ -970,7 +970,10 @@ impl WindowRouter {
         let Some(ev) = build_key_event(key, self.modifiers, event_type) else {
             return false;
         };
-        self.window_host.in_scope(|| shell.on_key_event(&ev))
+        let target = self.active_root();
+        self.window_host.in_scope(|| {
+            shell.surface(target).is_some_and(|mut surface| surface.on_key_event(&ev))
+        })
     }
 
     /// Reconciles `WindowHost` declarations against `AppShell`'s secondary surfaces.

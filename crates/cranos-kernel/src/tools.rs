@@ -29,7 +29,7 @@ use crate::xhci;
 
 /// Compact canonical JSON entries for built-in bare-metal specialist tools (`sort_keys=true`).
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
-    r#"{"description":"Create a stopwatch, timer or counter with native Rust buttons. build creates or replaces all buttons. append adds only new buttons to the same name. Both open the window and retain state. Source has 1 to 4 lines, each Label: Rust statements. Use real newlines and short labels. Mutable variables are running (bool), ms (u64 elapsed time automatically advancing when running), count (u64). Example: Add: count+=1;\nReset: running=false; ms=0; count=0; The Reset button must clear all three fields. Only set counter when adding a counter button. It labels count, e.g. Laps. Use save(name) to persist the source, executable, undo and data in the launcher across boots. Use list to find the name. Unpin keeps a temporary copy. Never simulate clicks unless asked.","name":"rust_app","parameters":{"properties":{"action":{"enum":["build","append","query","list","press","close","open","undo","save","unpin","remove"],"type":"string"},"name":{"type":"string"},"source":{"type":"string"},"button":{"type":"string"},"counter":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Build native Rust controls. For an editable text field start the source with @field 2 then a newline. Each button returns &str from state or input. Example: @field 2\nApply: input\nRevert: state. Pass input for a programmatic press. For a stopwatch, timer or counter use the following format. build creates or replaces all buttons. append adds only new buttons to the same name. Both open the window and retain state. Source has 1 to 4 lines, each Label: Rust statements. Use real newlines and short labels. Mutable variables are running (bool), ms (u64 elapsed time automatically advancing when running), count (u64). Example: Add: count+=1;\nReset: running=false; ms=0; count=0; The Reset button must clear all three fields. Only set counter when adding a counter button. It labels count, e.g. Laps. Use save(name) to persist the source, executable, undo and data in the launcher across boots. Use list to find the name. Unpin keeps a temporary copy. Never simulate clicks unless asked.","name":"rust_app","parameters":{"properties":{"action":{"enum":["build","append","query","list","press","close","open","undo","save","unpin","remove"],"type":"string"},"name":{"type":"string"},"source":{"type":"string"},"button":{"type":"string"},"input":{"type":"string"},"counter":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Generate a background telemetry task. sources reports sensor availability. run(id,source) starts or revises it. The source gpu_c 1000 60 1 line keeps one minute at one sample per second. The fields are sensor (cpu_c|gpu_c|cpu_mhz|cpu_fan_pct|gpu_fan_pct), period ms 250..60000, count 2..600, moving average width 1..count, line|bars. Use width 1 for raw readings unless the user asks for smoothing. Use the current result for smoothing. Only plotted_average is smoothed. The latest reading and peak are always raw, even on a bar graph. The window holds valid readings and gaps. The readings count since start can exceed the window. Use list to find existing ids. Use open for a graph. Query returns latest and peak. pin saves the definition for manual start on reboot.","name":"task","parameters":{"properties":{"action":{"enum":["sources","run","start","query","list","open","close","undo","pin","unpin","stop","remove"],"type":"string"},"id":{"type":"string"},"source":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"List firmware ACPI tables (including DSDT and indexed SSDTs) with checksum audit, or hex-dump up to 2 KiB of a named 4-character table (sig, optional index for repeated SSDTs, optional byte offset).","name":"acpi_tables","parameters":{"properties":{"index":{"type":"integer"},"offset":{"type":"integer"},"sig":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Play polyphonic chords, drums (K/S/H/P/T), and melodies on Intel HDA speakers or freq+ms+wave.","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
@@ -333,16 +333,18 @@ pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
                         b't' => out.push('\t'),
                         b'"' => out.push('"'),
                         b'\\' => out.push('\\'),
-                        b'u' if i + 5 <= bytes.len() => {
-                            if let Ok(hex_str) = core::str::from_utf8(&bytes[i + 1..i + 5])
-                                && let Ok(code) = u32::from_str_radix(hex_str, 16)
-                                && let Some(ch) = char::from_u32(code)
-                            {
-                                out.push(ch);
-                                i += 4;
-                            } else {
-                                out.push('u');
-                            }
+                        b'u' => {
+                            let hex = |start| u16::from_str_radix(json.get(start..start+4)?,16).ok();
+                            let high = hex(i+1)?;
+                            i += 4;
+                            let scalar = if (0xd800..=0xdbff).contains(&high) {
+                                if json.get(i+1..i+3)? != "\\u" {return None}
+                                let low = hex(i+3)?;
+                                if !(0xdc00..=0xdfff).contains(&low) {return None}
+                                i += 6;
+                                0x10000 + ((high as u32 - 0xd800) << 10) + (low as u32 - 0xdc00)
+                            } else { high as u32 };
+                            out.push(char::from_u32(scalar)?);
                         }
                         _ => out.push(b as char),
                     }
@@ -2300,7 +2302,8 @@ fn rust_app(json: &str) -> ToolOutcome {
     };
     if !matches!(action.as_str(), "build" | "append") {
         let button = extract_json_str(json, "button").unwrap_or_default();
-        return finish(crate::interactive::action(&action, &name, &button));
+        let input=extract_json_str(json,"input");
+        return finish(crate::interactive::action_with_input(&action, &name, &button,input.as_deref()));
     }
     let source = extract_json_str(json, "source").unwrap_or_default();
     let counter = extract_json_str(json, "counter");

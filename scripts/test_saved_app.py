@@ -66,6 +66,7 @@ def save(client, capture, chat=False):
 def restore(client, capture):
     d = Desktop(client, capture)
     expected = json.loads((capture / "saved.json").read_text())
+    expected.setdefault("draft", False)
     name = expected["name"]
     assert not d.get("/health")["model"]
     assert d.get("/vm/status")["vm_arena_used_bytes"] == 0

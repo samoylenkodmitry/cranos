@@ -13,10 +13,14 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn request(&self) -> String {
+    pub fn disk(&self) -> String {
+        format!("vol0:/cranos/{}.img", self.image)
+    }
+
+    pub fn script(&self) -> String {
         format!(
-            r#"{{"action":"window","inputs":"","mem_mib":1344,"blk":"vol0:/cranos/{}.img","cmd":"bash /mnt/launch.sh {}"}}"#,
-            self.image, self.program,
+            "#!/usr/bin/bash\nexec bash /mnt/launch.sh {}\n",
+            self.program
         )
     }
 }
@@ -84,12 +88,13 @@ mod tests {
         let entries =
             parse(b"# two clients\r\ndesktop web Web browser\ndesktop reader Documents\n").unwrap();
         assert_eq!(entries[0].label, "Web browser");
+        assert_eq!(entries[0].disk(), "vol0:/cranos/desktop.img");
+        assert_eq!(entries[0].disk(), entries[1].disk());
         assert_eq!(
-            entries[1].request(),
-            r#"{"action":"window","inputs":"","mem_mib":1344,"blk":"vol0:/cranos/desktop.img","cmd":"bash /mnt/launch.sh reader"}"#
+            entries[1].script(),
+            "#!/usr/bin/bash\nexec bash /mnt/launch.sh reader\n"
         );
-        assert!(!entries[0].request().contains("Web browser"));
-        assert_ne!(entries[0].request(), entries[1].request());
+        assert_ne!(entries[0].script(), entries[1].script());
     }
 
     #[test]

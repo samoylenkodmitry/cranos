@@ -1743,7 +1743,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
 
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
-        let builder_busy = tools::poll_build();
+        let guest_busy = tools::poll_guest();
         while let Some((conn_idx, outcome)) = net::take_completed_build() {
             finish_tool_http(conn_idx, &outcome);
         }
@@ -4198,7 +4198,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                     smp::idle_wait_tick();
                 }
             }
-        } else if !builder_busy && !net::has_pending_tx() && !nvme::background::ready_before_idle() {
+        } else if !guest_busy && !net::has_pending_tx() && !nvme::background::ready_before_idle() {
             smp::idle_wait_tick();
         }
     }

@@ -17,6 +17,7 @@ use std::sync::Mutex;
 
 use crate::mem;
 use crate::ring0;
+use cranos_runtime::guest::{Budget, Window};
 
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_VM_CR: u32 = 0xC001_0114;
@@ -722,8 +723,9 @@ async unsafe fn run_guest_sliced(
     setup_hook: impl FnOnce(u64, usize),
     inspect_hook: impl FnOnce(u64, usize),
     cooperative: bool,
-    surface: Option<cranos_runtime::surface::Binding>,
+    window: Option<Window>,
 ) -> Result<GuestRunResult, String> {
+    let surface = window.map(Window::binding);
     let GuestLaunch {
         mem_mib,
         load_gpa,
@@ -881,22 +883,22 @@ async unsafe fn run_guest_sliced(
         let mut host_fx = FxState::reset_default();
         let mut guest_fx = FxState::reset_default();
         let slice_cycles = (crate::cpu::tsc_hz() / 250).max(1);
-        let mut remaining = MAX_GUEST_TSC_CYCLES;
+        let mut budget = Budget::new(window, MAX_GUEST_TSC_CYCLES, max_exits);
         let mut slice_start = core::arch::x86_64::_rdtsc();
         let mut yield_to_desktop = false;
-        while total_exits < max_exits {
+        loop {
             let elapsed = core::arch::x86_64::_rdtsc().wrapping_sub(slice_start);
-            if elapsed >= remaining {
+            if !budget.can_enter(elapsed) {
                 break;
             }
             if cooperative && (yield_to_desktop || elapsed >= slice_cycles) {
+                budget.suspend(elapsed, yield_to_desktop, window_presents != 0);
                 yield_to_desktop = false;
                 // VMEXIT has already restored host FP state. Never suspend
                 // with the guest HSAVE page or SVME installed. Dropping the
                 // suspended future releases its arena via DisposableGuestRam.
                 wrmsr(MSR_VM_HSAVE_PA, orig_hsave);
                 wrmsr(MSR_EFER, orig_efer);
-                remaining -= elapsed;
                 cranos_runtime::checkpoint().await;
                 wrmsr(MSR_EFER, orig_efer | EFER_SVME);
                 wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
@@ -904,13 +906,14 @@ async unsafe fn run_guest_sliced(
             }
             execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
             wr_u8(v, VMCB_TLB_CONTROL, 0);
-            total_exits += 1;
+            budget.exited();
+            total_exits = total_exits.saturating_add(1);
             exit_code = rd_u64(v, VMCB_EXITCODE);
             exit_info1 = rd_u64(v, VMCB_EXITINFO1);
             exit_info2 = rd_u64(v, VMCB_EXITINFO2);
             match exit_code {
                 VMEXIT_INTR | VMEXIT_NMI => {
-                    intr_exits += 1;
+                    intr_exits = intr_exits.saturating_add(1);
                     // Open a brief interrupt window on the host so physical LAPIC timer IRQ 0x40
                     // is serviced and EOI'd by CranOS instead of latching inside the guest.
                     let host_if: u64;
@@ -927,7 +930,7 @@ async unsafe fn run_guest_sliced(
                     }
                 }
                 VMEXIT_IOIO => {
-                    io_exits += 1;
+                    io_exits = io_exits.saturating_add(1);
                     let is_in = (exit_info1 & 1) != 0;
                     let is_str = (exit_info1 & (1 << 2)) != 0;
                     let port = ((exit_info1 >> 16) & 0xFFFF) as u16;
@@ -991,7 +994,7 @@ async unsafe fn run_guest_sliced(
                     wr_u64(v, SAVE_RIP, exit_info2);
                 }
                 VMEXIT_CPUID => {
-                    cpuid_exits += 1;
+                    cpuid_exits = cpuid_exits.saturating_add(1);
                     let leaf = rd_u64(v, SAVE_RAX) as u32;
                     let sub = regs.rcx as u32;
                     let (a, mut b, mut c, d) = match leaf {
@@ -1017,7 +1020,7 @@ async unsafe fn run_guest_sliced(
                     wr_u64(v, SAVE_RIP, if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 2 });
                 }
                 VMEXIT_MSR => {
-                    msr_exits += 1;
+                    msr_exits = msr_exits.saturating_add(1);
                     let msr = regs.rcx as u32;
                     let is_write = (exit_info1 & 1) != 0;
                     if is_write {
@@ -1056,7 +1059,7 @@ async unsafe fn run_guest_sliced(
                     wr_u64(v, SAVE_RIP, if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 2 });
                 }
                 VMEXIT_PAUSE => {
-                    pause_exits += 1;
+                    pause_exits = pause_exits.saturating_add(1);
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     wr_u64(v, SAVE_RIP, if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 2 });
                 }
@@ -1089,21 +1092,21 @@ async unsafe fn run_guest_sliced(
                                 }
                                 window_w = w;
                                 window_h = h;
-                                window_presents += 1;
+                                window_presents = window_presents.saturating_add(1);
                                 LAST_WINDOW_W.store(w as u64, Ordering::Relaxed);
                                 LAST_WINDOW_H.store(h as u64, Ordering::Relaxed);
                                 LAST_WINDOW_PRESENTS.fetch_add(1, Ordering::Relaxed);
                                 wr_u64(v, SAVE_RAX, 0);
                             } else {
                                 if let Some(id) = surface { crate::live_window::rejected(id); }
-                                window_rejected += 1;
+                                window_rejected = window_rejected.saturating_add(1);
                                 wr_u64(v, SAVE_RAX, u64::MAX);
                             }
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_WINDOW_POLL_EVENT => {
                             let ev = if let Some(id) = surface {
-                                let ev = crate::live_window::poll(id);
+                                let Some(ev) = crate::live_window::poll(id) else { break };
                                 yield_to_desktop = ev == 0;
                                 ev
                             } else if event_cursor < input_events.len() {
@@ -1166,7 +1169,7 @@ async unsafe fn run_guest_sliced(
                                     }
                                     window_w = w;
                                     window_h = h;
-                                    window_presents += 1;
+                                    window_presents = window_presents.saturating_add(1);
                                     LAST_WINDOW_W.store(w as u64, Ordering::Relaxed);
                                     LAST_WINDOW_H.store(h as u64, Ordering::Relaxed);
                                     LAST_WINDOW_PRESENTS.fetch_add(1, Ordering::Relaxed);
@@ -1177,7 +1180,7 @@ async unsafe fn run_guest_sliced(
                             if copied {
                                 wr_u64(v, SAVE_RAX, 0);
                             } else {
-                                window_rejected += 1;
+                                window_rejected = window_rejected.saturating_add(1);
                                 wr_u64(v, SAVE_RAX, u64::MAX);
                             }
                             wr_u64(v, SAVE_RIP, next_pc);
@@ -1204,7 +1207,7 @@ async unsafe fn run_guest_sliced(
                         &mut rax,
                         &mut regs,
                     ) {
-                        mmio_exits += 1;
+                        mmio_exits = mmio_exits.saturating_add(1);
                         wr_u64(v, SAVE_RAX, rax);
                         wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
                         if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
@@ -1223,7 +1226,7 @@ async unsafe fn run_guest_sliced(
                     if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq) {
                         wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
                         wr_u64(v, SAVE_RIP, next_pc);
-                        intr_exits += 1;
+                        intr_exits = intr_exits.saturating_add(1);
                     } else {
                         break;
                     }
@@ -1585,6 +1588,27 @@ pub fn exec_workspace_in_linux_vm(
     )
 }
 
+/// The catalog supplies the only launch parameters. The temporary disk has
+/// no host inputs. No files or compiler artifacts survive guest shutdown.
+pub async fn run_installed(
+    target: &cranos_runtime::linux_app::Entry,
+    id: cranos_runtime::surface::Binding,
+) -> Result<(), String> {
+    if !crate::smp::lapic_timer_ready() {
+        return Err("Linux applications need the host preemption timer".into());
+    }
+    workspace_job(
+        "vol0:/boot/vmlinuz-linux-lts",
+        "/EFI/cranos/CRANOSBL.CPO",
+        Some(&target.disk()),
+        1344,
+        8,
+        6_000_000,
+        &[(".cmd.sh", target.script().as_bytes())],
+        Some(Window::Application(id)),
+    ).await.map(|_| ())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn workspace_job(
     kernel_path: &str,
@@ -1594,7 +1618,7 @@ pub async fn workspace_job(
     disk_mib: usize,
     max_exits: u32,
     files: &[(&str, &[u8])],
-    surface: Option<cranos_runtime::surface::Binding>,
+    window: Option<Window>,
 ) -> Result<VmExecOutput, String> {
     let _caps = require_svm_caps()?;
     async fn read_vm_file(path: &str, max: usize) -> Result<Vec<u8>, String> {
@@ -1699,7 +1723,7 @@ pub async fn workspace_job(
             },
             |_, _| {},
             true,
-            surface,
+            window,
         ).await?
     };
     let out_files = cranos_runtime::builder::decode_output(&ws_disk, res.shutdown)

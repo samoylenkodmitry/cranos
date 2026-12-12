@@ -58,7 +58,7 @@ fn window() -> MutexGuard<'static, Option<Window>> {
 pub struct Lease(pub Binding, Option<String>);
 
 impl Lease {
-    // Instance zero belongs to the CRNW connection. A Linux build ID is nonzero.
+    // Instance zero belongs to the CRNW connection. Build and application IDs are nonzero.
     pub fn attach(instance: u64, origin: Option<(u32, u32)>) -> Result<Self, &'static str> {
         let mut slot = window();
         if slot.is_some() {
@@ -125,7 +125,7 @@ pub fn close(surface: u64) {
         if id.instance == 0 {
             crate::remote_window::close_active(true);
         } else {
-            crate::tools::cancel_build(id.instance);
+            crate::tools::close_guest(id.instance);
         }
     }
 }
@@ -142,17 +142,15 @@ pub fn rejected(id: Binding) {
     }
 }
 
-pub fn poll(id: Binding) -> u64 {
+pub fn poll(id: Binding) -> Option<u64> {
     let mut slot = window();
-    let Some(w) = slot.as_mut().filter(|w| w.channel.id == id) else {
-        return 0;
-    };
+    let w = slot.as_mut().filter(|w| w.channel.id == id)?;
     let ev = w.channel.poll(id);
     if ev == 0 {
         // Sleep only the waiting guest. Fresh input bypasses this deadline.
         w.idle_until = cpu::now_nanos() + 16_000_000;
     }
-    ev
+    Some(ev)
 }
 
 pub fn sleeping() -> bool {

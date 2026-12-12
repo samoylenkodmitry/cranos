@@ -186,7 +186,16 @@ impl Task {
             |v: Option<u32>| v.map_or_else(|| String::from("unavailable"), |v| format!("{v}"));
         let smoothing = match self.program().mean {
             1 => String::from("off"),
-            width => format!("mean({width})"),
+            // Use the same series as the graph, including partial averages and gaps.
+            width => {
+                let average = self
+                    .series()
+                    .last()
+                    .copied()
+                    .flatten()
+                    .map_or_else(|| String::from("unavailable"), |v| format!("{v:.2}"));
+                format!("mean({width}) plotted_average={average}")
+            }
         };
         // Count raw observations, independent of gaps in the displayed average.
         let (slots, valid, readings) = self.instance.as_ref().map_or((0, 0, 0), |i| {

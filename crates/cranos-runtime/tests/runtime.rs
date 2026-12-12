@@ -142,7 +142,7 @@ fn headless_to_window_and_back_preserves_one_sampler() {
     assert_eq!(t.series(), vec![Some(60.), Some(70.), Some(75.)]);
     assert!(
         t.report()
-            .contains("smoothing=mean(2) [raw] latest=70 peak=80")
+            .contains("smoothing=mean(2) plotted_average=75.00 [raw] latest=70 peak=80")
     );
     assert_eq!(t.instance(), Some(id));
     assert_eq!(t.surface(), Some(surface));
@@ -235,11 +235,21 @@ fn missing_sensor_and_clock_gaps_are_not_zero_or_invented_samples() {
     assert_eq!(t.peak(), Some(100));
     assert!(
         t.report()
+            .contains("plotted_average=unavailable [raw] latest=42")
+    );
+    assert!(
+        t.report()
             .contains("[window] samples=4 valid=1 [since_start] readings=3")
     );
     edit(&mut r, "absent", Action::Open);
     r.tick(50_250, |_| Some(39));
     r.tick(50_500, |_| Some(40));
+    assert!(
+        r.get("absent")
+            .unwrap()
+            .report()
+            .contains("plotted_average=39.50 [raw] latest=40")
+    );
     assert!(
         r.get("absent")
             .unwrap()

@@ -273,7 +273,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         window(True)
         edit = task("run", "gpu_c 250 60 5 bars")
         assert instance in edit and "5 bars" in edit
-        assert "smoothing=mean(5)" in edit, edit
+        assert "smoothing=mean(5) plotted_average=unavailable" in edit, edit
         task("run", "gpu_c 250 60 999 bars", invalid=True)
         assert "5 bars" in task("query")
         assert SOURCE in task("undo")

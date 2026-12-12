@@ -247,7 +247,7 @@ pub fn TaskWindows(revision: u64) {
                     |v| format!("{} {}", v, program.sensor.unit()),
                 )
             };
-            let numbers = format!("{}     Peak {}", value(latest), value(peak));
+            let numbers = format!("Raw {}     Peak {}", value(latest), value(peak));
             let label = format!(
                 "{}     {}     mean {}",
                 name,

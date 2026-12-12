@@ -37,6 +37,10 @@ def check(client, capture=None, edits=False):
         view, smoothing = ("5 bars", "mean(5)") if bars else ("1 line", "off")
         assert len(report.splitlines()) == 1 and f"source='gpu_c 1000 60 {view}'" in report, report
         assert f"smoothing={smoothing}" in report, report
+        if bars:
+            assert re.search(r"plotted_average=\d+\.\d{2} ", report), report
+        else:
+            assert "plotted_average=" not in report, report
         assert f"visible={str(visible).lower()} pinned=false" in report, report
         fields = dict(re.findall(r"(\w+)=(\d+)", report))
         return report.split()[0], {k: int(v) for k, v in fields.items()}
@@ -139,7 +143,7 @@ def check(client, capture=None, edits=False):
         same, final = snapshot(True)
         assert same == name and final["instance"] == initial["instance"]
     for label, action, text in [
-        ("bars", "run", "Change the existing GPU graph to bars with a five-sample moving average. Keep the history and peak."),
+        ("bars", "run", "Change the GPU graph to bars with a five-sample moving average. Keep history. Report both the raw value and average."),
         ("undo", "undo", "Undo that edit. Keep the same sampler and the same window."),
         ("hidden", "close", "Hide this graph. Leave the temperature monitor running."),
         ("peak", "query", "What is the peak GPU temperature so far? Query it without opening the window."),

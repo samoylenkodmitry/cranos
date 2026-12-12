@@ -50,7 +50,9 @@ The client types a request through the keyboard interface. The model chooses a t
 
 The optional `--edits` flag waits for more than 60 readings. The test asks the model to display a five-sample average as bars. It checks the restored line after undo. It then checks a peak query while the graph is hidden and a final request to reopen it. Each turn saves a log and screenshot when the client has a capture directory.
 
-The task report names the current smoothing mode. The latest value and peak always use raw measurements. The `samples` field counts slots in the rolling history, including gaps. The `valid` field counts actual readings in those slots. The `readings` field counts successful sensor reads since the instance started. It keeps increasing after the history fills. The model loader and inference loop service the sampler while they refresh hardware telemetry. The desktop draws any pending changes on the next frame.
+The task report names the current smoothing mode. The latest value and peak always use raw measurements. A smoothed graph also reports its last point as `plotted_average`. A gap in the averaging interval makes that point unavailable.
+
+The `samples` field counts slots in the rolling history, including gaps. The `valid` field counts actual readings in those slots. The `readings` field counts successful sensor reads since the instance started. It keeps increasing after the history fills. The model loader and inference loop service the sampler while they refresh hardware telemetry. The desktop draws any pending changes on the next frame.
 
 ## Boot into a model
 

@@ -42,11 +42,13 @@ const VMCB_IOPM_BASE_PA: usize = 0x040;
 const VMCB_MSRPM_BASE_PA: usize = 0x048;
 const VMCB_GUEST_ASID: usize = 0x058;
 const VMCB_TLB_CONTROL: usize = 0x05C;
+const VMCB_INT_CTL: usize = 0x060;
+const V_INTR_MASKING: u32 = 1 << 24;
+const VMCB_INT_SHADOW: usize = 0x068;
 const VMCB_EXITCODE: usize = 0x070;
 const VMCB_EXITINFO1: usize = 0x078;
 const VMCB_EXITINFO2: usize = 0x080;
 const VMCB_NP_ENABLE: usize = 0x090;
-const VMCB_INT_SHADOW: usize = 0x098;
 const VMCB_EVENTINJ: usize = 0x0A8;
 const VMCB_N_CR3: usize = 0x0B0;
 const VMCB_NEXT_RIP: usize = 0x0C8;
@@ -384,6 +386,12 @@ unsafe fn execute_vmrun_regs(
             "pushfq",
             "cli",
             "clgi",
+            // With V_INTR_MASKING the saved host IF controls physical IRQs
+            // during VMRUN. GIF stays clear throughout the host state swap.
+            "test dword ptr [rax + {int_ctl}], {mask}",
+            "jz 2f",
+            "sti",
+            "2:",
             "fxsave64 [r10]",
             "fxrstor64 [r11]",
             "mov r9, rax",
@@ -410,6 +418,7 @@ unsafe fn execute_vmrun_regs(
             "mov r15, [rdi + 104]",
             "mov rdi, [rdi + 32]",
             "vmrun rax",
+            "cli",
             "xchg rdi, [rsp]",
             "mov [rdi + 0],   rbx",
             "mov [rdi + 8],   rcx",
@@ -441,6 +450,8 @@ unsafe fn execute_vmrun_regs(
             "pop r12",
             "pop rbp",
             "pop rbx",
+            int_ctl = const VMCB_INT_CTL,
+            mask = const V_INTR_MASKING,
             inout("rax") vmcb_pa => _,
             inout("r8") host_vmcb_pa => _,
             inout("rdi") regs => _,
@@ -812,6 +823,12 @@ async unsafe fn run_guest_sliced(
             (1 << 0) | (1 << 1) | (1 << 18) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31),
         );
         wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1)); // VMRUN | VMMCALL
+        // Linux keeps guest IF clear during early startup. Let the physical
+        // LAPIC tick return control to the scheduler even during that interval.
+        // Guest PIC delivery still checks guest IF and the interrupt shadow.
+        if cooperative && crate::smp::lapic_timer_ready() {
+            wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
+        }
         wr_u64(v, VMCB_IOPM_BASE_PA, pages.iopm_pa);
         wr_u64(v, VMCB_MSRPM_BASE_PA, pages.msrpm_pa);
         wr_u32(v, VMCB_GUEST_ASID, 1);

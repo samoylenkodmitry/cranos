@@ -72,6 +72,7 @@ pub fn tool(json: &str) -> Result<String, String> {
                     .join(",")
             ));
         }
+        Some("metrics") => return crate::native::metrics(number("handle")?, number("run")?),
         Some("open") => Command::Open,
         Some("start") => Command::Start,
         Some("invoke") => {

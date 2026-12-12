@@ -47,6 +47,9 @@ def exercise(port, capture, phase):
     if phase == "unavailable":
         color("unavailable", bytes.fromhex("00ffff"))
     if phase == "cut":
+        end = time.monotonic() + 5
+        while not app("metrics", run)["published"]:
+            assert time.monotonic() < end, "no playback acknowledgement"
         time.sleep(0.20)
         app("stop", run)
         time.sleep(1.35)

@@ -31,7 +31,7 @@ The [application tool](architecture.md#application-routing) exposes the same reg
 
 The loader accepts static little-endian x86-64 ELF images up to 24 MiB. Load segments occupy disjoint pages inside the [application range](../crates/cranos-runtime/src/process.rs). The entry point must fall inside file-backed executable bytes. Writable memory cannot contain executable pages. A private page table retains supervisor-only mappings for kernel entry and interrupt handling.
 
-The process exports a System V entry point. The host calls it at launch and on each input event. Each call begins with a new stack frame. The process keeps its heap between calls. The first call initializes a private 16 MiB heap in the sample. The startup budget is 350 ms. Later calls have a 50 ms budget. Each interrupt checks the deadline. A stalled call can delay a desktop tick until that deadline. The scheduler still needs independent rendering and frame pacing.
+The process exports a System V entry point. The host calls it at launch and on each input event. Each new call begins with a new stack frame. A timer resume restores the interrupted stack. The process keeps its heap between calls. The first call initializes a private 16 MiB heap in the sample. The startup budget is 350 ms. Later calls have a 50 ms budget. Each interrupt checks the deadline. The [scheduler](scheduling.md) suspends long entries between desktop turns. Service calls still use synchronous I/O. A client waits for `metrics.published` before it expects pixels from a newly opened window.
 
 | Register | Input |
 | --- | --- |

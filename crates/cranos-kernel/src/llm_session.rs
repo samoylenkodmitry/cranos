@@ -1096,38 +1096,49 @@ impl LlmSession {
             &outcome.result_text,
             self.active_thinking,
         );
-        if self.kv_tokens.len() + delta.len() + 48 > self.model.config.max_seq_len {
-            return None;
-        }
-
-        if let Some(rc) = &mut self.routecrack {
-            rc.observe_tokens(&delta);
-        }
+        // Commit an executed tool exactly once, even when its result cannot
+        // be fed back into this turn. All decode paths consume this completion.
         self.tool_hops += 1;
         self.metrics.tool_calls += 1;
-        self.stream_mode = if self.model.tokenizer.inkling2_user_id.is_some() {
-            InklingStreamMode::Header
+        let fits = cranos_runtime::continuation_fits(
+            self.model.config.max_seq_len,
+            self.kv_tokens.len(),
+            delta.len(),
+        );
+        if fits {
+            if let Some(rc) = &mut self.routecrack {
+                rc.observe_tokens(&delta);
+            }
+            self.stream_mode = if self.model.tokenizer.inkling2_user_id.is_some() {
+                InklingStreamMode::Header
+            } else {
+                InklingStreamMode::Text
+            };
+            self.header_buf.clear();
+            self.prefill_kv_base = self.state.pos();
+            self.prefill_is_tool = true;
+            self.pending_prompt = delta;
+            self.prompt_cursor = 0;
+            self.phase = SessionPhase::Prefilling {
+                done: 0,
+                total: self.pending_prompt.len(),
+                kv_base: self.prefill_kv_base,
+                is_tool: true,
+            };
         } else {
-            InklingStreamMode::Text
-        };
-        self.header_buf.clear();
-        self.prefill_kv_base = self.state.pos();
-        self.prefill_is_tool = true;
-        self.pending_prompt = delta;
-        self.prompt_cursor = 0;
-        self.phase = SessionPhase::Prefilling {
-            done: 0,
-            total: self.pending_prompt.len(),
-            kv_base: self.prefill_kv_base,
-            is_tool: true,
-        };
+            piece.push_str("[Tool completed. Context full. Turn ended.]\n");
+            self.hit_length = true;
+            self.finish_generation();
+            // A prefix ending inside a tool exchange is invalid on the next turn.
+            self.kv_tokens.clear();
+        }
         Some(StepResult {
             piece: if piece.is_empty() {
                 None
             } else {
                 Some(core::mem::take(piece))
             },
-            finished: false,
+            finished: !fits,
             power_changed: outcome.power_changed,
             loopcd_changed: outcome.loopcd_changed,
             accent_rgb_changed: outcome.accent_rgb_changed,

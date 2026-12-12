@@ -2046,8 +2046,7 @@ impl Vm {
                 let a1 = args.get(1).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a2 = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a3 = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
-                let (_, bytes) = crate::svm::last_vm_artifact()
-                    .ok_or_else(|| String::from("no cached ELF artifact from vm_exec"))?;
+                let (_, bytes) = crate::svm::build_output(None, None, false)?;
                 let run = crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
                     .map_err(|e| format!("{e:?}"))?;
                 Ok(Val::Int(run.rax as i64))

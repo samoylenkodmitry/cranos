@@ -99,18 +99,20 @@ const VIRTIO_BLK_RW_PIC_IRQ: u8 = 6;
 const WORKSPACE_MAGIC: &[u8; 8] = b"CRWS0001";
 const WORKSPACE_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
 
-static LAST_VM_ARTIFACT: Mutex<Option<(String, Vec<u8>)>> = Mutex::new(None);
+static BUILDS: Mutex<cranos_runtime::builder::Builds> =
+    Mutex::new(cranos_runtime::builder::Builds::new());
 
-/// Stores the most recent artifact returned by `exec_workspace_in_linux_vm`.
-pub fn set_last_vm_artifact(name: String, bytes: Vec<u8>) {
-    let mut guard = LAST_VM_ARTIFACT.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some((name, bytes));
+pub fn begin_build() -> u64 {
+    BUILDS.lock().unwrap_or_else(|e| e.into_inner()).begin()
 }
 
-/// Returns a cloned copy of the most recent binary artifact emitted by `vm_exec`.
-pub fn last_vm_artifact() -> Option<(String, Vec<u8>)> {
-    let guard = LAST_VM_ARTIFACT.lock().unwrap_or_else(|e| e.into_inner());
-    guard.clone()
+pub fn publish_build(id: u64, files: Vec<(String, Vec<u8>)>, kernel: Option<String>) -> Result<(), &'static str> {
+    BUILDS.lock().unwrap_or_else(|e| e.into_inner()).publish(id, files, kernel)
+}
+
+pub fn build_output(id: Option<u64>, name: Option<&str>, kernel: bool) -> Result<(String, Vec<u8>), String> {
+    let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+    builds.select(id, name, kernel).cloned().map_err(String::from)
 }
 
 fn pending_blk_irq(bus: &crate::svm_mmio::MmioBus<'_>, pic_imr: u8, toggle: &mut bool) -> Option<u8> {
@@ -185,6 +187,7 @@ impl Drop for DisposableGuestRam {
 
 /// Summary returned when a 64-bit direct-boot micro-VM guest yields or halts.
 pub struct GuestRunResult {
+    shutdown: Option<u64>,
     pub exit_code: u64,
     pub exit_info1: u64,
     pub exit_info2: u64,
@@ -733,6 +736,7 @@ unsafe fn run_guest_64_ex(
     let mut mmio_exits = 0u32;
     let mut mmio_bus = crate::svm_mmio::MmioBus::new_with_rw(blk_ro, blk_rw, console_rx);
     let mut blk_irq_toggle = false;
+    let mut shutdown = None;
     let mut window_presents = 0u32;
     let mut window_rejected = 0u32;
     let mut window_w = 0u32;
@@ -1107,6 +1111,7 @@ unsafe fn run_guest_64_ex(
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_SHUTDOWN => {
+                            shutdown = Some(regs.rbx);
                             wr_u64(v, SAVE_RIP, next_pc);
                             break;
                         }
@@ -1177,6 +1182,7 @@ unsafe fn run_guest_64_ex(
     LAST_GUEST_RAX.store(guest_rax, Ordering::Relaxed);
 
     Ok(GuestRunResult {
+        shutdown,
         exit_code,
         exit_info1,
         exit_info2,
@@ -1455,7 +1461,8 @@ fn pack_crws_disk(files: &[(&str, &[u8])], disk: &mut [u8]) -> Result<(), String
         return Err(String::from("workspace disk too small"));
     }
     disk[..8].copy_from_slice(WORKSPACE_MAGIC);
-    let count = files.len().min(128) as u32;
+    if files.len() > 128 { return Err(String::from("workspace exceeds 128 input files")); }
+    let count = files.len() as u32;
     disk[8..12].copy_from_slice(&count.to_le_bytes());
     let mut pos = 12usize;
     for &(rel, data) in files.iter().take(count as usize) {
@@ -1476,37 +1483,6 @@ fn pack_crws_disk(files: &[(&str, &[u8])], disk: &mut [u8]) -> Result<(), String
         pos += data.len();
     }
     Ok(())
-}
-
-fn unpack_crws_disk(disk: &[u8]) -> Vec<(String, Vec<u8>)> {
-    if disk.len() < 12 || &disk[..8] != WORKSPACE_MAGIC {
-        return Vec::new();
-    }
-    let count = u32::from_le_bytes([disk[8], disk[9], disk[10], disk[11]]).min(128) as usize;
-    let mut pos = 12usize;
-    let mut out = Vec::new();
-    for _ in 0..count {
-        if pos + 8 > disk.len() {
-            break;
-        }
-        let plen = u32::from_le_bytes([disk[pos], disk[pos + 1], disk[pos + 2], disk[pos + 3]]) as usize;
-        let dlen = u32::from_le_bytes([disk[pos + 4], disk[pos + 5], disk[pos + 6], disk[pos + 7]]) as usize;
-        pos += 8;
-        let Some(end) = pos.checked_add(plen).and_then(|n| n.checked_add(dlen)) else {
-            break;
-        };
-        if end > disk.len() || plen == 0 || plen > 240 {
-            break;
-        }
-        if let Ok(path) = core::str::from_utf8(&disk[pos..pos + plen])
-            && !path.starts_with('/')
-            && !path.split('/').any(|s| s.is_empty() || s == "..")
-        {
-            out.push((String::from(path), disk[pos + plen..end].to_vec()));
-        }
-        pos = end;
-    }
-    out
 }
 
 /// Boots a disposable AMD `SVM` Linux micro-VM with a read-write `CRWS0001` workspace block disk
@@ -1619,7 +1595,8 @@ pub fn exec_workspace_in_linux_vm(
             |_, _| {},
         )?
     };
-    let out_files = unpack_crws_disk(&ws_disk);
+    let out_files = cranos_runtime::builder::decode_output(&ws_disk, res.shutdown)
+        .map_err(|e| format!("{e} arena_bytes_after={}", mem::vm_arena_used_bytes()))?;
     let arena_bytes_after = mem::vm_arena_used_bytes();
     Ok(VmExecOutput {
         exit_code: res.exit_code,

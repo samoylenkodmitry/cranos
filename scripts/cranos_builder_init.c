@@ -327,11 +327,11 @@ static void pack_dir(long ws_fd, const char *dir_path, const char *rel_prefix, i
     sc1(SYS_close, dfd);
 }
 
-static void pack_workspace(const char *ws_dev) {
+static int pack_workspace(const char *ws_dev) {
     long ws_fd = sc4(SYS_openat, AT_FDCWD, (long)ws_dev, O_WRONLY, 0);
     if (ws_fd < 0) {
         puts_raw("VM_WS_OPEN_WR_ERR rc="); put_num(ws_fd); puts_raw("\n");
-        return;
+        return 1;
     }
     uint8_t hdr[12] = {'C','R','W','S','0','0','0','1',0,0,0,0};
     uint64_t pos = 0;
@@ -345,18 +345,19 @@ static void pack_workspace(const char *ws_dev) {
     size_t rem_pad = (size_t)((4096ULL - (pos & 4095ULL)) & 4095ULL);
     if (!err && rem_pad > 0) {
         for (size_t i = 0; i < rem_pad; i++) io_buf[i] = 0;
-        write_exact(ws_fd, io_buf, rem_pad, &pos);
+        if (!write_exact(ws_fd, io_buf, rem_pad, &pos)) err = 1;
     }
     put_le32(hdr + 8, count);
     sc3(SYS_lseek, ws_fd, 0, SEEK_SET);
     if (!write_exact(ws_fd, hdr, 12, NULL)) err = 1;
-    sc1(SYS_fsync, ws_fd);
+    if (sc1(SYS_fsync, ws_fd) < 0) err = 1;
     sc1(SYS_close, ws_fd);
     sc0(SYS_sync);
     puts_raw("VM_OUT_FILES="); put_num((long)count);
     puts_raw(" err="); put_num(err);
     puts_raw(" bytes="); put_num((long)pos);
     puts_raw("\n");
+    return err;
 }
 
 static void dump_file(const char *path) {
@@ -530,10 +531,10 @@ void _start(void) {
             sc1(SYS_close, sfd);
         }
         puts_raw("VM_EXEC_STATUS="); put_num(code); puts_raw("\n");
-        pack_workspace(ws_dev);
+        int pack_err = pack_workspace(ws_dev);
         puts_raw("CRANOS_VM_EXEC_DONE\n");
         sleep_ms(20);
-        shutdown_vm(code == 0 ? 0 : 2);
+        shutdown_vm(pack_err ? 3 : (code == 0 ? 0 : 2));
     }
 
     int code = run_bash("/mnt/run_builder.sh", "HOME=/tmp", NULL);

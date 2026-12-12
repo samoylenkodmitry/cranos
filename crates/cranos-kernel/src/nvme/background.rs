@@ -93,6 +93,16 @@ impl NvmeController {
         Ok(())
     }
 
+    /// Existing synchronous clients can use the same controller. Finish
+    /// the outstanding command before they reuse the queue or DMA buffer.
+    /// Progress only owns a reply slot. It never reenters the application.
+    pub(super) fn prepare_sync(&mut self) -> Result<()> {
+        while self.progress_io() {
+            core::hint::spin_loop();
+        }
+        self.background.check_idle()
+    }
+
     fn progress_io(&mut self) -> bool {
         let Some(command) = &mut self.background.command else {
             return false;
@@ -136,15 +146,40 @@ impl NvmeController {
 
 /// Only the desktop core calls this function. A cancelled recipient cannot
 /// delay later users of this controller. The driver still reaps its command.
-pub(crate) fn poll() {
+pub(crate) fn poll() -> bool {
     if !BUSY.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     let mut busy = false;
+    let mut completed = false;
     for controller in unsafe { &mut *(&raw mut NVME_CTRLS) } {
-        busy |= controller.progress_io();
+        let submitted = controller.background.command.is_some();
+        let pending = controller.progress_io();
+        busy |= pending;
+        completed |= submitted && !pending;
     }
     BUSY.store(busy, Ordering::Release);
+    completed
+}
+
+/// The controller has no completion interrupt. Check fast transfers before
+/// sleeping for a full 4 ms timer interval. A slow device gets at most 50 us
+/// of idle polling per turn. A ready reply returns to the normal scheduler.
+pub(crate) fn ready_before_idle() -> bool {
+    if !BUSY.load(Ordering::Acquire) {
+        return false;
+    }
+    let start = cpu::now_nanos();
+    for _ in 0..512 {
+        if poll() {
+            return true;
+        }
+        if cpu::now_nanos().saturating_sub(start) >= 50_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    false
 }
 
 /// The caller supplies page-aligned ranges on a dedicated volume. An async

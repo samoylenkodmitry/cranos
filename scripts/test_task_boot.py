@@ -130,7 +130,7 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, virtual_clock=False, audio_capture=None, disk_bps=None):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -151,11 +151,12 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         # Charge emulated instruction time instead of host translation time
         # against a user-mode deadline. KVM always uses its native clock.
         accel.extend(["-icount", "shift=0,sleep=off"])
+    esp_limit = f",throttling.bps-read={int(esp_read_bps)}" if esp_read_bps else ""
     cmd = [
         "qemu-system-x86_64", "-machine", "q35", *accel, "-m", "4096", "-smp", "2",
         "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
         "-drive", f"if=pflash,format=raw,file={variables}",
-        "-drive", f"id=esp,if=none,format=raw,file={image}",
+        "-drive", f"id=esp,if=none,format=raw,file={image}{esp_limit}",
         "-device", "nvme,drive=esp,serial=TASKTEST",
         "-netdev", f"user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:8080",
         "-device", "e1000,netdev=n", "-vga", "std", "-display", "none",

@@ -168,7 +168,47 @@ pub struct Process {
 }
 
 impl Process {
-    pub fn load(file: &str, bytes: &[u8]) -> Result<Self, String> {
+    /// Each attempt reads a consistent group of files. A concurrent save
+    /// invalidates the snapshot. Limit retries so writes cannot pin a launch.
+    pub async fn launch(file: String) -> Result<Self, String> {
+        use crate::fat32;
+        for attempt in 0..3 {
+            let revision = fat32::revision();
+            let result = async {
+                let mut directory = fat32::Snapshot::open("/esp/EFI/cranos").await?;
+                let data = directory.file(&file, abi::IMAGE_LIMIT).await?;
+                let files = directory.file("DATA.CFG", 4096).await.unwrap_or_default();
+                let audio = directory.file("AUDIO.CFG", 4096).await.unwrap_or_default();
+                Ok::<_, &'static str>((data, files, audio))
+            }
+            .await;
+            if revision != fat32::revision() {
+                crate::kprintln!(
+                    "[process] {} invalidated launch attempt={}",
+                    file,
+                    attempt + 1
+                );
+                continue;
+            }
+            let (data, files, audio) = result?;
+            let process = Self::load(&file, &data, &files, &audio)?;
+            crate::kprintln!(
+                "[process] {} loaded bytes={} private={}",
+                file,
+                data.len(),
+                process.bytes()
+            );
+            return Ok(process);
+        }
+        Err("installation changed repeatedly during launch".into())
+    }
+
+    fn load(
+        file: &str,
+        bytes: &[u8],
+        data_policy: &[u8],
+        audio_policy: &[u8],
+    ) -> Result<Self, String> {
         if !smp::lapic_timer_ready() || !sandbox::process_ready() {
             return Err("process requires NX and the preemption timer".into());
         }
@@ -196,7 +236,7 @@ impl Process {
             stack,
             output,
             first: true,
-            services: Services::open(file, bytes),
+            services: Services::open(file, bytes, data_policy, audio_policy),
             work: None,
             stats: Stats::default(),
             adaptive: false,

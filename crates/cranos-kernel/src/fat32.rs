@@ -11,6 +11,16 @@ use alloc::vec::Vec;
 
 use crate::kprintln;
 use crate::nvme;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+mod snapshot;
+pub(crate) use snapshot::Snapshot;
+
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
+}
 
 const FAT32_EOC: u32 = 0x0FFF_FFF8;
 const FAT32_EOF_WRITE: u32 = 0x0FFF_FFFF;
@@ -196,69 +206,81 @@ impl Fat32Volume {
         for &cl in &chain {
             let base = self.cluster_disk_byte(cl)?;
             nvme::read_bytes(self.disk_idx, base, &mut cbuf)?;
-            let mut off = 0usize;
-            while off + 32 <= cbuf.len() {
-                let d = &cbuf[off..off + 32];
-                if d[0] == 0x00 {
-                    return Ok(entries);
-                }
-                if d[0] == 0xE5 {
-                    lfn_parts.clear();
-                    off += 32;
-                    continue;
-                }
-                let attr = d[11];
-                if attr == 0x0F {
-                    // VFAT Long File Name entry
-                    let seq = d[0] & 0x3F;
-                    let mut seg = String::new();
-                    let offs = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
-                    for &o in &offs {
-                        let ch = le16(d, o);
-                        if ch == 0x0000 || ch == 0xFFFF {
-                            break;
-                        }
-                        if let Some(c) = char::from_u32(ch as u32) {
-                            seg.push(c);
-                        }
-                    }
-                    lfn_parts.push((seq, seg));
-                    off += 32;
-                    continue;
-                }
-                if (attr & 0x08) != 0 {
-                    // Volume label
-                    lfn_parts.clear();
-                    off += 32;
-                    continue;
-                }
-                let name = if !lfn_parts.is_empty() {
-                    lfn_parts.sort_by_key(|p| p.0);
-                    let mut full = String::new();
-                    for (_, s) in lfn_parts.drain(..) {
-                        full.push_str(&s);
-                    }
-                    full
-                } else {
-                    format_short_name(&d[0..11])
-                };
-                if name != "." && name != ".." {
-                    let hi = le16(d, 20) as u32;
-                    let lo = le16(d, 26) as u32;
-                    let first_cluster = (hi << 16) | lo;
-                    let size = le32(d, 28);
-                    entries.push(FatDirEntry {
-                        name,
-                        is_dir: (attr & 0x10) != 0,
-                        first_cluster,
-                        size,
-                        entry_disk_byte: base + off as u64,
-                    });
-                }
-                off += 32;
+            if Self::decode_directory(base, &cbuf, &mut entries, &mut lfn_parts) {
+                break;
             }
         }
         Ok(entries)
+    }
+
+    fn decode_directory(
+        base: u64,
+        cbuf: &[u8],
+        entries: &mut Vec<FatDirEntry>,
+        lfn_parts: &mut Vec<(u8, String)>,
+    ) -> bool {
+        let mut off = 0usize;
+        while off + 32 <= cbuf.len() {
+            let d = &cbuf[off..off + 32];
+            if d[0] == 0x00 {
+                return true;
+            }
+            if d[0] == 0xE5 {
+                lfn_parts.clear();
+                off += 32;
+                continue;
+            }
+            let attr = d[11];
+            if attr == 0x0F {
+                // VFAT Long File Name entry
+                let seq = d[0] & 0x3F;
+                let mut seg = String::new();
+                let offs = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+                for &o in &offs {
+                    let ch = le16(d, o);
+                    if ch == 0x0000 || ch == 0xFFFF {
+                        break;
+                    }
+                    if let Some(c) = char::from_u32(ch as u32) {
+                        seg.push(c);
+                    }
+                }
+                lfn_parts.push((seq, seg));
+                off += 32;
+                continue;
+            }
+            if (attr & 0x08) != 0 {
+                // Volume label
+                lfn_parts.clear();
+                off += 32;
+                continue;
+            }
+            let name = if !lfn_parts.is_empty() {
+                lfn_parts.sort_by_key(|p| p.0);
+                let mut full = String::new();
+                for (_, s) in lfn_parts.drain(..) {
+                    full.push_str(&s);
+                }
+                full
+            } else {
+                format_short_name(&d[0..11])
+            };
+            if name != "." && name != ".." {
+                let hi = le16(d, 20) as u32;
+                let lo = le16(d, 26) as u32;
+                let first_cluster = (hi << 16) | lo;
+                let size = le32(d, 28);
+                entries.push(FatDirEntry {
+                    name,
+                    is_dir: (attr & 0x10) != 0,
+                    first_cluster,
+                    size,
+                    entry_disk_byte: base + off as u64,
+                });
+            }
+            off += 32;
+        }
+        false
     }
 
     fn resolve_path(&self, raw_path: &str) -> Result<Option<FatDirEntry>, &'static str> {
@@ -639,6 +661,9 @@ pub fn read_file(path: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> 
 /// Automatically writes a `<STEM>.BAK` backup copy before overwriting an existing file,
 /// uses copy-on-write cluster allocation, and verifies readback byte-for-byte.
 pub fn write_file_safe(path: &str, data: &[u8]) -> Result<String, &'static str> {
+    // This API owns every FAT mutation. Even a failed write can have
+    // touched a directory. A launch must never combine two revisions.
+    REVISION.fetch_add(1, Ordering::AcqRel);
     if data.len() > MAX_SAFE_WRITE_BYTES {
         return Err("ESP safe write limited to 512 KiB");
     }

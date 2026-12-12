@@ -27,11 +27,24 @@ The launcher reads at most four distinct filenames. The manifest limit is 4096 b
 
 The [application tool](architecture.md#application-routing) exposes the same registrations as the launcher. The `kind` for a standalone executable is `Process`. The host validates the surface ID before delivery. A process receives mouse input through the same bounded queue as a guest window. Hide drops the view and queued events. Stop releases the address space.
 
+## Launch and cancellation
+
+The launcher reserves a run before it reads the executable. A second open of the same registration reuses that run. The [metrics](scheduling.md) report `loading` until the program and its grants are ready. A bad image retires the run. A stop discards pending work. The driver keeps any submitted DMA transfer until completion. A replacement has a different run and a separate reply.
+
+The [directory snapshot](../crates/cranos-kernel/src/fat32/snapshot.rs) reads a FAT page at a time. It groups adjacent clusters into reads of at most 128 KiB. The scheduler yields while the disk is busy. A malformed chain fails the read. The loader accepts the image and access policies only if the FAT revision stayed constant through the last read. A concurrent save forces a fresh attempt. Three interrupted attempts retire the run. Missing or malformed policies grant no access.
+
+The [boot test](../scripts/test_launch_boot.py) limits a disposable boot disk to 4 MiB per second. It cancels a launch while the first window continues to animate. It then saves a separate file during the next load. The test checks the revision retry and the saved bytes. A truncated image must fail without affecting the other process.
+
+```sh
+python3 scripts/test_launch_boot.py --efi dist/cranos.efi \
+    --app dist/cranos-user.elf --clock dist/cadence.elf --capture dist/launch
+```
+
 ## Process contract
 
 The loader accepts static little-endian x86-64 ELF images up to 24 MiB. Load segments occupy disjoint pages inside the [application range](../crates/cranos-runtime/src/process.rs). The entry point must fall inside file-backed executable bytes. Writable memory cannot contain executable pages. A private page table retains supervisor-only mappings for kernel entry and interrupt handling.
 
-The process exports a System V entry point. The host calls it at launch. It also sends input events, requested animation ticks and service replies. Each new call begins with a new stack frame. A timer resume restores the interrupted stack. The process keeps its heap between calls. The first call initializes a private 16 MiB heap in the sample. The startup budget is 350 ms. Later calls have a 50 ms budget. Each interrupt checks the deadline. The [scheduler](scheduling.md) suspends long entries between desktop turns. The scheduler polls private file requests between turns. Image loading and policy reads still use synchronous I/O. The `metrics.published` counter reports a new image. A client waits for `metrics.presented` before it expects that image in the framebuffer.
+The process exports a System V entry point. The host calls it at launch. It also sends input events, requested animation ticks and service replies. Each new call begins with a new stack frame. A timer resume restores the interrupted stack. The process keeps its heap between calls. The first call initializes a private 16 MiB heap in the sample. The startup budget is 350 ms. Later calls have a 50 ms budget. Each interrupt checks the deadline. The [scheduler](scheduling.md) suspends long entries between desktop turns. The scheduler polls private file requests between turns. Image loading and policy reads follow the same scheduling rule. The `metrics.published` counter reports a new image. A client waits for `metrics.presented` before it expects that image in the framebuffer.
 
 | Register | Input |
 | --- | --- |

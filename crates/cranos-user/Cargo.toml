@@ -1,0 +1,16 @@
+[package]
+name = "cranos-user"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "84d52d681b16cb8bc14d3ed29e878b8e73209d9c", default-features = false, features = ["renderer-pixels", "native-windows", "embedded-default-font", "host-timers"] }
+cranpose-app-shell = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "84d52d681b16cb8bc14d3ed29e878b8e73209d9c", default-features = false }
+cranpose-foundation = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "84d52d681b16cb8bc14d3ed29e878b8e73209d9c", default-features = false }
+cranpose-render-common = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "84d52d681b16cb8bc14d3ed29e878b8e73209d9c", default-features = false }
+cranpose-render-pixels = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "84d52d681b16cb8bc14d3ed29e878b8e73209d9c", default-features = false }
+desktop-app = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "84d52d681b16cb8bc14d3ed29e878b8e73209d9c", default-features = false, features = ["renderer-pixels"] }
+getrandom = { version = "0.4.4" }
+linked_list_allocator = "0.10.6"
+cranos-runtime = { path = "../cranos-runtime" }

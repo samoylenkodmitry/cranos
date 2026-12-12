@@ -58,7 +58,7 @@ Each platform change names a second consumer and a failure that the test can det
 
 ## Application routing
 
-The desktop and the `application` tool address native programs and monitors through one catalog. The menu shows pinned entries and their kind. The `list` action includes unpinned entries. A monitor and a compiled program can have the same display name. The handle selects one registration on this boot.
+The desktop and the `application` tool address installed processes through the same catalog as native controls and monitors. The menu shows pinned entries and their kind. The `list` action includes unpinned entries. A monitor and a compiled program can have the same display name. The handle selects one registration on this boot.
 
 | Action | Required fields | Result |
 | --- | --- | --- |
@@ -75,6 +75,6 @@ The catalog exposes each native control label in `controls`. A monitor exposes a
 
 The telemetry service reserves one sample per due monitor under the registry lock. The provider reads outside the lock. Delivery checks the original run and its outstanding request. A closed view can still receive a reading. A new deadline leaves a gap for a missing reply. A stop revokes outstanding reads even if the replacement selects the same sensor.
 
-The bootstrap runner grants one invocation exclusive access to its pages. A fault discards the reply. The runner clears the whole region before releasing ownership. Each EFI boot checks the fault path and a successful reply. A separate address space for each process remains part of milestone 2.
+The bootstrap runner grants one invocation exclusive access to its pages. A fault discards the reply. The runner clears the whole region before releasing ownership. Each EFI boot checks the fault path and a successful reply. The [standalone shell](processes.md) uses a private address space per process. The older handler format still uses the bootstrap runner.
 
 The [lifecycle test](../scripts/test_lifecycle.py) needs a dedicated desktop with a pinned native program named Notes. It temporarily creates a monitor of the same name. It opens each row through the menu and checks the effects of stale commands. It removes the test monitor and leaves the native app stopped.

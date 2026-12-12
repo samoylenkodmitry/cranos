@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+RUSTFLAGS="-C link-arg=-T$ROOT/crates/cranos-user/app.ld -C code-model=large --cfg getrandom_backend=\"custom\"" \
+    cargo +nightly build -p cranos-user --release --target "$ROOT/x86_64-cranos.json" \
+    -Z json-target-spec -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem \
+    --manifest-path "$ROOT/Cargo.toml"
+mkdir -p "$ROOT/dist"
+cp "$ROOT/target/x86_64-cranos/release/cranos-user" "$ROOT/dist/cranos-user.elf"
+cp "$ROOT/target/x86_64-cranos/release/stalled" "$ROOT/dist/stalled.elf"

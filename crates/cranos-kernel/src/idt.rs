@@ -325,6 +325,19 @@ pub unsafe fn try_call_ring3(
     }
 }
 
+// A user call starts with the default x87 environment and clean XMM
+// registers. Keep the host's state on the supervisor stack through faults.
+#[repr(C, align(16))]
+struct FxState([u8; 512]);
+static USER_FX: FxState = {
+    let mut state = [0_u8; 512];
+    state[0] = 0x7f;
+    state[1] = 0x03;
+    state[24] = 0x80;
+    state[25] = 0x1f;
+    FxState(state)
+};
+
 #[unsafe(naked)]
 unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const Ring3LaunchCtx) {
     naked_asm!(
@@ -335,6 +348,10 @@ unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const Ring3LaunchCtx) 
         "push r14",
         "push r15",
         "mov rbp, rsp",
+        "sub rsp, 512",
+        "and rsp, -16",
+        "fxsave64 [rsp]",
+        "fxrstor64 [rip + {user_fx}]",
         "lea rax, [rip + 2f]",
         "mov [rip + {resume_rip}], rax",
         "mov [rip + {resume_rsp}], rsp",
@@ -368,6 +385,8 @@ unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const Ring3LaunchCtx) 
         "xor r15d, r15d",
         "iretq",
         "2:",
+        "fxrstor64 [rsp]",
+        "mov rsp, rbp",
         "mov ax, {kern_ds}",
         "mov ds, ax",
         "mov es, ax",
@@ -378,6 +397,7 @@ unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const Ring3LaunchCtx) 
         "pop rbp",
         "pop rbx",
         "ret",
+        user_fx = sym USER_FX,
         resume_rip = sym RING3_RESUME_RIP,
         resume_rsp = sym RING3_RESUME_RSP,
         resume_rbp = sym RING3_RESUME_RBP,

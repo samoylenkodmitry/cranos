@@ -65,10 +65,14 @@ static SANDBOX_FAULTS: AtomicU64 = AtomicU64::new(0);
 // ownership before touching either, including preparation on the host side.
 static IN_USE: AtomicBool = AtomicBool::new(false);
 
-struct Invocation;
+pub(crate) fn process_ready() -> bool {
+    is_ready() && SANDBOX_NX_ENABLED.load(Ordering::Acquire)
+}
+
+pub(crate) struct Invocation;
 
 impl Invocation {
-    fn acquire() -> Result<Self, SandboxError> {
+    pub(crate) fn acquire() -> Result<Self, SandboxError> {
         if !is_ready() {
             return Err(SandboxError::NotReady("Ring-3 sandbox not initialized"));
         }

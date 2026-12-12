@@ -2,6 +2,8 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::sync::atomic::{Ordering, fence};
 
+use cranos_runtime::hid_mouse::MouseReport;
+
 use crate::cpu;
 use crate::input::{self, InputEvent};
 use crate::kprintln;
@@ -281,6 +283,7 @@ impl TrbRing {
 enum HidKind {
     Keyboard,
     Mouse,
+    Wheel(MouseReport),
     AbsMouse,
 }
 
@@ -571,11 +574,17 @@ impl XhciController {
                         }
                         dev.prev_keys.copy_from_slice(keys);
                     }
-                    HidKind::Mouse if data.len() >= 3 => {
-                        let btns = data[0] & 0x07;
-                        let dx = data[1] as i8 as i32;
-                        let dy = data[2] as i8 as i32;
-                        let wheel = if data.len() >= 4 { data[3] as i8 } else { 0 };
+                    HidKind::Mouse | HidKind::Wheel(_) if data.len() >= 3 => {
+                        // A short packet cannot change either position or buttons.
+                        let (btns, dx, dy, wheel) = if let HidKind::Wheel(report) = dev.kind {
+                            match report.decode(data) {
+                                Some((dx, dy, wheel)) => (data[0] & 7, dx, dy, wheel),
+                                None => (dev.prev_mouse_btns, 0, 0, 0),
+                            }
+                        } else {
+                            (data[0] & 7, data[1] as i8 as i32, data[2] as i8 as i32,
+                             data.get(3).copied().unwrap_or(0) as i8)
+                        };
                         if dx != 0 || dy != 0 {
                             input::push(InputEvent::MouseMove { dx, dy });
                         }
@@ -1831,11 +1840,13 @@ impl XhciController {
             kind: HidKind,
             iface_num: u8,
             boot_proto: bool,
+            descriptor_len: u16,
             ep_addr: u8,
             mps: u16,
             interval: u8,
         }
         let mut found: Vec<FoundHid> = Vec::new();
+        let mut descriptor_len = 0;
         let mut cur_hid: Option<(HidKind, u8, bool)> = None;
         let mut cur_msc: Option<FoundMsc> = None;
         let mut found_msc: Option<FoundMsc> = None;
@@ -1860,6 +1871,7 @@ impl XhciController {
                     usb_info.interfaces.push((iface_num, cls, sub, proto));
                 }
                 cur_hid = None;
+                descriptor_len = 0;
                 cur_msc = None;
                 last_msc_dir = 0;
                 in_hub_iface = false;
@@ -1883,6 +1895,8 @@ impl XhciController {
                         });
                     }
                 }
+            } else if dtype == 0x21 && len >= 9 && cur_hid.is_some() && cfg[pos + 6] == 0x22 {
+                descriptor_len = u16::from_le_bytes([cfg[pos + 7], cfg[pos + 8]]);
             } else if dtype == 0x30 && len >= 6 && last_msc_dir != 0 {
                 let burst = cfg[pos + 2].min(15);
                 if let Some(m) = cur_msc.as_mut().or(found_msc.as_mut()) {
@@ -1935,7 +1949,7 @@ impl XhciController {
                     if (ep_addr & 0x80) != 0 && (attrs & 0x3) == 3 {
                         // A 5-byte Mouse HID interface (e.g. DMXT KVM gadget) carries
                         // [buttons, abs_x(u16 LE), abs_y(u16 LE)] in 0..=32767.
-                        let resolved_kind = if kind == HidKind::Mouse && mps == 5 {
+                        let resolved_kind = if kind == HidKind::Mouse && mps == 5 && !boot_proto {
                             HidKind::AbsMouse
                         } else {
                             kind
@@ -1944,6 +1958,7 @@ impl XhciController {
                             kind: resolved_kind,
                             iface_num,
                             boot_proto,
+                            descriptor_len,
                             ep_addr,
                             mps: mps.max(4),
                             interval,
@@ -2019,15 +2034,29 @@ impl XhciController {
         }
         let mut pending: Vec<PendingEp> = Vec::new();
 
-        for hid in found {
-            // Switch Boot Keyboard / Relative Mouse to Boot Protocol (0), but keep
-            // 5-byte Absolute Pointer or non-boot HID mice on their native Report Protocol.
-            if hid.kind != HidKind::AbsMouse && hid.boot_proto {
+        for mut hid in found {
+            // Boot mouse reports can omit the wheel. Select report protocol
+            // only after validating the actual layout for this interface.
+            let len = hid.descriptor_len;
+            let iface = hid.iface_num as u16;
+            if hid.kind == HidKind::Mouse && (1..=1024).contains(&len)
+                && self.control_transfer_len(
+                    slot_id, &mut ep0_ring, make_setup(0x81, 6, 0x2200, iface, len),
+                    Some((desc_buf, len, true)),
+                ) == Some(len as usize)
+                && let Some(layout) = MouseReport::from_descriptor(unsafe {
+                    core::slice::from_raw_parts(desc_buf as *const u8, len as usize)
+                })
+                && (!hid.boot_proto || self.control_transfer(
+                    slot_id, &mut ep0_ring, make_setup(0x21, 0x0B, 1, iface, 0), None,
+                ))
+            {
+                hid.kind = HidKind::Wheel(layout);
+            } else if hid.kind == HidKind::Mouse && hid.mps == 5 {
+                hid.kind = HidKind::AbsMouse;
+            } else if hid.kind != HidKind::AbsMouse && hid.boot_proto {
                 let _ = self.control_transfer(
-                    slot_id,
-                    &mut ep0_ring,
-                    make_setup(0x21, 0x0B, 0, hid.iface_num as u16, 0),
-                    None,
+                    slot_id, &mut ep0_ring, make_setup(0x21, 0x0B, 0, iface, 0), None,
                 );
             }
             let _ = self.control_transfer(
@@ -2131,6 +2160,7 @@ impl XhciController {
             let label = match ep.kind {
                 HidKind::Keyboard => "USB HID Keyboard",
                 HidKind::Mouse => "USB HID Mouse",
+                HidKind::Wheel(_) => "USB HID Wheel Mouse",
                 HidKind::AbsMouse => "USB HID AbsPointer",
             };
             kprintln!(
@@ -2797,6 +2827,7 @@ pub fn hid_status_lines() -> Vec<String> {
                 let kind = match dev.kind {
                     HidKind::Keyboard => "keyboard",
                     HidKind::Mouse => "mouse",
+                    HidKind::Wheel(_) => "wheel_mouse",
                     HidKind::AbsMouse => "abs_mouse",
                 };
                 out.push(alloc::format!(

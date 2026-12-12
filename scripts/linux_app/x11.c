@@ -72,6 +72,14 @@ int main(void) {
                 if (a < 248)
                     XTestFakeKeyEvent(d, a + 8, keys[a + 8] = !!b, 0);
                 break;
+            case 4:
+                if (a >= 4 && a <= 7 && b <= 32) {
+                    for (unsigned i = 0; i < b; ++i) {
+                        XTestFakeButtonEvent(d, a, True, 0);
+                        XTestFakeButtonEvent(d, a, False, 0);
+                    }
+                }
+                break;
             case 6:
                 if (!a) {
                     if (pressed)

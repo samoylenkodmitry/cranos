@@ -5,7 +5,7 @@ use crate::desktop_apps::{DeBtn, de_txt};
 use crate::input::{InputEvent, KeyCode};
 use crate::{cpu, ui::UiShared};
 use cranos_runtime::linux_app;
-use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE};
+use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
 use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -40,6 +40,7 @@ struct Window {
     opening: bool,
     origin: Option<(u32, u32)>,
     focused: bool,
+    modifiers: [bool; 3],
     idle_until: u64,
     seq: u64,
     drawn: u64,
@@ -76,6 +77,7 @@ impl Lease {
             opening: true,
             origin,
             focused: false,
+            modifiers: [false; 3],
             idle_until: 0,
             seq: 0,
             drawn: 0,
@@ -170,9 +172,9 @@ pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
     if !focused(d) {
         return false;
     }
-    let (key, down) = match ev {
-        InputEvent::KeyDown { key, .. } => (key, true),
-        InputEvent::KeyUp { key } => (key, false),
+    let (key, down, mut mods) = match ev {
+        InputEvent::KeyDown { key, shift, ctrl, alt } => (key, true, [shift, ctrl, alt]),
+        InputEvent::KeyUp { key } => (key, false, [false; 3]),
         _ => return false,
     };
     let code = match key {
@@ -191,17 +193,28 @@ pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
         KeyCode::PageDown => 109,
         KeyCode::Char(' ') => 57,
         KeyCode::Char(c) => {
+            // Text injection supplies the character, including punctuation.
+            // Physical keyboards also supply explicit modifier bits.
             let c = c.to_ascii_lowercase();
-            let Some(code) = [
-                ("1234567890-=", 2),
-                ("qwertyuiop[]", 16),
-                ("asdfghjkl;'", 30),
-                ("zxcvbnm,./", 44),
-            ]
-            .iter()
-            .find_map(|(row, base)| row.find(c).map(|i| base + i as u32)) else {
-                return false;
-            };
+            let mut code = None;
+            for (plain, shifted, base) in [
+                ("1234567890-=", "!@#$%^&*()_+", 2),
+                ("qwertyuiop[]", "QWERTYUIOP{}", 16),
+                ("asdfghjkl;'`", "ASDFGHJKL:\"~", 30),
+                ("\\", "|", 43),
+                ("zxcvbnm,./", "ZXCVBNM<>?", 44),
+            ] {
+                if let Some(i) = plain.find(c) {
+                    code = Some(base + i as u32);
+                    break;
+                }
+                if let Some(i) = shifted.find(c) {
+                    mods[0] = down;
+                    code = Some(base + i as u32);
+                    break;
+                }
+            }
+            let Some(code) = code else { return false };
             code
         }
         _ => return false,
@@ -214,11 +227,26 @@ pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
         // CRNW input requires an explicit /remote/input command.
         return false;
     }
-    w.channel
-        .push(w.channel.id, KEY, code, down as u32, cpu::now_nanos())
+    let id = w.channel.id;
+    let now = cpu::now_nanos();
+    // Keep each modifier chord balanced even for remote taps with no
+    // separate modifier transitions. Blur releases all keys in the guest.
+    if !down {
+        w.channel.push(id, KEY, code, 0, now);
+    }
+    for (i, modifier) in [42, 29, 56].into_iter().enumerate() {
+        if mods[i] != w.modifiers[i] {
+            w.channel.push(id, KEY, modifier, mods[i] as u32, now);
+        }
+    }
+    w.modifiers = mods;
+    if down {
+        w.channel.push(id, KEY, code, 1, now);
+    }
+    true
 }
 
-fn pointer(id: Binding, kind: PointerEventKind, pos: Point) {
+fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
     let mut slot = window();
     let Some(w) = slot.as_mut().filter(|w| w.channel.id == id) else {
         return;
@@ -237,10 +265,20 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point) {
     let button = match kind {
         PointerEventKind::Down => Some(1),
         PointerEventKind::Up | PointerEventKind::Cancel => Some(0),
-        PointerEventKind::Move => None,
+        PointerEventKind::Move | PointerEventKind::Scroll => None,
         _ => return,
     };
     w.channel.push(id, MOTION, x, y, now);
+    if kind == PointerEventKind::Scroll {
+        // X11 uses discrete up/down/left/right wheel button pairs.
+        for (delta, positive, negative) in [(scroll.y, 4, 5), (scroll.x, 6, 7)] {
+            if delta != 0.0 && delta.is_finite() {
+                let count = (delta.abs() / crate::cranpose_host::WHEEL_PX_PER_NOTCH).round() as u32;
+                let code = if delta > 0.0 { positive } else { negative };
+                w.channel.push(id, WHEEL, code, count.clamp(1, 32), now);
+            }
+        }
+    }
     if let Some(pressed) = button {
         w.channel.push(id, BUTTON, 272, pressed, now);
     }
@@ -274,6 +312,7 @@ pub fn sync(s: &mut UiShared) -> bool {
     let focus = focused(d);
     if w.focused != focus {
         w.focused = focus;
+        w.modifiers = [false; 3];
         if id.instance != 0 {
             w.channel.push(id, FOCUS, focus as u32, 0, now);
         }
@@ -402,7 +441,7 @@ pub fn GuestView(revision: u64, start: impl Fn(Option<usize>) + Clone + 'static)
                         .await_pointer_event_scope(|events| async move {
                             loop {
                                 let ev = events.await_pointer_event().await;
-                                pointer(id, ev.kind, ev.position);
+                                pointer(id, ev.kind, ev.position, ev.scroll_delta);
                             }
                         })
                         .await;

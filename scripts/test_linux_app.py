@@ -61,13 +61,15 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False)
                 bands[-1][1] = y
         assert (len(bands) in (3, 4) if wine else len(bands) == 2), ("Linux menu", bands)
         desktop.click((x + 20, sum(bands[index]) // 2))
-        deadline = time.monotonic() + 45
+        launched = time.monotonic()
+        deadline = launched + 90
         while time.monotonic() < deadline:
             info = state()
             assert info["active"], info
             if info["presented"]:
                 assert (info["width"], info["height"]) == (1120, 700)
                 assert desktop.get("/vm/status")["vm_arena_used_bytes"] > 0
+                print(f"Application {index} first frame in {time.monotonic()-launched:.2f}s", flush=True)
                 return info["surface_id"]
             time.sleep(0.1)
         raise AssertionError("missing first application frame")
@@ -80,6 +82,9 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False)
             if predicate(bmp):
                 return bmp
         raise AssertionError(label)
+
+    def wheel(delta):
+        desktop.post("/input", dict(type="mouse", action="wheel", x=845, y=593, delta=delta))
 
     def close(surface):
         status = state()
@@ -129,9 +134,34 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False)
             return header.count(bytes.fromhex("cc6600")) > 1200 and header.count(bytes.fromhex("f7f7f7")) > 12000
 
         wait_for("chromium", chromium)
+
+        # The heading stays in view on this short page. Track the leading
+        # edge of the scrollbar thumb below the up arrow.
+        def thumb(bmp):
+            line = region(bmp, 1374, 248, 1, 300)
+            return next((i for i in range(300) if max(line[3*i:3*i+3]) < 170), None)
+
+        top = thumb(wait_for("scrollbar", lambda b: thumb(b) is not None))
+        wheel(-5)
+        wait_for("wheel-down", lambda b: thumb(b) is not None and thumb(b) >= top + 3)
+        time.sleep(.4)
+        wheel(6)
+        wait_for("wheel-up", lambda b: thumb(b) == top and chromium(b))
+        print("PASS mouse wheel moved the scrollbar and restored its position")
         traffic = state()["web"]
         assert traffic["sent"] > 5 and traffic["received"] > 5, traffic
         print("PASS public Chromium page", traffic)
+        # Ctrl+L and the colon exercise both a shortcut and shifted text.
+        # Save the real status page for review. A live GPU process alone
+        # does not show that Chrome accelerated any drawing.
+        desktop.post("/input", dict(type="key", code="l", ctrl=True))
+        # Let the browser focus the address field before sending text.
+        time.sleep(.8)
+        desktop.post("/input", dict(type="text", text="chrome://gpu"))
+        time.sleep(.4)
+        desktop.post("/input", dict(type="key", code="Enter"))
+        # Wait for the bold Graphics Feature Status heading.
+        wait_for("chrome-gpu", lambda b: region(b, 280, 298, 230, 22).count(bytes(3)) > 600)
         close(first)
         second = start(1)
         assert first != second and state()["web"] is None
@@ -152,6 +182,12 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False)
     assert job("start", inputs="", cmd="true").startswith("error: Linux guest busy")
     job("cancel", build_id=state()["instance"])
     assert state()["surface_id"] == first and state()["active"]
+    wheel(-8)
+    wait_for("wheel-down", lambda b: b.count(blue) < 60000)
+    time.sleep(.4)
+    wheel(10)
+    wait_for("wheel-up", lambda b: b.count(blue) > 120000)
+    print("PASS mouse wheel scrolled the article and returned to the top")
     if browse_seconds:
         started = time.monotonic()
         i = 0

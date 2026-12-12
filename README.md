@@ -218,6 +218,23 @@ python3 scripts/compile_nv_ui_kernels.py
 - **HTTP (`:8080`) & VNC (`:5900`)**: Optional Bearer auth via `/EFI/cranos/token`. Clients: `scripts/cranos_ctl.py` (CLI) and `scripts/cranos_mcp.py` (stdio MCP using `CRANOS_HOST`, `CRANOS_PORT`, `CRANOS_TOKEN`).
 - **Key endpoints**: `GET /health`, `GET/POST /desktop`, `GET /kvm`, `GET /screen.bmp`, `GET /triage`, `GET /bundle.json`, `GET /capture.pcap`, `GET /models`, `POST /models/{load,unload}`, `GET /gpu/probe`, `POST /gpu/{init,unload,bench,ui_bench}`, `GET/POST /gpu/config`, `GET /gpu/qmd_prof`, `POST /sandbox`, `POST /tool`, `GET /search/{web,fetch,files,status}`, `GET/POST /search/config`, `POST /search/index`, `GET /zim/{list,search,read,browse}`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /reboot`.
 
+### Active inference status
+
+`GET /health` and `GET /models` return the same `inference` object. A successful `POST /models/load` includes it too. The value is `null` when no model is loaded. A CPU session in QEMU reports the following fields.
+
+```json
+{"inference":{"backend":"cpu","supports_tools":false,"fallback_reason":"gpu_compute_unavailable"}}
+```
+
+The backend identifies the active session. A fully offloaded session reports `gpu`. A split CPU and GPU session reports `hybrid`. Both report a null fallback reason. The `supports_tools` flag describes the model's built-in tool protocol. Each chat request controls whether to use tools.
+
+| CPU fallback reason | Meaning |
+| --- | --- |
+| `gpu_compute_unavailable` | The compute driver was unavailable during model activation. |
+| `unsupported_model` | The driver declined the model format or configuration. |
+| `gpu_upload_failed` | The GPU upload returned an error. The serial log contains the details. |
+| `gpu_unloaded` | The session lost its GPU allocation after activation. |
+
 <details>
 <summary>Optional keyboard shortcuts (for keyboard-only and serial rescue)</summary>
 

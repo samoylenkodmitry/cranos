@@ -161,6 +161,32 @@ impl StepResult {
 
 const MAX_TOOL_HOPS_PER_TURN: u8 = 8;
 
+/// Copyable session metadata for the network stack. GPU teardown can occur
+/// after activation, so resolve the live backend when a client asks for it.
+#[derive(Clone, Copy)]
+pub struct InferenceInfo {
+    pub supports_tools: bool,
+    cpu_reason: Option<&'static str>,
+}
+
+impl InferenceInfo {
+    fn gpu_attached(self) -> bool {
+        self.cpu_reason.is_none()
+    }
+
+    pub fn current(self) -> (&'static str, Option<&'static str>) {
+        if let Some(reason) = self.cpu_reason {
+            ("cpu", Some(reason))
+        } else if crate::nvgpu_qwen4::is_active() {
+            ("hybrid", None)
+        } else if crate::nvgpu_llm::is_active() {
+            ("gpu", None)
+        } else {
+            ("cpu", Some("gpu_unloaded"))
+        }
+    }
+}
+
 pub struct LlmSession {
     model: Model<'static>,
     state: InferenceState,
@@ -190,7 +216,7 @@ pub struct LlmSession {
     hit_length: bool,
     hit_stop_seq: bool,
     tool_hops: u8,
-    gpu_active: bool,
+    inference: InferenceInfo,
     gpu_greedy_tok: Option<u32>,
     qwen4_spec_logits: Vec<f32>,
     df2_win_drafted: u32,
@@ -251,17 +277,23 @@ impl LlmSession {
             None
         };
 
-        let gpu_active = if crate::nvgpu_exec::is_compute_ready() {
+        let cpu_reason = if crate::nvgpu_exec::is_compute_ready() {
             match crate::nvgpu_llm::try_load_model(&model) {
-                Ok(loaded) => loaded,
+                Ok(true) => None,
+                Ok(false) => Some("unsupported_model"),
                 Err(e) => {
                     kprintln!("[nvgpu-llm] upload failed (using CPU fallback): {}", e);
-                    false
+                    Some("gpu_upload_failed")
                 }
             }
         } else {
-            false
+            Some("gpu_compute_unavailable")
         };
+        let inference = InferenceInfo {
+            supports_tools: model.tokenizer.supports_any_tools(),
+            cpu_reason,
+        };
+        let gpu_active = inference.gpu_attached();
 
         // In hybrid GPU+CPU MoE offload (qwen4exp), CPU runs at ~45% duty cycle on cold routed
         // experts; engaging both Zen 2 CCDs (16 cores) unlocks both Infinity Fabric read links.
@@ -353,7 +385,7 @@ impl LlmSession {
             prefill_workers,
             decode_workers,
             routecrack.is_some(),
-            model.tokenizer.supports_any_tools(),
+            inference.supports_tools,
             gpu_active,
         );
 
@@ -386,7 +418,7 @@ impl LlmSession {
             hit_length: false,
             hit_stop_seq: false,
             tool_hops: 0,
-            gpu_active,
+            inference,
             gpu_greedy_tok: None,
             qwen4_spec_logits: Vec::new(),
             df2_win_drafted: 0,
@@ -428,18 +460,16 @@ impl LlmSession {
         self.model.config.is_moe
     }
 
+    pub fn inference(&self) -> InferenceInfo {
+        self.inference
+    }
+
     pub fn backend(&self) -> &'static str {
-        if self.gpu_active && crate::nvgpu_qwen4::is_active() {
-            "hybrid"
-        } else if self.gpu_active && crate::nvgpu_llm::is_active() {
-            "gpu"
-        } else {
-            "cpu"
-        }
+        self.inference.current().0
     }
 
     pub fn supports_tools(&self) -> bool {
-        self.model.tokenizer.supports_any_tools()
+        self.inference.supports_tools
     }
 
     pub fn logical_layers(&self) -> usize {
@@ -501,7 +531,7 @@ impl LlmSession {
     pub fn clear_context(&mut self) {
         self.phase = SessionPhase::Idle;
         self.state.reset();
-        if self.gpu_active {
+        if self.inference.gpu_attached() {
             crate::nvgpu_llm::reset_state();
         }
         self.kv_tokens.clear();
@@ -631,7 +661,7 @@ impl LlmSession {
 
         if req.clear {
             self.state.reset();
-            if self.gpu_active {
+            if self.inference.gpu_attached() {
                 crate::nvgpu_llm::reset_state();
             }
             self.kv_tokens.clear();
@@ -656,7 +686,7 @@ impl LlmSession {
             && self.active_loopcd == cur_loopcd
             && lcp == self.kv_tokens.len()
             && full_tokens.len() < max_ctx;
-        let can_pure_attn_rewind = !self.gpu_active
+        let can_pure_attn_rewind = !self.inference.gpu_attached()
             && !self.is_looped()
             && self.model.qwen4exp().is_none()
             && lcp > 0
@@ -686,7 +716,7 @@ impl LlmSession {
             (lcp, delta)
         } else {
             self.state.reset();
-            if self.gpu_active {
+            if self.inference.gpu_attached() {
                 crate::nvgpu_llm::reset_state();
             }
             self.kv_tokens.clear();
@@ -741,7 +771,7 @@ impl LlmSession {
         self.max_gen_tokens = max_tokens.min(avail_gen);
         self.t_start_ns = cpu::now_nanos();
         self.t_decode_start_ns = 0;
-        if self.gpu_active && crate::nvgpu_qwen4::is_active() {
+        if self.inference.gpu_attached() && crate::nvgpu_qwen4::is_active() {
             crate::nvgpu_qwen4::reset_prof();
         }
         self.phase = if self.pending_prompt.is_empty() {
@@ -824,7 +854,7 @@ impl LlmSession {
 
         if !reused_kv {
             self.state.reset();
-            if self.gpu_active {
+            if self.inference.gpu_attached() {
                 crate::nvgpu_llm::reset_state();
             }
             self.kv_tokens.clear();
@@ -894,7 +924,7 @@ impl LlmSession {
         self.max_gen_tokens = max_tokens;
         self.t_start_ns = cpu::now_nanos();
         self.t_decode_start_ns = 0;
-        if self.gpu_active && crate::nvgpu_qwen4::is_active() {
+        if self.inference.gpu_attached() && crate::nvgpu_qwen4::is_active() {
             crate::nvgpu_qwen4::reset_prof();
         }
         self.phase = if self.pending_prompt.is_empty() {
@@ -1211,7 +1241,7 @@ impl LlmSession {
                     LogitsMode::None
                 };
 
-                let prefill_ok = if self.gpu_active
+                let prefill_ok = if self.inference.gpu_attached()
                     && crate::nvgpu_qwen4::is_active()
                     && self.model.qwen4exp().is_some()
                 {
@@ -1263,7 +1293,7 @@ impl LlmSession {
                             false
                         }
                     }
-                } else if self.gpu_active && crate::nvgpu_llm::is_active() {
+                } else if self.inference.gpu_attached() && crate::nvgpu_llm::is_active() {
                     let mut ok = true;
                     for i in self.prompt_cursor..slice_end {
                         let tok = self.pending_prompt[i];
@@ -1297,7 +1327,7 @@ impl LlmSession {
                     if self.t_decode_start_ns == 0 {
                         self.metrics.last_ttft_ms = now.saturating_sub(self.t_start_ns) / 1_000_000;
                         self.t_decode_start_ns = now;
-                        if self.gpu_active
+                        if self.inference.gpu_attached()
                             && let Some(pl) = crate::nvgpu_qwen4::prof_line()
                         {
                             kprintln!("[nvgpu-qwen4] prefill({} tok): {}", total, pl);
@@ -1381,7 +1411,7 @@ impl LlmSession {
                 // DFlash2 GPU block-diffusion or RouteCrack 2.0 draftless speculative decode.
                 self.draft_buf.clear();
                 let mut used_dflash = false;
-                if self.gpu_active
+                if self.inference.gpu_attached()
                     && crate::nvgpu_qwen4::has_dflash()
                     && let Some(q4) = self.model.qwen4exp()
                 {
@@ -1731,7 +1761,7 @@ impl LlmSession {
 
     fn forward_one_token(&mut self, tok: u32, compute_logits: bool) -> Result<(), &'static str> {
         self.gpu_greedy_tok = None;
-        if self.gpu_active && crate::nvgpu_llm::is_active() {
+        if self.inference.gpu_attached() && crate::nvgpu_llm::is_active() {
             let pos = self.state.pos();
             let greedy_only = compute_logits && self.use_greedy_sampling();
             let logits_dst = if compute_logits && !greedy_only {
@@ -1786,7 +1816,7 @@ impl LlmSession {
         self.phase = SessionPhase::Idle;
         self.update_live_metrics();
         self.metrics.kv_pos = self.state.pos();
-        let spec_label = if self.gpu_active && crate::nvgpu_qwen4::has_dflash() {
+        let spec_label = if self.inference.gpu_attached() && crate::nvgpu_qwen4::has_dflash() {
             "DF2"
         } else {
             "RC2"
@@ -1800,7 +1830,7 @@ impl LlmSession {
             self.metrics.last_tok_per_sec_x10 % 10,
             self.metrics.last_gb_per_sec_x10 / 10,
             self.metrics.last_gb_per_sec_x10 % 10,
-            self.gpu_active && crate::nvgpu_llm::is_active(),
+            self.inference.gpu_attached() && crate::nvgpu_llm::is_active(),
             spec_label,
             self.metrics.spec_accepted,
             self.metrics.spec_drafted,
@@ -1808,7 +1838,7 @@ impl LlmSession {
             self.state.loopcd_mode().label(),
             self.metrics.tool_calls,
         );
-        if self.gpu_active
+        if self.inference.gpu_attached()
             && let Some(pl) = crate::nvgpu_qwen4::prof_line()
         {
             kprintln!("[nvgpu-qwen4] decode: {}", pl);
@@ -1830,7 +1860,7 @@ impl LlmSession {
 
 impl Drop for LlmSession {
     fn drop(&mut self) {
-        if self.gpu_active {
+        if self.inference.gpu_attached() {
             crate::nvgpu_llm::unload_active();
         }
     }

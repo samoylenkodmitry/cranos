@@ -28,3 +28,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf e2fsprogs
           python3 scripts/test_task_boot.py
       - run: CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh
+      - name: Verify embedded kernel after switching back to the cached default build
+        run: |
+          bash scripts/build.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          kernel = Path("target/x86_64-cranos/release/cranos-kernel").read_bytes()
+          assert kernel and kernel in Path("dist/cranos.efi").read_bytes()
+          PY

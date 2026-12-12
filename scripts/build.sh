@@ -10,16 +10,16 @@ if [[ "$PROFILE" == "dev" ]]; then
     TARGET_SUBDIR="debug"
 fi
 
-FEAT_ARGS=()
+# Bash 3.2 treats an empty array as unset under nounset.
+KERNEL_ARGS=(-p cranos-kernel)
 if [[ -n "${CRANOS_FEATURES:-}" ]]; then
-    FEAT_ARGS=(--features "$CRANOS_FEATURES")
+    KERNEL_ARGS+=(--features "$CRANOS_FEATURES")
 fi
 
 echo "==> [1/2] Building cranos-kernel (x86_64-cranos.json, $PROFILE${CRANOS_FEATURES:+, features=$CRANOS_FEATURES})..."
 RUSTFLAGS="-C link-arg=-T$ROOT/crates/cranos-kernel/linker.ld --cfg getrandom_backend=\"custom\"" \
     cargo +nightly build \
-    -p cranos-kernel \
-    "${FEAT_ARGS[@]}" \
+    "${KERNEL_ARGS[@]}" \
     $CARGO_FLAG \
     --target "$ROOT/x86_64-cranos.json" \
     -Z json-target-spec \
@@ -31,7 +31,13 @@ KERNEL_ELF="$ROOT/target/x86_64-cranos/$TARGET_SUBDIR/cranos-kernel"
 ls -lh "$KERNEL_ELF"
 
 echo "==> [2/2] Building cranos-boot (x86_64-unknown-uefi, $PROFILE)..."
-CRANOS_KERNEL_ELF="$KERNEL_ELF" \
+# Cargo can relink a cached kernel with an older timestamp when switching
+# features. Give include_bytes! a fresh input whenever the payload changes.
+BOOT_INPUT="$KERNEL_ELF.elf"
+if ! cmp -s "$KERNEL_ELF" "$BOOT_INPUT"; then
+    cp "$KERNEL_ELF" "$BOOT_INPUT"
+fi
+CRANOS_KERNEL_ELF="$BOOT_INPUT" \
     cargo +nightly build \
     -p cranos-boot \
     $CARGO_FLAG \

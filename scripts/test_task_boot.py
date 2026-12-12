@@ -21,7 +21,7 @@ NAME = "qemu_heat"
 SOURCE = "gpu_c 250 60 1 line"
 
 
-def fixture_gguf():
+def fixture_gguf(tool=False):
     """One small deterministic transformer. Exercises real GGUF, prefill and
     decoding without fetching model weights or testing model intelligence."""
     def string(value):
@@ -29,7 +29,16 @@ def fixture_gguf():
         return struct.pack("<Q", len(raw)) + raw
 
     vocab = ["<|im_end|>", "<|im_start|>", "READY", "Ġ", "Ċ"]
-    vocab.extend(chr(i) for i in range(33, 127))
+    if tool:
+        # Give the probe one padding token and a complete three-token call.
+        # The punctuation in the call body is part of a single vocabulary row.
+        call = json.dumps({"name": "compose_app", "arguments": {
+            "action": "run", "name": "watch", "code": "fn App(){Text(42);}",
+        }}, separators=(",", ":"))
+        vocab += ["@", "<tool_call>", call, "</tool_call>", "<function",
+                  "</function>", "<tool_response>"]
+    else:
+        vocab.extend(chr(i) for i in range(33, 127))
     vocab.extend(f"unused{i}" for i in range(128 - len(vocab)))
     metadata = [
         string("general.architecture") + struct.pack("<I", 8) + string("qwen3"),
@@ -39,7 +48,7 @@ def fixture_gguf():
     ]
     # At 2,048 positions the two F16 banks occupy exactly one MiB. sys_info
     # reports whole MiB, so it can distinguish weights from the cache.
-    width = 128
+    width = 32 if tool else 128
     for key, value in [("block_count", 1), ("embedding_length", width),
                        ("feed_forward_length", width), ("attention.head_count", 1)]:
         metadata.append(string("qwen3." + key) + struct.pack("<II", 4, value))
@@ -52,10 +61,21 @@ def fixture_gguf():
                     + struct.pack("<IQ", 0, len(data)))
         data.extend(struct.pack(f"<{len(values)}f", *values))
 
-    # Identical token embeddings, zero residuals and one nonzero output row.
-    tensor("token_embd", [width, 128], [1.] * (width * 128))
     output = [0.] * (width * 128)
-    output[2 * width:3 * width] = [1.] * width
+    if tool:
+        # Zero residuals leave each one-hot embedding intact. The output head
+        # maps input to open, open to body, then body to close. A tool response
+        # begins another call, so the generation budget controls the test.
+        embedding = [0.] * (width * 128)
+        start = vocab.index("<tool_call>")
+        for row in range(128):
+            predicted = row + 1 if row in (start, start + 1) else start
+            embedding[row * width + predicted] = 1.
+            output[predicted * width + predicted] = 1.
+    else:
+        embedding = [1.] * (width * 128)
+        output[2 * width:3 * width] = [1.] * width
+    tensor("token_embd", [width, 128], embedding)
     tensor("output", [width, 128], output)
     for name in ("output_norm", "blk.0.attn_norm", "blk.0.ffn_norm"):
         tensor(name, [width], [1.] * width)
@@ -67,7 +87,41 @@ def fixture_gguf():
     return (header + bytes(-len(header) % 32) + data).ljust(1 << 20, b"\0")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False):
+def check_tool_turns(request, log):
+    def run(padding, limit, calls, overflow=False):
+        desktop = request("/desktop", {"action": "close", "app": "apps"})
+        assert desktop["focused"] == "Chat", desktop
+        offset = log.stat().st_size
+        answer = request("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "@" * padding}],
+            "tools": True, "temperature": 0.0, "enable_thinking": False,
+            "max_tokens": limit, "clear": True,
+        })
+        content = answer["choices"][0]["message"]["content"]
+        assert content.count("[tool compose_app(run) -> ok]") == calls, answer
+        assert ("Context full" in content) == overflow, answer
+        desktop = request("/desktop")
+        assert desktop["focused"] == ("Apps" if calls else "Chat"), desktop
+        turn = log.read_bytes()[offset:].decode(errors="replace")
+        assert turn.count("[tool] compose_app(") == calls, turn
+        assert turn.count("saved to /ram/apps/watch.cp.cs") == calls, turn
+        done = re.findall(r"\[llm\] Done: .*?ctx=(\d+).*?tools=(\d+)", turn)
+        assert len(done) == 1 and int(done[0][1]) == calls, turn
+        return int(done[0][0])
+
+    # Measure declaration and result overhead so schema changes cannot move
+    # the boundary. An extra @ consumes exactly one more token.
+    overhead = run(1, 4, 1) - 1
+    boundary = 2048 - 48 - overhead
+    assert boundary > 0
+    assert run(boundary, 4, 1) == 2000
+    run(boundary + 1, 4, 1, overflow=True)
+    run(1, 2, 0)   # Incomplete call after a completed turn.
+    run(1, 28, 8)  # The ninth complete call exceeds the per-turn limit.
+    print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
+
+
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -134,6 +188,11 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False):
         ready = re.search(r"\[CRANOS_READY\].*model_loaded=(\w+)", text)
         assert ready and ready.group(1) == ("true" if model_disk or preloaded else "false"), text[-1200:]
         assert ("[MODEL_RECOVERY] Configured model unavailable" in text) == second
+        if tool:
+            assert request("/health")["inference"]["supports_tools"]
+            check_tool_turns(request, log)
+            return
+
         def check_model(name):
             health = request("/health")
             models = request("/models")
@@ -256,4 +315,7 @@ if __name__ == "__main__":
                 errors.append(error)
         if errors:
             raise ExceptionGroup("Inference boot checks", errors)
+        gguf.write_bytes(fixture_gguf(tool=True))
+        build_image(str(ROOT / "dist/cranos.efi"), str(preloaded), str(gguf))
+        probe(tmp, preloaded, preloaded=True, tool=True)
         print("PASS manual boot, live task, recovery, pin, ext4 and firmware first tokens")

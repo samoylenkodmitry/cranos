@@ -13,7 +13,35 @@ pub struct State {
     pub running: bool,
 }
 
+use crate::saved_apps::{LEGACY_SCHEMA, Snapshot};
+
 impl State {
+    pub fn snapshot(self) -> Snapshot {
+        let mut bytes = self.ms.to_le_bytes().to_vec();
+        bytes.extend(self.count.to_le_bytes());
+        Snapshot {
+            schema: LEGACY_SCHEMA,
+            bytes,
+        }
+    }
+
+    pub fn restore(data: &Snapshot) -> Result<Self, &'static str> {
+        if data.schema != LEGACY_SCHEMA || data.bytes.len() != 16 {
+            return Err("invalid clock schema or length");
+        }
+        let (time, count) = data.bytes.split_at(8);
+        let ms = u64::from_le_bytes(time.try_into().unwrap());
+        let count = u64::from_le_bytes(count.try_into().unwrap());
+        if ms > MAX_MS || count > MAX_COUNT {
+            return Err("invalid clock data");
+        }
+        Ok(Self {
+            ms,
+            count,
+            running: false,
+        })
+    }
+
     pub fn decode(word: u64) -> Result<Self, &'static str> {
         if word >> 61 != TAG >> 61 {
             return Err("bad app result or state outside bounds");

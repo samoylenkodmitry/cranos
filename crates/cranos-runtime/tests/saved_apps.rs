@@ -29,8 +29,11 @@ impl Disk for Memory {
     }
 }
 
-fn load(m: &Memory) -> (Journal, Option<Loaded<u64>>) {
-    Journal::recover(m, 0, |id, p, elf| {
+fn load(m: &Memory) -> (Journal, Option<Loaded<u64, State>>) {
+    Journal::recover(m, 0, State::restore, |name, image, _| {
+        let id = image.build;
+        let p = Program::parse(name, image.source, image.metadata)?;
+        let elf = image.elf;
         assert_eq!(p.counter, "Laps");
         assert_eq!(p.source, "Plus: count+=1;");
         assert_eq!(elf, [id as u8; 18]);
@@ -54,15 +57,17 @@ fn publish(m: &mut Memory, j: &mut Journal, id: u64) -> Result<(), &'static str>
         1,
         Image {
             build: id,
-            program: &p,
+            source: &p.source,
+            metadata: &p.counter,
             elf: &new,
         },
         (id > 1).then_some(Image {
             build: id - 1,
-            program: &p,
+            source: &p.source,
+            metadata: &p.counter,
             elf: &prev,
         }),
-        live,
+        live.snapshot(),
     )
 }
 
@@ -99,8 +104,8 @@ fn restore_paused_with_prior_revision_and_no_id_reuse() {
         count: 10,
         running: true,
     };
-    restarted.checkpoint(&mut m, 8, new).unwrap();
-    restarted.checkpoint(&mut m, 8, new).unwrap();
+    restarted.checkpoint(&mut m, 8, new.snapshot()).unwrap();
+    restarted.checkpoint(&mut m, 8, new.snapshot()).unwrap();
     let undo = load(&m).1.unwrap();
     assert_eq!(
         (undo.current, undo.previous, undo.state.ms, undo.state.count),
@@ -145,17 +150,19 @@ fn truncated_commit_damaged_executable_or_failed_validation_uses_complete_fallba
         publish(&mut damaged, &mut recovered, 3).unwrap();
         assert_eq!(load(&damaged).1.unwrap().current, 3);
     }
-    let (_, a) = Journal::recover(
-        &m,
-        0,
-        |id, _, _| if id == 2 { Err("bad ELF") } else { Ok(id) },
-    )
+    let (_, a) = Journal::recover(&m, 0, State::restore, |_, image, _| {
+        if image.build == 2 {
+            Err("bad ELF")
+        } else {
+            Ok(image.build)
+        }
+    })
     .unwrap();
     assert_eq!(a.unwrap().current, 1);
     for data in m.files.values_mut() {
         data.clear();
     }
-    assert!(Journal::recover(&m, 0, |_, _, _| Ok(())).is_err());
+    assert!(Journal::recover(&m, 0, State::restore, |_, _, _| Ok(())).is_err());
 }
 
 #[test]
@@ -172,4 +179,139 @@ fn forget_is_durable_and_write_failure_is_retryable() {
     assert!(old.is_none());
     publish(&mut m, &mut j, 5).unwrap();
     assert_eq!(load(&m).1.unwrap().current, 5);
+}
+
+use cranos_runtime::saved_apps::{PAYLOAD_MAX, Snapshot};
+use sha2::{Digest, Sha256};
+
+fn document(input: &[u8]) -> Snapshot {
+    Snapshot {
+        schema: 43,
+        bytes: input.to_vec(),
+    }
+}
+
+fn revision(build: u64) -> Image<'static> {
+    Image {
+        build,
+        source: "fn edit() {}",
+        metadata: "text/plain",
+        elf: b"executable",
+    }
+}
+
+fn open_document(m: &Memory) -> (Journal, Loaded<u64, Snapshot>) {
+    let (j, app) = Journal::recover(
+        m,
+        1,
+        |data| Ok(data.clone()),
+        |_, img, _| {
+            assert_eq!(img.metadata, "text/plain");
+            Ok(img.build)
+        },
+    )
+    .unwrap();
+    (j, app.unwrap())
+}
+
+#[test]
+fn two_consumers_own_their_formats_and_recover_independently() {
+    let mut m = Memory::default();
+    publish(&mut m, &mut load(&Memory::default()).0, 1).unwrap();
+    let (mut second, _) = Journal::recover(&m, 1, State::restore, |_, _, _| Ok(())).unwrap();
+    let body = document("Белград\n🌒\0".as_bytes());
+    second
+        .save(
+            &mut m,
+            "Diary",
+            2,
+            revision(3),
+            Some(revision(2)),
+            body.clone(),
+        )
+        .unwrap();
+    let (mut j, app) = open_document(&m);
+    assert_eq!(app.state, body);
+    let large = document(&vec![0xff; PAYLOAD_MAX]);
+    j.checkpoint(&mut m, 2, large.clone()).unwrap();
+    let (_, app) = open_document(&m);
+    assert_eq!(app.state, large);
+    assert_eq!(app.current, 2);
+    assert_eq!(load(&m).1.unwrap().state.count, 1);
+    let n = m.writes.len();
+    for (build, payload) in [
+        (3, document(&vec![0; PAYLOAD_MAX + 1])),
+        (2, State::default().snapshot()),
+        (9, body.clone()),
+        (0, body.clone()),
+    ] {
+        assert!(j.checkpoint(&mut m, build, payload).is_err());
+    }
+    assert!(
+        j.save(
+            &mut m,
+            "Diary",
+            2,
+            revision(4),
+            None,
+            State::default().snapshot()
+        )
+        .is_err()
+    );
+    assert_eq!(m.writes.len(), n);
+    m.fail = Some(n);
+    assert!(j.checkpoint(&mut m, 3, body.clone()).is_err());
+    assert_eq!(open_document(&m).1.state, large);
+    m.fail = None;
+    j.checkpoint(&mut m, 3, body.clone()).unwrap();
+    assert_eq!(open_document(&m).1.state, body);
+}
+
+#[test]
+fn old_image_reopens_without_writes_and_survives_failed_upgrade() {
+    // Reproduce the public v1 format independently of the current writer.
+    let mut m = Memory::default();
+    let mut code = b"CRAPP001".to_vec();
+    code.extend(1u64.to_le_bytes());
+    code.extend(5u32.to_le_bytes());
+    code.extend(b"Watch");
+    code.extend(1u64.to_le_bytes());
+    for field in ["Plus: count+=1;".as_bytes(), b"Laps", &[1; 18]] {
+        code.extend((field.len() as u32).to_le_bytes());
+        code.extend(field);
+    }
+    let mut data = b"CRDAT001".to_vec();
+    data.extend(1u64.to_le_bytes());
+    data.push(1);
+    data.extend(Sha256::digest(&code));
+    for v in [1u64, 1708, 2] {
+        data.extend(v.to_le_bytes());
+    }
+    data.extend(Sha256::digest(&data));
+    m.files.insert("/esp/CRAPP0B.DAT".into(), code);
+    m.files.insert("/esp/CRDAT0B.DAT".into(), data);
+    let (mut journal, app) = load(&m);
+    let state = app.unwrap().state;
+    assert_eq!(
+        state,
+        State {
+            ms: 1708,
+            count: 2,
+            running: false
+        }
+    );
+    assert!(m.writes.is_empty());
+    m.fail = Some(1);
+    assert!(publish(&mut m, &mut journal, 2).is_err());
+    assert_eq!(load(&m).1.unwrap().state, state);
+    m.fail = None;
+    let updated = State { count: 3, ..state };
+    journal.checkpoint(&mut m, 1, updated.snapshot()).unwrap();
+    let (mut journal, app) = load(&m);
+    assert_eq!(app.unwrap().state, updated);
+    publish(&mut m, &mut journal, 2).unwrap();
+    let mut unknown = m.clone();
+    unknown.files.get_mut("/esp/CRDAT0B.DAT").unwrap()[..8].copy_from_slice(b"CRDAT099");
+    assert!(Journal::recover(&unknown, 0, State::restore, |_, _, _| Ok(())).is_err());
+    assert_eq!(load(&m).1.unwrap().previous, Some(1));
 }

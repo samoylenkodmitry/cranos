@@ -42,7 +42,7 @@ Move one resource at a time behind a revocable service interface. Start with rea
 
 The [Linux launcher](linux-window.md) selects a read-only image and an entry point. Google Chrome and XCalc share an X11 bridge inside the guest. The desktop receives a surface with an instance identity. The kernel has no application-specific paths. The installed image contains the application and its userspace dependencies. CranOS supplies the guest kernel and owns the devices.
 
-The first hardware test opened an offline archive in Chrome. Installed applications have separate lifetimes from compiler jobs. A running client renews its execution allowance when it yields after presenting a frame. The machine still has one guest arena. Give the session a revocable network grant. Bind a writable profile volume to an installation identity. Verify restart, crash recovery and revocation. Keep private profiles separate from read-only system images. Use an ordinary browsing session as the acceptance test.
+The first hardware test opened an offline archive in Chrome. Installed applications have separate lifetimes from compiler jobs. A running client renews its execution allowance when it yields after presenting a frame. The machine still has one guest arena. A boot catalog grant enables public HTTP and HTTPS through the CranOS network stack. Closing the session releases the network mappings. Bind a writable profile volume to an installation identity. Verify restart, crash recovery and revocation. Keep private profiles separate from read-only system images. Use an ordinary browsing session as the acceptance test.
 
 ### 4. Steam and graphics
 

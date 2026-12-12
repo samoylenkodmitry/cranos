@@ -6,6 +6,7 @@ pub mod builder;
 pub mod elf;
 pub mod files;
 pub mod guest;
+pub mod guest_net;
 pub mod interactive;
 pub mod lifecycle;
 pub mod linux_app;

@@ -155,7 +155,10 @@ pub fn poll(id: Binding) -> Option<u64> {
 
 pub fn sleeping() -> bool {
     window().as_ref().is_some_and(|w| {
-        w.channel.id.instance != 0 && w.channel.queued() == 0 && cpu::now_nanos() < w.idle_until
+        w.channel.id.instance != 0
+            && w.channel.queued() == 0
+            && cpu::now_nanos() < w.idle_until
+            && !crate::net::guest::readable(w.channel.id)
     })
 }
 
@@ -344,7 +347,7 @@ pub fn status_json() -> String {
         concat!(
             r#"{{"active":true,"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
             r#""frames":{},"rejected":{},"presented":{},"pending":{},"frame_bytes":{},"queued":{},"consumed":{},"dropped":{},"#,
-            r#""input_frames":{},"input_to_present_us":{},"max_tick_us":{}}}"#
+            r#""web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{}}}"#
         ),
         c.id.instance,
         c.id.surface,
@@ -361,6 +364,7 @@ pub fn status_json() -> String {
         c.queued(),
         c.consumed,
         c.dropped,
+        crate::net::guest::status(),
         w.input_frames,
         w.latency_us,
         w.max_tick_us

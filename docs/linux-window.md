@@ -21,9 +21,9 @@ desktop chrome Google Chrome
 desktop calc Calculator
 ```
 
-The first field selects `vol0:/cranos/<image>.img`. The second selects `/mnt/apps/<program>.sh` inside the guest. Each identifier starts with an ASCII letter or digit and allows letters, digits, underscores and hyphens up to 48 bytes. The remaining text supplies a display label of up to 36 characters. A catalog holds up to four distinct entries in 4096 bytes. Duplicate labels or targets invalidate the catalog. The boot loader and image require trusted storage.
+The first field selects `vol0:/cranos/<image>.img`. The second field selects `/mnt/apps/<program>.sh` inside the guest. The optional `+web` suffix grants network access. Each identifier starts with an ASCII letter or digit and allows letters, digits, underscores and hyphens up to 48 bytes. The remaining text supplies a display label of up to 36 characters. A catalog holds up to four distinct entries in 4096 bytes. Duplicate labels or targets invalidate the catalog. The boot loader and image require trusted storage.
 
-The guest mounts the image read-only and receives an empty workspace. The session starts Xvfb and the selected application as UID 1000. Chrome uses a new profile and its normal sandbox flags. The [bridge](../scripts/linux_app/x11.c) sends changed frames to CranOS and returns keyboard and left mouse button events through XTest. The image uses a fixed 1120 by 700 software display and 1344 MiB of guest RAM. The shared memory arena accepts one guest at a time. Installed applications keep separate state from compiler jobs. Opening an application preserves the last build result. The compiler cannot cancel the application through a build ID. The guest currently lacks external networking, persistent profile storage and accelerated graphics.
+The guest mounts the image read-only and receives an empty workspace. The session starts Xvfb and the selected application as UID 1000. Chrome uses a new profile and its normal sandbox flags. The [bridge](../scripts/linux_app/x11.c) sends changed frames to CranOS and returns keyboard and left mouse button events through XTest. The image uses a fixed 1120 by 700 software display and 1344 MiB of guest RAM. The shared memory arena accepts one guest at a time. Installed applications keep separate state from compiler jobs. Opening an application preserves the last build result. The compiler cannot cancel the application through a build ID. The guest currently lacks persistent profile storage and accelerated graphics.
 
 The host timer interrupts the guest between desktop updates. Each installed client needs to deliver its first valid frame within the startup budget. An empty event poll after that frame yields the guest to the desktop and renews the allowance. A guest that stops polling can exhaust its remaining time or VM exits. A compiler job keeps its original finite allowance even when it has a window. Closing the active surface drops the session between slices.
 
@@ -34,6 +34,33 @@ python3 scripts/test_linux_app.py --efi dist/cranos.efi \
   --kernel /boot/vmlinuz-linux-lts --initrd /path/to/CRANOSBL.CPO \
   --bundle dist/linux/apps --capture dist/linux/test
 ```
+
+## Public web access
+
+A catalog row can grant web access to one application. A row without the suffix retains loopback access only. The label has no effect on permissions.
+
+```text
+desktop chrome+web Google Chrome (Web)
+desktop calc Calculator
+```
+
+The image builder needs modinfo and zstd. The Linux kernel release must match the guest image at `/boot/vmlinuz-linux-lts`. The example uses an installed Arch Linux LTS kernel. The build also copies the local CA bundle. The guest uses the host RTC for certificate checks.
+
+```sh
+python3 scripts/linux_app/build.py --out dist/linux/online \
+  --web 6.18.65-1-lts --url https://www.chromium.org/ --calculator
+python3 scripts/test_linux_app.py --efi dist/cranos.efi \
+  --kernel /boot/vmlinuz-linux-lts --initrd /path/to/CRANOSBL.CPO \
+  --bundle dist/linux/online --capture dist/linux/check-web --web
+```
+
+The explicit test flag enables QEMU user networking. Other boot tests retain the default network restriction. The live test checks the rendered Chromium header and traffic counters. The second launch checks that XCalc has no web grant. The live page can change independently of CranOS.
+
+The guest loads its own Linux TUN module. The [packet bridge](../scripts/linux_app/net.c) sets up a point-to-point interface and drops its privileges. The [host router](../crates/cranos-runtime/src/guest_net.rs) translates guest IPv4 connections onto the CranOS network interface. It permits TCP ports 80 and 443 to public addresses. It forwards UDP DNS queries only to the configured resolver. The host drops packets to its own subnet and special address ranges. Linux handles retransmission. Chrome handles TLS. The router does not inspect URLs or limit domains.
+
+Each grant owns up to 128 mappings and a queue of 2048 packets. Incoming traffic wakes an idle guest before the next display poll. The host accepts replies only for a matching flow. A change to the host IP configuration invalidates the route on the next transfer. Closing the window drops the mappings and queued packets. The next guest receives cleared memory. The airgap setting prevents a web launch. The VM command interface cannot request this grant.
+
+The `web` field of an active `GET /vm/window` response reports packet counters or null. The router counts allowed outgoing packets as sent. The dropped counter includes packets that could not enter the transmit queue. The current interface lacks IPv6, general UDP traffic and handling of IP fragments. Steam networking will need additional work. A fresh profile discards logins when the window closes.
 
 ## Compiler fixture
 

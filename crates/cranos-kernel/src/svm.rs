@@ -32,6 +32,9 @@ const HC_WINDOW_PRESENT: u64 = 0xC4A0_0001;
 const HC_WINDOW_POLL_EVENT: u64 = 0xC4A0_0002;
 const HC_SHUTDOWN: u64 = 0xC4A0_0003;
 const HC_WINDOW_PRESENT_GVA: u64 = 0xC4A0_0004;
+const HC_NET_CLOCK: u64 = 0xC4A0_0005;
+const HC_NET_SEND: u64 = 0xC4A0_0006;
+const HC_NET_RECV: u64 = 0xC4A0_0007;
 const MAX_VM_WINDOW_W: u32 = 1920;
 const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -176,7 +179,6 @@ pub struct DisposableGuestRam {
 impl DisposableGuestRam {
     pub fn allocate(size_bytes: usize) -> Result<Self, String> {
         let (phys_base, granted) = mem::acquire_vm_arena(size_bytes).map_err(String::from)?;
-        unsafe { core::ptr::write_bytes(phys_base as *mut u8, 0, granted.min(2 << 20)) };
         Ok(Self {
             phys_base,
             size_bytes: granted,
@@ -745,6 +747,15 @@ async unsafe fn run_guest_sliced(
     let pages = get_or_alloc_pages()?;
     let bytes = mem_mib.clamp(4, MAX_NPT_PD_PAGES * 1024) << 20;
     let ram = DisposableGuestRam::allocate(bytes)?;
+    // The arena may have held a different guest or model. Clear every page
+    // before granting access. A cancelled scrub cannot reach VMRUN.
+    const CHUNK: usize = 8 << 20;
+    for offset in (0..ram.size_bytes).step_by(CHUNK) {
+        unsafe {
+            core::ptr::write_bytes((ram.phys_base as *mut u8).add(offset), 0, CHUNK.min(ram.size_bytes-offset));
+        }
+        if cooperative { cranos_runtime::checkpoint().await; }
+    }
     let _iommu_guard = match gpu_iommu {
         Some(info) => Some(crate::iommu::GpuIsolationGuard::attach(info, ram.phys_base, ram.size_bytes)?),
         None => None,
@@ -1068,6 +1079,26 @@ async unsafe fn run_guest_sliced(
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 3 };
                     match hc {
+                        HC_NET_CLOCK | HC_NET_SEND | HC_NET_RECV => {
+                            let result = (|| -> Option<u64> {
+                                let Window::Application(id) = window? else { return None };
+                                if hc == HC_NET_CLOCK {
+                                    if !crate::net::guest::granted(id) { return None; }
+                                    let rtc = crate::power::rtc_utc();
+                                    return Some(crate::openai::rtc_to_unix_secs(
+                                        rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second,
+                                    ));
+                                }
+                                let len = regs.rcx as usize;
+                                if !(1..=cranos_runtime::guest_net::MTU).contains(&len) { return None; }
+                                let cr3 = rd_u64(v, SAVE_CR3);
+                                let gpa = crate::svm_mmio::packet_page(gbase, ram.size_bytes, cr3, regs.rbx)?;
+                                let page = core::slice::from_raw_parts_mut((gbase + gpa) as *mut u8, len);
+                                crate::net::guest::transfer(id, page, hc == HC_NET_SEND).map(|n| n as u64)
+                            })();
+                            wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
                         HC_WINDOW_PRESENT => {
                             let gpa = regs.rbx;
                             let w = (regs.rcx >> 32) as u32;
@@ -1597,6 +1628,9 @@ pub async fn run_installed(
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
     }
+    let _network = if target.web {
+        Some(crate::net::guest::Lease::open(id)?)
+    } else { None };
     workspace_job(
         "vol0:/boot/vmlinuz-linux-lts",
         "/EFI/cranos/CRANOSBL.CPO",

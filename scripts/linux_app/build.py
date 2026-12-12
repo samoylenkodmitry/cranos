@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build a private Linux application image from installed x86-64 Arch packages.
 
-The guest has no access to host profiles or the host X display. Only the
-selected ZIM archive and the explicitly listed program files enter the image.
+The guest has no access to host profiles or the host X display. The web
+option grants public HTTP and HTTPS access to the catalog browser.
 """
 import argparse
 from pathlib import Path
@@ -64,6 +64,22 @@ class Image:
         self.write("etc/hosts", "127.0.0.1 localhost\n")
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files\n")
 
+    def network(self, build, release, url):
+        bridge = build / "net"
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "net.c",
+                        "-o", bridge], check=True)
+        self.binary(bridge, "net")
+        module = subprocess.check_output(
+            ["modinfo", "-k", release, "-F", "filename", "tun"], text=True).strip()
+        if module.endswith(".zst"):
+            subprocess.run(["zstd", "-dq", module, "-o", self.root / "tun.ko"], check=True)
+        else:
+            self.put(module, "tun.ko")
+        self.put("/etc/ssl/certs/ca-certificates.crt")
+        self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n")
+        self.write("etc/resolv.conf", "nameserver 10.77.0.1\n")
+        self.write("url", url + "\n")
+
     def browser(self, book, article):
         self.put(HERE / "chrome.sh", "apps/chrome.sh")
         chrome = Path("/opt/google/chrome")
@@ -106,7 +122,12 @@ def main():
     parser.add_argument("--zim", type=Path, help="a local archive to serve within the browser guest")
     parser.add_argument("--article", help="initial archive path, for example Steam")
     parser.add_argument("--calculator", action="store_true", help="include XCalc as a second client")
+    parser.add_argument("--web", metavar="KERNEL_RELEASE",
+                        help="grant public web access and include the TUN module for this Linux guest release")
+    parser.add_argument("--url", help="initial public HTTPS page for --web")
     args = parser.parse_args()
+    if args.url and (not args.web or not re.fullmatch(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9_.%/-]*)?", args.url)):
+        parser.error("--url needs --web and a public HTTPS URL without credentials")
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         parser.error("build on the Linux machine with the installed applications")
     if args.article and (not args.zim or not re.fullmatch(r"[A-Za-z0-9_./%-]+", args.article)):
@@ -120,6 +141,9 @@ def main():
         image.base(temp)
         image.browser(args.zim, args.article)
         catalog = "desktop chrome Google Chrome\n"
+        if args.web:
+            image.network(temp, args.web, args.url or "https://example.org/")
+            catalog = "desktop chrome+web Google Chrome (Web)\n"
         if args.calculator:
             image.calculator()
             catalog += "desktop calc Calculator\n"

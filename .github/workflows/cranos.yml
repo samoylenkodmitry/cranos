@@ -43,6 +43,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf e2fsprogs libxtst-dev
           cc -Wall -Wextra -Werror scripts/linux_app/x11.c -lX11 -lXtst -o "$RUNNER_TEMP/cranos-x11"
+          cc -Wall -Wextra -Werror scripts/linux_app/net.c -o "$RUNNER_TEMP/cranos-net"
           python3 -m py_compile scripts/linux_app/build.py scripts/test_linux_app.py
           for script in scripts/linux_app/*.sh; do bash -n "$script"; done
           python3 scripts/test_task_boot.py

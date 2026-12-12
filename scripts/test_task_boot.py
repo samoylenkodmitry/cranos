@@ -100,8 +100,17 @@ def check_tool_turns(request, log):
         content = answer["choices"][0]["message"]["content"]
         assert content.count("[tool compose_app(run) -> ok]") == calls, answer
         assert ("Context full" in content) == overflow, answer
+        # A context-full turn can finish in the same step that queues WinOpen.
+        # The next desktop iteration applies it. Only observe the result here:
+        # sending the completion again would repeat the tool's side effects.
+        deadline = time.monotonic() + 5
         desktop = request("/desktop")
+        while calls and desktop["focused"] != "Apps" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            desktop = request("/desktop")
         assert desktop["focused"] == ("Apps" if calls else "Chat"), desktop
+        apps = next(w for w in desktop["windows"] if w["app"] == "apps")
+        assert apps["open"] == bool(calls), apps
         turn = log.read_bytes()[offset:].decode(errors="replace")
         assert turn.count("[tool] compose_app(") == calls, turn
         assert turn.count("saved to /ram/apps/watch.cp.cs") == calls, turn

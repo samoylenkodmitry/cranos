@@ -165,11 +165,12 @@ impl App {
             name: self.name.clone(),
             status: self.life.status(),
             kind: "Native",
+            controls: self.current.program.labels().to_vec(),
             pinned: self.saved.is_some(),
         }
     }
 
-    fn control(&mut self, cmd: Command) -> Result<(), String> {
+    fn control(&mut self, cmd: Command<'_>) -> Result<(), String> {
         self.life.status().validate(cmd)?;
         match cmd {
             Command::Start | Command::Open => {
@@ -181,6 +182,7 @@ impl App {
                 dirty();
             }
             Command::Close { .. } => self.hide()?,
+            Command::Invoke { control, input, .. } => self.invoke_control(control, input)?,
             Command::Stop { .. } => {
                 if self.draft.is_some() {
                     return Err("finish the pending edit in the window".into());
@@ -305,6 +307,24 @@ impl App {
         self.fault = result.is_err();
         dirty();
         result
+    }
+
+    fn invoke_control(&mut self, button: &str, input: Option<&str>) -> Result<(), String> {
+        let i = self
+            .current
+            .program
+            .labels()
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(button))
+            .ok_or("unknown control")?;
+        if self.draft.is_some() {
+            return Err("finish the pending edit in the window".into());
+        }
+        self.press(i, input)?;
+        if self.session.input().is_some() && self.life.status().surface.is_some() {
+            self.show();
+        }
+        Ok(())
     }
 
     fn show(&mut self) {
@@ -516,22 +536,7 @@ pub fn action_with_input(
         "save" | "pin" => app.save()?,
         "unpin" => app.unpin()?,
         "undo" => app.undo()?,
-        "press" => {
-            let i = app
-                .current
-                .program
-                .labels()
-                .iter()
-                .position(|s| s.eq_ignore_ascii_case(button))
-                .ok_or("unknown button")?;
-            if app.draft.is_some() {
-                return Err("finish the pending edit in the window".into());
-            }
-            app.press(i, input)?;
-            if app.session.input().is_some() && app.life.status().surface.is_some() {
-                app.show();
-            }
-        }
+        "press" => app.invoke_control(button, input)?,
         _ => return Err("unknown rust_app action".into()),
     }
     Ok(app.report())
@@ -602,7 +607,7 @@ pub fn entries() -> Vec<Entry> {
     apps().iter().map(App::entry).collect()
 }
 
-pub fn dispatch(handle: u64, cmd: Command) -> Option<Result<Entry, String>> {
+pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> {
     let mut list = apps();
     let app = list.iter_mut().find(|a| a.life.status().handle == handle)?;
     Some(app.control(cmd).map(|()| app.entry()))

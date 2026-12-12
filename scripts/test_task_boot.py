@@ -226,6 +226,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
 
         check_model("CranOS-Probe" if model_disk or preloaded else "")
         assert "[sandbox] Ring-3 W^X hardware isolation verified" in text
+        assert "[sandbox] exchange verified owner=exclusive fault=discarded pages=clean" in text
         if model_disk or preloaded:
             assert ("Parsing preloaded GGUF" in text) == preloaded
             assert "[MODEL_READY]" in text and "backend=cpu" in text
@@ -252,8 +253,8 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             restored = task("query")
             assert "pinned=true" in restored and "instance=stopped" in restored
             assert SOURCE in restored and "samples=0" in restored
-            def route(action, entry=None, stale=False):
-                args = dict(action=action)
+            def route(action, entry=None, stale=False, **parameters):
+                args = dict(action=action, **parameters)
                 if entry:
                     args.update({key: entry[key] for key in ("handle", "run", "surface")})
                 result = request("/tool", {"name": "application", "args": args})["result"]
@@ -273,6 +274,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             second_view = route("open", hidden)
             assert second_view["surface"] != first["surface"]
             route("close", first, stale=True)
+            route("invoke", first, stale=True, control="expired")
             window(True)
             assert route("list") == [second_view]
             stopped = route("stop", second_view)

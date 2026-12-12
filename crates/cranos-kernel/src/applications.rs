@@ -7,13 +7,20 @@ pub struct Entry {
     pub status: Status,
     pub kind: &'static str,
     pub pinned: bool,
+    pub controls: Vec<String>,
 }
 
 impl Entry {
     fn json(&self) -> String {
         let status = self.status;
+        let controls = self
+            .controls
+            .iter()
+            .map(|name| format!(r#""{}""#, crate::tools::json_escape(name)))
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            r#"{{"handle":{},"run":{},"surface":{},"name":"{}","kind":"{}","pinned":{}}}"#,
+            r#"{{"handle":{},"run":{},"surface":{},"name":"{}","kind":"{}","pinned":{},"controls":[{controls}]}}"#,
             status.handle,
             status.run.unwrap_or(0),
             status.surface.unwrap_or(0),
@@ -30,7 +37,7 @@ pub fn entries() -> Vec<Entry> {
     entries
 }
 
-pub fn dispatch(handle: u64, cmd: Command) -> Result<Entry, String> {
+pub fn dispatch(handle: u64, cmd: Command<'_>) -> Result<Entry, String> {
     if let Some(result) = crate::interactive::dispatch(handle, cmd) {
         return result;
     }
@@ -48,6 +55,8 @@ pub fn tool(json: &str) -> Result<String, String> {
             .filter(|&n| n != 0)
             .ok_or_else(|| format!("missing {key}"))
     };
+    let control;
+    let input;
     let command = match extract_json_str(json, "action").as_deref() {
         Some("list") => {
             return Ok(format!(
@@ -61,6 +70,16 @@ pub fn tool(json: &str) -> Result<String, String> {
         }
         Some("open") => Command::Open,
         Some("start") => Command::Start,
+        Some("invoke") => {
+            control = extract_json_str(json, "control").ok_or("missing control")?;
+            input = extract_json_str(json, "input");
+            Command::Invoke {
+                run: number("run")?,
+                surface: number("surface")?,
+                control: &control,
+                input: input.as_deref(),
+            }
+        }
         Some("close") => Command::Close {
             run: number("run")?,
             surface: number("surface")?,

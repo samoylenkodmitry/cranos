@@ -71,11 +71,20 @@ fn now_ms() -> u64 {
 /// Long operations pump telemetry without entering the compositor. A nested
 /// pump during a registry change must never wait for its own lock.
 pub fn sample() {
-    if ACTIVE.load(Ordering::Acquire)
-        && let Ok(mut tasks) = TASKS.try_lock()
-        && tasks.tick(now_ms(), sensor)
-    {
-        DIRTY.store(true, Ordering::Release);
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let requests = match TASKS.try_lock() {
+        Ok(mut tasks) => tasks.due(now_ms()),
+        Err(_) => return,
+    };
+    for request in requests.into_iter().flatten() {
+        let result = sensor(request.sensor());
+        if let Ok(mut tasks) = TASKS.try_lock()
+            && tasks.deliver(request, result) == Ok(true)
+        {
+            DIRTY.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -112,7 +121,6 @@ fn change(name: &str, action: Action<'_>) -> Result<String, &'static str> {
 fn apply(r: &mut Registry, name: &str, action: Action<'_>) -> Result<String, &'static str> {
     let now = now_ms();
     r.apply(name, action, now, save)?;
-    r.tick(now, sensor);
     ACTIVE.store(
         r.tasks().iter().any(|t| t.instance().is_some()),
         Ordering::Release,
@@ -129,6 +137,7 @@ fn entry(task: &Task) -> Entry {
         status: task.status(),
         kind: "Monitor",
         pinned: task.pinned(),
+        controls: Vec::new(),
     }
 }
 
@@ -136,7 +145,7 @@ pub fn entries() -> Vec<Entry> {
     registry().tasks().iter().map(entry).collect()
 }
 
-pub fn dispatch(handle: u64, cmd: Command) -> Option<Result<Entry, String>> {
+pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> {
     let mut r = registry();
     let task = r
         .tasks()
@@ -151,6 +160,7 @@ pub fn dispatch(handle: u64, cmd: Command) -> Option<Result<Entry, String>> {
         Command::Start => Action::Start,
         Command::Close { .. } => Action::Close,
         Command::Stop { .. } => Action::Stop,
+        Command::Invoke { .. } => return Some(Err("unknown control".into())),
     };
     Some(
         apply(&mut r, &name, action)

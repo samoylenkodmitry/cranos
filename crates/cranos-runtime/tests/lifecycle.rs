@@ -67,3 +67,72 @@ fn monitor_samples_after_detach_stops_and_rejects_retired_views() {
     apply(&mut tasks, Action::Run("gpu_c 250 60 1 line"));
     assert_ne!(tasks.get(name).unwrap().status().handle, original.handle);
 }
+
+#[test]
+fn outstanding_reads_follow_the_run_and_expire_at_the_next_deadline() {
+    let mut r = Registry::new();
+    let change = |r: &mut Registry, action| r.apply("sensor", action, 0, |_| Ok(())).unwrap();
+    let next = |r: &mut Registry, t| r.due(t).into_iter().flatten().next().unwrap();
+    change(&mut r, Action::Run("cpu_c 250 60 1 line"));
+    change(&mut r, Action::Open);
+    let read = next(&mut r, 0);
+    change(&mut r, Action::Close);
+    assert_eq!(r.deliver(read, Some(52)), Ok(false));
+    assert_eq!(r.get("sensor").unwrap().peak(), Some(52));
+    change(&mut r, Action::Open);
+    let stale = next(&mut r, 250);
+    let latest = next(&mut r, 500);
+    assert_eq!(
+        r.deliver(stale, Some(95)),
+        Err("superseded telemetry request")
+    );
+    assert_eq!(r.deliver(latest, Some(53)), Ok(true));
+    assert_eq!(
+        r.get("sensor").unwrap().series(),
+        vec![Some(52.), None, Some(53.)]
+    );
+    let retired = next(&mut r, 750);
+    change(&mut r, Action::Stop);
+    change(&mut r, Action::Open);
+    let active = next(&mut r, 0);
+    assert_eq!(r.deliver(retired, Some(99)), Err("revoked telemetry grant"));
+    assert!(r.deliver(active, Some(57)).unwrap());
+    assert_eq!(r.get("sensor").unwrap().peak(), Some(57));
+    let removed = next(&mut r, 250);
+    change(&mut r, Action::Remove);
+    change(&mut r, Action::Run("cpu_c 250 60 1 line"));
+    assert!(r.deliver(removed, Some(65)).is_err());
+    assert!(r.get("sensor").unwrap().series().is_empty());
+}
+
+#[test]
+fn input_needs_the_live_run_and_attachment() {
+    let mut a = Lifecycle::register();
+    let run = a.start();
+    let surface = a.attach();
+    let command = Command::Invoke {
+        run,
+        surface,
+        control: "Apply",
+        input: Some("42"),
+    };
+    a.status().validate(command).unwrap();
+    let mut b = Lifecycle::register();
+    b.attach();
+    assert!(b.status().validate(command).is_err());
+    a.detach();
+    assert!(a.status().validate(command).is_err());
+    let next = a.attach();
+    assert!(a.status().validate(command).is_err());
+    a.status()
+        .validate(Command::Invoke {
+            run,
+            surface: next,
+            control: "Apply",
+            input: None,
+        })
+        .unwrap();
+    a.stop();
+    a.attach();
+    assert!(a.status().validate(command).is_err());
+}

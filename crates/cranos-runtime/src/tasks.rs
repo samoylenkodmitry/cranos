@@ -119,11 +119,27 @@ struct Revision {
 struct Instance {
     source: Grant<Sensor>,
     next_ms: u64,
+    pending: Option<u64>,
     samples: VecDeque<Option<u32>>,
     // Count successful reads over the lifetime of this instance. The rolling
     // window also contains gaps and stops growing when it reaches capacity.
     readings: u64,
     peak: Option<u32>,
+}
+
+/// A read is issued under the registry lock. The service runs after the
+/// caller releases that lock. The registry rechecks the grant on delivery.
+#[derive(Debug)]
+pub struct Read {
+    source: Grant<Sensor>,
+    sensor: Sensor,
+    ticket: u64,
+}
+
+impl Read {
+    pub fn sensor(&self) -> Sensor {
+        self.sensor
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -346,6 +362,7 @@ impl Registry {
                     task.instance = Some(Instance {
                         source: task.life.grant(task.program().sensor).unwrap(),
                         next_ms: now,
+                        pending: None,
                         samples: VecDeque::with_capacity(task.program().count),
                         readings: 0,
                         peak: None,
@@ -372,36 +389,60 @@ impl Registry {
         Ok(())
     }
 
-    pub fn tick(&mut self, now: u64, mut read: impl FnMut(Sensor) -> Option<u32>) -> bool {
-        let mut redraw = false;
-        for t in &mut self.tasks {
+    /// Reserve at most one sample per task. A missing reply remains a gap.
+    /// A newer deadline supersedes any outstanding read for the same run.
+    pub fn due(&mut self, now: u64) -> [Option<Read>; MAX_TASKS] {
+        core::array::from_fn(|index| {
+            let t = self.tasks.get_mut(index)?;
             let p = t.program();
-            let Some(i) = &mut t.instance else { continue };
+            let i = t.instance.as_mut()?;
             if now < i.next_ms {
-                continue;
+                return None;
             }
-            // Bound catch-up even after a long suspension. Never backfill stale data.
+            let sensor = t.life.resolve(i.source)?;
             let skipped = (now - i.next_ms) / p.period_ms;
             i.next_ms = now.saturating_add(p.period_ms - (now - i.next_ms) % p.period_ms);
-            for _ in 0..skipped.min(p.count as u64) {
+            for _ in 0..=skipped.min(p.count as u64 - 1) {
                 if i.samples.len() == p.count {
                     i.samples.pop_front();
                 }
                 i.samples.push_back(None);
             }
-            let Some(source) = t.life.resolve(i.source) else {
-                continue;
-            };
-            let v = read(source);
-            if v.is_some() {
-                i.readings = i.readings.saturating_add(1);
-            }
-            i.peak = i.peak.max(v);
-            if i.samples.len() == p.count {
-                i.samples.pop_front();
-            }
-            i.samples.push_back(v);
-            redraw |= t.life.status().surface.is_some();
+            let ticket = crate::lifecycle::allocate_id();
+            i.pending = Some(ticket);
+            Some(Read {
+                source: i.source,
+                sensor,
+                ticket,
+            })
+        })
+    }
+
+    /// Return the redraw flag only for the recipient of a live reply.
+    pub fn deliver(&mut self, read: Read, value: Option<u32>) -> Result<bool> {
+        let t = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.life.resolve(read.source) == Some(read.sensor))
+            .ok_or("revoked telemetry grant")?;
+        let i = t.instance.as_mut().ok_or("retired sampler")?;
+        if i.pending != Some(read.ticket) {
+            return Err("superseded telemetry request");
+        }
+        i.pending = None;
+        *i.samples.back_mut().ok_or("missing sample slot")? = value;
+        if value.is_some() {
+            i.readings = i.readings.saturating_add(1);
+        }
+        i.peak = i.peak.max(value);
+        Ok(t.surface().is_some())
+    }
+
+    pub fn tick(&mut self, now: u64, mut read: impl FnMut(Sensor) -> Option<u32>) -> bool {
+        let mut redraw = false;
+        for request in self.due(now).into_iter().flatten() {
+            let value = read(request.sensor());
+            redraw |= self.deliver(request, value).unwrap_or(false);
         }
         redraw
     }

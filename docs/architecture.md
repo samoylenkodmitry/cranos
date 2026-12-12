@@ -66,8 +66,15 @@ The desktop and the `application` tool address native programs and monitors thro
 | `start` | `handle` | Start a background run or reuse the existing one. |
 | `open` | `handle` | Start if needed and attach a window. A repeated open reuses that window. |
 | `close` | `handle`, `run`, `surface` | Detach only the identified view. Background work continues. |
+| `invoke` | `handle`, `run`, `surface`, `control` and optional `input` | Invoke one of the listed controls. Use the returned surface ID for the next event. |
 | `stop` | `handle`, `run` | End one activation and retire its grants. A native app retains the last committed value. A monitor releases its samples. |
 
 Clients refresh the catalog after boot. A callback for a closed window cannot close a new window. A stop request from an earlier run cannot end its replacement. The service verifies those IDs under the same lock as the operation. The numbers carry no permissions. The telemetry adapter binds the selected source to a run. The current implementation enforces this rule inside the host. Separate process credentials remain part of milestone 2.
+
+The catalog exposes each native control label in `controls`. A monitor exposes an empty list. Invoking a control on a detached surface fails. The service also rejects an old ID after a successful edit replaces a window. The existing `rust_app` tool still supports programmatic input by name without a window.
+
+The telemetry service reserves one sample per due monitor under the registry lock. The provider reads outside the lock. Delivery checks the original run and its outstanding request. A closed view can still receive a reading. A new deadline leaves a gap for a missing reply. A stop revokes outstanding reads even if the replacement selects the same sensor.
+
+The bootstrap runner grants one invocation exclusive access to its pages. A fault discards the reply. The runner clears the whole region before releasing ownership. Each EFI boot checks the fault path and a successful reply. A separate address space for each process remains part of milestone 2.
 
 The [lifecycle test](../scripts/test_lifecycle.py) needs a dedicated desktop with a pinned native program named Notes. It temporarily creates a monitor of the same name. It opens each row through the menu and checks the effects of stale commands. It removes the test monitor and leaves the native app stopped.

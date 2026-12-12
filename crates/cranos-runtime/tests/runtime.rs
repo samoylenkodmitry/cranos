@@ -229,3 +229,34 @@ fn bounded_instances_route_independently() {
         assert!(probe.tasks().is_empty());
     }
 }
+
+#[test]
+fn boot_requires_a_unique_exact_path_and_preserves_manual_and_preload_modes() {
+    use cranos_runtime::{BootModel::*, boot_model};
+    let a = "vol0:/models/small.gguf";
+    let b = "vol1:/models/small.gguf";
+    let select = |v: &[u8]| boot_model(false, Some(v), [a, b].into_iter());
+    assert_eq!(boot_model(false, None, [a].into_iter()), Ok(Manual));
+    assert_eq!(
+        boot_model(true, Some(b"missing"), [a].into_iter()),
+        Ok(Preloaded)
+    );
+    assert_eq!(select(format!("{b}\r\n").as_bytes()), Ok(Discovered(1)));
+    assert_eq!(
+        boot_model(false, Some(b.as_bytes()), [b, a].into_iter()),
+        Ok(Discovered(0))
+    );
+    assert!(boot_model(false, Some(a.as_bytes()), [a, a].into_iter()).is_err());
+    for bad in [
+        "0",
+        "small.gguf",
+        "vol1:/models/Small.gguf",
+        "",
+        "missing",
+        "a\nb",
+    ] {
+        assert!(select(bad.as_bytes()).is_err());
+    }
+    assert!(select(&[0xff]).is_err());
+    assert!(select(format!("{a}{}", " ".repeat(1024)).as_bytes()).is_err());
+}

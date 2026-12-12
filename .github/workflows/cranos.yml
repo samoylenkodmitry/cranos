@@ -19,4 +19,8 @@ jobs:
       - run: cargo +nightly test -p cranos-llm --test quant_simd_parity
       - run: clang --target=x86_64-unknown-linux-gnu -ffreestanding -fsyntax-only scripts/cranos_builder_init.c
       - run: bash scripts/build.sh
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+          python3 scripts/test_task_boot.py
       - run: CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh

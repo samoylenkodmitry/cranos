@@ -426,6 +426,16 @@ impl LlmSession {
         self.model.config.is_moe
     }
 
+    pub fn backend(&self) -> &'static str {
+        if self.gpu_active && crate::nvgpu_qwen4::is_active() {
+            "hybrid"
+        } else if self.gpu_active && crate::nvgpu_llm::is_active() {
+            "gpu"
+        } else {
+            "cpu"
+        }
+    }
+
     pub fn supports_tools(&self) -> bool {
         self.model.tokenizer.supports_any_tools()
     }
@@ -1301,6 +1311,11 @@ impl LlmSession {
                 self.generated_tokens.push(tok);
                 self.metrics.tokens_generated = self.generated_tokens.len();
                 self.metrics.total_tokens_ever += 1;
+                if self.generated_tokens.len() == 1 {
+                    let now = cpu::now_nanos();
+                    kprintln!("[FIRST_TOKEN] boot_ms={} request_ms={} backend={}",
+                        now / 1_000_000, now.saturating_sub(self.t_start_ns) / 1_000_000, self.backend());
+                }
 
                 let mut piece = String::new();
                 let tool_ready = self.consume_generated_token(tok, &mut piece);

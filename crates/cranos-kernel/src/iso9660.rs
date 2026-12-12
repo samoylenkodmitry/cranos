@@ -604,7 +604,7 @@ impl IsoFile {
     pub fn stream_to_phys(
         &self,
         dst_phys: u64,
-        on_progress: &mut dyn FnMut(u64, u64),
+        on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         let vols = unsafe { &*(&raw const ISO_VOLUMES) };
         let vol = vols.get(self.vol_idx).ok_or("ISO volume not mounted")?;
@@ -618,7 +618,7 @@ impl IsoFile {
                 ext_len -= take as u64;
                 done += take as u64;
                 if done >= next_cb || done == self.size {
-                    on_progress(done, self.size);
+                    on_progress(done, self.size)?;
                     next_cb = done + STREAM_CHUNK_BYTES as u64;
                 }
             }

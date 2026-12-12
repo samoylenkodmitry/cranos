@@ -182,7 +182,7 @@ impl Ext4Volume {
         dst_phys: u64,
         done: &mut u64,
         total: u64,
-        on_progress: &mut dyn FnMut(u64, u64),
+        on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         if node.len() < 12 || le16(node, 0) != EXT4_EXT_MAGIC {
             return Err("bad ext4 extent header");
@@ -228,7 +228,7 @@ impl Ext4Volume {
                     }
                     cur += step as u64;
                     *done = done.saturating_add(step as u64);
-                    on_progress(*done, total);
+                    on_progress(*done, total)?;
                 }
             }
             return Ok(());
@@ -275,7 +275,7 @@ impl Ext4Volume {
         offset: u64,
         len: usize,
         dst_phys: u64,
-        on_progress: &mut dyn FnMut(u64, u64),
+        on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
     ) -> Result<usize, &'static str> {
         if offset >= inode.size || len == 0 {
             return Ok(0);
@@ -302,7 +302,7 @@ impl Ext4Volume {
                 }
                 copied += take;
             }
-            on_progress(actual_len as u64, actual_len as u64);
+            on_progress(actual_len as u64, actual_len as u64)?;
             return Ok(actual_len);
         }
 
@@ -323,7 +323,7 @@ impl Ext4Volume {
     fn read_inode_prefix(&self, inode: &Inode, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
         let len = (inode.size as usize).min(max_bytes);
         let mut buf = vec![0u8; len];
-        let mut noop = |_, _| {};
+        let mut noop = |_, _| Ok(());
         self.read_inode_range_phys(inode, 0, len, buf.as_mut_ptr() as u64, &mut noop)?;
         Ok(buf)
     }
@@ -777,7 +777,7 @@ pub fn discovered_drafters() -> Vec<DiscoveredModel> {
 pub fn load_model_to_phys(
     model: &DiscoveredModel,
     dst_phys: u64,
-    on_progress: &mut dyn FnMut(u64, u64),
+    on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     match model.source {
         ModelSource::Exfat => {
@@ -890,7 +890,7 @@ pub fn read_file_range(
     let cap = max_len.min(4 * 1024 * 1024);
     let take = ((inode.size - offset) as usize).min(cap);
     let mut buf = vec![0u8; take];
-    let mut noop = |_, _| {};
+    let mut noop = |_, _| Ok(());
     let got = vol.read_inode_range_phys(&inode, offset, take, buf.as_mut_ptr() as u64, &mut noop)?;
     buf.truncate(got);
     Ok((buf, inode.size))
@@ -1198,7 +1198,7 @@ impl OpenFile {
         let vol = vols.get(self.vol_idx).ok_or("invalid ext4 volume")?;
         let want = (dst.len() as u64).min(self.inode.size - offset) as usize;
         if (self.inode.flags & EXT4_EXTENTS_FL) == 0 {
-            let mut noop = |_, _| {};
+            let mut noop = |_, _| Ok(());
             return vol.read_inode_range_phys(
                 &self.inode,
                 offset,

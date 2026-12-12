@@ -104,6 +104,7 @@ def build_image(
     token: str | None = None,
     net_cfg: str | None = None,
     watchdog: int | None = None,
+    boot_model: str | None = None,
     slot_b: str | None = None,
     slot_b_meta: str | None = None,
     extra_esp_files: list[tuple[str, str]] | None = None,
@@ -171,6 +172,12 @@ def build_image(
         cfg_files.append((b"TOKEN      ", (token.strip() + "\n").encode("utf-8")))
     if net_cfg:
         cfg_files.append((b"NET     CFG", (net_cfg.strip() + "\n").encode("utf-8")))
+    if boot_model is not None:
+        path = boot_model.strip()
+        data = (path + "\n").encode("utf-8")
+        if not path or not path.isprintable() or len(data) > 1024 or model_path:
+            raise ValueError("Specify one model path of up to 1023 bytes without a preloaded model")
+        cfg_files.append((b"MODEL   CFG", data))
     if watchdog and watchdog > 0:
         cfg_files.append((b"WATCHDOG   ", f"{watchdog}\n".encode("utf-8")))
     if slot_b_meta:
@@ -484,6 +491,7 @@ if __name__ == "__main__":
     p.add_argument("--airgap", action="store_true", help="Hardened offline bastion mode (disables NIC hardware)")
     p.add_argument("--token", default=None, help="Protect HTTP API/KVM with a Bearer token (/EFI/cranos/token)")
     p.add_argument("--net", default=None, help='Static IPv4 fallback (e.g. "ip=192.168.50.99 mask=255.255.255.0 gw=192.168.50.1 dns=1.1.1.1")')
+    p.add_argument("--boot-model", help="Load this exact GET /models path at boot (e.g. vol0:/cranos/chat.gguf)")
     p.add_argument("--watchdog", type=int, default=None, help="Optional unattended auto-reboot watchdog in seconds (20..600)")
     p.add_argument("--slot-b", default=None, help="Optional Slot B kernel ELF to embed as /EFI/cranos/CRANOS_B.ELF")
     p.add_argument("--slot-b-meta", default=None, help="Optional Slot B metadata file to embed as /EFI/cranos/SLOTB.MET")
@@ -496,6 +504,7 @@ if __name__ == "__main__":
         token=args.token,
         net_cfg=args.net,
         watchdog=args.watchdog,
+        boot_model=args.boot_model,
         slot_b=args.slot_b,
         slot_b_meta=args.slot_b_meta,
     )

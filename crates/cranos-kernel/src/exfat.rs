@@ -528,7 +528,7 @@ impl ExfatFile {
     pub fn stream_to_phys(
         &self,
         dst_phys: u64,
-        on_progress: &mut dyn FnMut(u64, u64),
+        on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
         let vol = vols.get(self.vol_idx).ok_or("exFAT volume not mounted")?;
@@ -549,7 +549,7 @@ impl ExfatFile {
                         done += take as u64;
                         len -= take as u64;
                         if done >= next_cb || done == self.size {
-                            on_progress(done, self.size);
+                            on_progress(done, self.size)?;
                             next_cb = done + STREAM_CHUNK_BYTES as u64;
                         }
                     }
@@ -562,7 +562,7 @@ impl ExfatFile {
             unsafe {
                 core::ptr::write_bytes((dst_phys + self.valid_size) as *mut u8, 0, tail);
             }
-            on_progress(self.size, self.size);
+            on_progress(self.size, self.size)?;
         }
         Ok(())
     }

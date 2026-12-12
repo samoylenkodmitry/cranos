@@ -1,7 +1,7 @@
 use core::cell::RefCell;
 use core::sync::atomic::Ordering;
-use cranos_runtime::process::{VERSION, frame_reply};
-use cranos_runtime::surface::{BUTTON, MOTION};
+use cranos_runtime::process::{VERSION, animation_reply, window_reply};
+use cranos_runtime::surface::{BUTTON, KEY, MOTION, RESIZE};
 use cranpose::window_host::WindowHost;
 use cranpose_app_shell::{AppShell, default_root_key};
 use cranpose_foundation::{PointerButton, PointerSource};
@@ -16,6 +16,7 @@ struct Shell {
     host: WindowHost,
     picture: Picture,
     cursor: (f32, f32),
+    size: (u32, u32),
 }
 
 impl Shell {
@@ -37,6 +38,7 @@ impl Shell {
             host,
             picture: Picture::default(),
             cursor: (0., 0.),
+            size: (W, H),
         }
     }
 
@@ -45,10 +47,27 @@ impl Shell {
             let kind = (event >> 48) as u16;
             let a = ((event >> 24) & 0xffffff) as u32;
             let b = (event & 0xffffff) as u32;
+            if kind == RESIZE
+                && (1..=1920).contains(&a)
+                && (1..=1080).contains(&b)
+                && self.size != (a, b)
+            {
+                self.size = (a, b);
+                self.picture = Picture::default();
+                self.app.set_buffer_size(a, b);
+                self.app.set_viewport(a as f32, b as f32);
+            }
+            let (w, h) = self.size;
+            let pixels = &mut pixels[..w as usize * h as usize * 4];
             {
                 let mut primary = self.app.primary();
                 primary.set_pointer_source(PointerSource::Mouse);
                 match kind {
+                    KEY => {
+                        if let Some(key) = cranos_window::decode(a, b) {
+                            let _ = primary.on_key_event(&key);
+                        }
+                    }
                     MOTION => {
                         self.cursor = (a as f32, b as f32);
                         let _ = primary.set_cursor(self.cursor.0, self.cursor.1);
@@ -66,9 +85,9 @@ impl Shell {
             let _ = self.app.update_at_frame_time_nanos(now);
             self.app.primary().with_renderer(|renderer| {
                 let mut damage = Vec::new();
-                renderer.update_picture(&mut self.picture, W, H, 1., &mut damage);
+                renderer.update_picture(&mut self.picture, w, h, 1., &mut damage);
                 for area in damage {
-                    renderer.draw_picture_area_in_frame(&self.picture, area, pixels, W);
+                    renderer.draw_picture_area_in_frame(&self.picture, area, pixels, w);
                 }
             });
         });
@@ -88,7 +107,7 @@ pub unsafe fn frame(
     capacity: usize,
     content: fn(),
 ) -> u64 {
-    let bytes = (W * H * 4) as usize;
+    let bytes = cranos_runtime::process::FRAME_CAP;
     if version != VERSION || pixels.is_null() || bytes > capacity {
         return 0;
     }
@@ -98,9 +117,13 @@ pub unsafe fn frame(
     }
     let target = unsafe { core::slice::from_raw_parts_mut(pixels, bytes) };
     STATE.with(|slot| {
-        slot.borrow_mut()
-            .get_or_insert_with(|| Shell::new(content))
-            .render(now, event, target)
-    });
-    frame_reply(W, H)
+        let mut slot = slot.borrow_mut();
+        let shell = slot.get_or_insert_with(|| Shell::new(content));
+        shell.render(now, event, target);
+        if shell.app.has_transient_frame_callbacks() || shell.app.has_active_animations() {
+            animation_reply(shell.size.0, shell.size.1)
+        } else {
+            window_reply(shell.size.0, shell.size.1)
+        }
+    })
 }

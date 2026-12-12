@@ -1671,10 +1671,14 @@ impl CranposeHost {
                     &cached.rgba,
                     win.transparent,
                 );
+                if let Some(state) = win.window.state() {
+                    crate::native::composited(state);
+                }
             }
         }
 
         hw_fb.flush_shadow_rect(d.x, d.y, d.width, d.height);
+        crate::native::presented();
         if show_cursor || fb::is_live_cursor_active() {
             let (cx, cy) = fb::live_cursor_pos();
             hw_fb.draw_cursor(cx, cy);

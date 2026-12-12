@@ -15,6 +15,7 @@ wgpu-custom = ["cranpose/wgpu-custom", "dep:cranpose-render-wgpu", "dep:cranpose
 cranos-boot-info = { path = "../cranos-boot-info" }
 cranos-llm = { path = "../cranos-llm" }
 cranos-runtime = { path = "../cranos-runtime" }
+cranos-window = { path = "../cranos-window" }
 cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "84d52d681b16cb8bc14d3ed29e878b8e73209d9c", default-features = false, features = ["renderer-pixels", "native-windows", "embedded-default-font", "host-timers"] }
 cranpose-app-shell = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "84d52d681b16cb8bc14d3ed29e878b8e73209d9c", default-features = false }
 cranpose-audio = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "84d52d681b16cb8bc14d3ed29e878b8e73209d9c", default-features = false, optional = true }

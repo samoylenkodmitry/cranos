@@ -15,7 +15,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-unknown-uefi
       - run: python3 scripts/audit_sass.py
-      - run: cargo +nightly test -p cranos-runtime
+      - run: cargo +nightly test -p cranos-runtime -p cranos-window
       - name: Link generated button code at the sandbox address
         run: |
           mkdir -p "$RUNNER_TEMP/buttons/out"
@@ -52,15 +52,19 @@ jobs:
         run: |
           python3 scripts/test_storage_boot.py --efi dist/cranos.efi --app dist/private.elf \
             --capture "$RUNNER_TEMP/private"
-      - name: Verify scheduler progress and record process audio with KVM
+      - name: Check native input, scheduling, frame delivery and process audio with KVM
         run: |
           if test -r /dev/kvm && test -w /dev/kvm; then
+            python3 scripts/test_frame_boot.py --efi dist/cranos.efi --app dist/cadence.elf \
+              --stalled dist/stalled.elf --store dist/private.elf --capture "$RUNNER_TEMP/frames"
+            python3 scripts/test_input_boot.py --efi dist/cranos.efi --app dist/input.elf \
+              --capture "$RUNNER_TEMP/input"
             python3 scripts/test_scheduler_boot.py --efi dist/cranos.efi --app dist/schedule.elf \
               --stalled dist/stalled.elf --capture "$RUNNER_TEMP/scheduling"
             python3 scripts/test_audio_boot.py --efi dist/cranos.efi --app dist/music.elf \
               --capture "$RUNNER_TEMP/audio"
           else
-            echo "The scheduler and audio timing tests require KVM" >> "$GITHUB_STEP_SUMMARY"
+            echo "The timing and input boot tests run with KVM" >> "$GITHUB_STEP_SUMMARY"
           fi
       - run: CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh
       - name: Verify embedded kernel after switching back to the cached default build

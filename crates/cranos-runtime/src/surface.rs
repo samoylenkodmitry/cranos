@@ -7,6 +7,7 @@ pub const BUTTON: u16 = 2;
 pub const KEY: u16 = 3;
 pub const RESIZE: u16 = 5;
 pub const FOCUS: u16 = 6;
+pub const TICK: u16 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {

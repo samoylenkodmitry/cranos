@@ -11,10 +11,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use cranos_runtime::{
     lifecycle::{Command, Lifecycle},
     process::IMAGE_LIMIT,
-    surface::{BUTTON, Binding, Channel, MOTION},
+    scheduler::FrameClock,
+    surface::{BUTTON, Binding, Channel, KEY, MOTION, RESIZE, TICK},
 };
+use cranpose::WindowResizeDirection;
 use cranpose::{WindowConfig, WindowModifierExt, prelude::*, rememberWindowStateAt};
-use cranpose_ui::ImageBitmap;
+use cranpose_ui::{FocusRequester, ImageBitmap, KeyEvent};
 use std::sync::{Mutex, MutexGuard};
 
 static APPS: Mutex<Vec<App>> = Mutex::new(Vec::new());
@@ -34,9 +36,13 @@ fn dirty() {
 
 struct View {
     channel: Channel,
+    clock: FrameClock,
+    sampled: Option<(WindowState, u64)>,
+    composited: Option<u64>,
     front: Option<ImageBitmap>,
     width: u32,
     height: u32,
+    requested: Option<(u32, u32)>,
 }
 struct App {
     name: String,
@@ -82,7 +88,12 @@ impl App {
     }
     fn ready(&self) -> bool {
         self.process.as_ref().is_some_and(|p| {
-            p.busy() || self.redraw || self.view.as_ref().is_some_and(|v| v.channel.queued() > 0)
+            p.busy()
+                || self.redraw
+                || self
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| v.channel.queued() > 0 || v.clock.ready(cpu::now_nanos()))
         })
     }
     fn advance(&mut self) -> Result<(), String> {
@@ -92,7 +103,11 @@ impl App {
                 0
             } else {
                 let v = self.view.as_mut().ok_or("input without a window")?;
-                v.channel.poll(v.channel.id)
+                if v.channel.queued() > 0 {
+                    v.channel.poll(v.channel.id)
+                } else {
+                    (TICK as u64) << 48
+                }
             };
             self.target = self.view.as_ref().map(|v| v.channel.id);
             process.submit(event);
@@ -115,6 +130,8 @@ impl App {
                 ImageBitmap::from_rgba8(width, height, frame.pixels)
                     .map_err(|_| "invalid RGBA frame")?,
             );
+            view.clock
+                .publish(frame.seq, cpu::now_nanos(), process.animate);
             view.width = width;
             view.height = height;
             dirty();
@@ -146,9 +163,13 @@ impl App {
                     let surface = self.life.attach();
                     self.view = Some(View {
                         channel: Channel::new(Binding { instance, surface }),
+                        clock: FrameClock::default(),
+                        sampled: None,
+                        composited: None,
                         front: None,
                         width: 0,
                         height: 0,
+                        requested: None,
                     });
                 }
                 self.redraw |= starting || opening;
@@ -216,12 +237,19 @@ pub fn metrics(handle: u64, run: u64) -> Result<String, String> {
     let process = app.process.as_ref().ok_or("stopped process")?;
     let s = &process.stats;
     let published = app.view.as_ref().map_or(0, |v| v.channel.frames);
+    let empty = FrameClock::default();
+    let clock = app.view.as_ref().map_or(&empty, |v| &v.clock);
+    let (width, height) = app.view.as_ref().map_or((0, 0), |v| (v.width, v.height));
     Ok(format!(
-        r#"{{"turns":{},"yields":{},"frames":{},"published":{},"discarded":{},"pending":{},"cpu_ns":{},"longest_ns":{},"service_ns":{}}}"#,
+        r#"{{"width":{width},"height":{height},"turns":{},"yields":{},"frames":{},"published":{},"presented":{},"missed":{},"max_gap_ns":{},"replaced":{},"discarded":{},"pending":{},"cpu_ns":{},"longest_ns":{},"service_ns":{}}}"#,
         s.turns,
         s.yields,
         s.frames,
         published,
+        clock.presented,
+        clock.missed,
+        clock.max_gap_ns,
+        clock.replaced,
         app.discarded,
         app.ready(),
         s.cpu_ns,
@@ -252,6 +280,73 @@ pub fn poll() -> bool {
     }
     let rev = revision();
     DRAWN.swap(rev, Ordering::AcqRel) != rev
+}
+
+// Only a draw of this exact image in this view can acknowledge the frame.
+// Another window can have the same title or cause unrelated desktop damage.
+fn sampled(id: Binding, window: WindowState, seq: u64) {
+    if let Some(v) = apps()
+        .iter_mut()
+        .filter_map(|a| a.view.as_mut())
+        .find(|v| v.channel.id == id)
+    {
+        v.sampled = Some((window, seq));
+    }
+}
+
+pub fn composited(window: WindowState) {
+    for v in apps().iter_mut().filter_map(|a| a.view.as_mut()) {
+        if let Some((source, seq)) = v.sampled
+            && source == window
+        {
+            v.composited = Some(seq);
+            v.sampled = None;
+        }
+    }
+}
+
+pub fn presented() {
+    let now = cpu::now_nanos();
+    for v in apps().iter_mut().filter_map(|a| a.view.as_mut()) {
+        if let Some(seq) = v.composited.take() {
+            v.clock.present(seq, now);
+        }
+    }
+}
+
+fn send_key(id: Binding, key: &KeyEvent) -> bool {
+    let Some((scalar, bits)) = cranos_window::encode(key) else {
+        return false;
+    };
+    let mut list = apps();
+    let Some(v) = list
+        .iter_mut()
+        .filter_map(|a| a.view.as_mut())
+        .find(|v| v.channel.id == id)
+    else {
+        return false;
+    };
+    v.channel.push(id, KEY, scalar, bits, cpu::now_nanos())
+}
+
+fn resize(id: Binding, w: f32, h: f32) {
+    let mut list = apps();
+    let Some(v) = list
+        .iter_mut()
+        .filter_map(|a| a.view.as_mut())
+        .find(|v| v.channel.id == id)
+    else {
+        return;
+    };
+    let size = (
+        (w.round() as u32).clamp(300, 1920),
+        ((h - 46.).round() as u32).clamp(120, 1080),
+    );
+    if v.requested.unwrap_or((v.width, v.height)) != size {
+        v.requested = Some(size);
+        v.channel.push(id, RESIZE, size.0, size.1, cpu::now_nanos());
+        dirty();
+    }
 }
 
 fn pointer(id: Binding, kind: PointerEventKind, pos: Point) {
@@ -290,18 +385,21 @@ pub fn Windows(revision: u64) {
         .enumerate()
         .filter_map(|(n, app)| {
             let v = app.view.as_ref()?;
+            let (width, height) = v.requested.unwrap_or((v.width, v.height));
             Some((
                 n,
+                app.process.as_ref()?.adaptive,
                 app.life.status().handle,
                 app.name.clone(),
                 v.channel.id,
-                v.width as f32,
-                v.height as f32,
+                width as f32,
+                height as f32,
                 v.front.clone()?,
+                v.channel.frames,
             ))
         })
         .collect();
-    for (index, handle, name, id, w, h, image) in windows {
+    for (index, adaptive, handle, name, id, w, h, image, seq) in windows {
         cranpose::key(0x5052_4f43_0000_0000u64 ^ id.surface, move || {
             let pos = 100.0 + index as f32 * 50.;
             let state = rememberWindowStateAt(pos, pos, w, h + 46.);
@@ -314,10 +412,18 @@ pub fn Windows(revision: u64) {
                     },
                 );
             };
+            let focus = remember(FocusRequester::new).with(Clone::clone);
             let cfg = WindowConfig::borderless_for_state(name.clone(), state)
                 .with_shadow(true)
-                .with_resizable(false)
+                .with_resizable(adaptive)
                 .on_close_requested(hide);
+            let cfg = if adaptive {
+                cfg.with_min_size(300., 166.)
+                    .with_max_size(1920., 1126.)
+                    .on_resized(move |w, h| resize(id, w, h))
+            } else {
+                cfg
+            };
             let title = name.clone();
             let bitmap = image.clone();
             let bg = Color::from_rgb_u8(14, 24, 41);
@@ -325,6 +431,7 @@ pub fn Windows(revision: u64) {
             Column(
                 Modifier::empty()
                     .window(cfg)
+                    .on_preview_key_event(move |key| adaptive && send_key(id, key))
                     .size_points(w, h + 46.)
                     .background(bg),
                 ColumnSpec::default(),
@@ -348,24 +455,51 @@ pub fn Windows(revision: u64) {
                         },
                     );
                     let pixels = bitmap.clone();
-                    Box(
+                    let target = if adaptive {
+                        Modifier::empty().focus_requester(&focus).focus_target()
+                    } else {
                         Modifier::empty()
+                    };
+                    let click_focus = focus.clone();
+                    Box(
+                        target
                             .size_points(w, h)
+                            .clip_to_bounds()
                             .draw_behind(move |scope| {
                                 scope.draw_image(pixels.clone());
+                                sampled(id, state, seq);
                             })
-                            .pointer_input(id.surface, move |scope| async move {
-                                scope
-                                    .await_pointer_event_scope(|events| async move {
-                                        loop {
-                                            let event = events.await_pointer_event().await;
-                                            pointer(id, event.kind, event.position);
-                                        }
-                                    })
-                                    .await;
+                            .pointer_input(id.surface, move |scope| {
+                                let focus = click_focus.clone();
+                                async move {
+                                    scope
+                                        .await_pointer_event_scope(|events| async move {
+                                            loop {
+                                                let event = events.await_pointer_event().await;
+                                                if adaptive && event.kind == PointerEventKind::Down
+                                                {
+                                                    let _ = focus.request_focus();
+                                                }
+                                                pointer(id, event.kind, event.position);
+                                            }
+                                        })
+                                        .await;
+                                }
                             }),
                         BoxSpec::default(),
-                        || {},
+                        move || {
+                            if adaptive {
+                                Box(
+                                    Modifier::empty()
+                                        .absolute_offset(w - 18., h - 18.)
+                                        .size_points(18., 18.)
+                                        .background(Color::from_rgb_u8(71, 94, 121))
+                                        .window_resize_area(WindowResizeDirection::SouthEast),
+                                    BoxSpec::default(),
+                                    || {},
+                                );
+                            }
+                        },
                     );
                 },
             );

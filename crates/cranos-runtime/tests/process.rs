@@ -65,3 +65,33 @@ fn frames_require_the_right_version_and_fit_the_output_area() {
         assert_eq!(frame_size(reply), None);
     }
 }
+
+#[test]
+fn input_capability_preserves_fixed_producers_and_size_checks() {
+    use cranos_runtime::process::{frame_reply, window_reply, window_size};
+    assert_eq!(
+        window_size(frame_reply(256, 128)),
+        Some((256, 128, 131072, false))
+    );
+    assert_eq!(
+        window_size(window_reply(256, 128)),
+        Some((256, 128, 131072, true))
+    );
+    assert_eq!(window_size(window_reply(1921, 1080)), None);
+    assert_eq!(window_size(window_reply(1, 0)), None);
+    assert_eq!(window_size(window_reply(1, 1) | (1 << 60)), None);
+}
+
+#[test]
+fn animation_is_a_request_on_one_adaptive_frame() {
+    use cranos_runtime::process::*;
+    assert!(requests_frame(animation_reply(320, 160)));
+    assert_eq!(
+        window_size(animation_reply(320, 160)),
+        window_size(window_reply(320, 160))
+    );
+    assert!(!requests_frame(frame_reply(320, 160)));
+    assert!(!requests_frame(window_reply(320, 160)));
+    assert!(window_size(animation_reply(4096, 160)).is_none());
+    assert!(window_size(animation_reply(320, 0)).is_none());
+}

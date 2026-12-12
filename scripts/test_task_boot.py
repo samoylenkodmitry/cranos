@@ -165,7 +165,9 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
     def wait_for(condition, timeout=35):
         end = time.monotonic() + timeout
         while time.monotonic() < end and proc.poll() is None:
-            text = log.read_text(errors="replace")
+            # QEMU can flush a serial line between the ready marker and
+            # model_loaded, or midway through the desktop window list.
+            text = log.read_bytes().rpartition(b"\n")[0].decode(errors="replace")
             if condition(text):
                 return text
             time.sleep(0.1)

@@ -131,12 +131,24 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False):
         ready = re.search(r"\[CRANOS_READY\].*model_loaded=(\w+)", text)
         assert ready and ready.group(1) == ("true" if model_disk or preloaded else "false"), text[-1200:]
         assert ("[MODEL_RECOVERY] Configured model unavailable" in text) == second
-        assert request("/health")["status"] == "ok"
+        def check_model(name):
+            health = request("/health")
+            models = request("/models")
+            assert health["status"] == "ok"
+            assert models["active"] == health["model"] == name
+            expected = {
+                "backend": "cpu",
+                "supports_tools": False,
+                "fallback_reason": "gpu_compute_unavailable",
+            } if name else None
+            assert models["inference"] == health["inference"] == expected
+            assert request("/gpu/vram_arbiter")["llm_loaded"] == bool(name)
+
+        check_model("CranOS-Probe" if model_disk or preloaded else "")
         assert "[sandbox] Ring-3 W^X hardware isolation verified" in text
         if model_disk or preloaded:
             assert ("Parsing preloaded GGUF" in text) == preloaded
             assert "[MODEL_READY]" in text and "backend=cpu" in text
-            assert request("/models")["active"] == "CranOS-Probe"
             answer = request("/v1/chat/completions", {
                 "messages": [{"role": "user", "content": "probe"}], "max_tokens": 1,
                 "temperature": 0.0,
@@ -145,7 +157,13 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False):
             wait_for(lambda t: "[FIRST_TOKEN]" in t)
             original = task("run", SOURCE)
             request("/models/unload", {})
-            assert request("/models")["active"] == ""
+            check_model("")
+            if model_disk:
+                loaded = request("/models/load?index=0", {})
+                check_model("CranOS-Probe")
+                assert loaded["inference"] == request("/models")["inference"]
+                request("/models/unload", {})
+                check_model("")
             assert re.search(r"instance=(\d+)", original).group() in task("open")
             window(True)
             task("remove")

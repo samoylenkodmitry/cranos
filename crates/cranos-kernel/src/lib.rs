@@ -871,7 +871,7 @@ fn close_demo_session(
 /// Every session publishes the same model, capability and resource state.
 fn activate_session(s: &mut UiShared, sess: &LlmSession, idx: Option<usize>) {
     apply_session_summary(&mut s.sys, Some(sess));
-    net::set_active_model_name(sess.model_name());
+    net::set_active_model(Some(sess));
     vram_arbiter::set_llm_loaded(true);
     s.active_model_idx = idx;
     s.loading_progress = None;
@@ -885,8 +885,10 @@ fn activate_session(s: &mut UiShared, sess: &LlmSession, idx: Option<usize>) {
     s.scroll_to_top();
     s.pin_to_bottom = true;
     s.thermal_pill = power::format_header_pill();
-    kprintln!("[MODEL_READY] boot_ms={} model='{}' backend={} tools={}",
-        cpu::now_nanos() / 1_000_000, sess.model_name(), sess.backend(), s.tools_enabled);
+    let (backend, reason) = sess.inference().current();
+    kprintln!("[MODEL_READY] boot_ms={} model='{}' backend={} tools={} fallback_reason={}",
+        cpu::now_nanos() / 1_000_000, sess.model_name(), backend, s.tools_enabled,
+        reason.unwrap_or("none"));
     if s.tools_enabled {
         kprintln!("[TOOLS_READY] boot_ms={}", cpu::now_nanos() / 1_000_000);
     }
@@ -917,7 +919,7 @@ fn load_discovered_model(
     if session.is_some() {
         *session = None;
         mem::release_model_arena();
-        net::set_active_model_name("");
+        net::set_active_model(None);
         vram_arbiter::set_llm_loaded(false);
         let mut s = shared.borrow_mut();
         apply_session_summary(&mut s.sys, None);
@@ -1918,11 +1920,12 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         );
                         if let Some(sess) = session.as_ref() {
                             let body = format!(
-                                "{{\"ok\":true,\"index\":{},\"model\":\"{}\",\"size_mib\":{},\"parse_ms\":{}}}\n",
+                                "{{\"ok\":true,\"index\":{},\"model\":\"{}\",\"size_mib\":{},\"parse_ms\":{},\"inference\":{}}}\n",
                                 idx,
                                 tools::json_escape(sess.model_name()),
                                 sess.model_size_mib(),
-                                sess.parse_ms
+                                sess.parse_ms,
+                                net::inference_json(Some(sess.inference()))
                             );
                             net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
                         } else {
@@ -2038,7 +2041,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         session = None;
                         mem::release_model_arena();
                         vram_arbiter::set_llm_loaded(false);
-                        net::set_active_model_name("");
+                        net::set_active_model(None);
                         kprintln!("[llm] Remote HTTP unloaded active model and released Model Arena");
                     }
                     {
@@ -3021,7 +3024,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         session = None;
                         mem::release_model_arena();
                         vram_arbiter::set_llm_loaded(false);
-                        net::set_active_model_name("");
+                        net::set_active_model(None);
                     }
                     let _ = nvgpu::unload_gsp();
                     let mut s = shared.borrow_mut();
@@ -3126,7 +3129,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         session = None;
                         mem::release_model_arena();
                         vram_arbiter::set_llm_loaded(false);
-                        net::set_active_model_name("");
+                        net::set_active_model(None);
                         kprintln!("[llm] Unloaded active model and released Model Arena");
                     }
                     let mut s = shared.borrow_mut();
@@ -4012,6 +4015,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                     changed = true;
                 }
                 if s.gpu_ready != gr {
+                    apply_session_summary(&mut s.sys, session.as_ref());
                     s.gpu_ready = gr;
                     s.gpu_status = if gr {
                         String::from("RTX GPU Ready")

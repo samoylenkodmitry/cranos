@@ -1070,6 +1070,7 @@ struct NetStack {
     pending_api_prompt: Option<(usize, crate::openai::OpenAiChatRequest)>,
     pending_http_actions: Vec<PendingHttpAction>,
     active_model_name: String,
+    inference: Option<crate::llm_session::InferenceInfo>,
     api_requests_served: u64,
     pending_reboot_at_ns: u64,
     pending_reboot_entry: Option<u16>,
@@ -1656,7 +1657,7 @@ impl NetStack {
             let exfat_info = crate::exfat::summary_line();
             let ventoy_info = crate::iso9660::ventoy_status();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"inference\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -1670,6 +1671,7 @@ impl NetStack {
                 sh,
                 VNC_PORT,
                 json_escape(&self.active_model_name),
+                inference_json(self.inference),
                 crate::nvgpu::is_ready(),
                 crate::nvgpu_llm::is_active(),
                 crate::ahci::disk_count(),
@@ -1816,7 +1818,10 @@ impl NetStack {
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/models" {
             let models = crate::ext4::discover_models();
-            let mut body = format!("{{\"active\":\"{}\",\"models\":[", json_escape(&self.active_model_name));
+            let mut body = format!(
+                "{{\"active\":\"{}\",\"inference\":{},\"models\":[",
+                json_escape(&self.active_model_name), inference_json(self.inference)
+            );
             for (i, m) in models.iter().enumerate() {
                 if i > 0 {
                     body.push(',');
@@ -3712,6 +3717,7 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         pending_api_prompt: None,
         pending_http_actions: Vec::new(),
         active_model_name: String::new(),
+        inference: None,
         api_requests_served: 0,
         pending_reboot_at_ns: 0,
         pending_reboot_entry: None,
@@ -3774,13 +3780,26 @@ pub fn is_ready() -> bool {
     NET_READY.load(Ordering::Acquire)
 }
 
-pub fn set_active_model_name(name: &str) {
+pub fn inference_json(info: Option<crate::llm_session::InferenceInfo>) -> String {
+    let Some(info) = info else {
+        return String::from("null");
+    };
+    let (backend, reason) = info.current();
+    let reason = reason.map_or_else(|| String::from("null"), |r| format!("\"{r}\""));
+    format!(
+        "{{\"backend\":\"{backend}\",\"supports_tools\":{},\"fallback_reason\":{reason}}}",
+        info.supports_tools
+    )
+}
+
+pub fn set_active_model(session: Option<&crate::llm_session::LlmSession>) {
     if !is_ready() {
         return;
     }
     unsafe {
         if let Some(st) = (*(&raw mut NET_STATE)).as_mut() {
-            st.active_model_name = String::from(name);
+            st.active_model_name = session.map(|s| s.model_name().to_owned()).unwrap_or_default();
+            st.inference = session.map(|s| s.inference());
         }
     }
 }

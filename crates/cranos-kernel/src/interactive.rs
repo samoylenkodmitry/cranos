@@ -7,16 +7,19 @@ use crate::{
     tools::json_escape,
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use cranos_runtime::interactive::{Clock, Program, State};
+use cranos_runtime::application::{Content, Package, Session};
 use cranos_runtime::saved_apps::{Disk, ELF_MAX, Image, Journal, SLOTS};
-use cranpose::{WindowConfig, WindowModifierExt, prelude::*, rememberWindowStateAt};
+use cranpose::{
+    BasicTextField, TextFieldState, WindowConfig, WindowModifierExt, prelude::*,
+    rememberWindowStateAt,
+};
 use std::sync::{Mutex, MutexGuard};
 
 const BUILD: &[u8] = include_bytes!("../../../scripts/build_rust_app.sh");
 
 struct Revision {
     build: u64,
-    program: Program,
+    program: Package,
     bytes: Vec<u8>,
     plan: elf_loader::LoadedElfPlan,
     needs_preview: bool,
@@ -27,31 +30,25 @@ impl Revision {
         Image {
             build: self.build,
             source: &self.program.source,
-            metadata: &self.program.counter,
+            metadata: self.program.metadata(),
             elf: &self.bytes,
         }
     }
 
-    fn verify(&mut self, state: State) -> Result<(), String> {
+    fn verify(&mut self, session: &Session) -> Result<(), String> {
         if self.needs_preview {
-            self.program.preview(state, |key, s| self.invoke(key, s))?;
+            self.program.preview(session, now(), &mut |args, buffer| {
+                self.invoke(args, buffer)
+            })?;
             self.needs_preview = false;
         }
         Ok(())
     }
 
-    fn invoke(&self, button: usize, state: State) -> Result<State, String> {
-        let run = sandbox::exec_loaded_elf_ring3(
-            &self.bytes,
-            &self.plan,
-            button as u64,
-            state.ms,
-            state.count,
-            state.running as u64,
-            10,
-        )
-        .map_err(|e| format!("{e:?}"))?;
-        State::decode(run.rax).map_err(String::from)
+    fn invoke(&self, args: [u64; 4], buffer: &mut [u8]) -> Result<u64, String> {
+        sandbox::exec_with_exchange(&self.bytes, &self.plan, args, buffer, 10)
+            .map(|run| run.rax)
+            .map_err(|e| format!("{e:?}"))
     }
 }
 
@@ -60,7 +57,8 @@ struct App {
     instance: u64,
     current: Revision,
     previous: Option<Revision>,
-    clock: Clock,
+    session: Session,
+    draft: Option<String>,
     surface: Option<u64>,
     fault: bool,
     saved: Option<Journal>,
@@ -90,8 +88,9 @@ fn free() -> MutexGuard<'static, Vec<Journal>> {
 pub fn restore() {
     let mut list = apps();
     for slot in (0..SLOTS).rev() {
-        let loaded = Journal::recover(&Esp, slot, State::restore, |name, image, _| {
-            let program = Program::parse(name, image.source, image.metadata)?;
+        let loaded = Journal::recover(&Esp, slot, Session::restore, |name, image, session| {
+            let program = Package::parse(name, image.source, image.metadata)?;
+            program.check(session)?;
             let build = image.build;
             let bytes = image.elf.to_vec();
             let plan =
@@ -120,18 +119,18 @@ pub fn restore() {
                     .max(app.previous.as_ref().map_or(0, |p| p.build));
                 svm::reserve_build_ids(high);
                 crate::kprintln!(
-                    "[rust_app] restored {} build={} paused_ms={} count={}",
+                    "[rust_app] restored {} build={} schema={}",
                     app.name,
                     app.current.build,
-                    app.state.ms,
-                    app.state.count
+                    app.state.schema()
                 );
                 list.push(App {
                     name: app.name,
                     instance: app.instance,
                     current: app.current,
                     previous: app.previous,
-                    clock: Clock::paused(app.state),
+                    session: app.state,
+                    draft: None,
                     surface: None,
                     fault: false,
                     saved: Some(journal),
@@ -159,16 +158,15 @@ pub fn checkpoint() {
 impl App {
     fn checkpoint(&mut self) -> Result<(), String> {
         if let Some(journal) = &mut self.saved {
-            journal.checkpoint(
-                &mut Esp,
-                self.current.build,
-                self.clock.read(now()).snapshot(),
-            )?;
+            journal.checkpoint(&mut Esp, self.current.build, self.session.snapshot(now()))?;
         }
         Ok(())
     }
 
     fn save(&mut self) -> Result<(), String> {
+        if self.draft.is_some() {
+            return Err("apply or revert the draft before saving".into());
+        }
         if self.saved.is_some() {
             return self.checkpoint();
         }
@@ -182,7 +180,7 @@ impl App {
             self.instance,
             self.current.image(),
             self.previous.as_ref().map(Revision::image),
-            self.clock.read(now()).snapshot(),
+            self.session.snapshot(now()),
         )?;
         self.saved = slots.pop();
         dirty();
@@ -199,11 +197,11 @@ impl App {
     }
 
     fn undo(&mut self) -> Result<(), String> {
-        let state = self.clock.read(now());
+        let state = &self.session;
         let previous = self.previous.as_mut().ok_or("no previous build")?;
         previous.verify(state)?;
         if let Some(journal) = &mut self.saved {
-            journal.checkpoint(&mut Esp, previous.build, state.snapshot())?;
+            journal.checkpoint(&mut Esp, previous.build, state.snapshot(now()))?;
         }
         core::mem::swap(&mut self.current, previous);
         self.fault = false;
@@ -219,17 +217,16 @@ impl App {
     }
 
     fn report(&self) -> String {
-        let state = self.clock.read(now());
+        let fields = self
+            .session
+            .fields(now(), self.current.program.metadata(), json_escape);
         format!(
-            r#"{{"name":"{}","instance":{},"build_id":{},"surface":{},"running":{},"ms":{},"count":{},"counter":"{}","source":"{}","fault":{},"saved":{},"undo_build_id":{}}}"#,
+            r#"{{"name":"{}","instance":{},"build_id":{},"surface":{},"draft":{},{fields},"source":"{}","fault":{},"saved":{},"undo_build_id":{}}}"#,
             self.name,
             self.instance,
             self.current.build,
             self.surface.unwrap_or(0),
-            state.running,
-            state.ms,
-            state.count,
-            self.current.program.counter,
+            self.draft.is_some(),
             json_escape(&self.current.program.source),
             self.fault,
             self.saved.is_some(),
@@ -237,21 +234,21 @@ impl App {
         )
     }
 
-    fn press(&mut self, index: usize) -> Result<(), String> {
-        self.current.verify(self.clock.read(now()))?;
-        let mut next = self.clock;
-        let result = next
-            .press(now(), |s| self.current.invoke(index + 1, s))
-            .and_then(|_| {
+    fn press(&mut self, index: usize, input: Option<&str>) -> Result<(), String> {
+        self.current.verify(&self.session)?;
+        let result = self
+            .current
+            .program
+            .press(&self.session, now(), index, input, &mut |args, buffer| {
+                self.current.invoke(args, buffer)
+            })
+            .and_then(|next| {
                 if let Some(journal) = &mut self.saved {
-                    journal.checkpoint(
-                        &mut Esp,
-                        self.current.build,
-                        next.read(now()).snapshot(),
-                    )?;
+                    journal.checkpoint(&mut Esp, self.current.build, next.snapshot(now()))?;
                 }
-                self.clock = next;
-                Ok::<_, String>(())
+                self.session = next;
+                self.draft = None;
+                Ok(())
             });
         self.fault = result.is_err();
         dirty();
@@ -290,7 +287,7 @@ pub fn poll() -> bool {
         LAST.store(t, Ordering::Relaxed);
         changed |= apps()
             .iter()
-            .any(|a| a.surface.is_some() && a.clock.read(t).running);
+            .any(|a| a.surface.is_some() && a.session.ticking(t));
     }
     if changed {
         REV.fetch_add(1, Ordering::Release);
@@ -300,7 +297,7 @@ pub fn poll() -> bool {
 
 pub struct Candidate {
     name: String,
-    program: Program,
+    program: Package,
     base: Option<u64>,
 }
 
@@ -326,11 +323,15 @@ pub fn prepare(
     }
     text.push_str(source);
     let label = counter
-        .or_else(|| old.map(|a| a.current.program.counter.as_str()))
+        .or_else(|| old.map(|a| a.current.program.metadata()))
         .unwrap_or("");
+    let program = Package::parse(name, &text, label)?;
+    if let Some(app) = old {
+        program.check(&app.session)?;
+    }
     Ok(Candidate {
         name: name.into(),
-        program: Program::parse(name, &text, label)?,
+        program,
         base: old.map(|a| a.current.build),
     })
 }
@@ -375,10 +376,10 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
     }
     let live = old
         .as_ref()
-        .map(|a| a.clock.read(now()))
-        .unwrap_or_default();
-    next.verify(live)?;
-    // No mutation before validation. Retain the actual clock including all
+        .map(|a| a.session.clone())
+        .unwrap_or_else(|| next.program.initial());
+    next.verify(&live)?;
+    // No mutation before validation. Retain the actual state including all
     // button presses that arrived while rustc ran.
     let app = if let Some(app) = old {
         if let Some(journal) = &mut app.saved {
@@ -388,7 +389,7 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
                 app.instance,
                 next.image(),
                 Some(app.current.image()),
-                live.snapshot(),
+                live.snapshot(now()),
             )?;
         }
         app.previous = Some(core::mem::replace(&mut app.current, next));
@@ -400,7 +401,8 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
             instance: id,
             current: next,
             previous: None,
-            clock: Clock::default(),
+            session: live,
+            draft: None,
             surface: None,
             fault: false,
             saved: None,
@@ -410,15 +412,23 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
     app.show();
     let report = app.report();
     crate::kprintln!(
-        "[rust_app] verified build={} bytes={} arena_bytes_after=0 {}",
+        "[rust_app] verified build={} bytes={} arena_bytes_after=0",
         id,
-        app.current.bytes.len(),
-        report
+        app.current.bytes.len()
     );
     Ok(report)
 }
 
 pub fn action(action: &str, name: &str, button: &str) -> Result<String, String> {
+    action_with_input(action, name, button, None)
+}
+
+pub fn action_with_input(
+    action: &str,
+    name: &str,
+    button: &str,
+    input: Option<&str>,
+) -> Result<String, String> {
     let mut list = apps();
     if action == "list" {
         return Ok(format!(
@@ -431,6 +441,9 @@ pub fn action(action: &str, name: &str, button: &str) -> Result<String, String> 
         .position(|a| a.name == name)
         .ok_or("unknown app, use list")?;
     if action == "remove" {
+        if list[pos].draft.is_some() {
+            return Err("finish the pending edit in the window".into());
+        }
         list[pos].unpin()?;
         list.remove(pos);
         dirty();
@@ -440,7 +453,7 @@ pub fn action(action: &str, name: &str, button: &str) -> Result<String, String> 
     match action {
         "query" => {}
         "open" => {
-            app.current.verify(app.clock.read(now()))?;
+            app.current.verify(&app.session)?;
             app.show();
         }
         "close" => app.hide()?,
@@ -451,11 +464,17 @@ pub fn action(action: &str, name: &str, button: &str) -> Result<String, String> 
             let i = app
                 .current
                 .program
-                .labels
+                .labels()
                 .iter()
                 .position(|s| s.eq_ignore_ascii_case(button))
                 .ok_or("unknown button")?;
-            app.press(i)?;
+            if app.draft.is_some() {
+                return Err("finish the pending edit in the window".into());
+            }
+            app.press(i, input)?;
+            if app.session.input().is_some() && app.surface.is_some() {
+                app.show();
+            }
         }
         _ => return Err("unknown rust_app action".into()),
     }
@@ -463,25 +482,58 @@ pub fn action(action: &str, name: &str, button: &str) -> Result<String, String> 
 }
 
 enum Control {
-    Button(usize),
+    Button(usize, Option<TextFieldState>),
     Hide,
     Save,
     Undo,
 }
-fn click(surface: u64, control: Control) {
-    if let Some(app) = apps().iter_mut().find(|a| a.surface == Some(surface)) {
-        let result = match control {
-            Control::Button(i) => app.press(i),
-            Control::Hide => app.hide(),
-            Control::Save => app.save(),
-            Control::Undo => app.undo(),
-        };
-        app.fault = result.is_err();
-        if let Err(e) = result {
-            crate::kprintln!("[rust_app] {}: {}", app.name, e);
-        }
-        dirty();
+fn draft_changed(surface: u64, text: &str) {
+    let mut list = apps();
+    let Some(app) = list.iter_mut().find(|app| app.surface == Some(surface)) else {
+        return;
+    };
+    if app.session.input() == Some(text) {
+        app.draft = None;
+    } else {
+        app.draft = Some(text.into());
     }
+    app.fault = false;
+    dirty();
+}
+
+fn click(surface: u64, control: Control) {
+    let mut list = apps();
+    let Some(app) = list.iter_mut().find(|a| a.surface == Some(surface)) else {
+        return;
+    };
+    let mut replace = None;
+    let result = match control {
+        Control::Button(i, editor) => {
+            let input = editor.as_ref().map(|e| e.text());
+            let result = app.press(i, input.as_deref());
+            if result.is_ok()
+                && let Some(editor) = editor
+                && let Some(value) = app.session.input()
+                && Some(value) != input.as_deref()
+            {
+                replace = Some((editor, value.to_owned()));
+            }
+            result
+        }
+        Control::Hide => app.hide(),
+        Control::Save => app.save(),
+        Control::Undo => app.undo(),
+    };
+    app.fault = result.is_err();
+    if let Err(e) = result {
+        crate::kprintln!("[rust_app] {}: {}", app.name, e);
+    }
+    // Updating the editor triggers its listener synchronously.
+    drop(list);
+    if let Some((editor, value)) = replace {
+        editor.set_text(value);
+    }
+    dirty();
 }
 
 pub fn saved_names() -> Vec<String> {
@@ -519,19 +571,24 @@ pub fn Windows(revision: u64) {
                 index,
                 app.name.clone(),
                 r.build,
-                r.program.labels.clone(),
-                r.program.counter.clone(),
-                app.clock.read(now()),
+                r.program.labels().to_vec(),
+                app.session.view(now(), r.program.metadata()),
+                app.draft.clone(),
                 app.fault,
                 app.saved.is_some(),
                 app.previous.is_some(),
             ))
         })
         .collect();
-    for (surface, index, name, build, labels, counter, state, fault, saved, undo) in views {
+    for (surface, index, name, build, labels, view, draft, fault, saved, undo) in views {
         cranpose::key(0x5255_5354_0000_0000u64 ^ surface, move || {
             let pos = 88.0 + index as f32 * 36.0;
-            let window = rememberWindowStateAt(pos, pos, 516.0, 228.0);
+            let height = if matches!(view.content, Content::Input(_)) {
+                308.0
+            } else {
+                228.0
+            };
+            let window = rememberWindowStateAt(pos, pos, 516.0, height);
             let cfg = WindowConfig::borderless_for_state(format!("Rust / {name}"), window)
                 .with_shadow(true)
                 .with_resizable(false)
@@ -542,26 +599,46 @@ pub fn Windows(revision: u64) {
             let dark = Color::from_rgb_u8(14, 24, 41);
             let title = name.clone();
             let labels = labels.clone();
-            let count = if !counter.is_empty() {
-                format!("{}   {}", counter, state.count)
-            } else if state.count > 0 {
-                format!("Count   {}", state.count)
-            } else {
-                String::new()
-            };
+            let count = view.detail.clone();
+            let pending = draft.is_some();
             let status = if fault {
                 "Action failed"
-            } else if state.running {
-                "Running"
-            } else if state.ms == 0 {
-                "Ready"
+            } else if pending {
+                "Unsaved draft"
             } else {
-                "Paused"
+                view.status
+            };
+            let save_label = if matches!(view.content, Content::Input(_)) {
+                if saved { "Pinned" } else { "Pin" }
+            } else if saved {
+                "Saved"
+            } else {
+                "Save"
+            };
+            let active = view.active;
+            let content = &view.content;
+            let editor = if let Content::Input(text) = content {
+                let initial = draft.clone().unwrap_or_else(|| text.clone());
+                Some(
+                    remember(move || {
+                        let state = TextFieldState::new(initial);
+                        state.add_listener(move |value| draft_changed(surface, &value.text));
+                        state
+                    })
+                    .with(|v| v.clone()),
+                )
+            } else {
+                None
+            };
+            let display = if let Content::Display(text) = content {
+                text.clone()
+            } else {
+                String::new()
             };
             Column(
                 Modifier::empty()
                     .window(cfg)
-                    .size_points(516.0, 228.0)
+                    .size_points(516.0, height)
                     .background(dark)
                     .padding(20.0),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(13.0)),
@@ -589,7 +666,7 @@ pub fn Windows(revision: u64) {
                                 });
                             }
                             crate::desktop_apps::DeBtn(
-                                if saved { "Saved" } else { "Save" }.into(),
+                                save_label.into(),
                                 dark,
                                 accent,
                                 move || click(surface, Control::Save),
@@ -602,7 +679,20 @@ pub fn Windows(revision: u64) {
                             );
                         },
                     );
-                    Text(state.time(), Modifier::empty(), de_txt(ink, 44.0));
+                    if let Some(editor) = &editor {
+                        BasicTextField(
+                            editor.clone(),
+                            Modifier::empty()
+                                .fill_max_width()
+                                .height(124.0)
+                                .background(Color::from_rgb_u8(30, 45, 68))
+                                .rounded_corners(8.0)
+                                .padding(10.0),
+                            de_txt(ink, 18.0),
+                        );
+                    } else {
+                        Text(display.clone(), Modifier::empty(), de_txt(ink, 44.0));
+                    }
                     let count = count.clone();
                     Row(
                         Modifier::empty().fill_max_width(),
@@ -611,12 +701,13 @@ pub fn Windows(revision: u64) {
                             Text(
                                 status.to_owned(),
                                 Modifier::empty(),
-                                de_txt(if state.running { accent } else { dim }, 14.0),
+                                de_txt(if active { accent } else { dim }, 14.0),
                             );
                             Text(count.clone(), Modifier::empty(), de_txt(ink, 15.0));
                         },
                     );
                     let labels = labels.clone();
+                    let editor = editor.clone();
                     Row(
                         Modifier::empty().fill_max_width(),
                         RowSpec::default()
@@ -629,6 +720,7 @@ pub fn Windows(revision: u64) {
                                 } else {
                                     (Color::from_rgb_u8(42, 64, 95), ink)
                                 };
+                                let input = editor.clone();
                                 Button(
                                     Modifier::empty()
                                         .size_points(111.0, 39.0)
@@ -636,7 +728,7 @@ pub fn Windows(revision: u64) {
                                         .rounded_corners(8.0)
                                         .padding_symmetric(12.0, 9.0),
                                     ButtonSpec::default(),
-                                    move || click(surface, Control::Button(i)),
+                                    move || click(surface, Control::Button(i, input.clone())),
                                     move || {
                                         Text(label.clone(), Modifier::empty(), de_txt(fg, 14.0));
                                     },

@@ -562,14 +562,14 @@ pub fn handle_input_json(body: &str) -> Result<bool, &'static str> {
     match kind.as_str() {
         "reboot" => Ok(true),
         "text" => {
-            let text = json_str(body, "text").ok_or("missing text")?;
+            let text = crate::tools::extract_json_str(body, "text").ok_or("missing text")?;
             for ch in text.chars().take(256) {
                 let key = match ch {
                     '\n' | '\r' => KeyCode::Enter,
                     '\t' => KeyCode::Tab,
                     '\x08' => KeyCode::Backspace,
                     '\x1b' => KeyCode::Escape,
-                    c if c.is_ascii() && !c.is_ascii_control() => KeyCode::Char(c),
+                    c if !c.is_control() => KeyCode::Char(c),
                     _ => continue,
                 };
                 input::push(InputEvent::KeyDown {

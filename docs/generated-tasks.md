@@ -38,6 +38,18 @@ Use `list` to find existing definitions. Names have 1 to 32 ASCII letters, digit
 
 This first runtime accepts a bounded telemetry program. Its only inputs are the clock and the chosen sensor. The separate `compose_app` path still runs general CranScript. Its `check` and `run` actions reject undeclared capitalized control names before saving. A successful check cannot guarantee method arguments, callbacks or the first rendered frame will work.
 
+## Run the native chat test
+
+The test uses the focused CranOS chat window on a fresh, idle node with a real GPU temperature sensor. It needs a tool-capable model loaded from disk at boot. The test unloads the model and clears the conversation. A later load uses the original volume path. The test leaves the graph open.
+
+```sh
+python3 scripts/test_native_chat.py HOST --capture native-chat
+```
+
+The client types a request through the keyboard interface. The model chooses a task name and starts a one-second sampler. The client only reads the task list. The sampler continues through model unload. A second chat starts without the previous conversation or task name. The model must find the same running instance and open its graph. The test checks the screenshot against the window state. The optional capture directory contains the two kernel logs and the screen images. The client reads `CRANOS_TOKEN` from the environment.
+
+A task report gives two counts. The `samples` field counts slots in the rolling history, including gaps. The `readings` field counts successful sensor reads since the instance started. It keeps increasing after the history fills. The model loader and inference loop service the sampler while they refresh hardware telemetry. The desktop draws any pending changes on the next frame.
+
 ## Boot into a model
 
 An unconfigured image keeps the manual chooser. Use F7 or `GET /models` to find the exact volume-qualified path. To build a configured image, run the following after building the EFI binary.

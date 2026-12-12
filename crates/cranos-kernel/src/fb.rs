@@ -357,6 +357,7 @@ pub fn pump_live_without_net() {
     }
     crate::hda::poll();
     crate::power::tick(true);
+    crate::tasks::sample();
 }
 
 pub fn register_diag_fb(info: &FramebufferInfo) {

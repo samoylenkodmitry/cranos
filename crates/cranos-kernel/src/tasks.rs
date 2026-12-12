@@ -66,13 +66,24 @@ fn now_ms() -> u64 {
     cpu::now_nanos() / 1_000_000
 }
 
+/// Long operations pump telemetry without entering the compositor. A nested
+/// pump during a registry change must never wait for its own lock.
+pub fn sample() {
+    if ACTIVE.load(Ordering::Acquire)
+        && let Ok(mut tasks) = TASKS.try_lock()
+        && tasks.tick(now_ms(), sensor)
+    {
+        DIRTY.store(true, Ordering::Release);
+    }
+}
+
 pub fn poll() -> bool {
+    sample();
     let dirty = DIRTY.swap(false, Ordering::AcqRel);
-    let changed = ACTIVE.load(Ordering::Acquire) && registry().tick(now_ms(), sensor);
-    if changed || dirty {
+    if dirty {
         VIEW_REV.fetch_add(1, Ordering::Release);
     }
-    changed || dirty
+    dirty
 }
 
 pub fn view_revision() -> u64 {

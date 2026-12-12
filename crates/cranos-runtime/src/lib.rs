@@ -2,8 +2,12 @@
 extern crate alloc;
 pub mod application;
 pub mod builder;
+pub mod elf;
 pub mod interactive;
 pub mod lifecycle;
+#[cfg(target_os = "zkvm")]
+mod math;
+pub mod process;
 pub mod saved_apps;
 pub mod surface;
 pub mod tasks;

@@ -68,6 +68,8 @@ mod tls;
 mod tasks;
 mod interactive;
 mod applications;
+mod native;
+mod process;
 mod tools;
 mod ui;
 mod remote_window;
@@ -1403,6 +1405,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         persist::auto_load_if_present();
         tasks::restore();
         interactive::restore();
+        native::restore();
     }
     let ntfs_vols = ntfs::init();
     let ext4_vols = ext4::init();
@@ -4107,7 +4110,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         if live_window::sync(&mut shared.borrow_mut()) {
             force_render = true;
         }
-        let apps_changed = interactive::poll();
+        let apps_changed = interactive::poll() | native::poll();
         if tasks::poll() || apps_changed || compose_rt::take_needs_recompose() {
             shared.borrow_mut().notify();
             force_render = true;

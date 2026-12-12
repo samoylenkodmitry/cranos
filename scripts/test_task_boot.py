@@ -130,7 +130,7 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, virtual_clock=False):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -147,6 +147,10 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.R_OK | os.W_OK) else ["-cpu", "max"]
+    if virtual_clock and "-enable-kvm" not in accel:
+        # Charge emulated instruction time instead of host translation time
+        # against a user-mode deadline. KVM always uses its native clock.
+        accel.extend(["-icount", "shift=0,sleep=off"])
     cmd = [
         "qemu-system-x86_64", "-machine", "q35", *accel, "-m", "4096", "-smp", "2",
         "-drive", f"if=pflash,format=raw,readonly=on,file={code}",

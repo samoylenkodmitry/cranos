@@ -34,11 +34,15 @@ impl Entry {
 pub fn entries() -> Vec<Entry> {
     let mut entries = crate::interactive::entries();
     entries.extend(crate::tasks::entries());
+    entries.extend(crate::native::entries());
     entries
 }
 
 pub fn dispatch(handle: u64, cmd: Command<'_>) -> Result<Entry, String> {
     if let Some(result) = crate::interactive::dispatch(handle, cmd) {
+        return result;
+    }
+    if let Some(result) = crate::native::dispatch(handle, cmd) {
         return result;
     }
     crate::tasks::dispatch(handle, cmd).ok_or_else(|| String::from("unknown application handle"))?

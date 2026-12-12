@@ -43,6 +43,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf e2fsprogs
           python3 scripts/test_task_boot.py
+      - name: Build the independent application and exercise process recovery
+        run: |
+          bash scripts/build_user.sh
+          python3 scripts/test_process_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
+            --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"
       - run: CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh
       - name: Verify embedded kernel after switching back to the cached default build
         run: |

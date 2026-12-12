@@ -24,6 +24,8 @@ The [Guest window](docs/linux-window.md) runs an interactive Linux program on ma
 
 [Daily driver architecture and acceptance tests](docs/architecture.md)
 
+[Build and test a standalone Cranpose process](docs/processes.md)
+
 [Follow the roadmap](https://github.com/samoylenkodmitry/cranos/issues/1)
 
 ## Screenshots

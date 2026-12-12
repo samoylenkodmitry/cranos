@@ -25,6 +25,40 @@ pub trait Volume {
     fn write(&mut self, offset: usize, data: &[u8]) -> Result<()>;
 }
 
+/// Each transfer owns the borrowed bytes until its future completes. A
+/// cancelled future must leave no DMA mapping into the caller's memory.
+pub trait AsyncVolume {
+    fn read_pages(
+        &mut self,
+        offset: usize,
+        out: &mut [u8],
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn write_pages(
+        &mut self,
+        offset: usize,
+        data: &[u8],
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+
+struct Immediate<'a, V>(&'a mut V);
+impl<V: Volume> AsyncVolume for Immediate<'_, V> {
+    fn read_pages(
+        &mut self,
+        offset: usize,
+        out: &mut [u8],
+    ) -> impl Future<Output = Result<()>> + Send {
+        core::future::ready(self.0.read(offset, out))
+    }
+
+    fn write_pages(
+        &mut self,
+        offset: usize,
+        data: &[u8],
+    ) -> impl Future<Output = Result<()>> + Send {
+        core::future::ready(self.0.write(offset, data))
+    }
+}
+
 pub fn header(id: &[u8; 16]) -> Vec<u8> {
     let mut out = vec![0; PAGE];
     out[..8].copy_from_slice(b"CRVOL001");
@@ -92,6 +126,7 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
 pub struct Namespace {
     owner: [u8; 12],
     volume: [u8; 16],
@@ -199,16 +234,16 @@ impl Namespace {
         Some(dir)
     }
 
-    fn load(&self, disk: &mut impl Volume) -> Result<Directory> {
+    async fn load(&self, disk: &mut impl AsyncVolume) -> Result<Directory> {
         let mut bytes = vec![0; BANK];
-        disk.read(0, &mut bytes[..PAGE])?;
+        disk.read_pages(0, &mut bytes[..PAGE]).await?;
         if bytes[..PAGE] != header(&self.volume) {
             return Err(UNAVAILABLE);
         }
         let mut selected = Directory::default();
         let mut dirty = false;
         for bank in 0..2 {
-            disk.read(self.offset(bank), &mut bytes)?;
+            disk.read_pages(self.offset(bank), &mut bytes).await?;
             if bytes.iter().all(|&b| b == 0) {
                 continue;
             }
@@ -240,6 +275,25 @@ impl Namespace {
         len: usize,
         buf: &mut [u8],
     ) -> Result<usize> {
+        use core::task::{Context, Poll, Waker};
+        let mut immediate = Immediate(disk);
+        let mut request = core::pin::pin!(self.access_async(&mut immediate, op, len, buf));
+        match request
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(result) => result,
+            Poll::Pending => unreachable!("a synchronous volume cannot suspend"),
+        }
+    }
+
+    pub async fn access_async(
+        &self,
+        disk: &mut impl AsyncVolume,
+        op: u64,
+        len: usize,
+        buf: &mut [u8],
+    ) -> Result<usize> {
         if buf.len() < FRAME
             || len > MAX_FILE
             || !(op == WRITE || op == READ)
@@ -253,7 +307,7 @@ impl Namespace {
             return Err(INVALID);
         }
         let key = name(&raw[..n])?;
-        let mut dir = self.load(disk)?;
+        let mut dir = self.load(disk).await?;
         if op == READ {
             let entry = dir.entries.iter().find(|e| e.name == key).ok_or(MISSING)?;
             let n = entry.bytes.len();
@@ -264,9 +318,9 @@ impl Namespace {
         dir.generation = dir.generation.checked_add(1).ok_or(FULL)?;
         let offset = self.offset((dir.generation % 2) as u8);
         let bytes = self.encode(&dir);
-        disk.write(offset, &bytes)?;
+        disk.write_pages(offset, &bytes).await?;
         let mut verify = vec![0; BANK];
-        disk.read(offset, &mut verify)?;
+        disk.read_pages(offset, &mut verify).await?;
         if verify != bytes {
             return Err(IO);
         }

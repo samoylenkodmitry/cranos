@@ -241,7 +241,7 @@ pub fn metrics(handle: u64, run: u64) -> Result<String, String> {
     let clock = app.view.as_ref().map_or(&empty, |v| &v.clock);
     let (width, height) = app.view.as_ref().map_or((0, 0), |v| (v.width, v.height));
     Ok(format!(
-        r#"{{"width":{width},"height":{height},"turns":{},"yields":{},"frames":{},"published":{},"presented":{},"missed":{},"max_gap_ns":{},"replaced":{},"discarded":{},"pending":{},"cpu_ns":{},"longest_ns":{},"service_ns":{}}}"#,
+        r#"{{"width":{width},"height":{height},"turns":{},"yields":{},"frames":{},"published":{},"presented":{},"missed":{},"max_gap_ns":{},"replaced":{},"discarded":{},"pending":{},"cpu_ns":{},"longest_ns":{},"service_ns":{},"io_ns":{},"io_polls":{},"waiting_for_io":{}}}"#,
         s.turns,
         s.yields,
         s.frames,
@@ -254,7 +254,10 @@ pub fn metrics(handle: u64, run: u64) -> Result<String, String> {
         app.ready(),
         s.cpu_ns,
         s.longest_ns,
-        s.service_ns
+        s.service_ns,
+        s.io_ns,
+        s.io_polls,
+        process.waiting_for_io()
     ))
 }
 
@@ -266,6 +269,7 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> 
 
 // Give the compositor a turn between user slices, including on startup.
 pub fn poll() -> bool {
+    crate::nvme::background::poll();
     let mut list = apps();
     let next = CURSOR
         .lock()

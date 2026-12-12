@@ -12,6 +12,10 @@ CranOS (`v0.22`) is a bare-metal x86_64 operating system written in Rust and ass
 
 Inference runs on the CPU and on NVIDIA Turing GPUs. CranOS brings up the GPU with its own driver and runs compute kernels without a Linux host, `nvidia.ko`, or the CUDA runtime. It still loads NVIDIA firmware. The model can already [create and edit small tasks](docs/generated-tasks.md) using a limited language. Generating arbitrary drivers and applications on the running system is the goal.
 
+The CranOS launcher can also start [independently compiled Cranpose applications](docs/processes.md). The sample runs in a separate address space on the physical desktop. The [scheduler](docs/scheduling.md) can interrupt long computations. Windows support keyboard input and resizing. A running animation can request another frame without user input.
+
+The [private file service](docs/private-files.md) and [audio output](docs/audio.md) use per-installation grants. The boot tests use disposable virtual disks and recorded clips. Personal file recovery and continuous playback still need verification. The [daily driver plan](docs/architecture.md) sets out the steps toward a SteamVR session on a Quest through CranVR. The headset path remains unimplemented.
+
 ## Building software from inside CranOS
 
 I develop [Cranpose](https://github.com/samoylenkodmitry/Cranpose) alongside CranOS as its Rust app framework. Today I compile the built-in apps with the OS. I want the model to be able to write a new composable, compile and register it locally, then open a window without rebuilding CranOS. A background task could run without ever opening one.

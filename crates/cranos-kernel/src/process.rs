@@ -139,6 +139,7 @@ struct Work {
     budget: Budget,
     event: u64,
     context: Option<Box<idt::UserContext>>,
+    io: Option<(u64, crate::private_volume::Request)>,
 }
 
 #[derive(Default)]
@@ -149,6 +150,8 @@ pub struct Stats {
     pub cpu_ns: u64,
     pub longest_ns: u64,
     pub service_ns: u64,
+    pub io_ns: u64,
+    pub io_polls: u64,
 }
 
 pub struct Process {
@@ -209,20 +212,54 @@ impl Process {
         self.work.is_some()
     }
 
+    pub fn waiting_for_io(&self) -> bool {
+        self.work.as_ref().is_some_and(|work| work.io.is_some())
+    }
+
     pub fn submit(&mut self, event: u64) {
         debug_assert!(!self.busy());
         self.work = Some(Work {
             budget: Budget::new(self.first),
             event,
             context: None,
+            io: None,
         });
     }
 
     /// One dispatch runs up to the next eligible timer tick, the end of the
     /// frame, or a service request. The next dispatch can select another app.
     pub fn advance(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
-        let _owner = sandbox::Invocation::acquire().map_err(|_| "runner unavailable")?;
         let work = self.work.as_mut().ok_or("process has no pending frame")?;
+        if let Some((started, request)) = work.io.as_mut() {
+            use core::task::{Context, Poll, Waker};
+            let start = cpu::now_nanos();
+            let result = request
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            let end = cpu::now_nanos();
+            self.stats.io_polls += 1;
+            self.stats.service_ns = self
+                .stats
+                .service_ns
+                .saturating_add(end.saturating_sub(start));
+            if let Poll::Ready(reply) = result {
+                self.stats.io_ns = self
+                    .stats
+                    .io_ns
+                    .saturating_add(end.saturating_sub(*started));
+                work.io = None;
+                work.event = match reply {
+                    Ok((event, data)) => {
+                        self.space.regions[self.output].bytes()[..files::FRAME]
+                            .copy_from_slice(&data);
+                        event
+                    }
+                    Err(error) => error,
+                };
+            }
+            return Ok(None);
+        }
+        let _owner = sandbox::Invocation::acquire().map_err(|_| "runner unavailable")?;
         let context = work.context.get_or_insert_with(|| {
             let stack = self.space.regions[self.stack].bytes();
             stack[STACK_LEN - 8..].copy_from_slice(&EXIT.to_ne_bytes());
@@ -277,9 +314,15 @@ impl Process {
                 return Err("too many service requests in one frame".into());
             }
             let start = cpu::now_nanos();
-            work.event = self
-                .services
-                .request(op, (reply & service::LENGTH) as usize, buffer);
+            let len = (reply & service::LENGTH) as usize;
+            if matches!(op, files::READ | files::WRITE) {
+                match self.services.file_request(op, len, buffer) {
+                    Ok(request) => work.io = Some((start, request)),
+                    Err(error) => work.event = error,
+                }
+            } else {
+                work.event = self.services.audio_request(op, len, buffer);
+            }
             self.stats.service_ns = self
                 .stats
                 .service_ns

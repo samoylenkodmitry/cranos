@@ -204,3 +204,83 @@ fn valid_checksum_does_not_authorize_a_newer_format() {
     assert_eq!(put(&a, &mut d, "file", b"bad"), Err(IO));
     assert_eq!(d.writes, 2);
 }
+
+/// Stop before every transfer. A cancelled operation cannot update the caller
+/// after a replacement starts on the same disk.
+struct Slow(Disk);
+
+async fn suspend() {
+    let mut once = true;
+    core::future::poll_fn(|cx| {
+        if core::mem::take(&mut once) {
+            cx.waker().wake_by_ref();
+            core::task::Poll::Pending
+        } else {
+            core::task::Poll::Ready(())
+        }
+    })
+    .await
+}
+
+impl AsyncVolume for Slow {
+    async fn read_pages(&mut self, offset: usize, out: &mut [u8]) -> Result<()> {
+        suspend().await;
+        self.0.read(offset, out)
+    }
+
+    async fn write_pages(&mut self, offset: usize, data: &[u8]) -> Result<()> {
+        suspend().await;
+        self.0.write(offset, data)
+    }
+}
+
+#[test]
+fn closing_a_request_cannot_submit_later_transfers() {
+    use core::task::{Context, Waker};
+    let ns = open(0, "A.ELF", b"x");
+    let mut context = Context::from_waker(Waker::noop());
+    for polls in 1..=5 {
+        let mut d = Slow(Disk::new());
+        put(&ns, &mut d.0, "prefs", b"old").unwrap();
+        let mut message = message("prefs");
+        message[KEY..KEY + 3].copy_from_slice(b"new");
+        {
+            let mut task = core::pin::pin!(ns.access_async(&mut d, WRITE, 3, &mut message));
+            for _ in 0..polls {
+                assert!(task.as_mut().poll(&mut context).is_pending());
+            }
+        }
+        // The fifth suspension is readback after the durable write.
+        let committed = polls == 5;
+        assert_eq!(d.0.writes, 1 + usize::from(committed));
+        let expected = if committed { b"new" } else { b"old" };
+        assert_eq!(read(&ns, &mut d.0, "prefs").unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_read_delivers_no_bytes_before_the_last_completion() {
+    use core::task::{Context, Waker};
+    let ns = open(0, "A.ELF", b"x");
+    let mut d = Slow(Disk::new());
+    put(&ns, &mut d.0, "prefs", b"value").unwrap();
+    for count in 1..=4 {
+        let mut msg = message("prefs");
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut task = core::pin::pin!(ns.access_async(&mut d, READ, 0, &mut msg));
+            for i in 1..=count {
+                let result = task.as_mut().poll(&mut cx);
+                if i < 4 {
+                    assert!(result.is_pending());
+                } else {
+                    assert_eq!(result, core::task::Poll::Ready(Ok(5)));
+                }
+            }
+        }
+        assert_eq!(
+            &msg[KEY..KEY + 5],
+            if count == 4 { b"value" } else { &[0; 5] }
+        );
+    }
+}

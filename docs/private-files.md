@@ -23,10 +23,23 @@ The policy assumes a trusted boot disk. The checksum detects damage. Anyone with
 
 The [constants](../crates/cranos-runtime/src/files.rs) define the wire values. A program places a zero-padded name in the first 32 bytes of its output buffer. A name contains 1 to 32 ASCII letters, digits, dots, underscores or hyphens. A leading dot is invalid. A write places up to 16 KiB immediately after this field. The process returns `READ` or `WRITE | length` in place of a frame. The host restores its own page table before it accesses the device.
 
-The next entry receives a service result in RDX. A successful read returns `OK | length` with the bytes after the name. A successful write returns `OK`. Failure values distinguish missing files and unavailable volumes. They also cover denial, invalid messages, full storage and I/O errors. The [fixture](../crates/cranos-user/src/bin/private.rs) illustrates the continuation. Each frame permits four requests in total. All entries share the original user CPU budget. The current synchronous driver can delay the desktop during a device operation.
+The next entry receives a service result in RDX. A successful read returns `OK | length` with the bytes after the name. A successful write returns `OK`. Failure values distinguish missing files and unavailable volumes. They also cover denial, invalid messages, full storage and I/O errors. The [fixture](../crates/cranos-user/src/bin/private.rs) illustrates the continuation. Each frame permits four requests in total. All entries share the original user CPU budget. The scheduler returns to the desktop while the controller works. The loader still reads the executable and the grant policy synchronously.
 
 ## Recovery
 
 Each slot holds two 68 KiB snapshots. Each snapshot fits eight files with at most 64 KiB of combined content. Writes replace one whole file. The service validates both snapshots and selects the highest complete generation. It writes the next generation to the other bank. It waits for the NVMe flush and compares the bytes after readback. A flush error leaves the final state uncertain. An application should read the file again before it retries.
 
 Two zero banks mean an empty directory. The reader refuses a nonempty slot with no valid copy. A checksummed unknown format also blocks writes. The [runtime tests](../crates/cranos-runtime/tests/files.rs) inject partial writes and flush failures. They also test replacement at the quota and rejection of a reassigned directory. The prototype supports whole-file reads and replacement. Shared file selection and deletion remain open.
+
+## Device ownership and cancellation
+
+Each application holds a file grant. Each file request takes an owned copy of its message. The scheduler polls the request between desktop updates. The driver checks the completion queue once per desktop turn. A pending operation releases the CPU immediately. Each controller accepts one asynchronous command at a time. Another file request retries on its next turn. A synchronous caller on that controller receives a busy error until the transfer ends. The test volume has a dedicated controller.
+
+The [driver](../crates/cranos-kernel/src/nvme/background.rs) uses its own DMA buffer. Each command owns a separate reply. Only a live request can copy its response into an application. A stop drops the request and cancels future transfers. The controller completes an already submitted write and its flush even if the receiver exits. A later read may therefore see a committed update. A timeout retires the queue until reset because the controller may still own its DMA buffer. The current driver lacks live removal and recovery after controller failure.
+
+The [slow disk test](../scripts/test_io_boot.py) limits a disposable NVMe drive to 256 KiB per second. A moving window must complete two updates while a reader still waits for its initial reply. The test ends the run, opens a different installation and restarts the first. Both installations save data. The test checks the contents of both directories and rejects the stale run.
+
+```sh
+python3 scripts/test_io_boot.py --efi dist/cranos.efi --app dist/cadence.elf \
+    --store dist/private.elf --capture dist/delayed
+```

@@ -1,4 +1,4 @@
-//! Pure bare-metal read-only PCIe NVMe Express 1.4 driver for CranOS.
+//! Pure bare-metal PCIe NVMe Express 1.4 driver for CranOS.
 //!
 //! Enumerates all PCIe devices (also exposed to the `pci_list` LLM tool), initializes
 //! every NVMe controller in polling mode with Admin + I/O queues, and streams blocks
@@ -14,6 +14,7 @@ use core::sync::atomic::{Ordering, fence};
 use crate::cpu;
 use crate::kprintln;
 use crate::mem;
+pub(crate) mod background;
 
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
@@ -119,7 +120,7 @@ struct NvmeQueue {
 }
 
 impl NvmeQueue {
-    fn submit_and_wait(&mut self, mut cmd: NvmeCmd, timeout_ms: u64) -> Result<u32, &'static str> {
+    fn submit(&mut self, mut cmd: NvmeCmd) -> u16 {
         let cid = self.next_cid;
         self.next_cid = self.next_cid.wrapping_add(1);
         cmd.cdw0 = (cmd.cdw0 & 0xFFFF) | ((cid as u32) << 16);
@@ -134,25 +135,38 @@ impl NvmeQueue {
             (self.sq_db as *mut u32).write_volatile(self.sq_tail as u32);
         }
 
+        cid
+    }
+
+    fn completion(&mut self, cid: u16) -> Option<Result<u32, &'static str>> {
+        let cqe = unsafe { ((self.cq_phys as *const NvmeCqe).add(self.cq_head)).read_volatile() };
+        if ((cqe.dw3 >> 16) & 1 != 0) != self.cq_phase {
+            return None;
+        }
+        self.cq_head += 1;
+        if self.cq_head == Q_DEPTH {
+            self.cq_head = 0;
+            self.cq_phase = !self.cq_phase;
+        }
+        fence(Ordering::SeqCst);
+        unsafe {
+            (self.cq_db as *mut u32).write_volatile(self.cq_head as u32);
+        }
+        Some(if cqe.dw3 as u16 != cid {
+            Err("unexpected NVMe completion")
+        } else if (cqe.dw3 >> 17) != 0 {
+            Err("NVMe command failed")
+        } else {
+            Ok(cqe.dw0)
+        })
+    }
+
+    fn submit_and_wait(&mut self, cmd: NvmeCmd, timeout_ms: u64) -> Result<u32, &'static str> {
+        let cid = self.submit(cmd);
         let deadline = cpu::now_nanos() + timeout_ms * 1_000_000;
         loop {
-            let cqe = unsafe { ((self.cq_phys as *const NvmeCqe).add(self.cq_head)).read_volatile() };
-            let phase = ((cqe.dw3 >> 16) & 1) != 0;
-            if phase == self.cq_phase {
-                self.cq_head += 1;
-                if self.cq_head == Q_DEPTH {
-                    self.cq_head = 0;
-                    self.cq_phase = !self.cq_phase;
-                }
-                fence(Ordering::SeqCst);
-                unsafe {
-                    (self.cq_db as *mut u32).write_volatile(self.cq_head as u32);
-                }
-                let status = (cqe.dw3 >> 17) & 0x7FFF;
-                if status != 0 {
-                    return Err("NVMe command failed");
-                }
-                return Ok(cqe.dw0);
+            if let Some(result) = self.completion(cid) {
+                return result;
             }
             if cpu::now_nanos() >= deadline {
                 return Err("NVMe command timeout");
@@ -172,6 +186,7 @@ struct NvmeController {
     admin_q: NvmeQueue,
     admin_buf_phys: u64,
     io_q: NvmeQueue,
+    background: background::Slot,
     prp_list_phys: u64,
     bounce_phys: u64,
 }
@@ -752,6 +767,7 @@ fn init_one_nvme(
             admin_q,
             admin_buf_phys: id_buf,
             io_q,
+            background: background::Slot::default(),
             prp_list_phys,
             bounce_phys,
         },
@@ -845,6 +861,7 @@ pub fn write_bytes(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), 
             return Err("NVMe write past end of disk");
         }
         let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
+        c.background.check_idle()?;
         c.write_bytes_bounce(d.nsid, d.sector_size, byte_offset, src)
     }
 }
@@ -914,6 +931,7 @@ pub fn read_bytes_phys(
             return Err("NVMe read past end of disk");
         }
         let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
+        c.background.check_idle()?;
         c.read_bytes_phys(d.nsid, d.sector_size, byte_offset, dst_phys, len)
     }
 }

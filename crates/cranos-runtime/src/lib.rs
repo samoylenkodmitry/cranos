@@ -46,6 +46,21 @@ pub fn boot_model(
     Ok(BootModel::Discovered(idx))
 }
 
+/// Place both F16 banks after the GGUF and below a running guest's reservation.
+/// The range is in bytes relative to the page-aligned model arena.
+pub fn dense_kv_range(
+    weights: usize,
+    elements: usize,
+    capacity: usize,
+    guest_bytes: usize,
+) -> Option<core::ops::Range<usize>> {
+    let start = weights.checked_next_multiple_of(4096)?;
+    let bytes = elements.checked_mul(core::mem::size_of::<u16>())?;
+    let end = start.checked_add(bytes)?;
+    (bytes > 0 && bytes <= isize::MAX as usize && end <= capacity.checked_sub(guest_bytes)?)
+        .then_some(start..end)
+}
+
 /// The BSP polls a suspended job once per desktop iteration. A checkpoint
 /// always returns Pending exactly once, including when polled immediately.
 pub async fn checkpoint() {

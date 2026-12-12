@@ -37,8 +37,11 @@ def fixture_gguf():
         string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(vocab))
         + b"".join(map(string, vocab)),
     ]
-    for key, value in [("block_count", 1), ("embedding_length", 64),
-                       ("feed_forward_length", 64), ("attention.head_count", 1)]:
+    # At 2,048 positions the two F16 banks occupy exactly one MiB. sys_info
+    # reports whole MiB, so it can distinguish weights from the cache.
+    width = 128
+    for key, value in [("block_count", 1), ("embedding_length", width),
+                       ("feed_forward_length", width), ("attention.head_count", 1)]:
         metadata.append(string("qwen3." + key) + struct.pack("<II", 4, value))
     info = []
     data = bytearray()
@@ -50,14 +53,14 @@ def fixture_gguf():
         data.extend(struct.pack(f"<{len(values)}f", *values))
 
     # Identical token embeddings, zero residuals and one nonzero output row.
-    tensor("token_embd", [64, 128], [1.] * (64 * 128))
-    output = [0.] * (64 * 128)
-    output[128:192] = [1.] * 64
-    tensor("output", [64, 128], output)
+    tensor("token_embd", [width, 128], [1.] * (width * 128))
+    output = [0.] * (width * 128)
+    output[2 * width:3 * width] = [1.] * width
+    tensor("output", [width, 128], output)
     for name in ("output_norm", "blk.0.attn_norm", "blk.0.ffn_norm"):
-        tensor(name, [64], [1.] * 64)
+        tensor(name, [width], [1.] * width)
     for name in ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"):
-        tensor("blk.0." + name, [64, 64], [0.] * 4096)
+        tensor("blk.0." + name, [width, width], [0.] * (width * width))
     header = (struct.pack("<4sIQQ", b"GGUF", 3, len(info), len(metadata))
               + b"".join(metadata) + b"".join(info))
     # Discovery ignores files smaller than one MiB.
@@ -143,6 +146,10 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False):
             } if name else None
             assert models["inference"] == health["inference"] == expected
             assert request("/gpu/vram_arbiter")["llm_loaded"] == bool(name)
+            summary = request("/tool", {"name": "sys_info", "args": {}})["result"]
+            # UEFI owns preloaded weights. Only streamed weights use the arena.
+            expected_mib = (1 if preloaded else 2) if name else 0
+            assert f"arena={expected_mib}/" in summary, summary
 
         check_model("CranOS-Probe" if model_disk or preloaded else "")
         assert "[sandbox] Ring-3 W^X hardware isolation verified" in text

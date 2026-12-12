@@ -190,12 +190,37 @@ impl<'a> Model<'a> {
     }
 }
 
+enum KvBuffer {
+    Heap(Vec<u16>),
+    Arena(&'static mut [u16]),
+}
+
+impl core::ops::Deref for KvBuffer {
+    type Target = [u16];
+
+    fn deref(&self) -> &[u16] {
+        match self {
+            Self::Heap(v) => v,
+            Self::Arena(s) => s,
+        }
+    }
+}
+
+impl core::ops::DerefMut for KvBuffer {
+    fn deref_mut(&mut self) -> &mut [u16] {
+        match self {
+            Self::Heap(v) => v,
+            Self::Arena(s) => s,
+        }
+    }
+}
+
 pub struct KvCache {
     pub max_seq_len: usize,
     kv_dim: usize,
     // F16 KV cache: 2x lower bandwidth than F32, hardware F16C conversion
-    k_cache: Vec<u16>,
-    v_cache: Vec<u16>,
+    k_cache: KvBuffer,
+    v_cache: KvBuffer,
     pub pos: usize,
 }
 
@@ -206,8 +231,8 @@ impl KvCache {
         Self {
             max_seq_len: cfg.max_seq_len,
             kv_dim,
-            k_cache: vec![0u16; total],
-            v_cache: vec![0u16; total],
+            k_cache: KvBuffer::Heap(vec![0u16; total]),
+            v_cache: KvBuffer::Heap(vec![0u16; total]),
             pos: 0,
         }
     }
@@ -216,8 +241,8 @@ impl KvCache {
         Self {
             max_seq_len,
             kv_dim: 0,
-            k_cache: Vec::new(),
-            v_cache: Vec::new(),
+            k_cache: KvBuffer::Heap(Vec::new()),
+            v_cache: KvBuffer::Heap(Vec::new()),
             pos: 0,
         }
     }
@@ -295,11 +320,15 @@ pub struct InferenceState {
 
 impl InferenceState {
     pub fn new(cfg: &ModelConfig) -> Self {
+        Self::with_kv(cfg, KvCache::new(cfg))
+    }
+
+    fn with_kv(cfg: &ModelConfig, kv: KvCache) -> Self {
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
         let max_dim = cfg.embed_dim.max(cfg.ffn_dim).max(q_dim);
         Self {
-            kv: KvCache::new(cfg),
+            kv,
             x: vec![0.0; cfg.embed_dim],
             xb: vec![0.0; cfg.embed_dim],
             q: vec![0.0; q_dim],
@@ -667,6 +696,35 @@ impl<'a> Model<'a> {
 
     pub fn new_state(&self) -> InferenceState {
         InferenceState::new_for_model(self)
+    }
+
+    /// Request zeroed F16 storage for both dense attention caches in one
+    /// reservation. Recurrent models manage their own specialized state.
+    pub fn new_state_with_dense_kv(
+        &self,
+        reserve: impl FnOnce(usize) -> Result<&'static mut [u16], &'static str>,
+    ) -> Result<InferenceState, &'static str> {
+        if !matches!(self.backend, ModelBackend::Dense(_)) {
+            return Ok(self.new_state());
+        }
+        let cfg = &self.config;
+        let kv_dim = cfg.n_kv_heads.checked_mul(cfg.head_dim).ok_or("KV width overflow")?;
+        let elements = cfg.n_layers.checked_mul(cfg.max_seq_len)
+            .and_then(|n| n.checked_mul(kv_dim))
+            .and_then(|n| n.checked_mul(2))
+            .ok_or("KV cache size overflow")?;
+        let storage = reserve(elements)?;
+        if storage.len() != elements {
+            return Err("incorrect KV cache reservation");
+        }
+        let (keys, values) = storage.split_at_mut(elements / 2);
+        Ok(InferenceState::with_kv(cfg, KvCache {
+            max_seq_len: cfg.max_seq_len,
+            kv_dim,
+            k_cache: KvBuffer::Arena(keys),
+            v_cache: KvBuffer::Arena(values),
+            pos: 0,
+        }))
     }
 
     pub fn supports_batched_spec(&self) -> bool {

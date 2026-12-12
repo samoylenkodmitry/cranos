@@ -251,7 +251,13 @@ impl LlmSession {
         let bytes: &'static [u8] =
             unsafe { core::slice::from_raw_parts(phys_addr as *const u8, size as usize) };
         let model = Model::load(bytes, max_seq_len)?;
-        let mut state = model.new_state();
+        let mut state = model.new_state_with_dense_kv(|elements| {
+            // The desktop owns a single active session. It drops the preceding
+            // session before reusing the arena for a new model.
+            let cache = unsafe { crate::mem::reserve_dense_kv(elements)? };
+            kprintln!("[llm] Dense KV cache in model arena: {} bytes", core::mem::size_of_val(cache));
+            Ok(cache)
+        })?;
         let parse_ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
 
         // On dual-CCD >8-core CPUs (e.g. Ryzen 9 3950X 16-core), running both CCDs at 100%

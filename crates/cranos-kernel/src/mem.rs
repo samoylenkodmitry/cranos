@@ -362,6 +362,26 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
     Ok(base)
 }
 
+/// Append dense KV storage to the session's reservation. Firmware-preloaded
+/// weights live outside this arena, so they start with zero bytes reserved.
+///
+/// # Safety
+/// The BSP must serialize this reservation with model and VM creation. Drop
+/// the session and all references before releasing or reusing the model arena.
+pub unsafe fn reserve_dense_kv(elements: usize) -> Result<&'static mut [u16], &'static str> {
+    let (base, capacity) = model_arena_cap_range();
+    let used = MODEL_ARENA_USED.load(Ordering::Acquire);
+    let vm = vm_arena_used_bytes();
+    let range = cranos_runtime::dense_kv_range(used, elements, capacity, vm)
+        .ok_or("insufficient model arena for dense KV cache")?;
+    MODEL_ARENA_USED.store(range.end, Ordering::Release);
+    let ptr = (base as usize + range.start) as *mut u16;
+    unsafe {
+        core::ptr::write_bytes(ptr, 0, elements);
+        Ok(core::slice::from_raw_parts_mut(ptr, elements))
+    }
+}
+
 /// Releases the active model arena reservation after dropping `LlmSession`.
 pub fn release_model_arena() {
     MODEL_ARENA_USED.store(0, Ordering::Release);

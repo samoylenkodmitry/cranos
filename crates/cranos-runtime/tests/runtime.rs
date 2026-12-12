@@ -1,7 +1,27 @@
 use cranos_runtime::{
     builder::{Builds, decode_output},
-    continuation_fits,
+    continuation_fits, dense_kv_range,
 };
+
+#[test]
+fn dense_kv_fits_after_weights_and_below_guest() {
+    // Qwen3-4B, 36 layers, 8 KV heads, 128 channels, 16K positions.
+    let elements = 2 * 36 * 8 * 128 * 16_384;
+    let bytes = 2_304 << 20;
+    let weights = (2_381 << 20) + 1;
+    let start = (2_381 << 20) + 4096;
+    let guest = 768 << 20;
+    let cap = start + bytes + guest;
+    assert_eq!(
+        dense_kv_range(weights, elements, cap, guest),
+        Some(start..start + bytes)
+    );
+    assert_eq!(dense_kv_range(weights, elements, cap - 1, guest), None);
+    assert_eq!(dense_kv_range(0, elements, bytes, 0), Some(0..bytes));
+    assert_eq!(dense_kv_range(0, 1, 100, 101), None);
+    assert_eq!(dense_kv_range(0, usize::MAX, usize::MAX, 0), None);
+    assert_eq!(dense_kv_range(usize::MAX, 1, usize::MAX, 0), None);
+}
 
 fn disk(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut d = b"CRWS0001".to_vec();

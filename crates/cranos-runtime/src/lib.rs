@@ -7,6 +7,7 @@ pub mod elf;
 pub mod files;
 pub mod interactive;
 pub mod lifecycle;
+pub mod linux_app;
 #[cfg(target_os = "zkvm")]
 mod math;
 pub mod process;

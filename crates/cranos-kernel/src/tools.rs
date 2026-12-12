@@ -2339,9 +2339,14 @@ fn rust_app(json: &str) -> ToolOutcome {
     out
 }
 
-pub fn start_sketch() -> String {
-    let result = submit_build(r#"{"action":"window","inputs":""}"#);
-    result.result_text
+pub fn start_guest(entry: Option<usize>) -> String {
+    match entry {
+        None => submit_build(r#"{"action":"window","inputs":""}"#).result_text,
+        Some(index) => match crate::live_window::catalog().get(index) {
+            Some(target) => submit_build(&target.request()).result_text,
+            None => "error: unknown Linux application".into(),
+        },
+    }
 }
 
 fn submit_build(json: &str) -> ToolOutcome {

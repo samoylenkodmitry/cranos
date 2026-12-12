@@ -24,7 +24,7 @@ The compiler itself is a good measure of how far there is to go. For now, CranOS
 
 The local model can now [build an interactive timer or counter](docs/rust-apps.md) from a chat request. Linux compiles the Rust button handlers. CranOS runs them in its native sandbox and keeps the clock active while the model revises the controls. Saved apps reopen from the CranOS menu after reboot without Linux or a model.
 
-The [Guest window](docs/linux-window.md) runs an interactive Linux program on machines with the AMD SVM builder. The sketch pad receives mouse and keyboard events while local chat stays available. Closing its window stops Linux and releases the guest memory.
+The [Guest launcher](docs/linux-window.md) starts installed Linux applications in a disposable AMD SVM virtual machine. Google Chrome opens an offline ZIM archive through Kiwix inside the guest. CranOS owns the display and routes input. Closing the window discards the browser profile and releases guest memory. The current guest uses software rendering and loopback networking.
 
 [Daily driver architecture and acceptance tests](docs/architecture.md)
 

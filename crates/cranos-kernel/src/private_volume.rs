@@ -1,6 +1,6 @@
 //! Bind a trusted installation to one dedicated namespace. Only owned
 //! request data can outlive an entry. A stop drops the private reply.
-use crate::{fat32, nvme};
+use crate::nvme;
 use core::pin::Pin;
 use cranos_runtime::files::{
     self, AsyncVolume, Config, DENIED, IO, Namespace, PAGE, Result, SIZE, UNAVAILABLE,
@@ -49,10 +49,8 @@ pub struct PrivateFiles {
 pub type Request = Pin<Box<dyn Future<Output = Result<(u64, Vec<u8>)>> + Send>>;
 
 impl PrivateFiles {
-    pub fn open(file: &str, bytes: &[u8]) -> Result<Self> {
-        let raw = fat32::read_file("/esp/EFI/cranos/DATA.CFG", 4097).map_err(|_| DENIED)?;
-        let config =
-            Config::parse(core::str::from_utf8(&raw).map_err(|_| DENIED)?).ok_or(DENIED)?;
+    pub fn open(file: &str, bytes: &[u8], raw: &[u8]) -> Result<Self> {
+        let config = Config::parse(core::str::from_utf8(raw).map_err(|_| DENIED)?).ok_or(DENIED)?;
         let namespace = config.open(file, bytes).ok_or(DENIED)?;
         Ok(Self {
             volume: config.volume,

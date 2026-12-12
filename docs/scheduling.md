@@ -7,6 +7,9 @@ A launch returns an activation ID and an optional view ID as soon as the host ac
 | Field | Scope |
 | --- | --- |
 | width, height | Last content size in the attached view |
+| loading | True until the host has prepared the executable and its grants |
+| load_ns | Elapsed time through the latest loader poll |
+| load_polls | Number of turns spent on launch |
 | turns | User mode entries, including resumes and service continuations |
 | yields | Timer interruptions that returned control to the desktop |
 | cpu_ns | Total elapsed time inside the user dispatch boundary |
@@ -34,7 +37,7 @@ The kernel saves the complete user interrupt frame and the x87 and SSE state. It
 
 The startup budget is 350 ms of dispatch time. A later frame has a 50 ms budget. Suspension leaves the remaining budget intact. A service continuation spends the same budget. A pending file request keeps its own continuation. Each poll returns to the desktop before the process resumes. File waiting time does not consume the user CPU budget. The process loses its activation after it exhausts the budget. A stop drops pending computation and releases all service grants.
 
-This first scheduler targets standalone applications on one core. An image load or a blocking device operation can still delay the desktop. The bootstrap runner retains its synchronous deadline.
+This first scheduler targets standalone applications on one core. Final page allocation and grant verification still take one turn. A synchronous save can also delay the desktop. The NVMe driver checks for fast completions for up to 50 microseconds before idle. A later reply waits for another desktop turn. The bootstrap runner retains its synchronous deadline.
 
 ## Regression checks
 

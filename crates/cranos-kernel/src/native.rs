@@ -10,7 +10,6 @@ use crate::{
 use core::sync::atomic::{AtomicU64, Ordering};
 use cranos_runtime::{
     lifecycle::{Command, Lifecycle},
-    process::IMAGE_LIMIT,
     scheduler::FrameClock,
     surface::{BUTTON, Binding, Channel, KEY, MOTION, RESIZE, TICK},
 };
@@ -44,10 +43,16 @@ struct View {
     height: u32,
     requested: Option<(u32, u32)>,
 }
+type Launch = core::pin::Pin<std::boxed::Box<dyn Future<Output = Result<Process, String>> + Send>>;
+
 struct App {
     name: String,
     file: String,
     life: Lifecycle,
+    loading: Option<Launch>,
+    load_start: u64,
+    load_ns: u64,
+    load_polls: u64,
     process: Option<Process>,
     view: Option<View>,
     redraw: bool,
@@ -74,6 +79,7 @@ impl App {
         let before = crate::process::allocated();
         self.close();
         self.life.stop();
+        self.loading = None;
         self.process = None;
         self.target = None;
         self.discarded = 0;
@@ -87,16 +93,30 @@ impl App {
         );
     }
     fn ready(&self) -> bool {
-        self.process.as_ref().is_some_and(|p| {
-            p.busy()
-                || self.redraw
-                || self
-                    .view
-                    .as_ref()
-                    .is_some_and(|v| v.channel.queued() > 0 || v.clock.ready(cpu::now_nanos()))
-        })
+        self.loading.is_some()
+            || self.process.as_ref().is_some_and(|p| {
+                p.busy()
+                    || self.redraw
+                    || self
+                        .view
+                        .as_ref()
+                        .is_some_and(|v| v.channel.queued() > 0 || v.clock.ready(cpu::now_nanos()))
+            })
     }
     fn advance(&mut self) -> Result<(), String> {
+        if let Some(launch) = self.loading.as_mut() {
+            use core::task::{Context, Poll, Waker};
+            self.load_polls += 1;
+            let result = launch
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            self.load_ns = cpu::now_nanos().saturating_sub(self.load_start);
+            if let Poll::Ready(result) = result {
+                self.loading = None;
+                self.process = Some(result?);
+            }
+            return Ok(());
+        }
         let process = self.process.as_mut().ok_or("process stopped")?;
         if !process.busy() {
             let event = if core::mem::take(&mut self.redraw) {
@@ -144,18 +164,12 @@ impl App {
         self.life.status().validate(cmd)?;
         match cmd {
             Command::Start | Command::Open => {
-                let starting = self.process.is_none();
+                let starting = self.process.is_none() && self.loading.is_none();
                 if starting {
-                    let path = format!("/esp/EFI/cranos/{}", self.file);
-                    let data = fat32::read_file(&path, IMAGE_LIMIT + 1)?;
-                    let process = Process::load(&self.file, &data)?;
-                    crate::kprintln!(
-                        "[process] {} loaded bytes={} private={}",
-                        self.file,
-                        data.len(),
-                        process.bytes()
-                    );
-                    self.process = Some(process);
+                    self.load_start = cpu::now_nanos();
+                    self.load_ns = 0;
+                    self.load_polls = 0;
+                    self.loading = Some(std::boxed::Box::pin(Process::launch(self.file.clone())));
                 }
                 let instance = self.life.start();
                 let opening = cmd == Command::Open && self.view.is_none();
@@ -209,6 +223,10 @@ pub fn restore() {
             name: name.into(),
             file: file.into(),
             life: Lifecycle::register(),
+            loading: None,
+            load_start: 0,
+            load_ns: 0,
+            load_polls: 0,
             process: None,
             view: None,
             redraw: false,
@@ -234,14 +252,14 @@ pub fn metrics(handle: u64, run: u64) -> Result<String, String> {
     if app.life.status().run != Some(run) {
         return Err("retired process".into());
     }
-    let process = app.process.as_ref().ok_or("stopped process")?;
-    let s = &process.stats;
+    let empty_stats = crate::process::Stats::default();
+    let s = app.process.as_ref().map_or(&empty_stats, |p| &p.stats);
     let published = app.view.as_ref().map_or(0, |v| v.channel.frames);
     let empty = FrameClock::default();
     let clock = app.view.as_ref().map_or(&empty, |v| &v.clock);
     let (width, height) = app.view.as_ref().map_or((0, 0), |v| (v.width, v.height));
     Ok(format!(
-        r#"{{"width":{width},"height":{height},"turns":{},"yields":{},"frames":{},"published":{},"presented":{},"missed":{},"max_gap_ns":{},"replaced":{},"discarded":{},"pending":{},"cpu_ns":{},"longest_ns":{},"service_ns":{},"io_ns":{},"io_polls":{},"waiting_for_io":{}}}"#,
+        r#"{{"width":{width},"height":{height},"turns":{},"yields":{},"frames":{},"published":{},"presented":{},"missed":{},"max_gap_ns":{},"replaced":{},"discarded":{},"pending":{},"cpu_ns":{},"longest_ns":{},"service_ns":{},"io_ns":{},"io_polls":{},"waiting_for_io":{},"loading":{},"load_ns":{},"load_polls":{}}}"#,
         s.turns,
         s.yields,
         s.frames,
@@ -257,7 +275,10 @@ pub fn metrics(handle: u64, run: u64) -> Result<String, String> {
         s.service_ns,
         s.io_ns,
         s.io_polls,
-        process.waiting_for_io()
+        app.process.as_ref().is_some_and(Process::waiting_for_io),
+        app.loading.is_some(),
+        app.load_ns,
+        app.load_polls
     ))
 }
 

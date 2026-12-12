@@ -1,6 +1,6 @@
 //! One service set per process. All entry points run after the return to
 //! supervisor mappings. A request never contains an address or a run ID.
-use crate::{fat32, hda, private_volume::PrivateFiles};
+use crate::{hda, private_volume::PrivateFiles};
 use cranos_runtime::{audio, service};
 
 fn reply(result: Result<(), hda::OutputError>) -> service::Result<u64> {
@@ -20,15 +20,12 @@ pub struct Services {
 }
 
 impl Services {
-    pub fn open(file: &str, bytes: &[u8]) -> Self {
-        let audio = fat32::read_file("/esp/EFI/cranos/AUDIO.CFG", 4097)
-            .ok()
-            .filter(|policy| {
-                core::str::from_utf8(policy).is_ok_and(|text| audio::permitted(text, file, bytes))
-            })
-            .map(|_| hda::Output::new());
+    pub fn open(file: &str, bytes: &[u8], data_policy: &[u8], audio_policy: &[u8]) -> Self {
+        let audio = core::str::from_utf8(audio_policy)
+            .is_ok_and(|text| audio::permitted(text, file, bytes))
+            .then(hda::Output::new);
         Self {
-            files: PrivateFiles::open(file, bytes),
+            files: PrivateFiles::open(file, bytes, data_policy),
             audio,
         }
     }

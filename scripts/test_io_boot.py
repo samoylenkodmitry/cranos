@@ -56,8 +56,9 @@ def check(port, capture):
     other = app("open", two)
     fresh = app("open", stopped)
     assert fresh["run"] != reader["run"]
+    wait(other, lambda m: m["waiting_for_io"])
+    wait(fresh, lambda m: m["waiting_for_io"])
     assert app("metrics", other)["waiting_for_io"]
-    assert app("metrics", fresh)["waiting_for_io"]
     print("retired run", reader["run"], "new run", fresh["run"], flush=True)
     for item in [other, fresh]:
         done = wait(item, lambda m: m["presented"] == 1)

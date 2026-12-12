@@ -32,11 +32,22 @@ def exercise(port, capture):
             time.sleep(0.01)
         raise AssertionError(status)
 
+    def interrupted_frame(run):
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            status = app("metrics", run)
+            if status["yields"]:
+                assert status["pending"] and not status["loading"]
+                return status
+            time.sleep(0.002)
+        raise AssertionError(status)
+
     one, two, stall = [item for item in app("list") if item["kind"] == "Process"]
     a = app("open", one)
     b = app("open", two)
-    first = app("metrics", a)
-    second = app("metrics", b)
+    first = interrupted_frame(a)
+    second = interrupted_frame(b)
+    assert app("metrics", a)["pending"]
     print("overlap", first, second, flush=True)
     assert first["pending"] and second["pending"] and first["yields"] and second["yields"]
     left, right = wait_frame(a), wait_frame(b)
@@ -50,6 +61,7 @@ def exercise(port, capture):
     app("stop", b)
     c = app("open", one)
     assert "retired" in app("metrics", a, fail=True)
+    interrupted_frame(c)
     closed = app("close", c)
     renewed = app("open", closed)
     assert renewed["surface"] != c["surface"]
@@ -60,7 +72,7 @@ def exercise(port, capture):
     app("stop", renewed)
 
     interrupted = app("open", one)
-    before = app("metrics", interrupted)
+    before = interrupted_frame(interrupted)
     assert before["pending"] and before["yields"]
     app("stop", interrupted)
     assert "retired" in app("metrics", interrupted, fail=True)

@@ -4197,7 +4197,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                     smp::idle_wait_tick();
                 }
             }
-        } else if !builder_busy && !net::has_pending_tx() {
+        } else if !builder_busy && !net::has_pending_tx() && !nvme::background::ready_before_idle() {
             smp::idle_wait_tick();
         }
     }

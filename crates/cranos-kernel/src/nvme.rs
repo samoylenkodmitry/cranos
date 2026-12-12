@@ -861,7 +861,7 @@ pub fn write_bytes(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), 
             return Err("NVMe write past end of disk");
         }
         let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
-        c.background.check_idle()?;
+        c.prepare_sync()?;
         c.write_bytes_bounce(d.nsid, d.sector_size, byte_offset, src)
     }
 }
@@ -931,7 +931,7 @@ pub fn read_bytes_phys(
             return Err("NVMe read past end of disk");
         }
         let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
-        c.background.check_idle()?;
+        c.prepare_sync()?;
         c.read_bytes_phys(d.nsid, d.sector_size, byte_offset, dst_phys, len)
     }
 }

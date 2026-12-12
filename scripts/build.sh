@@ -31,7 +31,13 @@ KERNEL_ELF="$ROOT/target/x86_64-cranos/$TARGET_SUBDIR/cranos-kernel"
 ls -lh "$KERNEL_ELF"
 
 echo "==> [2/2] Building cranos-boot (x86_64-unknown-uefi, $PROFILE)..."
-CRANOS_KERNEL_ELF="$KERNEL_ELF" \
+# Cargo can relink a cached kernel with an older timestamp when switching
+# features. Give include_bytes! a fresh input whenever the payload changes.
+BOOT_INPUT="$KERNEL_ELF.elf"
+if ! cmp -s "$KERNEL_ELF" "$BOOT_INPUT"; then
+    cp "$KERNEL_ELF" "$BOOT_INPUT"
+fi
+CRANOS_KERNEL_ELF="$BOOT_INPUT" \
     cargo +nightly build \
     -p cranos-boot \
     $CARGO_FLAG \

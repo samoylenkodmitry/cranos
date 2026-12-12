@@ -119,6 +119,9 @@ struct Instance {
     id: u64,
     next_ms: u64,
     samples: VecDeque<Option<u32>>,
+    // Count successful reads over the lifetime of this instance. The rolling
+    // window also contains gaps and stops growing when it reaches capacity.
+    readings: u64,
     peak: Option<u32>,
     surface: Option<u64>,
 }
@@ -182,7 +185,7 @@ impl Task {
         let value =
             |v: Option<u32>| v.map_or_else(|| String::from("unavailable"), |v| format!("{v}"));
         format!(
-            "{} rev={} instance={} visible={} pinned={} source='{}' latest={} peak={} samples={}",
+            "{} rev={} instance={} visible={} pinned={} source='{}' latest={} peak={} samples={} readings={}",
             self.name,
             self.revision(),
             self.instance()
@@ -192,7 +195,8 @@ impl Task {
             self.program().source(),
             value(self.latest()),
             value(self.peak()),
-            self.instance.as_ref().map_or(0, |i| i.samples.len())
+            self.instance.as_ref().map_or(0, |i| i.samples.len()),
+            self.instance.as_ref().map_or(0, |i| i.readings)
         )
     }
 }
@@ -318,6 +322,7 @@ impl Registry {
                         id: self.serial,
                         next_ms: now,
                         samples: VecDeque::with_capacity(task.program().count),
+                        readings: 0,
                         peak: None,
                         surface: None,
                     });
@@ -366,6 +371,9 @@ impl Registry {
                 i.samples.push_back(None);
             }
             let v = read(p.sensor);
+            if v.is_some() {
+                i.readings = i.readings.saturating_add(1);
+            }
             i.peak = i.peak.max(v);
             if i.samples.len() == p.count {
                 i.samples.pop_front();

@@ -201,6 +201,12 @@ fn missing_sensor_and_clock_gaps_are_not_zero_or_invented_samples() {
     edit(&mut r, "absent", Action::Run("gpu_c 250 4 2 bars"));
     r.tick(0, |_| None);
     assert_eq!(r.get("absent").unwrap().peak(), None);
+    assert!(
+        r.get("absent")
+            .unwrap()
+            .report()
+            .contains("samples=1 readings=0")
+    );
     r.tick(250, |_| Some(100));
     r.tick(500, |_| Some(40));
     assert_eq!(
@@ -217,6 +223,24 @@ fn missing_sensor_and_clock_gaps_are_not_zero_or_invented_samples() {
     assert_eq!(t.series(), vec![None; 4]);
     assert_eq!(t.latest(), Some(42));
     assert_eq!(t.peak(), Some(100));
+    assert!(t.report().contains("samples=4 readings=3"));
+    edit(&mut r, "absent", Action::Open);
+    r.tick(50_250, |_| Some(39));
+    r.tick(50_500, |_| Some(40));
+    assert!(
+        r.get("absent")
+            .unwrap()
+            .report()
+            .contains("samples=4 readings=5")
+    );
+    edit(&mut r, "absent", Action::Stop);
+    edit(&mut r, "absent", Action::Start);
+    assert!(
+        r.get("absent")
+            .unwrap()
+            .report()
+            .contains("samples=0 readings=0")
+    );
 }
 #[test]
 fn bounded_instances_route_independently() {

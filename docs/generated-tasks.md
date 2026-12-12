@@ -48,7 +48,9 @@ python3 scripts/test_native_chat.py HOST --capture native-chat
 
 The client types a request through the keyboard interface. The model chooses a task name and starts a one-second sampler. The client only reads the task list. The sampler continues through model unload. A second chat starts without the previous conversation or task name. The model must find the same running instance and open its graph. The test checks the screenshot against the window state. The optional capture directory contains the two kernel logs and the screen images. The client reads `CRANOS_TOKEN` from the environment.
 
-A task report gives two counts. The `samples` field counts slots in the rolling history, including gaps. The `readings` field counts successful sensor reads since the instance started. It keeps increasing after the history fills. The model loader and inference loop service the sampler while they refresh hardware telemetry. The desktop draws any pending changes on the next frame.
+The optional `--edits` flag waits for more than 60 readings. The test asks the model to display a five-sample average as bars. It checks the restored line after undo. It then checks a peak query while the graph is hidden and a final request to reopen it. Each turn saves a log and screenshot when the client has a capture directory.
+
+The task report names the current smoothing mode. The latest value and peak always use raw measurements. The `samples` field counts slots in the rolling history, including gaps. The `valid` field counts actual readings in those slots. The `readings` field counts successful sensor reads since the instance started. It keeps increasing after the history fills. The model loader and inference loop service the sampler while they refresh hardware telemetry. The desktop draws any pending changes on the next frame.
 
 ## Boot into a model
 

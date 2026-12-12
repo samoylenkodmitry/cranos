@@ -264,6 +264,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         window(True)
         edit = task("run", "gpu_c 250 60 5 bars")
         assert instance in edit and "5 bars" in edit
+        assert "smoothing=mean(5)" in edit, edit
         task("run", "gpu_c 250 60 999 bars", invalid=True)
         assert "5 bars" in task("query")
         assert SOURCE in task("undo")
@@ -274,7 +275,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         assert instance in hidden and int(re.search(r"samples=(\d+)", hidden)[1]) >= 2
         # A QEMU guest has no GPU temperature sensor. Time slots advance
         # without producing any real temperature readings.
-        assert "readings=0" in hidden, hidden
+        assert "smoothing=off" in hidden and "valid=0 [since_start] readings=0" in hidden, hidden
         result = request("/script", {"code": "return task_value('qemu_heat','peak');"})
         assert result["ok"] and "return" in result
         assert "pinned=true" in task("pin")

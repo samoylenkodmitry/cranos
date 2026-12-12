@@ -184,8 +184,21 @@ impl Task {
     pub fn report(&self) -> String {
         let value =
             |v: Option<u32>| v.map_or_else(|| String::from("unavailable"), |v| format!("{v}"));
+        let smoothing = match self.program().mean {
+            1 => String::from("off"),
+            width => format!("mean({width})"),
+        };
+        // Count raw observations, independent of gaps in the displayed average.
+        let (slots, valid, readings) = self.instance.as_ref().map_or((0, 0, 0), |i| {
+            (
+                i.samples.len(),
+                i.samples.iter().flatten().count(),
+                i.readings,
+            )
+        });
         format!(
-            "{} rev={} instance={} visible={} pinned={} source='{}' latest={} peak={} samples={} readings={}",
+            "{} rev={} instance={} visible={} pinned={} source='{}' smoothing={smoothing} \
+             [raw] latest={} peak={} [window] samples={slots} valid={valid} [since_start] readings={readings}",
             self.name,
             self.revision(),
             self.instance()
@@ -195,8 +208,6 @@ impl Task {
             self.program().source(),
             value(self.latest()),
             value(self.peak()),
-            self.instance.as_ref().map_or(0, |i| i.samples.len()),
-            self.instance.as_ref().map_or(0, |i| i.readings)
         )
     }
 }

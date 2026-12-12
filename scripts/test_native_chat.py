@@ -19,7 +19,7 @@ SHOW = ("Show the last minute of my existing GPU temperature monitor as a line g
         "What peak did it record?")
 
 
-def check(client, capture=None):
+def check(client, capture=None, edits=False):
     def get(path):
         return json.loads(client.get(path)[0])
 
@@ -31,10 +31,12 @@ def check(client, capture=None):
     def tasks():
         return post("/tool", {"name": "task", "args": {"action": "list"}})["result"]
 
-    def snapshot(visible):
+    def snapshot(visible, bars=False):
         report = tasks()
         print(report, flush=True)
-        assert len(report.splitlines()) == 1 and "source='gpu_c 1000 60 1 line'" in report, report
+        view, smoothing = ("5 bars", "mean(5)") if bars else ("1 line", "off")
+        assert len(report.splitlines()) == 1 and f"source='gpu_c 1000 60 {view}'" in report, report
+        assert f"smoothing={smoothing}" in report, report
         assert f"visible={str(visible).lower()} pinned=false" in report, report
         fields = dict(re.findall(r"(\w+)=(\d+)", report))
         return report.split()[0], {k: int(v) for k, v in fields.items()}
@@ -72,10 +74,15 @@ def check(client, capture=None):
             (capture / f"{label}.log").write_text(data)
             (capture / f"{label}.bmp").write_bytes(frame)
         assert frame.startswith(b"BM") and frame[28:30] == b"\x18\x00"
-        plot = frame.count(bytes((30, 17, 9)) * 100) >= 100
-        assert plot == (label == "graph"), label
-        if plot:
-            assert frame.count(bytes((184, 211, 66))) > 16, "no visible trace"
+        plot = frame.count(bytes((30, 17, 9)) * 100)
+        trace = frame.count(bytes((184, 211, 66)))
+        if label == "bars":
+            # Filled bars cover much of the plot background.
+            assert trace > 1000, (label, trace)
+        elif label in ("graph", "undo", "reopen"):
+            assert plot >= 100 and trace > 16, (label, plot, trace)
+        else:
+            assert plot < 100 and trace < 1000, (label, plot, trace)
         assert re.search(r"\[llm\] Done:.*tools=[1-9]", transcript), transcript
         return transcript
 
@@ -121,13 +128,39 @@ def check(client, capture=None):
     print(f"Sensor recorded {delta} readings during reload")
     assert delta >= int(elapsed) - 2, restored
     print("PASS native chat started and reopened the same sampler across model unload")
+    if not edits:
+        return
+
+    # Exercise the distinction between lifetime reads and a full rolling window.
+    deadline = time.monotonic() + 75
+    while final["readings"] <= 60:
+        assert time.monotonic() < deadline, final
+        time.sleep(2)
+        same, final = snapshot(True)
+        assert same == name and final["instance"] == initial["instance"]
+    for label, action, text in [
+        ("bars", "run", "Change the existing GPU graph to bars with a five-sample moving average. Keep the history and peak."),
+        ("undo", "undo", "Undo that edit. Keep the same sampler and the same window."),
+        ("hidden", "close", "Hide this graph. Leave the temperature monitor running."),
+        ("peak", "query", "What is the peak GPU temperature so far? Query it without opening the window."),
+        ("reopen", "open", "Show the existing GPU graph again."),
+    ]:
+        turn = prompt(text, label)
+        assert any(c.get("action") == action and c.get("id") == name for c in actions(turn)), turn
+        same, current = snapshot(label not in ("hidden", "peak"), bars=label == "bars")
+        assert same == name and current["instance"] == initial["instance"]
+        assert 0 < current["valid"] <= current["samples"] == 60 < current["readings"]
+        assert current["peak"] >= final["peak"] and current["readings"] >= final["readings"]
+        final = current
+    print("PASS native edit, undo, hidden query and reopen on the original sampler")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host")
     parser.add_argument("--capture", type=Path, help="Save logs and screenshots in a new directory")
+    parser.add_argument("--edits", action="store_true", help="Fill the window and test edits in chat")
     args = parser.parse_args()
     if args.capture:
         args.capture.mkdir()
-    check(CranosClient(args.host), args.capture)
+    check(CranosClient(args.host), args.capture, args.edits)

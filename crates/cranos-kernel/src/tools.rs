@@ -29,6 +29,7 @@ use crate::xhci;
 
 /// Compact canonical JSON entries for built-in bare-metal specialist tools (`sort_keys=true`).
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
+    r#"{"description":"Build a native timer or counter app in Rust. build creates or replaces all buttons. append adds only new buttons to the same name. Both open the window and retain state. Source has 1 to 4 lines, each Label: Rust statements. Use real newlines and short labels. Mutable variables are running (bool), ms (u64 elapsed time automatically advancing when running), count (u64). Example: Add: count+=1;\nClear: count=0; A full reset stops time and clears both numbers even before adding a counter. Use counter for the count display label. Never simulate clicks unless asked.","name":"rust_app","parameters":{"properties":{"action":{"enum":["build","append","query","list","press","close","open","undo","remove"],"type":"string"},"name":{"type":"string"},"source":{"type":"string"},"button":{"type":"string"},"counter":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Generate a background telemetry task. sources reports sensor availability. run(id,source) starts or revises it. The source gpu_c 1000 60 1 line keeps one minute at one sample per second. The fields are sensor (cpu_c|gpu_c|cpu_mhz|cpu_fan_pct|gpu_fan_pct), period ms 250..60000, count 2..600, moving average width 1..count, line|bars. Use width 1 for raw readings unless the user asks for smoothing. Use the current result for smoothing. Only plotted_average is smoothed. The latest reading and peak are always raw, even on a bar graph. The window holds valid readings and gaps. The readings count since start can exceed the window. Use list to find existing ids. Use open for a graph. Query returns latest and peak. pin saves the definition for manual start on reboot.","name":"task","parameters":{"properties":{"action":{"enum":["sources","run","start","query","list","open","close","undo","pin","unpin","stop","remove"],"type":"string"},"id":{"type":"string"},"source":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"List firmware ACPI tables (including DSDT and indexed SSDTs) with checksum audit, or hex-dump up to 2 KiB of a named 4-character table (sig, optional index for repeated SSDTs, optional byte offset).","name":"acpi_tables","parameters":{"properties":{"index":{"type":"integer"},"offset":{"type":"integer"},"sig":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Play polyphonic chords, drums (K/S/H/P/T), and melodies on Intel HDA speakers or freq+ms+wave.","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
@@ -87,6 +88,7 @@ pub(crate) fn json_escape(s: &str) -> String {
 
 const CORE_TOOL_NAMES: &[&str] = &[
     "compose_app",
+    "rust_app",
     "task",
     "find_tools",
     "list_files",
@@ -109,7 +111,7 @@ fn tool_category(name: &str) -> &'static str {
         "zim_list" | "zim_read" | "zim_search" => "zim",
         "calc" | "exec_sandbox" | "find_tools" | "get_time" | "os_tune" | "register_tool"
         | "run_script" | "sandbox_elf" | "sys_info" => "system",
-        "compose_app" | "task" | "open_demo" => "ui",
+        "compose_app" | "rust_app" | "task" | "open_demo" => "ui",
         "run_linux_vm" | "vm_exec" => "vm",
         "audio_play" => "audio",
         "boot_slots" | "esp_rescue" => "boot",
@@ -175,7 +177,10 @@ pub struct ToolContext<'a> {
     pub decode_cores: usize,
 }
 
-pub type BuildReceipt = crate::build_job::Receipt<(String, String)>;
+pub struct BuildReceipt {
+    pub inner: crate::build_job::Receipt<(String, String)>,
+    tool: &'static str,
+}
 type BuildSlot = crate::build_job::Slot<(String, String)>;
 static BUILDER: std::sync::Mutex<BuildSlot> = std::sync::Mutex::new(BuildSlot::new());
 
@@ -200,8 +205,8 @@ fn cancelled(id: u64) -> (String, String) {
 }
 
 pub fn completed_build(receipt: &BuildReceipt) -> Option<ToolOutcome> {
-    let (display, body) = receipt.result()?;
-    Some(ToolOutcome::plain("vm_exec".into(), display.clone(), body.clone()))
+    let (display, body) = receipt.inner.result()?;
+    Some(ToolOutcome::plain(receipt.tool.into(), display.clone(), body.clone()))
 }
 
 pub struct ToolOutcome {
@@ -1577,6 +1582,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let text = crate::hwids::query_ids(&bus, vendor, device, subsys, query.as_deref(), limit);
             ToolOutcome::plain(resolved, format!("[tool hw_lookup({bus}) -> ok]"), text)
         }
+        "rust_app" => rust_app(json_payload),
         "vm_exec" => submit_build(json_payload),
         "sandbox_elf" => {
             let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("list"));
@@ -2285,6 +2291,46 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
 }
 
 
+fn rust_app(json: &str) -> ToolOutcome {
+    let action = extract_json_str(json, "action").unwrap_or_default();
+    let name = extract_json_str(json, "name").unwrap_or_default();
+    let finish = |result: Result<String, String>| match result {
+        Ok(report) => ToolOutcome::plain("rust_app".into(), "[rust_app ok]".into(), report),
+        Err(msg) => ToolOutcome::plain("rust_app".into(), "[rust_app error]".into(), format!("error: {msg}")),
+    };
+    if !matches!(action.as_str(), "build" | "append") {
+        let button = extract_json_str(json, "button").unwrap_or_default();
+        return finish(crate::interactive::action(&action, &name, &button));
+    }
+    let source = extract_json_str(json, "source").unwrap_or_default();
+    let counter = extract_json_str(json, "counter");
+    let candidate = match crate::interactive::prepare(&name, action == "append", &source, counter.as_deref()) {
+        Ok(candidate) => candidate,
+        Err(e) => return finish(Err(e)),
+    };
+    let mut slot = builder();
+    let receipt = match slot.start(|| {
+        let id = crate::svm::begin_build();
+        (id, async move {
+            match crate::interactive::install(id, candidate).await {
+                Ok(report) => (format!("[rust_app {id} opened]"), report),
+                Err(e) => {
+                    let diagnostic: String = e.chars().take(1200).collect();
+                    crate::kprintln!("[rust_app] rejected build={id} {diagnostic}");
+                    (format!("[rust_app {id} rejected]"), format!("error: build_id={id} {diagnostic}"))
+                }
+            }
+        })
+    }) {
+        Ok(receipt) => receipt,
+        Err(e) => return finish(Err(e.into())),
+    };
+    crate::kprintln!("[tool] rust_app({}) -> queued build_id={}", json, receipt.id);
+    let mut out = ToolOutcome::plain("rust_app".into(), format!("[rust_app {} compiling]", receipt.id), String::new());
+    out.wait_for_build = Some(BuildReceipt { tool: "rust_app", inner: receipt });
+    out
+}
+
 pub fn start_sketch() -> String {
     let result = submit_build(r#"{"action":"window","inputs":""}"#);
     result.result_text
@@ -2306,7 +2352,7 @@ fn submit_build(json: &str) -> ToolOutcome {
             let Some(ticket) = slot.lookup(id) else {
                 return error("unknown or expired build_id");
             };
-            completed_build(ticket).unwrap_or_else(|| ToolOutcome::plain(
+            completed_build(&BuildReceipt { tool: "vm_exec", inner: ticket.clone() }).unwrap_or_else(|| ToolOutcome::plain(
                 "vm_exec".into(), format!("[vm_exec {id} running]"),
                 format!("build_id={id} running polls={} longest_us={}", slot.polls, slot.longest_ns / 1000),
             ))
@@ -2351,7 +2397,7 @@ fn submit_build(json: &str) -> ToolOutcome {
                 accepted.result_text.push_str(&format!(" surface_id={}", crate::live_window::surface()));
             }
             if action == "run" {
-                accepted.wait_for_build = Some(receipt);
+                accepted.wait_for_build = Some(BuildReceipt { tool: "vm_exec", inner: receipt });
             }
             accepted
         }

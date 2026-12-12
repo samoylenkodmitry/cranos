@@ -271,6 +271,14 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         assert not request("/vm/window")["active"]
         assert request("/vm/status")["vm_arena_used_bytes"] == 0
         assert not next(w for w in request("/desktop")["windows"] if w["app"] == "guest")["open"]
+        # Failed Rust builds must return to the correct tool and publish no app.
+        def rust_app(action, **args):
+            reply = request("/tool", {"name": "rust_app", "args": dict(action=action, **args)})
+            assert reply["tool"] == "rust_app", reply
+            return reply["result"]
+        assert rust_app("build", name="Test", source="Go: running=true;").startswith("error:")
+        assert rust_app("list") == "[]"
+        assert request("/vm/status")["vm_arena_used_bytes"] == 0
         for action in ("check", "run"):
             bad = request("/tool", {"name": "compose_app", "args": {
                 "action": action, "name": "bad", "code": "fn App(){Column(||{NoSuchControl();});}"}})

@@ -4,13 +4,11 @@ use crate::desktop::{AppId, DesktopState, TITLE_BAR_H};
 use crate::desktop_apps::{DeBtn, de_txt};
 use crate::input::{InputEvent, KeyCode};
 use crate::{cpu, ui::UiShared};
-use core::sync::atomic::{AtomicU64, Ordering};
 use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE};
 use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
 use std::sync::{Mutex, MutexGuard};
 
-static NEXT: AtomicU64 = AtomicU64::new(1);
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 static CLOSED: Mutex<Option<String>> = Mutex::new(None);
 
@@ -48,7 +46,7 @@ impl Lease {
         }
         let id = Binding {
             instance,
-            surface: NEXT.fetch_add(1, Ordering::Relaxed),
+            surface: cranos_runtime::lifecycle::allocate_id(),
         };
         *slot = Some(Window {
             channel: Channel::new(id),

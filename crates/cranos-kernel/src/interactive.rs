@@ -1,5 +1,6 @@
 //! Generated button apps. The Linux workspace is disposable. The active ELF
 //! and clock belong to the desktop and survive a new build or model unload.
+use crate::applications::Entry;
 use crate::{
     cpu,
     desktop_apps::{DeChip, de_txt},
@@ -8,6 +9,7 @@ use crate::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::application::{Content, Package, Session};
+use cranos_runtime::lifecycle::{Command, Lifecycle};
 use cranos_runtime::saved_apps::{Disk, ELF_MAX, Image, Journal, SLOTS};
 use cranpose::{
     BasicTextField, TextFieldState, WindowConfig, WindowModifierExt, prelude::*,
@@ -59,7 +61,7 @@ struct App {
     previous: Option<Revision>,
     session: Session,
     draft: Option<String>,
-    surface: Option<u64>,
+    life: Lifecycle,
     fault: bool,
     saved: Option<Journal>,
 }
@@ -131,7 +133,7 @@ pub fn restore() {
                     previous: app.previous,
                     session: app.state,
                     draft: None,
-                    surface: None,
+                    life: Lifecycle::register(),
                     fault: false,
                     saved: Some(journal),
                 });
@@ -156,6 +158,44 @@ pub fn checkpoint() {
 }
 
 impl App {
+    fn entry(&self) -> Entry {
+        Entry {
+            name: self.name.clone(),
+            status: self.life.status(),
+            kind: "Native",
+            pinned: self.saved.is_some(),
+        }
+    }
+
+    fn control(&mut self, cmd: Command) -> Result<(), String> {
+        self.life.status().validate(cmd)?;
+        match cmd {
+            Command::Start | Command::Open => {
+                self.current.verify(&self.session)?;
+                self.life.start();
+                if cmd == Command::Open {
+                    self.life.attach();
+                }
+                dirty();
+            }
+            Command::Close { .. } => self.hide()?,
+            Command::Stop { .. } => {
+                if self.draft.is_some() {
+                    return Err("finish the pending edit in the window".into());
+                }
+                let saved = self.session.snapshot(now());
+                let frozen = Session::restore(&saved)?;
+                if let Some(journal) = &mut self.saved {
+                    journal.checkpoint(&mut Esp, self.current.build, saved)?;
+                }
+                self.session = frozen;
+                self.life.stop();
+                dirty();
+            }
+        }
+        Ok(())
+    }
+
     fn checkpoint(&mut self) -> Result<(), String> {
         if let Some(journal) = &mut self.saved {
             journal.checkpoint(&mut Esp, self.current.build, self.session.snapshot(now()))?;
@@ -211,7 +251,7 @@ impl App {
 
     fn hide(&mut self) -> Result<(), String> {
         self.checkpoint()?;
-        self.surface = None;
+        self.life.detach();
         dirty();
         Ok(())
     }
@@ -225,7 +265,7 @@ impl App {
             self.name,
             self.instance,
             self.current.build,
-            self.surface.unwrap_or(0),
+            self.life.status().surface.unwrap_or(0),
             self.draft.is_some(),
             json_escape(&self.current.program.source),
             self.fault,
@@ -246,6 +286,7 @@ impl App {
                 if let Some(journal) = &mut self.saved {
                     journal.checkpoint(&mut Esp, self.current.build, next.snapshot(now()))?;
                 }
+                self.life.start();
                 self.session = next;
                 self.draft = None;
                 Ok(())
@@ -256,13 +297,13 @@ impl App {
     }
 
     fn show(&mut self) {
-        self.surface = Some(NEXT.fetch_add(1, Ordering::Relaxed));
+        self.life.detach();
+        self.life.attach();
         dirty();
     }
 }
 
 static APPS: Mutex<Vec<App>> = Mutex::new(Vec::new());
-static NEXT: AtomicU64 = AtomicU64::new(1);
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static REV: AtomicU64 = AtomicU64::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
@@ -287,7 +328,7 @@ pub fn poll() -> bool {
         LAST.store(t, Ordering::Relaxed);
         changed |= apps()
             .iter()
-            .any(|a| a.surface.is_some() && a.session.ticking(t));
+            .any(|a| a.life.status().surface.is_some() && a.session.ticking(t));
     }
     if changed {
         REV.fetch_add(1, Ordering::Release);
@@ -298,7 +339,7 @@ pub fn poll() -> bool {
 pub struct Candidate {
     name: String,
     program: Package,
-    base: Option<u64>,
+    base: Option<(u64, Option<u64>)>,
 }
 
 pub fn prepare(
@@ -332,7 +373,7 @@ pub fn prepare(
     Ok(Candidate {
         name: name.into(),
         program,
-        base: old.map(|a| a.current.build),
+        base: old.map(|a| (a.current.build, a.life.status().run)),
     })
 }
 
@@ -371,7 +412,7 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
     };
     let mut list = apps();
     let old = list.iter_mut().find(|a| a.name == candidate.name);
-    if old.as_ref().map(|a| a.current.build) != candidate.base {
+    if old.as_ref().map(|a| (a.current.build, a.life.status().run)) != candidate.base {
         return Err("app removed or changed during compilation".into());
     }
     let live = old
@@ -403,7 +444,7 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
             previous: None,
             session: live,
             draft: None,
-            surface: None,
+            life: Lifecycle::register(),
             fault: false,
             saved: None,
         });
@@ -417,10 +458,6 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
         app.current.bytes.len()
     );
     Ok(report)
-}
-
-pub fn action(action: &str, name: &str, button: &str) -> Result<String, String> {
-    action_with_input(action, name, button, None)
 }
 
 pub fn action_with_input(
@@ -452,10 +489,7 @@ pub fn action_with_input(
     let app = &mut list[pos];
     match action {
         "query" => {}
-        "open" => {
-            app.current.verify(&app.session)?;
-            app.show();
-        }
+        "open" => app.control(Command::Open)?,
         "close" => app.hide()?,
         "save" | "pin" => app.save()?,
         "unpin" => app.unpin()?,
@@ -472,7 +506,7 @@ pub fn action_with_input(
                 return Err("finish the pending edit in the window".into());
             }
             app.press(i, input)?;
-            if app.session.input().is_some() && app.surface.is_some() {
+            if app.session.input().is_some() && app.life.status().surface.is_some() {
                 app.show();
             }
         }
@@ -489,7 +523,10 @@ enum Control {
 }
 fn draft_changed(surface: u64, text: &str) {
     let mut list = apps();
-    let Some(app) = list.iter_mut().find(|app| app.surface == Some(surface)) else {
+    let Some(app) = list
+        .iter_mut()
+        .find(|app| app.life.status().surface == Some(surface))
+    else {
         return;
     };
     if app.session.input() == Some(text) {
@@ -503,7 +540,10 @@ fn draft_changed(surface: u64, text: &str) {
 
 fn click(surface: u64, control: Control) {
     let mut list = apps();
-    let Some(app) = list.iter_mut().find(|a| a.surface == Some(surface)) else {
+    let Some(app) = list
+        .iter_mut()
+        .find(|a| a.life.status().surface == Some(surface))
+    else {
         return;
     };
     let mut replace = None;
@@ -536,25 +576,29 @@ fn click(surface: u64, control: Control) {
     dirty();
 }
 
-pub fn saved_names() -> Vec<String> {
-    apps()
-        .iter()
-        .filter(|a| a.saved.is_some())
-        .map(|a| a.name.clone())
-        .collect()
+pub fn entries() -> Vec<Entry> {
+    apps().iter().map(App::entry).collect()
+}
+
+pub fn dispatch(handle: u64, cmd: Command) -> Option<Result<Entry, String>> {
+    let mut list = apps();
+    let app = list.iter_mut().find(|a| a.life.status().handle == handle)?;
+    Some(app.control(cmd).map(|()| app.entry()))
 }
 
 #[composable(no_skip)]
 pub fn Launcher(accent: Color, revision: u64) {
     let _ = revision;
-    let items: Vec<_> = apps()
-        .iter()
-        .map(|a| (a.name.clone(), a.surface.is_some()))
-        .collect();
-    for (name, visible) in items {
-        DeChip(name.clone(), visible, accent, move || {
-            let _ = action("open", &name, "");
-        });
+    for item in entries() {
+        let handle = item.status.handle;
+        DeChip(
+            item.name,
+            item.status.surface.is_some(),
+            accent,
+            move || {
+                let _ = crate::applications::open(handle);
+            },
+        );
     }
 }
 
@@ -567,7 +611,7 @@ pub fn Windows(revision: u64) {
         .filter_map(|(index, app)| {
             let r = &app.current;
             Some((
-                app.surface?,
+                app.life.status().surface?,
                 index,
                 app.name.clone(),
                 r.build,

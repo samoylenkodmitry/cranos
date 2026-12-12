@@ -2064,7 +2064,7 @@ pub fn CranosApp(handle: UiHandle) {
                     // Floating App Launcher Popover (top-left, AlwaysOnTop window surface)
                     if launcher_open {
                         let s_menu = Rc::clone(&s_ws);
-                        let saved = crate::interactive::saved_names();
+                        let saved: Vec<_> = crate::applications::entries().into_iter().filter(|item| item.pinned).collect();
                         let menu_scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
                         // Leave room for the layout controls beneath all ten built-in apps.
                         let height = (620.0 + 40.0 * saved.len() as f32).min(ws_h - 16.0);
@@ -2094,10 +2094,11 @@ pub fn CranosApp(handle: UiHandle) {
                                     Modifier::empty().padding_symmetric(4.0, 2.0),
                                     de_txt(text_muted, 10.5),
                                 );
-                                for name in &saved {
+                                for item in &saved {
                                     let shared = Rc::clone(&s_menu);
-                                    let target = name.clone();
-                                    let title = name.clone();
+                                    let target = item.status.handle;
+                                    let title = item.name.clone();
+                                    let kind = item.kind;
                                     Button(
                                         Modifier::empty().fill_max_width()
                                             .background(Color::from_rgb_u8(23, 52, 63))
@@ -2105,7 +2106,7 @@ pub fn CranosApp(handle: UiHandle) {
                                             .padding_symmetric(12.0, 8.0),
                                         ButtonSpec::default(),
                                         move || {
-                                            let result = crate::interactive::action("open", &target, "");
+                                            let result = crate::applications::open(target);
                                             let mut ui = shared.borrow_mut();
                                             ui.desktop.close_popovers();
                                             if let Err(message) = result {
@@ -2120,7 +2121,7 @@ pub fn CranosApp(handle: UiHandle) {
                                                 RowSpec::default().horizontal_arrangement(LinearArrangement::SpaceBetween),
                                                 move || {
                                                     Text(title.clone(), Modifier::empty(), de_txt(text_primary, 13.0));
-                                                    Text("Saved", Modifier::empty(), de_txt(accent_cyan, 11.5));
+                                                    Text(kind, Modifier::empty(), de_txt(accent_cyan, 11.5));
                                                 },
                                             );
                                         },

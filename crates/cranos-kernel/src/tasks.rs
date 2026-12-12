@@ -1,9 +1,11 @@
 //! CranOS adapter for generated, read-only time series. The registry owns runtime
 //! state and scheduling. Cranpose only holds a snapshot for the current frame.
+use crate::applications::Entry;
 use crate::desktop_apps::{DeBtn, DeChip, de_txt};
 use crate::{cpu, fat32, persist, power};
 use alloc::rc::Rc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use cranos_runtime::lifecycle::Command;
 use cranos_runtime::tasks::{Action, Plot, Registry, Sensor, Task};
 use cranpose::{Stroke, WindowConfig, WindowModifierExt, prelude::*, rememberWindowStateAt};
 use std::sync::{Mutex, MutexGuard};
@@ -92,19 +94,23 @@ pub fn view_revision() -> u64 {
 
 // Pending callbacks from a retired view must not affect a replacement with the same name.
 fn view_action(surface: u64, action: Action<'_>) {
-    let name = registry()
+    let mut r = registry();
+    let name = r
         .tasks()
         .iter()
         .find(|t| t.surface() == Some(surface))
         .map(|t| t.name().to_owned());
     if let Some(name) = name {
-        let _ = change(&name, action);
+        let _ = apply(&mut r, &name, action);
     }
 }
 
 fn change(name: &str, action: Action<'_>) -> Result<String, &'static str> {
+    apply(&mut registry(), name, action)
+}
+
+fn apply(r: &mut Registry, name: &str, action: Action<'_>) -> Result<String, &'static str> {
     let now = now_ms();
-    let mut r = registry();
     r.apply(name, action, now, save)?;
     r.tick(now, sensor);
     ACTIVE.store(
@@ -115,6 +121,42 @@ fn change(name: &str, action: Action<'_>) -> Result<String, &'static str> {
     Ok(r.get(name)
         .map(Task::report)
         .unwrap_or_else(|_| format!("removed {name}")))
+}
+
+fn entry(task: &Task) -> Entry {
+    Entry {
+        name: task.name().into(),
+        status: task.status(),
+        kind: "Monitor",
+        pinned: task.pinned(),
+    }
+}
+
+pub fn entries() -> Vec<Entry> {
+    registry().tasks().iter().map(entry).collect()
+}
+
+pub fn dispatch(handle: u64, cmd: Command) -> Option<Result<Entry, String>> {
+    let mut r = registry();
+    let task = r
+        .tasks()
+        .iter()
+        .find(|task| task.status().handle == handle)?;
+    if let Err(e) = task.status().validate(cmd) {
+        return Some(Err(e.into()));
+    }
+    let name = task.name().to_owned();
+    let action = match cmd {
+        Command::Open => Action::Open,
+        Command::Start => Action::Start,
+        Command::Close { .. } => Action::Close,
+        Command::Stop { .. } => Action::Stop,
+    };
+    Some(
+        apply(&mut r, &name, action)
+            .and_then(|_| r.get(&name).map(entry))
+            .map_err(String::from),
+    )
 }
 
 pub fn value(name: &str, field: &str) -> Result<Option<u32>, &'static str> {
@@ -182,7 +224,13 @@ pub fn TaskLauncher(accent: Color, revision: u64) {
     let tasks: Vec<_> = registry()
         .tasks()
         .iter()
-        .map(|t| (t.name().to_owned(), t.surface().is_some()))
+        .map(|t| {
+            (
+                t.name().to_owned(),
+                t.surface().is_some(),
+                t.status().handle,
+            )
+        })
         .collect();
     if !tasks.is_empty() {
         for chunk in tasks.chunks(3) {
@@ -191,15 +239,15 @@ pub fn TaskLauncher(accent: Color, revision: u64) {
                 Modifier::empty().fill_max_width(),
                 RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
                 move || {
-                    for (name, visible) in &row {
-                        let target = name.clone();
+                    for (name, visible, handle) in &row {
+                        let target = *handle;
                         let label = if name.len() > 16 {
                             format!("{}…", &name[..15])
                         } else {
                             name.clone()
                         };
                         DeChip(label, *visible, accent, move || {
-                            let _ = change(&target, Action::Open);
+                            let _ = crate::applications::open(target);
                         });
                     }
                 },

@@ -249,10 +249,38 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             restored = task("query")
             assert "pinned=true" in restored and "instance=stopped" in restored
             assert SOURCE in restored and "samples=0" in restored
-            task("open")
+            def route(action, entry=None, stale=False):
+                args = dict(action=action)
+                if entry:
+                    args.update({key: entry[key] for key in ("handle", "run", "surface")})
+                result = request("/tool", {"name": "application", "args": args})["result"]
+                if stale:
+                    assert "retired" in result, result
+                    return
+                return json.loads(result)
+
+            item, = route("list")
+            assert item["pinned"] and item["name"] == NAME and not item["run"]
+            first = route("open", item)
             window(True)
-            task("remove")
+            assert route("open", first) == first
+            hidden = route("close", first)
             window(False)
+            assert not hidden["surface"] and hidden["run"] == first["run"]
+            second_view = route("open", hidden)
+            assert second_view["surface"] != first["surface"]
+            route("close", first, stale=True)
+            window(True)
+            assert route("list") == [second_view]
+            stopped = route("stop", second_view)
+            window(False)
+            restarted = route("start", stopped)
+            assert not restarted["surface"] and restarted["run"] != first["run"]
+            route("stop", first, stale=True)
+            assert route("list") == [restarted]
+            task("remove")
+            assert not route("list")
+            print("PASS launcher routing and retired handles")
             return
         assert "gpu_c=" in task("sources")
         # No compiler image is installed. Both automatic waits and detached

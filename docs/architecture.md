@@ -55,3 +55,19 @@ The final test starts in the CranOS launcher. SteamVR runs in an isolated compat
 ## Change review
 
 Each platform change names a second consumer and a failure that the test can detect. The pull request records the last verified boundary. Tests distinguish a host simulation from an EFI boot and a physical device run. An untested milestone stays open. Existing app formats retain a reader or a tested migration path.
+
+## Application routing
+
+The desktop and the `application` tool address native programs and monitors through one catalog. The menu shows pinned entries and their kind. The `list` action includes unpinned entries. A monitor and a compiled program can have the same display name. The handle selects one registration on this boot.
+
+| Action | Required fields | Result |
+| --- | --- | --- |
+| `list` | None | Current registration handles with run and surface IDs. Zero indicates an inactive run or a detached view. |
+| `start` | `handle` | Start a background run or reuse the existing one. |
+| `open` | `handle` | Start if needed and attach a window. A repeated open reuses that window. |
+| `close` | `handle`, `run`, `surface` | Detach only the identified view. Background work continues. |
+| `stop` | `handle`, `run` | End one activation and retire its grants. A native app retains the last committed value. A monitor releases its samples. |
+
+Clients refresh the catalog after boot. A callback for a closed window cannot close a new window. A stop request from an earlier run cannot end its replacement. The service verifies those IDs under the same lock as the operation. The numbers carry no permissions. The telemetry adapter binds the selected source to a run. The current implementation enforces this rule inside the host. Separate process credentials remain part of milestone 2.
+
+The [lifecycle test](../scripts/test_lifecycle.py) needs a dedicated desktop with a pinned native program named Notes. It temporarily creates a monitor of the same name. It opens each row through the menu and checks the effects of stale commands. It removes the test monitor and leaves the native app stopped.

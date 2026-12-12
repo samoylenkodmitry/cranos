@@ -140,6 +140,10 @@ fn headless_to_window_and_back_preserves_one_sampler() {
     edit(&mut r, "heat", Action::Open);
     let t = r.get("heat").unwrap();
     assert_eq!(t.series(), vec![Some(60.), Some(70.), Some(75.)]);
+    assert!(
+        t.report()
+            .contains("smoothing=mean(2) plotted_average=75.00 [raw] latest=70 peak=80")
+    );
     assert_eq!(t.instance(), Some(id));
     assert_eq!(t.surface(), Some(surface));
     assert_eq!(t.peak(), Some(80));
@@ -163,6 +167,12 @@ fn headless_to_window_and_back_preserves_one_sampler() {
     edit(&mut r, "heat", Action::Open);
     assert_ne!(r.get("heat").unwrap().surface(), Some(surface));
     assert_eq!(r.get("heat").unwrap().instance(), Some(id));
+    assert!(
+        r.get("heat")
+            .unwrap()
+            .report()
+            .contains("smoothing=off [raw] latest=85 peak=85")
+    );
     edit(&mut r, "heat", Action::Stop);
     assert_eq!(r.get("heat").unwrap().surface(), None);
     r.tick(5000, |_| panic!("stopped sampler"));
@@ -205,7 +215,7 @@ fn missing_sensor_and_clock_gaps_are_not_zero_or_invented_samples() {
         r.get("absent")
             .unwrap()
             .report()
-            .contains("samples=1 readings=0")
+            .contains("[window] samples=1 valid=0 [since_start] readings=0")
     );
     r.tick(250, |_| Some(100));
     r.tick(500, |_| Some(40));
@@ -223,7 +233,14 @@ fn missing_sensor_and_clock_gaps_are_not_zero_or_invented_samples() {
     assert_eq!(t.series(), vec![None; 4]);
     assert_eq!(t.latest(), Some(42));
     assert_eq!(t.peak(), Some(100));
-    assert!(t.report().contains("samples=4 readings=3"));
+    assert!(
+        t.report()
+            .contains("plotted_average=unavailable [raw] latest=42")
+    );
+    assert!(
+        t.report()
+            .contains("[window] samples=4 valid=1 [since_start] readings=3")
+    );
     edit(&mut r, "absent", Action::Open);
     r.tick(50_250, |_| Some(39));
     r.tick(50_500, |_| Some(40));
@@ -231,7 +248,13 @@ fn missing_sensor_and_clock_gaps_are_not_zero_or_invented_samples() {
         r.get("absent")
             .unwrap()
             .report()
-            .contains("samples=4 readings=5")
+            .contains("plotted_average=39.50 [raw] latest=40")
+    );
+    assert!(
+        r.get("absent")
+            .unwrap()
+            .report()
+            .contains("[window] samples=4 valid=3 [since_start] readings=5")
     );
     edit(&mut r, "absent", Action::Stop);
     edit(&mut r, "absent", Action::Start);
@@ -239,7 +262,7 @@ fn missing_sensor_and_clock_gaps_are_not_zero_or_invented_samples() {
         r.get("absent")
             .unwrap()
             .report()
-            .contains("samples=0 readings=0")
+            .contains("[window] samples=0 valid=0 [since_start] readings=0")
     );
 }
 #[test]

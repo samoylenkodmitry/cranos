@@ -1401,6 +1401,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
     if esp_vols > 0 {
         persist::auto_load_if_present();
         tasks::restore();
+        interactive::restore();
     }
     let ntfs_vols = ntfs::init();
     let ext4_vols = ext4::init();
@@ -2520,6 +2521,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         "[watchdog] {}s unattended timeout expired -> rebooting to default OS",
                         watchdog_secs
                     );
+                    interactive::checkpoint();
                     hda::stop();
                     power::restore_auto_fans();
                     cpu::reboot();
@@ -3762,6 +3764,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                 }
                 UiAction::Reboot => {
                     kprintln!("[cranos] Clean teardown and reboot...");
+                    interactive::checkpoint();
                     if session.take().is_some() {
                         mem::release_model_arena();
                     }

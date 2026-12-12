@@ -2064,7 +2064,9 @@ pub fn CranosApp(handle: UiHandle) {
                     // Floating App Launcher Popover (top-left, AlwaysOnTop window surface)
                     if launcher_open {
                         let s_menu = Rc::clone(&s_ws);
-                        let launcher_cfg = WindowConfig::borderless("__launcher", 326.0, 520.0)
+                        let saved = crate::interactive::saved_names();
+                        let height = 520.0 + 38.0 * saved.len() as f32;
+                        let launcher_cfg = WindowConfig::borderless("__launcher", 326.0, height)
                             .with_position(12.0, TOP_BAR_H + 8.0)
                             .with_transparent(true)
                             .with_shadow(false)
@@ -2089,6 +2091,38 @@ pub fn CranosApp(handle: UiHandle) {
                                     Modifier::empty().padding_symmetric(4.0, 2.0),
                                     de_txt(text_muted, 10.5),
                                 );
+                                for name in &saved {
+                                    let shared = Rc::clone(&s_menu);
+                                    let target = name.clone();
+                                    let title = name.clone();
+                                    Button(
+                                        Modifier::empty().fill_max_width()
+                                            .background(Color::from_rgb_u8(23, 52, 63))
+                                            .rounded_corners(8.0)
+                                            .padding_symmetric(12.0, 8.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            let result = crate::interactive::action("open", &target, "");
+                                            let mut ui = shared.borrow_mut();
+                                            ui.desktop.close_popovers();
+                                            if let Err(message) = result {
+                                                ui.desktop.show_toast(message, crate::cpu::now_nanos());
+                                            }
+                                            ui.notify();
+                                        },
+                                        move || {
+                                            let title = title.clone();
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::default().horizontal_arrangement(LinearArrangement::SpaceBetween),
+                                                move || {
+                                                    Text(title.clone(), Modifier::empty(), de_txt(text_primary, 13.0));
+                                                    Text("Saved", Modifier::empty(), de_txt(accent_cyan, 11.5));
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
                                 for id in ALL_APPS {
                                     let (r, g, b) = id.accent_rgb();
                                     let ac = Color::from_rgb_u8(r, g, b);

@@ -36,13 +36,23 @@ impl State {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Clock {
     state: State,
     since: u64,
 }
 
 impl Clock {
+    pub fn paused(state: State) -> Self {
+        Self {
+            state: State {
+                running: false,
+                ..state
+            },
+            since: 0,
+        }
+    }
+
     pub fn read(&self, now: u64) -> State {
         let mut state = self.state;
         if state.running {
@@ -111,6 +121,9 @@ impl Program {
                 clean.push('\n');
             }
             clean.push_str(&format!("{title}: {body}"));
+        }
+        if clean.len() > 1536 {
+            return Err("normalized source exceeds 1536 bytes");
         }
         if labels.is_empty() {
             return Err("missing button source");

@@ -10,7 +10,11 @@ The model writes one Rust handler per button. A disposable Linux VM compiles the
 
 The compiler leaves the old controls active. CranOS keeps the live clock when it accepts the edit. A pause during compilation takes effect in the new version. A failed build or preview leaves the previous buttons in place.
 
-**Hide** closes the view. The app keeps its state in RAM. **Cranpose Apps** can reopen it. Removing an app or rebooting discards its data. CranOS currently supports four named apps at once. Each app has one timer and one unsigned counter.
+> Save this stopwatch and put it in my launcher.
+
+The **Save** button in the app window does the same job. A saved app appears in the main **CranOS** menu after reboot. The launcher opens the compiled app without a model or a Linux builder. The clock reopens paused at its saved reading. **Undo** switches to the previous executable and keeps the current reading.
+
+**Hide** closes the view. A running clock keeps advancing while hidden. **Cranpose Apps** can also reopen an unsaved app until reboot. CranOS currently supports four named apps at once. Each app has one timer and one unsigned counter.
 
 ## Tool interface
 
@@ -20,6 +24,7 @@ The following requests go to `POST /tool` separately. The `result` field holds a
 {"name":"rust_app","args":{"action":"build","name":"Race","source":"Start: running=true;\nPause: running=false;\nReset: running=false; ms=0; count=0;"}}
 {"name":"rust_app","args":{"action":"press","name":"Race","button":"Start"}}
 {"name":"rust_app","args":{"action":"append","name":"Race","source":"Lap: count+=1;","counter":"Laps"}}
+{"name":"rust_app","args":{"action":"save","name":"Race"}}
 {"name":"rust_app","args":{"action":"query","name":"Race"}}
 ```
 
@@ -35,6 +40,14 @@ The `list` action reports all instances. The `press` action invokes the named ha
 
 The host sends the generated Rust file and a fixed build script to the compiler. The script links a small static executable. The host checks the ELF layout and runs each button on copies of the data. The test includes the latest live snapshot. The preview rejects an invalid result or a handler that changes none of the test cases. A preview cannot establish that every possible input works. A failed live action leaves the previous state intact.
 
+## Saved apps
+
+The `save` action records both verified revisions and the current data. The report includes `saved` and `undo_build_id`. A zero undo ID means the app has only one revision. The `unpin` action keeps the app in memory for this session and removes its entry from the next boot. The `remove` action also drops the live instance. Backup files can still contain earlier data.
+
+CranOS stores the Rust button source and compiled code in `CRAPP*.DAT` on the EFI partition. Separate `CRDAT*.DAT` records select a code file by SHA-256 and store the clock reading and counter. An update writes the inactive code file first. It publishes the new record after readback. A failed save preserves the previous revision. CranOS checks the files at boot and tries the previous record if the newest pair fails validation. The first use of a restored executable repeats its sandbox preview.
+
+Button presses and accepted edits update saved data. Hiding the app or requesting a clean reboot also saves a running clock. The clock does not write to storage on every tick. A sudden loss of power can lose time since the last save.
+
 ## Verification on a test machine
 
 The tests require an empty Rust app list and an idle floating desktop. The client reads `CRANOS_TOKEN` from the environment. The second command also needs a fresh native chat with tools enabled.
@@ -45,3 +58,15 @@ python3 scripts/test_rust_app.py HOST --chat --capture chat
 ```
 
 The scripted test locates controls in desktop captures. It pauses the timer while the Linux compiler owns guest memory. It checks that a Rust error and a bad compiled result leave the same app usable. The chat test sends the two natural language requests above. It checks the preserved reading and presses Lap twice. It leaves the generated app open after a reset.
+
+The [reboot test](../scripts/test_saved_app.py) takes two boots on a dedicated test machine. The first phase needs an empty Rust app list. The optional `--chat` flag uses native Chat for all three requests. The default phase uses direct tool calls. The test writes an app to the EFI partition and leaves it saved.
+
+```sh
+python3 scripts/test_saved_app.py HOST save --chat --capture saved-test
+```
+
+The second boot needs the same EFI partition without a loaded model. The test checks the main launcher and both compiled revisions. The same capture directory supplies the expected values.
+
+```sh
+python3 scripts/test_saved_app.py HOST restore --capture saved-test
+```

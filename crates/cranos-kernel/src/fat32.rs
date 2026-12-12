@@ -15,6 +15,7 @@ use crate::nvme;
 const FAT32_EOC: u32 = 0x0FFF_FFF8;
 const FAT32_EOF_WRITE: u32 = 0x0FFF_FFFF;
 const FAT32_MASK: u32 = 0x0FFF_FFFF;
+pub(crate) const NOT_FOUND: &str = "path not found on ESP FAT32";
 const MAX_SAFE_WRITE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
@@ -272,7 +273,7 @@ impl Fat32Volume {
             let found = list
                 .into_iter()
                 .find(|e| e.name.eq_ignore_ascii_case(part))
-                .ok_or("path not found on ESP FAT32")?;
+                .ok_or(NOT_FOUND)?;
             if i + 1 == parts.len() {
                 return Ok(Some(found));
             }

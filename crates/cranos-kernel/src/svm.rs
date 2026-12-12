@@ -104,6 +104,10 @@ const WORKSPACE_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=t
 static BUILDS: Mutex<cranos_runtime::builder::Builds> =
     Mutex::new(cranos_runtime::builder::Builds::new());
 
+pub fn reserve_build_ids(id: u64) {
+    BUILDS.lock().unwrap_or_else(|e| e.into_inner()).reserve_through(id);
+}
+
 pub fn begin_build() -> u64 {
     BUILDS.lock().unwrap_or_else(|e| e.into_inner()).begin()
 }

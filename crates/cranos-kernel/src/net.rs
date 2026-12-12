@@ -3955,6 +3955,7 @@ pub fn poll() {
                 Err(e) => kprintln!("[net] UEFI BootNext={:04X} skipped ({})", entry_id, e),
             }
         }
+        crate::interactive::checkpoint();
         kprintln!("[net] Executing remote KVM reboot request...");
         cpu::reboot();
     }

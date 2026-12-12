@@ -102,6 +102,11 @@ impl Builds {
         }
     }
 
+    /// Restored applications retain both revision IDs across boots.
+    pub fn reserve_through(&mut self, id: u64) {
+        self.generation = self.generation.max(id);
+    }
+
     pub fn begin(&mut self) -> u64 {
         self.outputs.clear();
         self.kernel = None;

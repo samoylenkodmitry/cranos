@@ -8,6 +8,7 @@ use crate::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::interactive::{Clock, Program, State};
+use cranos_runtime::saved_apps::{Disk, ELF_MAX, Image, Journal, SLOTS};
 use cranpose::{WindowConfig, WindowModifierExt, prelude::*, rememberWindowStateAt};
 use std::sync::{Mutex, MutexGuard};
 
@@ -18,9 +19,26 @@ struct Revision {
     program: Program,
     bytes: Vec<u8>,
     plan: elf_loader::LoadedElfPlan,
+    needs_preview: bool,
 }
 
 impl Revision {
+    fn image(&self) -> Image<'_> {
+        Image {
+            build: self.build,
+            program: &self.program,
+            elf: &self.bytes,
+        }
+    }
+
+    fn verify(&mut self, state: State) -> Result<(), String> {
+        if self.needs_preview {
+            self.program.preview(state, |key, s| self.invoke(key, s))?;
+            self.needs_preview = false;
+        }
+        Ok(())
+    }
+
     fn invoke(&self, button: usize, state: State) -> Result<State, String> {
         let run = sandbox::exec_loaded_elf_ring3(
             &self.bytes,
@@ -44,13 +62,159 @@ struct App {
     clock: Clock,
     surface: Option<u64>,
     fault: bool,
+    saved: Option<Journal>,
+}
+
+struct Esp;
+impl Disk for Esp {
+    fn read(&self, path: &str, limit: usize) -> Result<Option<Vec<u8>>, &'static str> {
+        match crate::fat32::read_file(path, limit) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(crate::fat32::NOT_FOUND) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), &'static str> {
+        crate::fat32::write_file_safe(path, bytes).map(|_| ())
+    }
+}
+
+static FREE: Mutex<Vec<Journal>> = Mutex::new(Vec::new());
+
+fn free() -> MutexGuard<'static, Vec<Journal>> {
+    FREE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Validate the file format at boot. Run restored code only on explicit use.
+pub fn restore() {
+    let mut list = apps();
+    for slot in (0..SLOTS).rev() {
+        let loaded = Journal::recover(&Esp, slot, |build, program, bytes| {
+            let plan =
+                elf_loader::parse_and_validate(&bytes).map_err(|_| "invalid app executable")?;
+            Ok(Revision {
+                build,
+                program,
+                bytes,
+                plan,
+                needs_preview: true,
+            })
+        });
+        match loaded {
+            Ok((journal, None)) => free().push(journal),
+            Ok((journal, Some(app))) => {
+                if list
+                    .iter()
+                    .any(|a| a.name == app.name || a.instance == app.instance)
+                {
+                    crate::kprintln!("[rust_app] duplicate identity in slot {}", slot);
+                    continue;
+                }
+                let high = app
+                    .current
+                    .build
+                    .max(app.previous.as_ref().map_or(0, |p| p.build));
+                svm::reserve_build_ids(high);
+                crate::kprintln!(
+                    "[rust_app] restored {} build={} paused_ms={} count={}",
+                    app.name,
+                    app.current.build,
+                    app.state.ms,
+                    app.state.count
+                );
+                list.push(App {
+                    name: app.name,
+                    instance: app.instance,
+                    current: app.current,
+                    previous: app.previous,
+                    clock: Clock::paused(app.state),
+                    surface: None,
+                    fault: false,
+                    saved: Some(journal),
+                });
+            }
+            Err(e) => crate::kprintln!("[rust_app] skipped slot {}: {}", slot, e),
+        }
+    }
+    if !list.is_empty() {
+        dirty();
+    }
+}
+
+pub fn checkpoint() {
+    // A remote reboot can be requested during an I/O pump.
+    if let Ok(mut list) = APPS.try_lock() {
+        for app in list.iter_mut() {
+            if let Err(e) = app.checkpoint() {
+                crate::kprintln!("[rust_app] could not checkpoint {}: {}", app.name, e);
+            }
+        }
+    }
 }
 
 impl App {
+    fn checkpoint(&mut self) -> Result<(), String> {
+        if let Some(journal) = &mut self.saved {
+            journal.checkpoint(&mut Esp, self.current.build, self.clock.read(now()))?;
+        }
+        Ok(())
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        if self.saved.is_some() {
+            return self.checkpoint();
+        }
+        let mut slots = free();
+        let slot = slots
+            .last_mut()
+            .ok_or("no writable app slot on EFI partition")?;
+        slot.save(
+            &mut Esp,
+            &self.name,
+            self.instance,
+            self.current.image(),
+            self.previous.as_ref().map(Revision::image),
+            self.clock.read(now()),
+        )?;
+        self.saved = slots.pop();
+        dirty();
+        Ok(())
+    }
+
+    fn unpin(&mut self) -> Result<(), String> {
+        if let Some(slot) = &mut self.saved {
+            slot.forget(&mut Esp)?;
+            free().push(*slot);
+            self.saved = None;
+            dirty();
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self) -> Result<(), String> {
+        let state = self.clock.read(now());
+        let previous = self.previous.as_mut().ok_or("no previous build")?;
+        previous.verify(state)?;
+        if let Some(journal) = &mut self.saved {
+            journal.checkpoint(&mut Esp, previous.build, state)?;
+        }
+        core::mem::swap(&mut self.current, previous);
+        self.fault = false;
+        self.show();
+        Ok(())
+    }
+
+    fn hide(&mut self) -> Result<(), String> {
+        self.checkpoint()?;
+        self.surface = None;
+        dirty();
+        Ok(())
+    }
+
     fn report(&self) -> String {
         let state = self.clock.read(now());
         format!(
-            r#"{{"name":"{}","instance":{},"build_id":{},"surface":{},"running":{},"ms":{},"count":{},"counter":"{}","source":"{}","fault":{}}}"#,
+            r#"{{"name":"{}","instance":{},"build_id":{},"surface":{},"running":{},"ms":{},"count":{},"counter":"{}","source":"{}","fault":{},"saved":{},"undo_build_id":{}}}"#,
             self.name,
             self.instance,
             self.current.build,
@@ -60,14 +224,24 @@ impl App {
             state.count,
             self.current.program.counter,
             json_escape(&self.current.program.source),
-            self.fault
+            self.fault,
+            self.saved.is_some(),
+            self.previous.as_ref().map_or(0, |r| r.build)
         )
     }
 
     fn press(&mut self, index: usize) -> Result<(), String> {
-        let result = self
-            .clock
-            .press(now(), |s| self.current.invoke(index + 1, s));
+        self.current.verify(self.clock.read(now()))?;
+        let mut next = self.clock;
+        let result = next
+            .press(now(), |s| self.current.invoke(index + 1, s))
+            .and_then(|_| {
+                if let Some(journal) = &mut self.saved {
+                    journal.checkpoint(&mut Esp, self.current.build, next.read(now()))?;
+                }
+                self.clock = next;
+                Ok::<_, String>(())
+            });
         self.fault = result.is_err();
         dirty();
         result
@@ -127,7 +301,7 @@ pub fn prepare(
 ) -> Result<Candidate, String> {
     let list = apps();
     let old = list.iter().find(|a| a.name == name);
-    if old.is_none() && list.len() >= 4 {
+    if old.is_none() && list.len() >= SLOTS {
         return Err("four apps already installed".into());
     }
     let mut text = String::new();
@@ -172,15 +346,16 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
         .find(|(name, _)| name == "app.elf")
         .ok_or("missing app.elf")?
         .1;
-    if bytes.len() > 128 * 1024 {
+    if bytes.len() > ELF_MAX {
         return Err("app ELF exceeds 128 KiB".into());
     }
     let plan = elf_loader::parse_and_validate(&bytes)?;
-    let next = Revision {
+    let mut next = Revision {
         build: id,
         program: candidate.program,
         bytes,
         plan,
+        needs_preview: true,
     };
     let mut list = apps();
     let old = list.iter_mut().find(|a| a.name == candidate.name);
@@ -191,11 +366,20 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
         .as_ref()
         .map(|a| a.clock.read(now()))
         .unwrap_or_default();
-    next.program
-        .preview(live, |key, state| next.invoke(key, state))?;
+    next.verify(live)?;
     // No mutation before validation. Retain the actual clock including all
     // button presses that arrived while rustc ran.
     let app = if let Some(app) = old {
+        if let Some(journal) = &mut app.saved {
+            journal.save(
+                &mut Esp,
+                &app.name,
+                app.instance,
+                next.image(),
+                Some(app.current.image()),
+                live,
+            )?;
+        }
         app.previous = Some(core::mem::replace(&mut app.current, next));
         app.fault = false;
         app
@@ -208,6 +392,7 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
             clock: Clock::default(),
             surface: None,
             fault: false,
+            saved: None,
         });
         list.last_mut().unwrap()
     };
@@ -235,6 +420,7 @@ pub fn action(action: &str, name: &str, button: &str) -> Result<String, String> 
         .position(|a| a.name == name)
         .ok_or("unknown app, use list")?;
     if action == "remove" {
+        list[pos].unpin()?;
         list.remove(pos);
         dirty();
         return Ok(format!("removed {name}"));
@@ -242,17 +428,14 @@ pub fn action(action: &str, name: &str, button: &str) -> Result<String, String> 
     let app = &mut list[pos];
     match action {
         "query" => {}
-        "open" => app.show(),
-        "close" => {
-            app.surface = None;
-            dirty();
-        }
-        "undo" => {
-            let previous = app.previous.as_mut().ok_or("no previous build")?;
-            core::mem::swap(&mut app.current, previous);
-            app.fault = false;
+        "open" => {
+            app.current.verify(app.clock.read(now()))?;
             app.show();
         }
+        "close" => app.hide()?,
+        "save" | "pin" => app.save()?,
+        "unpin" => app.unpin()?,
+        "undo" => app.undo()?,
         "press" => {
             let i = app
                 .current
@@ -268,15 +451,34 @@ pub fn action(action: &str, name: &str, button: &str) -> Result<String, String> 
     Ok(app.report())
 }
 
-fn click(surface: u64, index: Option<usize>) {
+enum Control {
+    Button(usize),
+    Hide,
+    Save,
+    Undo,
+}
+fn click(surface: u64, control: Control) {
     if let Some(app) = apps().iter_mut().find(|a| a.surface == Some(surface)) {
-        if let Some(i) = index {
-            let _ = app.press(i);
-        } else {
-            app.surface = None;
-            dirty();
+        let result = match control {
+            Control::Button(i) => app.press(i),
+            Control::Hide => app.hide(),
+            Control::Save => app.save(),
+            Control::Undo => app.undo(),
+        };
+        app.fault = result.is_err();
+        if let Err(e) = result {
+            crate::kprintln!("[rust_app] {}: {}", app.name, e);
         }
+        dirty();
     }
+}
+
+pub fn saved_names() -> Vec<String> {
+    apps()
+        .iter()
+        .filter(|a| a.saved.is_some())
+        .map(|a| a.name.clone())
+        .collect()
 }
 
 #[composable(no_skip)]
@@ -310,17 +512,19 @@ pub fn Windows(revision: u64) {
                 r.program.counter.clone(),
                 app.clock.read(now()),
                 app.fault,
+                app.saved.is_some(),
+                app.previous.is_some(),
             ))
         })
         .collect();
-    for (surface, index, name, build, labels, counter, state, fault) in views {
+    for (surface, index, name, build, labels, counter, state, fault, saved, undo) in views {
         cranpose::key(0x5255_5354_0000_0000u64 ^ surface, move || {
             let pos = 88.0 + index as f32 * 36.0;
             let window = rememberWindowStateAt(pos, pos, 516.0, 228.0);
             let cfg = WindowConfig::borderless_for_state(format!("Rust / {name}"), window)
                 .with_shadow(true)
                 .with_resizable(false)
-                .on_close_requested(move || click(surface, None));
+                .on_close_requested(move || click(surface, Control::Hide));
             let ink = Color::from_rgb_u8(234, 242, 255);
             let dim = Color::from_rgb_u8(153, 177, 208);
             let accent = Color::from_rgb_u8(87, 224, 189);
@@ -364,15 +568,26 @@ pub fn Windows(revision: u64) {
                                 de_txt(ink, 18.0),
                             );
                             Text(
-                                format!("Rust   /   Build {build}"),
+                                format!("Build {build}"),
                                 Modifier::empty().padding_symmetric(14.0, 0.0),
                                 de_txt(dim, 12.0),
+                            );
+                            if undo {
+                                crate::desktop_apps::DeBtn("Undo".into(), dark, dim, move || {
+                                    click(surface, Control::Undo)
+                                });
+                            }
+                            crate::desktop_apps::DeBtn(
+                                if saved { "Saved" } else { "Save" }.into(),
+                                dark,
+                                accent,
+                                move || click(surface, Control::Save),
                             );
                             crate::desktop_apps::DeBtn(
                                 "Hide".into(),
                                 Color::from_rgb_u8(36, 51, 75),
                                 ink,
-                                move || click(surface, None),
+                                move || click(surface, Control::Hide),
                             );
                         },
                     );
@@ -410,7 +625,7 @@ pub fn Windows(revision: u64) {
                                         .rounded_corners(8.0)
                                         .padding_symmetric(12.0, 9.0),
                                     ButtonSpec::default(),
-                                    move || click(surface, Some(i)),
+                                    move || click(surface, Control::Button(i)),
                                     move || {
                                         Text(label.clone(), Modifier::empty(), de_txt(fg, 14.0));
                                     },

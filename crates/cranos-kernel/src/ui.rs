@@ -102,6 +102,8 @@ pub enum UiAction {
     WinOpen(AppId),
     WinDockClick(AppId),
     WinClose(AppId),
+    StartSketch,
+    CloseGuest(u64),
     WinMinimize(AppId),
     WinMaximize(AppId),
     WinMinimizeAll,
@@ -1198,10 +1200,11 @@ pub fn CranosApp(handle: UiHandle) {
     let sc6 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc7 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc8 = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let sc9 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_kw_list = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_fs_prev = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_ed_list = remember(|| ScrollState::new(0.0)).with(|s| *s);
-    let win_scrolls: [ScrollState; APP_COUNT] = [sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7, sc8];
+    let win_scrolls: [ScrollState; APP_COUNT] = [sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7, sc8, sc9];
 
     {
         let mut s = shared.borrow_mut();
@@ -1793,12 +1796,28 @@ pub fn CranosApp(handle: UiHandle) {
                             }
                             AppId::Triage => String::from("NVMe + SATA SMART & Forensics"),
                             AppId::Terminal => String::from("CranScript & Ring-3 Sandbox"),
+                            AppId::Guest => crate::live_window::subtitle(),
                             AppId::ComposeApp => crate::compose_rt::active_app_name(),
                         };
 
                         let s_win = Rc::clone(&s_ws);
                         let sc = win_scrolls[id.index()];
-                        key(id.index() as u64, || match id {
+                        let window_key = if id == AppId::Guest {
+                            (crate::live_window::surface() << 8) | id.index() as u64
+                        } else { id.index() as u64 };
+                        key(window_key, || match id {
+                            AppId::Guest => {
+                                let controls = Rc::clone(&s_win);
+                                WindowFrame(
+                                    id, rect, subtitle, is_foc, floating, is_max, s_win,
+                                    move || {
+                                        let controls = Rc::clone(&controls);
+                                        crate::live_window::GuestView(rev.get(), move || {
+                                            controls.borrow_mut().actions.push(UiAction::StartSketch);
+                                        });
+                                    },
+                                );
+                            }
                             AppId::Chat => {
                                 let mc = msgs_ws.clone();
                                 let scc = scr_ws.clone();

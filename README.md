@@ -18,6 +18,8 @@ I develop [Cranpose](https://github.com/samoylenkodmitry/Cranpose) alongside Cra
 
 The compiler itself is a good measure of how far there is to go. For now, CranOS runs `rustc` in a disposable Linux VM. Isolation also gives us a way to accommodate software that requires a particular vendor’s client, such as Steam, while keeping it outside the native system.
 
+The [Guest window](docs/linux-window.md) runs an interactive Linux program on machines with the AMD SVM builder. The sketch pad receives mouse and keyboard events while local chat stays available. Closing its window stops Linux and releases the guest memory.
+
 [Follow the roadmap](https://github.com/samoylenkodmitry/cranos/issues/1)
 
 ## Screenshots

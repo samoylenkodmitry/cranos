@@ -708,7 +708,7 @@ unsafe fn run_guest_64_ex(
     // Only workspace jobs can suspend. Keep one implementation of the exit
     // loop for the direct-boot, probe and workspace paths.
     cranos_runtime::drive(
-        unsafe { run_guest_sliced(launch, setup_hook, inspect_hook, false) },
+        unsafe { run_guest_sliced(launch, setup_hook, inspect_hook, false, None) },
         || Ok(()),
     )
 }
@@ -718,6 +718,7 @@ async unsafe fn run_guest_sliced(
     setup_hook: impl FnOnce(u64, usize),
     inspect_hook: impl FnOnce(u64, usize),
     cooperative: bool,
+    surface: Option<cranos_runtime::surface::Binding>,
 ) -> Result<GuestRunResult, String> {
     let GuestLaunch {
         mem_mib,
@@ -878,12 +879,14 @@ async unsafe fn run_guest_sliced(
         let slice_cycles = (crate::cpu::tsc_hz() / 250).max(1);
         let mut remaining = MAX_GUEST_TSC_CYCLES;
         let mut slice_start = core::arch::x86_64::_rdtsc();
+        let mut yield_to_desktop = false;
         while total_exits < max_exits {
             let elapsed = core::arch::x86_64::_rdtsc().wrapping_sub(slice_start);
             if elapsed >= remaining {
                 break;
             }
-            if cooperative && elapsed >= slice_cycles {
+            if cooperative && (yield_to_desktop || elapsed >= slice_cycles) {
+                yield_to_desktop = false;
                 // VMEXIT has already restored host FP state. Never suspend
                 // with the guest HSAVE page or SVME installed. Dropping the
                 // suspended future releases its arena via DisposableGuestRam.
@@ -1077,6 +1080,9 @@ async unsafe fn run_guest_sliced(
                                     let src = (gbase + gpa + (y * stride) as u64) as *const u8;
                                     core::ptr::copy_nonoverlapping(src, window_rgba[y * row_bytes..].as_mut_ptr(), row_bytes);
                                 }
+                                if let Some(id) = surface {
+                                    crate::live_window::publish(id, w, h, &mut window_rgba);
+                                }
                                 window_w = w;
                                 window_h = h;
                                 window_presents += 1;
@@ -1085,13 +1091,18 @@ async unsafe fn run_guest_sliced(
                                 LAST_WINDOW_PRESENTS.fetch_add(1, Ordering::Relaxed);
                                 wr_u64(v, SAVE_RAX, 0);
                             } else {
+                                if let Some(id) = surface { crate::live_window::rejected(id); }
                                 window_rejected += 1;
                                 wr_u64(v, SAVE_RAX, u64::MAX);
                             }
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_WINDOW_POLL_EVENT => {
-                            let ev = if event_cursor < input_events.len() {
+                            let ev = if let Some(id) = surface {
+                                let ev = crate::live_window::poll(id);
+                                yield_to_desktop = ev == 0;
+                                ev
+                            } else if event_cursor < input_events.len() {
                                 let e = input_events[event_cursor];
                                 event_cursor += 1;
                                 e
@@ -1125,7 +1136,10 @@ async unsafe fn run_guest_sliced(
                                     };
                                     let mut off = 0usize;
                                     while off < row_bytes {
-                                        let gva = row_gva.wrapping_add(off as u64);
+                                        let Some(gva) = row_gva.checked_add(off as u64) else {
+                                            ok_rows = false;
+                                            break 'rows;
+                                        };
                                         let page_rem = 0x1000usize - ((gva as usize) & 0xFFF);
                                         let chunk = (row_bytes - off).min(page_rem);
                                         let Some(gpa) = crate::svm_mmio::translate_gva(gbase, ram.size_bytes, cr3, gva) else {
@@ -1143,6 +1157,9 @@ async unsafe fn run_guest_sliced(
                                 }
                                 if ok_rows {
                                     core::mem::swap(&mut window_rgba, &mut window_staging);
+                                    if let Some(id) = surface {
+                                        crate::live_window::publish(id, w, h, &mut window_rgba);
+                                    }
                                     window_w = w;
                                     window_h = h;
                                     window_presents += 1;
@@ -1152,6 +1169,7 @@ async unsafe fn run_guest_sliced(
                                     copied = true;
                                 }
                             }
+                            if !copied && let Some(id) = surface { crate::live_window::rejected(id); }
                             if copied {
                                 wr_u64(v, SAVE_RAX, 0);
                             } else {
@@ -1550,7 +1568,7 @@ pub fn exec_workspace_in_linux_vm(
 ) -> Result<VmExecOutput, String> {
     crate::input::clear_live_cancel();
     cranos_runtime::drive(
-        workspace_job(kernel_path, initrd_path, blk_ro_path, mem_mib, disk_mib, max_exits, files),
+        workspace_job(kernel_path, initrd_path, blk_ro_path, mem_mib, disk_mib, max_exits, files, None),
         || {
             crate::fb::pump_live_without_net();
             crate::input::poll_serial();
@@ -1563,6 +1581,7 @@ pub fn exec_workspace_in_linux_vm(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn workspace_job(
     kernel_path: &str,
     initrd_path: &str,
@@ -1571,6 +1590,7 @@ pub async fn workspace_job(
     disk_mib: usize,
     max_exits: u32,
     files: &[(&str, &[u8])],
+    surface: Option<cranos_runtime::surface::Binding>,
 ) -> Result<VmExecOutput, String> {
     let _caps = require_svm_caps()?;
     async fn read_vm_file(path: &str, max: usize) -> Result<Vec<u8>, String> {
@@ -1675,6 +1695,7 @@ pub async fn workspace_job(
             },
             |_, _| {},
             true,
+            surface,
         ).await?
     };
     let out_files = cranos_runtime::builder::decode_output(&ws_disk, res.shutdown)

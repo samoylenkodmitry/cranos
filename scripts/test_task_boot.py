@@ -261,6 +261,14 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         ticket = vm(action="start", cmd="true")
         build_id = int(re.search(r"build_id=(\d+)", ticket)[1])
         assert vm(action="status", build_id=build_id).startswith("error:")
+        # A failed launch must retire its surface even before the first frame.
+        ticket = vm(action="window")
+        assert "surface_id=" in ticket, ticket
+        build_id = int(re.search(r"build_id=(\d+)", ticket)[1])
+        assert vm(action="status", build_id=build_id).startswith("error:")
+        assert not request("/vm/window")["active"]
+        assert request("/vm/status")["vm_arena_used_bytes"] == 0
+        assert not next(w for w in request("/desktop")["windows"] if w["app"] == "guest")["open"]
         for action in ("check", "run"):
             bad = request("/tool", {"name": "compose_app", "args": {
                 "action": action, "name": "bad", "code": "fn App(){Column(||{NoSuchControl();});}"}})

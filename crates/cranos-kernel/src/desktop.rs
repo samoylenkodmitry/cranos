@@ -33,9 +33,10 @@ pub enum AppId {
     Triage = 6,
     Terminal = 7,
     ComposeApp = 8,
+    Guest = 9,
 }
 
-pub const APP_COUNT: usize = 9;
+pub const APP_COUNT: usize = 10;
 
 pub const ALL_APPS: [AppId; APP_COUNT] = [
     AppId::Chat,
@@ -47,6 +48,7 @@ pub const ALL_APPS: [AppId; APP_COUNT] = [
     AppId::Triage,
     AppId::Terminal,
     AppId::ComposeApp,
+    AppId::Guest,
 ];
 
 impl AppId {
@@ -65,6 +67,7 @@ impl AppId {
             Self::Triage => "System & Triage",
             Self::Terminal => "Terminal",
             Self::ComposeApp => "Cranpose Apps",
+            Self::Guest => "Guest",
         }
     }
 
@@ -79,6 +82,7 @@ impl AppId {
             Self::Triage => "System",
             Self::Terminal => "Term",
             Self::ComposeApp => "Apps",
+            Self::Guest => "Guest",
         }
     }
 
@@ -93,6 +97,7 @@ impl AppId {
             Self::Triage => "HW",
             Self::Terminal => ">_",
             Self::ComposeApp => "CP",
+            Self::Guest => "VM",
         }
     }
 
@@ -106,6 +111,7 @@ impl AppId {
             Self::Models => "Load GGUF models & configure bare-metal GPU",
             Self::Triage => "NVMe/SATA SMART, MCA, PCIe & ACPI forensics",
             Self::Terminal => "CranScript console & Ring-3 x86_64 sandbox",
+            Self::Guest => "Interactive Linux and remote windows",
             Self::ComposeApp => "Live Jetpack-Compose-style Cranpose apps",
         }
     }
@@ -120,6 +126,7 @@ impl AppId {
             Self::Models => (192, 132, 252),  // violet
             Self::Triage => (251, 113, 133),  // rose
             Self::Terminal => (45, 212, 191), // teal
+            Self::Guest => (88, 208, 181),
             Self::ComposeApp => (96, 165, 250), // bright azure
         }
     }
@@ -134,6 +141,7 @@ impl AppId {
             "models" | "model" | "gpu" => Some(Self::Models),
             "triage" | "system" | "sys" | "hw" => Some(Self::Triage),
             "terminal" | "term" | "console" | "script" => Some(Self::Terminal),
+            "guest" | "linux" => Some(Self::Guest),
             "apps" | "compose" | "composeapp" | "compose_app" => Some(Self::ComposeApp),
             _ => None,
         }
@@ -147,7 +155,7 @@ impl AppId {
             Self::Editor => InputTarget::EditorBody,
             Self::Web => InputTarget::WebQuery,
             Self::Terminal => InputTarget::TerminalCmd,
-            Self::Models | Self::Triage | Self::ComposeApp => InputTarget::None,
+            Self::Models | Self::Triage | Self::Guest | Self::ComposeApp => InputTarget::None,
         }
     }
 }
@@ -349,6 +357,7 @@ fn default_rect(id: AppId, ws_w: f32, ws_h: f32) -> WinRect {
         AppId::Models => clamp(ws_w * 0.16, 30.0, ws_w * 0.68, ws_h - 60.0),
         AppId::Triage => clamp(140.0, 32.0, ws_w * 0.66, ws_h - 68.0),
         AppId::Terminal => clamp(240.0, 74.0, ws_w * 0.56, ws_h - 138.0),
+        AppId::Guest => clamp(100.0, 84.0, 768.0, 483.0),
         AppId::ComposeApp => clamp(ws_w * 0.16, 34.0, ws_w * 0.68, ws_h - 68.0),
     }
 }

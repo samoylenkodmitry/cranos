@@ -1412,6 +1412,12 @@ impl CranposeHost {
         self.router.raise_window_by_title(&mut self.shell, title)
     }
 
+    pub fn active_window_is(&self, title: &str) -> bool {
+        self.router.windows.iter().any(|w| {
+            w.visible && self.router.active_root() == RootId::Window(w.id) && w.title == title
+        })
+    }
+
     pub fn window_count(&self) -> usize {
         self.router.windows.len()
     }

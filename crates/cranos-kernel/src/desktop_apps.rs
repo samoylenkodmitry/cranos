@@ -206,6 +206,9 @@ pub fn WindowFrame(
     let cur_h = cur_size.height;
     let drag_active = cranpose::rememberMutableStateOf(|| false);
 
+    let surface = (id == AppId::Guest).then(crate::live_window::surface);
+    let current = move || surface.is_none_or(|old| old == crate::live_window::surface());
+    let close = move || surface.map_or(UiAction::WinClose(id), UiAction::CloseGuest);
     let s_min = Rc::clone(&shared);
     let s_max = Rc::clone(&shared);
     let s_cls = Rc::clone(&shared);
@@ -223,6 +226,7 @@ pub fn WindowFrame(
         .with_resizable(can_float_edit)
         .with_min_size(MIN_WIN_W, MIN_WIN_H)
         .on_moved(move |sx, sy| {
+            if !current() { return; }
             let mut s = s_move.borrow_mut();
             let mut changed = s.desktop.sync_window_moved(id, sx, sy);
             if drag_active.get_non_reactive() {
@@ -242,13 +246,14 @@ pub fn WindowFrame(
             }
         })
         .on_resized(move |w, h| {
+            if !current() { return; }
             let mut s = s_res.borrow_mut();
             if s.desktop.sync_window_resized(id, w, h) {
                 s.notify();
             }
         })
         .on_close_requested(move || {
-            s_req_close.borrow_mut().actions.push(UiAction::WinClose(id));
+            s_req_close.borrow_mut().actions.push(close());
         });
 
     Box(
@@ -285,6 +290,7 @@ pub fn WindowFrame(
                                             ev.kind,
                                             PointerEventKind::Down | PointerEventKind::ButtonDown(_)
                                         ) {
+                                            if !current() { break; }
                                             let mut st = s_foc.borrow_mut();
                                             if st.desktop.focus_and_dismiss_popovers(id) {
                                                 st.notify();
@@ -321,6 +327,7 @@ pub fn WindowFrame(
                                     move || drag_active.set(true),
                                     move || {
                                         drag_active.set(false);
+                                        if !current() { return; }
                                         let mut s = s_fin.borrow_mut();
                                         if let Some(zone) = s.desktop.snap_preview.take() {
                                             s.desktop.snap_window(id, zone);
@@ -345,6 +352,7 @@ pub fn WindowFrame(
                                                     if ev.kind == PointerEventKind::Down
                                                         && ev.buttons.contains(PointerButton::Primary)
                                                     {
+                                                        if !current() { break; }
                                                         let now = crate::cpu::now_nanos();
                                                         let mut st = sd.borrow_mut();
                                                         if st.desktop.record_title_click_is_double(id, now) {
@@ -412,17 +420,17 @@ pub fn WindowFrame(
                                     let sx_c = Rc::clone(&sx);
                                     let sc_c = Rc::clone(&sc);
                                     TrafficDot("-", Color::from_rgb_u8(245, 158, 11), move || {
-                                        sm_c.borrow_mut().actions.push(UiAction::WinMinimize(id));
+                                        if current() { sm_c.borrow_mut().actions.push(UiAction::WinMinimize(id)); }
                                     });
                                     TrafficDot(
                                         if maximized { "=" } else { "+" },
                                         Color::from_rgb_u8(34, 197, 94),
                                         move || {
-                                            sx_c.borrow_mut().actions.push(UiAction::WinMaximize(id));
+                                            if current() { sx_c.borrow_mut().actions.push(UiAction::WinMaximize(id)); }
                                         },
                                     );
                                     TrafficDot("x", Color::from_rgb_u8(244, 63, 94), move || {
-                                        sc_c.borrow_mut().actions.push(UiAction::WinClose(id));
+                                        sc_c.borrow_mut().actions.push(close());
                                     });
                                 },
                             );

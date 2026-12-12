@@ -16,6 +16,10 @@ jobs:
       - run: rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-unknown-uefi
       - run: python3 scripts/audit_sass.py
       - run: cargo +nightly test -p cranos-runtime
+      - name: Link the standalone Linux window application
+        run: |
+          rustc +nightly --edition 2024 -C panic=abort -C opt-level=2 -C relocation-model=static \
+            -C linker=ld -C link-arg=-static scripts/linux_sketch.rs -o "$RUNNER_TEMP/sketch"
       - run: |
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/build_job.rs -o "$RUNNER_TEMP/build_job"
           "$RUNNER_TEMP/build_job"

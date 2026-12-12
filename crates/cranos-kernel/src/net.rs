@@ -2441,6 +2441,9 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/vm/window" {
+            let body = crate::live_window::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/vm/status" {
             let body = crate::svm::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

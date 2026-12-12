@@ -60,7 +60,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, ESP, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run a full non-destructive bare-metal triage sweep (NVMe SMART + Error Logs, CPU MCA, PCIe links/AER, SMBIOS DIMMs, ACPI, GPU, Network, UEFI Boot Entries).","name":"triage","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"List all USB devices detected across active xHCI root ports with VID:PID, class/subclass/protocol, interface descriptors, and endpoints resolved dynamically from usb.ids.","name":"usb_list","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Run cmd in a disposable Linux VM. action=run waits, start detaches, status/cancel require build_id. inputs: newline-separated relative /ram paths (default all). Returns build_id and /work/out files with SHA256. Declare kernel_output only for an explicit kernel build.","name":"vm_exec","parameters":{"properties":{"action":{"type":"string","enum":["run","start","status","cancel"]},"build_id":{"type":"integer"},"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"inputs":{"type":"string"},"kernel":{"type":"string"},"kernel_output":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Run cmd in a disposable Linux VM. action=run waits, start detaches, window opens an interactive guest (omit cmd for Linux sketch pad). status/cancel require build_id. inputs: newline-separated relative /ram paths (default all). Returns build_id and /work/out files with SHA256. Declare kernel_output only for an explicit kernel build.","name":"vm_exec","parameters":{"properties":{"action":{"type":"string","enum":["run","start","window","status","cancel"]},"build_id":{"type":"integer"},"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"inputs":{"type":"string"},"kernel":{"type":"string"},"kernel_output":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Fetch an http:// or https:// URL over bare-metal TLS 1.3 (Mozilla root CA verified) and extract clean Markdown text.","name":"web_fetch","parameters":{"properties":{"max_chars":{"type":"integer"},"url":{"type":"string"}},"required":["url"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Search the live web over bare-metal TLS 1.3. engine: auto (default), ddg, wikipedia, github, or searxng.","name":"web_search","parameters":{"properties":{"engine":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
@@ -184,6 +184,7 @@ fn builder() -> std::sync::MutexGuard<'static, BuildSlot> {
 }
 
 pub fn poll_build() -> bool {
+    if crate::live_window::sleeping() { return false; }
     let mut slot = builder();
     slot.tick(cpu::now_nanos);
     slot.busy()
@@ -2284,6 +2285,11 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
 }
 
 
+pub fn start_sketch() -> String {
+    let result = submit_build(r#"{"action":"window","inputs":""}"#);
+    result.result_text
+}
+
 fn submit_build(json: &str) -> ToolOutcome {
     let action = extract_json_str(json, "action").unwrap_or_else(|| String::from("run"));
     let error = |msg: &str| ToolOutcome::plain(
@@ -2305,13 +2311,32 @@ fn submit_build(json: &str) -> ToolOutcome {
                 format!("build_id={id} running polls={} longest_us={}", slot.polls, slot.longest_ns / 1000),
             ))
         }
-        "run" | "start" => {
+        "run" | "start" | "window" => {
+            if slot.busy() { return error("builder busy"); }
+            let interactive = action == "window";
+            if interactive && crate::live_window::surface() != 0 {
+                return error("guest window busy");
+            }
+            let id = crate::svm::begin_build();
+            let mut lease = if interactive {
+                match crate::live_window::Lease::attach(id, None) {
+                    Ok(lease) => Some(lease),
+                    Err(reason) => return error(reason),
+                }
+            } else { None };
             let receipt = match slot.start(|| {
-                let id = crate::svm::begin_build();
                 let payload = String::from(json);
-                let files = crate::cranscript::ram_snapshot();
+                let files = if interactive && extract_json_str(json, "inputs").is_none() {
+                    Vec::new()
+                } else { crate::cranscript::ram_snapshot() };
                 (id, async move {
-                    let result = run_build(id, &payload, files).await;
+                    let binding = lease.as_ref().map(|producer| producer.0);
+                    let result = run_build(id, &payload, files, binding).await;
+                    if let Some(producer) = &mut lease
+                        && result.result_text.starts_with("error:")
+                    {
+                        producer.failed(&result.result_text);
+                    }
                     (result.display_line, result.result_text)
                 })
             }) {
@@ -2322,20 +2347,35 @@ fn submit_build(json: &str) -> ToolOutcome {
                 "vm_exec".into(), format!("[vm_exec {} queued]", receipt.id),
                 format!("build_id={} queued", receipt.id),
             );
+            if interactive {
+                accepted.result_text.push_str(&format!(" surface_id={}", crate::live_window::surface()));
+            }
             if action == "run" {
                 accepted.wait_for_build = Some(receipt);
             }
             accepted
         }
-        _ => error("expected run, start, status or cancel"),
+        _ => error("expected run, start, window, status or cancel"),
     }
 }
 
-async fn run_build(build_id: u64, json_payload: &str, snap: Vec<(String, String)>) -> ToolOutcome {
+async fn run_build(
+    build_id: u64, json_payload: &str, snap: Vec<(String, String)>,
+    surface: Option<cranos_runtime::surface::Binding>,
+) -> ToolOutcome {
     let resolved = String::from("vm_exec");
     let kernel_output = extract_json_str(json_payload, "kernel_output");
     let inputs = extract_json_str(json_payload, "inputs");
-    let Some(cmd) = extract_json_str(json_payload, "cmd").filter(|s| !s.trim().is_empty()) else {
+    let command = extract_json_str(json_payload, "cmd");
+    let sketch = surface.is_some() && command.is_none();
+    let command = command.or_else(|| {
+        sketch.then(|| String::from(
+            "rustc --edition 2024 --sysroot /mnt/rust -C panic=abort -C opt-level=2 \
+             -C relocation-model=static -C linker=ld -C link-arg=-static \
+             linux_sketch.rs -o sketch && ./sketch",
+        ))
+    });
+    let Some(cmd) = command.filter(|s| !s.trim().is_empty()) else {
         return ToolOutcome::plain(
             resolved,
             String::from("[tool vm_exec -> error]"),
@@ -2354,11 +2394,15 @@ async fn run_build(build_id: u64, json_payload: &str, snap: Vec<(String, String)
     let script_body = format!("#!/usr/bin/bash\n{cmd}\n");
     let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(snap.len() + 1);
     owned_entries.push((String::from(".cmd.sh"), script_body.into_bytes()));
+    if sketch {
+        owned_entries.push(("linux_sketch.rs".into(), include_bytes!("../../../scripts/linux_sketch.rs").to_vec()));
+    }
     for (path, body) in snap {
         let rel = path.strip_prefix("/ram/").unwrap_or(&path);
         if inputs.as_ref().is_some_and(|paths| !paths.lines().any(|p| p == rel)) {
             continue;
         }
+        if sketch && rel == "linux_sketch.rs" { continue; }
         if !rel.is_empty() && !rel.starts_with("out/") && rel != ".cmd.sh" {
             owned_entries.push((String::from(rel), body.into_bytes()));
         }
@@ -2375,6 +2419,7 @@ async fn run_build(build_id: u64, json_payload: &str, snap: Vec<(String, String)
         disk_mib,
         max_exits,
         &file_refs,
+        surface,
     ).await {
         Ok(res) => {
             let mut artifact_summary = Vec::new();

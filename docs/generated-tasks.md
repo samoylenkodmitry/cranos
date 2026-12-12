@@ -75,7 +75,7 @@ The desktop presents a frame before normal GPU setup. Model construction follows
 {"name":"vm_exec","args":{"action":"status","build_id":1}}
 ```
 
-Use `cancel` with the same ID to interrupt the current job. There is one workspace slot. Another request gets a busy response. The compiler yields at VM exits after approximately four milliseconds of guest work. Image setup, individual device operations and result processing can still take longer. Interactive guest windows remain separate work.
+Use `cancel` with the same ID to interrupt the current job. There is one workspace slot. Another request gets a busy response. The compiler yields at VM exits after approximately four milliseconds of guest work. Image setup, individual device operations and result processing can still take longer. The [Guest window](linux-window.md) uses the same scheduler for interactive Linux jobs.
 
 Each admitted build invalidates the previous transient ELF selection. A successful result requires normal guest shutdown, a complete workspace and a zero command status. Output names and SHA-256 digests appear in the report. Use `build_id` with `artifact` for an explicit selection. Only a sole application ELF can be selected implicitly. Kernel staging always requires a matching explicit `kernel_output` declaration and both identifiers. Installed modules have a separate lifetime. Rebuild the guest initramfs with the updated `scripts/cranos_builder_init.c` to propagate guest packing failures.
 

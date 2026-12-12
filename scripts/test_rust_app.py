@@ -48,6 +48,8 @@ class Desktop:
     def buttons(self, label, number):
         # Locate the rendered first control in the BGR image. Verify each
         # additional button has a background in the same row before clicking.
+        # The hover tint changes the fill of a button under the pointer.
+        self.post("/input", dict(type="mouse", action="move", x=4, y=4))
         bmp = self.screen(label)
         offset, _, width, height = struct.unpack_from("<IIii", bmp, 10)
         pitch = (width * 3 + 3) & ~3

@@ -22,11 +22,11 @@ Kernel-linked code is a bootstrap technique. A native program must eventually ru
 
 ### 1. Independent applications
 
-The monitor, timer and guest window currently have separate lifecycles. The saved timer format even specifies which numbers an app can store. The [first milestone](https://github.com/samoylenkodmitry/cranos/issues/7) replaces these assumptions in small steps.
+The monitor and native apps share lifecycle controls. The guest window still has a separate runtime. The [first milestone](https://github.com/samoylenkodmitry/cranos/issues/7) covers installation and persistent revisions.
 
 1. Store bounded application bytes with an explicit schema. Keep revision selection independent of data. Read existing saved timers without rewriting them at boot. Reject unknown formats without reusing the slot. Preserve the prior pair on a failed write.
 2. Install a text editor and a timer on the same image. Each owns its data. A change to the text handler requires no kernel change. A failed update and a reboot must preserve edited Unicode text. Reopen both without the model or builder. The editor is an acceptance test.
-3. Unify identities and lifecycle across the monitor and interactive programs. Route launcher actions and chat to the same instance. Detach a view without losing background work. Stop the instance and verify that no service can still use its grants. Reject an incompatible update until a tested migration can retain a rollback copy.
+3. Unify identities and lifecycle across the monitor and interactive programs. Route launcher actions and chat to the same instance. Detach a view without losing background work. Stop the instance and verify that no service can still use its grants. Require an explicit [schema conversion](rust-apps.md#changing-a-field-schema) for an incompatible update. Test rollback with a full volume.
 
 The EFI partition is transitional storage for small records. A separate data volume must support private namespaces and quotas before storing personal files. The recovery suite must cover full media, torn writes, upgrade and rollback. A checksum detects damage. It provides no publisher identity.
 

@@ -82,3 +82,62 @@ fn caller_checks_bounds_reply_version_and_encoding_before_publication() {
     assert!(editor.preview(&original, 0, &mut |_, _| Ok(V1)).is_err());
     assert_eq!(original.snapshot(0).bytes, full.as_bytes());
 }
+
+#[test]
+fn migration_runs_only_for_the_declared_predecessor_without_a_pending_edit() {
+    let doc = Package::parse("Doc", SOURCE, "").unwrap();
+    let before = doc
+        .press(&doc.initial(), 0, 0, Some("v1:λ"), &mut handler)
+        .unwrap();
+    let new = Package::parse(
+        "Doc",
+        "@field 8\n@migrate 7: state.strip_prefix(\"v1:\").unwrap_or(state)\nApply: input",
+        "",
+    )
+    .unwrap();
+    assert!(new.check(&before).is_err());
+    assert!(new.check_upgrade(&before, true).is_err());
+    assert!(
+        new.check_upgrade(
+            &Package::parse("Doc", "@field 6\nApply: input", "")
+                .unwrap()
+                .initial(),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        new.upgrade(&before, false, &mut |_, _| Err("fault".into()))
+            .is_err()
+    );
+    assert!(new.upgrade(&before, false, &mut |_, _| Ok(0)).is_err());
+    let after = new
+        .upgrade(&before, false, &mut |args, buf| {
+            assert_eq!(args, [u64::MAX, 0, 5, 0]);
+            assert_eq!(&buf[..5], "v1:λ".as_bytes());
+            buf.copy_within(3..5, 2 * PAYLOAD_MAX);
+            Ok(V1 | 2)
+        })
+        .unwrap();
+    assert_eq!(after.input(), Some("λ"));
+    assert_eq!(after.schema(), 8);
+    assert_eq!(before.input(), Some("v1:λ"));
+    assert_eq!(
+        new.upgrade(&after, false, &mut |_, _| panic!("repeated migration"))
+            .unwrap()
+            .input(),
+        Some("λ")
+    );
+    let reparsed = Package::parse("Doc", &new.source, "").unwrap();
+    assert_eq!(new.rust(), reparsed.rust());
+    for directive in [
+        "@migrate 8: state",
+        "@migrate 1: state",
+        "@migrate 7: ",
+        "@migrate 7",
+    ] {
+        assert!(
+            Package::parse("Doc", &format!("@field 8\n{directive}\nApply: input"), "").is_err()
+        );
+    }
+}

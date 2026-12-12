@@ -128,7 +128,7 @@ def build_minimal_ntfs_partition() -> bytes:
     return bytes(img)
 
 
-def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str) -> None:
+def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str, *, kernel=None) -> None:
     if os.path.exists(stage_root):
         shutil.rmtree(stage_root)
     os.makedirs(os.path.join(stage_root, "cranos"))
@@ -143,6 +143,9 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str) -> None
             uf.write(b"utf8-test")
         with open(os.path.join(stage_root, "home", "s", "Downloads", utf8_name), "wb") as uf:
             uf.write(b"utf8-test")
+    if kernel is not None:
+        os.makedirs(os.path.join(stage_root, "boot"))
+        shutil.copyfile(kernel, os.path.join(stage_root, "boot", "vmlinuz-linux-lts"))
     dst_model = os.path.join(stage_root, "cranos", os.path.basename(model_path))
     try:
         os.link(model_path, dst_model)

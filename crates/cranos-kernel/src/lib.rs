@@ -1828,7 +1828,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                             s.max_gen_tokens = mt;
                         }
                         #[cfg(feature = "desktop-demo")]
-                        if let Some((tab, gpu)) = outcome.open_demo {
+                        if let Some((tab, gpu)) = outcome.open_demo.take() {
                             s.actions.push(UiAction::OpenDemo { tab, gpu });
                         }
                         #[cfg(not(feature = "desktop-demo"))]

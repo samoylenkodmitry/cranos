@@ -468,11 +468,14 @@ struct SvmProbePages {
     guest_pa: u64,
 }
 
-static mut PROBE_PAGES: Option<SvmProbePages> = None;
+static PROBE_PAGES: std::sync::OnceLock<SvmProbePages> = std::sync::OnceLock::new();
 
 fn get_or_alloc_pages() -> Result<&'static SvmProbePages, String> {
-    let slot = unsafe { &mut *core::ptr::addr_of_mut!(PROBE_PAGES) };
-    if slot.is_none() {
+    // An in-flight workspace future holds a shared reference across polls.
+    if mem::vm_arena_used_bytes() != 0 {
+        return Err(String::from("guest busy"));
+    }
+    if PROBE_PAGES.get().is_none() {
         let hsave_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc hsave failed")?;
         let vmcb_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc vmcb failed")?;
         let host_vmcb_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc host vmcb failed")?;
@@ -485,7 +488,7 @@ fn get_or_alloc_pages() -> Result<&'static SvmProbePages, String> {
             *entry = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc npt pd failed")?;
         }
         let guest_pa = mem::alloc_dma_zeroed(2 << 20, 2 << 20).ok_or("alloc 2MiB guest failed")?;
-        *slot = Some(SvmProbePages {
+        let _ = PROBE_PAGES.set(SvmProbePages {
             hsave_pa,
             vmcb_pa,
             host_vmcb_pa,
@@ -497,7 +500,7 @@ fn get_or_alloc_pages() -> Result<&'static SvmProbePages, String> {
             guest_pa,
         });
     }
-    Ok(slot.as_ref().unwrap())
+    Ok(PROBE_PAGES.get().expect("SVM pages initialized"))
 }
 
 fn require_svm_caps() -> Result<SvmCaps, String> {
@@ -542,10 +545,6 @@ unsafe fn map_npt_2mib(pages: &SvmProbePages, guest_hpa: u64, size_bytes: usize)
 /// maps one 2 MiB guest page via 4-level `NPT`, executes `mov eax, 19; add eax, 23; vmmcall`,
 /// checks `exitcode == 0x81` (`VMEXIT_VMMCALL`) and `guest_rax == 42`, and disables `EFER.SVME`.
 pub fn run_vmrun_probe() -> Result<String, String> {
-    // The probe bypasses arena allocation but uses the same VMCB and NPT.
-    if mem::vm_arena_used_bytes() != 0 {
-        return Err(String::from("guest busy"));
-    }
     let caps = require_svm_caps()?;
     let pages = get_or_alloc_pages()?;
 

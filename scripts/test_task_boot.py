@@ -64,7 +64,7 @@ def fixture_gguf():
     return (header + bytes(-len(header) % 32) + data).ljust(1 << 20, b"\0")
 
 
-def probe(tmp, image, second=False, model_disk=None):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -129,11 +129,12 @@ def probe(tmp, image, second=False, model_disk=None):
     try:
         text = wait_for(lambda t: "[CRANOS_READY]" in t, 180)
         ready = re.search(r"\[CRANOS_READY\].*model_loaded=(\w+)", text)
-        assert ready and ready.group(1) == ("true" if model_disk else "false"), text[-1200:]
+        assert ready and ready.group(1) == ("true" if model_disk or preloaded else "false"), text[-1200:]
         assert ("[MODEL_RECOVERY] Configured model unavailable" in text) == second
         assert request("/health")["status"] == "ok"
         assert "[sandbox] Ring-3 W^X hardware isolation verified" in text
-        if model_disk:
+        if model_disk or preloaded:
+            assert ("Parsing preloaded GGUF" in text) == preloaded
             assert "[MODEL_READY]" in text and "backend=cpu" in text
             assert request("/models")["active"] == "CranOS-Probe"
             answer = request("/v1/chat/completions", {
@@ -218,5 +219,16 @@ if __name__ == "__main__":
         configured = tmp / "configured.img"
         build_image(str(ROOT / "dist/cranos.efi"), str(configured), None,
                     boot_model="vol0:/cranos/probe.gguf")
-        probe(tmp, configured, model_disk=disk)
-        print("PASS manual boot, live task, recovery, pin, configured GGUF and first token")
+        preloaded = tmp / "preload.img"
+        build_image(str(ROOT / "dist/cranos.efi"), str(preloaded), str(gguf))
+        errors = []
+        for kind, esp, options in [("ext4", configured, {"model_disk": disk}),
+                                   ("firmware", preloaded, {"preloaded": True})]:
+            try:
+                probe(tmp, esp, **options)
+            except Exception as error:
+                error.add_note(kind)
+                errors.append(error)
+        if errors:
+            raise ExceptionGroup("Inference boot checks", errors)
+        print("PASS manual boot, live task, recovery, pin, ext4 and firmware first tokens")

@@ -399,6 +399,7 @@ static void shutdown_vm(long code) {
 
 static int run_bash(const char *script_path, const char *home_env, const char *log_path) {
     long pid = sc0(SYS_fork);
+    if (pid < 0) return 125;
     if (pid == 0) {
         if (log_path) {
             long lfd = sc4(SYS_openat, AT_FDCWD, (long)log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -423,7 +424,11 @@ static int run_bash(const char *script_path, const char *home_env, const char *l
         sc1(SYS_exit, 127);
     }
     int status = 0;
-    sc4(SYS_wait4, pid, (long)&status, 0, 0);
+    long waited;
+    do {
+        waited = sc4(SYS_wait4, pid, (long)&status, 0, 0);
+    } while (waited == -4); /* EINTR */
+    if (waited != pid) return 125;
     return (status & 0x7F) == 0 ? ((status >> 8) & 0xFF) : (128 + (status & 0x7F));
 }
 

@@ -123,6 +123,27 @@ fn le64(b: &[u8], off: usize) -> u64 {
     ])
 }
 
+/// Logical holes have no disk extent. The destination can be a reused
+/// model arena, so zero only the uncovered bytes, including a sparse tail.
+fn zero_gap(
+    dst_phys: u64,
+    done: &mut u64,
+    until: u64,
+    total: u64,
+    on_progress: &mut dyn FnMut(u64, u64) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if until < *done || until > total {
+        return Err("inconsistent ext4 extent order");
+    }
+    while *done < until {
+        let step = (until - *done).min(8 * 1024 * 1024);
+        unsafe { core::ptr::write_bytes((dst_phys + *done) as *mut u8, 0, step as usize) };
+        *done += step;
+        on_progress(*done, total)?;
+    }
+    Ok(())
+}
+
 impl Ext4Volume {
     fn read_bytes(&self, rel_off: u64, dst: &mut [u8]) -> Result<(), &'static str> {
         block::read_bytes(self.disk_idx, self.part_byte_start + rel_off, dst)
@@ -188,6 +209,9 @@ impl Ext4Volume {
             return Err("bad ext4 extent header");
         }
         let entries = le16(node, 2) as usize;
+        if entries > (node.len() - 12) / 12 {
+            return Err("truncated ext4 extent node");
+        }
         let depth = le16(node, 6);
         let bs = self.sb.block_size;
 
@@ -213,6 +237,7 @@ impl Ext4Volume {
                     continue;
                 }
 
+                zero_gap(dst_phys, done, ov_start - range_start, total, on_progress)?;
                 let mut cur = ov_start;
                 while cur < ov_end {
                     let step = (ov_end - cur).min(8 * 1024 * 1024) as usize;
@@ -306,7 +331,7 @@ impl Ext4Volume {
             return Ok(actual_len);
         }
 
-        // Zero destination tail/holes before reading extents
+        // Track logical progress across leaves, including sparse ranges.
         let mut done = 0u64;
         self.read_extent_node_range(
             &inode.block_data,
@@ -317,6 +342,7 @@ impl Ext4Volume {
             actual_len as u64,
             on_progress,
         )?;
+        zero_gap(dst_phys, &mut done, actual_len as u64, actual_len as u64, on_progress)?;
         Ok(actual_len)
     }
 

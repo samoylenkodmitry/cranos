@@ -2,6 +2,8 @@
 
 CranOS (`v0.22`) is a bare-metal x86_64 operating system written in Rust and assembly (`dist/cranos.efi`, `12.4 MB`). It boots directly from UEFI into a native [Cranpose](https://github.com/samoylenkodmitry/Cranpose) desktop on the GOP framebuffer and runs local LLMs on CPU and NVIDIA Turing GPUs with no Linux kernel, X11/Wayland, `nvidia.ko`, or CUDA runtime.
 
+[Start a background task and open its graph](docs/generated-tasks.md) covers configured model boot, the task API and disposable builds.
+
 See the active roadmap in [cranos#1](https://github.com/samoylenkodmitry/cranos/issues/1).
 
 ## Screenshots

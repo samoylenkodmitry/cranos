@@ -176,6 +176,11 @@ pub extern "C" fn _start(button: u64, mut ms: u64, mut count: u64, active: u64) 
             let mut changed = false;
             for s in samples {
                 let next = step(i + 1, s).map_err(|e| format!("{title}: {e}"))?;
+                // Reset is reserved for a full reset. Check nonzero data
+                // even before an edit adds the first counter button.
+                if title.eq_ignore_ascii_case("Reset") && next != State::default() {
+                    return Err("Reset left state behind. Retry build with all buttons and Reset: running=false; ms=0; count=0;".into());
+                }
                 changed |= next != s;
                 if step(0, next)? != next {
                     return Err(format!("invalid view after {title}"));

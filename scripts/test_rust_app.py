@@ -106,6 +106,10 @@ def check(client, capture=None):
     rejected = app("build", name, fail=True, source="Bad: count = 2000000;")
     assert "outside bounds" in rejected
     assert app("query", name) == saved
+    # The first model-generated stopwatch had exactly this partial reset.
+    partial = app("build", name, fail=True, source="Reset: running=false; ms=0;")
+    assert "Reset left state behind" in partial
+    assert app("query", name) == saved
     d.click(lap)
     after = app("query", name)
     assert after["count"] == 2 and after["ms"] == saved["ms"]

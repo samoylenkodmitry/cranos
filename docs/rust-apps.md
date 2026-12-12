@@ -23,7 +23,7 @@ The following requests go to `POST /tool` separately. The `result` field holds a
 {"name":"rust_app","args":{"action":"query","name":"Race"}}
 ```
 
-The `build` action supplies the full set of buttons. The `append` action adds buttons to an existing app. The source contains one to four lines. Each line starts with a label and a colon. The rest of that line contains Rust statements. The app name accepts up to 24 ASCII characters. Button labels accept up to ten. The optional `counter` field labels the count display.
+The `build` action supplies the full set of buttons. The `append` action adds buttons to an existing app. The source contains one to four lines. Each line starts with a label and a colon. The rest of that line contains Rust statements. The app name accepts up to 24 ASCII characters. Button labels accept up to ten. The optional `counter` field labels the count display. The label **Reset** reserves a full reset. Its handler must stop the clock and clear both numbers. A partial reset needs another label.
 
 | Variable | Rust type | Meaning |
 | --- | --- | --- |

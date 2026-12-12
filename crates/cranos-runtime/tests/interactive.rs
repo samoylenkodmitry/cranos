@@ -85,3 +85,27 @@ fn reject_ambiguous_buttons_and_oversize_source() {
     assert!(Program::parse("X", &format!("Add: {}", "x".repeat(1536)), "").is_err());
     assert!(Program::parse("", "Go: running=true;", "").is_err());
 }
+
+#[test]
+fn preview_detects_laps_left_behind_even_before_the_first_lap() {
+    let p = Program::parse("Timer", "Reset: running=false; ms=0;", "").unwrap();
+    let partial = |key, state: State| {
+        Ok(if key == 0 {
+            state
+        } else {
+            State {
+                count: state.count,
+                ..State::default()
+            }
+        })
+    };
+    assert!(
+        p.preview(State::default(), partial)
+            .unwrap_err()
+            .contains("Reset left state behind")
+    );
+    p.preview(State::default(), |key, s| {
+        Ok(if key == 0 { s } else { State::default() })
+    })
+    .unwrap();
+}

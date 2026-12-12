@@ -63,20 +63,31 @@ impl Lifecycle {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command {
+pub enum Command<'a> {
     Start,
     Open,
-    Close { run: u64, surface: u64 },
-    Stop { run: u64 },
+    Close {
+        run: u64,
+        surface: u64,
+    },
+    Stop {
+        run: u64,
+    },
+    Invoke {
+        run: u64,
+        surface: u64,
+        control: &'a str,
+        input: Option<&'a str>,
+    },
 }
 
 impl Status {
     /// A close from a retired view must not affect the replacement view.
     /// A stop from an earlier activation must not stop a restarted program.
-    pub fn validate(&self, command: Command) -> Result<(), &'static str> {
+    pub fn validate(&self, command: Command<'_>) -> Result<(), &'static str> {
         match command {
             Command::Open | Command::Start => Ok(()),
-            Command::Close { run, surface }
+            Command::Close { run, surface } | Command::Invoke { run, surface, .. }
                 if self.run == Some(run) && self.surface == Some(surface) =>
             {
                 Ok(())

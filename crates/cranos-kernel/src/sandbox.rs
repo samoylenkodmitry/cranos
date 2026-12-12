@@ -61,6 +61,45 @@ static STACK_PHYS: AtomicU64 = AtomicU64::new(0);
 static SANDBOX_RUNS: AtomicU64 = AtomicU64::new(0);
 static SANDBOX_FAULTS: AtomicU64 = AtomicU64::new(0);
 
+// The bootstrap runner has one mapped code region and one stack. Acquire
+// ownership before touching either, including preparation on the host side.
+static IN_USE: AtomicBool = AtomicBool::new(false);
+
+struct Invocation;
+
+impl Invocation {
+    fn acquire() -> Result<Self, SandboxError> {
+        if !is_ready() {
+            return Err(SandboxError::NotReady("Ring-3 sandbox not initialized"));
+        }
+        IN_USE
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| SandboxError::NotReady("Ring-3 runner busy"))?;
+        Ok(Self)
+    }
+
+    fn regions(&self) -> [(u64, usize); 3] {
+        [
+            (CODE_PHYS.load(Ordering::Acquire), SANDBOX_CODE_SIZE),
+            (DATA_PHYS.load(Ordering::Acquire), SANDBOX_DATA_SIZE),
+            (STACK_PHYS.load(Ordering::Acquire), SANDBOX_STACK_SIZE),
+        ]
+    }
+}
+
+impl Drop for Invocation {
+    fn drop(&mut self) {
+        // The CPU has returned from user mode even on a fault or timeout.
+        // No later caller can acquire these pages until after the release.
+        for (base, len) in self.regions() {
+            unsafe {
+                core::ptr::write_bytes(base as *mut u8, 0, len);
+            }
+        }
+        IN_USE.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SandboxRun {
     pub rax: u64,
@@ -341,11 +380,15 @@ pub fn init(pml4_phys: u64) {
         true
     };
 
+    let ok_exchange = check_exchange();
+    if ok_exchange {
+        kprintln!("[sandbox] exchange verified owner=exclusive fault=discarded pages=clean");
+    }
     // Reset counters after boot self-tests so user/agent telemetry starts clean at 0.
     SANDBOX_RUNS.store(0, Ordering::Release);
     SANDBOX_FAULTS.store(0, Ordering::Release);
 
-    let all_ok = ok_exec && ok_wx && ok_nx && ok_kern && ok_priv && ok_preempt;
+    let all_ok = ok_exec && ok_wx && ok_nx && ok_kern && ok_priv && ok_preempt && ok_exchange;
     if all_ok {
         kprintln!(
             "[sandbox] Ring-3 W^X hardware isolation verified (exec=42 W^X=#PF NX={} kern=#PF priv=#GP preempt={})",
@@ -354,10 +397,68 @@ pub fn init(pml4_phys: u64) {
         );
     } else {
         kprintln!(
-            "[sandbox] Ring-3 self-test detail: exec={} wx={} nx={} kern={} priv={} preempt={}",
-            ok_exec, ok_wx, ok_nx, ok_kern, ok_priv, ok_preempt
+            "[sandbox] Ring-3 self-test detail: exec={} wx={} nx={} kern={} priv={} preempt={} exchange={}",
+            ok_exec, ok_wx, ok_nx, ok_kern, ok_priv, ok_preempt, ok_exchange
         );
     }
+}
+
+fn check_exchange() -> bool {
+    let Ok(owner) = Invocation::acquire() else {
+        return false;
+    };
+    let mut bytes = 42_u64.to_le_bytes();
+    let mut plan = crate::elf_loader::LoadedElfPlan {
+        entry_va: SANDBOX_CODE_ENTRY_VA,
+        code_segs: Vec::new(),
+        data_segs: Vec::new(),
+        total_code_bytes: 0,
+        total_data_bytes: 0,
+    };
+    let denied = matches!(
+        exec_with_exchange(&[], &plan, [0; 4], &mut bytes, 50),
+        Err(SandboxError::NotReady("Ring-3 runner busy"))
+    ) && matches!(
+        exec_x86_ring3("ret", 0, 0, 0, 0, 50),
+        Err(SandboxError::NotReady("Ring-3 runner busy"))
+    );
+    drop(owner);
+    if !denied {
+        return false;
+    }
+    for (program, fails) in [
+        ("mov [rsi], rdi; mov [r8], rdi; ud2", true),
+        ("mov [rsi], rdi; ret", false),
+    ] {
+        let Ok(code) = ring0::assemble_x86_64(program) else {
+            return false;
+        };
+        plan.code_segs = alloc::vec![(0, code.len(), 16, code.len())];
+        plan.total_code_bytes = code.len();
+        let result = exec_with_exchange(&code, &plan, [73, 0, 0, 0], &mut bytes, 50);
+        if fails {
+            if !matches!(result, Err(SandboxError::Fault(ref f)) if f.fault.vector == 6)
+                || u64::from_le_bytes(bytes) != 42
+            {
+                return false;
+            }
+        } else if result.is_err() || u64::from_le_bytes(bytes) != 73 {
+            return false;
+        }
+        let Ok(owner) = Invocation::acquire() else {
+            return false;
+        };
+        // Inspect the previous call before preparing any new memory.
+        for (base, len) in owner.regions() {
+            if unsafe { core::slice::from_raw_parts(base as *const u8, len) }
+                .iter()
+                .any(|&b| b != 0)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn run_prepared_ring3(
@@ -479,9 +580,7 @@ pub(crate) fn exec_with_exchange(
     exchange: &mut [u8],
     timeout_ms: u64,
 ) -> Result<SandboxRun, SandboxError> {
-    if !is_ready() {
-        return Err(SandboxError::NotReady("Ring-3 sandbox not initialized"));
-    }
+    let _owner = Invocation::acquire()?;
     let code_phys = CODE_PHYS.load(Ordering::Acquire);
     let data_phys = DATA_PHYS.load(Ordering::Acquire);
     let stack_phys = STACK_PHYS.load(Ordering::Acquire);
@@ -540,13 +639,10 @@ pub(crate) fn exec_with_exchange(
         args[3],
         timeout_ms,
     );
-    if !exchange.is_empty() {
-        // Control has returned to the host. Never follow a user pointer.
+    if !exchange.is_empty() && result.is_ok() {
+        // Only publish a successful reply. The owner clears all pages on exit.
         unsafe {
-            if result.is_ok() {
-                core::ptr::copy_nonoverlapping(scratch, exchange.as_mut_ptr(), exchange.len());
-            }
-            core::ptr::write_bytes(scratch, 0, exchange.len());
+            core::ptr::copy_nonoverlapping(scratch, exchange.as_mut_ptr(), exchange.len());
         }
     }
     result
@@ -563,9 +659,7 @@ pub fn exec_x86_ring3(
     a3: u64,
     timeout_ms: u64,
 ) -> Result<SandboxRun, SandboxError> {
-    if !is_ready() {
-        return Err(SandboxError::NotReady("Ring-3 sandbox not initialized"));
-    }
+    let _owner = Invocation::acquire()?;
     let code_phys = CODE_PHYS.load(Ordering::Acquire);
     let data_phys = DATA_PHYS.load(Ordering::Acquire);
     let stack_phys = STACK_PHYS.load(Ordering::Acquire);

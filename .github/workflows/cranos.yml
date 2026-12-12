@@ -52,6 +52,14 @@ jobs:
         run: |
           python3 scripts/test_storage_boot.py --efi dist/cranos.efi --app dist/private.elf \
             --capture "$RUNNER_TEMP/private"
+      - name: Record application playback on Intel HDA when KVM is available
+        run: |
+          if test -r /dev/kvm && test -w /dev/kvm; then
+            python3 scripts/test_audio_boot.py --efi dist/cranos.efi --app dist/music.elf \
+              --capture "$RUNNER_TEMP/audio"
+          else
+            echo "The audio cancellation timing test requires KVM" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - run: CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh
       - name: Verify embedded kernel after switching back to the cached default build
         run: |

@@ -14,3 +14,4 @@ desktop-app = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = 
 getrandom = { version = "0.4.4" }
 linked_list_allocator = "0.10.6"
 cranos-runtime = { path = "../cranos-runtime" }
+cranpose-audio = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "84d52d681b16cb8bc14d3ed29e878b8e73209d9c", default-features = false }

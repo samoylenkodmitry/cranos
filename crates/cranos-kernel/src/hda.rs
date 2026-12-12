@@ -412,30 +412,37 @@ impl HdaController {
         dac_nid
     }
 
-    fn stop_stream(&self) {
+    fn stop_stream(&self) -> bool {
         let sd = self.sd_out_base;
         let ctl = mmio_r32(sd, SD_CTL);
         mmio_w32(sd, SD_CTL, ctl & !(1 << 1));
         let deadline = cpu::now_nanos() + 5_000_000;
         while (mmio_r32(sd, SD_CTL) & (1 << 1)) != 0 {
             if cpu::now_nanos() >= deadline {
-                break;
+                // Leave the owner intact. The desktop poll retries the stop.
+                ASYNC_STOP_NS.store(cpu::now_nanos() + 10_000_000, Ordering::Release);
+                return false;
             }
             core::hint::spin_loop();
         }
         mmio_w8(sd, SD_STS, 0x1C);
+        OWNER.store(0, Ordering::Release);
+        ASYNC_STOP_NS.store(0, Ordering::Release);
+        true
     }
 
     fn reset_and_start_stream(&self, total_bytes: usize) -> bool {
         let sd = self.sd_out_base;
-        self.stop_stream();
+        if !self.stop_stream() {
+            return false;
+        }
 
         // Reset stream descriptor (SRST bit 0 -> 1 -> 0)
         mmio_w32(sd, SD_CTL, 1);
         let d1 = cpu::now_nanos() + 5_000_000;
         while (mmio_r32(sd, SD_CTL) & 1) == 0 {
             if cpu::now_nanos() >= d1 {
-                break;
+                return false;
             }
             core::hint::spin_loop();
         }
@@ -443,7 +450,7 @@ impl HdaController {
         let d2 = cpu::now_nanos() + 5_000_000;
         while (mmio_r32(sd, SD_CTL) & 1) != 0 {
             if cpu::now_nanos() >= d2 {
-                break;
+                return false;
             }
             core::hint::spin_loop();
         }
@@ -478,6 +485,14 @@ impl HdaController {
 
         // Start output DMA with Stream Tag 1 + RUN bit
         mmio_w32(sd, SD_CTL, (STREAM_TAG << 20) | (1 << 1));
+        let deadline = cpu::now_nanos() + 5_000_000;
+        while mmio_r32(sd, SD_CTL) & (1 << 1) == 0 {
+            if cpu::now_nanos() >= deadline {
+                self.stop_stream();
+                return false;
+            }
+            core::hint::spin_loop();
+        }
         true
     }
 
@@ -491,7 +506,9 @@ impl HdaController {
         unsafe {
             core::ptr::write_bytes(self.pcm_phys as *mut u8, 0, bytes);
         }
-        self.reset_and_start_stream(bytes);
+        if !self.reset_and_start_stream(bytes) {
+            return (false, 0);
+        }
         let mut max_lpib = 0u32;
         let deadline = cpu::now_nanos() + 30_000_000;
         while cpu::now_nanos() < deadline {
@@ -1080,6 +1097,80 @@ fn parse_step_event(pitch_spec: &str, ms: u32, wave: WaveKind) -> StepEvent {
     ev
 }
 
+// All submissions run on the desktop core. The driver can also receive
+// legacy sounds. Every stream reset clears ownership before another start.
+static OWNER: AtomicU64 = AtomicU64::new(0);
+static NEXT_OUTPUT: AtomicU64 = AtomicU64::new(1);
+
+pub enum OutputError {
+    Busy,
+    Unavailable,
+    Invalid,
+    Timeout,
+}
+
+pub struct Output(u64);
+
+impl Output {
+    pub fn new() -> Self {
+        Self(NEXT_OUTPUT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn release(&self) -> Result<(), OutputError> {
+        if self.0 != 0 && OWNER.load(Ordering::Acquire) == self.0 {
+            stop();
+            if OWNER.load(Ordering::Acquire) == self.0 {
+                return Err(OutputError::Timeout);
+            }
+        }
+        Ok(())
+    }
+
+    /// Interleaved signed 16-bit stereo at 48 kHz. Keep at least as much
+    /// silence as sound to cover a delayed timer poll.
+    pub fn play(&self, pcm: &[u8]) -> Result<(), OutputError> {
+        const FRAME_BYTES: usize = 4;
+        if !is_ready() || self.0 == 0 {
+            return Err(OutputError::Unavailable);
+        }
+        if pcm.is_empty() || pcm.len() % FRAME_BYTES != 0 || pcm.len() > PCM_BUF_BYTES / 2 {
+            return Err(OutputError::Invalid);
+        }
+        poll();
+        if ASYNC_STOP_NS.load(Ordering::Acquire) != 0 && OWNER.load(Ordering::Acquire) != self.0 {
+            return Err(OutputError::Busy);
+        }
+        // The device sees only its own DMA allocation. A zero tail keeps the
+        // clip from looping immediately if the desktop misses its deadline.
+        unsafe {
+            let c = (*(&raw const HDA_STATE)).as_ref().ok_or(OutputError::Unavailable)?;
+            if !c.dma_verified {
+                return Err(OutputError::Unavailable);
+            }
+            if !c.stop_stream() {
+                return Err(OutputError::Timeout);
+            }
+            let dst = c.pcm_phys as *mut u8;
+            core::ptr::copy_nonoverlapping(pcm.as_ptr(), dst, pcm.len());
+            core::ptr::write_bytes(dst.add(pcm.len()), 0, PCM_BUF_BYTES - pcm.len());
+            if !c.reset_and_start_stream(PCM_BUF_BYTES) {
+                return Err(OutputError::Timeout);
+            }
+        }
+        let frames = pcm.len() / FRAME_BYTES;
+        let duration = frames as u64 * 1_000_000_000 / SAMPLE_RATE as u64;
+        OWNER.store(self.0, Ordering::Release);
+        ASYNC_STOP_NS.store(cpu::now_nanos() + duration + 8_000_000, Ordering::Release);
+        Ok(())
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
 /// Streams interleaved 48 kHz stereo `f32` PCM samples (`[-1.0, 1.0]`) to Intel HDA DMA.
 /// Used by `cranpose-audio`'s bare-metal output backend (`demo_host`) without allocating.
 #[allow(dead_code)]
@@ -1096,7 +1187,9 @@ pub fn play_pcm_f32_stereo(samples: &[f32]) -> bool {
         if count == 0 {
             return false;
         }
-        c.stop_stream();
+        if !c.stop_stream() {
+            return false;
+        }
         let dst = c.pcm_phys as *mut i16;
         for (i, &s) in samples[..count].iter().enumerate() {
             let clamped = s.clamp(-1.0, 1.0);
@@ -1105,7 +1198,9 @@ pub fn play_pcm_f32_stereo(samples: &[f32]) -> bool {
         let bytes = count * 2;
         let frames = (count / 2) as u64;
         let actual_ms = (frames * 1000) / 48_000;
-        c.reset_and_start_stream(bytes);
+        if !c.reset_and_start_stream(bytes) {
+            return false;
+        }
         ASYNC_STOP_NS.store(
             cpu::now_nanos() + (actual_ms + 8) * 1_000_000,
             Ordering::Release,
@@ -1148,9 +1243,13 @@ fn play_event_async(ev: StepEvent) -> bool {
         let Some(c) = (*(&raw const HDA_STATE)).as_ref() else {
             return false;
         };
-        c.stop_stream();
+        if !c.stop_stream() {
+            return false;
+        }
         let (bytes, actual_ms) = render_events_into_pcm(c.pcm_phys, &[ev], 0.70);
-        c.reset_and_start_stream(bytes);
+        if !c.reset_and_start_stream(bytes) {
+            return false;
+        }
         ASYNC_STOP_NS.store(cpu::now_nanos() + (actual_ms + 15) * 1_000_000, Ordering::Release);
     }
     true
@@ -1184,8 +1283,13 @@ fn play_events_blocking(events: &[StepEvent]) -> Result<(usize, u64), &'static s
             let Some(c) = (*(&raw const HDA_STATE)).as_ref() else {
                 return Err("HDA controller missing");
             };
+            if !c.stop_stream() {
+                return Err("HDA stop timed out");
+            }
             let (bytes, dur_ms) = render_events_into_pcm(c.pcm_phys, slice, 0.74);
-            c.reset_and_start_stream(bytes);
+            if !c.reset_and_start_stream(bytes) {
+                return Err("HDA start timed out");
+            }
             let deadline = cpu::now_nanos() + (dur_ms + 18) * 1_000_000;
             let mut aborted = false;
             while cpu::now_nanos() < deadline {

@@ -1,6 +1,7 @@
 #![no_std]
 extern crate alloc;
 pub mod application;
+pub mod audio;
 pub mod builder;
 pub mod elf;
 pub mod files;
@@ -10,6 +11,7 @@ pub mod lifecycle;
 mod math;
 pub mod process;
 pub mod saved_apps;
+pub mod service;
 pub mod surface;
 pub mod tasks;
 

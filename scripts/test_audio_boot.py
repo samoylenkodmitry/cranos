@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Record native application playback on an emulated Intel HDA device."""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import tempfile
+import time
+import wave
+
+from cranos_ctl import CranosClient
+from make_data_volume import create
+from make_usb_image import build_image
+from test_rust_app import Desktop
+from test_task_boot import probe
+
+
+def exercise(port, capture, phase):
+    d = Desktop(CranosClient("127.0.0.1", port), capture)
+
+    def app(action, item=None):
+        args = {"action": action}
+        if item:
+            args.update({key: item[key] for key in ("handle", "run", "surface")})
+        result = d.post("/tool", {"name": "application", "args": args})["result"]
+        assert not result.startswith("error:"), result
+        return json.loads(result)
+
+    def color(label, bgr):
+        data = d.screen(label)
+        off, _, width, height = struct.unpack_from("<IIii", data, 10)
+        pitch = (width * 3 + 3) & ~3
+        row = height - 1 - 246 if height > 0 else 246
+        start = off + row * pitch + 260 * 3
+        assert data[start:start + 60] == bgr * 20, (label, data[start:start + 3])
+
+    first, second, revoked = [a for a in app("list") if a["kind"] == "Process"]
+    if phase == "denied":
+        denied = app("open", revoked)
+        color("denied", bytes.fromhex("0000ff"))
+        app("stop", denied)
+        return
+    run = app("open", first)
+    if phase == "unavailable":
+        color("unavailable", bytes.fromhex("00ffff"))
+    if phase == "cut":
+        time.sleep(0.20)
+        app("stop", run)
+        time.sleep(1.35)
+        return
+    if phase == "busy":
+        other = app("open", second)
+        color("busy", bytes.fromhex("ff0000"))
+        app("stop", other)
+        time.sleep(1.4)
+    if phase == "change":
+        color("note", bytes.fromhex("00ff00"))
+        d.click((228, 199))
+        time.sleep(0.5)
+    if phase == "restart":
+        color("restart", bytes.fromhex("00ff00"))
+        time.sleep(1.4)
+    app("stop", run)
+
+
+def amplitude(samples, frequency):
+    # Goertzel recurrence for one frequency in the captured PCM stream.
+    a = b = 0.0
+    coeff = 2 * math.cos(math.tau * frequency / 48000)
+    for sample in samples:
+        a, b = sample + coeff * a - b, a
+    return math.sqrt(max(0, a * a + b * b - coeff * a * b)) / len(samples)
+
+
+def inspect(path):
+    # QEMU can leave both sizes unset when the harness sends SIGTERM.
+    # Accept that one known header only and preserve the recorded samples.
+    data = bytearray(path.read_bytes())
+    if data[:12] == b"RIFF\0\0\0\0WAVE" and data[36:44] == b"data\0\0\0\0":
+        assert data[12:20] == b"fmt \x10\0\0\0" and len(data) % 4 == 0
+        struct.pack_into("<I", data, 4, len(data) - 8)
+        struct.pack_into("<I", data, 40, len(data) - 44)
+        path.write_bytes(data)
+    with wave.open(str(path)) as wav:
+        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (48000, 2, 2)
+        raw = wav.readframes(wav.getnframes())
+        left = [v[0] for v in struct.iter_unpack("<hh", raw)]
+    active = [i for i, v in enumerate(left) if abs(v) > 10]
+    if path.stem == "denied":
+        assert not active, len(active)
+        print("PASS denied installation produced no signal")
+        return
+    assert active, path.name
+    signal = left[active[0]:active[-1] + 1]
+    duration = len(signal) / 48000
+
+    def verify(samples, hz):
+        assert len(samples) == 6000, len(samples)
+        peak = amplitude(samples, hz)
+        noise = max(amplitude(samples, hz + delta) for delta in (-40, 40))
+        assert peak > max(100, 3 * noise), (path.name, hz, peak, noise)
+        if hz == 880:
+            assert amplitude(samples, 440) < peak / 8, "original note still present"
+        print(f"PASS {path.stem} {hz} Hz, amplitude {peak:.1f}, duration {duration:.3f} s")
+
+    verify(signal[1000:7000], 880 if path.stem == "restart" else 440)
+    if path.stem == "cut":
+        # Waiting beyond the natural duration after Stop catches orphaned DMA.
+        assert 0.15 < duration < 0.65, duration
+    elif path.stem == "change":
+        verify(signal[-8000:-2000], 880)
+    else:
+        assert 1.10 < duration < 1.35, duration
+
+
+def run(args):
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        raise RuntimeError("The cancellation test compares guest playback to host time and requires KVM")
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        data = tmp / "private.img"
+        uid = create(data)
+        manifest, cfg, policy = [tmp / name for name in ("APPS.TXT", "DATA.CFG", "AUDIO.CFG")]
+        names = ["ONE.ELF", "TWO.ELF", "THREE.ELF"]
+        manifest.write_text("".join(f"{name} Music\n" for name in names))
+        digest = hashlib.sha256(args.app.read_bytes()).hexdigest()
+        cfg.write_text(f"{uid}\n0 ONE.ELF {digest}\n")
+        policy.write_text(f"ONE.ELF {digest}\nTWO.ELF {digest}\nTHREE.ELF {'0'*64}\n")
+        files = [(p.name, str(p)) for p in (manifest, cfg, policy)]
+        files += [(name, str(args.app)) for name in names]
+        image = tmp / "esp.img"
+        build_image(str(args.efi), str(image), None, extra_esp_files=files,
+                    net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
+        probe(tmp, image, model_disk=data,
+              exercise=lambda port: exercise(port, args.capture, "unavailable"))
+        print("PASS missing audio device")
+        for phase in ("cut", "busy", "denied", "change", "restart"):
+            path = args.capture / (phase + ".wav")
+            probe(tmp, image, model_disk=data, audio_capture=path,
+                  exercise=lambda port: exercise(port, args.capture, phase))
+            inspect(path)
+        print("PASS playback ownership, cancellation and restored pitch")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    for option in ("efi", "app", "capture"):
+        p.add_argument("--" + option, required=True, type=Path)
+    args = p.parse_args()
+    args.capture.mkdir(exist_ok=True)
+    run(args)

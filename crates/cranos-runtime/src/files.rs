@@ -15,16 +15,9 @@ pub const FRAME: usize = KEY + MAX_FILE;
 const MAGIC: &[u8; 8] = b"CRDIR001";
 pub const READ: u64 = 0x4352_4649_0001_0000;
 pub const WRITE: u64 = 0x4352_4649_0002_0000;
-pub const LENGTH: u64 = 0xffff;
-pub const MAX_REQUESTS: usize = 4;
-pub const OK: u64 = 0x4653_0001_0000_0000;
-pub const MISSING: u64 = 0x4653_0002_0000_0000;
-pub const DENIED: u64 = 0x4653_0003_0000_0000;
-pub const INVALID: u64 = 0x4653_0004_0000_0000;
-pub const FULL: u64 = 0x4653_0005_0000_0000;
-pub const IO: u64 = 0x4653_0006_0000_0000;
-pub const UNAVAILABLE: u64 = 0x4653_0007_0000_0000;
-pub type Result<T> = core::result::Result<T, u64>;
+pub use crate::service::{
+    DENIED, FULL, INVALID, IO, LENGTH, MAX_REQUESTS, MISSING, OK, Result, UNAVAILABLE,
+};
 
 pub trait Volume {
     fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<()>;
@@ -42,31 +35,11 @@ pub fn header(id: &[u8; 16]) -> Vec<u8> {
     out
 }
 
-fn hex<const N: usize>(s: &str) -> Option<[u8; N]> {
-    if s.len() != N * 2 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut result = [0; N];
-    for (i, b) in result.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(result)
-}
-
-pub fn valid_filename(file: &str) -> bool {
-    let Some(stem) = file.strip_suffix(".ELF") else {
-        return false;
-    };
-    (1..=8).contains(&stem.len())
-        && stem
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-}
-
+pub use crate::service::valid_filename;
+use crate::service::{Identity, hex};
 struct Grant {
     slot: u8,
-    file: String,
-    hash: [u8; 32],
+    identity: Identity,
 }
 pub struct Config {
     pub volume: [u8; 16],
@@ -88,19 +61,16 @@ impl Config {
             let mut cols = line.split_ascii_whitespace();
             let slot = cols.next()?.parse::<u8>().ok()?;
             let file = cols.next()?;
-            let hash = hex(cols.next()?)?;
+            let identity = Identity::parse(file, cols.next()?)?;
             if cols.next().is_some()
                 || slot >= SLOTS
-                || !valid_filename(file)
-                || grants.iter().any(|g| g.slot == slot || g.file == file)
+                || grants
+                    .iter()
+                    .any(|g| g.slot == slot || g.identity.file == file)
             {
                 return None;
             }
-            grants.push(Grant {
-                slot,
-                file: file.into(),
-                hash,
-            });
+            grants.push(Grant { slot, identity });
         }
         Some(Self { volume, grants })
     }
@@ -108,8 +78,8 @@ impl Config {
     /// Only the loader supplies file and executable. A process has no slot
     /// selector in its request or response.
     pub fn open(&self, file: &str, executable: &[u8]) -> Option<Namespace> {
-        let grant = self.grants.iter().find(|g| g.file == file)?;
-        if Sha256::digest(executable)[..] != grant.hash {
+        let grant = self.grants.iter().find(|g| g.identity.file == file)?;
+        if !grant.identity.matches(file, executable) {
             return None;
         }
         let mut owner = [0u8; 12];

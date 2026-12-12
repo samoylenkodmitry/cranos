@@ -1,5 +1,5 @@
 //! A bounded IPv4 translator for one application. The guest sees a point-to-
-//! point interface. Only the host resolver and public web servers are reachable.
+//! point interface. The catalog can grant a bounded range of extra public ports.
 use alloc::{collections::VecDeque, vec::Vec};
 
 type Ip = [u8; 4];
@@ -61,7 +61,25 @@ struct Flow {
     expires: u64,
 }
 
+/// Optional public TCP and UDP destinations for one installed client.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ports {
+    first: u16,
+    last: u16,
+}
+
+impl Ports {
+    pub fn new(first: u16, last: u16) -> Option<Self> {
+        (first >= 1024 && first <= last && last - first < 64).then_some(Self { first, last })
+    }
+
+    fn contains(self, port: u16) -> bool {
+        (self.first..=self.last).contains(&port)
+    }
+}
+
 pub struct Router {
+    extra: Option<Ports>,
     pub link: Link,
     next: u16,
     flows: Vec<Flow>,
@@ -135,8 +153,9 @@ fn checksums(p: &mut [u8]) {
 }
 
 impl Router {
-    pub fn new(link: Link, seed: u16) -> Self {
+    pub fn new(link: Link, seed: u16, extra: Option<Ports>) -> Self {
         Self {
+            extra,
             link,
             next: seed % COUNT,
             flows: Vec::new(),
@@ -194,6 +213,11 @@ impl Router {
         let (remote, open) = match (proto, port) {
             (UDP, 53) if dst == RESOLVER && self.link.dns != [0; 4] => (self.link.dns, true),
             (TCP, 80 | 443) if self.link.public(dst) => (dst, p[33] & 0x17 == 2),
+            (TCP | UDP, _)
+                if self.extra.is_some_and(|r| r.contains(port)) && self.link.public(dst) =>
+            {
+                (dst, proto == UDP || p[33] & 0x17 == 2)
+            }
             _ => return None,
         };
         let mapped = self.map(
@@ -238,7 +262,7 @@ impl Router {
             return true;
         }
         let mut reply = p.to_vec();
-        if p[9] == UDP {
+        if p[9] == UDP && f.key.port == 53 {
             reply[12..16].copy_from_slice(&RESOLVER);
         }
         reply[16..20].copy_from_slice(&CLIENT);
@@ -304,8 +328,37 @@ mod tests {
         r
     }
     #[test]
+    fn extra_ports_preserve_peer_addresses_and_require_a_matching_lease() {
+        let range = Ports::new(27015, 27050);
+        for proto in [TCP, UDP] {
+            let mut plain = Router::new(LINK, 0, None);
+            let mut granted = Router::new(LINK, 0, range);
+            for port in [27015, 27021, 27050] {
+                let original = data(proto, PEER, port);
+                let mut wire = original.clone();
+                assert_eq!(plain.outgoing(&mut wire, 1), None);
+                assert_eq!(granted.outgoing(&mut wire, 1), Some(PEER));
+                let reply = response(&wire);
+                assert!(!plain.incoming(&reply, 2));
+                assert!(granted.incoming(&reply, 2));
+                assert_eq!(granted.pop(), Some(response(&original)));
+                assert!(!granted.incoming(&reply, 304));
+            }
+            for (ip, port) in [
+                (LINK.ip, 27015),
+                (LINK.gateway, 27015),
+                ([192, 168, 1, 50], 27050),
+                (PEER, 27014),
+                (PEER, 27051),
+            ] {
+                assert_eq!(granted.outgoing(&mut data(proto, ip, port), 1), None);
+            }
+        }
+    }
+
+    #[test]
     fn a_burst_wakes_the_receiver_until_the_last_packet_leaves() {
-        let mut r = Router::new(LINK, 0);
+        let mut r = Router::new(LINK, 0, None);
         let mut p = data(TCP, PEER, 443);
         assert_eq!(r.outgoing(&mut p, 0), Some(PEER));
         let reply = response(&p);
@@ -330,7 +383,7 @@ mod tests {
     #[test]
     fn only_matching_replies_reach_the_active_session() {
         for (proto, peer, port, dst) in [(TCP, PEER, 443, PEER), (UDP, RESOLVER, 53, LINK.dns)] {
-            let mut r = Router::new(LINK, 0);
+            let mut r = Router::new(LINK, 0, None);
             let p = data(proto, peer, port);
             let mut wire = p.clone();
             assert_eq!(r.outgoing(&mut wire, 1), Some(dst));
@@ -345,13 +398,13 @@ mod tests {
             assert!(r.incoming(&reply, 2));
             assert_eq!(r.pop(), Some(response(&p)));
             assert!(!r.incoming(&reply, 304));
-            assert!(!Router::new(LINK, 1).incoming(&reply, 3));
+            assert!(!Router::new(LINK, 1, None).incoming(&reply, 3));
         }
     }
 
     #[test]
     fn private_addresses_non_web_services_and_broken_packets_are_denied() {
-        let mut r = Router::new(LINK, 0);
+        let mut r = Router::new(LINK, 0, None);
         for dst in [
             CLIENT,
             LINK.gateway,

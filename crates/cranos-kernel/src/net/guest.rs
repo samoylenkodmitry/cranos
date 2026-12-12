@@ -2,7 +2,7 @@
 //! packets. Closing the window drops the lease even in the middle of a transfer.
 use super::{ETH_TYPE_IPV4, NET_STATE, NetStack, cpu, is_airgap, is_ready};
 use cranos_runtime::{
-    guest_net::{Link, Router},
+    guest_net::{Link, Ports, Router},
     surface::Binding,
 };
 use std::sync::{Mutex, MutexGuard};
@@ -22,7 +22,7 @@ fn link(st: &NetStack) -> Link {
 
 pub struct Lease(Binding);
 impl Lease {
-    pub fn open(id: Binding) -> Result<Self, String> {
+    pub fn open(id: Binding, extra: Option<Ports>) -> Result<Self, String> {
         if is_airgap() || !is_ready() {
             return Err("Host networking unavailable".into());
         }
@@ -40,7 +40,7 @@ impl Lease {
                 st.send_arp(1, [0; 6], hop, [0xff; 6]);
             }
         }
-        *slot = Some((id, Router::new(link(st), cpu::now_nanos() as u16)));
+        *slot = Some((id, Router::new(link(st), cpu::now_nanos() as u16, extra)));
         Ok(Self(id))
     }
 }

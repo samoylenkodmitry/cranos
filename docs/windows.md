@@ -1,0 +1,59 @@
+# Windows applications under CranOS
+
+The [Linux launcher](linux-window.md) starts a disposable AMD SVM guest. Wine runs inside that guest as UID 1000. The Wine configuration tool and the Steam client use the same X11 and input path as Chrome. Each launch mounts a fresh writable overlay on a read-only Wine prefix. Closing the guest discards its files. The current guest uses Mesa software rendering. It has no path to the host GPU or headset.
+
+## Wine
+
+The [image builder](../scripts/linux_app/build.py) runs on x86-64 Arch Linux as a regular user with UID 1000. The builder requires the Linux launcher packages plus Wine with WoW64 support, bubblewrap, Mesa, mesa-utils, libglvnd, glu, vulkan-icd-loader, modinfo and zstd. The Linux guest kernel needs a matching overlay module. The examples use the installed LTS kernel release. Replace it with the exact release of the guest kernel.
+
+```sh
+mkdir -p dist/linux
+python3 scripts/linux_app/build.py --out dist/linux/wine --wine 6.18.65-1-lts --no-chrome
+```
+
+The builder creates an empty prefix in a private mount namespace with no network. It runs the 64-bit and 32-bit Windows command interpreters before it imports any client. The initialization step has its own display. The [boot instructions](linux-window.md#installed-linux-applications) describe installation of the image and catalog.
+
+## Remote access
+
+Open boots allow remote viewing and input. Set a fresh random bearer token in `/EFI/cranos/token` before a private session. CranOS disables VNC on protected boots. The health response reports `auth_required: true` and `vnc_port: 0`. The HTTP console still uses plaintext. Use a trusted network and stop all capture tools before any sign-in.
+
+## Private Steam client
+
+The builder requires an updated Windows Steam installation with a Win64 package manifest. Use a trusted installation. Close Steam before exporting it. The exporter checks file sizes and CRCs against the local manifest. Those checks cannot authenticate a publisher. The exporter accepts the original Valve helper from a CranVR installation if its checksum matches. It preserves empty package directories. It excludes the host profile, account configuration and saved logins.
+
+```sh
+python3 scripts/linux_app/steam_client.py /path/to/Steam dist/linux/client
+python3 scripts/linux_app/build.py --out dist/linux/apps \
+    --web 6.18.65-1-lts --url https://www.chromium.org/ --calculator \
+    --steam dist/linux/client --wine-font /path/to/arial.ttf \
+    --wine-font /path/to/segoeui.ttf
+```
+
+The `--wine-font` option adds a trusted TrueType font before Wine registers fonts. Use local fonts with appropriate licenses. Steam showed empty labels with the base DejaVu set. The test with Arial, Segoe UI and other Windows fonts registered at setup showed readable labels. The same Steam build crashed with its internal browser sandbox active even with the fonts installed.
+
+The second command accepts the original Steam directory directly. A separate export helps when the installation lives on another machine. The optional `--game /path/to/steamapps/appmanifest_620980.acf` adds one installed Windows game. The builder copies the entire corresponding game directory. Use a clean copy without personal files or mods. The builder retains installation and depot metadata. It omits the owner and launch options. Keep these files and the whole image private. Steam controls game ownership and launch. A successful image build only proves that the files were packaged.
+
+The optional `--lavapipe /path/to/vulkan-swrast/usr` includes the CPU Vulkan driver. The machine needs vulkan-tools and matching Mesa dependencies. The catalog gives Steam 3072 MiB and public TCP and UDP ports 27015 through 27050 in addition to web access. The [Valve port list](https://help.steampowered.com/en/faqs/view/2ea8-4d75-da21-31eb) covers other services. The Steam grant leaves local network access disabled.
+
+Wine 11.22 crashed in Steam's embedded browser helper during the initial tests. The optional `--steam-no-cef-sandbox` build flag disables the Chromium Embedded Framework sandbox inside Steam. This reduces isolation between web content and other processes in the guest. The launcher labels that session **Steam (CEF sandbox off)**. The flag leaves Chrome and other guests unchanged. Treat this mode as a short compatibility test. Avoid entering a password or storing a login in it. Use the [Steam mobile app](https://store.steampowered.com/mobile/?show=steamapp) for any owner-approved sign-in. Keep the QR code and account screens out of recordings. A new launch requires a new sign-in. Local saves in the overlay disappear at close.
+
+## Boot test
+
+The example with Chrome and XCalc supports a repeatable Wine test under KVM with nested AMD SVM. The test checks a public page and verifies that the next applications have no network grant. It clicks the Graphics tab in Wine and checks for the font sample. It checks the guest memory counter after each close. It does not submit credentials or start Steam.
+
+```sh
+python3 scripts/test_linux_app.py --efi dist/cranos.efi \
+  --kernel /boot/vmlinuz-linux-lts --initrd /path/to/CRANOSBL.CPO \
+  --bundle dist/linux/apps --capture dist/linux/check-wine --web --wine
+```
+
+## Direct3D 11 test
+
+The [Win64 test](../scripts/linux_app/d3dcheck.c) clears one render target twice. Each pass compares all 76800 pixels against the expected color. A CPU driver can pass this test. It measures neither GPU throughput nor game performance.
+
+```sh
+x86_64-w64-mingw32-gcc -Wall -Werror -Os -s scripts/linux_app/d3dcheck.c \
+  -ld3d11 -o dist/linux/d3dcheck.exe
+```
+
+Add `--d3d11 dist/linux/d3dcheck.exe` to the boot test. GNU cpio adds the program to a temporary copy of the uncompressed newc initramfs. The original image stays unchanged. The boot test runs the probe in a separate Wine session before it starts the browser.

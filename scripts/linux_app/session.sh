@@ -2,7 +2,12 @@
 set -euo pipefail
 test "$UID" = 1000
 cd "$HOME"
-Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset -extension GLX &
+options=(-extension GLX)
+if [[ -n ${WINEPREFIX:-} ]]; then
+    options=(+extension GLX)
+    export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=1
+fi
+Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset "${options[@]}" &
 server=$!
 trap 'kill "$server" 2>/dev/null || true' EXIT
 for ((i=0;i<100;i++)); do

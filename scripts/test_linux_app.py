@@ -7,7 +7,10 @@ entry. The host has KVM and nested AMD SVM. No desktop on the host is used.
 import argparse
 from pathlib import Path
 import re
+import secrets
+import shutil
 import struct
+import subprocess
 import tempfile
 import time
 
@@ -26,7 +29,7 @@ def region(bmp, x, y, w, h):
     return b"".join(bmp[i:i + 3 * w] for i in rows)
 
 
-def check(client, capture, browse_seconds=0, web=False):
+def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False):
     desktop = Desktop(client, capture)
 
     def job(action, **args):
@@ -56,7 +59,7 @@ def check(client, capture, browse_seconds=0, web=False):
                 if not bands or y > bands[-1][1] + 2:
                     bands.append([y, y])
                 bands[-1][1] = y
-        assert len(bands) == 2, ("Linux menu", bands)
+        assert (len(bands) in (3, 4) if wine else len(bands) == 2), ("Linux menu", bands)
         desktop.click((x + 20, sum(bands[index]) // 2))
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
@@ -85,7 +88,31 @@ def check(client, capture, browse_seconds=0, web=False):
         desktop.post("/desktop", dict(action="close", app="guest", surface_id=surface))
         released()
 
+    def wine_settings():
+        third = start(2)
+        assert state()["web"] is None
+        # Wine 11 opens its Applications tab with a large white list box.
+        def pane(bmp):
+            return region(bmp, 306, 320, 302, 155)
+
+        # The Graphics tab adds a black font sample where the list was empty.
+        def sample(bmp):
+            return region(bmp, 305, 414, 280, 26).count(b"\x00\x00\x00")
+
+        wait_for("wine", lambda b: pane(b).count(b"\xff\xff\xff") > 33000 and sample(b) < 50)
+        desktop.click((480, 207))
+        wait_for("graphics", lambda b: sample(b) > 300)
+        assert state()["input_frames"] > 0
+        close(third)
+        print("PASS Wine responded to input and released guest memory")
+
     released()
+    if d3d11:
+        result = job("run", blk="vol0:/cranos/desktop.img", inputs="", mem_mib=1344,
+                     max_exits=16000000, cmd="CRANOS_TEST_D3D=1 bash /mnt/launch.sh wine")
+        assert "exit_status=0 " in result and "PASS D3D11 clear and readback" in result, result
+        print(result)
+        released()
     # Keep a completed compiler receipt. The same read-only disk contains
     # bash, so the fixture does not require a second image with a toolchain.
     previous = job("run", blk="vol0:/cranos/desktop.img", inputs="", cmd="echo previous-job")
@@ -111,6 +138,8 @@ def check(client, capture, browse_seconds=0, web=False):
         wait_for("calculator", lambda b: b.count(b"\xff\xff\xff") > 200000)
         close(second)
         print("PASS network lease absent on next application")
+        if wine:
+            wine_settings()
         return
     assert state()["web"] is None
     # The blue notes and green tip are actual rendered ArchWiki content.
@@ -168,6 +197,8 @@ def check(client, capture, browse_seconds=0, web=False):
     wait_for("digits", lambda b: digits(b) != digits(initial))
     close(second)
     assert job("status", build_id=build) == previous
+    if wine:
+        wine_settings()
     print("PASS compiler receipt survived both application sessions")
     print("PASS second X11 client, stale close rejection and guest memory release")
 
@@ -178,22 +209,35 @@ def main():
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--browse-seconds", type=int, default=0, help="alternate Page Down and Home")
     parser.add_argument("--web", action="store_true", help="enable QEMU internet and test the public Chromium site")
+    parser.add_argument("--wine", action="store_true", help="exercise Wine after Chrome and XCalc")
+    parser.add_argument("--d3d11", type=Path, help="add the compiled Direct3D test to a temporary initramfs")
     args = parser.parse_args()
+    if args.d3d11 and not args.wine:
+        parser.error("--d3d11 requires --wine")
     if args.web and args.browse_seconds:
         parser.error("--browse-seconds is for the offline test")
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
+        initrd = args.initrd
+        if args.d3d11:
+            initrd = tmp / "test.cpo"
+            shutil.copyfile(args.initrd, initrd)
+            shutil.copyfile(args.d3d11, tmp / "d3dcheck.exe")
+            subprocess.run(["cpio", "-o", "-H", "newc", "-A", "-F", initrd],
+                           input=b"d3dcheck.exe\n", cwd=tmp, check=True)
         disk = tmp / "data.img"
         boot = tmp / "esp.img"
         build_gpt_ext4_disk(str(args.bundle / "desktop.img"), str(disk), str(tmp / "root"),
                             kernel=str(args.kernel))
-        build_image(str(args.efi), str(boot), None,
-                    extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)),
+        token = secrets.token_hex(32)
+        build_image(str(args.efi), str(boot), None, token=token,
+                    extra_esp_files=[("CRANOSBL.CPO", str(initrd)),
                                      ("LINUX.CFG", str(args.bundle / "LINUX.CFG"))],
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-        probe(tmp, boot, model_disk=disk, allow_web=args.web,
-              exercise=lambda port: check(CranosClient("127.0.0.1", port), args.capture, args.browse_seconds, args.web))
+        probe(tmp, boot, model_disk=disk, allow_web=args.web, console_token=token,
+              exercise=lambda port: check(CranosClient("127.0.0.1", port, token=token), args.capture,
+                                          args.browse_seconds, args.web, args.wine, bool(args.d3d11)))
 
 
 if __name__ == "__main__":

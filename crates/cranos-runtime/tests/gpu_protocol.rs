@@ -1,8 +1,8 @@
 use cranos_runtime::gpu_protocol::{
     ClientOpenResp, CreateBlobReq, CreateBlobResp, ExportBlobResp, FenceEvent,
     FenceSubmissionLedger, Frame, FrameDecoder, GrantedBlobPageTable, HEADER_BYTES, HelloResp,
-    MAX_PAYLOAD, MapBlobResp, Opcode, PfnRun, ServiceBackingRegions, WIRE_MAGIC, WIRE_VERSION,
-    WireStatus, validate_pfn_runs_to_spans,
+    MAX_PAYLOAD, MAX_QUEUES_PER_CLIENT, MapBlobResp, Opcode, PfnRun, ServiceBackingRegions,
+    WIRE_MAGIC, WIRE_VERSION, WireStatus, validate_pfn_runs_to_spans,
 };
 use cranos_runtime::gpu_service::{BlobCacheMode, ClientGrant, RevocationId};
 use cranos_runtime::npt_plan::{NptMemoryType, NptPageSize, PAGE_2M, PAGE_4K};
@@ -238,7 +238,7 @@ fn fence_ledger_binds_queue_and_mapping_generation_strictly() {
     };
 
     // Chrome submits fence 5 on (ctx=1, ring=0) for (resource=7, mapping_generation=1).
-    ledger.record_submit(chrome, 1, 0, 5, 7, 1).unwrap();
+    let svc5 = ledger.record_submit(chrome, 1, 0, 5, 7, 1).unwrap();
     // Duplicate/non-monotonic fence rejected.
     assert!(ledger.record_submit(chrome, 1, 0, 5, 7, 1).is_err());
 
@@ -249,19 +249,19 @@ fn fence_ledger_binds_queue_and_mapping_generation_strictly() {
     assert!(ledger.record_submit(chrome, 1, 0, 5, 7, 2).is_err());
 
     // Late completion of fence 5 arrives -> retires 0 and CANNOT authorize gen 2.
-    assert_eq!(ledger.retire_fence(chrome, 1, 0, 5), 0);
+    assert_eq!(ledger.retire_fence(chrome, 1, 0, svc5), 0);
     assert!(ledger.authorize_present(chrome, 1, 0, 7, 2, 5).is_err());
 
     // Submit fence 6 on ring 0 for gen 1 and fence 20 on ring 1 for gen 1.
     // Retiring fence 20 on ring 1 must NOT authorize pending fence 6 on ring 0!
-    ledger.record_submit(chrome, 1, 0, 6, 7, 1).unwrap();
-    ledger.record_submit(chrome, 1, 1, 20, 7, 1).unwrap();
-    assert_eq!(ledger.retire_fence(chrome, 1, 1, 20), 1);
+    let svc6 = ledger.record_submit(chrome, 1, 0, 6, 7, 1).unwrap();
+    let svc20 = ledger.record_submit(chrome, 1, 1, 20, 7, 1).unwrap();
+    assert_eq!(ledger.retire_fence(chrome, 1, 1, svc20), 1);
     assert!(ledger.authorize_present(chrome, 1, 1, 7, 1, 20).is_ok());
     assert!(ledger.authorize_present(chrome, 1, 0, 7, 1, 6).is_err());
 
     // Once fence 6 retires on ring 0, gen 1 is authorized on ring 0, but gen 2 still fails.
-    assert_eq!(ledger.retire_fence(chrome, 1, 0, 6), 1);
+    assert_eq!(ledger.retire_fence(chrome, 1, 0, svc6), 1);
     assert!(ledger.authorize_present(chrome, 1, 0, 7, 1, 6).is_ok());
     assert!(ledger.authorize_present(chrome, 1, 0, 7, 2, 6).is_err());
     // Monotonicity also persists after retirement (inflight is empty, watermark is still 6).
@@ -269,12 +269,12 @@ fn fence_ledger_binds_queue_and_mapping_generation_strictly() {
 
     // Cross-client isolation: Steam cannot use Chrome's completed fence, and revoking Chrome
     // leaves Steam's submission intact.
-    ledger.record_submit(steam, 1, 0, 10, 7, 1).unwrap();
+    let svc_steam10 = ledger.record_submit(steam, 1, 0, 10, 7, 1).unwrap();
     assert!(ledger.authorize_present(steam, 1, 0, 7, 1, 6).is_err());
     ledger.revoke_grant(chrome);
     assert!(ledger.authorize_present(chrome, 1, 0, 7, 1, 6).is_err());
     assert_eq!(ledger.inflight_count(steam), 1);
-    assert_eq!(ledger.retire_fence(steam, 1, 0, 10), 1);
+    assert_eq!(ledger.retire_fence(steam, 1, 0, svc_steam10), 1);
     assert!(ledger.authorize_present(steam, 1, 0, 7, 1, 10).is_ok());
 
     // Context teardown clears completed bindings for that context.
@@ -285,30 +285,46 @@ fn fence_ledger_binds_queue_and_mapping_generation_strictly() {
     // Submit 5 for resource A (100) and 6 for resource B (200) on the same queue.
     // Unknown future completion 999 must retire nothing.
     // Retiring 6 must authorize (A, 5) and (B, 6) ONLY — authorize_present(B, 5) MUST fail.
-    ledger.record_submit(steam, 2, 0, 5, 100, 1).unwrap();
-    ledger.record_submit(steam, 2, 0, 6, 200, 1).unwrap();
+    let _svc_a5 = ledger.record_submit(steam, 2, 0, 5, 100, 1).unwrap();
+    let svc_b6 = ledger.record_submit(steam, 2, 0, 6, 200, 1).unwrap();
     assert_eq!(ledger.retire_fence(steam, 2, 0, 999), 0);
     assert_eq!(ledger.inflight_count(steam), 2);
     assert!(ledger.authorize_present(steam, 2, 0, 100, 1, 5).is_err());
     assert!(ledger.authorize_present(steam, 2, 0, 200, 1, 6).is_err());
 
-    assert_eq!(ledger.retire_fence(steam, 2, 0, 6), 2);
+    assert_eq!(ledger.retire_fence(steam, 2, 0, svc_b6), 2);
     assert!(ledger.authorize_present(steam, 2, 0, 100, 1, 5).is_ok());
     assert!(ledger.authorize_present(steam, 2, 0, 200, 1, 6).is_ok());
     assert!(ledger.authorize_present(steam, 2, 0, 200, 1, 5).is_err());
     assert!(ledger.authorize_present(steam, 2, 0, 100, 1, 6).is_err());
 
     // Destroyed context reuse check (Codex #49 review):
-    // Submit 10 on ctx 3, destroy ctx 3, recreate ctx 3 and submit 1.
-    // Delayed completion of old 10 must NOT retire new 1!
-    ledger.record_submit(steam, 3, 0, 10, 300, 1).unwrap();
+    // Submit guest fence 10 on ctx 3, destroy ctx 3, recreate ctx 3 and submit BOTH guest fence 1
+    // and the SAME guest fence 10. Delayed completion of old 10's service_fence_id must retire 0!
+    let svc_old10 = ledger.record_submit(steam, 3, 0, 10, 300, 1).unwrap();
     ledger.destroy_context(steam, 3);
-    ledger.record_submit(steam, 3, 0, 1, 301, 1).unwrap();
-    assert_eq!(ledger.retire_fence(steam, 3, 0, 10), 0);
-    assert_eq!(ledger.inflight_count(steam), 1);
+    let _svc_new1 = ledger.record_submit(steam, 3, 0, 1, 301, 1).unwrap();
+    let svc_new10 = ledger.record_submit(steam, 3, 0, 10, 302, 1).unwrap();
+    assert_ne!(svc_old10, svc_new10);
+    assert_eq!(ledger.retire_fence(steam, 3, 0, svc_old10), 0);
+    assert_eq!(ledger.inflight_count(steam), 2);
     assert!(ledger.authorize_present(steam, 3, 0, 301, 1, 1).is_err());
-    assert_eq!(ledger.retire_fence(steam, 3, 0, 1), 1);
+    assert!(ledger.authorize_present(steam, 3, 0, 302, 1, 10).is_err());
+    assert_eq!(ledger.retire_fence(steam, 3, 0, svc_new10), 2);
     assert!(ledger.authorize_present(steam, 3, 0, 301, 1, 1).is_ok());
+    assert!(ledger.authorize_present(steam, 3, 0, 302, 1, 10).is_ok());
+
+    // Capacity rejection regression (Codex #49 review):
+    // Rejected new ctx_id submissions past MAX_QUEUES_PER_CLIENT must NOT grow contexts.
+    let mut cap_ledger = FenceSubmissionLedger::new();
+    for ctx_id in 1..=(MAX_QUEUES_PER_CLIENT as u32) {
+        cap_ledger.record_submit(chrome, ctx_id, 0, 1, 1, 1).unwrap();
+    }
+    assert_eq!(cap_ledger.active_context_count(chrome), MAX_QUEUES_PER_CLIENT);
+    for extra_ctx in (MAX_QUEUES_PER_CLIENT as u32 + 1)..=(MAX_QUEUES_PER_CLIENT as u32 + 16) {
+        assert!(cap_ledger.record_submit(chrome, extra_ctx, 0, 1, 1, 1).is_err());
+    }
+    assert_eq!(cap_ledger.active_context_count(chrome), MAX_QUEUES_PER_CLIENT);
 }
 
 #[test]

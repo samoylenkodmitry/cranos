@@ -1055,7 +1055,8 @@ struct InflightFence {
     ctx_id: u32,
     ctx_generation: u64,
     ring_idx: u32,
-    fence_id: u64,
+    guest_fence_id: u64,
+    service_fence_id: u64,
     resource_id: u32,
     mapping_generation: u64,
 }
@@ -1066,24 +1067,29 @@ struct CompletedFence {
     ctx_id: u32,
     ctx_generation: u64,
     ring_idx: u32,
-    fence_id: u64,
+    guest_fence_id: u64,
     resource_id: u32,
     mapping_generation: u64,
 }
 
 /// Per-queue submission ledger binding each exact `(grant, ctx_id, ctx_generation, ring_idx,
-/// fence_id)` to the exact `(resource_id, mapping_generation)` active at submit time.
+/// guest_fence_id)` to a globally unique monotonic `service_fence_id` and the exact
+/// `(resource_id, mapping_generation)` active at submit time.
 ///
 /// Security invariants:
 /// - Retains exact retired fence identities (so retiring fence 6 for resource B never authorizes
 ///   presenting resource B at fence 5 submitted for resource A).
-/// - Rejects unknown/future completions that do not match an active in-flight submission on the
-///   current context generation (retiring nothing).
-/// - Assigns a fresh monotonic `ctx_generation` whenever a destroyed `ctx_id` is recreated so a
-///   delayed completion from the old context can never retire a fence on the new context.
+/// - Allocates a unique monotonic `service_fence_id` per submission so destroying a context after
+///   guest fence 10, recreating the same `ctx_id`, and reusing guest fence 1 or 10 cannot be
+///   retired by a delayed wire completion for the old context's `service_fence_id`.
+/// - Rejects unknown/future completions that do not match an active in-flight `service_fence_id`
+///   on the current context generation (retiring nothing).
+/// - Validates queue and in-flight capacity before creating any context entry so rejected
+///   submissions cannot grow `contexts`.
 #[derive(Clone, Debug, Default)]
 pub struct FenceSubmissionLedger {
     next_ctx_generation: u64,
+    next_service_fence_id: u64,
     contexts: Vec<ContextSlot>,
     watermarks: Vec<QueueWatermark>,
     inflight: Vec<InflightFence>,
@@ -1094,6 +1100,7 @@ impl FenceSubmissionLedger {
     pub const fn new() -> Self {
         Self {
             next_ctx_generation: 1,
+            next_service_fence_id: 1,
             contexts: Vec::new(),
             watermarks: Vec::new(),
             inflight: Vec::new(),
@@ -1108,32 +1115,19 @@ impl FenceSubmissionLedger {
             .map(|c| c.ctx_generation)
     }
 
-    fn ensure_ctx_generation(&mut self, grant: ClientGrant, ctx_id: u32) -> u64 {
-        if let Some(gen_id) = self.active_ctx_generation(grant, ctx_id) {
-            return gen_id;
-        }
-        let gen_id = self.next_ctx_generation.max(1);
-        self.next_ctx_generation = gen_id.saturating_add(1);
-        self.contexts.push(ContextSlot {
-            grant,
-            ctx_id,
-            ctx_generation: gen_id,
-        });
-        gen_id
-    }
-
-    /// Records a newly submitted fence bound to the exact `(grant, ctx_id, ctx_generation,
-    /// ring_idx, resource_id, mapping_generation)`.
+    /// Records a newly submitted guest fence bound to `(grant, ctx_id, ring_idx, resource_id,
+    /// mapping_generation)` and returns the unique monotonic `service_fence_id` to send to the
+    /// GPU-service renderer in `OP_CREATE_FENCE`.
     pub fn record_submit(
         &mut self,
         grant: ClientGrant,
         ctx_id: u32,
         ring_idx: u32,
-        fence_id: u64,
+        guest_fence_id: u64,
         resource_id: u32,
         mapping_generation: u64,
-    ) -> Result<(), String> {
-        if fence_id == 0 || resource_id == 0 || mapping_generation == 0 {
+    ) -> Result<u64, String> {
+        if guest_fence_id == 0 || resource_id == 0 || mapping_generation == 0 {
             return Err(String::from(
                 "fence_id, resource_id, and mapping_generation must be non-zero",
             ));
@@ -1145,21 +1139,24 @@ impl FenceSubmissionLedger {
             ));
         }
 
-        let ctx_generation = self.ensure_ctx_generation(grant, ctx_id);
-
-        if let Some(wm) = self.watermarks.iter_mut().find(|w| {
-            w.grant == grant
-                && w.ctx_id == ctx_id
-                && w.ctx_generation == ctx_generation
-                && w.ring_idx == ring_idx
-        }) {
-            if fence_id <= wm.last_submitted_fence {
+        // Check existing queue monotonicity or queue capacity BEFORE allocating any context slot
+        // so rejected new ctx_id submissions leave `contexts` unchanged.
+        let existing_ctx_gen = self.active_ctx_generation(grant, ctx_id);
+        let existing_wm_idx = existing_ctx_gen.and_then(|cg| {
+            self.watermarks.iter().position(|w| {
+                w.grant == grant
+                    && w.ctx_id == ctx_id
+                    && w.ctx_generation == cg
+                    && w.ring_idx == ring_idx
+            })
+        });
+        if let Some(idx) = existing_wm_idx {
+            let last = self.watermarks[idx].last_submitted_fence;
+            if guest_fence_id <= last {
                 return Err(format!(
-                    "non-monotonic fence {fence_id} <= {} on ctx={ctx_id} ring={ring_idx}",
-                    wm.last_submitted_fence
+                    "non-monotonic fence {guest_fence_id} <= {last} on ctx={ctx_id} ring={ring_idx}"
                 ));
             }
-            wm.last_submitted_fence = fence_id;
         } else {
             let queue_count = self.watermarks.iter().filter(|w| w.grant == grant).count();
             if queue_count >= MAX_QUEUES_PER_CLIENT {
@@ -1167,12 +1164,38 @@ impl FenceSubmissionLedger {
                     "client fence queue limit ({MAX_QUEUES_PER_CLIENT}) reached"
                 ));
             }
+        }
+
+        let service_fence_id = self.next_service_fence_id.max(1);
+        let next_svc = service_fence_id
+            .checked_add(1)
+            .ok_or_else(|| String::from("service fence ID space exhausted"))?;
+        let ctx_generation = match existing_ctx_gen {
+            Some(cg) => cg,
+            None => {
+                let cg = self.next_ctx_generation.max(1);
+                self.next_ctx_generation = cg
+                    .checked_add(1)
+                    .ok_or_else(|| String::from("context generation space exhausted"))?;
+                self.contexts.push(ContextSlot {
+                    grant,
+                    ctx_id,
+                    ctx_generation: cg,
+                });
+                cg
+            }
+        };
+        self.next_service_fence_id = next_svc;
+
+        if let Some(idx) = existing_wm_idx {
+            self.watermarks[idx].last_submitted_fence = guest_fence_id;
+        } else {
             self.watermarks.push(QueueWatermark {
                 grant,
                 ctx_id,
                 ctx_generation,
                 ring_idx,
-                last_submitted_fence: fence_id,
+                last_submitted_fence: guest_fence_id,
             });
         }
 
@@ -1181,24 +1204,26 @@ impl FenceSubmissionLedger {
             ctx_id,
             ctx_generation,
             ring_idx,
-            fence_id,
+            guest_fence_id,
+            service_fence_id,
             resource_id,
             mapping_generation,
         });
-        Ok(())
+        Ok(service_fence_id)
     }
 
     /// Retires in-flight fences on the currently active `(grant, ctx_id, ring_idx)` with
-    /// `fence_id <= completed_fence_id` ONLY when `completed_fence_id` exactly matches a live
-    /// in-flight submission on that queue and context generation.
+    /// `service_fence_id <= completed_service_fence_id` ONLY when `completed_service_fence_id`
+    /// exactly matches a live in-flight submission on that queue and active context generation.
     ///
-    /// Unknown/future fence IDs and delayed completions from destroyed contexts retire `0` items.
+    /// Unknown/future fence IDs and delayed completions from destroyed contexts (even if the new
+    /// context reused the exact same `ctx_id` and `guest_fence_id`) retire `0` items.
     pub fn retire_fence(
         &mut self,
         grant: ClientGrant,
         ctx_id: u32,
         ring_idx: u32,
-        completed_fence_id: u64,
+        completed_service_fence_id: u64,
     ) -> usize {
         let Some(ctx_generation) = self.active_ctx_generation(grant, ctx_id) else {
             return 0;
@@ -1208,7 +1233,7 @@ impl FenceSubmissionLedger {
                 && f.ctx_id == ctx_id
                 && f.ctx_generation == ctx_generation
                 && f.ring_idx == ring_idx
-                && f.fence_id == completed_fence_id
+                && f.service_fence_id == completed_service_fence_id
         });
         if !exact_submitted {
             return 0;
@@ -1221,7 +1246,7 @@ impl FenceSubmissionLedger {
                 && item.ctx_id == ctx_id
                 && item.ctx_generation == ctx_generation
                 && item.ring_idx == ring_idx
-                && item.fence_id <= completed_fence_id
+                && item.service_fence_id <= completed_service_fence_id
             {
                 retired += 1;
                 let client_completed =
@@ -1237,7 +1262,7 @@ impl FenceSubmissionLedger {
                     ctx_id: item.ctx_id,
                     ctx_generation: item.ctx_generation,
                     ring_idx: item.ring_idx,
-                    fence_id: item.fence_id,
+                    guest_fence_id: item.guest_fence_id,
                     resource_id: item.resource_id,
                     mapping_generation: item.mapping_generation,
                 });
@@ -1250,7 +1275,7 @@ impl FenceSubmissionLedger {
     }
 
     /// Verifies that the exact submitted identity `(grant, ctx_id, active_ctx_generation,
-    /// ring_idx, fence_id)` retired for the exact `(resource_id, current_mapping_generation)`.
+    /// ring_idx, guest_fence_id)` retired for the exact `(resource_id, current_mapping_generation)`.
     pub fn authorize_present(
         &self,
         grant: ClientGrant,
@@ -1258,9 +1283,9 @@ impl FenceSubmissionLedger {
         ring_idx: u32,
         resource_id: u32,
         current_mapping_generation: u64,
-        fence_id: u64,
+        guest_fence_id: u64,
     ) -> Result<(), String> {
-        if fence_id == 0 || resource_id == 0 || current_mapping_generation == 0 {
+        if guest_fence_id == 0 || resource_id == 0 || current_mapping_generation == 0 {
             return Err(String::from(
                 "present requires non-zero fence_id, resource_id, and mapping_generation",
             ));
@@ -1275,13 +1300,13 @@ impl FenceSubmissionLedger {
                 && c.ring_idx == ring_idx
                 && c.resource_id == resource_id
                 && c.mapping_generation == current_mapping_generation
-                && c.fence_id == fence_id
+                && c.guest_fence_id == guest_fence_id
         });
         if matched {
             Ok(())
         } else {
             Err(format!(
-                "exact fence {fence_id} not completed on ctx={ctx_id} ring={ring_idx} for resource {resource_id} mapping_generation {current_mapping_generation}"
+                "exact fence {guest_fence_id} not completed on ctx={ctx_id} ring={ring_idx} for resource {resource_id} mapping_generation {current_mapping_generation}"
             ))
         }
     }
@@ -1307,7 +1332,8 @@ impl FenceSubmissionLedger {
     }
 
     /// Destroys `(grant, ctx_id)`, purging its queues, in-flight fences, and completed identities;
-    /// any subsequent reuse of `ctx_id` gets a fresh monotonic `ctx_generation`.
+    /// any subsequent reuse of `ctx_id` gets a fresh monotonic `ctx_generation` and disjoint
+    /// `service_fence_id` values.
     pub fn destroy_context(&mut self, grant: ClientGrant, ctx_id: u32) {
         self.contexts
             .retain(|c| !(c.grant == grant && c.ctx_id == ctx_id));
@@ -1330,6 +1356,10 @@ impl FenceSubmissionLedger {
 
     pub fn inflight_count(&self, grant: ClientGrant) -> usize {
         self.inflight.iter().filter(|f| f.grant == grant).count()
+    }
+
+    pub fn active_context_count(&self, grant: ClientGrant) -> usize {
+        self.contexts.iter().filter(|c| c.grant == grant).count()
     }
 }
 

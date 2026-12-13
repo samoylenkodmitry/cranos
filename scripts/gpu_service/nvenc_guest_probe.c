@@ -530,18 +530,31 @@ static bool vk_upload_frame(struct vk_ctx *ctx, struct vk_surface *surf,
 
 static bool has_annex_b_hevc(const uint8_t *bs, uint32_t len, bool expect_idr) {
     if (len < 16) return false;
-    bool got_nal = false, got_vps = false, got_sps = false, got_pps = false, got_idr = false;
-    for (uint32_t i = 0; i + 4 < len; i++) {
+    bool got_vcl = false, got_vps = false, got_sps = false, got_pps = false, got_idr = false;
+    uint32_t i = 0;
+    while (i + 4 < len) {
+        uint32_t hdr_off = 0;
         if (bs[i] == 0 && bs[i + 1] == 0 && bs[i + 2] == 0 && bs[i + 3] == 1) {
-            uint8_t nal_type = (uint8_t)((bs[i + 4] >> 1) & 0x3Fu);
-            got_nal = true;
+            hdr_off = i + 4;
+        } else if (bs[i] == 0 && bs[i + 1] == 0 && bs[i + 2] == 1) {
+            hdr_off = i + 3;
+        } else {
+            i++;
+            continue;
+        }
+        /* HEVC NAL unit header is 2 bytes (forbidden_zero_bit=0, nuh_layer_id/temporal_id). */
+        if (hdr_off + 2 > len) break;
+        if ((bs[hdr_off] & 0x80u) == 0) {
+            uint8_t nal_type = (uint8_t)((bs[hdr_off] >> 1) & 0x3Fu);
+            if (nal_type <= 31) got_vcl = true;
             if (nal_type == 32) got_vps = true;
             if (nal_type == 33) got_sps = true;
             if (nal_type == 34) got_pps = true;
             if (nal_type == 19 || nal_type == 20) got_idr = true;
         }
+        i = hdr_off + 2;
     }
-    if (!got_nal) return false;
+    if (!got_vcl) return false;
     return !expect_idr || (got_vps && got_sps && got_pps && got_idr);
 }
 

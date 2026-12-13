@@ -178,7 +178,6 @@ struct ActiveBlob {
     guest_offset: u64,
     service_offset: u64,
     size: u64,
-    cache_mode: BlobCacheMode,
 }
 
 #[derive(Clone, Debug)]
@@ -449,7 +448,6 @@ impl GpuServiceBroker {
             guest_offset: spec.guest_offset,
             service_offset: spec.service_offset,
             size: spec.size,
-            cache_mode: spec.cache_mode,
         });
 
         Ok(BlobMapping {

@@ -129,6 +129,11 @@ def main():
                 ],
                 check=True,
             )
+            nv_self = subprocess.check_output([str(nvenc_exe), "--self-test"], text=True)
+            assert "NVENC_SELFTEST_CYCLES cycles=16 ok=1" in nv_self, nv_self
+            assert "NVENC_SELFTEST_TILED_CYCLES cycles=16 ok=1" in nv_self, nv_self
+            assert "NVENC_SELFTEST_DMABUF_CYCLES cycles=8 ok=1" in nv_self, nv_self
+            print("NVENC WORKER SELF-TEST: OPAQUE (16x) + TILED (16x) + DMABUF (8x + pitch=0 reject) verified")
             nvenc_proc = subprocess.Popen([str(nvenc_exe), "--socket", str(nvenc_sock)])
             for _ in range(100):
                 if nvenc_sock.exists():

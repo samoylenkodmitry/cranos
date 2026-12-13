@@ -545,6 +545,29 @@ static bool has_annex_b_hevc(const uint8_t *bs, uint32_t len, bool expect_idr) {
     return !expect_idr || (got_vps && got_sps && got_pps && got_idr);
 }
 
+static uint64_t fnv1a64(const uint8_t *data, uint32_t len) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (uint32_t i = 0; i < len; i++) {
+        h ^= data[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
+static bool validate_encode_reply(const uint8_t *rx_buf, uint32_t rlen,
+                                  uint64_t expected_frame_index, bool expect_idr,
+                                  struct cnvg_encode_resp *out_resp) {
+    if (rlen <= sizeof(*out_resp)) return false;
+    memcpy(out_resp, rx_buf, sizeof(*out_resp));
+    if (out_resp->frame_index != expected_frame_index
+        || out_resp->bitstream_bytes == 0
+        || out_resp->bitstream_bytes != rlen - sizeof(*out_resp)) {
+        return false;
+    }
+    const uint8_t *bs = rx_buf + sizeof(*out_resp);
+    return has_annex_b_hevc(bs, out_resp->bitstream_bytes, expect_idr);
+}
+
 int main(int argc, char **argv) {
     const char *env_dev = getenv("CRANOS_NVENC_DEVICE");
     const char *dev_path = (argc > 1) ? argv[1]
@@ -635,6 +658,7 @@ int main(int argc, char **argv) {
     if (!rx_buf) return 9;
     FILE *out_fp = fopen(out_path, "wb");
     uint32_t max_frame_bytes = 0;
+    uint64_t frame_hashes[4] = { 0, 0, 0, 0 };
 
     for (uint32_t f = 0; f < 4; f++) {
         bool is_noise = (f == 3);
@@ -649,25 +673,35 @@ int main(int argc, char **argv) {
             .slot_generation = slot_gen,
             .frame_index = f,
         };
+        struct cnvg_encode_resp eresp;
         if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &ereq, sizeof(ereq), &status, rx_buf,
                       sizeof(struct cnvg_encode_resp) + MAX_BITSTREAM, &rlen, 15000)
-            || status != STATUS_OK || rlen <= sizeof(struct cnvg_encode_resp)) {
+            || status != STATUS_OK) {
             fprintf(stderr, "OP_ENCODE_SLOT frame %u failed status=%u rlen=%u\n", f, status, rlen);
             return 11;
         }
-        struct cnvg_encode_resp eresp;
-        memcpy(&eresp, rx_buf, sizeof(eresp));
-        const uint8_t *bs = rx_buf + sizeof(eresp);
-        if (eresp.bitstream_bytes != rlen - sizeof(eresp)
-            || !has_annex_b_hevc(bs, eresp.bitstream_bytes, force_idr)) {
-            fprintf(stderr, "frame %u invalid HEVC Annex-B bytes=%u\n", f, eresp.bitstream_bytes);
+        if (!validate_encode_reply(rx_buf, rlen, f, force_idr, &eresp)) {
+            fprintf(stderr, "frame %u invalid HEVC Annex-B reply rlen=%u\n", f, rlen);
             return 12;
         }
+        const uint8_t *bs = rx_buf + sizeof(eresp);
+        frame_hashes[f] = fnv1a64(bs, eresp.bitstream_bytes);
         if (eresp.bitstream_bytes > max_frame_bytes) max_frame_bytes = eresp.bitstream_bytes;
         if (out_fp) fwrite(bs, 1, eresp.bitstream_bytes, out_fp);
-        printf("NVENC_GUEST_FRAME idx=%u bytes=%u encode_us=%u pic=%u multichunk=%d\n",
+        printf("NVENC_GUEST_FRAME idx=%u bytes=%u encode_us=%u pic=%u multichunk=%d fnv=%016llx\n",
                f, eresp.bitstream_bytes, eresp.encode_us, eresp.picture_type,
-               eresp.bitstream_bytes > 262144u ? 1 : 0);
+               eresp.bitstream_bytes > 262144u ? 1 : 0,
+               (unsigned long long)frame_hashes[f]);
+    }
+    if (frame_hashes[0] == frame_hashes[1] || frame_hashes[1] == frame_hashes[2]
+        || frame_hashes[0] == frame_hashes[3]) {
+        fprintf(stderr, "expected distinct encoded frames across changing eye patterns\n");
+        return 12;
+    }
+    bool crossed_256k = (max_frame_bytes > 262144u);
+    if (!crossed_256k) {
+        fprintf(stderr, "expected multi-chunk frame > 262144 bytes, got max=%u\n", max_frame_bytes);
+        return 12;
     }
 
     /* Negative control 1: wrong slot_generation must fail with STALE_SLOT. */
@@ -713,9 +747,9 @@ int main(int argc, char **argv) {
     uint64_t slot_gen2 = 0;
     if (!cnvg_rpc(fd, OP_BIND_RESOURCE, &breq2, sizeof(breq2), &status,
                   &slot_gen2, sizeof(slot_gen2), &rlen, 10000)
-        || status != STATUS_OK || slot_gen2 <= slot_gen) {
-        fprintf(stderr, "recovery OP_BIND_RESOURCE failed status=%u gen2=%llu\n",
-                status, (unsigned long long)slot_gen2);
+        || status != STATUS_OK || rlen != sizeof(slot_gen2) || slot_gen2 <= slot_gen) {
+        fprintf(stderr, "recovery OP_BIND_RESOURCE failed status=%u rlen=%u gen2=%llu\n",
+                status, rlen, (unsigned long long)slot_gen2);
         return 16;
     }
     struct cnvg_encode_req ereq2 = {
@@ -727,11 +761,18 @@ int main(int argc, char **argv) {
     if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &ereq2, sizeof(ereq2), &status, rx_buf,
                   sizeof(struct cnvg_encode_resp) + MAX_BITSTREAM, &rlen, 15000)
         || status != STATUS_OK) {
-        fprintf(stderr, "recovery OP_ENCODE_SLOT failed status=%u\n", status);
+        fprintf(stderr, "recovery OP_ENCODE_SLOT failed status=%u rlen=%u\n", status, rlen);
         return 17;
     }
     struct cnvg_encode_resp eresp2;
-    memcpy(&eresp2, rx_buf, sizeof(eresp2));
+    if (!validate_encode_reply(rx_buf, rlen, 6, true, &eresp2)) {
+        fprintf(stderr, "recovery frame 6 invalid HEVC Annex-B reply rlen=%u\n", rlen);
+        return 17;
+    }
+    uint64_t rec_hash = fnv1a64(rx_buf + sizeof(eresp2), eresp2.bitstream_bytes);
+    printf("NVENC_GUEST_RECOVERY idx=6 bytes=%u encode_us=%u pic=%u fnv=%016llx\n",
+           eresp2.bitstream_bytes, eresp2.encode_us, eresp2.picture_type,
+           (unsigned long long)rec_hash);
     if (out_fp) {
         fwrite(rx_buf + sizeof(eresp2), 1, eresp2.bitstream_bytes, out_fp);
         fclose(out_fp);
@@ -749,8 +790,9 @@ int main(int argc, char **argv) {
         return 19;
     }
 
-    printf("NVENC_GUEST_E2E_PASS frames=5 max_frame_bytes=%u stale_rejected=2 gen1=%llu gen2=%llu\n",
-           max_frame_bytes, (unsigned long long)slot_gen, (unsigned long long)slot_gen2);
+    printf("NVENC_GUEST_E2E_PASS frames=5 max_frame_bytes=%u multichunk=%d stale_rejected=2 gen1=%llu gen2=%llu\n",
+           max_frame_bytes, crossed_256k ? 1 : 0, (unsigned long long)slot_gen,
+           (unsigned long long)slot_gen2);
 
     free(rx_buf);
     vkDestroyImage(vk.dev, surf2.image, NULL);

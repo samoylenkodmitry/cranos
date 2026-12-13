@@ -13,14 +13,38 @@ mkdir -p /tmp/.X11-unix /dev/shm /sys /run /tmp/home /tmp/run
 mount -n -t sysfs sysfs /sys
 mount -n -t tmpfs -o mode=1777,size=192m tmpfs /dev/shm
 chmod 1777 /tmp /tmp/.X11-unix
+# Keep private overlay metadata outside the user-writable directory.
+mkdir -m 700 /tmp/volume
+if [[ ${CRANOS_HOME:-0} == 1 ]]; then
+    # The volume grant has its own VirtIO serial. Linux may reorder disks.
+    home_device=
+    for disk in vda vdb vdc; do
+        serial=/sys/class/block/$disk/serial
+        if [[ -r $serial && $(< "$serial") == cranos-volume ]]; then
+            [[ -z $home_device ]] || exit 71
+            home_device=/dev/$disk
+        fi
+    done
+    [[ -n $home_device ]] || exit 72
+    mount -n -t ext4 -o nodev,nosuid,sync,dirsync,errors=remount-ro "$home_device" /tmp/volume || exit 73
+    chmod 700 /tmp/volume
+    [[ ! -L /tmp/volume/files ]] || exit 74
+    mkdir -p /tmp/volume/files
+    mount -n --bind /tmp/volume/files /tmp/home
+fi
 members=("$1")
 if [[ $1 == shared ]]; then
     read -r -a members < /mnt/etc/cran-group
 fi
 if [[ " ${members[*]} " == *" wine "* || " ${members[*]} " == *" steam "* ]]; then
     insmod /mnt/overlay.ko
-    mkdir /tmp/changes /tmp/work /tmp/home/prefix
-    mount -n -t overlay -o lowerdir=/mnt/prefix,upperdir=/tmp/changes,workdir=/tmp/work overlay /tmp/home/prefix
+    # Overlayfs requires an empty work directory after a cancelled guest.
+    # The upper layer contains the durable prefix. Never remove that layer.
+    [[ ! -L /tmp/volume/changes && ! -L /tmp/home/prefix ]] || exit 75
+    rm -rf -- /tmp/volume/overlay-work
+    mkdir /tmp/volume/overlay-work
+    mkdir -p /tmp/volume/changes /tmp/home/prefix
+    mount -n -t overlay -o lowerdir=/mnt/prefix,upperdir=/tmp/volume/changes,workdir=/tmp/volume/overlay-work overlay /tmp/home/prefix
     chown 1000:1000 /tmp/home/prefix
     export WINEPREFIX=/tmp/home/prefix WINEDEBUG=fixme-all WINEDLLOVERRIDES="mscoree,mshtml="
 fi

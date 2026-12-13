@@ -4,6 +4,7 @@
  *   - 0xD000_1000 IRQ 5: read-only toolchain/rootfs ext4 image
  *   - 0xD000_2000 IRQ 6: optional read-write raw workspace transport disk (CRWS0001)
  *   - 0xD000_3000 IRQ 7: headless virtio-gpu when granted by the launcher
+ *   - 0xD000_4000 IRQ 3: optional independent writable block volume
  * When the companion disk starts with "CRWS0001", unpacks all files into tmpfs /work,
  * runs /usr/bin/bash /work/.cmd.sh, packs regular files under /work/out (up to depth 2)
  * back to the companion disk as CRWS0001, syncs, and shuts down via vmmcall(HC_SHUTDOWN).
@@ -15,6 +16,10 @@
 #define SYS_read         0
 #define SYS_write        1
 #define SYS_close        3
+#define SYS_clock_settime 227
+#define SYS_umount2      166
+#define SYS_ioctl        16
+#define BLKROGET         0x125e
 #define SYS_lseek        8
 #define SYS_dup2         33
 #define SYS_nanosleep    35
@@ -44,6 +49,7 @@
 #define DT_REG       8
 #define MS_RDONLY    1UL
 #define HC_SHUTDOWN  0xC4A00003ULL
+#define HC_CLOCK     0xC4A00005ULL
 #define MAX_PATH     240
 #define MAX_FILES    128
 
@@ -168,6 +174,23 @@ static void put_le32(uint8_t *p, uint32_t v) {
     p[1] = (uint8_t)((v >> 8) & 0xFF);
     p[2] = (uint8_t)((v >> 16) & 0xFF);
     p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+/* Device identity comes from the VMM. Never execute a workspace script
+ * selected by the contents of the persistent volume. */
+static int is_workspace(int index) {
+    char path[] = "/sys/class/block/vda/serial";
+    path[sizeof("/sys/class/block/vd") - 1] = (char)('a' + index);
+    long fd = sc4(SYS_openat, AT_FDCWD, (long)path, O_RDONLY, 0);
+    if (fd < 0) return 0;
+    char buf[32];
+    long n = sc3(SYS_read, fd, (long)buf, sizeof(buf));
+    sc1(SYS_close, fd);
+    const char expected[] = "cranos-blk-rw";
+    if (n > 0 && buf[n-1] == '\n') n--;
+    if (n != (long)sizeof(expected)-1) return 0;
+    for (long i=0; i<n; i++) if (buf[i] != expected[i]) return 0;
+    return 1;
 }
 
 static int has_magic(const uint8_t *b) {
@@ -435,6 +458,14 @@ static int run_bash(const char *script_path, const char *home_env, const char *l
 
 void _start(void) {
     puts_raw("CRANOS_BUILDER_INIT\n");
+    // Set the application clock before mounting any writable filesystem.
+    // Older hosts and non-application workspaces can decline the request.
+    long utc = HC_CLOCK;
+    __asm__ volatile("vmmcall" : "+a"(utc) : "b"(0L), "c"(0L) : "memory");
+    if (utc > 0) {
+        long now[2] = {utc, 0};
+        sc2(SYS_clock_settime, 0, (long)now);
+    }
     sc2(SYS_mkdir, (long)"/dev", 0755);
     sc2(SYS_mkdir, (long)"/mnt", 0755);
     sc2(SYS_mkdir, (long)"/tmp", 0755);
@@ -460,28 +491,40 @@ void _start(void) {
     long mod_fd = sc4(SYS_openat, AT_FDCWD, (long)"/virtio_mmio.ko", O_RDONLY, 0);
     long rc_mod = -1;
     if (mod_fd >= 0) {
-        rc_mod = sc3(SYS_finit_module, mod_fd, (long)"device=4K@0xd0001000:5 device=4K@0xd0002000:6 device=4K@0xd0003000:7", 0);
+        rc_mod = sc3(SYS_finit_module, mod_fd, (long)"device=4K@0xd0001000:5 device=4K@0xd0002000:6 device=4K@0xd0003000:7 device=4K@0xd0004000:3", 0);
         sc1(SYS_close, mod_fd);
     }
     puts_raw("VIRTIO_MMIO_MOD fd="); put_num(mod_fd);
     puts_raw(" rc="); put_num(rc_mod);
     puts_raw("\n");
 
-    const char *ws_dev = "/dev/vdb";
+    // Probe by role. A writable ext4 home must never become the root image,
+    // even if Linux assigns it vda before the read-only installation.
+    sc2(SYS_mkdir, (long)"/sys", 0755);
+    if (sc5(SYS_mount, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0) != 0) {
+        shutdown_vm(1);
+        return;
+    }
+    const char *disks[] = {"/dev/vda", "/dev/vdb", "/dev/vdc"};
+    const char *ws_dev = "";
     long rc_mnt = -1;
     for (int i = 0; i < 80; i++) {
-        rc_mnt = sc5(SYS_mount, (long)"/dev/vda", (long)"/mnt", (long)"ext4", MS_RDONLY, 0);
-        if (rc_mnt == 0) {
-            ws_dev = "/dev/vdb";
-            break;
+        for (int j = 0; j < 3; j++) {
+            long fd = sc4(SYS_openat, AT_FDCWD, (long)disks[j], O_RDONLY, 0);
+            if (fd < 0) continue;
+            int ro = 0;
+            long check = sc3(SYS_ioctl, fd, BLKROGET, (long)&ro);
+            if (check == 0 && ro && rc_mnt != 0) {
+                rc_mnt = sc5(SYS_mount, (long)disks[j], (long)"/mnt", (long)"ext4", MS_RDONLY, 0);
+            } else if (check == 0 && !ro && is_workspace(j)) {
+                ws_dev = disks[j];
+            }
+            sc1(SYS_close, fd);
         }
-        rc_mnt = sc5(SYS_mount, (long)"/dev/vdb", (long)"/mnt", (long)"ext4", MS_RDONLY, 0);
-        if (rc_mnt == 0) {
-            ws_dev = "/dev/vda";
-            break;
-        }
+        if (rc_mnt == 0 && (ws_dev[0] || i >= 3)) break;
         sleep_ms(10);
     }
+    sc2(SYS_umount2, (long)"/sys", 0);
     puts_raw("MOUNT_ROOT rc="); put_num(rc_mnt);
     puts_raw(" ws="); puts_raw(ws_dev);
     puts_raw("\n");

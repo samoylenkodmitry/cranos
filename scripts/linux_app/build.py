@@ -20,18 +20,30 @@ class Image:
     def __init__(self, root):
         self.root = root
 
+    def target(self, name):
+        dst = self.root / str(name).lstrip("/")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        # Root copies /etc at boot. DNS, fonts and window manager shortcuts
+        # must remain accessible to the guest under a private host umask.
+        if dst.is_relative_to(self.root / "etc"):
+            for parent in dst.parents:
+                if parent == self.root:
+                    break
+                parent.chmod(0o755)
+        return dst
+
     def put(self, src, dst=None):
         src = Path(src)
-        target = self.root / str(dst or src).lstrip("/")
-        target.parent.mkdir(parents=True, exist_ok=True)
+        target = self.target(dst or src)
         if not target.exists():
             shutil.copyfile(src, target)
             target.chmod(0o755 if src.stat().st_mode & 0o111 else 0o644)
 
     def write(self, name, data):
-        dst = self.root / name
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst = self.target(name)
         dst.write_text(data, encoding="utf-8")
+        if dst.is_relative_to(self.root / "etc"):
+            dst.chmod(0o644)
 
     def binary(self, src, dst=None):
         # Use ldd only for the system packages below and our own X11 client.
@@ -50,7 +62,7 @@ class Image:
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "x11.c",
                         "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         self.binary(bridge, "x11")
-        for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount",
+        for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):
             self.binary("/usr/bin/" + program)
         self.put("/usr/bin/bash", "usr/bin/sh")
@@ -59,6 +71,7 @@ class Image:
         for name in ("xkb", "locale"):
             self.directory("/usr/share/X11/" + name)
         self.put("/usr/share/zoneinfo/UTC", "etc/localtime")
+        self.write("etc/cran-home-v1", "1\n")
         self.write("etc/cran-guest", "1\n")
         self.write("etc/passwd", "root:x:0:0:root:/root:/bin/bash\napp:x:1000:1000:app:/tmp/home:/bin/bash\n")
         self.write("etc/group", "root:x:0:\napp:x:1000:\n")
@@ -180,11 +193,35 @@ class Image:
             self.directory("/usr/share/fonts/" + family)
 
 
+def bind_homes(catalog, bindings):
+    """Apply boot-owner grants without copying a profile into the system image."""
+    pending = {}
+    for binding in bindings:
+        name, _, identity = binding.partition("=")
+        if not re.fullmatch("[0-9A-Fa-f]{32}", identity) or int(identity, 16) == 0:
+            raise ValueError("expected PROGRAM and a nonzero 32-digit hex volume ID")
+        if name in pending or identity.lower() in pending.values():
+            raise ValueError("each installation and each volume may appear only once")
+        pending[name] = identity.lower()
+    result = []
+    for row in catalog.splitlines():
+        image, spec, label = row.split(" ", 2)
+        identity = pending.pop(spec.split("+")[0], None)
+        if identity:
+            spec += "+home=" + identity
+        result.append(f"{image} {spec} {label}\n")
+    if pending:
+        raise ValueError("home needs an installed program or shared group")
+    return "".join(result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path, help="new directory for the image and catalog")
     parser.add_argument("--zim", type=Path, help="a local archive to serve within the browser guest")
     parser.add_argument("--article", help="initial archive path, for example Steam")
+    parser.add_argument("--home", action="append", metavar="PROGRAM=ID", default=[],
+                        help="bind an existing private volume to one program or shared group (repeatable)")
     parser.add_argument("--share", metavar="PROGRAM,PROGRAM",
                         help="also offer a trusted group in one guest with a shared home and X server")
     parser.add_argument("--share-web", action="store_true", help="grant public web access to the whole group")
@@ -274,6 +311,10 @@ def main():
                 label = "Shared CEF off"
             group_mib = 3072 if "steam" in group else 2048
             catalog += f"desktop shared{grant}+ram={group_mib} {label} {','.join(group)}\n"
+        try:
+            catalog = bind_homes(catalog, args.home)
+        except ValueError as error:
+            parser.error(str(error))
         files = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file())
         size = files + max(192 << 20, files // 8)
         result = temp / "output"

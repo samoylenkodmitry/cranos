@@ -1,6 +1,6 @@
 # Windows applications under CranOS
 
-The [Linux launcher](linux-window.md) starts a disposable AMD SVM guest. Wine runs inside that guest as UID 1000. The Wine configuration tool and the Steam client use the same X11 and input path as Chrome. Each launch mounts a fresh writable overlay on a read-only Wine prefix. Closing the guest discards its files. The current guest uses Mesa software rendering. It has no path to the host GPU or headset.
+The [Linux launcher](linux-window.md) starts a disposable AMD SVM guest. Wine runs inside that guest as UID 1000. The Wine configuration tool and the Steam client use the same X11 and input path as Chrome. The guest mounts a writable overlay on a read-only Wine prefix. A temporary launch discards its files on close. A [saved launch](linux-homes.md) keeps the upper layer on the application's private volume. Each boot creates a clean overlay work directory. The current guest uses Mesa software rendering. It has no path to the host GPU or headset.
 
 ## Wine
 

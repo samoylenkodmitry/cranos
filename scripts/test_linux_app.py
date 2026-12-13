@@ -29,6 +29,20 @@ def region(bmp, x, y, w, h):
     return b"".join(bmp[i:i + 3 * w] for i in rows)
 
 
+def picker(desktop, state):
+    bmp = desktop.screen("apps-button")
+    # Find the blue Apps control beside the traffic buttons.
+    color = bytes((149, 88, 33))
+    for y in range(90, 160):
+        row = region(bmp, 1170, y, 212, 1)
+        pos = row.find(color * 24)
+        if pos >= 0:
+            desktop.click((1170 + pos // 3 + 14, y + 9))
+            break
+    assert state()["menu"], state()
+    return desktop.screen("apps-menu")
+
+
 def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
           expect_import=None, expect_render=None, parallel=False, shared=False):
     desktop = Desktop(client, capture)
@@ -132,21 +146,8 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         desktop.post("/desktop", dict(action="close", app="guest", surface_id=surface))
         released()
 
-    def picker():
-        bmp = desktop.screen("apps-button")
-        # Find the blue Apps control beside the traffic buttons.
-        color = bytes((149, 88, 33))
-        for y in range(90, 160):
-            row = region(bmp, 1170, y, 212, 1)
-            pos = row.find(color * 24)
-            if pos >= 0:
-                desktop.click((1170 + pos // 3 + 14, y + 9))
-                break
-        assert state()["menu"], state()
-        return desktop.screen("apps-menu")
-
     def resume(index, expected):
-        rows = menu_rows(picker(), bytes((86, 103, 24)))
+        rows = menu_rows(picker(desktop, state), bytes((86, 103, 24)))
         assert len(rows) == 2, rows
         desktop.click(rows[index])
         info = state()
@@ -157,7 +158,7 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
             return desktop.get("/vm/status")["vm_arena_used_bytes"]
 
         one = memory()
-        rows = menu_rows(picker(), bytes((149, 88, 33)))
+        rows = menu_rows(picker(desktop, state), bytes((149, 88, 33)))
         desktop.click(rows[1])
         second = first_frame(1)
         info = state()

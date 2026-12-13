@@ -5,13 +5,17 @@ use crate::surface::Binding;
 #[derive(Clone, Copy)]
 pub enum Window {
     Job(Binding),
-    Application(Binding, Option<crate::render::Backend>),
+    Application(
+        Binding,
+        Option<crate::render::Backend>,
+        Option<crate::block_volume::Id>,
+    ),
 }
 
 impl Window {
     pub fn binding(self) -> Binding {
         match self {
-            Self::Job(id) | Self::Application(id, _) => id,
+            Self::Job(id) | Self::Application(id, ..) => id,
         }
     }
 }
@@ -77,8 +81,8 @@ mod tests {
         for (window, idle, frame) in [
             (None, true, true),
             (Some(Window::Job(ID)), true, true),
-            (Some(Window::Application(ID, None)), false, true),
-            (Some(Window::Application(ID, None)), true, false),
+            (Some(Window::Application(ID, None, None)), false, true),
+            (Some(Window::Application(ID, None, None)), true, false),
         ] {
             let mut b = Budget::new(window, 10, 2);
             b.exited();
@@ -92,7 +96,7 @@ mod tests {
 
     #[test]
     fn repeated_yields_keep_a_client_alive_without_banking_credit() {
-        let mut b = Budget::new(Some(Window::Application(ID, None)), 10, 2);
+        let mut b = Budget::new(Some(Window::Application(ID, None, None)), 10, 2);
         for _ in 0..50 {
             assert!(b.can_enter(9));
             b.exited();

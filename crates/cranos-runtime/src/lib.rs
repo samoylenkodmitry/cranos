@@ -2,6 +2,7 @@
 extern crate alloc;
 pub mod application;
 pub mod audio;
+pub mod block_volume;
 pub mod builder;
 pub mod elf;
 pub mod files;

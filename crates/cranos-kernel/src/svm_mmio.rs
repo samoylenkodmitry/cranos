@@ -5,6 +5,7 @@
 //! - `0xD000_0000`: `virtio-console` (device ID `3`, RX queue `0`, TX queue `1`)
 //! - `0xD000_1000`: read-only `virtio-blk` (device ID `2`, queue `0`, `VIRTIO_BLK_F_RO`)
 //! - `0xD000_2000`: optional read-write `virtio-blk` workspace disk (device ID `2`, queue `0`)
+//! - `0xD000_4000`: optional writable block volume (IRQ 3)
 
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
@@ -23,6 +24,8 @@ const VIRTIO_BLK_END: u64 = VIRTIO_BLK_MMIO_BASE + 0x200;
 /// Base GPA of the read-write workspace `virtio-blk` MMIO v2 register window.
 pub const VIRTIO_BLK_RW_MMIO_BASE: u64 = 0xD000_2000;
 const VIRTIO_BLK_RW_END: u64 = VIRTIO_BLK_RW_MMIO_BASE + 0x200;
+const VOLUME_BASE: u64 = 0xD000_4000;
+const VOLUME_END: u64 = VOLUME_BASE + 0x200;
 
 const RENDER_BASE: u64 = 0xD000_3000;
 const RENDER_END: u64 = RENDER_BASE + 0x200;
@@ -247,6 +250,7 @@ pub enum BlkBacking<'a> {
     Slice(&'a [u8]),
     RamRw(&'a mut [u8]),
     File(crate::ext4::OpenFile),
+    Volume(crate::guest_volume::Volume),
 }
 
 impl BlkBacking<'_> {
@@ -256,11 +260,12 @@ impl BlkBacking<'_> {
             Self::Slice(s) => s.len() as u64,
             Self::RamRw(s) => s.len() as u64,
             Self::File(f) => f.size(),
+            Self::Volume(v) => v.len,
         }
     }
 
     fn is_writable(&self) -> bool {
-        matches!(self, Self::RamRw(_))
+        matches!(self, Self::RamRw(_) | Self::Volume(_))
     }
 
     fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> bool {
@@ -279,6 +284,7 @@ impl BlkBacking<'_> {
                 dst.copy_from_slice(&s[offset as usize..end as usize]);
                 true
             }
+            Self::Volume(v) => v.read(offset, dst),
             Self::File(f) => {
                 let mut done = 0usize;
                 while done < dst.len() {
@@ -297,6 +303,7 @@ impl BlkBacking<'_> {
             return false;
         };
         match self {
+            Self::Volume(v) => v.write(offset, src),
             Self::RamRw(s) if end <= s.len() as u64 => {
                 s[offset as usize..end as usize].copy_from_slice(src);
                 true
@@ -314,6 +321,7 @@ pub struct MmioBus<'a> {
     console: VirtioMmioDev,
     blk: VirtioMmioDev,
     blk_rw: VirtioMmioDev,
+    volume: Option<(VirtioMmioDev, BlkBacking<'a>)>,
     render: Option<render_queue::Control>,
     console_out: Vec<u8>,
     console_rx: &'a [u8],
@@ -341,6 +349,7 @@ impl<'a> MmioBus<'a> {
             render: None,
             console: VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2),
             blk: VirtioMmioDev::new(VIRTIO_DEV_BLK, VIRTIO_BLK_F_RO, 1),
+            volume: None,
             blk_rw: VirtioMmioDev::new(VIRTIO_DEV_BLK, rw_feat, 1),
             console_out: Vec::new(),
             console_rx,
@@ -358,6 +367,7 @@ impl<'a> MmioBus<'a> {
         (VIRTIO_MMIO_BASE..VIRTIO_CON_END).contains(&gpa)
             || (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_END).contains(&gpa)
             || (VIRTIO_BLK_RW_MMIO_BASE..VIRTIO_BLK_RW_END).contains(&gpa)
+            || (VOLUME_BASE..VOLUME_END).contains(&gpa)
             || (RENDER_BASE..RENDER_END).contains(&gpa)
             || (IOAPIC_BASE..IOAPIC_END).contains(&gpa)
             || (FCH_PM_BASE..FCH_PM_END).contains(&gpa)
@@ -372,7 +382,24 @@ impl<'a> MmioBus<'a> {
         self.render.as_ref().is_some_and(|gpu| gpu.dev.irq_status & 1 != 0)
     }
 
+    pub fn attach_volume(&mut self, volume: crate::guest_volume::Volume) {
+        self.volume = Some((VirtioMmioDev::new(VIRTIO_DEV_BLK, 0, 1), BlkBacking::Volume(volume)));
+    }
+
+    pub fn volume_irq_pending(&self) -> bool {
+        self.volume.as_ref().is_some_and(|(dev, _)| dev.irq_status & 1 != 0)
+    }
+
+    pub fn volume_failed(&self) -> bool {
+        matches!(&self.volume, Some((_, BlkBacking::Volume(v))) if v.failed())
+    }
+
     fn read32(&self, gpa: u64) -> u32 {
+        if (VOLUME_BASE..VOLUME_END).contains(&gpa) {
+            return self.volume.as_ref().map_or(0, |(dev, backing)| {
+                dev.read32((gpa - VOLUME_BASE) as u32, backing.len()/512)
+            });
+        }
         if (RENDER_BASE..RENDER_END).contains(&gpa) {
             return self.render.as_ref().map_or(0, |gpu| gpu.dev.read32((gpa - RENDER_BASE) as u32, 0));
         }
@@ -455,6 +482,15 @@ impl<'a> MmioBus<'a> {
     }
 
     unsafe fn write32(&mut self, gpa: u64, val: u32, gbase: u64, ram_bytes: usize) {
+        if (VOLUME_BASE..VOLUME_END).contains(&gpa) {
+            if let Some((dev, backing)) = &mut self.volume
+                && dev.write32((gpa - VOLUME_BASE) as u32, val).is_some()
+            {
+                unsafe { service_blk_dev(dev, backing, b"cranos-volume\0", &mut self.blk_reads,
+                    &mut self.blk_writes, &mut self.blk_writes_rejected, gbase, ram_bytes); }
+            }
+            return;
+        }
         if (RENDER_BASE..RENDER_END).contains(&gpa) {
             if let Some(gpu) = &mut self.render {
                 unsafe { gpu.write((gpa - RENDER_BASE) as u32, val, gbase, ram_bytes) };
@@ -648,7 +684,11 @@ unsafe fn service_blk_dev(
                             (VIRTIO_BLK_S_IOERR, 1)
                         }
                     }
-                    (Some(VIRTIO_BLK_T_FLUSH), _) => (VIRTIO_BLK_S_OK, 1),
+                    (Some(VIRTIO_BLK_T_FLUSH), _) => {
+                        // A persistent write already waits for the namespace flush.
+                        let failed = matches!(backing, BlkBacking::Volume(v) if v.failed());
+                        (if failed { VIRTIO_BLK_S_IOERR } else { VIRTIO_BLK_S_OK }, 1)
+                    }
                     (Some(VIRTIO_BLK_T_GET_ID), _) if count >= 3 => {
                         let (d_addr, d_len, d_flags) = chain[1];
                         let take = dev_id.len().min(d_len as usize);

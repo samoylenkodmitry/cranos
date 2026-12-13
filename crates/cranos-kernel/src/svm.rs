@@ -33,7 +33,7 @@ const HC_WINDOW_PRESENT: u64 = 0xC4A0_0001;
 const HC_WINDOW_POLL_EVENT: u64 = 0xC4A0_0002;
 const HC_SHUTDOWN: u64 = 0xC4A0_0003;
 const HC_WINDOW_PRESENT_GVA: u64 = 0xC4A0_0004;
-const HC_NET_CLOCK: u64 = 0xC4A0_0005;
+const HC_CLOCK: u64 = 0xC4A0_0005;
 const HC_NET_SEND: u64 = 0xC4A0_0006;
 const HC_NET_RECV: u64 = 0xC4A0_0007;
 const HC_WINDOW_XRGB_GVA: u64 = 0xC4A0_0008;
@@ -132,6 +132,7 @@ fn pending_device_irq(bus: &crate::svm_mmio::MmioBus<'_>, pic_imr: u8, next: &mu
         (VIRTIO_BLK_PIC_IRQ, bus.blk_irq_pending()),
         (VIRTIO_BLK_RW_PIC_IRQ, bus.blk_rw_irq_pending()),
         (7, bus.render_irq_pending()),
+        (3, bus.volume_irq_pending()),
     ];
     for _ in 0..lines.len() {
         let (line, pending) = lines[*next];
@@ -788,8 +789,13 @@ async unsafe fn run_guest_sliced(
     let mut intr_exits = 0u32;
     let mut mmio_exits = 0u32;
     let mut mmio_bus = crate::svm_mmio::MmioBus::new_with_rw(blk_ro, blk_rw, console_rx);
-    if let Some(Window::Application(owner, Some(backend))) = window {
-        mmio_bus.enable_render(owner, backend);
+    if let Some(Window::Application(owner, render, volume)) = window {
+        if let Some(backend) = render {
+            mmio_bus.enable_render(owner, backend);
+        }
+        if let Some(id) = volume {
+            mmio_bus.attach_volume(crate::guest_volume::Volume::open(id)?);
+        }
     }
     let mut next_device_irq = 0;
     let mut shutdown = None;
@@ -887,13 +893,17 @@ async unsafe fn run_guest_sliced(
         let orig_hsave = rdmsr(MSR_VM_HSAVE_PA);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
-        let inject_pic_irq = |vmcb: u64, icw_step: u8, vec_base: u8, imr: u8, irq: u8| -> bool {
+        let mut last_tick = core::arch::x86_64::_rdtsc();
+        let inject_pic_irq = |vmcb: u64, icw_step: u8, vec_base: u8, imr: u8, irq: u8, tick: &mut u64| -> bool {
             let can_deliver = icw_step == 0
                 && vec_base >= 0x20
                 && (imr & (1u8 << irq)) == 0
                 && (rd_u64(vmcb, SAVE_RFLAGS) & (1 << 9)) != 0;
             if can_deliver && (rd_u64(vmcb, VMCB_EVENTINJ) & (1 << 31)) == 0 {
                 wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | (vec_base.wrapping_add(irq) as u64));
+                if irq == 0 {
+                    *tick = core::arch::x86_64::_rdtsc();
+                }
             }
             can_deliver
         };
@@ -907,6 +917,7 @@ async unsafe fn run_guest_sliced(
         let mut budget = Budget::new(window, MAX_GUEST_TSC_CYCLES, max_exits);
         let mut slice_start = core::arch::x86_64::_rdtsc();
         let mut yield_to_desktop = false;
+        let tick_cycles = (crate::cpu::tsc_hz() / 1000).max(1);
         loop {
             let elapsed = core::arch::x86_64::_rdtsc().wrapping_sub(slice_start);
             if !budget.can_enter(elapsed) {
@@ -914,6 +925,7 @@ async unsafe fn run_guest_sliced(
             }
             if cooperative && (yield_to_desktop || elapsed >= slice_cycles) {
                 budget.suspend(elapsed, yield_to_desktop, window_presents != 0);
+                let idle_poll = yield_to_desktop;
                 yield_to_desktop = false;
                 // VMEXIT has already restored host FP state. Never suspend
                 // with the guest HSAVE page or SVME installed. Dropping the
@@ -926,7 +938,19 @@ async unsafe fn run_guest_sliced(
                 // Other guests use the same ASID while this future sleeps.
                 // Flush before resuming with this guest's NPT root.
                 wr_u8(v, VMCB_TLB_CONTROL, 1);
-                slice_start = core::arch::x86_64::_rdtsc();
+                let resumed = core::arch::x86_64::_rdtsc();
+                // The host can service every physical timer interrupt while
+                // this guest sleeps. The display bridge may then yield again
+                // before the next tick, starving other Linux tasks indefinitely.
+                // Offer one coalesced timer tick on wake. Respect the guest PIC,
+                // interrupt shadow and any already pending device event.
+                if idle_poll && resumed.wrapping_sub(last_tick) >= tick_cycles
+                    && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
+                {
+                    let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
+                    inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
+                }
+                slice_start = resumed;
             }
             execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
             wr_u8(v, VMCB_TLB_CONTROL, 0);
@@ -950,7 +974,7 @@ async unsafe fn run_guest_sliced(
                     // Deliver pending `virtio-blk` IRQ 5/6 ahead of periodic 8259 IRQ 0 ticks.
                     if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
                         let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
-                        inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq);
+                        inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
                     }
                 }
                 VMEXIT_IOIO => {
@@ -1092,11 +1116,12 @@ async unsafe fn run_guest_sliced(
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 3 };
                     match hc {
-                        HC_NET_CLOCK | HC_NET_SEND | HC_NET_RECV => {
+                        HC_CLOCK | HC_NET_SEND | HC_NET_RECV => {
                             let result = (|| -> Option<u64> {
-                                let Window::Application(id, _) = window? else { return None };
-                                if hc == HC_NET_CLOCK {
-                                    if !crate::net::guest::granted(id) { return None; }
+                                let Window::Application(id, ..) = window? else { return None };
+                                if hc == HC_CLOCK {
+                                    // Filesystem timestamps must survive offline boots.
+                                    // Packet transfer still checks the session's web grant.
                                     let rtc = crate::power::rtc_utc();
                                     return Some(crate::openai::rtc_to_unix_secs(
                                         rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second,
@@ -1261,7 +1286,7 @@ async unsafe fn run_guest_sliced(
                         if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
                             && let Some(irq) = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq)
                         {
-                            inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq);
+                            inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
                         }
                     } else {
                         break;
@@ -1271,7 +1296,7 @@ async unsafe fn run_guest_sliced(
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 1 };
                     let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
-                    if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq) {
+                    if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick) {
                         wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
                         wr_u64(v, SAVE_RIP, next_pc);
                         intr_exits = intr_exits.saturating_add(1);
@@ -1306,6 +1331,9 @@ async unsafe fn run_guest_sliced(
     drop(ram);
     if mem::vm_arena_reserved(lease) {
         return Err("guest RAM lease still reserved".into());
+    }
+    if mmio_bus.volume_failed() {
+        return Err("Linux home write failed".into());
     }
     let (virtio_blk_reads, virtio_blk_writes_rejected, virtio_notifies) = mmio_bus.virtio_counters();
 
@@ -1650,7 +1678,7 @@ pub fn exec_workspace_in_linux_vm(
 }
 
 /// The catalog supplies the only launch parameters. The temporary disk has
-/// no host inputs. No files or compiler artifacts survive guest shutdown.
+/// no host inputs. Only an explicit volume grant outlives a session.
 pub async fn run_installed(
     target: &cranos_runtime::linux_app::Entry,
     id: cranos_runtime::surface::Binding,
@@ -1669,8 +1697,14 @@ pub async fn run_installed(
         8,
         6_000_000,
         &[(".cmd.sh", target.script().as_bytes())],
-        Some(Window::Application(id, target.render)),
-    ).await.map(|_| ())
+        Some(Window::Application(id, target.render, target.home)),
+    ).await.and_then(|result| {
+        let status = result.out_files.iter().find(|(path, _)| path == ".vm_status.txt");
+        if target.home.is_some() && status.is_none_or(|(_, bytes)| bytes.trim_ascii() != b"0") {
+            return Err("Linux session stopped. Check the home volume and guest image.".into());
+        }
+        Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1727,7 +1761,10 @@ pub async fn workspace_job(
     pack_crws_disk(files, &mut ws_disk)?;
     cranos_runtime::checkpoint().await;
 
-    let cmd = WORKSPACE_LINUX_CMDLINE.as_bytes();
+    // This guest reads the host TSC directly. The emulated PIT does not
+    // give Linux a usable calibration interval, especially across yields.
+    let command_line = format!("{WORKSPACE_LINUX_CMDLINE} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000);
+    let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;

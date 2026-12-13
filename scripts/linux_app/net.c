@@ -36,7 +36,10 @@ int main(void) {
     if (clock == UINT64_MAX)
         return 2;
     struct timespec now = {.tv_sec = clock};
-    if (clock_settime(CLOCK_REALTIME, &now))
+    // A current initramfs already set UTC. Avoid moving its clock back
+    // to the start of the second. Older guests still need this fallback.
+    time_t current = time(NULL);
+    if ((current < now.tv_sec - 1 || current > now.tv_sec + 1) && clock_settime(CLOCK_REALTIME, &now))
         fail("clock");
     int mod = open("/mnt/tun.ko", O_RDONLY);
     if (mod < 0 || (syscall(SYS_finit_module, mod, "", 0) && errno != EEXIST))

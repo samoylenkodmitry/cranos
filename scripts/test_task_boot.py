@@ -132,7 +132,7 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, memory_mib=4096, virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None, no_vnc=False):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, memory_mib=4096, volumes=(), virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None, no_vnc=False):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -174,6 +174,9 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         throttle = f",throttling.bps-total={int(disk_bps)}" if disk_bps else ""
         cmd.extend(["-drive", f"id=models,if=none,format=raw,file={model_disk}{throttle}",
                     "-device", "nvme,drive=models,serial=MODELS"])
+    for index, volume in enumerate(volumes):
+        cmd.extend(["-drive", f"id=home{index},if=none,format=raw,file={volume}",
+                    "-device", f"nvme,drive=home{index},serial=HOME{index}"])
     if audio_capture is not None:
         cmd.extend(["-audiodev", f"wav,id=record,out.frequency=48000,path={audio_capture}",
                     "-device", "intel-hda", "-device", "hda-output,audiodev=record"])

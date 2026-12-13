@@ -71,6 +71,7 @@ mod interactive;
 mod applications;
 mod native;
 mod private_volume;
+mod guest_volume;
 mod services;
 mod process;
 mod tools;
@@ -3248,8 +3249,8 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         let _ = ui.raise_window_by_title(id.title());
                     }
                 }
-                UiAction::StartGuest(entry) => {
-                    let result = tools::start_guest(entry);
+                UiAction::StartGuest(entry, temporary) => {
+                    let result = tools::start_guest(entry, temporary);
                     if result.starts_with("error:") {
                         let mut s = shared.borrow_mut();
                         s.desktop.show_toast(result, cpu::now_nanos());

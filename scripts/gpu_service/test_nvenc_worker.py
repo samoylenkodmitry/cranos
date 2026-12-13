@@ -63,13 +63,14 @@ def main():
             ],
             check=True,
         )
-        # 1. Standalone 2048x1024@90Hz VR stereo HEVC zero-copy VRAM self-test!
+        # 1. Standalone 2048x1024@90Hz VR stereo HEVC zero-copy VRAM self-test + 16 register/unregister cycles.
         st = subprocess.run([str(bin_path), "--self-test"], check=True, text=True, capture_output=True)
         print(st.stdout.strip())
         assert st.stdout.count("NVENC_SELFTEST frame=") == 5
         assert "first_nal=32" in st.stdout
+        assert "NVENC_SELFTEST_CYCLES cycles=16 ok=1" in st.stdout
 
-        # 2. Isolated UNIX-socket SCM_RIGHTS server test (INIT + RECONFIGURE + SHUTDOWN).
+        # 2. Isolated UNIX-socket SCM_RIGHTS server test (INIT + 2-FD leak check + RECONFIGURE + SHUTDOWN).
         sock_path = Path(td) / "nvenc.sock"
         proc = subprocess.Popen([str(bin_path), "--socket", str(sock_path)])
         try:
@@ -85,19 +86,41 @@ def main():
                     struct.pack("<IIIIIIII", 1920, 1080, 90, 1, 60_000_000, 80_000_000, 0, 0),
                 )
                 assert status == 0, f"INIT failed: {status}"
+                fd_dir = Path(f"/proc/{proc.pid}/fd")
+                fds_before = len(list(fd_dir.iterdir()))
+                # Send TWO FDs in one SCM_RIGHTS message; worker must close both, reject, and leak zero FDs.
+                r1, w1 = os.pipe()
+                try:
+                    payload = struct.pack("<IIQQ", 0, 1920 * 4, 1920 * 1080 * 4, 0)
+                    hdr = struct.pack(HDR_FMT, MAGIC, VERSION, 5, 0, len(payload), 2)
+                    data = hdr + payload
+                    anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("ii", r1, w1))]
+                    sent = cli.sendmsg([data], anc)
+                    if sent < len(data):
+                        cli.sendall(data[sent:])
+                    rhdr = recv_exact(cli, HDR_SZ)
+                    _, _, rop, st2, plen, rseq = struct.unpack(HDR_FMT, rhdr)
+                    if plen:
+                        recv_exact(cli, plen)
+                    assert rop == 5 and rseq == 2 and st2 != 0, (rop, rseq, st2)
+                finally:
+                    os.close(r1)
+                    os.close(w1)
+                fds_after = len(list(fd_dir.iterdir()))
+                assert fds_after == fds_before, f"worker leaked FDs: {fds_before} -> {fds_after}"
                 status, _ = rpc(
-                    cli, OP_RECONFIGURE, 2,
+                    cli, OP_RECONFIGURE, 3,
                     struct.pack("<IIII", 40_000_000, 60_000_000, 90, 1),
                 )
                 assert status == 0, f"RECONFIGURE failed: {status}"
-                status, _ = rpc(cli, OP_SHUTDOWN, 3)
+                status, _ = rpc(cli, OP_SHUTDOWN, 4)
                 assert status == 0
             finally:
                 cli.close()
         finally:
             proc.wait(timeout=5)
             assert proc.returncode == 0
-    print("PASS cranos_nvenc_worker RTX 2070 zero-copy HEVC hardware encode & socket IPC")
+    print("PASS cranos_nvenc_worker RTX 2070 zero-copy HEVC, 16x cuMemFree cycles, & 2-FD leak check")
 
 
 if __name__ == "__main__":

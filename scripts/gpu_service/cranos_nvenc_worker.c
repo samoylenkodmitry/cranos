@@ -35,6 +35,7 @@ typedef CUresult (*fn_cuCtxPushCurrent_v2)(CUcontext);
 typedef CUresult (*fn_cuCtxPopCurrent_v2)(CUcontext *);
 typedef CUresult (*fn_cuImportExternalMemory)(CUexternalMemory *, const CUDA_EXTERNAL_MEMORY_HANDLE_DESC *);
 typedef CUresult (*fn_cuExternalMemoryGetMappedBuffer)(CUdeviceptr *, CUexternalMemory, const CUDA_EXTERNAL_MEMORY_BUFFER_DESC *);
+typedef CUresult (*fn_cuMemFree_v2)(CUdeviceptr);
 typedef CUresult (*fn_cuDestroyExternalMemory)(CUexternalMemory);
 typedef NVENCSTATUS (NVENCAPI *fn_NvEncodeAPICreateInstance)(NV_ENCODE_API_FUNCTION_LIST *);
 
@@ -49,6 +50,7 @@ struct cuda_api {
     fn_cuCtxPopCurrent_v2 ctx_pop;
     fn_cuImportExternalMemory import_ext_mem;
     fn_cuExternalMemoryGetMappedBuffer map_ext_buf;
+    fn_cuMemFree_v2 mem_free;
     fn_cuDestroyExternalMemory destroy_ext_mem;
     NV_ENCODE_API_FUNCTION_LIST nvenc;
 };
@@ -105,6 +107,10 @@ static bool load_cuda_nvenc(struct cuda_api *api) {
     api->ctx_pop = (fn_cuCtxPopCurrent_v2)dlsym(api->lib_cuda, "cuCtxPopCurrent_v2");
     api->import_ext_mem = (fn_cuImportExternalMemory)dlsym(api->lib_cuda, "cuImportExternalMemory");
     api->map_ext_buf = (fn_cuExternalMemoryGetMappedBuffer)dlsym(api->lib_cuda, "cuExternalMemoryGetMappedBuffer");
+    api->mem_free = (fn_cuMemFree_v2)dlsym(api->lib_cuda, "cuMemFree_v2");
+    if (!api->mem_free) {
+        api->mem_free = (fn_cuMemFree_v2)dlsym(api->lib_cuda, "cuMemFree");
+    }
     api->destroy_ext_mem = (fn_cuDestroyExternalMemory)dlsym(api->lib_cuda, "cuDestroyExternalMemory");
 
     fn_NvEncodeAPICreateInstance create_inst =
@@ -112,7 +118,7 @@ static bool load_cuda_nvenc(struct cuda_api *api) {
 
     if (!api->init || !api->device_get || !api->ctx_create || !api->ctx_destroy
         || !api->ctx_push || !api->ctx_pop || !api->import_ext_mem || !api->map_ext_buf
-        || !api->destroy_ext_mem || !create_inst) {
+        || !api->mem_free || !api->destroy_ext_mem || !create_inst) {
         fprintf(stderr, "nvenc: missing CUDA/NVENC entrypoint\n");
         return false;
     }
@@ -131,6 +137,9 @@ static void nvenc_unregister_slot(struct nvenc_session *s, uint32_t slot_id) {
     if (slot_id >= CRANOS_NVENC_MAX_SLOTS || !s->slots[slot_id].in_use) return;
     if (s->encoder && s->slots[slot_id].reg_ptr) {
         s->api.nvenc.nvEncUnregisterResource(s->encoder, s->slots[slot_id].reg_ptr);
+    }
+    if (s->slots[slot_id].dev_ptr) {
+        s->api.mem_free(s->slots[slot_id].dev_ptr);
     }
     if (s->slots[slot_id].ext_mem) {
         s->api.destroy_ext_mem(s->slots[slot_id].ext_mem);
@@ -352,6 +361,7 @@ static int nvenc_encode_external_fd(
 
     NVENCSTATUS st = s->api.nvenc.nvEncRegisterResource(s->encoder, &reg);
     if (st != NV_ENC_SUCCESS) {
+        s->api.mem_free(dev_ptr);
         s->api.destroy_ext_mem(ext_mem);
         fprintf(stderr, "nvenc: nvEncRegisterResource failed (%d)\n", (int)st);
         return CRANOS_NVENC_ERR_ENCODE;
@@ -364,6 +374,7 @@ static int nvenc_encode_external_fd(
     st = s->api.nvenc.nvEncMapInputResource(s->encoder, &map);
     if (st != NV_ENC_SUCCESS) {
         s->api.nvenc.nvEncUnregisterResource(s->encoder, reg.registeredResource);
+        s->api.mem_free(dev_ptr);
         s->api.destroy_ext_mem(ext_mem);
         fprintf(stderr, "nvenc: nvEncMapInputResource failed (%d)\n", (int)st);
         return CRANOS_NVENC_ERR_ENCODE;
@@ -416,6 +427,7 @@ static int nvenc_encode_external_fd(
 
     s->api.nvenc.nvEncUnmapInputResource(s->encoder, map.mappedResource);
     s->api.nvenc.nvEncUnregisterResource(s->encoder, reg.registeredResource);
+    s->api.mem_free(dev_ptr);
     s->api.destroy_ext_mem(ext_mem);
     return rc;
 }
@@ -468,6 +480,7 @@ static int nvenc_register_slot(
     reg.bufferFormat = s->buffer_fmt;
     reg.bufferUsage = NV_ENC_INPUT_IMAGE;
     if (s->api.nvenc.nvEncRegisterResource(s->encoder, &reg) != NV_ENC_SUCCESS) {
+        s->api.mem_free(dev_ptr);
         s->api.destroy_ext_mem(ext_mem);
         return CRANOS_NVENC_ERR_ENCODE;
     }
@@ -695,6 +708,40 @@ static int run_self_test(void) {
         }
     }
 
+    /* Repeated register/unregister churn test verifying cuMemFree_v2 + cuDestroyExternalMemory. */
+    for (int cycle = 0; test_ok && cycle < 16; cycle++) {
+        nvenc_unregister_slot(&sess, 0);
+        int cfd = -1;
+        if (get_mem_fd(dev, &gfi, &cfd) != VK_SUCCESS || cfd < 0) {
+            test_ok = 0;
+            break;
+        }
+        struct cranos_nvenc_register_slot_req rreq = {
+            .slot_id = 0,
+            .pitch = PITCH,
+            .mem_size = SZ,
+            .offset = 0,
+        };
+        if (nvenc_register_slot(&sess, cfd, &rreq) != CRANOS_NVENC_OK) {
+            test_ok = 0;
+            break;
+        }
+        struct cranos_nvenc_encode_slot_req sreq = {
+            .slot_id = 0,
+            .flags = 0,
+            .frame_index = 100u + (uint64_t)cycle,
+        };
+        struct cranos_nvenc_encode_resp eresp;
+        if (nvenc_encode_slot(&sess, &sreq, bs, CRANOS_NVENC_MAX_BITSTREAM, &eresp) != CRANOS_NVENC_OK) {
+            test_ok = 0;
+            break;
+        }
+    }
+    if (test_ok) {
+        nvenc_unregister_slot(&sess, 0);
+        printf("NVENC_SELFTEST_CYCLES cycles=16 ok=1\n");
+    }
+
     free(bs);
     nvenc_close(&sess);
     free_mem(dev, vram, NULL);
@@ -704,24 +751,24 @@ static int run_self_test(void) {
     return test_ok ? 0 : 9;
 }
 
-static bool recv_all_with_fd(int sock, void *buf, size_t n, int *out_fd) {
+static bool recv_all_with_fd(int sock, void *buf, size_t n, int *out_fd, bool *bad_cmsg) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
     if (out_fd) *out_fd = -1;
+    if (bad_cmsg) *bad_cmsg = false;
+    bool cmsg_error = false;
     while (got < n) {
         struct iovec iov = { .iov_base = p + got, .iov_len = n - got };
         union {
-            char buf[CMSG_SPACE(sizeof(int))];
+            char buf[CMSG_SPACE(sizeof(int) * 8)];
             struct cmsghdr align;
         } u;
         struct msghdr msg;
         memset(&msg, 0, sizeof(msg));
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
-        if (out_fd && *out_fd < 0) {
-            msg.msg_control = u.buf;
-            msg.msg_controllen = sizeof(u.buf);
-        }
+        msg.msg_control = u.buf;
+        msg.msg_controllen = sizeof(u.buf);
         ssize_t r = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) {
@@ -731,19 +778,35 @@ static bool recv_all_with_fd(int sock, void *buf, size_t n, int *out_fd) {
             }
             return false;
         }
-        if (out_fd && *out_fd < 0) {
-            for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-                if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS
-                    && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
-                    int fd = -1;
-                    memcpy(&fd, CMSG_DATA(c), sizeof(fd));
-                    if (*out_fd < 0) *out_fd = fd;
-                    else close(fd);
+        if ((msg.msg_flags & MSG_CTRUNC) != 0) {
+            cmsg_error = true;
+        }
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS
+                && c->cmsg_len >= CMSG_LEN(0)) {
+                size_t data_bytes = c->cmsg_len - CMSG_LEN(0);
+                size_t n_fds = data_bytes / sizeof(int);
+                const uint8_t *data = CMSG_DATA(c);
+                for (size_t i = 0; i < n_fds; i++) {
+                    int rx = -1;
+                    memcpy(&rx, data + i * sizeof(int), sizeof(rx));
+                    if (rx < 0) continue;
+                    if (!cmsg_error && out_fd && *out_fd < 0) {
+                        *out_fd = rx;
+                    } else {
+                        close(rx);
+                        cmsg_error = true;
+                    }
                 }
             }
         }
+        if (cmsg_error && out_fd && *out_fd >= 0) {
+            close(*out_fd);
+            *out_fd = -1;
+        }
         got += (size_t)r;
     }
+    if (bad_cmsg) *bad_cmsg = cmsg_error;
     return true;
 }
 
@@ -787,7 +850,8 @@ static int serve_client(int fd) {
     for (;;) {
         struct cranos_nvenc_hdr hdr;
         int rx_fd = -1;
-        if (!recv_all_with_fd(fd, &hdr, sizeof(hdr), &rx_fd)) break;
+        bool bad_cmsg = false;
+        if (!recv_all_with_fd(fd, &hdr, sizeof(hdr), &rx_fd, &bad_cmsg)) break;
         if (hdr.magic != CRANOS_NVENC_MAGIC || hdr.version != CRANOS_NVENC_VERSION
             || hdr.payload_len > sizeof(req_buf)) {
             if (rx_fd >= 0) close(rx_fd);
@@ -795,12 +859,31 @@ static int serve_client(int fd) {
         }
         if (hdr.payload_len > 0) {
             int extra_fd = -1;
-            if (!recv_all_with_fd(fd, req_buf, hdr.payload_len, rx_fd < 0 ? &extra_fd : NULL)) {
+            bool payload_bad_cmsg = false;
+            if (!recv_all_with_fd(fd, req_buf, hdr.payload_len, rx_fd < 0 ? &extra_fd : NULL,
+                                  &payload_bad_cmsg)) {
                 if (rx_fd >= 0) close(rx_fd);
                 if (extra_fd >= 0) close(extra_fd);
                 break;
             }
-            if (rx_fd < 0) rx_fd = extra_fd;
+            if (payload_bad_cmsg) {
+                bad_cmsg = true;
+                if (rx_fd >= 0) {
+                    close(rx_fd);
+                    rx_fd = -1;
+                }
+                if (extra_fd >= 0) {
+                    close(extra_fd);
+                    extra_fd = -1;
+                }
+            } else if (rx_fd < 0) {
+                rx_fd = extra_fd;
+            }
+        }
+        if (bad_cmsg) {
+            if (rx_fd >= 0) close(rx_fd);
+            send_reply(fd, hdr.opcode, CRANOS_NVENC_ERR_INVALID, hdr.seq, NULL, 0, NULL, 0);
+            continue;
         }
         if (hdr.opcode == CRANOS_NVENC_OP_SHUTDOWN) {
             if (rx_fd >= 0) close(rx_fd);

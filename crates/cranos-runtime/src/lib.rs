@@ -14,6 +14,7 @@ pub mod lifecycle;
 pub mod linux_app;
 #[cfg(target_os = "zkvm")]
 mod math;
+pub mod pci_passthrough;
 pub mod process;
 pub mod render;
 pub mod saved_apps;

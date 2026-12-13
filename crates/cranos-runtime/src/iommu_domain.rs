@@ -1,15 +1,16 @@
 //! Hardware-independent AMD-Vi domain lifecycle state machine and v1 descriptor encoders.
 //!
-//! Enforces strict attach and teardown ordering so PCIe GPU functions cannot issue DMA after
-//! guest RAM is released or after Device Table Entries (DTEs) return to passthrough:
+//! Enforces strict attach, teardown, and quarantine invariants so PCIe GPU functions cannot
+//! issue DMA after guest RAM is released or after Device Table Entries (DTEs) return to
+//! passthrough:
 //! 1. Quiesce DMA (`Bus Master = 0`, `INTx Disable = 1`, `Transactions Pending = 0`) on every
 //!    attached slot function before switching DTEs on attach.
-//! 2. Fail closed on attach if `COMPLETION_WAIT` times out: roll back DTEs, zero IO page tables,
-//!    restore AMD-Vi registers, and release the domain lock.
+//! 2. Fail closed on attach if `COMPLETION_WAIT` times out: attempt rollback; if rollback flush
+//!    also times out, quarantine the domain and guest RAM permanently until reboot.
 //! 3. On teardown or `Drop`, quiesce every function and optionally FLR all FLR-capable functions
-//!    while AMD-Vi still confines DMA to the guest span, then restore passthrough DTEs, flush,
-//!    zero IO page tables, restore AMD-Vi registers, and restore host `PCI_COMMAND` only when
-//!    every safety check succeeded.
+//!    while AMD-Vi still confines DMA to the guest span. If quiesce, FLR, or detach
+//!    `COMPLETION_WAIT` fails, stop immediately, keep AMD-Vi confining the slot, keep the domain
+//!    lock poisoned, and quarantine the guest RAM span instead of returning it to the allocator.
 
 use alloc::format;
 use alloc::string::String;
@@ -90,6 +91,24 @@ pub enum TeardownReset {
     FlrSupportedFuncs,
 }
 
+/// Whether the guest RAM span covered by an AMD-Vi domain may safely be returned for reuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RamDisposition {
+    /// DMA drained, reset finished, passthrough DTEs flushed, and IO page tables cleared.
+    Reusable,
+    /// Isolation could not be safely retired; AMD-Vi stays active and RAM must remain quarantined.
+    Quarantine,
+}
+
+/// Failure cause that permanently quarantined an AMD-Vi domain and its guest RAM span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuarantineReason {
+    AttachRollbackFailed,
+    TeardownQuiesceFailed,
+    TeardownFlrFailed,
+    DetachWaitTimedOut,
+}
+
 /// Snapshot of AMD-Vi hardware event-log entries observed during teardown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IommuEventLog {
@@ -109,6 +128,8 @@ pub struct IsolationSummary {
     pub flr_attempted: usize,
     pub flr_ok: bool,
     pub cmd_restored: bool,
+    pub ram_disposition: RamDisposition,
+    pub quarantine_reason: Option<QuarantineReason>,
     pub evt_count: u32,
     pub first_evt: Option<[u32; 4]>,
 }
@@ -217,15 +238,23 @@ pub trait IommuHardware {
     fn clear_io_page_tables(&mut self);
     /// Restores the pre-attach AMD-Vi MMIO control, table, and ring registers.
     fn restore_iommu_registers(&mut self);
-    /// Releases the global AMD-Vi ownership lock.
+    /// Permanently quarantines `[guest_hpa, guest_hpa + guest_bytes)` so the arena never reuses it.
+    ///
+    /// Called on both explicit release and `Drop` whenever DMA drain, reset, or detach invalidation
+    /// fails. AMD-Vi stays active and the domain busy lock stays held.
+    fn quarantine_ram(&mut self, guest_hpa: u64, guest_bytes: usize, reason: QuarantineReason);
+    /// Releases the global AMD-Vi ownership lock (only called when teardown completed cleanly).
     fn release_busy_lock(&mut self);
 }
 
-/// Active AMD-Vi isolation session that enforces fail-closed attach and DMA-quiesced teardown.
+/// Active AMD-Vi isolation session that enforces fail-closed attach, DMA-quiesced teardown, and
+/// fail-safe RAM/domain quarantine on any drain, reset, or invalidation failure.
 pub struct IsolationSession<H: IommuHardware> {
     hw: H,
     funcs: Vec<(PciFuncInfo, u16)>,
     devids: Vec<u16>,
+    guest_hpa: u64,
+    guest_bytes: usize,
     mapped_mib: usize,
     attach_wait_ok: bool,
     released: bool,
@@ -234,8 +263,8 @@ pub struct IsolationSession<H: IommuHardware> {
 impl<H: IommuHardware> IsolationSession<H> {
     /// Attaches all `funcs` into AMD-Vi domain `1` over `[guest_hpa, guest_hpa + guest_bytes)`.
     ///
-    /// Fails closed (releasing the busy lock and rolling back AMD-Vi state) if quiesce or
-    /// `COMPLETION_WAIT` fails.
+    /// Fails closed if quiesce or `COMPLETION_WAIT` fails. If rollback invalidation also fails,
+    /// quarantines the guest RAM span and keeps AMD-Vi active + locked.
     pub fn attach(
         mut hw: H,
         funcs: Vec<PciFuncInfo>,
@@ -284,20 +313,23 @@ impl<H: IommuHardware> IsolationSession<H> {
         if !attach_wait_ok {
             hw.write_passthrough_dtes(&devids);
             let rollback_ok = hw.flush_devids_sync(&devids);
-            hw.clear_io_page_tables();
-            hw.restore_iommu_registers();
             if rollback_ok {
+                hw.clear_io_page_tables();
+                hw.restore_iommu_registers();
                 for &(func, saved_cmd) in &saved_funcs {
                     hw.write_pci_command(func, saved_cmd);
                 }
-            } else {
-                for &(func, _) in &saved_funcs {
-                    hw.write_pci_command(func, PCI_CMD_INTX_DISABLE);
-                }
+                hw.release_busy_lock();
+                return Err(String::from(
+                    "AMD-Vi attach COMPLETION_WAIT timed out; domain rolled back",
+                ));
             }
-            hw.release_busy_lock();
+            for &(func, _) in &saved_funcs {
+                hw.write_pci_command(func, PCI_CMD_INTX_DISABLE);
+            }
+            hw.quarantine_ram(guest_hpa, guest_bytes, QuarantineReason::AttachRollbackFailed);
             return Err(String::from(
-                "AMD-Vi attach COMPLETION_WAIT timed out; domain rolled back",
+                "AMD-Vi attach and rollback COMPLETION_WAIT timed out; domain and RAM quarantined",
             ));
         }
 
@@ -305,10 +337,47 @@ impl<H: IommuHardware> IsolationSession<H> {
             hw,
             funcs: saved_funcs,
             devids,
+            guest_hpa,
+            guest_bytes,
             mapped_mib: guest_bytes >> 20,
             attach_wait_ok,
             released: false,
         })
+    }
+
+    fn finish_quarantined(
+        &mut self,
+        quiesce_ok: bool,
+        flr_attempted: usize,
+        flr_ok: bool,
+        flr_outcomes: Vec<FuncFlrOutcome>,
+        reason: QuarantineReason,
+    ) -> TeardownOutcome {
+        for &(func, _) in &self.funcs {
+            self.hw.write_pci_command(func, PCI_CMD_INTX_DISABLE);
+        }
+        let evts = self.hw.read_event_log();
+        self.hw.quarantine_ram(self.guest_hpa, self.guest_bytes, reason);
+        self.released = true;
+        // Intentionally do NOT write passthrough DTEs (unless already attempted before detach
+        // wait timeout), do NOT clear IO page tables, do NOT disable AMD-Vi, and do NOT release
+        // the global busy lock: the domain and RAM stay confined until reboot.
+        let summary = IsolationSummary {
+            domid: GUEST_GPU_DOMID,
+            mapped_mib: self.mapped_mib,
+            devids: self.devids.clone(),
+            attach_wait_ok: self.attach_wait_ok,
+            detach_wait_ok: false,
+            quiesce_ok,
+            flr_attempted,
+            flr_ok,
+            cmd_restored: false,
+            ram_disposition: RamDisposition::Quarantine,
+            quarantine_reason: Some(reason),
+            evt_count: evts.count,
+            first_evt: evts.first,
+        };
+        TeardownOutcome { summary, flr_outcomes }
     }
 
     fn teardown(&mut self, reset: TeardownReset) -> TeardownOutcome {
@@ -318,6 +387,15 @@ impl<H: IommuHardware> IsolationSession<H> {
             if !self.hw.quiesce_dma(func) {
                 quiesce_ok = false;
             }
+        }
+        if !quiesce_ok {
+            return self.finish_quarantined(
+                false,
+                0,
+                false,
+                Vec::new(),
+                QuarantineReason::TeardownQuiesceFailed,
+            );
         }
 
         // 2. Optionally run FLR on every FLR-capable slot function before switching DTEs back.
@@ -336,17 +414,37 @@ impl<H: IommuHardware> IsolationSession<H> {
                 }
             }
         }
+        if !flr_ok {
+            return self.finish_quarantined(
+                true,
+                flr_attempted,
+                false,
+                flr_outcomes,
+                QuarantineReason::TeardownFlrFailed,
+            );
+        }
 
-        // 3. Restore passthrough DTEs, flush IOMMU caches, snapshot events, clear IO page tables,
-        //    and restore pre-attach AMD-Vi MMIO registers.
+        // 3. Restore passthrough DTEs and wait for hardware invalidation before touching IO page
+        //    tables or AMD-Vi control registers.
         self.hw.write_passthrough_dtes(&self.devids);
         let detach_wait_ok = self.hw.flush_devids_sync(&self.devids);
+        if !detach_wait_ok {
+            return self.finish_quarantined(
+                true,
+                flr_attempted,
+                true,
+                flr_outcomes,
+                QuarantineReason::DetachWaitTimedOut,
+            );
+        }
+
+        // 4. Invalidation completed cleanly: safe to snapshot events, zero IO page tables,
+        //    restore AMD-Vi MMIO registers, release the domain lock, and allow RAM reuse.
         let evts = self.hw.read_event_log();
         self.hw.clear_io_page_tables();
         self.hw.restore_iommu_registers();
 
-        // 4. Restore host PCI_COMMAND only if every DMA-isolation invariant held cleanly.
-        let cmd_restored = quiesce_ok && flr_ok && detach_wait_ok && evts.count == 0;
+        let cmd_restored = evts.count == 0;
         if cmd_restored {
             for &(func, saved_cmd) in &self.funcs {
                 self.hw.write_pci_command(func, saved_cmd);
@@ -365,11 +463,13 @@ impl<H: IommuHardware> IsolationSession<H> {
             mapped_mib: self.mapped_mib,
             devids: self.devids.clone(),
             attach_wait_ok: self.attach_wait_ok,
-            detach_wait_ok,
-            quiesce_ok,
+            detach_wait_ok: true,
+            quiesce_ok: true,
             flr_attempted,
-            flr_ok,
+            flr_ok: true,
             cmd_restored,
+            ram_disposition: RamDisposition::Reusable,
+            quarantine_reason: None,
             evt_count: evts.count,
             first_evt: evts.first,
         };

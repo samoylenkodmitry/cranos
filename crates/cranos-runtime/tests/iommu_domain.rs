@@ -4,8 +4,8 @@ use std::rc::Rc;
 use cranos_runtime::iommu_domain::{
     FlrResult, IommuEventLog, IommuHardware, IsolationSession, MAX_IOPT_BYTES, PAGE_SIZE_2M,
     PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_IO_SPACE, PCI_CMD_MEM_SPACE, PciFuncInfo,
-    TeardownReset, isolated_v1_dte, leaf_2m_pde, passthrough_dte, quiesce_pci_command,
-    validate_guest_span,
+    QuarantineReason, RamDisposition, TeardownReset, isolated_v1_dte, leaf_2m_pde,
+    passthrough_dte, quiesce_pci_command, validate_guest_span,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,18 +18,21 @@ enum Event {
     ClearIoPt,
     RestoreIommu,
     WriteCmd(u8, u16),
+    QuarantineRam(u64, usize, QuarantineReason),
     ReleaseLock,
 }
 
 #[derive(Default)]
 struct FakeState {
     enabled: bool,
+    busy_locked: bool,
     quiesce_results: Vec<bool>,
     flush_results: Vec<bool>,
     flr_fail_funcs: Vec<u8>,
     flr_tp_fail_funcs: Vec<u8>,
     event_log: IommuEventLog,
     cmds: [u16; 8],
+    quarantined_spans: Vec<(u64, usize, QuarantineReason)>,
     events: Vec<Event>,
 }
 
@@ -38,8 +41,14 @@ struct FakeHw {
 }
 
 impl FakeHw {
-    fn new(state: Rc<RefCell<FakeState>>) -> Self {
-        Self { state }
+    fn acquire(state: Rc<RefCell<FakeState>>) -> Result<Self, String> {
+        let mut st = state.borrow_mut();
+        if st.busy_locked {
+            return Err(String::from("AMD-Vi isolation domain locked/quarantined"));
+        }
+        st.busy_locked = true;
+        drop(st);
+        Ok(Self { state })
     }
 }
 
@@ -126,8 +135,16 @@ impl IommuHardware for FakeHw {
         st.events.push(Event::RestoreIommu);
     }
 
+    fn quarantine_ram(&mut self, guest_hpa: u64, guest_bytes: usize, reason: QuarantineReason) {
+        let mut st = self.state.borrow_mut();
+        st.quarantined_spans.push((guest_hpa, guest_bytes, reason));
+        st.events.push(Event::QuarantineRam(guest_hpa, guest_bytes, reason));
+    }
+
     fn release_busy_lock(&mut self) {
-        self.state.borrow_mut().events.push(Event::ReleaseLock);
+        let mut st = self.state.borrow_mut();
+        st.busy_locked = false;
+        st.events.push(Event::ReleaseLock);
     }
 }
 
@@ -153,7 +170,7 @@ fn attach_fails_closed_when_completion_wait_times_out() {
     }));
 
     let err = IsolationSession::attach(
-        FakeHw::new(state.clone()),
+        FakeHw::acquire(state.clone()).unwrap(),
         rtx2070_slot_funcs(),
         0x1_0000_0000,
         256 << 20,
@@ -163,7 +180,9 @@ fn attach_fails_closed_when_completion_wait_times_out() {
     assert!(err.contains("COMPLETION_WAIT"));
 
     let st = state.borrow();
-    assert!(!st.enabled, "AMD-Vi must be disabled after rollback");
+    assert!(!st.enabled, "AMD-Vi must be disabled after clean rollback");
+    assert!(!st.busy_locked);
+    assert!(st.quarantined_spans.is_empty());
     assert!(st.events.contains(&Event::ClearIoPt));
     assert!(st.events.contains(&Event::RestoreIommu));
     assert_eq!(st.events.last(), Some(&Event::ReleaseLock));
@@ -173,27 +192,38 @@ fn attach_fails_closed_when_completion_wait_times_out() {
 }
 
 #[test]
-fn attach_keeps_dma_silenced_if_rollback_flush_also_fails() {
+fn attach_quarantines_domain_and_ram_if_rollback_flush_also_fails() {
     let state = Rc::new(RefCell::new(FakeState {
         flush_results: vec![false, false],
         cmds: [host_cmd(); 8],
         ..Default::default()
     }));
 
-    assert!(
-        IsolationSession::attach(
-            FakeHw::new(state.clone()),
-            rtx2070_slot_funcs(),
-            0x1_0000_0000,
-            256 << 20,
-        )
-        .is_err()
-    );
+    let err = IsolationSession::attach(
+        FakeHw::acquire(state.clone()).unwrap(),
+        rtx2070_slot_funcs(),
+        0x1_0000_0000,
+        256 << 20,
+    )
+    .err()
+    .expect("failed rollback must quarantine");
+    assert!(err.contains("quarantined"));
 
     let st = state.borrow();
+    assert!(st.enabled, "AMD-Vi must remain enabled when rollback flush fails");
+    assert!(st.busy_locked, "domain lock must remain poisoned until reboot");
+    assert!(!st.events.contains(&Event::ClearIoPt));
+    assert!(!st.events.contains(&Event::RestoreIommu));
+    assert!(!st.events.contains(&Event::ReleaseLock));
+    assert_eq!(
+        st.quarantined_spans,
+        vec![(0x1_0000_0000, 256 << 20, QuarantineReason::AttachRollbackFailed)]
+    );
     for f in 0..4 {
         assert_eq!(st.cmds[f], PCI_CMD_INTX_DISABLE);
     }
+    drop(st);
+    assert!(FakeHw::acquire(state).is_err(), "poisoned domain must reject reuse");
 }
 
 #[test]
@@ -205,7 +235,7 @@ fn attach_aborts_before_iommu_touch_if_quiesce_fails() {
     }));
 
     let err = IsolationSession::attach(
-        FakeHw::new(state.clone()),
+        FakeHw::acquire(state.clone()).unwrap(),
         rtx2070_slot_funcs(),
         0x1_0000_0000,
         256 << 20,
@@ -216,6 +246,8 @@ fn attach_aborts_before_iommu_touch_if_quiesce_fails() {
 
     let st = state.borrow();
     assert!(!st.enabled);
+    assert!(!st.busy_locked);
+    assert!(st.quarantined_spans.is_empty());
     assert!(!st.events.iter().any(|e| matches!(e, Event::ProgramEnable(_, _))));
     assert_eq!(st.events.last(), Some(&Event::ReleaseLock));
     // Function 0 quiesced cleanly and was restored; wedged function 1 stays silenced.
@@ -232,16 +264,18 @@ fn teardown_and_drop_quiesce_and_flr_all_funcs_before_passthrough_and_clear_iopt
 
     {
         let _guard = IsolationSession::attach(
-            FakeHw::new(state.clone()),
+            FakeHw::acquire(state.clone()).unwrap(),
             rtx2070_slot_funcs(),
             0x2_0000_0000,
             512 << 20,
         )
         .expect("healthy attach succeeds");
-        // Drop simulates guest exit or crash before DisposableGuestRam drops.
     }
 
     let st = state.borrow();
+    assert!(!st.enabled);
+    assert!(!st.busy_locked);
+    assert!(st.quarantined_spans.is_empty());
     let expected_devids = vec![0x0700, 0x0701, 0x0702, 0x0703];
     let teardown_start = st
         .events
@@ -273,7 +307,48 @@ fn teardown_and_drop_quiesce_and_flr_all_funcs_before_passthrough_and_clear_iopt
 }
 
 #[test]
-fn teardown_leaves_dma_silenced_when_flr_or_event_fault_occurs() {
+fn drop_after_failed_dma_drain_quarantines_ram_and_blocks_passthrough_or_reuse() {
+    // 4 attach quiesces succeed, then teardown quiesce on func 2 fails to drain DMA.
+    let state = Rc::new(RefCell::new(FakeState {
+        quiesce_results: vec![true, true, true, true, true, true, false, true],
+        cmds: [host_cmd(); 8],
+        ..Default::default()
+    }));
+
+    {
+        let _guard = IsolationSession::attach(
+            FakeHw::acquire(state.clone()).unwrap(),
+            rtx2070_slot_funcs(),
+            0x2_0000_0000,
+            512 << 20,
+        )
+        .expect("attach succeeds");
+        // Drop triggers teardown without caller inspecting the summary.
+    }
+
+    let st = state.borrow();
+    assert!(st.enabled, "AMD-Vi must stay enabled after failed DMA drain");
+    assert!(st.busy_locked, "domain lock must remain held to block reuse");
+    assert!(
+        !st.events.iter().any(|e| matches!(e, Event::PassthroughDtes(_))),
+        "failed DMA drain must never restore passthrough DTEs"
+    );
+    assert!(!st.events.contains(&Event::ClearIoPt));
+    assert!(!st.events.contains(&Event::RestoreIommu));
+    assert!(!st.events.contains(&Event::ReleaseLock));
+    assert_eq!(
+        st.quarantined_spans,
+        vec![(0x2_0000_0000, 512 << 20, QuarantineReason::TeardownQuiesceFailed)]
+    );
+    for f in 0..4 {
+        assert_eq!(st.cmds[f], PCI_CMD_INTX_DISABLE);
+    }
+    drop(st);
+    assert!(FakeHw::acquire(state).is_err(), "quarantined domain must prevent reuse");
+}
+
+#[test]
+fn failed_flr_quarantines_ram_and_never_restores_passthrough_dtes() {
     let state = Rc::new(RefCell::new(FakeState {
         cmds: [host_cmd(); 8],
         flr_fail_funcs: vec![2],
@@ -281,7 +356,7 @@ fn teardown_leaves_dma_silenced_when_flr_or_event_fault_occurs() {
     }));
 
     let guard = IsolationSession::attach(
-        FakeHw::new(state.clone()),
+        FakeHw::acquire(state.clone()).unwrap(),
         rtx2070_slot_funcs(),
         0x2_0000_0000,
         256 << 20,
@@ -290,21 +365,66 @@ fn teardown_leaves_dma_silenced_when_flr_or_event_fault_occurs() {
 
     let outcome = guard.release_with_reset(TeardownReset::FlrSupportedFuncs);
     let summary = outcome.summary;
-    let flrs = outcome.flr_outcomes;
     assert!(summary.attach_wait_ok);
-    assert!(summary.detach_wait_ok);
+    assert!(!summary.detach_wait_ok);
     assert!(summary.quiesce_ok);
     assert_eq!(summary.flr_attempted, 3);
     assert!(!summary.flr_ok);
     assert!(!summary.cmd_restored);
-    assert_eq!(flrs.len(), 3);
-    assert_eq!(flrs[2].func.func, 2);
-    assert!(flrs[2].result.is_err());
+    assert_eq!(summary.ram_disposition, RamDisposition::Quarantine);
+    assert_eq!(summary.quarantine_reason, Some(QuarantineReason::TeardownFlrFailed));
+    assert_eq!(outcome.flr_outcomes.len(), 3);
+    assert_eq!(outcome.flr_outcomes[2].func.func, 2);
+    assert!(outcome.flr_outcomes[2].result.is_err());
 
     let st = state.borrow();
+    assert!(st.enabled);
+    assert!(st.busy_locked);
+    assert!(!st.events.iter().any(|e| matches!(e, Event::PassthroughDtes(_))));
+    assert!(!st.events.contains(&Event::ClearIoPt));
+    assert!(!st.events.contains(&Event::RestoreIommu));
+    assert!(!st.events.contains(&Event::ReleaseLock));
+    assert_eq!(
+        st.quarantined_spans,
+        vec![(0x2_0000_0000, 256 << 20, QuarantineReason::TeardownFlrFailed)]
+    );
     for f in 0..4 {
         assert_eq!(st.cmds[f], PCI_CMD_INTX_DISABLE);
     }
+}
+
+#[test]
+fn failed_detach_completion_wait_quarantines_ram_without_clearing_iopt_or_unlocking() {
+    let state = Rc::new(RefCell::new(FakeState {
+        flush_results: vec![true, false], // attach wait ok; detach wait times out
+        cmds: [host_cmd(); 8],
+        ..Default::default()
+    }));
+
+    let guard = IsolationSession::attach(
+        FakeHw::acquire(state.clone()).unwrap(),
+        rtx2070_slot_funcs(),
+        0x3_0000_0000,
+        128 << 20,
+    )
+    .expect("attach succeeds");
+
+    let outcome = guard.release_with_reset(TeardownReset::QuiesceOnly);
+    assert!(!outcome.summary.detach_wait_ok);
+    assert!(!outcome.summary.cmd_restored);
+    assert_eq!(outcome.summary.ram_disposition, RamDisposition::Quarantine);
+    assert_eq!(outcome.summary.quarantine_reason, Some(QuarantineReason::DetachWaitTimedOut));
+
+    let st = state.borrow();
+    assert!(st.enabled, "AMD-Vi must stay enabled if detach COMPLETION_WAIT times out");
+    assert!(st.busy_locked, "lock must stay held if detach COMPLETION_WAIT times out");
+    assert!(!st.events.contains(&Event::ClearIoPt));
+    assert!(!st.events.contains(&Event::RestoreIommu));
+    assert!(!st.events.contains(&Event::ReleaseLock));
+    assert_eq!(
+        st.quarantined_spans,
+        vec![(0x3_0000_0000, 128 << 20, QuarantineReason::DetachWaitTimedOut)]
+    );
 }
 
 #[test]
@@ -315,7 +435,7 @@ fn teardown_quiesce_only_skips_flr_and_restores_cmd_when_clean() {
     }));
 
     let guard = IsolationSession::attach(
-        FakeHw::new(state.clone()),
+        FakeHw::acquire(state.clone()).unwrap(),
         rtx2070_slot_funcs(),
         0x2_0000_0000,
         256 << 20,
@@ -328,6 +448,8 @@ fn teardown_quiesce_only_skips_flr_and_restores_cmd_when_clean() {
     assert_eq!(summary.flr_attempted, 0);
     assert!(summary.flr_ok);
     assert!(summary.cmd_restored);
+    assert_eq!(summary.ram_disposition, RamDisposition::Reusable);
+    assert_eq!(summary.quarantine_reason, None);
     assert!(outcome.flr_outcomes.is_empty());
     assert!(!state.borrow().events.iter().any(|e| matches!(e, Event::FlrSilenced(_))));
 }

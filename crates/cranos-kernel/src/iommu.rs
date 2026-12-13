@@ -4,6 +4,7 @@
 //! Register offsets, command ring encodings, and Device Table Entry (DTE) flags follow the
 //! AMD I/O Virtualization Technology (IOMMU) specification and Linux `drivers/iommu/amd/`.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -11,7 +12,8 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 pub use cranos_runtime::iommu_domain::{
-    FlrResult, MAX_IOPT_PD_PAGES, PciFuncInfo, TeardownOutcome, TeardownReset,
+    FlrResult, MAX_IOPT_PD_PAGES, PciFuncInfo, QuarantineReason, RamDisposition, TeardownOutcome,
+    TeardownReset,
 };
 use cranos_runtime::iommu_domain::{
     ADDR_MASK_4K, DTE_FLAG_IR, DTE_FLAG_IW, GUEST_GPU_DOMID, IommuEventLog, IommuHardware,
@@ -72,8 +74,16 @@ struct IommuRings {
 }
 
 static IOMMU_BUSY: AtomicBool = AtomicBool::new(false);
+static IOMMU_QUARANTINED: AtomicBool = AtomicBool::new(false);
 static COMPL_SEQ: AtomicU64 = AtomicU64::new(1);
 static mut RINGS: Option<IommuRings> = None;
+
+/// Returns whether a previous GPU isolation teardown quarantined the AMD-Vi domain until reboot.
+pub fn is_quarantined() -> bool {
+    IOMMU_QUARANTINED.load(Ordering::Acquire)
+}
+
+type QuarantineCallback = Box<dyn FnOnce(u64, usize, QuarantineReason) + Send + 'static>;
 
 /// Hardware summary of the first ACPI `IVRS` `IVHD` AMD-Vi unit.
 #[derive(Clone, Debug)]
@@ -100,6 +110,7 @@ struct BareMetalIommu {
     saved_cmd: u64,
     saved_evt: u64,
     saved_ctrl: u64,
+    on_quarantine: Option<QuarantineCallback>,
 }
 
 /// Active AMD-Vi isolation domain confining the NVIDIA GPU slot to one disposable guest RAM span.
@@ -530,6 +541,13 @@ impl IommuHardware for BareMetalIommu {
         }
     }
 
+    fn quarantine_ram(&mut self, guest_hpa: u64, guest_bytes: usize, reason: QuarantineReason) {
+        IOMMU_QUARANTINED.store(true, Ordering::Release);
+        if let Some(hook) = self.on_quarantine.take() {
+            hook(guest_hpa, guest_bytes, reason);
+        }
+    }
+
     fn release_busy_lock(&mut self) {
         IOMMU_BUSY.store(false, Ordering::Release);
     }
@@ -537,11 +555,20 @@ impl IommuHardware for BareMetalIommu {
 
 impl GpuIsolationGuard {
     /// Isolates every active function of the host NVIDIA GPU slot into AMD-Vi domain `1`
-    /// translating `[0, guest_bytes)` -> `[guest_hpa, guest_hpa + guest_bytes)` via 2 MiB leaves.
-    ///
-    /// Fails closed if any slot function fails to drain pending DMA transactions or if AMD-Vi
-    /// `COMPLETION_WAIT` times out.
-    pub fn attach(info: &IommuInfo, guest_hpa: u64, guest_bytes: usize) -> Result<Self, String> {
+    /// translating `[0, guest_bytes)` -> `[guest_hpa, guest_hpa + guest_bytes)` via 2 MiB leaves,
+    /// registering an optional `on_quarantine` callback invoked if teardown or rollback must pin
+    /// the guest RAM span permanently.
+    pub fn attach_with_quarantine(
+        info: &IommuInfo,
+        guest_hpa: u64,
+        guest_bytes: usize,
+        on_quarantine: impl FnOnce(u64, usize, QuarantineReason) + Send + 'static,
+    ) -> Result<Self, String> {
+        if is_quarantined() {
+            return Err(String::from(
+                "AMD-Vi domain quarantined after previous DMA drain/detach failure; reboot required",
+            ));
+        }
         if IOMMU_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -563,13 +590,20 @@ impl GpuIsolationGuard {
             saved_cmd: 0,
             saved_evt: 0,
             saved_ctrl: 0,
+            on_quarantine: Some(Box::new(on_quarantine)),
         };
         let session = IsolationSession::attach(hw, info.gpu_funcs.clone(), guest_hpa, guest_bytes)?;
         Ok(Self { session })
     }
 
+    /// Isolates the host NVIDIA GPU slot into AMD-Vi domain `1` without a custom quarantine hook.
+    pub fn attach(info: &IommuInfo, guest_hpa: u64, guest_bytes: usize) -> Result<Self, String> {
+        Self::attach_with_quarantine(info, guest_hpa, guest_bytes, |_, _, _| {})
+    }
+
     /// Quiesces DMA across all slot functions, runs `reset` while AMD-Vi still isolates the slot,
-    /// restores passthrough DTEs, clears IO page tables, and returns telemetry.
+    /// restores passthrough DTEs on success (or quarantines the domain and RAM on failure), and
+    /// returns telemetry.
     pub fn release_with_reset(self, reset: TeardownReset) -> TeardownOutcome {
         self.session.release_with_reset(reset)
     }
@@ -642,6 +676,7 @@ pub fn pcie_flr(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
 
 /// Formats firmware AMD-Vi `IVRS` capability and NVIDIA GPU `FLReset+` state as JSON.
 pub fn status_json() -> String {
+    let quarantined = is_quarantined();
     match probe_ivrs() {
         Ok(info) => {
             let funcs: Vec<String> = info
@@ -655,7 +690,8 @@ pub fn status_json() -> String {
                 })
                 .collect();
             format!(
-                "{{\"ok\":true,\"ivrs_len\":{},\"ivhd_type\":\"{:#04x}\",\"devid\":\"{:#06x}\",\"cap_off\":\"{:#04x}\",\"mmio_base\":\"{:#x}\",\"va_bits\":{},\"pa_bits\":{},\"efr_sup\":{},\"ctrl\":\"{:#x}\",\"status\":\"{:#x}\",\"efr\":\"{:#x}\",\"gpu_funcs\":[{}]}}\n",
+                "{{\"ok\":true,\"quarantined\":{},\"ivrs_len\":{},\"ivhd_type\":\"{:#04x}\",\"devid\":\"{:#06x}\",\"cap_off\":\"{:#04x}\",\"mmio_base\":\"{:#x}\",\"va_bits\":{},\"pa_bits\":{},\"efr_sup\":{},\"ctrl\":\"{:#x}\",\"status\":\"{:#x}\",\"efr\":\"{:#x}\",\"gpu_funcs\":[{}]}}\n",
+                quarantined,
                 info.ivrs_len,
                 info.ivhd_type,
                 info.devid,
@@ -670,7 +706,11 @@ pub fn status_json() -> String {
                 funcs.join(",")
             )
         }
-        Err(err) => format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'")),
+        Err(err) => format!(
+            "{{\"ok\":false,\"quarantined\":{},\"error\":\"{}\"}}\n",
+            quarantined,
+            err.replace('"', "'")
+        ),
     }
 }
 
@@ -678,7 +718,8 @@ pub fn status_json() -> String {
 /// isolates all GPU PCI functions inside an AMD-Vi domain mapped over disposable guest RAM,
 /// verifies live `COMPLETION_WAIT` invalidations, quiesces and optionally FLRs all FLR-capable
 /// slot functions while AMD-Vi still confines DMA to guest RAM, restores passthrough + disables
-/// AMD-Vi + clears IO page tables, frees guest RAM, and optionally re-initializes GSP.
+/// AMD-Vi + clears IO page tables (or quarantines the domain and RAM if drain/reset/detach fails),
+/// frees reusable guest RAM, and optionally re-initializes GSP.
 pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> Result<String, String> {
     let info = probe_ivrs()?;
     let primary = info
@@ -708,10 +749,28 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
     };
     let outcome = {
         let ram = DisposableGuestRam::allocate(bytes)?;
-        let guard = GpuIsolationGuard::attach(&info, ram.phys_base, ram.size_bytes)?;
-        guard.release_with_reset(reset)
+        let guard = match GpuIsolationGuard::attach_with_quarantine(
+            &info,
+            ram.phys_base,
+            ram.size_bytes,
+            |_, _, _| {},
+        ) {
+            Ok(g) => g,
+            Err(err) => {
+                if is_quarantined() {
+                    core::mem::forget(ram);
+                }
+                return Err(err);
+            }
+        };
+        let outcome = guard.release_with_reset(reset);
+        if outcome.summary.ram_disposition == RamDisposition::Quarantine {
+            core::mem::forget(ram);
+        }
+        outcome
     };
     let summary = outcome.summary;
+    let ram_reusable = summary.ram_disposition == RamDisposition::Reusable;
     let arena_bytes_after = mem::vm_arena_used_bytes();
 
     let flr = outcome
@@ -745,6 +804,7 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
         && summary.quiesce_ok
         && summary.flr_ok
         && summary.cmd_restored
+        && ram_reusable
         && summary.evt_count == 0
         && arena_bytes_after == 0
         && (!reinit_gsp || reinit_ok);
@@ -757,7 +817,7 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
         None => String::from("null"),
     };
     Ok(format!(
-        "{{\"ok\":{},\"was_ready\":{},\"mmio_base\":\"{:#x}\",\"domid\":{},\"mapped_mib\":{},\"devids\":[{}],\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"flr_attempted\":{},\"flr_ok\":{},\"cmd_restored\":{},\"evt_count\":{},\"first_evt\":{},\"unload_ms\":{},\"unload\":\"{}\",\"flr_done\":{},\"flr_id\":\"{}\",\"flr_ms\":{},\"flr_tp_cleared\":{},\"boot0_after_flr\":\"{:#010x}\",\"gfw_ok\":{},\"gfw_ms\":{},\"reinit_ok\":{},\"reinit_ms\":{},\"reinit\":\"{}\",\"arena_bytes_after\":{}}}\n",
+        "{{\"ok\":{},\"was_ready\":{},\"mmio_base\":\"{:#x}\",\"domid\":{},\"mapped_mib\":{},\"devids\":[{}],\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"flr_attempted\":{},\"flr_ok\":{},\"cmd_restored\":{},\"ram_reusable\":{},\"quarantined\":{},\"evt_count\":{},\"first_evt\":{},\"unload_ms\":{},\"unload\":\"{}\",\"flr_done\":{},\"flr_id\":\"{}\",\"flr_ms\":{},\"flr_tp_cleared\":{},\"boot0_after_flr\":\"{:#010x}\",\"gfw_ok\":{},\"gfw_ms\":{},\"reinit_ok\":{},\"reinit_ms\":{},\"reinit\":\"{}\",\"arena_bytes_after\":{}}}\n",
         ok,
         was_ready,
         info.mmio_base,
@@ -770,6 +830,8 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
         summary.flr_attempted,
         summary.flr_ok,
         summary.cmd_restored,
+        ram_reusable,
+        is_quarantined(),
         summary.evt_count,
         evt_s,
         unload_ms,

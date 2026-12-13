@@ -803,3 +803,40 @@ fn same_resource_id_recreate_waits_for_unmap_confirm_and_service_unref() {
     assert_eq!(comp9.token, 9);
     assert_eq!(u32::from_le_bytes(comp9.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_NODATA);
 }
+
+#[test]
+fn service_poll_predicate_covers_lockless_shm_ring_clients_and_idle_teardown() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x0002_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 4).unwrap();
+    let mut revocations = Vec::new();
+    // Before OP_HELLO completes, GPU-service VM must be polled.
+    assert!(bridge.needs_service_poll());
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    // Ready with 0 clients and empty TX: idle, no priority ticks needed.
+    assert!(!bridge.needs_service_poll());
+
+    let shm1 = ShmWindow::new(0x0004_0000_0000, 16 << 20).unwrap();
+    let shm2 = ShmWindow::new(0x0004_0000_0000, 16 << 20).unwrap();
+    let c1 = bridge.register_client(shm1, 8 << 20, 1024, 640).unwrap();
+    let c2 = bridge.register_client(shm2, 8 << 20, 1024, 640).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    // With live clients and empty TX + no waiting fences, lockless SHM ring traffic still needs polling.
+    assert!(!bridge.has_service_tx());
+    assert!(!bridge.has_waiting_fences());
+    assert!(bridge.needs_service_poll());
+
+    // Closing one of two clients keeps polling active for the remaining client.
+    let _ = bridge.close_client(c1).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert!(bridge.needs_service_poll());
+
+    // Closing the last client keeps polling until OP_CLIENT_CLOSE drains, then goes idle.
+    let _ = bridge.close_client(c2).unwrap();
+    assert!(bridge.needs_service_poll());
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert!(!bridge.needs_service_poll());
+}

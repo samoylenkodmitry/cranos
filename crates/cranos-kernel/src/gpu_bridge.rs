@@ -389,13 +389,15 @@ pub fn is_service_stopping() -> bool {
 }
 
 /// Returns `true` when the GPU-service VM should receive priority scheduling ticks.
+///
+/// Any live Venus client (`active_client_count() > 0`) communicates with `virgl_render_server`
+/// through lockless shared-memory rings (`active_spans > 0`) without touching `0xD000_5000`, so
+/// the GPU-service VM must alternate turns with app guests whenever clients are attached. When
+/// idle, its `VMEXIT_HLT` handler yields back immediately.
 pub fn service_needs_poll() -> bool {
     match &*lock_state() {
         ServiceState::Active(svc) if svc.service_vm_alive => {
-            svc.stopping
-                || svc.bridge.as_ref().is_none_or(|b| {
-                    !b.is_service_ready() || b.has_service_tx() || b.has_waiting_fences()
-                })
+            svc.stopping || svc.bridge.as_ref().is_none_or(VenusBridge::needs_service_poll)
         }
         _ => false,
     }
@@ -495,19 +497,35 @@ pub fn status_json() -> String {
             r#"{"active":false,"ready":false,"clients":0,"active_spans":0,"pending_unmaps":0}"#,
         ),
         ServiceState::Active(svc) => {
-            let (ready, clients, spans, unmaps, waiting_fences) = match svc.bridge.as_ref() {
-                Some(b) => (
-                    b.is_service_ready(),
-                    b.active_client_count(),
-                    b.active_page_span_count(),
-                    b.pending_unmap_span_count(),
-                    b.has_waiting_fences(),
-                ),
-                None => (false, 0, 0, 0, false),
-            };
+            let (ready, clients, spans, unmaps, waiting_fences, inflight, queued, tx_bytes, ready_completions) =
+                match svc.bridge.as_ref() {
+                    Some(b) => (
+                        b.is_service_ready(),
+                        b.active_client_count(),
+                        b.active_page_span_count(),
+                        b.pending_unmap_span_count(),
+                        b.has_waiting_fences(),
+                        b.inflight_op_count(),
+                        b.queued_cmd_count(),
+                        b.service_tx_len(),
+                        b.ready_completion_count(),
+                    ),
+                    None => (false, 0, 0, 0, false, 0, 0, 0, 0),
+                };
             format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{}}}"#,
-                svc.service_vm_alive, svc.stopping, ready, svc.refcount, clients, spans, unmaps, waiting_fences
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{}}}"#,
+                svc.service_vm_alive,
+                svc.stopping,
+                ready,
+                svc.refcount,
+                clients,
+                spans,
+                unmaps,
+                waiting_fences,
+                inflight,
+                queued,
+                tx_bytes,
+                ready_completions
             )
         }
     }

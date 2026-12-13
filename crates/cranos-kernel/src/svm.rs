@@ -2044,7 +2044,7 @@ pub async fn run_installed(
         Some(&target.disk()),
         target.memory_mib,
         8,
-        6_000_000,
+        20_000_000,
         &[(".cmd.sh", target.script().as_bytes())],
         Some(Window::Application(id, target.render, target.home)),
         venus_lease,
@@ -2304,10 +2304,7 @@ async fn workspace_job_ex(
     pack_crws_disk(files, &mut ws_disk)?;
     cranos_runtime::checkpoint().await;
 
-    // This guest reads the host TSC directly. The emulated PIT does not
-    // give Linux a usable calibration interval, especially across yields.
-    let command_line = format!("{WORKSPACE_LINUX_CMDLINE} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000);
-    let cmd = command_line.as_bytes();
+    let cmd = WORKSPACE_LINUX_CMDLINE.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;

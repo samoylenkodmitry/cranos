@@ -334,6 +334,37 @@ impl VenusBridge {
         self.clients.len()
     }
 
+    /// Returns `true` when the GPU-service micro-VM requires cooperative scheduling ticks:
+    /// during startup handshake, whenever control frames or GPU fences are pending, or while any
+    /// app guest holds a live Venus client (which communicates via lockless SHM rings without
+    /// touching `0xD000_5000`).
+    pub fn needs_service_poll(&self) -> bool {
+        !self.is_service_ready()
+            || self.has_service_tx()
+            || self.has_waiting_fences()
+            || self.active_client_count() > 0
+    }
+
+    /// Number of in-flight service control ops awaiting a reply from the GPU-service VM.
+    pub fn inflight_op_count(&self) -> usize {
+        self.inflight_ops.len()
+    }
+
+    /// Total number of guest commands currently waiting in per-client ordered FIFO queues.
+    pub fn queued_cmd_count(&self) -> usize {
+        self.clients.iter().map(|c| c.queued_cmds.len()).sum()
+    }
+
+    /// Pending host->service control stream byte count waiting to drain onto `0xD000_5000`.
+    pub fn service_tx_len(&self) -> usize {
+        self.tx_queue.len()
+    }
+
+    /// Total number of completed VirtIO-GPU responses waiting to be popped by app guests.
+    pub fn ready_completion_count(&self) -> usize {
+        self.clients.iter().map(|c| c.ready.len()).sum()
+    }
+
     /// Returns `true` when at least one fenced `SUBMIT_3D` awaits GPU fence retirement.
     pub fn has_waiting_fences(&self) -> bool {
         !self.waiting_fences.is_empty()

@@ -10,6 +10,15 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
+pub use cranos_runtime::iommu_domain::{
+    FlrResult, MAX_IOPT_PD_PAGES, PciFuncInfo, TeardownOutcome, TeardownReset,
+};
+use cranos_runtime::iommu_domain::{
+    ADDR_MASK_4K, DTE_FLAG_IR, DTE_FLAG_IW, GUEST_GPU_DOMID, IommuEventLog, IommuHardware,
+    IsolationSession, PCI_CMD_INTX_DISABLE, isolated_v1_dte, leaf_2m_pde, passthrough_dte,
+    quiesce_pci_command,
+};
+
 use crate::acpi;
 use crate::cpu;
 use crate::mem;
@@ -37,7 +46,6 @@ const MMIO_MAP_BYTES: u64 = 0x4000;
 const DEV_TABLE_BYTES: usize = 2 << 20; // 65,536 DeviceIDs * 32 B
 const RING_BYTES: usize = 8192; // 512 entries * 16 B
 const RING_LEN_FIELD_512: u64 = 0x9 << 56;
-const MAX_IOPT_PD_PAGES: usize = 4; // Up to 4 GiB via 2 MiB AMD-Vi v1 leaf PDEs
 
 const CONTROL_IOMMU_EN: u64 = 1 << 0;
 const CONTROL_EVT_LOG_EN: u64 = 1 << 2;
@@ -50,17 +58,6 @@ const CMD_INV_DEV_ENTRY: u32 = 0x02;
 const CMD_INV_IOMMU_PAGES: u32 = 0x03;
 const CMD_INV_ALL_ADDR: u64 = 0x7FFF_FFFF_FFFF_F000;
 const CMD_INV_PAGES_SIZE_PDE: u32 = 0x03;
-
-const DTE_FLAG_V: u64 = 1 << 0;
-const DTE_FLAG_TV: u64 = 1 << 1;
-const DTE_FLAG_IR: u64 = 1 << 61;
-const DTE_FLAG_IW: u64 = 1 << 62;
-const DTE_SYSMGT_ALL: u64 = 3 << 40; // Bits 105:104
-const DTE_INT_BYPASS: u64 = (1 << 56) | (1 << 57) | (1 << 58) | (1 << 60) | (1 << 62) | (1 << 63);
-const PASSTHROUGH_DOMID: u64 = 0x00FF;
-const GUEST_GPU_DOMID: u16 = 1;
-const ADDR_MASK_4K: u64 = 0x000F_FFFF_FFFF_F000;
-const AMDV1_LEAF_2M_MASK: u64 = 0x000F_F000; // NextLevel=7 trailing ones bits 19:12
 
 const NV_PMC_BOOT_0: u64 = 0x0000_0000;
 
@@ -77,24 +74,6 @@ struct IommuRings {
 static IOMMU_BUSY: AtomicBool = AtomicBool::new(false);
 static COMPL_SEQ: AtomicU64 = AtomicU64::new(1);
 static mut RINGS: Option<IommuRings> = None;
-
-/// Discovered PCI function on the host NVIDIA GPU slot.
-#[derive(Clone, Copy, Debug)]
-pub struct PciFuncInfo {
-    pub bus: u8,
-    pub dev: u8,
-    pub func: u8,
-    pub vendor: u16,
-    pub device: u16,
-    pub flr_supported: bool,
-}
-
-impl PciFuncInfo {
-    /// Returns the 16-bit PCI requester / AMD-Vi DeviceID (`bus << 8 | dev << 3 | func`).
-    pub const fn devid(self) -> u16 {
-        ((self.bus as u16) << 8) | ((self.dev as u16) << 3) | (self.func as u16)
-    }
-}
 
 /// Hardware summary of the first ACPI `IVRS` `IVHD` AMD-Vi unit.
 #[derive(Clone, Debug)]
@@ -113,43 +92,19 @@ pub struct IommuInfo {
     pub gpu_funcs: Vec<PciFuncInfo>,
 }
 
-/// Outcome of a PCIe Function-Level Reset on one PCI function.
-#[derive(Clone, Copy, Debug)]
-pub struct FlrResult {
-    pub vendor: u16,
-    pub device: u16,
-    pub elapsed_ms: u64,
-    pub trans_pending_cleared: bool,
-}
-
-/// Telemetry emitted when releasing an active `GpuIsolationGuard`.
-#[derive(Clone, Debug)]
-pub struct IsolationSummary {
-    pub domid: u16,
-    pub mapped_mib: usize,
-    pub devids: Vec<u16>,
-    pub attach_wait_ok: bool,
-    pub detach_wait_ok: bool,
-    pub evt_count: u32,
-    pub first_evt: Option<[u32; 4]>,
-}
-
-/// Active AMD-Vi isolation domain confining the NVIDIA GPU slot to one disposable guest RAM span.
-pub struct GpuIsolationGuard {
+struct BareMetalIommu {
     mmio_base: u64,
-    dev_table_pa: u64,
-    cmd_buf_pa: u64,
-    evt_buf_pa: u64,
-    sem_pa: u64,
+    rings: &'static IommuRings,
     cmd_tail: u32,
     saved_devtab: u64,
     saved_cmd: u64,
     saved_evt: u64,
     saved_ctrl: u64,
-    devids: Vec<u16>,
-    mapped_mib: usize,
-    attach_wait_ok: bool,
-    released: bool,
+}
+
+/// Active AMD-Vi isolation domain confining the NVIDIA GPU slot to one disposable guest RAM span.
+pub struct GpuIsolationGuard {
+    session: IsolationSession<BareMetalIommu>,
 }
 
 fn rd_u16(b: &[u8], off: usize) -> u16 {
@@ -220,6 +175,28 @@ fn pci_read16(bus: u8, dev: u8, func: u8, off: u8) -> u16 {
     ((pci_read32(bus, dev, func, aligned) >> shift) & 0xFFFF) as u16
 }
 
+fn wait_trans_pending_clear(bus: u8, dev: u8, func: u8, pcie_cap: u8) -> bool {
+    let tp_start = cpu::now_nanos();
+    while cpu::now_nanos().saturating_sub(tp_start) < 100_000_000 {
+        if (pci_read16(bus, dev, func, pcie_cap + 0x0A) & (1 << 5)) == 0 {
+            return true;
+        }
+        cpu::busy_wait_us(500);
+    }
+    false
+}
+
+fn quiesce_pci_dma(bus: u8, dev: u8, func: u8) -> bool {
+    let cur = pci_read16(bus, dev, func, 0x04);
+    pci_write16(bus, dev, func, 0x04, quiesce_pci_command(cur));
+    if let Some(cap) = find_pci_cap(bus, dev, func, PCI_CAP_ID_PCIE) {
+        wait_trans_pending_clear(bus, dev, func, cap)
+    } else {
+        cpu::busy_wait_us(1_000);
+        true
+    }
+}
+
 fn discover_nvidia_slot_funcs() -> Vec<PciFuncInfo> {
     let devs = ring0::gpu_devices();
     let Some(primary) = devs.iter().find(|d| d.vendor == NVIDIA_VENDOR_ID) else {
@@ -234,7 +211,8 @@ fn discover_nvidia_slot_funcs() -> Vec<PciFuncInfo> {
         }
         let device = (id >> 16) as u16;
         let pcie_cap = find_pci_cap(primary.bus, primary.dev, func, PCI_CAP_ID_PCIE);
-        let flr_supported = pcie_cap.is_some_and(|c| (pci_read32(primary.bus, primary.dev, func, c + 4) & (1 << 28)) != 0);
+        let flr_supported = pcie_cap
+            .is_some_and(|c| (pci_read32(primary.bus, primary.dev, func, c + 4) & (1 << 28)) != 0);
         out.push(PciFuncInfo {
             bus: primary.bus,
             dev: primary.dev,
@@ -278,7 +256,9 @@ pub fn probe_ivrs() -> Result<IommuInfo, String> {
             let func = (devid & 7) as u8;
             let vendor = (pci_read32(bus, dev, func, 0x00) & 0xFFFF) as u16;
             if vendor != AMD_VENDOR_ID {
-                return Err(format!("IVHD device {bus:02x}:{dev:02x}.{func} vendor {vendor:#06x} != 0x1022"));
+                return Err(format!(
+                    "IVHD device {bus:02x}:{dev:02x}.{func} vendor {vendor:#06x} != 0x1022"
+                ));
             }
             let cap_id = (pci_read32(bus, dev, func, cap_off) & 0xFF) as u8;
             if cap_id != PCI_CAP_ID_SECDEV {
@@ -364,24 +344,6 @@ unsafe fn write_dte(dev_table_pa: u64, devid: u16, words: [u64; 4]) {
     }
 }
 
-const fn passthrough_dte() -> [u64; 4] {
-    [
-        DTE_FLAG_V | DTE_FLAG_TV | DTE_FLAG_IR | DTE_FLAG_IW,
-        PASSTHROUGH_DOMID | DTE_SYSMGT_ALL,
-        DTE_INT_BYPASS,
-        0,
-    ]
-}
-
-const fn isolated_v1_dte(root_pml4_pa: u64, domid: u16) -> [u64; 4] {
-    [
-        DTE_FLAG_V | DTE_FLAG_TV | (4u64 << 9) | (root_pml4_pa & ADDR_MASK_4K) | DTE_FLAG_IR | DTE_FLAG_IW,
-        (domid as u64) | DTE_SYSMGT_ALL,
-        DTE_INT_BYPASS,
-        0,
-    ]
-}
-
 unsafe fn build_io_pt_2mib(rings: &IommuRings, guest_hpa: u64, size_bytes: usize) {
     let rw_present = (1u64 << 0) | DTE_FLAG_IR | DTE_FLAG_IW;
     unsafe {
@@ -403,16 +365,26 @@ unsafe fn build_io_pt_2mib(rings: &IommuRings, guest_hpa: u64, size_bytes: usize
         for i in 0..chunks {
             let pd_pa = rings.io_pd_pas[i / 512];
             let slot = i % 512;
-            let hpa = (guest_hpa + (i as u64) * (2 << 20)) & !0x1F_FFFFu64;
-            let pde = rw_present | (7u64 << 9) | hpa | AMDV1_LEAF_2M_MASK;
-            write_volatile((pd_pa as *mut u64).add(slot), pde);
+            let hpa = guest_hpa + (i as u64) * (2 << 20);
+            write_volatile((pd_pa as *mut u64).add(slot), leaf_2m_pde(hpa));
         }
     }
 }
 
-impl GpuIsolationGuard {
+unsafe fn zero_io_pt(rings: &IommuRings) {
+    unsafe {
+        core::ptr::write_bytes(rings.io_pml4_pa as *mut u8, 0, 4096);
+        core::ptr::write_bytes(rings.io_pdpt_pa as *mut u8, 0, 4096);
+        for &pd_pa in &rings.io_pd_pas {
+            core::ptr::write_bytes(pd_pa as *mut u8, 0, 4096);
+        }
+    }
+    fence(Ordering::SeqCst);
+}
+
+impl BareMetalIommu {
     fn push_cmd(&mut self, d: [u32; 4]) {
-        let ptr = (self.cmd_buf_pa + (self.cmd_tail as u64)) as *mut u32;
+        let ptr = (self.rings.cmd_buf_pa + (self.cmd_tail as u64)) as *mut u32;
         unsafe {
             for (i, w) in d.iter().enumerate() {
                 write_volatile(ptr.add(i), *w);
@@ -420,10 +392,70 @@ impl GpuIsolationGuard {
         }
         self.cmd_tail = (self.cmd_tail + 16) & ((RING_BYTES as u32) - 1);
     }
+}
 
-    fn flush_devids_sync(&mut self) -> bool {
-        let devids_copy = self.devids.clone();
-        for devid in devids_copy {
+impl IommuHardware for BareMetalIommu {
+    fn is_enabled(&self) -> bool {
+        (unsafe { mmio_rd64(self.mmio_base, MMIO_CONTROL_OFFSET) } & CONTROL_IOMMU_EN) != 0
+    }
+
+    fn read_pci_command(&mut self, func: PciFuncInfo) -> u16 {
+        pci_read16(func.bus, func.dev, func.func, 0x04)
+    }
+
+    fn write_pci_command(&mut self, func: PciFuncInfo, cmd: u16) {
+        pci_write16(func.bus, func.dev, func.func, 0x04, cmd);
+    }
+
+    fn quiesce_dma(&mut self, func: PciFuncInfo) -> bool {
+        quiesce_pci_dma(func.bus, func.dev, func.func)
+    }
+
+    fn flr_func_silenced(&mut self, func: PciFuncInfo) -> Result<FlrResult, String> {
+        pcie_flr_silenced(func.bus, func.dev, func.func)
+    }
+
+    fn program_and_enable(
+        &mut self,
+        funcs: &[PciFuncInfo],
+        guest_hpa: u64,
+        guest_bytes: usize,
+    ) -> Result<(), String> {
+        let pt_dte = passthrough_dte();
+        let gpu_dte = isolated_v1_dte(self.rings.io_pml4_pa, GUEST_GPU_DOMID);
+        unsafe {
+            build_io_pt_2mib(self.rings, guest_hpa, guest_bytes);
+            for id in 0..=u16::MAX {
+                write_dte(self.rings.dev_table_pa, id, pt_dte);
+            }
+            for func in funcs {
+                write_dte(self.rings.dev_table_pa, func.devid(), gpu_dte);
+            }
+            fence(Ordering::SeqCst);
+            self.saved_devtab = mmio_rd64(self.mmio_base, MMIO_DEV_TABLE_OFFSET);
+            self.saved_cmd = mmio_rd64(self.mmio_base, MMIO_CMD_BUF_OFFSET);
+            self.saved_evt = mmio_rd64(self.mmio_base, MMIO_EVT_BUF_OFFSET);
+            self.saved_ctrl = mmio_rd64(self.mmio_base, MMIO_CONTROL_OFFSET);
+            let base_ctrl = self.saved_ctrl & !CONTROL_MANAGED_MASK;
+            mmio_wr64(self.mmio_base, MMIO_CONTROL_OFFSET, base_ctrl);
+            let dt_entry = self.rings.dev_table_pa | (((DEV_TABLE_BYTES >> 12) - 1) as u64);
+            mmio_wr64(self.mmio_base, MMIO_DEV_TABLE_OFFSET, dt_entry);
+            mmio_wr64(self.mmio_base, MMIO_CMD_BUF_OFFSET, self.rings.cmd_buf_pa | RING_LEN_FIELD_512);
+            mmio_wr64(self.mmio_base, MMIO_CMD_HEAD_OFFSET, 0);
+            mmio_wr64(self.mmio_base, MMIO_CMD_TAIL_OFFSET, 0);
+            mmio_wr64(self.mmio_base, MMIO_EVT_BUF_OFFSET, self.rings.evt_buf_pa | RING_LEN_FIELD_512);
+            mmio_wr64(self.mmio_base, MMIO_EVT_HEAD_OFFSET, 0);
+            mmio_wr64(self.mmio_base, MMIO_EVT_TAIL_OFFSET, 0);
+            mmio_wr64(self.mmio_base, MMIO_STATUS_OFFSET, 0);
+            fence(Ordering::SeqCst);
+            mmio_wr64(self.mmio_base, MMIO_CONTROL_OFFSET, base_ctrl | CONTROL_MANAGED_MASK);
+        }
+        self.cmd_tail = 0;
+        Ok(())
+    }
+
+    fn flush_devids_sync(&mut self, devids: &[u16]) -> bool {
+        for &devid in devids {
             self.push_cmd([devid as u32, CMD_INV_DEV_ENTRY << 28, 0, 0]);
         }
         self.push_cmd([
@@ -433,11 +465,11 @@ impl GpuIsolationGuard {
             (CMD_INV_ALL_ADDR >> 32) as u32,
         ]);
         let seq = COMPL_SEQ.fetch_add(1, Ordering::AcqRel);
-        let sem_ptr = self.sem_pa as *mut u64;
+        let sem_ptr = self.rings.sem_pa as *mut u64;
         unsafe { write_volatile(sem_ptr, 0) };
         self.push_cmd([
-            (self.sem_pa as u32) | CMD_COMPL_WAIT_STORE,
-            (CMD_COMPL_WAIT << 28) | ((self.sem_pa >> 32) as u32),
+            (self.rings.sem_pa as u32) | CMD_COMPL_WAIT_STORE,
+            (CMD_COMPL_WAIT << 28) | ((self.rings.sem_pa >> 32) as u32),
             seq as u32,
             (seq >> 32) as u32,
         ]);
@@ -453,18 +485,63 @@ impl GpuIsolationGuard {
         true
     }
 
+    fn write_passthrough_dtes(&mut self, devids: &[u16]) {
+        let pt_dte = passthrough_dte();
+        for &devid in devids {
+            unsafe { write_dte(self.rings.dev_table_pa, devid, pt_dte) };
+        }
+    }
+
+    fn read_event_log(&self) -> IommuEventLog {
+        let (evt_head, evt_tail) = unsafe {
+            (
+                (mmio_rd64(self.mmio_base, MMIO_EVT_HEAD_OFFSET) & 0x7FF0) as u32,
+                (mmio_rd64(self.mmio_base, MMIO_EVT_TAIL_OFFSET) & 0x7FF0) as u32,
+            )
+        };
+        let count = evt_tail.wrapping_sub(evt_head).min(RING_BYTES as u32) / 16;
+        let first = if count > 0 {
+            let p = (self.rings.evt_buf_pa + evt_head as u64) as *const u32;
+            Some(unsafe {
+                [
+                    read_volatile(p),
+                    read_volatile(p.add(1)),
+                    read_volatile(p.add(2)),
+                    read_volatile(p.add(3)),
+                ]
+            })
+        } else {
+            None
+        };
+        IommuEventLog { count, first }
+    }
+
+    fn clear_io_page_tables(&mut self) {
+        unsafe { zero_io_pt(self.rings) };
+    }
+
+    fn restore_iommu_registers(&mut self) {
+        unsafe {
+            mmio_wr64(self.mmio_base, MMIO_CONTROL_OFFSET, self.saved_ctrl & !CONTROL_MANAGED_MASK);
+            mmio_wr64(self.mmio_base, MMIO_DEV_TABLE_OFFSET, self.saved_devtab);
+            mmio_wr64(self.mmio_base, MMIO_CMD_BUF_OFFSET, self.saved_cmd);
+            mmio_wr64(self.mmio_base, MMIO_EVT_BUF_OFFSET, self.saved_evt);
+            mmio_wr64(self.mmio_base, MMIO_CONTROL_OFFSET, self.saved_ctrl);
+        }
+    }
+
+    fn release_busy_lock(&mut self) {
+        IOMMU_BUSY.store(false, Ordering::Release);
+    }
+}
+
+impl GpuIsolationGuard {
     /// Isolates every active function of the host NVIDIA GPU slot into AMD-Vi domain `1`
     /// translating `[0, guest_bytes)` -> `[guest_hpa, guest_hpa + guest_bytes)` via 2 MiB leaves.
+    ///
+    /// Fails closed if any slot function fails to drain pending DMA transactions or if AMD-Vi
+    /// `COMPLETION_WAIT` times out.
     pub fn attach(info: &IommuInfo, guest_hpa: u64, guest_bytes: usize) -> Result<Self, String> {
-        if info.gpu_funcs.is_empty() {
-            return Err(String::from("no NVIDIA PCI GPU functions found for IOMMU isolation"));
-        }
-        if (guest_hpa & 0x1F_FFFF) != 0 || guest_bytes < (2 << 20) || (guest_bytes & 0x1F_FFFF) != 0 {
-            return Err(format!("guest RAM {guest_hpa:#x} ({guest_bytes:#x} B) must be 2 MiB aligned"));
-        }
-        if (info.ctrl & CONTROL_IOMMU_EN) != 0 {
-            return Err(format!("AMD-Vi already active (ctrl={:#x})", info.ctrl));
-        }
         if IOMMU_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -478,112 +555,27 @@ impl GpuIsolationGuard {
                 return Err(e);
             }
         };
-        let devids: Vec<u16> = info.gpu_funcs.iter().map(|f| f.devid()).collect();
-        let pt_dte = passthrough_dte();
-        let gpu_dte = isolated_v1_dte(rings.io_pml4_pa, GUEST_GPU_DOMID);
-        unsafe {
-            build_io_pt_2mib(rings, guest_hpa, guest_bytes);
-            for id in 0..=u16::MAX {
-                write_dte(rings.dev_table_pa, id, pt_dte);
-            }
-            for &devid in &devids {
-                write_dte(rings.dev_table_pa, devid, gpu_dte);
-            }
-            fence(Ordering::SeqCst);
-            let saved_devtab = mmio_rd64(info.mmio_base, MMIO_DEV_TABLE_OFFSET);
-            let saved_cmd = mmio_rd64(info.mmio_base, MMIO_CMD_BUF_OFFSET);
-            let saved_evt = mmio_rd64(info.mmio_base, MMIO_EVT_BUF_OFFSET);
-            let saved_ctrl = mmio_rd64(info.mmio_base, MMIO_CONTROL_OFFSET);
-            let base_ctrl = saved_ctrl & !CONTROL_MANAGED_MASK;
-            mmio_wr64(info.mmio_base, MMIO_CONTROL_OFFSET, base_ctrl);
-            let dt_entry = rings.dev_table_pa | (((DEV_TABLE_BYTES >> 12) - 1) as u64);
-            mmio_wr64(info.mmio_base, MMIO_DEV_TABLE_OFFSET, dt_entry);
-            mmio_wr64(info.mmio_base, MMIO_CMD_BUF_OFFSET, rings.cmd_buf_pa | RING_LEN_FIELD_512);
-            mmio_wr64(info.mmio_base, MMIO_CMD_HEAD_OFFSET, 0);
-            mmio_wr64(info.mmio_base, MMIO_CMD_TAIL_OFFSET, 0);
-            mmio_wr64(info.mmio_base, MMIO_EVT_BUF_OFFSET, rings.evt_buf_pa | RING_LEN_FIELD_512);
-            mmio_wr64(info.mmio_base, MMIO_EVT_HEAD_OFFSET, 0);
-            mmio_wr64(info.mmio_base, MMIO_EVT_TAIL_OFFSET, 0);
-            mmio_wr64(info.mmio_base, MMIO_STATUS_OFFSET, 0);
-            fence(Ordering::SeqCst);
-            mmio_wr64(info.mmio_base, MMIO_CONTROL_OFFSET, base_ctrl | CONTROL_MANAGED_MASK);
-            let mut guard = Self {
-                mmio_base: info.mmio_base,
-                dev_table_pa: rings.dev_table_pa,
-                cmd_buf_pa: rings.cmd_buf_pa,
-                evt_buf_pa: rings.evt_buf_pa,
-                sem_pa: rings.sem_pa,
-                cmd_tail: 0,
-                saved_devtab,
-                saved_cmd,
-                saved_evt,
-                saved_ctrl,
-                devids,
-                mapped_mib: guest_bytes >> 20,
-                attach_wait_ok: false,
-                released: false,
-            };
-            guard.attach_wait_ok = guard.flush_devids_sync();
-            Ok(guard)
-        }
+        let hw = BareMetalIommu {
+            mmio_base: info.mmio_base,
+            rings,
+            cmd_tail: 0,
+            saved_devtab: 0,
+            saved_cmd: 0,
+            saved_evt: 0,
+            saved_ctrl: 0,
+        };
+        let session = IsolationSession::attach(hw, info.gpu_funcs.clone(), guest_hpa, guest_bytes)?;
+        Ok(Self { session })
     }
 
-    fn teardown(&mut self) -> IsolationSummary {
-        let pt_dte = passthrough_dte();
-        for &devid in &self.devids {
-            unsafe { write_dte(self.dev_table_pa, devid, pt_dte) };
-        }
-        let detach_wait_ok = self.flush_devids_sync();
-        let (evt_head, evt_tail) = unsafe {
-            (
-                (mmio_rd64(self.mmio_base, MMIO_EVT_HEAD_OFFSET) & 0x7FF0) as u32,
-                (mmio_rd64(self.mmio_base, MMIO_EVT_TAIL_OFFSET) & 0x7FF0) as u32,
-            )
-        };
-        let evt_count = evt_tail.wrapping_sub(evt_head).min(RING_BYTES as u32) / 16;
-        let first_evt = if evt_count > 0 {
-            let p = (self.evt_buf_pa + evt_head as u64) as *const u32;
-            Some(unsafe { [read_volatile(p), read_volatile(p.add(1)), read_volatile(p.add(2)), read_volatile(p.add(3))] })
-        } else {
-            None
-        };
-        unsafe {
-            mmio_wr64(self.mmio_base, MMIO_CONTROL_OFFSET, self.saved_ctrl & !CONTROL_MANAGED_MASK);
-            mmio_wr64(self.mmio_base, MMIO_DEV_TABLE_OFFSET, self.saved_devtab);
-            mmio_wr64(self.mmio_base, MMIO_CMD_BUF_OFFSET, self.saved_cmd);
-            mmio_wr64(self.mmio_base, MMIO_EVT_BUF_OFFSET, self.saved_evt);
-            mmio_wr64(self.mmio_base, MMIO_CONTROL_OFFSET, self.saved_ctrl);
-        }
-        self.released = true;
-        IOMMU_BUSY.store(false, Ordering::Release);
-        IsolationSummary {
-            domid: GUEST_GPU_DOMID,
-            mapped_mib: self.mapped_mib,
-            devids: self.devids.clone(),
-            attach_wait_ok: self.attach_wait_ok,
-            detach_wait_ok,
-            evt_count,
-            first_evt,
-        }
-    }
-
-    /// Restores passthrough DTEs, disables AMD-Vi translation, and returns hardware wait/event telemetry.
-    pub fn release(mut self) -> IsolationSummary {
-        self.teardown()
+    /// Quiesces DMA across all slot functions, runs `reset` while AMD-Vi still isolates the slot,
+    /// restores passthrough DTEs, clears IO page tables, and returns telemetry.
+    pub fn release_with_reset(self, reset: TeardownReset) -> TeardownOutcome {
+        self.session.release_with_reset(reset)
     }
 }
 
-impl Drop for GpuIsolationGuard {
-    fn drop(&mut self) {
-        if !self.released {
-            let _ = self.teardown();
-        }
-    }
-}
-
-/// Executes a PCIe Base Spec §6.6.2 Function-Level Reset on `bus:dev.func`, saving and restoring
-/// the type-0 BAR, command, interrupt, and PCIe `DevCtl` registers around the 105 ms recovery window.
-pub fn pcie_flr(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
+fn pcie_flr_silenced(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
     let cap = find_pci_cap(bus, dev, func, PCI_CAP_ID_PCIE)
         .ok_or_else(|| format!("{bus:02x}:{dev:02x}.{func} has no PCIe capability"))?;
     let dev_cap = pci_read32(bus, dev, func, cap + 0x04);
@@ -591,7 +583,6 @@ pub fn pcie_flr(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
         return Err(format!("{bus:02x}:{dev:02x}.{func} does not advertise FLReset+"));
     }
     let t0 = cpu::now_nanos();
-    let saved_cmd = pci_read16(bus, dev, func, 0x04);
     let saved_cl_lat = pci_read32(bus, dev, func, 0x0C);
     let mut saved_bars = [0u32; 6];
     for (i, slot) in saved_bars.iter_mut().enumerate() {
@@ -602,16 +593,8 @@ pub fn pcie_flr(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
     let saved_dev_ctl = pci_read16(bus, dev, func, cap + 0x08);
 
     // Silence INTx, Bus Master, Memory, and I/O transactions before issuing InitiateFLR.
-    pci_write16(bus, dev, func, 0x04, 0x0400);
-    let tp_start = cpu::now_nanos();
-    let mut trans_pending_cleared = false;
-    while cpu::now_nanos().saturating_sub(tp_start) < 100_000_000 {
-        if (pci_read16(bus, dev, func, cap + 0x0A) & (1 << 5)) == 0 {
-            trans_pending_cleared = true;
-            break;
-        }
-        cpu::busy_wait_us(500);
-    }
+    pci_write16(bus, dev, func, 0x04, PCI_CMD_INTX_DISABLE);
+    let trans_pending_cleared = wait_trans_pending_clear(bus, dev, func, cap);
 
     pci_write16(bus, dev, func, cap + 0x08, saved_dev_ctl | (1 << 15));
     cpu::busy_wait_us(105_000);
@@ -635,7 +618,8 @@ pub fn pcie_flr(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
     pci_write32(bus, dev, func, 0x30, saved_rom);
     pci_write32(bus, dev, func, 0x3C, saved_int);
     pci_write16(bus, dev, func, cap + 0x08, saved_dev_ctl & !(1 << 15));
-    pci_write16(bus, dev, func, 0x04, saved_cmd);
+    // Leave PCI_COMMAND silenced (Bus Master disabled) until AMD-Vi passthrough restore finishes.
+    pci_write16(bus, dev, func, 0x04, PCI_CMD_INTX_DISABLE);
     cpu::busy_wait_us(5_000);
 
     Ok(FlrResult {
@@ -644,6 +628,16 @@ pub fn pcie_flr(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
         elapsed_ms: cpu::now_nanos().saturating_sub(t0) / 1_000_000,
         trans_pending_cleared,
     })
+}
+
+/// Executes a PCIe Base Spec §6.6.2 Function-Level Reset on `bus:dev.func`, saving and restoring
+/// the type-0 BAR, command, interrupt, and PCIe `DevCtl` registers around the 105 ms recovery window.
+pub fn pcie_flr(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
+    let saved_cmd = pci_read16(bus, dev, func, 0x04);
+    let res = pcie_flr_silenced(bus, dev, func)?;
+    pci_write16(bus, dev, func, 0x04, saved_cmd);
+    cpu::busy_wait_us(5_000);
+    Ok(res)
 }
 
 /// Formats firmware AMD-Vi `IVRS` capability and NVIDIA GPU `FLReset+` state as JSON.
@@ -680,10 +674,11 @@ pub fn status_json() -> String {
     }
 }
 
-/// Exercises exclusive RTX GPU handoff end-to-end: unloads active LLM/GSP state, isolates all
-/// GPU PCI functions inside an AMD-Vi domain mapped over disposable guest RAM, verifies live
-/// command-ring `COMPLETION_WAIT` invalidations, restores passthrough + disables AMD-Vi, runs
-/// PCIe Function-Level Reset on function `0`, frees guest RAM, and optionally re-initializes GSP.
+/// Exercises exclusive RTX GPU handoff end-to-end: unloads active LLM/GSP state, quiesces and
+/// isolates all GPU PCI functions inside an AMD-Vi domain mapped over disposable guest RAM,
+/// verifies live `COMPLETION_WAIT` invalidations, quiesces and optionally FLRs all FLR-capable
+/// slot functions while AMD-Vi still confines DMA to guest RAM, restores passthrough + disables
+/// AMD-Vi + clears IO page tables, frees guest RAM, and optionally re-initializes GSP.
 pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> Result<String, String> {
     let info = probe_ivrs()?;
     let primary = info
@@ -706,19 +701,26 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
     let unload_ms = cpu::now_nanos().saturating_sub(t_unload) / 1_000_000;
 
     let bytes = mem_mib.clamp(4, MAX_IOPT_PD_PAGES * 1024) << 20;
-    let summary = {
+    let reset = if do_flr {
+        TeardownReset::FlrSupportedFuncs
+    } else {
+        TeardownReset::QuiesceOnly
+    };
+    let outcome = {
         let ram = DisposableGuestRam::allocate(bytes)?;
         let guard = GpuIsolationGuard::attach(&info, ram.phys_base, ram.size_bytes)?;
-        guard.release()
+        guard.release_with_reset(reset)
     };
+    let summary = outcome.summary;
     let arena_bytes_after = mem::vm_arena_used_bytes();
 
-    let flr = if do_flr {
-        Some(pcie_flr(primary.bus, primary.dev, primary.func)?)
-    } else {
-        None
-    };
-    let (boot0_after_flr, gfw_ok, gfw_ms) = if bar0 != 0 {
+    let flr = outcome
+        .flr_outcomes
+        .iter()
+        .find(|o| o.func.devid() == primary.devid())
+        .and_then(|o| o.result.as_ref().ok())
+        .copied();
+    let (boot0_after_flr, gfw_ok, gfw_ms) = if bar0 != 0 && summary.cmd_restored {
         let b0 = unsafe { read_volatile((bar0 + NV_PMC_BOOT_0) as *const u32) };
         let (ok_g, ms_g, _, _) = crate::nvgpu::wait_gfw_boot_ok(bar0);
         (b0, ok_g, ms_g)
@@ -726,18 +728,23 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
         (0, false, 0)
     };
 
-    let (reinit_ok, reinit_ms, reinit_note) = if reinit_gsp {
+    let (reinit_ok, reinit_ms, reinit_note) = if reinit_gsp && summary.cmd_restored {
         let t_re = cpu::now_nanos();
         match crate::nvgpu::init_gsp() {
             Ok(msg) => (true, cpu::now_nanos().saturating_sub(t_re) / 1_000_000, msg),
             Err(err) => (false, cpu::now_nanos().saturating_sub(t_re) / 1_000_000, err),
         }
+    } else if reinit_gsp {
+        (false, 0, String::from("skipped: teardown left PCI DMA silenced"))
     } else {
         (true, 0, String::from("skipped"))
     };
 
     let ok = summary.attach_wait_ok
         && summary.detach_wait_ok
+        && summary.quiesce_ok
+        && summary.flr_ok
+        && summary.cmd_restored
         && summary.evt_count == 0
         && arena_bytes_after == 0
         && (!reinit_gsp || reinit_ok);
@@ -750,7 +757,7 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
         None => String::from("null"),
     };
     Ok(format!(
-        "{{\"ok\":{},\"was_ready\":{},\"mmio_base\":\"{:#x}\",\"domid\":{},\"mapped_mib\":{},\"devids\":[{}],\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"evt_count\":{},\"first_evt\":{},\"unload_ms\":{},\"unload\":\"{}\",\"flr_done\":{},\"flr_id\":\"{}\",\"flr_ms\":{},\"flr_tp_cleared\":{},\"boot0_after_flr\":\"{:#010x}\",\"gfw_ok\":{},\"gfw_ms\":{},\"reinit_ok\":{},\"reinit_ms\":{},\"reinit\":\"{}\",\"arena_bytes_after\":{}}}\n",
+        "{{\"ok\":{},\"was_ready\":{},\"mmio_base\":\"{:#x}\",\"domid\":{},\"mapped_mib\":{},\"devids\":[{}],\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"flr_attempted\":{},\"flr_ok\":{},\"cmd_restored\":{},\"evt_count\":{},\"first_evt\":{},\"unload_ms\":{},\"unload\":\"{}\",\"flr_done\":{},\"flr_id\":\"{}\",\"flr_ms\":{},\"flr_tp_cleared\":{},\"boot0_after_flr\":\"{:#010x}\",\"gfw_ok\":{},\"gfw_ms\":{},\"reinit_ok\":{},\"reinit_ms\":{},\"reinit\":\"{}\",\"arena_bytes_after\":{}}}\n",
         ok,
         was_ready,
         info.mmio_base,
@@ -759,11 +766,15 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
         devids_s.join(","),
         summary.attach_wait_ok,
         summary.detach_wait_ok,
+        summary.quiesce_ok,
+        summary.flr_attempted,
+        summary.flr_ok,
+        summary.cmd_restored,
         summary.evt_count,
         evt_s,
         unload_ms,
         unload_note.replace('"', "'"),
-        do_flr,
+        flr.is_some(),
         flr_id,
         flr_ms,
         flr_tp,
@@ -773,6 +784,6 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
         reinit_ok,
         reinit_ms,
         reinit_note.replace('"', "'"),
-        arena_bytes_after
+        arena_bytes_after,
     ))
 }

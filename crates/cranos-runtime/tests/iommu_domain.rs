@@ -1,0 +1,351 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use cranos_runtime::iommu_domain::{
+    FlrResult, IommuEventLog, IommuHardware, IsolationSession, MAX_IOPT_BYTES, PAGE_SIZE_2M,
+    PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_IO_SPACE, PCI_CMD_MEM_SPACE, PciFuncInfo,
+    TeardownReset, isolated_v1_dte, leaf_2m_pde, passthrough_dte, quiesce_pci_command,
+    validate_guest_span,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Event {
+    Quiesce(u8),
+    ProgramEnable(u64, usize),
+    Flush(Vec<u16>),
+    FlrSilenced(u8),
+    PassthroughDtes(Vec<u16>),
+    ClearIoPt,
+    RestoreIommu,
+    WriteCmd(u8, u16),
+    ReleaseLock,
+}
+
+#[derive(Default)]
+struct FakeState {
+    enabled: bool,
+    quiesce_results: Vec<bool>,
+    flush_results: Vec<bool>,
+    flr_fail_funcs: Vec<u8>,
+    flr_tp_fail_funcs: Vec<u8>,
+    event_log: IommuEventLog,
+    cmds: [u16; 8],
+    events: Vec<Event>,
+}
+
+struct FakeHw {
+    state: Rc<RefCell<FakeState>>,
+}
+
+impl FakeHw {
+    fn new(state: Rc<RefCell<FakeState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl IommuHardware for FakeHw {
+    fn is_enabled(&self) -> bool {
+        self.state.borrow().enabled
+    }
+
+    fn read_pci_command(&mut self, func: PciFuncInfo) -> u16 {
+        self.state.borrow().cmds[func.func as usize]
+    }
+
+    fn write_pci_command(&mut self, func: PciFuncInfo, cmd: u16) {
+        let mut st = self.state.borrow_mut();
+        st.cmds[func.func as usize] = cmd;
+        st.events.push(Event::WriteCmd(func.func, cmd));
+    }
+
+    fn quiesce_dma(&mut self, func: PciFuncInfo) -> bool {
+        let mut st = self.state.borrow_mut();
+        let cur = st.cmds[func.func as usize];
+        st.cmds[func.func as usize] = quiesce_pci_command(cur);
+        st.events.push(Event::Quiesce(func.func));
+        if st.quiesce_results.is_empty() {
+            true
+        } else {
+            st.quiesce_results.remove(0)
+        }
+    }
+
+    fn flr_func_silenced(&mut self, func: PciFuncInfo) -> Result<FlrResult, String> {
+        let mut st = self.state.borrow_mut();
+        st.cmds[func.func as usize] = PCI_CMD_INTX_DISABLE;
+        st.events.push(Event::FlrSilenced(func.func));
+        if st.flr_fail_funcs.contains(&func.func) {
+            return Err(format!("FLR failed on func {}", func.func));
+        }
+        let tp_ok = !st.flr_tp_fail_funcs.contains(&func.func);
+        Ok(FlrResult {
+            vendor: func.vendor,
+            device: func.device,
+            elapsed_ms: 110,
+            trans_pending_cleared: tp_ok,
+        })
+    }
+
+    fn program_and_enable(
+        &mut self,
+        _funcs: &[PciFuncInfo],
+        guest_hpa: u64,
+        guest_bytes: usize,
+    ) -> Result<(), String> {
+        let mut st = self.state.borrow_mut();
+        st.enabled = true;
+        st.events.push(Event::ProgramEnable(guest_hpa, guest_bytes));
+        Ok(())
+    }
+
+    fn flush_devids_sync(&mut self, devids: &[u16]) -> bool {
+        let mut st = self.state.borrow_mut();
+        st.events.push(Event::Flush(devids.to_vec()));
+        if st.flush_results.is_empty() {
+            true
+        } else {
+            st.flush_results.remove(0)
+        }
+    }
+
+    fn write_passthrough_dtes(&mut self, devids: &[u16]) {
+        self.state.borrow_mut().events.push(Event::PassthroughDtes(devids.to_vec()));
+    }
+
+    fn read_event_log(&self) -> IommuEventLog {
+        self.state.borrow().event_log
+    }
+
+    fn clear_io_page_tables(&mut self) {
+        self.state.borrow_mut().events.push(Event::ClearIoPt);
+    }
+
+    fn restore_iommu_registers(&mut self) {
+        let mut st = self.state.borrow_mut();
+        st.enabled = false;
+        st.events.push(Event::RestoreIommu);
+    }
+
+    fn release_busy_lock(&mut self) {
+        self.state.borrow_mut().events.push(Event::ReleaseLock);
+    }
+}
+
+fn rtx2070_slot_funcs() -> Vec<PciFuncInfo> {
+    vec![
+        PciFuncInfo { bus: 7, dev: 0, func: 0, vendor: 0x10de, device: 0x1f14, flr_supported: true },
+        PciFuncInfo { bus: 7, dev: 0, func: 1, vendor: 0x10de, device: 0x10f9, flr_supported: true },
+        PciFuncInfo { bus: 7, dev: 0, func: 2, vendor: 0x10de, device: 0x1ada, flr_supported: true },
+        PciFuncInfo { bus: 7, dev: 0, func: 3, vendor: 0x10de, device: 0x1adb, flr_supported: false },
+    ]
+}
+
+fn host_cmd() -> u16 {
+    PCI_CMD_IO_SPACE | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER
+}
+
+#[test]
+fn attach_fails_closed_when_completion_wait_times_out() {
+    let state = Rc::new(RefCell::new(FakeState {
+        flush_results: vec![false, true], // attach times out; rollback flush succeeds
+        cmds: [host_cmd(); 8],
+        ..Default::default()
+    }));
+
+    let err = IsolationSession::attach(
+        FakeHw::new(state.clone()),
+        rtx2070_slot_funcs(),
+        0x1_0000_0000,
+        256 << 20,
+    )
+    .err()
+    .expect("timed out COMPLETION_WAIT must fail closed");
+    assert!(err.contains("COMPLETION_WAIT"));
+
+    let st = state.borrow();
+    assert!(!st.enabled, "AMD-Vi must be disabled after rollback");
+    assert!(st.events.contains(&Event::ClearIoPt));
+    assert!(st.events.contains(&Event::RestoreIommu));
+    assert_eq!(st.events.last(), Some(&Event::ReleaseLock));
+    for f in 0..4 {
+        assert_eq!(st.cmds[f], host_cmd());
+    }
+}
+
+#[test]
+fn attach_keeps_dma_silenced_if_rollback_flush_also_fails() {
+    let state = Rc::new(RefCell::new(FakeState {
+        flush_results: vec![false, false],
+        cmds: [host_cmd(); 8],
+        ..Default::default()
+    }));
+
+    assert!(
+        IsolationSession::attach(
+            FakeHw::new(state.clone()),
+            rtx2070_slot_funcs(),
+            0x1_0000_0000,
+            256 << 20,
+        )
+        .is_err()
+    );
+
+    let st = state.borrow();
+    for f in 0..4 {
+        assert_eq!(st.cmds[f], PCI_CMD_INTX_DISABLE);
+    }
+}
+
+#[test]
+fn attach_aborts_before_iommu_touch_if_quiesce_fails() {
+    let state = Rc::new(RefCell::new(FakeState {
+        quiesce_results: vec![true, false], // function 1 fails to drain pending transactions
+        cmds: [host_cmd(); 8],
+        ..Default::default()
+    }));
+
+    let err = IsolationSession::attach(
+        FakeHw::new(state.clone()),
+        rtx2070_slot_funcs(),
+        0x1_0000_0000,
+        256 << 20,
+    )
+    .err()
+    .expect("unquiesced DMA must abort attach");
+    assert!(err.contains("07:00.1"));
+
+    let st = state.borrow();
+    assert!(!st.enabled);
+    assert!(!st.events.iter().any(|e| matches!(e, Event::ProgramEnable(_, _))));
+    assert_eq!(st.events.last(), Some(&Event::ReleaseLock));
+    // Function 0 quiesced cleanly and was restored; wedged function 1 stays silenced.
+    assert_eq!(st.cmds[0], host_cmd());
+    assert_eq!(st.cmds[1] & PCI_CMD_BUS_MASTER, 0);
+}
+
+#[test]
+fn teardown_and_drop_quiesce_and_flr_all_funcs_before_passthrough_and_clear_iopt() {
+    let state = Rc::new(RefCell::new(FakeState {
+        cmds: [host_cmd(); 8],
+        ..Default::default()
+    }));
+
+    {
+        let _guard = IsolationSession::attach(
+            FakeHw::new(state.clone()),
+            rtx2070_slot_funcs(),
+            0x2_0000_0000,
+            512 << 20,
+        )
+        .expect("healthy attach succeeds");
+        // Drop simulates guest exit or crash before DisposableGuestRam drops.
+    }
+
+    let st = state.borrow();
+    let expected_devids = vec![0x0700, 0x0701, 0x0702, 0x0703];
+    let teardown_start = st
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::Flush(_)))
+        .unwrap()
+        + 1;
+    assert_eq!(
+        &st.events[teardown_start..],
+        &[
+            Event::Quiesce(0),
+            Event::Quiesce(1),
+            Event::Quiesce(2),
+            Event::Quiesce(3),
+            Event::FlrSilenced(0),
+            Event::FlrSilenced(1),
+            Event::FlrSilenced(2),
+            Event::PassthroughDtes(expected_devids.clone()),
+            Event::Flush(expected_devids),
+            Event::ClearIoPt,
+            Event::RestoreIommu,
+            Event::WriteCmd(0, host_cmd()),
+            Event::WriteCmd(1, host_cmd()),
+            Event::WriteCmd(2, host_cmd()),
+            Event::WriteCmd(3, host_cmd()),
+            Event::ReleaseLock,
+        ]
+    );
+}
+
+#[test]
+fn teardown_leaves_dma_silenced_when_flr_or_event_fault_occurs() {
+    let state = Rc::new(RefCell::new(FakeState {
+        cmds: [host_cmd(); 8],
+        flr_fail_funcs: vec![2],
+        ..Default::default()
+    }));
+
+    let guard = IsolationSession::attach(
+        FakeHw::new(state.clone()),
+        rtx2070_slot_funcs(),
+        0x2_0000_0000,
+        256 << 20,
+    )
+    .expect("attach succeeds");
+
+    let outcome = guard.release_with_reset(TeardownReset::FlrSupportedFuncs);
+    let summary = outcome.summary;
+    let flrs = outcome.flr_outcomes;
+    assert!(summary.attach_wait_ok);
+    assert!(summary.detach_wait_ok);
+    assert!(summary.quiesce_ok);
+    assert_eq!(summary.flr_attempted, 3);
+    assert!(!summary.flr_ok);
+    assert!(!summary.cmd_restored);
+    assert_eq!(flrs.len(), 3);
+    assert_eq!(flrs[2].func.func, 2);
+    assert!(flrs[2].result.is_err());
+
+    let st = state.borrow();
+    for f in 0..4 {
+        assert_eq!(st.cmds[f], PCI_CMD_INTX_DISABLE);
+    }
+}
+
+#[test]
+fn teardown_quiesce_only_skips_flr_and_restores_cmd_when_clean() {
+    let state = Rc::new(RefCell::new(FakeState {
+        cmds: [host_cmd(); 8],
+        ..Default::default()
+    }));
+
+    let guard = IsolationSession::attach(
+        FakeHw::new(state.clone()),
+        rtx2070_slot_funcs(),
+        0x2_0000_0000,
+        256 << 20,
+    )
+    .expect("attach succeeds");
+
+    let outcome = guard.release_with_reset(TeardownReset::QuiesceOnly);
+    let summary = outcome.summary;
+    assert!(summary.quiesce_ok);
+    assert_eq!(summary.flr_attempted, 0);
+    assert!(summary.flr_ok);
+    assert!(summary.cmd_restored);
+    assert!(outcome.flr_outcomes.is_empty());
+    assert!(!state.borrow().events.iter().any(|e| matches!(e, Event::FlrSilenced(_))));
+}
+
+#[test]
+fn span_validation_and_descriptor_encodings_support_up_to_16gib() {
+    assert_eq!(validate_guest_span(0x1_0000_0000, PAGE_SIZE_2M).unwrap(), 1);
+    assert_eq!(validate_guest_span(0x1_0000_0000, MAX_IOPT_BYTES).unwrap(), 8192);
+    assert!(validate_guest_span(0x1_0000_1000, PAGE_SIZE_2M).is_err());
+    assert!(validate_guest_span(0x1_0000_0000, PAGE_SIZE_2M / 2).is_err());
+    assert!(validate_guest_span(0x1_0000_0000, MAX_IOPT_BYTES + PAGE_SIZE_2M).is_err());
+    assert!(validate_guest_span(u64::MAX - 0x1F_FFFF, PAGE_SIZE_2M).is_err());
+
+    let pt = passthrough_dte();
+    let iso = isolated_v1_dte(0xDEAD_0000, 1);
+    assert_eq!(pt[1] & 0xFFFF, 0x00FF);
+    assert_eq!(iso[1] & 0xFFFF, 1);
+    assert_eq!((iso[0] >> 9) & 0x7, 4);
+    assert_eq!(leaf_2m_pde(0x1_2340_0000) & 0x000F_FFFF_FFE0_0000, 0x1_2340_0000);
+    assert_eq!((leaf_2m_pde(0x1_2340_0000) >> 9) & 0x7, 7);
+}

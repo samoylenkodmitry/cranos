@@ -1269,6 +1269,7 @@ pub fn CranosApp(handle: UiHandle) {
         toast_text,
         active_input,
         clock_text,
+        gpu,
         win_flags,
         ws_w,
         ws_h,
@@ -1323,6 +1324,7 @@ pub fn CranosApp(handle: UiHandle) {
             s.desktop.toast_text.clone(),
             s.desktop.active_input,
             s.desktop.clock_text.clone(),
+            s.desktop.gpu,
             flags,
             s.desktop.workspace_w(),
             s.desktop.workspace_h(),
@@ -1535,6 +1537,15 @@ pub fn CranosApp(handle: UiHandle) {
                             .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
                             .vertical_alignment(VerticalAlignment::CenterVertically),
                         move || {
+                            use crate::gpu_status::GpuStatus;
+                            if gpu != GpuStatus::Idle {
+                                let color = match gpu {
+                                    GpuStatus::Failed | GpuStatus::Quarantined => accent_rose,
+                                    GpuStatus::Starting | GpuStatus::Stopping => accent_amber,
+                                    _ => accent_cyan,
+                                };
+                                DePill(gpu.label(), Color::from_rgb_u8(14, 42, 60), color);
+                            }
                             if perf.last_tok_per_sec_x10 > 0 {
                                 DePill(
                                     format!(

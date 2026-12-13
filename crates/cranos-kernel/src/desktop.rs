@@ -332,6 +332,7 @@ pub struct DesktopState {
     pub toast_until_ns: u64,
     pub active_input: InputTarget,
     pub clock_text: String,
+    pub gpu: crate::gpu_status::GpuStatus,
     pub layout_rev: u64,
     last_title_click_ns: u64,
     last_title_click_app: Option<AppId>,
@@ -403,6 +404,7 @@ impl DesktopState {
             toast_until_ns: 0,
             active_input: initial.default_input(),
             clock_text: String::from("--:-- UTC"),
+            gpu: crate::gpu_bridge::desktop_status(),
             layout_rev: 0,
             last_title_click_ns: 0,
             last_title_click_app: None,
@@ -1208,14 +1210,15 @@ pub fn format_desktop_state_json(d: &DesktopState) -> String {
         None => String::from("null"),
     };
     let mut out = alloc::format!(
-        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"theme\":\"{}\",\"focused\":\"{}\",\"launcher\":{},\"power_menu\":{},\"context_menu\":{},\"windows\":[",
+        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"theme\":\"{}\",\"focused\":\"{}\",\"launcher\":{},\"power_menu\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"windows\":[",
         lay,
         d.active_ws + 1,
         d.theme.key(),
         foc,
         d.launcher_open,
         d.power_menu_open,
-        ctx_json
+        ctx_json,
+        d.gpu.label()
     );
     for (i, id) in ALL_APPS.iter().enumerate() {
         let w = d.windows[id.index()];

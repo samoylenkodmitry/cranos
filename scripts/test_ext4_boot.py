@@ -840,6 +840,7 @@ def main() -> None:
 
         # CranOS v0.22: verify UI present telemetry, POST /gpu/ui_bench (AVX2 WC path), and df_q4 flag in /gpu/config
         de_st = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=10).read())
+        assert de_st.get("gpu_label") == "GPU idle", f"unexpected GPU service state: {de_st}"
         uip = de_st.get("ui_present", {})
         assert uip.get("mode") in ("AVX2 WC", "Scalar WC", "RTX 2070 DMA"), f"unexpected ui_present: {uip}"
         assert uip.get("cpu_blits", 0) >= 1 and uip.get("total_bytes", 0) > 0, f"missing blit counts: {uip}"

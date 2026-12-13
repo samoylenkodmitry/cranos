@@ -2,6 +2,8 @@
 
 A trusted catalog entry can grant one writable block volume to an installed guest. The launcher shows **Saved** and **Temporary** for that entry. A saved launch mounts the volume under a root-only directory. The guest sees its files at `/tmp/home`. A temporary launch receives a fresh directory without the disk. An entry without a grant keeps its original temporary behavior.
 
+The guest reads UTC from the host before it mounts a saved home. This works without a web grant. Linux uses the host TSC rate for elapsed time. The scheduler checks the time since the last delivered timer interrupt when an idle guest resumes. This lets applications commit delayed writes while the desktop receives no input.
+
 A group shares one guest account. The group needs its own volume. The individual launch entries keep their own grants. Every group member can read and change the shared home. Two guests cannot open the same volume for writing. The parser rejects repeated IDs. The launcher rejects a missing or ambiguous volume and does not fall back to a temporary profile.
 
 Closing the CranOS window cancels the VM. A saved home retains writes already committed to disk. A process can lose buffered changes on cancellation or power loss. Exit the application inside Linux before closing its guest when the latest changes matter. The system disk and the temporary compiler workspace never become part of the home.

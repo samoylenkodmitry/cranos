@@ -43,6 +43,9 @@ const elapsed = document.body.appendChild(document.createElement('p'));
 setInterval(() => {elapsed.textContent = Math.round(performance.now()/1000) + ' seconds';}, 1000);
 </script>""")
     (tmp / "browser").write_text("""set -eu
+# Verify UTC even though this guest has no web grant.
+printf -v now '%(%s)T' -1
+(( now >= 1704067200 ))
 test ! -e "$HOME/calculator"
 exec /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \\
     --no-default-browser-check --disable-background-networking --disable-sync \\
@@ -133,6 +136,7 @@ def check(client, capture, phase, volume):
         wait("temporary" if temporary else "browser",
              lambda b: region(b, 380, 390, 800, 300).count(pixel) > 200000)
         print("PASS", phase, "Chrome", "restored" if warm else "fresh", "temporary" if temporary else "saved", flush=True)
+        assert state()["web"] is None
         if phase == "first":
             started = time.monotonic()
             # The browser batches storage writes. The rendered page alone

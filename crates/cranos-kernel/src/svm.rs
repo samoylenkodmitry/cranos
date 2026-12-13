@@ -33,7 +33,7 @@ const HC_WINDOW_PRESENT: u64 = 0xC4A0_0001;
 const HC_WINDOW_POLL_EVENT: u64 = 0xC4A0_0002;
 const HC_SHUTDOWN: u64 = 0xC4A0_0003;
 const HC_WINDOW_PRESENT_GVA: u64 = 0xC4A0_0004;
-const HC_NET_CLOCK: u64 = 0xC4A0_0005;
+const HC_CLOCK: u64 = 0xC4A0_0005;
 const HC_NET_SEND: u64 = 0xC4A0_0006;
 const HC_NET_RECV: u64 = 0xC4A0_0007;
 const HC_WINDOW_XRGB_GVA: u64 = 0xC4A0_0008;
@@ -1116,11 +1116,12 @@ async unsafe fn run_guest_sliced(
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 3 };
                     match hc {
-                        HC_NET_CLOCK | HC_NET_SEND | HC_NET_RECV => {
+                        HC_CLOCK | HC_NET_SEND | HC_NET_RECV => {
                             let result = (|| -> Option<u64> {
                                 let Window::Application(id, ..) = window? else { return None };
-                                if hc == HC_NET_CLOCK {
-                                    if !crate::net::guest::granted(id) { return None; }
+                                if hc == HC_CLOCK {
+                                    // Filesystem timestamps must survive offline boots.
+                                    // Packet transfer still checks the session's web grant.
                                     let rtc = crate::power::rtc_utc();
                                     return Some(crate::openai::rtc_to_unix_secs(
                                         rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second,

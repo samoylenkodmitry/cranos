@@ -16,6 +16,7 @@
 #define SYS_read         0
 #define SYS_write        1
 #define SYS_close        3
+#define SYS_clock_settime 227
 #define SYS_umount2      166
 #define SYS_ioctl        16
 #define BLKROGET         0x125e
@@ -48,6 +49,7 @@
 #define DT_REG       8
 #define MS_RDONLY    1UL
 #define HC_SHUTDOWN  0xC4A00003ULL
+#define HC_CLOCK     0xC4A00005ULL
 #define MAX_PATH     240
 #define MAX_FILES    128
 
@@ -456,6 +458,14 @@ static int run_bash(const char *script_path, const char *home_env, const char *l
 
 void _start(void) {
     puts_raw("CRANOS_BUILDER_INIT\n");
+    // Set the application clock before mounting any writable filesystem.
+    // Older hosts and non-application workspaces can decline the request.
+    long utc = HC_CLOCK;
+    __asm__ volatile("vmmcall" : "+a"(utc) : "b"(0L), "c"(0L) : "memory");
+    if (utc > 0) {
+        long now[2] = {utc, 0};
+        sc2(SYS_clock_settime, 0, (long)now);
+    }
     sc2(SYS_mkdir, (long)"/dev", 0755);
     sc2(SYS_mkdir, (long)"/mnt", 0755);
     sc2(SYS_mkdir, (long)"/tmp", 0755);

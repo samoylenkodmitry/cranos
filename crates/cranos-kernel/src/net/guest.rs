@@ -81,10 +81,6 @@ pub fn readable(id: Binding) -> bool {
         .any(|(owner, router)| *owner == id && router.readable())
 }
 
-pub fn granted(id: Binding) -> bool {
-    !is_airgap() && active().iter().flatten().any(|(owner, _)| *owner == id)
-}
-
 pub(super) fn incoming(st: &NetStack, packet: &[u8]) -> bool {
     if is_airgap() {
         return false;

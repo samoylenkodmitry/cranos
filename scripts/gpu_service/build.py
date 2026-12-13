@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Build CranOS's on-demand Linux GPU-service micro-VM ext4 image from installed Arch packages.
+
+Bundles only the minimal userspace, NVIDIA kernel modules + GSP firmware for the selected kernel
+release, NVIDIA Vulkan/NVENC shared libraries, libvirglrenderer + virgl_render_server, and the
+per-client isolated `cranos_gpu_service` Venus supervisor daemon.
+"""
+import argparse
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+
+KERNEL_MODULES = (
+    "virtio_mmio",
+    "wmi",
+    "video",
+    "cec",
+    "drm_display_helper",
+    "ttm",
+    "drm_ttm_helper",
+    "nvidia",
+    "nvidia-modeset",
+    "nvidia-uvm",
+    "nvidia-drm",
+)
+
+NVIDIA_LIB_PREFIXES = (
+    "libGLX_nvidia.so",
+    "libEGL_nvidia.so",
+    "libnvidia-glcore.so",
+    "libnvidia-eglcore.so",
+    "libnvidia-glsi.so",
+    "libnvidia-glvkspirv.so",
+    "libnvidia-gpucomp.so",
+    "libnvidia-tls.so",
+    "libnvidia-allocator.so",
+    "libnvidia-encode.so",
+    "libnvidia-ml.so",
+    "libnvidia-ptxjitcompiler.so",
+    "libnvidia-nvvm.so",
+    "libnvidia-rtcore.so",
+    "libnvidia-present.so",
+    "libnvidia-cfg.so",
+    "libnvidia-sandboxutils.so",
+)
+
+
+class ServiceImage:
+    def __init__(self, root: Path):
+        self.root = root
+
+    def put(self, src: Path, dst: str | None = None):
+        src = Path(src)
+        target = self.root / str(dst or src).lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            shutil.copyfile(src, target)
+            target.chmod(0o755 if src.stat().st_mode & 0o111 else 0o644)
+
+    def put_symlink(self, link_rel: str, target_name: str):
+        link = self.root / link_rel.lstrip("/")
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(target_name)
+
+    def binary(self, src: Path, dst: str | None = None):
+        src = Path(src)
+        self.put(src, dst)
+        report = subprocess.check_output(
+            ["ldd", str(src)],
+            text=True,
+            env={"PATH": "/usr/bin", "LC_ALL": "C"},
+        )
+        if "not found" in report:
+            raise RuntimeError(report)
+        for dep in re.findall(r"(/[^\s()]+) \(0x", report):
+            dep_path = Path(dep)
+            self.put(dep_path, "usr/lib/" + dep_path.name)
+
+    def module(self, release: str, name: str):
+        path = subprocess.check_output(
+            ["modinfo", "-k", release, "-F", "filename", name],
+            text=True,
+        ).strip()
+        if not path or path == "(builtin)":
+            return
+        dst = self.root / "modules" / f"{name}.ko"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if path.endswith(".zst"):
+            subprocess.run(["zstd", "-dq", path, "-o", str(dst)], check=True)
+        else:
+            shutil.copyfile(path, dst)
+
+    def build_daemon(self, build_dir: Path) -> Path:
+        daemon = build_dir / "cranos_gpu_service"
+        cflags = subprocess.check_output(["pkg-config", "--cflags", "virglrenderer"], text=True).split()
+        libs = subprocess.check_output(["pkg-config", "--libs", "virglrenderer"], text=True).split()
+        subprocess.run(
+            [
+                "cc",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                *cflags,
+                str(HERE / "cranos_gpu_service.c"),
+                "-o",
+                str(daemon),
+                *libs,
+            ],
+            check=True,
+        )
+        return daemon
+
+    def populate(self, build_dir: Path, release: str):
+        # Minimal base shell utilities + init script.
+        for prog in ("bash", "awk", "grep", "insmod", "ln", "mkdir", "mknod", "mount", "sleep"):
+            self.binary(Path("/usr/bin") / prog)
+        self.put(Path("/usr/bin/bash"), "usr/bin/sh")
+        self.put(HERE / "init.sh", "init.sh")
+        (self.root / "init.sh").chmod(0o755)
+        for d in ("proc", "sys", "dev", "tmp", "run", "etc"):
+            (self.root / d).mkdir(parents=True, exist_ok=True)
+        self.put_symlink("lib64", "usr/lib")
+        self.put_symlink("lib", "usr/lib")
+        self.put_symlink("bin", "usr/bin")
+
+        # Kernel modules for the exact guest kernel release.
+        for mod in KERNEL_MODULES:
+            self.module(release, mod)
+
+        # NVIDIA GSP firmware (copy every installed driver version directory under /usr/lib/firmware/nvidia/).
+        fw_root = Path("/usr/lib/firmware/nvidia")
+        for version_dir in sorted(fw_root.iterdir()):
+            if version_dir.is_dir() and re.fullmatch(r"\d+\.\d+(\.\d+)?", version_dir.name):
+                for fw in version_dir.glob("*.bin"):
+                    self.put(fw, f"usr/lib/firmware/nvidia/{version_dir.name}/{fw.name}")
+
+        # Vulkan loader + NVIDIA ICD + virglrenderer + virgl_render_server.
+        self.put(Path("/usr/share/vulkan/icd.d/nvidia_icd.json"))
+        self.binary(Path("/usr/lib/libvulkan.so.1"))
+        self.binary(Path("/usr/lib/libvirglrenderer.so.1"))
+        render_server = Path("/usr/lib/virgl_render_server")
+        if render_server.is_file():
+            self.binary(render_server, "usr/lib/virgl_render_server")
+
+        usr_lib = Path("/usr/lib")
+        for prefix in NVIDIA_LIB_PREFIXES:
+            for candidate in sorted(usr_lib.glob(prefix + "*")):
+                if candidate.is_symlink():
+                    target = candidate.resolve()
+                    if target.is_file():
+                        self.binary(target, "usr/lib/" + target.name)
+                        self.put_symlink("usr/lib/" + candidate.name, target.name)
+                elif candidate.is_file():
+                    self.binary(candidate, "usr/lib/" + candidate.name)
+
+        daemon = self.build_daemon(build_dir)
+        self.binary(daemon, "usr/bin/cranos_gpu_service")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kernel-release", required=True, help="target guest kernel release (e.g. 6.18.65-1-lts)")
+    parser.add_argument("--out", required=True, type=Path, help="new output ext4 image path (must not exist)")
+    args = parser.parse_args()
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        parser.error("build on the x86-64 Linux host with NVIDIA packages installed")
+    if args.out.exists():
+        parser.error("output image already exists")
+
+    with tempfile.TemporaryDirectory(dir=args.out.parent) as td:
+        tmp = Path(td)
+        tree = tmp / "tree"
+        tree.mkdir()
+        img = ServiceImage(tree)
+        img.populate(tmp, args.kernel_release)
+
+        total_bytes = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file() and not p.is_symlink())
+        img_bytes = ((total_bytes + max(96 << 20, total_bytes // 5) + (1 << 20) - 1) >> 20) << 20
+        staged = tmp / "gpu-service.img"
+        with staged.open("xb") as f:
+            f.truncate(img_bytes)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-d", str(tree), str(staged)], check=True)
+        staged.rename(args.out)
+        print(f"Wrote {args.out} ({img_bytes >> 20} MiB) for kernel {args.kernel_release}")
+
+
+if __name__ == "__main__":
+    main()

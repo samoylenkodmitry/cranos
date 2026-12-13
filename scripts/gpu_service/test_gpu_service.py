@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Live multi-client isolation & worker-crash survival test for cranos_gpu_service.
+
+Compiles cranos_gpu_service.c with -Wall -Wextra -Werror and exercises two concurrent isolated
+Venus clients backed by the real host GPU (no sudo, no reboot), then SIGKILLs Client A's worker
+process to prove Client B continues rendering/creating contexts undisturbed and Client A fails
+closed with CRANOS_GPU_ERR_WORKER_DEAD.
+"""
+import os
+from pathlib import Path
+import signal
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+
+MAGIC = 0x43475055
+VERSION = 1
+HDR_FMT = "<IHHIIIIQ"
+HDR_SIZE = struct.calcsize(HDR_FMT)
+
+OP_HELLO = 1
+OP_CLIENT_OPEN = 2
+OP_CLIENT_CLOSE = 3
+OP_GET_CAPSET = 4
+OP_CTX_CREATE = 5
+OP_CTX_DESTROY = 6
+OP_CREATE_FENCE = 12
+OP_PING_WORKER = 15
+
+OK = 0
+ERR_UNKNOWN_CLIENT = 2
+ERR_DUPLICATE = 4
+ERR_WORKER_DEAD = 5
+CAPSET_VENUS = 4
+
+
+def recv_exact(sock: socket.socket, n: int) -> bytes:
+    chunks = []
+    got = 0
+    while got < n:
+        part = sock.recv(n - got)
+        if not part:
+            raise RuntimeError("EOF from cranos_gpu_service")
+        chunks.append(part)
+        got += len(part)
+    return b"".join(chunks)
+
+
+def rpc(sock: socket.socket, opcode: int, client_gen: int, seq: int, payload: bytes = b""):
+    hdr = struct.pack(HDR_FMT, MAGIC, VERSION, opcode, 0, len(payload), client_gen, 0, seq)
+    sock.sendall(hdr + payload)
+    rhdr = recv_exact(sock, HDR_SIZE)
+    magic, ver, rop, status, plen, rgen, _, rseq = struct.unpack(HDR_FMT, rhdr)
+    assert magic == MAGIC and ver == VERSION and rop == opcode and rseq == seq, (
+        f"header mismatch: {(magic, ver, rop, status, plen, rgen, rseq)}"
+    )
+    body = recv_exact(sock, plen) if plen else b""
+    return status, body
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="cranos_gpu_svc_") as td:
+        exe = Path(td) / "cranos_gpu_service"
+        cflags = subprocess.check_output(["pkg-config", "--cflags", "virglrenderer"], text=True).split()
+        libs = subprocess.check_output(["pkg-config", "--libs", "virglrenderer"], text=True).split()
+        subprocess.run(
+            [
+                "cc",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                *cflags,
+                str(HERE / "cranos_gpu_service.c"),
+                "-o",
+                str(exe),
+                *libs,
+            ],
+            check=True,
+        )
+
+        s_client, s_daemon = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        os.set_inheritable(s_daemon.fileno(), True)
+        proc = subprocess.Popen(
+            [str(exe), "--fd", str(s_daemon.fileno()), "--worker-timeout-ms", "500"],
+            pass_fds=(s_daemon.fileno(),),
+        )
+        s_daemon.close()
+
+        seq = 1
+        try:
+            # 1. HELLO probe
+            st, body = rpc(s_client, OP_HELLO, 0, seq)
+            seq += 1
+            assert st == OK and len(body) == 16
+            max_clients, cap_ver, cap_size, nvenc = struct.unpack("<IIII", body)
+            print(f"HELLO: max_clients={max_clients} venus_ver={cap_ver} venus_size={cap_size} nvenc={nvenc}")
+            assert max_clients == 8 and cap_size > 0
+
+            # 2. Open two parallel isolated clients (Chrome=10, BeatSaber=20)
+            st, body = rpc(s_client, OP_CLIENT_OPEN, 10, seq)
+            seq += 1
+            assert st == OK
+            pid_a, ver_a, sz_a, _ = struct.unpack("<IIII", body)
+
+            st, body = rpc(s_client, OP_CLIENT_OPEN, 20, seq)
+            seq += 1
+            assert st == OK
+            pid_b, ver_b, sz_b, _ = struct.unpack("<IIII", body)
+            assert pid_a != pid_b and sz_a == cap_size and sz_b == cap_size
+            print(f"OPENED isolated workers: client10_pid={pid_a} client20_pid={pid_b}")
+
+            # Reject stale/non-monotonic client_generation reuse
+            st, _ = rpc(s_client, OP_CLIENT_OPEN, 10, seq)
+            seq += 1
+            assert st == ERR_DUPLICATE
+
+            # 3. Query Venus capset 4 and create Venus contexts on BOTH clients
+            for gen, name in ((10, b"chrome-venus"), (20, b"beatsaber-venus")):
+                st, caps = rpc(s_client, OP_GET_CAPSET, gen, seq, struct.pack("<II", CAPSET_VENUS, 0))
+                seq += 1
+                assert st == OK and len(caps) == cap_size
+                wire_ver, vk_ver = struct.unpack_from("<II", caps, 0)
+                print(f"CLIENT {gen} Venus capset: wire_format_ver={wire_ver} vk_xml_ver={vk_ver:#x}")
+                assert wire_ver >= 1
+
+                ctx_req = struct.pack("<IIII", 1, CAPSET_VENUS, len(name), 0) + name
+                st, _ = rpc(s_client, OP_CTX_CREATE, gen, seq, ctx_req)
+                seq += 1
+                assert st == OK
+
+            # 4. Simulate fatal worker crash on Client 10 (Chrome): SIGKILL its worker PID
+            os.kill(pid_a, signal.SIGKILL)
+            time.sleep(0.05)
+
+            st, _ = rpc(s_client, OP_PING_WORKER, 10, seq)
+            seq += 1
+            assert st == ERR_WORKER_DEAD, f"expected ERR_WORKER_DEAD for crashed client 10, got {st}"
+            print("CRASH ISOLATION: dead client 10 returned ERR_WORKER_DEAD")
+
+            # 5. Sibling Client 20 (Beat Saber) must stay 100% alive and operational
+            st, _ = rpc(s_client, OP_PING_WORKER, 20, seq)
+            seq += 1
+            assert st == OK
+            st, _ = rpc(s_client, OP_CREATE_FENCE, 20, seq, struct.pack("<IIIIQ", 1, 0, 0, 0, 77))
+            seq += 1
+            assert st == OK
+            st, _ = rpc(s_client, OP_CTX_DESTROY, 20, seq, struct.pack("<I", 1))
+            seq += 1
+            assert st == OK
+            print("SIBLING SURVIVAL: client 20 remained healthy across client 10 SIGKILL")
+
+            # 6. Close crashed Client 10, open fresh Client 30 on a new PID, then close all
+            st, _ = rpc(s_client, OP_CLIENT_CLOSE, 10, seq)
+            seq += 1
+            assert st == OK
+            st, _ = rpc(s_client, OP_PING_WORKER, 10, seq)
+            seq += 1
+            assert st == ERR_UNKNOWN_CLIENT
+
+            st, body = rpc(s_client, OP_CLIENT_OPEN, 30, seq)
+            seq += 1
+            assert st == OK
+            pid_c = struct.unpack("<IIII", body)[0]
+            assert pid_c not in (pid_a, pid_b)
+            print(f"RECOVERY: fresh client 30 opened cleanly on pid={pid_c}")
+
+            # 7. Simulate a wedged/hung worker on Client 30 (SIGSTOP): supervisor must kill it
+            # after timeout and return ERR_WORKER_DEAD while sibling Client 20 stays healthy.
+            os.kill(pid_c, signal.SIGSTOP)
+            st, _ = rpc(s_client, OP_PING_WORKER, 30, seq)
+            seq += 1
+            assert st == ERR_WORKER_DEAD, f"expected ERR_WORKER_DEAD for hung client 30, got {st}"
+            st, _ = rpc(s_client, OP_PING_WORKER, 20, seq)
+            seq += 1
+            assert st == OK
+            print("HANG ISOLATION: hung client 30 reaped on timeout; client 20 stayed healthy")
+
+            for gen in (20, 30):
+                st, _ = rpc(s_client, OP_CLIENT_CLOSE, gen, seq)
+                seq += 1
+                assert st == OK
+        finally:
+            s_client.close()
+            proc.wait(timeout=10)
+            assert proc.returncode == 0, f"supervisor exited with {proc.returncode}"
+
+    print("PASS cranos_gpu_service multi-client Venus isolation and crash recovery")
+
+
+if __name__ == "__main__":
+    main()

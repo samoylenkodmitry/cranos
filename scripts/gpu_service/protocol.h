@@ -1,0 +1,140 @@
+/* Bounded binary wire protocol between CranOS hypervisor (0xD000_5000) and
+ * the on-demand Linux GPU-service micro-VM daemon (`cranos_gpu_service`). */
+#ifndef CRANOS_GPU_SERVICE_PROTOCOL_H
+#define CRANOS_GPU_SERVICE_PROTOCOL_H
+
+#include <stdint.h>
+
+#define CRANOS_GPU_MAGIC            0x43475055u /* "CGPU" */
+#define CRANOS_GPU_PROTO_VERSION    1u
+#define CRANOS_GPU_MAX_PAYLOAD      (256u * 1024u)
+#define CRANOS_GPU_MAX_CLIENTS      8u
+#define CRANOS_GPU_CAPSET_VENUS     4u
+
+enum cranos_gpu_opcode {
+    CRANOS_GPU_OP_HELLO            = 1,
+    CRANOS_GPU_OP_CLIENT_OPEN      = 2,
+    CRANOS_GPU_OP_CLIENT_CLOSE     = 3,
+    CRANOS_GPU_OP_GET_CAPSET       = 4,
+    CRANOS_GPU_OP_CTX_CREATE       = 5,
+    CRANOS_GPU_OP_CTX_DESTROY      = 6,
+    CRANOS_GPU_OP_SUBMIT_CMD       = 7,
+    CRANOS_GPU_OP_CREATE_BLOB      = 8,
+    CRANOS_GPU_OP_MAP_BLOB         = 9,
+    CRANOS_GPU_OP_UNMAP_BLOB       = 10,
+    CRANOS_GPU_OP_UNREF_RESOURCE   = 11,
+    CRANOS_GPU_OP_CREATE_FENCE     = 12,
+    CRANOS_GPU_OP_POLL_FENCES      = 13,
+    CRANOS_GPU_OP_EXPORT_BLOB_INFO = 14,
+    CRANOS_GPU_OP_PING_WORKER      = 15,
+};
+
+enum cranos_gpu_status {
+    CRANOS_GPU_OK                  = 0,
+    CRANOS_GPU_ERR_INVALID         = 1,
+    CRANOS_GPU_ERR_UNKNOWN_CLIENT  = 2,
+    CRANOS_GPU_ERR_CAPACITY        = 3,
+    CRANOS_GPU_ERR_DUPLICATE       = 4,
+    CRANOS_GPU_ERR_WORKER_DEAD     = 5,
+    CRANOS_GPU_ERR_RENDERER        = 6,
+    CRANOS_GPU_ERR_UNSUPPORTED     = 7,
+};
+
+struct cranos_gpu_msg_hdr {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t opcode;
+    uint32_t status_or_flags;
+    uint32_t payload_len;
+    uint32_t client_generation;
+    uint32_t reserved;
+    uint64_t seq;
+};
+
+struct cranos_gpu_hello_resp {
+    uint32_t max_clients;
+    uint32_t venus_capset_max_ver;
+    uint32_t venus_capset_max_size;
+    uint32_t nvenc_available;
+};
+
+struct cranos_gpu_client_open_resp {
+    uint32_t worker_pid;
+    uint32_t venus_capset_max_ver;
+    uint32_t venus_capset_max_size;
+    uint32_t flags;
+};
+
+struct cranos_gpu_get_capset_req {
+    uint32_t capset_id;
+    uint32_t capset_version;
+};
+
+struct cranos_gpu_ctx_create_req {
+    uint32_t ctx_id;
+    uint32_t ctx_flags;
+    uint32_t name_len;
+    uint32_t reserved;
+    /* Followed by name_len bytes of UTF-8 context name. */
+};
+
+struct cranos_gpu_ctx_destroy_req {
+    uint32_t ctx_id;
+};
+
+struct cranos_gpu_submit_cmd_req {
+    uint32_t ctx_id;
+    uint32_t ndw;
+    /* Followed by ndw * 4 bytes of Venus command stream. */
+};
+
+struct cranos_gpu_create_blob_req {
+    uint32_t res_handle;
+    uint32_t ctx_id;
+    uint32_t blob_mem;
+    uint32_t blob_flags;
+    uint64_t blob_id;
+    uint64_t size;
+};
+
+struct cranos_gpu_create_blob_resp {
+    uint32_t map_info;
+    uint32_t reserved;
+};
+
+struct cranos_gpu_resource_req {
+    uint32_t res_handle;
+};
+
+struct cranos_gpu_map_blob_resp {
+    uint64_t mapped_size;
+    uint32_t map_info;
+    uint32_t pfn_run_count;
+    /* Followed by pfn_run_count entries of cranos_gpu_pfn_run (if pagemap readable). */
+};
+
+struct cranos_gpu_pfn_run {
+    uint64_t guest_pfn;
+    uint64_t page_count;
+};
+
+struct cranos_gpu_create_fence_req {
+    uint32_t ctx_id;
+    uint32_t flags;
+    uint32_t ring_idx;
+    uint32_t reserved;
+    uint64_t fence_id;
+};
+
+struct cranos_gpu_fence_event {
+    uint32_t ctx_id;
+    uint32_t ring_idx;
+    uint64_t fence_id;
+};
+
+struct cranos_gpu_export_blob_resp {
+    uint32_t fd_type;
+    uint32_t exportable;
+};
+
+#endif /* CRANOS_GPU_SERVICE_PROTOCOL_H */

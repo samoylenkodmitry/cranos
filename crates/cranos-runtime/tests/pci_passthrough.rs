@@ -145,6 +145,9 @@ fn type1_enumeration_exposes_host_bridge_and_multifunction_gpu_slot() {
     assert_eq!(bus.read_cfc(2, AccessWidth::Word), 0x1F14);
     bus.write_cf8(cf8_addr(0, 1, 0, 0x0C));
     assert_eq!(bus.read_cfc(2, AccessWidth::Byte), 0x80);
+    bus.write_cf8(cf8_addr(0, 1, 0, 0x3C));
+    assert_eq!(bus.read_cfc(0, AccessWidth::Byte), 11);
+    assert_eq!(bus.read_cfc(1, AccessWidth::Byte), 2);
 
     // 00:01.1 Audio sibling
     bus.write_cf8(cf8_addr(0, 1, 1, 0x00));

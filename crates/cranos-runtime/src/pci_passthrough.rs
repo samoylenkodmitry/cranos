@@ -449,7 +449,10 @@ impl PassthroughFunc {
             subsys_vendor_id: spec.subsys_vendor_id,
             subsys_id: spec.subsys_id,
             interrupt_pin: spec.interrupt_pin,
-            interrupt_line: 0xFF,
+            // Assign an unused legacy PIC IRQ line (11) when the device advertises an INTx pin
+            // so `acpi=off` Linux drivers (such as NVIDIA `nv_pci_probe` on MSI-only GPUs) see
+            // a non-zero `pci_dev->irq` before enabling MSI/MSI-X.
+            interrupt_line: if spec.interrupt_pin != 0 { 11 } else { 0xFF },
             multi_function: false,
             guest_cmd: PCI_CMD_INTX_DISABLE,
             bars,

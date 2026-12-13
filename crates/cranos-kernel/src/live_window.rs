@@ -5,6 +5,7 @@ use crate::desktop_apps::{DeBtn, de_txt};
 use crate::input::{InputEvent, KeyCode};
 use crate::{cpu, ui::UiShared};
 use cranos_runtime::linux_app;
+use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
 use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
@@ -54,6 +55,7 @@ struct Window {
     gpu_imports: u64,
     cpu_imports: u64,
     import_us: u64,
+    render: Option<(Backend, Stats)>,
 }
 
 fn window() -> MutexGuard<'static, Option<Window>> {
@@ -95,6 +97,7 @@ impl Lease {
             gpu_imports: 0,
             cpu_imports: 0,
             import_us: 0,
+            render: None,
         });
         Ok(Self(id, None))
     }
@@ -137,6 +140,12 @@ pub fn close(surface: u64) {
         } else {
             crate::tools::close_guest(id.instance);
         }
+    }
+}
+
+pub fn record_render(owner: Binding, backend: Backend, stats: Stats) {
+    if let Some(w) = window().as_mut().filter(|w| w.channel.id == owner) {
+        w.render = Some((backend, stats));
     }
 }
 
@@ -415,11 +424,21 @@ pub fn status_json() -> String {
         return String::from(r#"{"active":false,"pending":false,"queued":0,"frame_bytes":0}"#);
     };
     let c = &w.channel;
+    let render = match w.render {
+        None => String::from("null"),
+        Some((backend, stats)) => {
+            let name = if backend == Backend::Hardware { "gpu" } else { "cpu" };
+            format!(
+                r#"{{"backend":"{}","clears":{},"readbacks":{},"fences":{},"errors":{}}}"#,
+                name, stats.clears, stats.readbacks, stats.fences, stats.errors,
+            )
+        }
+    };
     format!(
         concat!(
             r#"{{"active":true,"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
             r#""frames":{},"rejected":{},"presented":{},"pending":{},"frame_bytes":{},"queued":{},"consumed":{},"dropped":{},"#,
-            r#""gpu_imports":{},"cpu_imports":{},"import_us":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{}}}"#
+            r#""gpu_imports":{},"cpu_imports":{},"import_us":{},"render":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{}}}"#
         ),
         c.id.instance,
         c.id.surface,
@@ -439,6 +458,7 @@ pub fn status_json() -> String {
         w.gpu_imports,
         w.cpu_imports,
         w.import_us,
+        render,
         crate::net::guest::status(),
         w.input_frames,
         w.latency_us,

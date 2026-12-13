@@ -142,7 +142,7 @@ CranOS validates each guest page and copies the rows into host memory. The NVIDI
 
 The `/vm/window` response reports `gpu_imports` and `cpu_imports`. The `import_us` field measures the last conversion in microseconds. The `--expect-import cpu` test option checks fallback on KVM. A hardware test can pass `expect_import="gpu"` to `check` to require a GPU conversion for each client.
 
-The launcher allows Chrome to probe for a GPU. The current guest uses Xvfb with no hardware render device. The web test scrolls the Chromium page in both directions. It sends Ctrl+L and types `chrome://gpu`. The test saves the feature status page for inspection. The offline test scrolls a longer article. A working desktop copy engine only verifies the final display transfer.
+The launcher allows Chrome to probe for a GPU. The guest uses Xvfb. The optional [Linux render device](linux-render.md) supports texture clears. Chrome still lacks a hardware graphics API. The web test scrolls the Chromium page in both directions. It sends Ctrl+L and types `chrome://gpu`. The test saves the feature status page for inspection. The offline test scrolls a longer article. A working desktop copy engine only verifies the final display transfer.
 
 The hardware test in `scripts/test_demo_button.py` requires a disposable desktop at 1920 by 1080 with no active guest. The test uses the `CRANOS_TOKEN` environment variable and accepts `--host`. The dock opens Demo with the desktop pixel renderer. The explicit GPU demo endpoint remains available for driver testing.
 

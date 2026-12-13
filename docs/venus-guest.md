@@ -1,0 +1,72 @@
+# Linux guest graphics comparison
+
+`scripts/test_venus_guest.py` boots a disposable Linux VM under QEMU KVM. The VM loads
+the kernel virtio_gpu driver and mounts the supplied desktop image read-only. The
+test uses no network or saved application home. The guest runs the image's launch
+and session scripts as usual. An X11 observer replaces the CranOS hypercall bridge.
+
+This test measures the Linux application stack. CranOS boots its own GPU service
+and implements its own device. A CranOS hardware run must verify the same workloads
+before the roadmap can count them as working under CranOS.
+
+## Setup
+
+The test uses x86-64 Arch Linux with the LTS kernel and matching modules. The kernel
+needs built-in virtio PCI, virtio block and ext4. The host needs KVM and render node
+access. QEMU needs EGL headless support and a Venus-capable virglrenderer. The
+test builds its initramfs with a static C toolchain, kmod, cpio and zstd.
+The probes use the Vulkan loader and headers plus libX11 and libXtst.
+
+The image builder needs the installed applications and their dependencies.
+Use a fresh test directory. Set `VENUS` to the extracted Arch vulkan-virtio package
+and `DXVK` to the DXVK 3.2.1 directory with x64 and x32 subdirectories.
+Use the exact kernel release under /usr/lib/modules for `RELEASE`.
+
+```bash
+python3 scripts/linux_app/build.py --out ./venus-comparison \
+  --venus "$VENUS" --venus-check --wine "$RELEASE" --dxvk "$DXVK"
+
+guest=(python3 scripts/test_venus_guest.py ./venus-comparison/desktop.img
+       --kernel /boot/vmlinuz-linux-lts --release "$RELEASE" --gpu 'RTX 2070')
+"${guest[@]}" --app venuscheck
+"${guest[@]}" --app share
+"${guest[@]}" --app chrome --virgl-xwayland
+"${guest[@]}" --app wine --virgl-xwayland
+```
+
+The Wine test builds the textured quad with MinGW. A separate build machine can
+supply the executable through `--quad`.
+
+```bash
+x86_64-w64-mingw32-gcc -O2 scripts/venus_test/quad.c -o quad.exe \
+  -ld3d11 -ld3dcompiler -ldxguid
+```
+
+## Checks and limits
+
+* The default check requires DRI3 on the live X server and Zink over Venus on
+  the requested adapter. A working GLX context alone cannot prove presentation.
+* The sharing test starts separate producer and consumer processes for each
+  Linux memory handle type. Each pair exchanges an image and a SYNC_FD fence via
+  SCM_RIGHTS. The receiver verifies all 4096 pixels after the fence wait. The
+  tested device accepts a linear DRM format modifier with a 256-byte row pitch.
+  Optimal tiling returned VK_ERROR_FORMAT_NOT_SUPPORTED for both handles.
+  The test reports semaphore capabilities. It exercises fence synchronization.
+* The Chrome 158 check uses the English GPU report download button. It checks
+  the ANGLE renderer and requires hardware compositing, rasterization, WebGL
+  and WebGPU. It reads the sandbox page and injects wheel events through XTest.
+  The page fixture checks a vertical edge across 240 rows before the scroll.
+  The original 1120-pixel window skewed text despite correct solid colors.
+  The Venus launcher uses a 1024 by 640 window and the bundled Vulkan loader.
+  Chrome keeps its GPU blocklist and sandbox enabled.
+* The Wine check uses a windowed DXGI swapchain. It presents a D3D11 textured
+  quad five times and requires an exact XGetImage match for all 76,800 pixels.
+  This check covers the graphics path before Steam or a VR runtime starts.
+
+The optional `--virgl-xwayland` wrapper selects VirGL for the X server only.
+Applications still use the Venus Vulkan driver. QEMU offers this additional
+capability. The CranOS service currently exposes only Venus. Without the
+override the tested Zink X server rejects DRI3 PixmapFromBuffers with BadAlloc.
+The Wine test then reports VK_ERROR_INITIALIZATION_FAILED at presentation.
+The default test path keeps this failure visible. The native Wayland client
+switch requires a compositor session that sets `CRANOS_WAYLAND=1`.

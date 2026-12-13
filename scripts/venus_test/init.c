@@ -1,0 +1,75 @@
+// PID 1 for a disposable Linux comparison guest. No host mounts or network.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void check(int result, const char *action) {
+    if (result < 0) {
+        perror(action);
+        reboot(RB_POWER_OFF);
+        _exit(1);
+    }
+}
+
+int main(void) {
+    if (getpid() != 1)
+        return 1;
+    check(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL), "devtmpfs");
+    int console = open("/dev/console", O_RDWR);
+    check(console, "console");
+    for (int i = 0; i <= 2; ++i)
+        check(dup2(console, i), "console stream");
+    setbuf(stdout, NULL);
+    check(mount("proc", "/proc", "proc", 0, NULL), "proc");
+    check(mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777,size=2G"), "tmpfs");
+    for (int i = 0;; ++i) {
+        char path[32];
+        snprintf(path, sizeof(path), "/mod%d", i);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0)
+            break;
+        check(syscall(SYS_finit_module, fd, "", 0), path);
+        close(fd);
+    }
+    for (int i = 0; i < 100 && access("/dev/dri/renderD128", F_OK); ++i)
+        usleep(50000);
+    check(chmod("/dev/dri/renderD128", 0666), "DRM render node");
+    check(mount("/dev/vda", "/mnt", "ext4", MS_RDONLY, "noload"), "desktop image");
+    check(mount("/observer", "/mnt/x11", NULL, MS_BIND, NULL), "observer");
+    int share = !strcmp(APP, "share");
+    if (share)
+        check(mount("/share.sh", "/mnt/apps/venuscheck.sh", NULL, MS_BIND, NULL), "sharing probe");
+    pid_t child = fork();
+    check(child, "fork");
+    if (!child) {
+        char *env[] = {
+            "PATH=/testbin:/usr/bin:/bin", "CRANOS_VENUS=1",      "HOME=/tmp",         "TEST_APP=" APP,
+            "DXVK_LOG_PATH=none",          "DXVK_LOG_LEVEL=info", "CRANOS_TEST_D3D=1", NULL};
+        char *args[] = {"/usr/bin/bash", "/mnt/launch.sh", share ? "venuscheck" : APP, NULL};
+        execve(args[0], args, env);
+        perror("launch");
+        _exit(1);
+    }
+    int status;
+    check(waitpid(child, &status, 0), "wait");
+    // session.sh prints the tail. The DXVK adapter name is near the start.
+    int log = !strcmp(APP, "wine") ? open("/tmp/output", O_RDONLY) : -1;
+    char buf[4096];
+    int n;
+    while (log >= 0 && (n = read(log, buf, sizeof(buf))) > 0)
+        if (write(1, buf, n) != n)
+            break;
+    kill(-1, SIGKILL);
+    usleep(200000);
+    printf("GUEST_EXIT=%d\n", status);
+    reboot(RB_POWER_OFF);
+    return 1;
+}

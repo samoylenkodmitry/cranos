@@ -97,8 +97,12 @@ impl Arena {
         true
     }
 
+    pub fn accessible(&self, lease: Lease) -> bool {
+        self.contains(lease) && !self.quarantined[lease.index]
+    }
+
     pub fn release(&mut self, lease: Lease) -> bool {
-        if !self.contains(lease) || self.quarantined[lease.index] {
+        if !self.accessible(lease) {
             return false;
         }
         self.slots[lease.index] = None;
@@ -139,6 +143,7 @@ mod tests {
         assert!(a.reserve(16 * PAGE, 2 * PAGE, 5 * PAGE).is_err());
         let next = a.reserve(16 * PAGE, 2 * PAGE, 4 * PAGE).unwrap();
         assert_eq!((next.slot(), next.offset()), (first.slot(), first.offset()));
+        assert!(!a.accessible(first));
         assert!(!a.release(first));
         assert!(!a.quarantine(first));
         assert!(a.contains(next));
@@ -152,7 +157,9 @@ mod tests {
     fn failed_dma_detach_prevents_guest_and_model_reuse() {
         let mut a = Arena::new();
         let lease = a.reserve(4 * PAGE, 1, 3 * PAGE).unwrap();
+        assert!(a.accessible(lease));
         assert!(a.quarantine(lease));
+        assert!(!a.accessible(lease));
         assert!(!a.release(lease));
         assert_eq!(a.model_limit(4 * PAGE), PAGE);
         assert!(a.reserve(4 * PAGE, 1, PAGE).is_err());

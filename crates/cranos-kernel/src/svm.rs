@@ -1293,6 +1293,11 @@ async unsafe fn run_guest_sliced(
     let guest_cr3 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR3) };
     let guest_cr4 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR4) };
     drop(iommu_guard);
+    // A failed drain can leave DMA active. Do not inspect even the first
+    // pixel until the domain has returned this exact lease to CPU ownership.
+    if !mem::vm_arena_accessible(lease) {
+        return Err("guest RAM quarantined after DMA teardown".into());
+    }
     let mut shared_px = [0u8; 4];
     unsafe {
         core::ptr::copy_nonoverlapping((gbase + SHARED_FB_GPA) as *const u8, shared_px.as_mut_ptr(), 4);
@@ -1300,7 +1305,7 @@ async unsafe fn run_guest_sliced(
     inspect_hook(gbase, ram.size_bytes);
     drop(ram);
     if mem::vm_arena_reserved(lease) {
-        return Err("guest RAM quarantined after DMA teardown".into());
+        return Err("guest RAM lease still reserved".into());
     }
     let (virtio_blk_reads, virtio_blk_writes_rejected, virtio_notifies) = mmio_bus.virtio_counters();
 

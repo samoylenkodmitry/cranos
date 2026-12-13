@@ -188,6 +188,8 @@ def main():
     parser.add_argument("--share", metavar="PROGRAM,PROGRAM",
                         help="also offer a trusted group in one guest with a shared home and X server")
     parser.add_argument("--share-web", action="store_true", help="grant public web access to the whole group")
+    parser.add_argument("--share-steam-ports", action="store_true",
+                        help="also grant every member of the Steam group ports 27015 through 27050")
     parser.add_argument("--calculator", action="store_true", help="include XCalc as a second client")
     parser.add_argument("--web", metavar="KERNEL_RELEASE",
                         help="grant public web access and include the TUN module for this Linux guest release")
@@ -223,6 +225,8 @@ def main():
     if args.article and (not args.zim or not re.fullmatch(r"[A-Za-z0-9_./%-]+", args.article)):
         parser.error("--article requires --zim and an encoded article path")
     group = args.share.split(",") if args.share is not None else []
+    if args.share_steam_ports and ("steam" not in group or not args.share_web):
+        parser.error("--share-steam-ports requires Steam in a --share-web group")
     if args.share_web and (not group or not args.web):
         parser.error("--share-web requires --share and --web")
     if group:
@@ -263,6 +267,8 @@ def main():
         if group:
             image.shared_session(group)
             grant = "+web" if args.share_web else ""
+            if args.share_steam_ports:
+                grant += "+ports=27015-27050"
             label = "Shared web" if args.share_web else "Shared"
             if "steam" in group and args.steam_no_cef_sandbox:
                 label = "Shared CEF off"

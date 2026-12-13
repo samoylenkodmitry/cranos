@@ -405,6 +405,10 @@ pub fn acquire_vm_arena(size_bytes: usize) -> Result<(u64, Lease), &'static str>
     Ok((base + lease.offset() as u64, lease))
 }
 
+pub fn vm_arena_accessible(lease: Lease) -> bool {
+    guest_ram().accessible(lease)
+}
+
 pub fn vm_arena_reserved(lease: Lease) -> bool {
     guest_ram().contains(lease)
 }

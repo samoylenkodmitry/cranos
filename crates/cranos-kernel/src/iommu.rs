@@ -79,6 +79,11 @@ static IOMMU_QUARANTINED: AtomicBool = AtomicBool::new(false);
 static COMPL_SEQ: AtomicU64 = AtomicU64::new(1);
 static mut RINGS: Option<IommuRings> = None;
 
+/// Returns whether an AMD-Vi GPU isolation domain is currently active.
+pub fn is_busy() -> bool {
+    IOMMU_BUSY.load(Ordering::Acquire)
+}
+
 /// Returns whether a previous GPU isolation teardown quarantined the AMD-Vi domain until reboot.
 pub fn is_quarantined() -> bool {
     IOMMU_QUARANTINED.load(Ordering::Acquire)
@@ -830,7 +835,7 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
     let flr_id = flr.map_or_else(String::new, |f| format!("{:04x}:{:04x}", f.vendor, f.device));
     let devids_s: Vec<String> = summary.devids.iter().map(|d| format!("\"{d:#06x}\"")).collect();
     let evt_s = match summary.first_evt {
-        Some(e) => format!("[{:#x},{:#x},{:#x},{:#x}]", e[0], e[1], e[2], e[3]),
+        Some(e) => format!("[\"{:#x}\",\"{:#x}\",\"{:#x}\",\"{:#x}\"]", e[0], e[1], e[2], e[3]),
         None => String::from("null"),
     };
     Ok(format!(

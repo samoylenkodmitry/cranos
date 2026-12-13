@@ -1,0 +1,265 @@
+//! Host-side integration tests for `cranos-kernel`'s dynamic 4-level AMD NPT allocator (`npt.rs`):
+//! verifies 8,192-run fragmented Venus blobs, BAR1 cache-attribute enforcement, 32,768 aggregate
+//! span limits, sparse over-budget rejection before mutation, and atomic upfront pre-allocation on
+//! mixed unmap+map replacement diffs that prune empty table paths in Phase 1.
+
+extern crate alloc;
+
+#[allow(dead_code)]
+#[path = "../../cranos-kernel/src/npt.rs"]
+mod npt;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use cranos_runtime::gpu_protocol::{
+    Frame, FrameDecoder, GrantedBlobPageTable, MapBlobResp, Opcode, ServiceBackingRegions,
+};
+use cranos_runtime::gpu_service::{BlobCacheMode, ClientGrant, RevocationId};
+use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
+
+const GUEST_SHM: u64 = 0x4_0000_0000;
+const SVC_RAM_HPA: u64 = 0x2_0000_0000;
+const BAR1_GPA: u64 = 0xE010_0000;
+const CLIENT: ClientGrant = ClientGrant {
+    service_generation: 1,
+    client_generation: 10,
+};
+
+static ALLOC_LOCK: Mutex<()> = Mutex::new(());
+static FAIL_4K_ZEROED: AtomicBool = AtomicBool::new(false);
+
+struct PageFaultInjector;
+
+#[global_allocator]
+static GLOBAL: PageFaultInjector = PageFaultInjector;
+
+unsafe impl GlobalAlloc for PageFaultInjector {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if layout.align() == 4096
+            && layout.size() == 4096
+            && FAIL_4K_ZEROED.load(Ordering::SeqCst)
+        {
+            return std::ptr::null_mut();
+        }
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn regions() -> ServiceBackingRegions {
+    ServiceBackingRegions {
+        service_ram_hpa: SVC_RAM_HPA,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: Some((0xE000_0000..0xF000_0000, 0xE000_0000)),
+    }
+}
+
+fn decode_fragmented_map_resp(count: u32, start: u64, cache: u32) -> Result<MapBlobResp, String> {
+    let mut payload = (u64::from(count) * PAGE_4K).to_le_bytes().to_vec();
+    payload.extend_from_slice(&cache.to_le_bytes());
+    payload.extend_from_slice(&count.to_le_bytes());
+    for i in 0..count {
+        payload.extend_from_slice(&(start / PAGE_4K + u64::from(i) * 2).to_le_bytes());
+        payload.extend_from_slice(&1u64.to_le_bytes());
+    }
+    let bytes = Frame::new_request(Opcode::MapBlob, 1, 1, payload)?.encode()?;
+    let mut decoder = FrameDecoder::new();
+    let mut got = None;
+    for chunk in bytes.chunks(4093) {
+        decoder.push_bytes(chunk)?;
+        if let Some(frame) = decoder.next_frame()? {
+            assert!(got.is_none());
+            got = Some(frame);
+        }
+    }
+    MapBlobResp::decode(&got.unwrap().payload)
+}
+
+fn leaf_4k(guest_gpa: u64, host_hpa: u64) -> NptSpan {
+    NptSpan {
+        guest_gpa,
+        host_hpa,
+        page_size: NptPageSize::Page4K,
+        page_count: 1,
+        memory_type: NptMemoryType::WriteCombining,
+        writable: true,
+    }
+}
+
+#[test]
+fn fragmented_8192_run_blob_maps_with_exact_table_budget_and_unmaps_cleanly() {
+    let _guard = ALLOC_LOCK.lock().unwrap();
+    for n in [640u32, 1024, 1365, 8192] {
+        let mut table = GrantedBlobPageTable::new();
+        let resp = decode_fragmented_map_resp(n, 0x40_0000, 3).unwrap();
+        let spans = table
+            .grant_blob_spans(
+                &regions(),
+                CLIENT,
+                1,
+                1,
+                SVC_RAM_HPA..(SVC_RAM_HPA + (512 << 20)),
+                GUEST_SHM,
+                resp.mapped_size,
+                resp.cache_mode,
+                &resp.pfn_runs,
+            )
+            .unwrap();
+        assert_eq!(spans.len(), n as usize);
+
+        let mut npt = npt::NptTable::new_guest_ram(0x4000_0000, PAGE_2M as usize).unwrap();
+        let before = npt.table_page_count();
+        let mut flushes = 0usize;
+        npt.apply_diff(
+            &NptDiff {
+                map_spans: spans,
+                unmap_guest_ranges: Vec::new(),
+            },
+            || flushes += 1,
+        )
+        .unwrap();
+        assert_eq!(flushes, 1);
+        // 1 PD page (SHM at 16 GiB shares PML4[0]) + ceil(n / 512) 4 KiB PT pages.
+        assert_eq!(npt.table_page_count() - before, 1 + (n as usize).div_ceil(512));
+
+        npt.apply_diff(
+            &NptDiff {
+                map_spans: Vec::new(),
+                unmap_guest_ranges: vec![GUEST_SHM..(GUEST_SHM + resp.mapped_size)],
+            },
+            || flushes += 1,
+        )
+        .unwrap();
+        assert_eq!(flushes, 2);
+        assert_eq!(npt.table_page_count(), before);
+    }
+    assert!(
+        decode_fragmented_map_resp(8193, 0x40_0000, 3)
+            .unwrap_err()
+            .contains("exceeds limit 8192")
+    );
+}
+
+#[test]
+fn bar1_rejects_writeback_and_preserves_uc_wc_npt_bits() {
+    let _guard = ALLOC_LOCK.lock().unwrap();
+    for (mode, mem, pat_bits) in [
+        (1u32, NptMemoryType::WriteBack, 0u64),
+        (2u32, NptMemoryType::Uncached, 24u64),
+        (3u32, NptMemoryType::WriteCombining, 8u64),
+    ] {
+        let resp = decode_fragmented_map_resp(1, BAR1_GPA, mode).unwrap();
+        let res = GrantedBlobPageTable::new().grant_blob_spans(
+            &regions(),
+            CLIENT,
+            1,
+            1,
+            0xE000_0000..0xF000_0000,
+            GUEST_SHM,
+            resp.mapped_size,
+            resp.cache_mode,
+            &resp.pfn_runs,
+        );
+        if mode == 1 {
+            assert!(res.unwrap_err().contains("cannot be mapped WriteBack"));
+        } else {
+            let spans = res.unwrap();
+            assert_eq!(spans[0].memory_type, mem);
+            assert_eq!(spans[0].leaf_entry(0), Some(BAR1_GPA | 7 | pat_bits));
+        }
+    }
+}
+
+#[test]
+fn aggregate_32768_span_limit_and_revocation_ack_accounting() {
+    let _guard = ALLOC_LOCK.lock().unwrap();
+    let mut table = GrantedBlobPageTable::new();
+    let grant = |t: &mut GrantedBlobPageTable, id: u32, n: u32| {
+        let offset = u64::from(id) * 0x400_0000;
+        let resp = decode_fragmented_map_resp(n, offset, 1).unwrap();
+        t.grant_blob_spans(
+            &regions(),
+            CLIENT,
+            id,
+            u64::from(id),
+            (SVC_RAM_HPA + offset)..(SVC_RAM_HPA + offset + 0x400_0000),
+            GUEST_SHM + offset,
+            resp.mapped_size,
+            BlobCacheMode::Cached,
+            &resp.pfn_runs,
+        )
+    };
+    for id in 1..=4 {
+        assert_eq!(grant(&mut table, id, 8192).unwrap().len(), 8192);
+    }
+    assert_eq!(table.active_span_count(), 32768);
+    assert!(grant(&mut table, 5, 1).unwrap_err().contains("limit (32768)"));
+    assert_eq!(table.begin_unmap(CLIENT, 1, 1, RevocationId(1)), 8192);
+    assert_eq!(table.confirm_unmap_ack(RevocationId(2)), 0);
+    assert!(grant(&mut table, 5, 1).unwrap_err().contains("limit (32768)"));
+    assert_eq!(table.confirm_unmap_ack(RevocationId(1)), 8192);
+    assert_eq!(grant(&mut table, 5, 8192).unwrap().len(), 8192);
+}
+
+#[test]
+fn mixed_unmap_and_remap_preallocates_pruned_paths_before_first_flush() {
+    let _guard = ALLOC_LOCK.lock().unwrap();
+    let mut npt = npt::NptTable::new_guest_ram(0x4000_0000, PAGE_2M as usize).unwrap();
+    let gpa = 1u64 << 39;
+    npt.apply_diff(
+        &NptDiff {
+            map_spans: vec![leaf_4k(gpa, SVC_RAM_HPA)],
+            unmap_guest_ranges: Vec::new(),
+        },
+        || {},
+    )
+    .unwrap();
+    let count_before = npt.table_page_count();
+    let mut flushes = 0usize;
+    let res = npt.apply_diff(
+        &NptDiff {
+            map_spans: vec![leaf_4k(gpa, SVC_RAM_HPA + PAGE_4K)],
+            unmap_guest_ranges: vec![gpa..(gpa + PAGE_4K)],
+        },
+        || {
+            flushes += 1;
+            FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
+        },
+    );
+    FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
+    res.unwrap();
+    assert_eq!(npt.table_page_count(), count_before);
+    assert_eq!(flushes, 2);
+}
+
+#[test]
+fn sparse_over_budget_diff_is_rejected_before_first_flush() {
+    let _guard = ALLOC_LOCK.lock().unwrap();
+    let mut npt = npt::NptTable::new_guest_ram(0x4000_0000, PAGE_2M as usize).unwrap();
+    let count_before = npt.table_page_count();
+    let mut flushes = 0usize;
+    let spans: Vec<NptSpan> = (0..4096u64)
+        .map(|i| leaf_4k(GUEST_SHM + i * PAGE_2M, SVC_RAM_HPA + i * PAGE_4K))
+        .collect();
+    let err = npt
+        .apply_diff(
+            &NptDiff {
+                map_spans: spans,
+                unmap_guest_ranges: Vec::new(),
+            },
+            || flushes += 1,
+        )
+        .unwrap_err();
+    assert!(err.contains("exceeds limit"));
+    assert_eq!(flushes, 0);
+    assert_eq!(npt.table_page_count(), count_before);
+}

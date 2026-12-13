@@ -18,6 +18,7 @@
 //!    mapping_generation)` active at submit time so neither a late fence nor a fence on another
 //!    ring can authorize a replacement mapping.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -36,8 +37,9 @@ pub const HEADER_BYTES: usize = 32;
 pub const MAX_PAYLOAD: usize = 256 * 1024;
 /// Maximum UTF-8 context name length permitted in `CTX_CREATE`.
 pub const MAX_CTX_NAME_BYTES: usize = 256;
-/// Maximum PFN runs accepted in one `MAP_BLOB` response.
-pub const MAX_PFN_RUNS: usize = 1024;
+/// Maximum PFN runs accepted in one `MAP_BLOB` response (`128 KiB` wire payload <= `MAX_PAYLOAD`,
+/// covering up to 32 MiB of completely 4 KiB-fragmented sysmem blobs).
+pub const MAX_PFN_RUNS: usize = 8192;
 /// Maximum simultaneous in-flight fence submissions tracked per client grant.
 pub const MAX_INFLIGHT_FENCES_PER_CLIENT: usize = 256;
 /// Maximum distinct `(ctx_id, ring_idx)` fence queues tracked per client grant.
@@ -45,8 +47,9 @@ pub const MAX_QUEUES_PER_CLIENT: usize = 128;
 /// Maximum retained exact completed fence identities per client grant (oldest entry for that
 /// client is evicted when exceeded).
 pub const MAX_COMPLETED_FENCES_PER_CLIENT: usize = 512;
-/// Maximum simultaneous tracked granted host-page spans across all active and pending-unmap blobs.
-pub const MAX_GRANTED_PAGE_SPANS: usize = 4096;
+/// Maximum simultaneous tracked granted host-page spans across all active and pending-unmap blobs
+/// (covering up to 128 MiB of 4 KiB-fragmented sysmem across parallel Venus guests).
+pub const MAX_GRANTED_PAGE_SPANS: usize = 32768;
 
 /// Wire opcode matching `enum cranos_gpu_opcode` in `scripts/gpu_service/protocol.h`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1006,6 +1009,7 @@ pub fn validate_pfn_runs_to_spans(
     };
 
     let mut spans: Vec<NptSpan> = Vec::with_capacity(runs.len());
+    let mut host_ranges: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
     let mut cur_app_gpa = app_guest_gpa;
     let mut total_bytes = 0u64;
 
@@ -1034,6 +1038,11 @@ pub fn validate_pfn_runs_to_spans(
             && svc_gpa >= bar1_gpa.start
             && svc_end <= bar1_gpa.end
         {
+            if cache_mode == BlobCacheMode::Cached {
+                return Err(format!(
+                    "BAR1 VRAM PFN run {svc_gpa:#x}..{svc_end:#x} cannot be mapped WriteBack"
+                ));
+            }
             bar1_hpa
                 .checked_add(svc_gpa - bar1_gpa.start)
                 .ok_or_else(|| String::from("GPU BAR1 HPA translation wraps u64"))?
@@ -1052,16 +1061,7 @@ pub fn validate_pfn_runs_to_spans(
             ));
         }
 
-        // Reject duplicate/overlapping host physical backing pages within one blob.
-        for prev in &spans {
-            let prev_end = prev.host_hpa + prev.byte_len();
-            if host_hpa < prev_end && prev.host_hpa < host_end {
-                return Err(format!(
-                    "PFN run aliases host physical pages {host_hpa:#x}..{host_end:#x} with {:#x}..{prev_end:#x}",
-                    prev.host_hpa
-                ));
-            }
-        }
+        host_ranges.push((host_hpa, host_end));
 
         total_bytes = total_bytes
             .checked_add(run_bytes)
@@ -1102,6 +1102,18 @@ pub fn validate_pfn_runs_to_spans(
             "PFN runs covered {total_bytes:#x} bytes != expected {expected_size:#x}"
         ));
     }
+
+    // Reject duplicate/overlapping host physical backing pages within one blob in O(n log n).
+    host_ranges.sort_unstable_by_key(|&(start, _)| start);
+    for pair in host_ranges.windows(2) {
+        let (s0, e0) = pair[0];
+        let (s1, e1) = pair[1];
+        if s1 < e0 {
+            return Err(format!(
+                "PFN run aliases host physical pages {s1:#x}..{e1:#x} with {s0:#x}..{e0:#x}"
+            ));
+        }
+    }
     Ok(spans)
 }
 
@@ -1123,15 +1135,17 @@ struct GrantedPageSpan {
 
 /// Host-side granted physical page ledger enforcing per-allocation bounds, zero cross-client
 /// physical page aliasing, and strict two-phase release only after NPT unmap + TLB flush ack.
+///
+/// Entries are strictly disjoint and keyed by `host_range.start` so overlap checks run in O(log n).
 #[derive(Clone, Debug, Default)]
 pub struct GrantedBlobPageTable {
-    entries: Vec<GrantedPageSpan>,
+    entries: BTreeMap<u64, GrantedPageSpan>,
 }
 
 impl GrantedBlobPageTable {
     pub const fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: BTreeMap::new(),
         }
     }
 
@@ -1186,25 +1200,26 @@ impl GrantedBlobPageTable {
                     span.host_hpa, trusted_backing_bounds.start, trusted_backing_bounds.end
                 ));
             }
-            for existing in &self.entries {
-                if span.host_hpa < existing.host_range.end
-                    && existing.host_range.start < host_end
-                {
-                    return Err(format!(
-                        "blob host range {:#x}..{host_end:#x} overlaps already-granted range {:#x}..{:#x}",
-                        span.host_hpa, existing.host_range.start, existing.host_range.end
-                    ));
-                }
+            if let Some((_, existing)) = self.entries.range(..host_end).next_back()
+                && existing.host_range.end > span.host_hpa
+            {
+                return Err(format!(
+                    "blob host range {:#x}..{host_end:#x} overlaps already-granted range {:#x}..{:#x}",
+                    span.host_hpa, existing.host_range.start, existing.host_range.end
+                ));
             }
         }
         for span in &spans {
-            self.entries.push(GrantedPageSpan {
-                grant,
-                resource_id,
-                mapping_generation,
-                host_range: span.host_hpa..(span.host_hpa + span.byte_len()),
-                state: PageGrantState::Active,
-            });
+            self.entries.insert(
+                span.host_hpa,
+                GrantedPageSpan {
+                    grant,
+                    resource_id,
+                    mapping_generation,
+                    host_range: span.host_hpa..(span.host_hpa + span.byte_len()),
+                    state: PageGrantState::Active,
+                },
+            );
         }
         Ok(spans)
     }
@@ -1220,7 +1235,7 @@ impl GrantedBlobPageTable {
         revocation_id: RevocationId,
     ) -> usize {
         let mut transitioned = 0usize;
-        for entry in &mut self.entries {
+        for entry in self.entries.values_mut() {
             if entry.state == PageGrantState::Active
                 && entry.grant == grant
                 && entry.resource_id == resource_id
@@ -1236,7 +1251,7 @@ impl GrantedBlobPageTable {
     /// Marks every active host range owned by `grant` as pending unmap acknowledgement.
     pub fn begin_revoke_grant(&mut self, grant: ClientGrant, revocation_id: RevocationId) -> usize {
         let mut transitioned = 0usize;
-        for entry in &mut self.entries {
+        for entry in self.entries.values_mut() {
             if entry.state == PageGrantState::Active && entry.grant == grant {
                 entry.state = PageGrantState::PendingUnmapAck(revocation_id);
                 transitioned += 1;
@@ -1249,7 +1264,7 @@ impl GrantedBlobPageTable {
     pub fn confirm_unmap_ack(&mut self, revocation_id: RevocationId) -> usize {
         let before = self.entries.len();
         self.entries
-            .retain(|e| e.state != PageGrantState::PendingUnmapAck(revocation_id));
+            .retain(|_, e| e.state != PageGrantState::PendingUnmapAck(revocation_id));
         before - self.entries.len()
     }
 
@@ -1257,7 +1272,7 @@ impl GrantedBlobPageTable {
     /// confirmed, blocking reuse by any client forever.
     pub fn quarantine_unmap(&mut self, revocation_id: RevocationId) -> usize {
         let mut quarantined = 0usize;
-        for entry in &mut self.entries {
+        for entry in self.entries.values_mut() {
             if entry.state == PageGrantState::PendingUnmapAck(revocation_id) {
                 entry.state = PageGrantState::Quarantined;
                 quarantined += 1;
@@ -1268,21 +1283,21 @@ impl GrantedBlobPageTable {
 
     pub fn active_span_count(&self) -> usize {
         self.entries
-            .iter()
+            .values()
             .filter(|e| e.state == PageGrantState::Active)
             .count()
     }
 
     pub fn pending_unmap_count(&self) -> usize {
         self.entries
-            .iter()
+            .values()
             .filter(|e| matches!(e.state, PageGrantState::PendingUnmapAck(_)))
             .count()
     }
 
     pub fn quarantined_span_count(&self) -> usize {
         self.entries
-            .iter()
+            .values()
             .filter(|e| e.state == PageGrantState::Quarantined)
             .count()
     }

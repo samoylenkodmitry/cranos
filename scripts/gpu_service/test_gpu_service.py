@@ -8,11 +8,14 @@ closed with CRANOS_GPU_ERR_WORKER_DEAD.
 """
 import os
 from pathlib import Path
+import pty
+import select
 import signal
 import socket
 import struct
 import subprocess
 import tempfile
+import termios
 import threading
 import time
 
@@ -32,6 +35,7 @@ OP_CTX_DESTROY = 6
 OP_SUBMIT_CMD = 7
 OP_CREATE_BLOB = 8
 OP_MAP_BLOB = 9
+OP_UNREF_RESOURCE = 11
 OP_CREATE_FENCE = 12
 OP_PING_WORKER = 15
 OP_CONFIRM_REVOCATION = 16
@@ -358,7 +362,27 @@ def main():
                 seq += 1
                 assert st == OK
 
-            # 3b. Pin a real Venus host-visible blob (blob_id=0 shmem) on Client 10 via SCM_RIGHTS:
+            # 3b. Verify failed CREATE_BLOB (blob_id=0 without USE_MAPPABLE) does not leak res_handle,
+            # and verify CREATE_BLOB -> UNREF -> handle reuse cleanly succeeds on the same res_handle:
+            bad_nonmap = struct.pack("<IIIIQQ", 11, 1, BLOB_MEM_HOST3D, 0, 0, 4096)
+            st, _ = rpc(s_client, OP_CREATE_BLOB, 10, seq, bad_nonmap)
+            seq += 1
+            assert st == ERR_RENDERER, f"expected ERR_RENDERER for unmappable blob_id=0, got {st}"
+            reusable_req = struct.pack("<IIIIQQ", 11, 1, BLOB_MEM_HOST3D, BLOB_FLAG_USE_MAPPABLE, 0, 4096)
+            st, _ = rpc(s_client, OP_CREATE_BLOB, 10, seq, reusable_req)
+            seq += 1
+            assert st == OK, f"CREATE_BLOB on handle 11 after failed create failed: {st}"
+            st, _ = rpc(s_client, OP_UNREF_RESOURCE, 10, seq, struct.pack("<I", 11))
+            seq += 1
+            assert st == OK, f"UNREF on handle 11 failed: {st}"
+            st, _ = rpc(s_client, OP_CREATE_BLOB, 10, seq, reusable_req)
+            seq += 1
+            assert st == OK, f"reused handle 11 CREATE_BLOB failed: {st}"
+            st, _ = rpc(s_client, OP_UNREF_RESOURCE, 10, seq, struct.pack("<I", 11))
+            seq += 1
+            assert st == OK
+
+            # 3c. Pin a real Venus host-visible blob (blob_id=0 shmem) on Client 10 via SCM_RIGHTS:
             # verify supervisor holds its own mmap+fd even AFTER Client 10's worker is SIGKILLed
             # and closed, releasing the fd ONLY upon OP_CONFIRM_REVOCATION!
             fds_before_pin = len(os.listdir(f"/proc/{proc.pid}/fd"))
@@ -547,6 +571,65 @@ def main():
                 nvenc_proc.terminate()
                 nvenc_proc.wait(timeout=5)
                 assert nvenc_proc.returncode == 0, f"nvenc worker exited with {nvenc_proc.returncode}"
+
+        # 9. Verify `--device <tty>` configures raw binary mode (no ECHO/ICANON/ISIG/ONLCR),
+        #    flushes stale pre-open input, proactively emits initial OP_HELLO (seq=0), and
+        #    round-trips frames containing 0x03 (^C), 0x0A (\n), 0x0D (\r), and 0x11/0x13
+        #    (XON/XOFF) without corruption. Keep canonical/ISIG/IXON/OPOST enabled on the PTY
+        #    before launch so this test fails if the daemon omits cfmakeraw() or tcflush().
+        master_fd, slave_fd = pty.openpty()
+        slave_name = os.ttyname(slave_fd)
+        s_attr = termios.tcgetattr(slave_fd)
+        s_attr[0] |= termios.IXON | termios.ICRNL
+        s_attr[1] |= termios.OPOST | termios.ONLCR
+        s_attr[3] = (s_attr[3] | termios.ICANON | termios.ISIG) & ~termios.ECHO
+        termios.tcsetattr(slave_fd, termios.TCSANOW, s_attr)
+        os.write(master_fd, b"stale-pre-open-line\n")
+        tty_proc = subprocess.Popen([str(exe), "--device", slave_name])
+        slave_open = True
+        try:
+            def read_fd_exact(fd: int, n: int, timeout_s: float = 5.0) -> bytes:
+                buf = bytearray()
+                deadline = time.monotonic() + timeout_s
+                while len(buf) < n:
+                    rem = deadline - time.monotonic()
+                    assert rem > 0, f"timed out reading {n} bytes from PTY (got {len(buf)})"
+                    r, _, _ = select.select([fd], [], [], rem)
+                    assert r, "PTY select timed out"
+                    chunk = os.read(fd, n - len(buf))
+                    assert chunk, "PTY EOF"
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            raw_hdr = read_fd_exact(master_fd, HDR_SIZE)
+            os.close(slave_fd)
+            slave_open = False
+            magic, ver, op, st, plen, gen, rsv, seq_rx = struct.unpack(HDR_FMT, raw_hdr)
+            assert (magic, ver, op, st, gen, rsv, seq_rx) == (MAGIC, VERSION, OP_HELLO, OK, 0, 0, 0), (
+                f"unexpected initial PTY HELLO header: {(magic, ver, op, st, plen, gen, rsv, seq_rx)}"
+            )
+            assert plen == 16, f"unexpected initial PTY HELLO payload_len={plen}"
+            h_body = read_fd_exact(master_fd, plen)
+            max_c, v_ver, v_sz, _ = struct.unpack("<IIII", h_body)
+            assert max_c == 8 and v_sz == 160, f"bad PTY HELLO payload: {(max_c, v_ver, v_sz)}"
+
+            tricky_seq = 0x13110D0A03030A0D
+            req_frame = struct.pack(HDR_FMT, MAGIC, VERSION, OP_HELLO, 0, 0, 0, 0, tricky_seq)
+            os.write(master_fd, req_frame)
+            raw_hdr2 = read_fd_exact(master_fd, HDR_SIZE)
+            magic2, ver2, op2, st2, plen2, gen2, rsv2, seq_rx2 = struct.unpack(HDR_FMT, raw_hdr2)
+            assert (magic2, ver2, op2, st2, gen2, rsv2, seq_rx2) == (
+                MAGIC, VERSION, OP_HELLO, OK, 0, 0, tricky_seq
+            ), f"PTY binary frame corrupted: {(magic2, ver2, op2, st2, plen2, gen2, rsv2, seq_rx2)}"
+            assert plen2 == 16, f"unexpected reply PTY HELLO payload_len={plen2}"
+            _ = read_fd_exact(master_fd, plen2)
+            print("PTY RAW TTY HANDSHAKE: unsolicited OP_HELLO + binary 0x03/0x0A/0x0D/0x11/0x13 verified")
+        finally:
+            if slave_open:
+                os.close(slave_fd)
+            os.close(master_fd)
+            tty_proc.wait(timeout=5)
+            assert tty_proc.returncode == 0, f"PTY daemon exited with {tty_proc.returncode}"
 
     print("PASS cranos_gpu_service multi-client Venus isolation and crash recovery")
 

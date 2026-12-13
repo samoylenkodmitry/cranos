@@ -2438,6 +2438,7 @@ pub fn start_guest(entry: Option<usize>, temporary: bool) -> String {
     let surface = lease.0.surface;
     let result = slot.start(|| (id, async move {
         if let Err(reason) = crate::svm::run_installed(&target, lease.0).await {
+            crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
             lease.failed(&reason);
         }
     }));

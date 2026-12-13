@@ -97,6 +97,24 @@ class ServiceImage:
         else:
             shutil.copyfile(path, dst)
 
+    def build_kernel_module(self, build_dir: Path, release: str, name: str, headers: tuple[str, ...] = ()):
+        kbuild = Path("/lib/modules") / release / "build"
+        if not kbuild.is_dir():
+            raise RuntimeError(
+                f"missing kernel headers directory required for {name}.ko: {kbuild}"
+            )
+        mod_dir = (build_dir / name).resolve()
+        mod_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(HERE / f"{name}.c", mod_dir / f"{name}.c")
+        for hdr in headers:
+            shutil.copyfile(HERE / hdr, mod_dir / hdr)
+        (mod_dir / "Makefile").write_text(f"obj-m += {name}.o\n")
+        subprocess.run(
+            ["make", "-s", "-C", str(kbuild), f"M={mod_dir}", "modules"],
+            check=True,
+        )
+        self.put(mod_dir / f"{name}.ko", f"modules/{name}.ko")
+
     def build_daemon(self, build_dir: Path) -> Path:
         daemon = build_dir / "cranos_gpu_service"
         cflags = subprocess.check_output(["pkg-config", "--cflags", "virglrenderer"], text=True).split()
@@ -135,6 +153,8 @@ class ServiceImage:
         # Kernel modules for the exact guest kernel release.
         for mod in KERNEL_MODULES:
             self.module(release, mod)
+        self.build_kernel_module(build_dir, release, "acpi_video_headless")
+        self.build_kernel_module(build_dir, release, "cranos_pfnmap", ("cranos_pfnmap_uapi.h",))
 
         # NVIDIA GSP firmware (copy every installed driver version directory under /usr/lib/firmware/nvidia/).
         fw_root = Path("/usr/lib/firmware/nvidia")
@@ -144,7 +164,13 @@ class ServiceImage:
                     self.put(fw, f"usr/lib/firmware/nvidia/{version_dir.name}/{fw.name}")
 
         # Vulkan loader + NVIDIA ICD + virglrenderer + virgl_render_server.
+        # libGLX_nvidia.so.0 dynamically dlopen()s libEGL.so.1 inside vk_icdGetInstanceProcAddr;
+        # ldd does not list it, so bundle libEGL.so.1 (and its libGLdispatch.so.0 dep) explicitly.
         self.put(Path("/usr/share/vulkan/icd.d/nvidia_icd.json"))
+        egl_vendor = Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json")
+        if egl_vendor.is_file():
+            self.put(egl_vendor)
+        self.binary(Path("/usr/lib/libEGL.so.1"))
         self.binary(Path("/usr/lib/libvulkan.so.1"))
         self.binary(Path("/usr/lib/libvirglrenderer.so.1"))
         render_server = Path("/usr/lib/virgl_render_server")

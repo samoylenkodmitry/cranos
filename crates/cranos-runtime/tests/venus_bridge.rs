@@ -5,10 +5,10 @@ use cranos_runtime::gpu_service::{ShmWindow, VIRTIO_GPU_CAPSET_VENUS};
 use cranos_runtime::npt_plan::{NptMemoryType, NptPageSize, PAGE_4K};
 use cranos_runtime::venus_bridge::{
     GuestNptAction, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
-    VIRTIO_GPU_CMD_CTX_CREATE, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, VIRTIO_GPU_CMD_GET_CAPSET,
-    VIRTIO_GPU_CMD_GET_CAPSET_INFO, VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
+    VIRTIO_GPU_CMD_CTX_CREATE, VIRTIO_GPU_CMD_CTX_DESTROY, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
+    VIRTIO_GPU_CMD_GET_CAPSET, VIRTIO_GPU_CMD_GET_CAPSET_INFO, VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
     VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
-    VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, VIRTIO_GPU_CMD_SUBMIT_3D, VIRTIO_GPU_FLAG_FENCE,
+    VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, VIRTIO_GPU_CMD_RESOURCE_UNREF, VIRTIO_GPU_CMD_SUBMIT_3D, VIRTIO_GPU_FLAG_FENCE,
     VIRTIO_GPU_FLAG_INFO_RING_IDX, VIRTIO_GPU_RESP_ERR_UNSPEC, VIRTIO_GPU_RESP_OK_CAPSET,
     VIRTIO_GPU_RESP_OK_CAPSET_INFO, VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_MAP_INFO,
     VIRTIO_GPU_RESP_OK_NODATA, VenusBridge, VirtioGpuConfig,
@@ -561,4 +561,282 @@ fn delayed_async_fence_polling_bar1_vram_mapping_quarantine_and_service_death() 
     bridge.mark_service_dead();
     assert!(bridge.is_client_dead(c1));
     assert!(bridge.is_client_dead(c2));
+}
+
+#[test]
+fn pipelined_linux_virtio_gpu_startup_and_teardown_burst_executes_strictly_in_order() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x0002_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 4).unwrap();
+    let mut revocations = Vec::new();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    let shm = ShmWindow::new(0x0004_0000_0000, 16 << 20).unwrap();
+    let client = bridge.register_client(shm, 8 << 20, 1024, 640).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+
+    // Submit the exact pipelined burst Linux virtio-gpu emits on Mesa Venus vkCreateInstance:
+    // CTX_CREATE -> RESOURCE_CREATE_BLOB -> CTX_ATTACH_RESOURCE -> RESOURCE_MAP_BLOB -> SUBMIT_3D
+    // all back-to-back BEFORE the GPU-service VM processes a single reply.
+    let mut cc = ctrl_hdr(VIRTIO_GPU_CMD_CTX_CREATE, 0, 0, 1, 0);
+    cc.extend_from_slice(&5u32.to_le_bytes());
+    cc.extend_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+    let mut name = [0u8; 64];
+    name[..5].copy_from_slice(b"venus");
+    cc.extend_from_slice(&name);
+    bridge.submit_guest_cmd(client, 1, &cc, 64).unwrap();
+
+    let mut cb = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, 0, 0, 1, 0);
+    cb.extend_from_slice(&1u32.to_le_bytes());
+    cb.extend_from_slice(&VIRTIO_GPU_BLOB_MEM_HOST3D.to_le_bytes());
+    cb.extend_from_slice(&1u32.to_le_bytes());
+    cb.extend_from_slice(&0u32.to_le_bytes());
+    cb.extend_from_slice(&0u64.to_le_bytes());
+    cb.extend_from_slice(&(4 * PAGE_4K).to_le_bytes());
+    bridge.submit_guest_cmd(client, 2, &cb, 64).unwrap();
+
+    let mut att = ctrl_hdr(VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, 0, 0, 1, 0);
+    att.extend_from_slice(&1u32.to_le_bytes());
+    att.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(client, 3, &att, 64).unwrap();
+
+    let mut mb = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, 0, 0, 1, 0);
+    mb.extend_from_slice(&1u32.to_le_bytes());
+    mb.extend_from_slice(&0u32.to_le_bytes());
+    mb.extend_from_slice(&0u64.to_le_bytes());
+    bridge.submit_guest_cmd(client, 4, &mb, 64).unwrap();
+
+    let mut sub = ctrl_hdr(VIRTIO_GPU_CMD_SUBMIT_3D, 0, 0, 1, 0);
+    sub.extend_from_slice(&4u32.to_le_bytes());
+    sub.extend_from_slice(&0u32.to_le_bytes());
+    sub.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+    bridge.submit_guest_cmd(client, 5, &sub, 64).unwrap();
+
+    for _ in 0..8 {
+        pump_mock_service(&mut bridge, None, &mut revocations, |_| 0x2000);
+    }
+
+    let mut saw_map = false;
+    for (tok, expected_resp) in [
+        (1u16, VIRTIO_GPU_RESP_OK_NODATA),
+        (2, VIRTIO_GPU_RESP_OK_NODATA),
+        (3, VIRTIO_GPU_RESP_OK_NODATA),
+        (4, VIRTIO_GPU_RESP_OK_MAP_INFO),
+        (5, VIRTIO_GPU_RESP_OK_NODATA),
+    ] {
+        let comp = bridge
+            .pop_guest_completion(client)
+            .unwrap_or_else(|| panic!("missing completion for pipelined token {tok}"));
+        assert_eq!(comp.token, tok);
+        let resp = u32::from_le_bytes(comp.reply[0..4].try_into().unwrap());
+        assert_eq!(resp, expected_resp, "unexpected response for token {tok}: {resp:#x}");
+        if tok == 4 {
+            assert!(matches!(comp.npt_action, Some(GuestNptAction::Map(_))));
+            saw_map = true;
+        }
+    }
+    assert!(saw_map);
+    assert_eq!(bridge.active_page_span_count(), 1);
+
+    // Now pipeline teardown: CTX_DETACH -> UNMAP_BLOB -> RESOURCE_UNREF -> CTX_DESTROY in one burst.
+    let mut det = ctrl_hdr(VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, 0, 0, 1, 0);
+    det.extend_from_slice(&1u32.to_le_bytes());
+    det.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(client, 6, &det, 64).unwrap();
+
+    let mut ub = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, 0, 0, 1, 0);
+    ub.extend_from_slice(&1u32.to_le_bytes());
+    ub.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(client, 7, &ub, 64).unwrap();
+
+    let mut unref = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_UNREF, 0, 0, 1, 0);
+    unref.extend_from_slice(&1u32.to_le_bytes());
+    unref.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(client, 8, &unref, 64).unwrap();
+
+    let cd = ctrl_hdr(VIRTIO_GPU_CMD_CTX_DESTROY, 0, 0, 1, 0);
+    bridge.submit_guest_cmd(client, 9, &cd, 64).unwrap();
+
+    let mut rev_id = None;
+    let mut completed = Vec::new();
+    for _ in 0..8 {
+        pump_mock_service(&mut bridge, None, &mut revocations, |_| 0x2000);
+        while let Some(comp) = bridge.pop_guest_completion(client) {
+            let resp = u32::from_le_bytes(comp.reply[0..4].try_into().unwrap());
+            assert_eq!(resp, VIRTIO_GPU_RESP_OK_NODATA, "teardown token {} failed", comp.token);
+            completed.push(comp.token);
+            if let Some(GuestNptAction::Unmap { revocation_id, .. }) = comp.npt_action {
+                rev_id = Some(revocation_id);
+            }
+        }
+    }
+    let rev_id = rev_id.expect("UNMAP_BLOB must emit GuestNptAction::Unmap");
+    assert_eq!(completed, vec![6, 7]);
+    bridge.confirm_guest_npt_unmapped(rev_id).unwrap();
+    for _ in 0..8 {
+        pump_mock_service(&mut bridge, None, &mut revocations, |_| 0x2000);
+        while let Some(comp) = bridge.pop_guest_completion(client) {
+            let resp = u32::from_le_bytes(comp.reply[0..4].try_into().unwrap());
+            assert_eq!(resp, VIRTIO_GPU_RESP_OK_NODATA, "teardown token {} failed", comp.token);
+            completed.push(comp.token);
+        }
+    }
+    assert_eq!(completed, vec![6, 7, 8, 9]);
+    assert_eq!(bridge.active_page_span_count(), 0);
+    assert_eq!(revocations.len(), 1);
+}
+
+#[test]
+fn same_resource_id_recreate_waits_for_unmap_confirm_and_service_unref() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x0002_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 4).unwrap();
+    let mut revocations = Vec::new();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    let shm = ShmWindow::new(0x0004_0000_0000, 16 << 20).unwrap();
+    let client = bridge.register_client(shm, 8 << 20, 1024, 640).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+
+    let mut cc = ctrl_hdr(VIRTIO_GPU_CMD_CTX_CREATE, 0, 0, 1, 0);
+    cc.extend_from_slice(&5u32.to_le_bytes());
+    cc.extend_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+    let mut name = [0u8; 64];
+    name[..5].copy_from_slice(b"venus");
+    cc.extend_from_slice(&name);
+    bridge.submit_guest_cmd(client, 1, &cc, 64).unwrap();
+
+    let mut cb = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, 0, 0, 1, 0);
+    cb.extend_from_slice(&1u32.to_le_bytes());
+    cb.extend_from_slice(&VIRTIO_GPU_BLOB_MEM_HOST3D.to_le_bytes());
+    cb.extend_from_slice(&1u32.to_le_bytes());
+    cb.extend_from_slice(&0u32.to_le_bytes());
+    cb.extend_from_slice(&0u64.to_le_bytes());
+    cb.extend_from_slice(&(4 * PAGE_4K).to_le_bytes());
+    bridge.submit_guest_cmd(client, 2, &cb, 64).unwrap();
+
+    let mut att = ctrl_hdr(VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, 0, 0, 1, 0);
+    att.extend_from_slice(&1u32.to_le_bytes());
+    att.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(client, 3, &att, 64).unwrap();
+
+    let mut mb = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, 0, 0, 1, 0);
+    mb.extend_from_slice(&1u32.to_le_bytes());
+    mb.extend_from_slice(&0u32.to_le_bytes());
+    mb.extend_from_slice(&0u64.to_le_bytes());
+    bridge.submit_guest_cmd(client, 4, &mb, 64).unwrap();
+
+    for _ in 0..8 {
+        pump_mock_service(&mut bridge, None, &mut revocations, |_| 0x2000);
+    }
+    for tok in 1u16..=4 {
+        let comp = bridge.pop_guest_completion(client).unwrap();
+        assert_eq!(comp.token, tok);
+    }
+
+    // Queue DETACH, UNMAP, UNREF, and same-ID CREATE_BLOB back-to-back before DETACH replies.
+    let mut det = ctrl_hdr(VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, 0, 0, 1, 0);
+    det.extend_from_slice(&1u32.to_le_bytes());
+    det.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(client, 6, &det, 64).unwrap();
+
+    let mut ub = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, 0, 0, 1, 0);
+    ub.extend_from_slice(&1u32.to_le_bytes());
+    ub.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(client, 7, &ub, 64).unwrap();
+
+    let mut unref = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_UNREF, 0, 0, 1, 0);
+    unref.extend_from_slice(&1u32.to_le_bytes());
+    unref.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(client, 8, &unref, 64).unwrap();
+
+    bridge.submit_guest_cmd(client, 9, &cb, 64).unwrap();
+
+    // Complete DETACH: UNMAP emits GuestNptAction::Unmap, while UNREF and same-ID CREATE wait behind pending_unmaps.
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0x2000);
+    let first = bridge.drain_service_tx(1 << 20);
+    assert!(first.is_empty(), "must not emit UNREF or CREATE before NPT unmap confirmation");
+
+    let mut rev_id = None;
+    while let Some(comp) = bridge.pop_guest_completion(client) {
+        if let Some(GuestNptAction::Unmap { revocation_id, .. }) = comp.npt_action {
+            rev_id = Some(revocation_id);
+        }
+    }
+    bridge.confirm_guest_npt_unmapped(rev_id.unwrap()).unwrap();
+
+    let second = bridge.drain_service_tx(1 << 20);
+    let mut dec = FrameDecoder::new();
+    dec.push_bytes(&second).unwrap();
+    let mut ops = Vec::new();
+    while let Some(f) = dec.next_frame().unwrap() {
+        ops.push(f.header.opcode);
+    }
+    assert_eq!(
+        ops,
+        vec![Opcode::ConfirmRevocation, Opcode::UnmapBlob, Opcode::UnrefResource],
+        "same-ID CREATE must wait until UNREF has been sent and completed on the service",
+    );
+
+    // Feed replies for the drained frames, then pump CREATE_BLOB (token 9) and confirm it succeeds.
+    dec.push_bytes(&second).unwrap();
+    let mut rx = Vec::new();
+    while let Some(f) = dec.next_frame().unwrap() {
+        rx.extend_from_slice(&reply_frame(
+            f.header.opcode,
+            WireStatus::Ok,
+            f.header.client_generation,
+            f.header.seq,
+            Vec::new(),
+        ));
+    }
+    bridge.push_service_rx(&rx).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0x2000);
+    let comp8 = bridge.pop_guest_completion(client).unwrap();
+    assert_eq!(comp8.token, 8);
+    assert_eq!(u32::from_le_bytes(comp8.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_NODATA);
+    let comp9 = bridge.pop_guest_completion(client).unwrap();
+    assert_eq!(comp9.token, 9);
+    assert_eq!(u32::from_le_bytes(comp9.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_NODATA);
+}
+
+#[test]
+fn service_poll_predicate_covers_lockless_shm_ring_clients_and_idle_teardown() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x0002_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 4).unwrap();
+    let mut revocations = Vec::new();
+    // Before OP_HELLO completes, GPU-service VM must be polled.
+    assert!(bridge.needs_service_poll());
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    // Ready with 0 clients and empty TX: idle, no priority ticks needed.
+    assert!(!bridge.needs_service_poll());
+
+    let shm1 = ShmWindow::new(0x0004_0000_0000, 16 << 20).unwrap();
+    let shm2 = ShmWindow::new(0x0004_0000_0000, 16 << 20).unwrap();
+    let c1 = bridge.register_client(shm1, 8 << 20, 1024, 640).unwrap();
+    let c2 = bridge.register_client(shm2, 8 << 20, 1024, 640).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    // With live clients and empty TX + no waiting fences, lockless SHM ring traffic still needs polling.
+    assert!(!bridge.has_service_tx());
+    assert!(!bridge.has_waiting_fences());
+    assert!(bridge.needs_service_poll());
+
+    // Closing one of two clients keeps polling active for the remaining client.
+    let _ = bridge.close_client(c1).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert!(bridge.needs_service_poll());
+
+    // Closing the last client keeps polling until OP_CLIENT_CLOSE drains, then goes idle.
+    let _ = bridge.close_client(c2).unwrap();
+    assert!(bridge.needs_service_poll());
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert!(!bridge.needs_service_poll());
 }

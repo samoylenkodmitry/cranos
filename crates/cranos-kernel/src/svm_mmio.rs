@@ -463,11 +463,15 @@ impl<'a> MmioBus<'a> {
     }
 
     /// Feeds queued host->service framed requests into any available RX buffers on `0xD000_5000`.
+    ///
+    /// Waits until `cranos_gpu_service` has opened `/dev/hvc0` in raw TTY mode and sent its
+    /// initial readiness `OP_HELLO` frame so early pre-open cooked TTY echo/discard cannot corrupt
+    /// or lose the first control frames.
     pub unsafe fn pump_gpu_ctrl(&mut self, gbase: u64, ram_bytes: usize) -> bool {
         let Some(dev) = self.gpu_ctrl.as_mut() else {
             return false;
         };
-        if (dev.status & 4) == 0 {
+        if (dev.status & 4) == 0 || !crate::gpu_bridge::is_service_ready() {
             return false;
         }
         let mut progressed = false;
@@ -655,6 +659,9 @@ impl<'a> MmioBus<'a> {
             {
                 if qidx == 1 {
                     unsafe { service_gpu_ctrl_tx(dev, gbase, ram_bytes) };
+                    unsafe {
+                        let _ = self.pump_gpu_ctrl(gbase, ram_bytes);
+                    }
                 } else if qidx == 0 {
                     unsafe {
                         let _ = self.pump_gpu_ctrl(gbase, ram_bytes);
@@ -792,7 +799,15 @@ unsafe fn service_gpu_ctrl_tx(dev: &mut VirtioMmioDev, gbase: u64, ram_bytes: us
                 && addr.checked_add(len as u64).is_some_and(|e| e <= ram_bytes as u64)
             {
                 let slice = unsafe { core::slice::from_raw_parts((gbase + addr) as *const u8, len as usize) };
-                let _ = crate::gpu_bridge::push_service_rx(slice);
+                let was_ready = crate::gpu_bridge::is_service_ready();
+                if let Err(err) = crate::gpu_bridge::push_service_rx(slice) {
+                    crate::kprintln!("[gpu-service] rx decode error: {err}");
+                } else if !was_ready && crate::gpu_bridge::is_service_ready() {
+                    crate::kprintln!("[gpu-service] OP_HELLO ready on 0xD000_5000");
+                }
+                while let Some(err) = crate::gpu_bridge::take_last_error() {
+                    crate::kprintln!("[venus-bridge] {err}");
+                }
             }
             if (flags & VRING_DESC_F_NEXT) == 0 {
                 break;
@@ -1270,77 +1285,36 @@ pub unsafe fn emulate_npf(
     if !MmioBus::handles(gpa) {
         return None;
     }
-    let code = unsafe { fetch_guest_insn(gbase, ram_bytes, cr3, rip)? };
-    let mut pos = 0usize;
-    let mut op16 = false;
-    let mut rex = 0u8;
-    while pos < 4 {
-        match code[pos] {
-            0x66 => {
-                op16 = true;
-                pos += 1;
+    unsafe {
+        emulate_npf_access(gbase, ram_bytes, cr3, rip, gpa, rax, regs, |op| match op {
+            MmioOp::Read(addr, width) => {
+                if !MmioBus::handles(addr) {
+                    return None;
+                }
+                let aligned = addr & !3;
+                let shift = ((addr & 3) * 8) as u32;
+                let raw = bus.read32(aligned) >> shift;
+                let masked = match width {
+                    AccessWidth::Byte => raw & 0xFF,
+                    AccessWidth::Word => raw & 0xFFFF,
+                    AccessWidth::Dword => raw,
+                };
+                Some(masked)
             }
-            0x2E | 0x3E | 0x64 | 0x65 => pos += 1,
-            b @ 0x40..=0x4F => {
-                rex = b;
-                pos += 1;
-                break;
+            MmioOp::Write(addr, width, val) => {
+                if !MmioBus::handles(addr) {
+                    return None;
+                }
+                let aligned = addr & !3;
+                let shift = ((addr & 3) * 8) as u32;
+                let shifted = match width {
+                    AccessWidth::Byte => (val & 0xFF) << shift,
+                    AccessWidth::Word => (val & 0xFFFF) << shift,
+                    AccessWidth::Dword => val,
+                };
+                bus.write32(aligned, shifted, gbase, ram_bytes);
+                Some(0)
             }
-            _ => break,
-        }
+        })
     }
-    let rex_r = (rex & 0x04) << 1;
-    let op = *code.get(pos)?;
-    pos += 1;
-    let aligned_gpa = gpa & !3;
-    let byte_shift = ((gpa & 3) * 8) as u32;
-    let len = match op {
-        0x8A => {
-            let (reg, ml) = modrm_len(&code, pos)?;
-            let v = (bus.read32(aligned_gpa) >> byte_shift) & 0xFF;
-            write_gpr(reg | rex_r, 1, v as u64, rax, regs);
-            pos + ml
-        }
-        0x8B => {
-            let (reg, ml) = modrm_len(&code, pos)?;
-            let width = if op16 { 2 } else { 4 };
-            let v = bus.read32(aligned_gpa) >> byte_shift;
-            write_gpr(reg | rex_r, width, v as u64, rax, regs);
-            pos + ml
-        }
-        0x88 | 0x89 => {
-            let (reg, ml) = modrm_len(&code, pos)?;
-            let v = read_gpr(reg | rex_r, *rax, regs) as u32;
-            let shifted = if op == 0x88 { (v & 0xFF) << byte_shift } else { v };
-            unsafe { bus.write32(aligned_gpa, shifted, gbase, ram_bytes) };
-            pos + ml
-        }
-        0xC7 => {
-            let (_, ml) = modrm_len(&code, pos)?;
-            let imm_sz = if op16 { 2 } else { 4 };
-            let imm_slice = code.get(pos + ml..pos + ml + imm_sz)?;
-            let val = if imm_sz == 2 {
-                u16::from_le_bytes([imm_slice[0], imm_slice[1]]) as u32
-            } else {
-                u32::from_le_bytes([imm_slice[0], imm_slice[1], imm_slice[2], imm_slice[3]])
-            };
-            unsafe { bus.write32(aligned_gpa, val, gbase, ram_bytes) };
-            pos + ml + imm_sz
-        }
-        0x0F => {
-            let op2 = *code.get(pos)?;
-            pos += 1;
-            let (reg, ml) = modrm_len(&code, pos)?;
-            let mask = match op2 {
-                0xB6 => 0xFFu32,
-                0xB7 => 0xFFFFu32,
-                _ => return None,
-            };
-            let v = (bus.read32(aligned_gpa) >> byte_shift) & mask;
-            write_gpr(reg | rex_r, 4, v as u64, rax, regs);
-            pos + ml
-        }
-        _ => return None,
-    };
-    Some(len as u64)
 }

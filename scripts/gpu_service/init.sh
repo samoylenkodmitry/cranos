@@ -40,17 +40,38 @@ MOD_DIR=/mnt/modules
 [[ -d $MOD_DIR ]] || MOD_DIR=/modules
 
 # Load NVIDIA kernel stack in dependency order (firmware lives in /lib/firmware/nvidia/*).
-for mod in wmi video cec drm_display_helper ttm drm_ttm_helper nvidia nvidia-modeset nvidia-uvm nvidia-drm; do
+# Under acpi=off, wmi.ko and video.ko return -ENODEV; fall back to the headless backlight stub
+# so nvidia-modeset.ko and nvidia-drm.ko (needed for /dev/dri/renderD128 DMA-BUF export) load cleanly.
+if [[ -f $MOD_DIR/wmi.ko && -f $MOD_DIR/video.ko ]] \
+    && insmod "$MOD_DIR/wmi.ko" 2>/dev/null \
+    && insmod "$MOD_DIR/video.ko" 2>/dev/null; then
+    :
+elif [[ -f $MOD_DIR/acpi_video_headless.ko ]]; then
+    insmod "$MOD_DIR/acpi_video_headless.ko"
+else
+    echo "error: failed to load wmi/video and $MOD_DIR/acpi_video_headless.ko is missing" >&2
+    exit 1
+fi
+
+for mod in cec drm_display_helper ttm drm_ttm_helper nvidia nvidia-modeset nvidia-uvm nvidia-drm; do
     if [[ -f $MOD_DIR/$mod.ko ]]; then
-        if [[ $mod == nvidia-drm ]]; then
-            insmod "$MOD_DIR/$mod.ko" modeset=1
+        if [[ $mod == nvidia ]]; then
+            insmod "$MOD_DIR/$mod.ko" NVreg_DynamicPowerManagement=0 NVreg_EnableMSI=1
+        elif [[ $mod == nvidia-drm ]]; then
+            insmod "$MOD_DIR/$mod.ko" modeset=1 fbdev=0
         else
             insmod "$MOD_DIR/$mod.ko"
         fi
     fi
 done
+if [[ -f $MOD_DIR/cranos_pfnmap.ko ]]; then
+    insmod "$MOD_DIR/cranos_pfnmap.ko"
+else
+    echo "error: required $MOD_DIR/cranos_pfnmap.ko is missing" >&2
+    exit 1
+fi
 
-# Ensure NVIDIA character device nodes exist when devtmpfs lacks udev helpers.
+# Ensure NVIDIA and DRM render character nodes exist when devtmpfs lacks udev helpers.
 if [[ ! -c /dev/nvidiactl ]]; then
     mknod -m 666 /dev/nvidiactl c 195 255
 fi
@@ -65,6 +86,10 @@ if [[ ! -c /dev/nvidia-uvm ]] && grep -q nvidia-uvm /proc/devices; then
     if [[ -n $uvm_major ]]; then
         mknod -m 666 /dev/nvidia-uvm c "$uvm_major" 0
     fi
+fi
+mkdir -p /dev/dri
+if [[ ! -c /dev/dri/renderD128 ]]; then
+    mknod -m 666 /dev/dri/renderD128 c 226 128
 fi
 
 if [[ -c /dev/hvc0 ]]; then
@@ -103,6 +128,6 @@ grep -i nvidia /proc/interrupts || true
 if [[ -x /usr/bin/cranos_nvenc_worker ]]; then
     /usr/bin/cranos_nvenc_worker --self-test
 fi
-for mod in nvidia-drm nvidia-uvm nvidia-modeset nvidia; do
+for mod in cranos_pfnmap nvidia-drm nvidia-uvm nvidia-modeset nvidia acpi_video_headless; do
     rmmod "$mod" 2>/dev/null || true
 done

@@ -223,6 +223,7 @@ pub struct GuestRunResult {
     pub pci_npt_syncs: u32,
     pub pci_msix_traps: u32,
     pub pci_msix_vector0: Option<u8>,
+    pub iommu_summary: Option<cranos_runtime::iommu_domain::IsolationSummary>,
     pub virtio_status: u32,
     pub virtio_console_out: Vec<u8>,
     pub virtio_blk_reads: u32,
@@ -937,9 +938,10 @@ async unsafe fn run_guest_sliced(
         );
         wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1)); // VMRUN | VMMCALL
         // Linux keeps guest IF clear during early startup. Let the physical
-        // LAPIC tick return control to the scheduler even during that interval.
-        // Guest PIC delivery still checks guest IF and the interrupt shadow.
-        if cooperative && crate::smp::lapic_timer_ready() {
+        // LAPIC tick (and GPU MSI vectors when passthrough is active) return
+        // control to the host even during that interval. Guest PIC delivery
+        // still checks guest IF and the interrupt shadow.
+        if (cooperative || pci_rt.is_some()) && crate::smp::lapic_timer_ready() {
             wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
         }
         wr_u64(v, VMCB_IOPM_BASE_PA, pages.iopm_pa);
@@ -1100,6 +1102,7 @@ async unsafe fn run_guest_sliced(
                     inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, 7, &mut last_tick);
                 }
             }
+            let _ = inject_gpu_msi(v, &mut pci_rt);
             execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
             wr_u8(v, VMCB_TLB_CONTROL, 0);
             budget.exited();
@@ -1555,7 +1558,7 @@ async unsafe fn run_guest_sliced(
                     } else {
                         let dev_irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq);
                         let irq = dev_irq.unwrap_or(0);
-                        if gpu_service_ctrl && cooperative && dev_irq.is_none() {
+                        if (gpu_service_ctrl || venus_lease.is_some()) && cooperative && dev_irq.is_none() {
                             yield_to_desktop = true;
                         }
                         if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick) {
@@ -1600,7 +1603,20 @@ async unsafe fn run_guest_sliced(
     }
     drop(pci_rt);
     drop(dynamic_npt);
-    drop(iommu_guard);
+    let iommu_summary = iommu_guard.map(|guard| {
+        let summary = guard
+            .release_with_reset(cranos_runtime::iommu_domain::TeardownReset::FlrSupportedFuncs)
+            .summary;
+        crate::kprintln!(
+            "[iommu] teardown flr_ok={} cmd_restored={} evts={} first_evt={:?} ram={:?}",
+            summary.flr_ok,
+            summary.cmd_restored,
+            summary.evt_count,
+            summary.first_evt,
+            summary.ram_disposition,
+        );
+        summary
+    });
     // A failed drain can leave DMA active. Do not inspect even the first
     // pixel until the domain has returned this exact lease to CPU ownership.
     if !mem::vm_arena_accessible(lease) {
@@ -1644,6 +1660,7 @@ async unsafe fn run_guest_sliced(
         pci_npt_syncs,
         pci_msix_traps,
         pci_msix_vector0,
+        iommu_summary,
         virtio_status: mmio_bus.virtio_status(),
         virtio_console_out: mmio_bus.console_out().to_vec(),
         virtio_blk_reads,
@@ -1800,6 +1817,12 @@ pub fn boot_linux_bzimage_from_ext4(
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
 
+    let passthrough_funcs = match iommu_info.as_ref() {
+        Some(info) => Some(cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(
+            &info.gpu_funcs,
+        )?),
+        None => None,
+    };
     let mut placed_initrd_gpa = 0u64;
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
@@ -1819,9 +1842,9 @@ pub fn boot_linux_bzimage_from_ext4(
                 console_rx: &[],
                 max_exits,
                 gpu_iommu: iommu_info.as_ref(),
-                pci_passthrough: iommu_info
-                    .as_ref()
-                    .map(|info| PciPassthroughMode::BareMetal(&info.gpu_funcs)),
+                pci_passthrough: passthrough_funcs
+                    .as_deref()
+                    .map(PciPassthroughMode::BareMetal),
                 gpu_service_ctrl: false,
                 venus_lease: None,
                 local_venus: None,
@@ -1880,8 +1903,20 @@ pub fn boot_linux_bzimage_from_ext4(
     let tail_start = res.serial_out.len().saturating_sub(4096);
     let tail_preview = json_escape_bytes(&res.serial_out[tail_start..], 4096);
     let ok = !res.serial_out.is_empty() && arena_bytes_after == baseline && (initrd.is_empty() || placed_initrd_gpa != 0);
+    let (iommu_flr_ok, iommu_cmd_restored, iommu_evt_count, iommu_first_evt) = match res.iommu_summary.as_ref() {
+        Some(s) => (
+            s.flr_ok,
+            s.cmd_restored,
+            s.evt_count,
+            match s.first_evt {
+                Some(e) => format!("[\"{:#x}\",\"{:#x}\",\"{:#x}\",\"{:#x}\"]", e[0], e[1], e[2], e[3]),
+                None => String::from("null"),
+            },
+        ),
+        None => (false, false, 0, String::from("null")),
+    };
     Ok(format!(
-        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"blk_reads\":{},\"gpu_passthrough\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"window_rejected\":{},\"window_size\":\"{}x{}\",\"window_corner\":[{},{},{},{}],\"window_fnv1a64\":\"{:#018x}\",\"serial_len\":{},\"serial\":\"{}\",\"serial_tail\":\"{}\",\"arena_bytes_after\":{}}}\n",
+        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"blk_reads\":{},\"gpu_passthrough\":{},\"iommu_flr_ok\":{},\"iommu_cmd_restored\":{},\"iommu_evt_count\":{},\"iommu_first_evt\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"window_rejected\":{},\"window_size\":\"{}x{}\",\"window_corner\":[{},{},{},{}],\"window_fnv1a64\":\"{:#018x}\",\"serial_len\":{},\"serial\":\"{}\",\"serial_tail\":\"{}\",\"arena_bytes_after\":{}}}\n",
         ok,
         json_escape_bytes(path.as_bytes(), 256),
         bzimage.len(),
@@ -1890,6 +1925,10 @@ pub fn boot_linux_bzimage_from_ext4(
         blk_bytes,
         res.virtio_blk_reads,
         gpu_passthrough,
+        iommu_flr_ok,
+        iommu_cmd_restored,
+        iommu_evt_count,
+        iommu_first_evt,
         payload.len(),
         setup_sects,
         boot_proto,
@@ -1999,19 +2038,46 @@ pub async fn run_installed(
     } else {
         None
     };
+    let is_venus = venus_lease.is_some();
     workspace_job_ex(
         "vol0:/boot/vmlinuz-linux-lts",
         "/EFI/cranos/CRANOSBL.CPO",
         Some(&target.disk()),
         target.memory_mib,
         8,
-        6_000_000,
+        if is_venus { 20_000_000 } else { 6_000_000 },
         &[(".cmd.sh", target.script().as_bytes())],
         Some(Window::Application(id, target.render, target.home)),
         venus_lease,
     ).await.and_then(|result| {
         let status = result.out_files.iter().find(|(path, _)| path == ".vm_status.txt");
-        if target.home.is_some() && status.is_none_or(|(_, bytes)| bytes.trim_ascii() != b"0") {
+        let ok_status = status.is_some_and(|(_, bytes)| bytes.trim_ascii() == b"0");
+        if !ok_status {
+            let status_txt = status
+                .map(|(_, b)| alloc::string::String::from_utf8_lossy(b.trim_ascii()).into_owned())
+                .unwrap_or_else(|| alloc::string::String::from("missing"));
+            let vm_log = result
+                .out_files
+                .iter()
+                .find(|(path, _)| path == ".vm_log.txt")
+                .map(|(_, b)| {
+                    let s = b.len().saturating_sub(512);
+                    alloc::string::String::from_utf8_lossy(&b[s..]).into_owned()
+                })
+                .unwrap_or_default();
+            let serial_s = result.serial_out.len().saturating_sub(512);
+            let serial_tail = alloc::string::String::from_utf8_lossy(&result.serial_out[serial_s..]);
+            crate::kprintln!(
+                "[guest-app] label='{}' status={} exits={} exit={:#x} vm_log='{}' serial_tail='{}'",
+                target.label,
+                status_txt,
+                result.total_exits,
+                result.exit_code,
+                vm_log.trim_end(),
+                serial_tail.trim_end(),
+            );
+        }
+        if target.home.is_some() && !ok_status {
             return Err("Linux session stopped. Check the home volume and guest image.".into());
         }
         Ok(())
@@ -2070,17 +2136,14 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         return Err(String::from("truncated Linux bzImage payload"));
     }
     let payload = &bzimage[payload_off..];
-    let command_line = format!(
-        "{GPU_SERVICE_LINUX_CMDLINE} tsc_early_khz={}",
-        crate::cpu::tsc_hz() / 1000
-    );
-    let cmd = command_line.as_bytes();
+    let cmd = GPU_SERVICE_LINUX_CMDLINE.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
+    let passthrough_funcs = cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(&info.gpu_funcs)?;
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
-    let _res = unsafe {
+    let res = unsafe {
         run_guest_sliced(
             GuestLaunch {
                 mem_mib: 1024,
@@ -2096,7 +2159,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 console_rx: &[],
                 max_exits: 8_000_000,
                 gpu_iommu: Some(&info),
-                pci_passthrough: Some(PciPassthroughMode::BareMetal(&info.gpu_funcs)),
+                pci_passthrough: Some(PciPassthroughMode::BareMetal(&passthrough_funcs)),
                 gpu_service_ctrl: true,
                 venus_lease: None,
                 local_venus: None,
@@ -2149,6 +2212,16 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         )
         .await?
     };
+    if !crate::gpu_bridge::is_service_stopping() {
+        let tail_start = res.serial_out.len().saturating_sub(1024);
+        let tail = alloc::string::String::from_utf8_lossy(&res.serial_out[tail_start..]);
+        crate::kprintln!(
+            "[gpu-service] exited early exit={:#x} total_exits={} serial_tail={}",
+            res.exit_code,
+            res.total_exits,
+            tail.trim_end(),
+        );
+    }
     Ok(())
 }
 
@@ -2232,9 +2305,13 @@ async fn workspace_job_ex(
     pack_crws_disk(files, &mut ws_disk)?;
     cranos_runtime::checkpoint().await;
 
-    // This guest reads the host TSC directly. The emulated PIT does not
-    // give Linux a usable calibration interval, especially across yields.
-    let command_line = format!("{WORKSPACE_LINUX_CMDLINE} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000);
+    // Non-Venus guests keep `tsc_early_khz` for #46 saved-home clock calibration; Venus guests
+    // share CPU slices with the GPU-service VM and avoid the PIT oneshot IOIO exit storm.
+    let command_line = if venus_lease.is_some() {
+        String::from(WORKSPACE_LINUX_CMDLINE)
+    } else {
+        format!("{WORKSPACE_LINUX_CMDLINE} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000)
+    };
     let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
@@ -2302,8 +2379,20 @@ async fn workspace_job_ex(
             window,
         ).await?
     };
-    let out_files = cranos_runtime::builder::decode_output(&ws_disk, res.shutdown)
-        .map_err(|e| format!("{e} arena_bytes_after={}", mem::vm_arena_used_bytes()))?;
+    let out_files = cranos_runtime::builder::decode_output(&ws_disk, res.shutdown).map_err(|e| {
+        let serial_s = res.serial_out.len().saturating_sub(512);
+        let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);
+        crate::kprintln!(
+            "[guest-vm] decode_output err='{e}' exit={:#x} info1={:#x} info2={:#x} rip={:#x} exits={} serial_tail='{}'",
+            res.exit_code,
+            res.exit_info1,
+            res.exit_info2,
+            res.guest_rip,
+            res.total_exits,
+            serial_tail.trim_end(),
+        );
+        format!("{e} arena_bytes_after={}", mem::vm_arena_used_bytes())
+    })?;
     let arena_bytes_after = mem::vm_arena_used_bytes();
     Ok(VmExecOutput {
         exit_code: res.exit_code,

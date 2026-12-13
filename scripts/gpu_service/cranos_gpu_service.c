@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -33,16 +34,22 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <virgl/virglrenderer.h>
 
+#include "cranos_pfnmap_uapi.h"
 #include "nvenc_protocol.h"
 #include "protocol.h"
 
+_Static_assert(sizeof(struct cranos_pfnmap_run) == sizeof(struct cranos_gpu_pfn_run),
+               "pfnmap run ABI size mismatch");
+_Static_assert(CRANOS_PFNMAP_MAX_RUNS == 8192u, "pfnmap max runs mismatch");
+
 #define MAX_FENCE_QUEUE          256u
-#define MAX_PFN_RUNS             1024u
+#define MAX_PFN_RUNS             8192u
 #define MAX_PINNED_BLOBS         512u
 #define WORKER_INIT_TIMEOUT_MS   10000
 #define WORKER_REPLY_TIMEOUT_MS  5000
@@ -302,16 +309,22 @@ static int recv_msg(int fd, struct cranos_gpu_msg_hdr *hdr, uint8_t *payload_buf
     return recv_msg_with_fd_deadline(fd, hdr, payload_buf, buf_cap, NULL, -1);
 }
 
-/* Faults each 4 KiB page of a supervisor-owned mmap and reads coalesced guest PFNs from
- * /proc/self/pagemap. Returns 0 cleanly if pagemap PFNs are masked (unprivileged userspace). */
-static uint32_t collect_supervisor_pfn_runs(const void *ptr, uint64_t size,
-                                            struct cranos_gpu_pfn_run *runs, uint32_t max_runs) {
-    if (!ptr || size == 0 || (size & 4095u) != 0 || ((uintptr_t)ptr & 4095u) != 0) return 0;
+/* Read-faults every 4 KiB page of a supervisor mapping without modifying contents. */
+static void read_fault_pages(const void *ptr, uint64_t size) {
     const volatile uint8_t *bytes = (const volatile uint8_t *)ptr;
     uint64_t pages = size / 4096u;
     for (uint64_t i = 0; i < pages; i++) {
         (void)bytes[i * 4096u];
     }
+}
+
+/* Faults each 4 KiB page of a supervisor-owned SHM mmap and reads coalesced guest PFNs from
+ * /proc/self/pagemap. Returns 0 cleanly if pagemap PFNs are masked (unprivileged userspace). */
+static uint32_t collect_supervisor_pfn_runs(const void *ptr, uint64_t size,
+                                            struct cranos_gpu_pfn_run *runs, uint32_t max_runs) {
+    if (!ptr || size == 0 || (size & 4095u) != 0 || ((uintptr_t)ptr & 4095u) != 0) return 0;
+    read_fault_pages(ptr, size);
+    uint64_t pages = size / 4096u;
     int pfd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     if (pfd < 0) return 0;
     uint64_t va = (uint64_t)(uintptr_t)ptr;
@@ -345,6 +358,41 @@ static uint32_t collect_supervisor_pfn_runs(const void *ptr, uint64_t size,
     }
     close(pfd);
     return count;
+}
+
+/* Resolves static non-movable VM_PFNMAP DMA-BUF mappings (which Linux /proc/self/pagemap
+ * skips) via the privileged GPU-service helper /dev/cranos_pfnmap. Caller has already
+ * read-faulted every page in [ptr, ptr + size) without mutating buffer contents. */
+static uint32_t collect_dmabuf_pfnmap_runs(int dmabuf_fd, const void *ptr, uint64_t size,
+                                           struct cranos_gpu_pfn_run *runs, uint32_t max_runs,
+                                           uint32_t *out_cache_mode) {
+    if (out_cache_mode) *out_cache_mode = CRANOS_PFNMAP_CACHE_UNKNOWN;
+    if (dmabuf_fd < 0 || !ptr || size == 0 || !runs || max_runs == 0) return 0;
+    int fd = open(CRANOS_PFNMAP_DEV_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct cranos_pfnmap_resolve_req req;
+    memset(&req, 0, sizeof(req));
+    req.vaddr = (uint64_t)(uintptr_t)ptr;
+    req.size = size;
+    req.runs_ptr = (uint64_t)(uintptr_t)runs;
+    req.dmabuf_fd = dmabuf_fd;
+    req.max_runs = max_runs > CRANOS_PFNMAP_MAX_RUNS ? CRANOS_PFNMAP_MAX_RUNS : max_runs;
+    int rc = ioctl(fd, CRANOS_PFNMAP_IOC_RESOLVE, &req);
+    int saved_errno = errno;
+    close(fd);
+    if (rc != 0) {
+        fprintf(stderr, "cranos_gpu_service: cranos_pfnmap ioctl failed size=0x%llx errno=%d (%s)\n",
+                (unsigned long long)size, saved_errno, strerror(saved_errno));
+        return 0;
+    }
+    if (req.out_runs == 0 || req.out_runs > req.max_runs) return 0;
+    if ((req.flags & CRANOS_PFNMAP_FLAG_ALL_SPECIAL) == 0) {
+        fprintf(stderr, "cranos_gpu_service: cranos_pfnmap rejected non-special mapping size=0x%llx\n",
+                (unsigned long long)size);
+        return 0;
+    }
+    if (out_cache_mode) *out_cache_mode = req.cache_mode;
+    return req.out_runs;
 }
 
 static bool try_reap_pid(pid_t pid, int64_t deadline_ns) {
@@ -541,7 +589,9 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
                 break;
             }
             uint32_t map_info = 0;
-            (void)virgl_renderer_resource_get_map_info(req.res_handle, &map_info);
+            if (virgl_renderer_resource_get_map_info(req.res_handle, &map_info) != 0) {
+                map_info = 0;
+            }
             struct cranos_gpu_create_blob_resp resp = { .map_info = map_info, .reserved = 0 };
             send_msg(sock_fd, hdr.opcode, CRANOS_GPU_OK, client_gen, hdr.seq, &resp, sizeof(resp));
             break;
@@ -567,7 +617,16 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
                 break;
             }
             uint32_t map_info = 0;
-            (void)virgl_renderer_resource_get_map_info(req.res_handle, &map_info);
+            int mirc = virgl_renderer_resource_get_map_info(req.res_handle, &map_info);
+            uint32_t cache_cls = map_info & 0x0Fu;
+            if (mirc != 0
+                || (cache_cls != CRANOS_PFNMAP_CACHE_WB
+                    && cache_cls != CRANOS_PFNMAP_CACHE_UC
+                    && cache_cls != CRANOS_PFNMAP_CACHE_WC)) {
+                (void)virgl_renderer_resource_unmap(req.res_handle);
+                send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, client_gen, hdr.seq, NULL, 0);
+                break;
+            }
             uint32_t fd_type = 0;
             int exported_fd = -1;
             int erc = virgl_renderer_resource_export_blob(req.res_handle, &fd_type, &exported_fd);
@@ -1178,13 +1237,45 @@ int main(int argc, char **argv) {
     }
 
     if (device_path) {
-        int fd = open(device_path, O_RDWR | O_CLOEXEC);
+        int fd = open(device_path, O_RDWR | O_NOCTTY | O_CLOEXEC);
         if (fd < 0) {
             fprintf(stderr, "cranos_gpu_service: open(%s): %s\n", device_path, strerror(errno));
             return 1;
         }
+        struct termios tio;
+        if (tcgetattr(fd, &tio) == 0) {
+            cfmakeraw(&tio);
+            if (tcsetattr(fd, TCSANOW, &tio) != 0 || tcflush(fd, TCIOFLUSH) != 0) {
+                fprintf(stderr, "cranos_gpu_service: failed to configure raw TTY on %s: %s\n",
+                        device_path, strerror(errno));
+                close(fd);
+                return 1;
+            }
+            struct termios verify;
+            if (tcgetattr(fd, &verify) != 0
+                || (verify.c_lflag & (ECHO | ICANON | ISIG)) != 0
+                || (verify.c_iflag & (IXON | ICRNL)) != 0
+                || (verify.c_oflag & OPOST) != 0) {
+                fprintf(stderr, "cranos_gpu_service: raw TTY verification failed on %s\n",
+                        device_path);
+                close(fd);
+                return 1;
+            }
+        } else if (errno != ENOTTY && errno != EINVAL) {
+            fprintf(stderr, "cranos_gpu_service: tcgetattr(%s): %s\n",
+                    device_path, strerror(errno));
+            close(fd);
+            return 1;
+        }
         in_fd = fd;
         out_fd = fd;
+        struct cranos_gpu_hello_resp hello;
+        probe_service_caps(&hello, false);
+        if (!send_msg(out_fd, CRANOS_GPU_OP_HELLO, CRANOS_GPU_OK, 0, 0, &hello, sizeof(hello))) {
+            fprintf(stderr, "cranos_gpu_service: failed to send initial OP_HELLO on %s\n", device_path);
+            close(fd);
+            return 1;
+        }
     }
 
     uint8_t *req_buf = (uint8_t *)malloc(CRANOS_GPU_MAX_PAYLOAD);
@@ -1635,7 +1726,43 @@ int main(int argc, char **argv) {
             }
             struct cranos_gpu_pfn_run *runs =
                 (struct cranos_gpu_pfn_run *)(resp_buf + sizeof(struct cranos_gpu_map_blob_resp));
-            uint32_t run_count = collect_supervisor_pfn_runs(smap, mresp.mapped_size, runs, MAX_PFN_RUNS);
+            uint32_t run_count = 0;
+            if (fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF) {
+                /* Always route privileged DMA-BUFs through /dev/cranos_pfnmap after read-faulting
+                 * so exporter/VMA/special-page/PAT checks are never bypassed via /proc/self/pagemap. */
+                read_fault_pages(smap, mresp.mapped_size);
+                if (geteuid() == 0) {
+                    uint32_t hw_cache_mode = CRANOS_PFNMAP_CACHE_UNKNOWN;
+                    run_count = collect_dmabuf_pfnmap_runs(received_fd, smap, mresp.mapped_size,
+                                                           runs, MAX_PFN_RUNS, &hw_cache_mode);
+                    if (run_count > 0) {
+                        /* Match the exact x86 PAT wire cache class from hardware PTEs so app-guest
+                         * NPT never creates a PAT alias. Mode 2 is the uncached wire class (PAT
+                         * UC/UC-, matching Linux virtgpu_vram.c). Reject unknown renderer mode 0
+                         * and any cached (WB) vs non-cached (UC/WC) mismatch fail-closed. */
+                        uint32_t renderer_cache = mresp.map_info & 0x0Fu;
+                        bool cache_ok = false;
+                        if (renderer_cache == CRANOS_PFNMAP_CACHE_WB) {
+                            cache_ok = (hw_cache_mode == CRANOS_PFNMAP_CACHE_WB);
+                        } else if (renderer_cache == CRANOS_PFNMAP_CACHE_UC
+                                   || renderer_cache == CRANOS_PFNMAP_CACHE_WC) {
+                            cache_ok = (hw_cache_mode == CRANOS_PFNMAP_CACHE_UC
+                                        || hw_cache_mode == CRANOS_PFNMAP_CACHE_WC);
+                        }
+                        if (!cache_ok) {
+                            fprintf(stderr,
+                                    "cranos_gpu_service: DMABUF cache mode mismatch res=%u renderer=%u hw=%u\n",
+                                    map_req.res_handle, renderer_cache, hw_cache_mode);
+                            run_count = 0;
+                        } else {
+                            mresp.map_info = (mresp.map_info & ~0x0Fu) | hw_cache_mode;
+                        }
+                    }
+                }
+            } else {
+                /* Reserve /proc/self/pagemap strictly for SHM (memfd) mappings. */
+                run_count = collect_supervisor_pfn_runs(smap, mresp.mapped_size, runs, MAX_PFN_RUNS);
+            }
             if (geteuid() == 0 && run_count == 0) {
                 /* Inside the privileged GPU-service VM, pagemap MUST yield complete PFN runs;
                  * fail closed without leaking a pin slot if a blob cannot be translated. */

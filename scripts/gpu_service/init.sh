@@ -1,0 +1,65 @@
+#!/bin/bash
+# Boot script executed inside CranOS's on-demand Linux GPU-service micro-VM.
+set -euo pipefail
+
+export PATH=/usr/bin:/bin
+export LD_LIBRARY_PATH=/usr/lib
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
+
+mount -n -t proc proc /proc 2>/dev/null || true
+mount -n -t sysfs sysfs /sys 2>/dev/null || true
+mount -n -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/shm /tmp /run
+mount -n -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+mount -n -t tmpfs tmpfs /tmp 2>/dev/null || true
+mount -n -t tmpfs tmpfs /run 2>/dev/null || true
+
+# When launched from CranOS's initramfs with gpu-service.img mounted read-only at /mnt,
+# link /usr, /lib, /lib64, /bin so kernel firmware loading (/lib/firmware/nvidia/*) and
+# libvirglrenderer's hardcoded /usr/lib/virgl_render_server resolve cleanly.
+if [[ -d /mnt/usr && ! -e /usr/lib/libvirglrenderer.so.1 ]]; then
+    ln -sfn /mnt/usr /usr
+    ln -sfn /mnt/usr/lib /lib
+    ln -sfn /mnt/usr/lib /lib64
+    ln -sfn /mnt/usr/bin /bin
+fi
+
+# Load VirtIO-MMIO control channel (0xD000_5000) if not already loaded by initrd.
+if [[ -f /mnt/modules/virtio_mmio.ko ]]; then
+    insmod /mnt/modules/virtio_mmio.ko device=4K@0xd0005000:4 2>/dev/null || true
+elif [[ -f /modules/virtio_mmio.ko ]]; then
+    insmod /modules/virtio_mmio.ko device=4K@0xd0005000:4 2>/dev/null || true
+fi
+
+MOD_DIR=/mnt/modules
+[[ -d $MOD_DIR ]] || MOD_DIR=/modules
+
+# Load NVIDIA kernel stack in dependency order (firmware lives in /lib/firmware/nvidia/*).
+for mod in wmi video cec drm_display_helper ttm drm_ttm_helper nvidia nvidia-modeset nvidia-uvm nvidia-drm; do
+    if [[ -f $MOD_DIR/$mod.ko ]]; then
+        if [[ $mod == nvidia-drm ]]; then
+            insmod "$MOD_DIR/$mod.ko" modeset=1
+        else
+            insmod "$MOD_DIR/$mod.ko"
+        fi
+    fi
+done
+
+# Ensure NVIDIA character device nodes exist when devtmpfs lacks udev helpers.
+if [[ ! -c /dev/nvidiactl ]]; then
+    mknod -m 666 /dev/nvidiactl c 195 255
+fi
+if [[ ! -c /dev/nvidia0 ]]; then
+    mknod -m 666 /dev/nvidia0 c 195 0
+fi
+if [[ ! -c /dev/nvidia-modeset ]]; then
+    mknod -m 666 /dev/nvidia-modeset c 195 254
+fi
+if [[ ! -c /dev/nvidia-uvm ]] && grep -q nvidia-uvm /proc/devices; then
+    uvm_major=$(awk '$2=="nvidia-uvm"{print $1}' /proc/devices)
+    if [[ -n $uvm_major ]]; then
+        mknod -m 666 /dev/nvidia-uvm c "$uvm_major" 0
+    fi
+fi
+
+exec /usr/bin/cranos_gpu_service --device /dev/hvc0

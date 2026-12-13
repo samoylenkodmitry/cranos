@@ -1063,6 +1063,7 @@ struct NetStack {
     dhcp_ok: bool,
     has_static: bool,
     auth_token: String,
+    vnc_disabled: bool,
     last_dhcp_ns: u64,
     last_beacon_ns: u64,
     arp: [ArpEntry; 64],
@@ -1493,10 +1494,10 @@ impl NetStack {
         self.pump_tx(conn_idx);
     }
 
-    // RFB has no bearer authentication. Never expose a second, open console
-    // on a boot that requires authentication for remote access.
+    // RFB has no bearer authentication. The boot setting controls both
+    // the TCP listener and its advertised port independently of HTTP.
     fn vnc_port(&self) -> u16 {
-        if self.auth_token.is_empty() { VNC_PORT } else { 0 }
+        if self.vnc_disabled { 0 } else { VNC_PORT }
     }
 
     fn check_bearer_auth(&self, req_headers: &str, path: &str) -> bool {
@@ -3722,6 +3723,7 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         dhcp_ok: false,
         has_static: false,
         auth_token,
+        vnc_disabled: boot_info.vnc_disabled != 0,
         last_dhcp_ns: cpu::now_nanos(),
         last_beacon_ns: 0,
         arp: [ArpEntry { ip: [0; 4], mac: [0; 6], valid: false }; 64],

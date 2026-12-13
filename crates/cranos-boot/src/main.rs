@@ -303,6 +303,7 @@ struct EspConfig {
     auth_token_len: u32,
     has_static_net: bool,
     airgap_mode: bool,
+    vnc_disabled: bool,
     static_ip: [u8; 4],
     static_mask: [u8; 4],
     static_gw: [u8; 4],
@@ -435,7 +436,8 @@ fn esp_file_exists(bs: &BootServices, candidates: &[&str]) -> bool {
 
 /// Reads optional headless ESP configuration files:
 /// - `\EFI\cranos\watchdog` (unattended auto-reboot timeout in seconds, clamped 20..=600)
-/// - `\EFI\cranos\token` (optional HTTP Bearer token for KVM/API protection)
+/// - `\EFI\cranos\token` (optional HTTP Bearer token for HTTP routes only)
+/// - `\EFI\cranos\no_vnc` (presence disables the separate RFB listener)
 /// - `\EFI\cranos\net.cfg` (optional static IPv4 fallback: `ip=... mask=... gw=... dns=...`)
 /// - `\EFI\cranos\airgap` (hardened offline bastion mode: disables all NIC initialization)
 fn load_esp_config(bs: &BootServices, st: &SystemTable) -> EspConfig {
@@ -445,6 +447,7 @@ fn load_esp_config(bs: &BootServices, st: &SystemTable) -> EspConfig {
         auth_token_len: 0,
         has_static_net: false,
         airgap_mode: false,
+        vnc_disabled: esp_file_exists(bs, &["\\EFI\\cranos\\no_vnc"]),
         static_ip: [0; 4],
         static_mask: [255, 255, 255, 0],
         static_gw: [0; 4],
@@ -1002,7 +1005,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             airgap_mode: u8::from(esp_cfg.airgap_mode),
             active_slot,
             boot_current,
-            _pad1: 0,
+            vnc_disabled: u16::from(esp_cfg.vnc_disabled),
             watchdog_secs: esp_cfg.watchdog_secs,
             smbios_addr,
             uefi_runtime_services: uefi_rt_addr,

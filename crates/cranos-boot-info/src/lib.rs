@@ -89,7 +89,8 @@ pub struct BootInfo {
     /// Active kernel slot: `0` = immutable embedded Slot A, `1` = ESP Slot B (`CRANOS_B.ELF`).
     pub active_slot: u8,
     pub boot_current: u16,
-    pub _pad1: u16,
+    /// Former padding. Zero preserves the default on older bootloaders.
+    pub vnc_disabled: u16,
     pub watchdog_secs: u32,
     pub smbios_addr: u64,
     pub uefi_runtime_services: u64,

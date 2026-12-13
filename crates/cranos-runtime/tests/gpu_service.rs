@@ -1,6 +1,6 @@
 use cranos_runtime::gpu_service::{
-    BLOB_PAGE_SIZE, BlobCacheMode, BlobQuarantineReason, BlobSpec, GpuServiceBroker, ShmWindow,
-    VIRTIO_GPU_CAPSET_VENUS, VIRTIO_GPU_SHM_ID_HOST_VISIBLE,
+    BLOB_PAGE_SIZE, BlobCacheMode, BlobQuarantineReason, BlobSpec, GpuServiceBroker,
+    MAX_CONTEXTS_PER_CLIENT, ShmWindow, VIRTIO_GPU_CAPSET_VENUS, VIRTIO_GPU_SHM_ID_HOST_VISIBLE,
 };
 
 #[test]
@@ -166,9 +166,43 @@ fn two_phase_npt_flush_blocks_recycling_until_confirmed_and_quarantines_unconfir
     let q = broker
         .quarantine_revocation(unmap2.revocation_id, BlobQuarantineReason::UnconfirmedNptFlush)
         .unwrap();
+    assert_eq!(q.grant, c2);
+    assert_eq!(q.guest_offset, 0);
     assert_eq!(q.service_offset, 0);
     assert_eq!(q.size, 4 << 20);
     assert_eq!(broker.quarantined_slabs().len(), 1);
+
+    // Same live client c2 CANNOT remap the quarantined guest SHM interval (0..4 MiB) to a fresh
+    // service slab because its guest TLB flush was unconfirmed.
+    assert!(
+        broker
+            .map_blob(
+                c2,
+                BlobSpec {
+                    resource_id: 2,
+                    context_id: 1,
+                    guest_offset: 0,
+                    service_offset: 12 << 20,
+                    size: BLOB_PAGE_SIZE,
+                    cache_mode: BlobCacheMode::Cached,
+                },
+            )
+            .is_err()
+    );
+    // A disjoint guest SHM interval on a fresh service slab still works for c2.
+    broker
+        .map_blob(
+            c2,
+            BlobSpec {
+                resource_id: 2,
+                context_id: 1,
+                guest_offset: 4 << 20,
+                service_offset: 12 << 20,
+                size: BLOB_PAGE_SIZE,
+                cache_mode: BlobCacheMode::Cached,
+            },
+        )
+        .unwrap();
 
     // Quarantined range stays blocked even after a full GPU-service restart!
     let _ = broker.restart_service().unwrap();
@@ -332,4 +366,64 @@ fn wrapped_ranges_quotas_and_unaligned_requests_are_rejected() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn present_rejects_fence_predating_blob_mapping_and_context_list_is_bounded() {
+    let mut broker = GpuServiceBroker::new(64 << 20, 4).unwrap();
+    let shm = ShmWindow::new(0x1_0000_0000, 32 << 20).unwrap();
+    let client = broker.register_client(shm, 16 << 20).unwrap();
+
+    // Context count is strictly bounded per client grant.
+    for id in 1..=(MAX_CONTEXTS_PER_CLIENT as u32) {
+        broker.create_venus_context(client, id, VIRTIO_GPU_CAPSET_VENUS).unwrap();
+    }
+    assert!(
+        broker
+            .create_venus_context(client, (MAX_CONTEXTS_PER_CLIENT as u32) + 1, VIRTIO_GPU_CAPSET_VENUS)
+            .is_err()
+    );
+
+    // Complete fence 10 BEFORE mapping resource 1.
+    broker.complete_fence(client, 10).unwrap();
+    broker
+        .map_blob(
+            client,
+            BlobSpec {
+                resource_id: 1,
+                context_id: 1,
+                guest_offset: 0,
+                service_offset: 0,
+                size: 4 << 20,
+                cache_mode: BlobCacheMode::Cached,
+            },
+        )
+        .unwrap();
+
+    // Exporting resource 1 using old fence 10 (which predates the mapping) must be rejected.
+    assert!(broker.export_present_surface(client, 1, 64, 64, 256, 10).is_err());
+
+    // Completing fence 11 AFTER the mapping allows export.
+    broker.complete_fence(client, 11).unwrap();
+    assert!(broker.export_present_surface(client, 1, 64, 64, 256, 11).is_ok());
+
+    // Unmapping, confirming flush, and remapping resource 1 requires a fence > 11.
+    let u = broker.unmap_blob(client, 1).unwrap();
+    broker.confirm_revocation_flushed(u.revocation_id).unwrap();
+    broker
+        .map_blob(
+            client,
+            BlobSpec {
+                resource_id: 1,
+                context_id: 1,
+                guest_offset: 0,
+                service_offset: 0,
+                size: 4 << 20,
+                cache_mode: BlobCacheMode::Cached,
+            },
+        )
+        .unwrap();
+    assert!(broker.export_present_surface(client, 1, 64, 64, 256, 11).is_err());
+    broker.complete_fence(client, 12).unwrap();
+    assert!(broker.export_present_surface(client, 1, 64, 64, 256, 12).is_ok());
 }

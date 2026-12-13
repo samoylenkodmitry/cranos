@@ -22,6 +22,10 @@ use core::ops::Range;
 
 /// 4 KiB page granularity for VirtIO-GPU host-visible blob mappings.
 pub const BLOB_PAGE_SIZE: u64 = 4096;
+/// Maximum simultaneous Venus contexts permitted per isolated app guest.
+pub const MAX_CONTEXTS_PER_CLIENT: usize = 64;
+/// Maximum simultaneous mapped host-visible blobs permitted per isolated app guest.
+pub const MAX_BLOBS_PER_CLIENT: usize = 256;
 
 /// VirtIO-GPU feature bit: 3D VirGL/Venus support.
 pub const VIRTIO_GPU_F_VIRGL: u32 = 1 << 0;
@@ -178,6 +182,7 @@ struct ActiveBlob {
     guest_offset: u64,
     service_offset: u64,
     size: u64,
+    mapped_after_fence: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +206,8 @@ struct PendingFlush {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuarantinedSlab {
+    pub grant: ClientGrant,
+    pub guest_offset: u64,
     pub service_offset: u64,
     pub size: u64,
     pub reason: BlobQuarantineReason,
@@ -320,6 +327,11 @@ impl GpuServiceBroker {
             return Err(String::from("context_id 0 is reserved"));
         }
         let client = self.client_mut(grant)?;
+        if client.contexts.len() >= MAX_CONTEXTS_PER_CLIENT {
+            return Err(format!(
+                "Venus context limit ({MAX_CONTEXTS_PER_CLIENT}) reached for client"
+            ));
+        }
         if client.contexts.contains(&context_id) {
             return Err(format!("duplicate Venus context {context_id}"));
         }
@@ -400,10 +412,23 @@ impl GpuServiceBroker {
                 guest_range.start, guest_range.end
             ));
         }
+        if self.quarantined_slabs.iter().any(|q| {
+            q.grant == grant && ranges_overlap(&guest_range, &(q.guest_offset..q.guest_offset + q.size))
+        }) {
+            return Err(format!(
+                "guest SHM range {:#x}..{:#x} is permanently quarantined for this client",
+                guest_range.start, guest_range.end
+            ));
+        }
 
         let client = self.client_mut(grant)?;
         if !client.contexts.contains(&spec.context_id) {
             return Err(format!("unknown Venus context {}", spec.context_id));
+        }
+        if client.blobs.len() >= MAX_BLOBS_PER_CLIENT {
+            return Err(format!(
+                "mapped blob limit ({MAX_BLOBS_PER_CLIENT}) reached for client"
+            ));
         }
         if guest_end > client.shm.len {
             return Err(format!(
@@ -441,6 +466,7 @@ impl GpuServiceBroker {
             .checked_add(spec.guest_offset)
             .ok_or_else(|| String::from("guest GPA wraps u64"))?;
 
+        let mapped_after_fence = client.last_fence;
         client.used_bytes = new_used;
         client.blobs.push(ActiveBlob {
             resource_id: spec.resource_id,
@@ -448,6 +474,7 @@ impl GpuServiceBroker {
             guest_offset: spec.guest_offset,
             service_offset: spec.service_offset,
             size: spec.size,
+            mapped_after_fence,
         });
 
         Ok(BlobMapping {
@@ -543,6 +570,12 @@ impl GpuServiceBroker {
             .iter()
             .find(|b| b.resource_id == resource_id)
             .ok_or_else(|| format!("present resource {resource_id} is not mapped for client"))?;
+        if fence_id <= blob.mapped_after_fence {
+            return Err(format!(
+                "present fence {fence_id} predates resource {resource_id} mapping generation (mapped_after={})",
+                blob.mapped_after_fence
+            ));
+        }
         if frame_bytes > blob.size {
             return Err(format!(
                 "present frame {frame_bytes:#x} exceeds mapped blob size {:#x}",
@@ -619,6 +652,8 @@ impl GpuServiceBroker {
             .ok_or_else(|| format!("unknown or already retired revocation {:?}", revocation_id))?;
         let pending = self.pending_flushes.swap_remove(pos);
         let slab = QuarantinedSlab {
+            grant: pending.grant,
+            guest_offset: pending.guest_range.start,
             service_offset: pending.service_range.start,
             size: pending.service_range.end - pending.service_range.start,
             reason,

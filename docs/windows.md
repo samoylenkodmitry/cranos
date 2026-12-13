@@ -15,7 +15,7 @@ The builder creates an empty prefix in a private mount namespace with no network
 
 ## Remote access
 
-Open boots allow remote viewing and input. Set a fresh random bearer token in `/EFI/cranos/token` before a private session. CranOS disables VNC on protected boots. The health response reports `auth_required: true` and `vnc_port: 0`. The HTTP console still uses plaintext. Use a trusted network and stop all capture tools before any sign-in.
+VNC allows unauthenticated viewing and input by default, even with an HTTP bearer token. A private sign-in should use both a fresh random token in `/EFI/cranos/token` and the `/EFI/cranos/no_vnc` marker. The image builder accepts `--token` and `--no-vnc` together. The health response reports `auth_required: true` and `vnc_port: 0`. The HTTP console still uses plaintext. Use a trusted network and stop all capture tools before any sign-in.
 
 ## Private Steam client
 

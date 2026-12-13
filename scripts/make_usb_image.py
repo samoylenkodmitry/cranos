@@ -101,6 +101,7 @@ def build_image(
     model_path: str | None,
     *,
     airgap: bool = False,
+    no_vnc: bool = False,
     token: str | None = None,
     net_cfg: str | None = None,
     watchdog: int | None = None,
@@ -168,6 +169,8 @@ def build_image(
     cfg_files: list[tuple[bytes, bytes]] = []
     if airgap:
         cfg_files.append((b"AIRGAP     ", b"1\n"))
+    if no_vnc:
+        cfg_files.append((b"NO_VNC     ", b"1\n"))
     if token:
         cfg_files.append((b"TOKEN      ", (token.strip() + "\n").encode("utf-8")))
     if net_cfg:
@@ -489,7 +492,8 @@ if __name__ == "__main__":
     p.add_argument("out", help="Output raw USB disk image path")
     p.add_argument("model", nargs="?", default=None, help="Optional GGUF model to embed as /model.gguf")
     p.add_argument("--airgap", action="store_true", help="Hardened offline bastion mode (disables NIC hardware)")
-    p.add_argument("--token", default=None, help="Protect HTTP API/KVM with a Bearer token (/EFI/cranos/token)")
+    p.add_argument("--token", default=None, help="Protect HTTP with a bearer token. VNC remains unauthenticated.")
+    p.add_argument("--no-vnc", action="store_true", help="Disable VNC on port 5900 (/EFI/cranos/no_vnc)")
     p.add_argument("--net", default=None, help='Static IPv4 fallback (e.g. "ip=192.168.50.99 mask=255.255.255.0 gw=192.168.50.1 dns=1.1.1.1")')
     p.add_argument("--boot-model", help="Load this exact GET /models path at boot (e.g. vol0:/cranos/chat.gguf)")
     p.add_argument("--watchdog", type=int, default=None, help="Optional unattended auto-reboot watchdog in seconds (20..600)")
@@ -501,6 +505,7 @@ if __name__ == "__main__":
         args.out,
         args.model,
         airgap=args.airgap,
+        no_vnc=args.no_vnc,
         token=args.token,
         net_cfg=args.net,
         watchdog=args.watchdog,

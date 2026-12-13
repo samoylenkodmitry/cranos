@@ -132,7 +132,7 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None, no_vnc=False):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -215,17 +215,29 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         text = wait_for(lambda t: "[CRANOS_READY]" in t, 180)
         ready = re.search(r"\[CRANOS_READY\].*model_loaded=(\w+)", text)
         if console_token is not None:
-            # QEMU accepts the TCP connection even if CranOS drops the SYN.
-            # Test the actual greeting on both open and protected boots.
-            with socket.create_connection(("127.0.0.1", vnc_port), timeout=3) as vnc:
+            # User networking can accept TCP even when CranOS drops the SYN.
+            # Complete the RFB 3.8 exchange through ServerInit on enabled boots.
+            with socket.create_connection(("127.0.0.1", vnc_port), timeout=4) as vnc:
                 try:
                     banner = vnc.recv(12, socket.MSG_WAITALL)
                 except (TimeoutError, ConnectionResetError):
                     banner = b""
-            assert banner == (b"" if console_token else b"RFB 003.008\n"), banner
+                if no_vnc:
+                    assert not banner, banner
+                else:
+                    assert banner == b"RFB 003.008\n", banner
+                    vnc.sendall(banner)
+                    assert vnc.recv(2, socket.MSG_WAITALL) == b"\x01\x01"
+                    vnc.sendall(b"\x01")
+                    assert vnc.recv(4, socket.MSG_WAITALL) == bytes(4)
+                    vnc.sendall(b"\x01")
+                    init = vnc.recv(24, socket.MSG_WAITALL)
+                    width, height, length = struct.unpack(">HH16xI", init)
+                    assert width and height and 0 < length <= 128
+                    assert vnc.recv(length, socket.MSG_WAITALL).startswith(b"CranOS")
             health = request("/health")
             assert health["auth_required"] == bool(console_token)
-            assert health["vnc_port"] == (0 if console_token else 5900)
+            assert health["vnc_port"] == (0 if no_vnc else 5900)
             if console_token:
                 try:
                     request("/desktop")
@@ -237,7 +249,10 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                               headers={"Authorization": f"Bearer {console_token}"})
                 with urlopen(req, timeout=10) as response:
                     assert "windows" in json.load(response)
-                print("PASS authenticated desktop with VNC disabled")
+            else:
+                assert "windows" in request("/desktop")
+            print("PASS remote console", "HTTP bearer" if console_token else "HTTP open",
+                  "VNC disabled" if no_vnc else "RFB 3.8 connected", flush=True)
         if exercise is not None:
             assert ready and ready.group(1) == "false", text[-1200:]
             return exercise(port)
@@ -393,6 +408,13 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         print(log.read_text(errors="replace")[-4500:])
 
 
+def check_console(tmp, efi, token, no_vnc):
+    image = tmp / "console.img"
+    build_image(str(efi), str(image), None, token=token, no_vnc=no_vnc,
+                net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
+    probe(tmp, image, exercise=lambda port: None, console_token=token, no_vnc=no_vnc)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
@@ -401,11 +423,8 @@ if __name__ == "__main__":
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         probe(tmp, image, False, console_token="")
         probe(tmp, image, True)
-        protected = tmp / "protected.img"
-        token = secrets.token_hex(32)
-        build_image(str(ROOT / "dist/cranos.efi"), str(protected), None, token=token,
-                    net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-        probe(tmp, protected, exercise=lambda port: None, console_token=token)
+        for token, no_vnc in [(secrets.token_hex(32), False), ("", True), (secrets.token_hex(32), True)]:
+            check_console(tmp, ROOT / "dist/cranos.efi", token, no_vnc)
         gguf = tmp / "probe.gguf"
         gguf.write_bytes(fixture_gguf())
         disk = tmp / "models.img"

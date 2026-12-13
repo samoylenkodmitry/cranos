@@ -31,38 +31,56 @@ exec wine winecfg.exe
         subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=tmp, text=True, check=True,
                        input="rm /apps/wine.sh\nwrite windows /apps/wine.sh\n")
         return image
+    subprocess.run(["cc", "-static", "-Os", "-Wall", "-Wextra", "-Werror",
+                    Path(__file__).with_name("test_home_origin.c"), "-o", tmp / "origin"], check=True)
     (tmp / "storage.html").write_text("""<!doctype html><meta charset=utf-8>
 <body style="font:32px sans-serif;color:white;padding:3em">
 <script>
 const sentinel = ['cran', 'os', 'profile', 'commit', 'sample'].join('-');
-const warm = localStorage.getItem('cranos') === sentinel;
-document.body.style.background = warm ? '#167550' : '#285fba';
-document.body.textContent = warm ? 'Chrome read the previous session.' : 'Chrome opened a new profile.';
-localStorage.setItem('cranos', sentinel);
-const elapsed = document.body.appendChild(document.createElement('p'));
-setInterval(() => {elapsed.textContent = Math.round(performance.now()/1000) + ' seconds';}, 1000);
+// The strict transaction gives us a browser acknowledgement. Also check
+// localStorage independently after its asynchronous write reaches disk.
+const prior = localStorage.getItem('cranos');
+const openDB = indexedDB.open('home', 1);
+openDB.onupgradeneeded = () => openDB.result.createObjectStore('data');
+openDB.onsuccess = () => {
+    const tx = openDB.result.transaction('data', 'readwrite', {durability: 'strict'});
+    const store = tx.objectStore('data');
+    const record = store.get('key');
+    store.put('confirmed', 'key');
+    tx.oncomplete = () => {
+        const warm = record.result === 'confirmed' && prior === sentinel;
+        const fresh = record.result === undefined && prior === null;
+        document.body.style.background = warm ? '#167550' : fresh ? '#285fba' : '#ba283d';
+        document.body.textContent = warm ? 'Chrome read the previous session.' :
+            fresh ? 'Chrome opened a new profile.' : 'The two storage checks disagree.';
+        if (fresh) localStorage.setItem('cranos', sentinel);
+        const elapsed = document.body.appendChild(document.createElement('p'));
+        setInterval(() => {elapsed.textContent = Math.round(performance.now()/1000) + ' seconds';}, 1000);
+    };
+};
 </script>""")
     (tmp / "browser").write_text("""set -eu
 # Verify UTC even though this guest has no web grant.
 printf -v now '%(%s)T' -1
 (( now >= 1704067200 ))
 test ! -e "$HOME/calculator"
+/mnt/origin &
 exec /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \\
     --no-default-browser-check --disable-background-networking --disable-sync \\
-    --ozone-platform=x11 --window-position=0,0 --window-size=1120,700 file:///mnt/storage.html
+    --ozone-platform=x11 --window-position=0,0 --window-size=1120,700 http://127.0.0.1:8123/
 """)
     (tmp / "calculator").write_text("""set -eu
 test ! -e "$HOME/profile"
 echo test > "$HOME/calculator"
 exec /usr/bin/xcalc -geometry 540x580+285+60
 """)
-    commands = ("write storage.html /storage.html\nrm /apps/chrome.sh\nwrite browser /apps/chrome.sh\n"
+    commands = ("write origin /origin\nwrite storage.html /storage.html\nrm /apps/chrome.sh\nwrite browser /apps/chrome.sh\n"
                 "rm /apps/calc.sh\nwrite calculator /apps/calc.sh\n")
     subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=tmp, input=commands, text=True, check=True)
     return image
 
 
-def check(client, capture, phase, volume):
+def check(client, capture, phase, volume, delay):
     d = Desktop(client, capture)
     d.post("/desktop", dict(action="workspace", id=2))
 
@@ -142,12 +160,13 @@ def check(client, capture, phase, volume):
             # The browser batches storage writes. The rendered page alone
             # proves no durability. The marker never appears in the HTML.
             with volume.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as disk:
-                deadline = started + 30
+                deadline = started + 60
                 while disk.find(b"cran-os-profile-commit-sample") == -1:
                     assert time.monotonic() < deadline, "no storage commit"
                     d.screen("clock")
                     time.sleep(2)
             print(f"PASS observed Chrome's write on the private disk after {time.monotonic() - started:.2f}s", flush=True)
+            time.sleep(delay)
         return session
 
     if phase.startswith("wine"):
@@ -167,6 +186,8 @@ def check(client, capture, phase, volume):
         print("PASS", phase, "rejected the saved launch and released the guest", flush=True)
         return
     saved = browser(True)
+    if phase == "replay":
+        return
     calc = start(1)
     wait("calculator", lambda b: b.count(b"\xff\xff\xff") > 200000)
     close(calc, saved)
@@ -181,7 +202,10 @@ def main():
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--wine", action="store_true", help="exercise a Wine image instead of Chrome and XCalc")
+    parser.add_argument("--power-cuts", action="store_true", help="repeat with five post-write shutdown delays")
     args = parser.parse_args()
+    if args.wine and args.power_cuts:
+        parser.error("--power-cuts needs the browser fixture")
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
@@ -206,14 +230,22 @@ def main():
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(catalog))],
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
 
-        def run(phase, disks):
+        def run(phase, disks, delay=0):
             probe(tmp, boot, model_disk=disk, memory_mib=8192, volumes=disks, console_token=token, no_vnc=True,
-                  exercise=lambda port: check(CranosClient("127.0.0.1", port, token=token), args.capture, phase, primary))
+                  exercise=lambda port: check(CranosClient("127.0.0.1", port, token=token), args.capture, phase, primary, delay))
 
         if args.wine:
             run("wine-first", [primary])
             run("wine-restart", [primary])
             return
+        if args.power_cuts:
+            clean = tmp / "clean.img"
+            shutil.copyfile(primary, clean)
+            for delay in (.15, .75, 1.5, 3, 6):
+                print("Testing post-write shutdown delay", delay, flush=True)
+                run("first", [primary, calc], delay)
+                run("replay", [calc, primary])
+                shutil.copyfile(clean, primary)
         run("first", [primary, calc])
         run("restart", [calc, primary])
         run("missing", [calc])

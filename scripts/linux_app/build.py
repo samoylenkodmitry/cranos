@@ -32,10 +32,10 @@ class Image:
                 parent.chmod(0o755)
         return dst
 
-    def put(self, src, dst=None):
+    def put(self, src, dst=None, overwrite=False):
         src = Path(src)
         target = self.target(dst or src)
-        if not target.exists():
+        if overwrite or not target.exists():
             shutil.copyfile(src, target)
             target.chmod(0o755 if src.stat().st_mode & 0o111 else 0o644)
 
@@ -96,12 +96,33 @@ class Image:
         self.put(HERE / "shared.sh", "apps/shared.sh")
         self.write("etc/cran-group", " ".join(programs) + "\n")
 
-    def venus_graphics(self, venus_dir):
-        """Install Mesa Venus Vulkan ICD (`libvulkan_virtio.so`) and Mesa Zink GL/EGL/GBM."""
+    def venus_graphics(self, build, venus_dir):
+        """Install Mesa Venus Vulkan ICD (`libvulkan_virtio.so`), Mesa Zink GL/EGL/GBM, and Xwayland DRI3."""
         self.software_graphics(None)
-        for lib in ("libvulkan.so.1", "libgbm.so.1", "dri/zink_dri.so"):
+        for lib in ("libvulkan.so.1", "libgbm.so.1", "libGLESv2.so.2",
+                    "dri/zink_dri.so", "dri/virtio_gpu_dri.so"):
             self.binary("/usr/lib/" + lib)
         self.binary("/usr/bin/vulkaninfo")
+        self.binary("/usr/bin/Xwayland")
+        wl_dir = build / "wl"
+        wl_dir.mkdir(exist_ok=True)
+        for name, xml in (
+            ("xdg-shell", "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"),
+            ("linux-dmabuf-v1", "/usr/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml"),
+        ):
+            subprocess.run(["wayland-scanner", "server-header", xml,
+                            wl_dir / f"{name}-server-protocol.h"], check=True)
+            subprocess.run(["wayland-scanner", "private-code", xml,
+                            wl_dir / f"{name}-protocol.c"], check=True)
+        wl_bin = build / "wl_headless"
+        subprocess.run([
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{wl_dir}",
+            HERE / "wl_headless.c",
+            wl_dir / "xdg-shell-protocol.c",
+            wl_dir / "linux-dmabuf-v1-protocol.c",
+            "-o", wl_bin, "-lwayland-server",
+        ], check=True)
+        self.binary(wl_bin, "wl_headless")
         src = Path(venus_dir)
         lib64 = src / "lib/libvulkan_virtio.so"
         if not lib64.is_file():
@@ -128,7 +149,7 @@ class Image:
             for dll in ("d3d11.dll", "dxgi.dll", "d3d10core.dll", "d3d9.dll"):
                 p = arch_dir / dll
                 if p.is_file():
-                    self.put(p, f"{target}/{dll}")
+                    self.put(p, f"{target}/{dll}", overwrite=True)
                     installed += 1
         if installed == 0:
             raise ValueError(f"no DXVK DLLs found under {src}/x64 or {src}/x32")
@@ -332,7 +353,7 @@ def main():
         image.base(temp)
         catalog = ""
         if args.venus:
-            image.venus_graphics(args.venus)
+            image.venus_graphics(temp, args.venus)
         render_opt = "+render=venus" if args.venus else ""
         if args.web:
             image.network(temp, args.web, None if args.no_chrome else args.url or "https://example.org/")

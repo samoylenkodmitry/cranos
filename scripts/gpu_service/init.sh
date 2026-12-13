@@ -76,11 +76,20 @@ if [[ -c /dev/hvc0 ]]; then
         fi
     }
     trap cleanup_nvenc EXIT
+    nvenc_args=()
     if [[ -x /usr/bin/cranos_nvenc_worker ]]; then
         /usr/bin/cranos_nvenc_worker --socket /run/cranos-nvenc.sock &
         nvenc_pid=$!
+        for ((attempt = 0; attempt < 40; attempt++)); do
+            [[ -S /run/cranos-nvenc.sock ]] && break
+            kill -0 "$nvenc_pid" 2>/dev/null || break
+            sleep 0.05
+        done
+        if [[ -S /run/cranos-nvenc.sock ]]; then
+            nvenc_args=(--nvenc-socket /run/cranos-nvenc.sock)
+        fi
     fi
-    /usr/bin/cranos_gpu_service --device /dev/hvc0
+    /usr/bin/cranos_gpu_service --device /dev/hvc0 "${nvenc_args[@]}"
     exit $?
 fi
 

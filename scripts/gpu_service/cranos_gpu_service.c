@@ -29,13 +29,16 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <virgl/virglrenderer.h>
 
+#include "nvenc_protocol.h"
 #include "protocol.h"
 
 #define MAX_FENCE_QUEUE          256u
@@ -661,6 +664,38 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
             break;
         }
 
+        case CRANOS_GPU_OP_NVENC_BIND_RESOURCE: {
+            if (hdr.payload_len != sizeof(struct cranos_gpu_nvenc_bind_req)) {
+                send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID, client_gen, hdr.seq, NULL, 0);
+                break;
+            }
+            struct cranos_gpu_nvenc_bind_req req;
+            memcpy(&req, req_buf, sizeof(req));
+            if (req.reserved != 0 || req.slot_id >= CRANOS_NVENC_MAX_SLOTS
+                || req.mem_size == 0 || req.offset >= req.mem_size) {
+                send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID, client_gen, hdr.seq, NULL, 0);
+                break;
+            }
+            uint32_t fd_type = 0;
+            int exported_fd = -1;
+            int erc = virgl_renderer_resource_export_blob(req.res_handle, &fd_type, &exported_fd);
+            if (erc != 0 || exported_fd < 0) {
+                if (exported_fd >= 0) close(exported_fd);
+                send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, client_gen, hdr.seq, NULL, 0);
+                break;
+            }
+            if (fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE) {
+                close(exported_fd);
+                send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_UNSUPPORTED, client_gen, hdr.seq, NULL, 0);
+                break;
+            }
+            bool ok = send_msg_with_fd_deadline(sock_fd, hdr.opcode, CRANOS_GPU_OK, client_gen,
+                                                hdr.seq, NULL, 0, exported_fd, -1);
+            close(exported_fd);
+            if (!ok) _exit(3);
+            break;
+        }
+
         default:
             send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_UNSUPPORTED, client_gen, hdr.seq, NULL, 0);
             break;
@@ -703,6 +738,159 @@ static uint32_t g_highest_generation = 0;
 static int g_worker_init_timeout_ms = WORKER_INIT_TIMEOUT_MS;
 static int g_worker_reply_timeout_ms = WORKER_REPLY_TIMEOUT_MS;
 static bool g_test_hang_probe = false;
+static const char *g_nvenc_socket_path = NULL;
+static int g_nvenc_fd = -1;
+static uint32_t g_nvenc_owner_gen = 0;
+static uint64_t g_nvenc_seq = 0;
+static uint8_t *g_nvenc_rx_buf = NULL;
+static uint8_t *g_nvenc_last_bs = NULL;
+static uint32_t g_nvenc_last_len = 0;
+static uint64_t g_nvenc_last_frame_index = 0;
+static bool g_nvenc_last_valid = false;
+
+static void nvenc_clear_cached_frame(void) {
+    free(g_nvenc_last_bs);
+    g_nvenc_last_bs = NULL;
+    g_nvenc_last_len = 0;
+    g_nvenc_last_frame_index = 0;
+    g_nvenc_last_valid = false;
+}
+
+static void nvenc_drop_session(void) {
+    if (g_nvenc_fd >= 0) {
+        close(g_nvenc_fd);
+        g_nvenc_fd = -1;
+    }
+    g_nvenc_owner_gen = 0;
+    nvenc_clear_cached_frame();
+    free(g_nvenc_rx_buf);
+    g_nvenc_rx_buf = NULL;
+}
+
+static uint32_t nvenc_map_status(uint32_t st) {
+    switch (st) {
+    case CRANOS_NVENC_OK:          return CRANOS_GPU_OK;
+    case CRANOS_NVENC_ERR_INVALID:
+    case CRANOS_NVENC_ERR_NOT_INIT: return CRANOS_GPU_ERR_INVALID;
+    case CRANOS_NVENC_ERR_TOO_LARGE: return CRANOS_GPU_ERR_CAPACITY;
+    default:                       return CRANOS_GPU_ERR_RENDERER;
+    }
+}
+
+static bool nvenc_send_req_deadline(int fd, uint16_t opcode, uint64_t seq,
+                                    const void *payload, uint32_t payload_len,
+                                    int pass_fd, int64_t deadline_ns) {
+    struct cranos_nvenc_hdr nhdr;
+    memset(&nhdr, 0, sizeof(nhdr));
+    nhdr.magic = CRANOS_NVENC_MAGIC;
+    nhdr.version = CRANOS_NVENC_VERSION;
+    nhdr.opcode = opcode;
+    nhdr.status = 0;
+    nhdr.payload_len = payload_len;
+    nhdr.seq = seq;
+
+    if (pass_fd < 0) {
+        if (!write_exact_deadline(fd, &nhdr, sizeof(nhdr), deadline_ns)) return false;
+    } else {
+        const uint8_t *hp = (const uint8_t *)&nhdr;
+        size_t sent = 0;
+        bool fd_sent = false;
+        while (sent < sizeof(nhdr)) {
+            if (deadline_ns >= 0 && !poll_until(fd, POLLOUT, deadline_ns)) return false;
+            struct iovec iov = { .iov_base = (void *)(hp + sent), .iov_len = sizeof(nhdr) - sent };
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            union {
+                char buf[CMSG_SPACE(sizeof(int))];
+                struct cmsghdr align;
+            } cmsg_u;
+            if (!fd_sent) {
+                memset(&cmsg_u, 0, sizeof(cmsg_u));
+                msg.msg_control = cmsg_u.buf;
+                msg.msg_controllen = sizeof(cmsg_u.buf);
+                struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+                cm->cmsg_level = SOL_SOCKET;
+                cm->cmsg_type = SCM_RIGHTS;
+                cm->cmsg_len = CMSG_LEN(sizeof(int));
+                memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
+            }
+            ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if ((errno == EAGAIN || errno == EWOULDBLOCK) && deadline_ns >= 0) continue;
+                return false;
+            }
+            if (n == 0) return false;
+            fd_sent = true;
+            sent += (size_t)n;
+        }
+    }
+    if (payload_len > 0 && !write_exact_deadline(fd, payload, payload_len, deadline_ns)) return false;
+    return true;
+}
+
+static bool nvenc_recv_resp_deadline(int fd, uint16_t expected_op, uint64_t expected_seq,
+                                     struct cranos_nvenc_hdr *nhdr,
+                                     uint8_t *buf, size_t cap, int64_t deadline_ns) {
+    if (!read_exact_deadline(fd, nhdr, sizeof(*nhdr), deadline_ns)) return false;
+    if (nhdr->magic != CRANOS_NVENC_MAGIC || nhdr->version != CRANOS_NVENC_VERSION
+        || nhdr->opcode != expected_op || nhdr->seq != expected_seq
+        || nhdr->payload_len > cap) {
+        return false;
+    }
+    if (nhdr->payload_len > 0 && !read_exact_deadline(fd, buf, nhdr->payload_len, deadline_ns)) {
+        return false;
+    }
+    return true;
+}
+
+static bool nvenc_rpc_deadline(int fd, uint16_t opcode, const void *payload, uint32_t payload_len,
+                               int pass_fd, struct cranos_nvenc_hdr *out_hdr,
+                               uint8_t *resp_buf, size_t resp_cap, int64_t deadline_ns) {
+    uint64_t seq = ++g_nvenc_seq;
+    if (!nvenc_send_req_deadline(fd, opcode, seq, payload, payload_len, pass_fd, deadline_ns)) {
+        return false;
+    }
+    return nvenc_recv_resp_deadline(fd, opcode, seq, out_hdr, resp_buf, resp_cap, deadline_ns);
+}
+
+static void nvenc_release_session(void) {
+    /* Closing the UNIX socket triggers per-client NVENC/CUDA teardown inside
+     * cranos_nvenc_worker while keeping the worker daemon alive for future clients
+     * (CRANOS_NVENC_OP_SHUTDOWN exits the worker process itself). */
+    nvenc_drop_session();
+}
+
+static int nvenc_connect_deadline(const char *path, int64_t deadline_ns) {
+    if (!path || path[0] == '\0') return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (strlen(path) >= sizeof(addr.sun_path)) return -1;
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, strlen(path) + 1);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        if (errno != EINPROGRESS) {
+            close(fd);
+            return -1;
+        }
+        if (!poll_until(fd, POLLOUT, deadline_ns)) {
+            close(fd);
+            return -1;
+        }
+        int err = 0;
+        socklen_t elen = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
 
 static bool client_has_quarantined_worker(uint32_t gen) {
     for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
@@ -769,6 +957,9 @@ static void reap_workers(void) {
     while ((dead_pid = waitpid(-1, &st, WNOHANG)) > 0) {
         for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
             if (g_clients[i].in_use && g_clients[i].pid == dead_pid) {
+                if (g_nvenc_owner_gen == g_clients[i].generation) {
+                    nvenc_release_session();
+                }
                 g_clients[i].dead = true;
                 g_clients[i].pid = -1;
                 if (g_clients[i].sock_fd >= 0) {
@@ -788,6 +979,9 @@ static void reap_workers(void) {
 }
 
 static void kill_worker_slot(struct client_slot *slot) {
+    if (g_nvenc_owner_gen == slot->generation) {
+        nvenc_release_session();
+    }
     if (slot->sock_fd >= 0) {
         close(slot->sock_fd);
         slot->sock_fd = -1;
@@ -816,6 +1010,9 @@ static struct client_slot *find_client(uint32_t gen) {
 
 static void close_client_slot(struct client_slot *slot) {
     if (!slot->in_use) return;
+    if (g_nvenc_owner_gen == slot->generation) {
+        nvenc_release_session();
+    }
     slot->closed_by_host = true;
     int64_t close_deadline = deadline_after_ms(WORKER_CLOSE_TIMEOUT_MS);
     if (slot->sock_fd >= 0) {
@@ -838,10 +1035,19 @@ static void close_client_slot(struct client_slot *slot) {
     release_ready_pins();
 }
 
-static void probe_service_caps(struct cranos_gpu_hello_resp *resp) {
+static void probe_service_caps(struct cranos_gpu_hello_resp *resp, bool self_test_mode) {
     memset(resp, 0, sizeof(*resp));
     resp->max_clients = CRANOS_GPU_MAX_CLIENTS;
-    resp->nvenc_available = (access("/usr/lib/libnvidia-encode.so.1", R_OK) == 0) ? 1u : 0u;
+    bool has_nvenc_lib = (access("/usr/lib/libnvidia-encode.so.1", R_OK) == 0);
+    if (self_test_mode) {
+        resp->nvenc_available = has_nvenc_lib ? 1u : 0u;
+    } else {
+        struct stat st;
+        bool has_sock = (g_nvenc_socket_path != NULL
+                         && stat(g_nvenc_socket_path, &st) == 0
+                         && S_ISSOCK(st.st_mode));
+        resp->nvenc_available = (has_nvenc_lib && has_sock) ? 1u : 0u;
+    }
 
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return;
@@ -880,7 +1086,7 @@ static void probe_service_caps(struct cranos_gpu_hello_resp *resp) {
 /* Standalone self-test used during Milestone 2b bare-metal GPU-service boot verification. */
 static int run_self_test(void) {
     struct cranos_gpu_hello_resp hello;
-    probe_service_caps(&hello);
+    probe_service_caps(&hello, true);
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return 1;
     pid_t pid = fork();
@@ -950,6 +1156,8 @@ int main(int argc, char **argv) {
             if (v < 100) v = 100;
             if (v > 60000) v = 60000;
             g_worker_reply_timeout_ms = v;
+        } else if (strcmp(argv[i], "--nvenc-socket") == 0 && i + 1 < argc) {
+            g_nvenc_socket_path = argv[++i];
         } else if (strcmp(argv[i], "--test-hang-probe") == 0) {
             g_test_hang_probe = true;
         } else if (strcmp(argv[i], "--self-test") == 0) {
@@ -989,7 +1197,7 @@ int main(int argc, char **argv) {
 
         if (hdr.opcode == CRANOS_GPU_OP_HELLO) {
             struct cranos_gpu_hello_resp hello;
-            probe_service_caps(&hello);
+            probe_service_caps(&hello, false);
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, 0, hdr.seq, &hello, sizeof(hello));
             continue;
         }
@@ -1053,6 +1261,7 @@ int main(int argc, char **argv) {
                 for (uint32_t i = 0; i < MAX_PINNED_BLOBS; i++) {
                     if (g_pins[i].fd >= 0) close(g_pins[i].fd);
                 }
+                if (g_nvenc_fd >= 0) close(g_nvenc_fd);
                 run_client_worker(sv[1], gen);
             }
             close(sv[1]);
@@ -1120,6 +1329,235 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        if (hdr.opcode == CRANOS_GPU_OP_NVENC_INIT) {
+            if (hdr.payload_len != sizeof(struct cranos_gpu_nvenc_init_req)) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            if (!g_nvenc_socket_path) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_UNSUPPORTED,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            if (g_nvenc_owner_gen == hdr.client_generation) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_DUPLICATE,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            if (g_nvenc_owner_gen != 0) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_CAPACITY,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            int64_t nv_deadline = deadline_after_ms(g_worker_reply_timeout_ms);
+            int nfd = nvenc_connect_deadline(g_nvenc_socket_path, nv_deadline);
+            if (nfd < 0) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            struct cranos_nvenc_hdr nhdr;
+            if (!nvenc_rpc_deadline(nfd, CRANOS_NVENC_OP_INIT, req_buf, hdr.payload_len, -1,
+                                    &nhdr, NULL, 0, nv_deadline)) {
+                close(nfd);
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            if (nhdr.status != CRANOS_NVENC_OK) {
+                close(nfd);
+                send_msg(out_fd, hdr.opcode, nvenc_map_status(nhdr.status),
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            g_nvenc_fd = nfd;
+            g_nvenc_owner_gen = hdr.client_generation;
+            nvenc_clear_cached_frame();
+            send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, hdr.client_generation, hdr.seq, NULL, 0);
+            continue;
+        }
+
+        if (hdr.opcode == CRANOS_GPU_OP_NVENC_SHUTDOWN) {
+            if (hdr.payload_len != 0
+                || g_nvenc_owner_gen != hdr.client_generation || g_nvenc_fd < 0) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            nvenc_release_session();
+            send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, hdr.client_generation, hdr.seq, NULL, 0);
+            continue;
+        }
+
+        if (hdr.opcode == CRANOS_GPU_OP_NVENC_UNBIND_SLOT) {
+            if (hdr.payload_len != sizeof(struct cranos_gpu_nvenc_unbind_req)
+                || g_nvenc_owner_gen != hdr.client_generation || g_nvenc_fd < 0) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            struct cranos_gpu_nvenc_unbind_req ureq;
+            memcpy(&ureq, req_buf, sizeof(ureq));
+            if (ureq.reserved != 0 || ureq.slot_id >= CRANOS_NVENC_MAX_SLOTS) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            struct cranos_nvenc_unregister_slot_req nv_req = {
+                .slot_id = ureq.slot_id,
+                .reserved = 0,
+            };
+            struct cranos_nvenc_hdr nhdr;
+            if (!nvenc_rpc_deadline(g_nvenc_fd, CRANOS_NVENC_OP_UNREGISTER_SLOT,
+                                    &nv_req, sizeof(nv_req), -1, &nhdr, NULL, 0,
+                                    deadline_after_ms(g_worker_reply_timeout_ms))) {
+                nvenc_drop_session();
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            send_msg(out_fd, hdr.opcode, nvenc_map_status(nhdr.status),
+                     hdr.client_generation, hdr.seq, NULL, 0);
+            continue;
+        }
+
+        if (hdr.opcode == CRANOS_GPU_OP_NVENC_READ_CHUNK) {
+            if (hdr.payload_len != sizeof(struct cranos_gpu_nvenc_chunk_req)
+                || g_nvenc_owner_gen != hdr.client_generation || g_nvenc_fd < 0
+                || !g_nvenc_last_valid || !g_nvenc_last_bs) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            struct cranos_gpu_nvenc_chunk_req creq;
+            memcpy(&creq, req_buf, sizeof(creq));
+            if (creq.frame_index != g_nvenc_last_frame_index
+                || creq.max_len == 0 || creq.offset >= g_nvenc_last_len) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            uint32_t rem = g_nvenc_last_len - creq.offset;
+            uint32_t take = rem;
+            if (take > creq.max_len) take = creq.max_len;
+            if (take > CRANOS_GPU_MAX_PAYLOAD) take = CRANOS_GPU_MAX_PAYLOAD;
+            send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, hdr.client_generation, hdr.seq,
+                     g_nvenc_last_bs + creq.offset, take);
+            continue;
+        }
+
+        if (hdr.opcode == CRANOS_GPU_OP_NVENC_ENCODE_SLOT) {
+            if (hdr.payload_len != sizeof(struct cranos_gpu_nvenc_encode_req)
+                || g_nvenc_owner_gen != hdr.client_generation || g_nvenc_fd < 0) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            struct cranos_gpu_nvenc_encode_req ereq;
+            memcpy(&ereq, req_buf, sizeof(ereq));
+            if (ereq.slot_id >= CRANOS_NVENC_MAX_SLOTS
+                || (ereq.flags & ~CRANOS_NVENC_FLAG_FORCE_IDR) != 0) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            size_t rx_cap = sizeof(struct cranos_nvenc_encode_resp) + CRANOS_NVENC_MAX_BITSTREAM;
+            if (!g_nvenc_rx_buf) {
+                g_nvenc_rx_buf = (uint8_t *)malloc(rx_cap);
+                if (!g_nvenc_rx_buf) {
+                    send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_CAPACITY,
+                             hdr.client_generation, hdr.seq, NULL, 0);
+                    continue;
+                }
+            }
+            nvenc_clear_cached_frame();
+            struct cranos_nvenc_encode_slot_req nv_req = {
+                .slot_id = ereq.slot_id,
+                .flags = ereq.flags,
+                .frame_index = ereq.frame_index,
+            };
+            struct cranos_nvenc_hdr nhdr;
+            if (!nvenc_rpc_deadline(g_nvenc_fd, CRANOS_NVENC_OP_ENCODE_SLOT,
+                                    &nv_req, sizeof(nv_req), -1,
+                                    &nhdr, g_nvenc_rx_buf, rx_cap,
+                                    deadline_after_ms(g_worker_reply_timeout_ms))) {
+                nvenc_drop_session();
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            if (nhdr.status != CRANOS_NVENC_OK) {
+                send_msg(out_fd, hdr.opcode, nvenc_map_status(nhdr.status),
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            if (nhdr.payload_len < sizeof(struct cranos_nvenc_encode_resp)) {
+                nvenc_drop_session();
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            struct cranos_nvenc_encode_resp nresp;
+            memcpy(&nresp, g_nvenc_rx_buf, sizeof(nresp));
+            if (nresp.frame_index != ereq.frame_index
+                || nresp.bitstream_bytes == 0
+                || nresp.bitstream_bytes != nhdr.payload_len - sizeof(nresp)) {
+                nvenc_drop_session();
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            const uint8_t *bs_data = g_nvenc_rx_buf + sizeof(nresp);
+            uint32_t max_inline = CRANOS_GPU_MAX_PAYLOAD - (uint32_t)sizeof(struct cranos_gpu_nvenc_encode_resp);
+            uint32_t chunk = nresp.bitstream_bytes < max_inline ? nresp.bitstream_bytes : max_inline;
+            if (nresp.bitstream_bytes > chunk) {
+                g_nvenc_last_bs = (uint8_t *)malloc(nresp.bitstream_bytes);
+                if (!g_nvenc_last_bs) {
+                    send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_CAPACITY,
+                             hdr.client_generation, hdr.seq, NULL, 0);
+                    continue;
+                }
+                memcpy(g_nvenc_last_bs, bs_data, nresp.bitstream_bytes);
+                g_nvenc_last_len = nresp.bitstream_bytes;
+                g_nvenc_last_frame_index = nresp.frame_index;
+                g_nvenc_last_valid = true;
+            }
+            struct cranos_gpu_nvenc_encode_resp gresp = {
+                .frame_index = nresp.frame_index,
+                .total_bitstream_bytes = nresp.bitstream_bytes,
+                .chunk_bytes = chunk,
+                .encode_us = nresp.encode_us,
+                .picture_type = nresp.picture_type,
+            };
+            memcpy(resp_buf, &gresp, sizeof(gresp));
+            if (chunk > 0) {
+                memcpy(resp_buf + sizeof(gresp), bs_data, chunk);
+            }
+            send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, hdr.client_generation, hdr.seq,
+                     resp_buf, (uint32_t)sizeof(gresp) + chunk);
+            continue;
+        }
+
+        struct cranos_gpu_nvenc_bind_req bind_req;
+        memset(&bind_req, 0, sizeof(bind_req));
+        bool is_nvenc_bind = (hdr.opcode == CRANOS_GPU_OP_NVENC_BIND_RESOURCE);
+        if (is_nvenc_bind) {
+            if (hdr.payload_len != sizeof(bind_req)
+                || g_nvenc_owner_gen != hdr.client_generation || g_nvenc_fd < 0) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            memcpy(&bind_req, req_buf, sizeof(bind_req));
+            if (bind_req.reserved != 0 || bind_req.slot_id >= CRANOS_NVENC_MAX_SLOTS
+                || bind_req.mem_size == 0 || bind_req.offset >= bind_req.mem_size) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+        }
+
         struct cranos_gpu_map_blob_req map_req;
         memset(&map_req, 0, sizeof(map_req));
         bool is_map_blob = (hdr.opcode == CRANOS_GPU_OP_MAP_BLOB);
@@ -1154,7 +1592,8 @@ int main(int argc, char **argv) {
         struct cranos_gpu_msg_hdr whdr;
         int received_fd = -1;
         int rrc = recv_msg_with_fd_deadline(slot->sock_fd, &whdr, resp_buf, CRANOS_GPU_MAX_PAYLOAD,
-                                            is_map_blob ? &received_fd : NULL, req_deadline);
+                                            (is_map_blob || is_nvenc_bind) ? &received_fd : NULL,
+                                            req_deadline);
         if (rrc != 0
             || whdr.opcode != hdr.opcode
             || whdr.seq != hdr.seq
@@ -1234,12 +1673,48 @@ int main(int argc, char **argv) {
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, hdr.client_generation, hdr.seq, resp_buf, total);
             continue;
         }
+        if (is_nvenc_bind) {
+            if (whdr.status_or_flags != CRANOS_GPU_OK) {
+                if (received_fd >= 0) close(received_fd);
+                send_msg(out_fd, hdr.opcode, whdr.status_or_flags,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            if (received_fd < 0) {
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            struct cranos_nvenc_register_slot_req nv_req = {
+                .slot_id = bind_req.slot_id,
+                .pitch = bind_req.pitch,
+                .mem_size = bind_req.mem_size,
+                .offset = bind_req.offset,
+            };
+            struct cranos_nvenc_hdr nhdr;
+            bool nv_ok = nvenc_rpc_deadline(g_nvenc_fd, CRANOS_NVENC_OP_REGISTER_SLOT,
+                                            &nv_req, sizeof(nv_req), received_fd,
+                                            &nhdr, NULL, 0, req_deadline);
+            close(received_fd);
+            if (!nv_ok) {
+                nvenc_drop_session();
+                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER,
+                         hdr.client_generation, hdr.seq, NULL, 0);
+                continue;
+            }
+            send_msg(out_fd, hdr.opcode, nvenc_map_status(nhdr.status),
+                     hdr.client_generation, hdr.seq, NULL, 0);
+            continue;
+        }
         if (received_fd >= 0) close(received_fd);
 
         send_msg(out_fd, hdr.opcode, whdr.status_or_flags,
                  hdr.client_generation, hdr.seq, resp_buf, whdr.payload_len);
     }
 
+    nvenc_release_session();
+    free(g_nvenc_rx_buf);
+    g_nvenc_rx_buf = NULL;
     for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
         close_client_slot(&g_clients[i]);
     }

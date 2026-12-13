@@ -13,7 +13,11 @@ mkdir -p /tmp/.X11-unix /dev/shm /sys /run /tmp/home /tmp/run
 mount -n -t sysfs sysfs /sys
 mount -n -t tmpfs -o mode=1777,size=192m tmpfs /dev/shm
 chmod 1777 /tmp /tmp/.X11-unix
-if [[ $1 == wine || $1 == steam ]]; then
+members=("$1")
+if [[ $1 == shared ]]; then
+    read -r -a members < /mnt/etc/cran-group
+fi
+if [[ " ${members[*]} " == *" wine "* || " ${members[*]} " == *" steam "* ]]; then
     insmod /mnt/overlay.ko
     mkdir /tmp/changes /tmp/work /tmp/home/prefix
     mount -n -t overlay -o lowerdir=/mnt/prefix,upperdir=/tmp/changes,workdir=/tmp/work overlay /tmp/home/prefix

@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use crate::mem;
 use crate::ring0;
 use cranos_runtime::guest::{Budget, Window};
+use cranos_runtime::guest_memory::{Lease, SLOTS};
 
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_VM_CR: u32 = 0xC001_0114;
@@ -173,27 +174,29 @@ pub struct GuestRegs {
     pub r15: u64,
 }
 
-/// RAII reservation of disposable physical guest RAM reclaimed completely on drop.
+/// One disjoint reservation. The matching control slot stays pinned across polls.
 pub struct DisposableGuestRam {
+    lease: Lease,
     pub phys_base: u64,
     pub size_bytes: usize,
 }
 
 impl DisposableGuestRam {
     pub fn allocate(size_bytes: usize) -> Result<Self, String> {
-        let (phys_base, granted) = mem::acquire_vm_arena(size_bytes).map_err(String::from)?;
+        let (phys_base, lease) = mem::acquire_vm_arena(size_bytes).map_err(String::from)?;
         Ok(Self {
             phys_base,
-            size_bytes: granted,
+            size_bytes: lease.bytes(),
+            lease,
         })
     }
 }
 
 impl Drop for DisposableGuestRam {
     fn drop(&mut self) {
-        // Clear initial page-table/header slice before returning 100% of arena RAM.
-        unsafe { core::ptr::write_bytes(self.phys_base as *mut u8, 0, self.size_bytes.min(0x10000)) };
-        mem::release_vm_arena();
+        // Do not touch quarantined pages. Every new guest scrubs all its pages
+        // before the first VMRUN, including after a cancelled partial scrub.
+        mem::release_vm_arena(self.lease);
     }
 }
 
@@ -489,39 +492,32 @@ struct SvmProbePages {
     guest_pa: u64,
 }
 
-static PROBE_PAGES: std::sync::OnceLock<SvmProbePages> = std::sync::OnceLock::new();
+// The small synchronous VMRUN probe never borrows a suspended VM's pages.
+// All VMRUNs execute on the BSP. One allocation per slot avoids partial leaks.
+static CONTROL: [std::sync::OnceLock<SvmProbePages>; SLOTS + 1] =
+    [const { std::sync::OnceLock::new() }; SLOTS + 1];
 
-fn get_or_alloc_pages() -> Result<&'static SvmProbePages, String> {
-    // An in-flight workspace future holds a shared reference across polls.
-    if mem::vm_arena_used_bytes() != 0 {
-        return Err(String::from("guest busy"));
-    }
-    if PROBE_PAGES.get().is_none() {
-        let hsave_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc hsave failed")?;
-        let vmcb_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc vmcb failed")?;
-        let host_vmcb_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc host vmcb failed")?;
-        let iopm_pa = mem::alloc_dma_zeroed(12288, 4096).ok_or("alloc iopm failed")?;
-        let msrpm_pa = mem::alloc_dma_zeroed(8192, 4096).ok_or("alloc msrpm failed")?;
-        let npt_pml4_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc npt pml4 failed")?;
-        let npt_pdpt_pa = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc npt pdpt failed")?;
-        let mut npt_pd_pas = [0u64; MAX_NPT_PD_PAGES];
-        for entry in &mut npt_pd_pas {
-            *entry = mem::alloc_dma_zeroed(4096, 4096).ok_or("alloc npt pd failed")?;
-        }
-        let guest_pa = mem::alloc_dma_zeroed(2 << 20, 2 << 20).ok_or("alloc 2MiB guest failed")?;
-        let _ = PROBE_PAGES.set(SvmProbePages {
-            hsave_pa,
-            vmcb_pa,
-            host_vmcb_pa,
-            iopm_pa,
-            msrpm_pa,
-            npt_pml4_pa,
-            npt_pdpt_pa,
-            npt_pd_pas,
-            guest_pa,
+fn get_or_alloc_pages(slot: usize) -> Result<&'static SvmProbePages, String> {
+    let cell = &CONTROL[slot];
+    if cell.get().is_none() {
+        let probe = slot == SLOTS;
+        let size = if probe { 4 << 20 } else { (10 + MAX_NPT_PD_PAGES) * 4096 };
+        let align = if probe { 2 << 20 } else { 4096 };
+        let base = mem::alloc_dma_zeroed(size, align).ok_or("alloc SVM control pages failed")?;
+        let page = |i: usize| base + (i * 4096) as u64;
+        let _ = cell.set(SvmProbePages {
+            hsave_pa: page(0),
+            vmcb_pa: page(1),
+            host_vmcb_pa: page(2),
+            iopm_pa: page(3), // three pages
+            msrpm_pa: page(6), // two pages
+            npt_pml4_pa: page(8),
+            npt_pdpt_pa: page(9),
+            npt_pd_pas: core::array::from_fn(|i| page(10 + i)),
+            guest_pa: if probe { base + (2 << 20) } else { 0 },
         });
     }
-    Ok(PROBE_PAGES.get().expect("SVM pages initialized"))
+    Ok(cell.get().expect("SVM control pages initialized"))
 }
 
 fn require_svm_caps() -> Result<SvmCaps, String> {
@@ -567,7 +563,7 @@ unsafe fn map_npt_2mib(pages: &SvmProbePages, guest_hpa: u64, size_bytes: usize)
 /// checks `exitcode == 0x81` (`VMEXIT_VMMCALL`) and `guest_rax == 42`, and disables `EFER.SVME`.
 pub fn run_vmrun_probe() -> Result<String, String> {
     let caps = require_svm_caps()?;
-    let pages = get_or_alloc_pages()?;
+    let pages = get_or_alloc_pages(SLOTS)?;
 
     unsafe {
         core::ptr::write_bytes(pages.hsave_pa as *mut u8, 0, 4096);
@@ -747,9 +743,9 @@ async unsafe fn run_guest_sliced(
         gpu_iommu,
     } = launch;
     let _caps = require_svm_caps()?;
-    let pages = get_or_alloc_pages()?;
     let bytes = mem_mib.clamp(4, MAX_NPT_PD_PAGES * 1024) << 20;
     let ram = DisposableGuestRam::allocate(bytes)?;
+    let pages = get_or_alloc_pages(ram.lease.slot())?;
     // The arena may have held a different guest or model. Clear every page
     // before granting access. A cancelled scrub cannot reach VMRUN.
     const CHUNK: usize = 8 << 20;
@@ -759,11 +755,19 @@ async unsafe fn run_guest_sliced(
         }
         if cooperative { cranos_runtime::checkpoint().await; }
     }
-    let _iommu_guard = match gpu_iommu {
-        Some(info) => Some(crate::iommu::GpuIsolationGuard::attach(info, ram.phys_base, ram.size_bytes)?),
+    // The lease token survives cancellation and is valid during rollback,
+    // explicit detach and Drop. Always retire the domain before the RAM.
+    let lease = ram.lease;
+    let iommu_guard = match gpu_iommu {
+        Some(info) => Some(crate::iommu::GpuIsolationGuard::attach_with_quarantine(
+            info,
+            ram.phys_base,
+            ram.size_bytes,
+            move |_, _, _| mem::quarantine_vm_arena(lease),
+        )?),
         None => None,
     };
-    let arena_bytes_during = mem::vm_arena_used_bytes();
+    let arena_bytes_during = ram.size_bytes;
     if load_gpa < 0x8000 || load_gpa.saturating_add(image.len() as u64) > ram.size_bytes as u64 {
         return Err(String::from("64-bit guest image out of disposable RAM bounds"));
     }
@@ -919,6 +923,9 @@ async unsafe fn run_guest_sliced(
                 cranos_runtime::checkpoint().await;
                 wrmsr(MSR_EFER, orig_efer | EFER_SVME);
                 wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
+                // Other guests use the same ASID while this future sleeps.
+                // Flush before resuming with this guest's NPT root.
+                wr_u8(v, VMCB_TLB_CONTROL, 1);
                 slice_start = core::arch::x86_64::_rdtsc();
             }
             execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
@@ -1285,12 +1292,21 @@ async unsafe fn run_guest_sliced(
     let guest_cr2 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR2) };
     let guest_cr3 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR3) };
     let guest_cr4 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR4) };
+    drop(iommu_guard);
+    // A failed drain can leave DMA active. Do not inspect even the first
+    // pixel until the domain has returned this exact lease to CPU ownership.
+    if !mem::vm_arena_accessible(lease) {
+        return Err("guest RAM quarantined after DMA teardown".into());
+    }
     let mut shared_px = [0u8; 4];
     unsafe {
         core::ptr::copy_nonoverlapping((gbase + SHARED_FB_GPA) as *const u8, shared_px.as_mut_ptr(), 4);
     }
     inspect_hook(gbase, ram.size_bytes);
     drop(ram);
+    if mem::vm_arena_reserved(lease) {
+        return Err("guest RAM lease still reserved".into());
+    }
     let (virtio_blk_reads, virtio_blk_writes_rejected, virtio_notifies) = mmio_bus.virtio_counters();
 
     PROBE_RUNS.fetch_add(1, Ordering::Relaxed);
@@ -1397,9 +1413,13 @@ pub fn boot_linux_bzimage_from_ext4(
     cmdline: Option<&str>,
     gpu_passthrough: bool,
 ) -> Result<String, String> {
+    let baseline = mem::vm_arena_used_bytes();
     const MAX_BLK_BYTES: usize = 64 * 1024 * 1024;
     let _caps = require_svm_caps()?;
     let iommu_info = if gpu_passthrough {
+        if crate::iommu::is_quarantined() || mem::vm_arena_used_bytes() != 0 {
+            return Err("GPU handoff requires an available domain and idle guests".into());
+        }
         let info = crate::iommu::probe_ivrs()?;
         crate::nvgpu_qwen4::unload_active();
         let _ = crate::nvgpu::unload_gsp()?;
@@ -1526,7 +1546,7 @@ pub fn boot_linux_bzimage_from_ext4(
     let preview = json_escape_bytes(&res.serial_out, 2048);
     let tail_start = res.serial_out.len().saturating_sub(4096);
     let tail_preview = json_escape_bytes(&res.serial_out[tail_start..], 4096);
-    let ok = !res.serial_out.is_empty() && arena_bytes_after == 0 && (initrd.is_empty() || placed_initrd_gpa != 0);
+    let ok = !res.serial_out.is_empty() && arena_bytes_after == baseline && (initrd.is_empty() || placed_initrd_gpa != 0);
     Ok(format!(
         "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"blk_reads\":{},\"gpu_passthrough\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"window_rejected\":{},\"window_size\":\"{}x{}\",\"window_corner\":[{},{},{},{}],\"window_fnv1a64\":\"{:#018x}\",\"serial_len\":{},\"serial\":\"{}\",\"serial_tail\":\"{}\",\"arena_bytes_after\":{}}}\n",
         ok,
@@ -1787,6 +1807,7 @@ pub async fn workspace_job(
 /// presents it via `HC_WINDOW_PRESENT`, polls an injected input event via `HC_WINDOW_POLL_EVENT`,
 /// checks that an out-of-bounds surface GPA is rejected (`u64::MAX`), and exits via `HC_SHUTDOWN`.
 pub fn run_window_probe() -> Result<String, String> {
+    let baseline = mem::vm_arena_used_bytes();
     const TEST_EVENT: u64 = 0x0001_0000_0000_0041;
     #[rustfmt::skip]
     const CODE: &[u8] = &[
@@ -1873,7 +1894,7 @@ pub fn run_window_probe() -> Result<String, String> {
         && r.mmio_exits == 3
         && corner == [32, 160, 240, 255]
         && center == [240, 180, 48, 255]
-        && arena_bytes_after == 0;
+        && arena_bytes_after == baseline;
     Ok(format!(
         "{{\"ok\":{},\"size\":\"{}x{}\",\"window_presents\":{},\"window_rejected\":{},\"present_rc\":{},\"polled_event\":\"{:#x}\",\"oob_rejected\":{},\"virtio_magic\":\"{:#x}\",\"virtio_vendor\":\"{:#x}\",\"virtio_status\":{},\"mmio_exits\":{},\"corner\":[{},{},{},{}],\"center\":[{},{},{},{}],\"fnv1a64\":\"{:#018x}\",\"arena_bytes_after\":{}}}\n",
         ok,
@@ -1910,6 +1931,7 @@ unsafe fn map_virtio_mmio_guest_2m(gbase: u64) {
 /// `virtio-console` (`0xD000_0000` RX queue 0 + TX queue 1) and read-only `virtio-blk`
 /// (`0xD000_1000` sector read + read-only write rejection + interrupt acknowledge).
 pub fn run_virtio_probe() -> Result<String, String> {
+    let baseline = mem::vm_arena_used_bytes();
     const TX_MSG: &[u8] = b"VIRTIO_CON_OK\n";
     const RX_MSG: &[u8] = b"HOST_RX";
     const BLK_SIG: &[u8] = b"CRANOS_BLK_OK_512!";
@@ -2061,7 +2083,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
         && r.guest_r10 == 2
         && r.guest_r11 == 1
         && r.guest_r12 == 0
-        && arena_bytes_after == 0;
+        && arena_bytes_after == baseline;
     Ok(format!(
         "{{\"ok\":{},\"console_tx\":\"{}\",\"console_rx\":\"{}\",\"blk_sig\":\"{}\",\"rx_used\":{},\"tx_used\":{},\"blk_used\":{},\"blk_status_in\":{},\"blk_status_out\":{},\"blk_dev_id\":{},\"blk_sectors\":{},\"blk_reads\":{},\"blk_writes_rejected\":{},\"con_irq\":{},\"blk_irq_before\":{},\"blk_irq_after\":{},\"mmio_exits\":{},\"notifies\":{},\"arena_bytes_after\":{}}}\n",
         ok,
@@ -2090,6 +2112,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
 /// `"CRANOS64_OK\n"` to emulated `COM1` (`0x3F8`), paints a signature RGBA8 pixel into shared
 /// guest RAM at GPA `0x0010_0000`, returns `0xC4A0_0064` via `vmmcall`, and verifies 100% RAM reclaim.
 pub fn run_long_mode_probe() -> Result<String, String> {
+    let baseline = mem::vm_arena_used_bytes();
     const CODE: [u8; 54] = [
         0x48, 0xC7, 0xC6, 0x40, 0x80, 0x00, 0x00, 0xAC, 0x84, 0xC0, 0x74, 0x14, 0x88, 0xC1,
         0x66, 0xBA, 0xFD, 0x03, 0xEC, 0xA8, 0x20, 0x74, 0xF7, 0x66, 0xBA, 0xF8, 0x03, 0x88,
@@ -2110,7 +2133,7 @@ pub fn run_long_mode_probe() -> Result<String, String> {
         && r.io_exits == 24
         && r.shared_px == [0x66, 0xCC, 0x33, 0xFF]
         && r.arena_bytes_during == (4 << 20)
-        && arena_bytes_after == 0;
+        && arena_bytes_after == baseline;
     let serial_esc = serial.replace('\n', "\\n").replace('"', "'");
     Ok(format!(
         "{{\"ok\":{},\"mode\":\"long_64\",\"exit_code\":\"{:#x}\",\"guest_rax\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"serial\":\"{}\",\"shared_px\":[{},{},{},{}],\"arena_mib_during\":{},\"arena_bytes_after\":{}}}\n",

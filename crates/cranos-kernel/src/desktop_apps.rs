@@ -416,6 +416,13 @@ pub fn WindowFrame(
                                     .horizontal_arrangement(LinearArrangement::spaced_by(7.0))
                                     .vertical_alignment(VerticalAlignment::CenterVertically),
                                 move || {
+                                    if let Some(from) = surface && crate::live_window::has_apps() {
+                                        let picker = Rc::clone(&sm);
+                                        DeBtn("Apps".into(), Color::from_rgb_u8(33, 88, 149),
+                                            Color::from_rgb_u8(219, 236, 253), move || {
+                                                picker.borrow_mut().actions.push(UiAction::SelectGuest(from, 0));
+                                            });
+                                    }
                                     let sm_c = Rc::clone(&sm);
                                     let sx_c = Rc::clone(&sx);
                                     let sc_c = Rc::clone(&sc);

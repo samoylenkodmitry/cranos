@@ -15,6 +15,8 @@ const PACKETS: usize = 2048;
 // Host ephemeral ports start at 49152. Control services use lower ports.
 const FIRST: u16 = 32768;
 const COUNT: u16 = 16384;
+const PER_SLOT: u16 = COUNT / crate::guest_memory::SLOTS as u16;
+const _: () = assert!(PER_SLOT as usize > FLOWS);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Link {
@@ -81,6 +83,7 @@ impl Ports {
 pub struct Router {
     extra: Option<Ports>,
     pub link: Link,
+    first: u16,
     next: u16,
     flows: Vec<Flow>,
     pending: VecDeque<Vec<u8>>,
@@ -154,10 +157,20 @@ fn checksums(p: &mut [u8]) {
 
 impl Router {
     pub fn new(link: Link, seed: u16, extra: Option<Ports>) -> Self {
-        Self {
+        Self::for_slot(link, seed, extra, 0).unwrap()
+    }
+
+    /// Give simultaneous leases separate port ranges even for identical peers
+    /// and identical guest source ports.
+    pub fn for_slot(link: Link, seed: u16, extra: Option<Ports>, slot: usize) -> Option<Self> {
+        if slot >= crate::guest_memory::SLOTS {
+            return None;
+        }
+        Some(Self {
             extra,
             link,
-            next: seed % COUNT,
+            first: FIRST + (slot as u16) * PER_SLOT,
+            next: seed % PER_SLOT,
             flows: Vec::new(),
             pending: VecDeque::new(),
             sent: 0,
@@ -165,7 +178,7 @@ impl Router {
             denied: 0,
             dropped: 0,
             high_water: 0,
-        }
+        })
     }
 
     fn map(&mut self, key: Key, open: bool, now: u64) -> Option<u16> {
@@ -179,8 +192,8 @@ impl Router {
             return None;
         }
         for _ in 0..=FLOWS {
-            let mapped = FIRST + self.next;
-            self.next = (self.next + 1) % COUNT;
+            let mapped = self.first + self.next;
+            self.next = (self.next + 1) % PER_SLOT;
             if !self.flows.iter().any(|f| f.mapped == mapped) {
                 self.flows.push(Flow {
                     key,
@@ -239,7 +252,7 @@ impl Router {
 
     pub fn incoming(&mut self, p: &[u8], now: u64) -> bool {
         if p.len() < 28
-            || !(FIRST..FIRST + COUNT).contains(&word(p, 22))
+            || !(self.first..self.first + PER_SLOT).contains(&word(p, 22))
             || p[16..20] != self.link.ip
             || !packet(p)
         {
@@ -378,6 +391,29 @@ mod tests {
             assert!(r.pop().is_some());
         }
         assert!(!r.readable());
+    }
+
+    #[test]
+    fn simultaneous_routers_keep_identical_guest_flows_separate() {
+        for proto in [TCP, UDP] {
+            let mut a = Router::for_slot(LINK, u16::MAX, None, 0).unwrap();
+            let mut b = Router::for_slot(LINK, u16::MAX, None, 1).unwrap();
+            let mut pa = if proto == TCP {
+                data(TCP, PEER, 443)
+            } else {
+                data(UDP, RESOLVER, 53)
+            };
+            let mut pb = pa.clone();
+            assert!(a.outgoing(&mut pa, 1).is_some());
+            assert!(b.outgoing(&mut pb, 1).is_some());
+            assert_ne!(word(&pa, 20), word(&pb, 20));
+            assert!(!a.incoming(&response(&pb), 2));
+            assert!(!b.incoming(&response(&pa), 2));
+            assert!(a.incoming(&response(&pa), 2));
+            drop(a);
+            assert!(b.incoming(&response(&pb), 2));
+            assert!(b.readable());
+        }
     }
 
     #[test]

@@ -248,7 +248,14 @@ pub struct MemoryStats {
 static MODEL_ARENA_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MODEL_ARENA_CAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static MODEL_ARENA_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static VM_ARENA_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+use cranos_runtime::guest_memory::{Arena, Lease};
+
+static GUEST_RAM: std::sync::Mutex<Arena> = std::sync::Mutex::new(Arena::new());
+
+fn guest_ram() -> std::sync::MutexGuard<'static, Arena> {
+    GUEST_RAM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(feature = "wgpu-custom")]
 static ALLOC_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "wgpu-custom")]
@@ -354,8 +361,8 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
     if base == 0 || cap == 0 {
         return Err("no model arena reserved (insufficient RAM)");
     }
-    let vm_used = VM_ARENA_USED.load(Ordering::Acquire);
-    if size_bytes > cap.saturating_sub(vm_used) {
+    let guests = guest_ram();
+    if size_bytes > guests.model_limit(cap) {
         return Err("model exceeds available physical RAM arena");
     }
     MODEL_ARENA_USED.store(size_bytes, Ordering::Release);
@@ -369,12 +376,14 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
 /// The BSP must serialize this reservation with model and VM creation. Drop
 /// the session and all references before releasing or reusing the model arena.
 pub unsafe fn reserve_dense_kv(elements: usize) -> Result<&'static mut [u16], &'static str> {
+    let guests = guest_ram();
     let (base, capacity) = model_arena_cap_range();
     let used = MODEL_ARENA_USED.load(Ordering::Acquire);
-    let vm = vm_arena_used_bytes();
+    let vm = capacity - guests.model_limit(capacity);
     let range = cranos_runtime::dense_kv_range(used, elements, capacity, vm)
         .ok_or("insufficient model arena for dense KV cache")?;
     MODEL_ARENA_USED.store(range.end, Ordering::Release);
+    drop(guests);
     let ptr = (base as usize + range.start) as *mut u16;
     unsafe {
         core::ptr::write_bytes(ptr, 0, elements);
@@ -387,34 +396,34 @@ pub fn release_model_arena() {
     MODEL_ARENA_USED.store(0, Ordering::Release);
 }
 
-/// Reserves a disposable 2 MiB-aligned slice from the upper tail of the physical arena
-/// for an on-demand micro-VM without overlapping live model weights.
-pub fn acquire_vm_arena(size_bytes: usize) -> Result<(u64, usize), &'static str> {
-    const ALIGN: usize = 2 << 20;
-    let want = size_bytes.max(ALIGN).div_ceil(ALIGN) * ALIGN;
-    let base = MODEL_ARENA_BASE.load(Ordering::Acquire);
-    let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
-    let llm_used = MODEL_ARENA_USED.load(Ordering::Acquire).div_ceil(ALIGN) * ALIGN;
-    if base == 0 || cap < llm_used.saturating_add(want) {
-        return Err("insufficient free arena RAM for micro-VM");
-    }
-    if VM_ARENA_USED
-        .compare_exchange(0, want, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err("disposable micro-VM arena already reserved");
-    }
-    Ok((base + (cap - want) as u64, want))
+/// Model growth and guest reservations share a single admission lock.
+pub fn acquire_vm_arena(size_bytes: usize) -> Result<(u64, Lease), &'static str> {
+    let mut guests = guest_ram();
+    let (base, cap) = model_arena_cap_range();
+    if base == 0 { return Err("no physical arena for micro-VM"); }
+    let lease = guests.reserve(cap, MODEL_ARENA_USED.load(Ordering::Acquire), size_bytes)?;
+    Ok((base + lease.offset() as u64, lease))
 }
 
-/// Reclaims 100% of the active disposable micro-VM arena slice.
-pub fn release_vm_arena() {
-    VM_ARENA_USED.store(0, Ordering::Release);
+pub fn vm_arena_accessible(lease: Lease) -> bool {
+    guest_ram().accessible(lease)
 }
 
-/// Returns bytes currently reserved by an active disposable micro-VM (`0` at rest).
+pub fn vm_arena_reserved(lease: Lease) -> bool {
+    guest_ram().contains(lease)
+}
+
+pub fn release_vm_arena(lease: Lease) -> bool {
+    guest_ram().release(lease)
+}
+
+pub fn quarantine_vm_arena(lease: Lease) {
+    guest_ram().quarantine(lease);
+}
+
+/// Actual reserved bytes, including any quarantined DMA memory.
 pub fn vm_arena_used_bytes() -> usize {
-    VM_ARENA_USED.load(Ordering::Acquire)
+    guest_ram().used()
 }
 
 /// Returns `(phys_base, capacity_bytes)` of the 2 MiB-aligned Model Arena (`(0, 0)` if unreserved).
@@ -431,7 +440,7 @@ pub fn free_arena_range() -> Option<(u64, usize)> {
     let base = MODEL_ARENA_BASE.load(Ordering::Acquire);
     let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
     let used = MODEL_ARENA_USED.load(Ordering::Acquire);
-    let vm_used = VM_ARENA_USED.load(Ordering::Acquire);
+    let vm_used = vm_arena_used_bytes();
     if base != 0 && cap >= (16 << 20) && used == 0 && vm_used == 0 {
         Some((base, cap))
     } else {

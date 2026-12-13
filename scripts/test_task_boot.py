@@ -132,7 +132,7 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None, no_vnc=False):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, memory_mib=4096, virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None, no_vnc=False):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -161,7 +161,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         accel.extend(["-icount", "shift=0,sleep=off"])
     esp_limit = f",throttling.bps-read={int(esp_read_bps)}" if esp_read_bps else ""
     cmd = [
-        "qemu-system-x86_64", "-machine", "q35", *accel, "-m", "4096", "-smp", "2",
+        "qemu-system-x86_64", "-machine", "q35", *accel, "-m", str(memory_mib), "-smp", "2",
         "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
         "-drive", f"if=pflash,format=raw,file={variables}",
         "-drive", f"id=esp,if=none,format=raw,file={image}{esp_limit}",

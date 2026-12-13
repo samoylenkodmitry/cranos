@@ -23,6 +23,7 @@ enum cranos_nvenc_opcode {
     CRANOS_NVENC_OP_REGISTER_SLOT = 5,
     CRANOS_NVENC_OP_ENCODE_SLOT   = 6,
     CRANOS_NVENC_OP_UNREGISTER_SLOT = 7,
+    CRANOS_NVENC_OP_CLOSE_SESSION = 8,
 };
 
 enum cranos_nvenc_status {

@@ -12,15 +12,17 @@
 //!    restoring bare-metal GPU ownership with zero Linux left running.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 use std::sync::Mutex;
 
-use cranos_runtime::gpu_protocol::ServiceBackingRegions;
+use cranos_runtime::gpu_protocol::{FrameDecoder, Opcode, ServiceBackingRegions};
 use cranos_runtime::gpu_service::{ClientGrant, RevocationId, ShmWindow};
 use cranos_runtime::npt_plan::NptDiff;
+use cranos_runtime::nvenc_bridge::{LiveResourceInfo, NvencBridge};
 use cranos_runtime::venus_bridge::{GuestCompletion, GuestNptAction, VenusBridge};
 
 use crate::npt::NptTable;
@@ -37,10 +39,69 @@ pub const MAX_VENUS_CLIENTS: usize = 4;
 
 struct ActiveService {
     bridge: Option<VenusBridge>,
+    nvenc: NvencBridge,
+    service_rx_decoder: FrameDecoder,
+    service_tx_buf: VecDeque<u8>,
     refcount: usize,
     stopping: bool,
     service_vm_alive: bool,
     failed: Option<String>,
+}
+
+impl ActiveService {
+    fn new() -> Self {
+        Self {
+            bridge: None,
+            nvenc: NvencBridge::new(false),
+            service_rx_decoder: FrameDecoder::new(),
+            service_tx_buf: VecDeque::new(),
+            refcount: 1,
+            stopping: false,
+            service_vm_alive: true,
+            failed: None,
+        }
+    }
+}
+
+fn live_nvenc_resource(
+    bridge: Option<&VenusBridge>,
+    grant: ClientGrant,
+    resource_id: u32,
+) -> Option<LiveResourceInfo> {
+    let info = bridge?.live_resource_info(grant, resource_id)?;
+    Some(LiveResourceInfo {
+        incarnation: info.incarnation,
+        size: info.size,
+    })
+}
+
+fn drain_venus_invalidations(svc: &mut ActiveService) {
+    let Some(bridge) = svc.bridge.as_mut() else {
+        return;
+    };
+    for (grant, resource_id) in bridge.drain_invalidated_resources() {
+        svc.nvenc.invalidate_resource(grant, resource_id);
+    }
+}
+
+fn refill_service_tx_buf(svc: &mut ActiveService) {
+    if !svc.service_tx_buf.is_empty() {
+        return;
+    }
+    // Drain already-queued whole NVENC frames ahead of queued Venus frames so both protocols
+    // share 0xD000_5000 without mid-frame interleaving (an in-flight Bind/Encode defers its
+    // UNBIND until its reply returns).
+    if let Some(frame) = svc.nvenc.pop_service_tx_frame()
+        && let Ok(encoded) = frame.encode()
+    {
+        svc.service_tx_buf.extend(encoded);
+        return;
+    }
+    if let Some(bridge) = svc.bridge.as_mut()
+        && bridge.has_service_tx()
+    {
+        svc.service_tx_buf.extend(bridge.drain_service_tx(usize::MAX));
+    }
 }
 
 enum ServiceState {
@@ -62,6 +123,7 @@ fn lock_state() -> std::sync::MutexGuard<'static, ServiceState> {
 pub struct VenusClientLease {
     grant: ClientGrant,
     shm: ShmWindow,
+    nvenc: bool,
     detached: bool,
 }
 
@@ -72,6 +134,10 @@ impl VenusClientLease {
 
     pub const fn shm(&self) -> ShmWindow {
         self.shm
+    }
+
+    pub const fn nvenc_enabled(&self) -> bool {
+        self.nvenc
     }
 
     /// Explicitly unmaps all active Venus blobs from `npt`, flushes the guest TLB, confirms (or
@@ -151,8 +217,13 @@ impl Drop for AcquireGuard {
 }
 
 /// Acquires an isolated Venus client grant, booting the on-demand GPU-service micro-VM first if
-/// it is not already running.
-pub async fn acquire_venus_client(scanout_w: u32, scanout_h: u32) -> Result<VenusClientLease, String> {
+/// it is not already running. When `nvenc` is `true`, also registers the guest on the opt-in
+/// `0xD000_5000` NVENC side channel.
+pub async fn acquire_venus_client(
+    scanout_w: u32,
+    scanout_h: u32,
+    nvenc: bool,
+) -> Result<VenusClientLease, String> {
     let shm = ShmWindow::new(VENUS_SHM_GUEST_BASE, VENUS_SHM_BYTES)?;
 
     // Wait cooperatively if a prior GPU-service instance is finishing its FLR teardown.
@@ -172,24 +243,12 @@ pub async fn acquire_venus_client(scanout_w: u32, scanout_h: u32) -> Result<Venu
         let mut guard = lock_state();
         match &mut *guard {
             ServiceState::Idle => {
-                *guard = ServiceState::Active(Box::new(ActiveService {
-                    bridge: None,
-                    refcount: 1,
-                    stopping: false,
-                    service_vm_alive: true,
-                    failed: None,
-                }));
+                *guard = ServiceState::Active(Box::new(ActiveService::new()));
                 true
             }
             ServiceState::Active(svc) => {
                 if !svc.service_vm_alive {
-                    *guard = ServiceState::Active(Box::new(ActiveService {
-                        bridge: None,
-                        refcount: 1,
-                        stopping: false,
-                        service_vm_alive: true,
-                        failed: None,
-                    }));
+                    *guard = ServiceState::Active(Box::new(ActiveService::new()));
                     true
                 } else {
                     svc.refcount += 1;
@@ -236,7 +295,7 @@ pub async fn acquire_venus_client(scanout_w: u32, scanout_h: u32) -> Result<Venu
         cranos_runtime::checkpoint().await;
     }
 
-    // Register isolated client worker (OP_CLIENT_OPEN).
+    // Register isolated client worker (OP_CLIENT_OPEN) and opt-in NVENC side channel.
     let grant = {
         let mut guard = lock_state();
         match &mut *guard {
@@ -245,7 +304,15 @@ pub async fn acquire_venus_client(scanout_w: u32, scanout_h: u32) -> Result<Venu
                     .bridge
                     .as_mut()
                     .ok_or_else(|| String::from("GPU-service bridge missing"))?;
-                bridge.register_client(shm, VENUS_CLIENT_QUOTA_BYTES, scanout_w, scanout_h)?
+                let grant =
+                    bridge.register_client(shm, VENUS_CLIENT_QUOTA_BYTES, scanout_w, scanout_h)?;
+                if nvenc {
+                    if let Err(err) = svc.nvenc.register_client(grant) {
+                        let _ = bridge.close_client(grant);
+                        return Err(err);
+                    }
+                }
+                grant
             }
             ServiceState::Idle => return Err(String::from("GPU-service micro-VM unavailable")),
         }
@@ -285,6 +352,7 @@ pub async fn acquire_venus_client(scanout_w: u32, scanout_h: u32) -> Result<Venu
     Ok(VenusClientLease {
         grant,
         shm,
+        nvenc,
         detached: false,
     })
 }
@@ -332,6 +400,8 @@ pub fn notify_service_vm_exited(error: Option<String>) {
             if let Some(bridge) = svc.bridge.as_mut() {
                 bridge.mark_service_dead();
             }
+            svc.nvenc.mark_service_dead();
+            svc.service_tx_buf.clear();
             svc.refcount == 0
         }
         ServiceState::Idle => false,
@@ -379,7 +449,9 @@ pub fn has_service_tx() -> bool {
     matches!(
         &*lock_state(),
         ServiceState::Active(svc)
-            if svc.bridge.as_ref().is_some_and(VenusBridge::has_service_tx)
+            if !svc.service_tx_buf.is_empty()
+                || svc.nvenc.has_service_tx()
+                || svc.bridge.as_ref().is_some_and(VenusBridge::has_service_tx)
     )
 }
 
@@ -397,7 +469,10 @@ pub fn is_service_stopping() -> bool {
 pub fn service_needs_poll() -> bool {
     match &*lock_state() {
         ServiceState::Active(svc) if svc.service_vm_alive => {
-            svc.stopping || svc.bridge.as_ref().is_none_or(VenusBridge::needs_service_poll)
+            svc.stopping
+                || !svc.service_tx_buf.is_empty()
+                || svc.nvenc.has_pending_service_ops()
+                || svc.bridge.as_ref().is_none_or(VenusBridge::needs_service_poll)
         }
         _ => false,
     }
@@ -417,30 +492,101 @@ pub fn poll_waiting_fences() {
 
 /// Drains up to `max_bytes` of framed requests destined for the GPU-service VM (`0xD000_5000` RX).
 pub fn drain_service_tx(max_bytes: usize) -> Vec<u8> {
+    if max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut guard = lock_state();
+    let ServiceState::Active(svc) = &mut *guard else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    while out.len() < max_bytes {
+        if svc.service_tx_buf.is_empty() {
+            refill_service_tx_buf(svc);
+            if svc.service_tx_buf.is_empty() {
+                break;
+            }
+        }
+        let take = svc.service_tx_buf.len().min(max_bytes - out.len());
+        out.extend(svc.service_tx_buf.drain(..take));
+    }
+    out
+}
+
+/// Feeds incoming reply bytes from the GPU-service VM (`0xD000_5000` TX) into [`VenusBridge`]
+/// and [`NvencBridge`], routing each decoded frame by its disjoint opcode/sequence namespace.
+pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut guard = lock_state();
+    let ServiceState::Active(svc) = &mut *guard else {
+        return Ok(());
+    };
+    svc.service_rx_decoder.push_bytes(bytes)?;
+    let mut first_err: Option<String> = None;
+    while let Some(frame) = svc.service_rx_decoder.next_frame()? {
+        if NvencBridge::is_nvenc_service_frame(frame.header.opcode, frame.header.seq) {
+            let bridge_ref = svc.bridge.as_ref();
+            if let Err(err) = svc
+                .nvenc
+                .handle_service_frame(frame, |g, rh| live_nvenc_resource(bridge_ref, g, rh))
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            continue;
+        }
+        let is_hello = frame.header.opcode == Opcode::Hello;
+        let encoded = frame.encode()?;
+        if let Some(bridge) = svc.bridge.as_mut() {
+            if let Err(err) = bridge.push_service_rx(&encoded)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            if is_hello && let Some(hello) = bridge.hello() {
+                svc.nvenc.set_nvenc_available(hello.nvenc_available);
+            }
+        }
+        drain_venus_invalidations(svc);
+    }
+    if let Some(err) = first_err {
+        Err(err)
+    } else {
+        Ok(())
+    }
+}
+
+/// Returns `true` when reply bytes are queued for opt-in VR guest `grant`'s `0xD000_5000` RX ring.
+pub fn has_guest_nvenc_tx(grant: ClientGrant) -> bool {
+    matches!(
+        &*lock_state(),
+        ServiceState::Active(svc) if svc.nvenc.has_guest_tx(grant)
+    )
+}
+
+/// Drains up to `max_bytes` of `"CNVG"` reply bytes into opt-in VR guest `grant`.
+pub fn drain_guest_nvenc_tx(grant: ClientGrant, max_bytes: usize) -> Vec<u8> {
     match &mut *lock_state() {
-        ServiceState::Active(svc) => svc
-            .bridge
-            .as_mut()
-            .map_or_else(Vec::new, |b| b.drain_service_tx(max_bytes)),
+        ServiceState::Active(svc) => svc.nvenc.drain_guest_tx(grant, max_bytes),
         ServiceState::Idle => Vec::new(),
     }
 }
 
-/// Feeds incoming reply bytes from the GPU-service VM (`0xD000_5000` TX) into [`VenusBridge`].
-pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
+/// Feeds incoming `"CNVG"` request bytes from opt-in VR guest `grant`'s `0xD000_5000` TX queue.
+pub fn push_guest_nvenc_rx(grant: ClientGrant, bytes: &[u8]) -> Result<(), String> {
     if bytes.is_empty() {
         return Ok(());
     }
     let mut guard = lock_state();
     match &mut *guard {
         ServiceState::Active(svc) => {
-            if let Some(bridge) = svc.bridge.as_mut() {
-                bridge.push_service_rx(bytes)
-            } else {
-                Ok(())
-            }
+            let bridge_ref = svc.bridge.as_ref();
+            svc.nvenc
+                .push_guest_rx(grant, bytes, |g, rh| live_nvenc_resource(bridge_ref, g, rh))
         }
-        ServiceState::Idle => Ok(()),
+        ServiceState::Idle => Err(String::from("GPU-service micro-VM not active")),
     }
 }
 
@@ -454,11 +600,15 @@ pub fn submit_guest_cmd(
     let mut guard = lock_state();
     match &mut *guard {
         ServiceState::Active(svc) => {
-            let bridge = svc
-                .bridge
-                .as_mut()
-                .ok_or_else(|| String::from("GPU-service bridge not initialized"))?;
-            bridge.submit_guest_cmd(grant, token, req_bytes, resp_cap)
+            let res = {
+                let bridge = svc
+                    .bridge
+                    .as_mut()
+                    .ok_or_else(|| String::from("GPU-service bridge not initialized"))?;
+                bridge.submit_guest_cmd(grant, token, req_bytes, resp_cap)
+            };
+            drain_venus_invalidations(svc);
+            res
         }
         ServiceState::Idle => Err(String::from("GPU-service micro-VM not active")),
     }
@@ -515,16 +665,17 @@ pub fn status_json() -> String {
                         b.has_waiting_fences(),
                         b.inflight_op_count(),
                         b.queued_cmd_count(),
-                        b.service_tx_len(),
+                        b.service_tx_len() + svc.service_tx_buf.len(),
                         b.ready_completion_count(),
                     ),
-                    None => (false, 0, 0, 0, false, 0, 0, 0, 0),
+                    None => (false, 0, 0, 0, false, 0, 0, svc.service_tx_buf.len(), 0),
                 };
             format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{}}}"#,
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{}}}"#,
                 svc.service_vm_alive,
                 svc.stopping,
                 ready,
+                svc.nvenc.is_nvenc_available(),
                 svc.refcount,
                 clients,
                 spans,
@@ -541,11 +692,16 @@ pub fn status_json() -> String {
 
 fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
     match &mut *lock_state() {
-        ServiceState::Active(svc) => svc
-            .bridge
-            .as_mut()
-            .and_then(|b| b.close_client(grant).ok())
-            .unwrap_or_default(),
+        ServiceState::Active(svc) => {
+            svc.nvenc.close_client(grant);
+            let actions = svc
+                .bridge
+                .as_mut()
+                .and_then(|b| b.close_client(grant).ok())
+                .unwrap_or_default();
+            drain_venus_invalidations(svc);
+            actions
+        }
         ServiceState::Idle => Vec::new(),
     }
 }

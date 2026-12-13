@@ -225,15 +225,16 @@ def main():
         mock_sock = Path(td) / "mock-nvenc.sock"
         mock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         mock_srv.bind(str(mock_sock))
-        mock_srv.listen(2)
+        mock_srv.listen(8)
         large_bs = bytes((i * 37 + 11) & 0xFF for i in range(300 * 1024))
         mock_done = threading.Event()
+        close_calls = [0]
         def run_mock_nvenc():
             NV_MAGIC = 0x434E5645
             NV_HDR = "<IHHIIQ"
             NV_HDR_SZ = struct.calcsize(NV_HDR)
             try:
-                for _ in range(2):
+                for _ in range(7):
                     conn, _ = mock_srv.accept()
                     with conn:
                         while True:
@@ -247,6 +248,10 @@ def main():
                                 conn.sendall(struct.pack(NV_HDR, NV_MAGIC, 1, op, 0, 0, nseq))
                             elif op == 6:  # ENCODE_SLOT
                                 _slot, _flags, fidx = struct.unpack("<IIQ", body)
+                                if fidx == 91:
+                                    # Valid worker ERR_ENCODE (4) reply -> supervisor maps ERR_RENDERER and drops session.
+                                    conn.sendall(struct.pack(NV_HDR, NV_MAGIC, 1, op, 4, 0, nseq))
+                                    continue
                                 if fidx == 77:
                                     resp_body = struct.pack("<QIIII", fidx, len(large_bs), 1234, 3, 0) + large_bs
                                 elif fidx == 79:
@@ -256,6 +261,17 @@ def main():
                                     # Deliberate mismatched frame_index to prove fail-closed session drop.
                                     resp_body = struct.pack("<QIIII", fidx + 1, 4, 100, 0, 0) + b"\x00\x00\x00\x01"
                                 conn.sendall(struct.pack(NV_HDR, NV_MAGIC, 1, op, 0, len(resp_body), nseq) + resp_body)
+                            elif op == 7:  # UNREGISTER_SLOT
+                                # Valid worker ERR_CUDA (3) reply -> supervisor maps ERR_RENDERER and drops session.
+                                conn.sendall(struct.pack(NV_HDR, NV_MAGIC, 1, op, 3, 0, nseq))
+                            elif op == 8:  # CLOSE_SESSION
+                                close_calls[0] += 1
+                                if close_calls[0] <= 3:
+                                    conn.sendall(struct.pack(NV_HDR, NV_MAGIC, 1, op, 0, 0, nseq))
+                                    break
+                                # Fourth CLOSE_SESSION intentionally stalls past worker timeout.
+                                time.sleep(1.2)
+                                break
             finally:
                 mock_done.set()
         t_mock = threading.Thread(target=run_mock_nvenc, daemon=True)
@@ -263,7 +279,7 @@ def main():
         mc, md = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         os.set_inheritable(md.fileno(), True)
         mproc = subprocess.Popen(
-            [str(exe), "--fd", str(md.fileno()), "--nvenc-socket", str(mock_sock)],
+            [str(exe), "--fd", str(md.fileno()), "--worker-timeout-ms", "400", "--nvenc-socket", str(mock_sock)],
             pass_fds=(md.fileno(),),
         )
         md.close()
@@ -273,6 +289,8 @@ def main():
             if os.access("/usr/lib/libnvidia-encode.so.1", os.R_OK):
                 assert struct.unpack("<IIII", hbody)[3] == 1
             st, _ = rpc(mc, OP_CLIENT_OPEN, 1, 2)
+            assert st == OK
+            st, _ = rpc(mc, OP_CLIENT_OPEN, 2, 200)
             assert st == OK
             nv_init_m = struct.pack("<IIIIIIII", 2048, 1024, 90, 1, 60_000_000, 80_000_000, 0, 0)
             st, _ = rpc(mc, OP_NVENC_INIT, 1, 3, nv_init_m)
@@ -304,7 +322,33 @@ def main():
             assert st == OK
             st, _ = rpc(mc, OP_NVENC_ENCODE_SLOT, 1, 12, struct.pack("<IIQ", 0, 0, 88))
             assert st == ERR_RENDERER
-            print("NVENC CHUNKED FRAME PATH: 300 KiB reassembly + bounds + 0-byte & frame_index mismatch drop verified")
+            # Valid worker ERR_ENCODE (4) must map to ERR_RENDERER and drop supervisor ownership so
+            # the SAME alive client immediately recovers with OP_NVENC_INIT (never ERR_DUPLICATE).
+            st, _ = rpc(mc, OP_NVENC_INIT, 1, 13, nv_init_m)
+            assert st == OK
+            st, _ = rpc(mc, OP_NVENC_ENCODE_SLOT, 1, 14, struct.pack("<IIQ", 0, 0, 91))
+            assert st == ERR_RENDERER and close_calls[0] == 1
+            st, _ = rpc(mc, OP_NVENC_INIT, 1, 15, nv_init_m)
+            assert st == OK, f"same alive guest wedged after ERR_ENCODE: {st}"
+            # Valid worker ERR_CUDA (3) on UNBIND must also drop supervisor ownership so a SIBLING
+            # guest immediately acquires NVENC (never ERR_CAPACITY).
+            st, _ = rpc(mc, OP_NVENC_UNBIND_SLOT, 1, 16, struct.pack("<II", 0, 0))
+            assert st == ERR_RENDERER and close_calls[0] == 2
+            st, _ = rpc(mc, OP_NVENC_INIT, 2, 17, nv_init_m)
+            assert st == OK, f"sibling guest wedged after ERR_CUDA: {st}"
+            # Confirmed OP_NVENC_SHUTDOWN uses CRANOS_NVENC_OP_CLOSE_SESSION and keeps worker alive.
+            st, _ = rpc(mc, OP_NVENC_SHUTDOWN, 2, 18)
+            assert st == OK and close_calls[0] == 3
+            # Stalled worker on OP_CLOSE_SESSION must cause OP_NVENC_SHUTDOWN -> ERR_RENDERER (never OK).
+            st, _ = rpc(mc, OP_NVENC_INIT, 1, 19, nv_init_m)
+            assert st == OK
+            t_sd = time.monotonic()
+            st, _ = rpc(mc, OP_NVENC_SHUTDOWN, 1, 20)
+            sd_elapsed = time.monotonic() - t_sd
+            assert st == ERR_RENDERER and sd_elapsed < 2.0, (
+                f"stalled shutdown must fail with ERR_RENDERER, got {st} in {sd_elapsed:.2f}s"
+            )
+            print("NVENC CHUNKED FRAME, ERR RECOVERY & SHUTDOWN FENCE: 300 KiB reassembly + ERR_ENCODE/ERR_CUDA owner drop + confirmed/stalled shutdown verified")
         finally:
             mc.close()
             mproc.wait(timeout=10)
@@ -432,6 +476,11 @@ def main():
                 st, _ = rpc(s_client, OP_NVENC_BIND_RESOURCE, 10, seq, struct.pack("<IIIIQQ", 999, 0, 0, 0, 65536, 0))
                 seq += 1
                 assert st == ERR_RENDERER, f"expected ERR_RENDERER for missing resource, got {st}"
+                # Missing-resource ERR_RENDERER must drop supervisor session so alive client 10 can
+                # re-init cleanly without ERR_DUPLICATE (matching host NvencBridge drop semantics).
+                st, _ = rpc(s_client, OP_NVENC_INIT, 10, seq, nv_init)
+                seq += 1
+                assert st == OK, f"expected client 10 recovery after bind ERR_RENDERER, got {st}"
                 st, _ = rpc(s_client, OP_NVENC_ENCODE_SLOT, 10, seq, struct.pack("<IIQ", 0, 1, 0))
                 seq += 1
                 assert st == ERR_INVALID, f"expected ERR_INVALID for unbound slot, got {st}"
@@ -476,7 +525,21 @@ def main():
                 st, _ = rpc(s_client, OP_NVENC_SHUTDOWN, 20, seq)
                 seq += 1
                 assert st == OK
-                # Hung NVENC worker must time out boundedly without wedging Venus clients.
+                assert nvenc_proc.poll() is None, "OP_NVENC_SHUTDOWN must keep nvenc worker daemon alive"
+                # Stalled real NVENC worker during OP_NVENC_SHUTDOWN must fail with ERR_RENDERER (not OK).
+                st, _ = rpc(s_client, OP_NVENC_INIT, 20, seq, nv_init)
+                seq += 1
+                assert st == OK
+                os.kill(nvenc_proc.pid, signal.SIGSTOP)
+                t0 = time.monotonic()
+                st, _ = rpc(s_client, OP_NVENC_SHUTDOWN, 20, seq)
+                sd_elapsed = time.monotonic() - t0
+                seq += 1
+                os.kill(nvenc_proc.pid, signal.SIGCONT)
+                assert st == ERR_RENDERER and sd_elapsed < 2.5, (
+                    f"expected bounded ERR_RENDERER on stalled nvenc shutdown, got {st} in {sd_elapsed:.2f}s"
+                )
+                # Hung NVENC worker must also time out boundedly on OP_NVENC_INIT without wedging Venus clients.
                 os.kill(nvenc_proc.pid, signal.SIGSTOP)
                 t0 = time.monotonic()
                 st, _ = rpc(s_client, OP_NVENC_INIT, 20, seq, nv_init)
@@ -486,7 +549,7 @@ def main():
                 assert st == ERR_RENDERER and nv_elapsed < 2.5, (
                     f"expected bounded ERR_RENDERER on hung nvenc worker, got {st} in {nv_elapsed:.2f}s"
                 )
-                print(f"NVENC CRASH & HANG RECOVERY: takeover OK; hung nvenc timed out in {nv_elapsed:.2f}s")
+                print(f"NVENC CRASH & HANG RECOVERY: takeover OK; stalled shutdown={sd_elapsed:.2f}s hung init={nv_elapsed:.2f}s")
             print("SIBLING SURVIVAL: client 20 remained healthy across client 10 SIGKILL")
 
             # 6. Close crashed Client 10 — pinned backing fd MUST STILL BE HELD by supervisor until

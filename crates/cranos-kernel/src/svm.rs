@@ -858,6 +858,9 @@ async unsafe fn run_guest_sliced(
     }
     if let Some(ref vlease) = venus_lease {
         mmio_bus.enable_venus(vlease.grant(), vlease.shm());
+        if vlease.nvenc_enabled() {
+            mmio_bus.enable_guest_nvenc(vlease.grant());
+        }
     } else if let Some((grant, shm, bridge, pump)) = local_venus {
         mmio_bus.enable_venus_local(grant, shm, bridge);
         local_venus_pump = Some(pump);
@@ -1053,7 +1056,7 @@ async unsafe fn run_guest_sliced(
                 // Flush before resuming with this guest's NPT root.
                 wr_u8(v, VMCB_TLB_CONTROL, 1);
                 let resumed = core::arch::x86_64::_rdtsc();
-                if gpu_service_ctrl {
+                if mmio_bus.has_gpu_ctrl() {
                     let _ = mmio_bus.pump_gpu_ctrl(gbase, ram.size_bytes);
                 }
                 if let Some(npt) = dynamic_npt.as_mut()
@@ -1081,7 +1084,7 @@ async unsafe fn run_guest_sliced(
                 }
                 slice_start = resumed;
             }
-            if gpu_service_ctrl {
+            if mmio_bus.has_gpu_ctrl() {
                 let _ = mmio_bus.pump_gpu_ctrl(gbase, ram.size_bytes);
                 if mmio_bus.gpu_ctrl_irq_pending() && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
                     inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, 3, &mut last_tick);
@@ -1530,7 +1533,7 @@ async unsafe fn run_guest_sliced(
                                 ram.size_bytes,
                             );
                         }
-                        if gpu_service_ctrl {
+                        if mmio_bus.has_gpu_ctrl() {
                             let _ = mmio_bus.pump_gpu_ctrl(gbase, ram.size_bytes);
                         }
                         if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
@@ -1545,10 +1548,10 @@ async unsafe fn run_guest_sliced(
                 VMEXIT_HLT => {
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 1 };
-                    if gpu_service_ctrl {
-                        if crate::gpu_bridge::is_service_stopping() {
-                            break;
-                        }
+                    if gpu_service_ctrl && crate::gpu_bridge::is_service_stopping() {
+                        break;
+                    }
+                    if mmio_bus.has_gpu_ctrl() {
                         let _ = mmio_bus.pump_gpu_ctrl(gbase, ram.size_bytes);
                     }
                     if inject_gpu_msi(v, &mut pci_rt) {
@@ -2030,11 +2033,18 @@ pub async fn run_installed(
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
     }
-    let _network = if target.web {
-        Some(crate::net::guest::Lease::open(id, target.extra)?)
-    } else { None };
+    let _network = if target.web || target.vr_grant.is_some() {
+        Some(crate::net::guest::Lease::open_with_grants(
+            id,
+            target.web,
+            target.extra,
+            target.vr_grant,
+        )?)
+    } else {
+        None
+    };
     let venus_lease = if target.render == Some(cranos_runtime::render::Backend::Venus) {
-        Some(crate::gpu_bridge::acquire_venus_client(1120, 700).await?)
+        Some(crate::gpu_bridge::acquire_venus_client(1120, 700, target.nvenc).await?)
     } else {
         None
     };

@@ -45,6 +45,7 @@ static WINDOWS: Mutex<Windows> = Mutex::new(Windows {
 });
 
 struct Window {
+    saved: bool,
     app: Option<usize>,
     channel: Channel,
     front: Option<ImageBitmap>,
@@ -127,19 +128,22 @@ pub struct Lease(pub Binding, Option<String>);
 impl Lease {
     // Instance zero belongs to the CRNW connection. Build and application IDs are nonzero.
     pub fn attach(instance: u64, origin: Option<(u32, u32)>) -> Result<Self, &'static str> {
-        Self::open(instance, origin, None)
+        Self::open(instance, origin, None, false)
     }
 
-    pub fn application(instance: u64, index: usize) -> Result<Self, &'static str> {
-        Self::open(instance, None, Some(index))
+    pub fn application(instance: u64, index: usize, saved: bool) -> Result<Self, &'static str> {
+        Self::open(instance, None, Some(index), saved)
     }
 
-    fn open(instance: u64, origin: Option<(u32, u32)>, app: Option<usize>) -> Result<Self, &'static str> {
+    fn open(instance: u64, origin: Option<(u32, u32)>, app: Option<usize>, saved: bool) -> Result<Self, &'static str> {
         let mut slots = windows();
         if slots.items.iter().any(|w| w.app.is_none() || app.is_none())
             || slots.items.len() >= crate::tools::APP_SLOTS
         {
             return Err("guest window busy");
+        }
+        if saved && slots.items.iter().any(|w| w.saved && w.app == app) {
+            return Err("Saved session already running. Use Resume or Temporary.");
         }
         slots.blur();
         slots.menu = false;
@@ -148,6 +152,7 @@ impl Lease {
             surface: cranos_runtime::lifecycle::allocate_id(),
         };
         slots.items.push(Window {
+            saved,
             app,
             channel: Channel::new(id),
             front: None,
@@ -507,12 +512,13 @@ pub fn status_json() -> String {
     };
     format!(
         concat!(
-            r#"{{"active":true,"sessions":[{}],"menu":{},"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
+            r#"{{"active":true,"sessions":[{}],"menu":{},"saved":{},"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
             r#""frames":{},"rejected":{},"presented":{},"pending":{},"frame_bytes":{},"queued":{},"consumed":{},"dropped":{},"#,
             r#""gpu_imports":{},"cpu_imports":{},"import_us":{},"render":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{}}}"#
         ),
         sessions.join(","),
         slot.menu,
+        w.saved,
         c.id.instance,
         c.id.surface,
         w.focused,
@@ -541,12 +547,12 @@ pub fn status_json() -> String {
 
 pub fn subtitle() -> String {
     match windows().items.last() {
-        None => "Disposable Linux".into(),
+        None => "Linux applications".into(),
         Some(w) if w.channel.id.instance == 0 => "Remote display".into(),
         Some(w) if w.front.is_none() => "Starting Linux".into(),
         Some(w) => {
             let label = w.app.and_then(|i| catalog().get(i)).map_or("Linux", |a| a.label.as_str());
-            format!("{label}    {} x {}", w.size.0, w.size.1)
+            format!("{label}    {}    {} x {}", if w.saved { "Saved" } else { "Temporary" }, w.size.0, w.size.1)
         }
     }
 }
@@ -555,7 +561,7 @@ pub fn subtitle() -> String {
 #[composable(no_skip)]
 pub fn GuestView(
     revision: u64,
-    start: impl Fn(Option<usize>) + Clone + 'static,
+    start: impl Fn(Option<usize>, bool) + Clone + 'static,
     resume: impl Fn(u64, u64) + Clone + 'static,
 ) {
     let _ = revision;
@@ -564,7 +570,7 @@ pub fn GuestView(
         let current = slot.items.last();
         let from = current.map_or(0, |w| w.channel.id.surface);
         let view = current.filter(|_| !slot.menu).map(|w| (w.channel.id, w.seq, w.front.clone()));
-        let running: Vec<_> = slot.items.iter().filter_map(|w| Some((w.app?, w.channel.id.surface))).collect();
+        let running: Vec<_> = slot.items.iter().filter_map(|w| Some((w.app?, w.channel.id.surface, w.saved))).collect();
         (view, running, from)
     };
     if let Some((id, seq, Some(image))) = view {
@@ -612,14 +618,14 @@ pub fn GuestView(
             } else if entries.is_empty() {
                 "Drag to draw. Select a color below the canvas or press 1 to 8. The arrow keys move the cursor. Space paints. Escape exits."
             } else {
-                "Apps switches between sessions. Close ends the selected session and discards its files."
+                "Apps switches sessions. A saved home keeps files after close. A temporary session starts empty."
             };
             Text(help.to_owned(), Modifier::empty(), de_txt(ink, 14.));
             if !busy {
-                for &(index, surface) in &running {
+                for &(index, surface, saved) in &running {
                     let select = resume.clone();
                     DeBtn(
-                        format!("Resume {}  #{}", entries[index].label, surface),
+                        format!("Resume {}  #{}  {}", entries[index].label, surface, if saved { "Saved" } else { "Temporary" }),
                         Color::from_rgb_u8(24, 103, 86),
                         ink,
                         move || select(from, surface),
@@ -628,11 +634,25 @@ pub fn GuestView(
                 if running.len() >= crate::tools::APP_SLOTS { return; }
                 for (index, entry) in entries.iter().enumerate() {
                     let launch = start.clone();
-                    DeBtn(
-                        entry.label.clone(),
-                        Color::from_rgb_u8(33, 88, 149),
-                        ink,
-                        move || launch(Some(index)),
+                    let saved = entry.home.is_some();
+                    let label = entry.label.clone();
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(10.)),
+                        move || {
+                            let open = launch.clone();
+                            DeBtn(
+                                if saved { format!("{label}    Saved") } else { label.clone() },
+                                Color::from_rgb_u8(33, 88, 149),
+                                ink,
+                                move || open(Some(index), false),
+                            );
+                            if saved {
+                                let scratch = launch.clone();
+                                DeBtn("Temporary".into(), Color::from_rgb_u8(67, 78, 98), ink,
+                                    move || scratch(Some(index), true));
+                            }
+                        },
                     );
                 }
                 if entries.is_empty() {
@@ -641,7 +661,7 @@ pub fn GuestView(
                         "Start Linux".into(),
                         Color::from_rgb_u8(33, 88, 149),
                         ink,
-                        move || sketch(None),
+                        move || sketch(None, true),
                     );
                 }
             }

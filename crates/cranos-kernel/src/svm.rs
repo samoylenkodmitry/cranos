@@ -132,6 +132,7 @@ fn pending_device_irq(bus: &crate::svm_mmio::MmioBus<'_>, pic_imr: u8, next: &mu
         (VIRTIO_BLK_PIC_IRQ, bus.blk_irq_pending()),
         (VIRTIO_BLK_RW_PIC_IRQ, bus.blk_rw_irq_pending()),
         (7, bus.render_irq_pending()),
+        (3, bus.volume_irq_pending()),
     ];
     for _ in 0..lines.len() {
         let (line, pending) = lines[*next];
@@ -788,8 +789,13 @@ async unsafe fn run_guest_sliced(
     let mut intr_exits = 0u32;
     let mut mmio_exits = 0u32;
     let mut mmio_bus = crate::svm_mmio::MmioBus::new_with_rw(blk_ro, blk_rw, console_rx);
-    if let Some(Window::Application(owner, Some(backend))) = window {
-        mmio_bus.enable_render(owner, backend);
+    if let Some(Window::Application(owner, render, volume)) = window {
+        if let Some(backend) = render {
+            mmio_bus.enable_render(owner, backend);
+        }
+        if let Some(id) = volume {
+            mmio_bus.attach_volume(crate::guest_volume::Volume::open(id)?);
+        }
     }
     let mut next_device_irq = 0;
     let mut shutdown = None;
@@ -1094,7 +1100,7 @@ async unsafe fn run_guest_sliced(
                     match hc {
                         HC_NET_CLOCK | HC_NET_SEND | HC_NET_RECV => {
                             let result = (|| -> Option<u64> {
-                                let Window::Application(id, _) = window? else { return None };
+                                let Window::Application(id, ..) = window? else { return None };
                                 if hc == HC_NET_CLOCK {
                                     if !crate::net::guest::granted(id) { return None; }
                                     let rtc = crate::power::rtc_utc();
@@ -1306,6 +1312,9 @@ async unsafe fn run_guest_sliced(
     drop(ram);
     if mem::vm_arena_reserved(lease) {
         return Err("guest RAM lease still reserved".into());
+    }
+    if mmio_bus.volume_failed() {
+        return Err("Linux home write failed".into());
     }
     let (virtio_blk_reads, virtio_blk_writes_rejected, virtio_notifies) = mmio_bus.virtio_counters();
 
@@ -1650,7 +1659,7 @@ pub fn exec_workspace_in_linux_vm(
 }
 
 /// The catalog supplies the only launch parameters. The temporary disk has
-/// no host inputs. No files or compiler artifacts survive guest shutdown.
+/// no host inputs. Only an explicit volume grant outlives a session.
 pub async fn run_installed(
     target: &cranos_runtime::linux_app::Entry,
     id: cranos_runtime::surface::Binding,
@@ -1669,8 +1678,14 @@ pub async fn run_installed(
         8,
         6_000_000,
         &[(".cmd.sh", target.script().as_bytes())],
-        Some(Window::Application(id, target.render)),
-    ).await.map(|_| ())
+        Some(Window::Application(id, target.render, target.home)),
+    ).await.and_then(|result| {
+        let status = result.out_files.iter().find(|(path, _)| path == ".vm_status.txt");
+        if target.home.is_some() && status.is_none_or(|(_, bytes)| bytes.trim_ascii() != b"0") {
+            return Err("Linux session stopped. Check the home volume and guest image.".into());
+        }
+        Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

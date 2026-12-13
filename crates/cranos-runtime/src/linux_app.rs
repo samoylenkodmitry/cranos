@@ -13,6 +13,7 @@ pub struct Entry {
     program: String,
     pub label: String,
     pub web: bool,
+    pub home: Option<crate::block_volume::Id>,
     pub render: Option<Backend>,
     pub extra: Option<Ports>,
     pub memory_mib: usize,
@@ -29,13 +30,18 @@ impl Entry {
         } else {
             ""
         };
+        let home = if self.home.is_some() {
+            "test -f /mnt/etc/cran-home-v1 || exit 70\nexport CRANOS_HOME=1\n"
+        } else {
+            ""
+        };
         let render = if self.render.is_some() {
             "bash /render.sh || exit 1\n"
         } else {
             ""
         };
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{render}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{home}{render}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
@@ -71,6 +77,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let mut parameters = program.split('+');
         let program = parameters.next().unwrap_or_default();
         let mut web = false;
+        let mut home = None;
         let mut extra = None;
         let mut memory = None;
         let mut render = None;
@@ -85,6 +92,14 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             };
             match parameter.split_once('=') {
                 None if parameter == "web" && !web => web = true,
+                Some(("home", value)) if home.is_none() => {
+                    let id =
+                        crate::block_volume::Id::parse(value).ok_or("invalid Linux home ID")?;
+                    if entries.iter().any(|entry| entry.home == Some(id)) {
+                        return Err("home already belongs to another installation");
+                    }
+                    home = Some(id);
+                }
                 Some(("ports", value)) if extra.is_none() => {
                     let (first, last) = value.split_once('-').ok_or("missing port range")?;
                     extra = Some(
@@ -130,6 +145,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             image: image.into(),
             program: program.into(),
             label: label.into(),
+            home,
             web,
             render,
             extra,
@@ -185,6 +201,19 @@ mod tests {
         assert_eq!(offline[0].memory_mib, 512);
         assert!(!offline[0].web);
         assert!(!entries[0].script().contains("27015"));
+    }
+
+    #[test]
+    fn homes_are_optional_and_exclusive_to_an_installation() {
+        let id = "abcdef1234567890abcdef1234567890";
+        let rows = format!("disk a+home={id} A\ndisk b B");
+        let parsed = parse(rows.as_bytes()).unwrap();
+        assert!(parsed[0].script().contains("CRANOS_HOME=1"));
+        assert!(!parsed[1].script().contains("CRANOS_HOME"));
+        assert!(!parsed[0].script().contains(id));
+        assert!(parse(format!("{rows}\ndisk c+home={id} C").as_bytes()).is_err());
+        assert!(parse(format!("disk a+home={id}+home={id} A").as_bytes()).is_err());
+        assert!(parse(b"disk a+home=xxx A").is_err());
     }
 
     #[test]

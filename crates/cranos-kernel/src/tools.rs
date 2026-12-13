@@ -2376,25 +2376,26 @@ fn rust_app(json: &str) -> ToolOutcome {
     out
 }
 
-pub fn start_guest(entry: Option<usize>) -> String {
+pub fn start_guest(entry: Option<usize>, temporary: bool) -> String {
     let Some(index) = entry else {
         return submit_build(r#"{"action":"window","inputs":""}"#).result_text;
     };
-    let Some(target) = crate::live_window::catalog().get(index) else {
+    let Some(mut target) = crate::live_window::catalog().get(index).cloned() else {
         return "error: unknown Linux application".into();
     };
+    if temporary { target.home = None; }
     let mut jobs = guests();
     let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
         return "error: both Linux application slots are in use".into();
     };
     let id = cranos_runtime::lifecycle::allocate_id();
-    let mut lease = match crate::live_window::Lease::application(id, index) {
+    let mut lease = match crate::live_window::Lease::application(id, index, target.home.is_some()) {
         Ok(lease) => lease,
         Err(reason) => return format!("error: {reason}"),
     };
     let surface = lease.0.surface;
     let result = slot.start(|| (id, async move {
-        if let Err(reason) = crate::svm::run_installed(target, lease.0).await {
+        if let Err(reason) = crate::svm::run_installed(&target, lease.0).await {
             lease.failed(&reason);
         }
     }));

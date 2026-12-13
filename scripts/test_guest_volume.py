@@ -1,14 +1,32 @@
 """Host checks for opt-in Linux storage. Never open an existing file for writing."""
+import os
 from pathlib import Path
 import struct
 import tempfile
 import unittest
 
 from make_guest_volume import create
-from linux_app.build import bind_homes
+from linux_app.build import Image, bind_homes
 
 
 class Volume(unittest.TestCase):
+    def test_private_host_umask_does_not_hide_guest_configuration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            private = Path(folder)
+            tree = private / "tree"
+            old = os.umask(0o077)
+            try:
+                image = Image(tree)
+                image.write("etc/resolv.conf", "nameserver 10.77.0.1\n")
+                image.write("etc/fonts/fonts.conf", "font fixture")
+            finally:
+                os.umask(old)
+            self.assertEqual(private.stat().st_mode & 0o077, 0)
+            for name in ("etc", "etc/fonts"):
+                self.assertEqual((tree / name).stat().st_mode & 0o777, 0o755)
+            for name in ("etc/resolv.conf", "etc/fonts/fonts.conf"):
+                self.assertEqual((tree / name).stat().st_mode & 0o777, 0o644)
+
     def test_binding_does_not_change_other_entries(self):
         catalog = "desktop chrome+web Chrome\ndesktop shared+ram=2048 Group\n"
         uid = "10" * 16

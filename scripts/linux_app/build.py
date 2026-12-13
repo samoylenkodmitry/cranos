@@ -32,6 +32,14 @@ class Image:
         dst = self.root / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(data, encoding="utf-8")
+        # Root copies /etc at boot. A private host umask must not make
+        # DNS and font configuration unreadable to the guest account.
+        if name.startswith("etc/"):
+            for parent in dst.parents:
+                if parent == self.root:
+                    break
+                parent.chmod(0o755)
+            dst.chmod(0o644)
 
     def binary(self, src, dst=None):
         # Use ldd only for the system packages below and our own X11 client.

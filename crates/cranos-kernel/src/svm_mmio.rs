@@ -321,6 +321,14 @@ impl BlkBacking<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GpuCtrlRole {
+    /// GPU-service micro-VM `0xD000_5000` host<->service `"CGPU"` control stream.
+    Service,
+    /// Opt-in VR app-guest `0xD000_5000` guest<->host `"CNVG"` NVENC side channel.
+    GuestNvenc(ClientGrant),
+}
+
 /// Guest-visible MMIO peripheral bus backed by disposable slices or streamed read-only ext4 files.
 pub struct MmioBus<'a> {
     lapic_tpr: u32,
@@ -339,7 +347,7 @@ pub struct MmioBus<'a> {
     render: Option<render_queue::Control>,
     venus: Option<venus_queue::VenusDevice>,
     local_venus_bridge: Option<&'a mut VenusBridge>,
-    gpu_ctrl: Option<VirtioMmioDev>,
+    gpu_ctrl: Option<(VirtioMmioDev, GpuCtrlRole)>,
     console_out: Vec<u8>,
     console_rx: &'a [u8],
     console_rx_pos: usize,
@@ -422,7 +430,21 @@ impl<'a> MmioBus<'a> {
     }
 
     pub fn enable_gpu_ctrl(&mut self) {
-        self.gpu_ctrl = Some(VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2));
+        self.gpu_ctrl = Some((
+            VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2),
+            GpuCtrlRole::Service,
+        ));
+    }
+
+    pub fn enable_guest_nvenc(&mut self, grant: ClientGrant) {
+        self.gpu_ctrl = Some((
+            VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2),
+            GpuCtrlRole::GuestNvenc(grant),
+        ));
+    }
+
+    pub fn has_gpu_ctrl(&self) -> bool {
+        self.gpu_ctrl.is_some()
     }
 
     pub fn render_irq_pending(&self) -> bool {
@@ -431,7 +453,9 @@ impl<'a> MmioBus<'a> {
     }
 
     pub fn gpu_ctrl_irq_pending(&self) -> bool {
-        self.gpu_ctrl.as_ref().is_some_and(|dev| (dev.irq_status & 1) != 0)
+        self.gpu_ctrl
+            .as_ref()
+            .is_some_and(|(dev, _)| (dev.irq_status & 1) != 0)
     }
 
     /// Returns the guest-side Venus client grant when VirtIO-GPU Venus is attached.
@@ -468,17 +492,25 @@ impl<'a> MmioBus<'a> {
     /// initial readiness `OP_HELLO` frame so early pre-open cooked TTY echo/discard cannot corrupt
     /// or lose the first control frames.
     pub unsafe fn pump_gpu_ctrl(&mut self, gbase: u64, ram_bytes: usize) -> bool {
-        let Some(dev) = self.gpu_ctrl.as_mut() else {
+        let Some((dev, role)) = self.gpu_ctrl.as_mut() else {
             return false;
         };
-        if (dev.status & 4) == 0 || !crate::gpu_bridge::is_service_ready() {
+        let role = *role;
+        if (dev.status & 4) == 0 {
+            return false;
+        }
+        if matches!(role, GpuCtrlRole::Service) && !crate::gpu_bridge::is_service_ready() {
             return false;
         }
         let mut progressed = false;
         let mut budget = MAX_QUEUE_SIZE;
         while budget > 0 {
             budget -= 1;
-            if !crate::gpu_bridge::has_service_tx() {
+            let has_tx = match role {
+                GpuCtrlRole::Service => crate::gpu_bridge::has_service_tx(),
+                GpuCtrlRole::GuestNvenc(grant) => crate::gpu_bridge::has_guest_nvenc_tx(grant),
+            };
+            if !has_tx {
                 break;
             }
             let Some(head) = (unsafe { dev.queues[0].pop_avail(gbase, ram_bytes) }) else {
@@ -496,7 +528,12 @@ impl<'a> MmioBus<'a> {
                 if (flags & VRING_DESC_F_WRITE) != 0 && len > 0 {
                     let cap = (len as usize).min(64 * 1024);
                     if addr.checked_add(cap as u64).is_some_and(|e| e <= ram_bytes as u64) {
-                        let chunk = crate::gpu_bridge::drain_service_tx(cap);
+                        let chunk = match role {
+                            GpuCtrlRole::Service => crate::gpu_bridge::drain_service_tx(cap),
+                            GpuCtrlRole::GuestNvenc(grant) => {
+                                crate::gpu_bridge::drain_guest_nvenc_tx(grant, cap)
+                            }
+                        };
                         if !chunk.is_empty() {
                             unsafe {
                                 core::ptr::copy_nonoverlapping(
@@ -551,7 +588,10 @@ impl<'a> MmioBus<'a> {
             });
         }
         if (GPU_CTRL_BASE..GPU_CTRL_END).contains(&gpa) {
-            return self.gpu_ctrl.as_ref().map_or(0, |dev| dev.read32((gpa - GPU_CTRL_BASE) as u32, 0));
+            return self
+                .gpu_ctrl
+                .as_ref()
+                .map_or(0, |(dev, _)| dev.read32((gpa - GPU_CTRL_BASE) as u32, 0));
         }
         if (RENDER_BASE..RENDER_END).contains(&gpa) {
             if let Some(venus) = self.venus.as_ref() {
@@ -654,17 +694,18 @@ impl<'a> MmioBus<'a> {
             return;
         }
         if (GPU_CTRL_BASE..GPU_CTRL_END).contains(&gpa) {
-            if let Some(dev) = self.gpu_ctrl.as_mut()
-                && let Some(qidx) = dev.write32((gpa - GPU_CTRL_BASE) as u32, val)
-            {
-                if qidx == 1 {
-                    unsafe { service_gpu_ctrl_tx(dev, gbase, ram_bytes) };
-                    unsafe {
-                        let _ = self.pump_gpu_ctrl(gbase, ram_bytes);
-                    }
-                } else if qidx == 0 {
-                    unsafe {
-                        let _ = self.pump_gpu_ctrl(gbase, ram_bytes);
+            if let Some((dev, role)) = self.gpu_ctrl.as_mut() {
+                let role = *role;
+                if let Some(qidx) = dev.write32((gpa - GPU_CTRL_BASE) as u32, val) {
+                    if qidx == 1 {
+                        unsafe { service_gpu_ctrl_tx(dev, role, gbase, ram_bytes) };
+                        unsafe {
+                            let _ = self.pump_gpu_ctrl(gbase, ram_bytes);
+                        }
+                    } else if qidx == 0 {
+                        unsafe {
+                            let _ = self.pump_gpu_ctrl(gbase, ram_bytes);
+                        }
                     }
                 }
             }
@@ -780,7 +821,12 @@ impl<'a> MmioBus<'a> {
     }
 }
 
-unsafe fn service_gpu_ctrl_tx(dev: &mut VirtioMmioDev, gbase: u64, ram_bytes: usize) {
+unsafe fn service_gpu_ctrl_tx(
+    dev: &mut VirtioMmioDev,
+    role: GpuCtrlRole,
+    gbase: u64,
+    ram_bytes: usize,
+) {
     let mut budget = MAX_QUEUE_SIZE;
     while budget > 0 {
         budget -= 1;
@@ -799,14 +845,23 @@ unsafe fn service_gpu_ctrl_tx(dev: &mut VirtioMmioDev, gbase: u64, ram_bytes: us
                 && addr.checked_add(len as u64).is_some_and(|e| e <= ram_bytes as u64)
             {
                 let slice = unsafe { core::slice::from_raw_parts((gbase + addr) as *const u8, len as usize) };
-                let was_ready = crate::gpu_bridge::is_service_ready();
-                if let Err(err) = crate::gpu_bridge::push_service_rx(slice) {
-                    crate::kprintln!("[gpu-service] rx decode error: {err}");
-                } else if !was_ready && crate::gpu_bridge::is_service_ready() {
-                    crate::kprintln!("[gpu-service] OP_HELLO ready on 0xD000_5000");
-                }
-                while let Some(err) = crate::gpu_bridge::take_last_error() {
-                    crate::kprintln!("[venus-bridge] {err}");
+                match role {
+                    GpuCtrlRole::Service => {
+                        let was_ready = crate::gpu_bridge::is_service_ready();
+                        if let Err(err) = crate::gpu_bridge::push_service_rx(slice) {
+                            crate::kprintln!("[gpu-service] rx decode error: {err}");
+                        } else if !was_ready && crate::gpu_bridge::is_service_ready() {
+                            crate::kprintln!("[gpu-service] OP_HELLO ready on 0xD000_5000");
+                        }
+                        while let Some(err) = crate::gpu_bridge::take_last_error() {
+                            crate::kprintln!("[venus-bridge] {err}");
+                        }
+                    }
+                    GpuCtrlRole::GuestNvenc(grant) => {
+                        if let Err(err) = crate::gpu_bridge::push_guest_nvenc_rx(grant, slice) {
+                            crate::kprintln!("[nvenc-guest] rx error: {err}");
+                        }
+                    }
                 }
             }
             if (flags & VRING_DESC_F_NEXT) == 0 {

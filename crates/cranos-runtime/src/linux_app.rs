@@ -1,6 +1,6 @@
 //! A boot-owned list of Linux launch targets. Names carry no authority.
 //! Each entry selects a read-only image and one entry point inside that image.
-use crate::guest_net::Ports;
+use crate::guest_net::{Ports, VrPeerGrant};
 use crate::render::Backend;
 use alloc::{format, string::String, vec::Vec};
 
@@ -15,7 +15,9 @@ pub struct Entry {
     pub web: bool,
     pub home: Option<crate::block_volume::Id>,
     pub render: Option<Backend>,
+    pub nvenc: bool,
     pub extra: Option<Ports>,
+    pub vr_grant: Option<VrPeerGrant>,
     pub memory_mib: usize,
 }
 
@@ -42,8 +44,25 @@ impl Entry {
             Some(_) => "bash /render.sh || exit 1\n",
             None => "",
         };
+        let nvenc = if self.nvenc {
+            "export CRANOS_NVENC=1\n"
+        } else {
+            ""
+        };
+        let vr = match self.vr_grant {
+            Some(vr) => match vr.udp_ports {
+                Some(udp) => format!(
+                    "export CRANOS_VR_PORT={}\nexport CRANOS_VR_UDP_PORTS={}-{}\n",
+                    vr.tcp_port,
+                    udp.first(),
+                    udp.last()
+                ),
+                None => format!("export CRANOS_VR_PORT={}\n", vr.tcp_port),
+            },
+            None => String::new(),
+        };
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{home}{render}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{home}{render}{nvenc}{vr}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
@@ -81,8 +100,10 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let mut web = false;
         let mut home = None;
         let mut extra = None;
+        let mut vr_grant = None;
         let mut memory = None;
         let mut render = None;
+        let mut nvenc = false;
         for parameter in parameters {
             let decimal = |value: &str| {
                 if !value.bytes().all(|c| c.is_ascii_digit()) {
@@ -94,6 +115,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             };
             match parameter.split_once('=') {
                 None if parameter == "web" && !web => web = true,
+                None if parameter == "nvenc" && !nvenc => nvenc = true,
                 Some(("home", value)) if home.is_none() => {
                     let id =
                         crate::block_volume::Id::parse(value).ok_or("invalid Linux home ID")?;
@@ -109,13 +131,32 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                             .ok_or("invalid public port range")?,
                     );
                 }
+                Some(("vr", value)) if vr_grant.is_none() => {
+                    let (ip_str, rest) = value.split_once(':').ok_or("invalid VR peer grant")?;
+                    let peer = parse_ipv4(ip_str).ok_or("invalid VR peer IPv4")?;
+                    let (tcp_str, udp_ports) = match rest.split_once(':') {
+                        Some((tcp_s, udp_s)) => {
+                            let (first, last) =
+                                udp_s.split_once('-').ok_or("invalid VR UDP port range")?;
+                            let ports = Ports::new(decimal(first)?, decimal(last)?)
+                                .ok_or("invalid VR UDP port range")?;
+                            (tcp_s, Some(ports))
+                        }
+                        None => (rest, None),
+                    };
+                    let tcp_port = decimal(tcp_str)?;
+                    vr_grant = Some(
+                        VrPeerGrant::new(peer, tcp_port, udp_ports)
+                            .ok_or("invalid VR peer grant")?,
+                    );
+                }
                 Some(("render", "gpu")) if render.is_none() => render = Some(Backend::Hardware),
                 Some(("render", "cpu")) if render.is_none() => render = Some(Backend::Reference),
                 Some(("render", "venus")) if render.is_none() => render = Some(Backend::Venus),
                 Some(("ram", value)) if memory.is_none() => {
                     let mib = decimal(value)? as usize;
                     // Keep guest RAM below the virtual device windows at 0xd0000000.
-                    if !(256..=3072).contains(&mib) || mib % 2 != 0 {
+                    if !(256..=3072).contains(&mib) || !mib.is_multiple_of(2) {
                         return Err("invalid guest memory size");
                     }
                     memory = Some(mib);
@@ -125,6 +166,12 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         }
         if extra.is_some() && !web {
             return Err("additional ports require a network grant");
+        }
+        if nvenc && render != Some(Backend::Venus) {
+            return Err("nvenc requires render=venus");
+        }
+        if vr_grant.is_some() && !nvenc {
+            return Err("VR peer grant requires nvenc");
         }
         let label = label.trim();
         if !identifier(image)
@@ -151,11 +198,26 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             home,
             web,
             render,
+            nvenc,
             extra,
+            vr_grant,
             memory_mib: memory.unwrap_or(1344),
         });
     }
     Ok(entries)
+}
+
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut parts = s.split('.');
+    let mut out = [0u8; 4];
+    for octet in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        *octet = part.parse::<u8>().ok()?;
+    }
+    parts.next().is_none().then_some(out)
 }
 
 #[cfg(test)]
@@ -252,6 +314,11 @@ mod tests {
             "disk a Foo",
             "disk z Original",
             "x y A\tB",
+            "disk vr+nvenc VR",
+            "disk vr+render=venus+nvenc+nvenc VR",
+            "disk vr+render=venus+vr=192.168.1.42:9950 VR",
+            "disk vr+render=venus+nvenc+vr=192.168.1.42:5900 VR",
+            "disk vr+render=venus+nvenc+vr=8.8.8.8:9950 VR",
         ] {
             let text = format!("disk a Original\n{row}");
             assert!(parse(text.as_bytes()).is_err(), "{row}");
@@ -260,5 +327,31 @@ mod tests {
         assert!(parse(&[b' '; MAX_BYTES + 1]).is_err());
         assert!(parse(b"one a A\none b B\none c C\none d D\none e E").is_ok());
         assert!(parse(b"one a A\none b B\none c C\none d D\none e E\none f F").is_err());
+    }
+
+    #[test]
+    fn nvenc_and_scoped_vr_grants_require_venus_and_never_leak_peer_ip_into_script() {
+        let entries = parse(
+            b"desktop steamvr+web+render=venus+nvenc+vr=192.168.1.42:9950:9951-9966 SteamVR\n\
+              desktop vr_tcp+render=venus+nvenc+vr=192.168.1.42:9950 Offline VR\n",
+        )
+        .unwrap();
+        assert!(entries[0].nvenc && entries[0].web);
+        assert_eq!(
+            entries[0].vr_grant,
+            VrPeerGrant::new([192, 168, 1, 42], 9950, Ports::new(9951, 9966))
+        );
+        assert!(entries[0].script().contains("CRANOS_NVENC=1"));
+        assert!(entries[0].script().contains("CRANOS_VR_PORT=9950"));
+        assert!(entries[0].script().contains("CRANOS_VR_UDP_PORTS=9951-9966"));
+        assert!(!entries[0].script().contains("192.168.1.42"));
+
+        assert!(entries[1].nvenc && !entries[1].web);
+        assert_eq!(
+            entries[1].vr_grant,
+            VrPeerGrant::new([192, 168, 1, 42], 9950, None)
+        );
+        assert!(entries[1].script().contains("CRANOS_VR_PORT=9950"));
+        assert!(!entries[1].script().contains("CRANOS_VR_UDP_PORTS"));
     }
 }

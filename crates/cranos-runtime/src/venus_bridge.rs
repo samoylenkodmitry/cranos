@@ -169,9 +169,21 @@ impl CtrlHdr {
     }
 }
 
+/// Generic live backing-blob identity exposed for sibling services (such as hardware video
+/// encoders) that need immutable ownership and incarnation checks without coupling to Venus
+/// internals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceInfo {
+    /// Monotonic incarnation assigned when this `(ClientGrant, resource_id)` was created.
+    pub incarnation: u64,
+    /// Authoritative byte size of the live backing blob.
+    pub size: u64,
+}
+
 #[derive(Clone, Debug)]
 struct BlobResource {
     resource_id: u32,
+    incarnation: u64,
     size: u64,
     mapped: Option<MappedBlobState>,
 }
@@ -287,6 +299,7 @@ pub struct VenusBridge {
     next_client_generation: u32,
     next_seq: u64,
     next_mapping_generation: u64,
+    next_resource_incarnation: u64,
     next_revocation_id: u64,
     backing_regions: ServiceBackingRegions,
     hello: Option<HelloResp>,
@@ -296,6 +309,7 @@ pub struct VenusBridge {
     inflight_ops: Vec<PendingServiceOp>,
     waiting_fences: Vec<WaitingFenceCompletion>,
     pending_unmaps: Vec<PendingUnmapNotify>,
+    invalidated_resources: Vec<(ClientGrant, u32)>,
     tx_queue: VecDeque<u8>,
     rx_decoder: FrameDecoder,
     last_error: Option<String>,
@@ -313,6 +327,7 @@ impl VenusBridge {
             next_client_generation: 1,
             next_seq: 1,
             next_mapping_generation: 1,
+            next_resource_incarnation: 1,
             next_revocation_id: 1,
             backing_regions,
             hello: None,
@@ -322,6 +337,7 @@ impl VenusBridge {
             inflight_ops: Vec::new(),
             waiting_fences: Vec::new(),
             pending_unmaps: Vec::new(),
+            invalidated_resources: Vec::new(),
             tx_queue: VecDeque::new(),
             rx_decoder: FrameDecoder::new(),
             last_error: None,
@@ -329,6 +345,33 @@ impl VenusBridge {
         let seq = bridge.alloc_seq();
         bridge.enqueue_frame(&Frame::hello(seq))?;
         Ok(bridge)
+    }
+
+    /// Returns the live backing-blob identity for `(grant, resource_id)` if the client is alive
+    /// and currently owns that resource.
+    pub fn live_resource_info(
+        &self,
+        grant: ClientGrant,
+        resource_id: u32,
+    ) -> Option<ResourceInfo> {
+        let client = self
+            .clients
+            .iter()
+            .find(|c| c.grant == grant && !c.dead)?;
+        let res = client
+            .resources
+            .iter()
+            .find(|r| r.resource_id == resource_id)?;
+        Some(ResourceInfo {
+            incarnation: res.incarnation,
+            size: res.size,
+        })
+    }
+
+    /// Drains `(grant, resource_id)` pairs invalidated by `RESOURCE_UNREF`, client death, or
+    /// client close since the previous call.
+    pub fn drain_invalidated_resources(&mut self) -> Vec<(ClientGrant, u32)> {
+        core::mem::take(&mut self.invalidated_resources)
     }
 
     /// Returns cached GPU-service `HELLO` capability info once the service handshake completes.
@@ -998,6 +1041,7 @@ impl VenusBridge {
                     return Ok(());
                 };
                 let res = self.clients[client_idx].resources.remove(res_pos);
+                self.invalidated_resources.push((grant, res.resource_id));
                 self.clients[client_idx].used_bytes =
                     self.clients[client_idx].used_bytes.saturating_sub(res.size);
                 if let Some(mapped) = res.mapped {
@@ -1171,6 +1215,7 @@ impl VenusBridge {
             .map(PendingUnmapNotify::action)
             .collect();
         for res in client.resources {
+            self.invalidated_resources.push((grant, res.resource_id));
             if let Some(mapped) = res.mapped {
                 unmaps.push(self.begin_blob_unmap(grant, res.resource_id, mapped, res.size, false));
             }
@@ -1191,7 +1236,9 @@ impl VenusBridge {
 
     fn alloc_seq(&mut self) -> u64 {
         let s = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        // Reserve bit 63 for sibling control channels multiplexed onto the GPU-service stream.
+        let next = s.wrapping_add(1) & !(1u64 << 63);
+        self.next_seq = next.max(1);
         s
     }
 
@@ -1199,6 +1246,12 @@ impl VenusBridge {
         let g = self.next_mapping_generation;
         self.next_mapping_generation = self.next_mapping_generation.wrapping_add(1).max(1);
         g
+    }
+
+    fn alloc_resource_incarnation(&mut self) -> u64 {
+        let inc = self.next_resource_incarnation;
+        self.next_resource_incarnation = self.next_resource_incarnation.wrapping_add(1).max(1);
+        inc
     }
 
     fn alloc_revocation_id(&mut self) -> RevocationId {
@@ -1487,9 +1540,11 @@ impl VenusBridge {
                 }
             }
             PendingKind::CreateBlob { resource_id, size } => {
+                let incarnation = self.alloc_resource_incarnation();
                 self.clients[client_idx].used_bytes += size;
                 self.clients[client_idx].resources.push(BlobResource {
                     resource_id,
+                    incarnation,
                     size,
                     mapped: None,
                 });
@@ -1686,12 +1741,18 @@ impl VenusBridge {
         }
         self.waiting_fences = rem_wf;
 
-        // Emit two-phase NPT unmap actions for all mapped blobs of this crashed client.
+        // Emit two-phase NPT unmap actions for all mapped blobs of this crashed client and
+        // invalidate all of its live resources for sibling consumers.
         let mut to_unmap = Vec::new();
+        let mut dead_res_ids = Vec::new();
         for res in &mut self.clients[client_idx].resources {
+            dead_res_ids.push(res.resource_id);
             if let Some(mapped) = res.mapped.take() {
                 to_unmap.push((res.resource_id, mapped, res.size));
             }
+        }
+        for res_id in dead_res_ids {
+            self.invalidated_resources.push((grant, res_id));
         }
         for (res_id, mapped, size) in to_unmap {
             let action = self.begin_blob_unmap(grant, res_id, mapped, size, false);

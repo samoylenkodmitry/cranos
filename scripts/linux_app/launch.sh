@@ -53,7 +53,25 @@ chmod 700 /tmp/home /tmp/run
 export XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home LANG=C.UTF-8 DISPLAY=:0
 export XDG_CONFIG_HOME=/tmp/home/config XDG_CACHE_HOME=/tmp/home/cache
 ip link set lo up
-if [[ -e /mnt/net && ${CRANOS_WEB:-0} == 1 ]]; then
+if [[ ${CRANOS_NVENC:-0} == 1 ]]; then
+    nvenc_dev=
+    for hvc in /sys/class/tty/hvc*; do
+        [[ -d $hvc/device ]] || continue
+        phys=$(cd "$hvc/device" && pwd -P)
+        if [[ $phys == *d0005000* && -c /dev/${hvc##*/} ]]; then
+            nvenc_dev=/dev/${hvc##*/}
+            break
+        fi
+    done
+    if [[ -z $nvenc_dev && -c /dev/hvc1 ]]; then
+        nvenc_dev=/dev/hvc1
+    fi
+    [[ -n $nvenc_dev ]] || exit 76
+    chown 1000:1000 "$nvenc_dev"
+    chmod 600 "$nvenc_dev"
+    export CRANOS_NVENC_DEVICE="$nvenc_dev"
+fi
+if [[ -e /mnt/net && ( ${CRANOS_WEB:-0} == 1 || -n ${CRANOS_VR_PORT:-} ) ]]; then
     /mnt/net &
     network=$!
     for ((i=0;i<100;i++)); do
@@ -64,6 +82,9 @@ if [[ -e /mnt/net && ${CRANOS_WEB:-0} == 1 ]]; then
     ip addr add 10.77.0.2/30 dev cran0
     ip link set cran0 up
     ip route add default dev cran0
+    if [[ -n ${CRANOS_VR_UDP_PORTS:-} ]]; then
+        printf '%s\n' "${CRANOS_VR_UDP_PORTS/-/ }" >/proc/sys/net/ipv4/ip_local_port_range
+    fi
     kill -0 "$network"
 fi
 exec setpriv --reuid=1000 --regid=1000 --clear-groups /usr/bin/bash /mnt/session.sh "/mnt/apps/$1.sh"

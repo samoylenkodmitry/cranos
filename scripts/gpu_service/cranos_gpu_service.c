@@ -916,10 +916,28 @@ static bool nvenc_rpc_deadline(int fd, uint16_t opcode, const void *payload, uin
 }
 
 static void nvenc_release_session(void) {
-    /* Closing the UNIX socket triggers per-client NVENC/CUDA teardown inside
-     * cranos_nvenc_worker while keeping the worker daemon alive for future clients
-     * (CRANOS_NVENC_OP_SHUTDOWN exits the worker process itself). */
+    /* Best-effort non-blocking teardown used on asynchronous client death / close so a
+     * stalled NVENC worker cannot stall Venus sibling reaping. */
     nvenc_drop_session();
+}
+
+static bool nvenc_release_session_confirmed(void) {
+    /* Synchronous release fence for explicit OP_NVENC_SHUTDOWN: waits for the single-threaded
+     * worker to finish any prior CUDA/NVENC work and run nvenc_close() (releasing every
+     * CUexternalMemory slot) before acknowledging while keeping the worker daemon alive. */
+    bool confirmed = false;
+    if (g_nvenc_fd >= 0) {
+        struct cranos_nvenc_hdr nhdr;
+        if (nvenc_rpc_deadline(g_nvenc_fd, CRANOS_NVENC_OP_CLOSE_SESSION, NULL, 0, -1,
+                               &nhdr, NULL, 0,
+                               deadline_after_ms(g_worker_reply_timeout_ms))
+            && nhdr.status == CRANOS_NVENC_OK
+            && nhdr.payload_len == 0) {
+            confirmed = true;
+        }
+    }
+    nvenc_drop_session();
+    return confirmed;
 }
 
 static int nvenc_connect_deadline(const char *path, int64_t deadline_ns) {
@@ -1476,8 +1494,10 @@ int main(int argc, char **argv) {
                          hdr.client_generation, hdr.seq, NULL, 0);
                 continue;
             }
-            nvenc_release_session();
-            send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, hdr.client_generation, hdr.seq, NULL, 0);
+            bool confirmed = nvenc_release_session_confirmed();
+            send_msg(out_fd, hdr.opcode,
+                     confirmed ? CRANOS_GPU_OK : CRANOS_GPU_ERR_RENDERER,
+                     hdr.client_generation, hdr.seq, NULL, 0);
             continue;
         }
 

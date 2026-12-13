@@ -1027,3 +1027,83 @@ fn service_exit_discards_unanswered_maps_after_last_close() {
     assert!(!bridge.needs_service_poll());
     assert_eq!(bridge.inflight_op_count(), 0);
 }
+
+#[test]
+fn resource_incarnation_is_monotonic_across_unref_recreate_and_client_close() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x0002_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 2).unwrap();
+    let mut revoked = Vec::new();
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+
+    let shm = ShmWindow::new(0x4_0000_0000, 64 << 20).unwrap();
+    let c1 = bridge.register_client(shm, 64 << 20, 1280, 720).unwrap();
+    let c2 = bridge.register_client(shm, 64 << 20, 1280, 720).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+
+    let mut ctx_cmd = ctrl_hdr(VIRTIO_GPU_CMD_CTX_CREATE, 0, 0, 1, 0);
+    ctx_cmd.extend_from_slice(&0u32.to_le_bytes());
+    ctx_cmd.extend_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+    ctx_cmd.extend_from_slice(&[0u8; 64]);
+    let make_blob_cmd = |res_id: u32, size: u64| {
+        let mut cmd = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, 0, 0, 1, 0);
+        cmd.extend_from_slice(&res_id.to_le_bytes());
+        cmd.extend_from_slice(&VIRTIO_GPU_BLOB_MEM_HOST3D.to_le_bytes());
+        cmd.extend_from_slice(&1u32.to_le_bytes());
+        cmd.extend_from_slice(&0u32.to_le_bytes());
+        cmd.extend_from_slice(&1u64.to_le_bytes());
+        cmd.extend_from_slice(&size.to_le_bytes());
+        cmd
+    };
+    let make_unref_cmd = |res_id: u32| {
+        let mut cmd = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_UNREF, 0, 0, 0, 0);
+        cmd.extend_from_slice(&res_id.to_le_bytes());
+        cmd.extend_from_slice(&0u32.to_le_bytes());
+        cmd
+    };
+
+    // Create resource 10 on c1 (size 16 KiB).
+    bridge.submit_guest_cmd(c1, 1, &ctx_cmd, 64).unwrap();
+    bridge
+        .submit_guest_cmd(c1, 2, &make_blob_cmd(10, 0x4000), 64)
+        .unwrap();
+    for _ in 0..2 {
+        pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+    }
+    let info1 = bridge
+        .live_resource_info(c1, 10)
+        .expect("resource 10 must be live on c1");
+    assert_eq!(info1.size, 0x4000);
+    assert!(
+        bridge.live_resource_info(c2, 10).is_none(),
+        "sibling c2 must never see c1's resource"
+    );
+
+    // UNREF resource 10 -> immediately disappears and queues invalidation.
+    bridge
+        .submit_guest_cmd(c1, 3, &make_unref_cmd(10), 64)
+        .unwrap();
+    assert!(bridge.live_resource_info(c1, 10).is_none());
+    assert_eq!(bridge.drain_invalidated_resources(), vec![(c1, 10)]);
+    assert!(bridge.drain_invalidated_resources().is_empty());
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+
+    // Re-create the SAME resource ID 10 -> must receive a strictly larger incarnation.
+    bridge
+        .submit_guest_cmd(c1, 4, &make_blob_cmd(10, 0x8000), 64)
+        .unwrap();
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+    let info2 = bridge
+        .live_resource_info(c1, 10)
+        .expect("recreated resource 10 must be live");
+    assert_eq!(info2.size, 0x8000);
+    assert!(info2.incarnation > info1.incarnation);
+
+    // Closing c1 invalidates its remaining live resources.
+    bridge.close_client(c1).unwrap();
+    assert!(bridge.live_resource_info(c1, 10).is_none());
+    assert_eq!(bridge.drain_invalidated_resources(), vec![(c1, 10)]);
+}

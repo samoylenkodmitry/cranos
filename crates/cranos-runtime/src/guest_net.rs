@@ -17,6 +17,9 @@ const FIRST: u16 = 32768;
 const COUNT: u16 = 16384;
 const PER_SLOT: u16 = COUNT / crate::guest_memory::SLOTS as u16;
 const _: () = assert!(PER_SLOT as usize > FLOWS);
+const HOST_VNC_PORT: u16 = 5900;
+const HOST_HTTP_PORT: u16 = 8080;
+const VR_FLOWS: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Link {
@@ -75,17 +78,111 @@ impl Ports {
         (first >= 1024 && first <= last && last - first < 64).then_some(Self { first, last })
     }
 
+    pub const fn first(self) -> u16 {
+        self.first
+    }
+
+    pub const fn last(self) -> u16 {
+        self.last
+    }
+
     fn contains(self, port: u16) -> bool {
         (self.first..=self.last).contains(&port)
     }
+
+    fn overlaps_range(self, start: u16, end_exclusive: u16) -> bool {
+        u32::from(self.first) < u32::from(end_exclusive) && u32::from(self.last) >= u32::from(start)
+    }
+}
+
+/// Scoped LAN VR headset grant permitting inbound-initiated streaming only from one RFC1918 peer
+/// IPv4 address on one TCP control port and an optional bounded UDP media port range.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VrPeerGrant {
+    pub peer: Ip,
+    pub tcp_port: u16,
+    pub udp_ports: Option<Ports>,
+}
+
+fn is_rfc1918_unicast(ip: Ip) -> bool {
+    let private = matches!(
+        ip,
+        [10, ..] | [172, 16..=31, ..] | [192, 168, ..]
+    );
+    private && ip != CLIENT && ip != RESOLVER && ip[3] != 0 && ip[3] != 255
+}
+
+fn is_valid_vr_port(port: u16) -> bool {
+    port >= 1024
+        && port != HOST_VNC_PORT
+        && port != HOST_HTTP_PORT
+        && !(FIRST..FIRST + COUNT).contains(&port)
+}
+
+impl VrPeerGrant {
+    /// Creates a validated LAN VR peer grant rejecting host control ports, NAT ephemeral ports,
+    /// non-RFC1918 addresses, and reserved guest tunnel addresses.
+    pub fn new(peer: Ip, tcp_port: u16, udp_ports: Option<Ports>) -> Option<Self> {
+        if !is_rfc1918_unicast(peer) || !is_valid_vr_port(tcp_port) {
+            return None;
+        }
+        if let Some(udp) = udp_ports
+            && (udp.contains(HOST_VNC_PORT)
+                || udp.contains(HOST_HTTP_PORT)
+                || udp.overlaps_range(FIRST, FIRST + COUNT))
+        {
+            return None;
+        }
+        Some(Self {
+            peer,
+            tcp_port,
+            udp_ports,
+        })
+    }
+
+    fn matches_link(self, link: Link) -> bool {
+        let mask = u32::from_be_bytes(link.mask);
+        if mask == 0 || mask == u32::MAX {
+            return false;
+        }
+        let same_subnet = (u32::from_be_bytes(self.peer) & mask)
+            == (u32::from_be_bytes(link.ip) & mask);
+        let broadcast = (u32::from_be_bytes(link.ip) & mask) | !mask;
+        let network = u32::from_be_bytes(link.ip) & mask;
+        let peer_u32 = u32::from_be_bytes(self.peer);
+        same_subnet
+            && self.peer != link.ip
+            && self.peer != link.gateway
+            && peer_u32 != network
+            && peer_u32 != broadcast
+    }
+
+    fn allows_inbound(self, proto: u8, dst_port: u16) -> bool {
+        match proto {
+            TCP => dst_port == self.tcp_port,
+            UDP => self.udp_ports.is_some_and(|u| u.contains(dst_port)),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VrFlow {
+    proto: u8,
+    peer_port: u16,
+    local_port: u16,
+    expires: u64,
 }
 
 pub struct Router {
+    web: bool,
     extra: Option<Ports>,
+    vr_grant: Option<VrPeerGrant>,
     pub link: Link,
     first: u16,
     next: u16,
     flows: Vec<Flow>,
+    vr_flows: Vec<VrFlow>,
     pending: VecDeque<Vec<u8>>,
     pub sent: u64,
     pub received: u64,
@@ -163,15 +260,38 @@ impl Router {
     /// Give simultaneous leases separate port ranges even for identical peers
     /// and identical guest source ports.
     pub fn for_slot(link: Link, seed: u16, extra: Option<Ports>, slot: usize) -> Option<Self> {
+        Self::for_slot_with_grants(link, seed, true, extra, None, slot)
+    }
+
+    /// Creates a router for `slot` with explicit public-web, extra-port, and scoped LAN VR grants.
+    pub fn for_slot_with_grants(
+        link: Link,
+        seed: u16,
+        web: bool,
+        extra: Option<Ports>,
+        vr_grant: Option<VrPeerGrant>,
+        slot: usize,
+    ) -> Option<Self> {
         if slot >= crate::guest_memory::SLOTS {
             return None;
         }
+        if extra.is_some() && !web {
+            return None;
+        }
+        if let Some(grant) = vr_grant
+            && !grant.matches_link(link)
+        {
+            return None;
+        }
         Some(Self {
+            web,
             extra,
+            vr_grant,
             link,
             first: FIRST + (slot as u16) * PER_SLOT,
             next: seed % PER_SLOT,
             flows: Vec::new(),
+            vr_flows: Vec::new(),
             pending: VecDeque::new(),
             sent: 0,
             received: 0,
@@ -221,13 +341,38 @@ impl Router {
             return None;
         }
         let proto = p[9];
-        let port = word(p, 22);
+        let src_port = word(p, 20);
+        let dst_port = word(p, 22);
         let dst: Ip = p[16..20].try_into().ok()?;
-        let (remote, open) = match (proto, port) {
+
+        // Scoped LAN VR peer reply path: guest may only reply on an inbound-established flow for
+        // its exact granted peer and port(s), preserving ports 1:1 for `cranvr-proto`.
+        if let Some(grant) = self.vr_grant
+            && dst == grant.peer
+            && grant.allows_inbound(proto, src_port)
+        {
+            self.vr_flows.retain(|f| f.expires > now);
+            let flow = self.vr_flows.iter_mut().find(|f| {
+                f.proto == proto && f.peer_port == dst_port && f.local_port == src_port
+            })?;
+            flow.expires = now.saturating_add(if proto == TCP {
+                if p[33] & 5 != 0 { 15 } else { 300 }
+            } else {
+                30
+            });
+            p[12..16].copy_from_slice(&self.link.ip);
+            checksums(p);
+            return Some(grant.peer);
+        }
+
+        if !self.web {
+            return None;
+        }
+        let (remote, open) = match (proto, dst_port) {
             (UDP, 53) if dst == RESOLVER && self.link.dns != [0; 4] => (self.link.dns, true),
             (TCP, 80 | 443) if self.link.public(dst) => (dst, p[33] & 0x17 == 2),
             (TCP | UDP, _)
-                if self.extra.is_some_and(|r| r.contains(port)) && self.link.public(dst) =>
+                if self.extra.is_some_and(|r| r.contains(dst_port)) && self.link.public(dst) =>
             {
                 (dst, proto == UDP || p[33] & 0x17 == 2)
             }
@@ -237,8 +382,8 @@ impl Router {
             Key {
                 proto,
                 remote,
-                port,
-                local: word(p, 20),
+                port: dst_port,
+                local: src_port,
             },
             open,
             now,
@@ -251,11 +396,52 @@ impl Router {
     }
 
     pub fn incoming(&mut self, p: &[u8], now: u64) -> bool {
-        if p.len() < 28
-            || !(self.first..self.first + PER_SLOT).contains(&word(p, 22))
-            || p[16..20] != self.link.ip
-            || !packet(p)
+        if p.len() < 28 || p[16..20] != self.link.ip || !packet(p) {
+            return false;
+        }
+        // Scoped inbound LAN VR streaming listener (strictly matched to peer IP + granted ports).
+        if let Some(grant) = self.vr_grant
+            && p[12..16] == grant.peer
+            && grant.allows_inbound(p[9], word(p, 22))
         {
+            let proto = p[9];
+            let peer_port = word(p, 20);
+            let local_port = word(p, 22);
+            self.vr_flows.retain(|f| f.expires > now);
+            let expires = now.saturating_add(if proto == TCP {
+                if p[33] & 5 != 0 { 15 } else { 300 }
+            } else {
+                30
+            });
+            if let Some(f) = self.vr_flows.iter_mut().find(|f| {
+                f.proto == proto && f.peer_port == peer_port && f.local_port == local_port
+            }) {
+                f.expires = expires;
+            } else {
+                let open = proto == UDP || (p[33] & 0x17 == 2);
+                if !open || self.vr_flows.len() >= VR_FLOWS {
+                    return false;
+                }
+                self.vr_flows.push(VrFlow {
+                    proto,
+                    peer_port,
+                    local_port,
+                    expires,
+                });
+            }
+            if self.pending.len() >= PACKETS {
+                self.dropped += 1;
+                return true;
+            }
+            let mut forwarded = p.to_vec();
+            forwarded[16..20].copy_from_slice(&CLIENT);
+            checksums(&mut forwarded);
+            self.pending.push_back(forwarded);
+            self.high_water = self.high_water.max(self.pending.len());
+            self.received += 1;
+            return true;
+        }
+        if !(self.first..self.first + PER_SLOT).contains(&word(p, 22)) {
             return false;
         }
         let Some(f) = self.flows.iter_mut().find(|f| {
@@ -471,5 +657,86 @@ mod tests {
         damaged[40] ^= 1;
         assert_eq!(r.outgoing(&mut damaged, 1), None);
         assert!(r.flows.is_empty());
+    }
+
+    #[test]
+    fn scoped_vr_peer_grant_allows_only_configured_peer_ports_and_releases_on_drop() {
+        let lan_link = Link {
+            ip: [192, 168, 50, 28],
+            mask: [255, 255, 255, 0],
+            gateway: [192, 168, 50, 1],
+            dns: [192, 168, 50, 1],
+        };
+        let quest = [192, 168, 50, 142];
+        let stranger = [192, 168, 50, 99];
+        let udp_range = Ports::new(9951, 9966).unwrap();
+
+        // Reject host VNC/HTTP ports, NAT range, non-RFC1918, and off-subnet/host/gateway IPs.
+        assert!(VrPeerGrant::new(quest, 5900, None).is_none());
+        assert!(VrPeerGrant::new(quest, 8080, None).is_none());
+        assert!(VrPeerGrant::new(quest, 32768, None).is_none());
+        assert!(VrPeerGrant::new(PEER, 9950, None).is_none());
+        assert!(VrPeerGrant::new(quest, 9950, Ports::new(8070, 8090)).is_none());
+        let bad_gw = VrPeerGrant::new(lan_link.gateway, 9950, None).unwrap();
+        assert!(Router::for_slot_with_grants(lan_link, 0, false, None, Some(bad_gw), 0).is_none());
+        let off_sub = VrPeerGrant::new([192, 168, 99, 10], 9950, None).unwrap();
+        assert!(Router::for_slot_with_grants(lan_link, 0, false, None, Some(off_sub), 0).is_none());
+
+        let grant = VrPeerGrant::new(quest, 9950, Some(udp_range)).unwrap();
+        let mut vr = Router::for_slot_with_grants(lan_link, 0, false, None, Some(grant), 0)
+            .expect("valid VR LAN grant");
+        let mut normal_web = Router::for_slot(lan_link, 0, None, 1).unwrap();
+
+        // Offline VR guest (web=false) still denies public web traffic and unsolicited LAN sends.
+        assert_eq!(vr.outgoing(&mut data(TCP, PEER, 443), 1), None);
+        assert_eq!(vr.outgoing(&mut data(TCP, quest, 9950), 1), None);
+        assert_eq!(vr.outgoing(&mut data(UDP, quest, 9955), 1), None);
+
+        // Inbound TCP SYN from Quest to host:9950 is DNAT'd to guest:9950 preserving ports 1:1.
+        let mut syn = data(TCP, lan_link.ip, 9950);
+        syn[12..16].copy_from_slice(&quest);
+        syn[20..22].copy_from_slice(&44123u16.to_be_bytes());
+        checksums(&mut syn);
+        assert!(!normal_web.incoming(&syn, 1));
+        assert!(vr.incoming(&syn, 1));
+        let delivered = vr.pop().unwrap();
+        assert_eq!(&delivered[12..16], &quest);
+        assert_eq!(&delivered[16..20], &CLIENT);
+        assert_eq!(word(&delivered, 22), 9950);
+
+        // Stranger LAN host or wrong port on Quest is denied.
+        let mut stranger_syn = syn.clone();
+        stranger_syn[12..16].copy_from_slice(&stranger);
+        checksums(&mut stranger_syn);
+        assert!(!vr.incoming(&stranger_syn, 1));
+        let mut wrong_port = syn.clone();
+        wrong_port[22..24].copy_from_slice(&8080u16.to_be_bytes());
+        checksums(&mut wrong_port);
+        assert!(!vr.incoming(&wrong_port, 1));
+
+        // Guest SYN-ACK reply on established 4-tuple translates src IP back to host IP 1:1.
+        let mut syn_ack = response(&delivered);
+        assert_eq!(vr.outgoing(&mut syn_ack, 2), Some(quest));
+        assert_eq!(&syn_ack[12..16], &lan_link.ip);
+        assert_eq!(word(&syn_ack, 20), 9950);
+        assert_eq!(word(&syn_ack, 22), 44123);
+
+        // Inbound UDP media hello from Quest to host:9955 establishes bidirectional 1:1 UDP flow.
+        let mut udp_in = data(UDP, lan_link.ip, 9955);
+        udp_in[12..16].copy_from_slice(&quest);
+        udp_in[20..22].copy_from_slice(&51234u16.to_be_bytes());
+        checksums(&mut udp_in);
+        assert!(vr.incoming(&udp_in, 2));
+        let udp_delivered = vr.pop().unwrap();
+        let mut udp_out = response(&udp_delivered);
+        assert_eq!(vr.outgoing(&mut udp_out, 3), Some(quest));
+        assert_eq!(word(&udp_out, 20), 9955);
+        assert_eq!(word(&udp_out, 22), 51234);
+
+        // Out-of-range UDP port from Quest is denied.
+        let mut udp_bad = udp_in.clone();
+        udp_bad[22..24].copy_from_slice(&9967u16.to_be_bytes());
+        checksums(&mut udp_bad);
+        assert!(!vr.incoming(&udp_bad, 3));
     }
 }

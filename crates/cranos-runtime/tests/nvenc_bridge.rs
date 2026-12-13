@@ -1,0 +1,778 @@
+use std::collections::BTreeMap;
+
+use cranos_runtime::gpu_protocol::{
+    Frame, FrameHeader, MAX_NVENC_SLOTS, MAX_PAYLOAD, Opcode, WireStatus,
+};
+use cranos_runtime::gpu_service::ClientGrant;
+use cranos_runtime::nvenc_bridge::{
+    GUEST_NVENC_HDR_BYTES, GUEST_NVENC_MAGIC, GUEST_NVENC_VERSION, GUEST_OP_BIND_RESOURCE,
+    GUEST_OP_ENCODE_SLOT, GUEST_OP_HELLO, GUEST_OP_INIT, GUEST_OP_SHUTDOWN, GUEST_OP_UNBIND_SLOT,
+    GUEST_STATUS_BUSY, GUEST_STATUS_ENCODE_ERROR, GUEST_STATUS_INVALID, GUEST_STATUS_OK,
+    GUEST_STATUS_STALE_SLOT, GUEST_STATUS_UNAVAILABLE, LiveResourceInfo, NVENC_FLAG_FORCE_IDR,
+    NVENC_SEQ_BIT, NvencBridge,
+};
+
+fn grant(client_gen: u64) -> ClientGrant {
+    ClientGrant {
+        service_generation: 1,
+        client_generation: client_gen,
+    }
+}
+
+fn build_guest_req(opcode: u16, seq: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(GUEST_NVENC_HDR_BYTES + payload.len());
+    out.extend_from_slice(&GUEST_NVENC_MAGIC.to_le_bytes());
+    out.extend_from_slice(&GUEST_NVENC_VERSION.to_le_bytes());
+    out.extend_from_slice(&opcode.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn init_payload(w: u32, h: u32) -> Vec<u8> {
+    let mut p = Vec::with_capacity(32);
+    for v in [w, h, 90, 1, 80_000_000, 100_000_000, 0, 0] {
+        p.extend_from_slice(&v.to_le_bytes());
+    }
+    p
+}
+
+fn bind_payload(res_handle: u32, slot_id: u32, pitch: u32, mem_size: u64, offset: u64) -> Vec<u8> {
+    let mut p = Vec::with_capacity(32);
+    p.extend_from_slice(&res_handle.to_le_bytes());
+    p.extend_from_slice(&slot_id.to_le_bytes());
+    p.extend_from_slice(&pitch.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes());
+    p.extend_from_slice(&mem_size.to_le_bytes());
+    p.extend_from_slice(&offset.to_le_bytes());
+    p
+}
+
+fn encode_payload(slot_id: u32, flags: u32, slot_gen: u64, frame_index: u64) -> Vec<u8> {
+    let mut p = Vec::with_capacity(24);
+    p.extend_from_slice(&slot_id.to_le_bytes());
+    p.extend_from_slice(&flags.to_le_bytes());
+    p.extend_from_slice(&slot_gen.to_le_bytes());
+    p.extend_from_slice(&frame_index.to_le_bytes());
+    p
+}
+
+fn parse_guest_reply(bytes: &[u8]) -> (u16, u32, u64, Vec<u8>) {
+    assert!(bytes.len() >= GUEST_NVENC_HDR_BYTES);
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let ver = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
+    assert_eq!(magic, GUEST_NVENC_MAGIC);
+    assert_eq!(ver, GUEST_NVENC_VERSION);
+    let op = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
+    let status = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let seq = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    assert_eq!(bytes.len(), GUEST_NVENC_HDR_BYTES + len);
+    (op, status, seq, bytes[GUEST_NVENC_HDR_BYTES..].to_vec())
+}
+
+fn service_reply(req: &Frame, status: WireStatus, payload: Vec<u8>) -> Frame {
+    Frame {
+        header: FrameHeader {
+            opcode: req.header.opcode,
+            status_or_flags: status as u32,
+            payload_len: payload.len() as u32,
+            client_generation: req.header.client_generation,
+            seq: req.header.seq,
+        },
+        payload,
+    }
+}
+
+#[test]
+fn nvenc_bridge_reassembles_multichunk_frame_and_forces_initial_idr() {
+    let g = grant(7);
+    let mut resources: BTreeMap<(u64, u32), LiveResourceInfo> = BTreeMap::new();
+    resources.insert(
+        (7, 42),
+        LiveResourceInfo {
+            incarnation: 10,
+            size: 16 << 20,
+        },
+    );
+    let lookup = |gr: ClientGrant, rh: u32| resources.get(&(gr.client_generation, rh)).copied();
+
+    let mut bridge = NvencBridge::new(true);
+    bridge.register_client(g).unwrap();
+
+    // 1. OP_HELLO
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_HELLO, 1, &[]), lookup)
+        .unwrap();
+    let (op, st, seq, body) = parse_guest_reply(&bridge.drain_guest_tx(g, 1024));
+    assert_eq!((op, st, seq), (GUEST_OP_HELLO, GUEST_STATUS_OK, 1));
+    assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), MAX_NVENC_SLOTS);
+    assert_eq!(u32::from_le_bytes(body[8..12].try_into().unwrap()), 1);
+
+    // 2. OP_INIT
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 2, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    let init_req = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(init_req.header.opcode, Opcode::NvencInit);
+    assert_ne!(init_req.header.seq & NVENC_SEQ_BIT, 0);
+    assert!(NvencBridge::is_nvenc_service_frame(
+        init_req.header.opcode,
+        init_req.header.seq
+    ));
+    bridge
+        .handle_service_frame(service_reply(&init_req, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    let (op, st, seq, _) = parse_guest_reply(&bridge.drain_guest_tx(g, 1024));
+    assert_eq!((op, st, seq), (GUEST_OP_INIT, GUEST_STATUS_OK, 2));
+
+    // 3. OP_BIND_RESOURCE (tiled pitch = 0, 8 MiB slice inside 16 MiB live blob)
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_BIND_RESOURCE, 3, &bind_payload(42, 1, 0, 8 << 20, 0)),
+            lookup,
+        )
+        .unwrap();
+    let bind_req = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(bind_req.header.opcode, Opcode::NvencBindResource);
+    bridge
+        .handle_service_frame(service_reply(&bind_req, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    let (op, st, seq, body) = parse_guest_reply(&bridge.drain_guest_tx(g, 1024));
+    assert_eq!((op, st, seq), (GUEST_OP_BIND_RESOURCE, GUEST_STATUS_OK, 3));
+    let slot_gen = u64::from_le_bytes(body.try_into().unwrap());
+    assert_ne!(slot_gen, 0);
+
+    // 4. OP_ENCODE_SLOT with flags=0 on first frame MUST force NVENC_FLAG_FORCE_IDR on wire
+    //    and reassemble a 600 KiB keyframe across 3 chunks cleanly!
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_ENCODE_SLOT, 4, &encode_payload(1, 0, slot_gen, 99)),
+            lookup,
+        )
+        .unwrap();
+    let enc_req = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(enc_req.header.opcode, Opcode::NvencEncodeSlot);
+    let wire_flags = u32::from_le_bytes(enc_req.payload[4..8].try_into().unwrap());
+    assert_eq!(wire_flags, NVENC_FLAG_FORCE_IDR);
+
+    let full_bs: Vec<u8> = (0..(600 * 1024)).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    let first_chunk_len = MAX_PAYLOAD - 24;
+    let mut enc_resp_payload = Vec::with_capacity(24 + first_chunk_len);
+    enc_resp_payload.extend_from_slice(&99u64.to_le_bytes());
+    enc_resp_payload.extend_from_slice(&(full_bs.len() as u32).to_le_bytes());
+    enc_resp_payload.extend_from_slice(&(first_chunk_len as u32).to_le_bytes());
+    enc_resp_payload.extend_from_slice(&1450u32.to_le_bytes());
+    enc_resp_payload.extend_from_slice(&3u32.to_le_bytes());
+    enc_resp_payload.extend_from_slice(&full_bs[..first_chunk_len]);
+    bridge
+        .handle_service_frame(service_reply(&enc_req, WireStatus::Ok, enc_resp_payload), lookup)
+        .unwrap();
+    assert!(!bridge.has_guest_tx(g));
+
+    // Chunk 2
+    let c2_req = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(c2_req.header.opcode, Opcode::NvencReadChunk);
+    let c2_off = u32::from_le_bytes(c2_req.payload[8..12].try_into().unwrap()) as usize;
+    let c2_max = u32::from_le_bytes(c2_req.payload[12..16].try_into().unwrap()) as usize;
+    assert_eq!(c2_off, first_chunk_len);
+    assert_eq!(c2_max, MAX_PAYLOAD);
+    bridge
+        .handle_service_frame(
+            service_reply(&c2_req, WireStatus::Ok, full_bs[c2_off..c2_off + c2_max].to_vec()),
+            lookup,
+        )
+        .unwrap();
+    assert!(!bridge.has_guest_tx(g));
+
+    // Chunk 3 (tail)
+    let c3_req = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(c3_req.header.opcode, Opcode::NvencReadChunk);
+    let c3_off = u32::from_le_bytes(c3_req.payload[8..12].try_into().unwrap()) as usize;
+    let c3_max = u32::from_le_bytes(c3_req.payload[12..16].try_into().unwrap()) as usize;
+    assert_eq!(c3_off + c3_max, full_bs.len());
+    bridge
+        .handle_service_frame(
+            service_reply(&c3_req, WireStatus::Ok, full_bs[c3_off..].to_vec()),
+            lookup,
+        )
+        .unwrap();
+
+    // Complete guest reply arrives once all chunks are reassembled.
+    let reply_bytes = bridge.drain_guest_tx(g, 1024 * 1024);
+    let (op, st, seq, body) = parse_guest_reply(&reply_bytes);
+    assert_eq!((op, st, seq), (GUEST_OP_ENCODE_SLOT, GUEST_STATUS_OK, 4));
+    assert_eq!(u64::from_le_bytes(body[0..8].try_into().unwrap()), 99);
+    assert_eq!(
+        u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize,
+        full_bs.len()
+    );
+    assert_eq!(&body[24..], full_bs.as_slice());
+
+    // 5. Second frame with flags=0 preserves P-frame flags=0 (does NOT force IDR again).
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_ENCODE_SLOT, 5, &encode_payload(1, 0, slot_gen, 100)),
+            lookup,
+        )
+        .unwrap();
+    let enc2_req = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(u32::from_le_bytes(enc2_req.payload[4..8].try_into().unwrap()), 0);
+}
+
+#[test]
+fn nvenc_bridge_enforces_ownership_bounds_incarnation_and_transparent_unbind() {
+    let g1 = grant(10);
+    let g2 = grant(20);
+    let mut resources: BTreeMap<(u64, u32), LiveResourceInfo> = BTreeMap::new();
+    resources.insert(
+        (10, 5),
+        LiveResourceInfo {
+            incarnation: 1,
+            size: 8 << 20,
+        },
+    );
+    resources.insert(
+        (20, 9),
+        LiveResourceInfo {
+            incarnation: 1,
+            size: 8 << 20,
+        },
+    );
+
+    let mut bridge = NvencBridge::new(true);
+    bridge.register_client(g1).unwrap();
+    bridge.register_client(g2).unwrap();
+
+    // Init g1 (2048x1024 -> min 8 MiB BGRA8)
+    bridge
+        .push_guest_rx(
+            g1,
+            &build_guest_req(GUEST_OP_INIT, 1, &init_payload(2048, 1024)),
+            |gr, rh| resources.get(&(gr.client_generation, rh)).copied(),
+        )
+        .unwrap();
+    let f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&f, WireStatus::Ok, Vec::new()), |gr, rh| {
+            resources.get(&(gr.client_generation, rh)).copied()
+        })
+        .unwrap();
+    let _ = bridge.drain_guest_tx(g1, 1024);
+
+    // Cross-client resource handle (belongs to g2, not g1) -> INVALID without hitting service.
+    bridge
+        .push_guest_rx(
+            g1,
+            &build_guest_req(GUEST_OP_BIND_RESOURCE, 2, &bind_payload(9, 0, 0, 8 << 20, 0)),
+            |gr, rh| resources.get(&(gr.client_generation, rh)).copied(),
+        )
+        .unwrap();
+    assert!(!bridge.has_service_tx());
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g1, 1024)).1,
+        GUEST_STATUS_INVALID
+    );
+
+    // Undersized / bad pitch / overflowing offset -> INVALID without hitting service.
+    for bad in [
+        bind_payload(5, 0, 0, 16 << 20, 0),            // mem_size > live.size
+        bind_payload(5, 0, 0, 4 << 20, 0),             // mem_size < 2048*1024*4
+        bind_payload(5, 0, 2048 * 4 - 4, 8 << 20, 0),  // pitch < width*4
+        bind_payload(5, 0, 2048 * 4, 8 << 20, 4096),   // offset + pitch*h > mem_size
+    ] {
+        bridge
+            .push_guest_rx(g1, &build_guest_req(GUEST_OP_BIND_RESOURCE, 3, &bad), |gr, rh| {
+                resources.get(&(gr.client_generation, rh)).copied()
+            })
+            .unwrap();
+        assert!(!bridge.has_service_tx());
+        assert_eq!(
+            parse_guest_reply(&bridge.drain_guest_tx(g1, 1024)).1,
+            GUEST_STATUS_INVALID
+        );
+    }
+
+    // Valid bind for (g1, res 5, incarnation 1)
+    bridge
+        .push_guest_rx(
+            g1,
+            &build_guest_req(GUEST_OP_BIND_RESOURCE, 4, &bind_payload(5, 0, 0, 8 << 20, 0)),
+            |gr, rh| resources.get(&(gr.client_generation, rh)).copied(),
+        )
+        .unwrap();
+    let bind_f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&bind_f, WireStatus::Ok, Vec::new()), |gr, rh| {
+            resources.get(&(gr.client_generation, rh)).copied()
+        })
+        .unwrap();
+    let (_, st, _, body) = parse_guest_reply(&bridge.drain_guest_tx(g1, 1024));
+    assert_eq!(st, GUEST_STATUS_OK);
+    let slot_gen = u64::from_le_bytes(body.try_into().unwrap());
+
+    // Recreate SAME numeric res_handle 5 with incarnation 2 (without calling invalidate_resource):
+    // OP_ENCODE_SLOT detects incarnation mismatch, replies STALE_SLOT, and schedules InternalUnbind.
+    resources.insert(
+        (10, 5),
+        LiveResourceInfo {
+            incarnation: 2,
+            size: 8 << 20,
+        },
+    );
+    bridge
+        .push_guest_rx(
+            g1,
+            &build_guest_req(GUEST_OP_ENCODE_SLOT, 5, &encode_payload(0, 1, slot_gen, 0)),
+            |gr, rh| resources.get(&(gr.client_generation, rh)).copied(),
+        )
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g1, 1024)).1,
+        GUEST_STATUS_STALE_SLOT
+    );
+    let unbind_f = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(unbind_f.header.opcode, Opcode::NvencUnbindSlot);
+
+    // While InternalUnbind is in flight, a fresh guest OP_BIND_RESOURCE is buffered transparently
+    // (NOT rejected with BUSY!) and dispatched as soon as InternalUnbind completes!
+    bridge
+        .push_guest_rx(
+            g1,
+            &build_guest_req(GUEST_OP_BIND_RESOURCE, 6, &bind_payload(5, 0, 0, 8 << 20, 0)),
+            |gr, rh| resources.get(&(gr.client_generation, rh)).copied(),
+        )
+        .unwrap();
+    assert!(!bridge.has_guest_tx(g1));
+    assert!(!bridge.has_service_tx());
+
+    bridge
+        .handle_service_frame(service_reply(&unbind_f, WireStatus::Ok, Vec::new()), |gr, rh| {
+            resources.get(&(gr.client_generation, rh)).copied()
+        })
+        .unwrap();
+    let rebind_f = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(rebind_f.header.opcode, Opcode::NvencBindResource);
+
+    // Invalidate resource 5 WHILE rebind is in flight -> reply STALE_SLOT + background unbind!
+    bridge.invalidate_resource(g1, 5);
+    bridge
+        .handle_service_frame(service_reply(&rebind_f, WireStatus::Ok, Vec::new()), |gr, rh| {
+            resources.get(&(gr.client_generation, rh)).copied()
+        })
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g1, 1024)).1,
+        GUEST_STATUS_STALE_SLOT
+    );
+    let cleanup_unbind = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(cleanup_unbind.header.opcode, Opcode::NvencUnbindSlot);
+}
+
+#[test]
+fn nvenc_bridge_recovers_on_guest_restart_busy_bad_chunk_and_service_death() {
+    let g = grant(3);
+    let mut resources: BTreeMap<(u64, u32), LiveResourceInfo> = BTreeMap::new();
+    resources.insert(
+        (3, 1),
+        LiveResourceInfo {
+            incarnation: 1,
+            size: 8 << 20,
+        },
+    );
+    let lookup = |gr: ClientGrant, rh: u32| resources.get(&(gr.client_generation, rh)).copied();
+
+    let mut bridge = NvencBridge::new(true);
+    bridge.register_client(g).unwrap();
+
+    // Open session
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 1, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    // Concurrent second request while OP_INIT is in flight -> BUSY.
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_HELLO, 2, &[]), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_BUSY
+    );
+
+    let init_f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&init_f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_OK
+    );
+
+    // Guest crashes and restarts -> sends OP_HELLO while session is open -> emits OP_NVENC_SHUTDOWN
+    // first, then answers OP_HELLO cleanly!
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_HELLO, 3, &[]), lookup)
+        .unwrap();
+    let sd_f = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(sd_f.header.opcode, Opcode::NvencShutdown);
+    bridge
+        .handle_service_frame(service_reply(&sd_f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_OK
+    );
+
+    // Re-init + bind + trigger zero-length chunk failure -> clears session fail-closed.
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 4, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    let f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    let _ = bridge.drain_guest_tx(g, 1024);
+
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_BIND_RESOURCE, 5, &bind_payload(1, 0, 0, 8 << 20, 0)),
+            lookup,
+        )
+        .unwrap();
+    let f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    let slot_gen = u64::from_le_bytes(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024))
+            .3
+            .try_into()
+            .unwrap(),
+    );
+
+    // Unknown encode flag rejected immediately.
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_ENCODE_SLOT, 6, &encode_payload(0, 0x2, slot_gen, 0)),
+            lookup,
+        )
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_INVALID
+    );
+
+    // Encode starts multi-chunk, then service returns zero-length chunk -> ENCODE_ERROR + cleared session.
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_ENCODE_SLOT, 7, &encode_payload(0, 1, slot_gen, 1)),
+            lookup,
+        )
+        .unwrap();
+    let enc_f = bridge.pop_service_tx_frame().unwrap();
+    let mut part = Vec::new();
+    part.extend_from_slice(&1u64.to_le_bytes());
+    part.extend_from_slice(&400_000u32.to_le_bytes());
+    part.extend_from_slice(&100u32.to_le_bytes());
+    part.extend_from_slice(&900u32.to_le_bytes());
+    part.extend_from_slice(&3u32.to_le_bytes());
+    part.extend_from_slice(&vec![0xAA; 100]);
+    bridge
+        .handle_service_frame(service_reply(&enc_f, WireStatus::Ok, part), lookup)
+        .unwrap();
+    let chunk_f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&chunk_f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_ENCODE_ERROR
+    );
+
+    // Unbind on cleared session is idempotent OK, but OP_SHUTDOWN after an unconfirmed session
+    // drop MUST fail closed (never falsely confirming teardown to a caller awaiting frame release).
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_UNBIND_SLOT, 8, &[0; 8]), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_OK
+    );
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_SHUTDOWN, 9, &[]), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_ENCODE_ERROR
+    );
+
+    // Service death mid-OP_INIT fails pending guest with UNAVAILABLE, and subsequent OP_SHUTDOWN
+    // returns UNAVAILABLE (never OK).
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 10, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    let _ = bridge.pop_service_tx_frame().unwrap();
+    bridge.mark_service_dead();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_UNAVAILABLE
+    );
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_SHUTDOWN, 11, &[]), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_UNAVAILABLE
+    );
+
+    // Malformed magic taints client fail-closed.
+    assert!(bridge.push_guest_rx(g, &[0xFF; 24], lookup).is_err());
+    assert!(bridge.is_client_tainted(g));
+}
+
+#[test]
+fn init_success_with_unexpected_payload_must_not_ack_a_missing_session() {
+    let mut bridge = NvencBridge::new(true);
+    let g = grant(1);
+    bridge.register_client(g).unwrap();
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 1, &init_payload(2048, 1024)), |_, _| None)
+        .unwrap();
+    let req = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&req, WireStatus::Ok, vec![1]), |_, _| None)
+        .unwrap();
+    let (_, status, _, _) = parse_guest_reply(&bridge.drain_guest_tx(g, 1024));
+    assert_eq!(status, GUEST_STATUS_ENCODE_ERROR);
+}
+
+#[test]
+fn failed_shutdown_must_not_retire_frames_and_persists_until_confirmed_reinit() {
+    let mut bridge = NvencBridge::new(true);
+    let g = grant(1);
+    bridge.register_client(g).unwrap();
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 1, &init_payload(2048, 1024)), |_, _| None)
+        .unwrap();
+    let req = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&req, WireStatus::Ok, Vec::new()), |_, _| None)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_OK
+    );
+
+    // Stalled worker causes GPU-service OP_NVENC_SHUTDOWN -> WireStatus::Renderer.
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_SHUTDOWN, 2, &[]), |_, _| None)
+        .unwrap();
+    let sd = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(sd.header.opcode, Opcode::NvencShutdown);
+    bridge
+        .handle_service_frame(service_reply(&sd, WireStatus::Renderer, Vec::new()), |_, _| None)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_ENCODE_ERROR
+    );
+
+    // A follow-up OP_SHUTDOWN must STILL refuse OK while teardown remains unconfirmed.
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_SHUTDOWN, 3, &[]), |_, _| None)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_ENCODE_ERROR
+    );
+
+    // Once the single-threaded worker accepts a fresh OP_INIT and confirms OP_SHUTDOWN, clean
+    // idempotent shutdown succeeds again.
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 4, &init_payload(2048, 1024)), |_, _| None)
+        .unwrap();
+    let reinit = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(reinit.header.opcode, Opcode::NvencInit);
+    bridge
+        .handle_service_frame(service_reply(&reinit, WireStatus::Ok, Vec::new()), |_, _| None)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_OK
+    );
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_SHUTDOWN, 5, &[]), |_, _| None)
+        .unwrap();
+    let sd_ok = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&sd_ok, WireStatus::Ok, Vec::new()), |_, _| None)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_OK
+    );
+    // Cleanly shut down client now treats redundant OP_SHUTDOWN as idempotent OK.
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_SHUTDOWN, 6, &[]), |_, _| None)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_OK
+    );
+}
+
+#[test]
+fn bind_unbind_and_reset_paths_reject_non_empty_ok_and_propagate_failures() {
+    let mut bridge = NvencBridge::new(true);
+    let g = grant(1);
+    bridge.register_client(g).unwrap();
+    let lookup = |gr: ClientGrant, res: u32| {
+        if gr == g && res == 7 {
+            Some(LiveResourceInfo {
+                incarnation: 1,
+                size: 2048 * 1024 * 4,
+            })
+        } else {
+            None
+        }
+    };
+
+    // Start clean session.
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 1, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    let f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1, GUEST_STATUS_OK);
+
+    // Bind reply with WireStatus::Ok + 1-byte payload must return ENCODE_ERROR and drop session.
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_BIND_RESOURCE, 2, &bind_payload(7, 0, 2048 * 4, 2048 * 1024 * 4, 0)),
+            lookup,
+        )
+        .unwrap();
+    let bf = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&bf, WireStatus::Ok, vec![0x42]), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_ENCODE_ERROR
+    );
+
+    // Re-init + bind cleanly, then Unbind reply with Ok + 1-byte payload must fail closed.
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 3, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    let f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1, GUEST_STATUS_OK);
+
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_BIND_RESOURCE, 4, &bind_payload(7, 0, 2048 * 4, 2048 * 1024 * 4, 0)),
+            lookup,
+        )
+        .unwrap();
+    let bf = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&bf, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1, GUEST_STATUS_OK);
+
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_UNBIND_SLOT, 5, &[0; 8]), lookup)
+        .unwrap();
+    let uf = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&uf, WireStatus::Ok, vec![1]), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_ENCODE_ERROR
+    );
+
+    // Re-init, then HelloReset failing with Renderer must propagate failure (never OK).
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 6, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    let f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1, GUEST_STATUS_OK);
+
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_HELLO, 7, &[]), lookup)
+        .unwrap();
+    let hr = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(hr.header.opcode, Opcode::NvencShutdown);
+    bridge
+        .handle_service_frame(service_reply(&hr, WireStatus::Renderer, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_ENCODE_ERROR
+    );
+
+    // Re-init, then InitReset failing with Ok + unexpected payload must propagate failure and
+    // must NOT chain OP_NVENC_INIT.
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 8, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    let f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1, GUEST_STATUS_OK);
+
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 9, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    let ir = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(ir.header.opcode, Opcode::NvencShutdown);
+    bridge
+        .handle_service_frame(service_reply(&ir, WireStatus::Ok, vec![9]), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_ENCODE_ERROR
+    );
+    assert!(bridge.pop_service_tx_frame().is_none());
+
+    // Shutdown with Ok + unexpected payload must ALSO fail closed (never OK).
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 10, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    let f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1, GUEST_STATUS_OK);
+
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_SHUTDOWN, 11, &[]), lookup)
+        .unwrap();
+    let sf = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&sf, WireStatus::Ok, vec![1]), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_ENCODE_ERROR
+    );
+}

@@ -1132,6 +1132,18 @@ static int serve_client(int fd, bool *out_shutdown) {
             memcpy(&ureq, req_buf, sizeof(ureq));
             nvenc_unregister_slot(&sess, ureq.slot_id);
             send_reply(fd, hdr.opcode, CRANOS_NVENC_OK, hdr.seq, NULL, 0, NULL, 0);
+        } else if (hdr.opcode == CRANOS_NVENC_OP_CLOSE_SESSION) {
+            if (rx_fd >= 0) close(rx_fd);
+            if (hdr.payload_len != 0) {
+                send_reply(fd, hdr.opcode, CRANOS_NVENC_ERR_INVALID, hdr.seq, NULL, 0, NULL, 0);
+                continue;
+            }
+            /* Synchronously destroy the NVENC session and every imported CUexternalMemory
+             * surface BEFORE acknowledging so callers can treat OK as a hardware release
+             * fence while keeping the worker daemon alive in accept() for future sessions. */
+            nvenc_close(&sess);
+            send_reply(fd, hdr.opcode, CRANOS_NVENC_OK, hdr.seq, NULL, 0, NULL, 0);
+            break;
         } else {
             if (rx_fd >= 0) close(rx_fd);
             send_reply(fd, hdr.opcode, CRANOS_NVENC_ERR_INVALID, hdr.seq, NULL, 0, NULL, 0);

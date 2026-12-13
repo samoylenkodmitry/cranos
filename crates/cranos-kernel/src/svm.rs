@@ -755,8 +755,16 @@ async unsafe fn run_guest_sliced(
         }
         if cooperative { cranos_runtime::checkpoint().await; }
     }
-    let _iommu_guard = match gpu_iommu {
-        Some(info) => Some(crate::iommu::GpuIsolationGuard::attach(info, ram.phys_base, ram.size_bytes)?),
+    // The lease token survives cancellation and is valid during rollback,
+    // explicit detach and Drop. Always retire the domain before the RAM.
+    let lease = ram.lease;
+    let iommu_guard = match gpu_iommu {
+        Some(info) => Some(crate::iommu::GpuIsolationGuard::attach_with_quarantine(
+            info,
+            ram.phys_base,
+            ram.size_bytes,
+            move |_, _, _| mem::quarantine_vm_arena(lease),
+        )?),
         None => None,
     };
     let arena_bytes_during = ram.size_bytes;
@@ -1284,13 +1292,12 @@ async unsafe fn run_guest_sliced(
     let guest_cr2 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR2) };
     let guest_cr3 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR3) };
     let guest_cr4 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR4) };
+    drop(iommu_guard);
     let mut shared_px = [0u8; 4];
     unsafe {
         core::ptr::copy_nonoverlapping((gbase + SHARED_FB_GPA) as *const u8, shared_px.as_mut_ptr(), 4);
     }
     inspect_hook(gbase, ram.size_bytes);
-    drop(_iommu_guard);
-    let lease = ram.lease;
     drop(ram);
     if mem::vm_arena_reserved(lease) {
         return Err("guest RAM quarantined after DMA teardown".into());
@@ -1405,8 +1412,8 @@ pub fn boot_linux_bzimage_from_ext4(
     const MAX_BLK_BYTES: usize = 64 * 1024 * 1024;
     let _caps = require_svm_caps()?;
     let iommu_info = if gpu_passthrough {
-        if mem::vm_arena_used_bytes() != 0 {
-            return Err("GPU handoff requires idle guests".into());
+        if crate::iommu::is_quarantined() || mem::vm_arena_used_bytes() != 0 {
+            return Err("GPU handoff requires an available domain and idle guests".into());
         }
         let info = crate::iommu::probe_ivrs()?;
         crate::nvgpu_qwen4::unload_active();

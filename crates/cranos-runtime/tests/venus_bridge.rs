@@ -1,7 +1,7 @@
 use cranos_runtime::gpu_protocol::{
     Frame, FrameDecoder, FrameHeader, Opcode, ServiceBackingRegions, WireStatus,
 };
-use cranos_runtime::gpu_service::{ShmWindow, VIRTIO_GPU_CAPSET_VENUS};
+use cranos_runtime::gpu_service::{ClientGrant, ShmWindow, VIRTIO_GPU_CAPSET_VENUS};
 use cranos_runtime::npt_plan::{NptMemoryType, NptPageSize, PAGE_4K};
 use cranos_runtime::venus_bridge::{
     GuestNptAction, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
@@ -38,6 +38,16 @@ fn reply_frame(op: Opcode, status: WireStatus, client_gen: u32, seq: u64, payloa
     }
     .encode()
     .unwrap()
+}
+
+fn map_payload(pfn: u64) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(4 * PAGE_4K).to_le_bytes());
+    payload.extend_from_slice(&1u32.to_le_bytes()); // Cached
+    payload.extend_from_slice(&1u32.to_le_bytes()); // One run
+    payload.extend_from_slice(&pfn.to_le_bytes());
+    payload.extend_from_slice(&4u64.to_le_bytes());
+    payload
 }
 
 fn pump_mock_service(
@@ -135,12 +145,7 @@ fn pump_mock_service(
                 ));
             }
             Opcode::MapBlob => {
-                let mut p = Vec::new();
-                p.extend_from_slice(&(4 * PAGE_4K).to_le_bytes());
-                p.extend_from_slice(&1u32.to_le_bytes()); // Cached
-                p.extend_from_slice(&1u32.to_le_bytes()); // 1 run
-                p.extend_from_slice(&blob_pfn_for_client(gen_id).to_le_bytes());
-                p.extend_from_slice(&4u64.to_le_bytes());
+                let p = map_payload(blob_pfn_for_client(gen_id));
                 rx.extend_from_slice(&reply_frame(
                     Opcode::MapBlob,
                     WireStatus::Ok,
@@ -688,20 +693,7 @@ fn pipelined_linux_virtio_gpu_startup_and_teardown_burst_executes_strictly_in_or
     assert_eq!(revocations.len(), 1);
 }
 
-#[test]
-fn same_resource_id_recreate_waits_for_unmap_confirm_and_service_unref() {
-    let regions = ServiceBackingRegions {
-        service_ram_hpa: 0x0002_0000_0000,
-        service_ram_bytes: 512 << 20,
-        gpu_bar1: None,
-    };
-    let mut bridge = VenusBridge::new(regions, 4).unwrap();
-    let mut revocations = Vec::new();
-    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
-    let shm = ShmWindow::new(0x0004_0000_0000, 16 << 20).unwrap();
-    let client = bridge.register_client(shm, 8 << 20, 1024, 640).unwrap();
-    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
-
+fn submit_blob_commands(bridge: &mut VenusBridge, client: ClientGrant) -> Vec<u8> {
     let mut cc = ctrl_hdr(VIRTIO_GPU_CMD_CTX_CREATE, 0, 0, 1, 0);
     cc.extend_from_slice(&5u32.to_le_bytes());
     cc.extend_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
@@ -730,6 +722,24 @@ fn same_resource_id_recreate_waits_for_unmap_confirm_and_service_unref() {
     mb.extend_from_slice(&0u64.to_le_bytes());
     bridge.submit_guest_cmd(client, 4, &mb, 64).unwrap();
 
+    cb
+}
+
+#[test]
+fn same_resource_id_recreate_waits_for_unmap_confirm_and_service_unref() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x0002_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 4).unwrap();
+    let mut revocations = Vec::new();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    let shm = ShmWindow::new(0x0004_0000_0000, 16 << 20).unwrap();
+    let client = bridge.register_client(shm, 8 << 20, 1024, 640).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+
+    let cb = submit_blob_commands(&mut bridge, client);
     for _ in 0..8 {
         pump_mock_service(&mut bridge, None, &mut revocations, |_| 0x2000);
     }
@@ -839,4 +849,181 @@ fn service_poll_predicate_covers_lockless_shm_ring_clients_and_idle_teardown() {
     assert!(bridge.needs_service_poll());
     pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
     assert!(!bridge.needs_service_poll());
+}
+
+fn two_clients_during_map() -> (VenusBridge, ClientGrant, ClientGrant) {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x0002_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 2).unwrap();
+    let mut revocations = Vec::new();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    let shm = ShmWindow::new(0x0004_0000_0000, 16 << 20).unwrap();
+    let first = bridge.register_client(shm, 8 << 20, 1024, 640).unwrap();
+    let sibling = bridge.register_client(shm, 8 << 20, 1024, 640).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    submit_blob_commands(&mut bridge, first);
+    // Complete context and blob creation. The next batch contains ATTACH and MAP.
+    for token in 1..=2 {
+        pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+        assert_eq!(bridge.pop_guest_completion(first).unwrap().token, token);
+    }
+    (bridge, first, sibling)
+}
+
+#[test]
+fn close_during_map_releases_only_a_successful_late_pin() {
+    for status in [WireStatus::Ok, WireStatus::Renderer] {
+        let (mut bridge, first, sibling) = two_clients_during_map();
+        let mut decoder = FrameDecoder::new();
+        decoder.push_bytes(&bridge.drain_service_tx(1 << 20)).unwrap();
+        assert_eq!(
+            decoder.next_frame().unwrap().unwrap().header.opcode,
+            Opcode::CtxAttachResource
+        );
+        let map = decoder.next_frame().unwrap().unwrap();
+        assert_eq!(map.header.opcode, Opcode::MapBlob);
+        let pin = u64::from_le_bytes(map.payload[8..16].try_into().unwrap());
+        let generation = first.client_generation as u32;
+        let seq = map.header.seq;
+
+        assert!(bridge.close_client(first).unwrap().is_empty());
+        let mut revoked = Vec::new();
+        let payload = if status == WireStatus::Ok { map_payload(0x2000) } else { Vec::new() };
+        // A stale response must neither release the real pin nor consume its reply.
+        let foreign = reply_frame(
+            Opcode::MapBlob,
+            WireStatus::Ok,
+            sibling.client_generation as u32,
+            seq,
+            payload.clone(),
+        );
+        bridge.push_service_rx(&foreign).unwrap();
+        let response = reply_frame(Opcode::MapBlob, status, generation, seq, payload);
+        bridge.push_service_rx(&response).unwrap();
+        bridge.push_service_rx(&response).unwrap();
+        pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+        if status == WireStatus::Ok {
+            assert_eq!(revoked, [(generation, pin)]);
+        } else {
+            assert!(revoked.is_empty());
+        }
+        assert!(bridge.is_client_ready(sibling));
+        assert!(bridge.pop_guest_completion(first).is_none());
+        assert_eq!(bridge.inflight_op_count(), 0);
+        assert_eq!(bridge.active_page_span_count(), 0);
+        assert_eq!(bridge.pending_unmap_span_count(), 0);
+    }
+}
+
+#[test]
+fn close_recovers_unconfirmed_unmaps_even_after_the_guest_takes_the_completion() {
+    for cmd in [VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, VIRTIO_GPU_CMD_RESOURCE_UNREF] {
+        for take_completion in [false, true] {
+            let (mut bridge, first, sibling) = two_clients_during_map();
+            let mut revoked = Vec::new();
+            pump_mock_service(&mut bridge, None, &mut revoked, |_| 0x2000);
+            assert_eq!(bridge.pop_guest_completion(first).unwrap().token, 3);
+            let map = bridge.pop_guest_completion(first).unwrap();
+            assert!(matches!(map.npt_action, Some(GuestNptAction::Map(_))));
+            let mut req = ctrl_hdr(cmd, 0, 0, 1, 0);
+            req.extend_from_slice(&1u32.to_le_bytes());
+            req.extend_from_slice(&0u32.to_le_bytes());
+            bridge.submit_guest_cmd(first, 5, &req, 64).unwrap();
+            if take_completion {
+                assert_eq!(bridge.pop_guest_completion(first).unwrap().token, 5);
+            }
+            let actions = bridge.close_client(first).unwrap();
+            let [
+                GuestNptAction::Unmap {
+                    revocation_id,
+                    guest_range,
+                },
+            ] = actions.as_slice()
+            else {
+                panic!("missing pending unmap on close: {actions:?}");
+            };
+            let base = 0x0004_0000_0000;
+            assert_eq!(*guest_range, base..base + 4 * PAGE_4K);
+            assert!(bridge.close_client(first).unwrap().is_empty());
+            pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+            assert!(revoked.is_empty());
+            assert_eq!(bridge.pending_unmap_span_count(), 1);
+            bridge.confirm_guest_npt_unmapped(*revocation_id).unwrap();
+            bridge.confirm_guest_npt_unmapped(*revocation_id).unwrap();
+            pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+            assert_eq!(revoked.len(), 1);
+            assert_eq!(revoked[0].0, first.client_generation as u32);
+            assert_eq!(bridge.pending_unmap_span_count(), 0);
+
+            // The sibling can map the very same physical pages after confirmation.
+            submit_blob_commands(&mut bridge, sibling);
+            for _ in 0..3 {
+                pump_mock_service(&mut bridge, None, &mut revoked, |_| 0x2000);
+            }
+            for token in 1..=4 {
+                let done = bridge.pop_guest_completion(sibling).unwrap();
+                assert_eq!(done.token, token);
+                if token == 4 {
+                    assert!(matches!(done.npt_action, Some(GuestNptAction::Map(_))));
+                }
+            }
+            assert_eq!(bridge.active_page_span_count(), 1);
+            assert_eq!(revoked.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn worker_failure_retires_a_late_map_without_exposing_it_to_the_guest() {
+    let (mut bridge, first, sibling) = two_clients_during_map();
+    let mut dec = FrameDecoder::new();
+    dec.push_bytes(&bridge.drain_service_tx(1 << 20)).unwrap();
+    let attach = dec.next_frame().unwrap().unwrap();
+    let map = dec.next_frame().unwrap().unwrap();
+    let generation = first.client_generation as u32;
+    let pin = u64::from_le_bytes(map.payload[8..16].try_into().unwrap());
+    let failed = reply_frame(
+        Opcode::CtxAttachResource,
+        WireStatus::WorkerDead,
+        generation,
+        attach.header.seq,
+        vec![],
+    );
+    bridge.push_service_rx(&failed).unwrap();
+    assert!(bridge.is_client_dead(first));
+    for token in 3..=4 {
+        let result = bridge.pop_guest_completion(first).unwrap();
+        assert_eq!(result.token, token);
+        assert!(result.npt_action.is_none());
+    }
+    let reply = reply_frame(
+        Opcode::MapBlob,
+        WireStatus::Ok,
+        generation,
+        map.header.seq,
+        map_payload(0x2000),
+    );
+    bridge.push_service_rx(&reply).unwrap();
+    assert!(bridge.pop_guest_completion(first).is_none());
+    assert!(bridge.close_client(first).unwrap().is_empty());
+    let mut revoked = Vec::new();
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+    assert_eq!(revoked, [(generation, pin)]);
+    assert!(bridge.is_client_ready(sibling));
+    assert_eq!(bridge.inflight_op_count(), 0);
+}
+
+#[test]
+fn service_exit_discards_unanswered_maps_after_last_close() {
+    let (mut bridge, first, sibling) = two_clients_during_map();
+    bridge.close_client(first).unwrap();
+    bridge.close_client(sibling).unwrap();
+    let _ = bridge.drain_service_tx(1 << 20);
+    assert!(bridge.needs_service_poll());
+    bridge.mark_service_dead();
+    assert!(!bridge.needs_service_poll());
+    assert_eq!(bridge.inflight_op_count(), 0);
 }

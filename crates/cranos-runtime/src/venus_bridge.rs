@@ -241,7 +241,17 @@ struct PendingUnmapNotify {
     grant: ClientGrant,
     resource_id: u32,
     pin_id: u64,
+    guest_range: Range<u64>,
     unref_after: bool,
+}
+
+impl PendingUnmapNotify {
+    fn action(&self) -> GuestNptAction {
+        GuestNptAction::Unmap {
+            revocation_id: self.revocation_id,
+            guest_range: self.guest_range.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -343,6 +353,7 @@ impl VenusBridge {
     pub fn needs_service_poll(&self) -> bool {
         !self.is_service_ready()
             || self.has_service_tx()
+            || !self.inflight_ops.is_empty()
             || self.has_waiting_fences()
             || self.active_client_count() > 0
     }
@@ -412,6 +423,8 @@ impl VenusBridge {
         for grant in grants {
             self.mark_client_dead(grant);
         }
+        // No late MAP replies or supervisor pins survive service exit.
+        self.inflight_ops.clear();
     }
 
     /// Returns `true` when framed bytes are queued to transmit to the GPU-service VM (`0xD000_5000`).
@@ -961,26 +974,12 @@ impl VenusBridge {
                     return Ok(());
                 };
                 let size = res.size;
-                let revocation_id = self.alloc_revocation_id();
-                self.fences
-                    .invalidate_mapping(grant, res_id, mapped.mapping_generation);
-                self.page_table
-                    .begin_unmap(grant, res_id, mapped.mapping_generation, revocation_id);
-                self.pending_unmaps.push(PendingUnmapNotify {
-                    revocation_id,
-                    grant,
-                    resource_id: res_id,
-                    pin_id: mapped.mapping_generation,
-                    unref_after: false,
-                });
+                let action = self.begin_blob_unmap(grant, res_id, mapped, size, false);
                 let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), resp_cap);
                 self.clients[client_idx].ready.push_back(GuestCompletion {
                     token,
                     reply,
-                    npt_action: Some(GuestNptAction::Unmap {
-                        revocation_id,
-                        guest_range: mapped.guest_gpa..(mapped.guest_gpa + size),
-                    }),
+                    npt_action: Some(action),
                 });
                 Ok(())
             }
@@ -1003,30 +1002,12 @@ impl VenusBridge {
                     self.clients[client_idx].used_bytes.saturating_sub(res.size);
                 if let Some(mapped) = res.mapped {
                     // Hold GPU-service UNMAP+UNREF until hypervisor confirms NPT unmap + TLB flush!
-                    let revocation_id = self.alloc_revocation_id();
-                    self.fences
-                        .invalidate_mapping(grant, res_id, mapped.mapping_generation);
-                    self.page_table.begin_unmap(
-                        grant,
-                        res_id,
-                        mapped.mapping_generation,
-                        revocation_id,
-                    );
-                    self.pending_unmaps.push(PendingUnmapNotify {
-                        revocation_id,
-                        grant,
-                        resource_id: res_id,
-                        pin_id: mapped.mapping_generation,
-                        unref_after: true,
-                    });
+                    let action = self.begin_blob_unmap(grant, res_id, mapped, res.size, true);
                     let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), resp_cap);
                     self.clients[client_idx].ready.push_back(GuestCompletion {
                         token,
                         reply,
-                        npt_action: Some(GuestNptAction::Unmap {
-                            revocation_id,
-                            guest_range: mapped.guest_gpa..(mapped.guest_gpa + res.size),
-                        }),
+                        npt_action: Some(action),
                     });
                     Ok(())
                 } else if let Some(pending) = self
@@ -1086,6 +1067,38 @@ impl VenusBridge {
         client.ready.pop_front()
     }
 
+    // The pending record owns the range until confirmation or quarantine. A guest
+    // completion can be dropped during teardown, even after the resource was removed.
+    fn begin_blob_unmap(
+        &mut self,
+        grant: ClientGrant,
+        resource_id: u32,
+        mapped: MappedBlobState,
+        size: u64,
+        unref_after: bool,
+    ) -> GuestNptAction {
+        let revocation_id = self.alloc_revocation_id();
+        let pin_id = mapped.mapping_generation;
+        self.fences.invalidate_mapping(grant, resource_id, pin_id);
+        self.page_table.begin_unmap(grant, resource_id, pin_id, revocation_id);
+        let note = PendingUnmapNotify {
+            revocation_id,
+            grant,
+            resource_id,
+            pin_id,
+            guest_range: mapped.guest_gpa..(mapped.guest_gpa + size),
+            unref_after,
+        };
+        let action = note.action();
+        self.pending_unmaps.push(note);
+        action
+    }
+
+    fn release_pin(&mut self, grant: ClientGrant, pin_id: u64) -> Result<(), String> {
+        let frame = Frame::confirm_revocation(grant.client_generation as u32, self.alloc_seq(), pin_id)?;
+        self.enqueue_frame(&frame)
+    }
+
     /// Confirms that the hypervisor unmapped `revocation_id`'s guest range from the app guest's
     /// `NptTable` and executed `VMCB_TLB_CONTROL = 1` TLB flush.
     ///
@@ -1103,13 +1116,7 @@ impl VenusBridge {
         let note = self.pending_unmaps.remove(pos);
         // Always send OP_CONFIRM_REVOCATION to the supervisor even after client death/close so
         // the supervisor releases its SCM_RIGHTS-pinned backing only after NPT unmap + TLB flush.
-        let seq_rev = self.alloc_seq();
-        let rev_frame = Frame::confirm_revocation(
-            note.grant.client_generation as u32,
-            seq_rev,
-            note.pin_id,
-        )?;
-        self.enqueue_frame(&rev_frame)?;
+        self.release_pin(note.grant, note.pin_id)?;
         if self.is_client_dead(note.grant) {
             return Ok(());
         }
@@ -1151,25 +1158,21 @@ impl VenusBridge {
         };
         let client = self.clients.remove(pos);
         self.fences.revoke_grant(grant);
-        self.inflight_ops.retain(|op| op.grant != grant);
+        // A successful MAP reply can still arrive with a newly pinned buffer. Keep
+        // its sequence and pin ID until the supervisor replies, even after close.
+        self.inflight_ops.retain(|op| {
+            op.grant != grant || matches!(op.kind, PendingKind::MapBlob { .. })
+        });
         self.waiting_fences.retain(|wf| wf.grant != grant);
-        let mut unmaps = Vec::new();
+        let mut unmaps: Vec<_> = self
+            .pending_unmaps
+            .iter()
+            .filter(|note| note.grant == grant)
+            .map(PendingUnmapNotify::action)
+            .collect();
         for res in client.resources {
             if let Some(mapped) = res.mapped {
-                let revocation_id = self.alloc_revocation_id();
-                self.page_table
-                    .begin_unmap(grant, res.resource_id, mapped.mapping_generation, revocation_id);
-                self.pending_unmaps.push(PendingUnmapNotify {
-                    revocation_id,
-                    grant,
-                    resource_id: res.resource_id,
-                    pin_id: mapped.mapping_generation,
-                    unref_after: false,
-                });
-                unmaps.push(GuestNptAction::Unmap {
-                    revocation_id,
-                    guest_range: mapped.guest_gpa..(mapped.guest_gpa + res.size),
-                });
+                unmaps.push(self.begin_blob_unmap(grant, res.resource_id, mapped, res.size, false));
             }
         }
         let seq = self.alloc_seq();
@@ -1335,10 +1338,26 @@ impl VenusBridge {
         else {
             return Ok(None);
         };
-        let op = self.inflight_ops.remove(pos);
-        let Some(client_idx) = self.clients.iter().position(|c| c.grant == op.grant) else {
+        let pending = &self.inflight_ops[pos];
+        let Some(client_idx) = self
+            .clients
+            .iter()
+            .position(|c| c.grant == pending.grant && !c.dead)
+        else {
+            // No NPT mapping was installed. Only the matching service response can
+            // retire this operation. A failed MAP did not acquire a supervisor pin.
+            if let PendingKind::MapBlob { mapping_generation, .. } = pending.kind
+                && frame.header.opcode == Opcode::MapBlob
+                && frame.header.client_generation == pending.grant.client_generation as u32
+            {
+                let op = self.inflight_ops.remove(pos);
+                if status == WireStatus::Ok {
+                    self.release_pin(op.grant, mapping_generation)?;
+                }
+            }
             return Ok(None);
         };
+        let op = self.inflight_ops.remove(pos);
 
         let expected_opcode = match op.kind {
             PendingKind::GetCapset => Opcode::GetCapset,
@@ -1495,13 +1514,7 @@ impl VenusBridge {
                     .find(|r| r.resource_id == resource_id)
                     .is_some_and(|r| r.mapped.is_none() && r.size == size);
                 if !res_ready {
-                    let rev_seq = self.alloc_seq();
-                    let rev = Frame::confirm_revocation(
-                        op.grant.client_generation as u32,
-                        rev_seq,
-                        mapping_generation,
-                    )?;
-                    self.enqueue_frame(&rev)?;
+                    self.release_pin(op.grant, mapping_generation)?;
                     self.push_immediate_error(
                         client_idx,
                         op.token,
@@ -1518,13 +1531,7 @@ impl VenusBridge {
                             "MapBlob res={resource_id} expected_size={size:#x} decode={:?}",
                             other.map(|m| (m.mapped_size, m.pfn_runs.len(), m.cache_mode)),
                         ));
-                        let rev_seq = self.alloc_seq();
-                        let rev = Frame::confirm_revocation(
-                            op.grant.client_generation as u32,
-                            rev_seq,
-                            mapping_generation,
-                        )?;
-                        self.enqueue_frame(&rev)?;
+                        self.release_pin(op.grant, mapping_generation)?;
                         self.push_immediate_error(
                             client_idx,
                             op.token,
@@ -1561,13 +1568,7 @@ impl VenusBridge {
                             "MapBlob grant_blob_spans res={resource_id} first_gpa={first_gpa:#x} runs={} err={err}",
                             parsed.pfn_runs.len(),
                         ));
-                        let rev_seq = self.alloc_seq();
-                        let rev = Frame::confirm_revocation(
-                            op.grant.client_generation as u32,
-                            rev_seq,
-                            mapping_generation,
-                        )?;
-                        self.enqueue_frame(&rev)?;
+                        self.release_pin(op.grant, mapping_generation)?;
                         self.push_immediate_error(
                             client_idx,
                             op.token,
@@ -1646,6 +1647,9 @@ impl VenusBridge {
         let Some(client_idx) = self.clients.iter().position(|c| c.grant == grant) else {
             return;
         };
+        if self.clients[client_idx].dead {
+            return;
+        }
         self.clients[client_idx].dead = true;
         self.fences.revoke_grant(grant);
 
@@ -1662,9 +1666,11 @@ impl VenusBridge {
                 self.clients[client_idx].pending_count =
                     self.clients[client_idx].pending_count.saturating_sub(1);
                 self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
-            } else {
-                rem_ops.push(op);
+                if !matches!(op.kind, PendingKind::MapBlob { .. }) {
+                    continue;
+                }
             }
+            rem_ops.push(op);
         }
         self.inflight_ops = rem_ops;
 
@@ -1688,23 +1694,11 @@ impl VenusBridge {
             }
         }
         for (res_id, mapped, size) in to_unmap {
-            let revocation_id = self.alloc_revocation_id();
-            self.page_table
-                .begin_unmap(grant, res_id, mapped.mapping_generation, revocation_id);
-            self.pending_unmaps.push(PendingUnmapNotify {
-                revocation_id,
-                grant,
-                resource_id: res_id,
-                pin_id: mapped.mapping_generation,
-                unref_after: false,
-            });
+            let action = self.begin_blob_unmap(grant, res_id, mapped, size, false);
             self.clients[client_idx].ready.push_back(GuestCompletion {
                 token: u16::MAX, // control-plane unmap action (not tied to a guest descriptor)
                 reply: Vec::new(),
-                npt_action: Some(GuestNptAction::Unmap {
-                    revocation_id,
-                    guest_range: mapped.guest_gpa..(mapped.guest_gpa + size),
-                }),
+                npt_action: Some(action),
             });
         }
     }

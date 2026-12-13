@@ -569,6 +569,8 @@ static bool validate_encode_reply(const uint8_t *rx_buf, uint32_t rlen,
 }
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
     const char *env_dev = getenv("CRANOS_NVENC_DEVICE");
     const char *dev_path = (argc > 1) ? argv[1]
                          : (env_dev && env_dev[0] != '\0') ? env_dev
@@ -693,10 +695,13 @@ int main(int argc, char **argv) {
                eresp.bitstream_bytes > 262144u ? 1 : 0,
                (unsigned long long)frame_hashes[f]);
     }
-    if (frame_hashes[0] == frame_hashes[1] || frame_hashes[1] == frame_hashes[2]
-        || frame_hashes[0] == frame_hashes[3]) {
-        fprintf(stderr, "expected distinct encoded frames across changing eye patterns\n");
-        return 12;
+    for (uint32_t i = 0; i < 4; i++) {
+        for (uint32_t j = i + 1; j < 4; j++) {
+            if (frame_hashes[i] == frame_hashes[j]) {
+                fprintf(stderr, "expected distinct encoded frames across changing eye patterns (%u == %u)\n", i, j);
+                return 12;
+            }
+        }
     }
     bool crossed_256k = (max_frame_bytes > 262144u);
     if (!crossed_256k) {

@@ -91,6 +91,7 @@ struct cached_slot {
 
 struct vk_dmabuf_ctx {
     bool ready;
+    bool cmd_pending;
     void *lib_vk;
     VkInstance inst;
     VkPhysicalDevice phys;
@@ -728,22 +729,30 @@ static int vk_dmabuf_ensure(struct nvenc_session *s) {
         vk_dmabuf_destroy(s);
         return CRANOS_NVENC_ERR_CUDA;
     }
-    vk->phys = pdevs[0];
-    if (s->has_cu_uuid && get_props2) {
-        for (uint32_t i = 0; i < pcount; i++) {
-            VkPhysicalDeviceIDProperties idp;
-            memset(&idp, 0, sizeof(idp));
-            idp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
-            VkPhysicalDeviceProperties2 p2;
-            memset(&p2, 0, sizeof(p2));
-            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-            p2.pNext = &idp;
-            get_props2(pdevs[i], &p2);
-            if (memcmp(idp.deviceUUID, s->cu_uuid.bytes, 16) == 0) {
-                vk->phys = pdevs[i];
-                break;
-            }
+    vk->phys = VK_NULL_HANDLE;
+    if (!s->has_cu_uuid || !get_props2) {
+        fprintf(stderr, "nvenc: cannot verify CUDA/Vulkan GPU UUID match for DMA-BUF\n");
+        vk_dmabuf_destroy(s);
+        return CRANOS_NVENC_ERR_CUDA;
+    }
+    for (uint32_t i = 0; i < pcount; i++) {
+        VkPhysicalDeviceIDProperties idp;
+        memset(&idp, 0, sizeof(idp));
+        idp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        VkPhysicalDeviceProperties2 p2;
+        memset(&p2, 0, sizeof(p2));
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &idp;
+        get_props2(pdevs[i], &p2);
+        if (memcmp(idp.deviceUUID, s->cu_uuid.bytes, 16) == 0) {
+            vk->phys = pdevs[i];
+            break;
         }
+    }
+    if (vk->phys == VK_NULL_HANDLE) {
+        fprintf(stderr, "nvenc: no Vulkan physical device matched CUDA device 0 UUID\n");
+        vk_dmabuf_destroy(s);
+        return CRANOS_NVENC_ERR_CUDA;
     }
     get_mem_props(vk->phys, &vk->mem_props);
 
@@ -875,8 +884,9 @@ static int vk_dmabuf_ensure(struct nvenc_session *s) {
     VkMemoryRequirements bmr;
     vk->get_buf_reqs(vk->dev, vk->staging_buf, &bmr);
     int smt = vk_find_mem_type(&vk->mem_props, bmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (smt < 0) smt = vk_find_mem_type(&vk->mem_props, bmr.memoryTypeBits, 0);
     if (smt < 0) {
+        fprintf(stderr, "nvenc: no DEVICE_LOCAL memory type for DMA-BUF staging (bits=0x%x)\n",
+                bmr.memoryTypeBits);
         vk_dmabuf_destroy(s);
         return CRANOS_NVENC_ERR_CUDA;
     }
@@ -991,9 +1001,8 @@ static int nvenc_import_dmabuf_slot(
     }
     uint32_t valid_bits = bmr.memoryTypeBits & fdp.memoryTypeBits;
     int mt = vk_find_mem_type(&vk->mem_props, valid_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mt < 0) mt = vk_find_mem_type(&vk->mem_props, valid_bits, 0);
     if (mt < 0) {
-        fprintf(stderr, "nvenc: no compatible DMA-BUF memory type (buf=0x%x fd=0x%x)\n",
+        fprintf(stderr, "nvenc: no DEVICE_LOCAL DMA-BUF memory type (buf=0x%x fd=0x%x)\n",
                 bmr.memoryTypeBits, fdp.memoryTypeBits);
         vk->destroy_buf(vk->dev, buf, NULL);
         close(ext_fd);
@@ -1039,6 +1048,12 @@ static int nvenc_import_dmabuf_slot(
 static int nvenc_copy_dmabuf_to_staging(struct nvenc_session *s, const struct cached_slot *slot) {
     struct vk_dmabuf_ctx *vk = &s->vk;
     if (!vk->ready || !s->dmabuf_staging.in_use) return CRANOS_NVENC_ERR_CUDA;
+    if (vk->cmd_pending) {
+        if (vk->wait_fences(vk->dev, 1, &vk->fence, VK_TRUE, 0ULL) != VK_SUCCESS) {
+            return CRANOS_NVENC_ERR_CUDA;
+        }
+        vk->cmd_pending = false;
+    }
     if (vk->reset_cmd_buf(vk->cmd_buf, 0) != VK_SUCCESS) return CRANOS_NVENC_ERR_CUDA;
 
     VkCommandBufferBeginInfo bi = {
@@ -1080,9 +1095,11 @@ static int nvenc_copy_dmabuf_to_staging(struct nvenc_session *s, const struct ca
         .pCommandBuffers = &vk->cmd_buf,
     };
     if (vk->queue_submit(vk->queue, 1, &si, vk->fence) != VK_SUCCESS) return CRANOS_NVENC_ERR_CUDA;
+    vk->cmd_pending = true;
     if (vk->wait_fences(vk->dev, 1, &vk->fence, VK_TRUE, 2000000000ULL) != VK_SUCCESS) {
         return CRANOS_NVENC_ERR_CUDA;
     }
+    vk->cmd_pending = false;
     return CRANOS_NVENC_OK;
 }
 
@@ -1100,13 +1117,16 @@ static int nvenc_register_slot(
         close(ext_fd);
         return CRANOS_NVENC_ERR_INVALID;
     }
-    nvenc_unregister_slot(s, req->slot_id);
-    if (is_dmabuf) {
-        return nvenc_import_dmabuf_slot(s, ext_fd, req->pitch, req->mem_size, req->offset,
-                                        &s->slots[req->slot_id]);
+    struct cached_slot tmp;
+    int rc = is_dmabuf
+        ? nvenc_import_dmabuf_slot(s, ext_fd, req->pitch, req->mem_size, req->offset, &tmp)
+        : nvenc_import_surface(s, ext_fd, req->pitch, req->mem_size, req->offset, &tmp);
+    if (rc != CRANOS_NVENC_OK) {
+        return rc;
     }
-    return nvenc_import_surface(s, ext_fd, req->pitch, req->mem_size, req->offset,
-                                &s->slots[req->slot_id]);
+    nvenc_unregister_slot(s, req->slot_id);
+    s->slots[req->slot_id] = tmp;
+    return CRANOS_NVENC_OK;
 }
 
 static int nvenc_encode_slot(
@@ -1203,6 +1223,7 @@ static int run_self_test(void) {
     PFN_vkCreateImage create_img = (PFN_vkCreateImage)get_dev_proc(dev, "vkCreateImage");
     PFN_vkDestroyImage destroy_img = (PFN_vkDestroyImage)get_dev_proc(dev, "vkDestroyImage");
     PFN_vkGetImageMemoryRequirements get_img_req = (PFN_vkGetImageMemoryRequirements)get_dev_proc(dev, "vkGetImageMemoryRequirements");
+    PFN_vkGetImageSubresourceLayout get_img_lay = (PFN_vkGetImageSubresourceLayout)get_dev_proc(dev, "vkGetImageSubresourceLayout");
     PFN_vkBindImageMemory bind_img = (PFN_vkBindImageMemory)get_dev_proc(dev, "vkBindImageMemory");
     PFN_vkGetMemoryFdKHR get_mem_fd = (PFN_vkGetMemoryFdKHR)get_dev_proc(dev, "vkGetMemoryFdKHR");
     PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)get_dev_proc(dev, "vkDestroyDevice");
@@ -1481,19 +1502,16 @@ static int run_self_test(void) {
                     .memory = db_mem,
                     .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
                 };
-                /* Negative control: pitch == 0 on DMABUF must fail closed with ERR_INVALID. */
-                int bad_fd = -1;
-                if (get_mem_fd(dev, &dgfi, &bad_fd) != VK_SUCCESS || bad_fd < 0) {
-                    test_ok = 0;
-                } else {
-                    struct cranos_nvenc_register_slot_req bad_req = {
-                        .slot_id = 2, .pitch = 0, .mem_size = dreq.size, .offset = 0,
-                    };
-                    if (nvenc_register_slot(&sess, bad_fd, &bad_req, true) != CRANOS_NVENC_ERR_INVALID) {
-                        fprintf(stderr, "nvenc self-test: pitch=0 DMABUF was not rejected\n");
-                        test_ok = 0;
-                    }
+                VkImageSubresource dsub = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .arrayLayer = 0 };
+                VkSubresourceLayout dlay;
+                memset(&dlay, 0, sizeof(dlay));
+                if (get_img_lay) {
+                    get_img_lay(dev, db_img, &dsub, &dlay);
                 }
+                uint32_t db_pitch = dlay.rowPitch ? (uint32_t)dlay.rowPitch : PITCH;
+                uint64_t db_off = dlay.offset;
+                /* Verify linear DMA-BUF registration, encode, rejected rebind preserving the live
+                 * slot, and 8 register/unregister cycles. */
                 for (int cycle = 0; test_ok && cycle < 8; cycle++) {
                     nvenc_unregister_slot(&sess, 2);
                     int dfd = -1;
@@ -1502,11 +1520,28 @@ static int run_self_test(void) {
                         break;
                     }
                     struct cranos_nvenc_register_slot_req dreg = {
-                        .slot_id = 2, .pitch = PITCH, .mem_size = dreq.size, .offset = 0,
+                        .slot_id = 2, .pitch = db_pitch, .mem_size = dreq.size, .offset = db_off,
                     };
                     if (nvenc_register_slot(&sess, dfd, &dreg, true) != CRANOS_NVENC_OK) {
                         test_ok = 0;
                         break;
+                    }
+                    if (cycle == 0) {
+                        /* Negative control on a LIVE slot: pitch == 0 DMABUF must fail closed with
+                         * ERR_INVALID AND leave the active slot intact for the subsequent encode. */
+                        int bad_fd = -1;
+                        if (get_mem_fd(dev, &dgfi, &bad_fd) != VK_SUCCESS || bad_fd < 0) {
+                            test_ok = 0;
+                            break;
+                        }
+                        struct cranos_nvenc_register_slot_req bad_req = {
+                            .slot_id = 2, .pitch = 0, .mem_size = dreq.size, .offset = db_off,
+                        };
+                        if (nvenc_register_slot(&sess, bad_fd, &bad_req, true) != CRANOS_NVENC_ERR_INVALID) {
+                            fprintf(stderr, "nvenc self-test: pitch=0 DMABUF was not rejected\n");
+                            test_ok = 0;
+                            break;
+                        }
                     }
                     struct cranos_nvenc_encode_slot_req dsreq = {
                         .slot_id = 2,

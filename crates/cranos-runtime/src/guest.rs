@@ -65,6 +65,17 @@ impl Budget {
             self.remaining_cycles = self.remaining_cycles.saturating_sub(elapsed);
         }
     }
+
+    /// Renews the cooperative budget of a healthy on-demand GPU-service micro-VM after a clean
+    /// slice yield once its `OP_HELLO` handshake has succeeded.
+    pub fn renew_service(&mut self, elapsed: u64) {
+        if self.can_enter(elapsed) {
+            self.remaining_cycles = self.cycles;
+            self.remaining_exits = self.exits;
+        } else {
+            self.remaining_cycles = self.remaining_cycles.saturating_sub(elapsed);
+        }
+    }
 }
 
 #[cfg(test)]

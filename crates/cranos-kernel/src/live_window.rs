@@ -503,7 +503,11 @@ pub fn status_json() -> String {
     let render = match w.render {
         None => String::from("null"),
         Some((backend, stats)) => {
-            let name = if backend == Backend::Hardware { "gpu" } else { "cpu" };
+            let name = match backend {
+                Backend::Hardware => "gpu",
+                Backend::Reference => "cpu",
+                Backend::Venus => "venus",
+            };
             format!(
                 r#"{{"backend":"{}","clears":{},"readbacks":{},"fences":{},"errors":{}}}"#,
                 name, stats.clears, stats.readbacks, stats.fences, stats.errors,

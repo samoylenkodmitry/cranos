@@ -926,6 +926,12 @@ impl VenusBridge {
         Ok(())
     }
 
+    /// Updates the GPU-service VM's BAR1 `(guest_gpa_range, host_hpa)` mapping after PCI BAR
+    /// enumeration or relocation.
+    pub fn set_gpu_bar1(&mut self, gpu_bar1: Option<(Range<u64>, u64)>) {
+        self.backing_regions.gpu_bar1 = gpu_bar1;
+    }
+
     /// Pops the next completed VirtIO-GPU response (and optional NPT action) ready for `grant`.
     pub fn pop_guest_completion(&mut self, grant: ClientGrant) -> Option<GuestCompletion> {
         let client = self.clients.iter_mut().find(|c| c.grant == grant)?;

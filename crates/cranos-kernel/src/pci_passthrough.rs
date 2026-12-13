@@ -516,6 +516,20 @@ impl GpuPassthroughRuntime {
         self.msix_trap_exits
     }
 
+    /// Returns the currently active prefetchable BAR1 `(guest_gpa_range, host_hpa)` on GPU
+    /// function 0 (VRAM host-visible aperture) when enabled by the GPU-service VM.
+    pub fn primary_bar1_mapping(&self) -> Option<(Range<u64>, u64)> {
+        self.bus
+            .active_mmio_mappings(self.guest_ram_bytes)
+            .into_iter()
+            .find(|m| m.guest_addr.func == 0 && m.bar_index == Some(1) && m.prefetchable)
+            .and_then(|m| {
+                m.guest_base
+                    .checked_add(m.size)
+                    .map(|end| (m.guest_base..end, m.host_base))
+            })
+    }
+
     /// Returns whether a trapped `VMEXIT_NPF` address belongs to virtual ECAM or an MSI-X trap.
     pub fn handles_mmio(&self, gpa: u64) -> bool {
         (VIRTUAL_ECAM_BASE..VIRTUAL_ECAM_END).contains(&gpa) || self.find_trap(gpa).is_some()

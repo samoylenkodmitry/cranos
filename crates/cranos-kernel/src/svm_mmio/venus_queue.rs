@@ -1,0 +1,286 @@
+//! Non-blocking VirtIO 1.2 `virtio-gpu` Venus (`capset 4`) MMIO device (`0xD000_3000`, IRQ 7).
+//!
+//! Advertises `VIRTIO_GPU_F_VIRGL | VIRTIO_GPU_F_RESOURCE_BLOB | VIRTIO_GPU_F_CONTEXT_INIT`,
+//! VirtIO 1.2 `SHM` (`VIRTIO_GPU_SHM_ID_HOST_VISIBLE = 1`), and [`VirtioGpuConfig::venus_headless`].
+//! Descriptors complete asynchronously once the GPU-service micro-VM replies and any associated
+//! [`GuestNptAction`] has been applied to this app guest's own `NptTable`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use cranos_runtime::gpu_service::{ClientGrant, ShmWindow, VENUS_GUEST_FEATURES};
+use cranos_runtime::npt_plan::NptDiff;
+use cranos_runtime::venus_bridge::{
+    CTRL_HDR_BYTES, GuestNptAction, MAX_PENDING_PER_CLIENT, VenusBridge, VirtioGpuConfig,
+};
+
+use crate::npt::NptTable;
+use super::{SplitQueue, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev};
+
+const VIRTIO_DEV_GPU: u32 = 16;
+const MAX_VENUS_REQ_BYTES: usize = 1024 * 1024;
+
+struct PendingResponse {
+    head: u16,
+    descs: Vec<(u64, usize)>,
+}
+
+pub(super) struct VenusDevice {
+    pub(super) dev: VirtioMmioDev,
+    grant: ClientGrant,
+    shm: ShmWindow,
+    shm_sel: u32,
+    config: VirtioGpuConfig,
+    pending: Vec<PendingResponse>,
+    local_only: bool,
+}
+
+impl VenusDevice {
+    pub(super) fn new(grant: ClientGrant, shm: ShmWindow, local_only: bool) -> Self {
+        Self {
+            dev: VirtioMmioDev::new(VIRTIO_DEV_GPU, VENUS_GUEST_FEATURES, 2),
+            grant,
+            shm,
+            shm_sel: 0,
+            config: VirtioGpuConfig::venus_headless(),
+            pending: Vec::new(),
+            local_only,
+        }
+    }
+
+    pub(super) const fn grant(&self) -> ClientGrant {
+        self.grant
+    }
+
+    pub(super) fn read32(&self, off: u32) -> u32 {
+        match off {
+            0x0B0 | 0x0B4 | 0x0B8 | 0x0BC => self.shm.read_mmio_reg(self.shm_sel, off),
+            0x100..=0x110 => self.config.read_mmio_reg(off),
+            _ => self.dev.read32(off, 0),
+        }
+    }
+
+    pub(super) unsafe fn write32(
+        &mut self,
+        off: u32,
+        val: u32,
+        gbase: u64,
+        ram_bytes: usize,
+        mut submit: impl FnMut(ClientGrant, u16, &[u8], usize) -> Result<(), String>,
+    ) {
+        if off == 0x0AC {
+            self.shm_sel = val;
+            return;
+        }
+        if off == 0x070 && val == 0 {
+            self.shm_sel = 0;
+            self.pending.clear();
+        }
+        let Some(qidx) = self.dev.write32(off, val) else {
+            return;
+        };
+        if (self.dev.status & 4) == 0 {
+            return;
+        }
+        if qidx == 1 {
+            // Cursor queue: acknowledge immediately without action on headless Venus render node.
+            for _ in 0..self.dev.queues[1].num {
+                let Some(head) = (unsafe { self.dev.queues[1].pop_avail(gbase, ram_bytes) }) else {
+                    break;
+                };
+                if unsafe { self.dev.queues[1].push_used(gbase, ram_bytes, head, 0) } {
+                    self.dev.irq_status |= 1;
+                }
+            }
+            return;
+        }
+        if qidx != 0 {
+            return;
+        }
+        for _ in 0..self.dev.queues[0].num {
+            if self.pending.len() >= MAX_PENDING_PER_CLIENT {
+                break;
+            }
+            let Some(head) = (unsafe { self.dev.queues[0].pop_avail(gbase, ram_bytes) }) else {
+                break;
+            };
+            let Some((req_bytes, resp_descs, resp_cap)) =
+                (unsafe { read_venus_chain(&self.dev.queues[0], head, gbase, ram_bytes) })
+            else {
+                if unsafe { self.dev.queues[0].push_used(gbase, ram_bytes, head, 0) } {
+                    self.dev.irq_status |= 1;
+                }
+                continue;
+            };
+            if submit(self.grant, head, &req_bytes, resp_cap).is_ok() {
+                self.pending.push(PendingResponse {
+                    head,
+                    descs: resp_descs,
+                });
+            } else if unsafe { self.dev.queues[0].push_used(gbase, ram_bytes, head, 0) } {
+                self.dev.irq_status |= 1;
+            }
+        }
+    }
+
+    pub(super) const fn is_local_only(&self) -> bool {
+        self.local_only
+    }
+
+    /// Drains ready completions for this guest, applies every [`GuestNptAction`] on `npt` with
+    /// `flush_tlb` before pushing the VirtIO used descriptor, and raises IRQ 7 when progress occurs.
+    pub(super) unsafe fn pump_completions(
+        &mut self,
+        npt: &mut NptTable,
+        mut flush_tlb: impl FnMut(),
+        gbase: u64,
+        ram_bytes: usize,
+        mut local_bridge: Option<&mut VenusBridge>,
+    ) -> bool {
+        let mut progressed = false;
+        loop {
+            let done = if self.local_only {
+                let Some(bridge) = local_bridge.as_deref_mut() else {
+                    break;
+                };
+                bridge.pop_guest_completion(self.grant)
+            } else {
+                crate::gpu_bridge::pop_guest_completion(self.grant)
+            };
+            let Some(done) = done else {
+                break;
+            };
+            let mut npt_ok = true;
+            if let Some(action) = done.npt_action {
+                match action {
+                    GuestNptAction::Map(spans) => {
+                        let diff = NptDiff {
+                            unmap_guest_ranges: Vec::new(),
+                            map_spans: spans,
+                        };
+                        if npt.apply_diff(&diff, &mut flush_tlb).is_err() {
+                            npt_ok = false;
+                        }
+                    }
+                    GuestNptAction::Unmap {
+                        revocation_id,
+                        guest_range,
+                    } => {
+                        let diff = NptDiff {
+                            unmap_guest_ranges: alloc::vec![guest_range],
+                            map_spans: Vec::new(),
+                        };
+                        if npt.apply_diff(&diff, &mut flush_tlb).is_ok() {
+                            if let Some(bridge) = local_bridge.as_deref_mut() {
+                                let _ = bridge.confirm_guest_npt_unmapped(revocation_id);
+                            } else {
+                                crate::gpu_bridge::confirm_guest_npt_unmapped(revocation_id);
+                            }
+                        } else {
+                            if let Some(bridge) = local_bridge.as_deref_mut() {
+                                bridge.quarantine_guest_npt_unmap(revocation_id);
+                            } else {
+                                crate::gpu_bridge::quarantine_guest_npt_unmap(revocation_id);
+                            }
+                            npt_ok = false;
+                        }
+                    }
+                }
+            }
+            if done.token == u16::MAX {
+                // Control-plane forced unmap after worker crash (no guest descriptor to complete).
+                progressed = true;
+                continue;
+            }
+            let Some(pos) = self.pending.iter().position(|p| p.head == done.token) else {
+                continue;
+            };
+            let pending = self.pending.remove(pos);
+            let reply_bytes = if npt_ok {
+                done.reply
+            } else {
+                // Replace response opcode with VIRTIO_GPU_RESP_ERR_UNSPEC if NPT map failed.
+                let mut err_reply = done.reply;
+                if err_reply.len() >= 4 {
+                    err_reply[0..4]
+                        .copy_from_slice(&cranos_runtime::venus_bridge::VIRTIO_GPU_RESP_ERR_UNSPEC.to_le_bytes());
+                }
+                err_reply
+            };
+            let written = unsafe { write_reply_descs(&pending.descs, &reply_bytes, gbase, ram_bytes) };
+            if unsafe { self.dev.queues[0].push_used(gbase, ram_bytes, pending.head, written) } {
+                self.dev.irq_status |= 1;
+                progressed = true;
+            }
+        }
+        progressed
+    }
+}
+
+unsafe fn read_venus_chain(
+    q: &SplitQueue,
+    head: u16,
+    gbase: u64,
+    ram_bytes: usize,
+) -> Option<(Vec<u8>, Vec<(u64, usize)>, usize)> {
+    let mut req = Vec::new();
+    let mut resp_descs = Vec::new();
+    let mut resp_cap = 0usize;
+    let mut seen_write = false;
+    let mut idx = head;
+    for _ in 0..q.num {
+        let (addr, len, flags, next) = unsafe { q.read_desc(gbase, ram_bytes, idx) }?;
+        let len_usize = len as usize;
+        if len_usize == 0 || addr.checked_add(len as u64).is_none_or(|e| e > ram_bytes as u64) {
+            return None;
+        }
+        let is_write = (flags & VRING_DESC_F_WRITE) != 0;
+        if is_write {
+            seen_write = true;
+            resp_cap = resp_cap.checked_add(len_usize)?;
+            resp_descs.push((addr, len_usize));
+        } else {
+            if seen_write || req.len().checked_add(len_usize)? > MAX_VENUS_REQ_BYTES {
+                return None;
+            }
+            let slice = unsafe { core::slice::from_raw_parts((gbase + addr) as *const u8, len_usize) };
+            req.extend_from_slice(slice);
+        }
+        if (flags & VRING_DESC_F_NEXT) == 0 {
+            break;
+        }
+        idx = next;
+    }
+    if req.len() < CTRL_HDR_BYTES || resp_cap < CTRL_HDR_BYTES {
+        return None;
+    }
+    Some((req, resp_descs, resp_cap))
+}
+
+unsafe fn write_reply_descs(
+    descs: &[(u64, usize)],
+    reply: &[u8],
+    gbase: u64,
+    ram_bytes: usize,
+) -> u32 {
+    let mut off = 0usize;
+    for &(addr, len) in descs {
+        if off >= reply.len() {
+            break;
+        }
+        let chunk = (reply.len() - off).min(len);
+        if addr.checked_add(chunk as u64).is_some_and(|e| e <= ram_bytes as u64) {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    reply[off..off + chunk].as_ptr(),
+                    (gbase + addr) as *mut u8,
+                    chunk,
+                );
+            }
+            off += chunk;
+        } else {
+            break;
+        }
+    }
+    off as u32
+}

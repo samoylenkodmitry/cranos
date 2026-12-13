@@ -21,7 +21,7 @@ impl Control {
             owner,
             backend,
             clear: match backend {
-                Backend::Reference => reference_clear,
+                Backend::Reference | Backend::Venus => reference_clear,
                 Backend::Hardware => crate::nvgpu_3d::clear_guest_texture,
             },
         }

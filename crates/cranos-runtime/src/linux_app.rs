@@ -35,10 +35,10 @@ impl Entry {
         } else {
             ""
         };
-        let render = if self.render.is_some() {
-            "bash /render.sh || exit 1\n"
-        } else {
-            ""
+        let render = match self.render {
+            Some(Backend::Venus) => "export CRANOS_VENUS=1\nbash /render.sh || exit 1\n",
+            Some(_) => "bash /render.sh || exit 1\n",
+            None => "",
         };
         format!(
             "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{home}{render}exec bash /mnt/launch.sh {}\n",
@@ -109,6 +109,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 }
                 Some(("render", "gpu")) if render.is_none() => render = Some(Backend::Hardware),
                 Some(("render", "cpu")) if render.is_none() => render = Some(Backend::Reference),
+                Some(("render", "venus")) if render.is_none() => render = Some(Backend::Venus),
                 Some(("ram", value)) if memory.is_none() => {
                     let mib = decimal(value)? as usize;
                     // Keep guest RAM below the virtual device windows at 0xd0000000.
@@ -178,13 +179,18 @@ mod tests {
 
     #[test]
     fn render_backend_requires_a_single_explicit_grant() {
-        let entries = parse(b"d a+render=gpu A\nd b+render=cpu B\nd c C").unwrap();
+        let entries = parse(b"d a+render=gpu A\nd b+render=cpu B\nd c C\nd v+render=venus V").unwrap();
         assert_eq!(entries[0].render, Some(Backend::Hardware));
         assert_eq!(entries[1].render, Some(Backend::Reference));
         assert!(entries[1].script().contains("/render.sh"));
+        assert!(!entries[1].script().contains("CRANOS_VENUS=1"));
         assert_eq!(entries[2].render, None);
         assert!(!entries[2].script().contains("/render.sh"));
+        assert_eq!(entries[3].render, Some(Backend::Venus));
+        assert!(entries[3].script().contains("CRANOS_VENUS=1"));
+        assert!(entries[3].script().contains("/render.sh"));
         assert!(parse(b"d a+render=cpu+render=gpu A").is_err());
+        assert!(parse(b"d a+render=venus+render=gpu A").is_err());
         assert!(parse(b"d a+render=bad A").is_err());
     }
 

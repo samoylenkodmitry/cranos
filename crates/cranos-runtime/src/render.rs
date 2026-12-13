@@ -28,6 +28,7 @@ const CLEAR_TEXTURE: u32 = (12 << 16) | 47;
 pub enum Backend {
     Reference,
     Hardware,
+    Venus,
 }
 
 #[derive(Clone, Copy, Default)]

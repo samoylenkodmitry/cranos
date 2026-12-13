@@ -1,0 +1,283 @@
+use cranos_runtime::gpu_protocol::{
+    ClientOpenResp, CreateBlobReq, CreateBlobResp, ExportBlobResp, FenceEvent,
+    FenceSubmissionLedger, Frame, FrameDecoder, HEADER_BYTES, HelloResp, MAX_PAYLOAD, MapBlobResp,
+    Opcode, PfnRun, ServiceBackingRegions, WIRE_MAGIC, WIRE_VERSION, WireStatus,
+    validate_pfn_runs_to_spans,
+};
+use cranos_runtime::gpu_service::{BlobCacheMode, ClientGrant};
+use cranos_runtime::npt_plan::{NptMemoryType, NptPageSize, PAGE_2M, PAGE_4K};
+
+#[test]
+fn streaming_frame_codec_matches_c_header_layout_and_rejects_corrupt_frames() {
+    let frame = Frame::get_capset(42, 0x0102_0304_0506_0708, 4, 0).unwrap();
+    let encoded = frame.encode().unwrap();
+    assert_eq!(encoded.len(), HEADER_BYTES + 8);
+    assert_eq!(u32::from_le_bytes(encoded[0..4].try_into().unwrap()), WIRE_MAGIC);
+    assert_eq!(u16::from_le_bytes(encoded[4..6].try_into().unwrap()), WIRE_VERSION);
+    assert_eq!(
+        u16::from_le_bytes(encoded[6..8].try_into().unwrap()),
+        Opcode::GetCapset as u16
+    );
+    assert_eq!(u32::from_le_bytes(encoded[12..16].try_into().unwrap()), 8);
+    assert_eq!(u32::from_le_bytes(encoded[16..20].try_into().unwrap()), 42);
+    assert_eq!(u32::from_le_bytes(encoded[20..24].try_into().unwrap()), 0);
+    assert_eq!(
+        u64::from_le_bytes(encoded[24..32].try_into().unwrap()),
+        0x0102_0304_0506_0708
+    );
+
+    // Feed 5 bytes at a time to verify partial stream reassembly.
+    let mut dec = FrameDecoder::new();
+    let mut decoded = None;
+    for chunk in encoded.chunks(5) {
+        dec.push_bytes(chunk).unwrap();
+        if let Some(f) = dec.next_frame().unwrap() {
+            decoded = Some(f);
+        }
+    }
+    assert_eq!(decoded, Some(frame));
+
+    // Reject bad magic, non-zero reserved bits, and oversized payloads fail-closed.
+    let mut bad_magic = encoded.clone();
+    bad_magic[0] ^= 0xFF;
+    dec.push_bytes(&bad_magic).unwrap();
+    assert!(dec.next_frame().is_err());
+
+    let mut bad_reserved = encoded.clone();
+    bad_reserved[20..24].copy_from_slice(&1u32.to_le_bytes());
+    dec.push_bytes(&bad_reserved).unwrap();
+    assert!(dec.next_frame().is_err());
+
+    let mut huge = encoded;
+    huge[12..16].copy_from_slice(&((MAX_PAYLOAD as u32) + 1).to_le_bytes());
+    dec.push_bytes(&huge).unwrap();
+    assert!(dec.next_frame().is_err());
+
+    // Verify request constructors match protocol.h layouts and validation rules.
+    assert!(Frame::client_open(0, 1).is_err());
+    let ctx = Frame::ctx_create(7, 2, 1, 0x10, "chrome-venus").unwrap();
+    assert_eq!(ctx.payload.len(), 16 + "chrome-venus".len());
+    assert!(Frame::submit_cmd(7, 3, 1, &[1, 2, 3]).is_err());
+    let submit = Frame::submit_cmd(7, 3, 1, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    assert_eq!(u32::from_le_bytes(submit.payload[4..8].try_into().unwrap()), 2);
+    let blob = Frame::create_blob(
+        7,
+        4,
+        CreateBlobReq {
+            res_handle: 9,
+            ctx_id: 1,
+            blob_mem: 2,
+            blob_flags: 1,
+            blob_id: 0xAA,
+            size: 65536,
+        },
+    )
+    .unwrap();
+    assert_eq!(blob.payload.len(), 32);
+    let fence = Frame::create_fence(7, 5, 1, 0, 2, 77).unwrap();
+    assert_eq!(fence.payload.len(), 24);
+    assert_eq!(u64::from_le_bytes(fence.payload[16..24].try_into().unwrap()), 77);
+
+    // Verify response decoders.
+    let mut hello_bytes = Vec::new();
+    for v in [8u32, 0, 160, 1] {
+        hello_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let hello = HelloResp::decode(&hello_bytes).unwrap();
+    assert_eq!(hello.max_clients, 8);
+    assert_eq!(hello.venus_capset_max_size, 160);
+    assert!(hello.nvenc_available);
+    assert_eq!(WireStatus::from_u32(5), Some(WireStatus::WorkerDead));
+
+    let mut open_bytes = Vec::new();
+    for v in [1234u32, 0, 160, 0] {
+        open_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(ClientOpenResp::decode(&open_bytes).unwrap().worker_pid, 1234);
+
+    assert_eq!(
+        CreateBlobResp::decode(&[3, 0, 0, 0, 0, 0, 0, 0]).unwrap().map_info,
+        3
+    );
+    assert!(CreateBlobResp::decode(&[3, 0, 0, 0, 1, 0, 0, 0]).is_err());
+
+    let exp = ExportBlobResp::decode(&[1, 0, 0, 0, 1, 0, 0, 0]).unwrap();
+    assert_eq!(exp.fd_type, 1);
+    assert!(exp.exportable);
+
+    let mut fence_bytes = Vec::new();
+    fence_bytes.extend_from_slice(&1u32.to_le_bytes());
+    fence_bytes.extend_from_slice(&2u32.to_le_bytes());
+    fence_bytes.extend_from_slice(&99u64.to_le_bytes());
+    let fences = FenceEvent::decode_list(&fence_bytes).unwrap();
+    assert_eq!(fences, vec![FenceEvent { ctx_id: 1, ring_idx: 2, fence_id: 99 }]);
+}
+
+#[test]
+fn untrusted_pfn_runs_confine_blobs_and_reject_aliasing_or_escapes() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x2_0000_0000,
+        service_ram_bytes: 512 << 20, // 512 MiB GPU-service RAM [0..0x2000_0000)
+        gpu_bar1: Some((0xE000_0000..0xF000_0000, 0xE000_0000)),
+    };
+
+    // Valid mixed RAM (2 MiB huge page) + BAR1 (4 KiB run) translation.
+    let mut map_bytes = Vec::new();
+    let expected = PAGE_2M + 4 * PAGE_4K;
+    map_bytes.extend_from_slice(&expected.to_le_bytes());
+    map_bytes.extend_from_slice(&3u32.to_le_bytes()); // WriteCombining
+    map_bytes.extend_from_slice(&2u32.to_le_bytes()); // 2 runs
+    // Run 0: 2 MiB aligned in service RAM at GPA 4 MiB -> HPA 0x2_0040_0000
+    map_bytes.extend_from_slice(&((4u64 << 20) / PAGE_4K).to_le_bytes());
+    map_bytes.extend_from_slice(&(PAGE_2M / PAGE_4K).to_le_bytes());
+    // Run 1: 16 KiB in BAR1 at GPA 0xE010_0000 -> HPA 0xE010_0000
+    map_bytes.extend_from_slice(&(0xE010_0000u64 / PAGE_4K).to_le_bytes());
+    map_bytes.extend_from_slice(&4u64.to_le_bytes());
+
+    let parsed = MapBlobResp::decode(&map_bytes).unwrap();
+    assert_eq!(parsed.cache_mode, BlobCacheMode::WriteCombining);
+    let spans = validate_pfn_runs_to_spans(
+        &regions,
+        0x4_0000_0000,
+        parsed.mapped_size,
+        parsed.cache_mode,
+        &parsed.pfn_runs,
+    )
+    .unwrap();
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].page_size, NptPageSize::Page2M);
+    assert_eq!(spans[0].host_hpa, 0x2_0040_0000);
+    assert_eq!(spans[0].memory_type, NptMemoryType::WriteCombining);
+    assert_eq!(spans[1].page_size, NptPageSize::Page4K);
+    assert_eq!(spans[1].host_hpa, 0xE010_0000);
+    assert_eq!(spans[1].page_count, 4);
+
+    // Host-escape attempt: PFN pointing past service RAM into unowned GPA 0x3000_0000 -> rejected!
+    let escape = [PfnRun {
+        guest_pfn: 0x3000_0000 / PAGE_4K,
+        page_count: 1,
+    }];
+    assert!(
+        validate_pfn_runs_to_spans(&regions, 0x4_0000_0000, PAGE_4K, BlobCacheMode::Cached, &escape)
+            .is_err()
+    );
+
+    // Straddling past end of service RAM -> rejected!
+    let straddle = [PfnRun {
+        guest_pfn: ((512 << 20) - PAGE_4K) / PAGE_4K,
+        page_count: 2,
+    }];
+    assert!(
+        validate_pfn_runs_to_spans(
+            &regions,
+            0x4_0000_0000,
+            2 * PAGE_4K,
+            BlobCacheMode::Cached,
+            &straddle
+        )
+        .is_err()
+    );
+
+    // Intra-blob host physical page aliasing -> rejected!
+    let aliased = [
+        PfnRun { guest_pfn: 32, page_count: 2 },
+        PfnRun { guest_pfn: 33, page_count: 2 },
+    ];
+    assert!(
+        validate_pfn_runs_to_spans(
+            &regions,
+            0x4_0000_0000,
+            4 * PAGE_4K,
+            BlobCacheMode::Cached,
+            &aliased
+        )
+        .is_err()
+    );
+
+    // Misconfigured overlapping BAR1/RAM backing region -> rejected!
+    let bad_regions = ServiceBackingRegions {
+        service_ram_hpa: 0x2_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: Some((0x1000_0000..0x2000_0000, 0xE000_0000)),
+    };
+    let ok_run = [PfnRun { guest_pfn: 16, page_count: 1 }];
+    assert!(
+        validate_pfn_runs_to_spans(
+            &bad_regions,
+            0x4_0000_0000,
+            PAGE_4K,
+            BlobCacheMode::Cached,
+            &ok_run
+        )
+        .is_err()
+    );
+
+    // Size mismatch (runs sum to 4 KiB != expected 8 KiB) -> rejected!
+    assert!(
+        validate_pfn_runs_to_spans(
+            &regions,
+            0x4_0000_0000,
+            2 * PAGE_4K,
+            BlobCacheMode::Cached,
+            &ok_run
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn fence_ledger_binds_queue_and_mapping_generation_strictly() {
+    let mut ledger = FenceSubmissionLedger::new();
+    let chrome = ClientGrant {
+        service_generation: 1,
+        client_generation: 10,
+    };
+    let steam = ClientGrant {
+        service_generation: 1,
+        client_generation: 20,
+    };
+
+    // Chrome submits fence 5 on (ctx=1, ring=0) for (resource=7, mapping_generation=1).
+    ledger.record_submit(chrome, 1, 0, 5, 7, 1).unwrap();
+    // Duplicate/non-monotonic fence rejected.
+    assert!(ledger.record_submit(chrome, 1, 0, 5, 7, 1).is_err());
+
+    // Before fence 5 completes, resource 7 is unmapped and replaced by mapping_generation = 2.
+    ledger.invalidate_mapping(chrome, 7, 1);
+
+    // Queue watermark stays at 5 even after invalidation -> re-submitting <= 5 is rejected!
+    assert!(ledger.record_submit(chrome, 1, 0, 5, 7, 2).is_err());
+
+    // Late completion of fence 5 arrives -> retires 0 and CANNOT authorize gen 2.
+    assert_eq!(ledger.retire_fence(chrome, 1, 0, 5), 0);
+    assert!(ledger.authorize_present(chrome, 1, 0, 7, 2, 5).is_err());
+
+    // Submit fence 6 on ring 0 for gen 1 and fence 20 on ring 1 for gen 1.
+    // Retiring fence 20 on ring 1 must NOT authorize pending fence 6 on ring 0!
+    ledger.record_submit(chrome, 1, 0, 6, 7, 1).unwrap();
+    ledger.record_submit(chrome, 1, 1, 20, 7, 1).unwrap();
+    assert_eq!(ledger.retire_fence(chrome, 1, 1, 20), 1);
+    assert!(ledger.authorize_present(chrome, 1, 1, 7, 1, 20).is_ok());
+    assert!(ledger.authorize_present(chrome, 1, 0, 7, 1, 6).is_err());
+
+    // Once fence 6 retires on ring 0, gen 1 is authorized on ring 0, but gen 2 still fails.
+    assert_eq!(ledger.retire_fence(chrome, 1, 0, 6), 1);
+    assert!(ledger.authorize_present(chrome, 1, 0, 7, 1, 6).is_ok());
+    assert!(ledger.authorize_present(chrome, 1, 0, 7, 2, 6).is_err());
+    // Monotonicity also persists after retirement (inflight is empty, watermark is still 6).
+    assert!(ledger.record_submit(chrome, 1, 0, 6, 7, 2).is_err());
+
+    // Cross-client isolation: Steam cannot use Chrome's completed fence, and revoking Chrome
+    // leaves Steam's submission intact.
+    ledger.record_submit(steam, 1, 0, 10, 7, 1).unwrap();
+    assert!(ledger.authorize_present(steam, 1, 0, 7, 1, 6).is_err());
+    ledger.revoke_grant(chrome);
+    assert!(ledger.authorize_present(chrome, 1, 0, 7, 1, 6).is_err());
+    assert_eq!(ledger.inflight_count(steam), 1);
+    assert_eq!(ledger.retire_fence(steam, 1, 0, 10), 1);
+    assert!(ledger.authorize_present(steam, 1, 0, 7, 1, 10).is_ok());
+
+    // Context teardown clears completed bindings for that context.
+    ledger.destroy_context(steam, 1);
+    assert!(ledger.authorize_present(steam, 1, 0, 7, 1, 10).is_err());
+}

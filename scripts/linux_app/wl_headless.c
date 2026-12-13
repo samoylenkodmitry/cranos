@@ -1,10 +1,18 @@
-// Minimal unprivileged headless Wayland server for Xwayland + glamor + DRI3.
-// Advertises wl_compositor, wl_shm, wl_output, wl_seat, xdg_wm_base, and
-// zwp_linux_dmabuf_v1 (v4) backed by a DRM render node (/dev/dri/renderD128).
-// Runs inside the isolated Linux guest only.
+// Pure-Vulkan Wayland compositor and CranOS hypercall display/input bridge.
+// Serves wl_compositor, wl_subcompositor, wl_shm, wl_output, wl_seat (pointer +
+// XKB keyboard), wl_data_device_manager, xdg_wm_base (toplevel + popup),
+// wp_viewporter, and zwp_linux_dmabuf_v1 (v4, dynamic Vulkan DRM modifiers).
+//
+// Queries vkGetPhysicalDeviceFormatProperties2 to advertise and import client
+// dmabuf buffers directly via Vulkan (libvulkan_virtio.so under Venus or host
+// Vulkan) using VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, composites toplevels,
+// subsurfaces, and popups into a guest-RAM XRGB8888 canvas, and presents to
+// CranOS via vmmcall (0xc4a00008 / 0xc4a00004) while polling CranOS input
+// (0xc4a00002) when --hypercall is enabled.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,10 +22,13 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <vulkan/vulkan.h>
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
+#include <xkbcommon/xkbcommon.h>
 
 #include "linux-dmabuf-v1-server-protocol.h"
+#include "viewporter-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
 
 #define DRM_FORMAT_XRGB8888 0x34325258U
@@ -27,33 +38,195 @@
 #define DRM_FORMAT_MOD_LINEAR 0ULL
 #define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
 
+#define MAX_CANVAS_W 1920
+#define MAX_CANVAS_H 1080
+#define MAX_FRAME_CBS 16
+
+#define HC_POLL_EVENT 0xc4a00002ULL
+#define HC_PRESENT_RGBA 0xc4a00004ULL
+#define HC_PRESENT_XRGB 0xc4a00008ULL
+
 struct dmabuf_format_entry {
     uint32_t format;
     uint32_t pad;
     uint64_t modifier;
 };
 
-struct server_state {
-    struct wl_display *display;
+struct vk_state {
+    int enabled;
+    int initialized;
+    int lost;
+    VkInstance instance;
+    VkPhysicalDevice phys;
+    VkDevice device;
+    uint32_t queue_family;
+    VkQueue queue;
+    VkCommandPool cmd_pool;
+    VkCommandBuffer cmd;
+    VkFence fence;
+    VkPhysicalDeviceMemoryProperties mem_props;
+    PFN_vkGetMemoryFdPropertiesKHR get_fd_props;
+    PFN_vkGetImageMemoryRequirements2 get_img_mem_req2;
+    VkBuffer staging_buf;
+    VkDeviceMemory staging_mem;
+    void *staging_ptr;
+    VkDeviceSize staging_size;
+    int staging_coherent;
+};
+
+struct dmabuf_params {
+    struct server_state *server;
+    int fd;
+    uint32_t offset;
+    uint32_t stride;
+    uint64_t modifier;
+    int has_plane0;
+    int invalid;
+    int used;
+};
+
+struct dmabuf_buffer {
+    struct server_state *server;
+    int sync_fd;
     int32_t width;
     int32_t height;
-    dev_t drm_rdev;
-    int format_table_fd;
-    uint32_t format_table_size;
-    uint16_t format_count;
-    uint32_t serial;
+    uint32_t format;
+    uint32_t offset;
+    uint32_t stride;
+    uint64_t modifier;
+    VkImage image;
+    VkDeviceMemory memory;
+    int imported;
+};
+
+struct seat_resource {
+    struct wl_resource *res;
+    struct wl_list link;
+};
+
+struct region_state {
+    int has_rect;
+};
+
+struct positioner_state {
+    int32_t width;
+    int32_t height;
+    int32_t anchor_x;
+    int32_t anchor_y;
+    int32_t anchor_w;
+    int32_t anchor_h;
+    int32_t offset_x;
+    int32_t offset_y;
 };
 
 struct surface_state {
     struct server_state *server;
+    struct wl_resource *resource;
+    struct wl_list all_link;
+
     struct wl_resource *pending_buffer;
     struct wl_listener pending_destroy;
-    struct wl_resource *frame_cbs[16];
-    struct wl_listener frame_destroy[16];
-    int frame_cb_count;
+    int has_pending_buffer;
+    int pending_input_empty;
+    int input_empty;
+    int32_t pending_scale;
+    int32_t scale;
+
+    struct wl_resource *frame_cbs[MAX_FRAME_CBS];
+    struct wl_listener frame_destroy[MAX_FRAME_CBS];
+
     struct wl_resource *xdg_surface;
     struct wl_resource *xdg_toplevel;
+    struct wl_resource *xdg_popup;
+    struct surface_state *popup_parent;
+    int32_t popup_x;
+    int32_t popup_y;
+    int32_t popup_w;
+    int32_t popup_h;
     int configured;
+
+    struct wl_resource *subsurface;
+    struct surface_state *parent;
+    struct wl_list children;
+    struct wl_list sub_link;
+    int32_t sub_x;
+    int32_t sub_y;
+    int32_t pending_sub_x;
+    int32_t pending_sub_y;
+    int sub_sync;
+
+    struct wl_resource *viewport;
+    int32_t pending_vp_w;
+    int32_t pending_vp_h;
+    int32_t vp_w;
+    int32_t vp_h;
+
+    uint32_t *pixels;
+    int32_t buf_w;
+    int32_t buf_h;
+    int has_alpha;
+    int mapped;
+    int is_cursor;
+};
+
+struct server_state {
+    struct wl_display *display;
+    struct wl_event_source *input_timer;
+    int32_t width;
+    int32_t height;
+    dev_t drm_rdev;
+    struct dmabuf_format_entry format_entries[128];
+    int format_table_fd;
+    uint32_t format_table_size;
+    uint16_t format_count;
+    uint32_t serial;
+
+    int hypercall;
+    int native_xrgb;
+    int verbose;
+    const char *dump_path;
+    const char *event_fifo_path;
+    int event_fifo_fd;
+    struct wl_event_source *event_fifo_src;
+    unsigned char event_partial[8];
+    size_t event_partial_len;
+    const char *clipboard_path;
+    int clip_fd;
+    struct wl_event_source *clip_src;
+    char *clip_buf;
+    size_t clip_len;
+    uint64_t frame_count;
+
+    struct vk_state vk;
+
+    uint32_t *canvas;
+    uint32_t *rgba_scratch;
+    size_t canvas_pixels;
+    int started;
+    int shutting_down;
+
+    struct wl_list surfaces;
+    struct wl_list outputs;
+    struct wl_list pointers;
+    struct wl_list keyboards;
+
+    struct surface_state *focused_surface;
+    struct surface_state *pointer_surface;
+    int32_t pointer_x;
+    int32_t pointer_y;
+    uint32_t pressed_buttons;
+    unsigned char pressed_keys[256];
+    int seat_focused;
+
+    struct xkb_context *xkb_ctx;
+    struct xkb_keymap *xkb_keymap;
+    struct xkb_state *xkb_state;
+    int keymap_fd;
+    uint32_t keymap_size;
+    uint32_t mods_depressed;
+    uint32_t mods_latched;
+    uint32_t mods_locked;
+    uint32_t mods_group;
 };
 
 static struct wl_display *g_display = NULL;
@@ -70,15 +243,1318 @@ static uint32_t now_msec(void) {
     return (uint32_t)((uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL);
 }
 
+#if defined(__x86_64__)
+static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
+    __asm__ volatile("vmmcall" : "+a"(op) : "b"(ptr), "c"(dims), "d"(stride) : "memory");
+    return op;
+}
+#else
+static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
+    (void)op; (void)ptr; (void)dims; (void)stride;
+    return ~0ULL;
+}
+#endif
+
 static void destroy_resource_cb(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     wl_resource_destroy(res);
 }
 
-/* ---- wl_buffer (dmabuf-backed sink) ---- */
+static int drm_format_to_vk(uint32_t fmt, VkFormat *out_fmt, int *out_swap_rb, int *out_alpha) {
+    switch (fmt) {
+    case DRM_FORMAT_XRGB8888:
+        *out_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+        *out_swap_rb = 0;
+        *out_alpha = 0;
+        return 0;
+    case DRM_FORMAT_ARGB8888:
+        *out_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+        *out_swap_rb = 0;
+        *out_alpha = 1;
+        return 0;
+    case DRM_FORMAT_XBGR8888:
+        *out_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        *out_swap_rb = 1;
+        *out_alpha = 0;
+        return 0;
+    case DRM_FORMAT_ABGR8888:
+        *out_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        *out_swap_rb = 1;
+        *out_alpha = 1;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+/* ---- Vulkan dmabuf reader ---- */
+
+static uint32_t vk_find_mem_type(const VkPhysicalDeviceMemoryProperties *props,
+                                 uint32_t bits, VkMemoryPropertyFlags req) {
+    for (uint32_t i = 0; i < props->memoryTypeCount; ++i) {
+        if ((bits & (1U << i)) && (props->memoryTypes[i].propertyFlags & req) == req)
+            return i;
+    }
+    return UINT32_MAX;
+}
+
+static int vk_ensure_staging(struct server_state *srv, VkDeviceSize needed) {
+    struct vk_state *vk = &srv->vk;
+    if (vk->staging_buf && vk->staging_size >= needed)
+        return 0;
+
+    if (vk->staging_ptr) {
+        vkUnmapMemory(vk->device, vk->staging_mem);
+        vk->staging_ptr = NULL;
+    }
+    if (vk->staging_buf) {
+        vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
+        vk->staging_buf = VK_NULL_HANDLE;
+    }
+    if (vk->staging_mem) {
+        vkFreeMemory(vk->device, vk->staging_mem, NULL);
+        vk->staging_mem = VK_NULL_HANDLE;
+    }
+    vk->staging_size = 0;
+
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = needed,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    if (vkCreateBuffer(vk->device, &bci, NULL, &vk->staging_buf) != VK_SUCCESS)
+        return -1;
+
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(vk->device, vk->staging_buf, &req);
+
+    uint32_t idx = vk_find_mem_type(&vk->mem_props, req.memoryTypeBits,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    int coherent = 1;
+    if (idx == UINT32_MAX) {
+        idx = vk_find_mem_type(&vk->mem_props, req.memoryTypeBits,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
+    if (idx == UINT32_MAX) {
+        coherent = 0;
+        idx = vk_find_mem_type(&vk->mem_props, req.memoryTypeBits,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    }
+    if (idx == UINT32_MAX) {
+        vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
+        vk->staging_buf = VK_NULL_HANDLE;
+        return -1;
+    }
+
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size,
+        .memoryTypeIndex = idx,
+    };
+    if (vkAllocateMemory(vk->device, &mai, NULL, &vk->staging_mem) != VK_SUCCESS) {
+        vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
+        vk->staging_buf = VK_NULL_HANDLE;
+        return -1;
+    }
+    if (vkBindBufferMemory(vk->device, vk->staging_buf, vk->staging_mem, 0) != VK_SUCCESS ||
+        vkMapMemory(vk->device, vk->staging_mem, 0, req.size, 0, &vk->staging_ptr) != VK_SUCCESS) {
+        vkFreeMemory(vk->device, vk->staging_mem, NULL);
+        vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
+        vk->staging_mem = VK_NULL_HANDLE;
+        vk->staging_buf = VK_NULL_HANDLE;
+        vk->staging_ptr = NULL;
+        return -1;
+    }
+
+    vk->staging_size = needed;
+    vk->staging_coherent = coherent;
+    return 0;
+}
+
+static void vk_cleanup(struct vk_state *vk);
+
+static int vk_init(struct server_state *srv) {
+    struct vk_state *vk = &srv->vk;
+    if (!vk->enabled)
+        return 0;
+    if (vk->initialized)
+        return 0;
+
+    VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "wl_headless",
+        .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+        .apiVersion = VK_API_VERSION_1_2,
+    };
+    VkInstanceCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+    };
+    VkResult res = vkCreateInstance(&ici, NULL, &vk->instance);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "wl_headless: vkCreateInstance failed (%d)\n", res);
+        return -1;
+    }
+
+    uint32_t dev_count = 0;
+    if (vkEnumeratePhysicalDevices(vk->instance, &dev_count, NULL) != VK_SUCCESS || dev_count == 0) {
+        fprintf(stderr, "wl_headless: no Vulkan physical devices found\n");
+        goto fail;
+    }
+    VkPhysicalDevice devs[16];
+    if (dev_count > 16)
+        dev_count = 16;
+    if (vkEnumeratePhysicalDevices(vk->instance, &dev_count, devs) != VK_SUCCESS || dev_count == 0)
+        goto fail;
+    vk->phys = devs[0];
+
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(vk->phys, &props);
+    if (srv->verbose) {
+        fprintf(stderr, "wl_headless: Vulkan device: %s (api %u.%u.%u)\n",
+                props.deviceName,
+                VK_VERSION_MAJOR(props.apiVersion),
+                VK_VERSION_MINOR(props.apiVersion),
+                VK_VERSION_PATCH(props.apiVersion));
+    }
+
+    uint32_t qcount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(vk->phys, &qcount, NULL);
+    if (qcount == 0)
+        goto fail;
+    VkQueueFamilyProperties qprops[32];
+    if (qcount > 32)
+        qcount = 32;
+    vkGetPhysicalDeviceQueueFamilyProperties(vk->phys, &qcount, qprops);
+
+    vk->queue_family = UINT32_MAX;
+    for (uint32_t i = 0; i < qcount; ++i) {
+        if (qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+            vk->queue_family = i;
+            break;
+        }
+    }
+    if (vk->queue_family == UINT32_MAX) {
+        for (uint32_t i = 0; i < qcount; ++i) {
+            if (qprops[i].queueFlags & VK_QUEUE_TRANSFER_BIT) {
+                vk->queue_family = i;
+                break;
+            }
+        }
+    }
+    if (vk->queue_family == UINT32_MAX) {
+        fprintf(stderr, "wl_headless: no transfer/graphics queue family\n");
+        goto fail;
+    }
+
+    static const char *const k_exts[] = {
+        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+    };
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = vk->queue_family,
+        .queueCount = 1,
+        .pQueuePriorities = &prio,
+    };
+    VkDeviceCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = (uint32_t)(sizeof(k_exts) / sizeof(k_exts[0])),
+        .ppEnabledExtensionNames = k_exts,
+    };
+    res = vkCreateDevice(vk->phys, &dci, NULL, &vk->device);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "wl_headless: vkCreateDevice failed (%d)\n", res);
+        goto fail;
+    }
+
+    vkGetDeviceQueue(vk->device, vk->queue_family, 0, &vk->queue);
+    vkGetPhysicalDeviceMemoryProperties(vk->phys, &vk->mem_props);
+    vk->get_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)
+        vkGetDeviceProcAddr(vk->device, "vkGetMemoryFdPropertiesKHR");
+    vk->get_img_mem_req2 = (PFN_vkGetImageMemoryRequirements2)
+        vkGetDeviceProcAddr(vk->device, "vkGetImageMemoryRequirements2");
+    if (!vk->get_fd_props) {
+        fprintf(stderr, "wl_headless: missing vkGetMemoryFdPropertiesKHR\n");
+        goto fail;
+    }
+
+    VkCommandPoolCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = vk->queue_family,
+    };
+    if (vkCreateCommandPool(vk->device, &cpci, NULL, &vk->cmd_pool) != VK_SUCCESS)
+        goto fail;
+
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = vk->cmd_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    if (vkAllocateCommandBuffers(vk->device, &cbai, &vk->cmd) != VK_SUCCESS)
+        goto fail;
+
+    VkFenceCreateInfo fci = {
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+    };
+    if (vkCreateFence(vk->device, &fci, NULL, &vk->fence) != VK_SUCCESS)
+        goto fail;
+
+    if (vk_ensure_staging(srv, (VkDeviceSize)srv->width * (VkDeviceSize)srv->height * 4ULL) != 0) {
+        fprintf(stderr, "wl_headless: failed to allocate staging buffer\n");
+        goto fail;
+    }
+
+    vk->initialized = 1;
+    return 0;
+
+fail:
+    vk_cleanup(vk);
+    vk->enabled = 1;
+    return -1;
+}
+
+static void vk_cleanup(struct vk_state *vk) {
+    if (vk->device)
+        vkDeviceWaitIdle(vk->device);
+    if (vk->staging_ptr)
+        vkUnmapMemory(vk->device, vk->staging_mem);
+    if (vk->staging_buf)
+        vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
+    if (vk->staging_mem)
+        vkFreeMemory(vk->device, vk->staging_mem, NULL);
+    if (vk->fence)
+        vkDestroyFence(vk->device, vk->fence, NULL);
+    if (vk->cmd_pool)
+        vkDestroyCommandPool(vk->device, vk->cmd_pool, NULL);
+    if (vk->device)
+        vkDestroyDevice(vk->device, NULL);
+    if (vk->instance)
+        vkDestroyInstance(vk->instance, NULL);
+    memset(vk, 0, sizeof(*vk));
+}
+
+static int vk_import_dmabuf(struct server_state *srv, struct dmabuf_buffer *db, int *fd_inout) {
+    struct vk_state *vk = &srv->vk;
+    if (!vk->enabled) {
+        if (*fd_inout >= 0) {
+            close(*fd_inout);
+            *fd_inout = -1;
+        }
+        return 0;
+    }
+    if (vk->lost)
+        return -1;
+    if (!vk->initialized && vk_init(srv) != 0)
+        return -1;
+
+    VkFormat vk_fmt;
+    int swap_rb = 0, has_alpha = 0;
+    if (drm_format_to_vk(db->format, &vk_fmt, &swap_rb, &has_alpha) != 0) {
+        fprintf(stderr, "wl_headless: unsupported dmabuf format 0x%x\n", db->format);
+        return -1;
+    }
+    if (db->width <= 0 || db->height <= 0 || db->width > MAX_CANVAS_W || db->height > MAX_CANVAS_H) {
+        fprintf(stderr, "wl_headless: invalid dmabuf dims %dx%d\n", db->width, db->height);
+        return -1;
+    }
+    uint64_t use_mod = (db->modifier == DRM_FORMAT_MOD_INVALID) ? DRM_FORMAT_MOD_LINEAR : db->modifier;
+
+    int fd = *fd_inout;
+    if (fd < 0)
+        return -1;
+
+    /* Duplicate FD for mandatory implicit kernel dma-buf fence wait via poll(POLLIN). */
+    int sync_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (sync_fd < 0) {
+        fprintf(stderr, "wl_headless: dup(dmabuf sync_fd) failed: %s\n", strerror(errno));
+        return -1;
+    }
+
+    VkSubresourceLayout plane = {
+        .offset = db->offset,
+        .size = 0,
+        .rowPitch = db->stride,
+        .arrayPitch = 0,
+        .depthPitch = 0,
+    };
+    VkExternalMemoryImageCreateInfo ext_info = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+    VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+        .pNext = &ext_info,
+        .drmFormatModifier = use_mod,
+        .drmFormatModifierPlaneCount = 1,
+        .pPlaneLayouts = &plane,
+    };
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &mod_info,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = vk_fmt,
+        .extent = { (uint32_t)db->width, (uint32_t)db->height, 1 },
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VkResult res = vkCreateImage(vk->device, &ici, NULL, &db->image);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "wl_headless: vkCreateImage(dmabuf %dx%d pitch=%u) failed (%d)\n",
+                db->width, db->height, db->stride, res);
+        if (sync_fd >= 0)
+            close(sync_fd);
+        return -1;
+    }
+
+    VkMemoryRequirements mem_req;
+    int need_dedicated = 1;
+    if (vk->get_img_mem_req2) {
+        VkMemoryDedicatedRequirements ded_req = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+        };
+        VkMemoryRequirements2 req2 = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+            .pNext = &ded_req,
+        };
+        VkImageMemoryRequirementsInfo2 info2 = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+            .image = db->image,
+        };
+        vk->get_img_mem_req2(vk->device, &info2, &req2);
+        mem_req = req2.memoryRequirements;
+        need_dedicated = ded_req.prefersDedicatedAllocation || ded_req.requiresDedicatedAllocation;
+    } else {
+        vkGetImageMemoryRequirements(vk->device, db->image, &mem_req);
+    }
+
+    VkMemoryFdPropertiesKHR fd_props = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+    };
+    res = vk->get_fd_props(vk->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fd_props);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "wl_headless: vkGetMemoryFdPropertiesKHR failed (%d)\n", res);
+        vkDestroyImage(vk->device, db->image, NULL);
+        db->image = VK_NULL_HANDLE;
+        if (sync_fd >= 0)
+            close(sync_fd);
+        return -1;
+    }
+
+    uint32_t mask = mem_req.memoryTypeBits & fd_props.memoryTypeBits;
+    uint32_t mem_type = vk_find_mem_type(&vk->mem_props, mask, 0);
+    if (mem_type == UINT32_MAX) {
+        fprintf(stderr, "wl_headless: no compatible memory type (req=0x%x fd=0x%x)\n",
+                mem_req.memoryTypeBits, fd_props.memoryTypeBits);
+        vkDestroyImage(vk->device, db->image, NULL);
+        db->image = VK_NULL_HANDLE;
+        if (sync_fd >= 0)
+            close(sync_fd);
+        return -1;
+    }
+
+    VkMemoryDedicatedAllocateInfo ded_alloc = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .image = db->image,
+    };
+    VkImportMemoryFdInfoKHR import_info = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+        .pNext = need_dedicated ? &ded_alloc : NULL,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        .fd = fd,
+    };
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &import_info,
+        .allocationSize = mem_req.size,
+        .memoryTypeIndex = mem_type,
+    };
+    res = vkAllocateMemory(vk->device, &mai, NULL, &db->memory);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "wl_headless: vkAllocateMemory(import dmabuf) failed (%d)\n", res);
+        vkDestroyImage(vk->device, db->image, NULL);
+        db->image = VK_NULL_HANDLE;
+        if (sync_fd >= 0)
+            close(sync_fd);
+        return -1;
+    }
+    /* Vulkan takes ownership of fd strictly on VK_SUCCESS. */
+    *fd_inout = -1;
+
+    res = vkBindImageMemory(vk->device, db->image, db->memory, 0);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "wl_headless: vkBindImageMemory failed (%d)\n", res);
+        vkFreeMemory(vk->device, db->memory, NULL);
+        vkDestroyImage(vk->device, db->image, NULL);
+        db->memory = VK_NULL_HANDLE;
+        db->image = VK_NULL_HANDLE;
+        if (sync_fd >= 0)
+            close(sync_fd);
+        return -1;
+    }
+
+    db->sync_fd = sync_fd;
+    db->imported = 1;
+    if (srv->verbose) {
+        fprintf(stderr, "wl_headless: imported dmabuf %dx%d fmt=0x%x mod=0x%llx off=%u pitch=%u\n",
+                db->width, db->height, db->format, (unsigned long long)db->modifier,
+                db->offset, db->stride);
+    }
+    return 0;
+}
+
+static uint64_t now_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int vk_wait_sync_fd(int sync_fd, int timeout_ms) {
+    if (sync_fd < 0)
+        return -1;
+    uint64_t deadline = now_monotonic_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000000ULL;
+    for (;;) {
+        uint64_t now = now_monotonic_ns();
+        int rem_ms = 0;
+        if (now < deadline) {
+            uint64_t diff_ms = (deadline - now + 999999ULL) / 1000000ULL;
+            rem_ms = diff_ms > (uint64_t)timeout_ms ? timeout_ms : (int)diff_ms;
+        }
+        struct pollfd pfd = { .fd = sync_fd, .events = POLLIN };
+        int r = poll(&pfd, 1, rem_ms);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (r == 0)
+            return -1;
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+            return -1;
+        if ((pfd.revents & POLLIN) != 0)
+            return 0;
+        return -1;
+    }
+}
+
+static uint64_t vk_readback_fence_timeout_ns(void) {
+    const char *env = getenv("WL_HEADLESS_FENCE_TIMEOUT_NS");
+    if (env && *env) {
+        char *end = NULL;
+        unsigned long long v = strtoull(env, &end, 10);
+        if (end && *end == '\0')
+            return (uint64_t)v;
+    }
+    return 2000000000ULL;
+}
+
+static int vk_readback_sync_timeout_ms(void) {
+    const char *env = getenv("WL_HEADLESS_SYNC_TIMEOUT_MS");
+    if (env && *env) {
+        char *end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end && *end == '\0' && v >= 0 && v <= 60000)
+            return (int)v;
+    }
+    return 500;
+}
+
+static int vk_readback_dmabuf(struct server_state *srv, struct dmabuf_buffer *db,
+                              uint32_t *dst_xrgb, int *out_has_alpha) {
+    struct vk_state *vk = &srv->vk;
+    if (!vk->enabled || vk->lost || !db->imported || db->sync_fd < 0)
+        return -1;
+
+    VkFormat vk_fmt;
+    int swap_rb = 0, has_alpha = 0;
+    if (drm_format_to_vk(db->format, &vk_fmt, &swap_rb, &has_alpha) != 0)
+        return -1;
+    *out_has_alpha = has_alpha;
+
+    if (vk_wait_sync_fd(db->sync_fd, vk_readback_sync_timeout_ms()) != 0) {
+        fprintf(stderr, "wl_headless: dmabuf sync_fd wait timed out or failed\n");
+        return -1;
+    }
+
+    VkDeviceSize byte_size = (VkDeviceSize)db->width * (VkDeviceSize)db->height * 4ULL;
+    if (vk_ensure_staging(srv, byte_size) != 0)
+        return -1;
+
+    if (vkResetCommandBuffer(vk->cmd, 0) != VK_SUCCESS)
+        return -1;
+
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vkBeginCommandBuffer(vk->cmd, &bi) != VK_SUCCESS)
+        return -1;
+
+    VkImageMemoryBarrier acquire = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = 0,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+        .dstQueueFamilyIndex = vk->queue_family,
+        .image = db->image,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(vk->cmd,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &acquire);
+
+    VkBufferImageCopy region = {
+        .bufferOffset = 0,
+        .bufferRowLength = 0,
+        .bufferImageHeight = 0,
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageOffset = { 0, 0, 0 },
+        .imageExtent = { (uint32_t)db->width, (uint32_t)db->height, 1 },
+    };
+    vkCmdCopyImageToBuffer(vk->cmd, db->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           vk->staging_buf, 1, &region);
+
+    VkBufferMemoryBarrier host_bar = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = vk->staging_buf,
+        .offset = 0,
+        .size = byte_size,
+    };
+    VkImageMemoryBarrier release = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .dstAccessMask = 0,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = vk->queue_family,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+        .image = db->image,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(vk->cmd,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                         0, 0, NULL, 1, &host_bar, 1, &release);
+
+    if (vkEndCommandBuffer(vk->cmd) != VK_SUCCESS)
+        return -1;
+
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &vk->cmd,
+    };
+    if (vkResetFences(vk->device, 1, &vk->fence) != VK_SUCCESS)
+        return -1;
+    VkResult sub_res = vkQueueSubmit(vk->queue, 1, &si, vk->fence);
+    if (sub_res != VK_SUCCESS) {
+        if (sub_res == VK_ERROR_DEVICE_LOST) {
+            fprintf(stderr, "wl_headless: vkQueueSubmit device lost\n");
+            vk->lost = 1;
+        }
+        return -1;
+    }
+    VkResult wait_res = vkWaitForFences(vk->device, 1, &vk->fence, VK_TRUE,
+                                        vk_readback_fence_timeout_ns());
+    if (wait_res != VK_SUCCESS) {
+        /* Submission is already in flight: drain before returning so neither cmd,
+         * staging_buf, nor db->image can be reused or freed while referenced by the GPU. */
+        fprintf(stderr, "wl_headless: vkWaitForFences failed (%d), draining queue\n", wait_res);
+        VkResult drain = vkQueueWaitIdle(vk->queue);
+        if (drain != VK_SUCCESS) {
+            fprintf(stderr, "wl_headless: queue drain failed (%d); stopping compositor\n", drain);
+            vk->lost = 1;
+        }
+        return -1;
+    }
+
+    if (!vk->staging_coherent) {
+        VkMappedMemoryRange rng = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = vk->staging_mem,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        };
+        vkInvalidateMappedMemoryRanges(vk->device, 1, &rng);
+    }
+
+    size_t count = (size_t)db->width * (size_t)db->height;
+    const uint32_t *src = (const uint32_t *)vk->staging_ptr;
+    if (!swap_rb) {
+        if (has_alpha) {
+            memcpy(dst_xrgb, src, count * 4);
+        } else {
+            for (size_t i = 0; i < count; ++i)
+                dst_xrgb[i] = src[i] | 0xff000000U;
+        }
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t p = src[i];
+            uint32_t a = has_alpha ? (p & 0xff000000U) : 0xff000000U;
+            dst_xrgb[i] = a | ((p & 0x000000ffU) << 16) | (p & 0x0000ff00U) | ((p >> 16) & 0x000000ffU);
+        }
+    }
+    return 0;
+}
+
+/* ---- Canvas allocation, compositing, and presentation ---- */
+
+static int ensure_canvas(struct server_state *srv, int32_t w, int32_t h) {
+    if (w < 64)
+        w = 64;
+    if (h < 64)
+        h = 64;
+    if (w > MAX_CANVAS_W)
+        w = MAX_CANVAS_W;
+    if (h > MAX_CANVAS_H)
+        h = MAX_CANVAS_H;
+    size_t n = (size_t)w * (size_t)h;
+    if (srv->canvas && srv->canvas_pixels >= n) {
+        srv->width = w;
+        srv->height = h;
+        return 0;
+    }
+    uint32_t *c = calloc(n, sizeof(uint32_t));
+    if (!c)
+        return -1;
+    uint32_t *r = NULL;
+    if (!srv->native_xrgb) {
+        r = calloc(n, sizeof(uint32_t));
+        if (!r) {
+            free(c);
+            return -1;
+        }
+    }
+    free(srv->canvas);
+    free(srv->rgba_scratch);
+    srv->canvas = c;
+    srv->rgba_scratch = r;
+    srv->canvas_pixels = n;
+    srv->width = w;
+    srv->height = h;
+    return 0;
+}
+
+static void surface_effective_size(const struct surface_state *s, int32_t *out_w, int32_t *out_h) {
+    if (s->vp_w > 0 && s->vp_h > 0) {
+        *out_w = s->vp_w;
+        *out_h = s->vp_h;
+    } else {
+        int32_t sc = s->scale > 0 ? s->scale : 1;
+        *out_w = s->buf_w / sc;
+        *out_h = s->buf_h / sc;
+    }
+}
+
+static inline uint32_t blend_premul_xrgb(uint32_t dst, uint32_t src) {
+    uint32_t a = src >> 24;
+    if (a == 255)
+        return src;
+    if (a == 0)
+        return dst;
+    uint32_t inv = 255 - a;
+    uint32_t sr = (src >> 16) & 0xff, sg = (src >> 8) & 0xff, sb = src & 0xff;
+    uint32_t dr = (dst >> 16) & 0xff, dg = (dst >> 8) & 0xff, db = dst & 0xff;
+    uint32_t r = sr + ((dr * inv + 127) / 255);
+    uint32_t g = sg + ((dg * inv + 127) / 255);
+    uint32_t b = sb + ((db * inv + 127) / 255);
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    return 0xff000000U | (r << 16) | (g << 8) | b;
+}
+
+static void blit_surface(struct server_state *srv, const struct surface_state *s,
+                         int32_t ox, int32_t oy, int opaque_override) {
+    if (!s->mapped || !s->pixels || s->buf_w <= 0 || s->buf_h <= 0)
+        return;
+    int32_t dw, dh;
+    surface_effective_size(s, &dw, &dh);
+    if (dw <= 0 || dh <= 0)
+        return;
+
+    int32_t x0 = ox < 0 ? 0 : ox;
+    int32_t y0 = oy < 0 ? 0 : oy;
+    int32_t x1 = ox + dw > srv->width ? srv->width : ox + dw;
+    int32_t y1 = oy + dh > srv->height ? srv->height : oy + dh;
+    if (x0 >= x1 || y0 >= y1)
+        return;
+
+    int use_blend = s->has_alpha && !opaque_override;
+    if (dw == s->buf_w && dh == s->buf_h) {
+        size_t row_px = (size_t)(x1 - x0);
+        int32_t sx0 = x0 - ox;
+        for (int32_t y = y0; y < y1; ++y) {
+            const uint32_t *src = s->pixels + (size_t)(y - oy) * (size_t)s->buf_w + (size_t)sx0;
+            uint32_t *dst = srv->canvas + (size_t)y * (size_t)srv->width + (size_t)x0;
+            if (!use_blend) {
+                memcpy(dst, src, row_px * sizeof(uint32_t));
+            } else {
+                for (size_t i = 0; i < row_px; ++i)
+                    dst[i] = blend_premul_xrgb(dst[i], src[i]);
+            }
+        }
+        return;
+    }
+
+    for (int32_t y = y0; y < y1; ++y) {
+        int32_t sy = (int32_t)(((int64_t)(y - oy) * s->buf_h) / dh);
+        if (sy < 0) sy = 0;
+        if (sy >= s->buf_h) sy = s->buf_h - 1;
+        const uint32_t *src_row = s->pixels + (size_t)sy * (size_t)s->buf_w;
+        uint32_t *dst_row = srv->canvas + (size_t)y * (size_t)srv->width;
+        for (int32_t x = x0; x < x1; ++x) {
+            int32_t sx = (int32_t)(((int64_t)(x - ox) * s->buf_w) / dw);
+            if (sx < 0) sx = 0;
+            if (sx >= s->buf_w) sx = s->buf_w - 1;
+            uint32_t p = src_row[sx];
+            dst_row[x] = use_blend ? blend_premul_xrgb(dst_row[x], p) : (p | 0xff000000U);
+        }
+    }
+}
+
+static void composite_tree(struct server_state *srv, const struct surface_state *s,
+                           int32_t ox, int32_t oy, int is_root) {
+    blit_surface(srv, s, ox, oy, is_root);
+    const struct surface_state *child;
+    wl_list_for_each(child, &s->children, sub_link) {
+        composite_tree(srv, child, ox + child->sub_x, oy + child->sub_y, 0);
+    }
+}
+
+static void write_ppm_dump(struct server_state *srv) {
+    if (!srv->dump_path)
+        return;
+    char tmp[512];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", srv->dump_path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp))
+        return;
+    FILE *f = fopen(tmp, "wb");
+    if (!f)
+        return;
+    fprintf(f, "P6\n%d %d\n255\n", srv->width, srv->height);
+    size_t row_bytes = (size_t)srv->width * 3;
+    unsigned char *row = malloc(row_bytes);
+    if (row) {
+        for (int32_t y = 0; y < srv->height; ++y) {
+            const uint32_t *src = srv->canvas + (size_t)y * (size_t)srv->width;
+            for (int32_t x = 0; x < srv->width; ++x) {
+                uint32_t p = src[x];
+                row[x * 3 + 0] = (unsigned char)((p >> 16) & 0xff);
+                row[x * 3 + 1] = (unsigned char)((p >> 8) & 0xff);
+                row[x * 3 + 2] = (unsigned char)(p & 0xff);
+            }
+            fwrite(row, 1, row_bytes, f);
+        }
+        free(row);
+    }
+    fclose(f);
+    rename(tmp, srv->dump_path);
+}
+
+static void present_canvas(struct server_state *srv) {
+    if (srv->shutting_down)
+        return;
+    size_t n = (size_t)srv->width * (size_t)srv->height;
+    if (!srv->canvas || n == 0)
+        return;
+
+    /* Fill backdrop when root does not cover the entire canvas. */
+    const uint32_t bg = 0xff10141cU;
+    int full_cover = srv->focused_surface && srv->focused_surface->xdg_toplevel &&
+                     srv->focused_surface->mapped &&
+                     srv->focused_surface->buf_w == srv->width &&
+                     srv->focused_surface->buf_h == srv->height &&
+                     srv->focused_surface->vp_w == 0 &&
+                     wl_list_empty(&srv->focused_surface->children);
+    if (!full_cover) {
+        for (size_t i = 0; i < n; ++i)
+            srv->canvas[i] = bg;
+    }
+
+    int any_mapped = 0;
+    struct surface_state *s;
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        if (!s->xdg_toplevel || s->parent || s->xdg_popup || s->is_cursor)
+            continue;
+        if (!s->mapped && wl_list_empty(&s->children))
+            continue;
+        /* Render non-focused toplevels first, focused toplevel on top below. */
+        if (s == srv->focused_surface)
+            continue;
+        composite_tree(srv, s, 0, 0, 1);
+        any_mapped = 1;
+    }
+    if (srv->focused_surface && srv->focused_surface->xdg_toplevel &&
+        (srv->focused_surface->mapped || !wl_list_empty(&srv->focused_surface->children))) {
+        composite_tree(srv, srv->focused_surface, 0, 0, 1);
+        any_mapped = 1;
+    }
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        if (!s->xdg_popup || !s->mapped)
+            continue;
+        composite_tree(srv, s, s->popup_x, s->popup_y, 0);
+        any_mapped = 1;
+    }
+
+    if (!any_mapped && !srv->started)
+        return;
+    if (any_mapped)
+        srv->started = 1;
+
+    srv->frame_count++;
+    if (srv->dump_path)
+        write_ppm_dump(srv);
+
+    if (srv->hypercall) {
+        uint64_t dims = ((uint64_t)(uint32_t)srv->width << 32) | (uint32_t)srv->height;
+        uint64_t stride = (uint64_t)(uint32_t)srv->width * 4ULL;
+        if (srv->native_xrgb) {
+            (void)cranos_vmmcall(HC_PRESENT_XRGB, (uintptr_t)srv->canvas, dims, stride);
+        } else if (srv->rgba_scratch) {
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t p = srv->canvas[i];
+                srv->rgba_scratch[i] = 0xff000000U | ((p & 0xffU) << 16) |
+                                       (p & 0xff00U) | ((p >> 16) & 0xffU);
+            }
+            (void)cranos_vmmcall(HC_PRESENT_RGBA, (uintptr_t)srv->rgba_scratch, dims, stride);
+        }
+    }
+}
+
+/* ---- Seat focus and XKB input delivery ---- */
+
+static void send_keyboard_enter(struct server_state *srv, struct surface_state *target) {
+    if (!target || !target->resource)
+        return;
+    struct wl_client *client = wl_resource_get_client(target->resource);
+    struct wl_array keys;
+    wl_array_init(&keys);
+    uint32_t ser = ++srv->serial;
+    struct seat_resource *sr;
+    wl_list_for_each(sr, &srv->keyboards, link) {
+        if (wl_resource_get_client(sr->res) != client)
+            continue;
+        wl_keyboard_send_enter(sr->res, ser, target->resource, &keys);
+        wl_keyboard_send_modifiers(sr->res, ++srv->serial,
+                                   srv->mods_depressed, srv->mods_latched,
+                                   srv->mods_locked, srv->mods_group);
+    }
+    wl_array_release(&keys);
+}
+
+static void send_keyboard_leave(struct server_state *srv, struct surface_state *target) {
+    if (!target || !target->resource)
+        return;
+    struct wl_client *client = wl_resource_get_client(target->resource);
+    uint32_t ser = ++srv->serial;
+    struct seat_resource *sr;
+    wl_list_for_each(sr, &srv->keyboards, link) {
+        if (wl_resource_get_client(sr->res) == client)
+            wl_keyboard_send_leave(sr->res, ser, target->resource);
+    }
+}
+
+static void send_pointer_enter(struct server_state *srv, struct surface_state *target,
+                               int32_t sx, int32_t sy) {
+    if (!target || !target->resource)
+        return;
+    struct wl_client *client = wl_resource_get_client(target->resource);
+    uint32_t ser = ++srv->serial;
+    struct seat_resource *sr;
+    wl_list_for_each(sr, &srv->pointers, link) {
+        if (wl_resource_get_client(sr->res) != client)
+            continue;
+        wl_pointer_send_enter(sr->res, ser, target->resource,
+                              wl_fixed_from_int(sx), wl_fixed_from_int(sy));
+        if (wl_resource_get_version(sr->res) >= WL_POINTER_FRAME_SINCE_VERSION)
+            wl_pointer_send_frame(sr->res);
+    }
+}
+
+static void send_pointer_leave(struct server_state *srv, struct surface_state *target) {
+    if (!target || !target->resource)
+        return;
+    struct wl_client *client = wl_resource_get_client(target->resource);
+    uint32_t ser = ++srv->serial;
+    struct seat_resource *sr;
+    wl_list_for_each(sr, &srv->pointers, link) {
+        if (wl_resource_get_client(sr->res) != client)
+            continue;
+        wl_pointer_send_leave(sr->res, ser, target->resource);
+        if (wl_resource_get_version(sr->res) >= WL_POINTER_FRAME_SINCE_VERSION)
+            wl_pointer_send_frame(sr->res);
+    }
+}
+
+static void set_focused_surface(struct server_state *srv, struct surface_state *next) {
+    if (srv->focused_surface == next)
+        return;
+    if (srv->focused_surface && srv->seat_focused)
+        send_keyboard_leave(srv, srv->focused_surface);
+    srv->focused_surface = next;
+    if (srv->focused_surface && srv->seat_focused) {
+        send_keyboard_enter(srv, srv->focused_surface);
+        if (!srv->pointer_surface) {
+            srv->pointer_surface = srv->focused_surface;
+            send_pointer_enter(srv, srv->pointer_surface, srv->pointer_x, srv->pointer_y);
+        }
+    }
+}
+
+static struct surface_state *pick_pointer_target(struct server_state *srv,
+                                                 int32_t x, int32_t y,
+                                                 int32_t *out_sx, int32_t *out_sy) {
+    struct surface_state *s;
+    wl_list_for_each_reverse(s, &srv->surfaces, all_link) {
+        if (!s->xdg_popup || !s->mapped || s->input_empty)
+            continue;
+        int32_t w, h;
+        surface_effective_size(s, &w, &h);
+        if (x >= s->popup_x && x < s->popup_x + w && y >= s->popup_y && y < s->popup_y + h) {
+            *out_sx = x - s->popup_x;
+            *out_sy = y - s->popup_y;
+            return s;
+        }
+    }
+    struct surface_state *root = srv->focused_surface;
+    if (!root)
+        return NULL;
+    struct surface_state *child;
+    wl_list_for_each_reverse(child, &root->children, sub_link) {
+        if (!child->mapped || child->input_empty)
+            continue;
+        int32_t w, h;
+        surface_effective_size(child, &w, &h);
+        if (x >= child->sub_x && x < child->sub_x + w && y >= child->sub_y && y < child->sub_y + h) {
+            *out_sx = x - child->sub_x;
+            *out_sy = y - child->sub_y;
+            return child;
+        }
+    }
+    *out_sx = x;
+    *out_sy = y;
+    return root;
+}
+
+static void send_xdg_configure(struct surface_state *s);
+
+static void handle_resize_event(struct server_state *srv, int32_t new_w, int32_t new_h) {
+    /* Align width down to 64 px (256-byte linear pitch alignment for NVIDIA Turing). */
+    new_w = (new_w / 64) * 64;
+    if (new_w < 64)
+        new_w = 64;
+    if (new_h < 64)
+        new_h = 64;
+    if (new_w > MAX_CANVAS_W)
+        new_w = MAX_CANVAS_W;
+    if (new_h > MAX_CANVAS_H)
+        new_h = MAX_CANVAS_H;
+    if (new_w == srv->width && new_h == srv->height)
+        return;
+    if (ensure_canvas(srv, new_w, new_h) != 0)
+        return;
+
+    struct seat_resource *out;
+    wl_list_for_each(out, &srv->outputs, link) {
+        wl_output_send_mode(out->res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+                            srv->width, srv->height, 60000);
+        if (wl_resource_get_version(out->res) >= 2)
+            wl_output_send_done(out->res);
+    }
+    struct surface_state *s;
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        if (s->xdg_toplevel)
+            send_xdg_configure(s);
+    }
+}
+
+static void dispatch_key_event(struct server_state *srv, uint32_t key, uint32_t state, uint32_t t) {
+    if (key >= 248)
+        return;
+    srv->pressed_keys[key] = (unsigned char)(!!state);
+
+    int mods_changed = 0;
+    if (srv->xkb_state) {
+        xkb_state_update_key(srv->xkb_state, key + 8, state ? XKB_KEY_DOWN : XKB_KEY_UP);
+        uint32_t dep = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_DEPRESSED);
+        uint32_t lat = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_LATCHED);
+        uint32_t loc = xkb_state_serialize_mods(srv->xkb_state, XKB_STATE_MODS_LOCKED);
+        uint32_t grp = xkb_state_serialize_layout(srv->xkb_state, XKB_STATE_LAYOUT_EFFECTIVE);
+        if (dep != srv->mods_depressed || lat != srv->mods_latched ||
+            loc != srv->mods_locked || grp != srv->mods_group) {
+            srv->mods_depressed = dep;
+            srv->mods_latched = lat;
+            srv->mods_locked = loc;
+            srv->mods_group = grp;
+            mods_changed = 1;
+        }
+    }
+
+    if (!srv->focused_surface || !srv->focused_surface->resource)
+        return;
+    struct wl_client *client = wl_resource_get_client(srv->focused_surface->resource);
+    uint32_t ser = ++srv->serial;
+    struct seat_resource *sr;
+    wl_list_for_each(sr, &srv->keyboards, link) {
+        if (wl_resource_get_client(sr->res) != client)
+            continue;
+        wl_keyboard_send_key(sr->res, ser, t, key,
+                             state ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
+        if (mods_changed) {
+            wl_keyboard_send_modifiers(sr->res, ++srv->serial,
+                                       srv->mods_depressed, srv->mods_latched,
+                                       srv->mods_locked, srv->mods_group);
+        }
+    }
+}
+
+static void dispatch_button_event(struct server_state *srv, uint32_t btn, uint32_t state, uint32_t t) {
+    if (btn < 272 || btn > 279)
+        return;
+    uint32_t bit = 1U << (btn - 272);
+    if (state)
+        srv->pressed_buttons |= bit;
+    else
+        srv->pressed_buttons &= ~bit;
+
+    struct surface_state *target = srv->pointer_surface ? srv->pointer_surface : srv->focused_surface;
+    if (!target || !target->resource)
+        return;
+    struct wl_client *client = wl_resource_get_client(target->resource);
+    uint32_t ser = ++srv->serial;
+    struct seat_resource *sr;
+    wl_list_for_each(sr, &srv->pointers, link) {
+        if (wl_resource_get_client(sr->res) != client)
+            continue;
+        wl_pointer_send_button(sr->res, ser, t, btn,
+                               state ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
+        if (wl_resource_get_version(sr->res) >= WL_POINTER_FRAME_SINCE_VERSION)
+            wl_pointer_send_frame(sr->res);
+    }
+}
+
+static void dispatch_input_event(struct server_state *srv, uint64_t e) {
+    uint32_t t = now_msec();
+    uint32_t kind = (uint32_t)(e >> 48);
+    uint32_t a = (uint32_t)((e >> 24) & 0xffffffU);
+    uint32_t b = (uint32_t)(e & 0xffffffU);
+
+    switch (kind) {
+    case 1: {
+        int32_t x = (int32_t)a;
+        int32_t y = (int32_t)b;
+        if (x >= srv->width) x = srv->width - 1;
+        if (y >= srv->height) y = srv->height - 1;
+        srv->pointer_x = x;
+        srv->pointer_y = y;
+        int32_t sx = x, sy = y;
+        struct surface_state *target = pick_pointer_target(srv, x, y, &sx, &sy);
+        if (target != srv->pointer_surface) {
+            if (srv->pointer_surface)
+                send_pointer_leave(srv, srv->pointer_surface);
+            srv->pointer_surface = target;
+            if (target)
+                send_pointer_enter(srv, target, sx, sy);
+        }
+        if (target && target->resource) {
+            struct wl_client *client = wl_resource_get_client(target->resource);
+            struct seat_resource *sr;
+            wl_list_for_each(sr, &srv->pointers, link) {
+                if (wl_resource_get_client(sr->res) != client)
+                    continue;
+                wl_pointer_send_motion(sr->res, t, wl_fixed_from_int(sx), wl_fixed_from_int(sy));
+                if (wl_resource_get_version(sr->res) >= WL_POINTER_FRAME_SINCE_VERSION)
+                    wl_pointer_send_frame(sr->res);
+            }
+        }
+        break;
+    }
+    case 2:
+        dispatch_button_event(srv, a, !!b, t);
+        break;
+    case 3:
+        dispatch_key_event(srv, a, !!b, t);
+        break;
+    case 4: {
+        if (a < 4 || a > 7 || b == 0 || b > 32)
+            break;
+        uint32_t axis = (a == 4 || a == 5)
+            ? WL_POINTER_AXIS_VERTICAL_SCROLL
+            : WL_POINTER_AXIS_HORIZONTAL_SCROLL;
+        int32_t dir = (a == 4 || a == 6) ? -1 : 1;
+        int32_t disc = dir * (int32_t)b;
+        wl_fixed_t val = wl_fixed_from_double((double)disc * 15.0);
+        struct surface_state *target = srv->pointer_surface ? srv->pointer_surface : srv->focused_surface;
+        if (target && target->resource) {
+            struct wl_client *client = wl_resource_get_client(target->resource);
+            struct seat_resource *sr;
+            wl_list_for_each(sr, &srv->pointers, link) {
+                if (wl_resource_get_client(sr->res) != client)
+                    continue;
+                int ver = wl_resource_get_version(sr->res);
+                if (ver >= WL_POINTER_AXIS_SOURCE_SINCE_VERSION)
+                    wl_pointer_send_axis_source(sr->res, WL_POINTER_AXIS_SOURCE_WHEEL);
+                if (ver >= WL_POINTER_AXIS_DISCRETE_SINCE_VERSION)
+                    wl_pointer_send_axis_discrete(sr->res, axis, disc);
+                wl_pointer_send_axis(sr->res, t, axis, val);
+                if (ver >= WL_POINTER_FRAME_SINCE_VERSION)
+                    wl_pointer_send_frame(sr->res);
+            }
+        }
+        break;
+    }
+    case 5:
+        handle_resize_event(srv, (int32_t)a, (int32_t)b);
+        break;
+    case 6:
+        if (!a) {
+            for (uint32_t i = 0; i < 8; ++i) {
+                if (srv->pressed_buttons & (1U << i))
+                    dispatch_button_event(srv, 272 + i, 0, t);
+            }
+            for (uint32_t k = 0; k < 248; ++k) {
+                if (srv->pressed_keys[k])
+                    dispatch_key_event(srv, k, 0, t);
+            }
+            if (srv->seat_focused) {
+                srv->seat_focused = 0;
+                if (srv->focused_surface)
+                    send_keyboard_leave(srv, srv->focused_surface);
+                if (srv->pointer_surface) {
+                    send_pointer_leave(srv, srv->pointer_surface);
+                    srv->pointer_surface = NULL;
+                }
+            }
+        } else if (!srv->seat_focused) {
+            srv->seat_focused = 1;
+            if (srv->focused_surface) {
+                send_keyboard_enter(srv, srv->focused_surface);
+                srv->pointer_surface = srv->focused_surface;
+                send_pointer_enter(srv, srv->pointer_surface, srv->pointer_x, srv->pointer_y);
+            }
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static int on_input_timer(void *data) {
+    struct server_state *srv = data;
+    if (!srv->hypercall)
+        return 0;
+
+    for (;;) {
+        uint64_t e = cranos_vmmcall(HC_POLL_EVENT, 0, 0, 0);
+        if (!e)
+            break;
+        dispatch_input_event(srv, e);
+    }
+
+    wl_display_flush_clients(srv->display);
+    wl_event_source_timer_update(srv->input_timer, 16);
+    return 0;
+}
+
+static int on_event_fifo(int fd, uint32_t mask, void *data) {
+    (void)mask;
+    struct server_state *srv = data;
+    unsigned char buf[256];
+    int any = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0)
+            break;
+        for (ssize_t i = 0; i < n; ++i) {
+            srv->event_partial[srv->event_partial_len++] = buf[i];
+            if (srv->event_partial_len == sizeof(uint64_t)) {
+                uint64_t e = 0;
+                memcpy(&e, srv->event_partial, sizeof(e));
+                srv->event_partial_len = 0;
+                if (e) {
+                    dispatch_input_event(srv, e);
+                    any = 1;
+                }
+            }
+        }
+    }
+    if (any)
+        wl_display_flush_clients(srv->display);
+    return 0;
+}
+
+/* ---- wl_buffer (dmabuf-backed) ---- */
+
+static void dmabuf_buffer_free(struct dmabuf_buffer *db) {
+    if (!db)
+        return;
+    struct vk_state *vk = &db->server->vk;
+    if (vk->device && (db->image || db->memory)) {
+        vkDeviceWaitIdle(vk->device);
+        if (db->image)
+            vkDestroyImage(vk->device, db->image, NULL);
+        if (db->memory)
+            vkFreeMemory(vk->device, db->memory, NULL);
+    }
+    if (db->sync_fd >= 0)
+        close(db->sync_fd);
+    free(db);
+}
+
+static void dmabuf_buffer_destroy_handler(struct wl_resource *res) {
+    dmabuf_buffer_free(wl_resource_get_user_data(res));
+}
 
 static const struct wl_buffer_interface dmabuf_buffer_impl = {
     .destroy = destroy_resource_cb,
+};
+
+/* ---- wl_region ---- */
+
+static void region_add(struct wl_client *c, struct wl_resource *r,
+                       int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)c; (void)x; (void)y;
+    struct region_state *reg = wl_resource_get_user_data(r);
+    if (reg && w > 0 && h > 0)
+        reg->has_rect = 1;
+}
+
+static void region_subtract(struct wl_client *c, struct wl_resource *r,
+                            int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
+}
+
+static void region_destroy_handler(struct wl_resource *r) {
+    free(wl_resource_get_user_data(r));
+}
+
+static const struct wl_region_interface region_impl = {
+    .destroy = destroy_resource_cb,
+    .add = region_add,
+    .subtract = region_subtract,
 };
 
 /* ---- wl_surface / wl_compositor ---- */
@@ -87,6 +1563,7 @@ static void on_pending_buffer_destroy(struct wl_listener *listener, void *data) 
     (void)data;
     struct surface_state *s = wl_container_of(listener, s, pending_destroy);
     s->pending_buffer = NULL;
+    s->has_pending_buffer = 0;
 }
 
 static void clear_pending_buffer(struct surface_state *s) {
@@ -94,14 +1571,16 @@ static void clear_pending_buffer(struct surface_state *s) {
         wl_list_remove(&s->pending_destroy.link);
         s->pending_buffer = NULL;
     }
+    s->has_pending_buffer = 0;
 }
 
 static void on_frame_cb_destroy(struct wl_listener *listener, void *data) {
-    (void)data;
     struct wl_resource *res = data;
-    for (int i = 0; i < 16; ++i) {
-        struct surface_state *s = wl_resource_get_user_data(res);
-        if (s && s->frame_cbs[i] == res) {
+    struct surface_state *s = wl_resource_get_user_data(res);
+    if (!s)
+        return;
+    for (int i = 0; i < MAX_FRAME_CBS; ++i) {
+        if (s->frame_cbs[i] == res) {
             s->frame_cbs[i] = NULL;
             wl_list_remove(&listener->link);
             return;
@@ -109,36 +1588,164 @@ static void on_frame_cb_destroy(struct wl_listener *listener, void *data) {
     }
 }
 
+static int ingest_shm_buffer(struct surface_state *s, struct wl_shm_buffer *shm) {
+    int32_t w = wl_shm_buffer_get_width(shm);
+    int32_t h = wl_shm_buffer_get_height(shm);
+    int32_t stride = wl_shm_buffer_get_stride(shm);
+    uint32_t fmt = wl_shm_buffer_get_format(shm);
+    if (w <= 0 || h <= 0 || w > MAX_CANVAS_W || h > MAX_CANVAS_H)
+        return -1;
+    if (fmt != WL_SHM_FORMAT_XRGB8888 && fmt != WL_SHM_FORMAT_ARGB8888)
+        return -1;
+    if (stride < w * 4)
+        return -1;
+
+    uint32_t *target = s->pixels;
+    int new_alloc = 0;
+    if (!target || s->buf_w != w || s->buf_h != h) {
+        target = malloc((size_t)w * (size_t)h * sizeof(uint32_t));
+        if (!target)
+            return -1;
+        new_alloc = 1;
+    }
+
+    int has_alpha = (fmt == WL_SHM_FORMAT_ARGB8888);
+    wl_shm_buffer_begin_access(shm);
+    const unsigned char *base = wl_shm_buffer_get_data(shm);
+    for (int32_t y = 0; y < h; ++y) {
+        const uint32_t *src = (const uint32_t *)(base + (size_t)y * (size_t)stride);
+        uint32_t *dst = target + (size_t)y * (size_t)w;
+        if (has_alpha) {
+            memcpy(dst, src, (size_t)w * sizeof(uint32_t));
+        } else {
+            for (int32_t x = 0; x < w; ++x)
+                dst[x] = src[x] | 0xff000000U;
+        }
+    }
+    wl_shm_buffer_end_access(shm);
+    if (new_alloc) {
+        free(s->pixels);
+        s->pixels = target;
+        s->buf_w = w;
+        s->buf_h = h;
+    }
+    s->has_alpha = has_alpha;
+    s->mapped = 1;
+    return 0;
+}
+
+static int ingest_dmabuf_buffer(struct surface_state *s, struct dmabuf_buffer *db) {
+    if (!s->server->vk.enabled) {
+        s->mapped = 0;
+        return 0;
+    }
+    if (db->width <= 0 || db->height <= 0 || db->width > MAX_CANVAS_W || db->height > MAX_CANVAS_H)
+        return -1;
+    /* Keep the previous surface buffer intact until Vulkan readback succeeds. */
+    uint32_t *target = s->pixels;
+    int new_alloc = 0;
+    if (!target || s->buf_w != db->width || s->buf_h != db->height) {
+        target = malloc((size_t)db->width * (size_t)db->height * sizeof(uint32_t));
+        if (!target)
+            return -1;
+        new_alloc = 1;
+    }
+    int has_alpha = 0;
+    if (vk_readback_dmabuf(s->server, db, target, &has_alpha) != 0) {
+        if (new_alloc)
+            free(target);
+        return -1;
+    }
+    if (new_alloc) {
+        free(s->pixels);
+        s->pixels = target;
+        s->buf_w = db->width;
+        s->buf_h = db->height;
+    }
+    s->has_alpha = has_alpha;
+    s->mapped = 1;
+    return 0;
+}
+
 static void surface_destroy_handler(struct wl_resource *res) {
     struct surface_state *s = wl_resource_get_user_data(res);
     if (!s)
         return;
+    struct server_state *srv = s->server;
+    int was_visible = !s->is_cursor &&
+                      ((s->mapped && (s->xdg_toplevel != NULL || s->xdg_popup != NULL || s->parent != NULL)) ||
+                       (s->xdg_toplevel != NULL && !wl_list_empty(&s->children)));
+
     if (s->xdg_toplevel) {
         wl_resource_set_user_data(s->xdg_toplevel, NULL);
         s->xdg_toplevel = NULL;
+    }
+    if (s->xdg_popup) {
+        wl_resource_set_user_data(s->xdg_popup, NULL);
+        s->xdg_popup = NULL;
     }
     if (s->xdg_surface) {
         wl_resource_set_user_data(s->xdg_surface, NULL);
         s->xdg_surface = NULL;
     }
+    if (s->subsurface) {
+        wl_resource_set_user_data(s->subsurface, NULL);
+        s->subsurface = NULL;
+    }
+    if (s->viewport) {
+        wl_resource_set_user_data(s->viewport, NULL);
+        s->viewport = NULL;
+    }
+    if (s->parent) {
+        wl_list_remove(&s->sub_link);
+        wl_list_init(&s->sub_link);
+        s->parent = NULL;
+    }
+    struct surface_state *child, *tmp;
+    wl_list_for_each_safe(child, tmp, &s->children, sub_link) {
+        wl_list_remove(&child->sub_link);
+        wl_list_init(&child->sub_link);
+        child->parent = NULL;
+    }
+    struct surface_state *other;
+    wl_list_for_each(other, &srv->surfaces, all_link) {
+        if (other->popup_parent == s)
+            other->popup_parent = NULL;
+    }
+
+    if (srv->pointer_surface == s)
+        srv->pointer_surface = NULL;
+    if (srv->focused_surface == s) {
+        srv->focused_surface = NULL;
+        wl_list_for_each(other, &srv->surfaces, all_link) {
+            if (other != s && other->xdg_toplevel && other->mapped) {
+                set_focused_surface(srv, other);
+                break;
+            }
+        }
+    }
+
+    wl_list_remove(&s->all_link);
     clear_pending_buffer(s);
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < MAX_FRAME_CBS; ++i) {
         if (s->frame_cbs[i]) {
             wl_list_remove(&s->frame_destroy[i].link);
             wl_resource_set_user_data(s->frame_cbs[i], NULL);
             s->frame_cbs[i] = NULL;
         }
     }
+    free(s->pixels);
     free(s);
+    if (was_visible)
+        present_canvas(srv);
 }
 
 static void surface_attach(struct wl_client *client, struct wl_resource *res,
                            struct wl_resource *buffer, int32_t x, int32_t y) {
-    (void)client;
-    (void)x;
-    (void)y;
+    (void)client; (void)x; (void)y;
     struct surface_state *s = wl_resource_get_user_data(res);
     clear_pending_buffer(s);
+    s->has_pending_buffer = 1;
     if (buffer) {
         s->pending_buffer = buffer;
         s->pending_destroy.notify = on_pending_buffer_destroy;
@@ -158,7 +1765,7 @@ static void surface_frame(struct wl_client *client, struct wl_resource *res, uin
         wl_client_post_no_memory(client);
         return;
     }
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < MAX_FRAME_CBS; ++i) {
         if (!s->frame_cbs[i]) {
             s->frame_cbs[i] = cb;
             wl_resource_set_user_data(cb, s);
@@ -175,37 +1782,43 @@ static void surface_set_opaque_region(struct wl_client *c, struct wl_resource *r
                                       struct wl_resource *reg) {
     (void)c; (void)r; (void)reg;
 }
+
 static void surface_set_input_region(struct wl_client *c, struct wl_resource *r,
                                      struct wl_resource *reg) {
-    (void)c; (void)r; (void)reg;
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (!reg) {
+        s->pending_input_empty = 0;
+    } else {
+        struct region_state *rs = wl_resource_get_user_data(reg);
+        s->pending_input_empty = (rs && !rs->has_rect) ? 1 : 0;
+    }
 }
 
 static void send_xdg_configure(struct surface_state *s) {
-    if (!s->xdg_surface || !s->xdg_toplevel)
+    if (!s->xdg_surface)
         return;
-    struct wl_array states;
-    wl_array_init(&states);
-    uint32_t *st = wl_array_add(&states, sizeof(*st));
-    if (st)
-        *st = XDG_TOPLEVEL_STATE_ACTIVATED;
-    xdg_toplevel_send_configure(s->xdg_toplevel, s->server->width, s->server->height, &states);
-    wl_array_release(&states);
-    xdg_surface_send_configure(s->xdg_surface, ++s->server->serial);
-    s->configured = 1;
+    if (s->xdg_toplevel) {
+        struct wl_array states;
+        wl_array_init(&states);
+        uint32_t *st = wl_array_add(&states, 2 * sizeof(*st));
+        if (st) {
+            st[0] = XDG_TOPLEVEL_STATE_ACTIVATED;
+            st[1] = XDG_TOPLEVEL_STATE_MAXIMIZED;
+        }
+        xdg_toplevel_send_configure(s->xdg_toplevel, s->server->width, s->server->height, &states);
+        wl_array_release(&states);
+        xdg_surface_send_configure(s->xdg_surface, ++s->server->serial);
+        s->configured = 1;
+    } else if (s->xdg_popup) {
+        xdg_popup_send_configure(s->xdg_popup, s->popup_x, s->popup_y, s->popup_w, s->popup_h);
+        xdg_surface_send_configure(s->xdg_surface, ++s->server->serial);
+        s->configured = 1;
+    }
 }
 
-static void surface_commit(struct wl_client *client, struct wl_resource *res) {
-    (void)client;
-    struct surface_state *s = wl_resource_get_user_data(res);
-    if (s->xdg_toplevel && !s->configured)
-        send_xdg_configure(s);
-    if (s->pending_buffer) {
-        struct wl_resource *buf = s->pending_buffer;
-        clear_pending_buffer(s);
-        wl_buffer_send_release(buf);
-    }
-    uint32_t t = now_msec();
-    for (int i = 0; i < 16; ++i) {
+static void fire_frame_callbacks(struct surface_state *s, uint32_t t) {
+    for (int i = 0; i < MAX_FRAME_CBS; ++i) {
         if (s->frame_cbs[i]) {
             struct wl_resource *cb = s->frame_cbs[i];
             s->frame_cbs[i] = NULL;
@@ -217,16 +1830,97 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     }
 }
 
+static void surface_commit(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    struct surface_state *s = wl_resource_get_user_data(res);
+    struct server_state *srv = s->server;
+
+    if ((s->xdg_toplevel || s->xdg_popup) && !s->configured)
+        send_xdg_configure(s);
+
+    s->input_empty = s->pending_input_empty;
+    s->scale = s->pending_scale;
+    s->vp_w = s->pending_vp_w;
+    s->vp_h = s->pending_vp_h;
+
+    /* Apply double-buffered subsurface positions on parent commit. */
+    struct surface_state *child;
+    wl_list_for_each(child, &s->children, sub_link) {
+        child->sub_x = child->pending_sub_x;
+        child->sub_y = child->pending_sub_y;
+    }
+
+    int updated = 0;
+    if (s->has_pending_buffer) {
+        struct wl_resource *buf = s->pending_buffer;
+        clear_pending_buffer(s);
+        if (!buf) {
+            s->mapped = 0;
+            updated = 1;
+        } else {
+            struct wl_shm_buffer *shm = wl_shm_buffer_get(buf);
+            if (shm) {
+                if (srv->verbose) {
+                    fprintf(stderr, "wl_headless: commit shm %dx%d sub=%d sync=%d vp=%dx%d\n",
+                            wl_shm_buffer_get_width(shm), wl_shm_buffer_get_height(shm),
+                            s->parent != NULL, s->sub_sync, s->vp_w, s->vp_h);
+                }
+                if (ingest_shm_buffer(s, shm) == 0)
+                    updated = 1;
+            } else if (wl_resource_instance_of(buf, &wl_buffer_interface, &dmabuf_buffer_impl)) {
+                struct dmabuf_buffer *db = wl_resource_get_user_data(buf);
+                if (srv->verbose) {
+                    fprintf(stderr, "wl_headless: commit dmabuf %dx%d sub=%d sync=%d vp=%dx%d\n",
+                            db ? db->width : 0, db ? db->height : 0,
+                            s->parent != NULL, s->sub_sync, s->vp_w, s->vp_h);
+                }
+                if (db && ingest_dmabuf_buffer(s, db) == 0)
+                    updated = 1;
+            }
+            if (srv->vk.lost) {
+                wl_display_terminate(srv->display);
+                return;
+            }
+            wl_buffer_send_release(buf);
+        }
+    }
+
+    if (s->xdg_toplevel && (s->mapped || !wl_list_empty(&s->children))) {
+        if (!srv->focused_surface)
+            set_focused_surface(srv, s);
+    }
+
+    /* Composite immediately for roots, popups, and desync subsurfaces. */
+    int should_present = updated && (!s->parent || !s->sub_sync);
+    if (!s->parent && !wl_list_empty(&s->children))
+        should_present = 1;
+    if (should_present)
+        present_canvas(srv);
+
+    uint32_t t = now_msec();
+    fire_frame_callbacks(s, t);
+    if (!s->parent) {
+        wl_list_for_each(child, &s->children, sub_link)
+            fire_frame_callbacks(child, t);
+    }
+}
+
 static void surface_set_buffer_transform(struct wl_client *c, struct wl_resource *r, int32_t t) {
     (void)c; (void)r; (void)t;
 }
+
 static void surface_set_buffer_scale(struct wl_client *c, struct wl_resource *r, int32_t sc) {
-    (void)c; (void)r; (void)sc;
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (sc > 0)
+        s->pending_scale = sc;
 }
+
 static void surface_damage_buffer(struct wl_client *c, struct wl_resource *r,
                                   int32_t x, int32_t y, int32_t w, int32_t h) {
     (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
 }
+
 static void surface_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {
     (void)c; (void)r; (void)x; (void)y;
 }
@@ -245,17 +1939,6 @@ static const struct wl_surface_interface surface_impl = {
     .offset = surface_offset,
 };
 
-static void region_noop(struct wl_client *c, struct wl_resource *r,
-                        int32_t x, int32_t y, int32_t w, int32_t h) {
-    (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
-}
-
-static const struct wl_region_interface region_impl = {
-    .destroy = destroy_resource_cb,
-    .add = region_noop,
-    .subtract = region_noop,
-};
-
 static void compositor_create_surface(struct wl_client *client, struct wl_resource *res,
                                       uint32_t id) {
     struct server_state *srv = wl_resource_get_user_data(res);
@@ -265,6 +1948,11 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
         return;
     }
     s->server = srv;
+    s->scale = 1;
+    s->pending_scale = 1;
+    s->sub_sync = 1;
+    wl_list_init(&s->children);
+    wl_list_init(&s->sub_link);
     struct wl_resource *sr = wl_resource_create(client, &wl_surface_interface,
                                                 wl_resource_get_version(res), id);
     if (!sr) {
@@ -272,18 +1960,26 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
         wl_client_post_no_memory(client);
         return;
     }
+    s->resource = sr;
+    wl_list_insert(srv->surfaces.prev, &s->all_link);
     wl_resource_set_implementation(sr, &surface_impl, s, surface_destroy_handler);
 }
 
 static void compositor_create_region(struct wl_client *client, struct wl_resource *res,
                                      uint32_t id) {
-    struct wl_resource *rr = wl_resource_create(client, &wl_region_interface,
-                                                wl_resource_get_version(res), id);
-    if (!rr) {
+    struct region_state *reg = calloc(1, sizeof(*reg));
+    if (!reg) {
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(rr, &region_impl, NULL, NULL);
+    struct wl_resource *rr = wl_resource_create(client, &wl_region_interface,
+                                                wl_resource_get_version(res), id);
+    if (!rr) {
+        free(reg);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(rr, &region_impl, reg, region_destroy_handler);
 }
 
 static const struct wl_compositor_interface compositor_impl = {
@@ -298,7 +1994,204 @@ static void bind_compositor(struct wl_client *client, void *data, uint32_t versi
         wl_resource_set_implementation(res, &compositor_impl, data, NULL);
 }
 
+/* ---- wl_subcompositor / wl_subsurface ---- */
+
+static void subsurface_set_position(struct wl_client *c, struct wl_resource *r,
+                                    int32_t x, int32_t y) {
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (s) {
+        s->pending_sub_x = x;
+        s->pending_sub_y = y;
+        if (!s->sub_sync) {
+            s->sub_x = x;
+            s->sub_y = y;
+        }
+    }
+}
+
+static void subsurface_place_above(struct wl_client *c, struct wl_resource *r,
+                                   struct wl_resource *sib_res) {
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    struct surface_state *sib = sib_res ? wl_resource_get_user_data(sib_res) : NULL;
+    if (!s || !s->parent || !sib)
+        return;
+    if (sib == s->parent) {
+        wl_list_remove(&s->sub_link);
+        wl_list_insert(&s->parent->children, &s->sub_link);
+    } else if (sib->parent == s->parent && sib != s) {
+        wl_list_remove(&s->sub_link);
+        wl_list_insert(&sib->sub_link, &s->sub_link);
+    }
+}
+
+static void subsurface_place_below(struct wl_client *c, struct wl_resource *r,
+                                   struct wl_resource *sib_res) {
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    struct surface_state *sib = sib_res ? wl_resource_get_user_data(sib_res) : NULL;
+    if (!s || !s->parent || !sib)
+        return;
+    if (sib == s->parent) {
+        wl_list_remove(&s->sub_link);
+        wl_list_insert(&s->parent->children, &s->sub_link);
+    } else if (sib->parent == s->parent && sib != s) {
+        wl_list_remove(&s->sub_link);
+        wl_list_insert(sib->sub_link.prev, &s->sub_link);
+    }
+}
+
+static void subsurface_set_sync(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (s)
+        s->sub_sync = 1;
+}
+
+static void subsurface_set_desync(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (s)
+        s->sub_sync = 0;
+}
+
+static void subsurface_destroy_handler(struct wl_resource *r) {
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (!s)
+        return;
+    int was_visible = s->mapped && s->parent != NULL;
+    struct server_state *srv = s->server;
+    if (s->subsurface == r)
+        s->subsurface = NULL;
+    if (s->parent) {
+        wl_list_remove(&s->sub_link);
+        wl_list_init(&s->sub_link);
+        s->parent = NULL;
+    }
+    s->mapped = 0;
+    if (was_visible)
+        present_canvas(srv);
+}
+
+static const struct wl_subsurface_interface subsurface_impl = {
+    .destroy = destroy_resource_cb,
+    .set_position = subsurface_set_position,
+    .place_above = subsurface_place_above,
+    .place_below = subsurface_place_below,
+    .set_sync = subsurface_set_sync,
+    .set_desync = subsurface_set_desync,
+};
+
+static void subcompositor_get_subsurface(struct wl_client *client, struct wl_resource *res,
+                                         uint32_t id, struct wl_resource *surf_res,
+                                         struct wl_resource *parent_res) {
+    struct surface_state *s = wl_resource_get_user_data(surf_res);
+    struct surface_state *parent = wl_resource_get_user_data(parent_res);
+    if (!s || !parent || s == parent || s->subsurface || s->xdg_surface) {
+        wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "invalid subsurface");
+        return;
+    }
+    struct wl_resource *sr = wl_resource_create(client, &wl_subsurface_interface, 1, id);
+    if (!sr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    s->subsurface = sr;
+    s->parent = parent;
+    s->sub_sync = 1;
+    wl_list_insert(parent->children.prev, &s->sub_link);
+    wl_resource_set_implementation(sr, &subsurface_impl, s, subsurface_destroy_handler);
+}
+
+static const struct wl_subcompositor_interface subcompositor_impl = {
+    .destroy = destroy_resource_cb,
+    .get_subsurface = subcompositor_get_subsurface,
+};
+
+static void bind_subcompositor(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    (void)version;
+    struct wl_resource *res = wl_resource_create(client, &wl_subcompositor_interface, 1, id);
+    if (res)
+        wl_resource_set_implementation(res, &subcompositor_impl, data, NULL);
+}
+
+/* ---- wp_viewporter / wp_viewport ---- */
+
+static void viewport_set_source(struct wl_client *c, struct wl_resource *r,
+                                wl_fixed_t x, wl_fixed_t y, wl_fixed_t w, wl_fixed_t h) {
+    (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
+}
+
+static void viewport_set_destination(struct wl_client *c, struct wl_resource *r,
+                                     int32_t w, int32_t h) {
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (!s)
+        return;
+    if (w == -1 && h == -1) {
+        s->pending_vp_w = 0;
+        s->pending_vp_h = 0;
+    } else if (w > 0 && h > 0) {
+        s->pending_vp_w = w;
+        s->pending_vp_h = h;
+    }
+}
+
+static void viewport_destroy_handler(struct wl_resource *r) {
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (s && s->viewport == r) {
+        s->viewport = NULL;
+        s->pending_vp_w = 0;
+        s->pending_vp_h = 0;
+    }
+}
+
+static const struct wp_viewport_interface viewport_impl = {
+    .destroy = destroy_resource_cb,
+    .set_source = viewport_set_source,
+    .set_destination = viewport_set_destination,
+};
+
+static void viewporter_get_viewport(struct wl_client *client, struct wl_resource *res,
+                                    uint32_t id, struct wl_resource *surf_res) {
+    struct surface_state *s = wl_resource_get_user_data(surf_res);
+    if (!s)
+        return;
+    if (s->viewport) {
+        wl_resource_post_error(res, WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS, "viewport already exists");
+        return;
+    }
+    struct wl_resource *vr = wl_resource_create(client, &wp_viewport_interface, 1, id);
+    if (!vr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    s->viewport = vr;
+    wl_resource_set_implementation(vr, &viewport_impl, s, viewport_destroy_handler);
+}
+
+static const struct wp_viewporter_interface viewporter_impl = {
+    .destroy = destroy_resource_cb,
+    .get_viewport = viewporter_get_viewport,
+};
+
+static void bind_viewporter(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    (void)version;
+    struct wl_resource *res = wl_resource_create(client, &wp_viewporter_interface, 1, id);
+    if (res)
+        wl_resource_set_implementation(res, &viewporter_impl, data, NULL);
+}
+
 /* ---- wl_output ---- */
+
+static void seat_resource_destroy(struct wl_resource *res) {
+    struct seat_resource *sr = wl_resource_get_user_data(res);
+    if (!sr)
+        return;
+    wl_list_remove(&sr->link);
+    free(sr);
+}
 
 static const struct wl_output_interface output_impl = {
     .release = destroy_resource_cb,
@@ -307,10 +2200,19 @@ static const struct wl_output_interface output_impl = {
 static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     struct server_state *srv = data;
     uint32_t v = version < 3 ? version : 3;
-    struct wl_resource *res = wl_resource_create(client, &wl_output_interface, (int)v, id);
-    if (!res)
+    struct seat_resource *sr = calloc(1, sizeof(*sr));
+    if (!sr) {
+        wl_client_post_no_memory(client);
         return;
-    wl_resource_set_implementation(res, &output_impl, srv, NULL);
+    }
+    struct wl_resource *res = wl_resource_create(client, &wl_output_interface, (int)v, id);
+    if (!res) {
+        free(sr);
+        return;
+    }
+    sr->res = res;
+    wl_list_insert(&srv->outputs, &sr->link);
+    wl_resource_set_implementation(res, &output_impl, sr, seat_resource_destroy);
     wl_output_send_geometry(res, 0, 0, 300, 190, WL_OUTPUT_SUBPIXEL_UNKNOWN,
                             "CranOS", "Venus", WL_OUTPUT_TRANSFORM_NORMAL);
     wl_output_send_mode(res, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
@@ -325,7 +2227,12 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
 
 static void pointer_set_cursor(struct wl_client *c, struct wl_resource *r, uint32_t s,
                                struct wl_resource *surf, int32_t hx, int32_t hy) {
-    (void)c; (void)r; (void)s; (void)surf; (void)hx; (void)hy;
+    (void)c; (void)r; (void)s; (void)hx; (void)hy;
+    if (surf) {
+        struct surface_state *st = wl_resource_get_user_data(surf);
+        if (st)
+            st->is_cursor = 1;
+    }
 }
 
 static const struct wl_pointer_interface pointer_impl = {
@@ -338,17 +2245,64 @@ static const struct wl_keyboard_interface keyboard_impl = {
 };
 
 static void seat_get_pointer(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    struct server_state *srv = wl_resource_get_user_data(res);
+    struct seat_resource *sr = calloc(1, sizeof(*sr));
+    if (!sr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
     struct wl_resource *pr = wl_resource_create(client, &wl_pointer_interface,
                                                 wl_resource_get_version(res), id);
-    if (pr)
-        wl_resource_set_implementation(pr, &pointer_impl, NULL, NULL);
+    if (!pr) {
+        free(sr);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    sr->res = pr;
+    wl_list_insert(&srv->pointers, &sr->link);
+    wl_resource_set_implementation(pr, &pointer_impl, sr, seat_resource_destroy);
+    if (srv->seat_focused && srv->pointer_surface && srv->pointer_surface->resource &&
+        wl_resource_get_client(srv->pointer_surface->resource) == client) {
+        wl_pointer_send_enter(pr, ++srv->serial, srv->pointer_surface->resource,
+                              wl_fixed_from_int(srv->pointer_x), wl_fixed_from_int(srv->pointer_y));
+        if (wl_resource_get_version(pr) >= WL_POINTER_FRAME_SINCE_VERSION)
+            wl_pointer_send_frame(pr);
+    }
 }
 
 static void seat_get_keyboard(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    struct server_state *srv = wl_resource_get_user_data(res);
+    struct seat_resource *sr = calloc(1, sizeof(*sr));
+    if (!sr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
     struct wl_resource *kr = wl_resource_create(client, &wl_keyboard_interface,
                                                 wl_resource_get_version(res), id);
-    if (kr)
-        wl_resource_set_implementation(kr, &keyboard_impl, NULL, NULL);
+    if (!kr) {
+        free(sr);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    sr->res = kr;
+    wl_list_insert(&srv->keyboards, &sr->link);
+    wl_resource_set_implementation(kr, &keyboard_impl, sr, seat_resource_destroy);
+    if (srv->keymap_fd >= 0) {
+        wl_keyboard_send_keymap(kr, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
+                                srv->keymap_fd, srv->keymap_size);
+    }
+    if (wl_resource_get_version(kr) >= WL_KEYBOARD_REPEAT_INFO_SINCE_VERSION)
+        wl_keyboard_send_repeat_info(kr, 25, 400);
+    if (srv->seat_focused && srv->focused_surface && srv->focused_surface->resource &&
+        wl_resource_get_client(srv->focused_surface->resource) == client) {
+        struct wl_array keys;
+        wl_array_init(&keys);
+        wl_keyboard_send_enter(kr, ++srv->serial, srv->focused_surface->resource, &keys);
+        wl_keyboard_send_modifiers(kr, ++srv->serial,
+                                   srv->mods_depressed, srv->mods_latched,
+                                   srv->mods_locked, srv->mods_group);
+        wl_array_release(&keys);
+    }
 }
 
 static void seat_get_touch(struct wl_client *client, struct wl_resource *res, uint32_t id) {
@@ -376,7 +2330,240 @@ static void bind_seat(struct wl_client *client, void *data, uint32_t version, ui
         wl_seat_send_name(res, "seat0");
 }
 
-/* ---- xdg_wm_base ---- */
+/* ---- wl_data_device_manager (clipboard selection capture + DnD globals) ---- */
+
+struct data_source_state {
+    char mime[64];
+    int has_utf8;
+    int has_plain;
+};
+
+static void clip_cancel(struct server_state *srv) {
+    if (srv->clip_src) {
+        wl_event_source_remove(srv->clip_src);
+        srv->clip_src = NULL;
+    }
+    if (srv->clip_fd >= 0) {
+        close(srv->clip_fd);
+        srv->clip_fd = -1;
+    }
+    free(srv->clip_buf);
+    srv->clip_buf = NULL;
+    srv->clip_len = 0;
+}
+
+static int on_clip_readable(int fd, uint32_t mask, void *data) {
+    struct server_state *srv = data;
+    const size_t max_bytes = 65536;
+    int done = 0;
+    for (;;) {
+        if (srv->clip_len >= max_bytes) {
+            done = 1;
+            break;
+        }
+        ssize_t n = read(fd, srv->clip_buf + srv->clip_len, max_bytes - srv->clip_len);
+        if (n > 0) {
+            srv->clip_len += (size_t)n;
+        } else if (n == 0) {
+            done = 1;
+            break;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            done = 1;
+            break;
+        }
+    }
+    if (done || (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) {
+        if (srv->clipboard_path) {
+            char tmp[512];
+            int n = snprintf(tmp, sizeof(tmp), "%s.tmp", srv->clipboard_path);
+            if (n > 0 && (size_t)n < sizeof(tmp)) {
+                FILE *f = fopen(tmp, "wb");
+                if (f) {
+                    if (srv->clip_len > 0)
+                        fwrite(srv->clip_buf, 1, srv->clip_len, f);
+                    fclose(f);
+                    rename(tmp, srv->clipboard_path);
+                }
+            }
+        }
+        clip_cancel(srv);
+    }
+    return 0;
+}
+
+static void data_source_offer(struct wl_client *c, struct wl_resource *r, const char *mime) {
+    (void)c;
+    struct data_source_state *ds = wl_resource_get_user_data(r);
+    if (!ds || !mime)
+        return;
+    if (!strcmp(mime, "text/plain;charset=utf-8") || !strcmp(mime, "UTF8_STRING")) {
+        snprintf(ds->mime, sizeof(ds->mime), "%s", mime);
+        ds->has_utf8 = 1;
+    } else if (!ds->has_utf8 && !strcmp(mime, "text/plain")) {
+        snprintf(ds->mime, sizeof(ds->mime), "%s", mime);
+        ds->has_plain = 1;
+    }
+}
+
+static void data_source_set_actions(struct wl_client *c, struct wl_resource *r, uint32_t acts) {
+    (void)c; (void)r; (void)acts;
+}
+
+static void data_source_destroy_handler(struct wl_resource *r) {
+    free(wl_resource_get_user_data(r));
+}
+
+static const struct wl_data_source_interface data_source_impl = {
+    .offer = data_source_offer,
+    .destroy = destroy_resource_cb,
+    .set_actions = data_source_set_actions,
+};
+
+static void data_device_start_drag(struct wl_client *c, struct wl_resource *r,
+                                   struct wl_resource *src, struct wl_resource *orig,
+                                   struct wl_resource *icon, uint32_t ser) {
+    (void)c; (void)r; (void)src; (void)orig; (void)icon; (void)ser;
+}
+
+static void data_device_set_selection(struct wl_client *c, struct wl_resource *r,
+                                      struct wl_resource *src, uint32_t ser) {
+    (void)c; (void)ser;
+    struct server_state *srv = wl_resource_get_user_data(r);
+    if (!srv || !srv->clipboard_path || !src)
+        return;
+    struct data_source_state *ds = wl_resource_get_user_data(src);
+    if (!ds || (!ds->has_utf8 && !ds->has_plain))
+        return;
+    clip_cancel(srv);
+    int pfd[2];
+    if (pipe2(pfd, O_NONBLOCK | O_CLOEXEC) != 0)
+        return;
+    srv->clip_buf = malloc(65536);
+    if (!srv->clip_buf) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return;
+    }
+    srv->clip_len = 0;
+    srv->clip_fd = pfd[0];
+    struct wl_event_loop *loop = wl_display_get_event_loop(srv->display);
+    srv->clip_src = wl_event_loop_add_fd(loop, pfd[0], WL_EVENT_READABLE | WL_EVENT_HANGUP,
+                                         on_clip_readable, srv);
+    if (!srv->clip_src) {
+        close(pfd[1]);
+        clip_cancel(srv);
+        return;
+    }
+    wl_data_source_send_send(src, ds->mime, pfd[1]);
+    close(pfd[1]);
+    wl_display_flush_clients(srv->display);
+}
+
+static const struct wl_data_device_interface data_device_impl = {
+    .start_drag = data_device_start_drag,
+    .set_selection = data_device_set_selection,
+    .release = destroy_resource_cb,
+};
+
+static void ddm_create_data_source(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    struct data_source_state *ds = calloc(1, sizeof(*ds));
+    if (!ds) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    struct wl_resource *res = wl_resource_create(c, &wl_data_source_interface,
+                                                 wl_resource_get_version(r), id);
+    if (!res) {
+        free(ds);
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(res, &data_source_impl, ds, data_source_destroy_handler);
+}
+
+static void ddm_get_data_device(struct wl_client *c, struct wl_resource *r,
+                                uint32_t id, struct wl_resource *seat) {
+    (void)seat;
+    struct server_state *srv = wl_resource_get_user_data(r);
+    struct wl_resource *dd = wl_resource_create(c, &wl_data_device_interface,
+                                                wl_resource_get_version(r), id);
+    if (dd)
+        wl_resource_set_implementation(dd, &data_device_impl, srv, NULL);
+}
+
+static const struct wl_data_device_manager_interface ddm_impl = {
+    .create_data_source = ddm_create_data_source,
+    .get_data_device = ddm_get_data_device,
+};
+
+static void bind_ddm(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    uint32_t v = version < 3 ? version : 3;
+    struct wl_resource *res = wl_resource_create(client, &wl_data_device_manager_interface, (int)v, id);
+    if (res)
+        wl_resource_set_implementation(res, &ddm_impl, data, NULL);
+}
+
+/* ---- xdg_wm_base / xdg_toplevel / xdg_popup / xdg_positioner ---- */
+
+static void positioner_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
+    (void)c;
+    struct positioner_state *p = wl_resource_get_user_data(r);
+    if (p) { p->width = w; p->height = h; }
+}
+static void positioner_set_anchor_rect(struct wl_client *c, struct wl_resource *r,
+                                       int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)c;
+    struct positioner_state *p = wl_resource_get_user_data(r);
+    if (p) { p->anchor_x = x; p->anchor_y = y; p->anchor_w = w; p->anchor_h = h; }
+}
+static void positioner_set_u32(struct wl_client *c, struct wl_resource *r, uint32_t v) {
+    (void)c; (void)r; (void)v;
+}
+static void positioner_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {
+    (void)c;
+    struct positioner_state *p = wl_resource_get_user_data(r);
+    if (p) { p->offset_x = x; p->offset_y = y; }
+}
+static void positioner_destroy_handler(struct wl_resource *r) {
+    free(wl_resource_get_user_data(r));
+}
+
+static const struct xdg_positioner_interface positioner_impl = {
+    .destroy = destroy_resource_cb,
+    .set_size = positioner_set_size,
+    .set_anchor_rect = positioner_set_anchor_rect,
+    .set_anchor = positioner_set_u32,
+    .set_gravity = positioner_set_u32,
+    .set_constraint_adjustment = positioner_set_u32,
+    .set_offset = positioner_set_offset,
+};
+
+static void popup_grab(struct wl_client *c, struct wl_resource *r,
+                       struct wl_resource *seat, uint32_t ser) {
+    (void)c; (void)r; (void)seat; (void)ser;
+}
+
+static void xdg_popup_destroy_handler(struct wl_resource *r) {
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (s && s->xdg_popup == r) {
+        int was_visible = s->mapped;
+        struct server_state *srv = s->server;
+        s->xdg_popup = NULL;
+        s->popup_parent = NULL;
+        s->mapped = 0;
+        if (was_visible)
+            present_canvas(srv);
+    }
+}
+
+static const struct xdg_popup_interface popup_impl = {
+    .destroy = destroy_resource_cb,
+    .grab = popup_grab,
+};
 
 static void toplevel_set_parent(struct wl_client *c, struct wl_resource *r, struct wl_resource *p) {
     (void)c; (void)r; (void)p;
@@ -399,11 +2586,20 @@ static void toplevel_resize(struct wl_client *c, struct wl_resource *r, struct w
 static void toplevel_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
     (void)c; (void)r; (void)w; (void)h;
 }
-static void toplevel_noop(struct wl_client *c, struct wl_resource *r) {
-    (void)c; (void)r;
+static void toplevel_reconfigure(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (s)
+        send_xdg_configure(s);
 }
 static void toplevel_set_fs(struct wl_client *c, struct wl_resource *r, struct wl_resource *o) {
-    (void)c; (void)r; (void)o;
+    (void)c; (void)o;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (s)
+        send_xdg_configure(s);
+}
+static void toplevel_noop(struct wl_client *c, struct wl_resource *r) {
+    (void)c; (void)r;
 }
 
 static const struct xdg_toplevel_interface toplevel_impl = {
@@ -416,17 +2612,23 @@ static const struct xdg_toplevel_interface toplevel_impl = {
     .resize = toplevel_resize,
     .set_max_size = toplevel_set_size,
     .set_min_size = toplevel_set_size,
-    .set_maximized = toplevel_noop,
-    .unset_maximized = toplevel_noop,
+    .set_maximized = toplevel_reconfigure,
+    .unset_maximized = toplevel_reconfigure,
     .set_fullscreen = toplevel_set_fs,
-    .unset_fullscreen = toplevel_noop,
+    .unset_fullscreen = toplevel_reconfigure,
     .set_minimized = toplevel_noop,
 };
 
 static void xdg_toplevel_destroy_handler(struct wl_resource *res) {
     struct surface_state *s = wl_resource_get_user_data(res);
-    if (s && s->xdg_toplevel == res)
+    if (s && s->xdg_toplevel == res) {
+        int was_visible = s->mapped;
+        struct server_state *srv = s->server;
         s->xdg_toplevel = NULL;
+        s->mapped = 0;
+        if (was_visible)
+            present_canvas(srv);
+    }
 }
 
 static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resource *res,
@@ -437,9 +2639,9 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
                                "xdg_surface outlived its wl_surface");
         return;
     }
-    if (s->xdg_toplevel) {
+    if (s->xdg_toplevel || s->xdg_popup) {
         wl_resource_post_error(res, XDG_WM_BASE_ERROR_ROLE,
-                               "xdg_surface already has an xdg_toplevel role");
+                               "xdg_surface already has a role");
         return;
     }
     struct wl_resource *tr = wl_resource_create(client, &xdg_toplevel_interface,
@@ -452,10 +2654,36 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
     wl_resource_set_implementation(tr, &toplevel_impl, s, xdg_toplevel_destroy_handler);
 }
 
-static void xdg_surface_get_popup(struct wl_client *c, struct wl_resource *r, uint32_t id,
-                                  struct wl_resource *p, struct wl_resource *pos) {
-    (void)c; (void)r; (void)id; (void)p; (void)pos;
+static void xdg_surface_get_popup(struct wl_client *client, struct wl_resource *res,
+                                  uint32_t id, struct wl_resource *parent_xdg,
+                                  struct wl_resource *pos_res) {
+    struct surface_state *s = wl_resource_get_user_data(res);
+    if (!s) {
+        wl_resource_post_error(res, XDG_WM_BASE_ERROR_DEFUNCT_SURFACES,
+                               "xdg_surface outlived its wl_surface");
+        return;
+    }
+    if (s->xdg_toplevel || s->xdg_popup) {
+        wl_resource_post_error(res, XDG_WM_BASE_ERROR_ROLE,
+                               "xdg_surface already has a role");
+        return;
+    }
+    struct wl_resource *pr = wl_resource_create(client, &xdg_popup_interface,
+                                                wl_resource_get_version(res), id);
+    if (!pr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct positioner_state *pos = pos_res ? wl_resource_get_user_data(pos_res) : NULL;
+    s->xdg_popup = pr;
+    s->popup_parent = parent_xdg ? wl_resource_get_user_data(parent_xdg) : NULL;
+    s->popup_x = pos ? (pos->anchor_x + pos->offset_x) : 0;
+    s->popup_y = pos ? (pos->anchor_y + pos->offset_y) : 0;
+    s->popup_w = (pos && pos->width > 0) ? pos->width : 200;
+    s->popup_h = (pos && pos->height > 0) ? pos->height : 200;
+    wl_resource_set_implementation(pr, &popup_impl, s, xdg_popup_destroy_handler);
 }
+
 static void xdg_surface_set_geom(struct wl_client *c, struct wl_resource *r,
                                  int32_t x, int32_t y, int32_t w, int32_t h) {
     (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
@@ -479,10 +2707,19 @@ static void xdg_surface_destroy_handler(struct wl_resource *res) {
 }
 
 static void wm_base_create_positioner(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+    struct positioner_state *p = calloc(1, sizeof(*p));
+    if (!p) {
+        wl_client_post_no_memory(c);
+        return;
+    }
     struct wl_resource *pr = wl_resource_create(c, &xdg_positioner_interface,
                                                 wl_resource_get_version(r), id);
-    if (pr)
-        wl_resource_set_implementation(pr, NULL, NULL, NULL);
+    if (!pr) {
+        free(p);
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(pr, &positioner_impl, p, positioner_destroy_handler);
 }
 
 static void wm_base_get_xdg_surface(struct wl_client *client, struct wl_resource *res,
@@ -493,9 +2730,9 @@ static void wm_base_get_xdg_surface(struct wl_client *client, struct wl_resource
                                "wl_surface is defunct");
         return;
     }
-    if (s->xdg_surface) {
+    if (s->xdg_surface || s->subsurface) {
         wl_resource_post_error(res, XDG_WM_BASE_ERROR_ROLE,
-                               "wl_surface already has an xdg_surface role");
+                               "wl_surface already has a role");
         return;
     }
     struct wl_resource *xr = wl_resource_create(client, &xdg_surface_interface,
@@ -528,35 +2765,124 @@ static void bind_wm_base(struct wl_client *client, void *data, uint32_t version,
 
 /* ---- zwp_linux_dmabuf_v1 ---- */
 
+static void params_destroy_handler(struct wl_resource *res) {
+    struct dmabuf_params *p = wl_resource_get_user_data(res);
+    if (!p)
+        return;
+    if (p->fd >= 0)
+        close(p->fd);
+    free(p);
+}
+
 static void params_add(struct wl_client *c, struct wl_resource *r, int32_t fd, uint32_t plane,
                        uint32_t off, uint32_t stride, uint32_t mod_hi, uint32_t mod_lo) {
-    (void)c; (void)r; (void)plane; (void)off; (void)stride; (void)mod_hi; (void)mod_lo;
-    if (fd >= 0)
-        close(fd);
+    (void)c;
+    struct dmabuf_params *p = wl_resource_get_user_data(r);
+    if (!p || p->used) {
+        if (fd >= 0)
+            close(fd);
+        wl_resource_post_error(r, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
+                               "params already used");
+        return;
+    }
+    if (plane != 0 || p->has_plane0) {
+        if (fd >= 0)
+            close(fd);
+        p->invalid = 1;
+        return;
+    }
+    p->fd = fd;
+    p->offset = off;
+    p->stride = stride;
+    p->modifier = ((uint64_t)mod_hi << 32) | (uint64_t)mod_lo;
+    p->has_plane0 = 1;
+}
+
+static struct dmabuf_buffer *params_build_buffer(struct dmabuf_params *p,
+                                                 int32_t w, int32_t h, uint32_t fmt) {
+    if (!p || p->used)
+        return NULL;
+    p->used = 1;
+    if (p->invalid || !p->has_plane0 || p->fd < 0) {
+        if (p->fd >= 0) {
+            close(p->fd);
+            p->fd = -1;
+        }
+        return NULL;
+    }
+    struct dmabuf_buffer *db = calloc(1, sizeof(*db));
+    if (!db) {
+        close(p->fd);
+        p->fd = -1;
+        return NULL;
+    }
+    db->server = p->server;
+    db->sync_fd = -1;
+    db->width = w;
+    db->height = h;
+    db->format = fmt;
+    db->offset = p->offset;
+    db->stride = p->stride;
+    db->modifier = p->modifier;
+
+    if (vk_import_dmabuf(p->server, db, &p->fd) != 0) {
+        if (p->fd >= 0) {
+            close(p->fd);
+            p->fd = -1;
+        }
+        free(db);
+        return NULL;
+    }
+    return db;
 }
 
 static void params_create(struct wl_client *client, struct wl_resource *res,
                           int32_t w, int32_t h, uint32_t fmt, uint32_t flags) {
-    (void)w; (void)h; (void)fmt; (void)flags;
-    struct wl_resource *buf = wl_resource_create(client, &wl_buffer_interface, 1, 0);
-    if (!buf) {
+    (void)flags;
+    struct dmabuf_params *p = wl_resource_get_user_data(res);
+    if (!p || p->used) {
+        wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
+                               "params already used");
+        return;
+    }
+    struct dmabuf_buffer *db = params_build_buffer(p, w, h, fmt);
+    if (!db) {
         zwp_linux_buffer_params_v1_send_failed(res);
         return;
     }
-    wl_resource_set_implementation(buf, &dmabuf_buffer_impl, NULL, NULL);
+    struct wl_resource *buf = wl_resource_create(client, &wl_buffer_interface, 1, 0);
+    if (!buf) {
+        dmabuf_buffer_free(db);
+        zwp_linux_buffer_params_v1_send_failed(res);
+        return;
+    }
+    wl_resource_set_implementation(buf, &dmabuf_buffer_impl, db, dmabuf_buffer_destroy_handler);
     zwp_linux_buffer_params_v1_send_created(res, buf);
 }
 
 static void params_create_immed(struct wl_client *client, struct wl_resource *res,
                                 uint32_t buf_id, int32_t w, int32_t h,
                                 uint32_t fmt, uint32_t flags) {
-    (void)res; (void)w; (void)h; (void)fmt; (void)flags;
+    (void)flags;
+    struct dmabuf_params *p = wl_resource_get_user_data(res);
+    if (!p || p->used) {
+        wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED,
+                               "params already used");
+        return;
+    }
+    struct dmabuf_buffer *db = params_build_buffer(p, w, h, fmt);
+    if (!db) {
+        wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER,
+                               "failed to import dmabuf into Vulkan");
+        return;
+    }
     struct wl_resource *buf = wl_resource_create(client, &wl_buffer_interface, 1, buf_id);
     if (!buf) {
+        dmabuf_buffer_free(db);
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(buf, &dmabuf_buffer_impl, NULL, NULL);
+    wl_resource_set_implementation(buf, &dmabuf_buffer_impl, db, dmabuf_buffer_destroy_handler);
 }
 
 static const struct zwp_linux_buffer_params_v1_interface params_impl = {
@@ -597,10 +2923,22 @@ static void send_dmabuf_feedback(struct server_state *srv, struct wl_resource *f
 }
 
 static void dmabuf_create_params(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    struct server_state *srv = wl_resource_get_user_data(res);
+    struct dmabuf_params *p = calloc(1, sizeof(*p));
+    if (!p) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    p->server = srv;
+    p->fd = -1;
     struct wl_resource *pr = wl_resource_create(client, &zwp_linux_buffer_params_v1_interface,
                                                 wl_resource_get_version(res), id);
-    if (pr)
-        wl_resource_set_implementation(pr, &params_impl, NULL, NULL);
+    if (!pr) {
+        free(p);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(pr, &params_impl, p, params_destroy_handler);
 }
 
 static void dmabuf_get_default_feedback(struct wl_client *client, struct wl_resource *res,
@@ -636,12 +2974,8 @@ static const uint32_t k_formats[] = {
     DRM_FORMAT_ABGR8888,
 };
 
-static const uint64_t k_modifiers[] = {
-    DRM_FORMAT_MOD_LINEAR,
-    DRM_FORMAT_MOD_INVALID,
-};
-
 static void bind_dmabuf(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
+    struct server_state *srv = data;
     uint32_t v = version < 4 ? version : 4;
     struct wl_resource *res = wl_resource_create(client, &zwp_linux_dmabuf_v1_interface,
                                                  (int)v, id);
@@ -649,66 +2983,208 @@ static void bind_dmabuf(struct wl_client *client, void *data, uint32_t version, 
         return;
     wl_resource_set_implementation(res, &dmabuf_impl, data, NULL);
     if (v < 4) {
-        for (size_t i = 0; i < sizeof(k_formats) / sizeof(k_formats[0]); ++i) {
+        for (size_t i = 0; i < sizeof(k_formats) / sizeof(k_formats[0]); ++i)
             zwp_linux_dmabuf_v1_send_format(res, k_formats[i]);
-            if (v >= 3) {
-                for (size_t j = 0; j < sizeof(k_modifiers) / sizeof(k_modifiers[0]); ++j) {
-                    zwp_linux_dmabuf_v1_send_modifier(res, k_formats[i],
-                                                      (uint32_t)(k_modifiers[j] >> 32),
-                                                      (uint32_t)(k_modifiers[j] & 0xffffffffU));
-                }
+        if (v >= 3) {
+            for (uint16_t k = 0; k < srv->format_count; ++k) {
+                uint64_t m = srv->format_entries[k].modifier;
+                zwp_linux_dmabuf_v1_send_modifier(res, srv->format_entries[k].format,
+                                                  (uint32_t)(m >> 32),
+                                                  (uint32_t)(m & 0xffffffffU));
             }
         }
     }
 }
 
+static int vk_modifier_importable(struct vk_state *vk, VkFormat vk_fmt, uint64_t mod) {
+    VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+        .drmFormatModifier = mod,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkPhysicalDeviceExternalImageFormatInfo ext_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+        .pNext = &mod_info,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+    VkPhysicalDeviceImageFormatInfo2 info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+        .pNext = &ext_info,
+        .format = vk_fmt,
+        .type = VK_IMAGE_TYPE_2D,
+        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+        .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    };
+    VkExternalImageFormatProperties ext_out = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+    };
+    VkImageFormatProperties2 out = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+        .pNext = &ext_out,
+    };
+    if (vkGetPhysicalDeviceImageFormatProperties2(vk->phys, &info, &out) != VK_SUCCESS)
+        return 0;
+    return (ext_out.externalMemoryProperties.externalMemoryFeatures &
+            VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
+}
+
 static int init_format_table(struct server_state *srv) {
     size_t nf = sizeof(k_formats) / sizeof(k_formats[0]);
-    size_t nm = sizeof(k_modifiers) / sizeof(k_modifiers[0]);
-    size_t count = nf * nm;
-    size_t bytes = count * sizeof(struct dmabuf_format_entry);
+    size_t k = 0;
+
+    for (size_t i = 0; i < nf && k < 128; ++i) {
+        int added = 0;
+        if (srv->vk.enabled && srv->vk.initialized) {
+            VkFormat vk_fmt;
+            int swap_rb = 0, has_alpha = 0;
+            if (drm_format_to_vk(k_formats[i], &vk_fmt, &swap_rb, &has_alpha) == 0) {
+                VkDrmFormatModifierPropertiesListEXT list = {
+                    .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+                };
+                VkFormatProperties2 fp2 = {
+                    .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+                    .pNext = &list,
+                };
+                vkGetPhysicalDeviceFormatProperties2(srv->vk.phys, vk_fmt, &fp2);
+                VkDrmFormatModifierPropertiesEXT mods[32];
+                uint32_t cnt = list.drmFormatModifierCount < 32 ? list.drmFormatModifierCount : 32;
+                if (cnt > 0) {
+                    list.drmFormatModifierCount = cnt;
+                    list.pDrmFormatModifierProperties = mods;
+                    vkGetPhysicalDeviceFormatProperties2(srv->vk.phys, vk_fmt, &fp2);
+                    for (uint32_t j = 0; j < list.drmFormatModifierCount && k < 128; ++j) {
+                        if (mods[j].drmFormatModifierPlaneCount != 1)
+                            continue;
+                        if (!(mods[j].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT))
+                            continue;
+                        if (!vk_modifier_importable(&srv->vk, vk_fmt, mods[j].drmFormatModifier))
+                            continue;
+                        srv->format_entries[k].format = k_formats[i];
+                        srv->format_entries[k].pad = 0;
+                        srv->format_entries[k].modifier = mods[j].drmFormatModifier;
+                        ++k;
+                        added = 1;
+                    }
+                }
+            }
+        }
+        if (!added && k < 128) {
+            srv->format_entries[k].format = k_formats[i];
+            srv->format_entries[k].pad = 0;
+            srv->format_entries[k].modifier = DRM_FORMAT_MOD_LINEAR;
+            ++k;
+            if (!srv->vk.enabled && k < 128) {
+                srv->format_entries[k].format = k_formats[i];
+                srv->format_entries[k].pad = 0;
+                srv->format_entries[k].modifier = DRM_FORMAT_MOD_INVALID;
+                ++k;
+            }
+        }
+    }
+
+    size_t bytes = k * sizeof(struct dmabuf_format_entry);
     int fd = memfd_create("cranos-dmabuf-fmt", MFD_CLOEXEC);
     if (fd < 0)
         return -1;
-    struct dmabuf_format_entry entries[16];
-    size_t k = 0;
-    for (size_t i = 0; i < nf; ++i) {
-        for (size_t j = 0; j < nm; ++j) {
-            entries[k].format = k_formats[i];
-            entries[k].pad = 0;
-            entries[k].modifier = k_modifiers[j];
-            ++k;
-        }
-    }
-    if (write(fd, entries, bytes) != (ssize_t)bytes) {
+    if (write(fd, srv->format_entries, bytes) != (ssize_t)bytes) {
         close(fd);
         return -1;
     }
     srv->format_table_fd = fd;
     srv->format_table_size = (uint32_t)bytes;
-    srv->format_count = (uint16_t)count;
+    srv->format_count = (uint16_t)k;
+    if (srv->verbose)
+        fprintf(stderr, "wl_headless: advertised %u dmabuf format/modifier pairs\n", srv->format_count);
+    return 0;
+}
+
+static int init_xkb_keymap(struct server_state *srv) {
+    srv->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (!srv->xkb_ctx)
+        return -1;
+    struct xkb_rule_names names = {
+        .rules = "evdev",
+        .model = "pc105",
+        .layout = "us",
+        .variant = "",
+        .options = "",
+    };
+    srv->xkb_keymap = xkb_keymap_new_from_names(srv->xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (!srv->xkb_keymap)
+        return -1;
+    srv->xkb_state = xkb_state_new(srv->xkb_keymap);
+    if (!srv->xkb_state)
+        return -1;
+    char *str = xkb_keymap_get_as_string(srv->xkb_keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+    if (!str)
+        return -1;
+    size_t len = strlen(str) + 1;
+    int fd = memfd_create("cranos-xkb-keymap", MFD_CLOEXEC);
+    if (fd < 0) {
+        free(str);
+        return -1;
+    }
+    if (write(fd, str, len) != (ssize_t)len) {
+        close(fd);
+        free(str);
+        return -1;
+    }
+    free(str);
+    srv->keymap_fd = fd;
+    srv->keymap_size = (uint32_t)len;
     return 0;
 }
 
 int main(int argc, char **argv) {
     struct server_state srv;
     memset(&srv, 0, sizeof(srv));
-    srv.width = 1120;
-    srv.height = 700;
+    /* Default 1024x640 keeps width 64-px / 256-byte aligned for NVIDIA Turing linear dmabufs. */
+    srv.width = 1024;
+    srv.height = 640;
     srv.format_table_fd = -1;
+    srv.keymap_fd = -1;
+    srv.event_fifo_fd = -1;
+    srv.clip_fd = -1;
+    srv.vk.enabled = 1;
+    srv.seat_focused = 1;
+    const char *xrgb_env = getenv("CRANOS_XRGB");
+    srv.native_xrgb = xrgb_env && !strcmp(xrgb_env, "1");
+    if (getenv("WL_HEADLESS_DEBUG"))
+        srv.verbose = 1;
+
     const char *drm_path = "/dev/dri/renderD128";
     const char *sock_name = "wayland-0";
 
-    for (int i = 1; i + 1 < argc; i += 2) {
-        if (!strcmp(argv[i], "--width"))
-            srv.width = atoi(argv[i + 1]);
-        else if (!strcmp(argv[i], "--height"))
-            srv.height = atoi(argv[i + 1]);
-        else if (!strcmp(argv[i], "--drm"))
-            drm_path = argv[i + 1];
-        else if (!strcmp(argv[i], "--socket"))
-            sock_name = argv[i + 1];
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--width") && i + 1 < argc)
+            srv.width = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--height") && i + 1 < argc)
+            srv.height = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--drm") && i + 1 < argc)
+            drm_path = argv[++i];
+        else if (!strcmp(argv[i], "--socket") && i + 1 < argc)
+            sock_name = argv[++i];
+        else if (!strcmp(argv[i], "--dump") && i + 1 < argc)
+            srv.dump_path = argv[++i];
+        else if (!strcmp(argv[i], "--event-fifo") && i + 1 < argc)
+            srv.event_fifo_path = argv[++i];
+        else if (!strcmp(argv[i], "--clipboard-out") && i + 1 < argc)
+            srv.clipboard_path = argv[++i];
+        else if (!strcmp(argv[i], "--hypercall"))
+            srv.hypercall = 1;
+        else if (!strcmp(argv[i], "--no-vulkan"))
+            srv.vk.enabled = 0;
+        else if (!strcmp(argv[i], "--verbose"))
+            srv.verbose = 1;
     }
+
+    wl_list_init(&srv.surfaces);
+    wl_list_init(&srv.outputs);
+    wl_list_init(&srv.pointers);
+    wl_list_init(&srv.keyboards);
+
+    if (ensure_canvas(&srv, srv.width, srv.height) != 0)
+        return 1;
 
     struct stat st;
     if (stat(drm_path, &st) != 0) {
@@ -716,9 +3192,16 @@ int main(int argc, char **argv) {
         return 1;
     }
     srv.drm_rdev = st.st_rdev;
-    if (init_format_table(&srv) != 0) {
-        perror("wl_headless: memfd_create");
+    if (srv.vk.enabled && vk_init(&srv) != 0) {
+        fprintf(stderr, "wl_headless: Vulkan init failed\n");
         return 1;
+    }
+    if (init_format_table(&srv) != 0) {
+        perror("wl_headless: format_table");
+        return 1;
+    }
+    if (init_xkb_keymap(&srv) != 0) {
+        fprintf(stderr, "wl_headless: warning: xkb keymap init failed\n");
     }
 
     srv.display = wl_display_create();
@@ -735,9 +3218,12 @@ int main(int argc, char **argv) {
     wl_display_add_shm_format(srv.display, WL_SHM_FORMAT_ARGB8888);
 
     wl_global_create(srv.display, &wl_compositor_interface, 4, &srv, bind_compositor);
+    wl_global_create(srv.display, &wl_subcompositor_interface, 1, &srv, bind_subcompositor);
     wl_global_create(srv.display, &wl_output_interface, 3, &srv, bind_output);
     wl_global_create(srv.display, &wl_seat_interface, 5, &srv, bind_seat);
+    wl_global_create(srv.display, &wl_data_device_manager_interface, 3, &srv, bind_ddm);
     wl_global_create(srv.display, &xdg_wm_base_interface, 2, &srv, bind_wm_base);
+    wl_global_create(srv.display, &wp_viewporter_interface, 1, &srv, bind_viewporter);
     wl_global_create(srv.display, &zwp_linux_dmabuf_v1_interface, 4, &srv, bind_dmabuf);
 
     if (wl_display_add_socket(srv.display, sock_name) != 0) {
@@ -745,9 +3231,49 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    struct wl_event_loop *loop = wl_display_get_event_loop(srv.display);
+    if (srv.hypercall) {
+        srv.input_timer = wl_event_loop_add_timer(loop, on_input_timer, &srv);
+        if (!srv.input_timer)
+            return 1;
+        wl_event_source_timer_update(srv.input_timer, 16);
+    }
+    if (srv.event_fifo_path) {
+        srv.event_fifo_fd = open(srv.event_fifo_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (srv.event_fifo_fd < 0) {
+            perror("wl_headless: open event-fifo");
+            return 1;
+        }
+        srv.event_fifo_src = wl_event_loop_add_fd(loop, srv.event_fifo_fd,
+                                                  WL_EVENT_READABLE, on_event_fifo, &srv);
+        if (!srv.event_fifo_src)
+            return 1;
+    }
+
     wl_display_run(srv.display);
+
+    srv.shutting_down = 1;
+    clip_cancel(&srv);
+    if (srv.event_fifo_src)
+        wl_event_source_remove(srv.event_fifo_src);
+    if (srv.event_fifo_fd >= 0)
+        close(srv.event_fifo_fd);
+    if (srv.input_timer)
+        wl_event_source_remove(srv.input_timer);
+    wl_display_destroy_clients(srv.display);
     wl_display_destroy(srv.display);
+    vk_cleanup(&srv.vk);
+    if (srv.xkb_state)
+        xkb_state_unref(srv.xkb_state);
+    if (srv.xkb_keymap)
+        xkb_keymap_unref(srv.xkb_keymap);
+    if (srv.xkb_ctx)
+        xkb_context_unref(srv.xkb_ctx);
+    if (srv.keymap_fd >= 0)
+        close(srv.keymap_fd);
     if (srv.format_table_fd >= 0)
         close(srv.format_table_fd);
+    free(srv.canvas);
+    free(srv.rgba_scratch);
     return 0;
 }

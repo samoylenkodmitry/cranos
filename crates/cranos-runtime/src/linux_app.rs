@@ -36,7 +36,9 @@ impl Entry {
             ""
         };
         let render = match self.render {
-            Some(Backend::Venus) => "export CRANOS_VENUS=1\nbash /render.sh || exit 1\n",
+            Some(Backend::Venus) => {
+                "export CRANOS_VENUS=1\nexport CRANOS_WAYLAND=1\nbash /render.sh || exit 1\n"
+            }
             Some(_) => "bash /render.sh || exit 1\n",
             None => "",
         };
@@ -188,6 +190,7 @@ mod tests {
         assert!(!entries[2].script().contains("/render.sh"));
         assert_eq!(entries[3].render, Some(Backend::Venus));
         assert!(entries[3].script().contains("CRANOS_VENUS=1"));
+        assert!(entries[3].script().contains("CRANOS_WAYLAND=1"));
         assert!(entries[3].script().contains("/render.sh"));
         assert!(parse(b"d a+render=cpu+render=gpu A").is_err());
         assert!(parse(b"d a+render=venus+render=gpu A").is_err());

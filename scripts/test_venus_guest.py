@@ -34,10 +34,14 @@ def build(root, args):
         (root / link).symlink_to(target)
     install_modules(root, args.release)
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
-    subprocess.run([*cc, "-static", f'-DAPP="{args.app}"', SOURCES / "init.c",
+    subprocess.run([*cc, "-static", f'-DAPP="{args.app}"',
+                    f"-DWAYLAND={1 if args.wayland else 0}", SOURCES / "init.c",
                     "-o", root / "init"], check=True)
-    subprocess.run([*cc, SOURCES / "observer.c", "-lX11", "-lXtst",
-                    "-o", root / "observer"], check=True)
+    if args.wayland:
+        subprocess.run([*cc, SOURCES / "wl_observer.c", "-o", root / "wl_observer"], check=True)
+    else:
+        subprocess.run([*cc, SOURCES / "observer.c", "-lX11", "-lXtst",
+                        "-o", root / "observer"], check=True)
     if args.virgl_xwayland:
         # Only the X server uses VirGL. The clients retain the Venus ICD.
         server = root / "testbin/Xwayland"
@@ -69,8 +73,10 @@ def build(root, args):
     return archive
 
 
-def verify(app, log, gpu):
-    required = ["GUEST_EXIT=0", "PASS_DRI3"]
+def verify(app, log, gpu, wayland=False):
+    required = ["GUEST_EXIT=0"]
+    if not wayland:
+        required.append("PASS_DRI3")
     if app == "chrome":
         required += [f"*   {feature}: Hardware accelerated"
                      for feature in ("Compositing", "Rasterization", "WebGL", "WebGPU")]
@@ -83,6 +89,9 @@ def verify(app, log, gpu):
     elif app == "share":
         required += ["PASS_SHARED_IMAGE_SYNC_FD dma-buf", "PASS_SHARED_IMAGE_SYNC_FD opaque-fd"]
         renderer = r"^pid=\d+ device=.*Venus"
+    elif wayland:
+        required += ["PASS_VENUS_WAYLAND_GUEST"]
+        renderer = r"^\s*deviceName\s*=\s*.*Venus"
     else:
         required += ["PASS_VENUS_ZINK_GUEST"]
         renderer = r"^OpenGL renderer string: zink .*Venus"
@@ -104,13 +113,20 @@ def main():
     parser.add_argument("--gpu", required=True, help="expected hardware name in the application renderer")
     parser.add_argument("--app", choices=("venuscheck", "share", "chrome", "wine"), default="venuscheck")
     parser.add_argument("--quad", type=Path, help="precompiled quad.c executable for Wine")
+    parser.add_argument("--wayland", action="store_true",
+                        help="run pure-Wayland Venus compositor and venus_gbm without Xwayland or VirGL")
     parser.add_argument("--virgl-xwayland", action="store_true",
                         help="use QEMU's additional VirGL capability for Xwayland only")
     args = parser.parse_args()
+    if args.wayland and args.virgl_xwayland:
+        parser.error("--wayland and --virgl-xwayland are mutually exclusive")
     if not args.gpu.strip() or (args.quad and args.app != "wine"):
         parser.error("provide a GPU name and use --quad only with --app wine")
-    server = "VirGL override" if args.virgl_xwayland else "image default"
-    print(f"Linux KVM comparison, {args.app}, Xwayland: {server}", flush=True)
+    if args.wayland:
+        server = "native Wayland (pure Venus)"
+    else:
+        server = "Xwayland VirGL override" if args.virgl_xwayland else "Xwayland image default"
+    print(f"Linux KVM comparison, {args.app}, display: {server}", flush=True)
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp) / "root"
         root.mkdir()
@@ -133,7 +149,7 @@ def main():
             raise SystemExit("guest timed out") from error
         print(result.stdout)
         result.check_returncode()
-        verify(args.app, result.stdout, args.gpu)
+        verify(args.app, result.stdout, args.gpu, wayland=args.wayland)
         print(f"PASS {args.app} Linux KVM comparison ({server})")
 
 

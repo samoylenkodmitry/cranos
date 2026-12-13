@@ -5,8 +5,9 @@ cd "$HOME"
 wl_pid=
 server=
 bridge=
+client=
 cleanup() {
-    kill ${bridge:-} ${server:-} ${wl_pid:-} 2>/dev/null || true
+    kill ${client:-} ${bridge:-} ${server:-} ${wl_pid:-} 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -19,8 +20,52 @@ if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
     if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-dxvk ]]; then
         export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};d3d11,dxgi,d3d10core,d3d9=n,b"
     fi
+    app_name=${1##*/}
+    if [[ ${CRANOS_WAYLAND:-0} == 1 && $app_name != shared.sh && $app_name != calc.sh && -x /mnt/wl_headless ]]; then
+        export WAYLAND_DISPLAY=wayland-0
+        export GBM_BACKEND=venus
+        export GBM_BACKENDS_PATH=/usr/lib/gbm
+        unset DISPLAY
+        wl_args=(--width 1024 --height 640 --drm /dev/dri/renderD128 --socket wayland-0)
+        if [[ ${CRANOS_WAYLAND_HYPERCALL:-1} == 1 ]]; then
+            wl_args+=(--hypercall)
+        fi
+        if [[ -n ${CRANOS_WL_DUMP:-} ]]; then
+            wl_args+=(--dump "$CRANOS_WL_DUMP")
+        fi
+        if [[ -n ${CRANOS_WL_EVENTS:-} ]]; then
+            wl_args+=(--event-fifo "$CRANOS_WL_EVENTS")
+        fi
+        if [[ -n ${CRANOS_WL_CLIPBOARD:-} ]]; then
+            wl_args+=(--clipboard-out "$CRANOS_WL_CLIPBOARD")
+        fi
+        /mnt/wl_headless "${wl_args[@]}" &
+        wl_pid=$!
+        for ((i=0;i<100;i++)); do
+            test -S "$XDG_RUNTIME_DIR/wayland-0" && break
+            kill -0 "$wl_pid" || exit 12
+            sleep .03
+        done
+        if [[ -x ${CRANOS_WL_OBSERVER:-} ]]; then
+            "$CRANOS_WL_OBSERVER" &
+            bridge=$!
+        fi
+        /usr/bin/bash "$1" > /tmp/output 2>&1 &
+        client=$!
+        rc=0
+        if [[ -n $bridge ]]; then
+            wait -n "$wl_pid" "$bridge" "$client" || rc=$?
+        else
+            wait -n "$wl_pid" "$client" || rc=$?
+        fi
+        tail -n 32 /tmp/output
+        exit "$rc"
+    fi
+    # Xwayland fallback (for example shared X11 groups) must not leave CRANOS_WAYLAND
+    # exported, or nested clients like chrome.sh bypass Xwayland and the group WM.
+    unset CRANOS_WAYLAND
     if [[ -x /mnt/wl_headless && -x /usr/bin/Xwayland ]]; then
-        /mnt/wl_headless --width 1120 --height 700 --drm /dev/dri/renderD128 --socket wayland-0 &
+        /mnt/wl_headless --no-vulkan --width 1120 --height 700 --drm /dev/dri/renderD128 --socket wayland-0 &
         wl_pid=$!
         for ((i=0;i<100;i++)); do
             test -S "$XDG_RUNTIME_DIR/wayland-0" && break

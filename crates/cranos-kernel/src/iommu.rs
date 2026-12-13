@@ -7,6 +7,7 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
@@ -721,6 +722,16 @@ pub fn status_json() -> String {
 /// AMD-Vi + clears IO page tables (or quarantines the domain and RAM if drain/reset/detach fails),
 /// frees reusable guest RAM, and optionally re-initializes GSP.
 pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> Result<String, String> {
+    if is_quarantined() {
+        return Err(String::from(
+            "AMD-Vi domain quarantined after previous DMA drain/detach failure; reboot required",
+        ));
+    }
+    if mem::vm_arena_used_bytes() != 0 {
+        return Err(String::from(
+            "cannot run GPU handoff roundtrip while VM arena memory is in use",
+        ));
+    }
     let info = probe_ivrs()?;
     let primary = info
         .gpu_funcs
@@ -749,22 +760,28 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
     };
     let outcome = {
         let ram = DisposableGuestRam::allocate(bytes)?;
+        let quarantined_this_call = Arc::new(AtomicBool::new(false));
+        let quarantined_flag = Arc::clone(&quarantined_this_call);
         let guard = match GpuIsolationGuard::attach_with_quarantine(
             &info,
             ram.phys_base,
             ram.size_bytes,
-            |_, _, _| {},
+            move |_, _, _| {
+                quarantined_flag.store(true, Ordering::Release);
+            },
         ) {
             Ok(g) => g,
             Err(err) => {
-                if is_quarantined() {
+                if quarantined_this_call.load(Ordering::Acquire) {
                     core::mem::forget(ram);
                 }
                 return Err(err);
             }
         };
         let outcome = guard.release_with_reset(reset);
-        if outcome.summary.ram_disposition == RamDisposition::Quarantine {
+        if quarantined_this_call.load(Ordering::Acquire)
+            || outcome.summary.ram_disposition == RamDisposition::Quarantine
+        {
             core::mem::forget(ram);
         }
         outcome

@@ -1,0 +1,542 @@
+use cranos_runtime::gpu_protocol::{
+    Frame, FrameDecoder, FrameHeader, Opcode, ServiceBackingRegions, WireStatus,
+};
+use cranos_runtime::gpu_service::{ShmWindow, VIRTIO_GPU_CAPSET_VENUS};
+use cranos_runtime::npt_plan::{NptMemoryType, NptPageSize, PAGE_4K};
+use cranos_runtime::venus_bridge::{
+    GuestNptAction, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_CMD_CTX_CREATE,
+    VIRTIO_GPU_CMD_GET_CAPSET, VIRTIO_GPU_CMD_GET_CAPSET_INFO, VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
+    VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
+    VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, VIRTIO_GPU_CMD_SUBMIT_3D, VIRTIO_GPU_FLAG_FENCE,
+    VIRTIO_GPU_FLAG_INFO_RING_IDX, VIRTIO_GPU_RESP_ERR_UNSPEC, VIRTIO_GPU_RESP_OK_CAPSET,
+    VIRTIO_GPU_RESP_OK_CAPSET_INFO, VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_MAP_INFO,
+    VIRTIO_GPU_RESP_OK_NODATA, VenusBridge, VirtioGpuConfig,
+};
+
+fn ctrl_hdr(cmd: u32, flags: u32, fence_id: u64, ctx_id: u32, ring_idx: u8) -> Vec<u8> {
+    let mut b = Vec::with_capacity(24);
+    b.extend_from_slice(&cmd.to_le_bytes());
+    b.extend_from_slice(&flags.to_le_bytes());
+    b.extend_from_slice(&fence_id.to_le_bytes());
+    b.extend_from_slice(&ctx_id.to_le_bytes());
+    b.push(ring_idx);
+    b.extend_from_slice(&[0u8; 3]);
+    b
+}
+
+fn reply_frame(op: Opcode, status: WireStatus, client_gen: u32, seq: u64, payload: Vec<u8>) -> Vec<u8> {
+    Frame {
+        header: FrameHeader {
+            opcode: op,
+            status_or_flags: status as u32,
+            payload_len: payload.len() as u32,
+            client_generation: client_gen,
+            seq,
+        },
+        payload,
+    }
+    .encode()
+    .unwrap()
+}
+
+fn pump_mock_service(
+    bridge: &mut VenusBridge,
+    dead_client_gen: Option<u32>,
+    revocations_seen: &mut Vec<(u32, u64)>,
+    blob_pfn_for_client: impl Fn(u32) -> u64,
+) {
+    let tx = bridge.drain_service_tx(1 << 20);
+    if tx.is_empty() {
+        return;
+    }
+    let mut dec = FrameDecoder::new();
+    dec.push_bytes(&tx).unwrap();
+    let mut rx = Vec::new();
+    while let Some(f) = dec.next_frame().unwrap() {
+        let gen_id = f.header.client_generation;
+        if f.header.opcode == Opcode::ConfirmRevocation {
+            let pin_id = u64::from_le_bytes(f.payload[0..8].try_into().unwrap());
+            revocations_seen.push((gen_id, pin_id));
+            rx.extend_from_slice(&reply_frame(
+                Opcode::ConfirmRevocation,
+                WireStatus::Ok,
+                gen_id,
+                f.header.seq,
+                Vec::new(),
+            ));
+            continue;
+        }
+        if dead_client_gen == Some(gen_id) && f.header.opcode != Opcode::ClientClose {
+            rx.extend_from_slice(&reply_frame(
+                f.header.opcode,
+                WireStatus::WorkerDead,
+                gen_id,
+                f.header.seq,
+                Vec::new(),
+            ));
+            continue;
+        }
+        match f.header.opcode {
+            Opcode::Hello => {
+                let mut p = Vec::new();
+                for v in [8u32, 0, 16, 1] {
+                    p.extend_from_slice(&v.to_le_bytes());
+                }
+                rx.extend_from_slice(&reply_frame(Opcode::Hello, WireStatus::Ok, 0, f.header.seq, p));
+            }
+            Opcode::ClientOpen => {
+                let mut p = Vec::new();
+                for v in [1000 + gen_id, 0, 16, 0] {
+                    p.extend_from_slice(&v.to_le_bytes());
+                }
+                rx.extend_from_slice(&reply_frame(
+                    Opcode::ClientOpen,
+                    WireStatus::Ok,
+                    gen_id,
+                    f.header.seq,
+                    p,
+                ));
+            }
+            Opcode::GetCapset => {
+                let mut caps = Vec::new();
+                for v in [1u32, 0x40414E, 1, 0] {
+                    caps.extend_from_slice(&v.to_le_bytes());
+                }
+                rx.extend_from_slice(&reply_frame(
+                    Opcode::GetCapset,
+                    WireStatus::Ok,
+                    gen_id,
+                    f.header.seq,
+                    caps,
+                ));
+            }
+            Opcode::CtxCreate | Opcode::CtxDestroy | Opcode::SubmitCmd | Opcode::UnmapBlob
+            | Opcode::UnrefResource | Opcode::ClientClose => {
+                rx.extend_from_slice(&reply_frame(
+                    f.header.opcode,
+                    WireStatus::Ok,
+                    gen_id,
+                    f.header.seq,
+                    Vec::new(),
+                ));
+            }
+            Opcode::CreateBlob => {
+                let mut p = Vec::new();
+                p.extend_from_slice(&1u32.to_le_bytes());
+                p.extend_from_slice(&0u32.to_le_bytes());
+                rx.extend_from_slice(&reply_frame(
+                    Opcode::CreateBlob,
+                    WireStatus::Ok,
+                    gen_id,
+                    f.header.seq,
+                    p,
+                ));
+            }
+            Opcode::MapBlob => {
+                let mut p = Vec::new();
+                p.extend_from_slice(&(4 * PAGE_4K).to_le_bytes());
+                p.extend_from_slice(&1u32.to_le_bytes()); // Cached
+                p.extend_from_slice(&1u32.to_le_bytes()); // 1 run
+                p.extend_from_slice(&blob_pfn_for_client(gen_id).to_le_bytes());
+                p.extend_from_slice(&4u64.to_le_bytes());
+                rx.extend_from_slice(&reply_frame(
+                    Opcode::MapBlob,
+                    WireStatus::Ok,
+                    gen_id,
+                    f.header.seq,
+                    p,
+                ));
+            }
+            Opcode::CreateFence => {
+                let ctx_id = u32::from_le_bytes(f.payload[0..4].try_into().unwrap());
+                let ring_idx = u32::from_le_bytes(f.payload[8..12].try_into().unwrap());
+                let svc_fence = u64::from_le_bytes(f.payload[16..24].try_into().unwrap());
+                let mut ev = Vec::new();
+                ev.extend_from_slice(&ctx_id.to_le_bytes());
+                ev.extend_from_slice(&ring_idx.to_le_bytes());
+                ev.extend_from_slice(&svc_fence.to_le_bytes());
+                rx.extend_from_slice(&reply_frame(
+                    Opcode::CreateFence,
+                    WireStatus::Ok,
+                    gen_id,
+                    f.header.seq,
+                    ev,
+                ));
+            }
+            _ => {}
+        }
+    }
+    bridge.push_service_rx(&rx).unwrap();
+}
+
+#[test]
+fn parallel_chrome_and_steam_venus_lifecycle_map_unmap_fences_and_crash_isolation() {
+    let cfg = VirtioGpuConfig::venus_default();
+    assert_eq!(cfg.read_mmio_reg(0x108), 1);
+    assert_eq!(cfg.read_mmio_reg(0x10C), 1);
+    assert_eq!(cfg.read_mmio_reg(0x110), 4096);
+
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x2_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: Some((0xE000_0000..0xF000_0000, 0xE000_0000)),
+    };
+    let mut bridge = VenusBridge::new(regions, 4).unwrap();
+    let mut revocations = Vec::new();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert_eq!(bridge.hello().unwrap().venus_capset_max_size, 16);
+
+    let shm = ShmWindow::new(0x4_0000_0000, 256 << 20).unwrap();
+    let chrome = bridge.register_client(shm, 64 << 20, 1280, 720).unwrap();
+    let steam = bridge.register_client(shm, 64 << 20, 1920, 1080).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert!(bridge.is_client_ready(chrome));
+    assert!(bridge.is_client_ready(steam));
+
+    // Local immediate GET_DISPLAY_INFO and GET_CAPSET_INFO need zero GPU-service roundtrip.
+    bridge
+        .submit_guest_cmd(chrome, 1, &ctrl_hdr(VIRTIO_GPU_CMD_GET_DISPLAY_INFO, 0, 0, 0, 0), 512)
+        .unwrap();
+    let disp = bridge.pop_guest_completion(chrome).unwrap();
+    assert_eq!(u32::from_le_bytes(disp.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
+    assert_eq!(u32::from_le_bytes(disp.reply[32..36].try_into().unwrap()), 1280);
+
+    let mut ci = ctrl_hdr(VIRTIO_GPU_CMD_GET_CAPSET_INFO, 0, 0, 0, 0);
+    ci.extend_from_slice(&0u32.to_le_bytes());
+    ci.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(chrome, 2, &ci, 64).unwrap();
+    let cap_info = bridge.pop_guest_completion(chrome).unwrap();
+    assert_eq!(u32::from_le_bytes(cap_info.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_CAPSET_INFO);
+    assert_eq!(u32::from_le_bytes(cap_info.reply[24..28].try_into().unwrap()), VIRTIO_GPU_CAPSET_VENUS);
+
+    // GET_CAPSET + CTX_CREATE + CREATE_BLOB + MAP_BLOB on BOTH Chrome and Steam simultaneously!
+    for (grant, name) in [(chrome, b"chrome"), (steam, b"steam ")] {
+        let mut gc = ctrl_hdr(VIRTIO_GPU_CMD_GET_CAPSET, 0, 0, 0, 0);
+        gc.extend_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+        gc.extend_from_slice(&0u32.to_le_bytes());
+        bridge.submit_guest_cmd(grant, 3, &gc, 64).unwrap();
+
+        let mut cc = ctrl_hdr(VIRTIO_GPU_CMD_CTX_CREATE, 0, 0, 1, 0);
+        cc.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        cc.extend_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+        let mut dbg_name = [0u8; 64];
+        dbg_name[..name.len()].copy_from_slice(name);
+        cc.extend_from_slice(&dbg_name);
+        bridge.submit_guest_cmd(grant, 4, &cc, 64).unwrap();
+    }
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+
+    for grant in [chrome, steam] {
+        let c1 = bridge.pop_guest_completion(grant).unwrap();
+        assert_eq!(u32::from_le_bytes(c1.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_CAPSET);
+        let c2 = bridge.pop_guest_completion(grant).unwrap();
+        assert_eq!(u32::from_le_bytes(c2.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_NODATA);
+
+        let mut cb = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, 0, 0, 1, 0);
+        cb.extend_from_slice(&10u32.to_le_bytes()); // res_id=10
+        cb.extend_from_slice(&VIRTIO_GPU_BLOB_MEM_HOST3D.to_le_bytes());
+        cb.extend_from_slice(&1u32.to_le_bytes()); // USE_MAPPABLE
+        cb.extend_from_slice(&0u32.to_le_bytes()); // nr_entries
+        cb.extend_from_slice(&0u64.to_le_bytes()); // blob_id=0 (Venus shmem)
+        cb.extend_from_slice(&(4 * PAGE_4K).to_le_bytes());
+        bridge.submit_guest_cmd(grant, 5, &cb, 64).unwrap();
+    }
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    for grant in [chrome, steam] {
+        let c = bridge.pop_guest_completion(grant).unwrap();
+        assert_eq!(u32::from_le_bytes(c.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_NODATA);
+
+        let mut mb = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, 0, 0, 1, 0);
+        mb.extend_from_slice(&10u32.to_le_bytes());
+        mb.extend_from_slice(&0u32.to_le_bytes());
+        mb.extend_from_slice(&0u64.to_le_bytes()); // SHM offset 0
+        bridge.submit_guest_cmd(grant, 6, &mb, 64).unwrap();
+    }
+    // Give Chrome PFN 0x100 (disjoint) and Steam PFN 0x200 (disjoint).
+    pump_mock_service(&mut bridge, None, &mut revocations, |gen_id| {
+        if gen_id == 1 { 0x100 } else { 0x200 }
+    });
+    assert_eq!(bridge.active_page_span_count(), 2);
+
+    let mc = bridge.pop_guest_completion(chrome).unwrap();
+    assert_eq!(u32::from_le_bytes(mc.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_MAP_INFO);
+    match mc.npt_action.unwrap() {
+        GuestNptAction::Map(spans) => {
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].page_size, NptPageSize::Page4K);
+            assert_eq!(spans[0].memory_type, NptMemoryType::WriteBack);
+            assert_eq!(spans[0].host_hpa, 0x2_0010_0000);
+        }
+        other => panic!("expected Map action, got {other:?}"),
+    }
+    let ms = bridge.pop_guest_completion(steam).unwrap();
+    assert_eq!(u32::from_le_bytes(ms.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_MAP_INFO);
+
+    // Fenced SUBMIT_3D on Steam completes ONLY after fence event returns!
+    let mut sub = ctrl_hdr(
+        VIRTIO_GPU_CMD_SUBMIT_3D,
+        VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX,
+        55,
+        1,
+        2,
+    );
+    sub.extend_from_slice(&4u32.to_le_bytes());
+    sub.extend_from_slice(&0u32.to_le_bytes());
+    sub.extend_from_slice(&[1, 2, 3, 4]);
+    bridge.submit_guest_cmd(steam, 7, &sub, 64).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0); // processes SUBMIT_3D -> queues CREATE_FENCE
+    assert!(bridge.pop_guest_completion(steam).is_none()); // still awaiting fence!
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0); // processes CREATE_FENCE -> retires fence 55!
+    let sf = bridge.pop_guest_completion(steam).unwrap();
+    assert_eq!(sf.token, 7);
+    assert_eq!(u32::from_le_bytes(sf.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_NODATA);
+    assert_eq!(u64::from_le_bytes(sf.reply[8..16].try_into().unwrap()), 55);
+
+    // Two-phase UNMAP_BLOB on Steam holds host pages in PendingUnmapAck until hypervisor acks!
+    let mut ub = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, 0, 0, 1, 0);
+    ub.extend_from_slice(&10u32.to_le_bytes());
+    ub.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(steam, 8, &ub, 64).unwrap();
+    let uc = bridge.pop_guest_completion(steam).unwrap();
+    assert_eq!(bridge.pending_unmap_span_count(), 1);
+    let rev_id = match uc.npt_action.unwrap() {
+        GuestNptAction::Unmap { revocation_id, guest_range } => {
+            assert_eq!(guest_range, 0x4_0000_0000..(0x4_0000_0000 + 4 * PAGE_4K));
+            revocation_id
+        }
+        other => panic!("expected Unmap action, got {other:?}"),
+    };
+    bridge.confirm_guest_npt_unmapped(rev_id).unwrap();
+    assert_eq!(bridge.pending_unmap_span_count(), 0);
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert_eq!(revocations.len(), 1);
+    assert_eq!(revocations[0].0, steam.client_generation as u32);
+
+    // Crash Chrome's worker: Chrome gets ERR_UNSPEC + forced NPT unmap action; Steam keeps working!
+    let mut sub_c = ctrl_hdr(VIRTIO_GPU_CMD_SUBMIT_3D, 0, 0, 1, 0);
+    sub_c.extend_from_slice(&4u32.to_le_bytes());
+    sub_c.extend_from_slice(&0u32.to_le_bytes());
+    sub_c.extend_from_slice(&[9, 9, 9, 9]);
+    bridge.submit_guest_cmd(chrome, 9, &sub_c, 64).unwrap();
+    pump_mock_service(&mut bridge, Some(chrome.client_generation as u32), &mut revocations, |_| 0);
+    assert!(bridge.is_client_dead(chrome));
+    assert!(!bridge.is_client_dead(steam));
+
+    let dead_reply = bridge.pop_guest_completion(chrome).unwrap();
+    assert_eq!(u32::from_le_bytes(dead_reply.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_ERR_UNSPEC);
+    let forced_unmap = bridge.pop_guest_completion(chrome).unwrap();
+    let chrome_rev_id = match forced_unmap.npt_action.unwrap() {
+        GuestNptAction::Unmap { revocation_id, .. } => revocation_id,
+        other => panic!("expected Unmap action for crashed client, got {other:?}"),
+    };
+    bridge.confirm_guest_npt_unmapped(chrome_rev_id).unwrap();
+    pump_mock_service(&mut bridge, Some(chrome.client_generation as u32), &mut revocations, |_| 0);
+    assert_eq!(revocations.len(), 2);
+    assert_eq!(revocations[1].0, chrome.client_generation as u32);
+
+    // Steam continues submitting commands cleanly after Chrome's worker crash!
+    let mut sub_s2 = ctrl_hdr(VIRTIO_GPU_CMD_SUBMIT_3D, 0, 0, 1, 0);
+    sub_s2.extend_from_slice(&4u32.to_le_bytes());
+    sub_s2.extend_from_slice(&0u32.to_le_bytes());
+    sub_s2.extend_from_slice(&[5, 6, 7, 8]);
+    bridge.submit_guest_cmd(steam, 10, &sub_s2, 64).unwrap();
+    pump_mock_service(&mut bridge, Some(chrome.client_generation as u32), &mut revocations, |_| 0);
+    let ok_s2 = bridge.pop_guest_completion(steam).unwrap();
+    assert_eq!(u32::from_le_bytes(ok_s2.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_NODATA);
+}
+
+#[test]
+fn delayed_async_fence_polling_bar1_vram_mapping_quarantine_and_service_death() {
+    let hcfg = VirtioGpuConfig::venus_headless();
+    assert_eq!(hcfg.read_mmio_reg(0x108), 0); // headless render node
+    assert_eq!(hcfg.read_mmio_reg(0x10C), 1);
+
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x2_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: Some((0xE000_0000..0xF000_0000, 0x3_E000_0000)),
+    };
+    let mut bridge = VenusBridge::new(regions, 4).unwrap();
+    let mut revocations = Vec::new();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert!(bridge.is_service_ready());
+
+    let shm = ShmWindow::new(0x4_0000_0000, 256 << 20).unwrap();
+    let c1 = bridge.register_client(shm, 64 << 20, 1280, 720).unwrap();
+    let c2 = bridge.register_client(shm, 64 << 20, 1280, 720).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert_eq!(bridge.active_client_count(), 2);
+
+    for grant in [c1, c2] {
+        let mut cc = ctrl_hdr(VIRTIO_GPU_CMD_CTX_CREATE, 0, 0, 1, 0);
+        cc.extend_from_slice(&4u32.to_le_bytes());
+        cc.extend_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+        let mut name = [0u8; 64];
+        name[..4].copy_from_slice(b"test");
+        cc.extend_from_slice(&name);
+        bridge.submit_guest_cmd(grant, 1, &cc, 64).unwrap();
+    }
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert!(bridge.pop_guest_completion(c1).is_some());
+    assert!(bridge.pop_guest_completion(c2).is_some());
+
+    // Create and map a BAR1 VRAM host-visible blob (WriteCombining, guest PFN 0xE0000 -> HPA 0x3_E000_0000).
+    for (grant, res_id) in [(c1, 20u32), (c2, 21u32)] {
+        let mut cb = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, 0, 0, 1, 0);
+        cb.extend_from_slice(&res_id.to_le_bytes());
+        cb.extend_from_slice(&VIRTIO_GPU_BLOB_MEM_HOST3D.to_le_bytes());
+        cb.extend_from_slice(&1u32.to_le_bytes());
+        cb.extend_from_slice(&0u32.to_le_bytes());
+        cb.extend_from_slice(&1u64.to_le_bytes());
+        cb.extend_from_slice(&(4 * PAGE_4K).to_le_bytes());
+        bridge.submit_guest_cmd(grant, 2, &cb, 64).unwrap();
+    }
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert!(bridge.pop_guest_completion(c1).is_some());
+    assert!(bridge.pop_guest_completion(c2).is_some());
+
+    // Map c1 into BAR1 PFN 0xE0000 with cache_mode = WriteCombining (3).
+    let mut mb1 = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, 0, 0, 1, 0);
+    mb1.extend_from_slice(&20u32.to_le_bytes());
+    mb1.extend_from_slice(&0u32.to_le_bytes());
+    mb1.extend_from_slice(&0u64.to_le_bytes());
+    bridge.submit_guest_cmd(c1, 3, &mb1, 64).unwrap();
+    let tx = bridge.drain_service_tx(1 << 20);
+    let mut dec = FrameDecoder::new();
+    dec.push_bytes(&tx).unwrap();
+    let map_req = dec.next_frame().unwrap().unwrap();
+    assert_eq!(map_req.header.opcode, Opcode::MapBlob);
+    let mut p = Vec::new();
+    p.extend_from_slice(&(4 * PAGE_4K).to_le_bytes());
+    p.extend_from_slice(&3u32.to_le_bytes()); // WriteCombining
+    p.extend_from_slice(&1u32.to_le_bytes());
+    p.extend_from_slice(&(0xE000_0000u64 / PAGE_4K).to_le_bytes());
+    p.extend_from_slice(&4u64.to_le_bytes());
+    bridge
+        .push_service_rx(&reply_frame(
+            Opcode::MapBlob,
+            WireStatus::Ok,
+            c1.client_generation as u32,
+            map_req.header.seq,
+            p,
+        ))
+        .unwrap();
+    let m1 = bridge.pop_guest_completion(c1).unwrap();
+    match m1.npt_action.unwrap() {
+        GuestNptAction::Map(spans) => {
+            assert_eq!(spans[0].memory_type, NptMemoryType::WriteCombining);
+            assert_eq!(spans[0].host_hpa, 0x3_E000_0000);
+        }
+        other => panic!("expected BAR1 Map action, got {other:?}"),
+    }
+
+    // Attempting to map the SAME BAR1 PFN into c2 must be rejected AND emit OP_CONFIRM_REVOCATION
+    // so the supervisor releases the pinned blob fd immediately.
+    let mut mb2 = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, 0, 0, 1, 0);
+    mb2.extend_from_slice(&21u32.to_le_bytes());
+    mb2.extend_from_slice(&0u32.to_le_bytes());
+    mb2.extend_from_slice(&0u64.to_le_bytes());
+    bridge.submit_guest_cmd(c2, 4, &mb2, 64).unwrap();
+    let tx2 = bridge.drain_service_tx(1 << 20);
+    let mut dec2 = FrameDecoder::new();
+    dec2.push_bytes(&tx2).unwrap();
+    let map_req2 = dec2.next_frame().unwrap().unwrap();
+    let mut p2 = Vec::new();
+    p2.extend_from_slice(&(4 * PAGE_4K).to_le_bytes());
+    p2.extend_from_slice(&3u32.to_le_bytes());
+    p2.extend_from_slice(&1u32.to_le_bytes());
+    p2.extend_from_slice(&(0xE000_0000u64 / PAGE_4K).to_le_bytes());
+    p2.extend_from_slice(&4u64.to_le_bytes());
+    bridge
+        .push_service_rx(&reply_frame(
+            Opcode::MapBlob,
+            WireStatus::Ok,
+            c2.client_generation as u32,
+            map_req2.header.seq,
+            p2,
+        ))
+        .unwrap();
+    let m2 = bridge.pop_guest_completion(c2).unwrap();
+    assert_eq!(u32::from_le_bytes(m2.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_ERR_UNSPEC);
+    assert!(m2.npt_action.is_none());
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert_eq!(revocations.len(), 1);
+    assert_eq!(revocations[0].0, c2.client_generation as u32);
+
+    // Delayed async GPU fence: CREATE_FENCE returns 0 events -> poll_waiting_fences() deduplicates
+    // and later PollFences reply retires the waiting SUBMIT_3D cleanly.
+    let mut sub = ctrl_hdr(
+        VIRTIO_GPU_CMD_SUBMIT_3D,
+        VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX,
+        77,
+        1,
+        1,
+    );
+    sub.extend_from_slice(&4u32.to_le_bytes());
+    sub.extend_from_slice(&0u32.to_le_bytes());
+    sub.extend_from_slice(&[1, 2, 3, 4]);
+    bridge.submit_guest_cmd(c1, 5, &sub, 64).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0); // completes SUBMIT_3D -> queues CREATE_FENCE
+    let tx_cf = bridge.drain_service_tx(1 << 20);
+    let mut dec_cf = FrameDecoder::new();
+    dec_cf.push_bytes(&tx_cf).unwrap();
+    let cf = dec_cf.next_frame().unwrap().unwrap();
+    assert_eq!(cf.header.opcode, Opcode::CreateFence);
+    let svc_fence = u64::from_le_bytes(cf.payload[16..24].try_into().unwrap());
+    // GPU still busy: CREATE_FENCE returns empty event list!
+    bridge
+        .push_service_rx(&reply_frame(
+            Opcode::CreateFence,
+            WireStatus::Ok,
+            c1.client_generation as u32,
+            cf.header.seq,
+            Vec::new(),
+        ))
+        .unwrap();
+    assert!(bridge.has_waiting_fences());
+    assert!(bridge.pop_guest_completion(c1).is_none());
+
+    // First poll enqueues one OP_POLL_FENCES; second poll before reply is deduplicated (0).
+    assert_eq!(bridge.poll_waiting_fences().unwrap(), 1);
+    assert_eq!(bridge.poll_waiting_fences().unwrap(), 0);
+    let tx_pf = bridge.drain_service_tx(1 << 20);
+    let mut dec_pf = FrameDecoder::new();
+    dec_pf.push_bytes(&tx_pf).unwrap();
+    let pf = dec_pf.next_frame().unwrap().unwrap();
+    assert_eq!(pf.header.opcode, Opcode::PollFences);
+    let mut ev = Vec::new();
+    ev.extend_from_slice(&1u32.to_le_bytes()); // ctx_id
+    ev.extend_from_slice(&1u32.to_le_bytes()); // ring_idx
+    ev.extend_from_slice(&svc_fence.to_le_bytes());
+    bridge
+        .push_service_rx(&reply_frame(
+            Opcode::PollFences,
+            WireStatus::Ok,
+            c1.client_generation as u32,
+            pf.header.seq,
+            ev,
+        ))
+        .unwrap();
+    assert!(!bridge.has_waiting_fences());
+    let done = bridge.pop_guest_completion(c1).unwrap();
+    assert_eq!(done.token, 5);
+    assert_eq!(u64::from_le_bytes(done.reply[8..16].try_into().unwrap()), 77);
+
+    // Unmap c1 and QUARANTINE instead of confirming -> no OP_CONFIRM_REVOCATION sent, pages stay blocked!
+    let mut ub = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, 0, 0, 1, 0);
+    ub.extend_from_slice(&20u32.to_le_bytes());
+    ub.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(c1, 6, &ub, 64).unwrap();
+    let uc = bridge.pop_guest_completion(c1).unwrap();
+    let rev_q = match uc.npt_action.unwrap() {
+        GuestNptAction::Unmap { revocation_id, .. } => revocation_id,
+        other => panic!("expected Unmap, got {other:?}"),
+    };
+    bridge.quarantine_guest_npt_unmap(rev_q);
+    assert!(!bridge.has_service_tx()); // MUST NOT release supervisor pin!
+
+    // Service death marks all remaining live clients dead.
+    bridge.mark_service_dead();
+    assert!(bridge.is_client_dead(c1));
+    assert!(bridge.is_client_dead(c2));
+}

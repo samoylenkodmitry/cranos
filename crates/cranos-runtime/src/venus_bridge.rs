@@ -1,0 +1,1523 @@
+//! Non-blocking cooperative VirtIO-GPU 1.2 Venus (`capset 4`) multi-client bridge state machine
+//! (Option A, Milestone 4b).
+//!
+//! Sits between `N` isolated Linux app guests' `virtio-mmio` GPU devices (`0xD000_3000`,
+//! `VIRTIO_GPU_F_VIRGL | VIRTIO_GPU_F_RESOURCE_BLOB | VIRTIO_GPU_F_CONTEXT_INIT`, VirtIO 1.2
+//! `SHM` aperture) and the single on-demand Linux GPU-service micro-VM's framed control stream
+//! (`0xD000_5000`, `cranos_gpu_service.c`).
+//!
+//! Architectural invariants:
+//! - **Zero blocking / zero nested `VMRUN`**: guest descriptors stay pending until the GPU-service
+//!   VM processes its framed request on its own cooperative scheduler turn and returns a reply.
+//! - **Per-VM NPT ownership**: every `MAP_BLOB` / `UNMAP_BLOB` emits explicit [`GuestNptAction`]
+//!   items that the hypervisor applies strictly to that app guest's own `NptTable` at a `VMEXIT`
+//!   boundary before pushing the used descriptor.
+//! - **Two-phase revocation**: host physical backing pages stay blocked in
+//!   [`GrantedBlobPageTable`] (`PendingUnmapAck`) across `UNMAP_BLOB`, `RESOURCE_UNREF`, client
+//!   exit, or worker crash until [`VenusBridge::confirm_guest_npt_unmapped`] confirms NPT unmap +
+//!   TLB flush (or permanently quarantined via [`VenusBridge::quarantine_guest_npt_unmap`]).
+//! - **Fault containment**: `WireStatus::WorkerDead` revokes only the crashed client's grant and
+//!   completes its pending requests with `VIRTIO_GPU_RESP_ERR_UNSPEC`; sibling guests continue
+//!   rendering uninterrupted.
+
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use crate::gpu_protocol::{
+    CreateBlobReq, FenceEvent, FenceSubmissionLedger, Frame, FrameDecoder, GrantedBlobPageTable,
+    HelloResp, MapBlobResp, Opcode, ServiceBackingRegions, WireStatus,
+};
+use crate::gpu_service::{
+    BLOB_PAGE_SIZE, ClientGrant, MAX_BLOBS_PER_CLIENT, MAX_CONTEXTS_PER_CLIENT, RevocationId,
+    ShmWindow, VIRTIO_GPU_CAPSET_VENUS,
+};
+use crate::npt_plan::NptSpan;
+
+/// VirtIO-GPU control command opcodes (Linux UAPI `include/uapi/linux/virtio_gpu.h`).
+pub const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
+pub const VIRTIO_GPU_CMD_RESOURCE_UNREF: u32 = 0x0102;
+pub const VIRTIO_GPU_CMD_GET_CAPSET_INFO: u32 = 0x0108;
+pub const VIRTIO_GPU_CMD_GET_CAPSET: u32 = 0x0109;
+pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: u32 = 0x010C;
+pub const VIRTIO_GPU_CMD_CTX_CREATE: u32 = 0x0200;
+pub const VIRTIO_GPU_CMD_CTX_DESTROY: u32 = 0x0201;
+pub const VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
+pub const VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE: u32 = 0x0203;
+pub const VIRTIO_GPU_CMD_SUBMIT_3D: u32 = 0x0207;
+pub const VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB: u32 = 0x0208;
+pub const VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
+
+/// VirtIO-GPU response codes.
+pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
+pub const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+pub const VIRTIO_GPU_RESP_OK_CAPSET_INFO: u32 = 0x1102;
+pub const VIRTIO_GPU_RESP_OK_CAPSET: u32 = 0x1103;
+pub const VIRTIO_GPU_RESP_OK_MAP_INFO: u32 = 0x1106;
+pub const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
+pub const VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
+pub const VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
+pub const VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID: u32 = 0x1204;
+pub const VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
+
+/// VirtIO-GPU header flags.
+pub const VIRTIO_GPU_FLAG_FENCE: u32 = 1 << 0;
+pub const VIRTIO_GPU_FLAG_INFO_RING_IDX: u32 = 1 << 1;
+
+/// VirtIO-GPU blob memory domain for Venus (`VIRTIO_GPU_BLOB_MEM_HOST3D`).
+pub const VIRTIO_GPU_BLOB_MEM_HOST3D: u32 = 0x0002;
+/// Maximum VirtIO-GPU `controlq` request header size.
+pub const CTRL_HDR_BYTES: usize = 24;
+/// Maximum simultaneous in-flight VirtIO-GPU controlq requests per guest client.
+pub const MAX_PENDING_PER_CLIENT: usize = 64;
+
+/// VirtIO-GPU MMIO device configuration registers (`0x100..=0x110`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtioGpuConfig {
+    pub num_scanouts: u32,
+    pub num_capsets: u32,
+    pub blob_alignment: u32,
+}
+
+impl VirtioGpuConfig {
+    /// Headless Venus render-node configuration (`num_scanouts = 0`, `num_capsets = 1`).
+    pub const fn venus_headless() -> Self {
+        Self {
+            num_scanouts: 0,
+            num_capsets: 1,
+            blob_alignment: BLOB_PAGE_SIZE as u32,
+        }
+    }
+
+    pub const fn venus_default() -> Self {
+        Self {
+            num_scanouts: 1,
+            num_capsets: 1,
+            blob_alignment: BLOB_PAGE_SIZE as u32,
+        }
+    }
+
+    pub const fn read_mmio_reg(self, off: u32) -> u32 {
+        match off {
+            0x100 | 0x104 => 0, // events_read / events_clear
+            0x108 => self.num_scanouts,
+            0x10C => self.num_capsets,
+            0x110 => self.blob_alignment,
+            _ => 0,
+        }
+    }
+}
+
+/// NPT transition that the hypervisor must apply to a specific app guest's `NptTable` before
+/// pushing the associated `virtio-gpu` used descriptor (or after closing a crashed client).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuestNptAction {
+    Map(Vec<NptSpan>),
+    Unmap {
+        revocation_id: RevocationId,
+        guest_range: Range<u64>,
+    },
+}
+
+/// Completed VirtIO-GPU `controlq` descriptor ready to be written back to the owning app guest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestCompletion {
+    /// VirtIO descriptor head token passed into [`VenusBridge::submit_guest_cmd`].
+    pub token: u16,
+    /// Exact VirtIO-GPU response bytes to write into the guest's device-writable descriptor.
+    pub reply: Vec<u8>,
+    /// Optional NPT map or unmap action to apply to this guest's `NptTable` BEFORE `push_used`.
+    pub npt_action: Option<GuestNptAction>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CtrlHdr {
+    cmd_type: u32,
+    flags: u32,
+    fence_id: u64,
+    ctx_id: u32,
+    ring_idx: u8,
+}
+
+impl CtrlHdr {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < CTRL_HDR_BYTES {
+            return None;
+        }
+        Some(Self {
+            cmd_type: read_u32(bytes, 0),
+            flags: read_u32(bytes, 4),
+            fence_id: read_u64(bytes, 8),
+            ctx_id: read_u32(bytes, 16),
+            ring_idx: bytes[20],
+        })
+    }
+
+    fn reply_bytes(self, resp_type: u32, extra: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(CTRL_HDR_BYTES + extra.len());
+        out.extend_from_slice(&resp_type.to_le_bytes());
+        out.extend_from_slice(&(self.flags & (VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX)).to_le_bytes());
+        out.extend_from_slice(&self.fence_id.to_le_bytes());
+        out.extend_from_slice(&self.ctx_id.to_le_bytes());
+        out.push(self.ring_idx);
+        out.extend_from_slice(&[0u8; 3]);
+        out.extend_from_slice(extra);
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BlobResource {
+    resource_id: u32,
+    size: u64,
+    mapped: Option<MappedBlobState>,
+}
+
+#[derive(Clone, Debug)]
+struct MappedBlobState {
+    guest_offset: u64,
+    guest_gpa: u64,
+    mapping_generation: u64,
+}
+
+#[derive(Clone, Debug)]
+enum PendingKind {
+    GetCapset,
+    CtxCreate {
+        ctx_id: u32,
+    },
+    CtxDestroy {
+        ctx_id: u32,
+    },
+    Submit3d {
+        fence: Option<(u32, u32, u64)>, // (ctx_id, ring_idx, service_fence_id)
+    },
+    CreateBlob {
+        resource_id: u32,
+        size: u64,
+    },
+    MapBlob {
+        resource_id: u32,
+        guest_offset: u64,
+        guest_gpa: u64,
+        size: u64,
+        mapping_generation: u64,
+        trusted_backing_bounds: Range<u64>,
+    },
+    UnrefResource,
+}
+
+#[derive(Clone, Debug)]
+struct PendingServiceOp {
+    seq: u64,
+    grant: ClientGrant,
+    token: u16,
+    hdr: CtrlHdr,
+    resp_cap: usize,
+    kind: PendingKind,
+}
+
+#[derive(Clone, Debug)]
+struct WaitingFenceCompletion {
+    grant: ClientGrant,
+    ctx_id: u32,
+    ring_idx: u32,
+    service_fence_id: u64,
+    create_fence_seq: u64,
+    token: u16,
+    hdr: CtrlHdr,
+    resp_cap: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PendingUnmapNotify {
+    revocation_id: RevocationId,
+    grant: ClientGrant,
+    resource_id: u32,
+    pin_id: u64,
+    unref_after: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ClientState {
+    grant: ClientGrant,
+    shm: ShmWindow,
+    quota_bytes: u64,
+    used_bytes: u64,
+    scanout_w: u32,
+    scanout_h: u32,
+    opened: bool,
+    dead: bool,
+    poll_fences_inflight: bool,
+    contexts: Vec<u32>,
+    resources: Vec<BlobResource>,
+    pending_count: usize,
+    ready: VecDeque<GuestCompletion>,
+}
+
+/// Cooperative multi-client VirtIO-GPU Venus bridge orchestrating `N` app guests over one
+/// framed GPU-service micro-VM byte stream.
+pub struct VenusBridge {
+    max_clients: usize,
+    service_generation: u64,
+    next_client_generation: u32,
+    next_seq: u64,
+    next_mapping_generation: u64,
+    next_revocation_id: u64,
+    backing_regions: ServiceBackingRegions,
+    hello: Option<HelloResp>,
+    page_table: GrantedBlobPageTable,
+    fences: FenceSubmissionLedger,
+    clients: Vec<ClientState>,
+    inflight_ops: Vec<PendingServiceOp>,
+    waiting_fences: Vec<WaitingFenceCompletion>,
+    pending_unmaps: Vec<PendingUnmapNotify>,
+    tx_queue: VecDeque<u8>,
+    rx_decoder: FrameDecoder,
+}
+
+impl VenusBridge {
+    /// Creates a new bridge bound to `backing_regions` for up to `max_clients` isolated guests.
+    pub fn new(backing_regions: ServiceBackingRegions, max_clients: usize) -> Result<Self, String> {
+        if max_clients == 0 {
+            return Err(String::from("max_clients must be at least 1"));
+        }
+        let mut bridge = Self {
+            max_clients,
+            service_generation: 1,
+            next_client_generation: 1,
+            next_seq: 1,
+            next_mapping_generation: 1,
+            next_revocation_id: 1,
+            backing_regions,
+            hello: None,
+            page_table: GrantedBlobPageTable::new(),
+            fences: FenceSubmissionLedger::new(),
+            clients: Vec::new(),
+            inflight_ops: Vec::new(),
+            waiting_fences: Vec::new(),
+            pending_unmaps: Vec::new(),
+            tx_queue: VecDeque::new(),
+            rx_decoder: FrameDecoder::new(),
+        };
+        let seq = bridge.alloc_seq();
+        bridge.enqueue_frame(&Frame::hello(seq))?;
+        Ok(bridge)
+    }
+
+    /// Returns cached GPU-service `HELLO` capability info once the service handshake completes.
+    pub const fn hello(&self) -> Option<HelloResp> {
+        self.hello
+    }
+
+    /// Returns `true` once the GPU-service VM completed its `HELLO` handshake.
+    pub const fn is_service_ready(&self) -> bool {
+        self.hello.is_some()
+    }
+
+    /// Number of currently registered app-guest clients.
+    pub fn active_client_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    /// Returns `true` when at least one fenced `SUBMIT_3D` awaits GPU fence retirement.
+    pub fn has_waiting_fences(&self) -> bool {
+        !self.waiting_fences.is_empty()
+    }
+
+    /// Enqueues at most one `OP_POLL_FENCES` per live client that currently has pending fences.
+    ///
+    /// Called cooperatively by the hypervisor scheduler so asynchronous RTX draws complete
+    /// without flooding the GPU-service control stream.
+    pub fn poll_waiting_fences(&mut self) -> Result<usize, String> {
+        let mut to_poll: Vec<(usize, u32)> = Vec::new();
+        for (idx, client) in self.clients.iter().enumerate() {
+            if client.dead || !client.opened || client.poll_fences_inflight {
+                continue;
+            }
+            if self.waiting_fences.iter().any(|wf| wf.grant == client.grant) {
+                to_poll.push((idx, client.grant.client_generation as u32));
+            }
+        }
+        for &(idx, client_gen) in &to_poll {
+            let seq = self.alloc_seq();
+            let frame = Frame::poll_fences(client_gen, seq)?;
+            self.enqueue_frame(&frame)?;
+            self.clients[idx].poll_fences_inflight = true;
+        }
+        Ok(to_poll.len())
+    }
+
+    /// Marks the entire GPU-service micro-VM dead (e.g. unexpected VM exit/crash), failing all
+    /// live clients and emitting `GuestNptAction::Unmap` for every mapped blob.
+    pub fn mark_service_dead(&mut self) {
+        let grants: Vec<ClientGrant> = self
+            .clients
+            .iter()
+            .filter(|c| !c.dead)
+            .map(|c| c.grant)
+            .collect();
+        for grant in grants {
+            self.mark_client_dead(grant);
+        }
+    }
+
+    /// Returns `true` when framed bytes are queued to transmit to the GPU-service VM (`0xD000_5000`).
+    pub fn has_service_tx(&self) -> bool {
+        !self.tx_queue.is_empty()
+    }
+
+    /// Drains up to `max_bytes` of framed request bytes for the GPU-service VM's RX virtqueue.
+    pub fn drain_service_tx(&mut self, max_bytes: usize) -> Vec<u8> {
+        let take = self.tx_queue.len().min(max_bytes);
+        let mut out = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(b) = self.tx_queue.pop_front() {
+                out.push(b);
+            }
+        }
+        out
+    }
+
+    /// Opens a new isolated app-guest client grant and enqueues `OP_CLIENT_OPEN` to the GPU service.
+    pub fn register_client(
+        &mut self,
+        shm: ShmWindow,
+        quota_bytes: u64,
+        scanout_w: u32,
+        scanout_h: u32,
+    ) -> Result<ClientGrant, String> {
+        if self.clients.len() >= self.max_clients {
+            return Err(format!("GPU client limit ({}) reached", self.max_clients));
+        }
+        if quota_bytes == 0 || !quota_bytes.is_multiple_of(BLOB_PAGE_SIZE) {
+            return Err(String::from("client blob quota must be non-zero and 4 KiB aligned"));
+        }
+        let client_gen = self.next_client_generation;
+        self.next_client_generation = self
+            .next_client_generation
+            .checked_add(1)
+            .ok_or_else(|| String::from("client_generation space exhausted"))?;
+        let grant = ClientGrant {
+            service_generation: self.service_generation,
+            client_generation: client_gen as u64,
+        };
+        let seq = self.alloc_seq();
+        let frame = Frame::client_open(client_gen, seq)?;
+        self.enqueue_frame(&frame)?;
+        self.clients.push(ClientState {
+            grant,
+            shm,
+            quota_bytes,
+            used_bytes: 0,
+            scanout_w: scanout_w.max(64),
+            scanout_h: scanout_h.max(64),
+            opened: false,
+            dead: false,
+            poll_fences_inflight: false,
+            contexts: Vec::new(),
+            resources: Vec::new(),
+            pending_count: 0,
+            ready: VecDeque::new(),
+        });
+        Ok(grant)
+    }
+
+    /// Returns whether `grant`'s isolated worker in the GPU-service VM has completed `CLIENT_OPEN`.
+    pub fn is_client_ready(&self, grant: ClientGrant) -> bool {
+        self.clients
+            .iter()
+            .find(|c| c.grant == grant)
+            .is_some_and(|c| c.opened && !c.dead)
+    }
+
+    /// Returns whether `grant` was marked dead (worker crashed or timed out).
+    pub fn is_client_dead(&self, grant: ClientGrant) -> bool {
+        self.clients
+            .iter()
+            .find(|c| c.grant == grant)
+            .is_none_or(|c| c.dead)
+    }
+
+    /// Submits one VirtIO-GPU `controlq` request from app guest `grant`.
+    ///
+    /// Never blocks: either pushes an immediate local completion to `ready` or enqueues a framed
+    /// GPU-service request on `tx_queue`.
+    pub fn submit_guest_cmd(
+        &mut self,
+        grant: ClientGrant,
+        token: u16,
+        req_bytes: &[u8],
+        resp_cap: usize,
+    ) -> Result<(), String> {
+        let Some(hdr) = CtrlHdr::parse(req_bytes) else {
+            return Err(String::from("truncated VirtIO-GPU controlq header"));
+        };
+        if resp_cap < CTRL_HDR_BYTES {
+            return Err(String::from("VirtIO-GPU response descriptor smaller than 24 bytes"));
+        }
+        let client_idx = self
+            .clients
+            .iter()
+            .position(|c| c.grant == grant)
+            .ok_or_else(|| String::from("unknown GPU client grant"))?;
+        if self.clients[client_idx].dead {
+            self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, resp_cap);
+            return Ok(());
+        }
+        if self.clients[client_idx].pending_count >= MAX_PENDING_PER_CLIENT {
+            self.push_immediate_error(
+                client_idx,
+                token,
+                hdr,
+                VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
+                resp_cap,
+            );
+            return Ok(());
+        }
+
+        match hdr.cmd_type {
+            VIRTIO_GPU_CMD_GET_DISPLAY_INFO => {
+                let w = self.clients[client_idx].scanout_w;
+                let h = self.clients[client_idx].scanout_h;
+                // 16 pmodes x 24 bytes = 384 bytes; pmode[0] = (rect{0,0,w,h}, enabled=1, flags=0).
+                let mut extra = vec![0u8; 16 * 24];
+                extra[8..12].copy_from_slice(&w.to_le_bytes());
+                extra[12..16].copy_from_slice(&h.to_le_bytes());
+                extra[16..20].copy_from_slice(&1u32.to_le_bytes());
+                let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_DISPLAY_INFO, &extra), resp_cap);
+                self.clients[client_idx].ready.push_back(GuestCompletion {
+                    token,
+                    reply,
+                    npt_action: None,
+                });
+                Ok(())
+            }
+            VIRTIO_GPU_CMD_GET_CAPSET_INFO => {
+                if req_bytes.len() < 32 {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let idx = read_u32(req_bytes, 24);
+                let Some(hello) = self.hello else {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, resp_cap);
+                    return Ok(());
+                };
+                if idx != 0 || hello.venus_capset_max_size == 0 {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let mut extra = [0u8; 16];
+                extra[0..4].copy_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+                extra[4..8].copy_from_slice(&hello.venus_capset_max_ver.to_le_bytes());
+                extra[8..12].copy_from_slice(&hello.venus_capset_max_size.to_le_bytes());
+                let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_CAPSET_INFO, &extra), resp_cap);
+                self.clients[client_idx].ready.push_back(GuestCompletion {
+                    token,
+                    reply,
+                    npt_action: None,
+                });
+                Ok(())
+            }
+            VIRTIO_GPU_CMD_GET_CAPSET => {
+                if req_bytes.len() < 32 || !self.clients[client_idx].opened {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let capset_id = read_u32(req_bytes, 24);
+                let capset_ver = read_u32(req_bytes, 28);
+                if capset_id != VIRTIO_GPU_CAPSET_VENUS {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let seq = self.alloc_seq();
+                let frame = Frame::get_capset(grant.client_generation as u32, seq, capset_id, capset_ver)?;
+                self.enqueue_service_op(client_idx, seq, token, hdr, resp_cap, PendingKind::GetCapset, &frame)
+            }
+            VIRTIO_GPU_CMD_CTX_CREATE => {
+                if req_bytes.len() < 96 || !self.clients[client_idx].opened {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let ctx_id = hdr.ctx_id;
+                let nlen = (read_u32(req_bytes, 24) as usize).min(64);
+                let ctx_init = read_u32(req_bytes, 28);
+                let capset_id = ctx_init & 0xFF;
+                if ctx_id == 0
+                    || capset_id != VIRTIO_GPU_CAPSET_VENUS
+                    || self.clients[client_idx].contexts.contains(&ctx_id)
+                    || self.clients[client_idx].contexts.len() >= MAX_CONTEXTS_PER_CLIENT
+                {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_cap);
+                    return Ok(());
+                }
+                let name = core::str::from_utf8(&req_bytes[32..32 + nlen]).unwrap_or("venus");
+                let inflight_ctxs = self
+                    .inflight_ops
+                    .iter()
+                    .filter(|op| op.grant == grant && matches!(op.kind, PendingKind::CtxCreate { .. }))
+                    .count();
+                let dup_inflight_ctx = self.inflight_ops.iter().any(|op| {
+                    op.grant == grant
+                        && matches!(op.kind, PendingKind::CtxCreate { ctx_id: cid } if cid == ctx_id)
+                });
+                if dup_inflight_ctx
+                    || self.clients[client_idx].contexts.len() + inflight_ctxs >= MAX_CONTEXTS_PER_CLIENT
+                {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_cap);
+                    return Ok(());
+                }
+                let seq = self.alloc_seq();
+                let frame = Frame::ctx_create(grant.client_generation as u32, seq, ctx_id, ctx_init, name)?;
+                self.enqueue_service_op(
+                    client_idx,
+                    seq,
+                    token,
+                    hdr,
+                    resp_cap,
+                    PendingKind::CtxCreate { ctx_id },
+                    &frame,
+                )
+            }
+            VIRTIO_GPU_CMD_CTX_DESTROY => {
+                let ctx_id = hdr.ctx_id;
+                if !self.clients[client_idx].contexts.contains(&ctx_id) {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_cap);
+                    return Ok(());
+                }
+                self.fences.destroy_context(grant, ctx_id);
+                let mut rem_wf = Vec::with_capacity(self.waiting_fences.len());
+                for wf in core::mem::take(&mut self.waiting_fences) {
+                    if wf.grant == grant && wf.ctx_id == ctx_id {
+                        self.clients[client_idx].pending_count =
+                            self.clients[client_idx].pending_count.saturating_sub(1);
+                        self.push_immediate_error(client_idx, wf.token, wf.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, wf.resp_cap);
+                    } else {
+                        rem_wf.push(wf);
+                    }
+                }
+                self.waiting_fences = rem_wf;
+                let seq = self.alloc_seq();
+                let frame = Frame::ctx_destroy(grant.client_generation as u32, seq, ctx_id)?;
+                self.enqueue_service_op(
+                    client_idx,
+                    seq,
+                    token,
+                    hdr,
+                    resp_cap,
+                    PendingKind::CtxDestroy { ctx_id },
+                    &frame,
+                )
+            }
+            VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE | VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE => {
+                if req_bytes.len() < 32 {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let res_id = read_u32(req_bytes, 24);
+                let ok = self.clients[client_idx].contexts.contains(&hdr.ctx_id)
+                    && self.clients[client_idx].resources.iter().any(|r| r.resource_id == res_id);
+                let resp_code = if ok {
+                    VIRTIO_GPU_RESP_OK_NODATA
+                } else {
+                    VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
+                };
+                self.push_immediate_error(client_idx, token, hdr, resp_code, resp_cap);
+                Ok(())
+            }
+            VIRTIO_GPU_CMD_SUBMIT_3D => {
+                if req_bytes.len() < 32 || !self.clients[client_idx].contexts.contains(&hdr.ctx_id) {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_cap);
+                    return Ok(());
+                }
+                let cmd_len = read_u32(req_bytes, 24) as usize;
+                if req_bytes.len() < 32 + cmd_len {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let cmd_slice = &req_bytes[32..32 + cmd_len];
+                let seq = self.alloc_seq();
+                let Ok(frame) = Frame::submit_cmd(grant.client_generation as u32, seq, hdr.ctx_id, cmd_slice) else {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                };
+                let fence = if (hdr.flags & VIRTIO_GPU_FLAG_FENCE) != 0 && hdr.fence_id != 0 {
+                    let ring_idx = if (hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) != 0 {
+                        hdr.ring_idx as u32
+                    } else {
+                        0
+                    };
+                    // Bind fence to active context (synthetic resource_id=1, gen=1 for non-present submits).
+                    let Ok(svc_fence) = self.fences.record_submit(grant, hdr.ctx_id, ring_idx, hdr.fence_id, 1, 1) else {
+                        self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                        return Ok(());
+                    };
+                    Some((hdr.ctx_id, ring_idx, svc_fence))
+                } else {
+                    None
+                };
+                self.enqueue_service_op(
+                    client_idx,
+                    seq,
+                    token,
+                    hdr,
+                    resp_cap,
+                    PendingKind::Submit3d { fence },
+                    &frame,
+                )
+            }
+            VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB => {
+                if req_bytes.len() < 56 || !self.clients[client_idx].opened {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let res_id = read_u32(req_bytes, 24);
+                let blob_mem = read_u32(req_bytes, 28);
+                let blob_flags = read_u32(req_bytes, 32);
+                let blob_id = read_u64(req_bytes, 40);
+                let size = read_u64(req_bytes, 48);
+                let (inflight_blobs, inflight_bytes, dup_inflight_res) =
+                    self.inflight_ops.iter().fold((0usize, 0u64, false), |acc, op| {
+                        if op.grant == grant
+                            && let PendingKind::CreateBlob { resource_id, size: sz, .. } = op.kind
+                        {
+                            (acc.0 + 1, acc.1.saturating_add(sz), acc.2 || resource_id == res_id)
+                        } else {
+                            acc
+                        }
+                    });
+                let c = &self.clients[client_idx];
+                if res_id == 0
+                    || blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D
+                    || size == 0
+                    || !size.is_multiple_of(BLOB_PAGE_SIZE)
+                    || dup_inflight_res
+                    || c.resources.len() + inflight_blobs >= MAX_BLOBS_PER_CLIENT
+                    || c.resources.iter().any(|r| r.resource_id == res_id)
+                    || c.used_bytes
+                        .checked_add(inflight_bytes)
+                        .and_then(|u| u.checked_add(size))
+                        .is_none_or(|u| u > c.quota_bytes)
+                    || !c.contexts.contains(&hdr.ctx_id)
+                {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let seq = self.alloc_seq();
+                let frame = Frame::create_blob(
+                    grant.client_generation as u32,
+                    seq,
+                    CreateBlobReq {
+                        res_handle: res_id,
+                        ctx_id: hdr.ctx_id,
+                        blob_mem,
+                        blob_flags,
+                        blob_id,
+                        size,
+                    },
+                )?;
+                self.enqueue_service_op(
+                    client_idx,
+                    seq,
+                    token,
+                    hdr,
+                    resp_cap,
+                    PendingKind::CreateBlob {
+                        resource_id: res_id,
+                        size,
+                    },
+                    &frame,
+                )
+            }
+            VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB => {
+                if req_bytes.len() < 40 {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let res_id = read_u32(req_bytes, 24);
+                let guest_offset = read_u64(req_bytes, 32);
+                let c = &self.clients[client_idx];
+                let Some(res) = c.resources.iter().find(|r| r.resource_id == res_id) else {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_cap);
+                    return Ok(());
+                };
+                let size = res.size;
+                if res.mapped.is_some()
+                    || !guest_offset.is_multiple_of(BLOB_PAGE_SIZE)
+                    || guest_offset.checked_add(size).is_none_or(|end| end > c.shm.len)
+                {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let req_range = guest_offset..(guest_offset + size);
+                let overlaps_existing = c.resources.iter().any(|r| {
+                    r.mapped.as_ref().is_some_and(|m| {
+                        let existing = m.guest_offset..(m.guest_offset + r.size);
+                        req_range.start < existing.end && existing.start < req_range.end
+                    })
+                });
+                let overlaps_inflight = self.inflight_ops.iter().any(|op| {
+                    op.grant == grant
+                        && match &op.kind {
+                            PendingKind::MapBlob {
+                                resource_id: rid,
+                                guest_offset: goff,
+                                size: sz,
+                                ..
+                            } => {
+                                *rid == res_id
+                                    || (req_range.start < (*goff + *sz) && *goff < req_range.end)
+                            }
+                            _ => false,
+                        }
+                });
+                if overlaps_existing || overlaps_inflight {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let guest_gpa = c.shm.guest_base + guest_offset;
+                let mapping_generation = self.alloc_mapping_gen();
+                // Default trusted backing window spans GPU-service RAM (or BAR1); refined per-blob
+                // when supervisor allocation bounds are supplied.
+                let trusted_backing_bounds = self.backing_regions.service_ram_hpa
+                    ..(self.backing_regions.service_ram_hpa + self.backing_regions.service_ram_bytes);
+                let seq = self.alloc_seq();
+                let frame = Frame::map_blob(
+                    grant.client_generation as u32,
+                    seq,
+                    res_id,
+                    mapping_generation,
+                )?;
+                self.enqueue_service_op(
+                    client_idx,
+                    seq,
+                    token,
+                    hdr,
+                    resp_cap,
+                    PendingKind::MapBlob {
+                        resource_id: res_id,
+                        guest_offset,
+                        guest_gpa,
+                        size,
+                        mapping_generation,
+                        trusted_backing_bounds,
+                    },
+                    &frame,
+                )
+            }
+            VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB => {
+                if req_bytes.len() < 32 {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let res_id = read_u32(req_bytes, 24);
+                let Some(res) = self.clients[client_idx]
+                    .resources
+                    .iter_mut()
+                    .find(|r| r.resource_id == res_id)
+                else {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_cap);
+                    return Ok(());
+                };
+                let Some(mapped) = res.mapped.take() else {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                };
+                let size = res.size;
+                let revocation_id = self.alloc_revocation_id();
+                self.fences
+                    .invalidate_mapping(grant, res_id, mapped.mapping_generation);
+                self.page_table
+                    .begin_unmap(grant, res_id, mapped.mapping_generation, revocation_id);
+                self.pending_unmaps.push(PendingUnmapNotify {
+                    revocation_id,
+                    grant,
+                    resource_id: res_id,
+                    pin_id: mapped.mapping_generation,
+                    unref_after: false,
+                });
+                let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), resp_cap);
+                self.clients[client_idx].ready.push_back(GuestCompletion {
+                    token,
+                    reply,
+                    npt_action: Some(GuestNptAction::Unmap {
+                        revocation_id,
+                        guest_range: mapped.guest_gpa..(mapped.guest_gpa + size),
+                    }),
+                });
+                Ok(())
+            }
+            VIRTIO_GPU_CMD_RESOURCE_UNREF => {
+                if req_bytes.len() < 32 {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                }
+                let res_id = read_u32(req_bytes, 24);
+                let Some(res_pos) = self.clients[client_idx]
+                    .resources
+                    .iter()
+                    .position(|r| r.resource_id == res_id)
+                else {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_cap);
+                    return Ok(());
+                };
+                let res = self.clients[client_idx].resources.remove(res_pos);
+                self.clients[client_idx].used_bytes =
+                    self.clients[client_idx].used_bytes.saturating_sub(res.size);
+                if let Some(mapped) = res.mapped {
+                    // Hold GPU-service UNMAP+UNREF until hypervisor confirms NPT unmap + TLB flush!
+                    let revocation_id = self.alloc_revocation_id();
+                    self.fences
+                        .invalidate_mapping(grant, res_id, mapped.mapping_generation);
+                    self.page_table.begin_unmap(
+                        grant,
+                        res_id,
+                        mapped.mapping_generation,
+                        revocation_id,
+                    );
+                    self.pending_unmaps.push(PendingUnmapNotify {
+                        revocation_id,
+                        grant,
+                        resource_id: res_id,
+                        pin_id: mapped.mapping_generation,
+                        unref_after: true,
+                    });
+                    let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), resp_cap);
+                    self.clients[client_idx].ready.push_back(GuestCompletion {
+                        token,
+                        reply,
+                        npt_action: Some(GuestNptAction::Unmap {
+                            revocation_id,
+                            guest_range: mapped.guest_gpa..(mapped.guest_gpa + res.size),
+                        }),
+                    });
+                    Ok(())
+                } else {
+                    let seq = self.alloc_seq();
+                    let frame = Frame::unref_resource(grant.client_generation as u32, seq, res_id)?;
+                    self.enqueue_service_op(
+                        client_idx,
+                        seq,
+                        token,
+                        hdr,
+                        resp_cap,
+                        PendingKind::UnrefResource,
+                        &frame,
+                    )
+                }
+            }
+            _ => {
+                self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, resp_cap);
+                Ok(())
+            }
+        }
+    }
+
+    /// Feeds incoming reply bytes from the GPU-service VM (`0xD000_5000` TX) and processes all
+    /// complete decoded frames.
+    pub fn push_service_rx(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.rx_decoder.push_bytes(bytes)?;
+        while let Some(frame) = self.rx_decoder.next_frame()? {
+            self.handle_service_frame(frame)?;
+        }
+        Ok(())
+    }
+
+    /// Pops the next completed VirtIO-GPU response (and optional NPT action) ready for `grant`.
+    pub fn pop_guest_completion(&mut self, grant: ClientGrant) -> Option<GuestCompletion> {
+        let client = self.clients.iter_mut().find(|c| c.grant == grant)?;
+        client.ready.pop_front()
+    }
+
+    /// Confirms that the hypervisor unmapped `revocation_id`'s guest range from the app guest's
+    /// `NptTable` and executed `VMCB_TLB_CONTROL = 1` TLB flush.
+    ///
+    /// Releases the backing physical pages in [`GrantedBlobPageTable`] and enqueues `OP_UNMAP_BLOB`
+    /// (plus `OP_UNREF_RESOURCE` if triggered by unref) to the GPU-service VM.
+    pub fn confirm_guest_npt_unmapped(&mut self, revocation_id: RevocationId) -> Result<(), String> {
+        self.page_table.confirm_unmap_ack(revocation_id);
+        let Some(pos) = self
+            .pending_unmaps
+            .iter()
+            .position(|u| u.revocation_id == revocation_id)
+        else {
+            return Ok(());
+        };
+        let note = self.pending_unmaps.remove(pos);
+        // Always send OP_CONFIRM_REVOCATION to the supervisor even after client death/close so
+        // the supervisor releases its SCM_RIGHTS-pinned backing only after NPT unmap + TLB flush.
+        let seq_rev = self.alloc_seq();
+        let rev_frame = Frame::confirm_revocation(
+            note.grant.client_generation as u32,
+            seq_rev,
+            note.pin_id,
+        )?;
+        self.enqueue_frame(&rev_frame)?;
+        if self.is_client_dead(note.grant) {
+            return Ok(());
+        }
+        let seq = self.alloc_seq();
+        let unmap = Frame::unmap_blob(note.grant.client_generation as u32, seq, note.resource_id)?;
+        self.enqueue_frame(&unmap)?;
+        if note.unref_after {
+            let seq2 = self.alloc_seq();
+            let unref =
+                Frame::unref_resource(note.grant.client_generation as u32, seq2, note.resource_id)?;
+            self.enqueue_frame(&unref)?;
+        }
+        Ok(())
+    }
+
+    /// Permanently quarantines `revocation_id`'s host physical pages if NPT unmap/TLB flush failed.
+    pub fn quarantine_guest_npt_unmap(&mut self, revocation_id: RevocationId) {
+        self.page_table.quarantine_unmap(revocation_id);
+        self.pending_unmaps
+            .retain(|u| u.revocation_id != revocation_id);
+    }
+
+    /// Closes an app guest cleanly or after crash, revoking its grant, purging its fences,
+    /// returning all `GuestNptAction::Unmap` actions that must run on its `NptTable`, and
+    /// notifying the GPU-service VM (`OP_CLIENT_CLOSE`).
+    pub fn close_client(&mut self, grant: ClientGrant) -> Result<Vec<GuestNptAction>, String> {
+        let Some(pos) = self.clients.iter().position(|c| c.grant == grant) else {
+            return Ok(Vec::new());
+        };
+        let client = self.clients.remove(pos);
+        self.fences.revoke_grant(grant);
+        self.inflight_ops.retain(|op| op.grant != grant);
+        self.waiting_fences.retain(|wf| wf.grant != grant);
+        let mut unmaps = Vec::new();
+        for res in client.resources {
+            if let Some(mapped) = res.mapped {
+                let revocation_id = self.alloc_revocation_id();
+                self.page_table
+                    .begin_unmap(grant, res.resource_id, mapped.mapping_generation, revocation_id);
+                self.pending_unmaps.push(PendingUnmapNotify {
+                    revocation_id,
+                    grant,
+                    resource_id: res.resource_id,
+                    pin_id: mapped.mapping_generation,
+                    unref_after: false,
+                });
+                unmaps.push(GuestNptAction::Unmap {
+                    revocation_id,
+                    guest_range: mapped.guest_gpa..(mapped.guest_gpa + res.size),
+                });
+            }
+        }
+        let seq = self.alloc_seq();
+        let close_frame = Frame::client_close(grant.client_generation as u32, seq)?;
+        self.enqueue_frame(&close_frame)?;
+        Ok(unmaps)
+    }
+
+    pub fn active_page_span_count(&self) -> usize {
+        self.page_table.active_span_count()
+    }
+
+    pub fn pending_unmap_span_count(&self) -> usize {
+        self.page_table.pending_unmap_count()
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        s
+    }
+
+    fn alloc_mapping_gen(&mut self) -> u64 {
+        let g = self.next_mapping_generation;
+        self.next_mapping_generation = self.next_mapping_generation.wrapping_add(1).max(1);
+        g
+    }
+
+    fn alloc_revocation_id(&mut self) -> RevocationId {
+        let id = RevocationId(self.next_revocation_id);
+        self.next_revocation_id = self.next_revocation_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn enqueue_frame(&mut self, frame: &Frame) -> Result<(), String> {
+        let encoded = frame.encode()?;
+        self.tx_queue.extend(encoded);
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn enqueue_service_op(
+        &mut self,
+        client_idx: usize,
+        seq: u64,
+        token: u16,
+        hdr: CtrlHdr,
+        resp_cap: usize,
+        kind: PendingKind,
+        frame: &Frame,
+    ) -> Result<(), String> {
+        self.enqueue_frame(frame)?;
+        let grant = self.clients[client_idx].grant;
+        self.clients[client_idx].pending_count += 1;
+        self.inflight_ops.push(PendingServiceOp {
+            seq,
+            grant,
+            token,
+            hdr,
+            resp_cap,
+            kind,
+        });
+        Ok(())
+    }
+
+    fn push_immediate_error(
+        &mut self,
+        client_idx: usize,
+        token: u16,
+        hdr: CtrlHdr,
+        resp_code: u32,
+        resp_cap: usize,
+    ) {
+        let reply = truncate_reply(hdr.reply_bytes(resp_code, &[]), resp_cap);
+        self.clients[client_idx].ready.push_back(GuestCompletion {
+            token,
+            reply,
+            npt_action: None,
+        });
+    }
+
+    fn handle_service_frame(&mut self, frame: Frame) -> Result<(), String> {
+        let status = WireStatus::from_u32(frame.header.status_or_flags).unwrap_or(WireStatus::Renderer);
+
+        match frame.header.opcode {
+            Opcode::Hello => {
+                if status == WireStatus::Ok {
+                    self.hello = Some(HelloResp::decode(&frame.payload)?);
+                }
+                return Ok(());
+            }
+            Opcode::ClientOpen => {
+                if let Some(c) = self
+                    .clients
+                    .iter_mut()
+                    .find(|c| c.grant.client_generation == frame.header.client_generation as u64)
+                {
+                    if status == WireStatus::Ok {
+                        c.opened = true;
+                    } else {
+                        c.dead = true;
+                    }
+                }
+                return Ok(());
+            }
+            Opcode::ClientClose | Opcode::UnmapBlob | Opcode::ConfirmRevocation => {
+                return Ok(());
+            }
+            Opcode::CreateFence | Opcode::PollFences => {
+                let client_idx = self
+                    .clients
+                    .iter()
+                    .position(|c| c.grant.client_generation == frame.header.client_generation as u64);
+                if let Some(client_idx) = client_idx {
+                    let grant = self.clients[client_idx].grant;
+                    if frame.header.opcode == Opcode::PollFences {
+                        self.clients[client_idx].poll_fences_inflight = false;
+                    }
+                    if status == WireStatus::WorkerDead {
+                        self.mark_client_dead(grant);
+                        return Ok(());
+                    }
+                    if status == WireStatus::Ok {
+                        let events = FenceEvent::decode_list(&frame.payload)?;
+                        for ev in events {
+                            self.retire_fence_event(grant, ev);
+                        }
+                    } else if frame.header.opcode == Opcode::CreateFence {
+                        // Fail the waiting descriptor whose CREATE_FENCE failed so it never strands.
+                        if let Some(wf_pos) = self.waiting_fences.iter().position(|wf| {
+                            wf.grant == grant && wf.create_fence_seq == frame.header.seq
+                        }) {
+                            let wf = self.waiting_fences.remove(wf_pos);
+                            self.clients[client_idx].pending_count =
+                                self.clients[client_idx].pending_count.saturating_sub(1);
+                            self.push_immediate_error(
+                                client_idx,
+                                wf.token,
+                                wf.hdr,
+                                VIRTIO_GPU_RESP_ERR_UNSPEC,
+                                wf.resp_cap,
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        let Some(pos) = self
+            .inflight_ops
+            .iter()
+            .position(|op| op.seq == frame.header.seq)
+        else {
+            return Ok(());
+        };
+        let op = self.inflight_ops.remove(pos);
+        let Some(client_idx) = self.clients.iter().position(|c| c.grant == op.grant) else {
+            return Ok(());
+        };
+
+        let expected_opcode = match op.kind {
+            PendingKind::GetCapset => Opcode::GetCapset,
+            PendingKind::CtxCreate { .. } => Opcode::CtxCreate,
+            PendingKind::CtxDestroy { .. } => Opcode::CtxDestroy,
+            PendingKind::Submit3d { .. } => Opcode::SubmitCmd,
+            PendingKind::CreateBlob { .. } => Opcode::CreateBlob,
+            PendingKind::MapBlob { .. } => Opcode::MapBlob,
+            PendingKind::UnrefResource => Opcode::UnrefResource,
+        };
+        if frame.header.opcode != expected_opcode
+            || frame.header.client_generation != op.grant.client_generation as u32
+        {
+            self.clients[client_idx].pending_count =
+                self.clients[client_idx].pending_count.saturating_sub(1);
+            self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
+            return Ok(());
+        }
+
+        if status == WireStatus::WorkerDead {
+            self.clients[client_idx].pending_count =
+                self.clients[client_idx].pending_count.saturating_sub(1);
+            self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
+            self.mark_client_dead(op.grant);
+            return Ok(());
+        }
+
+        if status != WireStatus::Ok {
+            self.clients[client_idx].pending_count =
+                self.clients[client_idx].pending_count.saturating_sub(1);
+            self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
+            return Ok(());
+        }
+
+        // Keep `pending_count` accounted for while fenced Submit3d waits on fence retirement.
+        let keeps_pending = matches!(op.kind, PendingKind::Submit3d { fence: Some(_) });
+        if !keeps_pending {
+            self.clients[client_idx].pending_count =
+                self.clients[client_idx].pending_count.saturating_sub(1);
+        }
+
+        match op.kind {
+            PendingKind::GetCapset => {
+                let reply = truncate_reply(
+                    op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_CAPSET, &frame.payload),
+                    op.resp_cap,
+                );
+                self.clients[client_idx].ready.push_back(GuestCompletion {
+                    token: op.token,
+                    reply,
+                    npt_action: None,
+                });
+            }
+            PendingKind::CtxCreate { ctx_id } => {
+                self.clients[client_idx].contexts.push(ctx_id);
+                let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
+                self.clients[client_idx].ready.push_back(GuestCompletion {
+                    token: op.token,
+                    reply,
+                    npt_action: None,
+                });
+            }
+            PendingKind::CtxDestroy { ctx_id } => {
+                self.clients[client_idx].contexts.retain(|&c| c != ctx_id);
+                let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
+                self.clients[client_idx].ready.push_back(GuestCompletion {
+                    token: op.token,
+                    reply,
+                    npt_action: None,
+                });
+            }
+            PendingKind::Submit3d { fence } => {
+                if let Some((ctx_id, ring_idx, service_fence_id)) = fence {
+                    let fseq = self.alloc_seq();
+                    let fframe = Frame::create_fence(
+                        op.grant.client_generation as u32,
+                        fseq,
+                        ctx_id,
+                        0,
+                        ring_idx,
+                        service_fence_id,
+                    )?;
+                    self.enqueue_frame(&fframe)?;
+                    self.waiting_fences.push(WaitingFenceCompletion {
+                        grant: op.grant,
+                        ctx_id,
+                        ring_idx,
+                        service_fence_id,
+                        create_fence_seq: fseq,
+                        token: op.token,
+                        hdr: op.hdr,
+                        resp_cap: op.resp_cap,
+                    });
+                } else {
+                    let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
+                    self.clients[client_idx].ready.push_back(GuestCompletion {
+                        token: op.token,
+                        reply,
+                        npt_action: None,
+                    });
+                }
+            }
+            PendingKind::CreateBlob { resource_id, size } => {
+                self.clients[client_idx].used_bytes += size;
+                self.clients[client_idx].resources.push(BlobResource {
+                    resource_id,
+                    size,
+                    mapped: None,
+                });
+                let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
+                self.clients[client_idx].ready.push_back(GuestCompletion {
+                    token: op.token,
+                    reply,
+                    npt_action: None,
+                });
+            }
+            PendingKind::MapBlob {
+                resource_id,
+                guest_offset,
+                guest_gpa,
+                size,
+                mapping_generation,
+                trusted_backing_bounds,
+            } => {
+                let res_ready = self.clients[client_idx]
+                    .resources
+                    .iter()
+                    .find(|r| r.resource_id == resource_id)
+                    .is_some_and(|r| r.mapped.is_none() && r.size == size);
+                if !res_ready {
+                    let rev_seq = self.alloc_seq();
+                    let rev = Frame::confirm_revocation(
+                        op.grant.client_generation as u32,
+                        rev_seq,
+                        mapping_generation,
+                    )?;
+                    self.enqueue_frame(&rev)?;
+                    self.push_immediate_error(
+                        client_idx,
+                        op.token,
+                        op.hdr,
+                        VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
+                        op.resp_cap,
+                    );
+                    return Ok(());
+                }
+                let parsed = match MapBlobResp::decode(&frame.payload) {
+                    Ok(m) if m.mapped_size == size && !m.pfn_runs.is_empty() => m,
+                    _ => {
+                        let rev_seq = self.alloc_seq();
+                        let rev = Frame::confirm_revocation(
+                            op.grant.client_generation as u32,
+                            rev_seq,
+                            mapping_generation,
+                        )?;
+                        self.enqueue_frame(&rev)?;
+                        self.push_immediate_error(
+                            client_idx,
+                            op.token,
+                            op.hdr,
+                            VIRTIO_GPU_RESP_ERR_UNSPEC,
+                            op.resp_cap,
+                        );
+                        return Ok(());
+                    }
+                };
+                // Allow BAR1 VRAM backing bounds only when the first PFN falls inside BAR1 GPA range.
+                let first_gpa = parsed.pfn_runs[0].guest_pfn.saturating_mul(BLOB_PAGE_SIZE);
+                let bounds = if let Some((ref bar1_gpa, bar1_hpa)) = self.backing_regions.gpu_bar1
+                    && bar1_gpa.contains(&first_gpa)
+                {
+                    bar1_hpa..(bar1_hpa + (bar1_gpa.end - bar1_gpa.start))
+                } else {
+                    trusted_backing_bounds
+                };
+                let spans = match self.page_table.grant_blob_spans(
+                    &self.backing_regions,
+                    op.grant,
+                    resource_id,
+                    mapping_generation,
+                    bounds,
+                    guest_gpa,
+                    size,
+                    parsed.cache_mode,
+                    &parsed.pfn_runs,
+                ) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let rev_seq = self.alloc_seq();
+                        let rev = Frame::confirm_revocation(
+                            op.grant.client_generation as u32,
+                            rev_seq,
+                            mapping_generation,
+                        )?;
+                        self.enqueue_frame(&rev)?;
+                        self.push_immediate_error(
+                            client_idx,
+                            op.token,
+                            op.hdr,
+                            VIRTIO_GPU_RESP_ERR_UNSPEC,
+                            op.resp_cap,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Some(res) = self.clients[client_idx]
+                    .resources
+                    .iter_mut()
+                    .find(|r| r.resource_id == resource_id)
+                {
+                    res.mapped = Some(MappedBlobState {
+                        guest_offset,
+                        guest_gpa,
+                        mapping_generation,
+                    });
+                }
+                let mut extra = [0u8; 8];
+                extra[0..4].copy_from_slice(&(parsed.cache_mode as u32).to_le_bytes());
+                let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_MAP_INFO, &extra), op.resp_cap);
+                self.clients[client_idx].ready.push_back(GuestCompletion {
+                    token: op.token,
+                    reply,
+                    npt_action: Some(GuestNptAction::Map(spans)),
+                });
+            }
+            PendingKind::UnrefResource => {
+                let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
+                self.clients[client_idx].ready.push_back(GuestCompletion {
+                    token: op.token,
+                    reply,
+                    npt_action: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_fence_event(&mut self, grant: ClientGrant, ev: FenceEvent) {
+        let retired = self
+            .fences
+            .retire_fence(grant, ev.ctx_id, ev.ring_idx, ev.fence_id);
+        if retired == 0 {
+            return;
+        }
+        let Some(client_idx) = self.clients.iter().position(|c| c.grant == grant) else {
+            return;
+        };
+        let mut remaining = Vec::with_capacity(self.waiting_fences.len());
+        for wf in core::mem::take(&mut self.waiting_fences) {
+            if wf.grant == grant
+                && wf.ctx_id == ev.ctx_id
+                && wf.ring_idx == ev.ring_idx
+                && wf.service_fence_id <= ev.fence_id
+            {
+                self.clients[client_idx].pending_count =
+                    self.clients[client_idx].pending_count.saturating_sub(1);
+                let reply = truncate_reply(wf.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), wf.resp_cap);
+                self.clients[client_idx].ready.push_back(GuestCompletion {
+                    token: wf.token,
+                    reply,
+                    npt_action: None,
+                });
+            } else {
+                remaining.push(wf);
+            }
+        }
+        self.waiting_fences = remaining;
+    }
+
+    fn mark_client_dead(&mut self, grant: ClientGrant) {
+        let Some(client_idx) = self.clients.iter().position(|c| c.grant == grant) else {
+            return;
+        };
+        self.clients[client_idx].dead = true;
+        self.fences.revoke_grant(grant);
+
+        // Fail all remaining in-flight ops and waiting fences for ONLY this crashed client.
+        let mut rem_ops = Vec::with_capacity(self.inflight_ops.len());
+        for op in core::mem::take(&mut self.inflight_ops) {
+            if op.grant == grant {
+                self.clients[client_idx].pending_count =
+                    self.clients[client_idx].pending_count.saturating_sub(1);
+                self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
+            } else {
+                rem_ops.push(op);
+            }
+        }
+        self.inflight_ops = rem_ops;
+
+        let mut rem_wf = Vec::with_capacity(self.waiting_fences.len());
+        for wf in core::mem::take(&mut self.waiting_fences) {
+            if wf.grant == grant {
+                self.clients[client_idx].pending_count =
+                    self.clients[client_idx].pending_count.saturating_sub(1);
+                self.push_immediate_error(client_idx, wf.token, wf.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, wf.resp_cap);
+            } else {
+                rem_wf.push(wf);
+            }
+        }
+        self.waiting_fences = rem_wf;
+
+        // Emit two-phase NPT unmap actions for all mapped blobs of this crashed client.
+        let mut to_unmap = Vec::new();
+        for res in &mut self.clients[client_idx].resources {
+            if let Some(mapped) = res.mapped.take() {
+                to_unmap.push((res.resource_id, mapped, res.size));
+            }
+        }
+        for (res_id, mapped, size) in to_unmap {
+            let revocation_id = self.alloc_revocation_id();
+            self.page_table
+                .begin_unmap(grant, res_id, mapped.mapping_generation, revocation_id);
+            self.pending_unmaps.push(PendingUnmapNotify {
+                revocation_id,
+                grant,
+                resource_id: res_id,
+                pin_id: mapped.mapping_generation,
+                unref_after: false,
+            });
+            self.clients[client_idx].ready.push_back(GuestCompletion {
+                token: u16::MAX, // control-plane unmap action (not tied to a guest descriptor)
+                reply: Vec::new(),
+                npt_action: Some(GuestNptAction::Unmap {
+                    revocation_id,
+                    guest_range: mapped.guest_gpa..(mapped.guest_gpa + size),
+                }),
+            });
+        }
+    }
+}
+
+fn truncate_reply(mut reply: Vec<u8>, cap: usize) -> Vec<u8> {
+    if reply.len() > cap {
+        reply.truncate(cap);
+    }
+    reply
+}
+
+fn read_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn read_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}

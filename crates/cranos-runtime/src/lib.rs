@@ -8,6 +8,7 @@ pub mod elf;
 pub mod files;
 pub mod gpu_protocol;
 pub mod gpu_service;
+pub mod venus_bridge;
 pub mod guest;
 pub mod guest_memory;
 pub mod guest_net;

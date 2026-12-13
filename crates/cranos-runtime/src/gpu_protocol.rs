@@ -67,6 +67,7 @@ pub enum Opcode {
     PollFences = 13,
     ExportBlobInfo = 14,
     PingWorker = 15,
+    ConfirmRevocation = 16,
 }
 
 impl Opcode {
@@ -87,6 +88,7 @@ impl Opcode {
             13 => Some(Self::PollFences),
             14 => Some(Self::ExportBlobInfo),
             15 => Some(Self::PingWorker),
+            16 => Some(Self::ConfirmRevocation),
             _ => None,
         }
     }
@@ -348,12 +350,35 @@ impl Frame {
         Self::new_request(Opcode::CreateBlob, client_generation, seq, payload)
     }
 
-    pub fn map_blob(client_generation: u32, seq: u64, res_handle: u32) -> Result<Self, String> {
+    pub fn map_blob(
+        client_generation: u32,
+        seq: u64,
+        res_handle: u32,
+        pin_id: u64,
+    ) -> Result<Self, String> {
+        if pin_id == 0 {
+            return Err(String::from("map_blob pin_id must be non-zero"));
+        }
+        let mut payload = Vec::with_capacity(16);
+        payload.extend_from_slice(&res_handle.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&pin_id.to_le_bytes());
+        Self::new_request(Opcode::MapBlob, client_generation, seq, payload)
+    }
+
+    pub fn confirm_revocation(
+        client_generation: u32,
+        seq: u64,
+        pin_id: u64,
+    ) -> Result<Self, String> {
+        if pin_id == 0 {
+            return Err(String::from("confirm_revocation pin_id must be non-zero"));
+        }
         Self::new_request(
-            Opcode::MapBlob,
+            Opcode::ConfirmRevocation,
             client_generation,
             seq,
-            res_handle.to_le_bytes().to_vec(),
+            pin_id.to_le_bytes().to_vec(),
         )
     }
 

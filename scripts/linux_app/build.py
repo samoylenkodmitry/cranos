@@ -97,7 +97,7 @@ class Image:
         self.write("etc/cran-group", " ".join(programs) + "\n")
 
     def venus_graphics(self, build, venus_dir):
-        """Install Mesa Venus Vulkan ICD (`libvulkan_virtio.so`), Mesa Zink GL/EGL/GBM, and Xwayland DRI3."""
+        """Install Mesa Venus Vulkan ICD (`libvulkan_virtio.so`), pure-Vulkan Wayland compositor + `venus_gbm.so`, and Xwayland fallback."""
         self.software_graphics(None)
         for lib in ("libvulkan.so.1", "libgbm.so.1", "libGLESv2.so.2",
                     "dri/zink_dri.so", "dri/virtio_gpu_dri.so"):
@@ -109,6 +109,7 @@ class Image:
         for name, xml in (
             ("xdg-shell", "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"),
             ("linux-dmabuf-v1", "/usr/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml"),
+            ("viewporter", "/usr/share/wayland-protocols/stable/viewporter/viewporter.xml"),
         ):
             subprocess.run(["wayland-scanner", "server-header", xml,
                             wl_dir / f"{name}-server-protocol.h"], check=True)
@@ -120,9 +121,17 @@ class Image:
             HERE / "wl_headless.c",
             wl_dir / "xdg-shell-protocol.c",
             wl_dir / "linux-dmabuf-v1-protocol.c",
-            "-o", wl_bin, "-lwayland-server",
+            wl_dir / "viewporter-protocol.c",
+            "-o", wl_bin, "-lwayland-server", "-lxkbcommon", "-lvulkan",
         ], check=True)
         self.binary(wl_bin, "wl_headless")
+        gbm_so = build / "venus_gbm.so"
+        subprocess.run([
+            "cc", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+            HERE / "venus_gbm.c",
+            "-o", gbm_so, "-lvulkan", "-lpthread",
+        ], check=True)
+        self.binary(gbm_so, "usr/lib/gbm/venus_gbm.so")
         src = Path(venus_dir)
         lib64 = src / "lib/libvulkan_virtio.so"
         if not lib64.is_file():
@@ -178,7 +187,8 @@ class Image:
         for lib in ("libXext.so.6", "libXi.so.6", "libXcursor.so.1", "libXfixes.so.3", "libXrandr.so.2",
                     "libXinerama.so.1", "libXcomposite.so.1", "libXrender.so.1", "libgnutls.so.30",
                     "libvulkan.so.1", "libdbus-1.so.3", "libunwind.so.8", "libgssapi_krb5.so.2",
-                    "libXxf86vm.so.1", "libfontconfig.so.1", "libfreetype.so.6", "libz.so.1", "libudev.so.1"):
+                    "libXxf86vm.so.1", "libfontconfig.so.1", "libfreetype.so.6", "libz.so.1", "libudev.so.1",
+                    "libwayland-client.so.0", "libwayland-egl.so.1", "libxkbcommon.so.0", "libxkbregistry.so.0"):
             self.binary("/usr/lib/" + lib)
         self.directory("/usr/lib/wine")
         for name in ("nls", "fonts", "winmd"):

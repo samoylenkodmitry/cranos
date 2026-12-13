@@ -11,6 +11,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef WAYLAND
+#define WAYLAND 0
+#endif
+
 static void check(int result, const char *action) {
     if (result < 0) {
         perror(action);
@@ -43,7 +47,12 @@ int main(void) {
         usleep(50000);
     check(chmod("/dev/dri/renderD128", 0666), "DRM render node");
     check(mount("/dev/vda", "/mnt", "ext4", MS_RDONLY, "noload"), "desktop image");
+#if WAYLAND
+    check(mkfifo("/tmp/wl_events", 0666), "wl_events fifo");
+    check(chmod("/tmp/wl_events", 0666), "wl_events chmod");
+#else
     check(mount("/observer", "/mnt/x11", NULL, MS_BIND, NULL), "observer");
+#endif
     int share = !strcmp(APP, "share");
     if (share)
         check(mount("/share.sh", "/mnt/apps/venuscheck.sh", NULL, MS_BIND, NULL), "sharing probe");
@@ -52,7 +61,15 @@ int main(void) {
     if (!child) {
         char *env[] = {
             "PATH=/testbin:/usr/bin:/bin", "CRANOS_VENUS=1",      "HOME=/tmp",         "TEST_APP=" APP,
-            "DXVK_LOG_PATH=none",          "DXVK_LOG_LEVEL=info", "CRANOS_TEST_D3D=1", NULL};
+            "DXVK_LOG_PATH=none",          "DXVK_LOG_LEVEL=info", "CRANOS_TEST_D3D=1",
+#if WAYLAND
+            "CRANOS_WAYLAND=1",            "CRANOS_WAYLAND_HYPERCALL=0",
+            "CRANOS_WL_DUMP=/tmp/wl_frame.ppm",
+            "CRANOS_WL_EVENTS=/tmp/wl_events",
+            "CRANOS_WL_CLIPBOARD=/tmp/wl_clip.txt",
+            "CRANOS_WL_OBSERVER=/wl_observer",
+#endif
+            NULL};
         char *args[] = {"/usr/bin/bash", "/mnt/launch.sh", share ? "venuscheck" : APP, NULL};
         execve(args[0], args, env);
         perror("launch");

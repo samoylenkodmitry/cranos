@@ -3,7 +3,10 @@
 `scripts/test_venus_guest.py` boots a disposable Linux VM under QEMU KVM. The VM loads
 the kernel virtio_gpu driver and mounts the supplied desktop image read-only. The
 test uses no network or saved application home. The guest runs the image's launch
-and session scripts as usual. An X11 observer replaces the CranOS hypercall bridge.
+and session scripts as usual. Under `--wayland`, `wl_headless` runs the native
+pure-Vulkan Wayland compositor and `venus_gbm.so` (`GBM_BACKEND=venus`) while a
+Wayland observer inspects its PPM canvas and injects packed CranOS input events.
+Without `--wayland`, an X11 observer replaces the CranOS hypercall bridge.
 
 This test measures the Linux application stack. CranOS boots its own GPU service
 and implements its own device. A CranOS hardware run must verify the same workloads
@@ -17,7 +20,9 @@ access. QEMU needs EGL headless support and a Venus-capable virglrenderer. The
 test builds its initramfs with a static C toolchain, kmod, cpio and zstd.
 The probes use the Vulkan loader and headers plus libX11 and libXtst.
 
-The image builder needs the installed applications and their dependencies.
+The image builder needs the installed applications and their dependencies
+(including `wayland-protocols`, `libxkbcommon`, `vulkan-headers`, and Mesa's
+`/usr/include/gbm_backend_abi.h` for `wl_headless` and `venus_gbm.so`).
 Use a fresh test directory. Set `VENUS` to the extracted Arch vulkan-virtio package
 and `DXVK` to the DXVK 3.2.1 directory with x64 and x32 subdirectories.
 Use the exact kernel release under /usr/lib/modules for `RELEASE`.
@@ -28,6 +33,14 @@ python3 scripts/linux_app/build.py --out ./venus-comparison \
 
 guest=(python3 scripts/test_venus_guest.py ./venus-comparison/desktop.img
        --kernel /boot/vmlinuz-linux-lts --release "$RELEASE" --gpu 'RTX 2070')
+
+# Native Wayland + pure Venus (zero Xwayland, zero VirGL; matches CranOS render=venus)
+"${guest[@]}" --wayland --app venuscheck
+"${guest[@]}" --wayland --app share
+"${guest[@]}" --wayland --app chrome
+"${guest[@]}" --wayland --app wine
+
+# Optional Xwayland comparison
 "${guest[@]}" --app venuscheck
 "${guest[@]}" --app share
 "${guest[@]}" --app chrome --virgl-xwayland
@@ -70,8 +83,13 @@ x86_64-w64-mingw32-gcc -O2 scripts/venus_test/quad.c -o quad.exe \
 
 The optional `--virgl-xwayland` wrapper selects VirGL for the X server only.
 Applications still use the Venus Vulkan driver. QEMU offers this additional
-capability. The CranOS service currently exposes only Venus. Without the
-override the tested Zink X server rejects DRI3 PixmapFromBuffers with BadAlloc.
-The Wine test then reports VK_ERROR_INITIALIZATION_FAILED at presentation.
-The default test path keeps this failure visible. The native Wayland client
-switch requires a compositor session that sets `CRANOS_WAYLAND=1`.
+capability. The CranOS service exposes only Venus (`VIRGL_RENDERER_NO_VIRGL`).
+Without `--wayland` or `--virgl-xwayland`, the tested Zink X server rejects
+DRI3 `PixmapFromBuffers` with `BadAlloc`, and Wine reports
+`VK_ERROR_INITIALIZATION_FAILED` at presentation. The default X11 comparison
+keeps that failure visible. Under `--wayland` (and on CranOS `render=venus`,
+which sets `CRANOS_WAYLAND=1`), `wl_headless` dynamically queries Vulkan DRM
+format modifiers (`vkGetPhysicalDeviceFormatProperties2`), imports and detiles
+client `dmabuf`s directly via Vulkan, and `venus_gbm.so` (`GBM_BACKEND=venus`)
+allocates Venus Vulkan `DMA_BUF` images for Ozone/Wayland Chrome without
+Xwayland or VirGL.

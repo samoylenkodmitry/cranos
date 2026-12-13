@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,6 +27,13 @@
 
 #include "nvenc_protocol.h"
 
+#ifndef CUDA_EXTERNAL_MEMORY_DEDICATED
+#define CUDA_EXTERNAL_MEMORY_DEDICATED 0x1u
+#endif
+#ifndef CUDA_ARRAY3D_COLOR_ATTACHMENT
+#define CUDA_ARRAY3D_COLOR_ATTACHMENT 0x20u
+#endif
+
 /* CUDA driver entrypoints loaded dynamically from libcuda.so.1. */
 typedef CUresult (*fn_cuInit)(unsigned int);
 typedef CUresult (*fn_cuDeviceGet)(CUdevice *, int);
@@ -35,6 +43,9 @@ typedef CUresult (*fn_cuCtxPushCurrent_v2)(CUcontext);
 typedef CUresult (*fn_cuCtxPopCurrent_v2)(CUcontext *);
 typedef CUresult (*fn_cuImportExternalMemory)(CUexternalMemory *, const CUDA_EXTERNAL_MEMORY_HANDLE_DESC *);
 typedef CUresult (*fn_cuExternalMemoryGetMappedBuffer)(CUdeviceptr *, CUexternalMemory, const CUDA_EXTERNAL_MEMORY_BUFFER_DESC *);
+typedef CUresult (*fn_cuExternalMemoryGetMappedMipmappedArray)(CUmipmappedArray *, CUexternalMemory, const CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC *);
+typedef CUresult (*fn_cuMipmappedArrayGetLevel)(CUarray *, CUmipmappedArray, unsigned int);
+typedef CUresult (*fn_cuMipmappedArrayDestroy)(CUmipmappedArray);
 typedef CUresult (*fn_cuMemFree_v2)(CUdeviceptr);
 typedef CUresult (*fn_cuDestroyExternalMemory)(CUexternalMemory);
 typedef NVENCSTATUS (NVENCAPI *fn_NvEncodeAPICreateInstance)(NV_ENCODE_API_FUNCTION_LIST *);
@@ -50,6 +61,9 @@ struct cuda_api {
     fn_cuCtxPopCurrent_v2 ctx_pop;
     fn_cuImportExternalMemory import_ext_mem;
     fn_cuExternalMemoryGetMappedBuffer map_ext_buf;
+    fn_cuExternalMemoryGetMappedMipmappedArray map_ext_mip;
+    fn_cuMipmappedArrayGetLevel mip_get_level;
+    fn_cuMipmappedArrayDestroy mip_destroy;
     fn_cuMemFree_v2 mem_free;
     fn_cuDestroyExternalMemory destroy_ext_mem;
     NV_ENCODE_API_FUNCTION_LIST nvenc;
@@ -57,9 +71,12 @@ struct cuda_api {
 
 struct cached_slot {
     bool in_use;
+    bool tiled;
     uint32_t pitch;
     CUexternalMemory ext_mem;
     CUdeviceptr dev_ptr;
+    CUmipmappedArray mip_arr;
+    CUarray cu_arr;
     NV_ENC_REGISTERED_PTR reg_ptr;
 };
 
@@ -107,6 +124,9 @@ static bool load_cuda_nvenc(struct cuda_api *api) {
     api->ctx_pop = (fn_cuCtxPopCurrent_v2)dlsym(api->lib_cuda, "cuCtxPopCurrent_v2");
     api->import_ext_mem = (fn_cuImportExternalMemory)dlsym(api->lib_cuda, "cuImportExternalMemory");
     api->map_ext_buf = (fn_cuExternalMemoryGetMappedBuffer)dlsym(api->lib_cuda, "cuExternalMemoryGetMappedBuffer");
+    api->map_ext_mip = (fn_cuExternalMemoryGetMappedMipmappedArray)dlsym(api->lib_cuda, "cuExternalMemoryGetMappedMipmappedArray");
+    api->mip_get_level = (fn_cuMipmappedArrayGetLevel)dlsym(api->lib_cuda, "cuMipmappedArrayGetLevel");
+    api->mip_destroy = (fn_cuMipmappedArrayDestroy)dlsym(api->lib_cuda, "cuMipmappedArrayDestroy");
     api->mem_free = (fn_cuMemFree_v2)dlsym(api->lib_cuda, "cuMemFree_v2");
     if (!api->mem_free) {
         api->mem_free = (fn_cuMemFree_v2)dlsym(api->lib_cuda, "cuMemFree");
@@ -118,8 +138,12 @@ static bool load_cuda_nvenc(struct cuda_api *api) {
 
     if (!api->init || !api->device_get || !api->ctx_create || !api->ctx_destroy
         || !api->ctx_push || !api->ctx_pop || !api->import_ext_mem || !api->map_ext_buf
+        || !api->map_ext_mip || !api->mip_get_level || !api->mip_destroy
         || !api->mem_free || !api->destroy_ext_mem || !create_inst) {
         fprintf(stderr, "nvenc: missing CUDA/NVENC entrypoint\n");
+        dlclose(api->lib_nvenc);
+        dlclose(api->lib_cuda);
+        memset(api, 0, sizeof(*api));
         return false;
     }
 
@@ -128,23 +152,40 @@ static bool load_cuda_nvenc(struct cuda_api *api) {
     NVENCSTATUS st = create_inst(&api->nvenc);
     if (st != NV_ENC_SUCCESS) {
         fprintf(stderr, "nvenc: NvEncodeAPICreateInstance failed (%d)\n", (int)st);
+        dlclose(api->lib_nvenc);
+        dlclose(api->lib_cuda);
+        memset(api, 0, sizeof(*api));
         return false;
     }
     return true;
 }
 
+static void unload_cuda_nvenc(struct cuda_api *api) {
+    if (api->lib_nvenc) dlclose(api->lib_nvenc);
+    if (api->lib_cuda) dlclose(api->lib_cuda);
+    memset(api, 0, sizeof(*api));
+}
+
+static void nvenc_release_surface(struct nvenc_session *s, struct cached_slot *slot) {
+    if (!slot->in_use) return;
+    if (s->encoder && slot->reg_ptr) {
+        s->api.nvenc.nvEncUnregisterResource(s->encoder, slot->reg_ptr);
+    }
+    if (slot->mip_arr) {
+        s->api.mip_destroy(slot->mip_arr);
+    }
+    if (slot->dev_ptr) {
+        s->api.mem_free(slot->dev_ptr);
+    }
+    if (slot->ext_mem) {
+        s->api.destroy_ext_mem(slot->ext_mem);
+    }
+    memset(slot, 0, sizeof(*slot));
+}
+
 static void nvenc_unregister_slot(struct nvenc_session *s, uint32_t slot_id) {
-    if (slot_id >= CRANOS_NVENC_MAX_SLOTS || !s->slots[slot_id].in_use) return;
-    if (s->encoder && s->slots[slot_id].reg_ptr) {
-        s->api.nvenc.nvEncUnregisterResource(s->encoder, s->slots[slot_id].reg_ptr);
-    }
-    if (s->slots[slot_id].dev_ptr) {
-        s->api.mem_free(s->slots[slot_id].dev_ptr);
-    }
-    if (s->slots[slot_id].ext_mem) {
-        s->api.destroy_ext_mem(s->slots[slot_id].ext_mem);
-    }
-    memset(&s->slots[slot_id], 0, sizeof(s->slots[slot_id]));
+    if (slot_id >= CRANOS_NVENC_MAX_SLOTS) return;
+    nvenc_release_surface(s, &s->slots[slot_id]);
 }
 
 static void nvenc_close(struct nvenc_session *s) {
@@ -298,34 +339,40 @@ static int nvenc_reconfigure(struct nvenc_session *s, const struct cranos_nvenc_
     return (st == NV_ENC_SUCCESS) ? CRANOS_NVENC_OK : CRANOS_NVENC_ERR_ENCODE;
 }
 
-/* Imports `ext_fd` (taking ownership — caller must dup if keeping) as a CUDA VRAM buffer,
- * encodes one frame directly on RTX NVENC hardware with zero CPU pixel copies, and copies
- * only the compressed Annex-B bitstream into `out_buf`. */
-static int nvenc_encode_external_fd(
+/* Imports `ext_fd` (taking ownership on all paths) as either a linear CUDA buffer
+ * (`pitch >= width * 4`) or a dedicated tiled VK_IMAGE_TILING_OPTIMAL CUDA array
+ * (`pitch == 0`) and registers it with NVENC. */
+static int nvenc_import_surface(
     struct nvenc_session *s,
     int ext_fd,
-    const struct cranos_nvenc_encode_req *req,
-    uint8_t *out_buf,
-    size_t out_cap,
-    struct cranos_nvenc_encode_resp *resp
+    uint32_t pitch,
+    uint64_t mem_size,
+    uint64_t offset,
+    struct cached_slot *out
 ) {
+    memset(out, 0, sizeof(*out));
     if (!s->initialized) {
         close(ext_fd);
         return CRANOS_NVENC_ERR_NOT_INIT;
     }
-    uint64_t need_bytes = (uint64_t)req->pitch * (uint64_t)s->height;
-    if (req->pitch < s->width * 4u || req->mem_size == 0
-        || req->offset > req->mem_size || need_bytes > req->mem_size - req->offset) {
+    bool tiled = (pitch == 0);
+    uint64_t min_bytes = tiled
+        ? ((uint64_t)s->width * (uint64_t)s->height * 4ULL)
+        : ((uint64_t)pitch * (uint64_t)s->height);
+    if ((!tiled && pitch < s->width * 4u) || mem_size == 0
+        || offset > mem_size || min_bytes > mem_size - offset) {
         close(ext_fd);
         return CRANOS_NVENC_ERR_INVALID;
     }
 
-    int64_t t0 = monotonic_us();
     CUDA_EXTERNAL_MEMORY_HANDLE_DESC hdesc;
     memset(&hdesc, 0, sizeof(hdesc));
     hdesc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
     hdesc.handle.fd = ext_fd;
-    hdesc.size = req->mem_size;
+    hdesc.size = mem_size;
+    if (tiled) {
+        hdesc.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
+    }
 
     CUexternalMemory ext_mem = NULL;
     CUresult crc = s->api.import_ext_mem(&ext_mem, &hdesc);
@@ -336,176 +383,90 @@ static int nvenc_encode_external_fd(
     }
     /* CUDA takes ownership of `ext_fd` upon successful cuImportExternalMemory. */
 
-    CUDA_EXTERNAL_MEMORY_BUFFER_DESC bdesc;
-    memset(&bdesc, 0, sizeof(bdesc));
-    bdesc.offset = req->offset;
-    bdesc.size = need_bytes;
     CUdeviceptr dev_ptr = 0;
-    crc = s->api.map_ext_buf(&dev_ptr, ext_mem, &bdesc);
-    if (crc != CUDA_SUCCESS || dev_ptr == 0) {
-        s->api.destroy_ext_mem(ext_mem);
-        fprintf(stderr, "nvenc: cuExternalMemoryGetMappedBuffer failed (%d)\n", (int)crc);
-        return CRANOS_NVENC_ERR_CUDA;
-    }
-
+    CUmipmappedArray mip_arr = NULL;
+    CUarray cu_arr = NULL;
     NV_ENC_REGISTER_RESOURCE reg;
     memset(&reg, 0, sizeof(reg));
     reg.version = NV_ENC_REGISTER_RESOURCE_VER;
-    reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
     reg.width = s->width;
     reg.height = s->height;
-    reg.pitch = req->pitch;
-    reg.resourceToRegister = (void *)(uintptr_t)dev_ptr;
     reg.bufferFormat = s->buffer_fmt;
     reg.bufferUsage = NV_ENC_INPUT_IMAGE;
 
+    if (tiled) {
+        CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC adesc;
+        memset(&adesc, 0, sizeof(adesc));
+        adesc.offset = offset;
+        adesc.numLevels = 1;
+        adesc.arrayDesc.Width = s->width;
+        adesc.arrayDesc.Height = s->height;
+        adesc.arrayDesc.Depth = 0;
+        adesc.arrayDesc.Format = CU_AD_FORMAT_UNSIGNED_INT8;
+        adesc.arrayDesc.NumChannels = 4;
+        adesc.arrayDesc.Flags = CUDA_ARRAY3D_COLOR_ATTACHMENT;
+        crc = s->api.map_ext_mip(&mip_arr, ext_mem, &adesc);
+        if (crc != CUDA_SUCCESS || !mip_arr) {
+            s->api.destroy_ext_mem(ext_mem);
+            fprintf(stderr, "nvenc: cuExternalMemoryGetMappedMipmappedArray failed (%d)\n", (int)crc);
+            return CRANOS_NVENC_ERR_CUDA;
+        }
+        crc = s->api.mip_get_level(&cu_arr, mip_arr, 0);
+        if (crc != CUDA_SUCCESS || !cu_arr) {
+            s->api.mip_destroy(mip_arr);
+            s->api.destroy_ext_mem(ext_mem);
+            fprintf(stderr, "nvenc: cuMipmappedArrayGetLevel failed (%d)\n", (int)crc);
+            return CRANOS_NVENC_ERR_CUDA;
+        }
+        reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDAARRAY;
+        reg.pitch = 0;
+        reg.resourceToRegister = (void *)cu_arr;
+    } else {
+        CUDA_EXTERNAL_MEMORY_BUFFER_DESC bdesc;
+        memset(&bdesc, 0, sizeof(bdesc));
+        bdesc.offset = offset;
+        bdesc.size = min_bytes;
+        crc = s->api.map_ext_buf(&dev_ptr, ext_mem, &bdesc);
+        if (crc != CUDA_SUCCESS || dev_ptr == 0) {
+            s->api.destroy_ext_mem(ext_mem);
+            fprintf(stderr, "nvenc: cuExternalMemoryGetMappedBuffer failed (%d)\n", (int)crc);
+            return CRANOS_NVENC_ERR_CUDA;
+        }
+        reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+        reg.pitch = pitch;
+        reg.resourceToRegister = (void *)(uintptr_t)dev_ptr;
+    }
+
     NVENCSTATUS st = s->api.nvenc.nvEncRegisterResource(s->encoder, &reg);
     if (st != NV_ENC_SUCCESS) {
-        s->api.mem_free(dev_ptr);
+        if (mip_arr) s->api.mip_destroy(mip_arr);
+        if (dev_ptr) s->api.mem_free(dev_ptr);
         s->api.destroy_ext_mem(ext_mem);
         fprintf(stderr, "nvenc: nvEncRegisterResource failed (%d)\n", (int)st);
         return CRANOS_NVENC_ERR_ENCODE;
     }
 
-    NV_ENC_MAP_INPUT_RESOURCE map;
-    memset(&map, 0, sizeof(map));
-    map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
-    map.registeredResource = reg.registeredResource;
-    st = s->api.nvenc.nvEncMapInputResource(s->encoder, &map);
-    if (st != NV_ENC_SUCCESS) {
-        s->api.nvenc.nvEncUnregisterResource(s->encoder, reg.registeredResource);
-        s->api.mem_free(dev_ptr);
-        s->api.destroy_ext_mem(ext_mem);
-        fprintf(stderr, "nvenc: nvEncMapInputResource failed (%d)\n", (int)st);
-        return CRANOS_NVENC_ERR_ENCODE;
-    }
-
-    NV_ENC_PIC_PARAMS pic;
-    memset(&pic, 0, sizeof(pic));
-    pic.version = NV_ENC_PIC_PARAMS_VER;
-    pic.inputWidth = s->width;
-    pic.inputHeight = s->height;
-    pic.inputPitch = req->pitch;
-    pic.inputBuffer = map.mappedResource;
-    pic.outputBitstream = s->bitstream_buf;
-    pic.bufferFmt = map.mappedBufferFmt;
-    pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-    pic.frameIdx = (uint32_t)req->frame_index;
-    pic.inputTimeStamp = req->frame_index;
-    if ((req->flags & CRANOS_NVENC_FLAG_FORCE_IDR) != 0) {
-        pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-    }
-
-    st = s->api.nvenc.nvEncEncodePicture(s->encoder, &pic);
-    int rc = CRANOS_NVENC_OK;
-    if (st != NV_ENC_SUCCESS) {
-        fprintf(stderr, "nvenc: nvEncEncodePicture failed (%d)\n", (int)st);
-        rc = CRANOS_NVENC_ERR_ENCODE;
-    } else {
-        NV_ENC_LOCK_BITSTREAM lock;
-        memset(&lock, 0, sizeof(lock));
-        lock.version = NV_ENC_LOCK_BITSTREAM_VER;
-        lock.outputBitstream = s->bitstream_buf;
-        st = s->api.nvenc.nvEncLockBitstream(s->encoder, &lock);
-        if (st != NV_ENC_SUCCESS) {
-            fprintf(stderr, "nvenc: nvEncLockBitstream failed (%d)\n", (int)st);
-            rc = CRANOS_NVENC_ERR_ENCODE;
-        } else {
-            if (lock.bitstreamSizeInBytes > out_cap) {
-                rc = CRANOS_NVENC_ERR_TOO_LARGE;
-            } else {
-                memcpy(out_buf, lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
-                memset(resp, 0, sizeof(*resp));
-                resp->frame_index = req->frame_index;
-                resp->bitstream_bytes = lock.bitstreamSizeInBytes;
-                resp->encode_us = (uint32_t)(monotonic_us() - t0);
-                resp->picture_type = (uint32_t)lock.pictureType;
-            }
-            s->api.nvenc.nvEncUnlockBitstream(s->encoder, s->bitstream_buf);
-        }
-    }
-
-    s->api.nvenc.nvEncUnmapInputResource(s->encoder, map.mappedResource);
-    s->api.nvenc.nvEncUnregisterResource(s->encoder, reg.registeredResource);
-    s->api.mem_free(dev_ptr);
-    s->api.destroy_ext_mem(ext_mem);
-    return rc;
-}
-
-static int nvenc_register_slot(
-    struct nvenc_session *s,
-    int ext_fd,
-    const struct cranos_nvenc_register_slot_req *req
-) {
-    if (!s->initialized) {
-        close(ext_fd);
-        return CRANOS_NVENC_ERR_NOT_INIT;
-    }
-    uint64_t need_bytes = (uint64_t)req->pitch * (uint64_t)s->height;
-    if (req->slot_id >= CRANOS_NVENC_MAX_SLOTS || req->pitch < s->width * 4u
-        || req->mem_size == 0 || req->offset > req->mem_size
-        || need_bytes > req->mem_size - req->offset) {
-        close(ext_fd);
-        return CRANOS_NVENC_ERR_INVALID;
-    }
-    nvenc_unregister_slot(s, req->slot_id);
-
-    CUDA_EXTERNAL_MEMORY_HANDLE_DESC hdesc;
-    memset(&hdesc, 0, sizeof(hdesc));
-    hdesc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
-    hdesc.handle.fd = ext_fd;
-    hdesc.size = req->mem_size;
-    CUexternalMemory ext_mem = NULL;
-    if (s->api.import_ext_mem(&ext_mem, &hdesc) != CUDA_SUCCESS) {
-        close(ext_fd);
-        return CRANOS_NVENC_ERR_CUDA;
-    }
-    CUDA_EXTERNAL_MEMORY_BUFFER_DESC bdesc;
-    memset(&bdesc, 0, sizeof(bdesc));
-    bdesc.offset = req->offset;
-    bdesc.size = need_bytes;
-    CUdeviceptr dev_ptr = 0;
-    if (s->api.map_ext_buf(&dev_ptr, ext_mem, &bdesc) != CUDA_SUCCESS || dev_ptr == 0) {
-        s->api.destroy_ext_mem(ext_mem);
-        return CRANOS_NVENC_ERR_CUDA;
-    }
-    NV_ENC_REGISTER_RESOURCE reg;
-    memset(&reg, 0, sizeof(reg));
-    reg.version = NV_ENC_REGISTER_RESOURCE_VER;
-    reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
-    reg.width = s->width;
-    reg.height = s->height;
-    reg.pitch = req->pitch;
-    reg.resourceToRegister = (void *)(uintptr_t)dev_ptr;
-    reg.bufferFormat = s->buffer_fmt;
-    reg.bufferUsage = NV_ENC_INPUT_IMAGE;
-    if (s->api.nvenc.nvEncRegisterResource(s->encoder, &reg) != NV_ENC_SUCCESS) {
-        s->api.mem_free(dev_ptr);
-        s->api.destroy_ext_mem(ext_mem);
-        return CRANOS_NVENC_ERR_ENCODE;
-    }
-    s->slots[req->slot_id].in_use = true;
-    s->slots[req->slot_id].pitch = req->pitch;
-    s->slots[req->slot_id].ext_mem = ext_mem;
-    s->slots[req->slot_id].dev_ptr = dev_ptr;
-    s->slots[req->slot_id].reg_ptr = reg.registeredResource;
+    out->in_use = true;
+    out->tiled = tiled;
+    out->pitch = pitch;
+    out->ext_mem = ext_mem;
+    out->dev_ptr = dev_ptr;
+    out->mip_arr = mip_arr;
+    out->cu_arr = cu_arr;
+    out->reg_ptr = reg.registeredResource;
     return CRANOS_NVENC_OK;
 }
 
-static int nvenc_encode_slot(
+static int nvenc_encode_registered(
     struct nvenc_session *s,
-    const struct cranos_nvenc_encode_slot_req *req,
+    const struct cached_slot *slot,
+    uint64_t frame_index,
+    uint32_t flags,
+    int64_t t0,
     uint8_t *out_buf,
     size_t out_cap,
     struct cranos_nvenc_encode_resp *resp
 ) {
-    if (!s->initialized) return CRANOS_NVENC_ERR_NOT_INIT;
-    if (req->slot_id >= CRANOS_NVENC_MAX_SLOTS || !s->slots[req->slot_id].in_use) {
-        return CRANOS_NVENC_ERR_INVALID;
-    }
-    struct cached_slot *slot = &s->slots[req->slot_id];
-    int64_t t0 = monotonic_us();
-
     NV_ENC_MAP_INPUT_RESOURCE map;
     memset(&map, 0, sizeof(map));
     map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
@@ -519,14 +480,14 @@ static int nvenc_encode_slot(
     pic.version = NV_ENC_PIC_PARAMS_VER;
     pic.inputWidth = s->width;
     pic.inputHeight = s->height;
-    pic.inputPitch = slot->pitch;
+    pic.inputPitch = slot->tiled ? 0u : slot->pitch;
     pic.inputBuffer = map.mappedResource;
     pic.outputBitstream = s->bitstream_buf;
     pic.bufferFmt = map.mappedBufferFmt;
     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-    pic.frameIdx = (uint32_t)req->frame_index;
-    pic.inputTimeStamp = req->frame_index;
-    if ((req->flags & CRANOS_NVENC_FLAG_FORCE_IDR) != 0) {
+    pic.frameIdx = (uint32_t)frame_index;
+    pic.inputTimeStamp = frame_index;
+    if ((flags & CRANOS_NVENC_FLAG_FORCE_IDR) != 0) {
         pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
     }
 
@@ -546,7 +507,7 @@ static int nvenc_encode_slot(
             } else {
                 memcpy(out_buf, lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
                 memset(resp, 0, sizeof(*resp));
-                resp->frame_index = req->frame_index;
+                resp->frame_index = frame_index;
                 resp->bitstream_bytes = lock.bitstreamSizeInBytes;
                 resp->encode_us = (uint32_t)(monotonic_us() - t0);
                 resp->picture_type = (uint32_t)lock.pictureType;
@@ -556,6 +517,56 @@ static int nvenc_encode_slot(
     }
     s->api.nvenc.nvEncUnmapInputResource(s->encoder, map.mappedResource);
     return rc;
+}
+
+static int nvenc_encode_external_fd(
+    struct nvenc_session *s,
+    int ext_fd,
+    const struct cranos_nvenc_encode_req *req,
+    uint8_t *out_buf,
+    size_t out_cap,
+    struct cranos_nvenc_encode_resp *resp
+) {
+    int64_t t0 = monotonic_us();
+    struct cached_slot tmp;
+    int rc = nvenc_import_surface(s, ext_fd, req->pitch, req->mem_size, req->offset, &tmp);
+    if (rc != CRANOS_NVENC_OK) return rc;
+    rc = nvenc_encode_registered(s, &tmp, req->frame_index, req->flags, t0, out_buf, out_cap, resp);
+    nvenc_release_surface(s, &tmp);
+    return rc;
+}
+
+static int nvenc_register_slot(
+    struct nvenc_session *s,
+    int ext_fd,
+    const struct cranos_nvenc_register_slot_req *req
+) {
+    if (!s->initialized) {
+        close(ext_fd);
+        return CRANOS_NVENC_ERR_NOT_INIT;
+    }
+    if (req->slot_id >= CRANOS_NVENC_MAX_SLOTS) {
+        close(ext_fd);
+        return CRANOS_NVENC_ERR_INVALID;
+    }
+    nvenc_unregister_slot(s, req->slot_id);
+    return nvenc_import_surface(s, ext_fd, req->pitch, req->mem_size, req->offset,
+                                &s->slots[req->slot_id]);
+}
+
+static int nvenc_encode_slot(
+    struct nvenc_session *s,
+    const struct cranos_nvenc_encode_slot_req *req,
+    uint8_t *out_buf,
+    size_t out_cap,
+    struct cranos_nvenc_encode_resp *resp
+) {
+    if (!s->initialized) return CRANOS_NVENC_ERR_NOT_INIT;
+    if (req->slot_id >= CRANOS_NVENC_MAX_SLOTS || !s->slots[req->slot_id].in_use) {
+        return CRANOS_NVENC_ERR_INVALID;
+    }
+    return nvenc_encode_registered(s, &s->slots[req->slot_id], req->frame_index, req->flags,
+                                   monotonic_us(), out_buf, out_cap, resp);
 }
 
 /* Self-test: allocates a real 2048x1024 VR stereo surface in RTX VRAM via Vulkan
@@ -618,6 +629,10 @@ static int run_self_test(void) {
 
     PFN_vkAllocateMemory alloc_mem = (PFN_vkAllocateMemory)get_dev_proc(dev, "vkAllocateMemory");
     PFN_vkFreeMemory free_mem = (PFN_vkFreeMemory)get_dev_proc(dev, "vkFreeMemory");
+    PFN_vkCreateImage create_img = (PFN_vkCreateImage)get_dev_proc(dev, "vkCreateImage");
+    PFN_vkDestroyImage destroy_img = (PFN_vkDestroyImage)get_dev_proc(dev, "vkDestroyImage");
+    PFN_vkGetImageMemoryRequirements get_img_req = (PFN_vkGetImageMemoryRequirements)get_dev_proc(dev, "vkGetImageMemoryRequirements");
+    PFN_vkBindImageMemory bind_img = (PFN_vkBindImageMemory)get_dev_proc(dev, "vkBindImageMemory");
     PFN_vkGetMemoryFdKHR get_mem_fd = (PFN_vkGetMemoryFdKHR)get_dev_proc(dev, "vkGetMemoryFdKHR");
     PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)get_dev_proc(dev, "vkDestroyDevice");
 
@@ -742,8 +757,108 @@ static int run_self_test(void) {
         printf("NVENC_SELFTEST_CYCLES cycles=16 ok=1\n");
     }
 
+    /* Tiled VK_IMAGE_TILING_OPTIMAL COLOR_ATTACHMENT zero-copy CUDAARRAY self-test + 16 cycles. */
+    if (test_ok && create_img && destroy_img && get_img_req && bind_img) {
+        VkExternalMemoryImageCreateInfo emi = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+        };
+        VkImageCreateInfo imci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &emi,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_B8G8R8A8_UNORM,
+            .extent = { W, H, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        VkImage tiled_img = VK_NULL_HANDLE;
+        VkDeviceMemory tiled_mem = VK_NULL_HANDLE;
+        if (create_img(dev, &imci, NULL, &tiled_img) != VK_SUCCESS) {
+            test_ok = 0;
+        } else {
+            VkMemoryRequirements treq;
+            get_img_req(dev, tiled_img, &treq);
+            uint32_t tmt = UINT32_MAX;
+            for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+                if ((treq.memoryTypeBits & (1u << i)) != 0
+                    && (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+                    tmt = i;
+                    break;
+                }
+            }
+            VkMemoryDedicatedAllocateInfo ded_ai = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                .pNext = &exp_ai,
+                .image = tiled_img,
+            };
+            VkMemoryAllocateInfo tmai = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .pNext = &ded_ai,
+                .allocationSize = treq.size,
+                .memoryTypeIndex = tmt,
+            };
+            if (tmt == UINT32_MAX
+                || alloc_mem(dev, &tmai, NULL, &tiled_mem) != VK_SUCCESS
+                || bind_img(dev, tiled_img, tiled_mem, 0) != VK_SUCCESS) {
+                test_ok = 0;
+            } else {
+                VkMemoryGetFdInfoKHR tgfi = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+                    .memory = tiled_mem,
+                    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+                };
+                for (int cycle = 0; test_ok && cycle < 16; cycle++) {
+                    nvenc_unregister_slot(&sess, 1);
+                    int tfd = -1;
+                    if (get_mem_fd(dev, &tgfi, &tfd) != VK_SUCCESS || tfd < 0) {
+                        test_ok = 0;
+                        break;
+                    }
+                    struct cranos_nvenc_register_slot_req treg = {
+                        .slot_id = 1,
+                        .pitch = 0, /* tiled VK_IMAGE_TILING_OPTIMAL CUDAARRAY */
+                        .mem_size = treq.size,
+                        .offset = 0,
+                    };
+                    if (nvenc_register_slot(&sess, tfd, &treg) != CRANOS_NVENC_OK) {
+                        test_ok = 0;
+                        break;
+                    }
+                    struct cranos_nvenc_encode_slot_req tsreq = {
+                        .slot_id = 1,
+                        .flags = (cycle == 0) ? CRANOS_NVENC_FLAG_FORCE_IDR : 0,
+                        .frame_index = 200u + (uint64_t)cycle,
+                    };
+                    struct cranos_nvenc_encode_resp eresp;
+                    if (nvenc_encode_slot(&sess, &tsreq, bs, CRANOS_NVENC_MAX_BITSTREAM, &eresp) != CRANOS_NVENC_OK
+                        || eresp.bitstream_bytes < 16) {
+                        test_ok = 0;
+                        break;
+                    }
+                    if (cycle == 0) {
+                        printf("NVENC_SELFTEST_TILED bytes=%u encode_us=%u\n",
+                               eresp.bitstream_bytes, eresp.encode_us);
+                    }
+                }
+                if (test_ok) {
+                    nvenc_unregister_slot(&sess, 1);
+                    printf("NVENC_SELFTEST_TILED_CYCLES cycles=16 ok=1\n");
+                }
+            }
+            if (tiled_mem) free_mem(dev, tiled_mem, NULL);
+            destroy_img(dev, tiled_img, NULL);
+        }
+    }
+
     free(bs);
     nvenc_close(&sess);
+    unload_cuda_nvenc(&sess.api);
     free_mem(dev, vram, NULL);
     destroy_dev(dev, NULL);
     destroy_inst(inst, NULL);
@@ -839,7 +954,15 @@ static bool send_reply(int sock, uint16_t op, uint32_t status, uint64_t seq,
     return true;
 }
 
-static int serve_client(int fd) {
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_stop_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+static int serve_client(int fd, bool *out_shutdown) {
+    *out_shutdown = false;
     struct nvenc_session sess;
     memset(&sess, 0, sizeof(sess));
     if (!load_cuda_nvenc(&sess.api)) return 1;
@@ -888,6 +1011,7 @@ static int serve_client(int fd) {
         if (hdr.opcode == CRANOS_NVENC_OP_SHUTDOWN) {
             if (rx_fd >= 0) close(rx_fd);
             send_reply(fd, hdr.opcode, CRANOS_NVENC_OK, hdr.seq, NULL, 0, NULL, 0);
+            *out_shutdown = true;
             break;
         } else if (hdr.opcode == CRANOS_NVENC_OP_INIT) {
             if (rx_fd >= 0) close(rx_fd);
@@ -968,6 +1092,7 @@ static int serve_client(int fd) {
     }
 
     nvenc_close(&sess);
+    unload_cuda_nvenc(&sess.api);
     free(bs);
     return 0;
 }
@@ -985,15 +1110,31 @@ int main(int argc, char **argv) {
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
         strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
-        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 2) != 0) {
+        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 4) != 0) {
             close(srv);
             return 2;
         }
-        int cli = accept4(srv, NULL, NULL, SOCK_CLOEXEC);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = on_stop_signal;
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
+        signal(SIGPIPE, SIG_IGN);
+
+        int rc = 0;
+        while (!g_stop) {
+            int cli = accept4(srv, NULL, NULL, SOCK_CLOEXEC);
+            if (cli < 0) {
+                if (errno == EINTR) continue;
+                rc = 3;
+                break;
+            }
+            bool shutdown_req = false;
+            rc = serve_client(cli, &shutdown_req);
+            close(cli);
+            if (rc != 0 || shutdown_req) break;
+        }
         close(srv);
-        if (cli < 0) return 3;
-        int rc = serve_client(cli);
-        close(cli);
         unlink(path);
         return rc;
     }

@@ -153,6 +153,28 @@ pub const fn quiesce_pci_command(current: u16) -> u16 {
     (current & !PCI_CMD_BUS_MASTER) | PCI_CMD_INTX_DISABLE
 }
 
+/// Selects the FLR-capable primary GPU function(s) (`func == 0 && flr_supported`) from a physical
+/// multi-function GPU slot for guest PCIe passthrough.
+///
+/// AMD-Vi isolation must still cover every function in `slot_funcs` (including non-FLR sibling
+/// HDMI audio, USB-C xHCI, and UCSI functions), while guest PCI config exposure is restricted to
+/// the FLR-capable primary GPU function so guest kernel drivers cannot bind or enable DMA on
+/// sibling functions that PCIe FLR cannot reset.
+pub fn primary_flr_passthrough_funcs(slot_funcs: &[PciFuncInfo]) -> Result<Vec<PciFuncInfo>, String> {
+    let Some(primary) = slot_funcs.iter().copied().find(|f| f.func == 0) else {
+        return Err(String::from(
+            "host GPU slot has no primary function 0 for bare-metal passthrough",
+        ));
+    };
+    if !primary.flr_supported {
+        return Err(format!(
+            "primary GPU {:02x}:{:02x}.{} does not advertise PCIe FLReset+",
+            primary.bus, primary.dev, primary.func
+        ));
+    }
+    Ok(alloc::vec![primary])
+}
+
 /// Encodes a 256-bit AMD-Vi passthrough Device Table Entry.
 pub const fn passthrough_dte() -> [u64; 4] {
     [

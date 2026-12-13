@@ -223,6 +223,7 @@ pub struct GuestRunResult {
     pub pci_npt_syncs: u32,
     pub pci_msix_traps: u32,
     pub pci_msix_vector0: Option<u8>,
+    pub iommu_summary: Option<cranos_runtime::iommu_domain::IsolationSummary>,
     pub virtio_status: u32,
     pub virtio_console_out: Vec<u8>,
     pub virtio_blk_reads: u32,
@@ -937,9 +938,10 @@ async unsafe fn run_guest_sliced(
         );
         wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1)); // VMRUN | VMMCALL
         // Linux keeps guest IF clear during early startup. Let the physical
-        // LAPIC tick return control to the scheduler even during that interval.
-        // Guest PIC delivery still checks guest IF and the interrupt shadow.
-        if cooperative && crate::smp::lapic_timer_ready() {
+        // LAPIC tick (and GPU MSI vectors when passthrough is active) return
+        // control to the host even during that interval. Guest PIC delivery
+        // still checks guest IF and the interrupt shadow.
+        if (cooperative || pci_rt.is_some()) && crate::smp::lapic_timer_ready() {
             wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
         }
         wr_u64(v, VMCB_IOPM_BASE_PA, pages.iopm_pa);
@@ -1100,6 +1102,7 @@ async unsafe fn run_guest_sliced(
                     inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, 7, &mut last_tick);
                 }
             }
+            let _ = inject_gpu_msi(v, &mut pci_rt);
             execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
             wr_u8(v, VMCB_TLB_CONTROL, 0);
             budget.exited();
@@ -1600,7 +1603,20 @@ async unsafe fn run_guest_sliced(
     }
     drop(pci_rt);
     drop(dynamic_npt);
-    drop(iommu_guard);
+    let iommu_summary = iommu_guard.map(|guard| {
+        let summary = guard
+            .release_with_reset(cranos_runtime::iommu_domain::TeardownReset::FlrSupportedFuncs)
+            .summary;
+        crate::kprintln!(
+            "[iommu] teardown flr_ok={} cmd_restored={} evts={} first_evt={:?} ram={:?}",
+            summary.flr_ok,
+            summary.cmd_restored,
+            summary.evt_count,
+            summary.first_evt,
+            summary.ram_disposition,
+        );
+        summary
+    });
     // A failed drain can leave DMA active. Do not inspect even the first
     // pixel until the domain has returned this exact lease to CPU ownership.
     if !mem::vm_arena_accessible(lease) {
@@ -1644,6 +1660,7 @@ async unsafe fn run_guest_sliced(
         pci_npt_syncs,
         pci_msix_traps,
         pci_msix_vector0,
+        iommu_summary,
         virtio_status: mmio_bus.virtio_status(),
         virtio_console_out: mmio_bus.console_out().to_vec(),
         virtio_blk_reads,
@@ -1800,6 +1817,12 @@ pub fn boot_linux_bzimage_from_ext4(
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
 
+    let passthrough_funcs = match iommu_info.as_ref() {
+        Some(info) => Some(cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(
+            &info.gpu_funcs,
+        )?),
+        None => None,
+    };
     let mut placed_initrd_gpa = 0u64;
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
@@ -1819,9 +1842,9 @@ pub fn boot_linux_bzimage_from_ext4(
                 console_rx: &[],
                 max_exits,
                 gpu_iommu: iommu_info.as_ref(),
-                pci_passthrough: iommu_info
-                    .as_ref()
-                    .map(|info| PciPassthroughMode::BareMetal(&info.gpu_funcs)),
+                pci_passthrough: passthrough_funcs
+                    .as_deref()
+                    .map(PciPassthroughMode::BareMetal),
                 gpu_service_ctrl: false,
                 venus_lease: None,
                 local_venus: None,
@@ -1880,8 +1903,20 @@ pub fn boot_linux_bzimage_from_ext4(
     let tail_start = res.serial_out.len().saturating_sub(4096);
     let tail_preview = json_escape_bytes(&res.serial_out[tail_start..], 4096);
     let ok = !res.serial_out.is_empty() && arena_bytes_after == baseline && (initrd.is_empty() || placed_initrd_gpa != 0);
+    let (iommu_flr_ok, iommu_cmd_restored, iommu_evt_count, iommu_first_evt) = match res.iommu_summary.as_ref() {
+        Some(s) => (
+            s.flr_ok,
+            s.cmd_restored,
+            s.evt_count,
+            match s.first_evt {
+                Some(e) => format!("[{:#x},{:#x},{:#x},{:#x}]", e[0], e[1], e[2], e[3]),
+                None => String::from("null"),
+            },
+        ),
+        None => (false, false, 0, String::from("null")),
+    };
     Ok(format!(
-        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"blk_reads\":{},\"gpu_passthrough\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"window_rejected\":{},\"window_size\":\"{}x{}\",\"window_corner\":[{},{},{},{}],\"window_fnv1a64\":\"{:#018x}\",\"serial_len\":{},\"serial\":\"{}\",\"serial_tail\":\"{}\",\"arena_bytes_after\":{}}}\n",
+        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"blk_reads\":{},\"gpu_passthrough\":{},\"iommu_flr_ok\":{},\"iommu_cmd_restored\":{},\"iommu_evt_count\":{},\"iommu_first_evt\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"window_rejected\":{},\"window_size\":\"{}x{}\",\"window_corner\":[{},{},{},{}],\"window_fnv1a64\":\"{:#018x}\",\"serial_len\":{},\"serial\":\"{}\",\"serial_tail\":\"{}\",\"arena_bytes_after\":{}}}\n",
         ok,
         json_escape_bytes(path.as_bytes(), 256),
         bzimage.len(),
@@ -1890,6 +1925,10 @@ pub fn boot_linux_bzimage_from_ext4(
         blk_bytes,
         res.virtio_blk_reads,
         gpu_passthrough,
+        iommu_flr_ok,
+        iommu_cmd_restored,
+        iommu_evt_count,
+        iommu_first_evt,
         payload.len(),
         setup_sects,
         boot_proto,
@@ -2078,9 +2117,10 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
+    let passthrough_funcs = cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(&info.gpu_funcs)?;
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
-    let _res = unsafe {
+    let res = unsafe {
         run_guest_sliced(
             GuestLaunch {
                 mem_mib: 1024,
@@ -2096,7 +2136,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 console_rx: &[],
                 max_exits: 8_000_000,
                 gpu_iommu: Some(&info),
-                pci_passthrough: Some(PciPassthroughMode::BareMetal(&info.gpu_funcs)),
+                pci_passthrough: Some(PciPassthroughMode::BareMetal(&passthrough_funcs)),
                 gpu_service_ctrl: true,
                 venus_lease: None,
                 local_venus: None,
@@ -2149,6 +2189,16 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         )
         .await?
     };
+    if !crate::gpu_bridge::is_service_stopping() {
+        let tail_start = res.serial_out.len().saturating_sub(1024);
+        let tail = alloc::string::String::from_utf8_lossy(&res.serial_out[tail_start..]);
+        crate::kprintln!(
+            "[gpu-service] exited early exit={:#x} total_exits={} serial_tail={}",
+            res.exit_code,
+            res.total_exits,
+            tail.trim_end(),
+        );
+    }
     Ok(())
 }
 

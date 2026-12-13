@@ -471,3 +471,22 @@ fn span_validation_and_descriptor_encodings_support_up_to_16gib() {
     assert_eq!(leaf_2m_pde(0x1_2340_0000) & 0x000F_FFFF_FFE0_0000, 0x1_2340_0000);
     assert_eq!((leaf_2m_pde(0x1_2340_0000) >> 9) & 0x7, 7);
 }
+
+#[test]
+fn primary_flr_passthrough_excludes_non_flr_siblings_and_fails_closed_without_flr() {
+    use cranos_runtime::iommu_domain::primary_flr_passthrough_funcs;
+
+    let slot = rtx2070_slot_funcs();
+    let passed = primary_flr_passthrough_funcs(&slot).expect("primary RTX 2070 func 0 has FLR");
+    assert_eq!(passed.len(), 1);
+    assert_eq!(passed[0].devid(), 0x0700);
+    assert!(passed[0].flr_supported);
+
+    assert!(primary_flr_passthrough_funcs(&slot[1..]).is_err());
+
+    let mut no_flr_slot = slot;
+    no_flr_slot[0].flr_supported = false;
+    let err = primary_flr_passthrough_funcs(&no_flr_slot)
+        .expect_err("non-FLR primary function must be rejected");
+    assert!(err.contains("FLReset+"));
+}

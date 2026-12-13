@@ -97,6 +97,20 @@ class ServiceImage:
         else:
             shutil.copyfile(path, dst)
 
+    def build_acpi_video_stub(self, build_dir: Path, release: str):
+        kbuild = Path("/lib/modules") / release / "build"
+        if not kbuild.is_dir():
+            return
+        mod_dir = build_dir / "acpi_video_headless"
+        mod_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(HERE / "acpi_video_headless.c", mod_dir / "acpi_video_headless.c")
+        (mod_dir / "Makefile").write_text("obj-m += acpi_video_headless.o\n")
+        subprocess.run(
+            ["make", "-s", "-C", str(kbuild), f"M={mod_dir}", "modules"],
+            check=True,
+        )
+        self.put(mod_dir / "acpi_video_headless.ko", "modules/acpi_video_headless.ko")
+
     def build_daemon(self, build_dir: Path) -> Path:
         daemon = build_dir / "cranos_gpu_service"
         cflags = subprocess.check_output(["pkg-config", "--cflags", "virglrenderer"], text=True).split()
@@ -135,6 +149,7 @@ class ServiceImage:
         # Kernel modules for the exact guest kernel release.
         for mod in KERNEL_MODULES:
             self.module(release, mod)
+        self.build_acpi_video_stub(build_dir, release)
 
         # NVIDIA GSP firmware (copy every installed driver version directory under /usr/lib/firmware/nvidia/).
         fw_root = Path("/usr/lib/firmware/nvidia")

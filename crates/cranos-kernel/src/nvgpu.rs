@@ -541,20 +541,12 @@ pub fn pramin_write(bar0: u64, vram_off: u64, src: &[u8]) {
     wr32(bar0, NV_PBUS_BAR0_WINDOW, saved);
 }
 
-fn find_tu106m() -> Result<GpuDeviceInfo, String> {
+fn find_tu106m_pci() -> Result<GpuDeviceInfo, String> {
     let devs = ring0::gpu_devices();
     for d in &devs {
         if d.vendor == NVIDIA_VENDOR_ID && d.device == TU106M_DEVICE_ID {
             if !d.bar0_mapped_uc || d.bar0 == 0 {
                 return Err(format!("TU106M BAR0 not mapped UC (bar0={:#x})", d.bar0));
-            }
-            let boot0 = rd32(d.bar0, NV_PMC_BOOT_0);
-            let cid = chip_id_from_boot0(boot0);
-            if cid != TU106_CHIP_ID {
-                return Err(format!(
-                    "expected chip_id {:#x}, got {:#x} (BOOT_0={:#010x})",
-                    TU106_CHIP_ID, cid, boot0
-                ));
             }
             return Ok(d.clone());
         }
@@ -563,6 +555,20 @@ fn find_tu106m() -> Result<GpuDeviceInfo, String> {
         "target GPU 10DE:1F14 (TU106M) not found ({} PCI display device(s) seen)",
         devs.len()
     ))
+}
+
+fn find_tu106m() -> Result<GpuDeviceInfo, String> {
+    let d = find_tu106m_pci()?;
+    let boot0 = rd32(d.bar0, NV_PMC_BOOT_0);
+    let cid = chip_id_from_boot0(boot0);
+    if cid != TU106_CHIP_ID {
+        let pci_cmd = ring0::pci_read32(d.bus, d.dev, d.func, 0x04) & 0xFFFF;
+        return Err(format!(
+            "expected chip_id {:#x}, got {:#x} (BOOT_0={:#010x} pci_cmd={:#06x})",
+            TU106_CHIP_ID, cid, boot0, pci_cmd
+        ));
+    }
+    Ok(d)
 }
 
 fn read_ext4_file_all(path: &str) -> Result<Vec<u8>, String> {
@@ -2284,14 +2290,30 @@ pub fn init_gsp() -> Result<String, String> {
     if is_ready() {
         return Ok(format!("already initialized: {}", summary_line()));
     }
+    if crate::iommu::is_quarantined() {
+        return Err(String::from(
+            "AMD-Vi GPU domain is quarantined after prior DMA failure; reboot required",
+        ));
+    }
+    if crate::iommu::is_busy() {
+        return Err(String::from(
+            "RTX GPU is currently assigned to the active GPU-service micro-VM",
+        ));
+    }
     let t0 = cpu::now_nanos();
-    let pci = find_tu106m()?;
+    let pci = find_tu106m_pci()?;
+    // Enable PCI Memory Space + Bus Master BEFORE reading BAR0 MMIO (BOOT_0).
+    ring0::pci_enable_bus_master(pci.bus, pci.dev, pci.func);
     let bar0 = pci.bar0;
     let chip_boot0 = rd32(bar0, NV_PMC_BOOT_0);
     let chip_id = chip_id_from_boot0(chip_boot0);
-
-    // Ensure PCI memory decoding + bus mastering are enabled for DMA.
-    ring0::pci_enable_bus_master(pci.bus, pci.dev, pci.func);
+    if chip_id != TU106_CHIP_ID {
+        let pci_cmd = ring0::pci_read32(pci.bus, pci.dev, pci.func, 0x04) & 0xFFFF;
+        return Err(format!(
+            "expected chip_id {:#x}, got {:#x} (BOOT_0={:#010x} pci_cmd={:#06x})",
+            TU106_CHIP_ID, chip_id, chip_boot0, pci_cmd
+        ));
+    }
 
     let (gfw_ok, gfw_ms, gfw_plm, gfw_prog) = wait_gfw_boot_ok(bar0);
     if !gfw_ok {

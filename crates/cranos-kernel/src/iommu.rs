@@ -79,6 +79,11 @@ static IOMMU_QUARANTINED: AtomicBool = AtomicBool::new(false);
 static COMPL_SEQ: AtomicU64 = AtomicU64::new(1);
 static mut RINGS: Option<IommuRings> = None;
 
+/// Returns whether an AMD-Vi GPU isolation domain is currently active.
+pub fn is_busy() -> bool {
+    IOMMU_BUSY.load(Ordering::Acquire)
+}
+
 /// Returns whether a previous GPU isolation teardown quarantined the AMD-Vi domain until reboot.
 pub fn is_quarantined() -> bool {
     IOMMU_QUARANTINED.load(Ordering::Acquire)

@@ -30,7 +30,7 @@ def region(bmp, x, y, w, h):
 
 
 def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
-          expect_import=None, expect_render=None):
+          expect_import=None, expect_render=None, parallel=False, shared=False):
     desktop = Desktop(client, capture)
 
     def job(action, **args):
@@ -44,6 +44,17 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         assert desktop.get("/vm/status")["vm_arena_used_bytes"] == 0
         assert not state()["active"] and not state()["frame_bytes"]
 
+    def menu_rows(bmp, color):
+        x = 264 + 31
+        column = region(bmp, x, 160, 1, 570)
+        bands = []
+        for y in range(len(column) // 3):
+            if column[3*y:3*y+3] == color:
+                if not bands or y > bands[-1][1] + 2:
+                    bands.append([y, y])
+                bands[-1][1] = y
+        return [(x + 20, 160 + sum(band) // 2) for band in bands]
+
     def start(index):
         layout = desktop.post("/desktop", dict(action="open", app="guest", surface_id=0,
                                               x=264, y=72, w=1120, h=735))
@@ -52,16 +63,12 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         menu = desktop.screen(f"launcher-{index}")
         # Each button has a solid left edge. Look for separate rows even
         # when text breaks the horizontal runs of the fill color.
-        x = win["x"] + 31
-        column = region(menu, x, 0, 1, 600)
-        bands = []
-        for y in range(len(column) // 3):
-            if column[3*y:3*y+3] == bytes((149, 88, 33)):
-                if not bands or y > bands[-1][1] + 2:
-                    bands.append([y, y])
-                bands[-1][1] = y
-        assert (len(bands) in (3, 4) if wine else len(bands) == 2), ("Linux menu", bands)
-        desktop.click((x + 20, sum(bands[index]) // 2))
+        rows = menu_rows(menu, bytes((149, 88, 33)))
+        assert (len(rows) in (3, 4) if wine else len(rows) == 2 + int(shared)), ("Linux menu", rows)
+        desktop.click(rows[index])
+        return first_frame(index)
+
+    def first_frame(index):
         launched = time.monotonic()
         deadline = launched + 90
         while time.monotonic() < deadline:
@@ -84,8 +91,8 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
             time.sleep(0.1)
         raise AssertionError("missing first application frame")
 
-    def wait_for(label, predicate):
-        deadline = time.monotonic() + 25
+    def wait_for(label, predicate, timeout=25):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             assert state()["active"]
             bmp = desktop.screen(label)
@@ -125,6 +132,111 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         desktop.post("/desktop", dict(action="close", app="guest", surface_id=surface))
         released()
 
+    def picker():
+        bmp = desktop.screen("apps-button")
+        # Find the blue Apps control beside the traffic buttons.
+        color = bytes((149, 88, 33))
+        for y in range(90, 160):
+            row = region(bmp, 1170, y, 212, 1)
+            pos = row.find(color * 24)
+            if pos >= 0:
+                desktop.click((1170 + pos // 3 + 14, y + 9))
+                break
+        assert state()["menu"], state()
+        return desktop.screen("apps-menu")
+
+    def resume(index, expected):
+        rows = menu_rows(picker(), bytes((86, 103, 24)))
+        assert len(rows) == 2, rows
+        desktop.click(rows[index])
+        info = state()
+        assert info["surface_id"] == expected and info["focused"] and not info["menu"], info
+
+    def together(first):
+        def memory():
+            return desktop.get("/vm/status")["vm_arena_used_bytes"]
+
+        one = memory()
+        rows = menu_rows(picker(), bytes((149, 88, 33)))
+        desktop.click(rows[1])
+        second = first_frame(1)
+        info = state()
+        both = memory()
+        print("Two sessions", info, one, both, flush=True)
+        assert first != second and both > one and info["web"] is None
+        assert [s["surface_id"] for s in info["sessions"]] == [first, second]
+        assert [s["focused"] for s in info["sessions"]] == [False, True]
+        assert job("status", build_id=build) == previous
+        code, _ = client.post_json("/desktop", dict(action="close", app="guest", surface_id=first))
+        assert code == 409 and state()["surface_id"] == second
+        initial = wait_for("calculator", lambda b: b.count(b"\xff\xff\xff") > 200000)
+        desktop.click((789, 531))
+        digits = lambda b: region(b, 1015, 213, 56, 29)
+        desktop.post("/input", dict(type="text", text="77"))
+        entered = wait_for("digits", lambda b: digits(b) != digits(initial))
+        # This third VM is headless. Cancelling its receipt must leave both
+        # interactive guests untouched, even if build and app IDs coincide.
+        params = dict(blk="vol0:/cranos/desktop.img", inputs="", mem_mib=384)
+        queued = job("start", cmd="while :; do :; done", **params)
+        ticket = int(re.search(r"build_id=(\d+)", queued)[1])
+        deadline = time.monotonic() + 20
+        while memory() == both and time.monotonic() < deadline:
+            time.sleep(.1)
+        assert memory() == both + (384 << 20), (memory(), both, job("status", build_id=ticket))
+        result = job("cancel", build_id=ticket)
+        assert "cancelled" in result and memory() == both, result
+        result = job("run", cmd="echo three-live", **params)
+        assert "exit_status=0" in result and "three-live" in result and memory() == both, result
+        print("PASS two interactive guests survived cancellation and reuse of a third guest", flush=True)
+        resume(0, first)
+        if web:
+            assert state()["web"]["received"] > 5
+        resume(0, second)
+        wait_for("resumed", lambda b: digits(b) == digits(entered))
+        resume(0, first)
+        desktop.post("/desktop", dict(action="close", app="guest", surface_id=first))
+        info = state()
+        assert info["surface_id"] == second and len(info["sessions"]) == 1, info
+        assert memory() == both - one and info["web"] is None
+        wait_for("survivor", lambda b: digits(b) == digits(entered))
+        desktop.post("/input", dict(type="text", text="1"))
+        wait_for("survivor-input", lambda b: digits(b) != digits(entered))
+        close(second)
+        print("PASS independent input, focus, network grants and out-of-order memory release")
+
+    def shared_desktop():
+        session = start(2)
+        assert desktop.get("/vm/status")["vm_arena_used_bytes"] == 2048 << 20
+
+        def web_page(bmp):
+            return region(bmp, 270, 241, 270, 55).count(bytes.fromhex("cc6600")) > 800
+
+        def calculator(bmp):
+            return region(bmp, 535, 233, 570, 75).count(bytes(3)) > 6500
+
+        def digits(bmp):
+            return region(bmp, 1016, 241, 60, 31)
+
+        def switch():
+            desktop.post("/input", dict(type="key", code="Tab", alt=True))
+
+        page = wait_for("group-loaded", web_page, 90)
+        if not calculator(page):
+            switch()
+        initial = wait_for("group-overlap", lambda b: web_page(b) and calculator(b))
+        desktop.post("/input", dict(type="text", text="77"))
+        typed = wait_for("group-digits", lambda b: calculator(b) and digits(b) != digits(initial))
+        switch()
+        wait_for("group-chrome", lambda b: web_page(b) and not calculator(b))
+        desktop.post("/input", dict(type="key", code="w", ctrl=True))
+        wait_for("group-survivor", lambda b: calculator(b) and not web_page(b) and digits(b) == digits(typed))
+        desktop.post("/input", dict(type="text", text="1"))
+        wait_for("group-input", lambda b: calculator(b) and digits(b) != digits(typed))
+        info = state()
+        assert len(info["sessions"]) == 1 and info["web"]["received"] > 5, info
+        close(session)
+        print("PASS one shared Linux guest with both clients, focus changes and independent client exit")
+
     def wine_settings():
         third = start(2)
         assert state()["web"] is None
@@ -158,6 +270,9 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
     assert job("status", build_id=build) == previous
     released()
     desktop.post("/desktop", dict(action="workspace", id=2))
+    if shared and not parallel:
+        shared_desktop()
+        return
     first = start(0)
     if web:
         # A DNS response or a browser error page cannot satisfy this check.
@@ -199,9 +314,18 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
             # The skeleton displays the same heading before filling in the
             # feature list. Require the left column of bullet markers too.
             rows = [region(bmp, 303, 326 + i*19, 9, 7) for i in range(12)]
-            return heading.count(bytes(3)) > 600 and all(row.count(bytes(3)) >= 6 for row in rows)
+            # The live font can render each bullet as a 2x2 core. Require
+            # adjacent text on every row as well as the bullet itself.
+            return heading.count(bytes(3)) > 600 and all(
+                row.count(bytes(3)) >= 4 and region(bmp, 318, 321 + i*19, 365, 16).count(bytes(3)) >= 16
+                for i, row in enumerate(rows))
 
         wait_for("chrome-gpu", ready)
+        if parallel:
+            together(first)
+            if shared:
+                shared_desktop()
+            return
         close(first)
         second = start(1)
         assert first != second and state()["web"] is None
@@ -219,7 +343,9 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
     original = wait_for("article", lambda b: b.count(blue) > 120000)
     assert original.count(green) < 5000
     assert job("status", build_id=build) == previous, "launch displaced the compiler receipt"
-    assert job("start", inputs="", cmd="true").startswith("error: Linux guest busy")
+    if parallel:
+        together(first)
+        return
     job("cancel", build_id=state()["instance"])
     assert state()["surface_id"] == first and state()["active"]
     wheel(-8)
@@ -283,6 +409,8 @@ def main():
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--browse-seconds", type=int, default=0, help="alternate Page Down and Home")
+    parser.add_argument("--shared", action="store_true", help="test a third catalog entry from --share chrome,calc --share-web")
+    parser.add_argument("--parallel", action="store_true", help="run Chrome, XCalc and a workspace at once")
     parser.add_argument("--web", action="store_true", help="enable QEMU internet and test the public Chromium site")
     parser.add_argument("--wine", action="store_true", help="exercise Wine after Chrome and XCalc")
     parser.add_argument("--d3d11", type=Path, help="add the compiled Direct3D test to a temporary initramfs")
@@ -291,6 +419,8 @@ def main():
     parser.add_argument("--expect-import", choices=("gpu", "cpu"),
                         help="require the requested XRGB conversion path for every client")
     args = parser.parse_args()
+    if args.shared and (not args.web or args.wine):
+        parser.error("--shared needs the Chrome and XCalc --web fixture without Wine")
     if args.d3d11 and not args.wine:
         parser.error("--d3d11 requires --wine")
     if args.web and args.browse_seconds:
@@ -314,10 +444,10 @@ def main():
                     extra_esp_files=[("CRANOSBL.CPO", str(initrd)),
                                      ("LINUX.CFG", str(args.bundle / "LINUX.CFG"))],
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-        probe(tmp, boot, model_disk=disk, allow_web=args.web, console_token=token,
+        probe(tmp, boot, model_disk=disk, memory_mib=8192 if args.parallel or args.shared else 4096, allow_web=args.web, console_token=token,
               exercise=lambda port: check(CranosClient("127.0.0.1", port, token=token), args.capture,
                                           args.browse_seconds, args.web, args.wine, bool(args.d3d11),
-                                          args.expect_import, args.expect_render))
+                                          args.expect_import, args.expect_render, args.parallel, args.shared))
 
 
 if __name__ == "__main__":

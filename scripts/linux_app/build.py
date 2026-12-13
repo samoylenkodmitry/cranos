@@ -69,6 +69,20 @@ class Image:
         self.write("etc/fonts/fonts.conf",
                    "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>")
 
+    def shared_session(self, programs):
+        # Use a guest-local window manager. Neither X11 nor D-Bus connects
+        # to the builder's desktop. All members run as the same guest UID.
+        for name in ("xfwm4", "xprop", "dbus-daemon", "dbus-run-session"):
+            self.binary("/usr/bin/" + name)
+        self.binary("/usr/lib/xfce4/xfconf/xfconfd")
+        for name in ("dbus-1/session.conf", "dbus-1/services/org.xfce.Xfconf.service",
+                     "glib-2.0/schemas/gschemas.compiled", "xfwm4/defaults"):
+            self.put("/usr/share/" + name)
+        self.directory("/usr/share/themes/Default/xfwm4")
+        self.put("/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml")
+        self.put(HERE / "shared.sh", "apps/shared.sh")
+        self.write("etc/cran-group", " ".join(programs) + "\n")
+
     def software_graphics(self, mesa):
         for lib in ("libGL.so.1", "libGLX_mesa.so.0", "libEGL.so.1", "libEGL_mesa.so.0",
                     "libGLU.so.1", "dri/swrast_dri.so", "gbm/dri_gbm.so"):
@@ -171,6 +185,9 @@ def main():
     parser.add_argument("--out", required=True, type=Path, help="new directory for the image and catalog")
     parser.add_argument("--zim", type=Path, help="a local archive to serve within the browser guest")
     parser.add_argument("--article", help="initial archive path, for example Steam")
+    parser.add_argument("--share", metavar="PROGRAM,PROGRAM",
+                        help="also offer a trusted group in one guest with a shared home and X server")
+    parser.add_argument("--share-web", action="store_true", help="grant public web access to the whole group")
     parser.add_argument("--calculator", action="store_true", help="include XCalc as a second client")
     parser.add_argument("--web", metavar="KERNEL_RELEASE",
                         help="grant public web access and include the TUN module for this Linux guest release")
@@ -205,6 +222,16 @@ def main():
         parser.error("build on the Linux machine with the installed applications")
     if args.article and (not args.zim or not re.fullmatch(r"[A-Za-z0-9_./%-]+", args.article)):
         parser.error("--article requires --zim and an encoded article path")
+    group = args.share.split(",") if args.share is not None else []
+    if args.share_web and (not group or not args.web):
+        parser.error("--share-web requires --share and --web")
+    if group:
+        available = {name for name, enabled in [
+            ("chrome", not args.no_chrome), ("calc", args.calculator),
+            ("wine", args.wine or args.steam), ("steam", args.steam),
+        ] if enabled}
+        if len(group) < 2 or len(set(group)) != len(group) or not set(group) <= available:
+            parser.error("--share needs distinct installed program names (chrome, calc, wine, steam)")
     if args.out.exists():
         parser.error("output directory already exists")
     with tempfile.TemporaryDirectory(dir=args.out.parent) as temporary:
@@ -233,6 +260,14 @@ def main():
                 image.write("steam-no-cef-sandbox", "1\n")
                 label = "Steam (CEF sandbox off)"
             catalog += f"desktop steam+web+ports=27015-27050+ram=3072 {label}\n"
+        if group:
+            image.shared_session(group)
+            grant = "+web" if args.share_web else ""
+            label = "Shared web" if args.share_web else "Shared"
+            if "steam" in group and args.steam_no_cef_sandbox:
+                label = "Shared CEF off"
+            group_mib = 3072 if "steam" in group else 2048
+            catalog += f"desktop shared{grant}+ram={group_mib} {label} {','.join(group)}\n"
         files = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file())
         size = files + max(192 << 20, files // 8)
         result = temp / "output"

@@ -5,7 +5,7 @@ use crate::render::Backend;
 use alloc::{format, string::String, vec::Vec};
 
 pub const MAX_BYTES: usize = 4096;
-const MAX_ENTRIES: usize = 4;
+const MAX_ENTRIES: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -220,6 +220,7 @@ mod tests {
         }
         assert!(parse(&[0xff]).is_err());
         assert!(parse(&[b' '; MAX_BYTES + 1]).is_err());
-        assert!(parse(b"one a A\none b B\none c C\none d D\none e E").is_err());
+        assert!(parse(b"one a A\none b B\none c C\none d D\none e E").is_ok());
+        assert!(parse(b"one a A\none b B\none c C\none d D\none e E\none f F").is_err());
     }
 }

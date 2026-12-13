@@ -1,4 +1,4 @@
-//! A single foreground Linux or remote surface. Only the desktop thread
+//! Independent Linux sessions share a foreground viewport. Only the desktop thread
 //! consumes pixels. Dropping the producer retires its input and pending frame.
 use crate::desktop::{AppId, DesktopState, TITLE_BAR_H};
 use crate::desktop_apps::{DeBtn, de_txt};
@@ -30,10 +30,22 @@ pub fn catalog() -> &'static [linux_app::Entry] {
     CATALOG.get().map(Vec::as_slice).unwrap_or_default()
 }
 
-static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
-static CLOSED: Mutex<Option<String>> = Mutex::new(None);
+struct Windows {
+    // Last entry owns the desktop viewport. The other channels keep only
+    // their last displayed image and the newest pending frame.
+    items: Vec<Window>,
+    menu: bool,
+    closed: Option<String>,
+}
+
+static WINDOWS: Mutex<Windows> = Mutex::new(Windows {
+    items: Vec::new(),
+    menu: false,
+    closed: None,
+});
 
 struct Window {
+    app: Option<usize>,
     channel: Channel,
     front: Option<ImageBitmap>,
     size: (u32, u32),
@@ -58,8 +70,56 @@ struct Window {
     render: Option<(Backend, Stats)>,
 }
 
-fn window() -> MutexGuard<'static, Option<Window>> {
-    WINDOW.lock().unwrap_or_else(|e| e.into_inner())
+fn windows() -> MutexGuard<'static, Windows> {
+    WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Window {
+    fn focus(&mut self, focused: bool, now: u64) {
+        if self.focused == focused { return; }
+        self.focused = focused;
+        self.modifiers = [false; 3];
+        let id = self.channel.id;
+        if id.instance != 0 {
+            self.channel.push(id, FOCUS, focused as u32, 0, now);
+        }
+    }
+}
+
+impl Windows {
+    fn find(&mut self, id: Binding) -> Option<&mut Window> {
+        self.items.iter_mut().find(|w| w.channel.id == id)
+    }
+
+    fn blur(&mut self) {
+        if let Some(w) = self.items.last_mut() {
+            w.focus(false, cpu::now_nanos());
+        }
+    }
+}
+
+/// A zero target toggles the session picker. A stale action cannot switch
+/// a replacement surface or revive a cancelled instance.
+pub fn select(from: u64, to: u64) -> bool {
+    let mut slots = windows();
+    let Some(w) = slots.items.last() else { return false };
+    if w.channel.id.surface != from || w.app.is_none() { return false; }
+    if to == 0 {
+        slots.blur();
+        slots.menu = !slots.menu;
+    } else {
+        let Some(i) = slots.items.iter().position(|w| w.channel.id.surface == to) else { return false };
+        slots.blur();
+        let mut next = slots.items.remove(i);
+        next.opening = true;
+        slots.items.push(next);
+        slots.menu = false;
+    }
+    true
+}
+
+pub fn has_apps() -> bool {
+    windows().items.last().is_some_and(|w| w.app.is_some())
 }
 
 pub struct Lease(pub Binding, Option<String>);
@@ -67,15 +127,28 @@ pub struct Lease(pub Binding, Option<String>);
 impl Lease {
     // Instance zero belongs to the CRNW connection. Build and application IDs are nonzero.
     pub fn attach(instance: u64, origin: Option<(u32, u32)>) -> Result<Self, &'static str> {
-        let mut slot = window();
-        if slot.is_some() {
+        Self::open(instance, origin, None)
+    }
+
+    pub fn application(instance: u64, index: usize) -> Result<Self, &'static str> {
+        Self::open(instance, None, Some(index))
+    }
+
+    fn open(instance: u64, origin: Option<(u32, u32)>, app: Option<usize>) -> Result<Self, &'static str> {
+        let mut slots = windows();
+        if slots.items.iter().any(|w| w.app.is_none() || app.is_none())
+            || slots.items.len() >= crate::tools::APP_SLOTS
+        {
             return Err("guest window busy");
         }
+        slots.blur();
+        slots.menu = false;
         let id = Binding {
             instance,
             surface: cranos_runtime::lifecycle::allocate_id(),
         };
-        *slot = Some(Window {
+        slots.items.push(Window {
+            app,
             channel: Channel::new(id),
             front: None,
             size: (0, 0),
@@ -117,42 +190,42 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut slot = window();
-        if slot.as_ref().is_some_and(|w| w.channel.id == self.0) {
-            *slot = None;
-            *CLOSED.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(self.1.take().unwrap_or_default());
+        let mut slots = windows();
+        let Some(i) = slots.items.iter().position(|w| w.channel.id == self.0) else { return };
+        slots.items.remove(i);
+        if i == slots.items.len() {
+            slots.menu = false;
+            if let Some(next) = slots.items.last_mut() { next.opening = true; }
         }
+        slots.closed = Some(self.1.take().unwrap_or_default());
     }
 }
 
 pub fn surface() -> u64 {
-    window().as_ref().map_or(0, |w| w.channel.id.surface)
+    windows().items.last().map_or(0, |w| w.channel.id.surface)
 }
 
 pub fn close(surface: u64) {
-    let id = window().as_ref().map(|w| w.channel.id);
-    if let Some(id) = id
-        && id.surface == surface
-    {
+    let active = windows().items.last().map(|w| (w.channel.id, w.app.is_some()));
+    if let Some((id, app)) = active && id.surface == surface {
         if id.instance == 0 {
             crate::remote_window::close_active(true);
         } else {
-            crate::tools::close_guest(id.instance);
+            crate::tools::close_guest(id.instance, app);
         }
     }
 }
 
 pub fn record_render(owner: Binding, backend: Backend, stats: Stats) {
-    if let Some(w) = window().as_mut().filter(|w| w.channel.id == owner) {
+    if let Some(w) = windows().find(owner) {
         w.render = Some((backend, stats));
     }
 }
 
 /// This is surface format conversion only. The application owns rendering.
 pub fn import_xrgb(id: Binding, width: u32, height: u32, pixels: &mut [u8]) {
-    let mut slot = window();
-    let Some(w) = slot.as_mut().filter(|w| w.channel.id == id) else { return };
+    let mut slot = windows();
+    let Some(w) = slot.find(id) else { return };
     let start = cpu::now_nanos();
     let gpu = crate::nvgpu_ui::is_ready()
         && crate::vram_arbiter::can_submit_ui_gpu()
@@ -172,20 +245,19 @@ pub fn import_xrgb(id: Binding, width: u32, height: u32, pixels: &mut [u8]) {
 }
 
 pub fn publish(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>) -> bool {
-    window()
-        .as_mut()
+    windows().find(id)
         .is_some_and(|w| w.channel.publish(id, width, height, pixels))
 }
 
 pub fn rejected(id: Binding) {
-    if let Some(w) = window().as_mut().filter(|w| w.channel.id == id) {
+    if let Some(w) = windows().find(id) {
         w.channel.rejected += 1;
     }
 }
 
 pub fn poll(id: Binding) -> Option<u64> {
-    let mut slot = window();
-    let w = slot.as_mut().filter(|w| w.channel.id == id)?;
+    let mut slot = windows();
+    let w = slot.find(id)?;
     let ev = w.channel.poll(id);
     // Polling an empty input queue only means the bridge is idle. Give
     // the X server and client time to handle a delivered event on this
@@ -197,9 +269,9 @@ pub fn poll(id: Binding) -> Option<u64> {
     Some(ev)
 }
 
-pub fn sleeping() -> bool {
-    window().as_ref().is_some_and(|w| {
-        w.channel.id.instance != 0
+pub fn sleeping(instance: u64, app: bool) -> bool {
+    windows().items.iter().any(|w| {
+        w.channel.id.instance == instance && w.app.is_some() == app
             && w.channel.queued() == 0
             && cpu::now_nanos() < w.idle_until
             && !crate::net::guest::readable(w.channel.id)
@@ -261,8 +333,9 @@ pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
         }
         _ => return false,
     };
-    let mut slot = window();
-    let Some(w) = slot.as_mut() else {
+    let mut slot = windows();
+    if slot.menu { return false; }
+    let Some(w) = slot.items.last_mut() else {
         return false;
     };
     if w.channel.id.instance == 0 {
@@ -289,8 +362,9 @@ pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
 }
 
 fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
-    let mut slot = window();
-    let Some(w) = slot.as_mut().filter(|w| w.channel.id == id) else {
+    let mut slot = windows();
+    if slot.menu { return; }
+    let Some(w) = slot.items.last_mut().filter(|w| w.channel.id == id) else {
         return;
     };
     if id.instance == 0 {
@@ -328,15 +402,14 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
 
 /// Apply lifecycle transitions and consume only the latest complete frame.
 pub fn sync(s: &mut UiShared) -> bool {
-    let closed = CLOSED.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut slot = window();
-    let Some(w) = slot.as_mut() else {
-        let Some(message) = closed else {
-            return false;
-        };
-        if !message.is_empty() {
-            s.desktop.show_toast(message, cpu::now_nanos());
-        }
+    let mut slot = windows();
+    let closed = slot.closed.take();
+    if let Some(message) = closed.as_ref().filter(|s| !s.is_empty()) {
+        s.desktop.show_toast(message.clone(), cpu::now_nanos());
+    }
+    let menu = slot.menu;
+    let Some(w) = slot.items.last_mut() else {
+        if closed.is_none() { return false; }
         s.desktop.close(AppId::Guest);
         s.notify();
         return true;
@@ -345,21 +418,14 @@ pub fn sync(s: &mut UiShared) -> bool {
     let now = cpu::now_nanos();
     w.max_tick_us = w.max_tick_us.max(now.saturating_sub(w.last_tick) / 1000);
     w.last_tick = now;
-    let mut changed = w.opening;
+    let mut changed = w.opening || closed.is_some();
     let d = &mut s.desktop;
     if w.opening {
         d.open_or_focus(AppId::Guest);
         w.opening = false;
     }
-    let focus = focused(d);
-    if w.focused != focus {
-        w.focused = focus;
-        w.modifiers = [false; 3];
-        if id.instance != 0 {
-            w.channel.push(id, FOCUS, focus as u32, 0, now);
-        }
-    }
-    if d.is_visible(AppId::Guest) {
+    w.focus(!menu && focused(d), now);
+    if !menu && d.is_visible(AppId::Guest) {
         let host = d.windows[AppId::Guest.index()];
         let rect = if d.layout == crate::desktop::LayoutMode::Floating && !host.maximized {
             host.rect
@@ -405,7 +471,7 @@ pub fn sync(s: &mut UiShared) -> bool {
 }
 
 pub fn presented() {
-    if let Some(w) = window().as_mut()
+    if let Some(w) = windows().items.last_mut()
         && w.seq != w.presented
         && w.drawn == w.seq
         && w.focused
@@ -419,10 +485,15 @@ pub fn presented() {
 }
 
 pub fn status_json() -> String {
-    let slot = window();
-    let Some(w) = slot.as_ref() else {
+    let slot = windows();
+    let Some(w) = slot.items.last() else {
         return String::from(r#"{"active":false,"pending":false,"queued":0,"frame_bytes":0}"#);
     };
+    let sessions: Vec<String> = slot.items.iter().map(|item| format!(
+        r#"{{"surface_id":{},"instance":{},"frames":{},"consumed":{},"focused":{}}}"#,
+        item.channel.id.surface, item.channel.id.instance, item.channel.frames,
+        item.channel.consumed, item.focused,
+    )).collect();
     let c = &w.channel;
     let render = match w.render {
         None => String::from("null"),
@@ -436,10 +507,12 @@ pub fn status_json() -> String {
     };
     format!(
         concat!(
-            r#"{{"active":true,"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
+            r#"{{"active":true,"sessions":[{}],"menu":{},"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
             r#""frames":{},"rejected":{},"presented":{},"pending":{},"frame_bytes":{},"queued":{},"consumed":{},"dropped":{},"#,
             r#""gpu_imports":{},"cpu_imports":{},"import_us":{},"render":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{}}}"#
         ),
+        sessions.join(","),
+        slot.menu,
         c.id.instance,
         c.id.surface,
         w.focused,
@@ -459,7 +532,7 @@ pub fn status_json() -> String {
         w.cpu_imports,
         w.import_us,
         render,
-        crate::net::guest::status(),
+        crate::net::guest::status(c.id),
         w.input_frames,
         w.latency_us,
         w.max_tick_us
@@ -467,28 +540,40 @@ pub fn status_json() -> String {
 }
 
 pub fn subtitle() -> String {
-    match window().as_ref() {
+    match windows().items.last() {
         None => "Disposable Linux".into(),
         Some(w) if w.channel.id.instance == 0 => "Remote display".into(),
         Some(w) if w.front.is_none() => "Starting Linux".into(),
-        Some(w) => format!("Linux    {} x {}", w.size.0, w.size.1),
+        Some(w) => {
+            let label = w.app.and_then(|i| catalog().get(i)).map_or("Linux", |a| a.label.as_str());
+            format!("{label}    {} x {}", w.size.0, w.size.1)
+        }
     }
 }
 
 #[allow(non_snake_case)]
 #[composable(no_skip)]
-pub fn GuestView(revision: u64, start: impl Fn(Option<usize>) + Clone + 'static) {
+pub fn GuestView(
+    revision: u64,
+    start: impl Fn(Option<usize>) + Clone + 'static,
+    resume: impl Fn(u64, u64) + Clone + 'static,
+) {
     let _ = revision;
-    let view = window()
-        .as_ref()
-        .map(|w| (w.channel.id, w.seq, w.front.clone()));
+    let (view, running, from) = {
+        let slot = windows();
+        let current = slot.items.last();
+        let from = current.map_or(0, |w| w.channel.id.surface);
+        let view = current.filter(|_| !slot.menu).map(|w| (w.channel.id, w.seq, w.front.clone()));
+        let running: Vec<_> = slot.items.iter().filter_map(|w| Some((w.app?, w.channel.id.surface))).collect();
+        (view, running, from)
+    };
     if let Some((id, seq, Some(image))) = view {
         Box(
             Modifier::empty()
                 .fill_max_size()
                 .draw_behind(move |scope| {
                     scope.draw_image(image.clone());
-                    if let Some(w) = window().as_mut().filter(|w| w.channel.id == id) {
+                    if let Some(w) = windows().items.last_mut().filter(|w| w.channel.id == id) {
                         w.drawn = seq;
                     }
                 })
@@ -527,10 +612,20 @@ pub fn GuestView(revision: u64, start: impl Fn(Option<usize>) + Clone + 'static)
             } else if entries.is_empty() {
                 "Drag to draw. Select a color below the canvas or press 1 to 8. The arrow keys move the cursor. Space paints. Escape exits."
             } else {
-                "Each application starts a new guest. Closing its window discards the session."
+                "Apps switches between sessions. Close ends the selected session and discards its files."
             };
             Text(help.to_owned(), Modifier::empty(), de_txt(ink, 14.));
             if !busy {
+                for &(index, surface) in &running {
+                    let select = resume.clone();
+                    DeBtn(
+                        format!("Resume {}  #{}", entries[index].label, surface),
+                        Color::from_rgb_u8(24, 103, 86),
+                        ink,
+                        move || select(from, surface),
+                    );
+                }
+                if running.len() >= crate::tools::APP_SLOTS { return; }
                 for (index, entry) in entries.iter().enumerate() {
                     let launch = start.clone();
                     DeBtn(

@@ -44,6 +44,11 @@ impl<T: 'static> Slot<T> {
         }
     }
 
+    pub fn running_id(&self) -> Option<u64> {
+        self.work.as_ref()?;
+        self.receipt.as_ref().map(|r| r.id)
+    }
+
     pub fn busy(&self) -> bool {
         self.work.is_some()
     }
@@ -128,6 +133,7 @@ mod tests {
             })
             .unwrap();
         slot.tick(|| 0);
+        assert_eq!(slot.running_id(), Some(4));
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert!(!slot.cancel(3, || "stale"));
         assert!(slot.start(|| (5, async { "busy" })).is_err());
@@ -139,6 +145,7 @@ mod tests {
         assert!(!slot.cancel(4, || "stale"));
         slot.tick(|| 0);
         slot.tick(|| 0);
+        assert_eq!(slot.running_id(), None);
         assert_eq!(slot.polls, 1);
         assert_eq!(next.result(), Some(&"done"));
         assert_eq!(old.result(), Some(&"cancelled"));

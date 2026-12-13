@@ -3256,6 +3256,11 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         s.notify();
                     }
                 }
+                UiAction::SelectGuest(from, to) => {
+                    if live_window::select(from, to) {
+                        shared.borrow_mut().notify();
+                    }
+                }
                 UiAction::CloseGuest(surface) => {
                     if surface == live_window::surface() {
                         live_window::close(surface);

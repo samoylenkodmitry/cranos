@@ -421,9 +421,8 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
         None,
     )
     .await?;
-    if result.arena_bytes_after != 0 {
-        return Err("compiler guest still allocated".into());
-    }
+    // The SVM runner has verified this guest's lease. Other applications
+    // may still hold independent arena reservations.
     let bytes = result
         .out_files
         .into_iter()
@@ -495,9 +494,10 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
     app.show();
     let report = app.report();
     crate::kprintln!(
-        "[rust_app] verified build={} bytes={} arena_bytes_after=0",
+        "[rust_app] verified build={} bytes={} arena_bytes_after={}",
         id,
-        app.current.bytes.len()
+        app.current.bytes.len(),
+        result.arena_bytes_after
     );
     Ok(report)
 }

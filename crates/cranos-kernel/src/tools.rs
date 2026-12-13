@@ -183,45 +183,56 @@ pub struct BuildReceipt {
     tool: &'static str,
 }
 type BuildSlot = crate::build_job::Slot<(String, String)>;
-// One SVM arena, two independent owners. An installed app must not displace
-// a completed compiler receipt or import or publish compiler workspace files.
+// Two interactive application slots leave space for a compiler and GPU service.
+// Compiler IDs and application instance IDs have independent namespaces.
+pub const APP_SLOTS: usize = cranos_runtime::guest_memory::SLOTS - 2;
 struct GuestJobs {
     build: BuildSlot,
-    application: crate::build_job::Slot<()>,
+    apps: [crate::build_job::Slot<()>; APP_SLOTS],
+    next: usize,
 }
 static GUESTS: std::sync::Mutex<GuestJobs> = std::sync::Mutex::new(GuestJobs {
     build: BuildSlot::new(),
-    application: crate::build_job::Slot::new(),
+    apps: [const { crate::build_job::Slot::new() }; APP_SLOTS],
+    next: 0,
 });
 
 fn guests() -> std::sync::MutexGuard<'static, GuestJobs> {
     GUESTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// Poll one runnable job per desktop pass. An idle X11 client cannot suppress
+// a compiler or another app. Every guest restores the host before yielding.
 pub fn poll_guest() -> bool {
-    if crate::live_window::sleeping() { return false; }
     let mut jobs = guests();
-    if jobs.application.busy() {
-        jobs.application.tick(cpu::now_nanos);
-        jobs.application.busy()
-    } else {
-        jobs.build.tick(cpu::now_nanos);
-        jobs.build.busy()
+    for _ in 0..=APP_SLOTS {
+        let i = jobs.next;
+        jobs.next = (i + 1) % (APP_SLOTS + 1);
+        let app = i < APP_SLOTS;
+        let id = if app { jobs.apps[i].running_id() } else { jobs.build.running_id() };
+        let Some(id) = id else { continue };
+        if crate::live_window::sleeping(id, app) { continue; }
+        if app {
+            jobs.apps[i].tick(cpu::now_nanos);
+        } else {
+            jobs.build.tick(cpu::now_nanos);
+        }
+        return true;
     }
+    false
 }
 
 pub fn cancel_build(id: u64) {
     guests().build.cancel(id, || cancelled(id));
 }
 
-// The caller has validated the current surface. Compiler cancellation on
-// its own cannot address the application, even when the two IDs coincide.
-pub fn close_guest(id: u64) {
-    let mut jobs = guests();
-    if jobs.application.busy() {
-        jobs.application.cancel(id, || ());
+pub fn close_guest(id: u64, application: bool) {
+    if application {
+        for slot in &mut guests().apps {
+            if slot.cancel(id, || ()) { break; }
+        }
     } else {
-        jobs.build.cancel(id, || cancelled(id));
+        cancel_build(id);
     }
 }
 
@@ -2342,7 +2353,6 @@ fn rust_app(json: &str) -> ToolOutcome {
         Err(e) => return finish(Err(e)),
     };
     let mut jobs = guests();
-    if jobs.application.busy() { return finish(Err("Linux guest busy".into())); }
     let slot = &mut jobs.build;
     let receipt = match slot.start(|| {
         let id = crate::svm::begin_build();
@@ -2374,16 +2384,16 @@ pub fn start_guest(entry: Option<usize>) -> String {
         return "error: unknown Linux application".into();
     };
     let mut jobs = guests();
-    if jobs.build.busy() || jobs.application.busy() {
-        return "error: Linux guest busy".into();
-    }
+    let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
+        return "error: both Linux application slots are in use".into();
+    };
     let id = cranos_runtime::lifecycle::allocate_id();
-    let mut lease = match crate::live_window::Lease::attach(id, None) {
+    let mut lease = match crate::live_window::Lease::application(id, index) {
         Ok(lease) => lease,
         Err(reason) => return format!("error: {reason}"),
     };
     let surface = lease.0.surface;
-    let result = jobs.application.start(|| (id, async move {
+    let result = slot.start(|| (id, async move {
         if let Err(reason) = crate::svm::run_installed(target, lease.0).await {
             lease.failed(&reason);
         }
@@ -2399,7 +2409,6 @@ fn submit_build(json: &str) -> ToolOutcome {
     let error = |msg: &str| ToolOutcome::plain(
         "vm_exec".into(), "[vm_exec error]".into(), format!("error: {msg}"));
     let mut jobs = guests();
-    let application_busy = jobs.application.busy();
     let slot = &mut jobs.build;
     match action.as_str() {
         "cancel" | "status" => {
@@ -2418,7 +2427,6 @@ fn submit_build(json: &str) -> ToolOutcome {
             ))
         }
         "run" | "start" | "window" => {
-            if application_busy { return error("Linux guest busy"); }
             if slot.busy() { return error("builder busy"); }
             let interactive = action == "window";
             if interactive && crate::live_window::surface() != 0 {

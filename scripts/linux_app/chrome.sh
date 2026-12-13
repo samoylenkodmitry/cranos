@@ -14,6 +14,16 @@ fi
 if [[ ${CRANOS_WEB:-0} == 1 && -s /mnt/url ]]; then
     page=$(< /mnt/url)
 fi
+gpu_flags=()
+if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
+    gpu_flags=(
+        --use-gl=angle --use-angle=vulkan
+        --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+        --enable-unsafe-webgpu
+        --ignore-gpu-blocklist
+    )
+fi
 /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \
     --no-default-browser-check --disable-background-networking \
-    --disable-sync --ozone-platform=x11 --window-position=0,0 --window-size=1120,700 "$page"
+    --disable-sync --ozone-platform=x11 --window-position=0,0 --window-size=1120,700 \
+    "${gpu_flags[@]}" "$page"

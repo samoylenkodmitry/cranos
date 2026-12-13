@@ -1,7 +1,10 @@
 #!/bin/bash
 set -eu
 cd "$WINEPREFIX/drive_c/Program Files (x86)/Steam"
-options=(-cef-disable-gpu -language english)
+options=(-language english)
+if [[ ${CRANOS_VENUS:-0} != 1 ]]; then
+    options+=(-cef-disable-gpu)
+fi
 if [[ -f /mnt/steam-no-cef-sandbox ]]; then
     options+=(-no-cef-sandbox)
 fi

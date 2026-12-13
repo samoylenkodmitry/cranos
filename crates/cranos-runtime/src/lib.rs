@@ -9,6 +9,7 @@ pub mod guest;
 pub mod guest_net;
 pub mod hid_mouse;
 pub mod interactive;
+pub mod iommu_domain;
 pub mod lifecycle;
 pub mod linux_app;
 #[cfg(target_os = "zkvm")]

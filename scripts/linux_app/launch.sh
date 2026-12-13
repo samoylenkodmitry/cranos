@@ -57,13 +57,15 @@ if [[ ${CRANOS_NVENC:-0} == 1 ]]; then
     nvenc_dev=
     dev_hvc=()
     for dev in /dev/hvc*; do
-        [[ -c $dev ]] && dev_hvc+=("$dev")
+        if [[ -c $dev ]] && ( : < "$dev" ) 2>/dev/null; then
+            dev_hvc+=("$dev")
+        fi
     done
     addr_matches=()
     for hvc in /sys/class/tty/hvc*; do
         [[ -d $hvc/device ]] || continue
         dev=/dev/${hvc##*/}
-        [[ -c $dev ]] || continue
+        [[ -c $dev ]] && ( : < "$dev" ) 2>/dev/null || continue
         phys=$(cd "$hvc/device" && pwd -P)
         if [[ $phys == *d0005000* ]]; then
             addr_matches+=("$dev")

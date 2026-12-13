@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Verify NVENC HVC device discovery and network fail-closed checks in scripts/linux_app/launch.sh."""
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+LAUNCH_SH = (HERE / "launch.sh").read_text(encoding="utf-8")
+NVENC_BLOCK = LAUNCH_SH[
+    LAUNCH_SH.index("if [[ ${CRANOS_NVENC:-0}") : LAUNCH_SH.index("if [[ ${CRANOS_WEB:-0}")
+]
+NET_GUARD_LINE = next(
+    line.strip() for line in LAUNCH_SH.splitlines() if "[[ -x /mnt/net ]]" in line
+)
+
+
+def run_nvenc_block(root: Path) -> subprocess.CompletedProcess[str]:
+    script = re.sub(r"/(dev|sys)/(?=hvc|class/tty|\$)", f"{root}/\\1/", NVENC_BLOCK)
+    prelude = (
+        "set -euo pipefail; "
+        "chown() { :; }; chmod() { :; }; "
+        "CRANOS_NVENC=1; "
+    )
+    return subprocess.run(
+        ["bash", "-c", prelude + script + '\nprintf "%s\\n" "${CRANOS_NVENC_DEVICE:-}"'],
+        text=True,
+        capture_output=True,
+        start_new_session=True,
+        timeout=5,
+    )
+
+
+class LaunchNvencDiscoveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # In a session without a controlling TTY, /dev/tty is a real character device whose open
+        # fails (like unbacked hvc1..hvc7 returning ENODEV) while /dev/null opens cleanly.
+        probe = subprocess.run(
+            [
+                "bash",
+                "-c",
+                "[[ -c /dev/tty && -c /dev/null ]] && ( : < /dev/null ) && ! ( : < /dev/tty ) 2>/dev/null",
+            ],
+            start_new_session=True,
+            timeout=5,
+        )
+        if probe.returncode != 0:
+            raise unittest.SkipTest("session lacks unopenable /dev/tty fixture support")
+
+    def _make_hvc_tree(
+        self,
+        root: Path,
+        nodes: dict[int, tuple[bool, str | None]],
+    ) -> None:
+        (root / "dev").mkdir()
+        (root / "sys/class/tty").mkdir(parents=True)
+        for idx, (live, addr_dir) in nodes.items():
+            (root / f"dev/hvc{idx}").symlink_to("/dev/null" if live else "/dev/tty")
+            tty_dir = root / f"sys/class/tty/hvc{idx}"
+            tty_dir.mkdir()
+            if addr_dir is not None:
+                target = root / "sys/devices/platform" / addr_dir / f"virtio{idx}"
+                target.mkdir(parents=True, exist_ok=True)
+                (tty_dir / "device").symlink_to(target)
+
+    def test_linux_618_eight_nodes_single_live_selects_live_device(self) -> None:
+        for live_idx in (0, 4):
+            with self.subTest(live_idx=live_idx), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                nodes = {i: (i == live_idx, None) for i in range(8)}
+                self._make_hvc_tree(root, nodes)
+                res = run_nvenc_block(root)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout.strip(), str(root / f"dev/hvc{live_idx}"))
+
+    def test_linux_618_eight_nodes_zero_or_multiple_live_fail_closed(self) -> None:
+        for live_set in (set(), {0, 3}, {0, 1, 2}):
+            with self.subTest(live_set=live_set), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                nodes = {i: (i in live_set, None) for i in range(8)}
+                self._make_hvc_tree(root, nodes)
+                res = run_nvenc_block(root)
+                self.assertEqual(res.returncode, 76, (res.stdout, res.stderr))
+
+    def test_address_match_disambiguates_multiple_live_nodes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_hvc_tree(
+                root,
+                {
+                    0: (True, "d0000000.virtio_mmio"),
+                    1: (True, "d0005000.virtio_mmio"),
+                    2: (False, None),
+                },
+            )
+            res = run_nvenc_block(root)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), str(root / "dev/hvc1"))
+
+    def test_dead_address_match_is_ignored_and_duplicate_live_match_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_hvc_tree(
+                root,
+                {
+                    0: (False, "d0005000.virtio_mmio"),
+                    1: (True, "d0005000.virtio_mmio"),
+                },
+            )
+            res = run_nvenc_block(root)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), str(root / "dev/hvc1"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_hvc_tree(
+                root,
+                {
+                    0: (True, "d0005000.virtio_mmio"),
+                    1: (True, "d0005000.virtio_mmio"),
+                },
+            )
+            res = run_nvenc_block(root)
+            self.assertEqual(res.returncode, 76, (res.stdout, res.stderr))
+
+    def test_missing_dev_nodes_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "dev").mkdir()
+            (root / "sys/class/tty").mkdir(parents=True)
+            res = run_nvenc_block(root)
+            self.assertEqual(res.returncode, 76, (res.stdout, res.stderr))
+
+    def test_vr_network_guard_requires_executable_net_helper(self) -> None:
+        self.assertEqual(NET_GUARD_LINE, "[[ -x /mnt/net ]] || exit 77")
+
+
+if __name__ == "__main__":
+    unittest.main()

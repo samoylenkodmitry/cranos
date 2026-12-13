@@ -1,0 +1,416 @@
+//! Dynamic 4-level AMD `NPT` (Nested Page Table) page-table allocator and transition engine.
+//!
+//! Consumes validated [`NptDiff`] and [`NptSpan`] plans from [`cranos_runtime::npt_plan`] to
+//! map guest RAM (2 MiB WB leaves), PCIe passthrough BARs (2 MiB/4 KiB WC/UC/RO leaves with
+//! 4 KiB MSI-X trap holes), and future host-visible Venus blobs while guaranteeing:
+//! - Guest RAM `[0, ram_end)` is immutable after construction (no BAR or blob diff can clobber it).
+//! - Unmaps execute and issue a full fence + TLB flush callback before any replacement mapping.
+//! - Dynamically allocated PDPT/PD/PT pages live in CranOS's identity-mapped 4 KiB slab and are
+//!   reclaimed automatically on [`Drop`] once `VMRUN` has exited.
+
+use alloc::alloc::{Layout, alloc_zeroed};
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ops::Range;
+use core::sync::atomic::{Ordering, fence};
+
+use cranos_runtime::npt_plan::{NptDiff, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
+
+const NPT_PRESENT: u64 = 1 << 0;
+const NPT_WRITABLE: u64 = 1 << 1;
+const NPT_USER: u64 = 1 << 2;
+const NPT_PS_HUGE: u64 = 1 << 7;
+const NPT_TABLE_FLAGS: u64 = NPT_PRESENT | NPT_WRITABLE | NPT_USER;
+const NPT_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+const MAX_CANONICAL_GPA: u64 = 1u64 << 48;
+const MAX_DIFF_TABLE_PAGES: usize = 4096;
+const MAX_LIVE_TABLE_PAGES: usize = 4096;
+
+#[repr(C, align(4096))]
+struct NptPage([u64; 512]);
+
+fn alloc_zeroed_page() -> Result<Box<NptPage>, String> {
+    let layout = Layout::new::<NptPage>();
+    let ptr = unsafe { alloc_zeroed(layout) as *mut NptPage };
+    if ptr.is_null() {
+        return Err(String::from("out of memory allocating 4 KiB NPT page"));
+    }
+    let pa = ptr as u64;
+    if !pa.is_multiple_of(PAGE_4K) || (pa & !NPT_ADDR_MASK) != 0 {
+        // Reconstruct Box so allocation is freed before returning error.
+        let _ = unsafe { Box::from_raw(ptr) };
+        return Err(format!("NPT page allocation {pa:#x} is not a valid 4 KiB physical frame"));
+    }
+    Ok(unsafe { Box::from_raw(ptr) })
+}
+
+/// Owned 4-level AMD NPT hierarchy supporting mixed 2 MiB and 4 KiB mappings across 48-bit GPAs.
+pub struct NptTable {
+    pml4: Box<NptPage>,
+    pages: BTreeMap<u64, Box<NptPage>>,
+    ram_end: u64,
+}
+
+impl NptTable {
+    /// Builds a fresh NPT mapping guest RAM `[0, size_bytes)` to `[guest_hpa, guest_hpa + size_bytes)`
+    /// via 2 MiB Write-Back leaf PDEs.
+    pub fn new_guest_ram(guest_hpa: u64, size_bytes: usize) -> Result<Self, String> {
+        let size_u64 = size_bytes as u64;
+        if size_bytes == 0
+            || !guest_hpa.is_multiple_of(PAGE_2M)
+            || !size_u64.is_multiple_of(PAGE_2M)
+        {
+            return Err(format!(
+                "NPT guest RAM {guest_hpa:#x} ({size_u64:#x} B) must be non-zero and 2 MiB aligned"
+            ));
+        }
+        let mut table = Self {
+            pml4: alloc_zeroed_page()?,
+            pages: BTreeMap::new(),
+            ram_end: 0,
+        };
+        let chunks = size_u64 / PAGE_2M;
+        let mut pool = Vec::new();
+        for i in 0..chunks {
+            let gpa = i * PAGE_2M;
+            let hpa = guest_hpa + gpa;
+            let entry = (hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
+            table.install_2m_leaf(gpa, entry, &mut pool)?;
+        }
+        table.ram_end = size_u64;
+        fence(Ordering::SeqCst);
+        Ok(table)
+    }
+
+    /// Physical address of the 4 KiB PML4 root page to write into `VMCB_N_CR3`.
+    pub fn root_pa(&self) -> u64 {
+        (&*self.pml4 as *const NptPage) as u64
+    }
+
+    /// Number of dynamically allocated non-root NPT table pages (PDPT, PD, PT) currently live.
+    pub fn table_page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Applies an [`NptDiff`] atomically with respect to page-table allocation:
+    /// 1. Validates every range/span and pre-allocates enough 4 KiB table pages for all worst-case
+    ///    splits and new leaves before mutating any PTE/PDE (if allocation fails, the existing NPT
+    ///    remains completely untouched).
+    /// 2. Unmaps all ranges in `diff.unmap_guest_ranges`, fences, and invokes `flush_tlb`.
+    /// 3. Installs all spans in `diff.map_spans`, fences, and invokes `flush_tlb`.
+    ///
+    /// Rejects any attempt to modify guest RAM `[0, ram_end)` or non-4 KiB / out-of-range GPAs.
+    pub fn apply_diff(
+        &mut self,
+        diff: &NptDiff,
+        mut flush_tlb: impl FnMut(),
+    ) -> Result<(), String> {
+        let mut pages_needed = 0usize;
+        for range in &diff.unmap_guest_ranges {
+            self.validate_dynamic_range(range)?;
+            // At most two 2 MiB huge pages (head and tail) can require a 4 KiB PT split.
+            if !range.start.is_multiple_of(PAGE_2M) {
+                pages_needed = pages_needed.saturating_add(1);
+            }
+            if !range.end.is_multiple_of(PAGE_2M) {
+                pages_needed = pages_needed.saturating_add(1);
+            }
+        }
+        for span in &diff.map_spans {
+            let range = span.guest_gpa..span.guest_end();
+            self.validate_dynamic_range(&range)?;
+            pages_needed = pages_needed.saturating_add(self.estimate_pages_for_span(*span));
+        }
+
+        if pages_needed > MAX_DIFF_TABLE_PAGES {
+            return Err(format!(
+                "NPT diff requires {pages_needed} table pages (exceeds limit {MAX_DIFF_TABLE_PAGES})"
+            ));
+        }
+        if self.pages.len().saturating_add(pages_needed) > MAX_LIVE_TABLE_PAGES {
+            return Err(format!(
+                "NPT live table pages {} + {pages_needed} exceeds limit {MAX_LIVE_TABLE_PAGES}",
+                self.pages.len()
+            ));
+        }
+
+        // Pre-allocate all potentially needed 4 KiB table pages upfront so neither Phase 1 nor
+        // Phase 2 can fail mid-transition with OOM and leave a half-split or half-mapped NPT.
+        let mut pool = Vec::with_capacity(pages_needed);
+        for _ in 0..pages_needed {
+            pool.push(alloc_zeroed_page()?);
+        }
+
+        if !diff.unmap_guest_ranges.is_empty() {
+            for range in &diff.unmap_guest_ranges {
+                self.unmap_range(range.clone(), &mut pool)?;
+            }
+            fence(Ordering::SeqCst);
+            flush_tlb();
+        }
+
+        if !diff.map_spans.is_empty() {
+            for &span in &diff.map_spans {
+                self.map_span(span, &mut pool)?;
+            }
+            fence(Ordering::SeqCst);
+            flush_tlb();
+        }
+
+        Ok(())
+    }
+
+    fn estimate_pages_for_span(&self, span: NptSpan) -> usize {
+        let start = span.guest_gpa;
+        let end_incl = span.guest_end().saturating_sub(1);
+        let pml4_cnt = (((end_incl >> 39) & 0x1FF) - ((start >> 39) & 0x1FF) + 1) as usize;
+        let pdpt_cnt = ((end_incl >> 30) - (start >> 30) + 1) as usize;
+        let pt_cnt = match span.page_size {
+            NptPageSize::Page2M => 0,
+            NptPageSize::Page4K => ((end_incl >> 21) - (start >> 21) + 1) as usize,
+        };
+        pml4_cnt.saturating_add(pdpt_cnt).saturating_add(pt_cnt)
+    }
+
+    fn validate_dynamic_range(&self, range: &Range<u64>) -> Result<(), String> {
+        if range.is_empty()
+            || !range.start.is_multiple_of(PAGE_4K)
+            || !range.end.is_multiple_of(PAGE_4K)
+            || range.end > MAX_CANONICAL_GPA
+        {
+            return Err(format!(
+                "invalid dynamic NPT range {:#x}..{:#x}",
+                range.start, range.end
+            ));
+        }
+        if range.start < self.ram_end {
+            return Err(format!(
+                "dynamic NPT range {:#x}..{:#x} overlaps guest RAM 0..{:#x}",
+                range.start, range.end, self.ram_end
+            ));
+        }
+        Ok(())
+    }
+
+    fn alloc_child_page(&mut self, pool: &mut Vec<Box<NptPage>>) -> Result<u64, String> {
+        let page = match pool.pop() {
+            Some(p) => p,
+            None => alloc_zeroed_page()?,
+        };
+        let pa = (&*page as *const NptPage) as u64;
+        self.pages.insert(pa, page);
+        Ok(pa)
+    }
+
+    fn page_mut(&mut self, pa: u64) -> Result<&mut [u64; 512], String> {
+        self.pages
+            .get_mut(&pa)
+            .map(|p| &mut p.0)
+            .ok_or_else(|| format!("internal NPT error: untracked table page {pa:#x}"))
+    }
+
+    fn ensure_pd_pa(&mut self, gpa: u64, pool: &mut Vec<Box<NptPage>>) -> Result<u64, String> {
+        let i4 = ((gpa >> 39) & 0x1FF) as usize;
+        let i3 = ((gpa >> 30) & 0x1FF) as usize;
+
+        let pdpt_pa = if (self.pml4.0[i4] & NPT_PRESENT) != 0 {
+            self.pml4.0[i4] & NPT_ADDR_MASK
+        } else {
+            let pa = self.alloc_child_page(pool)?;
+            self.pml4.0[i4] = pa | NPT_TABLE_FLAGS;
+            pa
+        };
+
+        let pdpt_entry = self.page_mut(pdpt_pa)?[i3];
+        if (pdpt_entry & NPT_PRESENT) != 0 {
+            if (pdpt_entry & NPT_PS_HUGE) != 0 {
+                return Err(format!("unexpected 1 GiB NPT leaf at GPA {gpa:#x}"));
+            }
+            Ok(pdpt_entry & NPT_ADDR_MASK)
+        } else {
+            let pa = self.alloc_child_page(pool)?;
+            self.page_mut(pdpt_pa)?[i3] = pa | NPT_TABLE_FLAGS;
+            Ok(pa)
+        }
+    }
+
+    fn lookup_pd_pa(&self, gpa: u64) -> Option<u64> {
+        let i4 = ((gpa >> 39) & 0x1FF) as usize;
+        let i3 = ((gpa >> 30) & 0x1FF) as usize;
+        let e4 = self.pml4.0[i4];
+        if (e4 & NPT_PRESENT) == 0 {
+            return None;
+        }
+        let pdpt = self.pages.get(&(e4 & NPT_ADDR_MASK))?;
+        let e3 = pdpt.0[i3];
+        if (e3 & NPT_PRESENT) == 0 || (e3 & NPT_PS_HUGE) != 0 {
+            return None;
+        }
+        Some(e3 & NPT_ADDR_MASK)
+    }
+
+    fn ensure_pt_pa(
+        &mut self,
+        pd_pa: u64,
+        i2: usize,
+        pool: &mut Vec<Box<NptPage>>,
+    ) -> Result<u64, String> {
+        let pde = self.page_mut(pd_pa)?[i2];
+        if (pde & NPT_PRESENT) != 0 && (pde & NPT_PS_HUGE) == 0 {
+            return Ok(pde & NPT_ADDR_MASK);
+        }
+        let pt_pa = self.alloc_child_page(pool)?;
+        if (pde & NPT_PRESENT) != 0 && (pde & NPT_PS_HUGE) != 0 {
+            // Split existing 2 MiB leaf PDE into 512 identical 4 KiB PTEs.
+            // PWT (bit 3) and PCD (bit 4) occupy the same positions in 2 MiB and 4 KiB entries;
+            // translate PDE PAT (bit 12) -> PTE PAT (bit 7) if present.
+            let base_hpa = pde & 0x000F_FFFF_FFE0_0000;
+            let mut flags_4k = pde & (NPT_PRESENT | NPT_WRITABLE | NPT_USER | (1 << 3) | (1 << 4));
+            if (pde & (1 << 12)) != 0 {
+                flags_4k |= 1 << 7;
+            }
+            let pt = self.page_mut(pt_pa)?;
+            for (slot, entry) in pt.iter_mut().enumerate() {
+                *entry = (base_hpa + (slot as u64) * PAGE_4K) | flags_4k;
+            }
+        }
+        self.page_mut(pd_pa)?[i2] = pt_pa | NPT_TABLE_FLAGS;
+        Ok(pt_pa)
+    }
+
+    fn install_2m_leaf(
+        &mut self,
+        gpa: u64,
+        leaf_entry: u64,
+        pool: &mut Vec<Box<NptPage>>,
+    ) -> Result<(), String> {
+        let pd_pa = self.ensure_pd_pa(gpa, pool)?;
+        let i2 = ((gpa >> 21) & 0x1FF) as usize;
+        let old = self.page_mut(pd_pa)?[i2];
+        self.page_mut(pd_pa)?[i2] = leaf_entry;
+        if (old & NPT_PRESENT) != 0 && (old & NPT_PS_HUGE) == 0 {
+            let old_pt_pa = old & NPT_ADDR_MASK;
+            self.pages.remove(&old_pt_pa);
+        }
+        Ok(())
+    }
+
+    fn install_4k_leaf(
+        &mut self,
+        gpa: u64,
+        leaf_entry: u64,
+        pool: &mut Vec<Box<NptPage>>,
+    ) -> Result<(), String> {
+        let pd_pa = self.ensure_pd_pa(gpa, pool)?;
+        let i2 = ((gpa >> 21) & 0x1FF) as usize;
+        let i1 = ((gpa >> 12) & 0x1FF) as usize;
+        let pt_pa = self.ensure_pt_pa(pd_pa, i2, pool)?;
+        self.page_mut(pt_pa)?[i1] = leaf_entry;
+        Ok(())
+    }
+
+    fn map_span(&mut self, span: NptSpan, pool: &mut Vec<Box<NptPage>>) -> Result<(), String> {
+        let step = span.page_size.bytes();
+        for idx in 0..span.page_count {
+            let gpa = span.guest_gpa + idx * step;
+            let entry = span
+                .leaf_entry(idx)
+                .ok_or_else(|| String::from("NPT span page index out of bounds"))?;
+            match span.page_size {
+                NptPageSize::Page2M => self.install_2m_leaf(gpa, entry, pool)?,
+                NptPageSize::Page4K => self.install_4k_leaf(gpa, entry, pool)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn unmap_range(
+        &mut self,
+        range: Range<u64>,
+        pool: &mut Vec<Box<NptPage>>,
+    ) -> Result<(), String> {
+        let mut cur = range.start;
+        while cur < range.end {
+            let rem = range.end - cur;
+            let Some(pd_pa) = self.lookup_pd_pa(cur) else {
+                let next_gib = (cur & !((1u64 << 30) - 1)).saturating_add(1u64 << 30);
+                cur = next_gib.min(range.end);
+                continue;
+            };
+            let i2 = ((cur >> 21) & 0x1FF) as usize;
+            let pde = self.page_mut(pd_pa)?[i2];
+            if (pde & NPT_PRESENT) == 0 {
+                let next_2m = (cur & !(PAGE_2M - 1)).saturating_add(PAGE_2M);
+                cur = next_2m.min(range.end);
+                continue;
+            }
+            if cur.is_multiple_of(PAGE_2M) && rem >= PAGE_2M {
+                self.page_mut(pd_pa)?[i2] = 0;
+                if (pde & NPT_PS_HUGE) == 0 {
+                    let old_pt_pa = pde & NPT_ADDR_MASK;
+                    self.pages.remove(&old_pt_pa);
+                }
+                self.prune_empty_ancestors(cur);
+                cur += PAGE_2M;
+                continue;
+            }
+            let pt_pa = self.ensure_pt_pa(pd_pa, i2, pool)?;
+            let next_2m = (cur & !(PAGE_2M - 1)).saturating_add(PAGE_2M);
+            let sub_end = range.end.min(next_2m);
+            let pt = self.page_mut(pt_pa)?;
+            let page_gpa = cur;
+            while cur < sub_end {
+                let i1 = ((cur >> 12) & 0x1FF) as usize;
+                pt[i1] = 0;
+                cur += PAGE_4K;
+            }
+            if pt.iter().all(|&e| (e & NPT_PRESENT) == 0) {
+                self.page_mut(pd_pa)?[i2] = 0;
+                self.pages.remove(&pt_pa);
+                self.prune_empty_ancestors(page_gpa);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reclaims empty PD and PDPT hierarchy pages along `gpa` so repeated BAR relocations across
+    /// distinct 1 GiB / 512 GiB regions never leak intermediate page-table pages.
+    fn prune_empty_ancestors(&mut self, gpa: u64) {
+        let i4 = ((gpa >> 39) & 0x1FF) as usize;
+        let i3 = ((gpa >> 30) & 0x1FF) as usize;
+        let e4 = self.pml4.0[i4];
+        if (e4 & NPT_PRESENT) == 0 {
+            return;
+        }
+        let pdpt_pa = e4 & NPT_ADDR_MASK;
+        let Some(e3) = self.pages.get(&pdpt_pa).map(|p| p.0[i3]) else {
+            return;
+        };
+        if (e3 & NPT_PRESENT) == 0 || (e3 & NPT_PS_HUGE) != 0 {
+            return;
+        }
+        let pd_pa = e3 & NPT_ADDR_MASK;
+        let pd_empty = self
+            .pages
+            .get(&pd_pa)
+            .is_some_and(|pd| pd.0.iter().all(|&e| (e & NPT_PRESENT) == 0));
+        if !pd_empty {
+            return;
+        }
+        if let Some(pdpt) = self.pages.get_mut(&pdpt_pa) {
+            pdpt.0[i3] = 0;
+        }
+        self.pages.remove(&pd_pa);
+        let pdpt_empty = self
+            .pages
+            .get(&pdpt_pa)
+            .is_some_and(|pdpt| pdpt.0.iter().all(|&e| (e & NPT_PRESENT) == 0));
+        if pdpt_empty {
+            self.pml4.0[i4] = 0;
+            self.pages.remove(&pdpt_pa);
+        }
+    }
+}

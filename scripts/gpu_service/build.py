@@ -40,6 +40,7 @@ NVIDIA_LIB_PREFIXES = (
     "libnvidia-tls.so",
     "libnvidia-allocator.so",
     "libnvidia-encode.so",
+    "libcuda.so",
     "libnvidia-ml.so",
     "libnvidia-ptxjitcompiler.so",
     "libnvidia-nvvm.so",
@@ -163,6 +164,23 @@ class ServiceImage:
 
         daemon = self.build_daemon(build_dir)
         self.binary(daemon, "usr/bin/cranos_gpu_service")
+        if Path("/usr/include/ffnvcodec/nvEncodeAPI.h").is_file():
+            nvenc_bin = build_dir / "cranos_nvenc_worker"
+            subprocess.run(
+                [
+                    "cc",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    str(HERE / "cranos_nvenc_worker.c"),
+                    "-o",
+                    str(nvenc_bin),
+                    "-ldl",
+                ],
+                check=True,
+            )
+            self.binary(nvenc_bin, "usr/bin/cranos_nvenc_worker")
 
 
 def main():

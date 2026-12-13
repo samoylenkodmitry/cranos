@@ -1,0 +1,111 @@
+/* Bounded UNIX-socket (SCM_RIGHTS) wire protocol for CranOS's isolated
+ * hardware NVENC worker (`cranos_nvenc_worker`) inside the GPU-service VM.
+ *
+ * Streams exported RTX VRAM surfaces (Vulkan OPAQUE_FD / DMA-BUF) directly into
+ * NVENC via CUDA external memory interop with zero CPU pixel readback, returning
+ * raw Annex-B HEVC/H.264 bitstream units for CranVR UDP+FEC delivery to Quest. */
+#ifndef CRANOS_NVENC_PROTOCOL_H
+#define CRANOS_NVENC_PROTOCOL_H
+
+#include <stdint.h>
+
+#define CRANOS_NVENC_MAGIC         0x434E5645u /* "CNVE" */
+#define CRANOS_NVENC_VERSION       1u
+#define CRANOS_NVENC_MAX_BITSTREAM (4u * 1024u * 1024u)
+
+#define CRANOS_NVENC_MAX_SLOTS     8u
+
+enum cranos_nvenc_opcode {
+    CRANOS_NVENC_OP_INIT          = 1,
+    CRANOS_NVENC_OP_ENCODE_FD     = 2,
+    CRANOS_NVENC_OP_RECONFIGURE   = 3,
+    CRANOS_NVENC_OP_SHUTDOWN      = 4,
+    CRANOS_NVENC_OP_REGISTER_SLOT = 5,
+    CRANOS_NVENC_OP_ENCODE_SLOT   = 6,
+    CRANOS_NVENC_OP_UNREGISTER_SLOT = 7,
+};
+
+enum cranos_nvenc_status {
+    CRANOS_NVENC_OK              = 0,
+    CRANOS_NVENC_ERR_INVALID     = 1,
+    CRANOS_NVENC_ERR_NOT_INIT    = 2,
+    CRANOS_NVENC_ERR_CUDA        = 3,
+    CRANOS_NVENC_ERR_ENCODE      = 4,
+    CRANOS_NVENC_ERR_TOO_LARGE   = 5,
+};
+
+enum cranos_nvenc_codec {
+    CRANOS_NVENC_CODEC_HEVC = 0,
+    CRANOS_NVENC_CODEC_H264 = 1,
+};
+
+enum cranos_nvenc_format {
+    CRANOS_NVENC_FMT_BGRA8 = 0, /* NV_ENC_BUFFER_FORMAT_ARGB (DXGI BGRA8) */
+    CRANOS_NVENC_FMT_RGBA8 = 1, /* NV_ENC_BUFFER_FORMAT_ABGR (Vulkan RGBA8) */
+};
+
+struct cranos_nvenc_hdr {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t opcode;
+    uint32_t status;
+    uint32_t payload_len;
+    uint64_t seq;
+};
+
+struct cranos_nvenc_init_req {
+    uint32_t width;
+    uint32_t height;
+    uint32_t fps_num;
+    uint32_t fps_den;
+    uint32_t bitrate_bps;
+    uint32_t max_bitrate_bps;
+    uint32_t codec;  /* enum cranos_nvenc_codec */
+    uint32_t format; /* enum cranos_nvenc_format */
+};
+
+struct cranos_nvenc_encode_req {
+    uint64_t mem_size;
+    uint64_t offset;
+    uint32_t pitch;
+    uint32_t flags; /* bit 0: force IDR + SPS/PPS */
+    uint64_t frame_index;
+};
+
+#define CRANOS_NVENC_FLAG_FORCE_IDR (1u << 0)
+
+struct cranos_nvenc_encode_resp {
+    uint64_t frame_index;
+    uint32_t bitstream_bytes;
+    uint32_t encode_us;
+    uint32_t picture_type;
+    uint32_t reserved;
+    /* Followed by bitstream_bytes of Annex-B HEVC/H.264 NAL units. */
+};
+
+struct cranos_nvenc_reconfig_req {
+    uint32_t bitrate_bps;
+    uint32_t max_bitrate_bps;
+    uint32_t fps_num;
+    uint32_t fps_den;
+};
+
+struct cranos_nvenc_register_slot_req {
+    uint32_t slot_id;
+    uint32_t pitch;
+    uint64_t mem_size;
+    uint64_t offset;
+};
+
+struct cranos_nvenc_encode_slot_req {
+    uint32_t slot_id;
+    uint32_t flags;
+    uint64_t frame_index;
+};
+
+struct cranos_nvenc_unregister_slot_req {
+    uint32_t slot_id;
+    uint32_t reserved;
+};
+
+#endif /* CRANOS_NVENC_PROTOCOL_H */

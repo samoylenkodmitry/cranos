@@ -4,8 +4,9 @@ use cranos_runtime::gpu_protocol::{
 use cranos_runtime::gpu_service::{ShmWindow, VIRTIO_GPU_CAPSET_VENUS};
 use cranos_runtime::npt_plan::{NptMemoryType, NptPageSize, PAGE_4K};
 use cranos_runtime::venus_bridge::{
-    GuestNptAction, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_CMD_CTX_CREATE,
-    VIRTIO_GPU_CMD_GET_CAPSET, VIRTIO_GPU_CMD_GET_CAPSET_INFO, VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
+    GuestNptAction, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
+    VIRTIO_GPU_CMD_CTX_CREATE, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, VIRTIO_GPU_CMD_GET_CAPSET,
+    VIRTIO_GPU_CMD_GET_CAPSET_INFO, VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
     VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
     VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, VIRTIO_GPU_CMD_SUBMIT_3D, VIRTIO_GPU_FLAG_FENCE,
     VIRTIO_GPU_FLAG_INFO_RING_IDX, VIRTIO_GPU_RESP_ERR_UNSPEC, VIRTIO_GPU_RESP_OK_CAPSET,
@@ -110,7 +111,8 @@ fn pump_mock_service(
                     caps,
                 ));
             }
-            Opcode::CtxCreate | Opcode::CtxDestroy | Opcode::SubmitCmd | Opcode::UnmapBlob
+            Opcode::CtxCreate | Opcode::CtxDestroy | Opcode::CtxAttachResource
+            | Opcode::CtxDetachResource | Opcode::SubmitCmd | Opcode::UnmapBlob
             | Opcode::UnrefResource | Opcode::ClientClose => {
                 rx.extend_from_slice(&reply_frame(
                     f.header.opcode,
@@ -462,6 +464,26 @@ fn delayed_async_fence_polling_bar1_vram_mapping_quarantine_and_service_death() 
     pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
     assert_eq!(revocations.len(), 1);
     assert_eq!(revocations[0].0, c2.client_generation as u32);
+
+    // Verify CTX_ATTACH_RESOURCE, empty fenced SUBMIT_3D (ndw == 0 ring kick), and CTX_DETACH_RESOURCE.
+    let mut att = ctrl_hdr(VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, 0, 0, 1, 0);
+    att.extend_from_slice(&20u32.to_le_bytes());
+    att.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(c1, 20, &att, 64).unwrap();
+    let mut empty_sub = ctrl_hdr(VIRTIO_GPU_CMD_SUBMIT_3D, 0, 0, 1, 0);
+    empty_sub.extend_from_slice(&0u32.to_le_bytes()); // ndw == 0
+    empty_sub.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(c1, 21, &empty_sub, 64).unwrap();
+    let mut det = ctrl_hdr(VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, 0, 0, 1, 0);
+    det.extend_from_slice(&20u32.to_le_bytes());
+    det.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(c1, 22, &det, 64).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    for expected_tok in [20u16, 21, 22] {
+        let comp = bridge.pop_guest_completion(c1).unwrap();
+        assert_eq!(comp.token, expected_tok);
+        assert_eq!(u32::from_le_bytes(comp.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_NODATA);
+    }
 
     // Delayed async GPU fence: CREATE_FENCE returns 0 events -> poll_waiting_fences() deduplicates
     // and later PollFences reply retires the waiting SUBMIT_3D cleanly.

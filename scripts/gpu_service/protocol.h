@@ -28,6 +28,8 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_EXPORT_BLOB_INFO   = 14,
     CRANOS_GPU_OP_PING_WORKER        = 15,
     CRANOS_GPU_OP_CONFIRM_REVOCATION = 16,
+    CRANOS_GPU_OP_CTX_ATTACH_RESOURCE = 17,
+    CRANOS_GPU_OP_CTX_DETACH_RESOURCE = 18,
 };
 
 enum cranos_gpu_status {
@@ -81,6 +83,11 @@ struct cranos_gpu_ctx_create_req {
 
 struct cranos_gpu_ctx_destroy_req {
     uint32_t ctx_id;
+};
+
+struct cranos_gpu_ctx_resource_req {
+    uint32_t ctx_id;
+    uint32_t res_handle;
 };
 
 struct cranos_gpu_submit_cmd_req {

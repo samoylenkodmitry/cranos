@@ -68,6 +68,8 @@ pub enum Opcode {
     ExportBlobInfo = 14,
     PingWorker = 15,
     ConfirmRevocation = 16,
+    CtxAttachResource = 17,
+    CtxDetachResource = 18,
 }
 
 impl Opcode {
@@ -89,6 +91,8 @@ impl Opcode {
             14 => Some(Self::ExportBlobInfo),
             15 => Some(Self::PingWorker),
             16 => Some(Self::ConfirmRevocation),
+            17 => Some(Self::CtxAttachResource),
+            18 => Some(Self::CtxDetachResource),
             _ => None,
         }
     }
@@ -302,15 +306,39 @@ impl Frame {
         )
     }
 
+    pub fn ctx_attach_resource(
+        client_generation: u32,
+        seq: u64,
+        ctx_id: u32,
+        res_handle: u32,
+    ) -> Result<Self, String> {
+        let mut payload = Vec::with_capacity(8);
+        payload.extend_from_slice(&ctx_id.to_le_bytes());
+        payload.extend_from_slice(&res_handle.to_le_bytes());
+        Self::new_request(Opcode::CtxAttachResource, client_generation, seq, payload)
+    }
+
+    pub fn ctx_detach_resource(
+        client_generation: u32,
+        seq: u64,
+        ctx_id: u32,
+        res_handle: u32,
+    ) -> Result<Self, String> {
+        let mut payload = Vec::with_capacity(8);
+        payload.extend_from_slice(&ctx_id.to_le_bytes());
+        payload.extend_from_slice(&res_handle.to_le_bytes());
+        Self::new_request(Opcode::CtxDetachResource, client_generation, seq, payload)
+    }
+
     pub fn submit_cmd(
         client_generation: u32,
         seq: u64,
         ctx_id: u32,
         cmd_bytes: &[u8],
     ) -> Result<Self, String> {
-        if cmd_bytes.is_empty() || !cmd_bytes.len().is_multiple_of(4) {
+        if !cmd_bytes.len().is_multiple_of(4) {
             return Err(format!(
-                "Venus command stream length {} must be non-empty and 4-byte aligned",
+                "Venus command stream length {} must be 4-byte aligned",
                 cmd_bytes.len()
             ));
         }

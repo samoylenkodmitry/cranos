@@ -472,6 +472,30 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
             break;
         }
 
+        case CRANOS_GPU_OP_CTX_ATTACH_RESOURCE: {
+            if (hdr.payload_len != sizeof(struct cranos_gpu_ctx_resource_req)) {
+                send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID, client_gen, hdr.seq, NULL, 0);
+                break;
+            }
+            struct cranos_gpu_ctx_resource_req req;
+            memcpy(&req, req_buf, sizeof(req));
+            virgl_renderer_ctx_attach_resource((int)req.ctx_id, (int)req.res_handle);
+            send_msg(sock_fd, hdr.opcode, CRANOS_GPU_OK, client_gen, hdr.seq, NULL, 0);
+            break;
+        }
+
+        case CRANOS_GPU_OP_CTX_DETACH_RESOURCE: {
+            if (hdr.payload_len != sizeof(struct cranos_gpu_ctx_resource_req)) {
+                send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID, client_gen, hdr.seq, NULL, 0);
+                break;
+            }
+            struct cranos_gpu_ctx_resource_req req;
+            memcpy(&req, req_buf, sizeof(req));
+            virgl_renderer_ctx_detach_resource((int)req.ctx_id, (int)req.res_handle);
+            send_msg(sock_fd, hdr.opcode, CRANOS_GPU_OK, client_gen, hdr.seq, NULL, 0);
+            break;
+        }
+
         case CRANOS_GPU_OP_SUBMIT_CMD: {
             if (hdr.payload_len < sizeof(struct cranos_gpu_submit_cmd_req)) {
                 send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID, client_gen, hdr.seq, NULL, 0);
@@ -484,7 +508,10 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
                 send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID, client_gen, hdr.seq, NULL, 0);
                 break;
             }
-            int src = virgl_renderer_submit_cmd(req_buf + sizeof(req), (int)req.ctx_id, (int)req.ndw);
+            /* Mesa Venus submits empty fenced EXECBUFFER commands (ndw == 0) to attach async ring fences. */
+            int src = (req.ndw == 0)
+                ? 0
+                : virgl_renderer_submit_cmd(req_buf + sizeof(req), (int)req.ctx_id, (int)req.ndw);
             send_msg(sock_fd, hdr.opcode, src == 0 ? CRANOS_GPU_OK : CRANOS_GPU_ERR_RENDERER,
                      client_gen, hdr.seq, NULL, 0);
             break;

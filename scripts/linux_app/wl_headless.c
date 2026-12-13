@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input-event-codes.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -217,6 +218,9 @@ struct server_state {
     uint32_t pressed_buttons;
     unsigned char pressed_keys[256];
     int seat_focused;
+    int switch_windows;
+    int switch_alt;
+    int switch_tab;
 
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
@@ -1074,6 +1078,31 @@ static void write_ppm_dump(struct server_state *srv) {
     rename(tmp, srv->dump_path);
 }
 
+static struct surface_state *surface_root(struct surface_state *s) {
+    while (s->parent)
+        s = s->parent;
+    return s;
+}
+
+// Some clients put all their pixels in subsurfaces.
+static int window_ready(const struct surface_state *s) {
+    return s && s->xdg_toplevel && (s->mapped || !wl_list_empty(&s->children));
+}
+
+// A shared guest uses one maximized toplevel at a time. A background
+// client may keep rendering. Its popups must not intercept input.
+static int popup_visible(const struct server_state *srv, const struct surface_state *s) {
+    if (!s->xdg_popup || !s->mapped)
+        return 0;
+    if (!srv->switch_windows)
+        return 1;
+    if (!srv->focused_surface)
+        return 0;
+    if (s->popup_parent && s->popup_parent->xdg_toplevel)
+        return s->popup_parent == srv->focused_surface;
+    return wl_resource_get_client(s->resource) == wl_resource_get_client(srv->focused_surface->resource);
+}
+
 static void present_canvas(struct server_state *srv) {
     if (srv->shutting_down)
         return;
@@ -1097,23 +1126,20 @@ static void present_canvas(struct server_state *srv) {
     int any_mapped = 0;
     struct surface_state *s;
     wl_list_for_each(s, &srv->surfaces, all_link) {
-        if (!s->xdg_toplevel || s->parent || s->xdg_popup || s->is_cursor)
-            continue;
-        if (!s->mapped && wl_list_empty(&s->children))
+        if (!window_ready(s) || s->parent || s->xdg_popup || s->is_cursor)
             continue;
         /* Render non-focused toplevels first, focused toplevel on top below. */
-        if (s == srv->focused_surface)
+        if (srv->switch_windows || s == srv->focused_surface)
             continue;
         composite_tree(srv, s, 0, 0, 1);
         any_mapped = 1;
     }
-    if (srv->focused_surface && srv->focused_surface->xdg_toplevel &&
-        (srv->focused_surface->mapped || !wl_list_empty(&srv->focused_surface->children))) {
+    if (window_ready(srv->focused_surface)) {
         composite_tree(srv, srv->focused_surface, 0, 0, 1);
         any_mapped = 1;
     }
     wl_list_for_each(s, &srv->surfaces, all_link) {
-        if (!s->xdg_popup || !s->mapped)
+        if (!popup_visible(srv, s))
             continue;
         composite_tree(srv, s, s->popup_x, s->popup_y, 0);
         any_mapped = 1;
@@ -1214,14 +1240,29 @@ static void set_focused_surface(struct server_state *srv, struct surface_state *
         return;
     if (srv->focused_surface && srv->seat_focused)
         send_keyboard_leave(srv, srv->focused_surface);
+    if (srv->pointer_surface && srv->seat_focused)
+        send_pointer_leave(srv, srv->pointer_surface);
+    srv->pointer_surface = NULL;
     srv->focused_surface = next;
     if (srv->focused_surface && srv->seat_focused) {
         send_keyboard_enter(srv, srv->focused_surface);
-        if (!srv->pointer_surface) {
-            srv->pointer_surface = srv->focused_surface;
-            send_pointer_enter(srv, srv->pointer_surface, srv->pointer_x, srv->pointer_y);
-        }
+        srv->pointer_surface = next;
+        send_pointer_enter(srv, next, srv->pointer_x, srv->pointer_y);
     }
+}
+
+static struct surface_state *next_window(struct server_state *srv, struct surface_state *from) {
+    // Walk in creation order and wrap once. A disappearing window still
+    // belongs to the list until its destroy handler finishes.
+    struct wl_list *start = from ? &from->all_link : &srv->surfaces;
+    for (struct wl_list *link = start->next; link != start; link = link->next) {
+        if (link == &srv->surfaces)
+            continue;
+        struct surface_state *s = wl_container_of(link, s, all_link);
+        if (window_ready(s))
+            return s;
+    }
+    return NULL;
 }
 
 static struct surface_state *pick_pointer_target(struct server_state *srv,
@@ -1229,7 +1270,7 @@ static struct surface_state *pick_pointer_target(struct server_state *srv,
                                                  int32_t *out_sx, int32_t *out_sy) {
     struct surface_state *s;
     wl_list_for_each_reverse(s, &srv->surfaces, all_link) {
-        if (!s->xdg_popup || !s->mapped || s->input_empty)
+        if (!popup_visible(srv, s) || s->input_empty)
             continue;
         int32_t w, h;
         surface_effective_size(s, &w, &h);
@@ -1331,6 +1372,39 @@ static void dispatch_key_event(struct server_state *srv, uint32_t key, uint32_t 
     }
 }
 
+static int switch_window_key(struct server_state *srv, uint32_t key, uint32_t down, uint32_t t) {
+    if (!srv->switch_windows)
+        return 0;
+    // Keep the shortcut local, including both releases and repeated
+    // Tab presses while the same Alt key is held.
+    if (srv->switch_alt && key == KEY_LEFTALT) {
+        if (!down)
+            srv->switch_alt = 0;
+        return 1;
+    }
+    if (key != KEY_TAB)
+        return 0;
+    if (srv->switch_tab) {
+        if (!down)
+            srv->switch_tab = 0;
+        return 1;
+    }
+    if (!down || srv->pressed_buttons || !srv->focused_surface)
+        return 0;
+    if (!srv->switch_alt && !srv->pressed_keys[KEY_LEFTALT])
+        return 0;
+    struct surface_state *next = next_window(srv, srv->focused_surface);
+    if (!next)
+        return 0;
+    if (!srv->switch_alt)
+        dispatch_key_event(srv, KEY_LEFTALT, 0, t);
+    srv->switch_alt = 1;
+    srv->switch_tab = 1;
+    set_focused_surface(srv, next);
+    present_canvas(srv);
+    return 1;
+}
+
 static void dispatch_button_event(struct server_state *srv, uint32_t btn, uint32_t state, uint32_t t) {
     if (btn < 272 || btn > 279)
         return;
@@ -1396,7 +1470,8 @@ static void dispatch_input_event(struct server_state *srv, uint64_t e) {
         dispatch_button_event(srv, a, !!b, t);
         break;
     case 3:
-        dispatch_key_event(srv, a, !!b, t);
+        if (!switch_window_key(srv, a, !!b, t))
+            dispatch_key_event(srv, a, !!b, t);
         break;
     case 4: {
         if (a < 4 || a > 7 || b == 0 || b > 32)
@@ -1405,8 +1480,7 @@ static void dispatch_input_event(struct server_state *srv, uint64_t e) {
             ? WL_POINTER_AXIS_VERTICAL_SCROLL
             : WL_POINTER_AXIS_HORIZONTAL_SCROLL;
         int32_t dir = (a == 4 || a == 6) ? -1 : 1;
-        int32_t disc = dir * (int32_t)b;
-        wl_fixed_t val = wl_fixed_from_double((double)disc * 15.0);
+        wl_fixed_t val = wl_fixed_from_int(dir * 15);
         struct surface_state *target = srv->pointer_surface ? srv->pointer_surface : srv->focused_surface;
         if (target && target->resource) {
             struct wl_client *client = wl_resource_get_client(target->resource);
@@ -1415,13 +1489,17 @@ static void dispatch_input_event(struct server_state *srv, uint64_t e) {
                 if (wl_resource_get_client(sr->res) != client)
                     continue;
                 int ver = wl_resource_get_version(sr->res);
-                if (ver >= WL_POINTER_AXIS_SOURCE_SINCE_VERSION)
-                    wl_pointer_send_axis_source(sr->res, WL_POINTER_AXIS_SOURCE_WHEEL);
-                if (ver >= WL_POINTER_AXIS_DISCRETE_SINCE_VERSION)
-                    wl_pointer_send_axis_discrete(sr->res, axis, disc);
-                wl_pointer_send_axis(sr->res, t, axis, val);
-                if (ver >= WL_POINTER_FRAME_SINCE_VERSION)
-                    wl_pointer_send_frame(sr->res);
+                // Match XTest's one wheel action per notch. Chrome can
+                // treat a single large axis value as just one scroll.
+                for (uint32_t i = 0; i < b; ++i) {
+                    if (ver >= WL_POINTER_AXIS_SOURCE_SINCE_VERSION)
+                        wl_pointer_send_axis_source(sr->res, WL_POINTER_AXIS_SOURCE_WHEEL);
+                    if (ver >= WL_POINTER_AXIS_DISCRETE_SINCE_VERSION)
+                        wl_pointer_send_axis_discrete(sr->res, axis, dir);
+                    wl_pointer_send_axis(sr->res, t, axis, val);
+                    if (ver >= WL_POINTER_FRAME_SINCE_VERSION)
+                        wl_pointer_send_frame(sr->res);
+                }
             }
         }
         break;
@@ -1431,6 +1509,8 @@ static void dispatch_input_event(struct server_state *srv, uint64_t e) {
         break;
     case 6:
         if (!a) {
+            srv->switch_alt = 0;
+            srv->switch_tab = 0;
             for (uint32_t i = 0; i < 8; ++i) {
                 if (srv->pressed_buttons & (1U << i))
                     dispatch_button_event(srv, 272 + i, 0, t);
@@ -1715,15 +1795,10 @@ static void surface_destroy_handler(struct wl_resource *res) {
 
     if (srv->pointer_surface == s)
         srv->pointer_surface = NULL;
-    if (srv->focused_surface == s) {
+    if (srv->focused_surface == s)
         srv->focused_surface = NULL;
-        wl_list_for_each(other, &srv->surfaces, all_link) {
-            if (other != s && other->xdg_toplevel && other->mapped) {
-                set_focused_surface(srv, other);
-                break;
-            }
-        }
-    }
+    if (!srv->shutting_down && !window_ready(srv->focused_surface))
+        set_focused_surface(srv, next_window(srv, s));
 
     wl_list_remove(&s->all_link);
     clear_pending_buffer(s);
@@ -1850,6 +1925,9 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         child->sub_y = child->pending_sub_y;
     }
 
+    struct surface_state *root = surface_root(s);
+    int active = root == srv->focused_surface || popup_visible(srv, root);
+    int was_mapped = s->mapped;
     int updated = 0;
     if (s->has_pending_buffer) {
         struct wl_resource *buf = s->pending_buffer;
@@ -1885,16 +1963,23 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         }
     }
 
-    if (s->xdg_toplevel && (s->mapped || !wl_list_empty(&s->children))) {
-        if (!srv->focused_surface)
+    if (srv->switch_windows && s->xdg_toplevel) {
+        if (window_ready(s) && (!srv->focused_surface || (s->mapped && !was_mapped)))
             set_focused_surface(srv, s);
+        else if (!window_ready(s) && srv->focused_surface == s)
+            set_focused_surface(srv, next_window(srv, s));
+    } else if (!srv->focused_surface && window_ready(s)) {
+        set_focused_surface(srv, s);
     }
 
     /* Composite immediately for roots, popups, and desync subsurfaces. */
     int should_present = updated && (!s->parent || !s->sub_sync);
     if (!s->parent && !wl_list_empty(&s->children))
         should_present = 1;
-    if (should_present)
+    // Keep the background client's buffers and frame callbacks current.
+    // Only an active tree or a focus change needs a new desktop frame.
+    if (should_present && (!srv->switch_windows || active ||
+                           root == srv->focused_surface || popup_visible(srv, root)))
         present_canvas(srv);
 
     uint32_t t = now_msec();
@@ -2070,6 +2155,8 @@ static void subsurface_destroy_handler(struct wl_resource *r) {
         s->parent = NULL;
     }
     s->mapped = 0;
+    if (srv->switch_windows && !srv->shutting_down && !window_ready(srv->focused_surface))
+        set_focused_surface(srv, next_window(srv, s));
     if (was_visible)
         present_canvas(srv);
 }
@@ -2090,6 +2177,10 @@ static void subcompositor_get_subsurface(struct wl_client *client, struct wl_res
     struct surface_state *parent = wl_resource_get_user_data(parent_res);
     if (!s || !parent || s == parent || s->subsurface || s->xdg_surface) {
         wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "invalid subsurface");
+        return;
+    }
+    if (surface_root(parent) == s) {
+        wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "cyclic subsurface");
         return;
     }
     struct wl_resource *sr = wl_resource_create(client, &wl_subsurface_interface, 1, id);
@@ -2626,6 +2717,8 @@ static void xdg_toplevel_destroy_handler(struct wl_resource *res) {
         struct server_state *srv = s->server;
         s->xdg_toplevel = NULL;
         s->mapped = 0;
+        if (srv->switch_windows && !srv->shutting_down && srv->focused_surface == s)
+            set_focused_surface(srv, next_window(srv, s));
         if (was_visible)
             present_canvas(srv);
     }
@@ -3170,6 +3263,8 @@ int main(int argc, char **argv) {
             srv.event_fifo_path = argv[++i];
         else if (!strcmp(argv[i], "--clipboard-out") && i + 1 < argc)
             srv.clipboard_path = argv[++i];
+        else if (!strcmp(argv[i], "--switch-windows"))
+            srv.switch_windows = 1;
         else if (!strcmp(argv[i], "--hypercall"))
             srv.hypercall = 1;
         else if (!strcmp(argv[i], "--no-vulkan"))

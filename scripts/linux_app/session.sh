@@ -21,12 +21,15 @@ if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
         export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};d3d11,dxgi,d3d10core,d3d9=n,b"
     fi
     app_name=${1##*/}
-    if [[ ${CRANOS_WAYLAND:-0} == 1 && $app_name != shared.sh && $app_name != calc.sh && -x /mnt/wl_headless ]]; then
+    if [[ ${CRANOS_WAYLAND:-0} == 1 && ! -e /mnt/apps/${app_name%.sh}.x11 && -x /mnt/wl_headless ]]; then
         export WAYLAND_DISPLAY=wayland-0
         export GBM_BACKEND=venus
         export GBM_BACKENDS_PATH=/usr/lib/gbm
         unset DISPLAY
         wl_args=(--width 1024 --height 640 --drm /dev/dri/renderD128 --socket wayland-0)
+        if [[ $app_name == shared.sh ]]; then
+            wl_args+=(--switch-windows)
+        fi
         if [[ ${CRANOS_WAYLAND_HYPERCALL:-1} == 1 ]]; then
             wl_args+=(--hypercall)
         fi
@@ -61,8 +64,7 @@ if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
         tail -n 32 /tmp/output
         exit "$rc"
     fi
-    # Xwayland fallback (for example shared X11 groups) must not leave CRANOS_WAYLAND
-    # exported, or nested clients like chrome.sh bypass Xwayland and the group WM.
+    # The fallback X server owns the display for all its clients.
     unset CRANOS_WAYLAND
     if [[ -x /mnt/wl_headless && -x /usr/bin/Xwayland ]]; then
         /mnt/wl_headless --no-vulkan --width 1120 --height 700 --drm /dev/dri/renderD128 --socket wayland-0 &

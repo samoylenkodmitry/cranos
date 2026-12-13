@@ -1,4 +1,4 @@
-// Draw a 2x2 texture over a window. The X11 observer checks the presented pixels.
+// Draw a 2x2 texture over a window. The display observer checks the presented pixels.
 #define COBJMACROS
 #include <windows.h>
 #include <d3d11.h>
@@ -78,6 +78,18 @@ int main(void) {
     }
     puts("PASS_DXGI_PRESENT");
     fflush(stdout);
+    char test[32] = {0};
+    if (GetEnvironmentVariableA("TEST_APP", test, sizeof(test)) &&
+        !lstrcmpA(test, "shared-wine")) {
+        // Keep the swapchain alive until the guest observer has checked
+        // both clients. A failed observer cannot keep the test open forever.
+        for (int i = 0; i < 800; ++i) {
+            if (GetFileAttributesA("C:\\finish-quad") != INVALID_FILE_ATTRIBUTES)
+                return 0;
+            Sleep(50);
+        }
+        return 1;
+    }
     Sleep(2000);
     return 0;
 }

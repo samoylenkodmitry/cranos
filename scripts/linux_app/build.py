@@ -255,6 +255,7 @@ class Image:
 
     def calculator(self):
         self.put(HERE / "calc.sh", "apps/calc.sh")
+        self.write("apps/calc.x11", "")
         self.binary("/usr/bin/xcalc")
         for name in ("XCalc", "XCalc-color"):
             self.put("/usr/share/X11/app-defaults/" + name)
@@ -292,7 +293,7 @@ def main():
     parser.add_argument("--home", action="append", metavar="PROGRAM=ID", default=[],
                         help="bind an existing private volume to one program or shared group (repeatable)")
     parser.add_argument("--share", metavar="PROGRAM,PROGRAM",
-                        help="also offer a trusted group in one guest with a shared home and X server")
+                        help="also offer a trusted group in one guest with a shared home and display")
     parser.add_argument("--share-web", action="store_true", help="grant public web access to the whole group")
     parser.add_argument("--share-steam-ports", action="store_true",
                         help="also grant every member of the Steam group ports 27015 through 27050")

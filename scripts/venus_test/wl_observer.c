@@ -1,5 +1,5 @@
 // Observe the native Wayland compositor canvas (/tmp/wl_frame.ppm) and inject
-// packed CranOS input events (/tmp/wl_events) for Linux KVM verification without X11.
+// packed CranOS input events (/tmp/wl_events) for Linux KVM verification.
 #define _DEFAULT_SOURCE
 #include <fcntl.h>
 #include <glob.h>
@@ -174,7 +174,7 @@ static int gpu_report(void) {
     return 0;
 }
 
-static void copy_page_text(const char *clip_path) {
+static int copy_page_text(const char *clip_path, const char *expected) {
     unlink(clip_path);
     click(520, 300);
     usleep(150000);
@@ -189,11 +189,125 @@ static void copy_page_text(const char *clip_path) {
             fclose(f);
             buf[n] = '\0';
             printf("REPORT\n%s\n", buf);
-            return;
+            return strstr(buf, expected) != NULL;
         }
         usleep(100000);
     }
     puts("Wayland clipboard capture timed out");
+    return 0;
+}
+
+static int wait_pixel(const char *path, unsigned long expected) {
+    for (int t = 0; t < 50; ++t) {
+        if (pixel(path, 520, 360) == expected)
+            return 1;
+        usleep(100000);
+    }
+    printf("Expected %06lx, got %06lx\n", expected, pixel(path, 520, 360));
+    return 0;
+}
+
+// The test image contains just Chrome and XCalc in its shared group.
+// Require a display change from typing inside XCalc, not just a mapped window.
+static int calc_key(const char *path, uint32_t key) {
+    if (!wait_pixel(path, 0xffffff))
+        return 0;
+    usleep(350000);
+    struct ppm_frame before;
+    if (!load_frame(path, &before))
+        return 0;
+    key_tap(key, 0);
+    int changed = 0;
+    for (int t = 0; t < 30 && changed < 8; ++t) {
+        usleep(100000);
+        struct ppm_frame after;
+        if (!load_frame(path, &after))
+            continue;
+        changed = 0;
+        for (int y = 65; y < 200; ++y)
+            for (int x = 285; x < 830; ++x)
+                changed += frame_pixel(&before, x, y) != frame_pixel(&after, x, y);
+        free(after.rgb);
+    }
+    free(before.rgb);
+    printf("XCalc key %u changed %d pixels\n", key, changed);
+    return changed >= 8;
+}
+
+static int shared_test(const char *path) {
+    key_tap(KEY_TAB, KEY_LEFTALT);
+    if (!calc_key(path, KEY_7))
+        return 1;
+    key_tap(KEY_TAB, KEY_LEFTALT);
+    if (!wait_pixel(path, 0x3388cc))
+        return 1;
+    puts("PASS_SHARED_SWITCH");
+
+    const char *first = getenv("CLOSE_FIRST");
+    if (first && !strcmp(first, "calc")) {
+        key_tap(KEY_TAB, KEY_LEFTALT);
+        if (!wait_pixel(path, 0xffffff))
+            return 1;
+        key_tap(KEY_F4, KEY_LEFTALT);
+        if (!wait_pixel(path, 0x3388cc))
+            return 1;
+        // The pointer has not moved since the previous focus change.
+        usleep(250000);
+        send_ev(4, 4, 12);
+        if (!wait_pixel(path, 0xdd7722))
+            return 1;
+        puts("PASS_SHARED_CLOSE calc");
+    } else {
+        key_tap(KEY_W, KEY_LEFTCTRL);
+        if (!calc_key(path, KEY_3))
+            return 1;
+        puts("PASS_SHARED_CLOSE chrome");
+    }
+    return 0;
+}
+
+static int quad_visible(const char *path) {
+    struct ppm_frame im;
+    if (!load_frame(path, &im))
+        return 0;
+    unsigned colors[] = {0xff0000, 0x00ff00, 0x0000ff, 0x00ffff};
+    int good = 0;
+    for (int y = 0; y < 240; ++y)
+        for (int x = 0; x < 320; ++x)
+            good += frame_pixel(&im, x, y) == colors[y / 120 * 2 + x / 160];
+    free(im.rgb);
+    if (good)
+        printf("Quad pixels %d/76800\n", good);
+    if (good != 320 * 240)
+        return 0;
+    puts("PASS_QUAD_PIXELS");
+    return 1;
+}
+
+static int select_quad(const char *path) {
+    if (quad_visible(path))
+        return 1;
+    key_tap(KEY_TAB, KEY_LEFTALT);
+    usleep(500000);
+    return quad_visible(path);
+}
+
+static int finish_wine_group(const char *path) {
+    // Require the original Wine frame after the complete Chrome test.
+    if (!select_quad(path))
+        return 1;
+    int fd = open("prefix/drive_c/finish-quad", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0)
+        return 1;
+    close(fd);
+    if (!wait_pixel(path, 0x3388cc))
+        return 1;
+    usleep(250000);
+    send_ev(4, 4, 12);
+    if (!wait_pixel(path, 0xdd7722))
+        return 1;
+    puts("PASS_NATIVE_GROUP");
+    return 0;
 }
 
 int main(void) {
@@ -209,10 +323,18 @@ int main(void) {
     if (ev_fd < 0)
         return 1;
 
-    if (!strcmp(app, "chrome")) {
+    int shared = !strcmp(app, "shared");
+    int pair = !strcmp(app, "shared-wine");
+    if (shared || pair || !strcmp(app, "chrome")) {
         for (int t = 0; t < 200 && access(dump_path, R_OK) != 0; ++t)
             usleep(100000);
-        sleep(3);
+        sleep(shared || pair ? 6 : 3);
+        if (pair) {
+            if (access("/tmp/.X11-unix/X0", F_OK) == 0 || !select_quad(dump_path))
+                return 1;
+            key_tap(KEY_TAB, KEY_LEFTALT);
+            usleep(500000);
+        }
         navigate("chrome://gpu");
         sleep(3);
         click(90, 120);
@@ -220,15 +342,24 @@ int main(void) {
             puts("Chrome did not download the GPU report");
             return 1;
         }
-        navigate("chrome://sandbox");
-        sleep(2);
-        copy_page_text(clip_path);
+        // The download bubble can steal focus while the next URL is
+        // being typed. Require the actual sandbox page before continuing.
+        int on_sandbox = 0;
+        for (int attempt = 0; attempt < 2 && !on_sandbox; ++attempt) {
+            usleep(500000);
+            key_tap(KEY_ESC, 0);
+            usleep(250000);
+            navigate("chrome://sandbox");
+            sleep(2);
+            on_sandbox = copy_page_text(clip_path, "Sandbox Status");
+        }
+        if (!on_sandbox)
+            return 1;
         navigate("file:///webgpu.html");
         for (int t = 0; t < 120 && pixel(dump_path, 520, 360) != 0x00ff00; ++t)
             usleep(100000);
         int presented = pixel(dump_path, 520, 360) == 0x00ff00;
-        copy_page_text(clip_path);
-        if (!presented)
+        if (!presented || !copy_page_text(clip_path, "PASS_WEBGPU_MATRIX 65536"))
             return 1;
         puts("PASS_WEBGPU_CANVAS");
 
@@ -259,30 +390,16 @@ int main(void) {
         if (before != 0xdd7722 || after != 0x3388cc)
             return 1;
         puts("PASS_SCROLL_PIXELS");
-        return 0;
+        if (pair)
+            return finish_wine_group(dump_path);
+        return shared ? shared_test(dump_path) : 0;
     }
 
     if (!strcmp(app, "wine")) {
         for (int t = 0; t < 400; ++t) {
             usleep(100000);
-            struct ppm_frame im;
-            if (!load_frame(dump_path, &im))
-                continue;
-            if (frame_pixel(&im, 80, 60) != 0xff0000) {
-                free(im.rgb);
-                continue;
-            }
-            int good = 0;
-            unsigned colors[] = {0xff0000, 0x00ff00, 0x0000ff, 0x00ffff};
-            for (int y = 0; y < 240; ++y)
-                for (int x = 0; x < 320; ++x)
-                    good += frame_pixel(&im, x, y) == colors[y / 120 * 2 + x / 160];
-            free(im.rgb);
-            printf("Quad pixels %d/76800\n", good);
-            if (good == 320 * 240) {
-                puts("PASS_QUAD_PIXELS");
+            if (quad_visible(dump_path))
                 break;
-            }
         }
     }
 

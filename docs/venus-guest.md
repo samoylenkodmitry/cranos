@@ -69,16 +69,16 @@ x86_64-w64-mingw32-gcc -O2 scripts/venus_test/quad.c -o quad.exe \
   the ANGLE renderer and requires hardware compositing, rasterization, WebGL
   and WebGPU. A page verifies WebGL 2 readback and requests a hardware WebGPU
   adapter at the compatibility feature level. Its matrix product must match
-  all 65,536 CPU results. The observer checks the WebGPU canvas through X11.
+  all 65,536 CPU results. The observer checks the WebGPU canvas on the active display.
   Chrome uses the OpenGL ES WebGPU backend over ANGLE Vulkan. The default
   adapter request failed despite a positive GPU report. Core WebGPU remains
-  unverified. The test reads the sandbox page and injects wheel events through XTest.
+  unverified. The test reads the sandbox page. It injects wheel events through the compositor input queue or XTest.
   The page fixture checks a vertical edge across 240 rows before the scroll.
   The original 1120-pixel window skewed text despite correct solid colors.
   The Venus launcher uses a 1024 by 640 window and the bundled Vulkan loader.
   Chrome keeps its GPU blocklist and sandbox enabled.
 * The Wine check uses a windowed DXGI swapchain. It presents a D3D11 textured
-  quad five times and requires an exact XGetImage match for all 76,800 pixels.
+  quad five times and requires an exact pixel match for all 76,800 pixels.
   This check covers the graphics path before Steam or a VR runtime starts.
 
 The optional `--virgl-xwayland` wrapper selects VirGL for the X server only.
@@ -93,3 +93,35 @@ format modifiers (`vkGetPhysicalDeviceFormatProperties2`), imports and detiles
 client `dmabuf`s directly via Vulkan, and `venus_gbm.so` (`GBM_BACKEND=venus`)
 allocates Venus Vulkan `DMA_BUF` images for Ozone/Wayland Chrome without
 Xwayland or VirGL.
+
+## Shared guest
+
+The shared test needs XCalc and the [Xfwm4 dependencies](linux-window.md#running-applications-together). The image builder installs the same individual entries alongside the group.
+
+```bash
+python3 scripts/linux_app/build.py --out ./mixed-comparison \
+  --venus "$VENUS" --calculator --share chrome,calc
+mixed=(python3 scripts/test_venus_guest.py ./mixed-comparison/desktop.img
+       --kernel /boot/vmlinuz-linux-lts --release "$RELEASE" --gpu 'RTX 2070'
+       --wayland --app shared)
+"${mixed[@]}" --close-first chrome
+"${mixed[@]}" --close-first calc
+```
+
+Chrome runs on Wayland with the Venus Vulkan driver. XCalc uses an Xwayland shared memory window. The X11 driver cannot present the Chrome swapchain on the tested Venus device. Both windows can open with a white browser page in that configuration.
+
+The observer repeats the Chrome GPU checks. It sends Left Alt+Tab to reach XCalc and checks the change in displayed digits after keyboard input. A second switch must restore the scrolled page. One run closes Chrome and verifies a second digit in XCalc. The other closes XCalc and sends a packed wheel event to Chrome without a pointer move. Both tests use fresh homes.
+
+## Two native GPU clients
+
+The comparison uses 1344 MiB for an individual app. It uses 2048 MiB for each group. These limits match the default catalog entries without Steam. The test keeps the Windows swapchain open until the observer finishes the Chrome checks.
+
+```bash
+python3 scripts/linux_app/build.py --out ./native-comparison \
+  --venus "$VENUS" --wine "$RELEASE" --dxvk "$DXVK" --share chrome,wine
+python3 scripts/test_venus_guest.py ./native-comparison/desktop.img \
+  --kernel /boot/vmlinuz-linux-lts --release "$RELEASE" --gpu 'RTX 2070' \
+  --wayland --app shared-wine
+```
+
+The `--quad` option accepts a build of the current Windows test. Older executables exit before the second pixel check. The observer checks that no X11 socket exists. It verifies the Direct3D texture before and after the Chrome test. The Windows program then closes its window. Chrome must receive a packed wheel event on the restored surface. The verifier checks the GPU name in both application logs.

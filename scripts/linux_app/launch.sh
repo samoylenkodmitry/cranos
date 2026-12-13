@@ -55,13 +55,15 @@ export XDG_CONFIG_HOME=/tmp/home/config XDG_CACHE_HOME=/tmp/home/cache
 ip link set lo up
 if [[ ${CRANOS_NVENC:-0} == 1 ]]; then
     nvenc_dev=
+    dev_hvc=()
+    for dev in /dev/hvc*; do
+        [[ -c $dev ]] && dev_hvc+=("$dev")
+    done
     addr_matches=()
-    all_hvc=()
     for hvc in /sys/class/tty/hvc*; do
         [[ -d $hvc/device ]] || continue
         dev=/dev/${hvc##*/}
         [[ -c $dev ]] || continue
-        all_hvc+=("$dev")
         phys=$(cd "$hvc/device" && pwd -P)
         if [[ $phys == *d0005000* ]]; then
             addr_matches+=("$dev")
@@ -69,16 +71,8 @@ if [[ ${CRANOS_NVENC:-0} == 1 ]]; then
     done
     if [[ ${#addr_matches[@]} -eq 1 ]]; then
         nvenc_dev=${addr_matches[0]}
-    elif [[ ${#addr_matches[@]} -eq 0 && ${#all_hvc[@]} -eq 1 ]]; then
-        nvenc_dev=${all_hvc[0]}
-    elif [[ ${#addr_matches[@]} -eq 0 && ${#all_hvc[@]} -eq 0 ]]; then
-        dev_hvc=()
-        for dev in /dev/hvc*; do
-            [[ -c $dev ]] && dev_hvc+=("$dev")
-        done
-        if [[ ${#dev_hvc[@]} -eq 1 ]]; then
-            nvenc_dev=${dev_hvc[0]}
-        fi
+    elif [[ ${#addr_matches[@]} -eq 0 && ${#dev_hvc[@]} -eq 1 ]]; then
+        nvenc_dev=${dev_hvc[0]}
     fi
     [[ -n $nvenc_dev ]] || exit 76
     chown 1000:1000 "$nvenc_dev"

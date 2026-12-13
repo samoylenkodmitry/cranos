@@ -989,3 +989,120 @@ fn unref_and_same_id_recreate_during_inflight_encode_defers_unbind_and_rebinds_c
         GUEST_STATUS_OK
     );
 }
+
+#[test]
+fn taint_during_inflight_init_and_tx_overflow_release_encoder_with_no_success_reply() {
+    // Part 1: guest channel fails with malformed header while OP_NVENC_INIT is in flight.
+    // Late WireStatus::Ok must emit InternalShutdown and leave zero success reply on the channel.
+    let mut bridge = NvencBridge::new(true);
+    let g = grant(31);
+    bridge.register_client(g).unwrap();
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 1, &init_payload(2048, 1024)), |_, _| None)
+        .unwrap();
+    let init = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(init.header.opcode, Opcode::NvencInit);
+    let mut broken = build_guest_req(GUEST_OP_HELLO, 2, &[]);
+    broken[0] = 0;
+    assert!(bridge.push_guest_rx(g, &broken, |_, _| None).is_err());
+    assert!(bridge.is_client_tainted(g));
+    bridge
+        .handle_service_frame(service_reply(&init, WireStatus::Ok, Vec::new()), |_, _| None)
+        .unwrap();
+    let sd = bridge
+        .pop_service_tx_frame()
+        .expect("late INIT after taint must emit OP_NVENC_SHUTDOWN");
+    assert_eq!(sd.header.opcode, Opcode::NvencShutdown);
+    assert!(
+        bridge.drain_guest_tx(g, 1024).is_empty(),
+        "tainted channel must not emit a success reply"
+    );
+    bridge
+        .handle_service_frame(service_reply(&sd, WireStatus::Ok, Vec::new()), |_, _| None)
+        .unwrap();
+    assert!(!bridge.has_pending_service_ops());
+
+    // Part 2: output buffer overflow on a live session's reply taints the channel, discards the
+    // channel output, and immediately emits OP_NVENC_SHUTDOWN to release encoder ownership.
+    let mut b2 = NvencBridge::new(true);
+    let g2 = grant(32);
+    b2.register_client(g2).unwrap();
+    let lookup = |gr: ClientGrant, res: u32| {
+        if gr == g2 && res == 5 {
+            Some(LiveResourceInfo {
+                incarnation: 1,
+                size: 2048 * 1024 * 4,
+            })
+        } else {
+            None
+        }
+    };
+    b2.push_guest_rx(g2, &build_guest_req(GUEST_OP_INIT, 1, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    let f = b2.pop_service_tx_frame().unwrap();
+    b2.handle_service_frame(service_reply(&f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    // Leave the INIT reply unread, bind slot 0, and produce a large multi-chunk frame without
+    // draining tx_buf so a second encoded frame overflows MAX_GUEST_TX_BUFFER.
+    b2.push_guest_rx(
+        g2,
+        &build_guest_req(GUEST_OP_BIND_RESOURCE, 2, &bind_payload(5, 0, 2048 * 4, 2048 * 1024 * 4, 0)),
+        lookup,
+    )
+    .unwrap();
+    let bf = b2.pop_service_tx_frame().unwrap();
+    b2.handle_service_frame(service_reply(&bf, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    // Drain just the INIT + BIND replies (56 B) to read slot_gen, then fill tx_buf near the cap
+    // by encoding two 2.5 MiB frames without draining tx_buf.
+    let init_and_bind = b2.drain_guest_tx(g2, 1024);
+    assert_eq!(init_and_bind.len(), 24 + 32);
+    let slot_gen = u64::from_le_bytes(init_and_bind[48..56].try_into().unwrap());
+
+    let push_2_5m_frame = |bridge: &mut NvencBridge, seq: u64, fidx: u64| {
+        let total_len: usize = 2_600_000;
+        let first_chunk = 200_000usize;
+        bridge
+            .push_guest_rx(
+                g2,
+                &build_guest_req(GUEST_OP_ENCODE_SLOT, seq, &encode_payload(0, 1, slot_gen, fidx)),
+                lookup,
+            )
+            .unwrap();
+        let ef = bridge.pop_service_tx_frame().unwrap();
+        let mut body = Vec::with_capacity(24 + first_chunk);
+        body.extend_from_slice(&fidx.to_le_bytes());
+        body.extend_from_slice(&(total_len as u32).to_le_bytes());
+        body.extend_from_slice(&(first_chunk as u32).to_le_bytes());
+        body.extend_from_slice(&1000u32.to_le_bytes());
+        body.extend_from_slice(&3u32.to_le_bytes());
+        body.resize(24 + first_chunk, 0x55);
+        bridge
+            .handle_service_frame(service_reply(&ef, WireStatus::Ok, body), lookup)
+            .unwrap();
+        let mut sent = first_chunk;
+        while sent < total_len {
+            let cf = bridge.pop_service_tx_frame().unwrap();
+            assert_eq!(cf.header.opcode, Opcode::NvencReadChunk);
+            let max_len = u32::from_le_bytes(cf.payload[12..16].try_into().unwrap()) as usize;
+            let take = (total_len - sent).min(max_len);
+            bridge
+                .handle_service_frame(service_reply(&cf, WireStatus::Ok, vec![0x55; take]), lookup)
+                .unwrap();
+            sent += take;
+        }
+    };
+    push_2_5m_frame(&mut b2, 3, 1);
+    assert!(!b2.is_client_tainted(g2));
+    // Second 2.5 MiB frame without draining tx_buf overflows MAX_GUEST_TX_BUFFER (~4 MiB).
+    push_2_5m_frame(&mut b2, 4, 2);
+    assert!(b2.is_client_tainted(g2));
+    let sd2 = b2
+        .pop_service_tx_frame()
+        .expect("tx_buf overflow on live session must emit OP_NVENC_SHUTDOWN");
+    assert_eq!(sd2.header.opcode, Opcode::NvencShutdown);
+    assert!(
+        b2.drain_guest_tx(g2, 1024).is_empty(),
+        "overflow-tainted channel must clear unread output"
+    );
+}

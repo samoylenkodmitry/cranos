@@ -245,6 +245,9 @@ impl GuestNvencClient {
     }
 
     fn enqueue_guest_reply(&mut self, opcode: u16, status: u32, seq: u64, payload: &[u8]) {
+        if self.tainted {
+            return;
+        }
         let total = GUEST_NVENC_HDR_BYTES + payload.len();
         if self.tx_buf.len().saturating_add(total) > MAX_GUEST_TX_BUFFER {
             self.tainted = true;
@@ -530,6 +533,10 @@ impl NvencBridge {
             self.clients[idx].rx_buf.drain(..total);
 
             self.handle_guest_request(idx, opcode, seq, &payload, lookup_resource);
+            if self.clients[idx].tainted {
+                self.taint_client(idx);
+                return Err(String::from("NVENC guest channel tainted"));
+            }
         }
         Ok(())
     }
@@ -576,6 +583,30 @@ impl NvencBridge {
             ));
         }
         let status = WireStatus::from_u32(frame.header.status_or_flags);
+
+        // If the guest channel was tainted while this service op was in flight, never create a
+        // live session or write a guest reply, and release GPU-service encoder ownership if the
+        // completed op left the supervisor holding a session.
+        if self.clients[idx].tainted {
+            self.clients[idx].clear_session();
+            self.clients[idx].tx_buf.clear();
+            let service_may_still_own = match op {
+                PendingServiceOp::InternalShutdown { .. }
+                | PendingServiceOp::Shutdown { .. }
+                | PendingServiceOp::HelloReset { .. }
+                | PendingServiceOp::InitReset { .. } => false,
+                PendingServiceOp::Init { .. } => status == Some(WireStatus::Ok),
+                PendingServiceOp::Bind { .. }
+                | PendingServiceOp::Encode { .. }
+                | PendingServiceOp::EncodeChunks { .. }
+                | PendingServiceOp::Unbind { .. }
+                | PendingServiceOp::InternalUnbind { .. } => !drops_service_session(status),
+            };
+            if service_may_still_own {
+                self.enqueue_internal_shutdown(idx);
+            }
+            return Ok(());
+        }
 
         match op {
             PendingServiceOp::HelloReset { guest_seq, .. } => {
@@ -905,6 +936,13 @@ impl NvencBridge {
                     self.clients[idx].drop_session_unconfirmed();
                 }
             }
+        }
+
+        // If replying to the guest overflowed tx_buf (tainting the channel), drop the session
+        // and immediately emit an internal OP_NVENC_SHUTDOWN so encoder ownership is never stranded.
+        if self.clients[idx].tainted {
+            self.taint_client(idx);
+            return Ok(());
         }
 
         self.flush_deferred_unbinds(idx);
@@ -1516,24 +1554,30 @@ impl NvencBridge {
         }
     }
 
+    fn enqueue_internal_shutdown(&mut self, idx: usize) {
+        if self.service_dead || self.clients[idx].pending.is_some() {
+            return;
+        }
+        let Some(cgen) = self.clients[idx].client_gen_u32() else {
+            return;
+        };
+        let sseq = self.alloc_service_seq();
+        if let Ok(frame) = Frame::nvenc_shutdown(cgen, sseq) {
+            self.clients[idx].pending = Some(PendingServiceOp::InternalShutdown {
+                service_seq: sseq,
+            });
+            self.service_tx_frames.push_back(frame);
+        }
+    }
+
     fn taint_client(&mut self, idx: usize) {
         let had_session = self.clients[idx].session.is_some();
-        let cgen = self.clients[idx].client_gen_u32();
         self.clients[idx].tainted = true;
         self.clients[idx].rx_buf.clear();
+        self.clients[idx].tx_buf.clear();
         self.clients[idx].clear_session();
-        if !self.service_dead
-            && had_session
-            && self.clients[idx].pending.is_none()
-            && let Some(cgen) = cgen
-        {
-            let sseq = self.alloc_service_seq();
-            if let Ok(frame) = Frame::nvenc_shutdown(cgen, sseq) {
-                self.clients[idx].pending = Some(PendingServiceOp::InternalShutdown {
-                    service_seq: sseq,
-                });
-                self.service_tx_frames.push_back(frame);
-            }
+        if had_session {
+            self.enqueue_internal_shutdown(idx);
         }
     }
 

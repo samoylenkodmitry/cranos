@@ -1909,7 +1909,7 @@ pub fn boot_linux_bzimage_from_ext4(
             s.cmd_restored,
             s.evt_count,
             match s.first_evt {
-                Some(e) => format!("[{:#x},{:#x},{:#x},{:#x}]", e[0], e[1], e[2], e[3]),
+                Some(e) => format!("[\"{:#x}\",\"{:#x}\",\"{:#x}\",\"{:#x}\"]", e[0], e[1], e[2], e[3]),
                 None => String::from("null"),
             },
         ),

@@ -468,8 +468,13 @@ fn span_validation_and_descriptor_encodings_support_up_to_16gib() {
     assert_eq!(pt[1] & 0xFFFF, 0x00FF);
     assert_eq!(iso[1] & 0xFFFF, 1);
     assert_eq!((iso[0] >> 9) & 0x7, 4);
-    assert_eq!(leaf_2m_pde(0x1_2340_0000) & 0x000F_FFFF_FFE0_0000, 0x1_2340_0000);
-    assert_eq!((leaf_2m_pde(0x1_2340_0000) >> 9) & 0x7, 7);
+    let pde = leaf_2m_pde(0x1_2340_0000);
+    assert_eq!(pde & 0x000F_FFFF_FFE0_0000, 0x1_2340_0000);
+    assert_eq!((pde >> 9) & 0x7, 0);
+    assert_eq!(pde & 0x001F_F000, 0);
+    assert_ne!(pde & (1 << 60), 0); // FC (Force Coherent)
+    assert_ne!(pde & (1 << 61), 0); // IR
+    assert_ne!(pde & (1 << 62), 0); // IW
 }
 
 #[test]

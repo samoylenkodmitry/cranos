@@ -41,6 +41,8 @@ pub const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
 pub const DTE_FLAG_V: u64 = 1 << 0;
 /// AMD-Vi DTE Translation Valid bit.
 pub const DTE_FLAG_TV: u64 = 1 << 1;
+/// AMD-Vi DTE/PTE Force Coherent bit (ensures non-snooped PCIe DMA snoops CPU caches).
+pub const DTE_FLAG_FC: u64 = 1 << 60;
 /// AMD-Vi DTE/PTE I/O Read permission bit.
 pub const DTE_FLAG_IR: u64 = 1 << 61;
 /// AMD-Vi DTE/PTE I/O Write permission bit.
@@ -52,8 +54,6 @@ pub const DTE_INT_BYPASS: u64 =
     (1 << 56) | (1 << 57) | (1 << 58) | (1 << 60) | (1 << 62) | (1 << 63);
 /// 4 KiB physical address mask for AMD-Vi table pointers.
 pub const ADDR_MASK_4K: u64 = 0x000F_FFFF_FFFF_F000;
-/// AMD-Vi v1 2 MiB leaf PDE encoding (`NextLevel = 7`, trailing ones in bits 19:12).
-pub const AMDV1_LEAF_2M_MASK: u64 = 0x000F_F000;
 
 /// Discovered PCI function on the host NVIDIA GPU slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,11 +200,16 @@ pub const fn isolated_v1_dte(root_pml4_pa: u64, domid: u16) -> [u64; 4] {
     ]
 }
 
-/// Encodes a 2 MiB AMD-Vi v1 leaf PDE mapping one 2 MiB guest frame to `hpa`.
+/// Encodes a 2 MiB AMD-Vi v1 Level-2 leaf PDE mapping one 2 MiB guest frame to `hpa`.
+///
+/// In AMD-Vi v1 4-level I/O page tables (`Mode = 4`), Level-2 (PD) entries naturally span 2 MiB
+/// each (`PAGE_SIZE_PTE_COUNT(2 MiB) == 1`), so a 2 MiB leaf terminates with `NextLevel = 0`
+/// (`PAGE_MODE_NONE`) and `FC | IR | IW | PR` — never `NextLevel = 7` (reserved for multi-entry
+/// variable page sizes).
 pub const fn leaf_2m_pde(hpa: u64) -> u64 {
-    let rw_present = (1u64 << 0) | DTE_FLAG_IR | DTE_FLAG_IW;
+    let flags = (1u64 << 0) | DTE_FLAG_FC | DTE_FLAG_IR | DTE_FLAG_IW;
     let aligned_hpa = hpa & !0x1F_FFFFu64;
-    rw_present | (7u64 << 9) | aligned_hpa | AMDV1_LEAF_2M_MASK
+    flags | aligned_hpa
 }
 
 /// Validates guest RAM alignment and capacity for 2 MiB AMD-Vi leaf mappings.

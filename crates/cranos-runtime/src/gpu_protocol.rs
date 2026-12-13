@@ -23,7 +23,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::gpu_service::{BlobCacheMode, ClientGrant};
+use crate::gpu_service::{BlobCacheMode, ClientGrant, RevocationId};
 use crate::npt_plan::{MAX_PHYS_ADDR, NptMemoryType, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
 
 /// Wire magic `"CGPU"` (`0x4347_5055`).
@@ -42,9 +42,11 @@ pub const MAX_PFN_RUNS: usize = 1024;
 pub const MAX_INFLIGHT_FENCES_PER_CLIENT: usize = 256;
 /// Maximum distinct `(ctx_id, ring_idx)` fence queues tracked per client grant.
 pub const MAX_QUEUES_PER_CLIENT: usize = 128;
-/// Maximum retained completed `(ctx_id, ring_idx, resource_id, mapping_generation)` bindings
-/// per client grant (oldest entry for that client is evicted when exceeded).
-pub const MAX_COMPLETED_BINDINGS_PER_CLIENT: usize = 512;
+/// Maximum retained exact completed fence identities per client grant (oldest entry for that
+/// client is evicted when exceeded).
+pub const MAX_COMPLETED_FENCES_PER_CLIENT: usize = 512;
+/// Maximum simultaneous tracked granted host-page spans across all active and pending-unmap blobs.
+pub const MAX_GRANTED_PAGE_SPANS: usize = 4096;
 
 /// Wire opcode matching `enum cranos_gpu_opcode` in `scripts/gpu_service/protocol.h`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -849,9 +851,200 @@ pub fn validate_pfn_runs_to_spans(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageGrantState {
+    Active,
+    PendingUnmapAck(RevocationId),
+    Quarantined,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GrantedPageSpan {
+    grant: ClientGrant,
+    resource_id: u32,
+    mapping_generation: u64,
+    host_range: Range<u64>,
+    state: PageGrantState,
+}
+
+/// Host-side granted physical page ledger enforcing per-allocation bounds, zero cross-client
+/// physical page aliasing, and strict two-phase release only after NPT unmap + TLB flush ack.
+#[derive(Clone, Debug, Default)]
+pub struct GrantedBlobPageTable {
+    entries: Vec<GrantedPageSpan>,
+}
+
+impl GrantedBlobPageTable {
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Validates `runs` against `regions`, confines every translated host physical page strictly
+    /// within `trusted_backing_bounds`, rejects any overlap with still-granted / pending-unmap /
+    /// quarantined pages of ANY client, and records ownership under `(grant, resource_id,
+    /// mapping_generation)`.
+    #[expect(clippy::too_many_arguments)]
+    pub fn grant_blob_spans(
+        &mut self,
+        regions: &ServiceBackingRegions,
+        grant: ClientGrant,
+        resource_id: u32,
+        mapping_generation: u64,
+        trusted_backing_bounds: Range<u64>,
+        app_guest_gpa: u64,
+        expected_size: u64,
+        cache_mode: BlobCacheMode,
+        runs: &[PfnRun],
+    ) -> Result<Vec<NptSpan>, String> {
+        if resource_id == 0 || mapping_generation == 0 {
+            return Err(String::from(
+                "blob page grant requires non-zero resource_id and mapping_generation",
+            ));
+        }
+        if trusted_backing_bounds.start >= trusted_backing_bounds.end
+            || !trusted_backing_bounds.start.is_multiple_of(PAGE_4K)
+            || !trusted_backing_bounds.end.is_multiple_of(PAGE_4K)
+            || trusted_backing_bounds.end > MAX_PHYS_ADDR
+        {
+            return Err(String::from("invalid trusted per-allocation backing range"));
+        }
+        let spans = validate_pfn_runs_to_spans(
+            regions,
+            app_guest_gpa,
+            expected_size,
+            cache_mode,
+            runs,
+        )?;
+        if self.entries.len().saturating_add(spans.len()) > MAX_GRANTED_PAGE_SPANS {
+            return Err(format!(
+                "granted host page span table limit ({MAX_GRANTED_PAGE_SPANS}) reached"
+            ));
+        }
+        for span in &spans {
+            let host_end = span.host_hpa + span.byte_len();
+            if span.host_hpa < trusted_backing_bounds.start
+                || host_end > trusted_backing_bounds.end
+            {
+                return Err(format!(
+                    "blob host range {:#x}..{host_end:#x} escapes trusted allocation bounds {:#x}..{:#x}",
+                    span.host_hpa, trusted_backing_bounds.start, trusted_backing_bounds.end
+                ));
+            }
+            for existing in &self.entries {
+                if span.host_hpa < existing.host_range.end
+                    && existing.host_range.start < host_end
+                {
+                    return Err(format!(
+                        "blob host range {:#x}..{host_end:#x} overlaps already-granted range {:#x}..{:#x}",
+                        span.host_hpa, existing.host_range.start, existing.host_range.end
+                    ));
+                }
+            }
+        }
+        for span in &spans {
+            self.entries.push(GrantedPageSpan {
+                grant,
+                resource_id,
+                mapping_generation,
+                host_range: span.host_hpa..(span.host_hpa + span.byte_len()),
+                state: PageGrantState::Active,
+            });
+        }
+        Ok(spans)
+    }
+
+    /// Marks all active host ranges of `(grant, resource_id, mapping_generation)` as pending
+    /// hypervisor NPT unmap + TLB flush acknowledgement. Pages remain blocked from re-granting
+    /// until [`Self::confirm_unmap_ack`] runs.
+    pub fn begin_unmap(
+        &mut self,
+        grant: ClientGrant,
+        resource_id: u32,
+        mapping_generation: u64,
+        revocation_id: RevocationId,
+    ) -> usize {
+        let mut transitioned = 0usize;
+        for entry in &mut self.entries {
+            if entry.state == PageGrantState::Active
+                && entry.grant == grant
+                && entry.resource_id == resource_id
+                && entry.mapping_generation == mapping_generation
+            {
+                entry.state = PageGrantState::PendingUnmapAck(revocation_id);
+                transitioned += 1;
+            }
+        }
+        transitioned
+    }
+
+    /// Marks every active host range owned by `grant` as pending unmap acknowledgement.
+    pub fn begin_revoke_grant(&mut self, grant: ClientGrant, revocation_id: RevocationId) -> usize {
+        let mut transitioned = 0usize;
+        for entry in &mut self.entries {
+            if entry.state == PageGrantState::Active && entry.grant == grant {
+                entry.state = PageGrantState::PendingUnmapAck(revocation_id);
+                transitioned += 1;
+            }
+        }
+        transitioned
+    }
+
+    /// Releases host ranges bound to `revocation_id` ONLY after NPT unmap + TLB flush is confirmed.
+    pub fn confirm_unmap_ack(&mut self, revocation_id: RevocationId) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| e.state != PageGrantState::PendingUnmapAck(revocation_id));
+        before - self.entries.len()
+    }
+
+    /// Permanently quarantines host ranges whose unmap/TLB flush or worker reap could not be
+    /// confirmed, blocking reuse by any client forever.
+    pub fn quarantine_unmap(&mut self, revocation_id: RevocationId) -> usize {
+        let mut quarantined = 0usize;
+        for entry in &mut self.entries {
+            if entry.state == PageGrantState::PendingUnmapAck(revocation_id) {
+                entry.state = PageGrantState::Quarantined;
+                quarantined += 1;
+            }
+        }
+        quarantined
+    }
+
+    pub fn active_span_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.state == PageGrantState::Active)
+            .count()
+    }
+
+    pub fn pending_unmap_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.state, PageGrantState::PendingUnmapAck(_)))
+            .count()
+    }
+
+    pub fn quarantined_span_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.state == PageGrantState::Quarantined)
+            .count()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContextSlot {
+    grant: ClientGrant,
+    ctx_id: u32,
+    ctx_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct QueueWatermark {
     grant: ClientGrant,
     ctx_id: u32,
+    ctx_generation: u64,
     ring_idx: u32,
     last_submitted_fence: u64,
 }
@@ -860,6 +1053,7 @@ struct QueueWatermark {
 struct InflightFence {
     grant: ClientGrant,
     ctx_id: u32,
+    ctx_generation: u64,
     ring_idx: u32,
     fence_id: u64,
     resource_id: u32,
@@ -867,39 +1061,69 @@ struct InflightFence {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CompletedBinding {
+struct CompletedFence {
     grant: ClientGrant,
     ctx_id: u32,
+    ctx_generation: u64,
     ring_idx: u32,
+    fence_id: u64,
     resource_id: u32,
     mapping_generation: u64,
-    highest_fence_id: u64,
 }
 
-/// Per-queue submission ledger binding `(grant, ctx_id, ring_idx, fence_id)` to the exact
-/// `(resource_id, mapping_generation)` active at submit time.
+/// Per-queue submission ledger binding each exact `(grant, ctx_id, ctx_generation, ring_idx,
+/// fence_id)` to the exact `(resource_id, mapping_generation)` active at submit time.
 ///
-/// Prevents a late fence completion for an earlier resource or replaced blob mapping — or a higher
-/// fence ID retiring on a different ring/context — from ever authorizing a presentation of a
-/// replacement mapping.
+/// Security invariants:
+/// - Retains exact retired fence identities (so retiring fence 6 for resource B never authorizes
+///   presenting resource B at fence 5 submitted for resource A).
+/// - Rejects unknown/future completions that do not match an active in-flight submission on the
+///   current context generation (retiring nothing).
+/// - Assigns a fresh monotonic `ctx_generation` whenever a destroyed `ctx_id` is recreated so a
+///   delayed completion from the old context can never retire a fence on the new context.
 #[derive(Clone, Debug, Default)]
 pub struct FenceSubmissionLedger {
+    next_ctx_generation: u64,
+    contexts: Vec<ContextSlot>,
     watermarks: Vec<QueueWatermark>,
     inflight: Vec<InflightFence>,
-    completed: Vec<CompletedBinding>,
+    completed: Vec<CompletedFence>,
 }
 
 impl FenceSubmissionLedger {
     pub const fn new() -> Self {
         Self {
+            next_ctx_generation: 1,
+            contexts: Vec::new(),
             watermarks: Vec::new(),
             inflight: Vec::new(),
             completed: Vec::new(),
         }
     }
 
-    /// Records a newly submitted fence bound to `(grant, ctx_id, ring_idx, resource_id,
-    /// mapping_generation)`.
+    fn active_ctx_generation(&self, grant: ClientGrant, ctx_id: u32) -> Option<u64> {
+        self.contexts
+            .iter()
+            .find(|c| c.grant == grant && c.ctx_id == ctx_id)
+            .map(|c| c.ctx_generation)
+    }
+
+    fn ensure_ctx_generation(&mut self, grant: ClientGrant, ctx_id: u32) -> u64 {
+        if let Some(gen_id) = self.active_ctx_generation(grant, ctx_id) {
+            return gen_id;
+        }
+        let gen_id = self.next_ctx_generation.max(1);
+        self.next_ctx_generation = gen_id.saturating_add(1);
+        self.contexts.push(ContextSlot {
+            grant,
+            ctx_id,
+            ctx_generation: gen_id,
+        });
+        gen_id
+    }
+
+    /// Records a newly submitted fence bound to the exact `(grant, ctx_id, ctx_generation,
+    /// ring_idx, resource_id, mapping_generation)`.
     pub fn record_submit(
         &mut self,
         grant: ClientGrant,
@@ -921,11 +1145,14 @@ impl FenceSubmissionLedger {
             ));
         }
 
-        if let Some(wm) = self
-            .watermarks
-            .iter_mut()
-            .find(|w| w.grant == grant && w.ctx_id == ctx_id && w.ring_idx == ring_idx)
-        {
+        let ctx_generation = self.ensure_ctx_generation(grant, ctx_id);
+
+        if let Some(wm) = self.watermarks.iter_mut().find(|w| {
+            w.grant == grant
+                && w.ctx_id == ctx_id
+                && w.ctx_generation == ctx_generation
+                && w.ring_idx == ring_idx
+        }) {
             if fence_id <= wm.last_submitted_fence {
                 return Err(format!(
                     "non-monotonic fence {fence_id} <= {} on ctx={ctx_id} ring={ring_idx}",
@@ -943,6 +1170,7 @@ impl FenceSubmissionLedger {
             self.watermarks.push(QueueWatermark {
                 grant,
                 ctx_id,
+                ctx_generation,
                 ring_idx,
                 last_submitted_fence: fence_id,
             });
@@ -951,6 +1179,7 @@ impl FenceSubmissionLedger {
         self.inflight.push(InflightFence {
             grant,
             ctx_id,
+            ctx_generation,
             ring_idx,
             fence_id,
             resource_id,
@@ -959,8 +1188,11 @@ impl FenceSubmissionLedger {
         Ok(())
     }
 
-    /// Retires all in-flight fences on `(grant, ctx_id, ring_idx)` with `fence_id <=
-    /// completed_fence_id`. Returns the number of newly retired submissions.
+    /// Retires in-flight fences on the currently active `(grant, ctx_id, ring_idx)` with
+    /// `fence_id <= completed_fence_id` ONLY when `completed_fence_id` exactly matches a live
+    /// in-flight submission on that queue and context generation.
+    ///
+    /// Unknown/future fence IDs and delayed completions from destroyed contexts retire `0` items.
     pub fn retire_fence(
         &mut self,
         grant: ClientGrant,
@@ -968,41 +1200,47 @@ impl FenceSubmissionLedger {
         ring_idx: u32,
         completed_fence_id: u64,
     ) -> usize {
+        let Some(ctx_generation) = self.active_ctx_generation(grant, ctx_id) else {
+            return 0;
+        };
+        let exact_submitted = self.inflight.iter().any(|f| {
+            f.grant == grant
+                && f.ctx_id == ctx_id
+                && f.ctx_generation == ctx_generation
+                && f.ring_idx == ring_idx
+                && f.fence_id == completed_fence_id
+        });
+        if !exact_submitted {
+            return 0;
+        }
+
         let mut retired = 0usize;
         let mut remaining = Vec::with_capacity(self.inflight.len());
         for item in self.inflight.drain(..) {
             if item.grant == grant
                 && item.ctx_id == ctx_id
+                && item.ctx_generation == ctx_generation
                 && item.ring_idx == ring_idx
                 && item.fence_id <= completed_fence_id
             {
                 retired += 1;
-                if let Some(slot) = self.completed.iter_mut().find(|c| {
-                    c.grant == item.grant
-                        && c.ctx_id == item.ctx_id
-                        && c.ring_idx == item.ring_idx
-                        && c.resource_id == item.resource_id
-                        && c.mapping_generation == item.mapping_generation
-                }) {
-                    slot.highest_fence_id = slot.highest_fence_id.max(item.fence_id);
-                } else {
-                    let client_completed =
-                        self.completed.iter().filter(|c| c.grant == item.grant).count();
-                    if client_completed >= MAX_COMPLETED_BINDINGS_PER_CLIENT
-                        && let Some(oldest) =
-                            self.completed.iter().position(|c| c.grant == item.grant)
-                    {
-                        self.completed.remove(oldest);
-                    }
-                    self.completed.push(CompletedBinding {
-                        grant: item.grant,
-                        ctx_id: item.ctx_id,
-                        ring_idx: item.ring_idx,
-                        resource_id: item.resource_id,
-                        mapping_generation: item.mapping_generation,
-                        highest_fence_id: item.fence_id,
-                    });
+                let client_completed =
+                    self.completed.iter().filter(|c| c.grant == item.grant).count();
+                if client_completed >= MAX_COMPLETED_FENCES_PER_CLIENT
+                    && let Some(oldest) =
+                        self.completed.iter().position(|c| c.grant == item.grant)
+                {
+                    self.completed.remove(oldest);
                 }
+                self.completed.push(CompletedFence {
+                    grant: item.grant,
+                    ctx_id: item.ctx_id,
+                    ctx_generation: item.ctx_generation,
+                    ring_idx: item.ring_idx,
+                    fence_id: item.fence_id,
+                    resource_id: item.resource_id,
+                    mapping_generation: item.mapping_generation,
+                });
             } else {
                 remaining.push(item);
             }
@@ -1011,8 +1249,8 @@ impl FenceSubmissionLedger {
         retired
     }
 
-    /// Verifies that `fence_id` retired on `(grant, ctx_id, ring_idx)` for the EXACT
-    /// `(resource_id, current_mapping_generation)`.
+    /// Verifies that the exact submitted identity `(grant, ctx_id, active_ctx_generation,
+    /// ring_idx, fence_id)` retired for the exact `(resource_id, current_mapping_generation)`.
     pub fn authorize_present(
         &self,
         grant: ClientGrant,
@@ -1027,19 +1265,23 @@ impl FenceSubmissionLedger {
                 "present requires non-zero fence_id, resource_id, and mapping_generation",
             ));
         }
+        let Some(ctx_generation) = self.active_ctx_generation(grant, ctx_id) else {
+            return Err(format!("context {ctx_id} is not active"));
+        };
         let matched = self.completed.iter().any(|c| {
             c.grant == grant
                 && c.ctx_id == ctx_id
+                && c.ctx_generation == ctx_generation
                 && c.ring_idx == ring_idx
                 && c.resource_id == resource_id
                 && c.mapping_generation == current_mapping_generation
-                && c.highest_fence_id >= fence_id
+                && c.fence_id == fence_id
         });
         if matched {
             Ok(())
         } else {
             Err(format!(
-                "fence {fence_id} not completed on ctx={ctx_id} ring={ring_idx} for resource {resource_id} mapping_generation {current_mapping_generation}"
+                "exact fence {fence_id} not completed on ctx={ctx_id} ring={ring_idx} for resource {resource_id} mapping_generation {current_mapping_generation}"
             ))
         }
     }
@@ -1064,8 +1306,11 @@ impl FenceSubmissionLedger {
         });
     }
 
-    /// Purges all queues, in-flight fences, and completed bindings for a destroyed Venus context.
+    /// Destroys `(grant, ctx_id)`, purging its queues, in-flight fences, and completed identities;
+    /// any subsequent reuse of `ctx_id` gets a fresh monotonic `ctx_generation`.
     pub fn destroy_context(&mut self, grant: ClientGrant, ctx_id: u32) {
+        self.contexts
+            .retain(|c| !(c.grant == grant && c.ctx_id == ctx_id));
         self.watermarks
             .retain(|w| !(w.grant == grant && w.ctx_id == ctx_id));
         self.inflight
@@ -1074,9 +1319,10 @@ impl FenceSubmissionLedger {
             .retain(|c| !(c.grant == grant && c.ctx_id == ctx_id));
     }
 
-    /// Removes every queue watermark, in-flight fence, and completed binding for a closed or
-    /// crashed client grant.
+    /// Removes every context, queue watermark, in-flight fence, and completed identity for a
+    /// closed or crashed client grant.
     pub fn revoke_grant(&mut self, grant: ClientGrant) {
+        self.contexts.retain(|c| c.grant != grant);
         self.watermarks.retain(|w| w.grant != grant);
         self.inflight.retain(|f| f.grant != grant);
         self.completed.retain(|c| c.grant != grant);

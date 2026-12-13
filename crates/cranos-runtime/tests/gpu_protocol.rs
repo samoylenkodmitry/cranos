@@ -1,10 +1,10 @@
 use cranos_runtime::gpu_protocol::{
     ClientOpenResp, CreateBlobReq, CreateBlobResp, ExportBlobResp, FenceEvent,
-    FenceSubmissionLedger, Frame, FrameDecoder, HEADER_BYTES, HelloResp, MAX_PAYLOAD, MapBlobResp,
-    Opcode, PfnRun, ServiceBackingRegions, WIRE_MAGIC, WIRE_VERSION, WireStatus,
-    validate_pfn_runs_to_spans,
+    FenceSubmissionLedger, Frame, FrameDecoder, GrantedBlobPageTable, HEADER_BYTES, HelloResp,
+    MAX_PAYLOAD, MapBlobResp, Opcode, PfnRun, ServiceBackingRegions, WIRE_MAGIC, WIRE_VERSION,
+    WireStatus, validate_pfn_runs_to_spans,
 };
-use cranos_runtime::gpu_service::{BlobCacheMode, ClientGrant};
+use cranos_runtime::gpu_service::{BlobCacheMode, ClientGrant, RevocationId};
 use cranos_runtime::npt_plan::{NptMemoryType, NptPageSize, PAGE_2M, PAGE_4K};
 
 #[test]
@@ -280,4 +280,174 @@ fn fence_ledger_binds_queue_and_mapping_generation_strictly() {
     // Context teardown clears completed bindings for that context.
     ledger.destroy_context(steam, 1);
     assert!(ledger.authorize_present(steam, 1, 0, 7, 1, 10).is_err());
+
+    // Exact retired identity check (Codex #49 review):
+    // Submit 5 for resource A (100) and 6 for resource B (200) on the same queue.
+    // Unknown future completion 999 must retire nothing.
+    // Retiring 6 must authorize (A, 5) and (B, 6) ONLY — authorize_present(B, 5) MUST fail.
+    ledger.record_submit(steam, 2, 0, 5, 100, 1).unwrap();
+    ledger.record_submit(steam, 2, 0, 6, 200, 1).unwrap();
+    assert_eq!(ledger.retire_fence(steam, 2, 0, 999), 0);
+    assert_eq!(ledger.inflight_count(steam), 2);
+    assert!(ledger.authorize_present(steam, 2, 0, 100, 1, 5).is_err());
+    assert!(ledger.authorize_present(steam, 2, 0, 200, 1, 6).is_err());
+
+    assert_eq!(ledger.retire_fence(steam, 2, 0, 6), 2);
+    assert!(ledger.authorize_present(steam, 2, 0, 100, 1, 5).is_ok());
+    assert!(ledger.authorize_present(steam, 2, 0, 200, 1, 6).is_ok());
+    assert!(ledger.authorize_present(steam, 2, 0, 200, 1, 5).is_err());
+    assert!(ledger.authorize_present(steam, 2, 0, 100, 1, 6).is_err());
+
+    // Destroyed context reuse check (Codex #49 review):
+    // Submit 10 on ctx 3, destroy ctx 3, recreate ctx 3 and submit 1.
+    // Delayed completion of old 10 must NOT retire new 1!
+    ledger.record_submit(steam, 3, 0, 10, 300, 1).unwrap();
+    ledger.destroy_context(steam, 3);
+    ledger.record_submit(steam, 3, 0, 1, 301, 1).unwrap();
+    assert_eq!(ledger.retire_fence(steam, 3, 0, 10), 0);
+    assert_eq!(ledger.inflight_count(steam), 1);
+    assert!(ledger.authorize_present(steam, 3, 0, 301, 1, 1).is_err());
+    assert_eq!(ledger.retire_fence(steam, 3, 0, 1), 1);
+    assert!(ledger.authorize_present(steam, 3, 0, 301, 1, 1).is_ok());
+}
+
+#[test]
+fn granted_blob_page_table_enforces_allocation_bounds_cross_client_disjointness_and_unmap_ack() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x2_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: Some((0xE000_0000..0xF000_0000, 0xE000_0000)),
+    };
+    let chrome = ClientGrant {
+        service_generation: 1,
+        client_generation: 10,
+    };
+    let steam = ClientGrant {
+        service_generation: 1,
+        client_generation: 20,
+    };
+
+    let mut table = GrantedBlobPageTable::new();
+    let chrome_runs = [PfnRun {
+        guest_pfn: 0x0010_0000 / PAGE_4K,
+        page_count: 4,
+    }];
+    let chrome_bounds = 0x2_0010_0000..0x2_0010_4000;
+
+    // PFN run outside trusted per-allocation bounds is rejected even though inside service RAM.
+    let bad_bounds = 0x2_0020_0000..0x2_0020_4000;
+    assert!(
+        table
+            .grant_blob_spans(
+                &regions,
+                chrome,
+                1,
+                1,
+                bad_bounds,
+                0x4_0000_0000,
+                4 * PAGE_4K,
+                BlobCacheMode::Cached,
+                &chrome_runs,
+            )
+            .is_err()
+    );
+
+    // Valid Chrome grant succeeds.
+    let spans = table
+        .grant_blob_spans(
+            &regions,
+            chrome,
+            1,
+            1,
+            chrome_bounds.clone(),
+            0x4_0000_0000,
+            4 * PAGE_4K,
+            BlobCacheMode::Cached,
+            &chrome_runs,
+        )
+        .unwrap();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(table.active_span_count(), 1);
+
+    // Sibling Steam cannot be granted overlapping host physical pages while Chrome holds them.
+    let overlap_runs = [PfnRun {
+        guest_pfn: 0x0010_2000 / PAGE_4K,
+        page_count: 4,
+    }];
+    assert!(
+        table
+            .grant_blob_spans(
+                &regions,
+                steam,
+                1,
+                1,
+                0x2_0010_2000..0x2_0010_6000,
+                0x4_0000_0000,
+                4 * PAGE_4K,
+                BlobCacheMode::Cached,
+                &overlap_runs,
+            )
+            .is_err()
+    );
+
+    // Starting unmap puts pages into PendingUnmapAck: Steam STILL cannot reuse them until ack!
+    let rev1 = RevocationId(1);
+    assert_eq!(table.begin_unmap(chrome, 1, 1, rev1), 1);
+    assert_eq!(table.active_span_count(), 0);
+    assert_eq!(table.pending_unmap_count(), 1);
+    assert!(
+        table
+            .grant_blob_spans(
+                &regions,
+                steam,
+                1,
+                1,
+                chrome_bounds.clone(),
+                0x4_0000_0000,
+                4 * PAGE_4K,
+                BlobCacheMode::Cached,
+                &chrome_runs,
+            )
+            .is_err()
+    );
+
+    // Once hypervisor confirms NPT unmap + TLB flush ack, Steam can cleanly take those pages.
+    assert_eq!(table.confirm_unmap_ack(rev1), 1);
+    assert_eq!(table.pending_unmap_count(), 0);
+    assert!(
+        table
+            .grant_blob_spans(
+                &regions,
+                steam,
+                1,
+                1,
+                chrome_bounds.clone(),
+                0x4_0000_0000,
+                4 * PAGE_4K,
+                BlobCacheMode::Cached,
+                &chrome_runs,
+            )
+            .is_ok()
+    );
+
+    // Quarantined unmap permanently locks pages from any future client reuse.
+    let rev2 = RevocationId(2);
+    assert_eq!(table.begin_revoke_grant(steam, rev2), 1);
+    assert_eq!(table.quarantine_unmap(rev2), 1);
+    assert_eq!(table.quarantined_span_count(), 1);
+    assert!(
+        table
+            .grant_blob_spans(
+                &regions,
+                chrome,
+                2,
+                1,
+                chrome_bounds,
+                0x4_0000_0000,
+                4 * PAGE_4K,
+                BlobCacheMode::Cached,
+                &chrome_runs,
+            )
+            .is_err()
+    );
 }

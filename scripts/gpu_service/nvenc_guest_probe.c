@@ -530,22 +530,60 @@ static bool vk_upload_frame(struct vk_ctx *ctx, struct vk_surface *surf,
 
 static bool has_annex_b_hevc(const uint8_t *bs, uint32_t len, bool expect_idr) {
     if (len < 16) return false;
-    bool got_nal = false, got_vps = false, got_sps = false, got_pps = false, got_idr = false;
-    for (uint32_t i = 0; i + 4 < len; i++) {
+    bool got_vcl = false, got_vps = false, got_sps = false, got_pps = false, got_idr = false;
+    uint32_t i = 0;
+    while (i + 4 < len) {
+        uint32_t hdr_off = 0;
         if (bs[i] == 0 && bs[i + 1] == 0 && bs[i + 2] == 0 && bs[i + 3] == 1) {
-            uint8_t nal_type = (uint8_t)((bs[i + 4] >> 1) & 0x3Fu);
-            got_nal = true;
+            hdr_off = i + 4;
+        } else if (bs[i] == 0 && bs[i + 1] == 0 && bs[i + 2] == 1) {
+            hdr_off = i + 3;
+        } else {
+            i++;
+            continue;
+        }
+        /* HEVC NAL unit header is 2 bytes (forbidden_zero_bit=0, nuh_layer_id/temporal_id). */
+        if (hdr_off + 2 > len) break;
+        if ((bs[hdr_off] & 0x80u) == 0) {
+            uint8_t nal_type = (uint8_t)((bs[hdr_off] >> 1) & 0x3Fu);
+            if (nal_type <= 31) got_vcl = true;
             if (nal_type == 32) got_vps = true;
             if (nal_type == 33) got_sps = true;
             if (nal_type == 34) got_pps = true;
             if (nal_type == 19 || nal_type == 20) got_idr = true;
         }
+        i = hdr_off + 2;
     }
-    if (!got_nal) return false;
+    if (!got_vcl) return false;
     return !expect_idr || (got_vps && got_sps && got_pps && got_idr);
 }
 
+static uint64_t fnv1a64(const uint8_t *data, uint32_t len) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (uint32_t i = 0; i < len; i++) {
+        h ^= data[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
+static bool validate_encode_reply(const uint8_t *rx_buf, uint32_t rlen,
+                                  uint64_t expected_frame_index, bool expect_idr,
+                                  struct cnvg_encode_resp *out_resp) {
+    if (rlen <= sizeof(*out_resp)) return false;
+    memcpy(out_resp, rx_buf, sizeof(*out_resp));
+    if (out_resp->frame_index != expected_frame_index
+        || out_resp->bitstream_bytes == 0
+        || out_resp->bitstream_bytes != rlen - sizeof(*out_resp)) {
+        return false;
+    }
+    const uint8_t *bs = rx_buf + sizeof(*out_resp);
+    return has_annex_b_hevc(bs, out_resp->bitstream_bytes, expect_idr);
+}
+
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
     const char *env_dev = getenv("CRANOS_NVENC_DEVICE");
     const char *dev_path = (argc > 1) ? argv[1]
                          : (env_dev && env_dev[0] != '\0') ? env_dev
@@ -596,13 +634,16 @@ int main(int argc, char **argv) {
     void *mapped = NULL;
     if (vkMapMemory(vk.dev, stage_mem, 0, stage_bytes, 0, &mapped) != VK_SUCCESS) return 5;
 
+    /* 240 Mbps @ 60 fps sets a 500 KB CBR VBV budget so the high-entropy noise
+     * IDR frame reliably exceeds the 256 KiB single-frame transport cap and
+     * exercises OP_NVENC_READ_CHUNK multi-chunk reassembly end-to-end. */
     struct cnvg_init_req ireq = {
         .width = STEREO_W,
         .height = STEREO_H,
-        .fps_num = 90,
+        .fps_num = 60,
         .fps_den = 1,
-        .bitrate_bps = 150000000u,
-        .max_bitrate_bps = 200000000u,
+        .bitrate_bps = 240000000u,
+        .max_bitrate_bps = 240000000u,
         .codec = 0,
         .format = 0,
     };
@@ -631,10 +672,12 @@ int main(int argc, char **argv) {
         return 8;
     }
 
-    uint8_t *rx_buf = (uint8_t *)malloc(sizeof(struct cnvg_encode_resp) + MAX_BITSTREAM);
+    const uint32_t rx_cap = (uint32_t)(sizeof(struct cnvg_encode_resp) + MAX_BITSTREAM);
+    uint8_t *rx_buf = (uint8_t *)malloc(rx_cap);
     if (!rx_buf) return 9;
     FILE *out_fp = fopen(out_path, "wb");
     uint32_t max_frame_bytes = 0;
+    uint64_t frame_hashes[4] = { 0, 0, 0, 0 };
 
     for (uint32_t f = 0; f < 4; f++) {
         bool is_noise = (f == 3);
@@ -649,25 +692,38 @@ int main(int argc, char **argv) {
             .slot_generation = slot_gen,
             .frame_index = f,
         };
+        struct cnvg_encode_resp eresp;
         if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &ereq, sizeof(ereq), &status, rx_buf,
-                      sizeof(struct cnvg_encode_resp) + MAX_BITSTREAM, &rlen, 15000)
-            || status != STATUS_OK || rlen <= sizeof(struct cnvg_encode_resp)) {
+                      rx_cap, &rlen, 15000)
+            || status != STATUS_OK) {
             fprintf(stderr, "OP_ENCODE_SLOT frame %u failed status=%u rlen=%u\n", f, status, rlen);
             return 11;
         }
-        struct cnvg_encode_resp eresp;
-        memcpy(&eresp, rx_buf, sizeof(eresp));
-        const uint8_t *bs = rx_buf + sizeof(eresp);
-        if (eresp.bitstream_bytes != rlen - sizeof(eresp)
-            || !has_annex_b_hevc(bs, eresp.bitstream_bytes, force_idr)) {
-            fprintf(stderr, "frame %u invalid HEVC Annex-B bytes=%u\n", f, eresp.bitstream_bytes);
+        if (!validate_encode_reply(rx_buf, rlen, f, force_idr, &eresp)) {
+            fprintf(stderr, "frame %u invalid HEVC Annex-B reply rlen=%u\n", f, rlen);
             return 12;
         }
+        const uint8_t *bs = rx_buf + sizeof(eresp);
+        frame_hashes[f] = fnv1a64(bs, eresp.bitstream_bytes);
         if (eresp.bitstream_bytes > max_frame_bytes) max_frame_bytes = eresp.bitstream_bytes;
         if (out_fp) fwrite(bs, 1, eresp.bitstream_bytes, out_fp);
-        printf("NVENC_GUEST_FRAME idx=%u bytes=%u encode_us=%u pic=%u multichunk=%d\n",
+        printf("NVENC_GUEST_FRAME idx=%u bytes=%u encode_us=%u pic=%u multichunk=%d fnv=%016llx\n",
                f, eresp.bitstream_bytes, eresp.encode_us, eresp.picture_type,
-               eresp.bitstream_bytes > 262144u ? 1 : 0);
+               eresp.bitstream_bytes > 262144u ? 1 : 0,
+               (unsigned long long)frame_hashes[f]);
+    }
+    for (uint32_t i = 0; i < 4; i++) {
+        for (uint32_t j = i + 1; j < 4; j++) {
+            if (frame_hashes[i] == frame_hashes[j]) {
+                fprintf(stderr, "expected distinct encoded frames across changing eye patterns (%u == %u)\n", i, j);
+                return 12;
+            }
+        }
+    }
+    bool crossed_256k = (max_frame_bytes > 262144u);
+    if (!crossed_256k) {
+        fprintf(stderr, "expected multi-chunk frame > 262144 bytes, got max=%u\n", max_frame_bytes);
+        return 12;
     }
 
     /* Negative control 1: wrong slot_generation must fail with STALE_SLOT. */
@@ -677,24 +733,83 @@ int main(int argc, char **argv) {
         .slot_generation = slot_gen ^ 1ull,
         .frame_index = 4,
     };
-    if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &bad_gen, sizeof(bad_gen), &status, rx_buf, 256, &rlen, 5000)
-        || status != STATUS_STALE_SLOT) {
-        fprintf(stderr, "expected STALE_SLOT on bad gen, got status=%u\n", status);
+    if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &bad_gen, sizeof(bad_gen), &status, rx_buf, rx_cap, &rlen, 5000)
+        || status != STATUS_STALE_SLOT || rlen != 0) {
+        fprintf(stderr, "expected STALE_SLOT (rlen=0) on bad gen, got status=%u rlen=%u\n",
+                status, rlen);
         return 13;
     }
 
-    /* Negative control 2: destroying Vulkan memory invalidates slot_gen -> STALE_SLOT. */
+    /* Negative control 2: destroying Vulkan memory invalidates slot_gen -> STALE_SLOT.
+     * Linux virtio_gpu_gem_object_close holds a temporary GEM reference across the
+     * async VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE ctrlq round-trip and emits
+     * VIRTIO_GPU_CMD_RESOURCE_UNREF from the detach completion callback, on a
+     * separate virtio-mmio device from /dev/hvc0. Wait briefly within a strict
+     * 2000 ms deadline for that async detach->unref pipeline to drain. */
     vkDestroyImage(vk.dev, surf.image, NULL);
     vkFreeMemory(vk.dev, surf.mem, NULL);
-    struct cnvg_encode_req post_free = {
-        .slot_id = 0,
-        .flags = 0,
-        .slot_generation = slot_gen,
-        .frame_index = 5,
-    };
-    if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &post_free, sizeof(post_free), &status, rx_buf, 256, &rlen, 5000)
-        || status != STATUS_STALE_SLOT) {
-        fprintf(stderr, "expected STALE_SLOT after vkFreeMemory, got status=%u\n", status);
+    if (vkDeviceWaitIdle(vk.dev) != VK_SUCCESS) {
+        fprintf(stderr, "vkDeviceWaitIdle failed after vkFreeMemory\n");
+        return 14;
+    }
+    int64_t stale_start = now_ms();
+    int64_t stale_deadline = stale_start + 2000;
+    struct timespec wait_ts = { .tv_sec = 0, .tv_nsec = 50000000L };
+    nanosleep(&wait_ts, NULL);
+    uint32_t stale_attempts = 0;
+    int64_t stale_elapsed_ms = -1;
+    bool got_stale_after_free = false;
+    while (true) {
+        int64_t rem = stale_deadline - now_ms();
+        if (rem <= 0) break;
+        struct cnvg_encode_req post_free = {
+            .slot_id = 0,
+            .flags = 0,
+            .slot_generation = slot_gen,
+            .frame_index = 5,
+        };
+        stale_attempts++;
+        if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &post_free, sizeof(post_free), &status,
+                      rx_buf, rx_cap, &rlen, (int)rem)) {
+            fprintf(stderr, "post-free OP_ENCODE_SLOT transport/timeout error on attempt %u\n",
+                    stale_attempts);
+            return 14;
+        }
+        int64_t now = now_ms();
+        if (now > stale_deadline) break;
+        if (status == STATUS_STALE_SLOT) {
+            if (rlen != 0) {
+                fprintf(stderr, "expected empty STALE_SLOT payload after vkFreeMemory, got rlen=%u\n",
+                        rlen);
+                return 14;
+            }
+            got_stale_after_free = true;
+            stale_elapsed_ms = now - stale_start;
+            break;
+        }
+        if (status != STATUS_OK) {
+            fprintf(stderr, "expected STALE_SLOT after vkFreeMemory, got status=%u (attempt %u)\n",
+                    status, stale_attempts);
+            return 14;
+        }
+        struct cnvg_encode_resp transient_resp;
+        if (!validate_encode_reply(rx_buf, rlen, 5, false, &transient_resp)) {
+            fprintf(stderr, "post-free transient OK reply invalid rlen=%u (attempt %u)\n",
+                    rlen, stale_attempts);
+            return 14;
+        }
+        int64_t sleep_ms = stale_deadline - now;
+        if (sleep_ms <= 0) break;
+        if (sleep_ms > 25) sleep_ms = 25;
+        struct timespec retry_ts = {
+            .tv_sec = 0,
+            .tv_nsec = (long)(sleep_ms * 1000000L),
+        };
+        nanosleep(&retry_ts, NULL);
+    }
+    if (!got_stale_after_free) {
+        fprintf(stderr, "timed out waiting for STALE_SLOT after vkFreeMemory (attempts=%u)\n",
+                stale_attempts);
         return 14;
     }
 
@@ -713,9 +828,9 @@ int main(int argc, char **argv) {
     uint64_t slot_gen2 = 0;
     if (!cnvg_rpc(fd, OP_BIND_RESOURCE, &breq2, sizeof(breq2), &status,
                   &slot_gen2, sizeof(slot_gen2), &rlen, 10000)
-        || status != STATUS_OK || slot_gen2 <= slot_gen) {
-        fprintf(stderr, "recovery OP_BIND_RESOURCE failed status=%u gen2=%llu\n",
-                status, (unsigned long long)slot_gen2);
+        || status != STATUS_OK || rlen != sizeof(slot_gen2) || slot_gen2 <= slot_gen) {
+        fprintf(stderr, "recovery OP_BIND_RESOURCE failed status=%u rlen=%u gen2=%llu\n",
+                status, rlen, (unsigned long long)slot_gen2);
         return 16;
     }
     struct cnvg_encode_req ereq2 = {
@@ -727,11 +842,18 @@ int main(int argc, char **argv) {
     if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &ereq2, sizeof(ereq2), &status, rx_buf,
                   sizeof(struct cnvg_encode_resp) + MAX_BITSTREAM, &rlen, 15000)
         || status != STATUS_OK) {
-        fprintf(stderr, "recovery OP_ENCODE_SLOT failed status=%u\n", status);
+        fprintf(stderr, "recovery OP_ENCODE_SLOT failed status=%u rlen=%u\n", status, rlen);
         return 17;
     }
     struct cnvg_encode_resp eresp2;
-    memcpy(&eresp2, rx_buf, sizeof(eresp2));
+    if (!validate_encode_reply(rx_buf, rlen, 6, true, &eresp2)) {
+        fprintf(stderr, "recovery frame 6 invalid HEVC Annex-B reply rlen=%u\n", rlen);
+        return 17;
+    }
+    uint64_t rec_hash = fnv1a64(rx_buf + sizeof(eresp2), eresp2.bitstream_bytes);
+    printf("NVENC_GUEST_RECOVERY idx=6 bytes=%u encode_us=%u pic=%u fnv=%016llx\n",
+           eresp2.bitstream_bytes, eresp2.encode_us, eresp2.picture_type,
+           (unsigned long long)rec_hash);
     if (out_fp) {
         fwrite(rx_buf + sizeof(eresp2), 1, eresp2.bitstream_bytes, out_fp);
         fclose(out_fp);
@@ -749,8 +871,10 @@ int main(int argc, char **argv) {
         return 19;
     }
 
-    printf("NVENC_GUEST_E2E_PASS frames=5 max_frame_bytes=%u stale_rejected=2 gen1=%llu gen2=%llu\n",
-           max_frame_bytes, (unsigned long long)slot_gen, (unsigned long long)slot_gen2);
+    printf("NVENC_GUEST_E2E_PASS frames=5 max_frame_bytes=%u multichunk=%d stale_rejected=2 stale_attempts=%u stale_ms=%lld gen1=%llu gen2=%llu\n",
+           max_frame_bytes, crossed_256k ? 1 : 0, stale_attempts,
+           (long long)stale_elapsed_ms, (unsigned long long)slot_gen,
+           (unsigned long long)slot_gen2);
 
     free(rx_buf);
     vkDestroyImage(vk.dev, surf2.image, NULL);

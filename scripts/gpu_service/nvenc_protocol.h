@@ -24,6 +24,7 @@ enum cranos_nvenc_opcode {
     CRANOS_NVENC_OP_ENCODE_SLOT   = 6,
     CRANOS_NVENC_OP_UNREGISTER_SLOT = 7,
     CRANOS_NVENC_OP_CLOSE_SESSION = 8,
+    CRANOS_NVENC_OP_REGISTER_DMABUF_SLOT = 9,
 };
 
 enum cranos_nvenc_status {
@@ -43,6 +44,11 @@ enum cranos_nvenc_codec {
 enum cranos_nvenc_format {
     CRANOS_NVENC_FMT_BGRA8 = 0, /* NV_ENC_BUFFER_FORMAT_ARGB (DXGI BGRA8) */
     CRANOS_NVENC_FMT_RGBA8 = 1, /* NV_ENC_BUFFER_FORMAT_ABGR (Vulkan RGBA8) */
+};
+
+enum cranos_nvenc_fd_type {
+    CRANOS_NVENC_FD_OPAQUE = 0, /* Vulkan VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT */
+    CRANOS_NVENC_FD_DMABUF = 1, /* Linux DRM DMA-BUF (VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF) */
 };
 
 struct cranos_nvenc_hdr {
@@ -93,7 +99,7 @@ struct cranos_nvenc_reconfig_req {
 
 struct cranos_nvenc_register_slot_req {
     uint32_t slot_id;
-    uint32_t pitch; /* >= width*4 for linear CUDADEVICEPTR; 0 for tiled VK_IMAGE_TILING_OPTIMAL CUDAARRAY */
+    uint32_t pitch; /* >= width*4 for linear; 0 for tiled OPAQUE_FD CUDAARRAY (OP_REGISTER_SLOT only) */
     uint64_t mem_size;
     uint64_t offset;
 };

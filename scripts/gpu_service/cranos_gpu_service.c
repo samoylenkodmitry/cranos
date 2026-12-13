@@ -743,13 +743,21 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
                 send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, client_gen, hdr.seq, NULL, 0);
                 break;
             }
-            if (fd_type != VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE) {
+            uint32_t nvenc_fd_type = 0;
+            if (fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE) {
+                nvenc_fd_type = CRANOS_NVENC_FD_OPAQUE;
+            } else if (fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF) {
+                nvenc_fd_type = CRANOS_NVENC_FD_DMABUF;
+            } else {
+                fprintf(stderr, "cranos_gpu_service: NVENC bind unsupported fd_type=%u res=%u\n",
+                        fd_type, req.res_handle);
                 close(exported_fd);
                 send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_UNSUPPORTED, client_gen, hdr.seq, NULL, 0);
                 break;
             }
             bool ok = send_msg_with_fd_deadline(sock_fd, hdr.opcode, CRANOS_GPU_OK, client_gen,
-                                                hdr.seq, NULL, 0, exported_fd, -1);
+                                                hdr.seq, &nvenc_fd_type, sizeof(nvenc_fd_type),
+                                                exported_fd, -1);
             close(exported_fd);
             if (!ok) _exit(3);
             break;
@@ -1838,8 +1846,22 @@ int main(int argc, char **argv) {
                                    hdr.client_generation, hdr.seq);
                 continue;
             }
-            if (received_fd < 0) {
+            uint32_t nvenc_fd_type = 0;
+            if (received_fd < 0 || whdr.payload_len != sizeof(nvenc_fd_type)) {
+                if (received_fd >= 0) close(received_fd);
                 nvenc_reply_status(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER,
+                                   hdr.client_generation, hdr.seq);
+                continue;
+            }
+            memcpy(&nvenc_fd_type, resp_buf, sizeof(nvenc_fd_type));
+            uint16_t reg_op = 0;
+            if (nvenc_fd_type == CRANOS_NVENC_FD_OPAQUE) {
+                reg_op = CRANOS_NVENC_OP_REGISTER_SLOT;
+            } else if (nvenc_fd_type == CRANOS_NVENC_FD_DMABUF) {
+                reg_op = CRANOS_NVENC_OP_REGISTER_DMABUF_SLOT;
+            } else {
+                close(received_fd);
+                nvenc_reply_status(out_fd, hdr.opcode, CRANOS_GPU_ERR_UNSUPPORTED,
                                    hdr.client_generation, hdr.seq);
                 continue;
             }
@@ -1850,7 +1872,7 @@ int main(int argc, char **argv) {
                 .offset = bind_req.offset,
             };
             struct cranos_nvenc_hdr nhdr;
-            bool nv_ok = nvenc_rpc_deadline(g_nvenc_fd, CRANOS_NVENC_OP_REGISTER_SLOT,
+            bool nv_ok = nvenc_rpc_deadline(g_nvenc_fd, reg_op,
                                             &nv_req, sizeof(nv_req), received_fd,
                                             &nhdr, NULL, 0, req_deadline);
             close(received_fd);

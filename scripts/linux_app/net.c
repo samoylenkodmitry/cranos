@@ -73,7 +73,12 @@ int main(void) {
             uint64_t n = call(RECV_OP, packet, MTU);
             if (n == 0)
                 break;
-            if (n > MTU || write(fd, packet, n) != (ssize_t)n)
+            if (n > MTU)
+                return 4;
+            ssize_t w = write(fd, packet, n);
+            if (w < 0 && errno == EIO)
+                break; // The launch script is still bringing up cran0; drop early inbound packet.
+            if (w != (ssize_t)n)
                 return 4;
             busy = 1;
         }

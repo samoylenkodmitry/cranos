@@ -29,11 +29,11 @@ if [[ -w /proc/sys/vm/compact_unevictable_allowed ]]; then
     echo 0 > /proc/sys/vm/compact_unevictable_allowed || true
 fi
 
-# Load VirtIO-MMIO control channel (0xD000_5000) if not already loaded by initrd.
+# Load VirtIO-MMIO control channel (0xD000_5000, IRQ 3) if not already loaded by initrd.
 if [[ -f /mnt/modules/virtio_mmio.ko ]]; then
-    insmod /mnt/modules/virtio_mmio.ko device=4K@0xd0005000:4 2>/dev/null || true
+    insmod /mnt/modules/virtio_mmio.ko device=4K@0xd0005000:3 2>/dev/null || true
 elif [[ -f /modules/virtio_mmio.ko ]]; then
-    insmod /modules/virtio_mmio.ko device=4K@0xd0005000:4 2>/dev/null || true
+    insmod /modules/virtio_mmio.ko device=4K@0xd0005000:3 2>/dev/null || true
 fi
 
 MOD_DIR=/mnt/modules

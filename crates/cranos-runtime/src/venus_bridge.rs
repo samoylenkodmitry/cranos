@@ -192,6 +192,9 @@ enum PendingKind {
     CtxDestroy {
         ctx_id: u32,
     },
+    CtxResource {
+        attach: bool,
+    },
     Submit3d {
         fence: Option<(u32, u32, u64)>, // (ctx_id, ring_idx, service_fence_id)
     },
@@ -620,13 +623,26 @@ impl VenusBridge {
                 let res_id = read_u32(req_bytes, 24);
                 let ok = self.clients[client_idx].contexts.contains(&hdr.ctx_id)
                     && self.clients[client_idx].resources.iter().any(|r| r.resource_id == res_id);
-                let resp_code = if ok {
-                    VIRTIO_GPU_RESP_OK_NODATA
+                if !ok {
+                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_cap);
+                    return Ok(());
+                }
+                let attach = hdr.cmd_type == VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE;
+                let seq = self.alloc_seq();
+                let frame = if attach {
+                    Frame::ctx_attach_resource(grant.client_generation as u32, seq, hdr.ctx_id, res_id)?
                 } else {
-                    VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
+                    Frame::ctx_detach_resource(grant.client_generation as u32, seq, hdr.ctx_id, res_id)?
                 };
-                self.push_immediate_error(client_idx, token, hdr, resp_code, resp_cap);
-                Ok(())
+                self.enqueue_service_op(
+                    client_idx,
+                    seq,
+                    token,
+                    hdr,
+                    resp_cap,
+                    PendingKind::CtxResource { attach },
+                    &frame,
+                )
             }
             VIRTIO_GPU_CMD_SUBMIT_3D => {
                 if req_bytes.len() < 32 || !self.clients[client_idx].contexts.contains(&hdr.ctx_id) {
@@ -926,6 +942,12 @@ impl VenusBridge {
         Ok(())
     }
 
+    /// Updates the GPU-service VM's BAR1 `(guest_gpa_range, host_hpa)` mapping after PCI BAR
+    /// enumeration or relocation.
+    pub fn set_gpu_bar1(&mut self, gpu_bar1: Option<(Range<u64>, u64)>) {
+        self.backing_regions.gpu_bar1 = gpu_bar1;
+    }
+
     /// Pops the next completed VirtIO-GPU response (and optional NPT action) ready for `grant`.
     pub fn pop_guest_completion(&mut self, grant: ClientGrant) -> Option<GuestCompletion> {
         let client = self.clients.iter_mut().find(|c| c.grant == grant)?;
@@ -1172,6 +1194,8 @@ impl VenusBridge {
             PendingKind::GetCapset => Opcode::GetCapset,
             PendingKind::CtxCreate { .. } => Opcode::CtxCreate,
             PendingKind::CtxDestroy { .. } => Opcode::CtxDestroy,
+            PendingKind::CtxResource { attach: true } => Opcode::CtxAttachResource,
+            PendingKind::CtxResource { attach: false } => Opcode::CtxDetachResource,
             PendingKind::Submit3d { .. } => Opcode::SubmitCmd,
             PendingKind::CreateBlob { .. } => Opcode::CreateBlob,
             PendingKind::MapBlob { .. } => Opcode::MapBlob,
@@ -1231,6 +1255,14 @@ impl VenusBridge {
             }
             PendingKind::CtxDestroy { ctx_id } => {
                 self.clients[client_idx].contexts.retain(|&c| c != ctx_id);
+                let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
+                self.clients[client_idx].ready.push_back(GuestCompletion {
+                    token: op.token,
+                    reply,
+                    npt_action: None,
+                });
+            }
+            PendingKind::CtxResource { .. } => {
                 let reply = truncate_reply(op.hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), op.resp_cap);
                 self.clients[client_idx].ready.push_back(GuestCompletion {
                     token: op.token,

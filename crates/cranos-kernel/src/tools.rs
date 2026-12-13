@@ -196,27 +196,69 @@ static GUESTS: std::sync::Mutex<GuestJobs> = std::sync::Mutex::new(GuestJobs {
     apps: [const { crate::build_job::Slot::new() }; APP_SLOTS],
     next: 0,
 });
+// Independent lock (ordered strictly below GUESTS) so an app future can spawn the on-demand
+// GPU-service micro-VM during its poll slice without deadlocking `GUESTS`.
+static GPU_SERVICE_SLOT: std::sync::Mutex<crate::build_job::Slot<()>> =
+    std::sync::Mutex::new(crate::build_job::Slot::new());
+static GPU_POLL_TURN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn guests() -> std::sync::MutexGuard<'static, GuestJobs> {
     GUESTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn gpu_service_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<()>> {
+    GPU_SERVICE_SLOT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Spawns the single on-demand Linux GPU-service micro-VM in the reserved 4th arena slot.
+pub fn start_gpu_service_vm() -> Result<(), String> {
+    let mut slot = gpu_service_slot();
+    if slot.busy() {
+        return Ok(());
+    }
+    let id = cranos_runtime::lifecycle::allocate_id();
+    slot.start(|| {
+        (id, async move {
+            let res = crate::svm::run_gpu_service_vm().await;
+            crate::gpu_bridge::notify_service_vm_exited(res.err());
+        })
+    })
+    .map(|_| ())
+    .map_err(String::from)
+}
+
 // Poll one runnable job per desktop pass. An idle X11 client cannot suppress
 // a compiler or another app. Every guest restores the host before yielding.
 pub fn poll_guest() -> bool {
-    let mut jobs = guests();
-    for _ in 0..=APP_SLOTS {
-        let i = jobs.next;
-        jobs.next = (i + 1) % (APP_SLOTS + 1);
-        let app = i < APP_SLOTS;
-        let id = if app { jobs.apps[i].running_id() } else { jobs.build.running_id() };
-        let Some(id) = id else { continue };
-        if crate::live_window::sleeping(id, app) { continue; }
-        if app {
-            jobs.apps[i].tick(cpu::now_nanos);
-        } else {
-            jobs.build.tick(cpu::now_nanos);
+    crate::gpu_bridge::poll_waiting_fences();
+    let prefer_gpu = GPU_POLL_TURN.fetch_xor(true, core::sync::atomic::Ordering::Relaxed);
+    if prefer_gpu && crate::gpu_bridge::service_needs_poll() {
+        let mut gpu = gpu_service_slot();
+        if gpu.busy() {
+            gpu.tick(cpu::now_nanos);
+            return true;
         }
+    }
+    {
+        let mut jobs = guests();
+        for _ in 0..=APP_SLOTS {
+            let i = jobs.next;
+            jobs.next = (i + 1) % (APP_SLOTS + 1);
+            let app = i < APP_SLOTS;
+            let id = if app { jobs.apps[i].running_id() } else { jobs.build.running_id() };
+            let Some(id) = id else { continue };
+            if crate::live_window::sleeping(id, app) { continue; }
+            if app {
+                jobs.apps[i].tick(cpu::now_nanos);
+            } else {
+                jobs.build.tick(cpu::now_nanos);
+            }
+            return true;
+        }
+    }
+    let mut gpu = gpu_service_slot();
+    if gpu.busy() {
+        gpu.tick(cpu::now_nanos);
         return true;
     }
     false

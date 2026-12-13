@@ -1,0 +1,518 @@
+//! On-demand GPU-service micro-VM lifecycle manager and multi-client Venus bridge coordinator
+//! (Option A, Milestone 4b).
+//!
+//! Zero Linux runs at rest. When the first Venus-enabled Linux app launches:
+//! 1. CranOS verifies AMD-Vi is not quarantined, probes IVRS, unloads bare-metal GSP/Qwen4 state,
+//!    and boots the single on-demand Linux GPU-service micro-VM in the reserved 4th arena slot.
+//! 2. Once the GPU-service VM brings up NVIDIA + `cranos_gpu_service` on `0xD000_5000` (IRQ 3)
+//!    and completes `OP_HELLO`, each parallel app guest acquires an isolated [`ClientGrant`]
+//!    (`OP_CLIENT_OPEN` forks an isolated `virglrenderer` worker per app guest).
+//! 3. When the last Venus app guest exits (or is cancelled), all app-guest NPT blob mappings are
+//!    retired before signalling the GPU-service micro-VM to exit and run AMD-Vi DMA drain + FLR,
+//!    restoring bare-metal GPU ownership with zero Linux left running.
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ops::Range;
+use std::sync::Mutex;
+
+use cranos_runtime::gpu_protocol::ServiceBackingRegions;
+use cranos_runtime::gpu_service::{ClientGrant, RevocationId, ShmWindow};
+use cranos_runtime::npt_plan::NptDiff;
+use cranos_runtime::venus_bridge::{GuestCompletion, GuestNptAction, VenusBridge};
+
+use crate::npt::NptTable;
+
+/// Guest physical base of each Venus app guest's VirtIO 1.2 `SHM` host-visible blob aperture.
+/// Placed at 16 GiB (well above the 3 GiB max app RAM, `0xD000_0000` MMIO, and `0xF800_0000` ECAM).
+pub const VENUS_SHM_GUEST_BASE: u64 = 0x4_0000_0000;
+/// Size of each Venus app guest's host-visible `SHM` aperture (256 MiB).
+pub const VENUS_SHM_BYTES: u64 = 256 << 20;
+/// Per-client mapped blob quota (256 MiB).
+pub const VENUS_CLIENT_QUOTA_BYTES: u64 = 256 << 20;
+/// Maximum parallel Venus app guests served by one GPU-service micro-VM.
+pub const MAX_VENUS_CLIENTS: usize = 4;
+
+struct ActiveService {
+    bridge: Option<VenusBridge>,
+    refcount: usize,
+    stopping: bool,
+    service_vm_alive: bool,
+    failed: Option<String>,
+}
+
+enum ServiceState {
+    Idle,
+    Active(Box<ActiveService>),
+}
+
+static GPU_SERVICE: Mutex<ServiceState> = Mutex::new(ServiceState::Idle);
+
+fn lock_state() -> std::sync::MutexGuard<'static, ServiceState> {
+    GPU_SERVICE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// RAII lease representing one isolated Linux app guest connected to the GPU-service micro-VM.
+///
+/// Must be declared BEFORE the app guest's `NptTable` so even if the guest future is cancelled
+/// mid-flight, its `NptTable` drops first (guaranteeing the guest can never re-enter `VMRUN`)
+/// before [`VenusClientLease::drop`] closes the client and decrements the service refcount.
+pub struct VenusClientLease {
+    grant: ClientGrant,
+    shm: ShmWindow,
+    detached: bool,
+}
+
+impl VenusClientLease {
+    pub const fn grant(&self) -> ClientGrant {
+        self.grant
+    }
+
+    pub const fn shm(&self) -> ShmWindow {
+        self.shm
+    }
+
+    /// Explicitly unmaps all active Venus blobs from `npt`, flushes the guest TLB, confirms (or
+    /// quarantines) every revocation, closes the client in the GPU-service VM, and decrements the
+    /// active client refcount (stopping the GPU-service VM when the last client exits).
+    pub fn detach_with_npt(&mut self, npt: &mut NptTable, mut flush_tlb: impl FnMut()) {
+        if self.detached {
+            return;
+        }
+        self.detached = true;
+        let unmaps = close_client_actions(self.grant);
+        for action in unmaps {
+            if let GuestNptAction::Unmap {
+                revocation_id,
+                guest_range,
+            } = action
+            {
+                let diff = NptDiff {
+                    unmap_guest_ranges: alloc::vec![guest_range],
+                    map_spans: Vec::new(),
+                };
+                if npt.apply_diff(&diff, &mut flush_tlb).is_ok() {
+                    confirm_guest_npt_unmapped(revocation_id);
+                } else {
+                    quarantine_guest_npt_unmap(revocation_id);
+                }
+            }
+        }
+        release_client_ref();
+    }
+}
+
+impl Drop for VenusClientLease {
+    fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
+        self.detached = true;
+        // Cancellation path: guest NptTable has already dropped while guest is halted.
+        let unmaps = close_client_actions(self.grant);
+        for action in unmaps {
+            if let GuestNptAction::Unmap { revocation_id, .. } = action {
+                confirm_guest_npt_unmapped(revocation_id);
+            }
+        }
+        release_client_ref();
+    }
+}
+
+struct AcquireGuard {
+    active: bool,
+    grant: Option<ClientGrant>,
+}
+
+impl AcquireGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+        self.grant = None;
+    }
+}
+
+impl Drop for AcquireGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(grant) = self.grant.take() {
+            let unmaps = close_client_actions(grant);
+            for action in unmaps {
+                if let GuestNptAction::Unmap { revocation_id, .. } = action {
+                    confirm_guest_npt_unmapped(revocation_id);
+                }
+            }
+        }
+        release_client_ref();
+    }
+}
+
+/// Acquires an isolated Venus client grant, booting the on-demand GPU-service micro-VM first if
+/// it is not already running.
+pub async fn acquire_venus_client(scanout_w: u32, scanout_h: u32) -> Result<VenusClientLease, String> {
+    let shm = ShmWindow::new(VENUS_SHM_GUEST_BASE, VENUS_SHM_BYTES)?;
+
+    // Wait cooperatively if a prior GPU-service instance is finishing its FLR teardown.
+    loop {
+        let need_wait = match &*lock_state() {
+            ServiceState::Active(svc) => svc.stopping && svc.service_vm_alive,
+            ServiceState::Idle => false,
+        };
+        if !need_wait {
+            break;
+        }
+        cranos_runtime::checkpoint().await;
+    }
+
+    // Reserve a client refcount and launch the GPU-service micro-VM if idle.
+    let need_spawn = {
+        let mut guard = lock_state();
+        match &mut *guard {
+            ServiceState::Idle => {
+                *guard = ServiceState::Active(Box::new(ActiveService {
+                    bridge: None,
+                    refcount: 1,
+                    stopping: false,
+                    service_vm_alive: true,
+                    failed: None,
+                }));
+                true
+            }
+            ServiceState::Active(svc) => {
+                if !svc.service_vm_alive {
+                    *guard = ServiceState::Active(Box::new(ActiveService {
+                        bridge: None,
+                        refcount: 1,
+                        stopping: false,
+                        service_vm_alive: true,
+                        failed: None,
+                    }));
+                    true
+                } else {
+                    svc.refcount += 1;
+                    false
+                }
+            }
+        }
+    };
+
+    let mut rollback = AcquireGuard {
+        active: true,
+        grant: None,
+    };
+
+    if need_spawn {
+        if let Err(err) = crate::tools::start_gpu_service_vm() {
+            notify_service_vm_exited(Some(err.clone()));
+            return Err(err);
+        }
+    }
+
+    // Wait cooperatively for the GPU-service VM to finish OP_HELLO.
+    loop {
+        let ready = {
+            let guard = lock_state();
+            match &*guard {
+                ServiceState::Active(svc) => {
+                    if let Some(err) = &svc.failed {
+                        return Err(err.clone());
+                    }
+                    if !svc.service_vm_alive {
+                        return Err(String::from("GPU-service micro-VM exited before handshake"));
+                    }
+                    svc.bridge.as_ref().is_some_and(VenusBridge::is_service_ready)
+                }
+                ServiceState::Idle => {
+                    return Err(String::from("GPU-service micro-VM became idle during startup"));
+                }
+            }
+        };
+        if ready {
+            break;
+        }
+        cranos_runtime::checkpoint().await;
+    }
+
+    // Register isolated client worker (OP_CLIENT_OPEN).
+    let grant = {
+        let mut guard = lock_state();
+        match &mut *guard {
+            ServiceState::Active(svc) => {
+                let bridge = svc
+                    .bridge
+                    .as_mut()
+                    .ok_or_else(|| String::from("GPU-service bridge missing"))?;
+                bridge.register_client(shm, VENUS_CLIENT_QUOTA_BYTES, scanout_w, scanout_h)?
+            }
+            ServiceState::Idle => return Err(String::from("GPU-service micro-VM unavailable")),
+        }
+    };
+    rollback.grant = Some(grant);
+
+    // Wait cooperatively for isolated client worker fork + Venus renderer init.
+    loop {
+        let ready = {
+            let guard = lock_state();
+            match &*guard {
+                ServiceState::Active(svc) => {
+                    if let Some(err) = &svc.failed {
+                        return Err(err.clone());
+                    }
+                    if !svc.service_vm_alive {
+                        return Err(String::from("GPU-service micro-VM exited during client open"));
+                    }
+                    let Some(bridge) = svc.bridge.as_ref() else {
+                        return Err(String::from("GPU-service bridge missing"));
+                    };
+                    if bridge.is_client_dead(grant) {
+                        return Err(String::from("GPU-service Venus worker failed to initialize"));
+                    }
+                    bridge.is_client_ready(grant)
+                }
+                ServiceState::Idle => return Err(String::from("GPU-service micro-VM unavailable")),
+            }
+        };
+        if ready {
+            break;
+        }
+        cranos_runtime::checkpoint().await;
+    }
+
+    rollback.disarm();
+    Ok(VenusClientLease {
+        grant,
+        shm,
+        detached: false,
+    })
+}
+
+/// Initializes the [`VenusBridge`] once the GPU-service VM has allocated its guest RAM and BAR1.
+pub fn attach_service_backing(
+    service_ram_hpa: u64,
+    service_ram_bytes: u64,
+    gpu_bar1: Option<(Range<u64>, u64)>,
+) -> Result<(), String> {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa,
+        service_ram_bytes,
+        gpu_bar1,
+    };
+    let bridge = VenusBridge::new(regions, MAX_VENUS_CLIENTS)?;
+    let mut guard = lock_state();
+    match &mut *guard {
+        ServiceState::Active(svc) => {
+            svc.bridge = Some(bridge);
+            Ok(())
+        }
+        ServiceState::Idle => Err(String::from("GPU-service state idle during backing attach")),
+    }
+}
+
+/// Updates the GPU-service VM's live BAR1 mapping after guest PCI BAR enumeration/relocation.
+pub fn update_service_bar1(gpu_bar1: Option<(Range<u64>, u64)>) {
+    if let ServiceState::Active(svc) = &mut *lock_state()
+        && let Some(bridge) = svc.bridge.as_mut()
+    {
+        bridge.set_gpu_bar1(gpu_bar1);
+    }
+}
+
+/// Called when the GPU-service micro-VM exits (clean shutdown or fault).
+pub fn notify_service_vm_exited(error: Option<String>) {
+    let mut guard = lock_state();
+    let should_reset = match &mut *guard {
+        ServiceState::Active(svc) => {
+            svc.service_vm_alive = false;
+            if let Some(err) = error {
+                svc.failed = Some(err);
+            }
+            if let Some(bridge) = svc.bridge.as_mut() {
+                bridge.mark_service_dead();
+            }
+            svc.refcount == 0
+        }
+        ServiceState::Idle => false,
+    };
+    if should_reset {
+        *guard = ServiceState::Idle;
+    }
+}
+
+/// Returns `true` once the GPU-service VM completed its `OP_HELLO` handshake.
+pub fn is_service_ready() -> bool {
+    matches!(
+        &*lock_state(),
+        ServiceState::Active(svc)
+            if svc.service_vm_alive && svc.bridge.as_ref().is_some_and(VenusBridge::is_service_ready)
+    )
+}
+
+/// Returns `true` when framed request bytes are queued for the GPU-service VM (`0xD000_5000`).
+pub fn has_service_tx() -> bool {
+    matches!(
+        &*lock_state(),
+        ServiceState::Active(svc)
+            if svc.bridge.as_ref().is_some_and(VenusBridge::has_service_tx)
+    )
+}
+
+/// Returns `true` when all Venus app guests have detached and the GPU-service VM should exit.
+pub fn is_service_stopping() -> bool {
+    matches!(&*lock_state(), ServiceState::Active(svc) if svc.stopping)
+}
+
+/// Returns `true` when the GPU-service VM should receive priority scheduling ticks.
+pub fn service_needs_poll() -> bool {
+    match &*lock_state() {
+        ServiceState::Active(svc) if svc.service_vm_alive => {
+            svc.stopping
+                || svc.bridge.as_ref().is_none_or(|b| {
+                    !b.is_service_ready() || b.has_service_tx() || b.has_waiting_fences()
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Cooperatively enqueues `OP_POLL_FENCES` for live clients with pending GPU fences.
+pub fn poll_waiting_fences() {
+    if let ServiceState::Active(svc) = &mut *lock_state()
+        && svc.service_vm_alive
+        && !svc.stopping
+        && let Some(bridge) = svc.bridge.as_mut()
+        && bridge.has_waiting_fences()
+    {
+        let _ = bridge.poll_waiting_fences();
+    }
+}
+
+/// Drains up to `max_bytes` of framed requests destined for the GPU-service VM (`0xD000_5000` RX).
+pub fn drain_service_tx(max_bytes: usize) -> Vec<u8> {
+    match &mut *lock_state() {
+        ServiceState::Active(svc) => svc
+            .bridge
+            .as_mut()
+            .map_or_else(Vec::new, |b| b.drain_service_tx(max_bytes)),
+        ServiceState::Idle => Vec::new(),
+    }
+}
+
+/// Feeds incoming reply bytes from the GPU-service VM (`0xD000_5000` TX) into [`VenusBridge`].
+pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut guard = lock_state();
+    match &mut *guard {
+        ServiceState::Active(svc) => {
+            if let Some(bridge) = svc.bridge.as_mut() {
+                bridge.push_service_rx(bytes)
+            } else {
+                Ok(())
+            }
+        }
+        ServiceState::Idle => Ok(()),
+    }
+}
+
+/// Submits one VirtIO-GPU `controlq` request from an isolated Venus app guest.
+pub fn submit_guest_cmd(
+    grant: ClientGrant,
+    token: u16,
+    req_bytes: &[u8],
+    resp_cap: usize,
+) -> Result<(), String> {
+    let mut guard = lock_state();
+    match &mut *guard {
+        ServiceState::Active(svc) => {
+            let bridge = svc
+                .bridge
+                .as_mut()
+                .ok_or_else(|| String::from("GPU-service bridge not initialized"))?;
+            bridge.submit_guest_cmd(grant, token, req_bytes, resp_cap)
+        }
+        ServiceState::Idle => Err(String::from("GPU-service micro-VM not active")),
+    }
+}
+
+/// Pops the next completed VirtIO-GPU response or forced NPT unmap action for `grant`.
+pub fn pop_guest_completion(grant: ClientGrant) -> Option<GuestCompletion> {
+    match &mut *lock_state() {
+        ServiceState::Active(svc) => svc.bridge.as_mut()?.pop_guest_completion(grant),
+        ServiceState::Idle => None,
+    }
+}
+
+/// Confirms guest NPT unmap + TLB flush so the supervisor can release its pinned blob.
+pub fn confirm_guest_npt_unmapped(rev_id: RevocationId) {
+    if let ServiceState::Active(svc) = &mut *lock_state()
+        && let Some(bridge) = svc.bridge.as_mut()
+    {
+        let _ = bridge.confirm_guest_npt_unmapped(rev_id);
+    }
+}
+
+/// Permanently quarantines host physical pages if guest NPT unmap failed.
+pub fn quarantine_guest_npt_unmap(rev_id: RevocationId) {
+    if let ServiceState::Active(svc) = &mut *lock_state()
+        && let Some(bridge) = svc.bridge.as_mut()
+    {
+        bridge.quarantine_guest_npt_unmap(rev_id);
+    }
+}
+
+/// JSON diagnostic summary of the on-demand GPU-service micro-VM and Venus bridge.
+pub fn status_json() -> String {
+    match &*lock_state() {
+        ServiceState::Idle => String::from(
+            r#"{"active":false,"ready":false,"clients":0,"active_spans":0,"pending_unmaps":0}"#,
+        ),
+        ServiceState::Active(svc) => {
+            let (ready, clients, spans, unmaps, waiting_fences) = match svc.bridge.as_ref() {
+                Some(b) => (
+                    b.is_service_ready(),
+                    b.active_client_count(),
+                    b.active_page_span_count(),
+                    b.pending_unmap_span_count(),
+                    b.has_waiting_fences(),
+                ),
+                None => (false, 0, 0, 0, false),
+            };
+            format!(
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{}}}"#,
+                svc.service_vm_alive, svc.stopping, ready, svc.refcount, clients, spans, unmaps, waiting_fences
+            )
+        }
+    }
+}
+
+fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
+    match &mut *lock_state() {
+        ServiceState::Active(svc) => svc
+            .bridge
+            .as_mut()
+            .and_then(|b| b.close_client(grant).ok())
+            .unwrap_or_default(),
+        ServiceState::Idle => Vec::new(),
+    }
+}
+
+fn release_client_ref() {
+    let mut guard = lock_state();
+    let should_reset = match &mut *guard {
+        ServiceState::Active(svc) => {
+            svc.refcount = svc.refcount.saturating_sub(1);
+            if svc.refcount == 0 {
+                svc.stopping = true;
+            }
+            svc.refcount == 0 && !svc.service_vm_alive
+        }
+        ServiceState::Idle => false,
+    };
+    if should_reset {
+        *guard = ServiceState::Idle;
+    }
+}

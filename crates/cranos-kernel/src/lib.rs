@@ -26,6 +26,7 @@ mod fat32;
 mod fb;
 mod forensics;
 mod gdt;
+mod gpu_bridge;
 mod gpu_hal;
 mod hda;
 mod hwids;

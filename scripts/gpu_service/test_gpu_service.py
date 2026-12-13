@@ -34,6 +34,8 @@ OP_MAP_BLOB = 9
 OP_CREATE_FENCE = 12
 OP_PING_WORKER = 15
 OP_CONFIRM_REVOCATION = 16
+OP_CTX_ATTACH_RESOURCE = 17
+OP_CTX_DETACH_RESOURCE = 18
 
 OK = 0
 ERR_INVALID = 1
@@ -181,6 +183,13 @@ def main():
             fds_before_pin = len(os.listdir(f"/proc/{proc.pid}/fd"))
             blob_req = struct.pack("<IIIIQQ", 10, 1, BLOB_MEM_HOST3D, BLOB_FLAG_USE_MAPPABLE, 0, 65536)
             st, _ = rpc(s_client, OP_CREATE_BLOB, 10, seq, blob_req)
+            seq += 1
+            assert st == OK
+            st, _ = rpc(s_client, OP_CTX_ATTACH_RESOURCE, 10, seq, struct.pack("<II", 1, 10))
+            seq += 1
+            assert st == OK
+            # Empty fenced ring-kick submit (ndw == 0) used by Mesa Venus.
+            st, _ = rpc(s_client, OP_SUBMIT_CMD, 10, seq, struct.pack("<II", 1, 0))
             seq += 1
             assert st == OK
             st, mbody = rpc(s_client, OP_MAP_BLOB, 10, seq, struct.pack("<IIQ", 10, 0, 1001))

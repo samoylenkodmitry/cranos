@@ -415,7 +415,7 @@ def main():
     parser.add_argument("--web", action="store_true", help="enable QEMU internet and test the public Chromium site")
     parser.add_argument("--wine", action="store_true", help="exercise Wine after Chrome and XCalc")
     parser.add_argument("--d3d11", type=Path, help="add the compiled Direct3D test to a temporary initramfs")
-    parser.add_argument("--expect-render", choices=("cpu", "gpu"),
+    parser.add_argument("--expect-render", choices=("cpu", "gpu", "venus"),
                         help="check two DRM clears before each of the first two applications")
     parser.add_argument("--expect-import", choices=("gpu", "cpu"),
                         help="require the requested XRGB conversion path for every client")

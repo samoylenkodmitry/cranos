@@ -96,6 +96,44 @@ class Image:
         self.put(HERE / "shared.sh", "apps/shared.sh")
         self.write("etc/cran-group", " ".join(programs) + "\n")
 
+    def venus_graphics(self, venus_dir):
+        """Install Mesa Venus Vulkan ICD (`libvulkan_virtio.so`) and Mesa Zink GL/EGL/GBM."""
+        self.software_graphics(None)
+        for lib in ("libvulkan.so.1", "libgbm.so.1", "dri/zink_dri.so"):
+            self.binary("/usr/lib/" + lib)
+        self.binary("/usr/bin/vulkaninfo")
+        src = Path(venus_dir)
+        lib64 = src / "lib/libvulkan_virtio.so"
+        if not lib64.is_file():
+            lib64 = src / "usr/lib/libvulkan_virtio.so"
+        icd = src / "share/vulkan/icd.d/virtio_icd.json"
+        if not icd.is_file():
+            icd = src / "usr/share/vulkan/icd.d/virtio_icd.json"
+        if not lib64.is_file() or not icd.is_file():
+            raise ValueError(f"missing libvulkan_virtio.so or virtio_icd.json under {src}")
+        self.binary(lib64, "usr/lib/libvulkan_virtio.so")
+        self.put(icd, "usr/share/vulkan/icd.d/virtio_icd.json")
+        self.put(HERE / "venuscheck.sh", "apps/venuscheck.sh")
+        self.write("etc/cran-venus", "1\n")
+
+    def install_dxvk(self, dxvk_dir):
+        """Install DXVK Direct3D-over-Vulkan DLLs into the Wine prefix."""
+        src = Path(dxvk_dir)
+        installed = 0
+        for arch, target in (("x64", "prefix/drive_c/windows/system32"),
+                             ("x32", "prefix/drive_c/windows/syswow64")):
+            arch_dir = src / arch
+            if not arch_dir.is_dir():
+                continue
+            for dll in ("d3d11.dll", "dxgi.dll", "d3d10core.dll", "d3d9.dll"):
+                p = arch_dir / dll
+                if p.is_file():
+                    self.put(p, f"{target}/{dll}")
+                    installed += 1
+        if installed == 0:
+            raise ValueError(f"no DXVK DLLs found under {src}/x64 or {src}/x32")
+        self.write("etc/cran-dxvk", "1\n")
+
     def software_graphics(self, mesa):
         for lib in ("libGL.so.1", "libGLX_mesa.so.0", "libEGL.so.1", "libEGL_mesa.so.0",
                     "libGLU.so.1", "dri/swrast_dri.so", "gbm/dri_gbm.so"):
@@ -239,8 +277,20 @@ def main():
                         help="experimental Wine workaround that disables Steam's internal browser sandbox")
     parser.add_argument("--no-chrome", action="store_true", help="omit Chrome when building for Wine")
     parser.add_argument("--lavapipe", type=Path, help="trusted Mesa package directory containing lib and share")
+    parser.add_argument("--venus", type=Path,
+                        help="trusted Mesa vulkan-virtio directory (lib/libvulkan_virtio.so + share/vulkan/icd.d/virtio_icd.json) for RTX 2070 Venus + Zink")
+    parser.add_argument("--venus-check", action="store_true",
+                        help="include a Venus Vulkan/Zink hardware check entry in LINUX.CFG (requires --venus)")
+    parser.add_argument("--dxvk", type=Path,
+                        help="trusted DXVK directory (x64/ and optional x32/ d3d11/dxgi/d3d10core/d3d9 DLLs) for Wine/Steam")
     parser.add_argument("--game", type=Path, help="one appmanifest file in a trusted Windows library")
     args = parser.parse_args()
+    if args.venus and args.lavapipe:
+        parser.error("--venus and --lavapipe are mutually exclusive")
+    if args.venus_check and not args.venus:
+        parser.error("--venus-check needs --venus")
+    if args.dxvk and not (args.wine or args.steam):
+        parser.error("--dxvk needs --wine or --steam")
     if args.game and not args.steam:
         parser.error("--game needs --steam")
     if args.steam_no_cef_sandbox and not args.steam:
@@ -281,26 +331,34 @@ def main():
         image = Image(tree)
         image.base(temp)
         catalog = ""
+        if args.venus:
+            image.venus_graphics(args.venus)
+        render_opt = "+render=venus" if args.venus else ""
         if args.web:
             image.network(temp, args.web, None if args.no_chrome else args.url or "https://example.org/")
         if not args.no_chrome:
             image.browser(args.zim, args.article)
-            catalog += ("desktop chrome+web Google Chrome (Web)\n" if args.web
-                        else "desktop chrome Google Chrome\n")
+            catalog += (f"desktop chrome+web{render_opt} Google Chrome (Web)\n" if args.web
+                        else f"desktop chrome{render_opt} Google Chrome\n")
+        if args.venus_check:
+            catalog += "desktop venuscheck+render=venus Venus GPU Check\n"
         if args.calculator:
             image.calculator()
             catalog += "desktop calc Calculator\n"
         if args.wine or args.steam:
-            image.software_graphics(args.lavapipe)
+            if not args.venus:
+                image.software_graphics(args.lavapipe)
             image.wine(args.wine or args.web, args.steam, args.game, args.wine_font)
-            catalog += "desktop wine Wine configuration\n"
+            if args.dxvk:
+                image.install_dxvk(args.dxvk)
+            catalog += f"desktop wine{render_opt} Wine configuration\n"
         if args.steam:
             label = "Steam for Windows"
             if args.steam_no_cef_sandbox:
                 print("Warning: Steam will run without its internal CEF sandbox in this image")
                 image.write("steam-no-cef-sandbox", "1\n")
                 label = "Steam (CEF sandbox off)"
-            catalog += f"desktop steam+web+ports=27015-27050+ram=3072 {label}\n"
+            catalog += f"desktop steam+web+ports=27015-27050+ram=3072{render_opt} {label}\n"
         if group:
             image.shared_session(group)
             grant = "+web" if args.share_web else ""
@@ -310,7 +368,7 @@ def main():
             if "steam" in group and args.steam_no_cef_sandbox:
                 label = "Shared CEF off"
             group_mib = 3072 if "steam" in group else 2048
-            catalog += f"desktop shared{grant}+ram={group_mib} {label} {','.join(group)}\n"
+            catalog += f"desktop shared{grant}+ram={group_mib}{render_opt} {label} {','.join(group)}\n"
         try:
             catalog = bind_homes(catalog, args.home)
         except ValueError as error:

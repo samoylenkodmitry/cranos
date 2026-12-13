@@ -3,7 +3,16 @@ set -euo pipefail
 test "$UID" = 1000
 cd "$HOME"
 options=(-extension GLX)
-if [[ -n ${WINEPREFIX:-} ]]; then
+if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
+    options=(+extension GLX)
+    export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json
+    export MESA_LOADER_DRIVER_OVERRIDE=zink
+    export GALLIUM_DRIVER=zink
+    export LIBGL_ALWAYS_SOFTWARE=0
+    if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-dxvk ]]; then
+        export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};d3d11,dxgi,d3d10core,d3d9=n,b"
+    fi
+elif [[ -n ${WINEPREFIX:-} ]]; then
     options=(+extension GLX)
     export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=1
 fi

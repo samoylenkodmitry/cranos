@@ -634,13 +634,16 @@ int main(int argc, char **argv) {
     void *mapped = NULL;
     if (vkMapMemory(vk.dev, stage_mem, 0, stage_bytes, 0, &mapped) != VK_SUCCESS) return 5;
 
+    /* 240 Mbps @ 60 fps sets a 500 KB CBR VBV budget so the high-entropy noise
+     * IDR frame reliably exceeds the 256 KiB single-frame transport cap and
+     * exercises OP_NVENC_READ_CHUNK multi-chunk reassembly end-to-end. */
     struct cnvg_init_req ireq = {
         .width = STEREO_W,
         .height = STEREO_H,
-        .fps_num = 90,
+        .fps_num = 60,
         .fps_den = 1,
-        .bitrate_bps = 150000000u,
-        .max_bitrate_bps = 200000000u,
+        .bitrate_bps = 240000000u,
+        .max_bitrate_bps = 240000000u,
         .codec = 0,
         .format = 0,
     };

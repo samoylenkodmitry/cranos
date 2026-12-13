@@ -11,9 +11,20 @@ LAUNCH_SH = (HERE / "launch.sh").read_text(encoding="utf-8")
 NVENC_BLOCK = LAUNCH_SH[
     LAUNCH_SH.index("if [[ ${CRANOS_NVENC:-0}") : LAUNCH_SH.index("if [[ ${CRANOS_WEB:-0}")
 ]
-NET_GUARD_LINE = next(
-    line.strip() for line in LAUNCH_SH.splitlines() if "[[ -x /mnt/net ]]" in line
-)
+NET_BLOCK = LAUNCH_SH[
+    LAUNCH_SH.index("if [[ ${CRANOS_WEB:-0}") : LAUNCH_SH.index("exec setpriv")
+]
+
+
+def run_net_block(root: Path, env_prefix: str) -> subprocess.CompletedProcess[str]:
+    script = NET_BLOCK.replace("/mnt/net", f"{root}/mnt/net")
+    return subprocess.run(
+        ["bash", "-c", f"set -euo pipefail; {env_prefix}; {script}"],
+        text=True,
+        capture_output=True,
+        env={"PATH": "/usr/bin:/bin"},
+        timeout=5,
+    )
 
 
 def run_nvenc_block(root: Path) -> subprocess.CompletedProcess[str]:
@@ -134,7 +145,17 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             self.assertEqual(res.returncode, 76, (res.stdout, res.stderr))
 
     def test_vr_network_guard_requires_executable_net_helper(self) -> None:
-        self.assertEqual(NET_GUARD_LINE, "[[ -x /mnt/net ]] || exit 77")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "mnt").mkdir()
+            for env_prefix, expected in (
+                ("CRANOS_WEB=1", 77),
+                ("CRANOS_VR_PORT=9950", 77),
+                ("CRANOS_WEB=0", 0),
+            ):
+                with self.subTest(env_prefix=env_prefix):
+                    res = run_net_block(root, env_prefix)
+                    self.assertEqual(res.returncode, expected, (res.stdout, res.stderr))
 
 
 if __name__ == "__main__":

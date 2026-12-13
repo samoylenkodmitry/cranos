@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -866,6 +867,44 @@ static int run_self_test(void) {
     return test_ok ? 0 : 9;
 }
 
+static volatile sig_atomic_t g_stop = 0;
+static int g_stop_pipe[2] = { -1, -1 };
+
+static void on_stop_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+    if (g_stop_pipe[1] >= 0) {
+        unsigned char b = 1;
+        ssize_t r = write(g_stop_pipe[1], &b, 1);
+        (void)r;
+    }
+}
+
+static bool wait_fd_or_stop(int fd, short events) {
+    while (!g_stop) {
+        struct pollfd pfds[2] = {
+            { .fd = fd, .events = events, .revents = 0 },
+            { .fd = g_stop_pipe[0], .events = POLLIN, .revents = 0 },
+        };
+        nfds_t nfds = (g_stop_pipe[0] >= 0) ? 2 : 1;
+        int r = poll(pfds, nfds, -1);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
+            return false;
+        }
+        if ((pfds[0].revents & (POLLERR | POLLNVAL)) != 0) {
+            return false;
+        }
+        if ((pfds[0].revents & (events | POLLHUP)) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool recv_all_with_fd(int sock, void *buf, size_t n, int *out_fd, bool *bad_cmsg) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
@@ -873,6 +912,13 @@ static bool recv_all_with_fd(int sock, void *buf, size_t n, int *out_fd, bool *b
     if (bad_cmsg) *bad_cmsg = false;
     bool cmsg_error = false;
     while (got < n) {
+        if (!wait_fd_or_stop(sock, POLLIN)) {
+            if (out_fd && *out_fd >= 0) {
+                close(*out_fd);
+                *out_fd = -1;
+            }
+            return false;
+        }
         struct iovec iov = { .iov_base = p + got, .iov_len = n - got };
         union {
             char buf[CMSG_SPACE(sizeof(int) * 8)];
@@ -885,7 +931,7 @@ static bool recv_all_with_fd(int sock, void *buf, size_t n, int *out_fd, bool *b
         msg.msg_control = u.buf;
         msg.msg_controllen = sizeof(u.buf);
         ssize_t r = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
-        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (r <= 0) {
             if (out_fd && *out_fd >= 0) {
                 close(*out_fd);
@@ -929,8 +975,9 @@ static bool send_all(int sock, const void *buf, size_t n) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
     while (sent < n) {
+        if (!wait_fd_or_stop(sock, POLLOUT)) return false;
         ssize_t w = send(sock, p + sent, n - sent, MSG_NOSIGNAL);
-        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (w <= 0) return false;
         sent += (size_t)w;
     }
@@ -954,20 +1001,16 @@ static bool send_reply(int sock, uint16_t op, uint32_t status, uint64_t seq,
     return true;
 }
 
-static volatile sig_atomic_t g_stop = 0;
-
-static void on_stop_signal(int sig) {
-    (void)sig;
-    g_stop = 1;
-}
-
 static int serve_client(int fd, bool *out_shutdown) {
     *out_shutdown = false;
     struct nvenc_session sess;
     memset(&sess, 0, sizeof(sess));
     if (!load_cuda_nvenc(&sess.api)) return 1;
     uint8_t *bs = (uint8_t *)malloc(CRANOS_NVENC_MAX_BITSTREAM);
-    if (!bs) return 2;
+    if (!bs) {
+        unload_cuda_nvenc(&sess.api);
+        return 2;
+    }
 
     uint8_t req_buf[256];
     for (;;) {
@@ -1103,15 +1146,22 @@ int main(int argc, char **argv) {
     }
     if (argc == 3 && strcmp(argv[1], "--socket") == 0) {
         const char *path = argv[2];
+        if (pipe2(g_stop_pipe, O_NONBLOCK | O_CLOEXEC) != 0) return 1;
         unlink(path);
-        int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (srv < 0) return 1;
+        int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (srv < 0) {
+            close(g_stop_pipe[0]);
+            close(g_stop_pipe[1]);
+            return 1;
+        }
         struct sockaddr_un addr;
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
         strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
         if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 4) != 0) {
             close(srv);
+            close(g_stop_pipe[0]);
+            close(g_stop_pipe[1]);
             return 2;
         }
         struct sigaction sa;
@@ -1123,9 +1173,10 @@ int main(int argc, char **argv) {
 
         int rc = 0;
         while (!g_stop) {
-            int cli = accept4(srv, NULL, NULL, SOCK_CLOEXEC);
+            if (!wait_fd_or_stop(srv, POLLIN)) break;
+            int cli = accept4(srv, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (cli < 0) {
-                if (errno == EINTR) continue;
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 rc = 3;
                 break;
             }
@@ -1135,6 +1186,10 @@ int main(int argc, char **argv) {
             if (rc != 0 || shutdown_req) break;
         }
         close(srv);
+        close(g_stop_pipe[0]);
+        close(g_stop_pipe[1]);
+        g_stop_pipe[0] = -1;
+        g_stop_pipe[1] = -1;
         unlink(path);
         return rc;
     }

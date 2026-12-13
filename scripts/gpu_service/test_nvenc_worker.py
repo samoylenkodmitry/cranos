@@ -7,6 +7,7 @@
 """
 import ctypes
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -145,7 +146,33 @@ def main():
         finally:
             proc.wait(timeout=5)
             assert proc.returncode == 0
-    print("PASS cranos_nvenc_worker RTX 2070 linear + tiled CUDAARRAY HEVC, reconnect, & 2-FD leak check")
+
+        # 3. SIGTERM cancellation with an idle connected client and mid-message (1-byte partial header).
+        for label, send_byte in (("idle_connected", False), ("partial_header", True)):
+            s2 = Path(td) / f"nvenc_{label}.sock"
+            p2 = subprocess.Popen([str(bin_path), "--socket", str(s2)])
+            cli2 = None
+            try:
+                for _ in range(50):
+                    if s2.exists():
+                        break
+                    time.sleep(0.02)
+                cli2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                cli2.connect(str(s2))
+                if send_byte:
+                    cli2.sendall(b"\x45")
+                    time.sleep(0.05)
+                p2.send_signal(signal.SIGTERM)
+                p2.wait(timeout=1.0)
+                assert p2.returncode == 0, f"{label}: expected exit 0, got {p2.returncode}"
+                assert not s2.exists(), f"{label}: socket was not unlinked on SIGTERM"
+            finally:
+                if cli2 is not None:
+                    cli2.close()
+                if p2.poll() is None:
+                    p2.kill()
+                    p2.wait(timeout=5)
+    print("PASS cranos_nvenc_worker RTX 2070 linear + tiled CUDAARRAY HEVC, reconnect, SIGTERM cancel, & 2-FD leak check")
 
 
 if __name__ == "__main__":

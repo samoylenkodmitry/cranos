@@ -119,11 +119,12 @@ class ServiceImage:
 
     def populate(self, build_dir: Path, release: str):
         # Minimal base shell utilities + init script.
-        for prog in ("bash", "awk", "grep", "insmod", "ln", "mkdir", "mknod", "mount", "sleep"):
+        for prog in ("bash", "awk", "cat", "grep", "insmod", "ln", "ls", "mkdir", "mknod", "mount", "rmmod", "sleep"):
             self.binary(Path("/usr/bin") / prog)
         self.put(Path("/usr/bin/bash"), "usr/bin/sh")
         self.put(HERE / "init.sh", "init.sh")
         (self.root / "init.sh").chmod(0o755)
+        self.put_symlink("run_builder.sh", "init.sh")
         for d in ("proc", "sys", "dev", "tmp", "run", "etc"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
         self.put_symlink("lib64", "usr/lib")

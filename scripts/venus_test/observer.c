@@ -58,7 +58,7 @@ static int gpu_report(void) {
     return 0;
 }
 
-static void sandbox_report(void) {
+static void copy_page_text(void) {
     Atom clipboard = XInternAtom(d, "CLIPBOARD", False);
     Atom utf8 = XInternAtom(d, "UTF8_STRING", False);
     Atom property = XInternAtom(d, "TEST_REPORT", False);
@@ -128,7 +128,15 @@ int main(void) {
         }
         navigate("chrome://sandbox");
         sleep(1);
-        sandbox_report();
+        copy_page_text();
+        navigate("file:///webgpu.html");
+        for (int t = 0; t < 100 && pixel(520, 360) != 0x00ff00; ++t)
+            usleep(100000);
+        int presented = pixel(520, 360) == 0x00ff00;
+        copy_page_text();
+        if (!presented)
+            return 1;
+        puts("PASS_WEBGPU_CANVAS");
         navigate("file:///scroll.html");
         sleep(2);
 

@@ -56,6 +56,7 @@ def build(root, args):
         subprocess.run([*cc, SOURCES / "share.c", "-lvulkan", "-o", root / "share"], check=True)
         (root / "share.sh").write_text("set -e\n/share dma-buf\n/share opaque-fd\n")
     if args.app == "chrome":
+        shutil.copyfile(SOURCES / "webgpu.html", root / "webgpu.html")
         (root / "scroll.html").write_text(
             '<body style="margin:0;background:#3388cc"><div style="height:600px;background:#dd7722">'
             '<div style="width:128px;height:600px;background:#118844"></div></div>'
@@ -74,6 +75,7 @@ def verify(app, log, gpu):
         required += [f"*   {feature}: Hardware accelerated"
                      for feature in ("Compositing", "Rasterization", "WebGL", "WebGPU")]
         required += ["You are adequately sandboxed.", "PASS_SCROLL_PIXELS"]
+        required += ["PASS_WEBGPU_MATRIX 65536", "PASS_WEBGPU_CANVAS"]
         renderer = r"^GL_RENDERER\s*:.*ANGLE.*Venus"
     elif app == "wine":
         required += ["DXVK: 3.2.1", "PASS_DXGI_PRESENT", "PASS_QUAD_PIXELS"]

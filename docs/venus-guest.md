@@ -54,7 +54,12 @@ x86_64-w64-mingw32-gcc -O2 scripts/venus_test/quad.c -o quad.exe \
   The test reports semaphore capabilities. It exercises fence synchronization.
 * The Chrome 158 check uses the English GPU report download button. It checks
   the ANGLE renderer and requires hardware compositing, rasterization, WebGL
-  and WebGPU. It reads the sandbox page and injects wheel events through XTest.
+  and WebGPU. A page verifies WebGL 2 readback and requests a hardware WebGPU
+  adapter at the compatibility feature level. Its matrix product must match
+  all 65,536 CPU results. The observer checks the WebGPU canvas through X11.
+  Chrome uses the OpenGL ES WebGPU backend over ANGLE Vulkan. The default
+  adapter request failed despite a positive GPU report. Core WebGPU remains
+  unverified. The test reads the sandbox page and injects wheel events through XTest.
   The page fixture checks a vertical edge across 240 rows before the scroll.
   The original 1120-pixel window skewed text despite correct solid colors.
   The Venus launcher uses a 1024 by 640 window and the bundled Vulkan loader.

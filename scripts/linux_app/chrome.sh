@@ -23,9 +23,11 @@ if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
     if [[ ${CRANOS_WAYLAND:-0} == 1 ]]; then
         platform=wayland
     fi
+    # Keep Skia on GL. A forced Vulkan compositor lost the WebGPU canvas.
+    # Chrome exposes the WebGPU compatibility adapter through ANGLE.
     gpu_flags=(
         --use-gl=angle --use-angle=vulkan
-        --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+        --use-webgpu-adapter=opengles
     )
 fi
 /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \

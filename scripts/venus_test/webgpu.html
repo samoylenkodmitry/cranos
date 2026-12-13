@@ -1,0 +1,85 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebGPU compute and presentation</title>
+<style>
+  body { margin: 0 }
+  canvas { display: block; width: 100vw; height: 100vh }
+  pre { position: absolute; top: 0 }
+</style>
+<canvas width="1024" height="512"></canvas>
+<pre>Requesting adapter</pre>
+<script>
+const statusLine = document.querySelector("pre");
+
+async function test() {
+    // chrome://gpu can advertise acceleration even when requestAdapter returns null.
+    const gl = document.createElement("canvas").getContext("webgl2");
+    if (!gl) throw Error("WebGL 2 unavailable");
+    gl.clearColor(1, 0, 1, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const pixel = new Uint8Array(4);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    if (pixel.join() !== "255,0,255,255") throw Error("WebGL readback failed");
+
+    const adapter = await navigator.gpu.requestAdapter({featureLevel: "compatibility"});
+    if (!adapter || adapter.info.isFallbackAdapter) throw Error("No hardware WebGPU adapter");
+    const device = await adapter.requestDevice();
+    const bytes = 256 * 256 * 4;
+    function input(data) {
+        const buffer = device.createBuffer({size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
+        device.queue.writeBuffer(buffer, 0, data);
+        return buffer;
+    }
+    const a = Int32Array.from({length: 65536}, (_, i) => (Math.imul(i, 79567) >>> 19) % 17 - 8);
+    const b = Int32Array.from({length: 65536}, (_, i) => (Math.imul(i, 356539) >>> 18) % 31 - 15);
+    const output = device.createBuffer({size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC});
+    const read = device.createBuffer({size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST});
+    const module = device.createShaderModule({code: `
+        @group(0) @binding(0) var<storage, read> a: array<i32>;
+        @group(0) @binding(1) var<storage, read> b: array<i32>;
+        @group(0) @binding(2) var<storage, read_write> c: array<i32>;
+        @compute @workgroup_size(8, 8)
+        fn main(@builtin(global_invocation_id) id: vec3u) {
+            var sum = 0;
+            for (var k = 0u; k < 256u; k++) {
+                sum += a[id.y * 256u + k] * b[k * 256u + id.x];
+            }
+            c[id.y * 256u + id.x] = sum;
+        }`});
+    const pipeline = await device.createComputePipelineAsync({layout: "auto", compute: {module, entryPoint: "main"}});
+    const bindings = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [input(a), input(b), output].map((buffer, binding) => ({binding, resource: {buffer}})),
+    });
+    const commands = device.createCommandEncoder();
+    const multiply = commands.beginComputePass();
+    multiply.setPipeline(pipeline);
+    multiply.setBindGroup(0, bindings);
+    multiply.dispatchWorkgroups(32, 32);
+    multiply.end();
+    commands.copyBufferToBuffer(output, 0, read, 0, bytes);
+    device.queue.submit([commands.finish()]);
+    await read.mapAsync(GPUMapMode.READ);
+    const product = new Int32Array(read.getMappedRange());
+    for (let i = 0; i < 256; i++) {
+        for (let j = 0; j < 256; j++) {
+            let sum = 0;
+            for (let k = 0; k < 256; k++) sum += a[i * 256 + k] * b[k * 256 + j];
+            if (sum !== product[i * 256 + j]) throw Error("Matrix mismatch at " + i + "," + j);
+        }
+    }
+    read.unmap();
+    statusLine.textContent = "PASS_WEBGPU_MATRIX 65536 " + adapter.info.vendor;
+
+    // The X11 observer must see this color. Compute can succeed while Skia shows a white canvas.
+    const context = document.querySelector("canvas").getContext("webgpu");
+    context.configure({device, format: navigator.gpu.getPreferredCanvasFormat()});
+    const frame = device.createCommandEncoder();
+    frame.beginRenderPass({colorAttachments: [{
+        view: context.getCurrentTexture().createView(),
+        loadOp: "clear", storeOp: "store", clearValue: [0, 1, 0, 1],
+    }]}).end();
+    device.queue.submit([frame.finish()]);
+}
+test().catch(error => statusLine.textContent = String(error));
+</script>

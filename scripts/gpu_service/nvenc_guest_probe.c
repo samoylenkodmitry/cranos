@@ -672,7 +672,8 @@ int main(int argc, char **argv) {
         return 8;
     }
 
-    uint8_t *rx_buf = (uint8_t *)malloc(sizeof(struct cnvg_encode_resp) + MAX_BITSTREAM);
+    const uint32_t rx_cap = (uint32_t)(sizeof(struct cnvg_encode_resp) + MAX_BITSTREAM);
+    uint8_t *rx_buf = (uint8_t *)malloc(rx_cap);
     if (!rx_buf) return 9;
     FILE *out_fp = fopen(out_path, "wb");
     uint32_t max_frame_bytes = 0;
@@ -693,7 +694,7 @@ int main(int argc, char **argv) {
         };
         struct cnvg_encode_resp eresp;
         if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &ereq, sizeof(ereq), &status, rx_buf,
-                      sizeof(struct cnvg_encode_resp) + MAX_BITSTREAM, &rlen, 15000)
+                      rx_cap, &rlen, 15000)
             || status != STATUS_OK) {
             fprintf(stderr, "OP_ENCODE_SLOT frame %u failed status=%u rlen=%u\n", f, status, rlen);
             return 11;
@@ -732,24 +733,83 @@ int main(int argc, char **argv) {
         .slot_generation = slot_gen ^ 1ull,
         .frame_index = 4,
     };
-    if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &bad_gen, sizeof(bad_gen), &status, rx_buf, 256, &rlen, 5000)
-        || status != STATUS_STALE_SLOT) {
-        fprintf(stderr, "expected STALE_SLOT on bad gen, got status=%u\n", status);
+    if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &bad_gen, sizeof(bad_gen), &status, rx_buf, rx_cap, &rlen, 5000)
+        || status != STATUS_STALE_SLOT || rlen != 0) {
+        fprintf(stderr, "expected STALE_SLOT (rlen=0) on bad gen, got status=%u rlen=%u\n",
+                status, rlen);
         return 13;
     }
 
-    /* Negative control 2: destroying Vulkan memory invalidates slot_gen -> STALE_SLOT. */
+    /* Negative control 2: destroying Vulkan memory invalidates slot_gen -> STALE_SLOT.
+     * Linux virtio_gpu_gem_object_close holds a temporary GEM reference across the
+     * async VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE ctrlq round-trip and emits
+     * VIRTIO_GPU_CMD_RESOURCE_UNREF from the detach completion callback, on a
+     * separate virtio-mmio device from /dev/hvc0. Wait briefly within a strict
+     * 2000 ms deadline for that async detach->unref pipeline to drain. */
     vkDestroyImage(vk.dev, surf.image, NULL);
     vkFreeMemory(vk.dev, surf.mem, NULL);
-    struct cnvg_encode_req post_free = {
-        .slot_id = 0,
-        .flags = 0,
-        .slot_generation = slot_gen,
-        .frame_index = 5,
-    };
-    if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &post_free, sizeof(post_free), &status, rx_buf, 256, &rlen, 5000)
-        || status != STATUS_STALE_SLOT) {
-        fprintf(stderr, "expected STALE_SLOT after vkFreeMemory, got status=%u\n", status);
+    if (vkDeviceWaitIdle(vk.dev) != VK_SUCCESS) {
+        fprintf(stderr, "vkDeviceWaitIdle failed after vkFreeMemory\n");
+        return 14;
+    }
+    int64_t stale_start = now_ms();
+    int64_t stale_deadline = stale_start + 2000;
+    struct timespec wait_ts = { .tv_sec = 0, .tv_nsec = 50000000L };
+    nanosleep(&wait_ts, NULL);
+    uint32_t stale_attempts = 0;
+    int64_t stale_elapsed_ms = -1;
+    bool got_stale_after_free = false;
+    while (true) {
+        int64_t rem = stale_deadline - now_ms();
+        if (rem <= 0) break;
+        struct cnvg_encode_req post_free = {
+            .slot_id = 0,
+            .flags = 0,
+            .slot_generation = slot_gen,
+            .frame_index = 5,
+        };
+        stale_attempts++;
+        if (!cnvg_rpc(fd, OP_ENCODE_SLOT, &post_free, sizeof(post_free), &status,
+                      rx_buf, rx_cap, &rlen, (int)rem)) {
+            fprintf(stderr, "post-free OP_ENCODE_SLOT transport/timeout error on attempt %u\n",
+                    stale_attempts);
+            return 14;
+        }
+        int64_t now = now_ms();
+        if (now > stale_deadline) break;
+        if (status == STATUS_STALE_SLOT) {
+            if (rlen != 0) {
+                fprintf(stderr, "expected empty STALE_SLOT payload after vkFreeMemory, got rlen=%u\n",
+                        rlen);
+                return 14;
+            }
+            got_stale_after_free = true;
+            stale_elapsed_ms = now - stale_start;
+            break;
+        }
+        if (status != STATUS_OK) {
+            fprintf(stderr, "expected STALE_SLOT after vkFreeMemory, got status=%u (attempt %u)\n",
+                    status, stale_attempts);
+            return 14;
+        }
+        struct cnvg_encode_resp transient_resp;
+        if (!validate_encode_reply(rx_buf, rlen, 5, false, &transient_resp)) {
+            fprintf(stderr, "post-free transient OK reply invalid rlen=%u (attempt %u)\n",
+                    rlen, stale_attempts);
+            return 14;
+        }
+        int64_t sleep_ms = stale_deadline - now;
+        if (sleep_ms <= 0) break;
+        if (sleep_ms > 25) sleep_ms = 25;
+        struct timespec retry_ts = {
+            .tv_sec = 0,
+            .tv_nsec = (long)(sleep_ms * 1000000L),
+        };
+        nanosleep(&retry_ts, NULL);
+    }
+    if (!got_stale_after_free) {
+        fprintf(stderr, "timed out waiting for STALE_SLOT after vkFreeMemory (attempts=%u)\n",
+                stale_attempts);
         return 14;
     }
 
@@ -811,8 +871,9 @@ int main(int argc, char **argv) {
         return 19;
     }
 
-    printf("NVENC_GUEST_E2E_PASS frames=5 max_frame_bytes=%u multichunk=%d stale_rejected=2 gen1=%llu gen2=%llu\n",
-           max_frame_bytes, crossed_256k ? 1 : 0, (unsigned long long)slot_gen,
+    printf("NVENC_GUEST_E2E_PASS frames=5 max_frame_bytes=%u multichunk=%d stale_rejected=2 stale_attempts=%u stale_ms=%lld gen1=%llu gen2=%llu\n",
+           max_frame_bytes, crossed_256k ? 1 : 0, stale_attempts,
+           (long long)stale_elapsed_ms, (unsigned long long)slot_gen,
            (unsigned long long)slot_gen2);
 
     free(rx_buf);

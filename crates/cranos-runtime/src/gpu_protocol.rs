@@ -777,6 +777,9 @@ impl NvencEncodeResp {
         let chunk_bytes = read_u32(payload, 12) as usize;
         let encode_us = read_u32(payload, 16);
         let picture_type = read_u32(payload, 20);
+        if total_bitstream_bytes == 0 || chunk_bytes == 0 {
+            return Err(String::from("NVENC_ENCODE_SLOT empty bitstream"));
+        }
         if chunk_bytes > total_bitstream_bytes as usize {
             return Err(format!(
                 "NVENC_ENCODE_SLOT chunk_bytes {chunk_bytes} > total {total_bitstream_bytes}"

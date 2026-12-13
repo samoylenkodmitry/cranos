@@ -198,6 +198,10 @@ fn streaming_frame_codec_matches_c_header_layout_and_rejects_corrupt_frames() {
     let mut bad_chunk = enc_resp.clone();
     bad_chunk[12..16].copy_from_slice(&11u32.to_le_bytes());
     assert!(NvencEncodeResp::decode(&bad_chunk).is_err());
+    let mut empty_bs = enc_resp[..24].to_vec();
+    empty_bs[8..12].copy_from_slice(&0u32.to_le_bytes());
+    empty_bs[12..16].copy_from_slice(&0u32.to_le_bytes());
+    assert!(NvencEncodeResp::decode(&empty_bs).is_err());
 
     let mut fence_bytes = Vec::new();
     fence_bytes.extend_from_slice(&1u32.to_le_bytes());

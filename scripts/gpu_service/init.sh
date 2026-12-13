@@ -80,7 +80,7 @@ if [[ -c /dev/hvc0 ]]; then
     if [[ -x /usr/bin/cranos_nvenc_worker ]]; then
         /usr/bin/cranos_nvenc_worker --socket /run/cranos-nvenc.sock &
         nvenc_pid=$!
-        for _ in $(seq 1 40); do
+        for ((attempt = 0; attempt < 40; attempt++)); do
             [[ -S /run/cranos-nvenc.sock ]] && break
             kill -0 "$nvenc_pid" 2>/dev/null || break
             sleep 0.05

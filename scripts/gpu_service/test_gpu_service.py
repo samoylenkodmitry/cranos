@@ -13,6 +13,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -151,15 +152,161 @@ def main():
             st, body = rpc(p_client, OP_HELLO, 0, 1)
             elapsed = time.monotonic() - t0
             assert st == OK and len(body) == 16
-            _, _, cap_size_hang, _ = struct.unpack("<IIII", body)
+            _, _, cap_size_hang, nvenc_no_sock = struct.unpack("<IIII", body)
             assert cap_size_hang == 0 and elapsed < 2.0, (
                 f"hung probe expected cap_size=0 within 2s, got {cap_size_hang} in {elapsed:.2f}s"
             )
-            print(f"HUNG PROBE ISOLATION: bounded HELLO returned in {elapsed:.2f}s (venus_size=0)")
+            assert nvenc_no_sock == 0, f"no-socket HELLO must advertise nvenc=0, got {nvenc_no_sock}"
+            print(f"HUNG PROBE ISOLATION: bounded HELLO returned in {elapsed:.2f}s (venus_size=0 nvenc=0)")
+            # Without --nvenc-socket, OP_NVENC_INIT must reject with ERR_UNSUPPORTED.
+            st, _ = rpc(p_client, OP_CLIENT_OPEN, 5, 2)
+            assert st == OK
+            nv_init_no_sock = struct.pack("<IIIIIIII", 2048, 1024, 90, 1, 60_000_000, 80_000_000, 0, 0)
+            st, _ = rpc(p_client, OP_NVENC_INIT, 5, 3, nv_init_no_sock)
+            assert st == ERR_UNSUPPORTED, f"expected ERR_UNSUPPORTED without --nvenc-socket, got {st}"
+            st, _ = rpc(p_client, OP_CLIENT_CLOSE, 5, 4)
+            assert st == OK
+            print("NO-SOCKET NVENC GATE: HELLO nvenc=0 and OP_NVENC_INIT -> ERR_UNSUPPORTED verified")
         finally:
             p_client.close()
             p_proc.wait(timeout=10)
             assert p_proc.returncode == 0, f"hang-probe supervisor exited with {p_proc.returncode}"
+
+        # 0b. Verify init.sh NVENC socket-wait loop works with a delayed socket and restricted
+        # image PATH (bash + sleep only, no seq).
+        min_bin = Path(td) / "minbin"
+        min_bin.mkdir()
+        for tool in ("bash", "sleep"):
+            os.symlink(f"/usr/bin/{tool}", min_bin / tool)
+        delayed_sock = Path(td) / "delayed-nvenc.sock"
+        srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        def delayed_bind():
+            time.sleep(0.15)
+            srv_sock.bind(str(delayed_sock))
+            srv_sock.listen(1)
+        t_bind = threading.Thread(target=delayed_bind, daemon=True)
+        t_bind.start()
+        init_src = (HERE / "init.sh").read_text()
+        assert "seq " not in init_src, "init.sh must not rely on seq (not packaged by build.py)"
+        wait_script = (
+            "set -euo pipefail\n"
+            f"sock={delayed_sock}\n"
+            "sleep 2 &\n"
+            "nvenc_pid=$!\n"
+            "trap 'kill $nvenc_pid 2>/dev/null || true' EXIT\n"
+            "nvenc_args=()\n"
+            "for ((attempt = 0; attempt < 40; attempt++)); do\n"
+            "  [[ -S $sock ]] && break\n"
+            "  kill -0 \"$nvenc_pid\" 2>/dev/null || break\n"
+            "  sleep 0.05\n"
+            "done\n"
+            "if [[ -S $sock ]]; then nvenc_args=(--nvenc-socket \"$sock\"); fi\n"
+            "printf '%s\\n' \"${nvenc_args[*]}\"\n"
+        )
+        try:
+            out_wait = subprocess.check_output(
+                [str(min_bin / "bash"), "-c", wait_script],
+                env={"PATH": str(min_bin)},
+                text=True,
+                timeout=5,
+            ).strip()
+            assert out_wait == f"--nvenc-socket {delayed_sock}", f"unexpected wait output: {out_wait!r}"
+            print("INIT.SH RESTRICTED PATH WAIT: delayed socket detected without seq")
+        finally:
+            t_bind.join(timeout=2)
+            srv_sock.close()
+
+        # 0c. Verify >256 KiB chunked OP_NVENC_ENCODE_SLOT + OP_NVENC_READ_CHUNK + bad frame_index
+        # fail-closed drop using a mock UNIX NVENC responder against the real supervisor binary.
+        mock_sock = Path(td) / "mock-nvenc.sock"
+        mock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        mock_srv.bind(str(mock_sock))
+        mock_srv.listen(2)
+        large_bs = bytes((i * 37 + 11) & 0xFF for i in range(300 * 1024))
+        mock_done = threading.Event()
+        def run_mock_nvenc():
+            NV_MAGIC = 0x434E5645
+            NV_HDR = "<IHHIIQ"
+            NV_HDR_SZ = struct.calcsize(NV_HDR)
+            try:
+                for _ in range(2):
+                    conn, _ = mock_srv.accept()
+                    with conn:
+                        while True:
+                            raw = conn.recv(NV_HDR_SZ, socket.MSG_WAITALL)
+                            if not raw or len(raw) < NV_HDR_SZ:
+                                break
+                            magic, ver, op, _st, plen, nseq = struct.unpack(NV_HDR, raw)
+                            body = conn.recv(plen, socket.MSG_WAITALL) if plen else b""
+                            assert magic == NV_MAGIC and ver == 1
+                            if op == 1:  # INIT
+                                conn.sendall(struct.pack(NV_HDR, NV_MAGIC, 1, op, 0, 0, nseq))
+                            elif op == 6:  # ENCODE_SLOT
+                                _slot, _flags, fidx = struct.unpack("<IIQ", body)
+                                if fidx == 77:
+                                    resp_body = struct.pack("<QIIII", fidx, len(large_bs), 1234, 3, 0) + large_bs
+                                elif fidx == 79:
+                                    # Deliberate 0-byte bitstream must drop session fail-closed.
+                                    resp_body = struct.pack("<QIIII", fidx, 0, 100, 0, 0)
+                                else:
+                                    # Deliberate mismatched frame_index to prove fail-closed session drop.
+                                    resp_body = struct.pack("<QIIII", fidx + 1, 4, 100, 0, 0) + b"\x00\x00\x00\x01"
+                                conn.sendall(struct.pack(NV_HDR, NV_MAGIC, 1, op, 0, len(resp_body), nseq) + resp_body)
+            finally:
+                mock_done.set()
+        t_mock = threading.Thread(target=run_mock_nvenc, daemon=True)
+        t_mock.start()
+        mc, md = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        os.set_inheritable(md.fileno(), True)
+        mproc = subprocess.Popen(
+            [str(exe), "--fd", str(md.fileno()), "--nvenc-socket", str(mock_sock)],
+            pass_fds=(md.fileno(),),
+        )
+        md.close()
+        try:
+            st, hbody = rpc(mc, OP_HELLO, 0, 1)
+            assert st == OK
+            if os.access("/usr/lib/libnvidia-encode.so.1", os.R_OK):
+                assert struct.unpack("<IIII", hbody)[3] == 1
+            st, _ = rpc(mc, OP_CLIENT_OPEN, 1, 2)
+            assert st == OK
+            nv_init_m = struct.pack("<IIIIIIII", 2048, 1024, 90, 1, 60_000_000, 80_000_000, 0, 0)
+            st, _ = rpc(mc, OP_NVENC_INIT, 1, 3, nv_init_m)
+            assert st == OK
+            st, ebody = rpc(mc, OP_NVENC_ENCODE_SLOT, 1, 4, struct.pack("<IIQ", 0, 1, 77))
+            assert st == OK and len(ebody) > 24
+            fidx, total_b, chunk_b, enc_us, pic_ty = struct.unpack_from("<QIIII", ebody, 0)
+            assert fidx == 77 and total_b == len(large_bs) and chunk_b == 262144 - 24
+            assert enc_us == 1234 and pic_ty == 3 and len(ebody) == 24 + chunk_b
+            assembled = bytearray(ebody[24:])
+            st, tail = rpc(mc, OP_NVENC_READ_CHUNK, 1, 5, struct.pack("<QII", 77, chunk_b, 262144))
+            assert st == OK and len(tail) == len(large_bs) - chunk_b
+            assembled.extend(tail)
+            assert bytes(assembled) == large_bs, "chunked bitstream reassembly mismatch"
+            # Bad frame_index / offset / max_len=0 must fail closed.
+            st, _ = rpc(mc, OP_NVENC_READ_CHUNK, 1, 6, struct.pack("<QII", 78, chunk_b, 4096))
+            assert st == ERR_INVALID
+            st, _ = rpc(mc, OP_NVENC_READ_CHUNK, 1, 7, struct.pack("<QII", 77, len(large_bs), 4096))
+            assert st == ERR_INVALID
+            st, _ = rpc(mc, OP_NVENC_READ_CHUNK, 1, 8, struct.pack("<QII", 77, 0, 0))
+            assert st == ERR_INVALID
+            # 0-byte bitstream from worker must drop session fail-closed.
+            st, _ = rpc(mc, OP_NVENC_ENCODE_SLOT, 1, 9, struct.pack("<IIQ", 0, 0, 79))
+            assert st == ERR_RENDERER
+            st, _ = rpc(mc, OP_NVENC_READ_CHUNK, 1, 10, struct.pack("<QII", 77, 0, 4096))
+            assert st == ERR_INVALID
+            # Re-init and verify mismatched frame_index from worker also drops session fail-closed.
+            st, _ = rpc(mc, OP_NVENC_INIT, 1, 11, nv_init_m)
+            assert st == OK
+            st, _ = rpc(mc, OP_NVENC_ENCODE_SLOT, 1, 12, struct.pack("<IIQ", 0, 0, 88))
+            assert st == ERR_RENDERER
+            print("NVENC CHUNKED FRAME PATH: 300 KiB reassembly + bounds + 0-byte & frame_index mismatch drop verified")
+        finally:
+            mc.close()
+            mproc.wait(timeout=10)
+            assert mproc.returncode == 0
+            mock_done.wait(timeout=5)
+            mock_srv.close()
 
         s_client, s_daemon = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         os.set_inheritable(s_daemon.fileno(), True)

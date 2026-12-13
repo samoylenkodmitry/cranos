@@ -29,6 +29,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -1034,13 +1035,19 @@ static void close_client_slot(struct client_slot *slot) {
     release_ready_pins();
 }
 
-static void probe_service_caps(struct cranos_gpu_hello_resp *resp) {
+static void probe_service_caps(struct cranos_gpu_hello_resp *resp, bool self_test_mode) {
     memset(resp, 0, sizeof(*resp));
     resp->max_clients = CRANOS_GPU_MAX_CLIENTS;
-    resp->nvenc_available = (access("/usr/lib/libnvidia-encode.so.1", R_OK) == 0
-                             && (!g_nvenc_socket_path || access(g_nvenc_socket_path, F_OK) == 0))
-                                ? 1u
-                                : 0u;
+    bool has_nvenc_lib = (access("/usr/lib/libnvidia-encode.so.1", R_OK) == 0);
+    if (self_test_mode) {
+        resp->nvenc_available = has_nvenc_lib ? 1u : 0u;
+    } else {
+        struct stat st;
+        bool has_sock = (g_nvenc_socket_path != NULL
+                         && stat(g_nvenc_socket_path, &st) == 0
+                         && S_ISSOCK(st.st_mode));
+        resp->nvenc_available = (has_nvenc_lib && has_sock) ? 1u : 0u;
+    }
 
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return;
@@ -1079,7 +1086,7 @@ static void probe_service_caps(struct cranos_gpu_hello_resp *resp) {
 /* Standalone self-test used during Milestone 2b bare-metal GPU-service boot verification. */
 static int run_self_test(void) {
     struct cranos_gpu_hello_resp hello;
-    probe_service_caps(&hello);
+    probe_service_caps(&hello, true);
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return 1;
     pid_t pid = fork();
@@ -1190,7 +1197,7 @@ int main(int argc, char **argv) {
 
         if (hdr.opcode == CRANOS_GPU_OP_HELLO) {
             struct cranos_gpu_hello_resp hello;
-            probe_service_caps(&hello);
+            probe_service_caps(&hello, false);
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, 0, hdr.seq, &hello, sizeof(hello));
             continue;
         }
@@ -1464,6 +1471,7 @@ int main(int argc, char **argv) {
                     continue;
                 }
             }
+            nvenc_clear_cached_frame();
             struct cranos_nvenc_encode_slot_req nv_req = {
                 .slot_id = ereq.slot_id,
                 .flags = ereq.flags,
@@ -1492,7 +1500,9 @@ int main(int argc, char **argv) {
             }
             struct cranos_nvenc_encode_resp nresp;
             memcpy(&nresp, g_nvenc_rx_buf, sizeof(nresp));
-            if (nresp.bitstream_bytes != nhdr.payload_len - sizeof(nresp)) {
+            if (nresp.frame_index != ereq.frame_index
+                || nresp.bitstream_bytes == 0
+                || nresp.bitstream_bytes != nhdr.payload_len - sizeof(nresp)) {
                 nvenc_drop_session();
                 send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER,
                          hdr.client_generation, hdr.seq, NULL, 0);
@@ -1501,7 +1511,6 @@ int main(int argc, char **argv) {
             const uint8_t *bs_data = g_nvenc_rx_buf + sizeof(nresp);
             uint32_t max_inline = CRANOS_GPU_MAX_PAYLOAD - (uint32_t)sizeof(struct cranos_gpu_nvenc_encode_resp);
             uint32_t chunk = nresp.bitstream_bytes < max_inline ? nresp.bitstream_bytes : max_inline;
-            nvenc_clear_cached_frame();
             if (nresp.bitstream_bytes > chunk) {
                 g_nvenc_last_bs = (uint8_t *)malloc(nresp.bitstream_bytes);
                 if (!g_nvenc_last_bs) {

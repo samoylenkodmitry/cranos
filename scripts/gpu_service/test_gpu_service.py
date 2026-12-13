@@ -29,14 +29,20 @@ OP_GET_CAPSET = 4
 OP_CTX_CREATE = 5
 OP_CTX_DESTROY = 6
 OP_SUBMIT_CMD = 7
+OP_CREATE_BLOB = 8
+OP_MAP_BLOB = 9
 OP_CREATE_FENCE = 12
 OP_PING_WORKER = 15
+OP_CONFIRM_REVOCATION = 16
 
 OK = 0
+ERR_INVALID = 1
 ERR_UNKNOWN_CLIENT = 2
 ERR_DUPLICATE = 4
 ERR_WORKER_DEAD = 5
 CAPSET_VENUS = 4
+BLOB_MEM_HOST3D = 2
+BLOB_FLAG_USE_MAPPABLE = 1
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -83,6 +89,11 @@ def main():
             ],
             check=True,
         )
+
+        # 0a. Verify standalone --self-test mode on real GPU
+        self_out = subprocess.check_output([str(exe), "--self-test"], text=True).strip()
+        assert "CRANOS_GPU_SERVICE_SELFTEST" in self_out and "venus_size=0" not in self_out, self_out
+        print(f"SELF-TEST: {self_out}")
 
         # 0. Verify unresponsive capability probe child is bounded and reaped cleanly
         p_client, p_daemon = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -164,6 +175,24 @@ def main():
                 seq += 1
                 assert st == OK
 
+            # 3b. Pin a real Venus host-visible blob (blob_id=0 shmem) on Client 10 via SCM_RIGHTS:
+            # verify supervisor holds its own mmap+fd even AFTER Client 10's worker is SIGKILLed
+            # and closed, releasing the fd ONLY upon OP_CONFIRM_REVOCATION!
+            fds_before_pin = len(os.listdir(f"/proc/{proc.pid}/fd"))
+            blob_req = struct.pack("<IIIIQQ", 10, 1, BLOB_MEM_HOST3D, BLOB_FLAG_USE_MAPPABLE, 0, 65536)
+            st, _ = rpc(s_client, OP_CREATE_BLOB, 10, seq, blob_req)
+            seq += 1
+            assert st == OK
+            st, mbody = rpc(s_client, OP_MAP_BLOB, 10, seq, struct.pack("<IIQ", 10, 0, 1001))
+            seq += 1
+            assert st == OK and len(mbody) >= 16
+            mapped_sz, map_info, _ = struct.unpack_from("<QII", mbody, 0)
+            assert mapped_sz == 65536 and (map_info & 0x0F) == 1
+            fds_after_pin = len(os.listdir(f"/proc/{proc.pid}/fd"))
+            assert fds_after_pin == fds_before_pin + 1, (
+                f"expected supervisor to hold pinned fd ({fds_before_pin} -> {fds_after_pin})"
+            )
+
             # 4. Simulate fatal worker crash on Client 10 (Chrome): SIGKILL its worker PID
             os.kill(pid_a, signal.SIGKILL)
             time.sleep(0.05)
@@ -185,10 +214,28 @@ def main():
             assert st == OK
             print("SIBLING SURVIVAL: client 20 remained healthy across client 10 SIGKILL")
 
-            # 6. Close crashed Client 10, open fresh Client 30 on a new PID, then close all
+            # 6. Close crashed Client 10 — pinned backing fd MUST STILL BE HELD by supervisor until
+            # OP_CONFIRM_REVOCATION(1001) arrives!
             st, _ = rpc(s_client, OP_CLIENT_CLOSE, 10, seq)
             seq += 1
             assert st == OK
+            fds_after_close = len(os.listdir(f"/proc/{proc.pid}/fd"))
+            assert fds_after_close >= fds_before_pin, (
+                f"supervisor released pinned fd before OP_CONFIRM_REVOCATION ({fds_after_close} < {fds_before_pin})"
+            )
+            st, _ = rpc(s_client, OP_CONFIRM_REVOCATION, 10, seq, struct.pack("<Q", 1001))
+            seq += 1
+            assert st == OK
+            fds_after_confirm = len(os.listdir(f"/proc/{proc.pid}/fd"))
+            assert fds_after_confirm == fds_after_close - 1, (
+                f"expected pinned fd release on OP_CONFIRM_REVOCATION ({fds_after_close} -> {fds_after_confirm})"
+            )
+            # Duplicate revocation ack fails closed.
+            st, _ = rpc(s_client, OP_CONFIRM_REVOCATION, 10, seq, struct.pack("<Q", 1001))
+            seq += 1
+            assert st == ERR_INVALID
+            print("SUPERVISOR PINNING: SCM_RIGHTS backing survived worker SIGKILL+CLOSE and released ONLY on OP_CONFIRM_REVOCATION")
+
             st, _ = rpc(s_client, OP_PING_WORKER, 10, seq)
             seq += 1
             assert st == ERR_UNKNOWN_CLIENT

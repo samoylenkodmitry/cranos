@@ -25,8 +25,9 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_UNREF_RESOURCE   = 11,
     CRANOS_GPU_OP_CREATE_FENCE     = 12,
     CRANOS_GPU_OP_POLL_FENCES      = 13,
-    CRANOS_GPU_OP_EXPORT_BLOB_INFO = 14,
-    CRANOS_GPU_OP_PING_WORKER      = 15,
+    CRANOS_GPU_OP_EXPORT_BLOB_INFO   = 14,
+    CRANOS_GPU_OP_PING_WORKER        = 15,
+    CRANOS_GPU_OP_CONFIRM_REVOCATION = 16,
 };
 
 enum cranos_gpu_status {
@@ -106,12 +107,23 @@ struct cranos_gpu_resource_req {
     uint32_t res_handle;
 };
 
+struct cranos_gpu_map_blob_req {
+    uint32_t res_handle;
+    uint32_t reserved;
+    uint64_t pin_id;
+};
+
+struct cranos_gpu_confirm_revocation_req {
+    uint64_t pin_id;
+};
+
 struct cranos_gpu_map_blob_resp {
     uint64_t mapped_size;
     uint32_t map_info;
     uint32_t pfn_run_count;
-    /* Followed by pfn_run_count entries of cranos_gpu_pfn_run (0 until supervisor-owned
-     * backing lifetime pinning and hypervisor NPT revocation ack are wired). */
+    /* Followed by pfn_run_count entries of cranos_gpu_pfn_run collected from the
+     * supervisor's own SCM_RIGHTS-pinned mmap (independent of worker lifetime until
+     * CRANOS_GPU_OP_CONFIRM_REVOCATION is received and any dying worker is reaped). */
 };
 
 struct cranos_gpu_pfn_run {

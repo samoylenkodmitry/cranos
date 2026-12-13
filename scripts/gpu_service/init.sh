@@ -24,6 +24,11 @@ if [[ -d /mnt/usr && ! -e /usr/lib/libvirglrenderer.so.1 ]]; then
     ln -sfn /mnt/usr/bin /bin
 fi
 
+# Prevent unevictable page compaction so supervisor-pinned SHM PFNs remain stable.
+if [[ -w /proc/sys/vm/compact_unevictable_allowed ]]; then
+    echo 0 > /proc/sys/vm/compact_unevictable_allowed || true
+fi
+
 # Load VirtIO-MMIO control channel (0xD000_5000) if not already loaded by initrd.
 if [[ -f /mnt/modules/virtio_mmio.ko ]]; then
     insmod /mnt/modules/virtio_mmio.ko device=4K@0xd0005000:4 2>/dev/null || true
@@ -62,4 +67,17 @@ if [[ ! -c /dev/nvidia-uvm ]] && grep -q nvidia-uvm /proc/devices; then
     fi
 fi
 
-exec /usr/bin/cranos_gpu_service --device /dev/hvc0
+if [[ -c /dev/hvc0 ]]; then
+    exec /usr/bin/cranos_gpu_service --device /dev/hvc0
+fi
+
+# Standalone bare-metal Milestone 2b verification path (before 0xD000_5000 is attached):
+# print NVIDIA GPU + real interrupt proof, run Venus self-test, and unload cleanly.
+for info in /proc/driver/nvidia/gpus/*/information; do
+    [[ -r $info ]] && cat "$info"
+done
+grep -i nvidia /proc/interrupts || true
+/usr/bin/cranos_gpu_service --self-test
+for mod in nvidia-drm nvidia-uvm nvidia-modeset nvidia; do
+    rmmod "$mod" 2>/dev/null || true
+done

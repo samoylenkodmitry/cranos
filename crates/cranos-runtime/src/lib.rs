@@ -6,6 +6,7 @@ pub mod block_volume;
 pub mod builder;
 pub mod elf;
 pub mod files;
+pub mod gpu_protocol;
 pub mod gpu_service;
 pub mod guest;
 pub mod guest_memory;

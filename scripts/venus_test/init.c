@@ -11,6 +11,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef CLOSE_FIRST
+#define CLOSE_FIRST "chrome"
+#endif
+
 #ifndef WAYLAND
 #define WAYLAND 0
 #endif
@@ -63,6 +67,7 @@ int main(void) {
             "PATH=/testbin:/usr/bin:/bin", "CRANOS_VENUS=1",      "HOME=/tmp",         "TEST_APP=" APP,
             "DXVK_LOG_PATH=none",          "DXVK_LOG_LEVEL=info", "CRANOS_TEST_D3D=1",
 #if WAYLAND
+            "CLOSE_FIRST=" CLOSE_FIRST,
             "CRANOS_WAYLAND=1",            "CRANOS_WAYLAND_HYPERCALL=0",
             "CRANOS_WL_DUMP=/tmp/wl_frame.ppm",
             "CRANOS_WL_EVENTS=/tmp/wl_events",

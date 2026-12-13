@@ -35,6 +35,7 @@ def build(root, args):
     install_modules(root, args.release)
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
     subprocess.run([*cc, "-static", f'-DAPP="{args.app}"',
+                    f'-DCLOSE_FIRST="{args.close_first or "chrome"}"',
                     f"-DWAYLAND={1 if args.wayland else 0}", SOURCES / "init.c",
                     "-o", root / "init"], check=True)
     if args.wayland:
@@ -59,7 +60,7 @@ def build(root, args):
     if args.app == "share":
         subprocess.run([*cc, SOURCES / "share.c", "-lvulkan", "-o", root / "share"], check=True)
         (root / "share.sh").write_text("set -e\n/share dma-buf\n/share opaque-fd\n")
-    if args.app == "chrome":
+    if args.app in ("chrome", "shared"):
         shutil.copyfile(SOURCES / "webgpu.html", root / "webgpu.html")
         (root / "scroll.html").write_text(
             '<body style="margin:0;background:#3388cc"><div style="height:600px;background:#dd7722">'
@@ -73,11 +74,13 @@ def build(root, args):
     return archive
 
 
-def verify(app, log, gpu, wayland=False):
+def verify(app, log, gpu, wayland=False, close_first=None):
     required = ["GUEST_EXIT=0"]
     if not wayland:
         required.append("PASS_DRI3")
-    if app == "chrome":
+    if app == "shared":
+        required += ["PASS_SHARED_SWITCH", f"PASS_SHARED_CLOSE {close_first or 'chrome'}"]
+    if app in ("chrome", "shared"):
         required += [f"*   {feature}: Hardware accelerated"
                      for feature in ("Compositing", "Rasterization", "WebGL", "WebGPU")]
         required += ["You are adequately sandboxed.", "PASS_SCROLL_PIXELS"]
@@ -111,19 +114,25 @@ def main():
     parser.add_argument("--release", required=True)
     parser.add_argument("--rendernode", default="/dev/dri/renderD128")
     parser.add_argument("--gpu", required=True, help="expected hardware name in the application renderer")
-    parser.add_argument("--app", choices=("venuscheck", "share", "chrome", "wine"), default="venuscheck")
+    parser.add_argument("--app", choices=("venuscheck", "share", "chrome", "wine", "shared"), default="venuscheck")
+    parser.add_argument("--close-first", choices=("chrome", "calc"),
+                        help="first program to close during the shared window test (default chrome)")
     parser.add_argument("--quad", type=Path, help="precompiled quad.c executable for Wine")
     parser.add_argument("--wayland", action="store_true",
-                        help="run pure-Wayland Venus compositor and venus_gbm without Xwayland or VirGL")
+                        help="run native Venus clients, with Xwayland only for X11 group members")
     parser.add_argument("--virgl-xwayland", action="store_true",
                         help="use QEMU's additional VirGL capability for Xwayland only")
     args = parser.parse_args()
+    if args.app == "shared" and not args.wayland:
+        parser.error("the shared group check requires --wayland")
+    if args.close_first and args.app != "shared":
+        parser.error("--close-first requires --app shared")
     if args.wayland and args.virgl_xwayland:
         parser.error("--wayland and --virgl-xwayland are mutually exclusive")
     if not args.gpu.strip() or (args.quad and args.app != "wine"):
         parser.error("provide a GPU name and use --quad only with --app wine")
     if args.wayland:
-        server = "native Wayland (pure Venus)"
+        server = "Wayland and Xwayland SHM" if args.app == "shared" else "native Wayland (pure Venus)"
     else:
         server = "Xwayland VirGL override" if args.virgl_xwayland else "Xwayland image default"
     print(f"Linux KVM comparison, {args.app}, display: {server}", flush=True)
@@ -149,7 +158,7 @@ def main():
             raise SystemExit("guest timed out") from error
         print(result.stdout)
         result.check_returncode()
-        verify(args.app, result.stdout, args.gpu, wayland=args.wayland)
+        verify(args.app, result.stdout, args.gpu, wayland=args.wayland, close_first=args.close_first)
         print(f"PASS {args.app} Linux KVM comparison ({server})")
 
 

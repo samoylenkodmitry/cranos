@@ -196,6 +196,75 @@ static void copy_page_text(const char *clip_path) {
     puts("Wayland clipboard capture timed out");
 }
 
+static int wait_pixel(const char *path, unsigned long expected) {
+    for (int t = 0; t < 50; ++t) {
+        if (pixel(path, 520, 360) == expected)
+            return 1;
+        usleep(100000);
+    }
+    printf("Expected %06lx, got %06lx\n", expected, pixel(path, 520, 360));
+    return 0;
+}
+
+// The test image contains just Chrome and XCalc in its shared group.
+// Require a display change from typing inside XCalc, not just a mapped window.
+static int calc_key(const char *path, uint32_t key) {
+    if (!wait_pixel(path, 0xffffff))
+        return 0;
+    usleep(350000);
+    struct ppm_frame before;
+    if (!load_frame(path, &before))
+        return 0;
+    key_tap(key, 0);
+    int changed = 0;
+    for (int t = 0; t < 30 && changed < 8; ++t) {
+        usleep(100000);
+        struct ppm_frame after;
+        if (!load_frame(path, &after))
+            continue;
+        changed = 0;
+        for (int y = 65; y < 200; ++y)
+            for (int x = 285; x < 830; ++x)
+                changed += frame_pixel(&before, x, y) != frame_pixel(&after, x, y);
+        free(after.rgb);
+    }
+    free(before.rgb);
+    printf("XCalc key %u changed %d pixels\n", key, changed);
+    return changed >= 8;
+}
+
+static int shared_test(const char *path) {
+    key_tap(KEY_TAB, KEY_LEFTALT);
+    if (!calc_key(path, KEY_7))
+        return 1;
+    key_tap(KEY_TAB, KEY_LEFTALT);
+    if (!wait_pixel(path, 0x3388cc))
+        return 1;
+    puts("PASS_SHARED_SWITCH");
+
+    const char *first = getenv("CLOSE_FIRST");
+    if (first && !strcmp(first, "calc")) {
+        key_tap(KEY_TAB, KEY_LEFTALT);
+        if (!wait_pixel(path, 0xffffff))
+            return 1;
+        key_tap(KEY_F4, KEY_LEFTALT);
+        if (!wait_pixel(path, 0x3388cc))
+            return 1;
+        // The pointer has not moved since the previous focus change.
+        usleep(250000);
+        send_ev(4, 4, 12);
+        if (!wait_pixel(path, 0xdd7722))
+            return 1;
+        puts("PASS_SHARED_CLOSE calc");
+    } else {
+        key_tap(KEY_W, KEY_LEFTCTRL);
+        if (!calc_key(path, KEY_3))
+            return 1;
+        puts("PASS_SHARED_CLOSE chrome");
+    }
+    return 0;
+}
+
 int main(void) {
     setbuf(stdout, NULL);
     const char *app = getenv("TEST_APP");
@@ -209,10 +278,11 @@ int main(void) {
     if (ev_fd < 0)
         return 1;
 
-    if (!strcmp(app, "chrome")) {
+    int shared = !strcmp(app, "shared");
+    if (shared || !strcmp(app, "chrome")) {
         for (int t = 0; t < 200 && access(dump_path, R_OK) != 0; ++t)
             usleep(100000);
-        sleep(3);
+        sleep(shared ? 6 : 3);
         navigate("chrome://gpu");
         sleep(3);
         click(90, 120);
@@ -259,7 +329,7 @@ int main(void) {
         if (before != 0xdd7722 || after != 0x3388cc)
             return 1;
         puts("PASS_SCROLL_PIXELS");
-        return 0;
+        return shared ? shared_test(dump_path) : 0;
     }
 
     if (!strcmp(app, "wine")) {

@@ -49,7 +49,8 @@ jobs:
           cc -Wall -Wextra -Werror scripts/linux_app/x11.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/cranos-x11"
           cc -Wall -Wextra -Werror $(pkg-config --cflags libdrm) scripts/linux_app/rendercheck.c -o "$RUNNER_TEMP/cranos-rendercheck"
           cc -Wall -Wextra -Werror scripts/linux_app/net.c -o "$RUNNER_TEMP/cranos-net"
-          python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_linux_homes.py
+          cc -Wall -Wextra -Werror scripts/venus_test/wl_observer.c -o "$RUNNER_TEMP/cranos-wl-observer"
+          python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_linux_homes.py scripts/test_venus_guest.py
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           python3 scripts/test_guest_volume.py
           python3 scripts/linux_app/test_steam_client.py

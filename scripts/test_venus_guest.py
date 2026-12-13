@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Exercise a disposable Arch Linux KVM guest with a real virtio_gpu DRM node.
+
+This is a Linux comparison. It does not boot CranOS. See docs/venus-guest.md.
+"""
+import argparse
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+SOURCES = Path(__file__).resolve().parent / "venus_test"
+
+
+def install_modules(root, release):
+    deps = subprocess.check_output(
+        ["modprobe", "-S", release, "--show-depends", "virtio_gpu"], text=True)
+    for i, line in enumerate(line for line in deps.splitlines() if line.startswith("insmod ")):
+        path = Path(line.split()[1])
+        with (root / f"mod{i}").open("wb") as out:
+            if path.suffix == ".ko":
+                with path.open("rb") as src:
+                    shutil.copyfileobj(src, out)
+            else:
+                subprocess.run(["zstd", "-qdc", path], stdout=out, check=True)
+
+
+def build(root, args):
+    for directory in ("dev", "mnt", "proc", "tmp", "testbin"):
+        (root / directory).mkdir()
+    for link, target in (("bin", "/usr/bin"), ("lib", "/usr/lib"),
+                         ("lib64", "/usr/lib"), ("usr", "/mnt/usr")):
+        (root / link).symlink_to(target)
+    install_modules(root, args.release)
+    cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
+    subprocess.run([*cc, "-static", f'-DAPP="{args.app}"', SOURCES / "init.c",
+                    "-o", root / "init"], check=True)
+    subprocess.run([*cc, SOURCES / "observer.c", "-lX11", "-lXtst",
+                    "-o", root / "observer"], check=True)
+    if args.virgl_xwayland:
+        # Only the X server uses VirGL. The clients retain the Venus ICD.
+        server = root / "testbin/Xwayland"
+        server.write_text('#!/usr/bin/bash\nexport MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu '
+                          'GALLIUM_DRIVER=virgl\nexec /usr/bin/Xwayland "$@"\n')
+        server.chmod(0o755)
+    if args.app == "wine":
+        exe = root / "d3dcheck.exe"
+        if args.quad:
+            shutil.copyfile(args.quad, exe)
+        else:
+            subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", SOURCES / "quad.c",
+                            "-ld3d11", "-ld3dcompiler", "-ldxguid", "-o", exe], check=True)
+        exe.chmod(0o755)
+    if args.app == "share":
+        subprocess.run([*cc, SOURCES / "share.c", "-lvulkan", "-o", root / "share"], check=True)
+        (root / "share.sh").write_text("set -e\n/share dma-buf\n/share opaque-fd\n")
+    if args.app == "chrome":
+        shutil.copyfile(SOURCES / "webgpu.html", root / "webgpu.html")
+        (root / "scroll.html").write_text(
+            '<body style="margin:0;background:#3388cc"><div style="height:600px;background:#dd7722">'
+            '<div style="width:128px;height:600px;background:#118844"></div></div>'
+            '<div style="height:2000px"></div>')
+    archive = root.parent / "initrd"
+    with archive.open("wb") as out:
+        subprocess.run(["cpio", "--quiet", "-o", "-H", "newc", "-R", "0:0"],
+                       input="".join(f"{p.relative_to(root)}\n" for p in sorted(root.rglob("*"))).encode(),
+                       cwd=root, stdout=out, check=True)
+    return archive
+
+
+def verify(app, log, gpu):
+    required = ["GUEST_EXIT=0", "PASS_DRI3"]
+    if app == "chrome":
+        required += [f"*   {feature}: Hardware accelerated"
+                     for feature in ("Compositing", "Rasterization", "WebGL", "WebGPU")]
+        required += ["You are adequately sandboxed.", "PASS_SCROLL_PIXELS"]
+        required += ["PASS_WEBGPU_MATRIX 65536", "PASS_WEBGPU_CANVAS"]
+        renderer = r"^GL_RENDERER\s*:.*ANGLE.*Venus"
+    elif app == "wine":
+        required += ["DXVK: 3.2.1", "PASS_DXGI_PRESENT", "PASS_QUAD_PIXELS"]
+        renderer = r"^info:\s+Found device: .*Venus"
+    elif app == "share":
+        required += ["PASS_SHARED_IMAGE_SYNC_FD dma-buf", "PASS_SHARED_IMAGE_SYNC_FD opaque-fd"]
+        renderer = r"^pid=\d+ device=.*Venus"
+    else:
+        required += ["PASS_VENUS_ZINK_GUEST"]
+        renderer = r"^OpenGL renderer string: zink .*Venus"
+    missing = [item for item in required if item not in log]
+    match = re.search(renderer + r".*$", log, re.MULTILINE)
+    if not match or gpu.lower() not in match[0].lower() or re.search(
+            r"swiftshader|llvmpipe|lavapipe", match[0], re.IGNORECASE):
+        missing.append(f"Venus renderer on {gpu}")
+    if missing:
+        raise SystemExit(f"{app} missing evidence: {', '.join(missing)}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("--kernel", required=True)
+    parser.add_argument("--release", required=True)
+    parser.add_argument("--rendernode", default="/dev/dri/renderD128")
+    parser.add_argument("--gpu", required=True, help="expected hardware name in the application renderer")
+    parser.add_argument("--app", choices=("venuscheck", "share", "chrome", "wine"), default="venuscheck")
+    parser.add_argument("--quad", type=Path, help="precompiled quad.c executable for Wine")
+    parser.add_argument("--virgl-xwayland", action="store_true",
+                        help="use QEMU's additional VirGL capability for Xwayland only")
+    args = parser.parse_args()
+    if not args.gpu.strip() or (args.quad and args.app != "wine"):
+        parser.error("provide a GPU name and use --quad only with --app wine")
+    server = "VirGL override" if args.virgl_xwayland else "image default"
+    print(f"Linux KVM comparison, {args.app}, Xwayland: {server}", flush=True)
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp) / "root"
+        root.mkdir()
+        initrd = build(root, args)
+        image = str(args.image.resolve()).replace(",", ",,")
+        cmd = ["qemu-system-x86_64", "-nodefaults", "-machine", "q35,accel=kvm",
+               "-cpu", "host", "-m", "4096", "-smp", "4", "-no-reboot",
+               "-nic", "none", "-serial", "stdio", "-monitor", "none",
+               "-display", f"egl-headless,gl=on,rendernode={args.rendernode}",
+               "-device", "virtio-gpu-gl-pci,venus=on,blob=on,hostmem=512M",
+               "-kernel", args.kernel, "-initrd", initrd,
+               "-drive", f"if=none,id=app,file={image},format=raw,readonly=on",
+               "-device", "virtio-blk-pci,drive=app",
+               "-append", "console=ttyS0 loglevel=4 panic=-1"]
+        try:
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, text=True,
+                                    errors="replace", timeout=75)
+        except subprocess.TimeoutExpired as error:
+            print((error.stdout or b"").decode(errors="replace"))
+            raise SystemExit("guest timed out") from error
+        print(result.stdout)
+        result.check_returncode()
+        verify(args.app, result.stdout, args.gpu)
+        print(f"PASS {args.app} Linux KVM comparison ({server})")
+
+
+if __name__ == "__main__":
+    main()

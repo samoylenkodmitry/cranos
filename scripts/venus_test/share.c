@@ -1,0 +1,334 @@
+// Two independent Vulkan devices in separate processes. Pass only exported Linux FDs.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vulkan/vulkan.h>
+
+#define CHECK(x)                                                                                        \
+    do {                                                                                                \
+        if (!(x)) {                                                                                     \
+            fprintf(stderr, "failed: %s\n", #x);                                                        \
+            exit(1);                                                                                    \
+        }                                                                                               \
+    } while (0)
+#define VK(x)                                                                                           \
+    do {                                                                                                \
+        VkResult r = (x);                                                                               \
+        if (r) {                                                                                        \
+            fprintf(stderr, "%s: VkResult=%d\n", #x, r);                                                \
+            exit(1);                                                                                    \
+        }                                                                                               \
+    } while (0)
+#define PROC(name) ((PFN_vk##name)vkGetDeviceProcAddr(dev, "vk" #name))
+#define SYNC VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT
+#define EXT VK_QUEUE_FAMILY_EXTERNAL
+
+static VkInstance instance;
+static VkDevice dev;
+static VkPhysicalDevice phys;
+static VkQueue queue;
+static uint32_t family;
+static VkExternalMemoryHandleTypeFlagBits handle;
+static const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+static const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+static void setup(void) {
+    VkApplicationInfo info = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                              .apiVersion = VK_API_VERSION_1_2};
+    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                               .pApplicationInfo = &info};
+    VK(vkCreateInstance(&ci, NULL, &instance));
+    uint32_t count = 1;
+    VK(vkEnumeratePhysicalDevices(instance, &count, &phys));
+    CHECK(count == 1);
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(phys, &props);
+    printf("pid=%d device=%s\n", getpid(), props.deviceName);
+    CHECK(strstr(props.deviceName, "Venus"));
+    VkQueueFamilyProperties families[32];
+    count = 32;
+    vkGetPhysicalDeviceQueueFamilyProperties(phys, &count, families);
+    for (family = 0; family < count; ++family)
+        if (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)
+            break;
+    CHECK(family < count);
+    VkPhysicalDeviceExternalFenceInfo fi = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO, .handleType = SYNC};
+    VkExternalFenceProperties fp = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES};
+    vkGetPhysicalDeviceExternalFenceProperties(phys, &fi, &fp);
+    VkPhysicalDeviceExternalSemaphoreInfo si = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+    VkExternalSemaphoreProperties sp = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+    vkGetPhysicalDeviceExternalSemaphoreProperties(phys, &si, &sp);
+    printf("SYNC_FD fence=%#x semaphore=%#x\n", fp.externalFenceFeatures, sp.externalSemaphoreFeatures);
+    VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+        .drmFormatModifier = 0};
+    VkPhysicalDeviceExternalImageFormatInfo ext = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+        .pNext = &modifier,
+        .handleType = handle};
+    VkPhysicalDeviceImageFormatInfo2 ii = {.sType =
+                                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                                           .pNext = &ext,
+                                           .format = format,
+                                           .type = VK_IMAGE_TYPE_2D,
+                                           .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                                           .usage = usage};
+    VkExternalImageFormatProperties out = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+    VkImageFormatProperties2 ip = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &out};
+    VK(vkGetPhysicalDeviceImageFormatProperties2(phys, &ii, &ip));
+    VkExternalMemoryFeatureFlags features = out.externalMemoryProperties.externalMemoryFeatures;
+    printf("image handle=%#x features=%#x\n", handle, features);
+    const unsigned both =
+        VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    CHECK((features & both) == both);
+    const unsigned sync =
+        VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT;
+    CHECK((fp.externalFenceFeatures & sync) == sync);
+    const char *extensions[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
+                                "VK_KHR_external_fence_fd", "VK_EXT_image_drm_format_modifier"};
+    float priority = 1;
+    VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                  .queueFamilyIndex = family,
+                                  .queueCount = 1,
+                                  .pQueuePriorities = &priority};
+    VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                             .queueCreateInfoCount = 1,
+                             .pQueueCreateInfos = &qi,
+                             .enabledExtensionCount = 4,
+                             .ppEnabledExtensionNames = extensions};
+    VK(vkCreateDevice(phys, &di, NULL, &dev));
+    vkGetDeviceQueue(dev, family, 0, &queue);
+    CHECK(PROC(GetMemoryFdKHR) && PROC(GetFenceFdKHR) && PROC(ImportFenceFdKHR));
+}
+
+static VkDeviceMemory allocate(VkMemoryRequirements req, VkMemoryPropertyFlags flags, void *next) {
+    VkPhysicalDeviceMemoryProperties props;
+    vkGetPhysicalDeviceMemoryProperties(phys, &props);
+    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+        if (!(req.memoryTypeBits & (1u << i)) || (props.memoryTypes[i].propertyFlags & flags) != flags)
+            continue;
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                   .pNext = next,
+                                   .allocationSize = req.size,
+                                   .memoryTypeIndex = i};
+        VkDeviceMemory mem;
+        VK(vkAllocateMemory(dev, &ai, NULL, &mem));
+        return mem;
+    }
+    fprintf(stderr, "no matching Vulkan memory type\n");
+    exit(1);
+}
+
+static void transfer(int socket, int *fds, int producer) {
+    union {
+        struct cmsghdr header;
+        char bytes[CMSG_SPACE(2 * sizeof(int))];
+    } control = {0};
+    // A SYNC_FD of -1 means already signalled. Require an actual FD for this test.
+    char count = 2;
+    struct iovec io = {.iov_base = &count, .iov_len = 1};
+    struct msghdr msg = {.msg_iov = &io,
+                         .msg_iovlen = 1,
+                         .msg_control = control.bytes,
+                         .msg_controllen = sizeof(control.bytes)};
+    struct cmsghdr *hdr = CMSG_FIRSTHDR(&msg);
+    if (producer) {
+        CHECK(fds[0] >= 0 && fds[1] >= 0);
+        hdr->cmsg_level = SOL_SOCKET;
+        hdr->cmsg_type = SCM_RIGHTS;
+        hdr->cmsg_len = CMSG_LEN(count * sizeof(int));
+        memcpy(CMSG_DATA(hdr), fds, count * sizeof(int));
+        CHECK(sendmsg(socket, &msg, 0) == 1);
+        for (int i = 0; i < count; ++i)
+            close(fds[i]);
+    } else {
+        CHECK(recvmsg(socket, &msg, MSG_CMSG_CLOEXEC) == 1 && !(msg.msg_flags & MSG_CTRUNC));
+        CHECK(count == 2 && CMSG_FIRSTHDR(&msg));
+        CHECK(hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS &&
+              hdr->cmsg_len == CMSG_LEN(count * sizeof(int)));
+        memcpy(fds, CMSG_DATA(hdr), count * sizeof(int));
+    }
+}
+
+static void run(int socket, int producer) {
+    setup();
+    int fds[] = {-1, -1};
+    VkExportFenceCreateInfo ef = {.sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
+                                  .handleTypes = SYNC};
+    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                            .pNext = producer ? &ef : NULL};
+    VkFence fence;
+    VK(vkCreateFence(dev, &fi, NULL, &fence));
+    if (!producer) {
+        transfer(socket, fds, 0);
+        printf("received memory fd=%d sync fd=%d\n", fds[0], fds[1]);
+        VkImportFenceFdInfoKHR in = {.sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR,
+                                     .fence = fence,
+                                     .flags = VK_FENCE_IMPORT_TEMPORARY_BIT,
+                                     .handleType = SYNC,
+                                     .fd = fds[1]};
+        VK(PROC(ImportFenceFdKHR)(dev, &in));
+        VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ULL));
+    }
+    uint64_t linear = 0;
+    VkImageDrmFormatModifierListCreateInfoEXT list = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+        .drmFormatModifierCount = 1,
+        .pDrmFormatModifiers = &linear};
+    VkSubresourceLayout layout = {.rowPitch = 64 * 4};
+    VkImageDrmFormatModifierExplicitCreateInfoEXT explicit = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+        .drmFormatModifierPlaneCount = 1,
+        .pPlaneLayouts = &layout};
+    VkExternalMemoryImageCreateInfo e = {.pNext = producer ? (void *)&list : (void *)&explicit,
+                                         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                                         .handleTypes = handle};
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .pNext = &e,
+                            .imageType = VK_IMAGE_TYPE_2D,
+                            .format = format,
+                            .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                            .extent = {64, 64, 1},
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .usage = usage};
+    VkImage image;
+    VK(vkCreateImage(dev, &ci, NULL, &image));
+    if (producer) {
+        VkImageSubresource sub = {.aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT};
+        vkGetImageSubresourceLayout(dev, image, &sub, &layout);
+        printf("linear pitch=%lu offset=%lu\n", layout.rowPitch, layout.offset);
+        CHECK(layout.rowPitch == 64 * 4 && layout.offset == 0);
+    }
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(dev, image, &req);
+    VkExportMemoryAllocateInfo ex = {.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+                                     .handleTypes = handle};
+    VkImportMemoryFdInfoKHR im = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .handleType = handle, .fd = fds[0]};
+    VkMemoryDedicatedAllocateInfo dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                               .pNext = producer ? (void *)&ex : (void *)&im,
+                                               .image = image};
+    if (!producer && handle == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
+        VkMemoryFdPropertiesKHR props = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+        CHECK(PROC(GetMemoryFdPropertiesKHR));
+        VK(PROC(GetMemoryFdPropertiesKHR)(dev, handle, fds[0], &props));
+        req.memoryTypeBits &= props.memoryTypeBits;
+    }
+    VkDeviceMemory mem = allocate(req, 0, &dedicated);
+    VK(vkBindImageMemory(dev, image, mem, 0));
+    VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                         .queueFamilyIndex = family};
+    VkCommandPool pool;
+    VK(vkCreateCommandPool(dev, &pool_info, NULL, &pool));
+    VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                      .commandPool = pool,
+                                      .commandBufferCount = 1};
+    VkCommandBuffer cmd;
+    VK(vkAllocateCommandBuffers(dev, &ai, &cmd));
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VK(vkBeginCommandBuffer(cmd, &begin));
+    VkImageMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .image = image,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = producer ? family : EXT,
+        .dstQueueFamilyIndex = family,
+        .oldLayout = producer ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
+        .dstAccessMask = producer ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                         NULL, 0, NULL, 1, &barrier);
+    VkDeviceMemory readback = VK_NULL_HANDLE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    if (producer) {
+        const VkClearColorValue color = {.float32 = {1, 0, 1, 1}};
+        vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_GENERAL, &color, 1, &barrier.subresourceRange);
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = 0;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.dstQueueFamilyIndex = EXT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             0, 0, NULL, 0, NULL, 1, &barrier);
+    } else {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                 .size = 64 * 64 * 4,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VK(vkCreateBuffer(dev, &bi, NULL, &buffer));
+        vkGetBufferMemoryRequirements(dev, buffer, &req);
+        readback = allocate(
+            req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, NULL);
+        VK(vkBindBufferMemory(dev, buffer, readback, 0));
+        VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    .imageExtent = {64, 64, 1}};
+        vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &region);
+        VkMemoryBarrier host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                             &host, 0, NULL, 0, NULL);
+    }
+    VK(vkEndCommandBuffer(cmd));
+    VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+    VK(vkQueueSubmit(queue, 1, &submit, producer ? fence : VK_NULL_HANDLE));
+    if (producer) {
+        VkFenceGetFdInfoKHR get = {
+            .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, .fence = fence, .handleType = SYNC};
+        VK(PROC(GetFenceFdKHR)(dev, &get, &fds[1]));
+        VkMemoryGetFdInfoKHR m = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = mem, .handleType = handle};
+        VK(PROC(GetMemoryFdKHR)(dev, &m, &fds[0]));
+        transfer(socket, fds, 1);
+    }
+    VK(vkQueueWaitIdle(queue));
+    if (!producer) {
+        uint32_t *pixels;
+        VK(vkMapMemory(dev, readback, 0, VK_WHOLE_SIZE, 0, (void **)&pixels));
+        for (int i = 0; i < 4096; ++i)
+            CHECK(pixels[i] == 0xffff00ff);
+        vkUnmapMemory(dev, readback);
+        vkDestroyBuffer(dev, buffer, NULL);
+        vkFreeMemory(dev, readback, NULL);
+    }
+    vkDestroyCommandPool(dev, pool, NULL);
+    vkDestroyFence(dev, fence, NULL);
+    vkDestroyImage(dev, image, NULL);
+    vkFreeMemory(dev, mem, NULL);
+    vkDestroyDevice(dev, NULL);
+    vkDestroyInstance(instance, NULL);
+}
+
+int main(int argc, char **argv) {
+    CHECK(argc == 2);
+    if (!strcmp(argv[1], "dma-buf"))
+        handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    else {
+        CHECK(!strcmp(argv[1], "opaque-fd"));
+        handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    }
+    setbuf(stdout, NULL);
+    int sockets[2];
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        close(sockets[0]);
+        run(sockets[1], 0);
+        return 0;
+    }
+    close(sockets[1]);
+    run(sockets[0], 1);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child);
+    CHECK(status == 0);
+    printf("PASS_SHARED_IMAGE_SYNC_FD %s\n", argv[1]);
+    return 0;
+}

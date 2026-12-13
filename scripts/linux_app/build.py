@@ -359,6 +359,9 @@ def main():
             image.network(temp, args.web, None if args.no_chrome else args.url or "https://example.org/")
         if not args.no_chrome:
             image.browser(args.zim, args.article)
+            if args.venus:
+                # ANGLE loads the package's Vulkan loader beside the Chrome binary.
+                image.put("/opt/google/chrome/libvulkan.so.1")
             catalog += (f"desktop chrome+web{render_opt} Google Chrome (Web)\n" if args.web
                         else f"desktop chrome{render_opt} Google Chrome\n")
         if args.venus_check:

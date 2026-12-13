@@ -5,6 +5,7 @@ pub mod audio;
 pub mod builder;
 pub mod elf;
 pub mod files;
+pub mod gpu_service;
 pub mod guest;
 pub mod guest_net;
 pub mod hid_mouse;

@@ -33,6 +33,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1178,13 +1179,45 @@ int main(int argc, char **argv) {
     }
 
     if (device_path) {
-        int fd = open(device_path, O_RDWR | O_CLOEXEC);
+        int fd = open(device_path, O_RDWR | O_NOCTTY | O_CLOEXEC);
         if (fd < 0) {
             fprintf(stderr, "cranos_gpu_service: open(%s): %s\n", device_path, strerror(errno));
             return 1;
         }
+        struct termios tio;
+        if (tcgetattr(fd, &tio) == 0) {
+            cfmakeraw(&tio);
+            if (tcsetattr(fd, TCSANOW, &tio) != 0 || tcflush(fd, TCIOFLUSH) != 0) {
+                fprintf(stderr, "cranos_gpu_service: failed to configure raw TTY on %s: %s\n",
+                        device_path, strerror(errno));
+                close(fd);
+                return 1;
+            }
+            struct termios verify;
+            if (tcgetattr(fd, &verify) != 0
+                || (verify.c_lflag & (ECHO | ICANON | ISIG)) != 0
+                || (verify.c_iflag & (IXON | ICRNL)) != 0
+                || (verify.c_oflag & OPOST) != 0) {
+                fprintf(stderr, "cranos_gpu_service: raw TTY verification failed on %s\n",
+                        device_path);
+                close(fd);
+                return 1;
+            }
+        } else if (errno != ENOTTY && errno != EINVAL) {
+            fprintf(stderr, "cranos_gpu_service: tcgetattr(%s): %s\n",
+                    device_path, strerror(errno));
+            close(fd);
+            return 1;
+        }
         in_fd = fd;
         out_fd = fd;
+        struct cranos_gpu_hello_resp hello;
+        probe_service_caps(&hello, false);
+        if (!send_msg(out_fd, CRANOS_GPU_OP_HELLO, CRANOS_GPU_OK, 0, 0, &hello, sizeof(hello))) {
+            fprintf(stderr, "cranos_gpu_service: failed to send initial OP_HELLO on %s\n", device_path);
+            close(fd);
+            return 1;
+        }
     }
 
     uint8_t *req_buf = (uint8_t *)malloc(CRANOS_GPU_MAX_PAYLOAD);

@@ -48,6 +48,9 @@ if [[ -f $MOD_DIR/wmi.ko && -f $MOD_DIR/video.ko ]] \
     :
 elif [[ -f $MOD_DIR/acpi_video_headless.ko ]]; then
     insmod "$MOD_DIR/acpi_video_headless.ko"
+else
+    echo "error: failed to load wmi/video and $MOD_DIR/acpi_video_headless.ko is missing" >&2
+    exit 1
 fi
 
 for mod in cec drm_display_helper ttm drm_ttm_helper nvidia nvidia-modeset nvidia-uvm nvidia-drm; do

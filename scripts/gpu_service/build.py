@@ -100,8 +100,10 @@ class ServiceImage:
     def build_acpi_video_stub(self, build_dir: Path, release: str):
         kbuild = Path("/lib/modules") / release / "build"
         if not kbuild.is_dir():
-            return
-        mod_dir = build_dir / "acpi_video_headless"
+            raise RuntimeError(
+                f"missing kernel headers directory required for acpi_video_headless.ko: {kbuild}"
+            )
+        mod_dir = (build_dir / "acpi_video_headless").resolve()
         mod_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(HERE / "acpi_video_headless.c", mod_dir / "acpi_video_headless.c")
         (mod_dir / "Makefile").write_text("obj-m += acpi_video_headless.o\n")
@@ -159,7 +161,13 @@ class ServiceImage:
                     self.put(fw, f"usr/lib/firmware/nvidia/{version_dir.name}/{fw.name}")
 
         # Vulkan loader + NVIDIA ICD + virglrenderer + virgl_render_server.
+        # libGLX_nvidia.so.0 dynamically dlopen()s libEGL.so.1 inside vk_icdGetInstanceProcAddr;
+        # ldd does not list it, so bundle libEGL.so.1 (and its libGLdispatch.so.0 dep) explicitly.
         self.put(Path("/usr/share/vulkan/icd.d/nvidia_icd.json"))
+        egl_vendor = Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json")
+        if egl_vendor.is_file():
+            self.put(egl_vendor)
+        self.binary(Path("/usr/lib/libEGL.so.1"))
         self.binary(Path("/usr/lib/libvulkan.so.1"))
         self.binary(Path("/usr/lib/libvirglrenderer.so.1"))
         render_server = Path("/usr/lib/virgl_render_server")

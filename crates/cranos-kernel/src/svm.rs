@@ -2109,11 +2109,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         return Err(String::from("truncated Linux bzImage payload"));
     }
     let payload = &bzimage[payload_off..];
-    let command_line = format!(
-        "{GPU_SERVICE_LINUX_CMDLINE} tsc_early_khz={}",
-        crate::cpu::tsc_hz() / 1000
-    );
-    let cmd = command_line.as_bytes();
+    let cmd = GPU_SERVICE_LINUX_CMDLINE.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;

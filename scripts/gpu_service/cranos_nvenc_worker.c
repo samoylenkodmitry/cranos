@@ -598,7 +598,11 @@ static int run_self_test(void) {
         .ppEnabledExtensionNames = inst_exts,
     };
     VkInstance inst = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ici, NULL, &inst) != VK_SUCCESS) return 2;
+    VkResult vkr = vkCreateInstance(&ici, NULL, &inst);
+    if (vkr != VK_SUCCESS) {
+        fprintf(stderr, "nvenc self-test: vkCreateInstance failed: %d\n", (int)vkr);
+        return 2;
+    }
 
     PFN_vkEnumeratePhysicalDevices enum_devs = (PFN_vkEnumeratePhysicalDevices)vkGetInstanceProcAddr(inst, "vkEnumeratePhysicalDevices");
     PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = (PFN_vkGetPhysicalDeviceMemoryProperties)vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceMemoryProperties");

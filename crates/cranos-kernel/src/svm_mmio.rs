@@ -463,11 +463,15 @@ impl<'a> MmioBus<'a> {
     }
 
     /// Feeds queued host->service framed requests into any available RX buffers on `0xD000_5000`.
+    ///
+    /// Waits until `cranos_gpu_service` has opened `/dev/hvc0` in raw TTY mode and sent its
+    /// initial readiness `OP_HELLO` frame so early pre-open cooked TTY echo/discard cannot corrupt
+    /// or lose the first control frames.
     pub unsafe fn pump_gpu_ctrl(&mut self, gbase: u64, ram_bytes: usize) -> bool {
         let Some(dev) = self.gpu_ctrl.as_mut() else {
             return false;
         };
-        if (dev.status & 4) == 0 {
+        if (dev.status & 4) == 0 || !crate::gpu_bridge::is_service_ready() {
             return false;
         }
         let mut progressed = false;
@@ -655,6 +659,9 @@ impl<'a> MmioBus<'a> {
             {
                 if qidx == 1 {
                     unsafe { service_gpu_ctrl_tx(dev, gbase, ram_bytes) };
+                    unsafe {
+                        let _ = self.pump_gpu_ctrl(gbase, ram_bytes);
+                    }
                 } else if qidx == 0 {
                     unsafe {
                         let _ = self.pump_gpu_ctrl(gbase, ram_bytes);
@@ -792,7 +799,12 @@ unsafe fn service_gpu_ctrl_tx(dev: &mut VirtioMmioDev, gbase: u64, ram_bytes: us
                 && addr.checked_add(len as u64).is_some_and(|e| e <= ram_bytes as u64)
             {
                 let slice = unsafe { core::slice::from_raw_parts((gbase + addr) as *const u8, len as usize) };
-                let _ = crate::gpu_bridge::push_service_rx(slice);
+                let was_ready = crate::gpu_bridge::is_service_ready();
+                if let Err(err) = crate::gpu_bridge::push_service_rx(slice) {
+                    crate::kprintln!("[gpu-service] rx decode error: {err}");
+                } else if !was_ready && crate::gpu_bridge::is_service_ready() {
+                    crate::kprintln!("[gpu-service] OP_HELLO ready on 0xD000_5000");
+                }
             }
             if (flags & VRING_DESC_F_NEXT) == 0 {
                 break;

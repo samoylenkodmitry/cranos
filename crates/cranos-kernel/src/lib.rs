@@ -28,6 +28,7 @@ mod forensics;
 mod gdt;
 mod gpu_bridge;
 mod gpu_hal;
+mod gpu_status;
 mod hda;
 mod hwids;
 mod idt;
@@ -4060,6 +4061,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                 if s.desktop.clock_text != clk {
                     s.desktop.clock_text = clk;
                 }
+                s.desktop.gpu = gpu_bridge::desktop_status();
                 let _ = s.desktop.expire_toast(now);
                 s.thermal_pill = power::format_header_pill();
                 s.notify();
@@ -4076,6 +4078,11 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                 let mut changed = false;
                 if s.desktop.clock_text != clk {
                     s.desktop.clock_text = clk;
+                    changed = true;
+                }
+                let gpu = gpu_bridge::desktop_status();
+                if s.desktop.gpu != gpu {
+                    s.desktop.gpu = gpu;
                     changed = true;
                 }
                 if s.gpu_ready != gr {

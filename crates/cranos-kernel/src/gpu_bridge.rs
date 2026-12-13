@@ -341,6 +341,30 @@ pub fn notify_service_vm_exited(error: Option<String>) {
     }
 }
 
+/// Read the service and its client count under the same lock. A reservation
+/// alone does not mean the worker has completed the HELLO handshake.
+pub fn desktop_status() -> crate::gpu_status::GpuStatus {
+    use crate::gpu_status::GpuStatus;
+
+    let guard = lock_state();
+    if crate::iommu::is_quarantined() {
+        return GpuStatus::Quarantined;
+    }
+    match &*guard {
+        ServiceState::Idle if crate::nvgpu::is_ready() => GpuStatus::Native,
+        ServiceState::Idle => GpuStatus::Idle,
+        ServiceState::Active(svc) => GpuStatus::service(
+            svc.service_vm_alive,
+            svc.failed.is_some(),
+            svc.stopping,
+            svc.bridge
+                .as_ref()
+                .filter(|b| b.is_service_ready())
+                .map(VenusBridge::active_client_count),
+        ),
+    }
+}
+
 /// Returns `true` once the GPU-service VM completed its `OP_HELLO` handshake.
 pub fn is_service_ready() -> bool {
     matches!(

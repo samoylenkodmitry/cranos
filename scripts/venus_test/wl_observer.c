@@ -174,7 +174,7 @@ static int gpu_report(void) {
     return 0;
 }
 
-static void copy_page_text(const char *clip_path) {
+static int copy_page_text(const char *clip_path, const char *expected) {
     unlink(clip_path);
     click(520, 300);
     usleep(150000);
@@ -189,11 +189,12 @@ static void copy_page_text(const char *clip_path) {
             fclose(f);
             buf[n] = '\0';
             printf("REPORT\n%s\n", buf);
-            return;
+            return strstr(buf, expected) != NULL;
         }
         usleep(100000);
     }
     puts("Wayland clipboard capture timed out");
+    return 0;
 }
 
 static int wait_pixel(const char *path, unsigned long expected) {
@@ -341,15 +342,24 @@ int main(void) {
             puts("Chrome did not download the GPU report");
             return 1;
         }
-        navigate("chrome://sandbox");
-        sleep(2);
-        copy_page_text(clip_path);
+        // The download bubble can steal focus while the next URL is
+        // being typed. Require the actual sandbox page before continuing.
+        int on_sandbox = 0;
+        for (int attempt = 0; attempt < 2 && !on_sandbox; ++attempt) {
+            usleep(500000);
+            key_tap(KEY_ESC, 0);
+            usleep(250000);
+            navigate("chrome://sandbox");
+            sleep(2);
+            on_sandbox = copy_page_text(clip_path, "Sandbox Status");
+        }
+        if (!on_sandbox)
+            return 1;
         navigate("file:///webgpu.html");
         for (int t = 0; t < 120 && pixel(dump_path, 520, 360) != 0x00ff00; ++t)
             usleep(100000);
         int presented = pixel(dump_path, 520, 360) == 0x00ff00;
-        copy_page_text(clip_path);
-        if (!presented)
+        if (!presented || !copy_page_text(clip_path, "PASS_WEBGPU_MATRIX 65536"))
             return 1;
         puts("PASS_WEBGPU_CANVAS");
 

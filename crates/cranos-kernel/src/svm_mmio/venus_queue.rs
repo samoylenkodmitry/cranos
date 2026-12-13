@@ -107,18 +107,29 @@ impl VenusDevice {
             let Some((req_bytes, resp_descs, resp_cap)) =
                 (unsafe { read_venus_chain(&self.dev.queues[0], head, gbase, ram_bytes) })
             else {
+                crate::kprintln!("[venus-gpu] rejected descriptor chain head={head}");
                 if unsafe { self.dev.queues[0].push_used(gbase, ram_bytes, head, 0) } {
                     self.dev.irq_status |= 1;
                 }
                 continue;
             };
-            if submit(self.grant, head, &req_bytes, resp_cap).is_ok() {
-                self.pending.push(PendingResponse {
-                    head,
-                    descs: resp_descs,
-                });
-            } else if unsafe { self.dev.queues[0].push_used(gbase, ram_bytes, head, 0) } {
-                self.dev.irq_status |= 1;
+            match submit(self.grant, head, &req_bytes, resp_cap) {
+                Ok(()) => {
+                    self.pending.push(PendingResponse {
+                        head,
+                        descs: resp_descs,
+                    });
+                }
+                Err(err) => {
+                    crate::kprintln!(
+                        "[venus-gpu] submit_guest_cmd err (req={} resp_cap={}): {err}",
+                        req_bytes.len(),
+                        resp_cap
+                    );
+                    if unsafe { self.dev.queues[0].push_used(gbase, ram_bytes, head, 0) } {
+                        self.dev.irq_status |= 1;
+                    }
+                }
             }
         }
     }

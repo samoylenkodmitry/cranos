@@ -245,6 +245,13 @@ struct PendingUnmapNotify {
 }
 
 #[derive(Clone, Debug)]
+struct QueuedGuestCmd {
+    token: u16,
+    req_bytes: Vec<u8>,
+    resp_cap: usize,
+}
+
+#[derive(Clone, Debug)]
 struct ClientState {
     grant: ClientGrant,
     shm: ShmWindow,
@@ -258,6 +265,7 @@ struct ClientState {
     contexts: Vec<u32>,
     resources: Vec<BlobResource>,
     pending_count: usize,
+    queued_cmds: VecDeque<QueuedGuestCmd>,
     ready: VecDeque<GuestCompletion>,
 }
 
@@ -424,6 +432,7 @@ impl VenusBridge {
             contexts: Vec::new(),
             resources: Vec::new(),
             pending_count: 0,
+            queued_cmds: VecDeque::new(),
             ready: VecDeque::new(),
         });
         Ok(grant)
@@ -471,7 +480,9 @@ impl VenusBridge {
             self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, resp_cap);
             return Ok(());
         }
-        if self.clients[client_idx].pending_count >= MAX_PENDING_PER_CLIENT {
+        let total_pending = self.clients[client_idx].pending_count
+            + self.clients[client_idx].queued_cmds.len();
+        if total_pending >= MAX_PENDING_PER_CLIENT {
             self.push_immediate_error(
                 client_idx,
                 token,
@@ -481,6 +492,75 @@ impl VenusBridge {
             );
             return Ok(());
         }
+        if !self.clients[client_idx].queued_cmds.is_empty()
+            || self.client_has_state_barrier(grant)
+            || (is_teardown_cmd(hdr.cmd_type) && self.client_has_inflight_op(grant))
+        {
+            self.clients[client_idx].queued_cmds.push_back(QueuedGuestCmd {
+                token,
+                req_bytes: req_bytes.to_vec(),
+                resp_cap,
+            });
+            return Ok(());
+        }
+        self.dispatch_guest_cmd(client_idx, grant, token, hdr, req_bytes, resp_cap)
+    }
+
+    fn client_has_inflight_op(&self, grant: ClientGrant) -> bool {
+        self.inflight_ops.iter().any(|op| op.grant == grant)
+    }
+
+    fn client_has_state_barrier(&self, grant: ClientGrant) -> bool {
+        self.pending_unmaps.iter().any(|u| u.grant == grant)
+            || self.inflight_ops.iter().any(|op| {
+                op.grant == grant
+                    && matches!(
+                        op.kind,
+                        PendingKind::CtxCreate { .. }
+                            | PendingKind::CtxDestroy { .. }
+                            | PendingKind::CreateBlob { .. }
+                            | PendingKind::MapBlob { .. }
+                            | PendingKind::UnrefResource
+                    )
+            })
+    }
+
+    fn drain_client_queue(&mut self, grant: ClientGrant) -> Result<(), String> {
+        while let Some(client_idx) = self.clients.iter().position(|c| c.grant == grant) {
+            if self.clients[client_idx].dead || self.client_has_state_barrier(grant) {
+                break;
+            }
+            let Some(next_teardown) = self.clients[client_idx]
+                .queued_cmds
+                .front()
+                .and_then(|cmd| CtrlHdr::parse(&cmd.req_bytes))
+                .map(|hdr| is_teardown_cmd(hdr.cmd_type))
+            else {
+                break;
+            };
+            if next_teardown && self.client_has_inflight_op(grant) {
+                break;
+            }
+            let Some(cmd) = self.clients[client_idx].queued_cmds.pop_front() else {
+                break;
+            };
+            let Some(hdr) = CtrlHdr::parse(&cmd.req_bytes) else {
+                continue;
+            };
+            self.dispatch_guest_cmd(client_idx, grant, cmd.token, hdr, &cmd.req_bytes, cmd.resp_cap)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_guest_cmd(
+        &mut self,
+        client_idx: usize,
+        grant: ClientGrant,
+        token: u16,
+        hdr: CtrlHdr,
+        req_bytes: &[u8],
+        resp_cap: usize,
+    ) -> Result<(), String> {
 
         match hdr.cmd_type {
             VIRTIO_GPU_CMD_GET_DISPLAY_INFO => {
@@ -911,6 +991,20 @@ impl VenusBridge {
                         }),
                     });
                     Ok(())
+                } else if let Some(pending) = self
+                    .pending_unmaps
+                    .iter_mut()
+                    .find(|u| u.grant == grant && u.resource_id == res_id)
+                {
+                    // UNMAP_BLOB already emitted NPT revocation; chain UNREF behind it.
+                    pending.unref_after = true;
+                    let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), resp_cap);
+                    self.clients[client_idx].ready.push_back(GuestCompletion {
+                        token,
+                        reply,
+                        npt_action: None,
+                    });
+                    Ok(())
                 } else {
                     let seq = self.alloc_seq();
                     let frame = Frame::unref_resource(grant.client_generation as u32, seq, res_id)?;
@@ -990,14 +1084,24 @@ impl VenusBridge {
                 Frame::unref_resource(note.grant.client_generation as u32, seq2, note.resource_id)?;
             self.enqueue_frame(&unref)?;
         }
+        self.drain_client_queue(note.grant)?;
         Ok(())
     }
 
     /// Permanently quarantines `revocation_id`'s host physical pages if NPT unmap/TLB flush failed.
+    /// Marks the owning client dead so no queued commands can reuse or alias quarantined state.
     pub fn quarantine_guest_npt_unmap(&mut self, revocation_id: RevocationId) {
         self.page_table.quarantine_unmap(revocation_id);
+        let affected_grant = self
+            .pending_unmaps
+            .iter()
+            .find(|u| u.revocation_id == revocation_id)
+            .map(|u| u.grant);
         self.pending_unmaps
             .retain(|u| u.revocation_id != revocation_id);
+        if let Some(grant) = affected_grant {
+            self.mark_client_dead(grant);
+        }
     }
 
     /// Closes an app guest cleanly or after crash, revoking its grant, purging its fences,
@@ -1110,6 +1214,14 @@ impl VenusBridge {
     }
 
     fn handle_service_frame(&mut self, frame: Frame) -> Result<(), String> {
+        let completed_grant = self.handle_service_frame_inner(frame)?;
+        if let Some(grant) = completed_grant {
+            self.drain_client_queue(grant)?;
+        }
+        Ok(())
+    }
+
+    fn handle_service_frame_inner(&mut self, frame: Frame) -> Result<Option<ClientGrant>, String> {
         let status = WireStatus::from_u32(frame.header.status_or_flags).unwrap_or(WireStatus::Renderer);
 
         match frame.header.opcode {
@@ -1117,7 +1229,7 @@ impl VenusBridge {
                 if status == WireStatus::Ok {
                     self.hello = Some(HelloResp::decode(&frame.payload)?);
                 }
-                return Ok(());
+                return Ok(None);
             }
             Opcode::ClientOpen => {
                 if let Some(c) = self
@@ -1131,10 +1243,10 @@ impl VenusBridge {
                         c.dead = true;
                     }
                 }
-                return Ok(());
+                return Ok(None);
             }
             Opcode::ClientClose | Opcode::UnmapBlob | Opcode::ConfirmRevocation => {
-                return Ok(());
+                return Ok(None);
             }
             Opcode::CreateFence | Opcode::PollFences => {
                 let client_idx = self
@@ -1148,7 +1260,7 @@ impl VenusBridge {
                     }
                     if status == WireStatus::WorkerDead {
                         self.mark_client_dead(grant);
-                        return Ok(());
+                        return Ok(None);
                     }
                     if status == WireStatus::Ok {
                         let events = FenceEvent::decode_list(&frame.payload)?;
@@ -1173,7 +1285,7 @@ impl VenusBridge {
                         }
                     }
                 }
-                return Ok(());
+                return Ok(None);
             }
             _ => {}
         }
@@ -1183,11 +1295,11 @@ impl VenusBridge {
             .iter()
             .position(|op| op.seq == frame.header.seq)
         else {
-            return Ok(());
+            return Ok(None);
         };
         let op = self.inflight_ops.remove(pos);
         let Some(client_idx) = self.clients.iter().position(|c| c.grant == op.grant) else {
-            return Ok(());
+            return Ok(None);
         };
 
         let expected_opcode = match op.kind {
@@ -1207,7 +1319,7 @@ impl VenusBridge {
             self.clients[client_idx].pending_count =
                 self.clients[client_idx].pending_count.saturating_sub(1);
             self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
-            return Ok(());
+            return Ok(Some(op.grant));
         }
 
         if status == WireStatus::WorkerDead {
@@ -1215,14 +1327,14 @@ impl VenusBridge {
                 self.clients[client_idx].pending_count.saturating_sub(1);
             self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
             self.mark_client_dead(op.grant);
-            return Ok(());
+            return Ok(None);
         }
 
         if status != WireStatus::Ok {
             self.clients[client_idx].pending_count =
                 self.clients[client_idx].pending_count.saturating_sub(1);
             self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
-            return Ok(());
+            return Ok(Some(op.grant));
         }
 
         // Keep `pending_count` accounted for while fenced Submit3d waits on fence retirement.
@@ -1343,7 +1455,7 @@ impl VenusBridge {
                         VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
                         op.resp_cap,
                     );
-                    return Ok(());
+                    return Ok(Some(op.grant));
                 }
                 let parsed = match MapBlobResp::decode(&frame.payload) {
                     Ok(m) if m.mapped_size == size && !m.pfn_runs.is_empty() => m,
@@ -1362,7 +1474,7 @@ impl VenusBridge {
                             VIRTIO_GPU_RESP_ERR_UNSPEC,
                             op.resp_cap,
                         );
-                        return Ok(());
+                        return Ok(Some(op.grant));
                     }
                 };
                 // Allow BAR1 VRAM backing bounds only when the first PFN falls inside BAR1 GPA range.
@@ -1401,7 +1513,7 @@ impl VenusBridge {
                             VIRTIO_GPU_RESP_ERR_UNSPEC,
                             op.resp_cap,
                         );
-                        return Ok(());
+                        return Ok(Some(op.grant));
                     }
                 };
                 if let Some(res) = self.clients[client_idx]
@@ -1433,7 +1545,7 @@ impl VenusBridge {
                 });
             }
         }
-        Ok(())
+        Ok(Some(op.grant))
     }
 
     fn retire_fence_event(&mut self, grant: ClientGrant, ev: FenceEvent) {
@@ -1475,7 +1587,13 @@ impl VenusBridge {
         self.clients[client_idx].dead = true;
         self.fences.revoke_grant(grant);
 
-        // Fail all remaining in-flight ops and waiting fences for ONLY this crashed client.
+        // Fail all remaining queued, in-flight ops and waiting fences for ONLY this crashed client.
+        let queued = core::mem::take(&mut self.clients[client_idx].queued_cmds);
+        for cmd in queued {
+            if let Some(hdr) = CtrlHdr::parse(&cmd.req_bytes) {
+                self.push_immediate_error(client_idx, cmd.token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, cmd.resp_cap);
+            }
+        }
         let mut rem_ops = Vec::with_capacity(self.inflight_ops.len());
         for op in core::mem::take(&mut self.inflight_ops) {
             if op.grant == grant {
@@ -1528,6 +1646,13 @@ impl VenusBridge {
             });
         }
     }
+}
+
+fn is_teardown_cmd(cmd_type: u32) -> bool {
+    matches!(
+        cmd_type,
+        VIRTIO_GPU_CMD_CTX_DESTROY | VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB | VIRTIO_GPU_CMD_RESOURCE_UNREF
+    )
 }
 
 fn truncate_reply(mut reply: Vec<u8>, cap: usize) -> Vec<u8> {

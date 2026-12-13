@@ -1282,77 +1282,36 @@ pub unsafe fn emulate_npf(
     if !MmioBus::handles(gpa) {
         return None;
     }
-    let code = unsafe { fetch_guest_insn(gbase, ram_bytes, cr3, rip)? };
-    let mut pos = 0usize;
-    let mut op16 = false;
-    let mut rex = 0u8;
-    while pos < 4 {
-        match code[pos] {
-            0x66 => {
-                op16 = true;
-                pos += 1;
+    unsafe {
+        emulate_npf_access(gbase, ram_bytes, cr3, rip, gpa, rax, regs, |op| match op {
+            MmioOp::Read(addr, width) => {
+                if !MmioBus::handles(addr) {
+                    return None;
+                }
+                let aligned = addr & !3;
+                let shift = ((addr & 3) * 8) as u32;
+                let raw = bus.read32(aligned) >> shift;
+                let masked = match width {
+                    AccessWidth::Byte => raw & 0xFF,
+                    AccessWidth::Word => raw & 0xFFFF,
+                    AccessWidth::Dword => raw,
+                };
+                Some(masked)
             }
-            0x2E | 0x3E | 0x64 | 0x65 => pos += 1,
-            b @ 0x40..=0x4F => {
-                rex = b;
-                pos += 1;
-                break;
+            MmioOp::Write(addr, width, val) => {
+                if !MmioBus::handles(addr) {
+                    return None;
+                }
+                let aligned = addr & !3;
+                let shift = ((addr & 3) * 8) as u32;
+                let shifted = match width {
+                    AccessWidth::Byte => (val & 0xFF) << shift,
+                    AccessWidth::Word => (val & 0xFFFF) << shift,
+                    AccessWidth::Dword => val,
+                };
+                bus.write32(aligned, shifted, gbase, ram_bytes);
+                Some(0)
             }
-            _ => break,
-        }
+        })
     }
-    let rex_r = (rex & 0x04) << 1;
-    let op = *code.get(pos)?;
-    pos += 1;
-    let aligned_gpa = gpa & !3;
-    let byte_shift = ((gpa & 3) * 8) as u32;
-    let len = match op {
-        0x8A => {
-            let (reg, ml) = modrm_len(&code, pos)?;
-            let v = (bus.read32(aligned_gpa) >> byte_shift) & 0xFF;
-            write_gpr(reg | rex_r, 1, v as u64, rax, regs);
-            pos + ml
-        }
-        0x8B => {
-            let (reg, ml) = modrm_len(&code, pos)?;
-            let width = if op16 { 2 } else { 4 };
-            let v = bus.read32(aligned_gpa) >> byte_shift;
-            write_gpr(reg | rex_r, width, v as u64, rax, regs);
-            pos + ml
-        }
-        0x88 | 0x89 => {
-            let (reg, ml) = modrm_len(&code, pos)?;
-            let v = read_gpr(reg | rex_r, *rax, regs) as u32;
-            let shifted = if op == 0x88 { (v & 0xFF) << byte_shift } else { v };
-            unsafe { bus.write32(aligned_gpa, shifted, gbase, ram_bytes) };
-            pos + ml
-        }
-        0xC7 => {
-            let (_, ml) = modrm_len(&code, pos)?;
-            let imm_sz = if op16 { 2 } else { 4 };
-            let imm_slice = code.get(pos + ml..pos + ml + imm_sz)?;
-            let val = if imm_sz == 2 {
-                u16::from_le_bytes([imm_slice[0], imm_slice[1]]) as u32
-            } else {
-                u32::from_le_bytes([imm_slice[0], imm_slice[1], imm_slice[2], imm_slice[3]])
-            };
-            unsafe { bus.write32(aligned_gpa, val, gbase, ram_bytes) };
-            pos + ml + imm_sz
-        }
-        0x0F => {
-            let op2 = *code.get(pos)?;
-            pos += 1;
-            let (reg, ml) = modrm_len(&code, pos)?;
-            let mask = match op2 {
-                0xB6 => 0xFFu32,
-                0xB7 => 0xFFFFu32,
-                _ => return None,
-            };
-            let v = (bus.read32(aligned_gpa) >> byte_shift) & mask;
-            write_gpr(reg | rex_r, 4, v as u64, rax, regs);
-            pos + ml
-        }
-        _ => return None,
-    };
-    Some(len as u64)
 }

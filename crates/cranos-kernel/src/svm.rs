@@ -1558,7 +1558,7 @@ async unsafe fn run_guest_sliced(
                     } else {
                         let dev_irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq);
                         let irq = dev_irq.unwrap_or(0);
-                        if gpu_service_ctrl && cooperative && dev_irq.is_none() {
+                        if (gpu_service_ctrl || venus_lease.is_some()) && cooperative && dev_irq.is_none() {
                             yield_to_desktop = true;
                         }
                         if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick) {
@@ -2050,7 +2050,33 @@ pub async fn run_installed(
         venus_lease,
     ).await.and_then(|result| {
         let status = result.out_files.iter().find(|(path, _)| path == ".vm_status.txt");
-        if target.home.is_some() && status.is_none_or(|(_, bytes)| bytes.trim_ascii() != b"0") {
+        let ok_status = status.is_some_and(|(_, bytes)| bytes.trim_ascii() == b"0");
+        if !ok_status {
+            let status_txt = status
+                .map(|(_, b)| alloc::string::String::from_utf8_lossy(b.trim_ascii()).into_owned())
+                .unwrap_or_else(|| alloc::string::String::from("missing"));
+            let vm_log = result
+                .out_files
+                .iter()
+                .find(|(path, _)| path == ".vm_log.txt")
+                .map(|(_, b)| {
+                    let s = b.len().saturating_sub(512);
+                    alloc::string::String::from_utf8_lossy(&b[s..]).into_owned()
+                })
+                .unwrap_or_default();
+            let serial_s = result.serial_out.len().saturating_sub(512);
+            let serial_tail = alloc::string::String::from_utf8_lossy(&result.serial_out[serial_s..]);
+            crate::kprintln!(
+                "[guest-app] label='{}' status={} exits={} exit={:#x} vm_log='{}' serial_tail='{}'",
+                target.label,
+                status_txt,
+                result.total_exits,
+                result.exit_code,
+                vm_log.trim_end(),
+                serial_tail.trim_end(),
+            );
+        }
+        if target.home.is_some() && !ok_status {
             return Err("Linux session stopped. Check the home volume and guest image.".into());
         }
         Ok(())
@@ -2348,8 +2374,20 @@ async fn workspace_job_ex(
             window,
         ).await?
     };
-    let out_files = cranos_runtime::builder::decode_output(&ws_disk, res.shutdown)
-        .map_err(|e| format!("{e} arena_bytes_after={}", mem::vm_arena_used_bytes()))?;
+    let out_files = cranos_runtime::builder::decode_output(&ws_disk, res.shutdown).map_err(|e| {
+        let serial_s = res.serial_out.len().saturating_sub(512);
+        let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);
+        crate::kprintln!(
+            "[guest-vm] decode_output err='{e}' exit={:#x} info1={:#x} info2={:#x} rip={:#x} exits={} serial_tail='{}'",
+            res.exit_code,
+            res.exit_info1,
+            res.exit_info2,
+            res.guest_rip,
+            res.total_exits,
+            serial_tail.trim_end(),
+        );
+        format!("{e} arena_bytes_after={}", mem::vm_arena_used_bytes())
+    })?;
     let arena_bytes_after = mem::vm_arena_used_bytes();
     Ok(VmExecOutput {
         exit_code: res.exit_code,

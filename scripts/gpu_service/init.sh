@@ -68,16 +68,32 @@ if [[ ! -c /dev/nvidia-uvm ]] && grep -q nvidia-uvm /proc/devices; then
 fi
 
 if [[ -c /dev/hvc0 ]]; then
-    exec /usr/bin/cranos_gpu_service --device /dev/hvc0
+    nvenc_pid=
+    cleanup_nvenc() {
+        if [[ -n ${nvenc_pid:-} ]]; then
+            kill "$nvenc_pid" 2>/dev/null || true
+            wait "$nvenc_pid" 2>/dev/null || true
+        fi
+    }
+    trap cleanup_nvenc EXIT
+    if [[ -x /usr/bin/cranos_nvenc_worker ]]; then
+        /usr/bin/cranos_nvenc_worker --socket /run/cranos-nvenc.sock &
+        nvenc_pid=$!
+    fi
+    /usr/bin/cranos_gpu_service --device /dev/hvc0
+    exit $?
 fi
 
 # Standalone bare-metal Milestone 2b verification path (before 0xD000_5000 is attached):
-# print NVIDIA GPU + real interrupt proof, run Venus self-test, and unload cleanly.
+# print NVIDIA GPU + real interrupt proof, run Venus + NVENC self-tests, and unload cleanly.
 for info in /proc/driver/nvidia/gpus/*/information; do
     [[ -r $info ]] && cat "$info"
 done
 grep -i nvidia /proc/interrupts || true
 /usr/bin/cranos_gpu_service --self-test
+if [[ -x /usr/bin/cranos_nvenc_worker ]]; then
+    /usr/bin/cranos_nvenc_worker --self-test
+fi
 for mod in nvidia-drm nvidia-uvm nvidia-modeset nvidia; do
     rmmod "$mod" 2>/dev/null || true
 done

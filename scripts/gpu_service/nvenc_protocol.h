@@ -67,7 +67,7 @@ struct cranos_nvenc_init_req {
 struct cranos_nvenc_encode_req {
     uint64_t mem_size;
     uint64_t offset;
-    uint32_t pitch;
+    uint32_t pitch; /* >= width*4 for linear CUDADEVICEPTR; 0 for tiled VK_IMAGE_TILING_OPTIMAL CUDAARRAY */
     uint32_t flags; /* bit 0: force IDR + SPS/PPS */
     uint64_t frame_index;
 };
@@ -92,7 +92,7 @@ struct cranos_nvenc_reconfig_req {
 
 struct cranos_nvenc_register_slot_req {
     uint32_t slot_id;
-    uint32_t pitch;
+    uint32_t pitch; /* >= width*4 for linear CUDADEVICEPTR; 0 for tiled VK_IMAGE_TILING_OPTIMAL CUDAARRAY */
     uint64_t mem_size;
     uint64_t offset;
 };

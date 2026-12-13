@@ -149,20 +149,29 @@ impl NptPlan {
     pub fn from_bar_mappings(bars: &[BarMapping]) -> Result<Self, String> {
         let mut spans = Vec::new();
         let mut trap_ranges = Vec::new();
-        let mut bar_spans: Vec<Range<u64>> = Vec::with_capacity(bars.len());
+        let mut guest_ranges: Vec<Range<u64>> = Vec::with_capacity(bars.len());
+        let mut host_ranges: Vec<Range<u64>> = Vec::with_capacity(bars.len());
 
         for bar in bars {
             validate_4k_range("BAR guest", bar.guest_base, bar.size)?;
             validate_4k_range("BAR host", bar.host_base, bar.size)?;
             let bar_end = bar.guest_base + bar.size;
             let bar_range = bar.guest_base..bar_end;
-            if bar_spans.iter().any(|prev| ranges_overlap(prev, &bar_range)) {
+            if guest_ranges.iter().any(|prev| ranges_overlap(prev, &bar_range)) {
                 return Err(format!(
                     "overlapping BAR guest range {:#x}..{:#x}",
                     bar_range.start, bar_range.end
                 ));
             }
-            bar_spans.push(bar_range);
+            let host_range = bar.host_base..(bar.host_base + bar.size);
+            if host_ranges.iter().any(|prev| ranges_overlap(prev, &host_range)) {
+                return Err(format!(
+                    "overlapping BAR host range {:#x}..{:#x}",
+                    host_range.start, host_range.end
+                ));
+            }
+            guest_ranges.push(bar_range);
+            host_ranges.push(host_range);
 
             let (memory_type, writable) = if bar.is_rom {
                 (NptMemoryType::Uncached, false)
@@ -227,12 +236,24 @@ impl NptPlan {
     }
 
     /// Builds NPT leaf spans for one host-visible Venus [`BlobMapping`] backed by a GPU-service
-    /// shared slab starting at physical address `slab_hpa_base`.
-    pub fn spans_for_blob(slab_hpa_base: u64, blob: &BlobMapping) -> Result<Vec<NptSpan>, String> {
-        if !slab_hpa_base.is_multiple_of(PAGE_4K) {
-            return Err(format!("slab HPA base {slab_hpa_base:#x} must be 4 KiB aligned"));
-        }
+    /// shared slab covering `[slab_hpa_base, slab_hpa_base + slab_size)`.
+    pub fn spans_for_blob(
+        slab_hpa_base: u64,
+        slab_size: u64,
+        blob: &BlobMapping,
+    ) -> Result<Vec<NptSpan>, String> {
+        validate_4k_range("blob slab", slab_hpa_base, slab_size)?;
         validate_4k_range("blob guest", blob.guest_gpa, blob.size)?;
+        let service_end = blob
+            .service_offset
+            .checked_add(blob.size)
+            .ok_or_else(|| String::from("blob service_offset + size wraps u64"))?;
+        if service_end > slab_size {
+            return Err(format!(
+                "blob service range {:#x}..{:#x} exceeds slab size {slab_size:#x}",
+                blob.service_offset, service_end
+            ));
+        }
         let host_hpa = slab_hpa_base
             .checked_add(blob.service_offset)
             .ok_or_else(|| String::from("slab HPA + service_offset wraps u64"))?;

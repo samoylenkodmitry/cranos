@@ -162,7 +162,7 @@ fn blob_mapping_and_invalid_sub4k_or_overlapping_bars_are_checked() {
         .is_err()
     );
 
-    // Overlapping BARs rejected
+    // Overlapping guest BARs rejected
     let b = BarMapping {
         guest_addr: gpu,
         bar_index: Some(0),
@@ -175,7 +175,53 @@ fn blob_mapping_and_invalid_sub4k_or_overlapping_bars_are_checked() {
     };
     assert!(NptPlan::from_bar_mappings(&[b.clone(), b]).is_err());
 
-    // Venus host-visible 8 MiB aligned blob maps as 4 x 2 MiB WriteBack pages
+    // Distinct guest BARs aliasing the same host MMIO page must fail closed
+    let host_alias_a = BarMapping {
+        guest_addr: gpu,
+        bar_index: Some(0),
+        guest_base: 0xE000_0000,
+        host_base: 0xF300_0000,
+        size: 64 << 10,
+        prefetchable: false,
+        is_rom: false,
+        msix_trap_range: None,
+    };
+    let host_alias_b = BarMapping {
+        guest_addr: PciAddress::new(0, 1, 1).unwrap(),
+        bar_index: Some(0),
+        guest_base: 0xE100_0000,
+        host_base: 0xF300_8000,
+        size: 64 << 10,
+        prefetchable: false,
+        is_rom: false,
+        msix_trap_range: None,
+    };
+    assert!(NptPlan::from_bar_mappings(&[host_alias_a, host_alias_b]).is_err());
+
+    // A second guest BAR exposing the host page carved out by BAR0's MSI-X trap must fail closed
+    let trapped_bar = BarMapping {
+        guest_addr: gpu,
+        bar_index: Some(0),
+        guest_base: 0xF300_0000,
+        host_base: 0xF300_0000,
+        size: 64 << 10,
+        prefetchable: false,
+        is_rom: false,
+        msix_trap_range: Some(0xF300_2000..0xF300_3000),
+    };
+    let msix_escape_bar = BarMapping {
+        guest_addr: PciAddress::new(0, 1, 1).unwrap(),
+        bar_index: Some(0),
+        guest_base: 0xE200_0000,
+        host_base: 0xF300_2000,
+        size: PAGE_4K,
+        prefetchable: false,
+        is_rom: false,
+        msix_trap_range: None,
+    };
+    assert!(NptPlan::from_bar_mappings(&[trapped_bar, msix_escape_bar]).is_err());
+
+    // Venus host-visible 8 MiB aligned blob maps as 4 x 2 MiB WriteBack pages within a 10 MiB slab
     let blob = BlobMapping {
         grant: ClientGrant {
             service_generation: 1,
@@ -188,7 +234,7 @@ fn blob_mapping_and_invalid_sub4k_or_overlapping_bars_are_checked() {
         size: 8 << 20,
         cache_mode: BlobCacheMode::Cached,
     };
-    let spans = NptPlan::spans_for_blob(0x4_0000_0000, &blob).unwrap();
+    let spans = NptPlan::spans_for_blob(0x4_0000_0000, 10 << 20, &blob).unwrap();
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].page_size, NptPageSize::Page2M);
     assert_eq!(spans[0].page_count, 4);
@@ -196,7 +242,17 @@ fn blob_mapping_and_invalid_sub4k_or_overlapping_bars_are_checked() {
     assert_eq!(spans[0].memory_type, NptMemoryType::WriteBack);
     assert_eq!(spans[0].byte_len(), 4 * PAGE_2M);
 
+    // Blob exceeding the backing slab allocation (or wrapping service_offset + size) must fail closed
+    assert!(NptPlan::spans_for_blob(0x4_0000_0000, (10 << 20) - PAGE_4K, &blob).is_err());
+    assert!(NptPlan::spans_for_blob(0x4_0000_0000, 0, &blob).is_err());
+    let wrapping_blob = BlobMapping {
+        service_offset: u64::MAX - PAGE_4K + 1,
+        size: 2 * PAGE_4K,
+        ..blob
+    };
+    assert!(NptPlan::spans_for_blob(0x4_0000_0000, 64 << 20, &wrapping_blob).is_err());
+
     // Wrapping or >52-bit physical address rejected (never silently truncated in leaf_entry)
-    assert!(NptPlan::spans_for_blob(u64::MAX - 0xFFF, &blob).is_err());
-    assert!(NptPlan::spans_for_blob(1u64 << 52, &blob).is_err());
+    assert!(NptPlan::spans_for_blob(u64::MAX - 0xFFF, 64 << 20, &blob).is_err());
+    assert!(NptPlan::spans_for_blob(1u64 << 52, 64 << 20, &blob).is_err());
 }

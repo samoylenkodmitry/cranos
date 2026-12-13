@@ -913,6 +913,7 @@ async unsafe fn run_guest_sliced(
         let mut budget = Budget::new(window, MAX_GUEST_TSC_CYCLES, max_exits);
         let mut slice_start = core::arch::x86_64::_rdtsc();
         let mut yield_to_desktop = false;
+        let tick_cycles = (crate::cpu::tsc_hz() / 1000).max(1);
         loop {
             let elapsed = core::arch::x86_64::_rdtsc().wrapping_sub(slice_start);
             if !budget.can_enter(elapsed) {
@@ -920,6 +921,7 @@ async unsafe fn run_guest_sliced(
             }
             if cooperative && (yield_to_desktop || elapsed >= slice_cycles) {
                 budget.suspend(elapsed, yield_to_desktop, window_presents != 0);
+                let idle_poll = yield_to_desktop;
                 yield_to_desktop = false;
                 // VMEXIT has already restored host FP state. Never suspend
                 // with the guest HSAVE page or SVME installed. Dropping the
@@ -932,7 +934,19 @@ async unsafe fn run_guest_sliced(
                 // Other guests use the same ASID while this future sleeps.
                 // Flush before resuming with this guest's NPT root.
                 wr_u8(v, VMCB_TLB_CONTROL, 1);
-                slice_start = core::arch::x86_64::_rdtsc();
+                let resumed = core::arch::x86_64::_rdtsc();
+                // The host can service every physical timer interrupt while
+                // this guest sleeps. The display bridge may then yield again
+                // before the next tick, starving other Linux tasks indefinitely.
+                // Offer one coalesced timer tick on wake. Respect the guest PIC,
+                // interrupt shadow and any already pending device event.
+                if idle_poll && resumed.wrapping_sub(slice_start) >= tick_cycles
+                    && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
+                {
+                    let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
+                    inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq);
+                }
+                slice_start = resumed;
             }
             execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
             wr_u8(v, VMCB_TLB_CONTROL, 0);

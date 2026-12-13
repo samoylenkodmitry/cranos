@@ -12,7 +12,7 @@ from cranos_ctl import CranosClient
 from make_guest_volume import create
 from make_usb_image import build_image
 from test_ext4_boot import build_gpt_ext4_disk
-from test_linux_app import region
+from test_linux_app import picker, region
 from test_rust_app import Desktop
 from test_task_boot import probe
 
@@ -24,10 +24,13 @@ def fixture(tmp, source):
     (tmp / "storage.html").write_text("""<!doctype html><meta charset=utf-8>
 <body style="font:32px sans-serif;color:white;padding:3em">
 <script>
-const warm = localStorage.getItem('cranos') === 'written';
+const sentinel = ['cran', 'os', 'profile', 'commit', 'sample'].join('-');
+const warm = localStorage.getItem('cranos') === sentinel;
 document.body.style.background = warm ? '#167550' : '#285fba';
 document.body.textContent = warm ? 'Chrome read the previous session.' : 'Chrome opened a new profile.';
-localStorage.setItem('cranos', 'written');
+localStorage.setItem('cranos', sentinel);
+const elapsed = document.body.appendChild(document.createElement('p'));
+setInterval(() => {elapsed.textContent = Math.round(performance.now()/1000) + ' seconds';}, 1000);
 </script>""")
     (tmp / "browser").write_text("""set -eu
 test ! -e "$HOME/calculator"
@@ -46,7 +49,7 @@ exec /usr/bin/xcalc -geometry 540x580+285+60
     return image
 
 
-def check(client, capture, phase):
+def check(client, capture, phase, volume):
     d = Desktop(client, capture)
     d.post("/desktop", dict(action="workspace", id=2))
 
@@ -54,9 +57,13 @@ def check(client, capture, phase):
         return d.get("/vm/window")
 
     def start(index, temporary=False, reject=False):
-        d.post("/desktop", dict(action="open", app="guest", surface_id=0,
-                                x=264, y=72, w=1120, h=735))
-        menu = d.screen(phase + "-launcher")
+        alongside_browser = state()["active"]
+        if alongside_browser:
+            menu = picker(d, state)
+        else:
+            d.post("/desktop", dict(action="open", app="guest", surface_id=0,
+                                    x=264, y=72, w=1120, h=735))
+            menu = d.screen(phase + "-launcher")
         color = bytes((98, 78, 67) if temporary else (149, 88, 33))
         # Find the button rectangles, excluding glyphs in the middle of a row.
         tops = []
@@ -69,8 +76,10 @@ def check(client, capture, phase):
             if y - prev > 32:
                 tops.append((285 + loc // 3 + 10, y + 10))
                 prev = y
-        assert len(tops) == 2, tops
-        d.click(tops[index])
+        # A running saved browser offers only Resume and Temporary.
+        hidden = int(alongside_browser and not temporary)
+        assert len(tops) == 2 - hidden and index >= hidden, tops
+        d.click(tops[index - hidden])
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             info = state()
@@ -94,9 +103,18 @@ def check(client, capture, phase):
                 return
         raise AssertionError(label)
 
-    def close(session):
+    def close(session, survivor=None):
+        info = state()
+        assert info["surface_id"] == session
+        if survivor is not None:
+            assert [s["surface_id"] for s in info["sessions"]] == [survivor, session]
         d.post("/desktop", dict(action="close", app="guest", surface_id=session))
-        assert not state()["active"] and d.get("/vm/status")["vm_arena_used_bytes"] == 0
+        if survivor is None:
+            assert not state()["active"] and d.get("/vm/status")["vm_arena_used_bytes"] == 0
+        else:
+            info = state()
+            assert info["surface_id"] == survivor and info["saved"] and len(info["sessions"]) == 1
+            wait("survivor", lambda b: region(b, 380, 390, 800, 300).count(bytes.fromhex("507516")) > 200000)
 
     def browser(warm, temporary=False):
         session = start(0, temporary=temporary)
@@ -104,8 +122,17 @@ def check(client, capture, phase):
         wait("temporary" if temporary else "browser",
              lambda b: region(b, 380, 390, 800, 300).count(pixel) > 200000)
         print("PASS", phase, "Chrome", "restored" if warm else "fresh", "temporary" if temporary else "saved", flush=True)
-        # Allow Chrome's delayed localStorage commit before simulating power loss.
-        time.sleep(6 if not warm else .3)
+        if phase == "first":
+            # The browser batches storage writes. The rendered page alone
+            # proves no durability. The marker never appears in the HTML.
+            import mmap
+            with volume.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as disk:
+                deadline = time.monotonic() + 90
+                while disk.find(b"cran-os-profile-commit-sample") == -1:
+                    assert time.monotonic() < deadline, "no storage commit"
+                    d.screen("clock")
+                    time.sleep(2)
+            print("PASS observed Chrome's write on the private disk", flush=True)
         return session
 
     if phase == "first":
@@ -116,13 +143,14 @@ def check(client, capture, phase):
         start(0, reject=True)
         print("PASS", phase, "rejected the saved launch and released the guest", flush=True)
         return
+    saved = browser(True)
     calc = start(1)
     wait("calculator", lambda b: b.count(b"\xff\xff\xff") > 200000)
-    close(calc)
+    close(calc, saved)
+    close(browser(False, temporary=True), saved)
+    close(saved)
     close(browser(True))
-    close(browser(False, temporary=True))
-    close(browser(True))
-    print("PASS separate home, temporary launch and saved profile after restart", flush=True)
+    print("PASS parallel homes, temporary Chrome alongside saved Chrome and saved profile after restart", flush=True)
 
 
 def main():
@@ -149,7 +177,7 @@ def main():
 
         def run(phase, disks):
             probe(tmp, boot, model_disk=disk, memory_mib=8192, volumes=disks, console_token=token, no_vnc=True,
-                  exercise=lambda port: check(CranosClient("127.0.0.1", port, token=token), args.capture, phase))
+                  exercise=lambda port: check(CranosClient("127.0.0.1", port, token=token), args.capture, phase, browser))
 
         run("first", [browser, calc])
         run("restart", [calc, browser])

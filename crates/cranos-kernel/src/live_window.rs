@@ -636,6 +636,17 @@ pub fn GuestView(
                     let launch = start.clone();
                     let saved = entry.home.is_some();
                     let label = entry.label.clone();
+                    // Resume already owns the saved home. Only offer a fresh
+                    // session until its writer has closed.
+                    if saved && running.iter().any(|&(app, _, owns)| app == index && owns) {
+                        DeBtn(
+                            format!("{label}    Temporary"),
+                            Color::from_rgb_u8(67, 78, 98),
+                            ink,
+                            move || launch(Some(index), true),
+                        );
+                        continue;
+                    }
                     Row(
                         Modifier::empty(),
                         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(10.)),

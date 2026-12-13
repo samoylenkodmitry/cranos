@@ -55,7 +55,8 @@ fn rtx2070_bars_split_msix_trap_and_use_2m_huge_pages_where_aligned() {
 
     let plan = NptPlan::from_bar_mappings(&bars).unwrap();
     let total_bar_bytes: u64 = bars.iter().map(|b| b.size).sum();
-    assert_eq!(plan.trap_ranges(), &[0xF300_2000..0xF300_3000]);
+    assert_eq!(plan.trap_ranges().len(), 1);
+    assert_eq!(plan.trap_ranges()[0], 0xF300_2000..0xF300_3000);
     assert_eq!(plan.mapped_bytes() + PAGE_4K, total_bar_bytes);
 
     // BAR0 splits into:

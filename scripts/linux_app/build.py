@@ -327,7 +327,9 @@ def main():
     parser.add_argument("--nvenc-probe", action="store_true",
                         help="include a Milestone 7 Vulkan -> NVENC side-channel probe in LINUX.CFG (requires --venus)")
     parser.add_argument("--cranvr-nvenc-host", type=Path,
-                        help="optional prebuilt Linux x86_64 cranvr-nvenc-host binary to include for VR streaming")
+                        help="optional prebuilt Linux x86_64 cranvr-nvenc-host binary to include for VR streaming (requires --web or --vr-net)")
+    parser.add_argument("--vr-net", metavar="KERNEL_RELEASE",
+                        help="include /mnt/net and tun.ko for scoped offline VR LAN grants without enabling +web")
     parser.add_argument("--dxvk", type=Path,
                         help="trusted DXVK directory (x64/ and optional x32/ d3d11/dxgi/d3d10core/d3d9 DLLs) for Wine/Steam")
     parser.add_argument("--game", type=Path, help="one appmanifest file in a trusted Windows library")
@@ -340,6 +342,12 @@ def main():
         parser.error("--nvenc-probe needs --venus")
     if args.cranvr_nvenc_host and not args.cranvr_nvenc_host.is_file():
         parser.error(f"missing --cranvr-nvenc-host binary: {args.cranvr_nvenc_host}")
+    if args.cranvr_nvenc_host and not (args.web or args.vr_net):
+        parser.error("--cranvr-nvenc-host needs --web or --vr-net with the guest kernel release")
+    if args.vr_net and args.web and args.vr_net != args.web:
+        parser.error("--vr-net and --web need the same kernel release")
+    if args.vr_net and args.wine and args.vr_net != args.wine:
+        parser.error("--vr-net and --wine need the same kernel release")
     if args.dxvk and not (args.wine or args.steam):
         parser.error("--dxvk needs --wine or --steam")
     if args.game and not args.steam:
@@ -385,8 +393,13 @@ def main():
         if args.venus:
             image.venus_graphics(temp, args.venus)
         render_opt = "+render=venus" if args.venus else ""
-        if args.web:
-            image.network(temp, args.web, None if args.no_chrome else args.url or "https://example.org/")
+        net_release = args.web or args.vr_net
+        if net_release:
+            image.network(
+                temp,
+                net_release,
+                None if (args.no_chrome or not args.web) else args.url or "https://example.org/",
+            )
         if not args.no_chrome:
             image.browser(args.zim, args.article)
             if args.venus:

@@ -776,3 +776,216 @@ fn bind_unbind_and_reset_paths_reject_non_empty_ok_and_propagate_failures() {
         GUEST_STATUS_ENCODE_ERROR
     );
 }
+
+#[test]
+fn renderer_failure_on_encode_returns_encode_error_and_blocks_subsequent_shutdown_ok() {
+    let mut bridge = NvencBridge::new(true);
+    let g = grant(1);
+    bridge.register_client(g).unwrap();
+    let lookup = |gr: ClientGrant, res: u32| {
+        if gr == g && res == 9 {
+            Some(LiveResourceInfo {
+                incarnation: 1,
+                size: 2048 * 1024 * 4,
+            })
+        } else {
+            None
+        }
+    };
+
+    // Init + bind slot 0 cleanly.
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 1, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    let f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1, GUEST_STATUS_OK);
+
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_BIND_RESOURCE, 2, &bind_payload(9, 0, 2048 * 4, 2048 * 1024 * 4, 0)),
+            lookup,
+        )
+        .unwrap();
+    let bf = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&bf, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    let (_, st, _, pl) = parse_guest_reply(&bridge.drain_guest_tx(g, 1024));
+    assert_eq!(st, GUEST_STATUS_OK);
+    let slot_gen = u64::from_le_bytes(pl[0..8].try_into().unwrap());
+
+    // Supervisor hits encode worker deadline -> replies WireStatus::Renderer.
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_ENCODE_SLOT, 3, &encode_payload(0, 1, slot_gen, 42)),
+            lookup,
+        )
+        .unwrap();
+    let ef = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(ef.header.opcode, Opcode::NvencEncodeSlot);
+    bridge
+        .handle_service_frame(service_reply(&ef, WireStatus::Renderer, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_ENCODE_ERROR
+    );
+
+    // Follow-up GUEST_OP_SHUTDOWN must STILL refuse OK so the guest cannot retire an unconfirmed frame.
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_SHUTDOWN, 4, &[]), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_ENCODE_ERROR
+    );
+    assert!(bridge.pop_service_tx_frame().is_none());
+}
+
+#[test]
+fn unref_and_same_id_recreate_during_inflight_encode_defers_unbind_and_rebinds_cleanly() {
+    use std::cell::Cell;
+
+    let mut bridge = NvencBridge::new(true);
+    let g = grant(1);
+    bridge.register_client(g).unwrap();
+    let live_inc = Cell::new(Some(1u64));
+    let lookup = |gr: ClientGrant, res: u32| {
+        if gr == g && res == 7 {
+            live_inc.get().map(|incarnation| LiveResourceInfo {
+                incarnation,
+                size: 2048 * 1024 * 4,
+            })
+        } else {
+            None
+        }
+    };
+
+    // Init + bind res 7 (inc=1) to slot 0.
+    bridge
+        .push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 1, &init_payload(2048, 1024)), lookup)
+        .unwrap();
+    let f = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    assert_eq!(parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1, GUEST_STATUS_OK);
+
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_BIND_RESOURCE, 2, &bind_payload(7, 0, 2048 * 4, 2048 * 1024 * 4, 0)),
+            lookup,
+        )
+        .unwrap();
+    let bf1 = bridge.pop_service_tx_frame().unwrap();
+    bridge
+        .handle_service_frame(service_reply(&bf1, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    let (_, st, _, pl) = parse_guest_reply(&bridge.drain_guest_tx(g, 1024));
+    assert_eq!(st, GUEST_STATUS_OK);
+    let slot_gen1 = u64::from_le_bytes(pl[0..8].try_into().unwrap());
+
+    // Submit encode on slot 0 (in flight on GPU-service).
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_ENCODE_SLOT, 3, &encode_payload(0, 1, slot_gen1, 10)),
+            lookup,
+        )
+        .unwrap();
+    let ef1 = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(ef1.header.opcode, Opcode::NvencEncodeSlot);
+
+    // While Encode is in flight, guest UNREFs res 7 and immediately recreates the SAME ID 7 (inc=2).
+    // Deferred UNBIND must NOT be sent prematurely while Encode is still in flight.
+    live_inc.set(None);
+    bridge.invalidate_resource(g, 7);
+    assert!(bridge.pop_service_tx_frame().is_none());
+    live_inc.set(Some(2));
+
+    // In-flight Encode reply arrives -> rejected to guest as STALE_SLOT, AND deferred InternalUnbind
+    // is emitted immediately!
+    let mut enc_body = Vec::new();
+    enc_body.extend_from_slice(&10u64.to_le_bytes());
+    enc_body.extend_from_slice(&4u32.to_le_bytes());
+    enc_body.extend_from_slice(&4u32.to_le_bytes());
+    enc_body.extend_from_slice(&800u32.to_le_bytes());
+    enc_body.extend_from_slice(&3u32.to_le_bytes());
+    enc_body.extend_from_slice(&[0, 0, 0, 1]);
+    bridge
+        .handle_service_frame(service_reply(&ef1, WireStatus::Ok, enc_body.clone()), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_STALE_SLOT
+    );
+    let unbind_f = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(unbind_f.header.opcode, Opcode::NvencUnbindSlot);
+
+    // Guest immediately sends Bind for recreated res 7 (inc=2) while InternalUnbind is in flight;
+    // bridge buffers it transparently (never BUSY) and dispatches it right after InternalUnbind acks.
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_BIND_RESOURCE, 4, &bind_payload(7, 0, 2048 * 4, 2048 * 1024 * 4, 0)),
+            lookup,
+        )
+        .unwrap();
+    assert!(bridge.drain_guest_tx(g, 1024).is_empty());
+    assert!(bridge.pop_service_tx_frame().is_none());
+
+    bridge
+        .handle_service_frame(service_reply(&unbind_f, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    let bf2 = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(bf2.header.opcode, Opcode::NvencBindResource);
+    bridge
+        .handle_service_frame(service_reply(&bf2, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    let (_, st2, _, pl2) = parse_guest_reply(&bridge.drain_guest_tx(g, 1024));
+    assert_eq!(st2, GUEST_STATUS_OK);
+    let slot_gen2 = u64::from_le_bytes(pl2[0..8].try_into().unwrap());
+    assert!(slot_gen2 > slot_gen1);
+
+    // Stale slot_gen1 is still rejected, while fresh slot_gen2 encodes cleanly.
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_ENCODE_SLOT, 5, &encode_payload(0, 1, slot_gen1, 11)),
+            lookup,
+        )
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_STALE_SLOT
+    );
+    bridge
+        .push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_ENCODE_SLOT, 6, &encode_payload(0, 1, slot_gen2, 12)),
+            lookup,
+        )
+        .unwrap();
+    let ef2 = bridge.pop_service_tx_frame().unwrap();
+    assert_eq!(ef2.header.opcode, Opcode::NvencEncodeSlot);
+    let mut enc_body2 = Vec::new();
+    enc_body2.extend_from_slice(&12u64.to_le_bytes());
+    enc_body2.extend_from_slice(&4u32.to_le_bytes());
+    enc_body2.extend_from_slice(&4u32.to_le_bytes());
+    enc_body2.extend_from_slice(&750u32.to_le_bytes());
+    enc_body2.extend_from_slice(&3u32.to_le_bytes());
+    enc_body2.extend_from_slice(&[0, 0, 0, 1]);
+    bridge
+        .handle_service_frame(service_reply(&ef2, WireStatus::Ok, enc_body2), lookup)
+        .unwrap();
+    assert_eq!(
+        parse_guest_reply(&bridge.drain_guest_tx(g, 1024)).1,
+        GUEST_STATUS_OK
+    );
+}

@@ -88,8 +88,9 @@ fn refill_service_tx_buf(svc: &mut ActiveService) {
     if !svc.service_tx_buf.is_empty() {
         return;
     }
-    // Drain whole NVENC frames (especially UNBIND/SHUTDOWN) ahead of Venus UNREF/CLIENT_CLOSE
-    // so both protocols share 0xD000_5000 without mid-frame interleaving.
+    // Drain already-queued whole NVENC frames ahead of queued Venus frames so both protocols
+    // share 0xD000_5000 without mid-frame interleaving (an in-flight Bind/Encode defers its
+    // UNBIND until its reply returns).
     if let Some(frame) = svc.nvenc.pop_service_tx_frame()
         && let Ok(encoded) = frame.encode()
     {

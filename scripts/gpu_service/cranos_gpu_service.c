@@ -940,6 +940,17 @@ static bool nvenc_release_session_confirmed(void) {
     return confirmed;
 }
 
+static void nvenc_reply_status(int out_fd, uint16_t opcode, uint32_t gpu_status,
+                               uint32_t client_generation, uint64_t seq) {
+    /* Host NvencBridge drops its client session on WireStatus::Renderer; unconditionally release
+     * supervisor ownership whenever a mapped ERR_RENDERER reply is sent so neither the owning
+     * guest (ERR_DUPLICATE) nor sibling guests (ERR_CAPACITY) can wedge after worker failures. */
+    if (gpu_status == CRANOS_GPU_ERR_RENDERER && g_nvenc_owner_gen == client_generation) {
+        (void)nvenc_release_session_confirmed();
+    }
+    send_msg(out_fd, opcode, gpu_status, client_generation, seq, NULL, 0);
+}
+
 static int nvenc_connect_deadline(const char *path, int64_t deadline_ns) {
     if (!path || path[0] == '\0') return -1;
     struct sockaddr_un addr;
@@ -1528,8 +1539,8 @@ int main(int argc, char **argv) {
                          hdr.client_generation, hdr.seq, NULL, 0);
                 continue;
             }
-            send_msg(out_fd, hdr.opcode, nvenc_map_status(nhdr.status),
-                     hdr.client_generation, hdr.seq, NULL, 0);
+            nvenc_reply_status(out_fd, hdr.opcode, nvenc_map_status(nhdr.status),
+                               hdr.client_generation, hdr.seq);
             continue;
         }
 
@@ -1599,8 +1610,8 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (nhdr.status != CRANOS_NVENC_OK) {
-                send_msg(out_fd, hdr.opcode, nvenc_map_status(nhdr.status),
-                         hdr.client_generation, hdr.seq, NULL, 0);
+                nvenc_reply_status(out_fd, hdr.opcode, nvenc_map_status(nhdr.status),
+                                   hdr.client_generation, hdr.seq);
                 continue;
             }
             if (nhdr.payload_len < sizeof(struct cranos_nvenc_encode_resp)) {
@@ -1823,13 +1834,13 @@ int main(int argc, char **argv) {
         if (is_nvenc_bind) {
             if (whdr.status_or_flags != CRANOS_GPU_OK) {
                 if (received_fd >= 0) close(received_fd);
-                send_msg(out_fd, hdr.opcode, whdr.status_or_flags,
-                         hdr.client_generation, hdr.seq, NULL, 0);
+                nvenc_reply_status(out_fd, hdr.opcode, whdr.status_or_flags,
+                                   hdr.client_generation, hdr.seq);
                 continue;
             }
             if (received_fd < 0) {
-                send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER,
-                         hdr.client_generation, hdr.seq, NULL, 0);
+                nvenc_reply_status(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER,
+                                   hdr.client_generation, hdr.seq);
                 continue;
             }
             struct cranos_nvenc_register_slot_req nv_req = {
@@ -1849,8 +1860,8 @@ int main(int argc, char **argv) {
                          hdr.client_generation, hdr.seq, NULL, 0);
                 continue;
             }
-            send_msg(out_fd, hdr.opcode, nvenc_map_status(nhdr.status),
-                     hdr.client_generation, hdr.seq, NULL, 0);
+            nvenc_reply_status(out_fd, hdr.opcode, nvenc_map_status(nhdr.status),
+                               hdr.client_generation, hdr.seq);
             continue;
         }
         if (received_fd >= 0) close(received_fd);

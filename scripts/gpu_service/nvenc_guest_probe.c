@@ -2,7 +2,7 @@
  * CranOS Milestone 7 guest-side E2E verification probe.
  *
  * Runs inside an opt-in `render=venus+nvenc` isolated Linux app guest:
- * 1. Opens `/dev/hvc1` (CranOS `0xD000_5000` NVENC side channel) in verified raw TTY mode.
+ * 1. Opens `/dev/hvc0` (or `CRANOS_NVENC_DEVICE`, CranOS `0xD000_5000` NVENC side channel) in verified raw TTY mode.
  * 2. Renders stereo 2048x1024 BGRA8 frames (including a high-entropy noise frame to force
  *    multi-chunk `> 256 KiB` `OP_NVENC_READ_CHUNK` reassembly) into a `DEVICE_LOCAL` Vulkan
  *    `OPAQUE_FD` surface on Mesa Venus (`NVIDIA GeForce RTX 2070`).
@@ -546,7 +546,10 @@ static bool has_annex_b_hevc(const uint8_t *bs, uint32_t len, bool expect_idr) {
 }
 
 int main(int argc, char **argv) {
-    const char *dev_path = (argc > 1) ? argv[1] : "/dev/hvc1";
+    const char *env_dev = getenv("CRANOS_NVENC_DEVICE");
+    const char *dev_path = (argc > 1) ? argv[1]
+                         : (env_dev && env_dev[0] != '\0') ? env_dev
+                         : "/dev/hvc0";
     const char *drm_node = (argc > 2) ? argv[2] : "/dev/dri/renderD128";
     const char *out_path = (argc > 3) ? argv[3] : "/tmp/nvenc_probe.h265";
 

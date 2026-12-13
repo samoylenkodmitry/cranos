@@ -35,6 +35,7 @@ OP_CTX_DESTROY = 6
 OP_SUBMIT_CMD = 7
 OP_CREATE_BLOB = 8
 OP_MAP_BLOB = 9
+OP_UNREF_RESOURCE = 11
 OP_CREATE_FENCE = 12
 OP_PING_WORKER = 15
 OP_CONFIRM_REVOCATION = 16
@@ -361,7 +362,27 @@ def main():
                 seq += 1
                 assert st == OK
 
-            # 3b. Pin a real Venus host-visible blob (blob_id=0 shmem) on Client 10 via SCM_RIGHTS:
+            # 3b. Verify failed CREATE_BLOB (blob_id=0 without USE_MAPPABLE) does not leak res_handle,
+            # and verify CREATE_BLOB -> UNREF -> handle reuse cleanly succeeds on the same res_handle:
+            bad_nonmap = struct.pack("<IIIIQQ", 11, 1, BLOB_MEM_HOST3D, 0, 0, 4096)
+            st, _ = rpc(s_client, OP_CREATE_BLOB, 10, seq, bad_nonmap)
+            seq += 1
+            assert st == ERR_RENDERER, f"expected ERR_RENDERER for unmappable blob_id=0, got {st}"
+            reusable_req = struct.pack("<IIIIQQ", 11, 1, BLOB_MEM_HOST3D, BLOB_FLAG_USE_MAPPABLE, 0, 4096)
+            st, _ = rpc(s_client, OP_CREATE_BLOB, 10, seq, reusable_req)
+            seq += 1
+            assert st == OK, f"CREATE_BLOB on handle 11 after failed create failed: {st}"
+            st, _ = rpc(s_client, OP_UNREF_RESOURCE, 10, seq, struct.pack("<I", 11))
+            seq += 1
+            assert st == OK, f"UNREF on handle 11 failed: {st}"
+            st, _ = rpc(s_client, OP_CREATE_BLOB, 10, seq, reusable_req)
+            seq += 1
+            assert st == OK, f"reused handle 11 CREATE_BLOB failed: {st}"
+            st, _ = rpc(s_client, OP_UNREF_RESOURCE, 10, seq, struct.pack("<I", 11))
+            seq += 1
+            assert st == OK
+
+            # 3c. Pin a real Venus host-visible blob (blob_id=0 shmem) on Client 10 via SCM_RIGHTS:
             # verify supervisor holds its own mmap+fd even AFTER Client 10's worker is SIGKILLed
             # and closed, releasing the fd ONLY upon OP_CONFIRM_REVOCATION!
             fds_before_pin = len(os.listdir(f"/proc/{proc.pid}/fd"))

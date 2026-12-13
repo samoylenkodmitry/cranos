@@ -2038,13 +2038,14 @@ pub async fn run_installed(
     } else {
         None
     };
+    let is_venus = venus_lease.is_some();
     workspace_job_ex(
         "vol0:/boot/vmlinuz-linux-lts",
         "/EFI/cranos/CRANOSBL.CPO",
         Some(&target.disk()),
         target.memory_mib,
         8,
-        20_000_000,
+        if is_venus { 20_000_000 } else { 6_000_000 },
         &[(".cmd.sh", target.script().as_bytes())],
         Some(Window::Application(id, target.render, target.home)),
         venus_lease,
@@ -2304,7 +2305,14 @@ async fn workspace_job_ex(
     pack_crws_disk(files, &mut ws_disk)?;
     cranos_runtime::checkpoint().await;
 
-    let cmd = WORKSPACE_LINUX_CMDLINE.as_bytes();
+    // Non-Venus guests keep `tsc_early_khz` for #46 saved-home clock calibration; Venus guests
+    // share CPU slices with the GPU-service VM and avoid the PIT oneshot IOIO exit storm.
+    let command_line = if venus_lease.is_some() {
+        String::from(WORKSPACE_LINUX_CMDLINE)
+    } else {
+        format!("{WORKSPACE_LINUX_CMDLINE} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000)
+    };
+    let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;

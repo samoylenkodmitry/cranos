@@ -250,6 +250,32 @@ fn untrusted_pfn_runs_confine_blobs_and_reject_aliasing_or_escapes() {
     assert_eq!(spans[1].host_hpa, 0xE010_0000);
     assert_eq!(spans[1].page_count, 4);
 
+    // BAR1 VRAM cannot be mapped WriteBack (must be WC or UC to prevent PAT aliasing).
+    let bar1_run = [PfnRun {
+        guest_pfn: 0xE010_0000 / PAGE_4K,
+        page_count: 4,
+    }];
+    assert!(
+        validate_pfn_runs_to_spans(
+            &regions,
+            0x4_0000_0000,
+            4 * PAGE_4K,
+            BlobCacheMode::Cached,
+            &bar1_run
+        )
+        .is_err()
+    );
+    assert!(
+        validate_pfn_runs_to_spans(
+            &regions,
+            0x4_0000_0000,
+            4 * PAGE_4K,
+            BlobCacheMode::Uncached,
+            &bar1_run
+        )
+        .is_ok()
+    );
+
     // Host-escape attempt: PFN pointing past service RAM into unowned GPA 0x3000_0000 -> rejected!
     let escape = [PfnRun {
         guest_pfn: 0x3000_0000 / PAGE_4K,
@@ -564,4 +590,119 @@ fn granted_blob_page_table_enforces_allocation_bounds_cross_client_disjointness_
             )
             .is_err()
     );
+}
+
+#[test]
+fn large_fragmented_blob_8192_runs_decodes_grants_and_rejects_overlaps_and_8193() {
+    use cranos_runtime::gpu_protocol::{MAX_GRANTED_PAGE_SPANS, MAX_PFN_RUNS};
+
+    assert_eq!(MAX_PFN_RUNS, 8192);
+    assert_eq!(MAX_GRANTED_PAGE_SPANS, 32768);
+
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x2_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+
+    // Build 8192 non-contiguous 4 KiB PFN runs (32 MiB completely fragmented) in reverse order
+    // to exercise the O(n log n) sort + BTreeMap overlap path.
+    let n = MAX_PFN_RUNS;
+    let total_bytes = (n as u64) * PAGE_4K;
+    let mut payload = Vec::with_capacity(16 + n * 16);
+    payload.extend_from_slice(&total_bytes.to_le_bytes());
+    payload.extend_from_slice(&1u32.to_le_bytes()); // Cached (WB)
+    payload.extend_from_slice(&(n as u32).to_le_bytes());
+    for i in (0..n).rev() {
+        let pfn = (i as u64) * 2 + 16;
+        payload.extend_from_slice(&pfn.to_le_bytes());
+        payload.extend_from_slice(&1u64.to_le_bytes());
+    }
+    let parsed = MapBlobResp::decode(&payload).unwrap();
+    assert_eq!(parsed.pfn_runs.len(), MAX_PFN_RUNS);
+
+    // 8193 runs must be rejected at decode time.
+    let mut over_payload = Vec::with_capacity(16 + (n + 1) * 16);
+    over_payload.extend_from_slice(&((n as u64 + 1) * PAGE_4K).to_le_bytes());
+    over_payload.extend_from_slice(&1u32.to_le_bytes());
+    over_payload.extend_from_slice(&((n + 1) as u32).to_le_bytes());
+    for i in 0..=n {
+        over_payload.extend_from_slice(&((i as u64) * 2 + 16).to_le_bytes());
+        over_payload.extend_from_slice(&1u64.to_le_bytes());
+    }
+    assert!(MapBlobResp::decode(&over_payload).is_err());
+
+    let mut table = GrantedBlobPageTable::new();
+    let chrome = ClientGrant {
+        service_generation: 1,
+        client_generation: 1,
+    };
+    let steam = ClientGrant {
+        service_generation: 1,
+        client_generation: 2,
+    };
+    let bounds = regions.service_ram_hpa..(regions.service_ram_hpa + regions.service_ram_bytes);
+    let spans = table
+        .grant_blob_spans(
+            &regions,
+            chrome,
+            1,
+            1,
+            bounds.clone(),
+            0x4_0000_0000,
+            total_bytes,
+            BlobCacheMode::Cached,
+            &parsed.pfn_runs,
+        )
+        .unwrap();
+    assert_eq!(spans.len(), MAX_PFN_RUNS);
+    assert_eq!(table.active_span_count(), MAX_PFN_RUNS);
+
+    // Multi-page range enclosing an existing single-page entry in BTreeMap must be rejected.
+    let enclosing = [PfnRun {
+        guest_pfn: 15,
+        page_count: 3,
+    }];
+    assert!(
+        table
+            .grant_blob_spans(
+                &regions,
+                steam,
+                1,
+                1,
+                bounds.clone(),
+                0x4_0000_0000,
+                3 * PAGE_4K,
+                BlobCacheMode::Cached,
+                &enclosing,
+            )
+            .is_err()
+    );
+
+    // Disjoint gap page (PFN 17 sits strictly between 16 and 18) must succeed.
+    let gap = [PfnRun {
+        guest_pfn: 17,
+        page_count: 1,
+    }];
+    assert!(
+        table
+            .grant_blob_spans(
+                &regions,
+                steam,
+                1,
+                1,
+                bounds,
+                0x4_0000_0000,
+                PAGE_4K,
+                BlobCacheMode::Cached,
+                &gap,
+            )
+            .is_ok()
+    );
+    assert_eq!(table.active_span_count(), MAX_PFN_RUNS + 1);
+
+    let rev = RevocationId(99);
+    assert_eq!(table.begin_unmap(chrome, 1, 1, rev), MAX_PFN_RUNS);
+    assert_eq!(table.confirm_unmap_ack(rev), MAX_PFN_RUNS);
+    assert_eq!(table.active_span_count(), 1);
 }

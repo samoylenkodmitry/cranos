@@ -169,7 +169,8 @@ impl VenusDevice {
                             unmap_guest_ranges: Vec::new(),
                             map_spans: spans,
                         };
-                        if npt.apply_diff(&diff, &mut flush_tlb).is_err() {
+                        if let Err(err) = npt.apply_diff(&diff, &mut flush_tlb) {
+                            crate::kprintln!("[venus-npt] apply_diff failed: {err}");
                             npt_ok = false;
                         }
                     }

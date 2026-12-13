@@ -64,6 +64,12 @@ for mod in cec drm_display_helper ttm drm_ttm_helper nvidia nvidia-modeset nvidi
         fi
     fi
 done
+if [[ -f $MOD_DIR/cranos_pfnmap.ko ]]; then
+    insmod "$MOD_DIR/cranos_pfnmap.ko"
+else
+    echo "error: required $MOD_DIR/cranos_pfnmap.ko is missing" >&2
+    exit 1
+fi
 
 # Ensure NVIDIA and DRM render character nodes exist when devtmpfs lacks udev helpers.
 if [[ ! -c /dev/nvidiactl ]]; then
@@ -122,6 +128,6 @@ grep -i nvidia /proc/interrupts || true
 if [[ -x /usr/bin/cranos_nvenc_worker ]]; then
     /usr/bin/cranos_nvenc_worker --self-test
 fi
-for mod in nvidia-drm nvidia-uvm nvidia-modeset nvidia acpi_video_headless; do
+for mod in cranos_pfnmap nvidia-drm nvidia-uvm nvidia-modeset nvidia acpi_video_headless; do
     rmmod "$mod" 2>/dev/null || true
 done

@@ -288,6 +288,7 @@ pub struct VenusBridge {
     pending_unmaps: Vec<PendingUnmapNotify>,
     tx_queue: VecDeque<u8>,
     rx_decoder: FrameDecoder,
+    last_error: Option<String>,
 }
 
 impl VenusBridge {
@@ -313,6 +314,7 @@ impl VenusBridge {
             pending_unmaps: Vec::new(),
             tx_queue: VecDeque::new(),
             rx_decoder: FrameDecoder::new(),
+            last_error: None,
         };
         let seq = bridge.alloc_seq();
         bridge.enqueue_frame(&Frame::hello(seq))?;
@@ -358,6 +360,11 @@ impl VenusBridge {
     /// Pending host->service control stream byte count waiting to drain onto `0xD000_5000`.
     pub fn service_tx_len(&self) -> usize {
         self.tx_queue.len()
+    }
+
+    /// Takes the most recent bridge-level service error detail for kernel diagnostics.
+    pub fn take_last_error(&mut self) -> Option<String> {
+        self.last_error.take()
     }
 
     /// Total number of completed VirtIO-GPU responses waiting to be popped by app guests.
@@ -1362,6 +1369,22 @@ impl VenusBridge {
         }
 
         if status != WireStatus::Ok {
+            let extra = match &op.kind {
+                PendingKind::MapBlob { resource_id, size, .. } => {
+                    format!(" res={resource_id} size={size:#x}")
+                }
+                PendingKind::CreateBlob { resource_id, size } => {
+                    format!(" res={resource_id} size={size:#x}")
+                }
+                _ => String::new(),
+            };
+            self.last_error = Some(format!(
+                "op={:?} client={} seq={} service status={:?}{extra}",
+                frame.header.opcode,
+                op.grant.client_generation,
+                frame.header.seq,
+                status,
+            ));
             self.clients[client_idx].pending_count =
                 self.clients[client_idx].pending_count.saturating_sub(1);
             self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
@@ -1490,7 +1513,11 @@ impl VenusBridge {
                 }
                 let parsed = match MapBlobResp::decode(&frame.payload) {
                     Ok(m) if m.mapped_size == size && !m.pfn_runs.is_empty() => m,
-                    _ => {
+                    other => {
+                        self.last_error = Some(format!(
+                            "MapBlob res={resource_id} expected_size={size:#x} decode={:?}",
+                            other.map(|m| (m.mapped_size, m.pfn_runs.len(), m.cache_mode)),
+                        ));
                         let rev_seq = self.alloc_seq();
                         let rev = Frame::confirm_revocation(
                             op.grant.client_generation as u32,
@@ -1529,7 +1556,11 @@ impl VenusBridge {
                     &parsed.pfn_runs,
                 ) {
                     Ok(s) => s,
-                    Err(_) => {
+                    Err(err) => {
+                        self.last_error = Some(format!(
+                            "MapBlob grant_blob_spans res={resource_id} first_gpa={first_gpa:#x} runs={} err={err}",
+                            parsed.pfn_runs.len(),
+                        ));
                         let rev_seq = self.alloc_seq();
                         let rev = Frame::confirm_revocation(
                             op.grant.client_generation as u32,

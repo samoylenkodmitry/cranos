@@ -464,6 +464,14 @@ pub fn submit_guest_cmd(
     }
 }
 
+/// Takes the most recent bridge-level service error detail for kernel diagnostics.
+pub fn take_last_error() -> Option<String> {
+    match &mut *lock_state() {
+        ServiceState::Active(svc) => svc.bridge.as_mut()?.take_last_error(),
+        ServiceState::Idle => None,
+    }
+}
+
 /// Pops the next completed VirtIO-GPU response or forced NPT unmap action for `grant`.
 pub fn pop_guest_completion(grant: ClientGrant) -> Option<GuestCompletion> {
     match &mut *lock_state() {

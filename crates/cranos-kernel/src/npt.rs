@@ -108,22 +108,7 @@ impl NptTable {
         diff: &NptDiff,
         mut flush_tlb: impl FnMut(),
     ) -> Result<(), String> {
-        let mut pages_needed = 0usize;
-        for range in &diff.unmap_guest_ranges {
-            self.validate_dynamic_range(range)?;
-            // At most two 2 MiB huge pages (head and tail) can require a 4 KiB PT split.
-            if !range.start.is_multiple_of(PAGE_2M) {
-                pages_needed = pages_needed.saturating_add(1);
-            }
-            if !range.end.is_multiple_of(PAGE_2M) {
-                pages_needed = pages_needed.saturating_add(1);
-            }
-        }
-        for span in &diff.map_spans {
-            let range = span.guest_gpa..span.guest_end();
-            self.validate_dynamic_range(&range)?;
-            pages_needed = pages_needed.saturating_add(self.estimate_pages_for_span(*span));
-        }
+        let pages_needed = self.estimate_diff_table_pages(diff)?;
 
         if pages_needed > MAX_DIFF_TABLE_PAGES {
             return Err(format!(
@@ -163,16 +148,105 @@ impl NptTable {
         Ok(())
     }
 
-    fn estimate_pages_for_span(&self, span: NptSpan) -> usize {
-        let start = span.guest_gpa;
-        let end_incl = span.guest_end().saturating_sub(1);
-        let pml4_cnt = (((end_incl >> 39) & 0x1FF) - ((start >> 39) & 0x1FF) + 1) as usize;
-        let pdpt_cnt = ((end_incl >> 30) - (start >> 30) + 1) as usize;
-        let pt_cnt = match span.page_size {
-            NptPageSize::Page2M => 0,
-            NptPageSize::Page4K => ((end_incl >> 21) - (start >> 21) + 1) as usize,
+    fn estimate_diff_table_pages(&self, diff: &NptDiff) -> Result<usize, String> {
+        let mut pdpt_keys: Vec<u64> = Vec::new();
+        let mut pd_keys: Vec<u64> = Vec::new();
+        let mut pt_keys: Vec<u64> = Vec::new();
+        // Phase 1 unmap_range prunes empty PDPT/PD/PT pages, so mixed unmap+map diffs must
+        // budget every distinct destination table path rather than assuming pre-unmap paths stay.
+        let may_prune_paths = !diff.unmap_guest_ranges.is_empty();
+        let diff_has_2m = diff
+            .map_spans
+            .iter()
+            .any(|s| s.page_size == NptPageSize::Page2M);
+
+        for range in &diff.unmap_guest_ranges {
+            self.validate_dynamic_range(range)?;
+            // At most two 2 MiB huge pages (head and tail) can require a 4 KiB PT split.
+            if !range.start.is_multiple_of(PAGE_2M) && !self.has_4k_pt(range.start) {
+                pt_keys.push(range.start >> 21);
+            }
+            if !range.end.is_multiple_of(PAGE_2M) {
+                let tail = range.end - PAGE_4K;
+                if !self.has_4k_pt(tail) {
+                    pt_keys.push(tail >> 21);
+                }
+            }
+        }
+
+        for span in &diff.map_spans {
+            let range = span.guest_gpa..span.guest_end();
+            self.validate_dynamic_range(&range)?;
+            let start = span.guest_gpa;
+            let end_incl = span.guest_end().saturating_sub(1);
+
+            let pml4_lo = start >> 39;
+            let pml4_hi = end_incl >> 39;
+            if pml4_hi - pml4_lo + 1 > MAX_DIFF_TABLE_PAGES as u64 {
+                return Err(format!(
+                    "NPT diff spans too many PML4 entries ({})",
+                    pml4_hi - pml4_lo + 1
+                ));
+            }
+            for k in pml4_lo..=pml4_hi {
+                if may_prune_paths || (self.pml4.0[(k & 0x1FF) as usize] & NPT_PRESENT) == 0 {
+                    pdpt_keys.push(k);
+                }
+            }
+
+            let pdpt_lo = start >> 30;
+            let pdpt_hi = end_incl >> 30;
+            if pdpt_hi - pdpt_lo + 1 > MAX_DIFF_TABLE_PAGES as u64 {
+                return Err(format!(
+                    "NPT diff spans too many PDPT entries ({})",
+                    pdpt_hi - pdpt_lo + 1
+                ));
+            }
+            for k in pdpt_lo..=pdpt_hi {
+                if may_prune_paths || self.lookup_pd_pa(k << 30).is_none() {
+                    pd_keys.push(k);
+                }
+            }
+
+            if span.page_size == NptPageSize::Page4K {
+                let pt_lo = start >> 21;
+                let pt_hi = end_incl >> 21;
+                if pt_hi - pt_lo + 1 > MAX_DIFF_TABLE_PAGES as u64 {
+                    return Err(format!(
+                        "NPT diff spans too many 4 KiB PT tables ({})",
+                        pt_hi - pt_lo + 1
+                    ));
+                }
+                for k in pt_lo..=pt_hi {
+                    if may_prune_paths || diff_has_2m || !self.has_4k_pt(k << 21) {
+                        pt_keys.push(k);
+                    }
+                }
+            }
+        }
+
+        pdpt_keys.sort_unstable();
+        pdpt_keys.dedup();
+        pd_keys.sort_unstable();
+        pd_keys.dedup();
+        pt_keys.sort_unstable();
+        pt_keys.dedup();
+
+        Ok(pdpt_keys
+            .len()
+            .saturating_add(pd_keys.len())
+            .saturating_add(pt_keys.len()))
+    }
+
+    fn has_4k_pt(&self, gpa: u64) -> bool {
+        let Some(pd_pa) = self.lookup_pd_pa(gpa) else {
+            return false;
         };
-        pml4_cnt.saturating_add(pdpt_cnt).saturating_add(pt_cnt)
+        let Some(pd) = self.pages.get(&pd_pa) else {
+            return false;
+        };
+        let pde = pd.0[((gpa >> 21) & 0x1FF) as usize];
+        (pde & NPT_PRESENT) != 0 && (pde & NPT_PS_HUGE) == 0
     }
 
     fn validate_dynamic_range(&self, range: &Range<u64>) -> Result<(), String> {

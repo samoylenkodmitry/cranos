@@ -805,6 +805,9 @@ unsafe fn service_gpu_ctrl_tx(dev: &mut VirtioMmioDev, gbase: u64, ram_bytes: us
                 } else if !was_ready && crate::gpu_bridge::is_service_ready() {
                     crate::kprintln!("[gpu-service] OP_HELLO ready on 0xD000_5000");
                 }
+                while let Some(err) = crate::gpu_bridge::take_last_error() {
+                    crate::kprintln!("[venus-bridge] {err}");
+                }
             }
             if (flags & VRING_DESC_F_NEXT) == 0 {
                 break;

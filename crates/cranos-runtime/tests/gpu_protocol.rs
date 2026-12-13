@@ -1,8 +1,9 @@
 use cranos_runtime::gpu_protocol::{
     ClientOpenResp, CreateBlobReq, CreateBlobResp, ExportBlobResp, FenceEvent,
     FenceSubmissionLedger, Frame, FrameDecoder, GrantedBlobPageTable, HEADER_BYTES, HelloResp,
-    MAX_PAYLOAD, MAX_QUEUES_PER_CLIENT, MapBlobResp, Opcode, PfnRun, ServiceBackingRegions,
-    WIRE_MAGIC, WIRE_VERSION, WireStatus, validate_pfn_runs_to_spans,
+    MAX_PAYLOAD, MAX_QUEUES_PER_CLIENT, MapBlobResp, NvencBindReq, NvencEncodeResp, NvencInitReq,
+    Opcode, PfnRun, ServiceBackingRegions, WIRE_MAGIC, WIRE_VERSION, WireStatus,
+    validate_pfn_runs_to_spans,
 };
 use cranos_runtime::gpu_service::{BlobCacheMode, ClientGrant, RevocationId};
 use cranos_runtime::npt_plan::{NptMemoryType, NptPageSize, PAGE_2M, PAGE_4K};
@@ -104,6 +105,99 @@ fn streaming_frame_codec_matches_c_header_layout_and_rejects_corrupt_frames() {
     let exp = ExportBlobResp::decode(&[1, 0, 0, 0, 1, 0, 0, 0]).unwrap();
     assert_eq!(exp.fd_type, 1);
     assert!(exp.exportable);
+
+    let nv_init = Frame::nvenc_init(
+        7,
+        6,
+        NvencInitReq {
+            width: 2048,
+            height: 1024,
+            fps_num: 90,
+            fps_den: 1,
+            bitrate_bps: 60_000_000,
+            max_bitrate_bps: 80_000_000,
+            codec: 0,
+            format: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(nv_init.payload.len(), 32);
+    assert!(Frame::nvenc_init(
+        0,
+        6,
+        NvencInitReq {
+            width: 2048,
+            height: 1024,
+            fps_num: 90,
+            fps_den: 1,
+            bitrate_bps: 60_000_000,
+            max_bitrate_bps: 80_000_000,
+            codec: 0,
+            format: 0,
+        }
+    )
+    .is_err());
+
+    let nv_bind = Frame::nvenc_bind_resource(
+        7,
+        7,
+        NvencBindReq {
+            res_handle: 42,
+            slot_id: 3,
+            pitch: 0,
+            mem_size: 8 << 20,
+            offset: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(nv_bind.payload.len(), 32);
+    assert!(Frame::nvenc_bind_resource(
+        7,
+        7,
+        NvencBindReq {
+            res_handle: 42,
+            slot_id: 8,
+            pitch: 0,
+            mem_size: 8 << 20,
+            offset: 0,
+        }
+    )
+    .is_err());
+    assert!(Frame::nvenc_bind_resource(
+        7,
+        7,
+        NvencBindReq {
+            res_handle: 42,
+            slot_id: 0,
+            pitch: 0,
+            mem_size: 4096,
+            offset: 4096,
+        }
+    )
+    .is_err());
+
+    assert_eq!(Frame::nvenc_encode_slot(7, 8, 3, 1, 99).unwrap().payload.len(), 16);
+    assert_eq!(Frame::nvenc_unbind_slot(7, 9, 3).unwrap().payload.len(), 8);
+    assert_eq!(Frame::nvenc_shutdown(7, 10).unwrap().payload.len(), 0);
+    assert_eq!(Frame::nvenc_read_chunk(7, 11, 99, 1024, 4096).unwrap().payload.len(), 16);
+    assert!(Frame::nvenc_read_chunk(7, 11, 99, 0, 0).is_err());
+
+    let mut enc_resp = Vec::new();
+    enc_resp.extend_from_slice(&99u64.to_le_bytes());
+    enc_resp.extend_from_slice(&10u32.to_le_bytes());
+    enc_resp.extend_from_slice(&4u32.to_le_bytes());
+    enc_resp.extend_from_slice(&1950u32.to_le_bytes());
+    enc_resp.extend_from_slice(&3u32.to_le_bytes());
+    enc_resp.extend_from_slice(&[0, 0, 0, 1]);
+    let decoded_enc = NvencEncodeResp::decode(&enc_resp).unwrap();
+    assert_eq!(decoded_enc.frame_index, 99);
+    assert_eq!(decoded_enc.total_bitstream_bytes, 10);
+    assert_eq!(decoded_enc.encode_us, 1950);
+    assert_eq!(decoded_enc.chunk, vec![0, 0, 0, 1]);
+    assert!(NvencEncodeResp::decode(&enc_resp[..23]).is_err());
+    let mut bad_chunk = enc_resp.clone();
+    bad_chunk[12..16].copy_from_slice(&11u32.to_le_bytes());
+    assert!(NvencEncodeResp::decode(&bad_chunk).is_err());
 
     let mut fence_bytes = Vec::new();
     fence_bytes.extend_from_slice(&1u32.to_le_bytes());

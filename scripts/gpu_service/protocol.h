@@ -27,9 +27,15 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_POLL_FENCES      = 13,
     CRANOS_GPU_OP_EXPORT_BLOB_INFO   = 14,
     CRANOS_GPU_OP_PING_WORKER        = 15,
-    CRANOS_GPU_OP_CONFIRM_REVOCATION = 16,
+    CRANOS_GPU_OP_CONFIRM_REVOCATION  = 16,
     CRANOS_GPU_OP_CTX_ATTACH_RESOURCE = 17,
     CRANOS_GPU_OP_CTX_DETACH_RESOURCE = 18,
+    CRANOS_GPU_OP_NVENC_INIT          = 19,
+    CRANOS_GPU_OP_NVENC_BIND_RESOURCE = 20,
+    CRANOS_GPU_OP_NVENC_ENCODE_SLOT   = 21,
+    CRANOS_GPU_OP_NVENC_UNBIND_SLOT   = 22,
+    CRANOS_GPU_OP_NVENC_SHUTDOWN      = 23,
+    CRANOS_GPU_OP_NVENC_READ_CHUNK    = 24,
 };
 
 enum cranos_gpu_status {
@@ -155,6 +161,53 @@ struct cranos_gpu_fence_event {
 struct cranos_gpu_export_blob_resp {
     uint32_t fd_type;
     uint32_t exportable;
+};
+
+struct cranos_gpu_nvenc_init_req {
+    uint32_t width;
+    uint32_t height;
+    uint32_t fps_num;
+    uint32_t fps_den;
+    uint32_t bitrate_bps;
+    uint32_t max_bitrate_bps;
+    uint32_t codec;  /* enum cranos_nvenc_codec */
+    uint32_t format; /* enum cranos_nvenc_format */
+};
+
+struct cranos_gpu_nvenc_bind_req {
+    uint32_t res_handle;
+    uint32_t slot_id;
+    uint32_t pitch; /* 0 for tiled VK_IMAGE_TILING_OPTIMAL CUDAARRAY; >= width*4 for linear */
+    uint32_t reserved;
+    uint64_t mem_size;
+    uint64_t offset;
+};
+
+struct cranos_gpu_nvenc_encode_req {
+    uint32_t slot_id;
+    uint32_t flags;
+    uint64_t frame_index;
+};
+
+struct cranos_gpu_nvenc_encode_resp {
+    uint64_t frame_index;
+    uint32_t total_bitstream_bytes;
+    uint32_t chunk_bytes;
+    uint32_t encode_us;
+    uint32_t picture_type;
+    /* Followed by chunk_bytes of Annex-B HEVC/H.264 bitstream; any remaining bytes
+     * (total_bitstream_bytes > chunk_bytes) are fetched via CRANOS_GPU_OP_NVENC_READ_CHUNK. */
+};
+
+struct cranos_gpu_nvenc_unbind_req {
+    uint32_t slot_id;
+    uint32_t reserved;
+};
+
+struct cranos_gpu_nvenc_chunk_req {
+    uint64_t frame_index;
+    uint32_t offset;
+    uint32_t max_len;
 };
 
 #endif /* CRANOS_GPU_SERVICE_PROTOCOL_H */

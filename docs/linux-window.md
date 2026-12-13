@@ -39,7 +39,7 @@ python3 scripts/test_linux_app.py --efi dist/cranos.efi \
 
 The **Apps** button in the Guest title bar opens the session list. A blue button starts an isolated guest. A green button resumes a running session. Both guests keep running while you switch. The desktop displays one session at a time. Closing the selected session returns to the other one. Each isolated session has separate temporary storage. A headless workspace can run at the same time. The sketch pad and remote display still require an empty Guest window.
 
-The image builder can also install a group of trusted programs. The group shares one guest account and one temporary home. The programs can see each other's files and input. The group has a single network policy. The builder requires an explicit `--share-web` grant for group web access. Individual grants stay with the individual entries. A group with Steam can also use `--share-steam-ports` to grant every member access to ports 27015 through 27050. A web grant alone leaves those ports closed. The group uses Xfwm4 for window management. Alt+Tab switches between programs inside the group. Closing one client leaves the other running. The CranOS close control ends the entire session.
+The image builder can also install a group of trusted programs. The group shares one guest account. Its home remains temporary unless the installer assigns a volume to the group. The programs can see each other's files and input. The group has a single network policy. The builder requires an explicit `--share-web` grant for group web access. Individual grants stay with the individual entries. A group with Steam can also use `--share-steam-ports` to grant every member access to ports 27015 through 27050. A web grant alone leaves those ports closed. The group uses Xfwm4 for window management. Alt+Tab switches between programs inside the group. Closing one client leaves the other running. The CranOS close control ends the entire session.
 
 The following test uses Arch packages for Xfwm4 and Xfconf. It also needs D-Bus and xprop. The example adds a third entry to the catalog. The existing individual entries remain available. The guest disk contains each installed program only once.
 
@@ -90,7 +90,7 @@ desktop wine Wine configuration
 desktop steam+web+ports=27015-27050+ram=3072 Steam for Windows
 ```
 
-The [Windows guest guide](windows.md) covers Wine and Steam. The current guest uses software rendering. Wine places its overlay in the guest home. A temporary launch discards the overlay on close.
+The [Windows guest guide](windows.md) covers Wine and Steam. The current guest uses software rendering. Wine keeps a saved overlay on the same volume as the guest home. A temporary launch discards the overlay on close.
 
 ## Compiler fixture
 

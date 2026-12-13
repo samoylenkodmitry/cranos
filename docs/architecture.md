@@ -46,7 +46,7 @@ The first hardware test opened an offline archive in Chrome. Installed applicati
 
 ### 4. Steam and graphics
 
-The [Wine guest](windows.md) uses the existing Linux launcher. The boot catalog sets a memory limit for each application. The network grant can include a short range of public ports. The guest image supplies Wine and the Windows client. Each session writes to its own temporary overlay. A fresh launch loses the Steam session. The next test requires the owner to sign in through Steam Guard and launch a game through the library.
+The [Wine guest](windows.md) uses the existing Linux launcher. The boot catalog sets a memory limit for each application. The network grant can include a short range of public ports. The guest image supplies Wine and the Windows client. The Windows prefix follows the installation's [home grant](linux-homes.md). Temporary launches discard the overlay. The Steam client still needs a successful sign-in and a library check after restart.
 
 Prove graphics ownership on a machine with one GPU. Chrome must report accelerated compositing and rasterization. Verify the renderer with actual GPU work in the guest. Count host desktop copies separately. Reserve desktop memory and bound inference submissions. Exercise model eviction and cancellation while the display stays responsive. Verify recovery after a lost GPU context. A reset round trip alone cannot demonstrate usable guest graphics.
 

@@ -1,6 +1,6 @@
 # Linux application homes
 
-A trusted catalog entry can grant one writable block volume to an installed guest. The launcher shows **Saved** and **Temporary** for that entry. A saved launch mounts the volume at `/tmp/home`. A temporary launch receives a fresh directory without the disk. An entry without a grant keeps its original temporary behavior.
+A trusted catalog entry can grant one writable block volume to an installed guest. The launcher shows **Saved** and **Temporary** for that entry. A saved launch mounts the volume under a root-only directory. The guest sees its files at `/tmp/home`. A temporary launch receives a fresh directory without the disk. An entry without a grant keeps its original temporary behavior.
 
 A group shares one guest account. The group needs its own volume. The individual launch entries keep their own grants. Every group member can read and change the shared home. Two guests cannot open the same volume for writing. The parser rejects repeated IDs. The launcher rejects a missing or ambiguous volume and does not fall back to a temporary profile.
 
@@ -31,17 +31,25 @@ The builder accepts `--home shared=ID` for an explicit trusted group. A saved la
 -drive if=none,id=calculator,format=raw,file=dist/homes/calculator.img -device nvme,drive=calculator,serial=CALCULATOR
 ```
 
-The 4096-byte header contains a magic value and the volume ID followed by the little-endian payload length. The guest sees only the ext4 payload through a third virtio-blk device at `0xd0004000` on IRQ 3. The host checks every request against the assigned range and waits for an NVMe flush on writes. The guest identifies storage by the virtual device serial. A failed host write blocks further writes for that session.
+The 4096-byte header contains a magic value and the volume ID followed by the little-endian payload length. The header can declare a smaller payload than the namespace. The host excludes the header and any unused tail. The guest sees only the ext4 payload through a third virtio-blk device at `0xd0004000` on IRQ 3. The host checks every request against the assigned range and waits for an NVMe flush on writes. The guest identifies storage by the virtual device serial. A failed host write blocks further writes for that session.
 
 ## Privacy and verification
 
 The volume ID selects a disk. It provides no authentication or encryption. The guest owns its filesystem. The boot catalog and system image must come from trusted storage. Keep saved profiles private. Use a fresh HTTP token and `--no-vnc` on a trusted network for private sessions. The HTTP token alone leaves VNC open. Check that `/health` returns `vnc_port` zero before signing in.
 
-The [guest test](../scripts/test_linux_homes.py) uses its own new volumes. It modifies a copy of an image containing Chrome and XCalc. The browser uses a local test page with no network access. The test stops QEMU with Chrome running and swaps the drive order for the next boot. It also checks a temporary launch and failure cases.
+The [guest test](../scripts/test_linux_homes.py) uses its own new volumes. It modifies a copy of an image containing Chrome and XCalc. The browser uses a local test page with no network access. The test stops QEMU with Chrome running and swaps the drive order for the next boot. The test runs XCalc alongside saved Chrome. It also opens a temporary Chrome session while the saved session is still active. Missing volumes and duplicate IDs must prevent launch. An injected NVMe write failure must prevent a silent fallback. The final boot uses the original disks.
 
 ```sh
 python3 scripts/test_guest_volume.py
 python3 scripts/test_linux_homes.py --efi dist/cranos.efi \
   --kernel /boot/vmlinuz-linux-lts --initrd dist/homes/CRANOSBL.CPO \
   --bundle dist/homes/apps --capture dist/homes/test
+```
+
+The Wine test needs a [Wine image](windows.md) built with the same version of the launcher. The first boot runs Windows cmd.exe and creates a file on drive C. The next boot writes a second marker only if cmd.exe finds the first file. Both boots must show Wine configuration.
+
+```sh
+python3 scripts/test_linux_homes.py --wine --efi dist/cranos.efi \
+  --kernel /boot/vmlinuz-linux-lts --initrd dist/homes/CRANOSBL.CPO \
+  --bundle dist/linux/wine --capture dist/homes/wine
 ```

@@ -20,15 +20,15 @@ impl Volume {
             let Some(bytes) = info.total_sectors.checked_mul(info.sector_size as u64) else {
                 continue;
             };
-            let Some(len) = block_volume::capacity(bytes) else {
-                continue;
-            };
             if !matches!(info.sector_size, 512 | 4096) {
                 continue;
             }
             let mut header = [0; HEADER];
             nvme::read_bytes(disk, 0, &mut header)?;
-            if header == id.header(len) && selected.replace((disk, len)).is_some() {
+            let Some(len) = block_volume::capacity(id, &header, bytes) else {
+                continue;
+            };
+            if selected.replace((disk, len)).is_some() {
                 return Err("duplicate Linux home volume");
             }
         }

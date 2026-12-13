@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Boot fresh CranOS instances against disposable Linux homes. No network or user profiles."""
 import argparse
+import mmap
 from pathlib import Path
 import secrets
 import shutil
@@ -17,10 +18,19 @@ from test_rust_app import Desktop
 from test_task_boot import probe
 
 
-def fixture(tmp, source):
-    # Work on a copy. Use the installed Chrome binary with a local page.
+def fixture(tmp, source, wine):
+    # Never edit the original installation.
     image = tmp / "desktop.img"
     shutil.copyfile(source, image)
+    if wine:
+        # The second marker requires cmd.exe to see its own first file.
+        (tmp / "windows").write_text(r"""set -eu
+wine cmd.exe /c 'if exist C:\saved.txt (echo cran-reopened>C:\again.txt) else (echo cran-written>C:\saved.txt)'
+exec wine winecfg.exe
+""")
+        subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=tmp, text=True, check=True,
+                       input="rm /apps/wine.sh\nwrite windows /apps/wine.sh\n")
+        return image
     (tmp / "storage.html").write_text("""<!doctype html><meta charset=utf-8>
 <body style="font:32px sans-serif;color:white;padding:3em">
 <script>
@@ -78,7 +88,8 @@ def check(client, capture, phase, volume):
                 prev = y
         # A running saved browser offers only Resume and Temporary.
         hidden = int(alongside_browser and not temporary)
-        assert len(tops) == 2 - hidden and index >= hidden, tops
+        count = 1 if phase.startswith("wine") else 2
+        assert len(tops) == count - hidden and index >= hidden, tops
         d.click(tops[index - hidden])
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
@@ -123,18 +134,26 @@ def check(client, capture, phase, volume):
              lambda b: region(b, 380, 390, 800, 300).count(pixel) > 200000)
         print("PASS", phase, "Chrome", "restored" if warm else "fresh", "temporary" if temporary else "saved", flush=True)
         if phase == "first":
+            started = time.monotonic()
             # The browser batches storage writes. The rendered page alone
             # proves no durability. The marker never appears in the HTML.
-            import mmap
             with volume.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as disk:
-                deadline = time.monotonic() + 90
+                deadline = started + 30
                 while disk.find(b"cran-os-profile-commit-sample") == -1:
                     assert time.monotonic() < deadline, "no storage commit"
                     d.screen("clock")
                     time.sleep(2)
-            print("PASS observed Chrome's write on the private disk", flush=True)
+            print(f"PASS observed Chrome's write on the private disk after {time.monotonic() - started:.2f}s", flush=True)
         return session
 
+    if phase.startswith("wine"):
+        start(0)
+        wait("winecfg", lambda b: region(b, 306, 320, 302, 155).count(b"\xff\xff\xff") > 33000)
+        with volume.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as disk:
+            assert disk.find(b"cran-written\r\n") != -1
+            assert (disk.find(b"cran-reopened\r\n") != -1) == (phase == "wine-restart")
+        print("PASS", phase, "Windows prefix and Wine configuration", flush=True)
+        return
     if phase == "first":
         browser(False)
         # Leave Chrome open. The enclosing QEMU instance stops abruptly.
@@ -157,17 +176,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--wine", action="store_true", help="exercise a Wine image instead of Chrome and XCalc")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
-        browser = tmp / "browser.img"
+        primary = tmp / "primary.img"
         calc = tmp / "calc.img"
         catalog = tmp / "LINUX.CFG"
-        catalog.write_text(f"desktop chrome+home={create(browser, 512)} Chrome\n"
-                           f"desktop calc+home={create(calc, 256)} Calculator\n")
+        volume_id = create(primary, 512)
+        if args.wine:
+            catalog.write_text(f"desktop wine+home={volume_id} Wine\n")
+        else:
+            catalog.write_text(f"desktop chrome+home={volume_id} Chrome\n"
+                               f"desktop calc+home={create(calc, 256)} Calculator\n")
+        # Give the namespace unused space after the designated payload.
+        with primary.open("r+b") as f:
+            f.truncate(640 << 20)
         disk = tmp / "data.img"
-        apps = fixture(tmp, args.bundle / "desktop.img")
+        apps = fixture(tmp, args.bundle / "desktop.img", args.wine)
         build_gpt_ext4_disk(str(apps), str(disk), str(tmp / "root"), kernel=str(args.kernel))
         token = secrets.token_hex(32)
         boot = tmp / "esp.img"
@@ -177,21 +204,25 @@ def main():
 
         def run(phase, disks):
             probe(tmp, boot, model_disk=disk, memory_mib=8192, volumes=disks, console_token=token, no_vnc=True,
-                  exercise=lambda port: check(CranosClient("127.0.0.1", port, token=token), args.capture, phase, browser))
+                  exercise=lambda port: check(CranosClient("127.0.0.1", port, token=token), args.capture, phase, primary))
 
-        run("first", [browser, calc])
-        run("restart", [calc, browser])
+        if args.wine:
+            run("wine-first", [primary])
+            run("wine-restart", [primary])
+            return
+        run("first", [primary, calc])
+        run("restart", [calc, primary])
         run("missing", [calc])
         duplicate = tmp / "duplicate.img"
-        shutil.copyfile(browser, duplicate)
-        run("duplicate", [browser, duplicate])
+        shutil.copyfile(primary, duplicate)
+        run("duplicate", [primary, duplicate])
         # Fail all writes to a disposable copy at the emulated NVMe boundary.
         # Discovery still succeeds. The guest must never start with a temporary
         # profile after the requested volume failed to mount.
         faults = tmp / "write-errors"
         faults.write_text('[inject-error]\nevent = "write_aio"\nerrno = "5"\n')
         run("failed-write", [f"blkdebug:{faults}:{duplicate}"])
-        run("recovery", [browser, calc])
+        run("recovery", [primary, calc])
 
 
 if __name__ == "__main__":

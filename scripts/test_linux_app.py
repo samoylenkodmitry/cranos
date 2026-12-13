@@ -42,6 +42,7 @@ def picker(desktop, state):
     assert state()["menu"], state()
     return desktop.screen("apps-menu")
 
+
 def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
           expect_import=None, expect_render=None, parallel=False, shared=False):
     desktop = Desktop(client, capture)

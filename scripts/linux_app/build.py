@@ -50,7 +50,7 @@ class Image:
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "x11.c",
                         "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         self.binary(bridge, "x11")
-        for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount",
+        for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):
             self.binary("/usr/bin/" + program)
         self.put("/usr/bin/bash", "usr/bin/sh")

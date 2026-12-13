@@ -27,9 +27,15 @@ impl Id {
     }
 }
 
-pub fn capacity(total: u64) -> Option<u64> {
-    let len = total.checked_sub(HEADER as u64)?;
-    (len.is_multiple_of(MIB) && (64 * MIB..=65536 * MIB).contains(&len)).then_some(len)
+/// A larger namespace can contain a smaller provisioned volume. Its
+/// remaining space is outside the grant, even for a sector-aligned request.
+pub fn capacity(id: Id, header: &[u8; HEADER], total: u64) -> Option<u64> {
+    let len = u64::from_le_bytes(header[24..32].try_into().ok()?);
+    (len.is_multiple_of(MIB)
+        && (64 * MIB..=65536 * MIB).contains(&len)
+        && len <= total.checked_sub(HEADER as u64)?
+        && *header == id.header(len))
+        .then_some(len)
 }
 
 pub fn translate(capacity: u64, offset: u64, len: usize) -> Option<u64> {
@@ -47,9 +53,20 @@ mod tests {
     #[test]
     fn only_a_provisioned_disk_matches() {
         let id = Id::parse("00112233445566778899aabbccddeeff").unwrap();
-        assert_eq!(capacity(64 * MIB + 4096), Some(64 * MIB));
-        assert_eq!(capacity(64 * MIB), None);
-        assert_eq!(capacity(512), None);
+        let header = id.header(64 * MIB);
+        assert_eq!(capacity(id, &header, 64 * MIB + 4096), Some(64 * MIB));
+        assert_eq!(capacity(id, &header, 1_000_000_000_000), Some(64 * MIB));
+        assert_eq!(capacity(id, &header, 64 * MIB), None);
+        assert_eq!(capacity(id, &header, 512), None);
+        for len in [0, 63 * MIB, 64 * MIB + 512, 65537 * MIB, u64::MAX] {
+            assert_eq!(capacity(id, &id.header(len), u64::MAX), None);
+        }
+        let mut other = header;
+        other[12] ^= 1;
+        assert_eq!(capacity(id, &other, 128 * MIB), None);
+        other = header;
+        other[32] = 1;
+        assert_eq!(capacity(id, &other, 128 * MIB), None);
         assert_ne!(id.header(MIB), id.header(2 * MIB));
         assert_eq!(id.header(64 * MIB)[8..11], [0, 17, 34]);
         assert!(Id::parse("00000000000000000000000000000000").is_none());

@@ -893,13 +893,17 @@ async unsafe fn run_guest_sliced(
         let orig_hsave = rdmsr(MSR_VM_HSAVE_PA);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
-        let inject_pic_irq = |vmcb: u64, icw_step: u8, vec_base: u8, imr: u8, irq: u8| -> bool {
+        let mut last_tick = core::arch::x86_64::_rdtsc();
+        let inject_pic_irq = |vmcb: u64, icw_step: u8, vec_base: u8, imr: u8, irq: u8, tick: &mut u64| -> bool {
             let can_deliver = icw_step == 0
                 && vec_base >= 0x20
                 && (imr & (1u8 << irq)) == 0
                 && (rd_u64(vmcb, SAVE_RFLAGS) & (1 << 9)) != 0;
             if can_deliver && (rd_u64(vmcb, VMCB_EVENTINJ) & (1 << 31)) == 0 {
                 wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | (vec_base.wrapping_add(irq) as u64));
+                if irq == 0 {
+                    *tick = core::arch::x86_64::_rdtsc();
+                }
             }
             can_deliver
         };
@@ -940,11 +944,11 @@ async unsafe fn run_guest_sliced(
                 // before the next tick, starving other Linux tasks indefinitely.
                 // Offer one coalesced timer tick on wake. Respect the guest PIC,
                 // interrupt shadow and any already pending device event.
-                if idle_poll && resumed.wrapping_sub(slice_start) >= tick_cycles
+                if idle_poll && resumed.wrapping_sub(last_tick) >= tick_cycles
                     && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
                 {
                     let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
-                    inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq);
+                    inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
                 }
                 slice_start = resumed;
             }
@@ -970,7 +974,7 @@ async unsafe fn run_guest_sliced(
                     // Deliver pending `virtio-blk` IRQ 5/6 ahead of periodic 8259 IRQ 0 ticks.
                     if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
                         let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
-                        inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq);
+                        inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
                     }
                 }
                 VMEXIT_IOIO => {
@@ -1281,7 +1285,7 @@ async unsafe fn run_guest_sliced(
                         if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
                             && let Some(irq) = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq)
                         {
-                            inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq);
+                            inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
                         }
                     } else {
                         break;
@@ -1291,7 +1295,7 @@ async unsafe fn run_guest_sliced(
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 1 };
                     let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
-                    if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq) {
+                    if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick) {
                         wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
                         wr_u64(v, SAVE_RIP, next_pc);
                         intr_exits = intr_exits.saturating_add(1);
@@ -1756,7 +1760,10 @@ pub async fn workspace_job(
     pack_crws_disk(files, &mut ws_disk)?;
     cranos_runtime::checkpoint().await;
 
-    let cmd = WORKSPACE_LINUX_CMDLINE.as_bytes();
+    // This guest reads the host TSC directly. The emulated PIT does not
+    // give Linux a usable calibration interval, especially across yields.
+    let command_line = format!("{WORKSPACE_LINUX_CMDLINE} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000);
+    let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;

@@ -7,8 +7,14 @@
  * - Each `CLIENT_OPEN` forks an isolated per-client worker process running headless Venus
  *   `virglrenderer` (`VIRGL_RENDERER_VENUS | VIRGL_RENDERER_NO_VIRGL |
  *   VIRGL_RENDERER_USE_EXTERNAL_BLOB | VIRGL_RENDERER_RENDER_SERVER`) backed by the RTX 2070.
- * - If one app guest triggers a fatal GPU/Vulkan/worker crash, only that client's forked worker
- *   exits; sibling app guests keep their own isolated workers and Vulkan state untouched.
+ * - All supervisor<->worker I/O (both request write and response read, plus capability probe
+ *   child wait) is non-blocking and bounded by a single CLOCK_MONOTONIC deadline so a wedged
+ *   or non-reading worker can never stall sibling clients.
+ * - Supervisor validates worker reply opcode, sequence, client_generation, and reserved bits
+ *   before forwarding to CranOS.
+ * - `MAP_BLOB` returns `pfn_run_count = 0` until supervisor-owned backing lifetime pinning and
+ *   hypervisor NPT revocation acknowledgement are wired; worker-owned pagemap PFNs are never
+ *   exposed as NPT backing.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -24,6 +30,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <virgl/virglrenderer.h>
@@ -31,9 +38,9 @@
 #include "protocol.h"
 
 #define MAX_FENCE_QUEUE          256u
-#define MAX_PFN_RUNS             1024u
 #define WORKER_INIT_TIMEOUT_MS   10000
 #define WORKER_REPLY_TIMEOUT_MS  5000
+#define WORKER_CLOSE_TIMEOUT_MS  150
 
 struct fence_ring {
     struct cranos_gpu_fence_event items[MAX_FENCE_QUEUE];
@@ -62,22 +69,58 @@ static void cb_write_context_fence(void *cookie, uint32_t ctx_id, uint32_t ring_
     }
 }
 
-static bool read_exact_timeout(int fd, void *buf, size_t len, int timeout_ms) {
+static int64_t monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static int64_t deadline_after_ms(int timeout_ms) {
+    return monotonic_ns() + (int64_t)timeout_ms * 1000000LL;
+}
+
+static bool set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return false;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static bool poll_until(int fd, short events, int64_t deadline_ns) {
+    for (;;) {
+        int wait_ms = -1;
+        if (deadline_ns >= 0) {
+            int64_t rem_ns = deadline_ns - monotonic_ns();
+            if (rem_ns <= 0) return false;
+            int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+            wait_ms = (rem_ms > 60000) ? 60000 : (int)rem_ms;
+        }
+        struct pollfd pfd = { .fd = fd, .events = events, .revents = 0 };
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) {
+            if (deadline_ns >= 0 && monotonic_ns() >= deadline_ns) return false;
+            continue;
+        }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) return false;
+        if ((pfd.revents & (events | POLLHUP)) != 0) return true;
+        return false;
+    }
+}
+
+static bool read_exact_deadline(int fd, void *buf, size_t len, int64_t deadline_ns) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
     while (got < len) {
-        if (timeout_ms >= 0) {
-            struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-            int pr = poll(&pfd, 1, timeout_ms);
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                return false;
-            }
-            if (pr == 0) return false; /* timed out */
+        if (deadline_ns >= 0 && !poll_until(fd, POLLIN, deadline_ns)) {
+            return false;
         }
         ssize_t n = read(fd, p + got, len - got);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && deadline_ns >= 0) continue;
             return false;
         }
         if (n == 0) return false;
@@ -86,17 +129,17 @@ static bool read_exact_timeout(int fd, void *buf, size_t len, int timeout_ms) {
     return true;
 }
 
-static bool read_exact(int fd, void *buf, size_t len) {
-    return read_exact_timeout(fd, buf, len, -1);
-}
-
-static bool write_exact(int fd, const void *buf, size_t len) {
+static bool write_exact_deadline(int fd, const void *buf, size_t len, int64_t deadline_ns) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
     while (sent < len) {
+        if (deadline_ns >= 0 && !poll_until(fd, POLLOUT, deadline_ns)) {
+            return false;
+        }
         ssize_t n = write(fd, p + sent, len - sent);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && deadline_ns >= 0) continue;
             return false;
         }
         if (n == 0) return false;
@@ -105,8 +148,9 @@ static bool write_exact(int fd, const void *buf, size_t len) {
     return true;
 }
 
-static bool send_msg(int fd, uint16_t opcode, uint32_t status, uint32_t client_gen,
-                     uint64_t seq, const void *payload, uint32_t payload_len) {
+static bool send_msg_deadline(int fd, uint16_t opcode, uint32_t status, uint32_t client_gen,
+                              uint64_t seq, const void *payload, uint32_t payload_len,
+                              int64_t deadline_ns) {
     if (payload_len > CRANOS_GPU_MAX_PAYLOAD) return false;
     struct cranos_gpu_msg_hdr hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -116,65 +160,48 @@ static bool send_msg(int fd, uint16_t opcode, uint32_t status, uint32_t client_g
     hdr.status_or_flags = status;
     hdr.payload_len = payload_len;
     hdr.client_generation = client_gen;
+    hdr.reserved = 0;
     hdr.seq = seq;
-    if (!write_exact(fd, &hdr, sizeof(hdr))) return false;
-    if (payload_len > 0 && !write_exact(fd, payload, payload_len)) return false;
+    if (!write_exact_deadline(fd, &hdr, sizeof(hdr), deadline_ns)) return false;
+    if (payload_len > 0 && !write_exact_deadline(fd, payload, payload_len, deadline_ns)) return false;
     return true;
 }
 
-static int recv_msg_timeout(int fd, struct cranos_gpu_msg_hdr *hdr,
-                            uint8_t *payload_buf, size_t buf_cap, int timeout_ms) {
-    if (!read_exact_timeout(fd, hdr, sizeof(*hdr), timeout_ms)) return -1;
-    if (hdr->magic != CRANOS_GPU_MAGIC || hdr->version != CRANOS_GPU_PROTO_VERSION) return -2;
+static bool send_msg(int fd, uint16_t opcode, uint32_t status, uint32_t client_gen,
+                     uint64_t seq, const void *payload, uint32_t payload_len) {
+    return send_msg_deadline(fd, opcode, status, client_gen, seq, payload, payload_len, -1);
+}
+
+static int recv_msg_deadline(int fd, struct cranos_gpu_msg_hdr *hdr,
+                             uint8_t *payload_buf, size_t buf_cap, int64_t deadline_ns) {
+    if (!read_exact_deadline(fd, hdr, sizeof(*hdr), deadline_ns)) return -1;
+    if (hdr->magic != CRANOS_GPU_MAGIC || hdr->version != CRANOS_GPU_PROTO_VERSION
+        || hdr->reserved != 0) {
+        return -2;
+    }
     if (hdr->payload_len > CRANOS_GPU_MAX_PAYLOAD || hdr->payload_len > buf_cap) return -2;
     if (hdr->payload_len > 0
-        && !read_exact_timeout(fd, payload_buf, hdr->payload_len, timeout_ms)) {
+        && !read_exact_deadline(fd, payload_buf, hdr->payload_len, deadline_ns)) {
         return -1;
     }
     return 0;
 }
 
 static int recv_msg(int fd, struct cranos_gpu_msg_hdr *hdr, uint8_t *payload_buf, size_t buf_cap) {
-    return recv_msg_timeout(fd, hdr, payload_buf, buf_cap, -1);
+    return recv_msg_deadline(fd, hdr, payload_buf, buf_cap, -1);
 }
 
-static uint32_t collect_pfn_runs(const void *ptr, uint64_t size,
-                                 struct cranos_gpu_pfn_run *runs, uint32_t max_runs) {
-    int pfd = open("/proc/self/pagemap", O_RDONLY);
-    if (pfd < 0) return 0;
-    uint64_t va = (uint64_t)(uintptr_t)ptr;
-    uint64_t pages = size / 4096u;
-    uint32_t count = 0;
-    for (uint64_t i = 0; i < pages; i++) {
-        uint64_t entry = 0;
-        off_t off = (off_t)(((va + i * 4096u) >> 12) * sizeof(uint64_t));
-        if (pread(pfd, &entry, sizeof(entry), off) != (ssize_t)sizeof(entry)) {
-            count = 0;
-            break;
-        }
-        if ((entry & (1ULL << 63)) == 0) {
-            count = 0;
-            break;
-        }
-        uint64_t pfn = entry & ((1ULL << 55) - 1ULL);
-        if (pfn == 0) {
-            /* Unprivileged pagemap masks PFNs to 0; report 0 runs cleanly. */
-            count = 0;
-            break;
-        }
-        if (count > 0 && runs[count - 1].guest_pfn + runs[count - 1].page_count == pfn) {
-            runs[count - 1].page_count++;
-        } else if (count < max_runs) {
-            runs[count].guest_pfn = pfn;
-            runs[count].page_count = 1;
-            count++;
-        } else {
-            count = 0;
-            break;
-        }
+static void wait_or_kill_child(pid_t pid, int64_t deadline_ns) {
+    if (pid <= 0) return;
+    int st = 0;
+    while (monotonic_ns() < deadline_ns) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) return;
+        struct timespec slp = { .tv_sec = 0, .tv_nsec = 5000000L }; /* 5 ms */
+        nanosleep(&slp, NULL);
     }
-    close(pfd);
-    return count;
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
 }
 
 static int init_venus_renderer(uint32_t *out_ver, uint32_t *out_size) {
@@ -345,16 +372,15 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
             }
             uint32_t map_info = 0;
             (void)virgl_renderer_resource_get_map_info(req.res_handle, &map_info);
-            struct cranos_gpu_pfn_run *runs =
-                (struct cranos_gpu_pfn_run *)(resp_buf + sizeof(struct cranos_gpu_map_blob_resp));
-            uint32_t run_count = collect_pfn_runs(map_ptr, map_size, runs, MAX_PFN_RUNS);
+            /* Never publish worker-owned pagemap PFNs as guest NPT backing: a worker crash
+             * would release worker VMAs before the hypervisor confirms NPT revocation.
+             * Host-visible NPT PFN runs are emitted only once supervisor-owned backing pinning
+             * and hypervisor revocation acknowledgement are wired. */
             struct cranos_gpu_map_blob_resp resp;
             resp.mapped_size = map_size;
             resp.map_info = map_info;
-            resp.pfn_run_count = run_count;
-            memcpy(resp_buf, &resp, sizeof(resp));
-            uint32_t total = (uint32_t)(sizeof(resp) + (size_t)run_count * sizeof(struct cranos_gpu_pfn_run));
-            send_msg(sock_fd, hdr.opcode, CRANOS_GPU_OK, client_gen, hdr.seq, resp_buf, total);
+            resp.pfn_run_count = 0;
+            send_msg(sock_fd, hdr.opcode, CRANOS_GPU_OK, client_gen, hdr.seq, &resp, sizeof(resp));
             break;
         }
 
@@ -453,6 +479,9 @@ struct client_slot {
 
 static struct client_slot g_clients[CRANOS_GPU_MAX_CLIENTS];
 static uint32_t g_highest_generation = 0;
+static int g_worker_init_timeout_ms = WORKER_INIT_TIMEOUT_MS;
+static int g_worker_reply_timeout_ms = WORKER_REPLY_TIMEOUT_MS;
+static bool g_test_hang_probe = false;
 
 static void reap_workers(void) {
     int st = 0;
@@ -470,6 +499,20 @@ static void reap_workers(void) {
     }
 }
 
+static void kill_worker_slot(struct client_slot *slot) {
+    if (slot->sock_fd >= 0) {
+        close(slot->sock_fd);
+        slot->sock_fd = -1;
+    }
+    if (!slot->dead && slot->pid > 0) {
+        kill(slot->pid, SIGKILL);
+        int st = 0;
+        while (waitpid(slot->pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+    slot->dead = true;
+    reap_workers();
+}
+
 static struct client_slot *find_client(uint32_t gen) {
     if (gen == 0) return NULL;
     for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
@@ -482,27 +525,17 @@ static struct client_slot *find_client(uint32_t gen) {
 
 static void close_client_slot(struct client_slot *slot) {
     if (!slot->in_use) return;
+    int64_t close_deadline = deadline_after_ms(WORKER_CLOSE_TIMEOUT_MS);
     if (slot->sock_fd >= 0) {
         if (!slot->dead) {
-            send_msg(slot->sock_fd, CRANOS_GPU_OP_CLIENT_CLOSE, 0, slot->generation, 0, NULL, 0);
+            (void)send_msg_deadline(slot->sock_fd, CRANOS_GPU_OP_CLIENT_CLOSE, 0,
+                                    slot->generation, 0, NULL, 0, close_deadline);
         }
         close(slot->sock_fd);
         slot->sock_fd = -1;
     }
     if (!slot->dead && slot->pid > 0) {
-        int st = 0;
-        bool exited = false;
-        for (int tries = 0; tries < 20; tries++) {
-            if (waitpid(slot->pid, &st, WNOHANG) == slot->pid) {
-                exited = true;
-                break;
-            }
-            usleep(5000);
-        }
-        if (!exited) {
-            kill(slot->pid, SIGKILL);
-            (void)waitpid(slot->pid, &st, 0);
-        }
+        wait_or_kill_child(slot->pid, close_deadline);
     }
     memset(slot, 0, sizeof(*slot));
     slot->sock_fd = -1;
@@ -513,34 +546,41 @@ static void probe_service_caps(struct cranos_gpu_hello_resp *resp) {
     resp->max_clients = CRANOS_GPU_MAX_CLIENTS;
     resp->nvenc_available = (access("/usr/lib/libnvidia-encode.so.1", R_OK) == 0) ? 1u : 0u;
 
-    /* Probe Venus capset in a short-lived child so the supervisor never loads Vulkan/driver state. */
+    /* Probe Venus capset in a short-lived child under a single monotonic deadline so the
+     * supervisor never loads Vulkan/driver state and cannot stall on an unresponsive probe. */
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return;
     pid_t pid = fork();
     if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
         close(sv[0]);
+        if (g_test_hang_probe) {
+            for (;;) pause();
+        }
         uint32_t info[2] = {0, 0};
         if (init_venus_renderer(&info[0], &info[1]) == 0) {
             virgl_renderer_cleanup(NULL);
         }
-        (void)write_exact(sv[1], info, sizeof(info));
+        (void)write_exact_deadline(sv[1], info, sizeof(info), -1);
         close(sv[1]);
         _exit(0);
     }
     close(sv[1]);
     if (pid > 0) {
-        uint32_t info[2] = {0, 0};
-        if (read_exact(sv[0], info, sizeof(info))) {
-            resp->venus_capset_max_ver = info[0];
-            resp->venus_capset_max_size = info[1];
+        int64_t deadline = deadline_after_ms(g_worker_init_timeout_ms);
+        if (set_nonblocking(sv[0])) {
+            uint32_t info[2] = {0, 0};
+            if (read_exact_deadline(sv[0], info, sizeof(info), deadline)) {
+                resp->venus_capset_max_ver = info[0];
+                resp->venus_capset_max_size = info[1];
+            }
         }
-        int st = 0;
-        (void)waitpid(pid, &st, 0);
+        close(sv[0]);
+        wait_or_kill_child(pid, deadline);
+        return;
     }
     close(sv[0]);
 }
-
-static int g_worker_reply_timeout_ms = WORKER_REPLY_TIMEOUT_MS;
 
 int main(int argc, char **argv) {
     int in_fd = STDIN_FILENO;
@@ -554,11 +594,18 @@ int main(int argc, char **argv) {
             int fd = atoi(argv[++i]);
             in_fd = fd;
             out_fd = fd;
+        } else if (strcmp(argv[i], "--init-timeout-ms") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v < 100) v = 100;
+            if (v > 60000) v = 60000;
+            g_worker_init_timeout_ms = v;
         } else if (strcmp(argv[i], "--worker-timeout-ms") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
             if (v < 100) v = 100;
             if (v > 60000) v = 60000;
             g_worker_reply_timeout_ms = v;
+        } else if (strcmp(argv[i], "--test-hang-probe") == 0) {
+            g_test_hang_probe = true;
         }
     }
     if (device_path) {
@@ -631,14 +678,23 @@ int main(int argc, char **argv) {
             }
             close(sv[1]);
 
+            int64_t init_deadline = deadline_after_ms(g_worker_init_timeout_ms);
+            int sndbuf = 65536;
+            (void)setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
             struct cranos_gpu_msg_hdr init_hdr;
-            if (recv_msg_timeout(sv[0], &init_hdr, resp_buf, CRANOS_GPU_MAX_PAYLOAD,
-                                 WORKER_INIT_TIMEOUT_MS) != 0
-                || init_hdr.status_or_flags != CRANOS_GPU_OK) {
+            bool ok_open = set_nonblocking(sv[0])
+                && recv_msg_deadline(sv[0], &init_hdr, resp_buf, CRANOS_GPU_MAX_PAYLOAD,
+                                     init_deadline) == 0
+                && init_hdr.opcode == CRANOS_GPU_OP_CLIENT_OPEN
+                && init_hdr.client_generation == gen
+                && init_hdr.seq == 0
+                && init_hdr.status_or_flags == CRANOS_GPU_OK
+                && init_hdr.payload_len == sizeof(struct cranos_gpu_client_open_resp);
+            if (!ok_open) {
                 close(sv[0]);
                 kill(pid, SIGKILL);
                 int st = 0;
-                (void)waitpid(pid, &st, 0);
+                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
                 send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, gen, hdr.seq, NULL, 0);
                 continue;
             }
@@ -664,7 +720,8 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        /* Forward per-client command to that client's isolated worker process. */
+        /* Forward per-client command to that client's isolated worker under ONE monotonic deadline
+         * spanning both request write and reply read, and validate worker reply headers strictly. */
         struct client_slot *slot = find_client(hdr.client_generation);
         if (!slot) {
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_UNKNOWN_CLIENT,
@@ -676,24 +733,22 @@ int main(int argc, char **argv) {
                      hdr.client_generation, hdr.seq, NULL, 0);
             continue;
         }
-        if (!send_msg(slot->sock_fd, hdr.opcode, hdr.status_or_flags,
-                      hdr.client_generation, hdr.seq, req_buf, hdr.payload_len)) {
-            slot->dead = true;
-            reap_workers();
+        int64_t req_deadline = deadline_after_ms(g_worker_reply_timeout_ms);
+        if (!send_msg_deadline(slot->sock_fd, hdr.opcode, hdr.status_or_flags,
+                               hdr.client_generation, hdr.seq, req_buf, hdr.payload_len,
+                               req_deadline)) {
+            kill_worker_slot(slot);
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_WORKER_DEAD,
                      hdr.client_generation, hdr.seq, NULL, 0);
             continue;
         }
         struct cranos_gpu_msg_hdr whdr;
-        if (recv_msg_timeout(slot->sock_fd, &whdr, resp_buf, CRANOS_GPU_MAX_PAYLOAD,
-                             g_worker_reply_timeout_ms) != 0) {
-            if (slot->pid > 0) kill(slot->pid, SIGKILL);
-            slot->dead = true;
-            if (slot->sock_fd >= 0) {
-                close(slot->sock_fd);
-                slot->sock_fd = -1;
-            }
-            reap_workers();
+        if (recv_msg_deadline(slot->sock_fd, &whdr, resp_buf, CRANOS_GPU_MAX_PAYLOAD,
+                              req_deadline) != 0
+            || whdr.opcode != hdr.opcode
+            || whdr.seq != hdr.seq
+            || whdr.client_generation != hdr.client_generation) {
+            kill_worker_slot(slot);
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_WORKER_DEAD,
                      hdr.client_generation, hdr.seq, NULL, 0);
             continue;

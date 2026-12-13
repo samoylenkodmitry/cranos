@@ -110,7 +110,8 @@ struct cranos_gpu_map_blob_resp {
     uint64_t mapped_size;
     uint32_t map_info;
     uint32_t pfn_run_count;
-    /* Followed by pfn_run_count entries of cranos_gpu_pfn_run (if pagemap readable). */
+    /* Followed by pfn_run_count entries of cranos_gpu_pfn_run (0 until supervisor-owned
+     * backing lifetime pinning and hypervisor NPT revocation ack are wired). */
 };
 
 struct cranos_gpu_pfn_run {

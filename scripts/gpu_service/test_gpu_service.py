@@ -28,6 +28,7 @@ OP_CLIENT_CLOSE = 3
 OP_GET_CAPSET = 4
 OP_CTX_CREATE = 5
 OP_CTX_DESTROY = 6
+OP_SUBMIT_CMD = 7
 OP_CREATE_FENCE = 12
 OP_PING_WORKER = 15
 
@@ -82,6 +83,36 @@ def main():
             ],
             check=True,
         )
+
+        # 0. Verify unresponsive capability probe child is bounded and reaped cleanly
+        p_client, p_daemon = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        os.set_inheritable(p_daemon.fileno(), True)
+        p_proc = subprocess.Popen(
+            [
+                str(exe),
+                "--fd",
+                str(p_daemon.fileno()),
+                "--init-timeout-ms",
+                "300",
+                "--test-hang-probe",
+            ],
+            pass_fds=(p_daemon.fileno(),),
+        )
+        p_daemon.close()
+        try:
+            t0 = time.monotonic()
+            st, body = rpc(p_client, OP_HELLO, 0, 1)
+            elapsed = time.monotonic() - t0
+            assert st == OK and len(body) == 16
+            _, _, cap_size_hang, _ = struct.unpack("<IIII", body)
+            assert cap_size_hang == 0 and elapsed < 2.0, (
+                f"hung probe expected cap_size=0 within 2s, got {cap_size_hang} in {elapsed:.2f}s"
+            )
+            print(f"HUNG PROBE ISOLATION: bounded HELLO returned in {elapsed:.2f}s (venus_size=0)")
+        finally:
+            p_client.close()
+            p_proc.wait(timeout=10)
+            assert p_proc.returncode == 0, f"hang-probe supervisor exited with {p_proc.returncode}"
 
         s_client, s_daemon = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         os.set_inheritable(s_daemon.fileno(), True)
@@ -172,15 +203,41 @@ def main():
             # 7. Simulate a wedged/hung worker on Client 30 (SIGSTOP): supervisor must kill it
             # after timeout and return ERR_WORKER_DEAD while sibling Client 20 stays healthy.
             os.kill(pid_c, signal.SIGSTOP)
+            t0 = time.monotonic()
             st, _ = rpc(s_client, OP_PING_WORKER, 30, seq)
+            elapsed = time.monotonic() - t0
             seq += 1
-            assert st == ERR_WORKER_DEAD, f"expected ERR_WORKER_DEAD for hung client 30, got {st}"
+            assert st == ERR_WORKER_DEAD and elapsed < 2.5, (
+                f"expected ERR_WORKER_DEAD within 2.5s for hung client 30, got {st} in {elapsed:.2f}s"
+            )
             st, _ = rpc(s_client, OP_PING_WORKER, 20, seq)
             seq += 1
             assert st == OK
-            print("HANG ISOLATION: hung client 30 reaped on timeout; client 20 stayed healthy")
+            print(f"HANG ISOLATION: hung client 30 reaped in {elapsed:.2f}s; client 20 stayed healthy")
 
-            for gen in (20, 30):
+            # 8. Simulate a non-reading worker that fills the supervisor->worker send buffer:
+            # send a max-sized 256 KiB SUBMIT_CMD frame to a SIGSTOPped worker and verify the
+            # single monotonic deadline aborts the blocked write and leaves sibling Client 20 usable.
+            st, body = rpc(s_client, OP_CLIENT_OPEN, 40, seq)
+            seq += 1
+            assert st == OK
+            pid_d = struct.unpack("<IIII", body)[0]
+            os.kill(pid_d, signal.SIGSTOP)
+            big_ndw = (256 * 1024 - 8) // 4
+            big_submit = struct.pack("<II", 1, big_ndw) + (b"\x00" * (big_ndw * 4))
+            t0 = time.monotonic()
+            st, _ = rpc(s_client, OP_SUBMIT_CMD, 40, seq, big_submit)
+            elapsed = time.monotonic() - t0
+            seq += 1
+            assert st == ERR_WORKER_DEAD and elapsed < 2.5, (
+                f"expected write-timeout ERR_WORKER_DEAD within 2.5s, got {st} in {elapsed:.2f}s"
+            )
+            st, caps20 = rpc(s_client, OP_GET_CAPSET, 20, seq, struct.pack("<II", CAPSET_VENUS, 0))
+            seq += 1
+            assert st == OK and len(caps20) == cap_size
+            print(f"NON-READING WORKER ISOLATION: 256 KiB blocked write timed out in {elapsed:.2f}s; client 20 still serves Venus capset")
+
+            for gen in (20, 30, 40):
                 st, _ = rpc(s_client, OP_CLIENT_CLOSE, gen, seq)
                 seq += 1
                 assert st == OK

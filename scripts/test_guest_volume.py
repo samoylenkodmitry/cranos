@@ -19,12 +19,15 @@ class Volume(unittest.TestCase):
                 image = Image(tree)
                 image.write("etc/resolv.conf", "nameserver 10.77.0.1\n")
                 image.write("etc/fonts/fonts.conf", "font fixture")
+                source = private / "keys"
+                source.write_text("fixture")
+                image.put(source, "etc/xdg/xfce4/keys.xml")
             finally:
                 os.umask(old)
             self.assertEqual(private.stat().st_mode & 0o077, 0)
-            for name in ("etc", "etc/fonts"):
+            for name in ("etc", "etc/fonts", "etc/xdg", "etc/xdg/xfce4"):
                 self.assertEqual((tree / name).stat().st_mode & 0o777, 0o755)
-            for name in ("etc/resolv.conf", "etc/fonts/fonts.conf"):
+            for name in ("etc/resolv.conf", "etc/fonts/fonts.conf", "etc/xdg/xfce4/keys.xml"):
                 self.assertEqual((tree / name).stat().st_mode & 0o777, 0o644)
 
     def test_binding_does_not_change_other_entries(self):

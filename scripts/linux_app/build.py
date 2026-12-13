@@ -20,25 +20,29 @@ class Image:
     def __init__(self, root):
         self.root = root
 
+    def target(self, name):
+        dst = self.root / str(name).lstrip("/")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        # Root copies /etc at boot. DNS, fonts and window manager shortcuts
+        # must remain accessible to the guest under a private host umask.
+        if dst.is_relative_to(self.root / "etc"):
+            for parent in dst.parents:
+                if parent == self.root:
+                    break
+                parent.chmod(0o755)
+        return dst
+
     def put(self, src, dst=None):
         src = Path(src)
-        target = self.root / str(dst or src).lstrip("/")
-        target.parent.mkdir(parents=True, exist_ok=True)
+        target = self.target(dst or src)
         if not target.exists():
             shutil.copyfile(src, target)
             target.chmod(0o755 if src.stat().st_mode & 0o111 else 0o644)
 
     def write(self, name, data):
-        dst = self.root / name
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst = self.target(name)
         dst.write_text(data, encoding="utf-8")
-        # Root copies /etc at boot. A private host umask must not make
-        # DNS and font configuration unreadable to the guest account.
-        if name.startswith("etc/"):
-            for parent in dst.parents:
-                if parent == self.root:
-                    break
-                parent.chmod(0o755)
+        if dst.is_relative_to(self.root / "etc"):
             dst.chmod(0o644)
 
     def binary(self, src, dst=None):

@@ -191,17 +191,26 @@ static int recv_msg(int fd, struct cranos_gpu_msg_hdr *hdr, uint8_t *payload_buf
     return recv_msg_deadline(fd, hdr, payload_buf, buf_cap, -1);
 }
 
-static void wait_or_kill_child(pid_t pid, int64_t deadline_ns) {
-    if (pid <= 0) return;
+static bool try_reap_pid(pid_t pid, int64_t deadline_ns) {
+    if (pid <= 0) return true;
     int st = 0;
     while (monotonic_ns() < deadline_ns) {
         pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid || (r < 0 && errno == ECHILD)) return;
+        if (r == pid || (r < 0 && errno == ECHILD)) return true;
         struct timespec slp = { .tv_sec = 0, .tv_nsec = 5000000L }; /* 5 ms */
         nanosleep(&slp, NULL);
     }
     kill(pid, SIGKILL);
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    int64_t kill_grace = deadline_after_ms(50);
+    while (monotonic_ns() < kill_grace) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) return true;
+        struct timespec slp = { .tv_sec = 0, .tv_nsec = 2000000L }; /* 2 ms */
+        nanosleep(&slp, NULL);
+    }
+    /* Child is still alive (e.g. stuck in uninterruptible D-state inside a GPU driver call):
+     * never block the supervisor here; caller quarantines the slot until reap_workers() collects it. */
+    return false;
 }
 
 static int init_venus_renderer(uint32_t *out_ver, uint32_t *out_size) {
@@ -472,6 +481,8 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
 struct client_slot {
     bool in_use;
     bool dead;
+    bool quarantined;
+    bool closed_by_host;
     uint32_t generation;
     pid_t pid;
     int sock_fd;
@@ -490,9 +501,17 @@ static void reap_workers(void) {
         for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
             if (g_clients[i].in_use && g_clients[i].pid == dead_pid) {
                 g_clients[i].dead = true;
+                g_clients[i].pid = -1;
                 if (g_clients[i].sock_fd >= 0) {
                     close(g_clients[i].sock_fd);
                     g_clients[i].sock_fd = -1;
+                }
+                if (g_clients[i].quarantined && g_clients[i].closed_by_host) {
+                    /* Worker finally exited D-state and was confirmed reaped; release slot. */
+                    memset(&g_clients[i], 0, sizeof(g_clients[i]));
+                    g_clients[i].sock_fd = -1;
+                } else {
+                    g_clients[i].quarantined = false;
                 }
             }
         }
@@ -504,19 +523,23 @@ static void kill_worker_slot(struct client_slot *slot) {
         close(slot->sock_fd);
         slot->sock_fd = -1;
     }
-    if (!slot->dead && slot->pid > 0) {
-        kill(slot->pid, SIGKILL);
-        int st = 0;
-        while (waitpid(slot->pid, &st, 0) < 0 && errno == EINTR) {}
-    }
     slot->dead = true;
+    if (slot->pid > 0) {
+        if (try_reap_pid(slot->pid, monotonic_ns())) {
+            slot->pid = -1;
+            slot->quarantined = false;
+        } else {
+            /* Keep slot quarantined until reap_workers() confirms PID exited. */
+            slot->quarantined = true;
+        }
+    }
     reap_workers();
 }
 
 static struct client_slot *find_client(uint32_t gen) {
     if (gen == 0) return NULL;
     for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
-        if (g_clients[i].in_use && g_clients[i].generation == gen) {
+        if (g_clients[i].in_use && !g_clients[i].closed_by_host && g_clients[i].generation == gen) {
             return &g_clients[i];
         }
     }
@@ -525,6 +548,7 @@ static struct client_slot *find_client(uint32_t gen) {
 
 static void close_client_slot(struct client_slot *slot) {
     if (!slot->in_use) return;
+    slot->closed_by_host = true;
     int64_t close_deadline = deadline_after_ms(WORKER_CLOSE_TIMEOUT_MS);
     if (slot->sock_fd >= 0) {
         if (!slot->dead) {
@@ -534,8 +558,13 @@ static void close_client_slot(struct client_slot *slot) {
         close(slot->sock_fd);
         slot->sock_fd = -1;
     }
-    if (!slot->dead && slot->pid > 0) {
-        wait_or_kill_child(slot->pid, close_deadline);
+    if (slot->pid > 0) {
+        if (!try_reap_pid(slot->pid, close_deadline)) {
+            /* Do not reuse slot while worker PID has not been reaped (e.g. kernel D-state). */
+            slot->dead = true;
+            slot->quarantined = true;
+            return;
+        }
     }
     memset(slot, 0, sizeof(*slot));
     slot->sock_fd = -1;
@@ -576,7 +605,7 @@ static void probe_service_caps(struct cranos_gpu_hello_resp *resp) {
             }
         }
         close(sv[0]);
-        wait_or_kill_child(pid, deadline);
+        (void)try_reap_pid(pid, deadline);
         return;
     }
     close(sv[0]);
@@ -692,15 +721,25 @@ int main(int argc, char **argv) {
                 && init_hdr.payload_len == sizeof(struct cranos_gpu_client_open_resp);
             if (!ok_open) {
                 close(sv[0]);
-                kill(pid, SIGKILL);
-                int st = 0;
-                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+                g_highest_generation = gen;
+                if (!try_reap_pid(pid, monotonic_ns())) {
+                    /* Worker did not exit promptly after SIGKILL: quarantine slot until reaped. */
+                    free_slot->in_use = true;
+                    free_slot->dead = true;
+                    free_slot->quarantined = true;
+                    free_slot->closed_by_host = true;
+                    free_slot->generation = gen;
+                    free_slot->pid = pid;
+                    free_slot->sock_fd = -1;
+                }
                 send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, gen, hdr.seq, NULL, 0);
                 continue;
             }
             g_highest_generation = gen;
             free_slot->in_use = true;
             free_slot->dead = false;
+            free_slot->quarantined = false;
+            free_slot->closed_by_host = false;
             free_slot->generation = gen;
             free_slot->pid = pid;
             free_slot->sock_fd = sv[0];

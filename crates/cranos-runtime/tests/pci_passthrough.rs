@@ -243,7 +243,7 @@ fn bus_master_is_denied_without_iommu_isolation() {
     );
 
     // Once AMD-Vi isolation is active, Bus Master is allowed while physical INTx stays disabled.
-    bus.set_iommu_isolated(true);
+    bus.set_iommu_isolated(true, &mut hw);
     let eff = bus.config_write(
         gpu,
         0x04,
@@ -258,6 +258,40 @@ fn bus_master_is_denied_without_iommu_isolation() {
             PciAddress::new(7, 0, 0).unwrap(),
             PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER | PCI_CMD_INTX_DISABLE
         ))
+    );
+
+    // Enable Bus Master on sibling audio function too, then revoke IOMMU isolation:
+    // revocation must immediately clear Bus Master on EVERY physical function.
+    let audio = PciAddress::new(0, 1, 1).unwrap();
+    bus.config_write(
+        audio,
+        0x04,
+        AccessWidth::Word,
+        (PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER) as u32,
+        &mut hw,
+    );
+    hw.cmd_writes.clear();
+    bus.set_iommu_isolated(false, &mut hw);
+    assert_eq!(
+        hw.cmd_writes,
+        vec![
+            (
+                PciAddress::new(7, 0, 0).unwrap(),
+                PCI_CMD_MEM_SPACE | PCI_CMD_INTX_DISABLE
+            ),
+            (
+                PciAddress::new(7, 0, 1).unwrap(),
+                PCI_CMD_MEM_SPACE | PCI_CMD_INTX_DISABLE
+            ),
+        ]
+    );
+    assert_eq!(
+        bus.config_read(gpu, 0x04, AccessWidth::Word) & (PCI_CMD_BUS_MASTER as u32),
+        0
+    );
+    assert_eq!(
+        bus.config_read(audio, 0x04, AccessWidth::Word) & (PCI_CMD_BUS_MASTER as u32),
+        0
     );
 }
 
@@ -365,4 +399,43 @@ fn invalid_passthrough_specs_are_rejected() {
 
     // Duplicate guest PCI address
     assert!(PciPassthroughBus::new(vec![base.clone(), base], true).is_err());
+}
+
+#[test]
+fn msix_trap_range_overflow_excludes_bar_instead_of_dropping_trap() {
+    let mut spec = rtx2070_gpu_and_audio_specs().remove(0);
+    // A 256-byte 64-bit BAR initialized at 0xFFFF_FFFF_FFFF_FE00 has a valid u64 span
+    // (end = 0xFFFF_FFFF_FFFF_FF00) and is not mid-probe, but rounding its MSI-X table end up
+    // to a 4 KiB page boundary overflows u64. It must be excluded instead of mapped without a trap.
+    spec.bars = vec![BarSpec {
+        index: 0,
+        kind: BarKind::Mem64 { prefetchable: false },
+        host_base: 0xFFFF_FFFF_FFFF_FE00,
+        size: 256,
+    }];
+    spec.msix = Some(MsixCapSpec {
+        cap_offset: 0x80,
+        table_size: 4,
+        table_bar: 0,
+        table_offset: 0,
+        pba_bar: 0,
+        pba_offset: 64,
+    });
+    spec.rom = None;
+
+    let mut bus = PciPassthroughBus::new(vec![spec], true).unwrap();
+    let mut hw = RecordingBackend::default();
+    let gpu = PciAddress::new(0, 1, 0).unwrap();
+    bus.config_write(gpu, 0x04, AccessWidth::Word, PCI_CMD_MEM_SPACE as u32, &mut hw);
+    assert!(
+        bus.active_mmio_mappings(2 << 30).is_empty(),
+        "BAR whose required MSI-X trap range overflows u64 must never be mapped untrapped"
+    );
+
+    // Relocating the same BAR down to a normal 4 KiB-safe guest address succeeds with a trap.
+    bus.config_write(gpu, 0x10, AccessWidth::Dword, 0xF300_0000, &mut hw);
+    bus.config_write(gpu, 0x14, AccessWidth::Dword, 0, &mut hw);
+    let maps = bus.active_mmio_mappings(2 << 30);
+    assert_eq!(maps.len(), 1);
+    assert_eq!(maps[0].msix_trap_range, Some(0xF300_0000..0xF300_1000));
 }

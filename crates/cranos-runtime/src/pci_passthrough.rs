@@ -859,16 +859,27 @@ impl PassthroughFunc {
         Some(changed)
     }
 
-    fn msix_trap_range_for_bar(&self, bar_index: u8, guest_base: u64) -> Option<Range<u64>> {
-        let msix = self.msix.as_ref()?;
+    fn msix_trap_range_for_bar(
+        &self,
+        bar_index: u8,
+        guest_base: u64,
+    ) -> Result<Option<Range<u64>>, ()> {
+        let Some(msix) = self.msix.as_ref() else {
+            return Ok(None);
+        };
         if msix.spec.table_bar != bar_index {
-            return None;
+            return Ok(None);
         }
-        let raw_start = guest_base.checked_add(msix.spec.table_offset as u64)?;
-        let raw_end = raw_start.checked_add((msix.spec.table_size as u64) * 16)?;
+        let raw_start = guest_base.checked_add(msix.spec.table_offset as u64).ok_or(())?;
+        let raw_end = raw_start
+            .checked_add((msix.spec.table_size as u64) * 16)
+            .ok_or(())?;
         let start = raw_start & !0xFFF;
-        let end = raw_end.checked_add(0xFFF)? & !0xFFF;
-        Some(start..end)
+        let end = raw_end.checked_add(0xFFF).ok_or(())? & !0xFFF;
+        if end <= start {
+            return Err(());
+        }
+        Ok(Some(start..end))
     }
 }
 
@@ -945,8 +956,18 @@ impl PciPassthroughBus {
     }
 
     /// Updates whether the backing AMD-Vi isolation domain is currently verified active.
-    pub fn set_iommu_isolated(&mut self, isolated: bool) {
+    ///
+    /// When revoking isolation (`isolated == false`), immediately clears `PCI_COMMAND.BUS_MASTER`
+    /// on every passthrough function in software and on physical hardware so no existing DMA grant
+    /// can survive revocation.
+    pub fn set_iommu_isolated(&mut self, isolated: bool, backend: &mut impl HostConfigBackend) {
         self.iommu_isolated = isolated;
+        if !isolated {
+            for func in &mut self.funcs {
+                func.guest_cmd &= !PCI_CMD_BUS_MASTER;
+                backend.write_pci_command(func.host_addr, func.guest_cmd | PCI_CMD_INTX_DISABLE);
+            }
+        }
     }
 
     /// Writes the PCI Type-1 config address port (`0xCF8`).
@@ -1101,6 +1122,12 @@ impl PciPassthroughBus {
                 {
                     continue;
                 }
+                let Ok(msix_trap_range) =
+                    func.msix_trap_range_for_bar(bar.spec.index, bar.guest_base)
+                else {
+                    // Never map a BAR if computing its required MSI-X trap range overflows.
+                    continue;
+                };
                 claimed.push(span);
                 mappings.push(BarMapping {
                     guest_addr: func.guest_addr,
@@ -1110,7 +1137,7 @@ impl PciPassthroughBus {
                     size: bar.spec.size,
                     prefetchable: bar.spec.kind.is_prefetchable(),
                     is_rom: false,
-                    msix_trap_range: func.msix_trap_range_for_bar(bar.spec.index, bar.guest_base),
+                    msix_trap_range,
                 });
             }
             if let Some(rom) = func.rom

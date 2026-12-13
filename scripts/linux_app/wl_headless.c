@@ -113,6 +113,14 @@ static void surface_destroy_handler(struct wl_resource *res) {
     struct surface_state *s = wl_resource_get_user_data(res);
     if (!s)
         return;
+    if (s->xdg_toplevel) {
+        wl_resource_set_user_data(s->xdg_toplevel, NULL);
+        s->xdg_toplevel = NULL;
+    }
+    if (s->xdg_surface) {
+        wl_resource_set_user_data(s->xdg_surface, NULL);
+        s->xdg_surface = NULL;
+    }
     clear_pending_buffer(s);
     for (int i = 0; i < 16; ++i) {
         if (s->frame_cbs[i]) {
@@ -424,6 +432,16 @@ static void xdg_toplevel_destroy_handler(struct wl_resource *res) {
 static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resource *res,
                                      uint32_t id) {
     struct surface_state *s = wl_resource_get_user_data(res);
+    if (!s) {
+        wl_resource_post_error(res, XDG_WM_BASE_ERROR_DEFUNCT_SURFACES,
+                               "xdg_surface outlived its wl_surface");
+        return;
+    }
+    if (s->xdg_toplevel) {
+        wl_resource_post_error(res, XDG_WM_BASE_ERROR_ROLE,
+                               "xdg_surface already has an xdg_toplevel role");
+        return;
+    }
     struct wl_resource *tr = wl_resource_create(client, &xdg_toplevel_interface,
                                                 wl_resource_get_version(res), id);
     if (!tr) {
@@ -470,6 +488,16 @@ static void wm_base_create_positioner(struct wl_client *c, struct wl_resource *r
 static void wm_base_get_xdg_surface(struct wl_client *client, struct wl_resource *res,
                                     uint32_t id, struct wl_resource *surf_res) {
     struct surface_state *s = wl_resource_get_user_data(surf_res);
+    if (!s) {
+        wl_resource_post_error(res, XDG_WM_BASE_ERROR_DEFUNCT_SURFACES,
+                               "wl_surface is defunct");
+        return;
+    }
+    if (s->xdg_surface) {
+        wl_resource_post_error(res, XDG_WM_BASE_ERROR_ROLE,
+                               "wl_surface already has an xdg_surface role");
+        return;
+    }
     struct wl_resource *xr = wl_resource_create(client, &xdg_surface_interface,
                                                 wl_resource_get_version(res), id);
     if (!xr) {

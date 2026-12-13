@@ -111,3 +111,17 @@ mixed=(python3 scripts/test_venus_guest.py ./mixed-comparison/desktop.img
 Chrome runs on Wayland with the Venus Vulkan driver. XCalc uses an Xwayland shared memory window. The X11 driver cannot present the Chrome swapchain on the tested Venus device. Both windows can open with a white browser page in that configuration.
 
 The observer repeats the Chrome GPU checks. It sends Left Alt+Tab to reach XCalc and checks the change in displayed digits after keyboard input. A second switch must restore the scrolled page. One run closes Chrome and verifies a second digit in XCalc. The other closes XCalc and sends a packed wheel event to Chrome without a pointer move. Both tests use fresh homes.
+
+## Two native GPU clients
+
+The comparison uses 1344 MiB for an individual app. It uses 2048 MiB for each group. These limits match the default catalog entries without Steam. The test keeps the Windows swapchain open until the observer finishes the Chrome checks.
+
+```bash
+python3 scripts/linux_app/build.py --out ./native-comparison \
+  --venus "$VENUS" --wine "$RELEASE" --dxvk "$DXVK" --share chrome,wine
+python3 scripts/test_venus_guest.py ./native-comparison/desktop.img \
+  --kernel /boot/vmlinuz-linux-lts --release "$RELEASE" --gpu 'RTX 2070' \
+  --wayland --app shared-wine
+```
+
+The `--quad` option accepts a build of the current Windows test. Older executables exit before the second pixel check. The observer checks that no X11 socket exists. It verifies the Direct3D texture before and after the Chrome test. The Windows program then closes its window. Chrome must receive a packed wheel event on the restored surface. The verifier checks the GPU name in both application logs.

@@ -1,5 +1,5 @@
 // Observe the native Wayland compositor canvas (/tmp/wl_frame.ppm) and inject
-// packed CranOS input events (/tmp/wl_events) for Linux KVM verification without X11.
+// packed CranOS input events (/tmp/wl_events) for Linux KVM verification.
 #define _DEFAULT_SOURCE
 #include <fcntl.h>
 #include <glob.h>
@@ -265,6 +265,50 @@ static int shared_test(const char *path) {
     return 0;
 }
 
+static int quad_visible(const char *path) {
+    struct ppm_frame im;
+    if (!load_frame(path, &im))
+        return 0;
+    unsigned colors[] = {0xff0000, 0x00ff00, 0x0000ff, 0x00ffff};
+    int good = 0;
+    for (int y = 0; y < 240; ++y)
+        for (int x = 0; x < 320; ++x)
+            good += frame_pixel(&im, x, y) == colors[y / 120 * 2 + x / 160];
+    free(im.rgb);
+    if (good)
+        printf("Quad pixels %d/76800\n", good);
+    if (good != 320 * 240)
+        return 0;
+    puts("PASS_QUAD_PIXELS");
+    return 1;
+}
+
+static int select_quad(const char *path) {
+    if (quad_visible(path))
+        return 1;
+    key_tap(KEY_TAB, KEY_LEFTALT);
+    usleep(500000);
+    return quad_visible(path);
+}
+
+static int finish_wine_group(const char *path) {
+    // Require the original Wine frame after the complete Chrome test.
+    if (!select_quad(path))
+        return 1;
+    int fd = open("prefix/drive_c/finish-quad", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0)
+        return 1;
+    close(fd);
+    if (!wait_pixel(path, 0x3388cc))
+        return 1;
+    usleep(250000);
+    send_ev(4, 4, 12);
+    if (!wait_pixel(path, 0xdd7722))
+        return 1;
+    puts("PASS_NATIVE_GROUP");
+    return 0;
+}
+
 int main(void) {
     setbuf(stdout, NULL);
     const char *app = getenv("TEST_APP");
@@ -279,10 +323,17 @@ int main(void) {
         return 1;
 
     int shared = !strcmp(app, "shared");
-    if (shared || !strcmp(app, "chrome")) {
+    int pair = !strcmp(app, "shared-wine");
+    if (shared || pair || !strcmp(app, "chrome")) {
         for (int t = 0; t < 200 && access(dump_path, R_OK) != 0; ++t)
             usleep(100000);
-        sleep(shared ? 6 : 3);
+        sleep(shared || pair ? 6 : 3);
+        if (pair) {
+            if (access("/tmp/.X11-unix/X0", F_OK) == 0 || !select_quad(dump_path))
+                return 1;
+            key_tap(KEY_TAB, KEY_LEFTALT);
+            usleep(500000);
+        }
         navigate("chrome://gpu");
         sleep(3);
         click(90, 120);
@@ -329,30 +380,16 @@ int main(void) {
         if (before != 0xdd7722 || after != 0x3388cc)
             return 1;
         puts("PASS_SCROLL_PIXELS");
+        if (pair)
+            return finish_wine_group(dump_path);
         return shared ? shared_test(dump_path) : 0;
     }
 
     if (!strcmp(app, "wine")) {
         for (int t = 0; t < 400; ++t) {
             usleep(100000);
-            struct ppm_frame im;
-            if (!load_frame(dump_path, &im))
-                continue;
-            if (frame_pixel(&im, 80, 60) != 0xff0000) {
-                free(im.rgb);
-                continue;
-            }
-            int good = 0;
-            unsigned colors[] = {0xff0000, 0x00ff00, 0x0000ff, 0x00ffff};
-            for (int y = 0; y < 240; ++y)
-                for (int x = 0; x < 320; ++x)
-                    good += frame_pixel(&im, x, y) == colors[y / 120 * 2 + x / 160];
-            free(im.rgb);
-            printf("Quad pixels %d/76800\n", good);
-            if (good == 320 * 240) {
-                puts("PASS_QUAD_PIXELS");
+            if (quad_visible(dump_path))
                 break;
-            }
         }
     }
 

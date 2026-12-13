@@ -58,6 +58,7 @@ int main(void) {
     check(mount("/observer", "/mnt/x11", NULL, MS_BIND, NULL), "observer");
 #endif
     int share = !strcmp(APP, "share");
+    int pair = !strcmp(APP, "shared-wine");
     if (share)
         check(mount("/share.sh", "/mnt/apps/venuscheck.sh", NULL, MS_BIND, NULL), "sharing probe");
     pid_t child = fork();
@@ -75,7 +76,8 @@ int main(void) {
             "CRANOS_WL_OBSERVER=/wl_observer",
 #endif
             NULL};
-        char *args[] = {"/usr/bin/bash", "/mnt/launch.sh", share ? "venuscheck" : APP, NULL};
+        char *program = share ? "venuscheck" : pair ? "shared" : APP;
+        char *args[] = {"/usr/bin/bash", "/mnt/launch.sh", program, NULL};
         execve(args[0], args, env);
         perror("launch");
         _exit(1);
@@ -83,7 +85,7 @@ int main(void) {
     int status;
     check(waitpid(child, &status, 0), "wait");
     // session.sh prints the tail. The DXVK adapter name is near the start.
-    int log = !strcmp(APP, "wine") ? open("/tmp/output", O_RDONLY) : -1;
+    int log = (pair || !strcmp(APP, "wine")) ? open("/tmp/output", O_RDONLY) : -1;
     char buf[4096];
     int n;
     while (log >= 0 && (n = read(log, buf, sizeof(buf))) > 0)

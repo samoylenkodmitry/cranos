@@ -1078,6 +1078,17 @@ static void write_ppm_dump(struct server_state *srv) {
     rename(tmp, srv->dump_path);
 }
 
+static struct surface_state *surface_root(struct surface_state *s) {
+    while (s->parent)
+        s = s->parent;
+    return s;
+}
+
+// Some clients put all their pixels in subsurfaces.
+static int window_ready(const struct surface_state *s) {
+    return s && s->xdg_toplevel && (s->mapped || !wl_list_empty(&s->children));
+}
+
 // A shared guest uses one maximized toplevel at a time. A background
 // client may keep rendering. Its popups must not intercept input.
 static int popup_visible(const struct server_state *srv, const struct surface_state *s) {
@@ -1115,9 +1126,7 @@ static void present_canvas(struct server_state *srv) {
     int any_mapped = 0;
     struct surface_state *s;
     wl_list_for_each(s, &srv->surfaces, all_link) {
-        if (!s->xdg_toplevel || s->parent || s->xdg_popup || s->is_cursor)
-            continue;
-        if (!s->mapped && wl_list_empty(&s->children))
+        if (!window_ready(s) || s->parent || s->xdg_popup || s->is_cursor)
             continue;
         /* Render non-focused toplevels first, focused toplevel on top below. */
         if (srv->switch_windows || s == srv->focused_surface)
@@ -1125,8 +1134,7 @@ static void present_canvas(struct server_state *srv) {
         composite_tree(srv, s, 0, 0, 1);
         any_mapped = 1;
     }
-    if (srv->focused_surface && srv->focused_surface->xdg_toplevel &&
-        (srv->focused_surface->mapped || !wl_list_empty(&srv->focused_surface->children))) {
+    if (window_ready(srv->focused_surface)) {
         composite_tree(srv, srv->focused_surface, 0, 0, 1);
         any_mapped = 1;
     }
@@ -1251,7 +1259,7 @@ static struct surface_state *next_window(struct server_state *srv, struct surfac
         if (link == &srv->surfaces)
             continue;
         struct surface_state *s = wl_container_of(link, s, all_link);
-        if (s->xdg_toplevel && s->mapped)
+        if (window_ready(s))
             return s;
     }
     return NULL;
@@ -1787,11 +1795,10 @@ static void surface_destroy_handler(struct wl_resource *res) {
 
     if (srv->pointer_surface == s)
         srv->pointer_surface = NULL;
-    if (srv->focused_surface == s) {
+    if (srv->focused_surface == s)
         srv->focused_surface = NULL;
-        if (!srv->shutting_down)
-            set_focused_surface(srv, next_window(srv, s));
-    }
+    if (!srv->shutting_down && !window_ready(srv->focused_surface))
+        set_focused_surface(srv, next_window(srv, s));
 
     wl_list_remove(&s->all_link);
     clear_pending_buffer(s);
@@ -1918,6 +1925,8 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         child->sub_y = child->pending_sub_y;
     }
 
+    struct surface_state *root = surface_root(s);
+    int active = root == srv->focused_surface || popup_visible(srv, root);
     int was_mapped = s->mapped;
     int updated = 0;
     if (s->has_pending_buffer) {
@@ -1955,12 +1964,11 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     }
 
     if (srv->switch_windows && s->xdg_toplevel) {
-        if (s->mapped && !was_mapped)
+        if (window_ready(s) && (!srv->focused_surface || (s->mapped && !was_mapped)))
             set_focused_surface(srv, s);
-        else if (!s->mapped && srv->focused_surface == s)
+        else if (!window_ready(s) && srv->focused_surface == s)
             set_focused_surface(srv, next_window(srv, s));
-    } else if (!srv->focused_surface && s->xdg_toplevel &&
-               (s->mapped || !wl_list_empty(&s->children))) {
+    } else if (!srv->focused_surface && window_ready(s)) {
         set_focused_surface(srv, s);
     }
 
@@ -1968,7 +1976,10 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     int should_present = updated && (!s->parent || !s->sub_sync);
     if (!s->parent && !wl_list_empty(&s->children))
         should_present = 1;
-    if (should_present)
+    // Keep the background client's buffers and frame callbacks current.
+    // Only an active tree or a focus change needs a new desktop frame.
+    if (should_present && (!srv->switch_windows || active ||
+                           root == srv->focused_surface || popup_visible(srv, root)))
         present_canvas(srv);
 
     uint32_t t = now_msec();
@@ -2144,6 +2155,8 @@ static void subsurface_destroy_handler(struct wl_resource *r) {
         s->parent = NULL;
     }
     s->mapped = 0;
+    if (srv->switch_windows && !srv->shutting_down && !window_ready(srv->focused_surface))
+        set_focused_surface(srv, next_window(srv, s));
     if (was_visible)
         present_canvas(srv);
 }
@@ -2164,6 +2177,10 @@ static void subcompositor_get_subsurface(struct wl_client *client, struct wl_res
     struct surface_state *parent = wl_resource_get_user_data(parent_res);
     if (!s || !parent || s == parent || s->subsurface || s->xdg_surface) {
         wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "invalid subsurface");
+        return;
+    }
+    if (surface_root(parent) == s) {
+        wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "cyclic subsurface");
         return;
     }
     struct wl_resource *sr = wl_resource_create(client, &wl_subsurface_interface, 1, id);

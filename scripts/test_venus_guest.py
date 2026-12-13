@@ -49,7 +49,7 @@ def build(root, args):
         server.write_text('#!/usr/bin/bash\nexport MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu '
                           'GALLIUM_DRIVER=virgl\nexec /usr/bin/Xwayland "$@"\n')
         server.chmod(0o755)
-    if args.app == "wine":
+    if args.app in ("wine", "shared-wine"):
         exe = root / "d3dcheck.exe"
         if args.quad:
             shutil.copyfile(args.quad, exe)
@@ -60,7 +60,7 @@ def build(root, args):
     if args.app == "share":
         subprocess.run([*cc, SOURCES / "share.c", "-lvulkan", "-o", root / "share"], check=True)
         (root / "share.sh").write_text("set -e\n/share dma-buf\n/share opaque-fd\n")
-    if args.app in ("chrome", "shared"):
+    if args.app in ("chrome", "shared", "shared-wine"):
         shutil.copyfile(SOURCES / "webgpu.html", root / "webgpu.html")
         (root / "scroll.html").write_text(
             '<body style="margin:0;background:#3388cc"><div style="height:600px;background:#dd7722">'
@@ -78,9 +78,13 @@ def verify(app, log, gpu, wayland=False, close_first=None):
     required = ["GUEST_EXIT=0"]
     if not wayland:
         required.append("PASS_DRI3")
+    if app == "shared-wine":
+        # Require independent adapter names and presentation from both clients.
+        verify("wine", log, gpu, wayland=True)
+        required.append("PASS_NATIVE_GROUP")
     if app == "shared":
         required += ["PASS_SHARED_SWITCH", f"PASS_SHARED_CLOSE {close_first or 'chrome'}"]
-    if app in ("chrome", "shared"):
+    if app in ("chrome", "shared", "shared-wine"):
         required += [f"*   {feature}: Hardware accelerated"
                      for feature in ("Compositing", "Rasterization", "WebGL", "WebGPU")]
         required += ["You are adequately sandboxed.", "PASS_SCROLL_PIXELS"]
@@ -114,7 +118,8 @@ def main():
     parser.add_argument("--release", required=True)
     parser.add_argument("--rendernode", default="/dev/dri/renderD128")
     parser.add_argument("--gpu", required=True, help="expected hardware name in the application renderer")
-    parser.add_argument("--app", choices=("venuscheck", "share", "chrome", "wine", "shared"), default="venuscheck")
+    parser.add_argument("--app", default="venuscheck",
+                        choices=("venuscheck", "share", "chrome", "wine", "shared", "shared-wine"))
     parser.add_argument("--close-first", choices=("chrome", "calc"),
                         help="first program to close during the shared window test (default chrome)")
     parser.add_argument("--quad", type=Path, help="precompiled quad.c executable for Wine")
@@ -123,14 +128,14 @@ def main():
     parser.add_argument("--virgl-xwayland", action="store_true",
                         help="use QEMU's additional VirGL capability for Xwayland only")
     args = parser.parse_args()
-    if args.app == "shared" and not args.wayland:
+    if args.app in ("shared", "shared-wine") and not args.wayland:
         parser.error("the shared group check requires --wayland")
     if args.close_first and args.app != "shared":
         parser.error("--close-first requires --app shared")
     if args.wayland and args.virgl_xwayland:
         parser.error("--wayland and --virgl-xwayland are mutually exclusive")
-    if not args.gpu.strip() or (args.quad and args.app != "wine"):
-        parser.error("provide a GPU name and use --quad only with --app wine")
+    if not args.gpu.strip() or (args.quad and args.app not in ("wine", "shared-wine")):
+        parser.error("provide a GPU name and use --quad only for a Wine check")
     if args.wayland:
         server = "Wayland and Xwayland SHM" if args.app == "shared" else "native Wayland (pure Venus)"
     else:
@@ -141,8 +146,11 @@ def main():
         root.mkdir()
         initrd = build(root, args)
         image = str(args.image.resolve()).replace(",", ",,")
+        # The stock app catalog reserves 1344 MiB per app and 2048 MiB
+        # for a group without Steam. Match those launch budgets here.
+        memory = 2048 if args.app in ("shared", "shared-wine") else 1344
         cmd = ["qemu-system-x86_64", "-nodefaults", "-machine", "q35,accel=kvm",
-               "-cpu", "host", "-m", "4096", "-smp", "4", "-no-reboot",
+               "-cpu", "host", "-m", str(memory), "-smp", "4", "-no-reboot",
                "-nic", "none", "-serial", "stdio", "-monitor", "none",
                "-display", f"egl-headless,gl=on,rendernode={args.rendernode}",
                "-device", "virtio-gpu-gl-pci,venus=on,blob=on,hostmem=512M",

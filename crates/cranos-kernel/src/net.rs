@@ -2480,6 +2480,14 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
                 }
             }
+        } else if method == "POST" && path_base == "/vm/pci_probe" {
+            match crate::svm::run_pci_passthrough_probe() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "501 Not Implemented", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/remote/status" {
             let body = crate::remote_window::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

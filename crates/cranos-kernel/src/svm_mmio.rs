@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
 use crate::svm::GuestRegs;
+use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::render;
 
 mod render_queue;
@@ -316,8 +317,14 @@ impl BlkBacking<'_> {
 /// Guest-visible MMIO peripheral bus backed by disposable slices or streamed read-only ext4 files.
 pub struct MmioBus<'a> {
     lapic_tpr: u32,
+    lapic_ldr: u32,
+    lapic_dfr: u32,
     lapic_svr: u32,
+    lapic_icr_lo: u32,
+    lapic_icr_hi: u32,
     lapic_lvt: [u32; 6],
+    lapic_timer_init: u32,
+    lapic_timer_dcr: u32,
     console: VirtioMmioDev,
     blk: VirtioMmioDev,
     blk_rw: VirtioMmioDev,
@@ -344,8 +351,14 @@ impl<'a> MmioBus<'a> {
         let rw_feat = if blk_rw_backing.is_writable() { 0 } else { VIRTIO_BLK_F_RO };
         Self {
             lapic_tpr: 0,
+            lapic_ldr: 0,
+            lapic_dfr: 0xFFFF_FFFF,
             lapic_svr: 0x0000_01FF,
+            lapic_icr_lo: 0,
+            lapic_icr_hi: 0,
             lapic_lvt: [0x0001_0000; 6],
+            lapic_timer_init: 0,
+            lapic_timer_dcr: 0,
             render: None,
             console: VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2),
             blk: VirtioMmioDev::new(VIRTIO_DEV_BLK, VIRTIO_BLK_F_RO, 1),
@@ -420,8 +433,14 @@ impl<'a> MmioBus<'a> {
                 0x020 => 0,
                 0x030 => 0x0005_0014,
                 0x080 => self.lapic_tpr,
+                0x0D0 => self.lapic_ldr,
+                0x0E0 => self.lapic_dfr,
                 0x0F0 => self.lapic_svr,
+                0x300 => self.lapic_icr_lo & !(1 << 12),
+                0x310 => self.lapic_icr_hi,
                 0x320..=0x370 if (off & 0xF) == 0 => self.lapic_lvt[((off - 0x320) >> 4) as usize],
+                0x380 => self.lapic_timer_init,
+                0x3E0 => self.lapic_timer_dcr,
                 _ => 0,
             };
         }
@@ -541,8 +560,14 @@ impl<'a> MmioBus<'a> {
             let off = (gpa - LAPIC_BASE) as u32;
             match off {
                 0x080 => self.lapic_tpr = val,
+                0x0D0 => self.lapic_ldr = val,
+                0x0E0 => self.lapic_dfr = val,
                 0x0F0 => self.lapic_svr = val,
+                0x300 => self.lapic_icr_lo = val & !(1 << 12),
+                0x310 => self.lapic_icr_hi = val,
                 0x320..=0x370 if (off & 0xF) == 0 => self.lapic_lvt[((off - 0x320) >> 4) as usize] = val,
+                0x380 => self.lapic_timer_init = val,
+                0x3E0 => self.lapic_timer_dcr = val,
                 _ => {}
             }
         }
@@ -891,6 +916,141 @@ fn write_gpr(idx: u8, width: u8, val: u64, rax: &mut u64, r: &mut GuestRegs) {
         4 => val & 0xFFFF_FFFF,
         _ => val,
     };
+}
+
+/// Single MMIO trap operation dispatched by [`emulate_npf_access`].
+pub enum MmioOp {
+    Read(u64, AccessWidth),
+    Write(u64, AccessWidth, u32),
+}
+
+/// Decodes and emulates a trapped 64-bit guest MMIO instruction at `rip` targeting `gpa` against
+/// a caller-supplied [`MmioOp`] handler (used for virtual PCIe ECAM and MSI-X traps).
+/// Supports 8/16/32-bit transfers and 64-bit `REX.W` loads/stores (split into two 32-bit accesses).
+#[expect(clippy::too_many_arguments)]
+pub unsafe fn emulate_npf_access(
+    gbase: u64,
+    ram_bytes: usize,
+    cr3: u64,
+    rip: u64,
+    gpa: u64,
+    rax: &mut u64,
+    regs: &mut GuestRegs,
+    mut handler: impl FnMut(MmioOp) -> Option<u32>,
+) -> Option<u64> {
+    let code = unsafe { fetch_guest_insn(gbase, ram_bytes, cr3, rip)? };
+    let mut pos = 0usize;
+    let mut op16 = false;
+    let mut rex = 0u8;
+    while pos < 4 {
+        match code[pos] {
+            0x66 => {
+                op16 = true;
+                pos += 1;
+            }
+            0x2E | 0x3E | 0x64 | 0x65 => pos += 1,
+            b @ 0x40..=0x4F => {
+                rex = b;
+                pos += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let rex_r = (rex & 0x04) << 1;
+    let rex_w = (rex & 0x08) != 0;
+    let op = *code.get(pos)?;
+    pos += 1;
+    let len = match op {
+        0x8A => {
+            let (reg, ml) = modrm_len(&code, pos)?;
+            let v = handler(MmioOp::Read(gpa, AccessWidth::Byte))?;
+            write_gpr(reg | rex_r, 1, v as u64, rax, regs);
+            pos + ml
+        }
+        0x8B => {
+            let (reg, ml) = modrm_len(&code, pos)?;
+            if rex_w {
+                let lo = handler(MmioOp::Read(gpa, AccessWidth::Dword))? as u64;
+                let hi = handler(MmioOp::Read(gpa.checked_add(4)?, AccessWidth::Dword))? as u64;
+                write_gpr(reg | rex_r, 8, (hi << 32) | lo, rax, regs);
+            } else if op16 {
+                let v = handler(MmioOp::Read(gpa, AccessWidth::Word))?;
+                write_gpr(reg | rex_r, 2, v as u64, rax, regs);
+            } else {
+                let v = handler(MmioOp::Read(gpa, AccessWidth::Dword))?;
+                write_gpr(reg | rex_r, 4, v as u64, rax, regs);
+            }
+            pos + ml
+        }
+        0x88 => {
+            let (reg, ml) = modrm_len(&code, pos)?;
+            let v = (read_gpr(reg | rex_r, *rax, regs) & 0xFF) as u32;
+            handler(MmioOp::Write(gpa, AccessWidth::Byte, v))?;
+            pos + ml
+        }
+        0x89 => {
+            let (reg, ml) = modrm_len(&code, pos)?;
+            let v = read_gpr(reg | rex_r, *rax, regs);
+            if rex_w {
+                handler(MmioOp::Write(gpa, AccessWidth::Dword, v as u32))?;
+                handler(MmioOp::Write(
+                    gpa.checked_add(4)?,
+                    AccessWidth::Dword,
+                    (v >> 32) as u32,
+                ))?;
+            } else if op16 {
+                handler(MmioOp::Write(gpa, AccessWidth::Word, (v & 0xFFFF) as u32))?;
+            } else {
+                handler(MmioOp::Write(gpa, AccessWidth::Dword, v as u32))?;
+            }
+            pos + ml
+        }
+        0xC6 => {
+            let (_, ml) = modrm_len(&code, pos)?;
+            let val = *code.get(pos + ml)? as u32;
+            handler(MmioOp::Write(gpa, AccessWidth::Byte, val))?;
+            pos + ml + 1
+        }
+        0xC7 => {
+            let (_, ml) = modrm_len(&code, pos)?;
+            let imm_sz = if op16 { 2 } else { 4 };
+            let imm_slice = code.get(pos + ml..pos + ml + imm_sz)?;
+            if imm_sz == 2 {
+                let val = u16::from_le_bytes([imm_slice[0], imm_slice[1]]) as u32;
+                handler(MmioOp::Write(gpa, AccessWidth::Word, val))?;
+            } else {
+                let val = u32::from_le_bytes([imm_slice[0], imm_slice[1], imm_slice[2], imm_slice[3]]);
+                if rex_w {
+                    let sign_ext = (val as i32 as i64) as u64;
+                    handler(MmioOp::Write(gpa, AccessWidth::Dword, sign_ext as u32))?;
+                    handler(MmioOp::Write(
+                        gpa.checked_add(4)?,
+                        AccessWidth::Dword,
+                        (sign_ext >> 32) as u32,
+                    ))?;
+                } else {
+                    handler(MmioOp::Write(gpa, AccessWidth::Dword, val))?;
+                }
+            }
+            pos + ml + imm_sz
+        }
+        0x0F => {
+            let op2 = *code.get(pos)?;
+            pos += 1;
+            let (reg, ml) = modrm_len(&code, pos)?;
+            let width = match op2 {
+                0xB6 => AccessWidth::Byte,
+                0xB7 => AccessWidth::Word,
+                _ => return None,
+            };
+            let v = handler(MmioOp::Read(gpa, width))?;
+            write_gpr(reg | rex_r, 4, v as u64, rax, regs);
+            pos + ml
+        }
+        _ => return None,
+    };
+    Some(len as u64)
 }
 
 /// Emulates a trapped 64-bit guest MMIO instruction at `rip` targeting `gpa`.

@@ -154,6 +154,7 @@ pub struct VmExecOutput {
     pub out_files: Vec<(String, Vec<u8>)>,
 }
 const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
+const GPU_SERVICE_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=conf1 reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
 
 /// Guest general-purpose registers not stored automatically inside the AMD VMCB.
 #[repr(C)]
@@ -219,6 +220,9 @@ pub struct GuestRunResult {
     pub pause_exits: u32,
     pub intr_exits: u32,
     pub mmio_exits: u32,
+    pub pci_npt_syncs: u32,
+    pub pci_msix_traps: u32,
+    pub pci_msix_vector0: Option<u8>,
     pub virtio_status: u32,
     pub virtio_console_out: Vec<u8>,
     pub virtio_blk_reads: u32,
@@ -691,6 +695,11 @@ impl Uart16550 {
     }
 }
 
+enum PciPassthroughMode<'a> {
+    BareMetal(&'a [crate::iommu::PciFuncInfo]),
+    Synthetic(Vec<cranos_runtime::pci_passthrough::PassthroughFuncSpec>),
+}
+
 struct GuestLaunch<'a> {
     mem_mib: usize,
     load_gpa: u64,
@@ -705,6 +714,7 @@ struct GuestLaunch<'a> {
     console_rx: &'a [u8],
     max_exits: u32,
     gpu_iommu: Option<&'a crate::iommu::IommuInfo>,
+    pci_passthrough: Option<PciPassthroughMode<'a>>,
 }
 
 unsafe fn run_guest_64_ex(
@@ -742,6 +752,7 @@ async unsafe fn run_guest_sliced(
         console_rx,
         max_exits,
         gpu_iommu,
+        pci_passthrough,
     } = launch;
     let _caps = require_svm_caps()?;
     let bytes = mem_mib.clamp(4, MAX_NPT_PD_PAGES * 1024) << 20;
@@ -768,6 +779,38 @@ async unsafe fn run_guest_sliced(
         )?),
         None => None,
     };
+    // Drop order (reverse of declaration) is critical for async cancellation safety:
+    //   1. pci_rt drops first: silences physical MSI/MSI-X and revokes BUS_MASTER.
+    //   2. dynamic_npt drops second: frees 4 KiB NPT tables after VMRUN is no longer active.
+    //   3. iommu_guard drops third: runs in-domain DMA drain + FLR and restores DTEs (or quarantines).
+    //   4. ram drops last: returns guest RAM to the arena only if not quarantined.
+    let mut dynamic_npt = match &pci_passthrough {
+        Some(_) => Some(crate::npt::NptTable::new_guest_ram(ram.phys_base, ram.size_bytes)?),
+        None => None,
+    };
+    let mut pci_rt = match (pci_passthrough, dynamic_npt.as_mut()) {
+        (Some(PciPassthroughMode::BareMetal(funcs)), Some(npt)) => {
+            if iommu_guard.is_none() {
+                return Err(String::from("bare-metal PCI passthrough requires an active AMD-Vi domain"));
+            }
+            Some(crate::pci_passthrough::GpuPassthroughRuntime::attach_bare_metal(
+                funcs,
+                ram.size_bytes as u64,
+                npt,
+                || {},
+            )?)
+        }
+        (Some(PciPassthroughMode::Synthetic(specs)), Some(npt)) => {
+            Some(crate::pci_passthrough::GpuPassthroughRuntime::new_synthetic(
+                specs,
+                ram.size_bytes as u64,
+                npt,
+                || {},
+            )?)
+        }
+        _ => None,
+    };
+
     let arena_bytes_during = ram.size_bytes;
     if load_gpa < 0x8000 || load_gpa.saturating_add(image.len() as u64) > ram.size_bytes as u64 {
         return Err(String::from("64-bit guest image out of disposable RAM bounds"));
@@ -817,7 +860,12 @@ async unsafe fn run_guest_sliced(
         // Intercept all legacy x86 I/O ports (0x0000..=0xFFFF) and MSR bitmap ranges to isolate the host.
         core::ptr::write_bytes(pages.iopm_pa as *mut u8, 0xFF, 12288);
         core::ptr::write_bytes(pages.msrpm_pa as *mut u8, 0xFF, 8192);
-        map_npt_2mib(pages, gbase, ram.size_bytes);
+        let npt_root_pa = if let Some(ref npt) = dynamic_npt {
+            npt.root_pa()
+        } else {
+            map_npt_2mib(pages, gbase, ram.size_bytes);
+            pages.npt_pml4_pa
+        };
 
         // Guest GDT at GPA 0x1800, 4-level identity page tables at 0x2000..0x7FFF.
         wr_u64(gbase, 0x1800, 0);
@@ -868,7 +916,7 @@ async unsafe fn run_guest_sliced(
         wr_u32(v, VMCB_GUEST_ASID, 1);
         wr_u8(v, VMCB_TLB_CONTROL, 1);
         wr_u64(v, VMCB_NP_ENABLE, 1);
-        wr_u64(v, VMCB_N_CR3, pages.npt_pml4_pa);
+        wr_u64(v, VMCB_N_CR3, npt_root_pa);
 
         write_seg(v, SAVE_ES, ds_sel, 0x0093, 0xFFFF_FFFF, 0);
         write_seg(v, SAVE_CS, cs_sel, 0x029B, 0xFFFF_FFFF, 0);
@@ -906,6 +954,24 @@ async unsafe fn run_guest_sliced(
                 }
             }
             can_deliver
+        };
+        let inject_gpu_msi = |vmcb: u64, rt: &mut Option<crate::pci_passthrough::GpuPassthroughRuntime>| -> bool {
+            let Some(pci) = rt.as_mut() else {
+                return false;
+            };
+            if (rd_u64(vmcb, VMCB_INT_SHADOW) & 1) != 0
+                || (rd_u64(vmcb, SAVE_RFLAGS) & (1 << 9)) == 0
+                || (rd_u64(vmcb, VMCB_EVENTINJ) & (1 << 31)) != 0
+            {
+                return false;
+            }
+            if let Some(vec) = pci.peek_pending_guest_vector() {
+                wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | (vec as u64));
+                pci.ack_delivered_guest_vector(vec);
+                true
+            } else {
+                false
+            }
         };
         let mut pic_icw_step = 0u8;
         let mut pic_has_icw4 = false;
@@ -971,8 +1037,8 @@ async unsafe fn run_guest_sliced(
                     } else {
                         asm!("nop; nop", options(nomem, nostack));
                     }
-                    // Deliver pending `virtio-blk` IRQ 5/6 ahead of periodic 8259 IRQ 0 ticks.
-                    if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
+                    // Deliver pending passthrough GPU MSI/MSI-X or `virtio-blk` IRQ ahead of periodic 8259 IRQ 0 ticks.
+                    if !inject_gpu_msi(v, &mut pci_rt) && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
                         let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
                         inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
                     }
@@ -999,21 +1065,27 @@ async unsafe fn run_guest_sliced(
                         }
                     } else {
                         let rax = rd_u64(v, SAVE_RAX);
+                        let access_width = if (exit_info1 & (1 << 6)) != 0 {
+                            cranos_runtime::pci_passthrough::AccessWidth::Dword
+                        } else if (exit_info1 & (1 << 5)) != 0 {
+                            cranos_runtime::pci_passthrough::AccessWidth::Word
+                        } else {
+                            cranos_runtime::pci_passthrough::AccessWidth::Byte
+                        };
                         if is_in {
-                            let val = if port == 0x21 {
+                            let val = if let Some(pci_val) = pci_rt
+                                .as_ref()
+                                .and_then(|pci| pci.io_read(port, access_width))
+                            {
+                                pci_val as u64
+                            } else if port == 0x21 {
                                 pic_imr as u64
                             } else if port == 0x20 {
                                 0
                             } else {
                                 uart.read_port(port)
                             };
-                            let mask = if (exit_info1 & (1 << 6)) != 0 {
-                                0xFFFF_FFFFu64
-                            } else if (exit_info1 & (1 << 5)) != 0 {
-                                0xFFFFu64
-                            } else {
-                                0xFFu64
-                            };
+                            let mask = access_width.mask() as u64;
                             wr_u64(v, SAVE_RAX, (rax & !mask) | (val & mask));
                         } else {
                             let byte = (rax & 0xFF) as u8;
@@ -1021,7 +1093,21 @@ async unsafe fn run_guest_sliced(
                                 wr_u64(v, SAVE_RIP, exit_info2);
                                 break;
                             }
-                            if port == 0x20 && (byte & 0x10) != 0 {
+                            let pci_handled = if let (Some(pci), Some(npt)) =
+                                (pci_rt.as_mut(), dynamic_npt.as_mut())
+                            {
+                                match pci.io_write(port, access_width, rax as u32, npt, || {
+                                    wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                }) {
+                                    Ok(handled) => handled,
+                                    Err(_) => break,
+                                }
+                            } else {
+                                false
+                            };
+                            if pci_handled {
+                                // Handled by PCI Type-1 passthrough bus.
+                            } else if port == 0x20 && (byte & 0x10) != 0 {
                                 pic_icw_step = 1;
                                 pic_has_icw4 = (byte & 1) != 0;
                             } else if port == 0x21 {
@@ -1098,6 +1184,11 @@ async unsafe fn run_guest_sliced(
                             0xC000_0100 => rd_u64(v, SAVE_FS_BASE),
                             0xC000_0101 => rd_u64(v, SAVE_GS_BASE),
                             0xC000_0102 => rd_u64(v, SAVE_KERNEL_GS_BASE),
+                            crate::pci_passthrough::MSR_FAM10H_MMIO_CONF_BASE
+                                if pci_rt.is_some() =>
+                            {
+                                crate::pci_passthrough::VIRTUAL_ECAM_MSR_VALUE
+                            }
                             _ => 0,
                         };
                         wr_u64(v, SAVE_RAX, val & 0xFFFF_FFFF);
@@ -1270,7 +1361,53 @@ async unsafe fn run_guest_sliced(
                     let cr3 = rd_u64(v, SAVE_CR3);
                     let rip = rd_u64(v, SAVE_RIP);
                     let mut rax = rd_u64(v, SAVE_RAX);
-                    if let Some(ilen) = crate::svm_mmio::emulate_npf(
+                    let pci_handled = if let (Some(pci), Some(npt)) =
+                        (pci_rt.as_mut(), dynamic_npt.as_mut())
+                        && pci.handles_mmio(exit_info2)
+                    {
+                        let mut pci_err = false;
+                        let ilen = crate::svm_mmio::emulate_npf_access(
+                            gbase,
+                            ram.size_bytes,
+                            cr3,
+                            rip,
+                            exit_info2,
+                            &mut rax,
+                            &mut regs,
+                            |op| match op {
+                                crate::svm_mmio::MmioOp::Read(addr, width) => {
+                                    pci.handles_mmio(addr).then(|| pci.mmio_read(addr, width))
+                                }
+                                crate::svm_mmio::MmioOp::Write(addr, width, val) => {
+                                    if !pci.handles_mmio(addr) {
+                                        return None;
+                                    }
+                                    if pci
+                                        .mmio_write(addr, width, val, npt, || {
+                                            wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                        })
+                                        .is_err()
+                                    {
+                                        pci_err = true;
+                                        return None;
+                                    }
+                                    Some(0)
+                                }
+                            },
+                        );
+                        if pci_err {
+                            break;
+                        }
+                        ilen
+                    } else {
+                        None
+                    };
+                    if let Some(ilen) = pci_handled {
+                        mmio_exits = mmio_exits.saturating_add(1);
+                        wr_u64(v, SAVE_RAX, rax);
+                        wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
+                        let _ = inject_gpu_msi(v, &mut pci_rt);
+                    } else if let Some(ilen) = crate::svm_mmio::emulate_npf(
                         &mut mmio_bus,
                         gbase,
                         ram.size_bytes,
@@ -1295,13 +1432,19 @@ async unsafe fn run_guest_sliced(
                 VMEXIT_HLT => {
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 1 };
-                    let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
-                    if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick) {
+                    if inject_gpu_msi(v, &mut pci_rt) {
                         wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
                         wr_u64(v, SAVE_RIP, next_pc);
                         intr_exits = intr_exits.saturating_add(1);
                     } else {
-                        break;
+                        let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
+                        if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick) {
+                            wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                            intr_exits = intr_exits.saturating_add(1);
+                        } else {
+                            break;
+                        }
                     }
                 }
                 _ => break,
@@ -1317,6 +1460,23 @@ async unsafe fn run_guest_sliced(
     let guest_cr2 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR2) };
     let guest_cr3 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR3) };
     let guest_cr4 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR4) };
+    let (pci_npt_syncs, pci_msix_traps, pci_msix_vector0) = if let (Some(pci), Some(npt)) =
+        (pci_rt.as_mut(), dynamic_npt.as_mut())
+    {
+        let stats = (
+            pci.npt_sync_count(),
+            pci.msix_trap_exits(),
+            pci.msix_route(0, 0)
+                .filter(|r| r.enabled && !r.masked)
+                .map(|r| r.vector),
+        );
+        pci.teardown(npt, || unsafe { wr_u8(pages.vmcb_pa, VMCB_TLB_CONTROL, 1) });
+        stats
+    } else {
+        (0, 0, None)
+    };
+    drop(pci_rt);
+    drop(dynamic_npt);
     drop(iommu_guard);
     // A failed drain can leave DMA active. Do not inspect even the first
     // pixel until the domain has returned this exact lease to CPU ownership.
@@ -1358,6 +1518,9 @@ async unsafe fn run_guest_sliced(
         pause_exits,
         intr_exits,
         mmio_exits,
+        pci_npt_syncs,
+        pci_msix_traps,
+        pci_msix_vector0,
         virtio_status: mmio_bus.virtio_status(),
         virtio_console_out: mmio_bus.console_out().to_vec(),
         virtio_blk_reads,
@@ -1406,6 +1569,7 @@ pub fn run_guest_64(
                 console_rx: &[],
                 max_exits,
                 gpu_iommu: None,
+                pci_passthrough: None,
             },
             |_, _| {},
             |_, _| {},
@@ -1499,7 +1663,13 @@ pub fn boot_linux_bzimage_from_ext4(
     let min_mib = ((0x0400_0000usize + initrd.len()) >> 20).max(128);
     let mem_mib = mem_mib.clamp(min_mib, 2048);
     let max_exits = max_exits.clamp(64, 4_000_000);
-    let cmd = cmdline.unwrap_or(DEFAULT_LINUX_CMDLINE).as_bytes();
+    let cmd = cmdline
+        .unwrap_or(if gpu_passthrough {
+            GPU_SERVICE_LINUX_CMDLINE
+        } else {
+            DEFAULT_LINUX_CMDLINE
+        })
+        .as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
@@ -1523,6 +1693,9 @@ pub fn boot_linux_bzimage_from_ext4(
                 console_rx: &[],
                 max_exits,
                 gpu_iommu: iommu_info.as_ref(),
+                pci_passthrough: iommu_info
+                    .as_ref()
+                    .map(|info| PciPassthroughMode::BareMetal(&info.gpu_funcs)),
             },
             |gbase, ram_bytes| {
                 core::ptr::write_bytes((gbase + BOOT_PARAMS_GPA) as *mut u8, 0, 4096);
@@ -1548,7 +1721,7 @@ pub fn boot_linux_bzimage_from_ext4(
                         placed_initrd_gpa = gpa;
                     }
                 }
-                wr_u8(gbase + BOOT_PARAMS_GPA, 0x1E8, 2); // e820_entries
+                wr_u8(gbase + BOOT_PARAMS_GPA, 0x1E8, if gpu_passthrough { 3 } else { 2 }); // e820_entries
                 let e820 = (gbase + BOOT_PARAMS_GPA + 0x2D0) as *mut u8;
                 let write_e820 = |idx: usize, addr: u64, size: u64, ty: u32| {
                     let p = e820.add(idx * 20);
@@ -1558,6 +1731,14 @@ pub fn boot_linux_bzimage_from_ext4(
                 };
                 write_e820(0, 0, 0x0009_FC00, 1);
                 write_e820(1, 0x0010_0000, (ram_bytes as u64).saturating_sub(0x0010_0000), 1);
+                if gpu_passthrough {
+                    write_e820(
+                        2,
+                        crate::pci_passthrough::VIRTUAL_ECAM_BASE,
+                        crate::pci_passthrough::VIRTUAL_ECAM_SIZE,
+                        2, // E820_RESERVED
+                    );
+                }
                 let clen = cmd.len().min(1023);
                 core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
                 wr_u8(gbase + CMDLINE_GPA, clen, 0);
@@ -1565,11 +1746,6 @@ pub fn boot_linux_bzimage_from_ext4(
             |_, _| {},
         )?
     };
-    if let Some(ref info) = iommu_info
-        && let Some(primary) = info.gpu_funcs.first()
-    {
-        let _ = crate::iommu::pcie_flr(primary.bus, primary.dev, primary.func);
-    }
     let arena_bytes_after = mem::vm_arena_used_bytes();
     let preview = json_escape_bytes(&res.serial_out, 2048);
     let tail_start = res.serial_out.len().saturating_sub(4096);
@@ -1786,6 +1962,7 @@ pub async fn workspace_job(
                 console_rx: &[],
                 max_exits,
                 gpu_iommu: None,
+                pci_passthrough: None,
             },
             |gbase, ram_bytes| {
                 core::ptr::write_bytes((gbase + BOOT_PARAMS_GPA) as *mut u8, 0, 4096);
@@ -1907,6 +2084,7 @@ pub fn run_window_probe() -> Result<String, String> {
                 console_rx: &[],
                 max_exits: 64,
                 gpu_iommu: None,
+                pci_passthrough: None,
             },
             |gbase, _| map_virtio_mmio_guest_2m(gbase),
             |_, _| {},
@@ -2062,6 +2240,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
                 console_rx: RX_MSG,
                 max_exits: 128,
                 gpu_iommu: None,
+                pci_passthrough: None,
             },
             |gbase, _| {
                 map_virtio_mmio_guest_2m(gbase);
@@ -2183,6 +2362,322 @@ pub fn run_long_mode_probe() -> Result<String, String> {
         serial_esc,
         r.shared_px[0], r.shared_px[1], r.shared_px[2], r.shared_px[3],
         r.arena_bytes_during >> 20,
+        arena_bytes_after,
+    ))
+}
+
+/// Runs a disposable 4 MiB AMD `SVM` guest with a synthetic RAM-backed PCIe GPU (`00:01.0`,
+/// `10de:1f14`, 64 KiB BAR0 + MSI-X table at `+0x2000`) verifying live Type-1 `0xCF8`/`0xCFC`
+/// enumeration, AMD `MSR 0xC001_0058` + virtual ECAM (`0xF800_0000`), dynamic [`crate::npt::NptTable`]
+/// BAR mapping & relocation diffs, native NPT reads outside the 4 KiB MSI-X trap hole, isolated
+/// virtual MSI-X programming (leaving backing host MSI-X bytes untouched), and shared-page forwarding.
+pub fn run_pci_passthrough_probe() -> Result<String, String> {
+    use alloc::alloc::{Layout, alloc_zeroed};
+    use alloc::boxed::Box;
+    use cranos_runtime::pci_passthrough::{
+        BarKind, BarSpec, MsixCapSpec, PCI_CAP_ID_MSIX, PassthroughFuncSpec, PciAddress,
+    };
+
+    #[repr(C, align(65536))]
+    struct SynthBar64K([u8; 65536]);
+
+    let baseline = mem::vm_arena_used_bytes();
+    let ptr = unsafe { alloc_zeroed(Layout::new::<SynthBar64K>()) as *mut SynthBar64K };
+    if ptr.is_null() {
+        return Err(String::from("alloc synthetic 64 KiB PCI BAR failed"));
+    }
+    let mut bar_backing = unsafe { Box::from_raw(ptr) };
+    bar_backing.0[0x0000..0x0004].copy_from_slice(&0x10DE_1F14u32.to_le_bytes());
+    bar_backing.0[0x2000..0x2004].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    bar_backing.0[0x2800..0x2804].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+    let host_bar_pa = (&bar_backing.0 as *const [u8; 65536]) as u64;
+
+    const MSIX_CAP_OFF: u8 = 0x68;
+    let mut cfg = [0u8; 256];
+    cfg[0x00..0x02].copy_from_slice(&0x10DEu16.to_le_bytes());
+    cfg[0x02..0x04].copy_from_slice(&0x1F14u16.to_le_bytes());
+    cfg[0x06..0x08].copy_from_slice(&(1u16 << 4).to_le_bytes()); // Capabilities List
+    cfg[0x0B] = 0x03; // Display controller
+    cfg[0x10..0x14].copy_from_slice(&(0xF300_0000u32 | 0x4).to_le_bytes()); // 64-bit Mem BAR0 lo
+    cfg[0x14..0x18].copy_from_slice(&0u32.to_le_bytes()); // 64-bit Mem BAR0 hi
+    cfg[0x34] = MSIX_CAP_OFF;
+    cfg[MSIX_CAP_OFF as usize] = PCI_CAP_ID_MSIX;
+    cfg[MSIX_CAP_OFF as usize + 1] = 0;
+    cfg[MSIX_CAP_OFF as usize + 2..MSIX_CAP_OFF as usize + 4].copy_from_slice(&3u16.to_le_bytes()); // 4 entries
+    cfg[MSIX_CAP_OFF as usize + 4..MSIX_CAP_OFF as usize + 8].copy_from_slice(&0x2000u32.to_le_bytes());
+    cfg[MSIX_CAP_OFF as usize + 8..MSIX_CAP_OFF as usize + 12].copy_from_slice(&0x3000u32.to_le_bytes());
+
+    let spec = PassthroughFuncSpec {
+        guest_dev: 1,
+        guest_func: 0,
+        host_addr: PciAddress::new(7, 0, 0).expect("valid host PCI address"),
+        vendor_id: 0x10DE,
+        device_id: 0x1F14,
+        revision_id: 0xA1,
+        prog_if: 0,
+        subclass: 0,
+        class_code: 0x03,
+        subsys_vendor_id: 0x10DE,
+        subsys_id: 0x1F14,
+        interrupt_pin: 1,
+        bars: alloc::vec![BarSpec {
+            index: 0,
+            kind: BarKind::Mem64 { prefetchable: false },
+            host_base: host_bar_pa,
+            size: 65536,
+        }],
+        rom: None,
+        msi: None,
+        msix: Some(MsixCapSpec {
+            cap_offset: MSIX_CAP_OFF,
+            table_size: 4,
+            table_bar: 0,
+            table_offset: 0x2000,
+            pba_bar: 0,
+            pba_offset: 0x3000,
+        }),
+        config_snapshot: cfg,
+    };
+
+    #[rustfmt::skip]
+    const CODE: &[u8] = &[
+        // 1. Type-1 PCI read 00:00.0 reg 0 -> r8d (expect 0x1480_1022)
+        0x66, 0xBA, 0xF8, 0x0C,
+        0xB8, 0x00, 0x00, 0x00, 0x80,
+        0xEF,
+        0x66, 0xBA, 0xFC, 0x0C,
+        0xED,
+        0x41, 0x89, 0xC0,
+        // 2. Type-1 PCI read 00:01.0 reg 0 -> r9d (expect 0x1F14_10DE)
+        0x66, 0xBA, 0xF8, 0x0C,
+        0xB8, 0x00, 0x08, 0x00, 0x80,
+        0xEF,
+        0x66, 0xBA, 0xFC, 0x0C,
+        0xED,
+        0x41, 0x89, 0xC1,
+        // 3. RDMSR 0xC001_0058 (virtual ECAM base) -> r10d (expect 0xF800_0001)
+        0xB9, 0x58, 0x00, 0x01, 0xC0,
+        0x0F, 0x32,
+        0x41, 0x89, 0xC2,
+        // 4. ECAM read 00:01.0 reg 0 at 0xF800_8000 -> r11d (expect 0x1F14_10DE)
+        0xBF, 0x00, 0x80, 0x00, 0xF8,
+        0x44, 0x8B, 0x1F,
+        // 5. Program 64-bit BAR0 guest base to 0x0000_0000_F300_0000 and enable Mem+BusMaster (0x0006)
+        0xC7, 0x47, 0x10, 0x00, 0x00, 0x00, 0xF3,
+        0xC7, 0x47, 0x14, 0x00, 0x00, 0x00, 0x00,
+        0x66, 0xC7, 0x47, 0x04, 0x06, 0x00,
+        // 6. Native NPT read BAR0[0] at 0xF300_0000 -> r12d (expect 0x10DE_1F14)
+        0xBE, 0x00, 0x00, 0x00, 0xF3,
+        0x44, 0x8B, 0x26,
+        // 7. Trapped MSI-X read BAR0[0x2000] -> [0x0010_0000] (expect 0, NOT 0xDEAD_BEEF)
+        0x8B, 0x86, 0x00, 0x20, 0x00, 0x00,
+        0xBB, 0x00, 0x00, 0x10, 0x00,
+        0x89, 0x03,
+        // 8. Program virtual MSI-X entry 0 (addr=0xFEE0_0000, vec=0x45, unmasked) + enable MSI-X
+        0xC7, 0x86, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0xE0, 0xFE,
+        0xC7, 0x86, 0x08, 0x20, 0x00, 0x00, 0x45, 0x00, 0x00, 0x00,
+        0xC7, 0x86, 0x0C, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x66, 0xC7, 0x47, 0x6A, 0x00, 0x80,
+        // 9. Shared-page non-MSI-X read BAR0[0x2800] -> [0x0010_0004] (expect 0xCAFE_BABE)
+        0x8B, 0x86, 0x00, 0x28, 0x00, 0x00,
+        0x89, 0x43, 0x04,
+        // 10. Relocate BAR0 via ECAM to 0xF310_0000 and read [0xF310_0000] natively -> [0x0010_0008]
+        0xC7, 0x47, 0x10, 0x00, 0x00, 0x10, 0xF3,
+        0xBE, 0x00, 0x00, 0x10, 0xF3,
+        0x8B, 0x06,
+        0x89, 0x43, 0x08,
+        // 11. HC_SHUTDOWN (0xC4A0_0003)
+        0xB8, 0x03, 0x00, 0xA0, 0xC4,
+        0x0F, 0x01, 0xD9,
+        0xF4,
+    ];
+
+    let mut msix_initial = u32::MAX;
+    let mut shared_reg = 0u32;
+    let mut relocated_sig = 0u32;
+
+    let spec2 = spec.clone();
+    let r = unsafe {
+        run_guest_64_ex(
+            GuestLaunch {
+                mem_mib: 4,
+                load_gpa: 0x8000,
+                entry_gpa: 0x8000,
+                initial_rsi: 0,
+                initial_rsp: 0x000F_F000,
+                linux_gdt: false,
+                image: CODE,
+                input_events: &[],
+                blk_ro: crate::svm_mmio::BlkBacking::Slice(&[]),
+                blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
+                console_rx: &[],
+                max_exits: 128,
+                gpu_iommu: None,
+                pci_passthrough: Some(PciPassthroughMode::Synthetic(alloc::vec![spec])),
+            },
+            |gbase, _| {
+                // Identity-map guest 2 MiB windows covering BAR0 (0xF300_0000..0xF320_0000) and ECAM (0xF800_0000).
+                wr_u64(gbase, 0x3000 + 3 * 8, 0x7000 | 0x03);
+                let idx_bar = ((0xF300_0000u64 - 0xC000_0000u64) >> 21) as usize;
+                let idx_ecam = ((crate::pci_passthrough::VIRTUAL_ECAM_BASE - 0xC000_0000u64) >> 21) as usize;
+                wr_u64(gbase, 0x7000 + idx_bar * 8, 0xF300_0000u64 | 0x83);
+                wr_u64(
+                    gbase,
+                    0x7000 + idx_ecam * 8,
+                    crate::pci_passthrough::VIRTUAL_ECAM_BASE | 0x83,
+                );
+            },
+            |gbase, _| {
+                msix_initial = core::ptr::read_volatile((gbase + SHARED_FB_GPA) as *const u32);
+                shared_reg = core::ptr::read_volatile((gbase + SHARED_FB_GPA + 4) as *const u32);
+                relocated_sig = core::ptr::read_volatile((gbase + SHARED_FB_GPA + 8) as *const u32);
+            },
+        )
+    }?;
+
+    // Exercise NPT PD/PDPT reclamation across distinct 1 GiB / 512 GiB BAR relocations AND
+    // interrupt slot reconfiguration while pending bits are latched.
+    let npt_reclaim_ok;
+    let mut irq_reconfig_ok = false;
+    let mut npt_pages_peak = 0usize;
+    let npt_pages_after_teardown;
+    {
+        use cranos_runtime::pci_passthrough::AccessWidth;
+        let dummy_ram = DisposableGuestRam::allocate(4 << 20)?;
+        let mut npt = crate::npt::NptTable::new_guest_ram(dummy_ram.phys_base, dummy_ram.size_bytes)?;
+        let ram_pages = npt.table_page_count();
+        let mut rt = crate::pci_passthrough::GpuPassthroughRuntime::new_synthetic(
+            alloc::vec![spec2],
+            dummy_ram.size_bytes as u64,
+            &mut npt,
+            || {},
+        )?;
+        let ecam = crate::pci_passthrough::VIRTUAL_ECAM_BASE + 0x8000;
+        // Enable Mem + BusMaster.
+        rt.mmio_write(ecam + 0x04, AccessWidth::Word, 0x0006, &mut npt, || {})?;
+        let mut first_reloc_pages = None;
+        let mut bounded_reloc = true;
+        // Relocate across 6 distinct 1 GiB regions (including a separate 512 GiB PML4 entry).
+        for &gpa in &[
+            0x0000_0001_0000_0000u64,
+            0x0000_0001_4000_0000u64,
+            0x0000_0001_8000_0000u64,
+            0x0000_0001_C000_0000u64,
+            0x0000_0002_0000_0000u64,
+            0x0000_0080_0000_0000u64,
+        ] {
+            rt.mmio_write(ecam + 0x10, AccessWidth::Dword, gpa as u32, &mut npt, || {})?;
+            rt.mmio_write(
+                ecam + 0x14,
+                AccessWidth::Dword,
+                (gpa >> 32) as u32,
+                &mut npt,
+                || {},
+            )?;
+            let count = npt.table_page_count();
+            npt_pages_peak = npt_pages_peak.max(count);
+            if gpa < 0x0000_0080_0000_0000 {
+                if let Some(prev) = first_reloc_pages {
+                    if count != prev {
+                        bounded_reloc = false;
+                    }
+                } else {
+                    first_reloc_pages = Some(count);
+                }
+            }
+        }
+        // Program MSI-X entries 0 (vec 0x45) and 1 (vec 0x46) unmasked, enable MSI-X.
+        let bar = 0x0000_0080_0000_0000u64 + 0x2000;
+        for (entry, vec) in [(0u64, 0x45u32), (1u64, 0x46u32)] {
+            rt.mmio_write(bar + entry * 16, AccessWidth::Dword, 0xFEE0_0000, &mut npt, || {})?;
+            rt.mmio_write(bar + entry * 16 + 8, AccessWidth::Dword, vec, &mut npt, || {})?;
+            rt.mmio_write(bar + entry * 16 + 12, AccessWidth::Dword, 0, &mut npt, || {})?;
+        }
+        rt.mmio_write(ecam + 0x6A, AccessWidth::Word, 0x8000, &mut npt, || {})?;
+        let slot0 = rt.msix_slot(0, 0);
+        let slot1 = rt.msix_slot(0, 1);
+        if let (Some(s0), Some(s1)) = (slot0, slot1) {
+            // Latch pending interrupts on BOTH slot0 (0x45) and slot1 (0x46).
+            rt.latch_synthetic_msi_slot(s0);
+            rt.latch_synthetic_msi_slot(s1);
+            // Mask entry 0 and enable entry 2 (vec 0x47), reusing s0 while s1 stays pinned.
+            rt.mmio_write(bar + 12, AccessWidth::Dword, 1, &mut npt, || {})?;
+            rt.mmio_write(bar + 32, AccessWidth::Dword, 0xFEE0_0000, &mut npt, || {})?;
+            rt.mmio_write(bar + 40, AccessWidth::Dword, 0x47, &mut npt, || {})?;
+            rt.mmio_write(bar + 44, AccessWidth::Dword, 0, &mut npt, || {})?;
+            let slot1_after = rt.msix_slot(0, 1);
+            let slot2_after = rt.msix_slot(0, 2);
+            let first = rt.peek_pending_guest_vector();
+            if let Some(v) = first {
+                rt.ack_delivered_guest_vector(v);
+            }
+            let second = rt.peek_pending_guest_vector();
+            // Now fire entry 2's slot AFTER reconfiguration and verify 0x47 delivers cleanly.
+            let mut after_fire = None;
+            if let Some(s2) = slot2_after {
+                rt.latch_synthetic_msi_slot(s2);
+                after_fire = rt.peek_pending_guest_vector();
+                if let Some(v) = after_fire {
+                    rt.ack_delivered_guest_vector(v);
+                }
+            }
+            irq_reconfig_ok = slot1_after == Some(s1)
+                && slot2_after == Some(s0)
+                && first == Some(0x46)
+                && second.is_none()
+                && after_fire == Some(0x47);
+        }
+        rt.teardown(&mut npt, || {});
+        npt_pages_after_teardown = npt.table_page_count();
+        npt_reclaim_ok = bounded_reloc && npt_pages_after_teardown == ram_pages;
+        drop(rt);
+        drop(npt);
+        drop(dummy_ram);
+    }
+
+    let host_msix_sentinel = u32::from_le_bytes([
+        bar_backing.0[0x2000],
+        bar_backing.0[0x2001],
+        bar_backing.0[0x2002],
+        bar_backing.0[0x2003],
+    ]);
+    drop(bar_backing);
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+    let ok = r.exit_code == VMEXIT_VMMCALL
+        && r.guest_r8 == 0x1480_1022
+        && r.guest_r9 == 0x1F14_10DE
+        && r.guest_r10 == crate::pci_passthrough::VIRTUAL_ECAM_MSR_VALUE
+        && r.guest_r11 == 0x1F14_10DE
+        && r.guest_r12 == 0x10DE_1F14
+        && msix_initial == 0
+        && shared_reg == 0xCAFE_BABE
+        && relocated_sig == 0x10DE_1F14
+        && host_msix_sentinel == 0xDEAD_BEEF
+        && r.pci_msix_vector0 == Some(0x45)
+        && r.pci_npt_syncs >= 2
+        && r.pci_msix_traps >= 5
+        && npt_reclaim_ok
+        && irq_reconfig_ok
+        && arena_bytes_after == baseline;
+    Ok(format!(
+        "{{\"ok\":{},\"host_bridge\":\"{:#x}\",\"gpu_id_io\":\"{:#x}\",\"ecam_msr\":\"{:#x}\",\"gpu_id_ecam\":\"{:#x}\",\"bar0_sig\":\"{:#x}\",\"msix_initial\":\"{:#x}\",\"shared_reg\":\"{:#x}\",\"relocated_sig\":\"{:#x}\",\"host_msix_sentinel\":\"{:#x}\",\"msix_vector0\":{},\"npt_syncs\":{},\"msix_traps\":{},\"npt_reclaim_ok\":{},\"npt_pages_peak\":{},\"npt_pages_after_teardown\":{},\"irq_reconfig_ok\":{},\"arena_bytes_after\":{}}}\n",
+        ok,
+        r.guest_r8,
+        r.guest_r9,
+        r.guest_r10,
+        r.guest_r11,
+        r.guest_r12,
+        msix_initial,
+        shared_reg,
+        relocated_sig,
+        host_msix_sentinel,
+        r.pci_msix_vector0.unwrap_or(0),
+        r.pci_npt_syncs,
+        r.pci_msix_traps,
+        npt_reclaim_ok,
+        npt_pages_peak,
+        npt_pages_after_teardown,
+        irq_reconfig_ok,
         arena_bytes_after,
     ))
 }

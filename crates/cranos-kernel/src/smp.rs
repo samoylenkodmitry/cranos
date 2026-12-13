@@ -45,6 +45,7 @@ static LAPIC_READY: AtomicBool = AtomicBool::new(false);
 static LAPIC_X2APIC: AtomicBool = AtomicBool::new(false);
 static LAPIC_MMIO: AtomicU64 = AtomicU64::new(0);
 static LAPIC_TIMER_READY: AtomicBool = AtomicBool::new(false);
+static BSP_APIC_ID: AtomicU32 = AtomicU32::new(0);
 static USE_MWAIT_IDLE: AtomicBool = AtomicBool::new(false);
 
 // Fixed physical addresses in conventional low memory (< 1 MiB) for real-mode SIPI startup.
@@ -448,6 +449,11 @@ pub fn lapic_timer_ready() -> bool {
     LAPIC_TIMER_READY.load(Ordering::Acquire)
 }
 
+/// Returns the Local APIC ID of the boot processor (Core 0) for physical MSI/MSI-X targeting.
+pub fn bsp_apic_id() -> u32 {
+    BSP_APIC_ID.load(Ordering::Acquire)
+}
+
 /// Puts Core 0 (BSP) into low-power C1/C1E HLT until the next 4 ms LAPIC timer tick
 /// when idle between prompts. Falls back to `pause` if the LAPIC timer is unavailable.
 #[inline]
@@ -483,6 +489,7 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
     LAPIC_TIMER_READY.store(timer_ok, Ordering::Release);
 
     let bsp_id = lapic.current_id();
+    BSP_APIC_ID.store(bsp_id, Ordering::Release);
 
     let mut target_aps: Vec<u32> = madt
         .apic_ids

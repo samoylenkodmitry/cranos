@@ -1,7 +1,7 @@
 use alloc::format;
 use alloc::string::String;
 use core::arch::{asm, naked_asm};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::gdt::{KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
 use crate::kprintln;
@@ -832,6 +832,84 @@ extern "C" fn isr_lapic_eoi() {
     );
 }
 
+/// First host IDT vector reserved for passthrough GPU physical MSI/MSI-X delivery.
+pub const GPU_MSI_VECTOR_BASE: u8 = 0x50;
+/// Number of contiguous host IDT vectors (`0x50..=0x5F`) reserved for GPU passthrough interrupts.
+pub const GPU_MSI_VECTOR_COUNT: usize = 16;
+
+#[unsafe(no_mangle)]
+static GPU_MSI_PENDING: AtomicU32 = AtomicU32::new(0);
+
+/// Atomically drains the latched bitmask of fired host GPU MSI/MSI-X slots (`0..16`).
+pub fn take_gpu_msi_pending() -> u32 {
+    GPU_MSI_PENDING.swap(0, Ordering::AcqRel)
+}
+
+/// Atomically clears and returns whether a single host GPU MSI/MSI-X `slot` (`0..16`) was latched.
+pub fn take_gpu_msi_slot(slot: usize) -> bool {
+    if slot >= GPU_MSI_VECTOR_COUNT {
+        return false;
+    }
+    let mask = 1u32 << slot;
+    (GPU_MSI_PENDING.fetch_and(!mask, Ordering::AcqRel) & mask) != 0
+}
+
+/// Clears any stale latched host GPU MSI/MSI-X interrupts before attach or after teardown.
+pub fn clear_gpu_msi_pending() {
+    GPU_MSI_PENDING.store(0, Ordering::Release);
+}
+
+macro_rules! gpu_msi_isr {
+    ($name:ident, $slot:literal) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            naked_asm!(
+                "lock or dword ptr [rip + {pending}], {bit}",
+                "jmp {eoi_stub}",
+                pending = sym GPU_MSI_PENDING,
+                bit = const (1u32 << $slot),
+                eoi_stub = sym isr_lapic_eoi,
+            );
+        }
+    };
+}
+
+gpu_msi_isr!(isr_gpu_msi_0, 0);
+gpu_msi_isr!(isr_gpu_msi_1, 1);
+gpu_msi_isr!(isr_gpu_msi_2, 2);
+gpu_msi_isr!(isr_gpu_msi_3, 3);
+gpu_msi_isr!(isr_gpu_msi_4, 4);
+gpu_msi_isr!(isr_gpu_msi_5, 5);
+gpu_msi_isr!(isr_gpu_msi_6, 6);
+gpu_msi_isr!(isr_gpu_msi_7, 7);
+gpu_msi_isr!(isr_gpu_msi_8, 8);
+gpu_msi_isr!(isr_gpu_msi_9, 9);
+gpu_msi_isr!(isr_gpu_msi_10, 10);
+gpu_msi_isr!(isr_gpu_msi_11, 11);
+gpu_msi_isr!(isr_gpu_msi_12, 12);
+gpu_msi_isr!(isr_gpu_msi_13, 13);
+gpu_msi_isr!(isr_gpu_msi_14, 14);
+gpu_msi_isr!(isr_gpu_msi_15, 15);
+
+const GPU_MSI_HANDLERS: [extern "C" fn(); GPU_MSI_VECTOR_COUNT] = [
+    isr_gpu_msi_0,
+    isr_gpu_msi_1,
+    isr_gpu_msi_2,
+    isr_gpu_msi_3,
+    isr_gpu_msi_4,
+    isr_gpu_msi_5,
+    isr_gpu_msi_6,
+    isr_gpu_msi_7,
+    isr_gpu_msi_8,
+    isr_gpu_msi_9,
+    isr_gpu_msi_10,
+    isr_gpu_msi_11,
+    isr_gpu_msi_12,
+    isr_gpu_msi_13,
+    isr_gpu_msi_14,
+    isr_gpu_msi_15,
+];
+
 pub fn init() {
     unsafe {
         // Mask all legacy 8259A PIC IRQs before ever enabling interrupts for HLT idle.
@@ -859,6 +937,11 @@ pub fn init() {
         }
         // Preemptive 250 Hz LAPIC timer tick (DPL=0; used for idle HLT wakeup + Ring-3 timeouts)
         IDT[0x40] = IdtEntry::interrupt_gate(isr_lapic_timer as *const () as u64, 0);
+        // Passthrough GPU physical MSI/MSI-X delivery slots (0x50..=0x5F)
+        for (slot, handler) in GPU_MSI_HANDLERS.iter().enumerate() {
+            let vec = GPU_MSI_VECTOR_BASE as usize + slot;
+            IDT[vec] = IdtEntry::interrupt_gate(*handler as *const () as u64, 0);
+        }
         // Clean Ring-3 sandbox exit gate (DPL=3)
         IDT[0x80] = IdtEntry::user_interrupt_gate(isr_ring3_exit as *const () as u64, 0);
         IDT[0xFF] = IdtEntry::interrupt_gate(isr_spurious as *const () as u64, 0);

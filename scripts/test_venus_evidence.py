@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from capture_venus_input import CYAN, MAGENTA, colour, response, sample, summarize
+from capture_venus_input import CYAN, MAGENTA, browser_stamp, browser_timing, colour, response, sample, summarize
 from capture_venus_scroll import difference, observe
 from test_venus_guest import verify
 
@@ -144,6 +144,33 @@ class EvidenceTests(unittest.TestCase):
             result = observe(Capture(False), directory, 5)
             self.assertEqual(result["delta"]["cpu_blits"], 2)
             self.assertTrue((directory / "queues.bmp").exists())
+
+    def test_browser_timing_requires_consistent_rows_and_fresh_sequence(self):
+        def stripe(seq, age, wait, flip=0):
+            check = (0xa5 ^ seq ^ age ^ (age >> 8) ^ wait ^ (wait >> 8)) & 255
+            bits = (age | seq << 12 | wait << 20 | check << 32) ^ flip
+            guard = bytes((0, 128, 255)) * 8
+            colours = (bytes((0, 0, 255)), bytes((255, 0, 0)))
+            return guard + b"".join(colours[bits >> i & 1] * 6 for i in range(40)) + guard
+
+        def frame(*rows, top_down=False):
+            header = bytearray(54)
+            header[:2] = b"BM"
+            height = -len(rows) if top_down else len(rows)
+            struct.pack_into("<IIiiHHI", header, 10, 54, 40, 267, height, 1, 24, 0)
+            return header + b"".join(bytes(18) + row + bytes(18) for row in rows)
+
+        a = stripe(255, 321, 36)
+        b = stripe(0, 0, 0)
+        self.assertEqual(browser_timing(frame(a, a, top_down=True), 255, 408123),
+                         dict(event_age_us=321000, animation_wait_us=36000, client_remainder_us=51123))
+        self.assertEqual(browser_stamp(frame(b, b)), (0, 0, 0))
+        with self.assertRaisesRegex(ValueError, "stale"):
+            browser_timing(frame(a, a), 0, 408123)
+        for rows in [(a,), (a, b), (stripe(1, 1, 2, 8),) * 4,
+                     (stripe(1, 4095, 3),) * 2, (stripe(1, 5, 4095),) * 2]:
+            with self.assertRaises(ValueError):
+                browser_stamp(frame(*rows))
 
     def test_response_requires_the_matching_frame_and_ordered_stages(self):
         before = dict(consumed=4, presented=11)

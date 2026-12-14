@@ -8,7 +8,12 @@ const RESOLVER: Ip = [10, 77, 0, 1];
 const TCP: u8 = 6;
 const UDP: u8 = 17;
 pub const MTU: usize = 1500;
-const FLOWS: usize = 128;
+const FLOWS: usize = 256;
+const TCP_OPEN_TTL: u64 = 300;
+const TCP_CLOSING_TTL: u64 = 15;
+const UDP_TTL: u64 = 15;
+const VR_UDP_TTL: u64 = 30;
+const TCP_FIN_RST_MASK: u8 = 0x05;
 // Cover one 16 ms display interval at 1 Gbit/s with full-size packets.
 // The queue allocates on demand and retains at most 3 MiB of payload.
 const PACKETS: usize = 2048;
@@ -64,6 +69,7 @@ struct Flow {
     key: Key,
     mapped: u16,
     expires: u64,
+    closing: bool,
 }
 
 /// Optional public TCP and UDP destinations for one installed client.
@@ -172,6 +178,7 @@ struct VrFlow {
     peer_port: u16,
     local_port: u16,
     expires: u64,
+    closing: bool,
 }
 
 pub struct Router {
@@ -252,6 +259,16 @@ fn checksums(p: &mut [u8]) {
     p[i..i + 2].copy_from_slice(&checksum.to_be_bytes());
 }
 
+fn flow_ttl(proto: u8, closing: bool, udp_ttl: u64) -> u64 {
+    if proto != TCP {
+        udp_ttl
+    } else if closing {
+        TCP_CLOSING_TTL
+    } else {
+        TCP_OPEN_TTL
+    }
+}
+
 impl Router {
     pub fn new(link: Link, seed: u16, extra: Option<Ports>) -> Self {
         Self::for_slot(link, seed, extra, 0).unwrap()
@@ -301,16 +318,21 @@ impl Router {
         })
     }
 
-    fn map(&mut self, key: Key, open: bool, now: u64) -> Option<u16> {
+    fn map(&mut self, key: Key, open: bool, closing: bool, now: u64) -> Option<u16> {
         self.flows.retain(|f| f.expires > now);
-        let expires = now.saturating_add(if key.proto == TCP { 300 } else { 15 });
         if let Some(flow) = self.flows.iter_mut().find(|f| f.key == key) {
-            flow.expires = expires;
+            if open {
+                flow.closing = closing;
+            } else if closing {
+                flow.closing = true;
+            }
+            flow.expires = now.saturating_add(flow_ttl(key.proto, flow.closing, UDP_TTL));
             return Some(flow.mapped);
         }
         if !open || self.flows.len() >= FLOWS {
             return None;
         }
+        let expires = now.saturating_add(flow_ttl(key.proto, closing, UDP_TTL));
         for _ in 0..=FLOWS {
             let mapped = self.first + self.next;
             self.next = (self.next + 1) % PER_SLOT;
@@ -319,6 +341,7 @@ impl Router {
                     key,
                     mapped,
                     expires,
+                    closing,
                 });
                 return Some(mapped);
             }
@@ -355,11 +378,10 @@ impl Router {
             let flow = self.vr_flows.iter_mut().find(|f| {
                 f.proto == proto && f.peer_port == dst_port && f.local_port == src_port
             })?;
-            flow.expires = now.saturating_add(if proto == TCP {
-                if p[33] & 5 != 0 { 15 } else { 300 }
-            } else {
-                30
-            });
+            if proto == TCP && p[33] & TCP_FIN_RST_MASK != 0 {
+                flow.closing = true;
+            }
+            flow.expires = now.saturating_add(flow_ttl(proto, flow.closing, VR_UDP_TTL));
             p[12..16].copy_from_slice(&self.link.ip);
             checksums(p);
             return Some(grant.peer);
@@ -378,6 +400,7 @@ impl Router {
             }
             _ => return None,
         };
+        let closing = proto == TCP && p[33] & TCP_FIN_RST_MASK != 0;
         let mapped = self.map(
             Key {
                 proto,
@@ -386,6 +409,7 @@ impl Router {
                 local: src_port,
             },
             open,
+            closing,
             now,
         )?;
         p[12..16].copy_from_slice(&self.link.ip);
@@ -408,25 +432,28 @@ impl Router {
             let peer_port = word(p, 20);
             let local_port = word(p, 22);
             self.vr_flows.retain(|f| f.expires > now);
-            let expires = now.saturating_add(if proto == TCP {
-                if p[33] & 5 != 0 { 15 } else { 300 }
-            } else {
-                30
-            });
+            let open = proto == UDP || (p[33] & 0x17 == 2);
+            let closing = proto == TCP && p[33] & TCP_FIN_RST_MASK != 0;
             if let Some(f) = self.vr_flows.iter_mut().find(|f| {
                 f.proto == proto && f.peer_port == peer_port && f.local_port == local_port
             }) {
-                f.expires = expires;
+                if open {
+                    f.closing = closing;
+                } else if closing {
+                    f.closing = true;
+                }
+                f.expires = now.saturating_add(flow_ttl(proto, f.closing, VR_UDP_TTL));
             } else {
-                let open = proto == UDP || (p[33] & 0x17 == 2);
                 if !open || self.vr_flows.len() >= VR_FLOWS {
                     return false;
                 }
+                let expires = now.saturating_add(flow_ttl(proto, closing, VR_UDP_TTL));
                 self.vr_flows.push(VrFlow {
                     proto,
                     peer_port,
                     local_port,
                     expires,
+                    closing,
                 });
             }
             if self.pending.len() >= PACKETS {
@@ -454,7 +481,10 @@ impl Router {
             return false;
         };
         if p[9] == TCP {
-            f.expires = now.saturating_add(if p[33] & 5 != 0 { 15 } else { 300 });
+            if p[33] & TCP_FIN_RST_MASK != 0 {
+                f.closing = true;
+            }
+            f.expires = now.saturating_add(flow_ttl(TCP, f.closing, UDP_TTL));
         }
         if self.pending.len() >= PACKETS {
             self.dropped += 1;
@@ -738,5 +768,112 @@ mod tests {
         udp_bad[22..24].copy_from_slice(&9967u16.to_be_bytes());
         checksums(&mut udp_bad);
         assert!(!vr.incoming(&udp_bad, 3));
+
+        // Closing a VR TCP flow with FIN must not be re-extended to 300s by trailing ACKs.
+        let mut fin_in = syn.clone();
+        fin_in[33] = 0x11; // FIN | ACK
+        checksums(&mut fin_in);
+        assert!(vr.incoming(&fin_in, 10));
+        let fin_delivered = vr.pop().unwrap();
+        let mut ack_out = response(&fin_delivered);
+        ack_out[33] = 0x10; // ACK only
+        checksums(&mut ack_out);
+        assert_eq!(vr.outgoing(&mut ack_out, 11), Some(quest));
+        let mut late_in = fin_in.clone();
+        late_in[33] = 0x10;
+        checksums(&mut late_in);
+        assert!(!vr.incoming(&late_in, 27));
+    }
+
+    #[test]
+    fn closing_tcp_flow_is_not_reextended_by_trailing_acks_and_reaps_at_15s() {
+        let mut r = Router::new(LINK, 0, None);
+
+        // Case 1: remote sends FIN, guest replies ACK and FIN+ACK.
+        let mut syn = data(TCP, PEER, 443);
+        assert_eq!(r.outgoing(&mut syn, 1), Some(PEER));
+        let mut server_fin = response(&syn);
+        server_fin[33] = 0x11; // FIN | ACK
+        checksums(&mut server_fin);
+        assert!(r.incoming(&server_fin, 10));
+        let _ = r.pop();
+
+        let mut guest_ack = data(TCP, PEER, 443);
+        guest_ack[33] = 0x10; // ACK
+        checksums(&mut guest_ack);
+        assert_eq!(r.outgoing(&mut guest_ack, 11), Some(PEER));
+
+        let mut server_data = response(&syn);
+        server_data[33] = 0x10; // ACK
+        checksums(&mut server_data);
+        // Must still be alive before 11 + 15 = 26, and expired at 26 (not 311).
+        assert!(r.incoming(&server_data, 25));
+        let _ = r.pop();
+        assert!(!r.incoming(&server_data, 41));
+
+        // Case 2: guest sends FIN, remote replies ACK; flow still expires 15s later.
+        let mut syn2 = data(TCP, PEER, 443);
+        syn2[20..22].copy_from_slice(&50124u16.to_be_bytes());
+        checksums(&mut syn2);
+        assert_eq!(r.outgoing(&mut syn2, 50), Some(PEER));
+
+        let mut guest_fin = data(TCP, PEER, 443);
+        guest_fin[20..22].copy_from_slice(&50124u16.to_be_bytes());
+        guest_fin[33] = 0x11; // FIN | ACK
+        checksums(&mut guest_fin);
+        assert_eq!(r.outgoing(&mut guest_fin, 60), Some(PEER));
+
+        let mut server_ack = response(&syn2);
+        server_ack[33] = 0x10; // ACK
+        checksums(&mut server_ack);
+        assert!(r.incoming(&server_ack, 61));
+        let _ = r.pop();
+        // Trailing ACK at t=61 keeps closing TTL (expires at 76), never 361.
+        assert!(!r.incoming(&server_ack, 77));
+
+        // Case 3: fresh SYN on the same 4-tuple while closing reopens a full 300s flow.
+        let mut syn3 = data(TCP, PEER, 443);
+        syn3[20..22].copy_from_slice(&50125u16.to_be_bytes());
+        checksums(&mut syn3);
+        assert_eq!(r.outgoing(&mut syn3, 100), Some(PEER));
+        let mut guest_rst = data(TCP, PEER, 443);
+        guest_rst[20..22].copy_from_slice(&50125u16.to_be_bytes());
+        guest_rst[33] = 0x04; // RST
+        checksums(&mut guest_rst);
+        assert_eq!(r.outgoing(&mut guest_rst, 101), Some(PEER));
+        let mut reopen = data(TCP, PEER, 443);
+        reopen[20..22].copy_from_slice(&50125u16.to_be_bytes());
+        checksums(&mut reopen);
+        assert_eq!(r.outgoing(&mut reopen, 105), Some(PEER));
+        let mut reopen_reply = response(&reopen);
+        reopen_reply[33] = 0x10;
+        checksums(&mut reopen_reply);
+        assert!(r.incoming(&reopen_reply, 200));
+    }
+
+    #[test]
+    fn tcp_flow_churn_beyond_128_reuses_closed_slots_after_15s() {
+        let mut r = Router::new(LINK, 0, None);
+        for i in 0..200u16 {
+            let mut syn = data(TCP, PEER, 443);
+            syn[20..22].copy_from_slice(&(40000 + i).to_be_bytes());
+            checksums(&mut syn);
+            assert_eq!(r.outgoing(&mut syn, 1), Some(PEER));
+
+            let mut fin = data(TCP, PEER, 443);
+            fin[20..22].copy_from_slice(&(40000 + i).to_be_bytes());
+            fin[33] = 0x11;
+            checksums(&mut fin);
+            assert_eq!(r.outgoing(&mut fin, 2), Some(PEER));
+        }
+        assert_eq!(r.denied, 0);
+        // After 15s, all 200 closed flows expire and a fresh burst of 200 flows succeeds.
+        for i in 0..200u16 {
+            let mut syn = data(TCP, PEER, 443);
+            syn[20..22].copy_from_slice(&(41000 + i).to_be_bytes());
+            checksums(&mut syn);
+            assert_eq!(r.outgoing(&mut syn, 18), Some(PEER));
+        }
+        assert_eq!(r.denied, 0);
     }
 }

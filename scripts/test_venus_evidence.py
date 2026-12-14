@@ -97,7 +97,12 @@ class EvidenceTests(unittest.TestCase):
                 self.frame = 0
                 self.colors = iter(("2277dd", "cc8833", "3a2411", "3a2411"))
 
-            def get(self, path):
+            def get(self, path, timeout):
+                if not 0 < timeout <= 4:
+                    raise AssertionError(timeout)
+                if not getattr(self, "retried", False):
+                    self.retried = True
+                    raise TimeoutError("lost response")
                 if path.startswith("/screen.bmp"):
                     return bytes.fromhex(next(self.colors)) * 90000, {}
                 if path == "/gpu/service/status":

@@ -790,7 +790,10 @@ static int vk_readback_dmabuf(struct server_state *srv, struct dmabuf_buffer *db
     enum outcome ready = vk_wait_sync_fd(db->sync_fd, vk_readback_sync_timeout_ms());
     timing_end(&srv->timing, BUFFER_READY, start, ready);
     if (ready != FINISHED) {
-        fprintf(stderr, "wl_headless: dmabuf wait %s\n", ready == EXPIRED ? "timed out" : "failed");
+        fprintf(stderr, "wl_headless: dmabuf wait %s", ready == EXPIRED ? "timed out" : "failed");
+        if (start)
+            fprintf(stderr, " after %llu us", (unsigned long long)((monotonic_ns() - start) / 1000));
+        fputc('\n', stderr);
         return -1;
     }
 

@@ -43,7 +43,8 @@ static inline void timing_end(struct timing_log *log, enum phase phase, uint64_t
     if (write(log->fd, &record, sizeof(record)) != sizeof(record)) {
         // A failed write can leave a seemingly complete prefix.
         fprintf(stderr, "wl_headless: incomplete timing trace\n");
-        (void)ftruncate(log->fd, 0);
+        if (ftruncate(log->fd, 0))
+            perror("wl_headless: cannot invalidate timing trace");
         close(log->fd);
         log->fd = -1;
         return;

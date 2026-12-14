@@ -1247,7 +1247,10 @@ async unsafe fn run_guest_sliced(
             Idle,
             RpcHandoff,
         }
-        let slice_cycles = (crate::cpu::tsc_hz() / 250).max(1);
+        let slice_cycles = cranos_runtime::guest::slice_cycles(
+            crate::cpu::tsc_hz(),
+            gpu_service_ctrl || venus_lease.is_some(),
+        );
         let mut budget = Budget::new(window, MAX_GUEST_TSC_CYCLES, max_exits);
         let mut slice_start = core::arch::x86_64::_rdtsc();
         let mut yield_reason = YieldReason::None;

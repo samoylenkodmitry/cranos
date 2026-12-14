@@ -20,6 +20,13 @@ impl Window {
     }
 }
 
+/// Venus rings carry work between two VMs without an MMIO exit. A spinning
+/// peer must give the other VM a turn at the fence polling cadence. Explicit
+/// handoffs and HLT still yield earlier. Independent jobs keep a 4 ms slice.
+pub fn slice_cycles(tsc_hz: u64, gpu_peer: bool) -> u64 {
+    (tsc_hz / if gpu_peer { 1000 } else { 250 }).max(1)
+}
+
 pub struct Budget {
     window: Option<Window>,
     cycles: u64,
@@ -212,6 +219,25 @@ mod tests {
         instance: 7,
         surface: 2,
     };
+
+    #[test]
+    fn a_busy_gpu_peer_yields_within_one_fence_interval() {
+        let hz = 3_600_000_000;
+        let slice = slice_cycles(hz, true);
+        assert_eq!(slice * 1_000_000_000 / hz, crate::venus_bridge::FENCE_POLL_INTERVAL_NS);
+        assert_eq!(slice_cycles(hz, false), 14_400_000);
+        assert_eq!(slice_cycles(0, true), 1);
+
+        // More checkpoints must not grant extra cycles or exits.
+        let mut b = Budget::new(None, slice * 2, 3);
+        b.exited();
+        b.suspend(slice, false, false);
+        assert!(b.can_enter(slice - 1));
+        assert!(!b.can_enter(slice));
+        b.exited();
+        b.exited();
+        assert!(!b.can_enter(0));
+    }
 
     #[test]
     fn only_installed_clients_renew_after_presentation_and_idle() {

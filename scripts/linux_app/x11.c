@@ -80,6 +80,8 @@ int main(void) {
             }
             XDestroyImage(x);
         }
+        if (!started)
+            usleep(50000);
         XFlush(d);
         for (;;) {
             uint64_t e = call(0xc4a00002, 0, 0, 0);

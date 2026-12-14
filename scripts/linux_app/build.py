@@ -300,6 +300,7 @@ ctl.!default {
             for game in games:
                 install_game(game, client)
             self.put(HERE / "steam.sh", "apps/steam.sh")
+            self.write("apps/steam.x11", "")
 
     def module(self, release, name):
         module = subprocess.check_output(

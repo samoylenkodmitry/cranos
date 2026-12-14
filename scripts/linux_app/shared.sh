@@ -37,11 +37,13 @@ stop_x11() {
 }
 trap stop_x11 EXIT
 
+x11_geometry=${CRANOS_X11_GEOMETRY:-1120x700}
 if (( xcount )); then
     if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
         # Xwayland uses a shared-memory window. The native clients keep
         # their own Vulkan surfaces and do not need X11 DRI3.
-        Xwayland :0 -shm -geometry 1024x640 -nolisten tcp -noreset &
+        x11_geometry=1024x640
+        Xwayland :0 -shm -geometry "$x11_geometry" -nolisten tcp -noreset &
         server=$!
         for ((i=0;i<100;i++)); do
             test -S /tmp/.X11-unix/X0 && break
@@ -64,7 +66,7 @@ fi
 
 for name in "${members[@]}"; do
     if [[ ${backend[$name]} == x11 ]]; then
-        DISPLAY=:0 GDK_BACKEND=x11 bash "/mnt/apps/$name.sh" &
+        ( unset WAYLAND_DISPLAY CRANOS_WAYLAND; CRANOS_X11_GEOMETRY=$x11_geometry DISPLAY=:0 GDK_BACKEND=x11 exec bash "/mnt/apps/$name.sh" ) &
     else
         bash "/mnt/apps/$name.sh" &
     fi

@@ -8,9 +8,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include "queue_sample.h"
 
 static int ev_fd = -1;
+static int core_device;
+static int venus_renderer;
 
 static void send_ev(uint32_t kind, uint32_t a, uint32_t b) {
     uint64_t e = ((uint64_t)kind << 48) | (((uint64_t)a & 0xffffffU) << 24) | ((uint64_t)b & 0xffffffU);
@@ -161,10 +165,14 @@ static int gpu_report(void) {
             if (!file)
                 return 0;
             char line[2048];
-            while (fgets(line, sizeof(line), file))
+            while (fgets(line, sizeof(line), file)) {
+                if (!strncmp(line, "GL_RENDERER", 11) && strstr(line, "ANGLE") &&
+                    strstr(line, "Venus") && !strstr(line, "SwiftShader") && !strstr(line, "llvmpipe"))
+                    venus_renderer = 1;
                 if (!strncmp(line, "GL_RENDERER", 11) ||
                     (!strncmp(line, "*   ", 4) && strstr(line, "Hardware accelerated")))
                     fputs(line, stdout);
+            }
             fclose(file);
             return 1;
         }
@@ -189,6 +197,8 @@ static int copy_page_text(const char *clip_path, const char *expected) {
             fclose(f);
             buf[n] = '\0';
             printf("REPORT\n%s\n", buf);
+            if (strstr(buf, "PASS_WEBGPU_MATRIX 65536"))
+                core_device = strstr(buf, " level=core") != NULL;
             return strstr(buf, expected) != NULL;
         }
         usleep(100000);
@@ -310,7 +320,35 @@ static int finish_wine_group(const char *path) {
     return 0;
 }
 
-int main(void) {
+// A successful installed app has no serial output on CranOS. Show only
+// verified counters in the disposable guest. Do not display the client log.
+static int show_counts(struct sample start, struct sample idle, struct sample end) {
+    FILE *page = fopen("/tmp/queues.html", "wx");
+    if (!page)
+        return 1;
+    fprintf(page, "<!doctype html><title>Venus queue counts</title>"
+            "<style>body{font:24px sans-serif;margin:48px;background:#11243a;color:white}</style>"
+            "<h1>Chrome on Venus</h1><p>WebGPU %s &middot; 65,536 results verified</p>"
+            "<p>Idle command buffers &nbsp; %llu</p>"
+            "<p>Scroll submissions &nbsp; %llu</p><p>Scroll command buffers &nbsp; %llu</p>",
+            core_device ? "core" : "compatibility",
+            (unsigned long long)(idle.buffers - start.buffers),
+            (unsigned long long)(end.calls - idle.calls),
+            (unsigned long long)(end.buffers - idle.buffers));
+    if (fclose(page))
+        return 1;
+    sleep(3);
+    navigate("file:///tmp/queues.html");
+    sleep(15);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--prepare-fifo")) {
+        umask(0);
+        return mkfifo("/tmp/wl_events", 0666) != 0;
+    }
+    int display = getenv("CRANOS_TEST_DISPLAY") != NULL;
     setbuf(stdout, NULL);
     const char *app = getenv("TEST_APP");
     const char *dump_path = getenv("CRANOS_WL_DUMP");
@@ -323,6 +361,7 @@ int main(void) {
     if (ev_fd < 0)
         return 1;
 
+    int measure = getenv("CRANOS_TEST_QUEUES") != NULL;
     int shared = !strcmp(app, "shared");
     int pair = !strcmp(app, "shared-wine");
     if (shared || pair || !strcmp(app, "chrome")) {
@@ -338,8 +377,8 @@ int main(void) {
         navigate("chrome://gpu");
         sleep(3);
         click(90, 120);
-        if (!gpu_report()) {
-            puts("Chrome did not download the GPU report");
+        if (!gpu_report() || !venus_renderer) {
+            puts("Missing Chrome Venus renderer in GPU report");
             return 1;
         }
         // The download bubble can steal focus while the next URL is
@@ -351,19 +390,19 @@ int main(void) {
             usleep(250000);
             navigate("chrome://sandbox");
             sleep(2);
-            on_sandbox = copy_page_text(clip_path, "Sandbox Status");
+            on_sandbox = copy_page_text(clip_path, "You are adequately sandboxed.");
         }
         if (!on_sandbox)
             return 1;
-        navigate("file:///webgpu.html");
+        navigate(display ? "file:///mnt/queues/webgpu.html" : "file:///webgpu.html");
         for (int t = 0; t < 120 && pixel(dump_path, 520, 360) != 0x00ff00; ++t)
             usleep(100000);
         int presented = pixel(dump_path, 520, 360) == 0x00ff00;
-        if (!presented || !copy_page_text(clip_path, "PASS_WEBGPU_MATRIX 65536"))
+        if (!copy_page_text(clip_path, "PASS_WEBGPU_MATRIX 65536") || !presented)
             return 1;
         puts("PASS_WEBGPU_CANVAS");
 
-        navigate("file:///scroll.html");
+        navigate(display ? "file:///mnt/queues/scroll.html" : "file:///scroll.html");
         sleep(2);
         struct ppm_frame edge;
         if (!load_frame(dump_path, &edge))
@@ -380,6 +419,17 @@ int main(void) {
         free(edge.rgb);
         send_ev(1, 520, 360);
         usleep(50000);
+        struct sample start, idle, end;
+        if (measure) {
+            // Measure a stationary page for the same nominal duration as the
+            // wheel sequence. Exclude the initial pointer move and page load.
+            usleep(display ? 3000000 : 500000);
+            if (!sample_client("/tmp/output", &start))
+                return 1;
+            usleep(1240000);
+            if (!sample_client("/tmp/output", &idle))
+                return 1;
+        }
         for (int i = 0; i < 8; ++i) {
             send_ev(4, 5, 1);
             usleep(30000);
@@ -390,6 +440,18 @@ int main(void) {
         if (before != 0xdd7722 || after != 0x3388cc)
             return 1;
         puts("PASS_SCROLL_PIXELS");
+        if (measure) {
+            if (!sample_client("/tmp/output", &end) || !scroll_activity(start, idle, end)) {
+                puts("Missing increased Vulkan activity during scroll");
+                return 1;
+            }
+            printf("PASS_VENUS_SCROLL idle_buffers=%llu submits=%llu buffers=%llu\n",
+                   (unsigned long long)(idle.buffers - start.buffers),
+                   (unsigned long long)(end.calls - idle.calls),
+                   (unsigned long long)(end.buffers - idle.buffers));
+            if (display)
+                return show_counts(start, idle, end);
+        }
         if (pair)
             return finish_wine_group(dump_path);
         return shared ? shared_test(dump_path) : 0;
@@ -398,8 +460,16 @@ int main(void) {
     if (!strcmp(app, "wine")) {
         for (int t = 0; t < 400; ++t) {
             usleep(100000);
-            if (quad_visible(dump_path))
+            if (quad_visible(dump_path)) {
+                if (measure) {
+                    struct sample quad;
+                    if (!sample_client("/tmp/output", &quad) || !quad.buffers)
+                        return 1;
+                    printf("PASS_VENUS_QUAD submits=%llu buffers=%llu\n",
+                           (unsigned long long)quad.calls, (unsigned long long)quad.buffers);
+                }
                 break;
+            }
         }
     }
 

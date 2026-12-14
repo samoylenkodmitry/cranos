@@ -21,9 +21,14 @@ async function test() {
     gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
     if (pixel.join() !== "255,0,255,255") throw Error("WebGL readback failed");
 
-    const adapter = await navigator.gpu.requestAdapter({featureLevel: "compatibility"});
+    // A core adapter in chrome://gpu is insufficient. Test what this page can use.
+    const core = await navigator.gpu.requestAdapter({featureLevel: "core"});
+    const adapter = core ?? await navigator.gpu.requestAdapter({featureLevel: "compatibility"});
     if (!adapter || adapter.info.isFallbackAdapter) throw Error("No hardware WebGPU adapter");
     const device = await adapter.requestDevice();
+    const feature = "core-features-and-limits";
+    const level = core && adapter.features.has(feature) && device.features.has(feature)
+        ? "core" : "compatibility";
     const bytes = 256 * 256 * 4;
     function input(data) {
         const buffer = device.createBuffer({size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST});
@@ -69,7 +74,7 @@ async function test() {
         }
     }
     read.unmap();
-    statusLine.textContent = "PASS_WEBGPU_MATRIX 65536 " + adapter.info.vendor;
+    statusLine.textContent = "PASS_WEBGPU_MATRIX 65536 " + adapter.info.vendor + " level=" + level;
 
     // The X11 observer must see this color. Compute can succeed while Skia shows a white canvas.
     const context = document.querySelector("canvas").getContext("webgpu");

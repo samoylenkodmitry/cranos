@@ -68,6 +68,10 @@ int main(void) {
             "PATH=/testbin:/usr/bin:/bin", "CRANOS_VENUS=1",      "HOME=/tmp",         "TEST_APP=" APP,
             "DXVK_LOG_PATH=none",          "DXVK_LOG_LEVEL=info", "CRANOS_TEST_D3D=1",
 #if WAYLAND
+#if QUEUE_COUNTS
+            "VK_LAYER_PATH=/layers", "VK_INSTANCE_LAYERS=VK_LAYER_CRANOS_queue_counts",
+            "CRANOS_TEST_QUEUES=1",
+#endif
             "CLOSE_FIRST=" CLOSE_FIRST,
             "CRANOS_WAYLAND=1",            "CRANOS_WAYLAND_HYPERCALL=0",
             "CRANOS_WL_DUMP=/tmp/wl_frame.ppm",

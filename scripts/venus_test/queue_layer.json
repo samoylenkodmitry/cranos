@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_CRANOS_queue_counts",
+    "type": "GLOBAL",
+    "library_path": "./queue_layer.so",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "Count accepted Venus command buffers in diagnostic guests"
+  }
+}

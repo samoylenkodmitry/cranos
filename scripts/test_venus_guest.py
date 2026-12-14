@@ -36,8 +36,15 @@ def build(root, args):
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
     subprocess.run([*cc, "-static", f'-DAPP="{args.app}"',
                     f'-DCLOSE_FIRST="{args.close_first or "chrome"}"',
-                    f"-DWAYLAND={1 if args.wayland else 0}", SOURCES / "init.c",
+                    f"-DWAYLAND={int(args.wayland)}", f"-DQUEUE_COUNTS={int(args.queue_counts)}",
+                    SOURCES / "init.c",
                     "-o", root / "init"], check=True)
+    if args.queue_counts:
+        layers = root / "layers"
+        layers.mkdir()
+        shutil.copyfile(SOURCES / "queue_layer.json", layers / "queue_layer.json")
+        subprocess.run([*cc, "-fPIC", "-shared", "-pthread", SOURCES / "queue_layer.c",
+                        "-o", layers / "queue_layer.so"], check=True)
     if args.wayland:
         subprocess.run([*cc, SOURCES / "wl_observer.c", "-o", root / "wl_observer"], check=True)
     else:
@@ -62,10 +69,7 @@ def build(root, args):
         (root / "share.sh").write_text("set -e\n/share dma-buf\n/share opaque-fd\n")
     if args.app in ("chrome", "shared", "shared-wine"):
         shutil.copyfile(SOURCES / "webgpu.html", root / "webgpu.html")
-        (root / "scroll.html").write_text(
-            '<body style="margin:0;background:#3388cc"><div style="height:600px;background:#dd7722">'
-            '<div style="width:128px;height:600px;background:#118844"></div></div>'
-            '<div style="height:2000px"></div>')
+        shutil.copyfile(SOURCES / "scroll.html", root / "scroll.html")
     archive = root.parent / "initrd"
     with archive.open("wb") as out:
         subprocess.run(["cpio", "--quiet", "-o", "-H", "newc", "-R", "0:0"],
@@ -74,7 +78,11 @@ def build(root, args):
     return archive
 
 
-def verify(app, log, gpu, wayland=False, close_first=None):
+def valid_counts(idle, submits, buffers):
+    return 0 < submits <= buffers and buffers > idle
+
+
+def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, require_core=False):
     required = ["GUEST_EXIT=0"]
     if not wayland:
         required.append("PASS_DRI3")
@@ -103,6 +111,18 @@ def verify(app, log, gpu, wayland=False, close_first=None):
         required += ["PASS_VENUS_ZINK_GUEST"]
         renderer = r"^OpenGL renderer string: zink .*Venus"
     missing = [item for item in required if item not in log]
+    if require_core and not re.search(r"^PASS_WEBGPU_MATRIX 65536 [^\r\n]* level=core\s*$", log, re.M):
+        missing.append("core WebGPU device with matrix readback")
+    if queue_counts:
+        if app == "chrome":
+            match = re.search(r"^PASS_VENUS_SCROLL idle_buffers=(\d+) submits=(\d+) buffers=(\d+)\s*$",
+                              log, re.M)
+            if not match or not valid_counts(*map(int, match.groups())):
+                missing.append("increased Venus command buffers during scroll")
+        else:
+            match = re.search(r"^PASS_VENUS_QUAD submits=(\d+) buffers=(\d+)\s*$", log, re.M)
+            if not match or not valid_counts(0, *map(int, match.groups())):
+                missing.append("Venus command buffers during DXVK presentation")
     match = re.search(renderer + r".*$", log, re.MULTILINE)
     if not match or gpu.lower() not in match[0].lower() or re.search(
             r"swiftshader|llvmpipe|lavapipe", match[0], re.IGNORECASE):
@@ -127,7 +147,15 @@ def main():
                         help="run native Venus clients, with Xwayland only for X11 group members")
     parser.add_argument("--virgl-xwayland", action="store_true",
                         help="use QEMU's additional VirGL capability for Xwayland only")
+    parser.add_argument("--queue-counts", action="store_true",
+                        help="trace accepted Venus command buffers for a single native Wayland client")
+    parser.add_argument("--require-core", action="store_true",
+                        help="fail unless the Chrome page gets a core WebGPU device")
     args = parser.parse_args()
+    if args.queue_counts and (not args.wayland or args.app not in ("chrome", "wine")):
+        parser.error("--queue-counts requires --wayland and --app chrome or wine")
+    if args.require_core and args.app not in ("chrome", "shared", "shared-wine"):
+        parser.error("--require-core requires a Chrome workload")
     if args.app in ("shared", "shared-wine") and not args.wayland:
         parser.error("the shared group check requires --wayland")
     if args.close_first and args.app != "shared":
@@ -166,7 +194,8 @@ def main():
             raise SystemExit("guest timed out") from error
         print(result.stdout)
         result.check_returncode()
-        verify(args.app, result.stdout, args.gpu, wayland=args.wayland, close_first=args.close_first)
+        verify(args.app, result.stdout, args.gpu, wayland=args.wayland, close_first=args.close_first,
+               queue_counts=args.queue_counts, require_core=args.require_core)
         print(f"PASS {args.app} Linux KVM comparison ({server})")
 
 

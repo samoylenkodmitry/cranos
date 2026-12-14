@@ -67,12 +67,12 @@ x86_64-w64-mingw32-gcc -O2 scripts/venus_test/quad.c -o quad.exe \
   The test reports semaphore capabilities. It exercises fence synchronization.
 * The Chrome 158 check uses the English GPU report download button. It checks
   the ANGLE renderer and requires hardware compositing, rasterization, WebGL
-  and WebGPU. A page verifies WebGL 2 readback and requests a hardware WebGPU
-  adapter at the compatibility feature level. Its matrix product must match
-  all 65,536 CPU results. The observer checks the WebGPU canvas on the active display.
-  Chrome uses the OpenGL ES WebGPU backend over ANGLE Vulkan. The default
-  adapter request failed despite a positive GPU report. Core WebGPU remains
-  unverified. The test reads the sandbox page. It injects wheel events through the compositor input queue or XTest.
+  and WebGPU. A page verifies WebGL 2 readback. It requests a core WebGPU
+  adapter first and tries compatibility mode if the browser returns no adapter.
+  The probe requires a hardware adapter and compares all 65,536 matrix entries
+  against the CPU result. The observer checks the green canvas on the active
+  display. The test checks the sandbox page and injects wheel events through
+  the compositor input queue or XTest.
   The page fixture checks a vertical edge across 240 rows before the scroll.
   The original 1120-pixel window skewed text despite correct solid colors.
   The Venus launcher uses a 1024 by 640 window and the bundled Vulkan loader.
@@ -125,3 +125,63 @@ python3 scripts/test_venus_guest.py ./native-comparison/desktop.img \
 ```
 
 The `--quad` option accepts a build of the current Windows test. Older executables exit before the second pixel check. The observer checks that no X11 socket exists. It verifies the Direct3D texture before and after the Chrome test. The Windows program then closes its window. Chrome must receive a packed wheel event on the restored surface. The verifier checks the GPU name in both application logs.
+
+
+## GPU work during scrolling
+
+The optional guest probe counts command buffers accepted by a Venus Vulkan
+queue. The test uses a temporary profile. The Chrome launcher retains its
+sandbox and GPU blocklist. These commands use the comparison setup above.
+
+```bash
+"${guest[@]}" --wayland --app chrome --queue-counts
+"${guest[@]}" --wayland --app wine --queue-counts
+"${guest[@]}" --wayland --app chrome --require-core
+```
+
+The [WebGPU feature check](https://developer.chrome.com/blog/new-in-webgpu-139)
+requires a core request and `core-features-and-limits` on both the adapter and
+the device. The last command fails when only compatibility mode works. A
+positive GPU report or matrix output alone cannot pass it.
+
+The explicit test layer observes the original Vulkan submission calls and
+both versions of Submit2. The observer reads the application log separately
+from compositor output. The layer skips empty submissions and driver errors.
+It limits each process to 16,384 records. The Chrome test compares a static
+page with eight wheel events over equal nominal intervals of 1.24 seconds.
+It requires a rise in command buffer count and a visible orange to blue change.
+Wine uses the same layer for the DXVK quad and checks the displayed pixels.
+The counts describe submissions accepted by the driver. They cannot measure
+physical instruction counts or the time to fence completion.
+
+## CranOS scroll test
+
+A Linux host with Vulkan headers and e2fsprogs can prepare a separate image
+from a trusted Chrome Venus image. The tool writes only to a new file. Use
+a disposable installation with one guest and no saved home or network grant.
+
+```bash
+python3 scripts/venus_test/stage_scroll.py desktop.img scrolltest.img
+```
+
+Install the copy at `/cranos/scrolltest.img` on the test volume. Save the
+original catalog and use this entry in the temporary `LINUX.CFG` file.
+
+```text
+scrolltest chrometest+render=venus Chrome scroll test
+```
+
+Start the capture on the test controller before opening the entry in CranOS.
+Use a new capture directory. The screenshots contain the whole desktop.
+
+```bash
+python3 scripts/capture_venus_scroll.py "$CRANOS_HOST" ./scroll-results
+```
+
+The guest observer supplies wheel events through the Wayland input queue.
+The result page displays the guest counts for 15 seconds. The controller
+records the desktop framebuffer copies in `copies.json` from the first
+stationary orange sample through one second after the blue sample. The
+desktop counters cover that wider interval and all windows. The CPU and GPU
+import counts cover only the guest surface. The capture rejects a changed
+guest or a counter reset. Restore the original catalog after the test.

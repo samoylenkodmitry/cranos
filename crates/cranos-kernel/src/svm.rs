@@ -977,6 +977,11 @@ async unsafe fn run_guest_sliced(
         let orig_hsave = rdmsr(MSR_VM_HSAVE_PA);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
+        // Linux clients and the GPU service share CPU time. Each guest
+        // programs its own timer. Synchronous CPU probes have no scheduler.
+        let timed = cooperative && linux_gdt;
+        let mut pit = cranos_runtime::pit::Timer::new(crate::cpu::tsc_hz());
+        let mut halted = false;
         let mut last_tick = core::arch::x86_64::_rdtsc();
         let inject_pic_irq = |vmcb: u64, icw_step: u8, vec_base: u8, imr: u8, irq: u8, tick: &mut u64| -> bool {
             let can_deliver = icw_step == 0
@@ -1079,8 +1084,11 @@ async unsafe fn run_guest_sliced(
                     || mmio_bus.render_irq_pending())
                     && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
                 {
-                    let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
-                    inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
+                    if let Some(irq) = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq)
+                        .or_else(|| (!pit.configured()).then_some(0))
+                    {
+                        inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
+                    }
                 }
                 slice_start = resumed;
             }
@@ -1106,6 +1114,29 @@ async unsafe fn run_guest_sliced(
                 }
             }
             let _ = inject_gpu_msi(v, &mut pci_rt);
+            // The device pumps above may have supplied the wakeup. A masked
+            // or shadowed IRQ must remain due until the guest can accept it.
+            if pit.configured() && rd_u64(v, VMCB_EVENTINJ) & (1 << 31) == 0
+                && rd_u64(v, VMCB_INT_SHADOW) & 1 == 0
+            {
+                let now = core::arch::x86_64::_rdtsc();
+                if halted || pit.due(now) {
+                    if let Some(irq) = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq) {
+                        inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
+                    } else if pit.due(now)
+                        && inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, 0, &mut last_tick)
+                    {
+                        pit.delivered(now);
+                    }
+                }
+            }
+            if halted {
+                if rd_u64(v, VMCB_EVENTINJ) & (1 << 31) == 0 {
+                    yield_to_desktop = true;
+                    continue;
+                }
+                halted = false;
+            }
             execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
             wr_u8(v, VMCB_TLB_CONTROL, 0);
             budget.exited();
@@ -1127,8 +1158,11 @@ async unsafe fn run_guest_sliced(
                     }
                     // Deliver pending passthrough GPU MSI/MSI-X or `virtio-blk` IRQ ahead of periodic 8259 IRQ 0 ticks.
                     if !inject_gpu_msi(v, &mut pci_rt) && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
-                        let irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq).unwrap_or(0);
-                        inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
+                        if let Some(irq) = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq)
+                            .or_else(|| (!pit.configured()).then_some(0))
+                        {
+                            inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
+                        }
                     }
                 }
                 VMEXIT_IOIO => {
@@ -1166,6 +1200,8 @@ async unsafe fn run_guest_sliced(
                                 .and_then(|pci| pci.io_read(port, access_width))
                             {
                                 pci_val as u64
+                            } else if timed && port == 0x40 {
+                                pit.read(core::arch::x86_64::_rdtsc()) as u64
                             } else if port == 0x21 {
                                 pic_imr as u64
                             } else if port == 0x20 {
@@ -1201,6 +1237,10 @@ async unsafe fn run_guest_sliced(
                             };
                             if pci_handled {
                                 // Handled by PCI Type-1 passthrough bus.
+                            } else if timed && port == 0x43 {
+                                pit.control(byte, core::arch::x86_64::_rdtsc());
+                            } else if timed && port == 0x40 {
+                                pit.write(byte, core::arch::x86_64::_rdtsc());
                             } else if port == 0x20 && (byte & 0x10) != 0 {
                                 pic_icw_step = 1;
                                 pic_has_icw4 = (byte & 1) != 0;
@@ -1560,6 +1600,18 @@ async unsafe fn run_guest_sliced(
                         intr_exits = intr_exits.saturating_add(1);
                     } else {
                         let dev_irq = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq);
+                        if dev_irq.is_none() && pit.configured() {
+                            if rd_u64(v, SAVE_RFLAGS) & (1 << 9) == 0 {
+                                break;
+                            }
+                            // HLT retires now. Re-enter only after an actual
+                            // device interrupt or the programmed PIT deadline.
+                            wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                            halted = true;
+                            yield_to_desktop = true;
+                            continue;
+                        }
                         let irq = dev_irq.unwrap_or(0);
                         if (gpu_service_ctrl || venus_lease.is_some()) && cooperative && dev_irq.is_none() {
                             yield_to_desktop = true;
@@ -2146,7 +2198,8 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         return Err(String::from("truncated Linux bzImage payload"));
     }
     let payload = &bzimage[payload_off..];
-    let cmd = GPU_SERVICE_LINUX_CMDLINE.as_bytes();
+    let command_line = format!("{GPU_SERVICE_LINUX_CMDLINE} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000);
+    let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
@@ -2315,13 +2368,9 @@ async fn workspace_job_ex(
     pack_crws_disk(files, &mut ws_disk)?;
     cranos_runtime::checkpoint().await;
 
-    // Non-Venus guests keep `tsc_early_khz` for #46 saved-home clock calibration; Venus guests
-    // share CPU slices with the GPU-service VM and avoid the PIT oneshot IOIO exit storm.
-    let command_line = if venus_lease.is_some() {
-        String::from(WORKSPACE_LINUX_CMDLINE)
-    } else {
-        format!("{WORKSPACE_LINUX_CMDLINE} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000)
-    };
+    // Match the TSC rate exposed by SVM. The guest PIT now honors
+    // one-shot deadlines instead of firing at every idle exit.
+    let command_line = format!("{WORKSPACE_LINUX_CMDLINE} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000);
     let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;

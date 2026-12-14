@@ -72,6 +72,8 @@ jobs:
           cc -Wall -Wextra -Werror -O2 scripts/venus_test/share.c -lvulkan -o "$RUNNER_TEMP/share"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_render_device.c -o "$RUNNER_TEMP/test-render-device"
           "$RUNNER_TEMP/test-render-device"
+          cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_slots.c -o "$RUNNER_TEMP/test-display-slots"
+          "$RUNNER_TEMP/test-display-slots"
           python3 scripts/gpu_service/test_display_worker.py "$RUNNER_TEMP/display-worker"
           python3 scripts/test_venus_evidence.py
           python3 scripts/test_guest_volume.py

@@ -121,7 +121,7 @@ class Image:
         self.put(HERE / "shared.sh", "apps/shared.sh")
         self.write("etc/cran-group", " ".join(programs) + "\n")
 
-    def venus_graphics(self, build, venus_dir):
+    def venus_graphics(self, build, venus_dir, core_driver=None):
         """Install Mesa Venus Vulkan ICD (`libvulkan_virtio.so`), pure-Vulkan Wayland compositor + `venus_gbm.so`, and Xwayland fallback."""
         self.software_graphics(None)
         for lib in ("libvulkan.so.1", "libgbm.so.1", "libGLESv2.so.2",
@@ -147,7 +147,9 @@ class Image:
             icd = src / "usr/share/vulkan/icd.d/virtio_icd.json"
         if not lib64.is_file() or not icd.is_file():
             raise ValueError(f"missing libvulkan_virtio.so or virtio_icd.json under {src}")
-        self.binary(lib64, "usr/lib/libvulkan_virtio.so")
+        self.binary(core_driver or lib64, "usr/lib/libvulkan_virtio.so")
+        if core_driver:
+            self.write("etc/cran-venus-core", "1\n")
         self.put(icd, "usr/share/vulkan/icd.d/virtio_icd.json")
         self.put(HERE / "venuscheck.sh", "apps/venuscheck.sh")
         self.write("etc/cran-venus", "1\n")
@@ -464,6 +466,8 @@ def main():
     parser.add_argument("--lavapipe", type=Path, help="trusted Mesa package directory containing lib and share")
     parser.add_argument("--venus", type=Path,
                         help="trusted Mesa vulkan-virtio directory (lib/libvulkan_virtio.so + share/vulkan/icd.d/virtio_icd.json) for RTX 2070 Venus + Zink")
+    parser.add_argument("--venus-core-driver", type=Path,
+                        help="trusted 64-bit driver from build_venus.sh for Wayland WebGPU (requires --venus)")
     parser.add_argument("--venus-check", action="store_true",
                         help="include a Venus Vulkan/Zink hardware check entry in LINUX.CFG (requires --venus)")
     parser.add_argument("--nvenc-probe", action="store_true",
@@ -499,6 +503,8 @@ def main():
             parser.error(str(error))
     if args.venus and args.lavapipe:
         parser.error("--venus and --lavapipe are mutually exclusive")
+    if args.venus_core_driver and not args.venus:
+        parser.error("--venus-core-driver needs --venus")
     if args.venus_check and not args.venus:
         parser.error("--venus-check needs --venus")
     if args.nvenc_probe and not args.venus:
@@ -562,7 +568,7 @@ def main():
         image.base(temp)
         catalog = ""
         if args.venus:
-            image.venus_graphics(temp, args.venus)
+            image.venus_graphics(temp, args.venus, args.venus_core_driver)
         render_opt = "+render=venus" if args.venus else ""
         net_release = args.web or args.vr_net
         if net_release:

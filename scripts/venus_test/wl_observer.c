@@ -494,7 +494,13 @@ static int read_timings(struct report *report, uint64_t wheel_ns, uint64_t first
         if (!w->count || w->expired || w->failed)
             valid = 0;
     }
-    return valid || report->late;
+    const struct phase_stats *f = &report->wheel[FENCE_WAIT];
+    const struct gpu_sample *g = &f->peak;
+    printf("GPU_WHEEL calibrated=%u fence_ns=%llu work_ns=%llu post_ns=%llu error_ns=%llu late_ns=%llu\n",
+           f->calibrated, (unsigned long long)f->max_ns, (unsigned long long)g->work_ns,
+           (unsigned long long)g->post_ns, (unsigned long long)g->uncertainty_ns,
+           (unsigned long long)g->late_ns);
+    return (valid && f->calibrated == f->count && g->work_ns) || report->late;
 }
 
 // A successful installed app has no serial output on CranOS. Show only
@@ -505,7 +511,7 @@ static int show_counts(struct sample start, struct sample idle, struct sample en
     if (!page)
         return 1;
     fprintf(page, "<!doctype html><title>Venus queue counts</title>"
-            "<style>body{font:21px sans-serif;margin:28px;background:#%06x;color:white}</style>"
+            "<style>body{font:19px sans-serif;margin:22px;background:#%06x;color:white}</style>"
             "<h1>Chrome on Venus</h1><p>WebGPU %s &middot; 65,536 results verified</p>"
             "<p>Idle command buffers &nbsp; %llu</p>"
             "<p>Scroll submissions &nbsp; %llu</p><p>Scroll command buffers &nbsp; %llu</p>",
@@ -523,6 +529,14 @@ static int show_counts(struct sample start, struct sample idle, struct sample en
                 names[i], (unsigned long long)(a->max_ns / 1000),
                 (unsigned long long)(timing->wheel[i].max_ns / 1000), a->expired, a->failed);
     }
+    const struct phase_stats *f = &timing->wheel[FENCE_WAIT];
+    const struct gpu_sample *g = &f->peak;
+    fprintf(page, "<p>Longest wheel fence (%u sampled) &middot; GPU %llu us &middot; "
+                  "Post %llu &plusmn; %llu us &middot; Timer late &ge; %llu us</p>",
+            f->calibrated, (unsigned long long)(g->work_ns / 1000),
+            (unsigned long long)(g->post_ns / 1000),
+            (unsigned long long)((g->uncertainty_ns + 999) / 1000),
+            (unsigned long long)(g->late_ns / 1000));
     if (fclose(page))
         return 1;
     sleep(3);
@@ -551,6 +565,24 @@ int main(int argc, char **argv) {
     if (ev_fd < 0)
         return 1;
 
+    if (!strcmp(app, "busy")) {
+        struct sample first, last;
+        for (int i = 0; i < 250 && pixel(dump_path, 520, 360) != 0x00ffff; i++)
+            usleep(100000);
+        if (!wait_pixel(dump_path, 0x00ffff) || !sandboxed_renderers() ||
+            !sample_client("/tmp/output", &first) || !first.buffers)
+            return 1;
+        sleep(1);
+        if (!sample_client("/tmp/output", &last) || last.buffers <= first.buffers)
+            return 1;
+        for (int i = 0; i < 4; ++i) {
+            key_tap(KEY_X, 0);
+            if (!wait_pixel(dump_path, i % 2 ? 0x00ffff : 0xff00ff))
+                return 1;
+        }
+        printf("PASS_BUSY keys=4 buffers=%llu\n", (unsigned long long)(last.buffers - first.buffers));
+        return observer_passed();
+    }
     int measure = getenv("CRANOS_TEST_QUEUES") != NULL;
     int shared = !strcmp(app, "shared");
     int pair = !strcmp(app, "shared-wine");

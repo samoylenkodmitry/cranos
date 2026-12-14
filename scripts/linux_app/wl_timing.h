@@ -11,9 +11,43 @@ enum phase { BUFFER_READY, READBACK, DISPLAY, SUBMISSION, FENCE_WAIT, PHASES };
 enum outcome { FINISHED, EXPIRED, FAILED };
 enum { MAX_RECORDS = 4096 };
 
+// The three spans refer to one submission. The GPU clock has a separate
+// epoch. Subtract ticks before converting them to avoid losing precision.
+struct gpu_sample {
+    uint64_t work_ns, post_ns, uncertainty_ns, late_ns;
+};
+
+static inline int split_fence(struct gpu_sample *out, uint64_t start, uint64_t observed,
+                              uint64_t due, uint64_t polled, const uint64_t ticks[2],
+                              const uint64_t clock_pair[2], uint64_t deviation, double period) {
+    if (!(period > 0) || observed <= start || polled > observed ||
+        ticks[0] >= ticks[1] || ticks[1] > clock_pair[0] || clock_pair[1] < observed)
+        return 0;
+    double work = (ticks[1] - ticks[0]) * period;
+    double ago = (clock_pair[0] - ticks[1]) * period;
+    if (!(work >= 1 && work < 1e12 && ago < 1e12) || ago > clock_pair[1] ||
+        deviation >= 1000000000ULL)
+        return 0;
+    uint64_t end = clock_pair[1] - (uint64_t)ago;
+    uint64_t span = observed - start;
+    if ((end > observed && end - observed > deviation) ||
+        (end < start && start - end > deviation) ||
+        (end >= start ? end - start : 0) + deviation < (uint64_t)work)
+        return 0;
+    uint64_t post = end >= observed ? 0 : end < start ? span : observed - end;
+    // The last event-loop timer might have been due before the GPU finished.
+    // Only count lateness known to follow the GPU marker, even at max deviation.
+    uint64_t latest = post > deviation ? observed - (post - deviation) : observed;
+    if (due > latest)
+        latest = due;
+    *out = (struct gpu_sample){(uint64_t)work, post, deviation, polled > latest ? polled - latest : 0};
+    return 1;
+}
+
 struct timing_record {
     uint64_t start_ns, elapsed_ns;
     uint32_t phase, outcome;
+    struct gpu_sample gpu;
 };
 
 struct timing_log {
@@ -23,7 +57,8 @@ struct timing_log {
 
 struct phase_stats {
     uint64_t max_ns;
-    unsigned count, expired, failed;
+    unsigned count, expired, failed, calibrated;
+    struct gpu_sample peak;
 };
 
 static inline uint64_t monotonic_ns(void) {
@@ -36,11 +71,9 @@ static inline uint64_t timing_begin(const struct timing_log *log) {
     return log->fd >= 0 ? monotonic_ns() : 0;
 }
 
-static inline void timing_record_phase(struct timing_log *log, enum phase phase,
-                                       uint64_t start, uint64_t end, enum outcome outcome) {
+static inline void timing_write(struct timing_log *log, struct timing_record record) {
     if (log->fd < 0)
         return;
-    struct timing_record record = {start, end - start, phase, outcome};
     if (write(log->fd, &record, sizeof(record)) != sizeof(record)) {
         // A failed write can leave a seemingly complete prefix.
         fprintf(stderr, "wl_headless: incomplete timing trace\n");
@@ -54,6 +87,11 @@ static inline void timing_record_phase(struct timing_log *log, enum phase phase,
         close(log->fd);
         log->fd = -1;
     }
+}
+
+static inline void timing_record_phase(struct timing_log *log, enum phase phase,
+                                       uint64_t start, uint64_t end, enum outcome outcome) {
+    timing_write(log, (struct timing_record){start, end - start, phase, outcome, {0}});
 }
 
 static inline void timing_end(struct timing_log *log, enum phase phase, uint64_t start, enum outcome outcome) {
@@ -82,8 +120,18 @@ static inline int timing_summary(const char *path, uint64_t from, uint64_t until
         ++s->count;
         s->expired += r.outcome == EXPIRED;
         s->failed += r.outcome == FAILED;
-        if (r.elapsed_ns > s->max_ns)
+        if (r.gpu.work_ns) {
+            if (r.phase != FENCE_WAIT || r.outcome != FINISHED ||
+                r.gpu.late_ns > r.gpu.post_ns || r.gpu.post_ns > r.elapsed_ns) {
+                fclose(f);
+                return 0;
+            }
+            ++s->calibrated;
+        }
+        if (r.elapsed_ns > s->max_ns) {
             s->max_ns = r.elapsed_ns;
+            s->peak = r.gpu;
+        }
     }
     int ok = !bytes && !ferror(f) && count;
     fclose(f);

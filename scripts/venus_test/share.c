@@ -33,7 +33,8 @@ static VkQueue queue;
 static uint32_t family;
 static VkExternalMemoryHandleTypeFlagBits handle;
 static const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
-static const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+static int optimal;
+static VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
 static void setup(void) {
     VkApplicationInfo info = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -77,14 +78,14 @@ static void setup(void) {
         .drmFormatModifier = 0};
     VkPhysicalDeviceExternalImageFormatInfo ext = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
-        .pNext = &modifier,
+        .pNext = optimal ? NULL : &modifier,
         .handleType = handle};
     VkPhysicalDeviceImageFormatInfo2 ii = {.sType =
                                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
                                            .pNext = &ext,
                                            .format = format,
                                            .type = VK_IMAGE_TYPE_2D,
-                                           .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                                           .tiling = optimal ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
                                            .usage = usage};
     VkExternalImageFormatProperties out = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
     VkImageFormatProperties2 ip = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, .pNext = &out};
@@ -98,7 +99,8 @@ static void setup(void) {
         VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT;
     CHECK((fp.externalFenceFeatures & sync) == sync);
     const char *extensions[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
-                                "VK_KHR_external_fence_fd", "VK_EXT_image_drm_format_modifier"};
+                                "VK_KHR_external_fence_fd", "VK_EXT_image_drm_format_modifier",
+                                "VK_KHR_external_semaphore_fd"};
     float priority = 1;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                                   .queueFamilyIndex = family,
@@ -107,7 +109,7 @@ static void setup(void) {
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                              .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi,
-                             .enabledExtensionCount = 4,
+                             .enabledExtensionCount = sizeof(extensions) / sizeof(*extensions),
                              .ppEnabledExtensionNames = extensions};
     VK(vkCreateDevice(phys, &di, NULL, &dev));
     vkGetDeviceQueue(dev, family, 0, &queue);
@@ -193,14 +195,14 @@ static void run(int socket, int producer) {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
         .drmFormatModifierPlaneCount = 1,
         .pPlaneLayouts = &layout};
-    VkExternalMemoryImageCreateInfo e = {.pNext = producer ? (void *)&list : (void *)&explicit,
+    VkExternalMemoryImageCreateInfo e = {.pNext = optimal ? NULL : producer ? (void *)&list : (void *)&explicit,
                                          .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
                                          .handleTypes = handle};
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                             .pNext = &e,
                             .imageType = VK_IMAGE_TYPE_2D,
                             .format = format,
-                            .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                            .tiling = optimal ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
                             .extent = {64, 64, 1},
                             .mipLevels = 1,
                             .arrayLayers = 1,
@@ -208,7 +210,7 @@ static void run(int socket, int producer) {
                             .usage = usage};
     VkImage image;
     VK(vkCreateImage(dev, &ci, NULL, &image));
-    if (producer) {
+    if (producer && !optimal) {
         VkImageSubresource sub = {.aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT};
         vkGetImageSubresourceLayout(dev, image, &sub, &layout);
         printf("linear pitch=%lu offset=%lu\n", layout.rowPitch, layout.offset);
@@ -313,12 +315,91 @@ static void run(int socket, int producer) {
     vkDestroyInstance(instance, NULL);
 }
 
+// Export before either signal. Import two references into a single peer
+// semaphore and consume the temporary one first. Further cycles must use
+// the permanent object. A copied or reset-on-export fence cannot pass.
+static void semaphore_test(int socket, int producer) {
+    setup();
+    const VkExternalSemaphoreHandleTypeFlagBits opaque = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    VkPhysicalDeviceExternalSemaphoreInfo query = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO, .handleType = opaque};
+    VkExternalSemaphoreProperties caps = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+    vkGetPhysicalDeviceExternalSemaphoreProperties(phys, &query, &caps);
+    const unsigned both = VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT |
+                          VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT;
+    CHECK((caps.externalSemaphoreFeatures & both) == both);
+    VkSemaphoreTypeCreateInfo timeline = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                           .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    query.pNext = &timeline;
+    vkGetPhysicalDeviceExternalSemaphoreProperties(phys, &query, &caps);
+    CHECK(!caps.externalSemaphoreFeatures);
+    VkExportSemaphoreCreateInfo export = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO, .handleTypes = opaque};
+    VkSemaphoreCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                                .pNext = producer ? &export : NULL};
+    VkSemaphore sem[2];
+    int fds[2];
+    VK(vkCreateSemaphore(dev, &ci, NULL, &sem[0]));
+    if (producer) {
+        VK(vkCreateSemaphore(dev, &ci, NULL, &sem[1]));
+        for (int i = 0; i < 2; ++i) {
+            VkSemaphoreGetFdInfoKHR get = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+                                           .semaphore = sem[i], .handleType = opaque};
+            VK(PROC(GetSemaphoreFdKHR)(dev, &get, &fds[i]));
+        }
+        transfer(socket, fds, 1);
+    } else {
+        transfer(socket, fds, 0);
+        VkImportSemaphoreFdInfoKHR in = {.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+                                         .semaphore = sem[0], .handleType = opaque};
+        for (int i = 0; i < 2; ++i) {
+            in.fd = fds[i];
+            in.flags = i ? VK_SEMAPHORE_IMPORT_TEMPORARY_BIT : 0;
+            VK(PROC(ImportSemaphoreFdKHR)(dev, &in));
+        }
+        // A failed import leaves both the caller's fd and old payload intact.
+        in.fd = dup(socket);
+        CHECK(in.fd >= 0 && PROC(ImportSemaphoreFdKHR)(dev, &in) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        CHECK(close(in.fd) == 0);
+    }
+
+    for (int i = 0; i < 6; ++i) {
+        VkSemaphore *target = &sem[producer && i == 0];
+        VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo signal = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .signalSemaphoreCount = 1,
+                               .pSignalSemaphores = target};
+        VkSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
+                             .pWaitSemaphores = target, .pWaitDstStageMask = &stage};
+        char token;
+        if (producer) {
+            VK(vkQueueSubmit(queue, 1, &signal, VK_NULL_HANDLE));
+            CHECK(write(socket, "S", 1) == 1 && read(socket, &token, 1) == 1 && token == 'W');
+        } else {
+            CHECK(read(socket, &token, 1) == 1 && token == 'S');
+            VK(vkQueueSubmit(queue, 1, &wait, VK_NULL_HANDLE));
+            VK(vkQueueWaitIdle(queue));
+            CHECK(write(socket, "W", 1) == 1);
+        }
+    }
+    VK(vkQueueWaitIdle(queue));
+    vkDestroySemaphore(dev, sem[0], NULL);
+    if (producer)
+        vkDestroySemaphore(dev, sem[1], NULL);
+    vkDestroyDevice(dev, NULL);
+    vkDestroyInstance(instance, NULL);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 2);
-    if (!strcmp(argv[1], "dma-buf"))
+    int semaphore = !strcmp(argv[1], "semaphore");
+    if (semaphore || !strcmp(argv[1], "dma-buf"))
         handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     else {
-        CHECK(!strcmp(argv[1], "opaque-fd"));
+        optimal = !strcmp(argv[1], "optimal");
+        CHECK(optimal || !strcmp(argv[1], "opaque-fd"));
+        if (optimal)
+            usage |= VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
         handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     }
     setbuf(stdout, NULL);
@@ -328,14 +409,17 @@ int main(int argc, char **argv) {
     CHECK(child >= 0);
     if (!child) {
         close(sockets[0]);
-        run(sockets[1], 0);
+        (semaphore ? semaphore_test : run)(sockets[1], 0);
         return 0;
     }
     close(sockets[1]);
-    run(sockets[0], 1);
+    (semaphore ? semaphore_test : run)(sockets[0], 1);
     int status;
     CHECK(waitpid(child, &status, 0) == child);
     CHECK(status == 0);
-    printf("PASS_SHARED_IMAGE_SYNC_FD %s\n", argv[1]);
+    if (semaphore)
+        puts("PASS_OPAQUE_SEMAPHORE cycles=6");
+    else
+        printf("PASS_SHARED_IMAGE_SYNC_FD %s\n", argv[1]);
     return 0;
 }

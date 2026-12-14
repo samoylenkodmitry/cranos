@@ -50,11 +50,12 @@ static BSP_APIC_ID: AtomicU32 = AtomicU32::new(0);
 static USE_MWAIT_IDLE: AtomicBool = AtomicBool::new(false);
 static PRIMARY_APIC_IDS: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
 
+static DEDICATED_GATE: cranos_runtime::ap_service::DedicatedApGate =
+    cranos_runtime::ap_service::DedicatedApGate::new();
 static DEDICATED_SLOT: AtomicUsize = AtomicUsize::new(0);
 static DEDICATED_APIC_ID: AtomicU32 = AtomicU32::new(0);
 static DEDICATED_FN: AtomicUsize = AtomicUsize::new(0);
 static DEDICATED_CTX: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
-static DEDICATED_DONE: AtomicBool = AtomicBool::new(true);
 
 // Fixed physical addresses in conventional low memory (< 1 MiB) for real-mode SIPI startup.
 const TRAMPOLINE_PHYS: u64 = 0x8000; // SIPI vector 0x08
@@ -294,7 +295,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
             continue;
         }
         last_epoch = cur;
-        if DEDICATED_SLOT.load(Ordering::Acquire) == primary_slot {
+        if DEDICATED_GATE.is_active() && DEDICATED_SLOT.load(Ordering::Acquire) == primary_slot {
             let f_raw = DEDICATED_FN.swap(0, Ordering::AcqRel);
             if f_raw != 0 {
                 let ctx = DEDICATED_CTX.load(Ordering::Acquire);
@@ -311,11 +312,14 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 if let Some(ref l) = lapic {
                     l.stop_timer(crate::idt::AP_SVM_WAKE_VECTOR as u32);
                 }
-                DEDICATED_DONE.store(true, Ordering::Release);
-                while DEDICATED_SLOT.load(Ordering::Acquire) == primary_slot {
+                let _ = DEDICATED_GATE.mark_ap_done();
+                while !DEDICATED_GATE.is_releasing() {
                     core::hint::spin_loop();
                 }
+                // Snapshot DISPATCH.epoch BEFORE acknowledging handback so BSP cannot
+                // include this AP in a new `parallel_run` or dedicated launch first.
                 last_epoch = DISPATCH.epoch.load(Ordering::Acquire);
+                let _ = DEDICATED_GATE.acknowledge_handback();
                 idle_spins = 80_000;
             }
             continue;
@@ -664,16 +668,13 @@ pub fn dedicated_ap_apic_id() -> Option<u32> {
 pub unsafe fn spawn_dedicated_ap(f: extern "C" fn(*mut ()), ctx: *mut ()) -> Option<u32> {
     let apic_id = dedicated_ap_apic_id()?;
     let slot = physical_cores() - 1;
-    if DEDICATED_SLOT
-        .compare_exchange(0, slot, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    if !DEDICATED_GATE.try_claim() {
         return None;
     }
-    DEDICATED_DONE.store(false, Ordering::Release);
     DEDICATED_APIC_ID.store(apic_id, Ordering::Release);
     DEDICATED_CTX.store(ctx, Ordering::Release);
     DEDICATED_FN.store(f as usize, Ordering::Release);
+    DEDICATED_SLOT.store(slot, Ordering::Release);
     // Wake the reserved AP from MWAIT without dispatching WorkFn on other APs.
     DISPATCH.active_workers.store(0, Ordering::Relaxed);
     DISPATCH.epoch.fetch_add(1, Ordering::Release);
@@ -682,13 +683,19 @@ pub unsafe fn spawn_dedicated_ap(f: extern "C" fn(*mut ()), ctx: *mut ()) -> Opt
 
 /// Returns `true` once the dedicated AP has exited `f(ctx)`, stopped its timer, and acknowledged.
 pub fn is_dedicated_ap_done() -> bool {
-    DEDICATED_DONE.load(Ordering::Acquire)
+    DEDICATED_GATE.is_done()
 }
 
-/// Releases the reserved dedicated AP slot back to `parallel_run` after [`is_dedicated_ap_done`].
+/// Releases the reserved dedicated AP slot back to `parallel_run` only after the AP has
+/// exited `f(ctx)`, observed release, snapshotted `DISPATCH.epoch`, and acknowledged handback.
 pub fn release_dedicated_ap() {
-    while !DEDICATED_DONE.load(Ordering::Acquire) {
+    while !DEDICATED_GATE.is_done() {
         core::hint::spin_loop();
+    }
+    if DEDICATED_GATE.begin_release() {
+        while DEDICATED_GATE.is_reserved() {
+            core::hint::spin_loop();
+        }
     }
     DEDICATED_SLOT.store(0, Ordering::Release);
 }
@@ -696,7 +703,7 @@ pub fn release_dedicated_ap() {
 /// Sends a fixed edge-triggered IPI (`AP_SVM_WAKE_VECTOR`) from BSP to the active dedicated AP
 /// so it wakes from `HLT` or exits `VMRUN` within microseconds to pump new RPC work or stop.
 pub fn wake_dedicated_ap() {
-    if DEDICATED_SLOT.load(Ordering::Acquire) == 0 {
+    if !DEDICATED_GATE.is_active() {
         return;
     }
     if let Some(lapic) = current_lapic() {
@@ -710,7 +717,7 @@ pub fn wake_dedicated_ap() {
 /// simultaneously using our lock-free atomic spin barrier.
 /// Worker 0 runs on the calling core (BSP); workers 1..num_workers run on APs.
 pub fn parallel_run<F: Fn(usize, usize) + Sync>(max_workers: usize, f: &F) {
-    let reserved = usize::from(DEDICATED_SLOT.load(Ordering::Acquire) != 0);
+    let reserved = usize::from(DEDICATED_GATE.is_reserved());
     let workers = max_workers
         .min(physical_cores().saturating_sub(reserved))
         .max(1);

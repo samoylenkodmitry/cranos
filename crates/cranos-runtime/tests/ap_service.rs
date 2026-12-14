@@ -1,67 +1,93 @@
-use cranos_runtime::ap_service::{ApBlkState, ApServiceLifecycle, ApServicePhase};
+use cranos_runtime::ap_service::{ApBlkMailbox, DedicatedApGate};
 
 #[test]
-fn teardown_waits_for_inflight_op_npt_revocation_renderer_drain_and_ap_ack() {
-    let mut lc = ApServiceLifecycle::new();
-    lc.start().unwrap();
-    assert_eq!(lc.phase(), ApServicePhase::Running);
+fn blk_mailbox_preserves_sticky_abort_across_concurrent_done_consumption() {
+    let mbox = ApBlkMailbox::new();
 
-    // Service op + NPT revocation + renderer drain still active: AP must stay running.
-    lc.set_bridge_activity(1, 1, true);
-    assert!(!lc.request_stop());
-    assert!(!lc.should_ap_exit());
-    assert!(lc.reclaim().is_err());
+    // Normal read round-trip works and returns to IDLE.
+    assert!(mbox.submit());
+    assert!(mbox.has_pending());
+    assert_eq!(mbox.poll_result(), None);
+    assert!(mbox.complete(true));
+    assert_eq!(mbox.poll_result(), Some(true));
+    assert!(!mbox.is_aborted());
 
-    // Service op finishes and NPT unmap completes, but renderer drain is still waiting.
-    lc.set_bridge_activity(0, 0, true);
-    assert!(!lc.request_stop());
-    assert!(!lc.should_ap_exit());
+    // Exact Codex Turn 860 race #1:
+    // 1. AP submits read #1, BSP completes it (DONE_OK).
+    // 2. Before AP consumes DONE_OK, BSP cancellation stores ABORTED.
+    // 3. AP polls result -> sees ABORTED (never overwrites ABORTED back to IDLE!).
+    // 4. A second read in the same virtio-blk descriptor chain fails immediately
+    //    without entering PENDING, preventing teardown deadlock.
+    assert!(mbox.submit());
+    assert!(mbox.complete(true));
+    mbox.abort();
+    assert!(mbox.is_aborted());
+    assert_eq!(mbox.poll_result(), Some(false));
+    assert!(mbox.is_aborted());
+    assert!(!mbox.submit());
+    assert!(!mbox.has_pending());
 
-    // Renderer drain confirms: BSP signals stop, but memory reclaim is still forbidden until AP acks.
-    lc.set_bridge_activity(0, 0, false);
-    assert!(lc.request_stop());
-    assert_eq!(lc.phase(), ApServicePhase::Stopping);
-    assert!(lc.should_ap_exit());
-    assert!(lc.reclaim().is_err());
-
-    // AP exits VMRUN and explicitly acknowledges shutdown -> memory reclaim succeeds.
-    lc.acknowledge_ap_shutdown().unwrap();
-    assert_eq!(lc.phase(), ApServicePhase::Acked);
-    lc.reclaim().unwrap();
-    assert_eq!(lc.phase(), ApServicePhase::Reclaimed);
+    // Explicit reset before the next AP launch makes the mailbox usable again.
+    mbox.reset();
+    assert!(!mbox.is_aborted());
+    assert!(mbox.submit());
+    assert!(mbox.complete(false));
+    assert_eq!(mbox.poll_result(), Some(false));
+    // Non-aborted DONE_ERR still returns to IDLE cleanly.
+    assert!(!mbox.is_aborted());
+    assert!(mbox.submit());
 }
 
 #[test]
-fn forced_stop_aborts_pending_ap_block_read_so_ap_cannot_deadlock() {
-    let mut lc = ApServiceLifecycle::new();
-    lc.start().unwrap();
-    lc.submit_blk_read().unwrap();
-    assert_eq!(lc.blk_state(), ApBlkState::Pending);
-
-    // Cancellation arrives while AP is waiting for BSP to service a virtio-blk read.
-    lc.force_stop();
-    assert!(lc.should_ap_exit());
-    assert_eq!(lc.take_blk_result(), Some(false));
-    assert!(lc.reclaim().is_err());
-
-    lc.acknowledge_ap_shutdown().unwrap();
-    lc.reclaim().unwrap();
+fn blk_mailbox_abort_while_pending_unblocks_ap_and_blocks_late_completion() {
+    let mbox = ApBlkMailbox::new();
+    assert!(mbox.submit());
+    mbox.abort();
+    // Late BSP completion cannot overwrite ABORTED.
+    assert!(!mbox.complete(true));
+    assert_eq!(mbox.poll_result(), Some(false));
+    assert!(mbox.is_aborted());
 }
 
 #[test]
-fn normal_blk_proxy_round_trip_and_restart_cycle() {
-    let mut lc = ApServiceLifecycle::new();
-    lc.start().unwrap();
-    lc.submit_blk_read().unwrap();
-    lc.complete_blk_read(true).unwrap();
-    assert_eq!(lc.take_blk_result(), Some(true));
-    assert_eq!(lc.blk_state(), ApBlkState::Idle);
+fn dedicated_ap_gate_enforces_epoch_handback_before_parallel_run_or_reuse() {
+    let gate = DedicatedApGate::new();
+    assert!(!gate.is_reserved());
 
-    assert!(lc.request_stop());
-    lc.acknowledge_ap_shutdown().unwrap();
-    lc.reclaim().unwrap();
+    // Claim slot for dedicated AP session 1.
+    assert!(gate.try_claim());
+    assert!(gate.is_reserved());
+    assert!(gate.is_active());
+    assert!(!gate.is_done());
 
-    // A second on-demand GPU session can cleanly start after reclaim.
-    lc.start().unwrap();
-    assert_eq!(lc.phase(), ApServicePhase::Running);
+    // Cannot double-claim or begin release before AP exits and acks.
+    assert!(!gate.try_claim());
+    assert!(!gate.begin_release());
+
+    // AP finishes VMRUN, stops its timer, and marks DONE.
+    assert!(gate.mark_ap_done());
+    assert!(gate.is_done());
+    assert!(gate.is_reserved()); // Still excluded from parallel_run!
+
+    // Exact Codex Turn 860 race #2:
+    // BSP begins release (DONE -> RELEASING). Slot MUST remain reserved
+    // (excluded from parallel_run AND unavailable for immediate re-claim)
+    // until AP sees RELEASING, snapshots DISPATCH.epoch, and acks handback.
+    assert!(gate.begin_release());
+    assert!(gate.is_releasing());
+    assert!(gate.is_reserved());
+    assert!(!gate.try_claim());
+
+    // AP snapshots DISPATCH.epoch and acknowledges handback (RELEASING -> POOLED).
+    assert!(gate.acknowledge_handback());
+    assert!(!gate.is_reserved());
+    assert!(!gate.is_releasing());
+
+    // Now immediate reuse for session 2 succeeds cleanly.
+    assert!(gate.try_claim());
+    assert!(gate.is_active());
+    assert!(gate.mark_ap_done());
+    assert!(gate.begin_release());
+    assert!(gate.acknowledge_handback());
+    assert!(!gate.is_reserved());
 }

@@ -1,175 +1,216 @@
-//! Pure lifecycle and block-proxy state machine for running the on-demand
-//! GPU-service micro-VM on a dedicated application processor (AP) core.
+//! Production atomic synchronization state machines shared by the dedicated AP
+//! GPU-service micro-VM (`smp.rs`, `svm_mmio.rs`) and its host integration tests.
 //!
-//! Enforces strict teardown ordering:
-//! 1. While any Venus client, pending NPT revocation, or renderer drain is
-//!    still in flight, the AP remains in `Running` so the service VM can finish
-//!    `OP_RENDERER_DRAIN` and reply.
-//! 2. Only once the bridge clears `waiting_for_renderers` (or on explicit
-//!    cancellation) does BSP transition to `Stopping`, aborting any blocked
-//!    AP disk read so the AP cannot deadlock during exit.
-//! 3. Memory (`NptTable`, `GpuIsolationGuard`, guest RAM) may be reclaimed
-//!    only after the AP records an explicit shutdown acknowledgement (`Acked`).
+//! Two strict concurrency invariants are enforced here:
+//! 1. [`ApBlkMailbox`]: once BSP aborts the proxy on teardown/cancellation,
+//!    `ABORTED` stays sticky until an explicit `reset()` on the next launch.
+//!    The AP consumes `DONE_OK`/`DONE_ERR` via `compare_exchange` so it can
+//!    never clobber a concurrent `ABORTED` back to `IDLE`.
+//! 2. [`DedicatedApGate`]: releasing a dedicated AP back to `smp::parallel_run`
+//!    requires a two-step handshake (`Done -> Releasing -> Pooled`) where the AP
+//!    snapshots `DISPATCH.epoch` *before* acknowledging `Pooled`, preventing
+//!    BSP from dispatching a `parallel_run` or spawning a new AP task before the
+//!    AP is safely observing the epoch counter again.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApServicePhase {
-    Idle,
-    Running,
-    Stopping,
-    Acked,
-    Reclaimed,
+use core::sync::atomic::{AtomicU8, Ordering};
+
+/// Lock-free single-slot state machine for proxying AP `virtio-blk` reads to BSP.
+pub struct ApBlkMailbox {
+    state: AtomicU8,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApBlkState {
-    Idle,
-    Pending,
-    DoneOk,
-    DoneErr,
-}
+impl ApBlkMailbox {
+    const IDLE: u8 = 0;
+    const PENDING: u8 = 1;
+    const DONE_OK: u8 = 2;
+    const DONE_ERR: u8 = 3;
+    const ABORTED: u8 = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ApServiceLifecycle {
-    phase: ApServicePhase,
-    blk_state: ApBlkState,
-    in_flight_ops: usize,
-    pending_unmaps: usize,
-    renderer_draining: bool,
-}
-
-impl ApServiceLifecycle {
     pub const fn new() -> Self {
         Self {
-            phase: ApServicePhase::Idle,
-            blk_state: ApBlkState::Idle,
-            in_flight_ops: 0,
-            pending_unmaps: 0,
-            renderer_draining: false,
+            state: AtomicU8::new(Self::IDLE),
         }
     }
 
-    pub const fn phase(&self) -> ApServicePhase {
-        self.phase
+    /// Resets the mailbox to `IDLE` before spawning a new dedicated AP session.
+    pub fn reset(&self) {
+        self.state.store(Self::IDLE, Ordering::Release);
     }
 
-    pub const fn blk_state(&self) -> ApBlkState {
-        self.blk_state
+    /// Aborts any in-flight or future AP block read until [`Self::reset`].
+    pub fn abort(&self) {
+        self.state.store(Self::ABORTED, Ordering::Release);
     }
 
-    pub fn start(&mut self) -> Result<(), &'static str> {
-        if !matches!(self.phase, ApServicePhase::Idle | ApServicePhase::Reclaimed) {
-            return Err("AP service already active");
-        }
-        self.phase = ApServicePhase::Running;
-        self.blk_state = ApBlkState::Idle;
-        self.in_flight_ops = 0;
-        self.pending_unmaps = 0;
-        self.renderer_draining = false;
-        Ok(())
+    /// Returns `true` when BSP has a pending read waiting to be serviced.
+    pub fn has_pending(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::PENDING
     }
 
-    pub fn set_bridge_activity(
-        &mut self,
-        in_flight_ops: usize,
-        pending_unmaps: usize,
-        renderer_draining: bool,
-    ) {
-        self.in_flight_ops = in_flight_ops;
-        self.pending_unmaps = pending_unmaps;
-        self.renderer_draining = renderer_draining;
+    /// Returns `true` when the mailbox is in the sticky `ABORTED` state.
+    pub fn is_aborted(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::ABORTED
     }
 
-    pub fn submit_blk_read(&mut self) -> Result<(), &'static str> {
-        if self.phase != ApServicePhase::Running {
-            return Err("AP service is not running");
-        }
-        if self.blk_state != ApBlkState::Idle {
-            return Err("AP block proxy already busy");
-        }
-        self.blk_state = ApBlkState::Pending;
-        Ok(())
+    /// Called on the AP to transition `IDLE -> PENDING` after publishing request fields.
+    /// Returns `false` if already aborted or busy.
+    pub fn submit(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::IDLE,
+                Self::PENDING,
+                Ordering::Release,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
-    pub fn complete_blk_read(&mut self, ok: bool) -> Result<(), &'static str> {
-        if self.blk_state != ApBlkState::Pending {
-            return Err("no pending AP block read");
-        }
-        self.blk_state = if ok {
-            ApBlkState::DoneOk
-        } else {
-            ApBlkState::DoneErr
-        };
-        Ok(())
+    /// Called on BSP to transition `PENDING -> DONE_OK | DONE_ERR` after finishing I/O.
+    /// Does not overwrite `ABORTED`.
+    pub fn complete(&self, ok: bool) -> bool {
+        let next = if ok { Self::DONE_OK } else { Self::DONE_ERR };
+        self.state
+            .compare_exchange(Self::PENDING, next, Ordering::Release, Ordering::Acquire)
+            .is_ok()
     }
 
-    pub fn take_blk_result(&mut self) -> Option<bool> {
-        match self.blk_state {
-            ApBlkState::DoneOk => {
-                self.blk_state = ApBlkState::Idle;
-                Some(true)
+    /// Polled on the AP after [`Self::submit`].
+    ///
+    /// Returns:
+    /// - `None` while still `PENDING`
+    /// - `Some(true)` on `DONE_OK` (atomically transitioning `DONE_OK -> IDLE` only if not aborted)
+    /// - `Some(false)` on `DONE_ERR` or sticky `ABORTED` (preserving `ABORTED` if BSP aborted concurrently)
+    pub fn poll_result(&self) -> Option<bool> {
+        match self.state.load(Ordering::Acquire) {
+            Self::DONE_OK => {
+                // Only return to IDLE if BSP did not concurrently store ABORTED.
+                let clean = self
+                    .state
+                    .compare_exchange(
+                        Self::DONE_OK,
+                        Self::IDLE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok();
+                Some(clean)
             }
-            ApBlkState::DoneErr => {
-                self.blk_state = ApBlkState::Idle;
+            Self::DONE_ERR => {
+                let _ = self.state.compare_exchange(
+                    Self::DONE_ERR,
+                    Self::IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 Some(false)
             }
-            ApBlkState::Idle | ApBlkState::Pending => None,
+            Self::ABORTED => Some(false),
+            _ => None,
         }
-    }
-
-    /// Requests normal shutdown. Keeps the AP `Running` while pending NPT
-    /// revocations or `OP_RENDERER_DRAIN` still require service execution.
-    pub fn request_stop(&mut self) -> bool {
-        if self.phase != ApServicePhase::Running {
-            return matches!(self.phase, ApServicePhase::Stopping | ApServicePhase::Acked);
-        }
-        if self.pending_unmaps > 0 || self.renderer_draining || self.in_flight_ops > 0 {
-            return false;
-        }
-        self.phase = ApServicePhase::Stopping;
-        if self.blk_state == ApBlkState::Pending {
-            self.blk_state = ApBlkState::DoneErr;
-        }
-        true
-    }
-
-    /// Forces immediate cancellation (e.g. future drop / timeout). Aborts any
-    /// pending block read so the AP exits `VMRUN` promptly and can acknowledge.
-    pub fn force_stop(&mut self) {
-        if self.phase == ApServicePhase::Running {
-            self.phase = ApServicePhase::Stopping;
-        }
-        if self.blk_state == ApBlkState::Pending {
-            self.blk_state = ApBlkState::DoneErr;
-        }
-    }
-
-    pub fn should_ap_exit(&self) -> bool {
-        self.phase == ApServicePhase::Stopping
-    }
-
-    /// Recorded by the AP only after exiting `VMRUN`, restoring `EFER`/`HSAVE`,
-    /// and disabling its local preemption timer.
-    pub fn acknowledge_ap_shutdown(&mut self) -> Result<(), &'static str> {
-        if !matches!(self.phase, ApServicePhase::Running | ApServicePhase::Stopping) {
-            return Err("unexpected AP shutdown acknowledgement");
-        }
-        self.phase = ApServicePhase::Acked;
-        Ok(())
-    }
-
-    /// Validates that the AP has explicitly acknowledged shutdown before BSP
-    /// runs AMD-Vi FLR or reclaims NPT/guest RAM.
-    pub fn reclaim(&mut self) -> Result<(), &'static str> {
-        if self.phase != ApServicePhase::Acked {
-            return Err("cannot reclaim AP service memory before AP shutdown acknowledgement");
-        }
-        self.phase = ApServicePhase::Reclaimed;
-        self.blk_state = ApBlkState::Idle;
-        Ok(())
     }
 }
 
-impl Default for ApServiceLifecycle {
+impl Default for ApBlkMailbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Two-phase atomic handoff/handback gate for reserving one physical AP core
+/// exclusively for a dedicated VM and safely returning it to `smp::parallel_run`.
+pub struct DedicatedApGate {
+    state: AtomicU8,
+}
+
+impl DedicatedApGate {
+    const POOLED: u8 = 0;
+    const RUNNING: u8 = 1;
+    const DONE: u8 = 2;
+    const RELEASING: u8 = 3;
+
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::POOLED),
+        }
+    }
+
+    /// Returns `true` when the AP is reserved away from `smp::parallel_run`.
+    /// Remains `true` through `Releasing` until the AP explicitly acknowledges `Pooled`.
+    pub fn is_reserved(&self) -> bool {
+        self.state.load(Ordering::Acquire) != Self::POOLED
+    }
+
+    /// Returns `true` when the dedicated AP is currently running or waiting to finish.
+    pub fn is_active(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::RUNNING
+    }
+
+    /// Returns `true` once the AP has exited its dedicated function and stopped its timer.
+    pub fn is_done(&self) -> bool {
+        matches!(
+            self.state.load(Ordering::Acquire),
+            Self::DONE | Self::RELEASING | Self::POOLED
+        )
+    }
+
+    /// Called on BSP to reserve the AP (`POOLED -> RUNNING`).
+    /// Rejects reuse until the prior session's AP handback completes (`POOLED`).
+    pub fn try_claim(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::POOLED,
+                Self::RUNNING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Called on AP after exiting `VMRUN`, restoring `EFER`/`HSAVE`, and stopping its timer.
+    pub fn mark_ap_done(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::RUNNING,
+                Self::DONE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Called on BSP once [`Self::is_done`] is observed to start handback (`DONE -> RELEASING`).
+    pub fn begin_release(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::DONE,
+                Self::RELEASING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Polled on AP after [`Self::mark_ap_done`] to learn when BSP initiated release.
+    pub fn is_releasing(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::RELEASING
+    }
+
+    /// Called on AP **after** seeing [`Self::is_releasing`] and snapshotting `DISPATCH.epoch`.
+    /// Transitions `RELEASING -> POOLED` so BSP may safely include this AP in `parallel_run`
+    /// or claim it for a subsequent dedicated session.
+    pub fn acknowledge_handback(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::RELEASING,
+                Self::POOLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+impl Default for DedicatedApGate {
     fn default() -> Self {
         Self::new()
     }

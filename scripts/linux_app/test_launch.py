@@ -1006,5 +1006,86 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                 lines,
             )
 
+
+class TestGuestTmpfsScaling(unittest.TestCase):
+    def _run_tmpfs_setup_block(self, mounts_text: str, meminfo_text: str, mount_rc: int = 0):
+        start_marker = "mount -n -t tmpfs -o mode=1777,size=192m tmpfs /dev/shm\n"
+        end_marker = "\nchmod 1777 /tmp /tmp/.X11-unix\n"
+        start = LAUNCH_SH.index(start_marker) + len(start_marker)
+        end = LAUNCH_SH.index(end_marker, start)
+        block = LAUNCH_SH[start:end]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mounts = root / "mounts"
+            meminfo = root / "meminfo"
+            calls = root / "mount.calls"
+            mounts.write_text(mounts_text, encoding="utf-8")
+            meminfo.write_text(meminfo_text, encoding="utf-8")
+            patched_block = (
+                block
+                .replace("/proc/mounts", f"'{mounts}'")
+                .replace("/proc/meminfo", f"'{meminfo}'")
+            )
+            script = (
+                "set -euo pipefail\n"
+                f"mount() {{ printf '%s\\n' \"$*\" >> '{calls}'; return {mount_rc}; }}\n"
+                f"{patched_block}\n"
+            )
+            res = subprocess.run(
+                ["bash", "-c", script],
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            recorded = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+            return res, recorded
+
+    def test_grows_small_tmpfs_for_chrome_and_vr_guests(self) -> None:
+        for mem_kb in (1344 * 1024, 6144 * 1024):
+            res, calls = self._run_tmpfs_setup_block(
+                "tmpfs /tmp tmpfs rw,relatime,size=262144k,inode64 0 0\n",
+                f"MemTotal:       {mem_kb} kB\n",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(calls, ["-n -o remount,size=50% /tmp"])
+
+    def test_never_shrinks_larger_existing_tmpfs(self) -> None:
+        # KVM 2G tmpfs in a 2 GiB guest (50% = 1G < 2G) and tiny 384 MiB guest (50% = 192M < 256M)
+        for cur_kb, mem_kb in ((2097152, 2048 * 1024), (262144, 384 * 1024)):
+            res, calls = self._run_tmpfs_setup_block(
+                f"tmpfs /tmp tmpfs rw,relatime,size={cur_kb}k,inode64 0 0\n",
+                f"MemTotal:       {mem_kb} kB\n",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(calls, [])
+
+    def test_ignores_non_tmpfs_and_other_mountpoints(self) -> None:
+        for mounts_text in (
+            "/dev/vda /tmp ext4 rw,relatime 0 0\ntmpfs /work tmpfs rw,size=262144k 0 0\n",
+            "tmpfs /tmp tmpfs rw,size=262144k 0 0\n/dev/vda /tmp ext4 rw,relatime 0 0\n",
+        ):
+            res, calls = self._run_tmpfs_setup_block(
+                mounts_text,
+                "MemTotal:       6291456 kB\n",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(calls, [])
+
+    def test_propagates_remount_failure_under_set_e(self) -> None:
+        res, calls = self._run_tmpfs_setup_block(
+            "tmpfs /tmp tmpfs rw,relatime,size=262144k 0 0\n",
+            "MemTotal:       6291456 kB\n",
+            mount_rc=32,
+        )
+        self.assertEqual(res.returncode, 32)
+        self.assertEqual(calls, ["-n -o remount,size=50% /tmp"])
+
+    def test_initrd_mounts_tmpfs_with_half_ram_limit(self) -> None:
+        init_src = (HERE.parent / "cranos_builder_init.c").read_text(encoding="utf-8")
+        self.assertIn(
+            'sc5(SYS_mount, (long)"tmpfs", (long)"/tmp", (long)"tmpfs", 0, (long)"size=50%")',
+            init_src,
+        )
+
 if __name__ == "__main__":
     unittest.main()

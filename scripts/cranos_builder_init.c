@@ -479,7 +479,7 @@ void _start(void) {
         sc2(SYS_dup2, kmsg, 2);
         if (kmsg > 2) sc1(SYS_close, kmsg);
     }
-    long rc_tmp = sc5(SYS_mount, (long)"tmpfs", (long)"/tmp", (long)"tmpfs", 0, (long)"size=256M");
+    long rc_tmp = sc5(SYS_mount, (long)"tmpfs", (long)"/tmp", (long)"tmpfs", 0, (long)"size=50%");
     long rc_work = sc5(SYS_mount, (long)"tmpfs", (long)"/work", (long)"tmpfs", 0, (long)"size=256M");
     long rc_proc = sc5(SYS_mount, (long)"proc", (long)"/proc", (long)"proc", 0, 0);
     puts_raw("MOUNTS dev="); put_num(rc_dev);

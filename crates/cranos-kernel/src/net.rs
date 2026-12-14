@@ -3485,6 +3485,19 @@ impl NetStack {
             self.arp_insert(src_ip, src_mac);
 
             if self.ip != [0; 4] && dst_ip != self.ip {
+                let is_udp_bcast = proto == IP_PROTO_UDP
+                    && (dst_ip == [255, 255, 255, 255]
+                        || (self.mask != [0; 4]
+                            && dst_ip
+                                == [
+                                    self.ip[0] | !self.mask[0],
+                                    self.ip[1] | !self.mask[1],
+                                    self.ip[2] | !self.mask[2],
+                                    self.ip[3] | !self.mask[3],
+                                ]));
+                if is_udp_bcast {
+                    let _ = guest::incoming(self, &payload[..total_len]);
+                }
                 return;
             }
             if guest::incoming(self, &payload[..total_len]) {

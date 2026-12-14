@@ -22,6 +22,10 @@ use crate::cpu;
 use crate::kprintln;
 use crate::serial::{inb, outb};
 use crate::smp;
+use cranos_runtime::power_policy::{
+    ACTIVE_HOLD_NS, FanCurve, evaluate_workload, is_within_hold, select_fan_curves, select_pstate,
+};
+pub use cranos_runtime::power_policy::PowerProfile;
 
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
@@ -73,53 +77,6 @@ const TURBO_GPU_D: [u8; 7] = [50, 95, 140, 175, 210, 240, 255];
 // Safe GPU fan fallback if EC GPU temperature ever fails to read
 const GPU_FAIL_DUTY_IDLE: u8 = 64;
 const GPU_FAIL_DUTY_ACTIVE: u8 = 165;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum PowerProfile {
-    Auto = 0,
-    Quiet = 1,
-    Turbo = 2,
-}
-
-impl PowerProfile {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Quiet,
-            2 => Self::Turbo,
-            _ => Self::Auto,
-        }
-    }
-
-    pub fn from_str_name(s: &str) -> Option<Self> {
-        let lower = s.trim();
-        if lower.eq_ignore_ascii_case("auto") || lower.eq_ignore_ascii_case("balanced") {
-            Some(Self::Auto)
-        } else if lower.eq_ignore_ascii_case("quiet") || lower.eq_ignore_ascii_case("silent") {
-            Some(Self::Quiet)
-        } else if lower.eq_ignore_ascii_case("turbo") || lower.eq_ignore_ascii_case("performance") {
-            Some(Self::Turbo)
-        } else {
-            None
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::Quiet => "Quiet",
-            Self::Turbo => "Turbo",
-        }
-    }
-
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Auto => Self::Quiet,
-            Self::Quiet => Self::Turbo,
-            Self::Turbo => Self::Auto,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct PowerSnapshot {
@@ -176,7 +133,9 @@ static MANUAL_GPU_FAN: AtomicU8 = AtomicU8::new(0);
 static CPU_EMERG_STREAK: AtomicU8 = AtomicU8::new(0);
 static LAST_TICK_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_BUSY_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_GPU_BUSY_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_GPU_POLL_NS: AtomicU64 = AtomicU64::new(0);
+static FORCE_TICK: AtomicBool = AtomicBool::new(false);
 // 0 = P0+boost, 1 = P0 no-boost, 2 = P1 no-boost, 3 = P2 no-boost
 static THERMAL_TIER: AtomicU8 = AtomicU8::new(0);
 
@@ -660,7 +619,7 @@ pub fn thermal_cooldown_ms() -> u64 {
 /// or Turbo mode so the heatsink clears heat before Tctl reaches the 95-97 C step-down
 /// threshold instead of reacting 3-4 seconds late after P2 throttling already latched.
 pub fn pre_spin_for_workload() {
-    let now = cpu::now_nanos();
+    let now = cpu::now_nanos().max(1);
     LAST_BUSY_NS.store(now, Ordering::Relaxed);
     let prof = profile();
     if HAS_CLEVO_EC.load(Ordering::Acquire) && prof != PowerProfile::Quiet {
@@ -679,17 +638,43 @@ pub fn pre_spin_for_workload() {
     tick(true);
 }
 
+/// Records non-idle CPU (and optionally GPU/Venus/NVENC) work from a running guest VM so
+/// Auto mode boosts out of silent idle P2 and engages proactive GPU cooling without waking
+/// on idle `VMEXIT_HLT` polls.
+pub fn note_guest_activity(gpu_active: bool) {
+    let now = cpu::now_nanos().max(1);
+    let prev_cpu = LAST_BUSY_NS.swap(now, Ordering::Relaxed);
+    let mut woke = !is_within_hold(now, prev_cpu, ACTIVE_HOLD_NS);
+    if gpu_active {
+        let prev_gpu = LAST_GPU_BUSY_NS.swap(now, Ordering::Relaxed);
+        if !is_within_hold(now, prev_gpu, ACTIVE_HOLD_NS) {
+            woke = true;
+        }
+    }
+    if woke {
+        FORCE_TICK.store(true, Ordering::Release);
+    }
+}
+
 /// Periodic bare-metal thermal, P-state, and dual-sensor Clevo EC fan tick.
 /// Rate-limited internally to 200 ms while busy and 500 ms while idle.
 pub fn tick(busy: bool) -> bool {
-    let now = cpu::now_nanos();
+    let now = cpu::now_nanos().max(1);
     if busy {
         LAST_BUSY_NS.store(now, Ordering::Relaxed);
     }
+    let workload = evaluate_workload(
+        now,
+        busy,
+        LAST_BUSY_NS.load(Ordering::Relaxed),
+        LAST_GPU_BUSY_NS.load(Ordering::Relaxed),
+    );
+    let is_active = workload.is_active();
+    let forced = FORCE_TICK.swap(false, Ordering::AcqRel);
 
-    let interval_ns: u64 = if busy { 200_000_000 } else { 500_000_000 };
+    let interval_ns: u64 = if is_active { 200_000_000 } else { 500_000_000 };
     let last = LAST_TICK_NS.load(Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < interval_ns {
+    if !forced && last != 0 && now.saturating_sub(last) < interval_ns {
         return false;
     }
     let dt_ms = if last == 0 {
@@ -765,45 +750,25 @@ pub fn tick(busy: bool) -> bool {
 
     let prof = profile();
     let max_p = MAX_PSTATE.load(Ordering::Relaxed);
-    let idle_for_ns = now.saturating_sub(LAST_BUSY_NS.load(Ordering::Relaxed));
-    let is_active = busy || idle_for_ns < 1_500_000_000;
 
     if HAS_AMD_PSTATES.load(Ordering::Acquire) {
-        let (want_p, want_boost) = if !is_active {
-            // Silent idle: lowest P-state (2200 MHz) + boost OFF on all cores
-            (max_p, false)
-        } else {
-            match prof {
-                PowerProfile::Quiet => match tier {
-                    3 => (max_p, false),
-                    _ => (1u8.min(max_p), false),
-                },
-                PowerProfile::Auto => match tier {
-                    3 => (max_p, false),
-                    2 => (1u8.min(max_p), false),
-                    1 => (0, false),
-                    _ => (0, true),
-                },
-                PowerProfile::Turbo => match tier {
-                    3 => (1u8.min(max_p), false),
-                    2 => (0, false),
-                    _ => (0, true),
-                },
-            }
-        };
+        let (want_p, want_boost) = select_pstate(prof, workload, tier, max_p);
         apply_policy_all_cores(want_p, want_boost);
     }
 
     // Dual-sensor Clevo EC fan control:
     // - Idle (or explicit Quiet mode): exact samarch QUIET-95 silent curve up to 95 C!
-    // - Active LLM Auto mode: proactive cooling curve so the Ryzen stays in P0 (3500 MHz).
+    // - Active LLM/guest Auto mode: proactive CPU cooling (and active GPU cooling under GPU/VR load).
     if HAS_CLEVO_EC.load(Ordering::Acquire) {
-        let (cpu_ts, cpu_ds, gpu_ts, gpu_ds) = match (prof, is_active) {
-            (PowerProfile::Turbo, _) => (&TURBO_CPU_T, &TURBO_CPU_D, &TURBO_GPU_T, &TURBO_GPU_D),
-            (PowerProfile::Auto, true) => {
-                (&LLM_ACTIVE_CPU_T, &LLM_ACTIVE_CPU_D, &QUIET95_GPU_T, &QUIET95_GPU_D)
-            }
-            _ => (&QUIET95_CPU_T, &QUIET95_CPU_D, &QUIET95_GPU_T, &QUIET95_GPU_D),
+        let (cpu_curve, gpu_curve) = select_fan_curves(prof, workload);
+        let (cpu_ts, cpu_ds) = match cpu_curve {
+            FanCurve::Turbo => (&TURBO_CPU_T, &TURBO_CPU_D),
+            FanCurve::ActiveCpu => (&LLM_ACTIVE_CPU_T, &LLM_ACTIVE_CPU_D),
+            FanCurve::Quiet => (&QUIET95_CPU_T, &QUIET95_CPU_D),
+        };
+        let (gpu_ts, gpu_ds) = match gpu_curve {
+            FanCurve::Turbo => (&TURBO_GPU_T, &TURBO_GPU_D),
+            FanCurve::ActiveCpu | FanCurve::Quiet => (&QUIET95_GPU_T, &QUIET95_GPU_D),
         };
 
         let m_cpu = MANUAL_CPU_FAN.load(Ordering::Acquire);

@@ -761,6 +761,7 @@ pub fn push_guest_nvenc_rx(grant: ClientGrant, bytes: &[u8]) -> Result<(), Strin
                 .push_guest_rx(grant, bytes, |g, rh| live_nvenc_resource(bridge_ref, g, rh));
             if svc.nvenc.service_tx_count() > before {
                 svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+                crate::power::note_guest_activity(true);
             }
             res
         }
@@ -818,6 +819,7 @@ pub fn submit_guest_cmd(
             };
             if grew {
                 svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+                crate::power::note_guest_activity(true);
             }
             drain_venus_invalidations(svc);
             res

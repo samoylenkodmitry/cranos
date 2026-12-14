@@ -46,11 +46,14 @@
 
 _Static_assert(sizeof(struct cranos_pfnmap_run) == sizeof(struct cranos_gpu_pfn_run),
                "pfnmap run ABI size mismatch");
-_Static_assert(CRANOS_PFNMAP_MAX_RUNS == 8192u, "pfnmap max runs mismatch");
+_Static_assert(CRANOS_PFNMAP_MAX_RUNS == 32768u, "pfnmap max runs mismatch");
 
 #define MAX_FENCE_QUEUE          256u
-#define MAX_PFN_RUNS             8192u
-#define MAX_PINNED_BLOBS         512u
+#define MAX_PFN_RUNS             32768u
+#define MAX_PINNED_BLOBS         1024u
+_Static_assert(sizeof(struct cranos_gpu_map_blob_resp)
+               + MAX_PFN_RUNS * sizeof(struct cranos_gpu_pfn_run) <= CRANOS_GPU_MAX_PAYLOAD,
+               "map_blob PFN runs exceed max GPU payload");
 #define WORKER_INIT_TIMEOUT_MS   10000
 #define WORKER_REPLY_TIMEOUT_MS  5000
 #define WORKER_CLOSE_TIMEOUT_MS  150
@@ -1805,6 +1808,8 @@ int main(int argc, char **argv) {
             if (geteuid() == 0 && run_count == 0) {
                 /* Inside the privileged GPU-service VM, pagemap MUST yield complete PFN runs;
                  * fail closed without leaking a pin slot if a blob cannot be translated. */
+                fprintf(stderr, "cranos_gpu_service: map_blob failed res=%u fd_type=%u size=0x%llx\n",
+                        map_req.res_handle, fd_type, (unsigned long long)mresp.mapped_size);
                 if (mlocked) (void)munlock(smap, (size_t)mresp.mapped_size);
                 munmap(smap, (size_t)mresp.mapped_size);
                 close(received_fd);

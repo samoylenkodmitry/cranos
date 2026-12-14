@@ -25,7 +25,7 @@ pub const BLOB_PAGE_SIZE: u64 = 4096;
 /// Maximum simultaneous Venus contexts permitted per isolated app guest.
 pub const MAX_CONTEXTS_PER_CLIENT: usize = 64;
 /// Maximum simultaneous mapped host-visible blobs permitted per isolated app guest.
-pub const MAX_BLOBS_PER_CLIENT: usize = 256;
+pub const MAX_BLOBS_PER_CLIENT: usize = 512;
 
 /// VirtIO-GPU feature bit: 3D VirGL/Venus support.
 pub const VIRTIO_GPU_F_VIRGL: u32 = 1 << 0;

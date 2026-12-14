@@ -231,7 +231,7 @@ def main():
         mock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         mock_srv.bind(str(mock_sock))
         mock_srv.listen(8)
-        large_bs = bytes((i * 37 + 11) & 0xFF for i in range(300 * 1024))
+        large_bs = bytes((i * 37 + 11) & 0xFF for i in range(1100 * 1024))
         mock_done = threading.Event()
         close_calls = [0]
         def run_mock_nvenc():
@@ -303,10 +303,10 @@ def main():
             st, ebody = rpc(mc, OP_NVENC_ENCODE_SLOT, 1, 4, struct.pack("<IIQ", 0, 1, 77))
             assert st == OK and len(ebody) > 24
             fidx, total_b, chunk_b, enc_us, pic_ty = struct.unpack_from("<QIIII", ebody, 0)
-            assert fidx == 77 and total_b == len(large_bs) and chunk_b == 262144 - 24
+            assert fidx == 77 and total_b == len(large_bs) and chunk_b == 1048576 - 24
             assert enc_us == 1234 and pic_ty == 3 and len(ebody) == 24 + chunk_b
             assembled = bytearray(ebody[24:])
-            st, tail = rpc(mc, OP_NVENC_READ_CHUNK, 1, 5, struct.pack("<QII", 77, chunk_b, 262144))
+            st, tail = rpc(mc, OP_NVENC_READ_CHUNK, 1, 5, struct.pack("<QII", 77, chunk_b, 1048576))
             assert st == OK and len(tail) == len(large_bs) - chunk_b
             assembled.extend(tail)
             assert bytes(assembled) == large_bs, "chunked bitstream reassembly mismatch"
@@ -353,7 +353,7 @@ def main():
             assert st == ERR_RENDERER and sd_elapsed < 2.0, (
                 f"stalled shutdown must fail with ERR_RENDERER, got {st} in {sd_elapsed:.2f}s"
             )
-            print("NVENC CHUNKED FRAME, ERR RECOVERY & SHUTDOWN FENCE: 300 KiB reassembly + ERR_ENCODE/ERR_CUDA owner drop + confirmed/stalled shutdown verified")
+            print("NVENC CHUNKED FRAME, ERR RECOVERY & SHUTDOWN FENCE: 1100 KiB reassembly + ERR_ENCODE/ERR_CUDA owner drop + confirmed/stalled shutdown verified")
         finally:
             mc.close()
             mproc.wait(timeout=10)
@@ -606,14 +606,14 @@ def main():
             print(f"HANG ISOLATION: hung client 30 reaped in {elapsed:.2f}s; client 20 stayed healthy")
 
             # 8. Simulate a non-reading worker that fills the supervisor->worker send buffer:
-            # send a max-sized 256 KiB SUBMIT_CMD frame to a SIGSTOPped worker and verify the
+            # send a max-sized 1 MiB SUBMIT_CMD frame to a SIGSTOPped worker and verify the
             # single monotonic deadline aborts the blocked write and leaves sibling Client 20 usable.
             st, body = rpc(s_client, OP_CLIENT_OPEN, 40, seq)
             seq += 1
             assert st == OK
             pid_d = struct.unpack("<IIII", body)[0]
             os.kill(pid_d, signal.SIGSTOP)
-            big_ndw = (256 * 1024 - 8) // 4
+            big_ndw = (1024 * 1024 - 8) // 4
             big_submit = struct.pack("<II", 1, big_ndw) + (b"\x00" * (big_ndw * 4))
             t0 = time.monotonic()
             st, _ = rpc(s_client, OP_SUBMIT_CMD, 40, seq, big_submit)
@@ -625,7 +625,7 @@ def main():
             st, caps20 = rpc(s_client, OP_GET_CAPSET, 20, seq, struct.pack("<II", CAPSET_VENUS, 0))
             seq += 1
             assert st == OK and len(caps20) == cap_size
-            print(f"NON-READING WORKER ISOLATION: 256 KiB blocked write timed out in {elapsed:.2f}s; client 20 still serves Venus capset")
+            print(f"NON-READING WORKER ISOLATION: 1 MiB blocked write timed out in {elapsed:.2f}s; client 20 still serves Venus capset")
 
             for gen in (20, 30, 40):
                 st, _ = rpc(s_client, OP_CLIENT_CLOSE, gen, seq)

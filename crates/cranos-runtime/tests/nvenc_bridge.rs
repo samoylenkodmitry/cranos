@@ -160,7 +160,9 @@ fn nvenc_bridge_reassembles_multichunk_frame_and_forces_initial_idr() {
     let wire_flags = u32::from_le_bytes(enc_req.payload[4..8].try_into().unwrap());
     assert_eq!(wire_flags, NVENC_FLAG_FORCE_IDR);
 
-    let full_bs: Vec<u8> = (0..(600 * 1024)).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    let full_bs: Vec<u8> = (0..(2 * MAX_PAYLOAD + 64 * 1024))
+        .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+        .collect();
     let first_chunk_len = MAX_PAYLOAD - 24;
     let mut enc_resp_payload = Vec::with_capacity(24 + first_chunk_len);
     enc_resp_payload.extend_from_slice(&99u64.to_le_bytes());
@@ -203,7 +205,7 @@ fn nvenc_bridge_reassembles_multichunk_frame_and_forces_initial_idr() {
         .unwrap();
 
     // Complete guest reply arrives once all chunks are reassembled.
-    let reply_bytes = bridge.drain_guest_tx(g, 1024 * 1024);
+    let reply_bytes = bridge.drain_guest_tx(g, full_bs.len() + 64);
     let (op, st, seq, body) = parse_guest_reply(&reply_bytes);
     assert_eq!((op, st, seq), (GUEST_OP_ENCODE_SLOT, GUEST_STATUS_OK, 4));
     assert_eq!(u64::from_le_bytes(body[0..8].try_into().unwrap()), 99);

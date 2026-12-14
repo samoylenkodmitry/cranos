@@ -2252,10 +2252,15 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     let passthrough_funcs = cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(&info.gpu_funcs)?;
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
+    let service_mem_mib = if crate::mem::model_arena_cap_range().1 >= (8 << 30) {
+        2048
+    } else {
+        1024
+    };
     let res = unsafe {
         run_guest_sliced(
             GuestLaunch {
-                mem_mib: 1024,
+                mem_mib: service_mem_mib,
                 load_gpa: LOAD_GPA,
                 entry_gpa: LOAD_GPA + 0x200,
                 initial_rsi: BOOT_PARAMS_GPA,

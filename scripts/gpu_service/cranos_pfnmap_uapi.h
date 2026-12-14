@@ -13,7 +13,7 @@
 #endif
 
 #define CRANOS_PFNMAP_DEV_PATH  "/dev/cranos_pfnmap"
-#define CRANOS_PFNMAP_MAX_RUNS  8192u
+#define CRANOS_PFNMAP_MAX_RUNS  32768u
 
 /* Effective x86 PAT wire cache class observed directly from hardware page table entries.
  * Values match VIRGL_RENDERER_MAP_CACHE_* / BlobCacheMode (mode 2 is the uncached wire

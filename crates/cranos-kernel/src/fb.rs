@@ -4,10 +4,16 @@ use core::arch::x86_64::{
     __m256i, _mm_sfence, _mm256_loadu_si256, _mm256_setr_epi8, _mm256_shuffle_epi8,
     _mm256_storeu_si256, _mm256_stream_si256,
 };
+use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use cranos_boot_info::{FramebufferInfo, PixelFormat};
 use cranos_llm::quant::SimdCaps;
+use cranos_runtime::bar1_console::{
+    Bar1AccessState, Bar1ConsoleLifecycle, ConsoleGeometry, PANEL_SAMPLE_COUNT, PanelSnapshot,
+    TU106_ZERO_FB_SHIFT_BYTES, bar1_pixel_word_offset, clip_bar1_row_words,
+};
 
 static UI_AVX2_CACHE: AtomicU8 = AtomicU8::new(0);
 static UI_LAST_US: AtomicU64 = AtomicU64::new(0);
@@ -15,6 +21,415 @@ static UI_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 static UI_GPU_BLITS: AtomicU64 = AtomicU64::new(0);
 static UI_CPU_BLITS: AtomicU64 = AtomicU64::new(0);
 static UI_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+static BAR1_WRITES_ALLOWED: AtomicBool = AtomicBool::new(true);
+static BAR1_VRAM_SHIFT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn bar1_vram_shift_bytes() -> u64 {
+    BAR1_VRAM_SHIFT_BYTES.load(Ordering::Acquire)
+}
+
+struct Bar1ConsoleRuntime {
+    lifecycle: Bar1ConsoleLifecycle,
+    next_generation: u64,
+    active_generation: u64,
+    advertised_lfb_base: Option<u64>,
+    reserved_bytes: u64,
+    snapshot: Option<PanelSnapshot>,
+}
+
+static BAR1_CONSOLE: Mutex<Bar1ConsoleRuntime> = Mutex::new(Bar1ConsoleRuntime {
+    lifecycle: Bar1ConsoleLifecycle::new(),
+    next_generation: 0,
+    active_generation: 0,
+    advertised_lfb_base: None,
+    reserved_bytes: 0,
+    snapshot: None,
+});
+
+#[inline]
+pub(crate) fn bar1_writes_allowed() -> bool {
+    BAR1_WRITES_ALLOWED.load(Ordering::Acquire)
+}
+
+pub(crate) fn console_geometry() -> Option<ConsoleGeometry> {
+    let info = live_fb_info()?;
+    Some(ConsoleGeometry {
+        phys_base: info.bar1_ptr,
+        width: info.width,
+        height: info.height,
+        stride_pixels: info.stride,
+        is_bgrx: info.is_bgrx,
+    })
+}
+
+pub(crate) fn begin_service_bar1_probe() -> u64 {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if !ptr.is_null() && bar1_writes_allowed() {
+        let fb = unsafe { &mut *ptr };
+        if fb.cursor_drawn {
+            fb.hide_cursor();
+        }
+    }
+    BAR1_WRITES_ALLOWED.store(false, Ordering::Release);
+    BAR1_VRAM_SHIFT_BYTES.store(0, Ordering::Release);
+    unsafe { _mm_sfence() };
+
+    let mut snapshot = None;
+    let mut reserved_bytes = 0u64;
+    if !ptr.is_null() {
+        let fb = unsafe { &*ptr };
+        let geom = ConsoleGeometry {
+            phys_base: fb.ptr as u64,
+            width: fb.width,
+            height: fb.height,
+            stride_pixels: fb.stride,
+            is_bgrx: fb.format == PixelFormat::Bgrx8,
+        };
+        reserved_bytes = geom.reserved_bytes().unwrap_or(0);
+        if let Some(coords) = geom.sample_coords() {
+            let mut pixels = [0u32; PANEL_SAMPLE_COUNT];
+            let mut pre_minus_64k = [None; PANEL_SAMPLE_COUNT];
+            let mut pre_plus_64k = [None; PANEL_SAMPLE_COUNT];
+            let delta = TU106_ZERO_FB_SHIFT_BYTES as i64;
+            let mut ok = true;
+            for (slot, &(x, y)) in coords.iter().enumerate() {
+                if let Some(idx) = geom.pixel_index(x, y) {
+                    pixels[slot] = unsafe { fb.ptr.add(idx).read_volatile() };
+                    if let Some(m_idx) = geom.shifted_visible_pixel_index(x, y, -delta) {
+                        pre_minus_64k[slot] = Some(unsafe { fb.ptr.add(m_idx).read_volatile() });
+                    }
+                    if let Some(p_idx) = geom.shifted_visible_pixel_index(x, y, delta) {
+                        pre_plus_64k[slot] = Some(unsafe { fb.ptr.add(p_idx).read_volatile() });
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                snapshot = Some(PanelSnapshot {
+                    coords,
+                    pixels,
+                    pre_minus_64k,
+                    pre_plus_64k,
+                });
+            }
+        }
+    }
+
+    let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+    st.next_generation = st.next_generation.wrapping_add(1).max(1);
+    let generation = st.next_generation;
+    st.active_generation = generation;
+    st.advertised_lfb_base = None;
+    st.reserved_bytes = reserved_bytes;
+    st.snapshot = snapshot;
+    st.lifecycle.begin_probe(generation);
+    generation
+}
+
+pub(crate) fn record_advertised_screen_info(generation: u64, guest_bar1_base: u64, reserved_bytes: u64) {
+    let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+    if st.active_generation == generation {
+        st.advertised_lfb_base = Some(guest_bar1_base);
+        st.reserved_bytes = reserved_bytes;
+    }
+}
+
+pub(crate) fn try_verify_service_bar1_console(raw_bar1: Option<(Range<u64>, u64)>) {
+    let Some(geom) = console_geometry() else {
+        return;
+    };
+    let (generation, advertised_lfb_base, reserved_bytes, snapshot) = {
+        let st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let Bar1AccessState::ProbingSuspended { generation } = st.lifecycle.state() else {
+            return;
+        };
+        (generation, st.advertised_lfb_base, st.reserved_bytes, st.snapshot)
+    };
+    let Some(snap) = snapshot else {
+        return;
+    };
+    let Some((ref guest_range, host_base)) = raw_bar1 else {
+        return;
+    };
+    let bar1_len = guest_range.end.saturating_sub(guest_range.start);
+    if advertised_lfb_base != Some(guest_range.start)
+        || host_base != geom.phys_base
+        || reserved_bytes == 0
+        || bar1_len < reserved_bytes
+    {
+        crate::kprintln!(
+            "[fb] BAR1 console check skipped (gen={} advertised={:?} bar1={:#x}..{:#x} host={:#x} gop={:#x})",
+            generation,
+            advertised_lfb_base,
+            guest_range.start,
+            guest_range.end,
+            host_base,
+            geom.phys_base,
+        );
+        return;
+    }
+
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &*ptr };
+    let mut exact_readback = [0u32; PANEL_SAMPLE_COUNT];
+    let mut shifted_minus_64k = [None; PANEL_SAMPLE_COUNT];
+    let neg_delta = -(TU106_ZERO_FB_SHIFT_BYTES as i64);
+    for (slot, &(x, y)) in snap.coords.iter().enumerate() {
+        let Some(idx) = geom.pixel_index(x, y) else {
+            return;
+        };
+        exact_readback[slot] = unsafe { fb.ptr.add(idx).read_volatile() };
+        if let Some(shifted_idx) = geom.shifted_visible_pixel_index(x, y, neg_delta) {
+            shifted_minus_64k[slot] = Some(unsafe { fb.ptr.add(shifted_idx).read_volatile() });
+        }
+    }
+
+    let check = snap.evaluate(&exact_readback, &shifted_minus_64k);
+    let verified_mapping = {
+        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mapping = st.lifecycle.verify_service(
+            generation,
+            advertised_lfb_base,
+            raw_bar1.clone(),
+            geom.phys_base,
+            reserved_bytes,
+            check,
+        );
+        if let Some(m) = mapping {
+            BAR1_VRAM_SHIFT_BYTES.store(m.vram_base_bytes(), Ordering::Release);
+            BAR1_WRITES_ALLOWED.store(true, Ordering::Release);
+        }
+        mapping
+    };
+    if let Some(mapping) = verified_mapping {
+        crate::kprintln!(
+            "[fb] BAR1 console preserved (gen={} bar1={:#x} reserved={}B mapping={:?} exact={}/{} shifted_m64k={}/{} shifted_p64k={}/{} contrast=d{}/s{}); resuming live physical scanout",
+            generation,
+            host_base,
+            reserved_bytes,
+            mapping,
+            check.exact_matches,
+            PANEL_SAMPLE_COUNT,
+            check.shifted_64k_matches,
+            check.shifted_64k_eligible,
+            check.shifted_p64k_matches,
+            check.shifted_p64k_eligible,
+            check.direct_contrast_pairs,
+            check.shifted_contrast_pairs,
+        );
+        redraw_full_shadow_to_bar1();
+        verify_post_redraw_bar1_pixel(
+            "service",
+            generation,
+            (geom.width as usize) / 4,
+            (geom.height as usize) / 2,
+        );
+    } else {
+        crate::kprintln!(
+            "[fb] BAR1 console check held (gen={} exact={}/{} direct_m64k={}/{} shifted_m64k={}/{} shifted_p64k={}/{} contrast=d{}/s{} non_uniform={} shifted_non_uniform={}); keeping direct host BAR1 suspended until FLR",
+            generation,
+            check.exact_matches,
+            PANEL_SAMPLE_COUNT,
+            check.direct_m64k_matches,
+            check.direct_m64k_eligible,
+            check.shifted_64k_matches,
+            check.shifted_64k_eligible,
+            check.shifted_p64k_matches,
+            check.shifted_p64k_eligible,
+            check.direct_contrast_pairs,
+            check.shifted_contrast_pairs,
+            check.non_uniform,
+            check.shifted_non_uniform,
+        );
+        for slot in 0..PANEL_SAMPLE_COUNT {
+            if snap.pixels[slot] != exact_readback[slot] || !check.non_uniform {
+                let (x, y) = snap.coords[slot];
+                crate::kprintln!(
+                    "[fb]   sample[{}] ({},{}) pre={:#010x} post={:#010x} post_m64k={:010x?} pre_p64k={:010x?}",
+                    slot,
+                    x,
+                    y,
+                    snap.pixels[slot],
+                    exact_readback[slot],
+                    shifted_minus_64k[slot],
+                    snap.pre_plus_64k[slot],
+                );
+                if !check.non_uniform && slot >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn verify_post_redraw_bar1_pixel(tag: &str, generation: u64, x: usize, y: usize) {
+    if !bar1_writes_allowed() {
+        return;
+    }
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &*ptr };
+    let w = fb.width as usize;
+    let h = fb.height as usize;
+    if w == 0 || h == 0 || fb.shadow.len() != w * h {
+        return;
+    }
+    let x = x.min(w - 1);
+    let y = y.min(h - 1);
+    let expected = fb.shadow[y * w + x];
+    if let Some(p) = fb.bar1_pixel_ptr(x, y) {
+        unsafe { _mm_sfence() };
+        let got = unsafe { p.read_volatile() };
+        crate::kprintln!(
+            "[fb] post-redraw BAR1 verify ({} gen={} ({},{}) shadow={:#010x} bar1={:#010x} match={})",
+            tag,
+            generation,
+            x,
+            y,
+            expected,
+            got,
+            got == expected,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_packed_rows_to_bar1(
+    fb: &Framebuffer,
+    src_base: *const u32,
+    x: usize,
+    y: usize,
+    copy_w: usize,
+    copy_h: usize,
+    src_stride: usize,
+    avx2: bool,
+) {
+    let shift_bytes = bar1_vram_shift_bytes();
+    let dst_stride = fb.stride as usize;
+    for row in 0..copy_h {
+        let Some(clip) = clip_bar1_row_words(x, y + row, copy_w, dst_stride, shift_bytes) else {
+            continue;
+        };
+        let src_off = (y + row) * src_stride + x + clip.skip_pixels;
+        let src_ptr = unsafe { src_base.add(src_off) };
+        let dst_ptr = unsafe { fb.ptr.add(clip.bar1_word_offset) };
+        if avx2 {
+            unsafe { stream_u32_row_avx2(src_ptr, dst_ptr, clip.len_pixels) };
+        } else {
+            unsafe { core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, clip.len_pixels) };
+        }
+    }
+    if avx2 {
+        unsafe { sfence_avx2() };
+    }
+}
+
+pub(crate) fn on_service_bar1_changed(raw_bar1: Option<(Range<u64>, u64)>) {
+    let revoked = {
+        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let r = st.lifecycle.on_service_bar1_change(raw_bar1);
+        if r {
+            BAR1_WRITES_ALLOWED.store(false, Ordering::Release);
+            BAR1_VRAM_SHIFT_BYTES.store(0, Ordering::Release);
+        }
+        r
+    };
+    if revoked {
+        let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            unsafe { (*ptr).cursor_drawn = false };
+        }
+        crate::kprintln!("[fb] BAR1 console access revoked after guest BAR1/MEM_SPACE change");
+    }
+}
+
+pub(crate) fn suspend_bar1_for_teardown() {
+    BAR1_WRITES_ALLOWED.store(false, Ordering::Release);
+    BAR1_VRAM_SHIFT_BYTES.store(0, Ordering::Release);
+    {
+        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        st.lifecycle.begin_teardown();
+    }
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        unsafe { (*ptr).cursor_drawn = false };
+    }
+}
+
+pub(crate) fn restore_host_bar1_and_redraw(
+    flr_ok: bool,
+    quarantined: bool,
+    bar1_aperture_ok: bool,
+    bar1_block_diag: Option<u32>,
+    restored_from: Option<u32>,
+) {
+    let restored = {
+        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = st.lifecycle.restore_host(flr_ok, quarantined, bar1_aperture_ok);
+        BAR1_VRAM_SHIFT_BYTES.store(0, Ordering::Release);
+        if ok {
+            st.advertised_lfb_base = None;
+            st.snapshot = None;
+            BAR1_WRITES_ALLOWED.store(true, Ordering::Release);
+        } else {
+            BAR1_WRITES_ALLOWED.store(false, Ordering::Release);
+        }
+        ok
+    };
+    let blk_val = bar1_block_diag.unwrap_or(0);
+    let from_val = restored_from.unwrap_or(blk_val);
+    if restored {
+        crate::kprintln!(
+            "[fb] host BAR1 restored (flr_ok={} bar1_blk={:#010x} from={:#010x}); redrawing desktop",
+            flr_ok,
+            blk_val,
+            from_val,
+        );
+        redraw_full_shadow_to_bar1();
+        if let Some(geom) = console_geometry() {
+            verify_post_redraw_bar1_pixel("post-flr-top", 0, (geom.width as usize) / 4, 4);
+            verify_post_redraw_bar1_pixel(
+                "post-flr-mid",
+                0,
+                (geom.width as usize) / 4,
+                (geom.height as usize) / 2,
+            );
+        }
+    } else {
+        crate::kprintln!(
+            "[fb] keeping host BAR1 suspended after teardown (flr_ok={} quarantined={} aperture_ok={} bar1_blk={:#010x})",
+            flr_ok,
+            quarantined,
+            bar1_aperture_ok,
+            blk_val,
+        );
+    }
+}
+
+fn redraw_full_shadow_to_bar1() {
+    if !bar1_writes_allowed() {
+        return;
+    }
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &mut *ptr };
+    fb.cursor_drawn = false;
+    fb.flush_shadow_rect(0, 0, fb.width, fb.height);
+    if is_live_cursor_active() {
+        let (cx, cy) = live_cursor_pos();
+        fb.draw_cursor(cx, cy);
+    }
+}
 
 /// Snapshot of live desktop framebuffer present telemetry.
 #[derive(Clone, Copy)]
@@ -212,6 +627,9 @@ unsafe fn sfence_avx2() {
 
 /// Measures paired full-screen `shadow -> BAR1` CPU present timings `(scalar_us, avx2_us)`.
 pub(crate) fn bench_cpu_present_bar1(iters: usize) -> Option<(u64, u64)> {
+    if !bar1_writes_allowed() || bar1_vram_shift_bytes() != 0 {
+        return None;
+    }
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return None;
@@ -445,6 +863,9 @@ fn glyph_5x7(ch: u8) -> [u8; 7] {
 /// Paints a high-contrast panic banner directly onto the GOP framebuffer using a
 /// built-in 5x7 bitmap font so panics remain readable on machines without serial output.
 pub fn diag_panic_banner(msg: &str) {
+    if !bar1_writes_allowed() || bar1_vram_shift_bytes() != 0 {
+        return;
+    }
     let base = DIAG_FB_ADDR.load(Ordering::Relaxed);
     let stride = DIAG_FB_STRIDE.load(Ordering::Relaxed) as usize;
     let width = DIAG_FB_WIDTH.load(Ordering::Relaxed) as usize;
@@ -534,19 +955,17 @@ pub fn canvas_present() {
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if !ptr.is_null() && CANVAS_DOUBLEBUF.load(Ordering::Acquire) {
         let fb = unsafe { &mut *ptr };
-        fb.hide_cursor();
+        let bar1_ok = bar1_writes_allowed();
+        if bar1_ok {
+            fb.hide_cursor();
+        }
         let w = fb.width as usize;
         let h = fb.height as usize;
-        let stride = fb.stride as usize;
         unsafe {
             let bb = &*(&raw const CANVAS_BACKBUF);
             if bb.len() >= w * h {
-                for y in 0..h {
-                    core::ptr::copy_nonoverlapping(
-                        bb.as_ptr().add(y * w),
-                        fb.ptr.add(y * stride),
-                        w,
-                    );
+                if bar1_ok {
+                    copy_packed_rows_to_bar1(fb, bb.as_ptr(), 0, 0, w, h, w, false);
                 }
                 if fb.shadow.len() == w * h {
                     fb.shadow.copy_from_slice(&bb[..w * h]);
@@ -576,19 +995,18 @@ pub fn canvas_end_script() -> (bool, bool) {
             let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
             if !ptr.is_null() {
                 let fb = unsafe { &mut *ptr };
-                fb.hide_cursor();
+                let bar1_ok = bar1_writes_allowed();
+                if bar1_ok {
+                    fb.hide_cursor();
+                }
                 let w = fb.width as usize;
                 let h = fb.height as usize;
                 let stride = fb.stride as usize;
                 unsafe {
                     let bb = &*(&raw const CANVAS_BACKBUF);
                     if bb.len() >= w * h {
-                        for y in 0..h {
-                            core::ptr::copy_nonoverlapping(
-                                bb.as_ptr().add(y * w),
-                                fb.ptr.add(y * stride),
-                                w,
-                            );
+                        if bar1_ok {
+                            copy_packed_rows_to_bar1(fb, bb.as_ptr(), 0, 0, w, h, w, false);
                         }
                         if fb.shadow.len() == w * h {
                             fb.shadow.copy_from_slice(&bb[..w * h]);
@@ -617,12 +1035,16 @@ pub fn canvas_dims() -> (u32, u32) {
 
 #[inline]
 unsafe fn canvas_target(fb: &mut Framebuffer) -> (*mut u32, usize) {
+    let w = fb.width as usize;
+    let h = fb.height as usize;
     if CANVAS_DOUBLEBUF.load(Ordering::Relaxed) {
         let bb = unsafe { &mut *(&raw mut CANVAS_BACKBUF) };
-        let w = fb.width as usize;
-        if bb.len() >= w * fb.height as usize {
+        if bb.len() >= w * h {
             return (bb.as_mut_ptr(), w);
         }
+    }
+    if (!bar1_writes_allowed() || bar1_vram_shift_bytes() != 0) && fb.shadow.len() >= w * h {
+        return (fb.shadow.as_mut_ptr(), w);
     }
     if fb.cursor_drawn {
         fb.hide_cursor();
@@ -1095,6 +1517,9 @@ pub fn canvas_text(x: i64, y: i64, text: &str, rgb: u32, scale: i64) {
 /// Draws a thin colored strip at the top of the GOP framebuffer for early boot
 /// checkpoints or fatal exception visibility when no serial console is attached.
 pub fn diag_strip(fraction_of_8: u32, color_xrgb: u32, height: u32) {
+    if !bar1_writes_allowed() || bar1_vram_shift_bytes() != 0 {
+        return;
+    }
     let base = DIAG_FB_ADDR.load(Ordering::Relaxed);
     let stride = DIAG_FB_STRIDE.load(Ordering::Relaxed) as usize;
     let width = DIAG_FB_WIDTH.load(Ordering::Relaxed) as usize;
@@ -1212,8 +1637,19 @@ impl Framebuffer {
         self.unpack_rgb(px)
     }
 
+    #[inline]
+    fn bar1_pixel_ptr(&self, x: usize, y: usize) -> Option<*mut u32> {
+        let shift_bytes = bar1_vram_shift_bytes();
+        bar1_pixel_word_offset(x, y, self.stride as usize, shift_bytes)
+            .map(|adj| unsafe { self.ptr.add(adj) })
+    }
+
     pub fn hide_cursor(&mut self) {
         if !self.cursor_drawn {
+            return;
+        }
+        if !bar1_writes_allowed() {
+            self.cursor_drawn = false;
             return;
         }
         let cx = self.cursor_x as usize;
@@ -1228,11 +1664,11 @@ impl Framebuffer {
                 if x >= self.width as usize {
                     break;
                 }
-                if CURSOR_MASK[row][col] != 0 {
+                if CURSOR_MASK[row][col] != 0
+                    && let Some(p) = self.bar1_pixel_ptr(x, y)
+                {
                     let px = self.saved_under[row * CURSOR_W + col];
-                    unsafe {
-                        self.ptr.add(y * self.stride as usize + x).write_volatile(px);
-                    }
+                    unsafe { p.write_volatile(px) };
                 }
             }
         }
@@ -1260,6 +1696,16 @@ impl Framebuffer {
     fn draw_cursor_inner(&mut self, x: u32, y: u32, use_shadow: bool) {
         let clamped_x = x.min(self.width.saturating_sub(1));
         let clamped_y = y.min(self.height.saturating_sub(1));
+        if !bar1_writes_allowed() {
+            let moved = self.cursor_x != clamped_x || self.cursor_y != clamped_y;
+            self.cursor_x = clamped_x;
+            self.cursor_y = clamped_y;
+            self.cursor_drawn = false;
+            if moved {
+                self.frame_seq = self.frame_seq.wrapping_add(1);
+            }
+            return;
+        }
         if self.cursor_drawn && self.cursor_x == clamped_x && self.cursor_y == clamped_y {
             return;
         }
@@ -1284,8 +1730,9 @@ impl Framebuffer {
                     break;
                 }
                 let m = CURSOR_MASK[row][col];
-                if m != 0 {
-                    let p = unsafe { self.ptr.add(py * self.stride as usize + px) };
+                if m != 0
+                    && let Some(p) = self.bar1_pixel_ptr(px, py)
+                {
                     self.saved_under[row * CURSOR_W + col] = if has_shadow {
                         self.shadow[py * (self.width as usize) + px]
                     } else {
@@ -1511,12 +1958,17 @@ impl Framebuffer {
         if self.shadow.len() != fb_w * (self.height as usize) {
             return;
         }
+        if !bar1_writes_allowed() {
+            self.frame_seq = self.frame_seq.wrapping_add(1);
+            return;
+        }
         let copy_w = w.min(self.width - x) as usize;
         let copy_h = h.min(self.height - y) as usize;
-        let stride = self.stride as usize;
         let rect_bytes = copy_w * copy_h * 4;
         let avx2 = has_avx2();
-        let try_gpu = rect_bytes >= crate::nvgpu_ui::GPU_DMA_MIN_BYTES && crate::nvgpu_ui::is_ready();
+        let shift_bytes = bar1_vram_shift_bytes();
+        let try_gpu =
+            shift_bytes == 0 && rect_bytes >= crate::nvgpu_ui::GPU_DMA_MIN_BYTES && crate::nvgpu_ui::is_ready();
         let t0 = crate::cpu::now_nanos();
         let mut presented_gpu = false;
         if try_gpu {
@@ -1529,18 +1981,17 @@ impl Framebuffer {
             }
         }
         if !presented_gpu {
-            for row in 0..copy_h {
-                let sh_off = (y as usize + row) * fb_w + x as usize;
-                let src_ptr = unsafe { self.shadow.as_ptr().add(sh_off) };
-                let dst_ptr = unsafe { self.ptr.add((y as usize + row) * stride + x as usize) };
-                if avx2 {
-                    unsafe { stream_u32_row_avx2(src_ptr, dst_ptr, copy_w) };
-                } else {
-                    unsafe { core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, copy_w) };
-                }
-            }
-            if avx2 {
-                unsafe { sfence_avx2() };
+            unsafe {
+                copy_packed_rows_to_bar1(
+                    self,
+                    self.shadow.as_ptr(),
+                    x as usize,
+                    y as usize,
+                    copy_w,
+                    copy_h,
+                    fb_w,
+                    avx2,
+                );
             }
         }
         let dt_us = crate::cpu::now_nanos().saturating_sub(t0) / 1000;

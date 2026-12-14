@@ -358,6 +358,127 @@ unsafe fn wr_u32(base: u64, off: usize, v: u32) {
 unsafe fn wr_u64(base: u64, off: usize, v: u64) {
     unsafe { write_volatile((base as *mut u8).add(off) as *mut u64, v) };
 }
+struct DisplayBar1OuterGuard {
+    generation: u64,
+    func0: cranos_runtime::iommu_domain::PciFuncInfo,
+    finished: bool,
+}
+
+impl DisplayBar1OuterGuard {
+    fn acquire(func0: cranos_runtime::iommu_domain::PciFuncInfo) -> Self {
+        let _ = crate::pci_passthrough::snapshot_host_bar1_block(func0);
+        let generation = crate::fb::begin_service_bar1_probe();
+        Self {
+            generation,
+            func0,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, flr_ok: bool) {
+        self.restore(flr_ok);
+        self.finished = true;
+    }
+
+    fn restore(&self, flr_ok: bool) {
+        let quarantined = crate::iommu::is_quarantined();
+        let (aperture_ok, bar1_blk, restored_from) =
+            if let Some(geom) = crate::fb::console_geometry() {
+                crate::pci_passthrough::verify_and_restore_host_bar1_aperture(
+                    self.func0,
+                    geom.phys_base,
+                )
+            } else {
+                (true, None, None)
+            };
+        crate::fb::restore_host_bar1_and_redraw(
+            flr_ok,
+            quarantined,
+            aperture_ok,
+            bar1_blk,
+            restored_from,
+        );
+    }
+}
+
+impl Drop for DisplayBar1OuterGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.restore(true);
+        }
+    }
+}
+
+struct DisplayBar1InnerGuard;
+
+impl Drop for DisplayBar1InnerGuard {
+    fn drop(&mut self) {
+        crate::fb::suspend_bar1_for_teardown();
+    }
+}
+
+unsafe fn configure_gpu_service_screen_info(
+    gbase: u64,
+    ram_bytes: usize,
+    boot_params_gpa: u64,
+    generation: u64,
+    bar1_spec: (u64, u64, u64),
+) {
+    let Some(console) = crate::fb::console_geometry() else {
+        return;
+    };
+    let (guest_bar1_base, host_bar1_base, bar1_size) = bar1_spec;
+    let Some(plan) = cranos_runtime::bar1_console::ScreenInfoPlan::from_console_and_bar1(
+        console,
+        guest_bar1_base,
+        host_bar1_base,
+        bar1_size,
+    ) else {
+        crate::kprintln!(
+            "[gpu-service] EFI screen_info skipped (gop={:#x} bar1={:#x} size={:#x})",
+            console.phys_base,
+            host_bar1_base,
+            bar1_size,
+        );
+        return;
+    };
+    if boot_params_gpa == 0
+        || (boot_params_gpa as usize).saturating_add(4096) > ram_bytes
+    {
+        return;
+    }
+    let bp = unsafe { core::slice::from_raw_parts_mut((gbase + boot_params_gpa) as *mut u8, 4096) };
+    if let Err(err) = plan.write_into_boot_params(bp) {
+        crate::kprintln!("[gpu-service] EFI screen_info write skipped: {}", err);
+        return;
+    }
+    let cmdline_gpa = u64::from(u32::from_le_bytes([bp[0x228], bp[0x229], bp[0x22A], bp[0x22B]]));
+    if cmdline_gpa != 0 && (cmdline_gpa as usize).saturating_add(1024) <= ram_bytes {
+        let cmd_buf =
+            unsafe { core::slice::from_raw_parts_mut((gbase + cmdline_gpa) as *mut u8, 1024) };
+        let len = cmd_buf.iter().position(|&b| b == 0).unwrap_or(cmd_buf.len());
+        let arg = cranos_runtime::bar1_console::SYSFB_BLACKLIST_ARG.as_bytes();
+        let existing = core::str::from_utf8(&cmd_buf[..len]).unwrap_or("");
+        if !existing.contains(cranos_runtime::bar1_console::SYSFB_BLACKLIST_ARG)
+            && len.saturating_add(1 + arg.len()) < cmd_buf.len()
+        {
+            cmd_buf[len] = b' ';
+            cmd_buf[len + 1..len + 1 + arg.len()].copy_from_slice(arg);
+            cmd_buf[len + 1 + arg.len()] = 0;
+        }
+    }
+    crate::fb::record_advertised_screen_info(generation, plan.guest_bar1_base, plan.reserved_bytes);
+    crate::kprintln!(
+        "[gpu-service] advertised EFI screen_info ({}x{} stride={} lfb={:#x} size={}B reserved={}B, sysfb_init blacklisted)",
+        console.width,
+        console.height,
+        console.stride_pixels,
+        plan.guest_bar1_base,
+        plan.framebuffer_bytes,
+        plan.reserved_bytes,
+    );
+}
+
 #[inline]
 unsafe fn rd_u64(base: u64, off: usize) -> u64 {
     unsafe { core::ptr::read_volatile((base as *const u8).add(off) as *const u64) }
@@ -787,6 +908,16 @@ async unsafe fn run_guest_sliced(
     // The lease token survives cancellation and is valid during rollback,
     // explicit detach and Drop. Always retire the domain before the RAM.
     let lease = ram.lease;
+    // Outer display guard outlives `iommu_guard` so host BAR1 stays suspended through PCI probe,
+    // runtime (unless NVIDIA console preservation is verified), and FLR teardown, then restores
+    // only after `iommu_guard` completes FLR without quarantine and physical BAR1 is verified.
+    let bare_metal_func0 = match pci_passthrough {
+        Some(PciPassthroughMode::BareMetal(funcs)) => {
+            funcs.iter().copied().find(|f| f.func == 0).or_else(|| funcs.first().copied())
+        }
+        _ => None,
+    };
+    let display_outer_guard = bare_metal_func0.map(DisplayBar1OuterGuard::acquire);
     let iommu_guard = match gpu_iommu {
         Some(info) => Some(crate::iommu::GpuIsolationGuard::attach_with_quarantine(
             info,
@@ -797,12 +928,14 @@ async unsafe fn run_guest_sliced(
         None => None,
     };
     // Drop order (reverse of declaration) is critical for async cancellation safety:
-    //   1. pci_rt drops first: silences physical MSI/MSI-X and revokes BUS_MASTER.
-    //   2. dynamic_npt drops second: frees 4 KiB NPT tables after VMRUN is no longer active
+    //   1. display_inner_guard drops first: re-suspends direct host BAR1 writes before PCI teardown.
+    //   2. pci_rt drops second: silences physical MSI/MSI-X and revokes BUS_MASTER.
+    //   3. dynamic_npt drops third: frees 4 KiB NPT tables after VMRUN is no longer active
     //      (and before `venus_lease` drops, ensuring no cancelled app guest retains stale blob PTEs).
-    //   3. iommu_guard drops third: runs in-domain DMA drain + FLR and restores DTEs (or quarantines).
-    //   4. ram drops fourth: returns guest RAM to the arena only if not quarantined.
-    //   5. venus_lease drops last: detaches from VenusBridge and stops GPU-service VM if last client.
+    //   4. iommu_guard drops fourth: runs in-domain DMA drain + FLR and restores DTEs (or quarantines).
+    //   5. display_outer_guard drops fifth: verifies post-FLR BAR1 aperture and redraws desktop.
+    //   6. ram drops sixth: returns guest RAM to the arena only if not quarantined.
+    //   7. venus_lease drops last: detaches from VenusBridge and stops GPU-service VM if last client.
     let need_dynamic_npt = pci_passthrough.is_some() || venus_lease.is_some() || local_venus.is_some();
     let mut dynamic_npt = if need_dynamic_npt {
         Some(crate::npt::NptTable::new_guest_ram(ram.phys_base, ram.size_bytes)?)
@@ -831,6 +964,7 @@ async unsafe fn run_guest_sliced(
         }
         _ => None,
     };
+    let display_inner_guard = display_outer_guard.as_ref().map(|_| DisplayBar1InnerGuard);
 
     let arena_bytes_during = ram.size_bytes;
     if load_gpa < 0x8000 || load_gpa.saturating_add(image.len() as u64) > ram.size_bytes as u64 {
@@ -934,6 +1068,20 @@ async unsafe fn run_guest_sliced(
 
         core::ptr::copy_nonoverlapping(image.as_ptr(), (gbase + load_gpa) as *mut u8, image.len());
         setup_hook(gbase, ram.size_bytes);
+        if gpu_service_ctrl
+            && let Some(ref outer) = display_outer_guard
+            && let Some(bar1_spec) = pci_rt
+                .as_ref()
+                .and_then(crate::pci_passthrough::GpuPassthroughRuntime::primary_bar1_spec)
+        {
+            configure_gpu_service_screen_info(
+                gbase,
+                ram.size_bytes,
+                initial_rsi,
+                outer.generation,
+                bar1_spec,
+            );
+        }
 
         let v = pages.vmcb_pa;
         // Intercept #DF (vector 8) before any unhandled fault can escalate to physical shutdown.
@@ -1723,6 +1871,8 @@ async unsafe fn run_guest_sliced(
     let guest_cr2 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR2) };
     let guest_cr3 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR3) };
     let guest_cr4 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR4) };
+    // Re-suspend host BAR1 writes before PCI teardown and FLR.
+    drop(display_inner_guard);
     let (pci_npt_syncs, pci_msix_traps, pci_msix_vector0) = if let (Some(pci), Some(npt)) =
         (pci_rt.as_mut(), dynamic_npt.as_mut())
     {
@@ -1757,6 +1907,10 @@ async unsafe fn run_guest_sliced(
         );
         summary
     });
+    if let Some(outer) = display_outer_guard {
+        let flr_ok = iommu_summary.as_ref().is_none_or(|s| s.flr_ok && s.cmd_restored);
+        outer.finish(flr_ok);
+    }
     // A failed drain can leave DMA active. Do not inspect even the first
     // pixel until the domain has returned this exact lease to CPU ownership.
     if !mem::vm_arena_accessible(lease) {

@@ -168,11 +168,13 @@ The test measures the interval from host input routing to the end of the first f
 
 The launcher advertises native XRGB support through `CRANOS_XRGB=1`. Older images still send RGBA. A new image keeps the RGBA path when an older host launches it. The X11 bridge uses XDamage notifications and periodically checks for missing updates.
 
-The standalone X11 bridge limits desktop readbacks to two per second during a VR stream. A guest with `CRANOS_VR_PORT` watches the dedicated `CRANOS_NVENC_DEVICE` with inotify. The encoder opens the device after a client connects. Its last close restores normal capture. The bridge also restores normal capture if the watch fails. The listening server alone leaves the display at its usual rate.
+The X11 bridge and native Wayland compositor limit desktop updates to two per second during a VR stream. A guest with `CRANOS_VR_PORT` watches the dedicated `CRANOS_NVENC_DEVICE` with inotify. The encoder opens the device after a client connects. Its last close restores normal capture. The bridge also restores normal capture if the watch fails. The listening server alone leaves the display at its usual rate.
 
-The bridge checks the deadline before `XGetImage`. It keeps the latest change pending and polls input on every pass. Each desktop event allows 500 ms of normal updates. The limit covers the whole X11 root in that guest. It leaves native Wayland surfaces and the stereo encoder independent. A launcher can set `CRANOS_VR_MIRROR_FPS` before `/mnt/session.sh` to choose a rate from 1 to 1000 or use 0 to disable pacing. Invalid values disable pacing.
+X11 checks the deadline before `XGetImage`. Wayland checks before Vulkan readback and desktop composition. A new Wayland commit can replace an older queued image. The compositor releases the older buffer and lets any submitted transfer finish. The input timer revisits pending work even when a client stops drawing.
 
-The Xvfb test in `scripts/venus_test/x11_mirror_test.c` counts reads directly. Host import counters only count submitted frames. The bridge skips submission when the pixels match the previous frame.
+Each desktop event allows 500 ms of normal updates. The limit covers the desktop of the streaming guest. The stereo encoder and separate guests keep their own schedules. A launcher can set `CRANOS_VR_MIRROR_FPS` before `/mnt/session.sh` to choose a rate from 1 to 1000 or use 0 to disable pacing. Invalid values disable pacing.
+
+The Xvfb test in `scripts/venus_test/x11_mirror_test.c` counts reads directly. The Wayland test in `scripts/venus_test/wl_commit_test.c` checks submission and buffer release order. Host import counters only count submitted frames. The bridge skips submission when the pixels match the previous frame.
 
 CranOS validates each guest page and copies the rows into host memory. The NVIDIA copy engine converts the channels and sets alpha to 255 in a pair of bounded host buffers. The first transfer of each surface must match a CPU reference for every pixel. A busy or unavailable device uses the CPU path. A failed transfer disables the conversion until driver reinitialization. The guest receives no DMA address.
 

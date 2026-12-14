@@ -105,12 +105,12 @@ int main(void) {
     assert(!setenv("CRANOS_NVENC_DEVICE", tty, 1));
     assert(!setenv("CRANOS_XRGB", "1", 1));
     paced = getenv("CRANOS_VR_PORT") && !getenv("CRANOS_VR_MIRROR_FPS");
-    struct x11_mirror watch = mirror_watch();
+    struct desktop_mirror watch = mirror_watch();
     if (paced) {
         assert(watch.fd >= 0);
         int wd = inotify_add_watch(watch.fd, tty, IN_MASK_ADD | IN_OPEN);
         assert(wd >= 0 && !inotify_rm_watch(watch.fd, wd));
-        assert(mirror_due(&watch, 1) && watch.fd == -1);
+        assert(mirror_ready(&watch, 1) && watch.fd == -1);
     } else {
         assert(watch.fd == -1);
     }

@@ -9,13 +9,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-struct x11_mirror {
+struct desktop_mirror {
     int fd, streaming;
     uint64_t interval, next, interactive_until;
 };
 
-static inline struct x11_mirror mirror_watch(void) {
-    struct x11_mirror m = {.fd = -1};
+static inline struct desktop_mirror mirror_watch(void) {
+    struct desktop_mirror m = {.fd = -1};
     const char *port = getenv("CRANOS_VR_PORT");
     const char *device = getenv("CRANOS_NVENC_DEVICE");
     const char *rate = getenv("CRANOS_VR_MIRROR_FPS");
@@ -38,7 +38,9 @@ static inline struct x11_mirror mirror_watch(void) {
     return m;
 }
 
-static inline int mirror_due(struct x11_mirror *m, uint64_t now) {
+static inline int mirror_ready(struct desktop_mirror *m, uint64_t now) {
+    if (!m->interval)
+        return 1;
     // A single device watch produces nameless, fixed-size records.
     struct inotify_event ev;
     for (;;) {
@@ -50,16 +52,20 @@ static inline int mirror_due(struct x11_mirror *m, uint64_t now) {
         if (n != sizeof(ev) || !(ev.mask & (IN_OPEN | IN_CLOSE))) {
             // Lost watch, queue overflow or I/O error. Restore normal capture.
             close(m->fd);
-            m->fd = -1;
+            *m = (struct desktop_mirror){.fd = -1};
             return 1;
         }
         m->streaming = !!(ev.mask & IN_OPEN);
         m->next = 0;
     }
-    if (!m->streaming)
-        return 1;
-    if (now < m->next && now >= m->interactive_until)
-        return 0;
-    m->next = now + m->interval;
-    return 1;
+    return !m->streaming || now >= m->next || now < m->interactive_until;
+}
+
+static inline void mirror_presented(struct desktop_mirror *m, uint64_t now) {
+    if (m->streaming)
+        m->next = now + m->interval;
+}
+
+static inline void mirror_input(struct desktop_mirror *m, uint64_t now) {
+    m->interactive_until = now + 500000000ULL;
 }

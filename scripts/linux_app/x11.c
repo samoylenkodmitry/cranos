@@ -9,7 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "frame_probe.h"
-#include "x11_mirror.h"
+#include "desktop_mirror.h"
 
 #ifndef CRANOS_X11_TEST
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
@@ -19,7 +19,7 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
 #endif
 
 int main(void) {
-    struct x11_mirror mirror = mirror_watch();
+    struct desktop_mirror mirror = mirror_watch();
     Display *d = NULL;
     for (int i = 0; !d && i < 200; ++i) {
         d = XOpenDisplay(NULL);
@@ -63,7 +63,9 @@ int main(void) {
                 dirty = 1;
         }
         // Keep damage pending until we actually sample the latest frame.
-        if (dirty && (!started || mirror.fd < 0 || mirror_due(&mirror, probe_clock()))) {
+        if (dirty && (!started || mirror.fd < 0 || mirror_ready(&mirror, probe_clock()))) {
+            if (mirror.streaming)
+                mirror_presented(&mirror, probe_clock());
             dirty = 0;
             idle = 0;
             if (damage)
@@ -105,7 +107,7 @@ int main(void) {
             if (!e)
                 break;
             if (mirror.fd >= 0)
-                mirror.interactive_until = probe_clock() + 500000000ULL;
+                mirror_input(&mirror, probe_clock());
             probe_event(&probe, e, last);
             unsigned a = (e >> 24) & 0xffffff, b = e & 0xffffff;
             switch (e >> 48) {

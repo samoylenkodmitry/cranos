@@ -303,6 +303,69 @@ static void check_popup(void) {
     puts("PASS popup configure, constraints, nested geometry, pointer target and dismissal");
 }
 
+// The Xvfb test exercises real open/close notifications. Hold this watch
+// quiet so that we can move the deadline without wall-clock sleeps.
+static void check_mirror(struct surface_state *s, struct wl_resource *one,
+                         struct wl_resource *two) {
+    unsigned before = submits;
+    uint64_t frames = srv.frame_count;
+    srv.started = 1;
+    srv.canvas = calloc((size_t)srv.width * srv.height, sizeof(*srv.canvas));
+    assert(srv.canvas);
+    srv.mirror = (struct desktop_mirror){
+        .fd = inotify_init1(IN_NONBLOCK), .streaming = 1,
+        .interval = 500000000, .next = UINT64_MAX,
+    };
+    assert(srv.mirror.fd >= 0);
+    commit(s, one);
+    commit(s, two);
+    expect_release(one);
+    assert(!busy && submits == before && s->queued == wl_resource_get_user_data(two));
+    retry_mirror(&srv);
+    expect_release(NULL);
+    assert(!busy && srv.frame_count == frames);
+
+    // No further commit. The timer must submit exactly the newest image.
+    srv.mirror.next = 0;
+    retry_mirror(&srv);
+    assert(busy && submits == before + 1 && !s->queued);
+    expect_release(NULL);
+    advance(VK_SUCCESS);
+    expect_release(two);
+    ++frames;
+    assert(srv.frame_count == frames);
+
+    // A synchronous update cannot bypass the deadline either.
+    srv.mirror.next = UINT64_MAX;
+    present_canvas(&srv);
+    assert(srv.canvas_pending && srv.frame_count == frames);
+    srv.mirror.next = 0;
+    retry_mirror(&srv);
+    ++frames;
+    assert(!srv.canvas_pending && srv.frame_count == frames);
+
+    srv.mirror.next = UINT64_MAX;
+    commit(s, one);
+    commit(s, NULL);
+    expect_release(one);
+    retry_mirror(&srv);
+    assert(!busy && !s->queued);
+    commit(s, two);
+    assert(!busy);
+    move_pointer(73);
+    retry_mirror(&srv);
+    assert(busy && submits == before + 2);
+    advance(VK_SUCCESS);
+    expect_release(two);
+
+    close(srv.mirror.fd);
+    srv.mirror = (struct desktop_mirror){0};
+    srv.started = 0;
+    free(srv.canvas);
+    srv.canvas = NULL;
+    puts("PASS mirror pacing, superseded buffer release, unmap, final frame and input");
+}
+
 int main(void) {
     check_readback();
     check_direct();
@@ -359,6 +422,8 @@ int main(void) {
     advance(VK_SUCCESS);
     assert(!b->mapped && !busy);
     expect_release(third);
+
+    check_mirror(b, second, third);
 
     // Reattaching one image cannot return it to the client mid-transfer.
     commit(a, second);

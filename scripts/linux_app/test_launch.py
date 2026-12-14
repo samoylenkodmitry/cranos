@@ -445,9 +445,9 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             fake_wine = bin_dir / "wine"
             fake_wine.write_text(
                 f"#!/bin/bash\n"
-                f"printf 'WINE:layer=%s sock=%s ctrl=%s dxvk=%s\\n' "
+                f"printf 'WINE:layer=%s sock=%s ctrl=%s debug=%s config=%s\\n' "
                 f"\"${{CRANVR_VK_LAYER:-}}\" \"${{CRANVR_SLOT_SOCKET:-}}\" "
-                f"\"${{BASALT_CONTROL:-}}\" \"${{DXVK_DEBUG:-}}\" >> '{log_file}'\n",
+                f"\"${{BASALT_CONTROL:-}}\" \"${{DXVK_DEBUG:-}}\" \"${{DXVK_CONFIG:-}}\" >> '{log_file}'\n",
                 encoding="utf-8",
             )
             fake_wine.chmod(0o755)
@@ -459,38 +459,51 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             patched = steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host))
             script = root / "steam.sh"
             script.write_text(patched, encoding="utf-8")
-            res = subprocess.run(
-                ["bash", str(script)],
-                text=True,
-                capture_output=True,
-                env={
-                    "PATH": self._packaged_path(bin_dir),
-                    "WINEPREFIX": str(prefix),
-                    "CRANOS_VENUS": "1",
-                    "CRANOS_NVENC_DEVICE": "/dev/null",
-                    "CRANOS_VR_PORT": "9950",
-                    "CRANVR_SLOT_SOCKET": str(sock_file),
-                    "CRANVR_CONTROL_FILE": str(ctrl_file),
-                    "CRANVR_EYE_HEIGHT": "1094",
-                },
-                timeout=8,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            lines = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertTrue(
-                any(
-                    f"HOST:--cranos-nvenc-device /dev/null --drm-node /dev/dri/renderD128 "
-                    f"--slot-socket {sock_file} --control-file {ctrl_file} "
-                    f"--port 9950 --fps 90 --eye-width 1024 --mbps 80 --eye-height 1094" in line
-                    for line in lines
-                ),
-                lines,
-            )
-            expected_ctrl = "Z:" + str(ctrl_file).replace("/", "\\")
-            self.assertIn(
-                f"WINE:layer=1 sock={sock_file} ctrl={expected_ctrl} dxvk=markers",
-                lines,
-            )
+            profile = "[vrserver.exe];dxvk.enableDebugUtils=True"
+            existing = "dxgi.syncInterval=2;[other.exe];dxvk.enableDebugUtils=False"
+            long_config = "dxgi.syncInterval=2;" * 12
+            for extra, debug, config in (
+                ({}, "", profile),
+                ({"DXVK_CONFIG": existing}, "", existing + ";" + profile),
+                ({"DXVK_DEBUG": "capture"}, "capture", profile),
+                ({"DXVK_CONFIG": long_config}, "markers", long_config),
+            ):
+                sock_file.unlink(missing_ok=True)
+                ctrl_file.unlink(missing_ok=True)
+                log_file.unlink(missing_ok=True)
+                res = subprocess.run(
+                    ["bash", str(script)],
+                    text=True,
+                    capture_output=True,
+                    env={
+                        **extra,
+                        "PATH": self._packaged_path(bin_dir),
+                        "WINEPREFIX": str(prefix),
+                        "CRANOS_VENUS": "1",
+                        "CRANOS_NVENC_DEVICE": "/dev/null",
+                        "CRANOS_VR_PORT": "9950",
+                        "CRANVR_SLOT_SOCKET": str(sock_file),
+                        "CRANVR_CONTROL_FILE": str(ctrl_file),
+                        "CRANVR_EYE_HEIGHT": "1094",
+                    },
+                    timeout=8,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                lines = log_file.read_text(encoding="utf-8").splitlines()
+                self.assertTrue(
+                    any(
+                        f"HOST:--cranos-nvenc-device /dev/null --drm-node /dev/dri/renderD128 "
+                        f"--slot-socket {sock_file} --control-file {ctrl_file} "
+                        f"--port 9950 --fps 90 --eye-width 1024 --mbps 80 --eye-height 1094" in line
+                        for line in lines
+                    ),
+                    lines,
+                )
+                expected_ctrl = "Z:" + str(ctrl_file).replace("/", "\\")
+                self.assertIn(
+                    f"WINE:layer=1 sock={sock_file} ctrl={expected_ctrl} debug={debug} config={config}",
+                    lines,
+                )
 
     def test_steam_sh_registers_steamvr_driver_and_unblocks_safe_mode(self) -> None:
         steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
@@ -838,7 +851,9 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
 
                 fake_wine = bin_dir / "wine"
                 fake_wine.write_text(
-                    f"#!/bin/bash\nprintf '%s\\n' \"$*\" >> '{log_file}'\n",
+                    f"#!/bin/bash\n"
+                    '[[ -z ${DXVK_CONFIG:-}${DXVK_DEBUG:-}${CRANVR_VK_LAYER:-} ]] || exit 20\n'
+                    f"printf '%s\\n' \"$*\" >> '{log_file}'\n",
                     encoding="utf-8",
                 )
                 fake_wine.chmod(0o755)

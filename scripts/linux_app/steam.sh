@@ -36,11 +36,11 @@ unblock_steamvr_driver() {
         else
             case "$ch" in
                 '"') in_str=1 ;;
-                '{') (( depth += 1 )) ;;
-                '}') (( depth -= 1 )) ;;
+                '{') depth=$((depth + 1)) ;;
+                '}') depth=$((depth - 1)) ;;
             esac
         fi
-        (( i += 1 ))
+        i=$((i + 1))
     done
     (( depth == 0 )) || return 0
     local body="${rest:0:i}"

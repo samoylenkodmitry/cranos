@@ -70,7 +70,7 @@ int main(void) {
             "PATH=/testbin:/usr/bin:/bin", "CRANOS_VENUS=1",      "HOME=/tmp",         "TEST_APP=" APP,
             "DXVK_LOG_PATH=none",          "DXVK_LOG_LEVEL=info", "CRANOS_TEST_D3D=1",
 #if WAYLAND
-#if QUEUE_COUNTS
+#if QUEUE_COUNTS && !STAGED
             "VK_LAYER_PATH=/layers", "VK_INSTANCE_LAYERS=VK_LAYER_CRANOS_queue_counts",
             "CRANOS_TEST_QUEUES=1",
 #endif

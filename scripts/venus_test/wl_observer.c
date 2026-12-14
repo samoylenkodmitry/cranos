@@ -156,6 +156,59 @@ static unsigned long pixel(const char *path, int x, int y) {
     return rgb;
 }
 
+// Chrome ignores internal URLs on the command line. Check kernel-enforced
+// isolation of the live renderers without driving the address bar.
+static int sandboxed_renderers(void) {
+    glob_t list = {0};
+    if (glob("/proc/[0-9]*/cmdline", 0, NULL, &list))
+        return 0;
+    int checked = 0;
+    for (size_t i = 0; i < list.gl_pathc; ++i) {
+        char *path = list.gl_pathv[i];
+        FILE *f = fopen(path, "r");
+        if (!f)
+            continue;
+        char args[8192];
+        size_t n = fread(args, 1, sizeof(args) - 1, f);
+        fclose(f);
+        // Chromium can rewrite argv into a single process title.
+        for (size_t k = 0; k < n; ++k)
+            if (!args[k])
+                args[k] = ' ';
+        args[n] = 0;
+        if (!strstr(args, " --type=renderer "))
+            continue;
+        strcpy(strrchr(path, '/') + 1, "status");
+        f = fopen(path, "r");
+        if (!f)
+            continue;
+        char line[256];
+        int filter = 0, locked = 0, nested = 0;
+        while (fgets(line, sizeof(line), f)) {
+            int outer, inner;
+            if (sscanf(line, "NSpid: %d %d", &outer, &inner) == 2)
+                nested = 1;
+            if (sscanf(line, "Seccomp: %d", &outer) == 1)
+                filter = outer == 2;
+            if (sscanf(line, "NoNewPrivs: %d", &outer) == 1)
+                locked = outer == 1;
+        }
+        fclose(f);
+        if (!nested || !filter || !locked) {
+            printf("Renderer sandbox failed pidns=%d filter=%d locked=%d\n", nested, filter, locked);
+            checked = 0;
+            break;
+        }
+        ++checked;
+    }
+    globfree(&list);
+    if (!checked)
+        puts("Missing sandboxed renderer");
+    else
+        printf("PASS_RENDERER_SANDBOX count=%d\n", checked);
+    return checked > 0;
+}
+
 static int gpu_report(void) {
     for (int attempt = 0; attempt < 60; ++attempt) {
         glob_t matches = {0};
@@ -208,7 +261,11 @@ static int copy_page_text(const char *clip_path, const char *expected) {
         }
         usleep(100000);
     }
+    struct sample activity;
     puts("Wayland clipboard capture timed out");
+    if (sample_client("/tmp/output", &activity))
+        printf("Wayland clipboard timeout for %s after %llu submissions\n", expected,
+               (unsigned long long)activity.calls);
     return 0;
 }
 
@@ -343,7 +400,7 @@ static int show_counts(struct sample start, struct sample idle, struct sample en
     if (fclose(page))
         return 1;
     sleep(3);
-    navigate("file:///tmp/queues.html");
+    key_tap(KEY_ENTER, 0);
     if (!wait_pixel(getenv("CRANOS_WL_DUMP"), 0x11243a))
         return 1;
     sleep(15);
@@ -392,21 +449,22 @@ int main(int argc, char **argv) {
                 puts("Missing Chrome Venus renderer in GPU report");
                 return 1;
             }
+            // The download bubble can steal focus from the next URL.
+            int on_sandbox = 0;
+            for (int attempt = 0; attempt < 2 && !on_sandbox; ++attempt) {
+                usleep(500000);
+                key_tap(KEY_ESC, 0);
+                usleep(250000);
+                navigate("chrome://sandbox");
+                sleep(2);
+                on_sandbox = copy_page_text(clip_path, "You are adequately sandboxed.");
+            }
+            if (!on_sandbox)
+                return 1;
+            navigate("file:///webgpu.html");
+        } else {
+            key_tap(KEY_1, KEY_LEFTCTRL);
         }
-        // The download bubble can steal focus while the next URL is
-        // being typed. Require the actual sandbox page before continuing.
-        int on_sandbox = 0;
-        for (int attempt = 0; attempt < 2 && !on_sandbox; ++attempt) {
-            usleep(500000);
-            key_tap(KEY_ESC, 0);
-            usleep(250000);
-            navigate("chrome://sandbox");
-            sleep(2);
-            on_sandbox = copy_page_text(clip_path, "You are adequately sandboxed.");
-        }
-        if (!on_sandbox)
-            return 1;
-        navigate(display ? "file:///mnt/queues/webgpu.html" : "file:///webgpu.html");
         for (int t = 0; t < 120 && pixel(dump_path, 520, 360) != 0x00ff00; ++t)
             usleep(100000);
         int presented = pixel(dump_path, 520, 360) == 0x00ff00;
@@ -416,9 +474,14 @@ int main(int argc, char **argv) {
             puts("Missing ANGLE Venus renderer");
             return 1;
         }
+        if (display && !sandboxed_renderers())
+            return 1;
         puts("PASS_WEBGPU_CANVAS");
 
-        navigate(display ? "file:///mnt/queues/scroll.html" : "file:///scroll.html");
+        if (display)
+            key_tap(KEY_2, KEY_LEFTCTRL);
+        else
+            navigate("file:///scroll.html");
         if (!wait_pixel(dump_path, 0xdd7722))
             return 1;
         struct ppm_frame edge;

@@ -98,7 +98,10 @@ def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, r
         if not staged:
             required += [f"*   {feature}: Hardware accelerated"
                          for feature in ("Compositing", "Rasterization", "WebGL", "WebGPU")]
-        required += ["You are adequately sandboxed.", "PASS_SCROLL_PIXELS"]
+            required.append("You are adequately sandboxed.")
+        elif not re.search(r"^PASS_RENDERER_SANDBOX count=[1-9][0-9]*\s*$", log, re.M):
+            required.append("kernel sandbox evidence for live renderers")
+        required.append("PASS_SCROLL_PIXELS")
         required += ["PASS_WEBGPU_MATRIX 65536", "PASS_WEBGPU_CANVAS"]
         renderer = r"^WEBGL_RENDERER .*ANGLE.*Venus" if staged else r"^GL_RENDERER\s*:.*ANGLE.*Venus"
     elif app == "wine":

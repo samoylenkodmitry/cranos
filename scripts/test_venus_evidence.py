@@ -40,9 +40,10 @@ class EvidenceTests(unittest.TestCase):
             verify("chrome", log, "RTX", wayland=True, queue_counts=True, staged=True)
 
         staged = CHROME.replace("GL_RENDERER : ", "WEBGL_RENDERER ")
+        staged = staged.replace("You are adequately sandboxed.", "PASS_RENDERER_SANDBOX count=3")
         check(staged)
         for log in (CHROME, staged.replace("Venus", "SwiftShader Venus"),
-                    staged.replace("adequately", "inadequately"),
+                    staged.replace("count=3", "count=0"),
                     staged.replace("RTX", "unavailable")):
             with self.assertRaises(SystemExit):
                 check(log)

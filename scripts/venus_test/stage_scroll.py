@@ -31,8 +31,19 @@ def stage(source, output):
         subprocess.run([*cc, HERE / "wl_observer.c", "-o", root / "observer"], check=True)
         for name in ("queue_layer.json", "webgpu.html", "scroll.html", "queue_launch.sh"):
             shutil.copyfile(HERE / name, root / name)
-        if not fs("cat /apps/chrome.sh") or not fs("cat /wl_headless") or fs("stat /queues"):
+        chrome = fs("cat /apps/chrome.sh")
+        if not chrome or not fs("stat /wl_headless") or fs("stat /queues"):
             raise ValueError("expected an unmodified Chrome Venus image")
+        # Keep the installed Chrome binary, sandbox and GPU arguments. Select
+        # the test tabs by number to avoid rendering address bar suggestions.
+        last = b'"$page"'
+        if not chrome.rstrip().endswith(last):
+            raise ValueError("expected a Chrome launcher with a trailing page argument")
+        tabs = b"file:///mnt/queues/webgpu.html file:///mnt/queues/scroll.html"
+        layer = b"export VK_LAYER_PATH=/mnt/queues VK_INSTANCE_LAYERS=VK_LAYER_CRANOS_queue_counts\n"
+        (root / "chrome.sh").write_bytes(layer + chrome.rstrip()[:-len(last)] + tabs + b"\n")
+        fs("rm /apps/chrome.sh")
+        install("chrome.sh", "/apps/chrome.sh")
         launch = fs("cat /launch.sh")
         if b"/mnt/session.sh" not in launch:
             raise ValueError("missing Linux launcher")

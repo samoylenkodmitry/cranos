@@ -178,11 +178,16 @@ python3 scripts/test_venus_guest.py scrolltest.img --staged --app chrome --wayla
   --kernel /boot/vmlinuz-linux-lts --release "$RELEASE" --gpu 'RTX 2070'
 ```
 
-The second command tests the exact copy under KVM. The installed test reads
-the ANGLE Venus renderer from the WebGL context on the matrix page. It checks
-the sandbox page before WebGPU. The standard KVM comparison also downloads
-the Chrome GPU report. The installed test avoids the download popover during
-input measurement.
+The second command tests the exact copy under KVM. The installed test opens
+the matrix and scroll pages as tabs. It selects them with Ctrl+1 and Ctrl+2.
+The browser keeps its original GPU and sandbox settings. Only the Chrome
+launcher enables the layer in the installed test. The observer reads the
+ANGLE Venus renderer from the WebGL context on the matrix page. It requires
+a live renderer and checks each renderer for a nested PID namespace, a seccomp
+filter and the no-new-privileges flag in Linux procfs. The standard KVM
+comparison checks the Chrome sandbox page and downloads the Chrome GPU
+report. The installed test avoids both address bar completion and the download
+popup while measuring input.
 
 Install the copy at `/cranos/scrolltest.img` on the test volume. Save the
 original catalog and use this entry in the temporary `LINUX.CFG` file.

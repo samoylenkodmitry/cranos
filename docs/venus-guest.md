@@ -459,6 +459,10 @@ a revocation even if its client has already closed.
 
 The host appends `RENDERER_DRAIN` (opcode 25) after those requests. The
 supervisor rejects a request while any renderer slot or pinned buffer remains.
+The supervisor also refuses an active encoder owner. A disconnected encoder
+can still hold imported surfaces. The single-threaded encoder must finish
+cleanup before it accepts a new connection. The supervisor uses that
+connection to confirm release within 350 ms after an unconfirmed disconnect.
 Only an empty success reply with the requested sequence and generation zero
 confirms release. The host records a timeout if the deadline expires first.
 The device still needs DMA drain and reset for every outcome. Renderer

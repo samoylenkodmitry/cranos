@@ -355,6 +355,13 @@ def main():
             assert st == ERR_RENDERER and sd_elapsed < 2.0, (
                 f"stalled shutdown must fail with ERR_RENDERER, got {st} in {sd_elapsed:.2f}s"
             )
+            # Both renderer slots have closed. A dropped socket after a timeout
+            # still cannot prove the encoder released its imported buffers.
+            assert rpc(mc, OP_CLIENT_CLOSE, 1, 21)[0] == OK
+            assert rpc(mc, OP_CLIENT_CLOSE, 2, 22)[0] == OK
+            started = time.monotonic()
+            assert rpc(mc, OP_RENDERER_DRAIN, 0, 23) == (ERR_RENDERER, b"")
+            assert time.monotonic() - started < 1.0
             print("NVENC CHUNKED FRAME, ERR RECOVERY & SHUTDOWN FENCE: 1100 KiB reassembly + ERR_ENCODE/ERR_CUDA owner drop + confirmed/stalled shutdown verified")
         finally:
             mc.close()
@@ -644,6 +651,10 @@ def main():
             seq += 1
             assert rpc(s_client, OP_MAP_BLOB, 20, seq, struct.pack("<IIQ", 10, 0, 2002))[0] == OK
             seq += 1
+            if nvenc_proc is not None:
+                # Asynchronous owner close leaves no explicit NVENC_SHUTDOWN.
+                assert rpc(s_client, OP_NVENC_INIT, 20, seq, nv_init)[0] == OK
+                seq += 1
             for gen in (20, 30, 40):
                 st, _ = rpc(s_client, OP_CLIENT_CLOSE, gen, seq)
                 seq += 1

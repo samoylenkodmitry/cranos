@@ -162,7 +162,15 @@ a disposable installation with one guest and no saved home or network grant.
 
 ```bash
 python3 scripts/venus_test/stage_scroll.py desktop.img scrolltest.img
+python3 scripts/test_venus_guest.py scrolltest.img --staged --app chrome --wayland \
+  --kernel /boot/vmlinuz-linux-lts --release "$RELEASE" --gpu 'RTX 2070'
 ```
+
+The second command tests the exact copy under KVM. The installed test reads
+the ANGLE Venus renderer from the WebGL context on the matrix page. It checks
+the sandbox page before WebGPU. The standard KVM comparison also downloads
+the Chrome GPU report. The installed test avoids the download popover during
+input measurement.
 
 Install the copy at `/cranos/scrolltest.img` on the test volume. Save the
 original catalog and use this entry in the temporary `LINUX.CFG` file.

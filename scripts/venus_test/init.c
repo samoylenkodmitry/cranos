@@ -52,8 +52,10 @@ int main(void) {
     check(chmod("/dev/dri/renderD128", 0666), "DRM render node");
     check(mount("/dev/vda", "/mnt", "ext4", MS_RDONLY, "noload"), "desktop image");
 #if WAYLAND
+#if !STAGED
     check(mkfifo("/tmp/wl_events", 0666), "wl_events fifo");
     check(chmod("/tmp/wl_events", 0666), "wl_events chmod");
+#endif
 #else
     check(mount("/observer", "/mnt/x11", NULL, MS_BIND, NULL), "observer");
 #endif

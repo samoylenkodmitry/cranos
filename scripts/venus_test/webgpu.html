@@ -21,6 +21,9 @@ async function test() {
     gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
     if (pixel.join() !== "255,0,255,255") throw Error("WebGL readback failed");
 
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    const renderer = info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : "unavailable";
+
     // A core adapter in chrome://gpu is insufficient. Test what this page can use.
     const core = await navigator.gpu.requestAdapter({featureLevel: "core"});
     const adapter = core ?? await navigator.gpu.requestAdapter({featureLevel: "compatibility"});
@@ -74,7 +77,8 @@ async function test() {
         }
     }
     read.unmap();
-    statusLine.textContent = "PASS_WEBGPU_MATRIX 65536 " + adapter.info.vendor + " level=" + level;
+    statusLine.textContent = "PASS_WEBGPU_MATRIX 65536 " + adapter.info.vendor + " level=" + level +
+        "\nWEBGL_RENDERER " + renderer;
 
     // The X11 observer must see this color. Compute can succeed while Skia shows a white canvas.
     const context = document.querySelector("canvas").getContext("webgpu");

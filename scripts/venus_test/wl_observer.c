@@ -197,8 +197,13 @@ static int copy_page_text(const char *clip_path, const char *expected) {
             fclose(f);
             buf[n] = '\0';
             printf("REPORT\n%s\n", buf);
-            if (strstr(buf, "PASS_WEBGPU_MATRIX 65536"))
+            if (strstr(buf, "PASS_WEBGPU_MATRIX 65536")) {
                 core_device = strstr(buf, " level=core") != NULL;
+                const char *renderer = strstr(buf, "WEBGL_RENDERER ");
+                if (renderer && strstr(renderer, "ANGLE") && strstr(renderer, "Venus") &&
+                    !strstr(renderer, "SwiftShader") && !strstr(renderer, "llvmpipe"))
+                    venus_renderer = 1;
+            }
             return strstr(buf, expected) != NULL;
         }
         usleep(100000);
@@ -339,6 +344,8 @@ static int show_counts(struct sample start, struct sample idle, struct sample en
         return 1;
     sleep(3);
     navigate("file:///tmp/queues.html");
+    if (!wait_pixel(getenv("CRANOS_WL_DUMP"), 0x11243a))
+        return 1;
     sleep(15);
     return 0;
 }
@@ -374,12 +381,17 @@ int main(int argc, char **argv) {
             key_tap(KEY_TAB, KEY_LEFTALT);
             usleep(500000);
         }
-        navigate("chrome://gpu");
-        sleep(3);
-        click(90, 120);
-        if (!gpu_report() || !venus_renderer) {
-            puts("Missing Chrome Venus renderer in GPU report");
-            return 1;
+        // The installed test must keep focus on the guest. The download
+        // popover can block subsequent input. Read the actual WebGL renderer
+        // from the matrix page there. The KVM suite also checks chrome://gpu.
+        if (!display) {
+            navigate("chrome://gpu");
+            sleep(3);
+            click(90, 120);
+            if (!gpu_report() || !venus_renderer) {
+                puts("Missing Chrome Venus renderer in GPU report");
+                return 1;
+            }
         }
         // The download bubble can steal focus while the next URL is
         // being typed. Require the actual sandbox page before continuing.
@@ -400,10 +412,15 @@ int main(int argc, char **argv) {
         int presented = pixel(dump_path, 520, 360) == 0x00ff00;
         if (!copy_page_text(clip_path, "PASS_WEBGPU_MATRIX 65536") || !presented)
             return 1;
+        if (!venus_renderer) {
+            puts("Missing ANGLE Venus renderer");
+            return 1;
+        }
         puts("PASS_WEBGPU_CANVAS");
 
         navigate(display ? "file:///mnt/queues/scroll.html" : "file:///scroll.html");
-        sleep(2);
+        if (!wait_pixel(dump_path, 0xdd7722))
+            return 1;
         struct ppm_frame edge;
         if (!load_frame(dump_path, &edge))
             return 1;

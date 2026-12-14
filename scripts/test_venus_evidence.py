@@ -31,6 +31,18 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 check(log)
 
+    def test_staged_image_requires_real_renderer_and_sandbox(self):
+        def check(log):
+            verify("chrome", log, "RTX", wayland=True, queue_counts=True, staged=True)
+
+        staged = CHROME.replace("GL_RENDERER : ", "WEBGL_RENDERER ")
+        check(staged)
+        for log in (CHROME, staged.replace("Venus", "SwiftShader Venus"),
+                    staged.replace("adequately", "inadequately"),
+                    staged.replace("RTX", "unavailable")):
+            with self.assertRaises(SystemExit):
+                check(log)
+
     def test_chrome_requires_more_work_than_idle(self):
         def check(log):
             verify("chrome", log, "RTX", wayland=True, queue_counts=True)

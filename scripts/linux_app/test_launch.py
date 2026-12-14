@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,34 @@ def run_nvenc_block(root: Path) -> subprocess.CompletedProcess[str]:
         start_new_session=True,
         timeout=5,
     )
+
+
+class DisplayStartupTests(unittest.TestCase):
+    def test_display_needs_a_live_process_and_socket(self):
+        session = (HERE / "session.sh").read_text(encoding="utf-8")
+        start = session.index("wait_for_display() {")
+        gate = session[start:session.index("\n}", start) + 2]
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            path = Path(td) / "display"
+
+            def check(pid, expected, sleeps):
+                script = (
+                    "set -eu; count=0; sleep() { count=$((count+1)); }\n"
+                    + gate + '\nrc=0; wait_for_display ' + pid + ' "$1" || rc=$?; echo "$rc $count"'
+                )
+                result = subprocess.run(["bash", "-c", script, "test", str(path)],
+                                        capture_output=True, text=True, timeout=3, check=True)
+                self.assertEqual(result.stdout.strip(), f"{expected} {sleeps}")
+
+            check("$$", 1, 100)
+            path.touch()
+            check("$$", 1, 100)
+            path.unlink()
+            with socket.socket(socket.AF_UNIX) as display:
+                display.bind(str(path))
+                check("$$", 0, 0)
+                check("9999999", 1, 0)
 
 
 class LaunchNvencDiscoveryTests(unittest.TestCase):

@@ -32,6 +32,7 @@
 #include "viewporter-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
 #include "frame_probe.h"
+#include "wl_startup.h"
 #include "wl_timing.h"
 #include "wl_late_buffer.h"
 
@@ -428,7 +429,8 @@ static int vk_init(struct server_state *srv) {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &app,
     };
-    VkResult res = vkCreateInstance(&ici, NULL, &vk->instance);
+    const char *venus = getenv("CRANOS_VENUS");
+    VkResult res = open_instance(vkCreateInstance, &ici, venus && !strcmp(venus, "1"), &vk->instance);
     if (res != VK_SUCCESS) {
         fprintf(stderr, "wl_headless: vkCreateInstance failed (%d)\n", res);
         return -1;

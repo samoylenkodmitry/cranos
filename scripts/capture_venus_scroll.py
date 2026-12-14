@@ -23,7 +23,17 @@ def observe(client, directory, timeout):
     def get(path):
         return json.loads(client.get(path)[0])
 
+    def check_window(window):
+        if not window["active"]:
+            raise RuntimeError("guest exited before showing the result")
+        if window["saved"] or len(window["sessions"]) != 1:
+            raise RuntimeError("use only one temporary diagnostic session")
+        if before and (window["instance"] != before["instance"] or
+                       window["surface_id"] != before["surface"]):
+            raise ValueError("guest changed during scroll")
+
     def snapshot(window):
+        check_window(window)
         ui = get("/desktop")["ui_present"]
         return dict(surface=window["surface_id"], instance=window["instance"],
                     frames=window["frames"], cpu_imports=window["cpu_imports"],
@@ -35,12 +45,9 @@ def observe(client, directory, timeout):
     while time.monotonic() < deadline:
         time.sleep(0.2)
         window = get("/vm/window")
-        if not window["active"]:
-            if before:
-                raise RuntimeError("guest exited before showing the result")
+        if not window["active"] and not before:
             continue
-        if window["saved"] or len(window["sessions"]) != 1:
-            raise RuntimeError("use only one temporary diagnostic session")
+        check_window(window)
         # Require a large area of the test color. Leave the rest of the desktop out
         # of the measurement. Store only the two test pages and the final report.
         bmp = client.get("/screen.bmp?scale=4")[0]
@@ -58,6 +65,7 @@ def observe(client, directory, timeout):
             print("Scroll interval", difference(before, after), flush=True)
         elif after and bmp.count(bytes.fromhex("3a2411")) > 5000:
             report = client.get("/screen.bmp?scale=1")[0]
+            check_window(get("/vm/window"))
             if report.count(bytes.fromhex("3a2411")) < 80000:
                 raise RuntimeError("missing result page")
             (directory / "queues.bmp").write_bytes(report)

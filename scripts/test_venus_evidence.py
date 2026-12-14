@@ -1,7 +1,11 @@
 """Negative controls for the guest queue probe and CranOS framebuffer snapshots."""
+import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from capture_venus_scroll import difference
+from capture_venus_scroll import difference, observe
 from test_venus_guest import verify
 
 
@@ -59,6 +63,41 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             verify("wine", log + "VENUS_SUBMIT 2 1\n", "RTX", wayland=True, queue_counts=True)
         verify("wine", log + "PASS_VENUS_QUAD submits=2 buffers=4\n", "RTX", wayland=True, queue_counts=True)
+
+    @patch("capture_venus_scroll.time.sleep", return_value=None)
+    def test_observe_rejects_replaced_window_before_report(self, _sleep):
+        class Capture:
+            def __init__(self, replace):
+                self.replace = replace
+                self.frame = 0
+                self.colors = iter(("2277dd", "cc8833", "3a2411", "3a2411"))
+
+            def get(self, path):
+                if path.startswith("/screen.bmp"):
+                    return bytes.fromhex(next(self.colors)) * 90000, {}
+                if path == "/gpu/service/status":
+                    data = dict(ready=True, clients=1)
+                elif path == "/desktop":
+                    data = dict(ui_present=dict(cpu_blits=self.frame, gpu_blits=0,
+                                                total_bytes=self.frame * 1024))
+                elif path == "/vm/window":
+                    self.frame += 1
+                    instance = 2 if self.replace and self.frame >= 4 else 1
+                    data = dict(active=True, sessions=[{}], saved=False, surface_id=5,
+                                instance=instance, frames=self.frame, cpu_imports=self.frame,
+                                gpu_imports=0)
+                else:
+                    raise AssertionError(path)
+                return json.dumps(data).encode(), {}
+
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            with self.assertRaisesRegex(ValueError, "guest changed"):
+                observe(Capture(True), directory, 5)
+            self.assertFalse((directory / "queues.bmp").exists())
+            result = observe(Capture(False), directory, 5)
+            self.assertEqual(result["delta"]["cpu_blits"], 2)
+            self.assertTrue((directory / "queues.bmp").exists())
 
     def test_desktop_is_independent_of_guest(self):
         start = dict(surface=7, instance=1, frames=21, cpu_imports=0, gpu_imports=0,

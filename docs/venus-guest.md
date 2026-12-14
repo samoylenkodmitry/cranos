@@ -64,7 +64,9 @@ x86_64-w64-mingw32-gcc -O2 scripts/venus_test/quad.c -o quad.exe \
   SCM_RIGHTS. The receiver verifies all 4096 pixels after the fence wait. The
   tested device accepts a linear DRM format modifier with a 256-byte row pitch.
   Optimal tiling returned VK_ERROR_FORMAT_NOT_SUPPORTED for both handles.
-  The test reports semaphore capabilities. It exercises fence synchronization.
+  The test reports semaphore capabilities for both SYNC_FD and OPAQUE_FD.
+  The image transfer exercises fence synchronization. Memory and semaphore
+  file descriptors have independent capabilities.
 * The Chrome 158 check uses the English GPU report download button. It checks
   the ANGLE renderer and requires hardware compositing, rasterization, WebGL
   and WebGPU. A page verifies WebGL 2 readback. It requests a core WebGPU
@@ -143,6 +145,16 @@ The [WebGPU feature check](https://developer.chrome.com/blog/new-in-webgpu-139)
 requires a core request and `core-features-and-limits` on both the adapter and
 the device. The last command fails when only compatibility mode works. A
 positive GPU report or matrix output alone cannot pass it.
+
+The Linux KVM comparison on the RTX 2070 produced a compatibility device.
+The sharing test reported SYNC_FD semaphore import and export. It reported
+neither for OPAQUE_FD. The same guest transferred an OPAQUE_FD image with a
+SYNC_FD fence. These results distinguish two different uses of file descriptors.
+[Chromium checks external texture support](https://chromium.googlesource.com/chromium/src/+/HEAD/gpu/config/gpu_info_collector.cc).
+[Dawn checks external image support](https://github.com/google/dawn/blob/main/src/dawn/native/vulkan/PhysicalDeviceVk.cpp)
+and [checks opaque semaphore import and export on desktop Linux](https://github.com/google/dawn/blob/main/src/dawn/native/vulkan/external_semaphore/SemaphoreServiceImplementationFD.cpp).
+The capability result alone cannot identify every reason for adapter rejection
+in a particular Chrome build.
 
 The explicit test layer observes the original Vulkan submission calls and
 both versions of Submit2. The observer reads the application log separately

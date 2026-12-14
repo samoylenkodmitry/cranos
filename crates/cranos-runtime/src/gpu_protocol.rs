@@ -33,13 +33,13 @@ pub const WIRE_MAGIC: u32 = 0x4347_5055;
 pub const WIRE_VERSION: u16 = 1;
 /// Exact encoded byte length of [`FrameHeader`] (matches `struct cranos_gpu_msg_hdr`).
 pub const HEADER_BYTES: usize = 32;
-/// Maximum payload bytes permitted in one frame (`256 KiB`).
-pub const MAX_PAYLOAD: usize = 256 * 1024;
+/// Maximum payload bytes permitted in one frame (`1 MiB`).
+pub const MAX_PAYLOAD: usize = 1024 * 1024;
 /// Maximum UTF-8 context name length permitted in `CTX_CREATE`.
 pub const MAX_CTX_NAME_BYTES: usize = 256;
-/// Maximum PFN runs accepted in one `MAP_BLOB` response (`128 KiB` wire payload <= `MAX_PAYLOAD`,
-/// covering up to 32 MiB of completely 4 KiB-fragmented sysmem blobs).
-pub const MAX_PFN_RUNS: usize = 8192;
+/// Maximum PFN runs accepted in one `MAP_BLOB` response (`512 KiB` wire payload <= `MAX_PAYLOAD`,
+/// covering up to 128 MiB of completely 4 KiB-fragmented sysmem blobs such as DXVK 64–128 MiB chunks).
+pub const MAX_PFN_RUNS: usize = 32768;
 /// Maximum simultaneous in-flight fence submissions tracked per client grant.
 pub const MAX_INFLIGHT_FENCES_PER_CLIENT: usize = 256;
 /// Maximum distinct `(ctx_id, ring_idx)` fence queues tracked per client grant.
@@ -48,8 +48,8 @@ pub const MAX_QUEUES_PER_CLIENT: usize = 128;
 /// client is evicted when exceeded).
 pub const MAX_COMPLETED_FENCES_PER_CLIENT: usize = 512;
 /// Maximum simultaneous tracked granted host-page spans across all active and pending-unmap blobs
-/// (covering up to 128 MiB of 4 KiB-fragmented sysmem across parallel Venus guests).
-pub const MAX_GRANTED_PAGE_SPANS: usize = 32768;
+/// (covering up to 512 MiB of 4 KiB-fragmented sysmem across parallel Venus guests).
+pub const MAX_GRANTED_PAGE_SPANS: usize = 131072;
 
 /// Wire opcode matching `enum cranos_gpu_opcode` in `scripts/gpu_service/protocol.h`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

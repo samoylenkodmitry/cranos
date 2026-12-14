@@ -1,5 +1,5 @@
 //! Host-side integration tests for `cranos-kernel`'s dynamic 4-level AMD NPT allocator (`npt.rs`):
-//! verifies 8,192-run fragmented Venus blobs, BAR1 cache-attribute enforcement, 32,768 aggregate
+//! verifies 32,768-run fragmented Venus blobs, BAR1 cache-attribute enforcement, 131,072 aggregate
 //! span limits, sparse over-budget rejection before mutation, and atomic upfront pre-allocation on
 //! mixed unmap+map replacement diffs that prune empty table paths in Phase 1.
 
@@ -58,7 +58,7 @@ unsafe impl GlobalAlloc for PageFaultInjector {
 fn regions() -> ServiceBackingRegions {
     ServiceBackingRegions {
         service_ram_hpa: SVC_RAM_HPA,
-        service_ram_bytes: 512 << 20,
+        service_ram_bytes: 2048 << 20,
         gpu_bar1: Some((0xE000_0000..0xF000_0000, 0xE000_0000)),
     }
 }
@@ -96,9 +96,9 @@ fn leaf_4k(guest_gpa: u64, host_hpa: u64) -> NptSpan {
 }
 
 #[test]
-fn fragmented_8192_run_blob_maps_with_exact_table_budget_and_unmaps_cleanly() {
+fn fragmented_32768_run_blob_maps_with_exact_table_budget_and_unmaps_cleanly() {
     let _guard = ALLOC_LOCK.lock().unwrap();
-    for n in [640u32, 1024, 1365, 8192] {
+    for n in [640u32, 8192, 16384, 32768] {
         let mut table = GrantedBlobPageTable::new();
         let resp = decode_fragmented_map_resp(n, 0x40_0000, 3).unwrap();
         let spans = table
@@ -107,7 +107,7 @@ fn fragmented_8192_run_blob_maps_with_exact_table_budget_and_unmaps_cleanly() {
                 CLIENT,
                 1,
                 1,
-                SVC_RAM_HPA..(SVC_RAM_HPA + (512 << 20)),
+                SVC_RAM_HPA..(SVC_RAM_HPA + (2048 << 20)),
                 GUEST_SHM,
                 resp.mapped_size,
                 resp.cache_mode,
@@ -143,9 +143,9 @@ fn fragmented_8192_run_blob_maps_with_exact_table_budget_and_unmaps_cleanly() {
         assert_eq!(npt.table_page_count(), before);
     }
     assert!(
-        decode_fragmented_map_resp(8193, 0x40_0000, 3)
+        decode_fragmented_map_resp(32769, 0x40_0000, 3)
             .unwrap_err()
-            .contains("exceeds limit 8192")
+            .contains("exceeds limit 32768")
     );
 }
 
@@ -180,18 +180,18 @@ fn bar1_rejects_writeback_and_preserves_uc_wc_npt_bits() {
 }
 
 #[test]
-fn aggregate_32768_span_limit_and_revocation_ack_accounting() {
+fn aggregate_131072_span_limit_and_revocation_ack_accounting() {
     let _guard = ALLOC_LOCK.lock().unwrap();
     let mut table = GrantedBlobPageTable::new();
     let grant = |t: &mut GrantedBlobPageTable, id: u32, n: u32| {
-        let offset = u64::from(id) * 0x400_0000;
+        let offset = u64::from(id) * 0x1000_0000;
         let resp = decode_fragmented_map_resp(n, offset, 1).unwrap();
         t.grant_blob_spans(
             &regions(),
             CLIENT,
             id,
             u64::from(id),
-            (SVC_RAM_HPA + offset)..(SVC_RAM_HPA + offset + 0x400_0000),
+            (SVC_RAM_HPA + offset)..(SVC_RAM_HPA + offset + 0x1000_0000),
             GUEST_SHM + offset,
             resp.mapped_size,
             BlobCacheMode::Cached,
@@ -199,15 +199,15 @@ fn aggregate_32768_span_limit_and_revocation_ack_accounting() {
         )
     };
     for id in 1..=4 {
-        assert_eq!(grant(&mut table, id, 8192).unwrap().len(), 8192);
+        assert_eq!(grant(&mut table, id, 32768).unwrap().len(), 32768);
     }
-    assert_eq!(table.active_span_count(), 32768);
-    assert!(grant(&mut table, 5, 1).unwrap_err().contains("limit (32768)"));
-    assert_eq!(table.begin_unmap(CLIENT, 1, 1, RevocationId(1)), 8192);
+    assert_eq!(table.active_span_count(), 131072);
+    assert!(grant(&mut table, 5, 1).unwrap_err().contains("limit (131072)"));
+    assert_eq!(table.begin_unmap(CLIENT, 1, 1, RevocationId(1)), 32768);
     assert_eq!(table.confirm_unmap_ack(RevocationId(2)), 0);
-    assert!(grant(&mut table, 5, 1).unwrap_err().contains("limit (32768)"));
-    assert_eq!(table.confirm_unmap_ack(RevocationId(1)), 8192);
-    assert_eq!(grant(&mut table, 5, 8192).unwrap().len(), 8192);
+    assert!(grant(&mut table, 5, 1).unwrap_err().contains("limit (131072)"));
+    assert_eq!(table.confirm_unmap_ack(RevocationId(1)), 32768);
+    assert_eq!(grant(&mut table, 5, 32768).unwrap().len(), 32768);
 }
 
 #[test]

@@ -7,7 +7,7 @@
 
 #define CRANOS_GPU_MAGIC            0x43475055u /* "CGPU" */
 #define CRANOS_GPU_PROTO_VERSION    1u
-#define CRANOS_GPU_MAX_PAYLOAD      (256u * 1024u)
+#define CRANOS_GPU_MAX_PAYLOAD      (1024u * 1024u)
 #define CRANOS_GPU_MAX_CLIENTS      8u
 #define CRANOS_GPU_CAPSET_VENUS     4u
 

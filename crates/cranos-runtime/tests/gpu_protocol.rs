@@ -593,20 +593,20 @@ fn granted_blob_page_table_enforces_allocation_bounds_cross_client_disjointness_
 }
 
 #[test]
-fn large_fragmented_blob_8192_runs_decodes_grants_and_rejects_overlaps_and_8193() {
+fn large_fragmented_blob_32768_runs_decodes_grants_and_rejects_overlaps_and_32769() {
     use cranos_runtime::gpu_protocol::{MAX_GRANTED_PAGE_SPANS, MAX_PFN_RUNS};
 
-    assert_eq!(MAX_PFN_RUNS, 8192);
-    assert_eq!(MAX_GRANTED_PAGE_SPANS, 32768);
+    assert_eq!(MAX_PFN_RUNS, 32768);
+    assert_eq!(MAX_GRANTED_PAGE_SPANS, 131072);
 
     let regions = ServiceBackingRegions {
         service_ram_hpa: 0x2_0000_0000,
-        service_ram_bytes: 512 << 20,
+        service_ram_bytes: 2048 << 20,
         gpu_bar1: None,
     };
 
-    // Build 8192 non-contiguous 4 KiB PFN runs (32 MiB completely fragmented) in reverse order
-    // to exercise the O(n log n) sort + BTreeMap overlap path.
+    // Build 32768 non-contiguous 4 KiB PFN runs (128 MiB completely fragmented, covering 64-128 MiB
+    // DXVK sysmem chunks) in reverse order to exercise the O(n log n) sort + BTreeMap overlap path.
     let n = MAX_PFN_RUNS;
     let total_bytes = (n as u64) * PAGE_4K;
     let mut payload = Vec::with_capacity(16 + n * 16);
@@ -621,7 +621,7 @@ fn large_fragmented_blob_8192_runs_decodes_grants_and_rejects_overlaps_and_8193(
     let parsed = MapBlobResp::decode(&payload).unwrap();
     assert_eq!(parsed.pfn_runs.len(), MAX_PFN_RUNS);
 
-    // 8193 runs must be rejected at decode time.
+    // 32769 runs must be rejected at decode time.
     let mut over_payload = Vec::with_capacity(16 + (n + 1) * 16);
     over_payload.extend_from_slice(&((n as u64 + 1) * PAGE_4K).to_le_bytes());
     over_payload.extend_from_slice(&1u32.to_le_bytes());

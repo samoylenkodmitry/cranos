@@ -1751,7 +1751,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
             s.notify();
         }
 
-        // Poll once per pass. Guest state lives in the job, independently of
+        // Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
         let guest_busy = tools::poll_guest();
         while let Some((conn_idx, outcome)) = net::take_completed_build() {

@@ -541,6 +541,12 @@ pub fn nvenc_budget_state(grant: ClientGrant) -> (bool, u64) {
     )
 }
 
+/// Match the live application instance, never a reusable slot or a build ID.
+pub fn is_gpu_peer(instance: u64) -> bool {
+    matches!(&*lock_state(), ServiceState::Active(svc)
+        if svc.client_bindings.iter().any(|(binding, _)| binding.instance == instance))
+}
+
 /// Returns `true` when the app guest running `instance` has a completed Venus or NVENC reply ready.
 pub fn guest_has_ready_reply_for_instance(instance: u64) -> bool {
     let guard = lock_state();

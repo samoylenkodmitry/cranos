@@ -119,6 +119,10 @@ pub fn select(from: u64, to: u64) -> bool {
     true
 }
 
+pub fn foreground_frame_pending() -> bool {
+    windows().items.last().is_some_and(|w| w.channel.pending())
+}
+
 pub fn has_apps() -> bool {
     windows().items.last().is_some_and(|w| w.app.is_some())
 }

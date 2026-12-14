@@ -104,6 +104,28 @@ pub enum Turn {
     Guest(usize),
 }
 
+/// One desktop pass may hand work between GPU peers. Keep one millisecond
+/// for the final cooperative slice and bound the number of very short exits.
+/// A non-GPU job gets its normal, independent pass.
+#[derive(Default)]
+pub struct DesktopPass {
+    previous: Option<Turn>,
+    turns: u8,
+}
+
+impl DesktopPass {
+    pub fn admit(&mut self, turn: Turn, gpu_peer: bool, elapsed_ns: u64) -> bool {
+        if self.turns != 0
+            && (!gpu_peer || self.previous == Some(turn) || self.turns >= 16 || elapsed_ns >= 3_000_000)
+        {
+            return false;
+        }
+        self.previous = Some(turn);
+        self.turns += 1;
+        true
+    }
+}
+
 /// Cooperative turn selector for the on-demand GPU-service micro-VM and app/build guests.
 ///
 /// Prioritizes low-latency RPC handoff (`app -> gpu-service -> waiting app`) while bounding
@@ -237,6 +259,31 @@ mod tests {
         b.exited();
         b.exited();
         assert!(!b.can_enter(0));
+    }
+
+    #[test]
+    fn gpu_handoffs_end_before_an_independent_job_or_repeat() {
+        let mut pass = DesktopPass::default();
+        assert!(pass.admit(Turn::Guest(0), true, 0));
+        assert!(pass.admit(Turn::GpuService, true, 50_000));
+        assert!(pass.admit(Turn::Guest(1), true, 70_000));
+        assert!(!pass.admit(Turn::Guest(1), true, 90_000));
+        assert!(!pass.admit(Turn::Guest(2), false, 90_000));
+        assert!(DesktopPass::default().admit(Turn::Guest(2), false, 0));
+    }
+
+    #[test]
+    fn a_busy_service_cannot_take_over_the_desktop_pass() {
+        let mut pass = DesktopPass::default();
+        assert!(pass.admit(Turn::Guest(0), true, 0));
+        assert!(pass.admit(Turn::GpuService, true, 2_999_999));
+        assert!(!pass.admit(Turn::Guest(0), true, 3_000_000));
+        let mut pass = DesktopPass::default();
+        for _ in 0..8 {
+            assert!(pass.admit(Turn::Guest(0), true, 0));
+            assert!(pass.admit(Turn::GpuService, true, 0));
+        }
+        assert!(!pass.admit(Turn::Guest(0), true, 0));
     }
 
     #[test]

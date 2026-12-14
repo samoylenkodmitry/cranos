@@ -226,9 +226,24 @@ pub fn start_gpu_service_vm() -> Result<(), String> {
     .map_err(String::from)
 }
 
-// Poll one runnable job per desktop pass. An idle X11 client cannot suppress
-// a compiler or another app. Every guest restores the host before yielding.
+// Keep the ordinary turn order. Hand short GPU requests and replies to the
+// next VM without running the entire desktop loop between every two exits.
 pub fn poll_guest() -> bool {
+    let start = cpu::now_nanos();
+    let mut pass = cranos_runtime::guest::DesktopPass::default();
+    let mut ran = false;
+    while let Some(peer) = poll_turn(&mut pass, start) {
+        ran = true;
+        if !peer || crate::input::has_pending() || crate::live_window::foreground_frame_pending()
+            || !crate::gpu_bridge::is_service_ready()
+        {
+            break;
+        }
+    }
+    ran
+}
+
+fn poll_turn(pass: &mut cranos_runtime::guest::DesktopPass, start: u64) -> Option<bool> {
     use cranos_runtime::guest::{SlotState, Turn};
 
     crate::gpu_bridge::poll_waiting_fences();
@@ -257,32 +272,34 @@ pub fn poll_guest() -> bool {
     let gpu_busy = gpu_service_slot().busy();
     let service_needs_poll = gpu_busy && crate::gpu_bridge::service_needs_poll();
     let service_has_urgent_tx = gpu_busy && crate::gpu_bridge::has_urgent_service_work();
-    let turn = guests().picker.pick(
+    // A deferred turn must retain its place in the next desktop pass.
+    let mut picker = guests().picker;
+    let turn = picker.pick(
         gpu_busy,
         service_needs_poll,
         service_has_urgent_tx,
         &slot_states,
-    );
+    )?;
+    let peer = match turn {
+        Turn::GpuService => true,
+        Turn::Guest(i) => i < APP_SLOTS && slot_ids[i].is_some_and(crate::gpu_bridge::is_gpu_peer),
+    };
+    if !pass.admit(turn, peer, cpu::now_nanos().saturating_sub(start)) {
+        return None;
+    }
+    guests().picker = picker;
     match turn {
-        Some(Turn::GpuService) => {
-            let mut gpu = gpu_service_slot();
-            if gpu.busy() {
-                gpu.tick(cpu::now_nanos);
-                return true;
-            }
-            false
-        }
-        Some(Turn::Guest(i)) => {
+        Turn::GpuService => gpu_service_slot().tick(cpu::now_nanos),
+        Turn::Guest(i) => {
             let mut jobs = guests();
             if i < APP_SLOTS {
                 jobs.apps[i].tick(cpu::now_nanos);
             } else {
                 jobs.build.tick(cpu::now_nanos);
             }
-            true
         }
-        None => false,
     }
+    Some(peer)
 }
 
 pub fn cancel_build(id: u64) {

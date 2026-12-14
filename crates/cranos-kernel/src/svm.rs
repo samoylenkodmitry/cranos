@@ -1305,7 +1305,7 @@ async unsafe fn run_guest_sliced(
             if cooperative && (yield_reason != YieldReason::None || elapsed >= slice_cycles) {
                 let idle_poll = yield_reason == YieldReason::Idle;
                 if !idle_poll {
-                    crate::power::note_guest_activity(gpu_service_ctrl || venus_lease.is_some());
+                    crate::power::note_guest_activity(gpu_service_ctrl);
                 }
                 if gpu_service_ctrl
                     && crate::gpu_bridge::is_service_ready()

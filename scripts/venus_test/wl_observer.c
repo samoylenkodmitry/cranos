@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "queue_sample.h"
+#include "../linux_app/wl_timing.h"
 
 static int ev_fd = -1;
 static int core_device;
@@ -338,7 +339,7 @@ static int shared_test(const char *path) {
     return 0;
 }
 
-static int quad_visible(const char *path) {
+static int quad_matches(const char *path, int reversed) {
     struct ppm_frame im;
     if (!load_frame(path, &im))
         return 0;
@@ -346,7 +347,7 @@ static int quad_visible(const char *path) {
     int good = 0;
     for (int y = 0; y < 240; ++y)
         for (int x = 0; x < 320; ++x)
-            good += frame_pixel(&im, x, y) == colors[y / 120 * 2 + x / 160];
+            good += frame_pixel(&im, x, y) == colors[(y / 120 * 2 + x / 160) ^ reversed];
     free(im.rgb);
     if (good)
         printf("Quad pixels %d/76800\n", good);
@@ -354,6 +355,10 @@ static int quad_visible(const char *path) {
         return 0;
     puts("PASS_QUAD_PIXELS");
     return 1;
+}
+
+static int quad_visible(const char *path) {
+    return quad_matches(path, 0);
 }
 
 static int select_quad(const char *path) {
@@ -382,26 +387,147 @@ static int finish_wine_group(const char *path) {
     return 0;
 }
 
+static int observer_passed(void) {
+    int fd = open("/tmp/observer-passed", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0)
+        return 1;
+    return close(fd) != 0;
+}
+
+static int wait_quad(const char *path, int reversed) {
+    for (int i = 0; i < 80; ++i) {
+        if (quad_matches(path, reversed))
+            return 1;
+        usleep(100000);
+    }
+    return 0;
+}
+
+static int member_exited(const char *first, int wine) {
+    const char *peer = wine ? "/tmp/wine-exited" : "/tmp/calc-exited";
+    const char *chrome = "/tmp/chrome-exited";
+    int browser = !strcmp(first, "chrome");
+    for (int i = 0; i < 80; ++i) {
+        if (!access(browser ? peer : chrome, F_OK))
+            return 0;
+        if (!access(browser ? chrome : peer, F_OK))
+            return 1;
+        usleep(100000);
+    }
+    printf("No exit from %s\n", first);
+    return 0;
+}
+
+// Both group members must receive input. Switching back manually after
+// one member exits would hide a failed automatic focus transfer.
+static int installed_group(const char *path, int wine) {
+    const char *first = getenv("CLOSE_FIRST");
+    if (!first)
+        return 1;
+    key_tap(KEY_TAB, KEY_LEFTALT);
+    if (wine ? !wait_quad(path, 0) : !calc_key(path, KEY_7))
+        return 1;
+    if (!strcmp(first, "chrome")) {
+        key_tap(KEY_TAB, KEY_LEFTALT);
+        if (!wait_pixel(path, 0xdd7722))
+            return 1;
+        send_ev(3, KEY_LEFTSHIFT, 1);
+        key_tap(KEY_W, KEY_LEFTCTRL);
+        send_ev(3, KEY_LEFTSHIFT, 0);
+        if (!member_exited(first, wine))
+            return 1;
+        if (wine) {
+            if (!wait_quad(path, 0))
+                return 1;
+            key_tap(KEY_7, 0);
+            if (!wait_quad(path, 1))
+                return 1;
+        } else if (!calc_key(path, KEY_3)) {
+            return 1;
+        }
+    } else {
+        if (wine) {
+            int fd = open("prefix/drive_c/finish-quad", O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd < 0)
+                return 1;
+            close(fd);
+        } else {
+            key_tap(KEY_F4, KEY_LEFTALT);
+        }
+        if (!member_exited(first, wine) || !wait_pixel(path, 0xdd7722))
+            return 1;
+        key_tap(KEY_1, KEY_LEFTCTRL);
+        if (!wait_pixel(path, 0x00ff00))
+            return 1;
+    }
+    sleep(3);
+    if (!member_exited(first, wine))
+        return 1;
+    printf("PASS_GROUP_CLOSE %s %s\n", wine ? "wine" : "calc", first);
+    return observer_passed();
+}
+
+struct report {
+    struct phase_stats all[PHASES], wheel[PHASES];
+    uint64_t submit_us, sample_us;
+    int late;
+};
+
+static int read_timings(struct report *report, uint64_t wheel_ns, uint64_t first_ns, uint64_t end_ns) {
+    const char *path = getenv("CRANOS_WL_TIMING");
+    if (!path ||
+        !timing_summary(path, 0, end_ns, report->all) ||
+        !timing_summary(path, wheel_ns, end_ns, report->wheel))
+        return 0;
+    int valid = first_ns > wheel_ns && first_ns <= end_ns;
+    report->submit_us = valid ? (first_ns - wheel_ns) / 1000 : 0;
+    report->sample_us = (end_ns - wheel_ns) / 1000;
+    printf("WHEEL first_submit_us=%llu sample_us=%llu late=%d\n",
+           (unsigned long long)report->submit_us, (unsigned long long)report->sample_us, report->late);
+    const char *names[] = {"buffer", "readback", "canvas"};
+    for (int i = 0; i < PHASES; i++) {
+        const struct phase_stats *a = &report->all[i], *w = &report->wheel[i];
+        printf("TIMING %s count=%u max_us=%llu timeout=%u error=%u wheel_count=%u wheel_max_us=%llu "
+               "wheel_timeout=%u wheel_error=%u\n",
+               names[i], a->count, (unsigned long long)(a->max_ns / 1000), a->expired, a->failed,
+               w->count, (unsigned long long)(w->max_ns / 1000), w->expired, w->failed);
+        if (!w->count || w->expired || w->failed)
+            valid = 0;
+    }
+    return valid || report->late;
+}
+
 // A successful installed app has no serial output on CranOS. Show only
 // verified counters in the disposable guest. Do not display the client log.
-static int show_counts(struct sample start, struct sample idle, struct sample end) {
+static int show_counts(struct sample start, struct sample idle, struct sample end,
+                       const struct report *timing) {
     FILE *page = fopen("/tmp/queues.html", "wx");
     if (!page)
         return 1;
     fprintf(page, "<!doctype html><title>Venus queue counts</title>"
-            "<style>body{font:24px sans-serif;margin:48px;background:#11243a;color:white}</style>"
+            "<style>body{font:21px sans-serif;margin:28px;background:#%06x;color:white}</style>"
             "<h1>Chrome on Venus</h1><p>WebGPU %s &middot; 65,536 results verified</p>"
             "<p>Idle command buffers &nbsp; %llu</p>"
             "<p>Scroll submissions &nbsp; %llu</p><p>Scroll command buffers &nbsp; %llu</p>",
-            core_device ? "core" : "compatibility",
+            timing->late ? 0x492132 : 0x11243a, core_device ? "core" : "compatibility",
             (unsigned long long)(idle.buffers - start.buffers),
             (unsigned long long)(end.calls - idle.calls),
             (unsigned long long)(end.buffers - idle.buffers));
+    fprintf(page, "<p>First submission %llu us &middot; Sample %llu us &middot; %s</p>",
+            (unsigned long long)timing->submit_us, (unsigned long long)timing->sample_us,
+            timing->late ? "Late" : "On time");
+    const char *names[] = {"Buffer", "Readback", "Canvas"};
+    for (int i = 0; i < PHASES; ++i) {
+        const struct phase_stats *a = &timing->all[i];
+        fprintf(page, "<div>%s max %llu us &middot; Wheel %llu us &middot; %u timeouts &middot; %u errors</div>",
+                names[i], (unsigned long long)(a->max_ns / 1000),
+                (unsigned long long)(timing->wheel[i].max_ns / 1000), a->expired, a->failed);
+    }
     if (fclose(page))
         return 1;
     sleep(3);
     key_tap(KEY_ENTER, 0);
-    if (!wait_pixel(getenv("CRANOS_WL_DUMP"), 0x11243a))
+    if (!wait_pixel(getenv("CRANOS_WL_DUMP"), timing->late ? 0x492132 : 0x11243a))
         return 1;
     sleep(15);
     return 0;
@@ -432,7 +558,9 @@ int main(int argc, char **argv) {
         for (int t = 0; t < 200 && access(dump_path, R_OK) != 0; ++t)
             usleep(100000);
         sleep(shared || pair ? 6 : 3);
-        if (pair) {
+        if (pair && display && access("/tmp/.X11-unix/X0", F_OK) == 0)
+            return 1;
+        if (pair && !display) {
             if (access("/tmp/.X11-unix/X0", F_OK) == 0 || !select_quad(dump_path))
                 return 1;
             key_tap(KEY_TAB, KEY_LEFTALT);
@@ -464,6 +592,11 @@ int main(int argc, char **argv) {
             navigate("file:///webgpu.html");
         } else {
             key_tap(KEY_1, KEY_LEFTCTRL);
+            if ((shared || pair) && !wait_pixel(dump_path, 0x00ff00)) {
+                key_tap(KEY_TAB, KEY_LEFTALT);
+                usleep(350000);
+                key_tap(KEY_1, KEY_LEFTCTRL);
+            }
         }
         for (int t = 0; t < 120 && pixel(dump_path, 520, 360) != 0x00ff00; ++t)
             usleep(100000);
@@ -497,6 +630,8 @@ int main(int argc, char **argv) {
         }
         unsigned long before = frame_pixel(&edge, 520, 360);
         free(edge.rgb);
+        if (display && (shared || pair))
+            return installed_group(dump_path, pair);
         send_ev(1, 520, 360);
         usleep(50000);
         struct sample start, idle, end;
@@ -510,18 +645,38 @@ int main(int argc, char **argv) {
             if (!sample_client("/tmp/output", &idle))
                 return 1;
         }
+        uint64_t wheel_ns = monotonic_ns();
         for (int i = 0; i < 8; ++i) {
             send_ev(4, 5, 1);
             usleep(30000);
         }
         sleep(1);
+        // Freeze the command sample at the original deadline. Waiting for a
+        // late frame must never add extra submissions to the scroll count.
+        uint64_t first_ns = 0;
+        if (measure && !sample_after("/tmp/output", &end, wheel_ns, &first_ns))
+            return 1;
         unsigned long after = pixel(dump_path, 520, 360);
         printf("Wheel pixels %06lx -> %06lx\n", before, after);
-        if (before != 0xdd7722 || after != 0x3388cc)
+        struct report timing = {.late = after != 0x3388cc};
+        if (display && measure) {
+            if (!read_timings(&timing, wheel_ns, first_ns, monotonic_ns()))
+                return 1;
+            if (timing.late) {
+                if (!wait_pixel(dump_path, 0x3388cc))
+                    return 1;
+                printf("Late blue frame after %llu us\n",
+                       (unsigned long long)((monotonic_ns() - wheel_ns) / 1000));
+                // Report a late frame for diagnosis, but keep the failing verdict.
+                show_counts(start, idle, end, &timing);
+                return 1;
+            }
+        }
+        if (before != 0xdd7722 || timing.late)
             return 1;
         puts("PASS_SCROLL_PIXELS");
         if (measure) {
-            if (!sample_client("/tmp/output", &end) || !scroll_activity(start, idle, end)) {
+            if (!scroll_activity(start, idle, end)) {
                 puts("Missing increased Vulkan activity during scroll");
                 return 1;
             }
@@ -530,7 +685,7 @@ int main(int argc, char **argv) {
                    (unsigned long long)(end.calls - idle.calls),
                    (unsigned long long)(end.buffers - idle.buffers));
             if (display)
-                return show_counts(start, idle, end);
+                return show_counts(start, idle, end, &timing) || observer_passed();
         }
         if (pair)
             return finish_wine_group(dump_path);

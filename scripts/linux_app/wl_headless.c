@@ -31,6 +31,8 @@
 #include "linux-dmabuf-v1-server-protocol.h"
 #include "viewporter-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
+#include "wl_timing.h"
+#include "wl_late_buffer.h"
 
 #define DRM_FORMAT_XRGB8888 0x34325258U
 #define DRM_FORMAT_ARGB8888 0x34325241U
@@ -125,6 +127,7 @@ struct surface_state {
     struct wl_resource *resource;
     struct wl_list all_link;
 
+    struct late_buffer late;
     struct wl_resource *pending_buffer;
     struct wl_listener pending_destroy;
     int has_pending_buffer;
@@ -186,6 +189,7 @@ struct server_state {
     int native_xrgb;
     int verbose;
     const char *dump_path;
+    struct timing_log timing;
     const char *event_fifo_path;
     int event_fifo_fd;
     struct wl_event_source *event_fifo_src;
@@ -722,18 +726,12 @@ static int vk_import_dmabuf(struct server_state *srv, struct dmabuf_buffer *db, 
     return 0;
 }
 
-static uint64_t now_monotonic_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
-static int vk_wait_sync_fd(int sync_fd, int timeout_ms) {
+static enum outcome vk_wait_sync_fd(int sync_fd, int timeout_ms) {
     if (sync_fd < 0)
-        return -1;
-    uint64_t deadline = now_monotonic_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000000ULL;
+        return FAILED;
+    uint64_t deadline = monotonic_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000000ULL;
     for (;;) {
-        uint64_t now = now_monotonic_ns();
+        uint64_t now = monotonic_ns();
         int rem_ms = 0;
         if (now < deadline) {
             uint64_t diff_ms = (deadline - now + 999999ULL) / 1000000ULL;
@@ -744,15 +742,15 @@ static int vk_wait_sync_fd(int sync_fd, int timeout_ms) {
         if (r < 0) {
             if (errno == EINTR)
                 continue;
-            return -1;
+            return FAILED;
         }
         if (r == 0)
-            return -1;
+            return EXPIRED;
         if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
-            return -1;
+            return FAILED;
         if ((pfd.revents & POLLIN) != 0)
-            return 0;
-        return -1;
+            return FINISHED;
+        return FAILED;
     }
 }
 
@@ -779,7 +777,7 @@ static int vk_readback_sync_timeout_ms(void) {
 }
 
 static int vk_readback_dmabuf(struct server_state *srv, struct dmabuf_buffer *db,
-                              uint32_t *dst_xrgb, int *out_has_alpha) {
+                              uint32_t *dst_xrgb, int *out_has_alpha, int timeout_ms) {
     struct vk_state *vk = &srv->vk;
     if (!vk->enabled || vk->lost || !db->imported || db->sync_fd < 0)
         return -1;
@@ -790,9 +788,15 @@ static int vk_readback_dmabuf(struct server_state *srv, struct dmabuf_buffer *db
         return -1;
     *out_has_alpha = has_alpha;
 
-    if (vk_wait_sync_fd(db->sync_fd, vk_readback_sync_timeout_ms()) != 0) {
-        fprintf(stderr, "wl_headless: dmabuf sync_fd wait timed out or failed\n");
-        return -1;
+    uint64_t start = timing_begin(&srv->timing);
+    enum outcome ready = vk_wait_sync_fd(db->sync_fd, timeout_ms);
+    timing_end(&srv->timing, BUFFER_READY, start, ready);
+    if (ready != FINISHED) {
+        fprintf(stderr, "wl_headless: dmabuf wait %s", ready == EXPIRED ? "timed out" : "failed");
+        if (start)
+            fprintf(stderr, " after %llu us", (unsigned long long)((monotonic_ns() - start) / 1000));
+        fputc('\n', stderr);
+        return ready == EXPIRED ? 1 : -1;
     }
 
     VkDeviceSize byte_size = (VkDeviceSize)db->width * (VkDeviceSize)db->height * 4ULL;
@@ -872,8 +876,10 @@ static int vk_readback_dmabuf(struct server_state *srv, struct dmabuf_buffer *db
     };
     if (vkResetFences(vk->device, 1, &vk->fence) != VK_SUCCESS)
         return -1;
+    start = timing_begin(&srv->timing);
     VkResult sub_res = vkQueueSubmit(vk->queue, 1, &si, vk->fence);
     if (sub_res != VK_SUCCESS) {
+        timing_end(&srv->timing, READBACK, start, FAILED);
         if (sub_res == VK_ERROR_DEVICE_LOST) {
             fprintf(stderr, "wl_headless: vkQueueSubmit device lost\n");
             vk->lost = 1;
@@ -882,6 +888,8 @@ static int vk_readback_dmabuf(struct server_state *srv, struct dmabuf_buffer *db
     }
     VkResult wait_res = vkWaitForFences(vk->device, 1, &vk->fence, VK_TRUE,
                                         vk_readback_fence_timeout_ns());
+    timing_end(&srv->timing, READBACK, start,
+               wait_res == VK_SUCCESS ? FINISHED : wait_res == VK_TIMEOUT ? EXPIRED : FAILED);
     if (wait_res != VK_SUCCESS) {
         /* Submission is already in flight: drain before returning so neither cmd,
          * staging_buf, nor db->image can be reused or freed while referenced by the GPU. */
@@ -1048,20 +1056,21 @@ static void composite_tree(struct server_state *srv, const struct surface_state 
     }
 }
 
-static void write_ppm_dump(struct server_state *srv) {
+static int write_ppm_dump(struct server_state *srv) {
     if (!srv->dump_path)
-        return;
+        return 0;
     char tmp[512];
     int n = snprintf(tmp, sizeof(tmp), "%s.tmp", srv->dump_path);
     if (n <= 0 || (size_t)n >= sizeof(tmp))
-        return;
+        return 0;
     FILE *f = fopen(tmp, "wb");
     if (!f)
-        return;
+        return 0;
     fprintf(f, "P6\n%d %d\n255\n", srv->width, srv->height);
     size_t row_bytes = (size_t)srv->width * 3;
     unsigned char *row = malloc(row_bytes);
-    if (row) {
+    int ok = row != NULL;
+    if (ok) {
         for (int32_t y = 0; y < srv->height; ++y) {
             const uint32_t *src = srv->canvas + (size_t)y * (size_t)srv->width;
             for (int32_t x = 0; x < srv->width; ++x) {
@@ -1070,12 +1079,19 @@ static void write_ppm_dump(struct server_state *srv) {
                 row[x * 3 + 1] = (unsigned char)((p >> 8) & 0xff);
                 row[x * 3 + 2] = (unsigned char)(p & 0xff);
             }
-            fwrite(row, 1, row_bytes, f);
+            if (fwrite(row, 1, row_bytes, f) != row_bytes) {
+                ok = 0;
+                break;
+            }
         }
         free(row);
     }
-    fclose(f);
-    rename(tmp, srv->dump_path);
+    ok = !ferror(f) && ok;
+    if (fclose(f) || !ok || rename(tmp, srv->dump_path)) {
+        unlink(tmp);
+        return 0;
+    }
+    return 1;
 }
 
 static struct surface_state *surface_root(struct surface_state *s) {
@@ -1150,24 +1166,27 @@ static void present_canvas(struct server_state *srv) {
     if (any_mapped)
         srv->started = 1;
 
+    uint64_t start = timing_begin(&srv->timing);
     srv->frame_count++;
-    if (srv->dump_path)
-        write_ppm_dump(srv);
+    int ok = !srv->dump_path || write_ppm_dump(srv);
 
     if (srv->hypercall) {
         uint64_t dims = ((uint64_t)(uint32_t)srv->width << 32) | (uint32_t)srv->height;
         uint64_t stride = (uint64_t)(uint32_t)srv->width * 4ULL;
         if (srv->native_xrgb) {
-            (void)cranos_vmmcall(HC_PRESENT_XRGB, (uintptr_t)srv->canvas, dims, stride);
+            ok &= cranos_vmmcall(HC_PRESENT_XRGB, (uintptr_t)srv->canvas, dims, stride) == 0;
         } else if (srv->rgba_scratch) {
             for (size_t i = 0; i < n; ++i) {
                 uint32_t p = srv->canvas[i];
                 srv->rgba_scratch[i] = 0xff000000U | ((p & 0xffU) << 16) |
                                        (p & 0xff00U) | ((p >> 16) & 0xffU);
             }
-            (void)cranos_vmmcall(HC_PRESENT_RGBA, (uintptr_t)srv->rgba_scratch, dims, stride);
+            ok &= cranos_vmmcall(HC_PRESENT_RGBA, (uintptr_t)srv->rgba_scratch, dims, stride) == 0;
+        } else {
+            ok = 0;
         }
     }
+    timing_end(&srv->timing, DISPLAY, start, ok ? FINISHED : FAILED);
 }
 
 /* ---- Seat focus and XKB input delivery ---- */
@@ -1714,7 +1733,7 @@ static int ingest_shm_buffer(struct surface_state *s, struct wl_shm_buffer *shm)
     return 0;
 }
 
-static int ingest_dmabuf_buffer(struct surface_state *s, struct dmabuf_buffer *db) {
+static int ingest_dmabuf_buffer(struct surface_state *s, struct dmabuf_buffer *db, int timeout_ms) {
     if (!s->server->vk.enabled) {
         s->mapped = 0;
         return 0;
@@ -1731,10 +1750,11 @@ static int ingest_dmabuf_buffer(struct surface_state *s, struct dmabuf_buffer *d
         new_alloc = 1;
     }
     int has_alpha = 0;
-    if (vk_readback_dmabuf(s->server, db, target, &has_alpha) != 0) {
+    int rc = vk_readback_dmabuf(s->server, db, target, &has_alpha, timeout_ms);
+    if (rc) {
         if (new_alloc)
             free(target);
-        return -1;
+        return rc;
     }
     if (new_alloc) {
         free(s->pixels);
@@ -1801,6 +1821,7 @@ static void surface_destroy_handler(struct wl_resource *res) {
         set_focused_surface(srv, next_window(srv, s));
 
     wl_list_remove(&s->all_link);
+    clear_late_buffer(&s->late, !srv->shutting_down);
     clear_pending_buffer(s);
     for (int i = 0; i < MAX_FRAME_CBS; ++i) {
         if (s->frame_cbs[i]) {
@@ -1905,6 +1926,42 @@ static void fire_frame_callbacks(struct surface_state *s, uint32_t t) {
     }
 }
 
+static void update_surface(struct surface_state *s, int active, int was_mapped, int updated) {
+    struct server_state *srv = s->server;
+    struct surface_state *root = surface_root(s);
+    if (srv->switch_windows && s->xdg_toplevel) {
+        if (window_ready(s) && (!srv->focused_surface || (s->mapped && !was_mapped)))
+            set_focused_surface(srv, s);
+        else if (!window_ready(s) && srv->focused_surface == s)
+            set_focused_surface(srv, next_window(srv, s));
+    } else if (!srv->focused_surface && window_ready(s)) {
+        set_focused_surface(srv, s);
+    }
+
+    /* Composite immediately for roots, popups, and desync subsurfaces. */
+    int should_present = updated && (!s->parent || !s->sub_sync || s->late.latched);
+    if (!s->parent && !wl_list_empty(&s->children))
+        should_present = 1;
+    // Keep the background client's buffers and frame callbacks current.
+    // Only an active tree or a focus change needs a new desktop frame.
+    if (should_present && (!srv->switch_windows || active ||
+                           root == srv->focused_surface || popup_visible(srv, root)))
+        present_canvas(srv);
+}
+
+static void present_late_buffer(struct late_buffer *late) {
+    struct surface_state *s = wl_container_of(late, s, late);
+    struct server_state *srv = s->server;
+    struct surface_state *root = surface_root(s);
+    struct dmabuf_buffer *db = wl_resource_get_user_data(late->buffer);
+    int was_mapped = s->mapped;
+    // Recheck readiness without blocking in case another writer took the buffer.
+    if (db && !ingest_dmabuf_buffer(s, db, 0))
+        update_surface(s, root == srv->focused_surface || popup_visible(srv, root), was_mapped, 1);
+    if (srv->vk.lost)
+        wl_display_terminate(srv->display);
+}
+
 static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     struct surface_state *s = wl_resource_get_user_data(res);
@@ -1921,6 +1978,8 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     /* Apply double-buffered subsurface positions on parent commit. */
     struct surface_state *child;
     wl_list_for_each(child, &s->children, sub_link) {
+        if (child->late.buffer)
+            child->late.latched = 1;
         child->sub_x = child->pending_sub_x;
         child->sub_y = child->pending_sub_y;
     }
@@ -1931,6 +1990,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     int updated = 0;
     if (s->has_pending_buffer) {
         struct wl_resource *buf = s->pending_buffer;
+        clear_late_buffer(&s->late, s->late.buffer != buf);
         clear_pending_buffer(s);
         if (!buf) {
             s->mapped = 0;
@@ -1952,35 +2012,25 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                             db ? db->width : 0, db ? db->height : 0,
                             s->parent != NULL, s->sub_sync, s->vp_w, s->vp_h);
                 }
-                if (db && ingest_dmabuf_buffer(s, db) == 0)
-                    updated = 1;
+                if (db) {
+                    int rc = ingest_dmabuf_buffer(s, db, vk_readback_sync_timeout_ms());
+                    updated = rc == 0;
+                    if (rc > 0)
+                        defer_buffer(&s->late, wl_display_get_event_loop(srv->display),
+                                     buf, db->sync_fd, 2000, !s->parent || !s->sub_sync,
+                                     present_late_buffer);
+                }
             }
             if (srv->vk.lost) {
                 wl_display_terminate(srv->display);
                 return;
             }
-            wl_buffer_send_release(buf);
+            if (!s->late.buffer)
+                wl_buffer_send_release(buf);
         }
     }
 
-    if (srv->switch_windows && s->xdg_toplevel) {
-        if (window_ready(s) && (!srv->focused_surface || (s->mapped && !was_mapped)))
-            set_focused_surface(srv, s);
-        else if (!window_ready(s) && srv->focused_surface == s)
-            set_focused_surface(srv, next_window(srv, s));
-    } else if (!srv->focused_surface && window_ready(s)) {
-        set_focused_surface(srv, s);
-    }
-
-    /* Composite immediately for roots, popups, and desync subsurfaces. */
-    int should_present = updated && (!s->parent || !s->sub_sync);
-    if (!s->parent && !wl_list_empty(&s->children))
-        should_present = 1;
-    // Keep the background client's buffers and frame callbacks current.
-    // Only an active tree or a focus change needs a new desktop frame.
-    if (should_present && (!srv->switch_windows || active ||
-                           root == srv->focused_surface || popup_visible(srv, root)))
-        present_canvas(srv);
+    update_surface(s, active, was_mapped, updated);
 
     uint32_t t = now_msec();
     fire_frame_callbacks(s, t);
@@ -3273,6 +3323,15 @@ int main(int argc, char **argv) {
             srv.verbose = 1;
     }
 
+    srv.timing.fd = -1;
+    const char *trace = getenv("CRANOS_WL_TIMING");
+    if (trace && *trace) {
+        srv.timing.fd = open(trace, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (srv.timing.fd < 0) {
+            perror("wl_headless: create timing log");
+            return 1;
+        }
+    }
     wl_list_init(&srv.surfaces);
     wl_list_init(&srv.outputs);
     wl_list_init(&srv.pointers);
@@ -3368,6 +3427,8 @@ int main(int argc, char **argv) {
         close(srv.keymap_fd);
     if (srv.format_table_fd >= 0)
         close(srv.format_table_fd);
+    if (srv.timing.fd >= 0)
+        close(srv.timing.fd);
     free(srv.canvas);
     free(srv.rgba_scratch);
     return 0;

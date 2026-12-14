@@ -20,8 +20,22 @@ def difference(before, after):
 
 
 def observe(client, directory, timeout):
+    deadline = time.monotonic() + timeout
+
+    def read(path):
+        # A dropped connection can outlive the diagnostic. Only retry
+        # reads. Each fresh connection shares the original time budget.
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("no response within the capture deadline")
+            try:
+                return client.get(path, timeout=min(left, 4))[0]
+            except (TimeoutError, ConnectionError):
+                time.sleep(0.1)
+
     def get(path):
-        return json.loads(client.get(path)[0])
+        return json.loads(read(path))
 
     def check_window(window):
         if not window["active"]:
@@ -40,7 +54,6 @@ def observe(client, directory, timeout):
                     gpu_imports=window["gpu_imports"], cpu_blits=ui["cpu_blits"],
                     gpu_blits=ui["gpu_blits"], total_bytes=ui["total_bytes"])
 
-    deadline = time.monotonic() + timeout
     before = after = None
     while time.monotonic() < deadline:
         time.sleep(0.2)
@@ -50,7 +63,7 @@ def observe(client, directory, timeout):
         check_window(window)
         # Require a large area of the test color. Leave the rest of the desktop out
         # of the measurement. Store only the two test pages and the final report.
-        bmp = client.get("/screen.bmp?scale=4")[0]
+        bmp = read("/screen.bmp?scale=4")
         if before is None and bmp.count(bytes.fromhex("2277dd")) > 5000:
             service = get("/gpu/service/status")
             if not service["ready"] or service["clients"] != 1:
@@ -63,8 +76,11 @@ def observe(client, directory, timeout):
             after = snapshot(get("/vm/window"))
             (directory / "after.bmp").write_bytes(bmp)
             print("Scroll interval", difference(before, after), flush=True)
+        elif before and bmp.count(bytes.fromhex("322149")) > 5000:
+            (directory / "late.bmp").write_bytes(read("/screen.bmp?scale=1"))
+            raise RuntimeError("guest missed the scroll deadline")
         elif after and bmp.count(bytes.fromhex("3a2411")) > 5000:
-            report = client.get("/screen.bmp?scale=1")[0]
+            report = read("/screen.bmp?scale=1")
             check_window(get("/vm/window"))
             if report.count(bytes.fromhex("3a2411")) < 80000:
                 raise RuntimeError("missing result page")

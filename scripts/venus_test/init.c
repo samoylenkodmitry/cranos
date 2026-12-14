@@ -91,7 +91,7 @@ int main(void) {
     int status;
     check(waitpid(child, &status, 0), "wait");
     // session.sh prints the tail. The DXVK adapter name is near the start.
-    int log = (pair || !strcmp(APP, "wine")) ? open("/tmp/output", O_RDONLY) : -1;
+    int log = (pair || !strcmp(APP, "wine") || (STAGED && strcmp(APP, "chrometest"))) ? open("/tmp/output", O_RDONLY) : -1;
     char buf[4096];
     int n;
     while (log >= 0 && (n = read(log, buf, sizeof(buf))) > 0)

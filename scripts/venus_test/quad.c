@@ -49,7 +49,7 @@ int main(void) {
                                 .ArraySize = 1,
                                 .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
                                 .SampleDesc.Count = 1,
-                                .Usage = D3D11_USAGE_IMMUTABLE,
+                                .Usage = D3D11_USAGE_DEFAULT,
                                 .BindFlags = D3D11_BIND_SHADER_RESOURCE};
     D3D11_SUBRESOURCE_DATA data = {.pSysMem = colors, .SysMemPitch = 8};
     ID3D11Texture2D *texture;
@@ -83,7 +83,18 @@ int main(void) {
         !lstrcmpA(test, "shared-wine")) {
         // Keep the swapchain alive until the guest observer has checked
         // both clients. A failed observer cannot keep the test open forever.
-        for (int i = 0; i < 800; ++i) {
+        for (int i = 0; i < 1200; ++i) {
+            MSG msg;
+            while (PeekMessageA(&msg, NULL, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) {
+                if (msg.message == WM_KEYDOWN && msg.wParam == '7') {
+                    // Flip the texture coordinates horizontally after Chrome exits.
+                    const unsigned flipped[] = {colors[1], colors[0], colors[3], colors[2]};
+                    ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)texture,
+                                                         0, NULL, flipped, 8, 0);
+                    ID3D11DeviceContext_Draw(ctx, 4, 0);
+                    CHECK(IDXGISwapChain_Present(chain, 1, 0));
+                }
+            }
             if (GetFileAttributesA("C:\\finish-quad") != INVALID_FILE_ATTRIBUTES)
                 return 0;
             Sleep(50);

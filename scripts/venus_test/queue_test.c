@@ -23,11 +23,23 @@ static void check_samples(const char *name) {
 }
 
 static void check_trace(const char *name) {
+    struct gpu_sample g;
+    uint64_t epoch = 1797261060109124640ULL;
+    uint64_t ticks[] = {epoch, epoch + 4}, cal[] = {epoch + 12, 130};
+    // 8 ns of GPU work, completion at 114, guest poll at 123 and observation at 125.
+    assert(split_fence(&g, 105, 125, 117, 123, ticks, cal, 1, 2));
+    assert(g.work_ns == 8 && g.post_ns == 11 && g.late_ns == 6 && g.uncertainty_ns == 1);
+    assert(split_fence(&g, 105, 125, 109, 123, ticks, cal, 2, 2));
+    assert(g.late_ns == 7);
+    assert(!split_fence(&g, 116, 125, 117, 123, ticks, cal, 1, 2));
+    assert(!split_fence(&g, 105, 111, 107, 110, ticks, cal, 1, 2));
+    assert(!split_fence(&g, 105, 125, 117, 123, ticks, cal, 1, 0));
+    assert(!split_fence(&g, 105, 125, 117, 123, cal, ticks, 1, 2));
     const struct timing_record trace[] = {
-        {10, 111, BUFFER_READY, FINISHED}, {20, 5, BUFFER_READY, FINISHED},
-        {21, 8, BUFFER_READY, EXPIRED}, {25, 7, READBACK, FAILED},
-        {25, 1, SUBMISSION, FINISHED}, {26, 6, FENCE_WAIT, EXPIRED},
-        {32, 2, DISPLAY, FINISHED}, {40, 222, DISPLAY, FINISHED},
+        {10, 111, BUFFER_READY, FINISHED, {0}}, {20, 5, BUFFER_READY, FINISHED, {0}},
+        {21, 8, BUFFER_READY, EXPIRED, {0}}, {25, 7, READBACK, FAILED, {0}},
+        {25, 1, SUBMISSION, FINISHED, {0}}, {26, 6, FENCE_WAIT, EXPIRED, {0}},
+        {32, 2, DISPLAY, FINISHED, {0}}, {40, 222, DISPLAY, FINISHED, {0}},
     };
     int fd = open(name, O_WRONLY | O_TRUNC);
     assert(fd >= 0 && write(fd, trace, sizeof(trace)) == sizeof(trace));
@@ -41,7 +53,7 @@ static void check_trace(const char *name) {
     assert(stats[DISPLAY].max_ns == 2);
     assert(write(fd, trace, 1) == 1 && !timing_summary(name, 0, 40, stats));
     assert(!ftruncate(fd, 0) && !timing_summary(name, 0, 40, stats));
-    struct timing_record bad = {1, 1, PHASES, FINISHED};
+    struct timing_record bad = {1, 1, PHASES, FINISHED, {0}};
     assert(pwrite(fd, &bad, sizeof(bad), 0) == sizeof(bad));
     assert(!timing_summary(name, 0, 40, stats));
     assert(!ftruncate(fd, 0) && !ftruncate(fd, MAX_RECORDS * sizeof(bad)));

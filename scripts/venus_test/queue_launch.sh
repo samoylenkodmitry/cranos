@@ -5,8 +5,17 @@ set -euo pipefail
 [[ -z ${CRANOS_HOME:-} && -z ${CRANOS_WEB:-} && -z ${CRANOS_VR_PORT:-} ]]
 export CRANOS_TEST_DISPLAY=1
 case "$1" in
+    gpubusy)
+        export CRANOS_BUSY=1
+        # Real CranOS input must reach the compositor. KVM uses the test FIFO.
+        if [[ ${CRANOS_WAYLAND_HYPERCALL:-1} == 1 ]]; then
+            exec bash /mnt/queues/launch.sh chrome
+        fi
+        export TEST_APP=busy
+        app=chrome
+        ;;
     chrometest)
-        export TEST_APP=chrome CRANOS_TEST_QUEUES=1
+        export TEST_APP=chrome CRANOS_TEST_QUEUES=1 CRANOS_WL_GPU_TIMING=1
         app=chrome
         ;;
     closechrome|closepeer)

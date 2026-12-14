@@ -35,7 +35,9 @@ def build(root, args):
     install_modules(root, args.release)
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
     program = args.app
-    if args.staged:
+    if args.app == "busy":
+        program = "gpubusy"
+    elif args.staged:
         program = "chrometest" if args.app == "chrome" else (
             "closechrome" if args.close_first == "chrome" else "closepeer")
     subprocess.run([*cc, "-static", f'-DAPP="{program}"', f"-DSTAGED={int(args.staged)}",
@@ -70,7 +72,10 @@ def build(root, args):
         exe.chmod(0o755)
     if args.app == "share":
         subprocess.run([*cc, SOURCES / "share.c", "-lvulkan", "-o", root / "share"], check=True)
-        (root / "share.sh").write_text("set -e\n/share dma-buf\n/share opaque-fd\n")
+        command = "set -e\n/share dma-buf\n/share opaque-fd\n"
+        if args.require_opaque:
+            command += "/share semaphore\n/share optimal\n"
+        (root / "share.sh").write_text(command)
     if not args.staged and args.app in ("chrome", "shared", "shared-wine"):
         shutil.copyfile(SOURCES / "webgpu.html", root / "webgpu.html")
         shutil.copyfile(SOURCES / "scroll.html", root / "scroll.html")
@@ -99,14 +104,29 @@ def valid_timings(log):
         count, peak, expired, failed, work, during = map(int, stats[0])
         if not (0 < work <= count - expired - failed and 0 < during <= peak):
             return False
+        if phase == "fence":
+            pairs = re.findall(r"^GPU_WHEEL calibrated=(\d+) fence_ns=(\d+) work_ns=(\d+) "
+                               r"post_ns=(\d+) error_ns=(\d+) late_ns=(\d+)\s*$", log, re.M)
+            if len(pairs) != 1:
+                return False
+            sampled, wait, gpu, post, uncertainty, late = map(int, pairs[0])
+            if (sampled != work or wait // 1000 != during or not gpu or
+                    not late <= post <= wait or uncertainty >= 1_000_000_000):
+                return False
     return True
 
 
 def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, require_core=False,
-           staged=False):
+           staged=False, require_opaque=False):
     required = ["GUEST_EXIT=0"]
     if not wayland:
         required.append("PASS_DRI3")
+    if app == "busy":
+        if (not staged or not wayland or "GUEST_EXIT=0" not in log or
+                not re.search(r"^PASS_RENDERER_SANDBOX count=[1-9][0-9]*\s*$", log, re.M) or
+                not re.search(r"^PASS_BUSY keys=4 buffers=[1-9][0-9]*\s*$", log, re.M)):
+            raise SystemExit("missing busy guest key transitions or hardware submissions")
+        return
     if app == "shared-wine":
         # Require independent adapter names and presentation from both clients.
         verify("wine", log, gpu, wayland=True)
@@ -135,6 +155,8 @@ def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, r
         renderer = r"^info:\s+Found device: .*Venus"
     elif app == "share":
         required += ["PASS_SHARED_IMAGE_SYNC_FD dma-buf", "PASS_SHARED_IMAGE_SYNC_FD opaque-fd"]
+        if require_opaque:
+            required += ["PASS_OPAQUE_SEMAPHORE cycles=6", "PASS_SHARED_IMAGE_SYNC_FD optimal"]
         renderer = r"^pid=\d+ device=.*Venus"
     elif wayland:
         required += ["PASS_VENUS_WAYLAND_GUEST"]
@@ -173,7 +195,7 @@ def main():
     parser.add_argument("--rendernode", default="/dev/dri/renderD128")
     parser.add_argument("--gpu", required=True, help="expected hardware name in the application renderer")
     parser.add_argument("--app", default="venuscheck",
-                        choices=("venuscheck", "share", "chrome", "wine", "shared", "shared-wine"))
+                        choices=("venuscheck", "share", "busy", "chrome", "wine", "shared", "shared-wine"))
     parser.add_argument("--close-first", choices=("chrome", "calc", "wine"),
                         help="first program to close during the shared window test (default chrome)")
     parser.add_argument("--quad", type=Path, help="precompiled quad.c executable for Wine")
@@ -187,9 +209,15 @@ def main():
                         help="exercise the installed Chrome scroll image made by stage_scroll.py")
     parser.add_argument("--require-core", action="store_true",
                         help="fail unless the Chrome page gets a core WebGPU device")
+    parser.add_argument("--require-opaque", action="store_true",
+                        help="test reusable binary semaphores and optimal opaque Vulkan images")
     args = parser.parse_args()
+    if args.require_opaque and args.app != "share":
+        parser.error("--require-opaque requires --app share")
+    if args.app == "busy" and not args.staged:
+        parser.error("--app busy needs a staged image")
     if args.staged:
-        if not args.wayland or args.app not in ("chrome", "shared", "shared-wine"):
+        if not args.wayland or args.app not in ("busy", "chrome", "shared", "shared-wine"):
             parser.error("--staged requires a native Wayland browser or shared group")
         if args.app == "chrome":
             args.queue_counts = True
@@ -241,7 +269,8 @@ def main():
         print(result.stdout)
         result.check_returncode()
         verify(args.app, result.stdout, args.gpu, wayland=args.wayland, close_first=args.close_first,
-               queue_counts=args.queue_counts, require_core=args.require_core, staged=args.staged)
+               queue_counts=args.queue_counts, require_core=args.require_core, staged=args.staged,
+               require_opaque=args.require_opaque)
         print(f"PASS {args.app} Linux KVM comparison ({server})")
 
 

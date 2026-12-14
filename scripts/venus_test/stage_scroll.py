@@ -12,7 +12,7 @@ sys.path.insert(0, str(HERE.parent))
 from linux_app.build import build_compositor
 
 
-def stage(source, output, group=None, quad=None):
+def stage(source, output, group=None, quad=None, core_driver=None):
     with tempfile.TemporaryDirectory(dir=output.resolve().parent) as tmp:
         root = Path(tmp)
         copy = root / "probe.img"
@@ -35,7 +35,7 @@ def stage(source, output, group=None, quad=None):
         subprocess.run([*cc, "-shared", "-fPIC", "-pthread", HERE / "queue_layer.c",
                         "-o", root / "queue_layer.so"], check=True)
         subprocess.run([*cc, HERE / "wl_observer.c", "-o", root / "observer"], check=True)
-        for name in ("queue_layer.json", "webgpu.html", "scroll.html", "queue_launch.sh"):
+        for name in ("queue_layer.json", "webgpu.html", "scroll.html", "busy.html", "queue_launch.sh"):
             shutil.copyfile(HERE / name, root / name)
         chrome = fs("cat /apps/chrome.sh")
         if not chrome or not fs("stat /wl_headless") or fs("stat /queues"):
@@ -43,14 +43,25 @@ def stage(source, output, group=None, quad=None):
         build_compositor(root)
         fs("rm /wl_headless")
         install("wl_headless", "/wl_headless")
-        # Keep the installed Chrome binary, sandbox and GPU arguments. Select
+        if core_driver:
+            if not fs("stat /usr/lib/libvulkan_virtio.so"):
+                raise ValueError("missing Venus library")
+            shutil.copyfile(core_driver, root / "core.so")
+            fs("rm /usr/lib/libvulkan_virtio.so")
+            install("core.so", "/usr/lib/libvulkan_virtio.so")
+            if not fs("stat /etc/cran-venus-core"):
+                (root / "core").write_text("1\n")
+                install("core", "/etc/cran-venus-core")
+            chrome = (HERE.parent / "linux_app/chrome.sh").read_bytes()
+        # Keep the installed Chrome binary and sandbox. Select
         # the test tabs by number to avoid rendering address bar suggestions.
         last = b'"$page"'
         if not chrome.rstrip().endswith(last):
             raise ValueError("expected a Chrome launcher with a trailing page argument")
-        tabs = b"file:///mnt/queues/webgpu.html file:///mnt/queues/scroll.html"
+        tabs = (b"pages=(file:///mnt/queues/webgpu.html file:///mnt/queues/scroll.html)\n"
+                b'if [[ ${CRANOS_BUSY:-} == 1 ]]; then pages=(file:///mnt/queues/busy.html); fi\n')
         layer = b"export VK_LAYER_PATH=/mnt/queues VK_INSTANCE_LAYERS=VK_LAYER_CRANOS_queue_counts\n"
-        (root / "chrome.sh").write_bytes(layer + chrome.rstrip()[:-len(last)] + tabs + b"\n")
+        (root / "chrome.sh").write_bytes(layer + tabs + chrome.rstrip()[:-len(last)] + b'"${pages[@]}"\n')
         fs("rm /apps/chrome.sh")
         install("chrome.sh", "/apps/chrome.sh")
         launch = fs("cat /launch.sh")
@@ -58,7 +69,7 @@ def stage(source, output, group=None, quad=None):
             raise ValueError("missing Linux launcher")
         (root / "launch.sh").write_bytes(launch)
         fs("mkdir /queues")
-        for name in ("queue_layer.so", "queue_layer.json", "observer", "webgpu.html", "scroll.html", "launch.sh"):
+        for name in ("queue_layer.so", "queue_layer.json", "observer", "webgpu.html", "scroll.html", "busy.html", "launch.sh"):
             install(name, f"/queues/{name}")
         if group:
             if not fs("stat /apps/shared.sh") or not fs(f"stat /apps/{group}.sh"):
@@ -102,9 +113,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--venus-core-driver", type=Path,
+                        help="install the trusted driver from build_venus.sh and current Chrome launcher")
     parser.add_argument("--group", choices=("calc", "wine"), help="test a trusted Chrome pair")
     parser.add_argument("--quad", type=Path, help="prebuilt quad.exe for the Wine pair")
     args = parser.parse_args()
     if args.quad and args.group != "wine":
         parser.error("--quad requires --group wine")
-    stage(args.source, args.output, args.group, args.quad)
+    stage(args.source, args.output, args.group, args.quad, args.venus_core_driver)

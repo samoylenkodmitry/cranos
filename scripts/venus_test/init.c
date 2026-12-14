@@ -83,7 +83,10 @@ int main(void) {
 #endif
             NULL};
         char *program = share ? "venuscheck" : pair ? "shared" : APP;
-        char *args[] = {"/usr/bin/bash", "/mnt/launch.sh", program, NULL};
+        // The staged scroll image keeps the original launcher under /queues.
+        char *launcher = share && !access("/mnt/queues/launch.sh", R_OK)
+            ? "/mnt/queues/launch.sh" : "/mnt/launch.sh";
+        char *args[] = {"/usr/bin/bash", launcher, program, NULL};
         execve(args[0], args, env);
         perror("launch");
         _exit(1);

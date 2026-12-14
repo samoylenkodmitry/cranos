@@ -1,0 +1,250 @@
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1147,6 +1147,9 @@
+ #if !DETECT_OS_WINDOWS
+       physical_dev->external_binary_semaphore_handles =
+          VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
++      if (physical_dev->instance->renderer->info.has_syncobj_fd)
++         physical_dev->external_binary_semaphore_handles |=
++            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+ #endif
+    }
+ }
+@@ -1165,7 +1168,7 @@
+        VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT)
+       exts->KHR_external_fence_fd = true;
+
+-   if (physical_dev->external_binary_semaphore_handles ==
++   if (physical_dev->external_binary_semaphore_handles &
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT)
+       exts->KHR_external_semaphore_fd = true;
+
+@@ -2672,7 +2675,10 @@
+    const VkExternalMemoryHandleTypeFlagBits renderer_handle_type =
+       physical_dev->external_memory.renderer_handle_type;
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+-      physical_dev->external_memory.supported_handle_types;
++      external_info && info->tiling == VK_IMAGE_TILING_OPTIMAL &&
++            external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
++         ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
++         : physical_dev->external_memory.supported_handle_types;
+
+    /* sanitize VkExternalMemoryProperties */
+    VkExternalImageFormatProperties *external_props =
+@@ -2811,8 +2817,15 @@
+          external_info->handleType !=
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
+
+-      /* venus doesn't support legacy tiling for scanout purpose */
+-      if (renderer_handle_type ==
++      /* Explicit modifiers remain mandatory for scanout. A Vulkan
++       * OPAQUE_FD image shared between two clients of this same driver
++       * can instead use the renderer's optimal layout. Query the real
++       * renderer for format, usage and external memory support below.
++       */
++      const bool opaque_optimal =
++         external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT &&
++         pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL;
++      if (!opaque_optimal && renderer_handle_type ==
+              VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
+           pImageFormatInfo->tiling !=
+              VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+@@ -2999,9 +3012,13 @@
+          ? physical_dev->external_binary_semaphore_handles
+          : physical_dev->external_timeline_semaphore_handles;
+    if (pExternalSemaphoreInfo->handleType & valid_handles) {
+-      pExternalSemaphoreProperties->compatibleHandleTypes = valid_handles;
++      /* A sync file transfers a single fence. A DRM syncobj transfers a
++       * reference to a reusable binary payload. Do not mix these types.
++       */
++      pExternalSemaphoreProperties->compatibleHandleTypes =
++         pExternalSemaphoreInfo->handleType;
+       pExternalSemaphoreProperties->exportFromImportedHandleTypes =
+-         valid_handles;
++         pExternalSemaphoreInfo->handleType;
+       pExternalSemaphoreProperties->externalSemaphoreFeatures =
+          VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
+          VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -220,6 +220,22 @@
+    }
+ }
+
++/* Preflight and submit must select the same payload. Waiting on a
++ * temporary import in this batch restores the permanent payload.
++ */
++static bool
++vn_signal_uses_syncobj(struct vn_queue_submission *submit, VkSemaphore handle)
++{
++   struct vn_semaphore *sem = vn_semaphore_from_handle(handle);
++   if (sem->payload == &sem->temporary) {
++      for (uint32_t i = 0; i < vn_get_wait_semaphore_count(submit); i++) {
++         if (vn_get_wait_semaphore(submit, i) == handle)
++            return sem->permanent.type == VN_SYNC_TYPE_SYNC;
++      }
++   }
++   return sem->payload->type == VN_SYNC_TYPE_SYNC;
++}
++
+ static inline size_t
+ vn_get_batch_size(struct vn_queue_submission *submit)
+ {
+@@ -417,7 +433,7 @@
+             uint32_t j = 0;
+             for (uint32_t i = 0; i < submit->sig_index_count; i++) {
+                VkSemaphore sem_handle = vn_get_signal_semaphore(submit, i);
+-               if (vn_signal_semaphore_is_sync_fd(sem_handle))
++               if (vn_signal_uses_syncobj(submit, sem_handle))
+                   continue;
+
+                submit->temp.sig_indices[j++] =
+@@ -470,7 +486,7 @@
+             uint32_t j = 0;
+             for (uint32_t i = 0; i < submit->sig_val_count; i++) {
+                VkSemaphore sem_handle = vn_get_signal_semaphore(submit, i);
+-               if (vn_signal_semaphore_is_sync_fd(sem_handle))
++               if (vn_signal_uses_syncobj(submit, sem_handle))
+                   continue;
+
+                submit->temp.sig_vals[j++] =
+@@ -531,7 +547,7 @@
+    const uint32_t sig_count = vn_get_signal_semaphore_count(submit);
+    for (uint32_t i = 0; i < sig_count; i++) {
+       VkSemaphore sem_handle = vn_get_signal_semaphore(submit, i);
+-      if (vn_signal_semaphore_is_sync_fd(sem_handle)) {
++      if (vn_signal_uses_syncobj(submit, sem_handle)) {
+          fix.sig_sync_fd = true;
+          submit->fix.sync_sem = true;
+          submit->sync_count++;
+@@ -1002,7 +1018,7 @@
+    const uint32_t sig_count = vn_get_signal_semaphore_count(submit);
+    for (uint32_t i = 0; i < sig_count; i++) {
+       VkSemaphore sem_handle = vn_get_signal_semaphore(submit, i);
+-      if (vn_signal_semaphore_is_sync_fd(sem_handle)) {
++      if (vn_signal_uses_syncobj(submit, sem_handle)) {
+          /* drop the sync fd semaphore */
+          continue;
+       }
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -66,6 +66,7 @@
+
+    bool has_dma_buf_import;
+    bool has_external_sync;
++   bool has_syncobj_fd;
+    bool has_timeline_sync;
+    bool has_implicit_fencing;
+    bool has_guest_vram;
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -892,6 +892,7 @@
+    info->has_external_sync = true;
+
+    assert(gpu->sync);
++   info->has_syncobj_fd = gpu->sync->fd_to_handle && gpu->sync->handle_to_fd;
+    info->has_timeline_sync =
+       !VN_PERF(NO_TIMELINE_SYNC) && !!gpu->sync->timeline_signal;
+
+--- a/src/virtio/vulkan/vn_sync.c
++++ b/src/virtio/vulkan/vn_sync.c
+@@ -327,8 +327,6 @@
+    const struct vn_sync_payload *payload = sem->payload;
+
+    if (payload->type == VN_SYNC_TYPE_SYNC) {
+-      assert(sem->sync_fd_export && payload == &sem->permanent);
+-
+       const uint64_t sync_val = 1;
+       const struct vn_renderer_wait wait = {
+          .timeout = UINT64_MAX,
+@@ -341,6 +339,10 @@
+          return false;
+
+       result = vn_renderer_sync_reset(dev->renderer, payload->sync);
++      if (result == VK_SUCCESS && payload == &sem->temporary) {
++         vn_sync_payload_release(dev, &sem->temporary);
++         sem->payload = &sem->permanent;
++      }
+       return result == VK_SUCCESS;
+    }
+
+@@ -434,7 +436,8 @@
+       vk_find_struct_const(pCreateInfo->pNext, EXPORT_SEMAPHORE_CREATE_INFO);
+    sem->sync_fd_export =
+       export_info && (export_info->handleTypes &
+-                      VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT);
++                      (VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT |
++                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT));
+
+    VkResult result = vn_semaphore_init_payloads(dev, sem, initial_val, alloc);
+    if (result != VK_SUCCESS)
+@@ -810,7 +813,31 @@
+       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    const int fd = pImportSemaphoreFdInfo->fd;
+
+-   assert(sync_file);
++   if (!sync_file) {
++      if (pImportSemaphoreFdInfo->handleType !=
++             VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT ||
++          sem->type != VK_SEMAPHORE_TYPE_BINARY ||
++          !dev->renderer->info.has_syncobj_fd || fd < 0)
++         return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++      struct vn_renderer_sync *sync;
++      VkResult result =
++         vn_renderer_sync_create_from_syncobj(dev->renderer, fd, false, &sync);
++      if (result != VK_SUCCESS)
++         return vn_error(dev->instance, result);
++
++      close(fd);
++      vn_sync_payload_release(dev, &sem->temporary);
++      if (pImportSemaphoreFdInfo->flags & VK_SEMAPHORE_IMPORT_TEMPORARY_BIT) {
++         sem->payload = &sem->temporary;
++      } else {
++         vn_sync_payload_release(dev, &sem->permanent);
++         sem->payload = &sem->permanent;
++      }
++      sem->payload->type = VN_SYNC_TYPE_SYNC;
++      sem->payload->sync = sync;
++      return VK_SUCCESS;
++   }
+
+    if (!vn_sync_valid_fd(fd))
+       return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+@@ -836,7 +863,17 @@
+       pGetFdInfo->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    struct vn_sync_payload *payload = sem->payload;
+
+-   assert(sync_file);
++   if (!sync_file) {
++      if (pGetFdInfo->handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT ||
++          payload->type != VN_SYNC_TYPE_SYNC || !dev->renderer->info.has_syncobj_fd)
++         return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++      /* Reference transfer preserves both pending and future signals. */
++      int fd = vn_renderer_sync_export_syncobj(dev->renderer, payload->sync, false);
++      if (fd < 0)
++         return vn_error(dev->instance, VK_ERROR_TOO_MANY_OBJECTS);
++      *pFd = fd;
++      return VK_SUCCESS;
++   }
+
+    int fd = -1;
+    if (payload->type == VN_SYNC_TYPE_SYNC) {
+--- a/src/virtio/vulkan/vn_sync.h
++++ b/src/virtio/vulkan/vn_sync.h
+@@ -102,14 +102,7 @@
+ {
+    struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
+    return sem->payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD ||
+-          (sem->payload->type == VN_SYNC_TYPE_SYNC && sem->sync_fd_export);
+-}
+-
+-static inline bool
+-vn_signal_semaphore_is_sync_fd(VkSemaphore sem_handle)
+-{
+-   struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
+-   return sem->permanent.type == VN_SYNC_TYPE_SYNC && sem->sync_fd_export;
++          sem->payload->type == VN_SYNC_TYPE_SYNC;
+ }
+
+ bool

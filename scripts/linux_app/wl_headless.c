@@ -67,6 +67,9 @@ struct vk_state {
     VkCommandPool cmd_pool;
     VkCommandBuffer cmd;
     VkFence fence;
+    VkQueryPool timestamps;
+    PFN_vkGetCalibratedTimestampsEXT calibrate;
+    float timestamp_period;
     VkPhysicalDeviceMemoryProperties mem_props;
     PFN_vkGetMemoryFdPropertiesKHR get_fd_props;
     PFN_vkGetImageMemoryRequirements2 get_img_mem_req2;
@@ -185,7 +188,7 @@ struct surface_state {
 struct readback {
     struct surface_state *surface;
     struct dmabuf_buffer *buffer;
-    uint64_t start, submitted;
+    uint64_t start, submitted, due;
     int latched, expired;
 };
 
@@ -478,10 +481,32 @@ static int vk_init(struct server_state *srv) {
         goto fail;
     }
 
+    // Only the disposable latency run requests this extension. Keep production
+    // and shared sessions independent of query support and readback overhead.
+    int measure = srv->timing.fd >= 0 && getenv("CRANOS_WL_GPU_TIMING");
+    if (measure) {
+        PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT domains =
+            (PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT)
+                vkGetInstanceProcAddr(vk->instance, "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT");
+        VkTimeDomainEXT list[16];
+        uint32_t n = 16;
+        int gpu = 0, mono = 0;
+        if (!domains || domains(vk->phys, &n, list) != VK_SUCCESS ||
+            qprops[vk->queue_family].timestampValidBits != 64)
+            goto fail;
+        for (uint32_t i = 0; i < n; i++) {
+            gpu |= list[i] == VK_TIME_DOMAIN_DEVICE_EXT;
+            mono |= list[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT;
+        }
+        if (!gpu || !mono)
+            goto fail;
+        vk->timestamp_period = props.limits.timestampPeriod;
+    }
     static const char *const k_exts[] = {
         VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
         VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
     };
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
@@ -494,7 +519,7 @@ static int vk_init(struct server_state *srv) {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
-        .enabledExtensionCount = (uint32_t)(sizeof(k_exts) / sizeof(k_exts[0])),
+        .enabledExtensionCount = (uint32_t)(sizeof(k_exts) / sizeof(k_exts[0])) - !measure,
         .ppEnabledExtensionNames = k_exts,
     };
     res = vkCreateDevice(vk->phys, &dci, NULL, &vk->device);
@@ -503,6 +528,16 @@ static int vk_init(struct server_state *srv) {
         goto fail;
     }
 
+    if (measure) {
+        vk->calibrate = (PFN_vkGetCalibratedTimestampsEXT)
+            vkGetDeviceProcAddr(vk->device, "vkGetCalibratedTimestampsEXT");
+        VkQueryPoolCreateInfo pool = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2,
+        };
+        if (!vk->calibrate || vkCreateQueryPool(vk->device, &pool, NULL, &vk->timestamps) != VK_SUCCESS)
+            goto fail;
+    }
     vkGetDeviceQueue(vk->device, vk->queue_family, 0, &vk->queue);
     vkGetPhysicalDeviceMemoryProperties(vk->phys, &vk->mem_props);
     vk->get_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)
@@ -558,6 +593,8 @@ static void vk_cleanup(struct vk_state *vk) {
         vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
     if (vk->staging_mem)
         vkFreeMemory(vk->device, vk->staging_mem, NULL);
+    if (vk->timestamps)
+        vkDestroyQueryPool(vk->device, vk->timestamps, NULL);
     if (vk->fence)
         vkDestroyFence(vk->device, vk->fence, NULL);
     if (vk->cmd_pool)
@@ -792,6 +829,10 @@ static int submit_readback(struct server_state *srv, struct dmabuf_buffer *db) {
     if (vkBeginCommandBuffer(vk->cmd, &bi) != VK_SUCCESS)
         return -1;
 
+    if (vk->timestamps) {
+        vkCmdResetQueryPool(vk->cmd, vk->timestamps, 0, 2);
+        vkCmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk->timestamps, 0);
+    }
     VkImageMemoryBarrier acquire = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = 0,
@@ -845,6 +886,8 @@ static int submit_readback(struct server_state *srv, struct dmabuf_buffer *db) {
                          VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                          0, 0, NULL, 1, &host_bar, 1, &release);
 
+    if (vk->timestamps)
+        vkCmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->timestamps, 1);
     if (vkEndCommandBuffer(vk->cmd) != VK_SUCCESS)
         return -1;
 
@@ -1993,6 +2036,7 @@ static void start_next_readback(struct server_state *srv) {
         if (!srv->fence_timer)
             srv->fence_timer = wl_event_loop_add_timer(wl_display_get_event_loop(srv->display),
                                                         poll_readback, srv);
+        srv->transfer.due = monotonic_ns() + 1000000;
         // Arm before submitting. Failure must leave the image safe to release.
         if (!srv->fence_timer || wl_event_source_timer_update(srv->fence_timer, 1) < 0) {
             release_reader(db);
@@ -2011,11 +2055,38 @@ static void start_next_readback(struct server_state *srv) {
     }
 }
 
+// The fence already signalled. Neither query retrieval nor clock calibration
+// belongs to the interval ending at the first successful vkGetFenceStatus.
+static struct gpu_sample gpu_sample(struct vk_state *vk, const struct readback *job,
+                                    uint64_t polled, uint64_t observed) {
+    struct gpu_sample sample = {0};
+    VkCalibratedTimestampInfoEXT domains[2] = {
+        {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, NULL, VK_TIME_DOMAIN_DEVICE_EXT},
+        {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, NULL, VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT},
+    };
+    uint64_t ticks[2], pair[2], deviation;
+    if (vkGetQueryPoolResults(vk->device, vk->timestamps, 0, 2, sizeof(ticks), ticks,
+                              sizeof(*ticks), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS ||
+        vk->calibrate(vk->device, 2, domains, pair, &deviation) != VK_SUCCESS ||
+        !split_fence(&sample, job->start, observed, job->due, polled, ticks, pair,
+                     deviation, vk->timestamp_period)) {
+        fprintf(stderr, "wl_headless: missing or inconsistent GPU timestamp pair\n");
+    }
+    // The GPU may finish before vkQueueSubmit returns. Only measure the
+    // portion of post-completion delay inside the reported fence interval.
+    if (sample.post_ns > observed - job->submitted)
+        sample.post_ns = observed - job->submitted;
+    if (sample.late_ns > sample.post_ns)
+        sample.late_ns = sample.post_ns;
+    return sample;
+}
+
 static int poll_readback(void *data) {
     struct server_state *srv = data;
     struct readback *job = &srv->transfer;
     if (!job->buffer)
         return 0;
+    uint64_t polled = srv->vk.timestamps ? monotonic_ns() : 0;
     VkResult status = vkGetFenceStatus(srv->vk.device, srv->vk.fence);
     uint64_t now = monotonic_ns();
     if (status == VK_NOT_READY) {
@@ -2028,13 +2099,17 @@ static int poll_readback(void *data) {
             timing_record_phase(&srv->timing, READBACK, job->start, now, EXPIRED);
             fprintf(stderr, "wl_headless: readback fence timed out\n");
         }
+        job->due = now + 1000000;
         if (wl_event_source_timer_update(srv->fence_timer, job->expired ? 16 : 1) == 0)
             return 0;
         status = VK_ERROR_UNKNOWN;
     }
     if (!job->expired) {
         enum outcome result = status == VK_SUCCESS ? FINISHED : FAILED;
-        timing_record_phase(&srv->timing, FENCE_WAIT, job->submitted, now, result);
+        struct timing_record fence = {job->submitted, now - job->submitted, FENCE_WAIT, result, {0}};
+        if (srv->vk.timestamps && status == VK_SUCCESS)
+            fence.gpu = gpu_sample(&srv->vk, job, polled, now);
+        timing_write(&srv->timing, fence);
         timing_record_phase(&srv->timing, READBACK, job->start, now, result);
     }
     if (status != VK_SUCCESS) {

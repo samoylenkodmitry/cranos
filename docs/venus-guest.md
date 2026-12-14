@@ -129,6 +129,47 @@ python3 scripts/test_venus_guest.py ./native-comparison/desktop.img \
 The `--quad` option accepts a build of the current Windows test. Older executables exit before the second pixel check. The observer checks that no X11 socket exists. It verifies the Direct3D texture before and after the Chrome test. The Windows program then closes its window. Chrome must receive a packed wheel event on the restored surface. The verifier checks the GPU name in both application logs.
 
 
+## Core WebGPU on Venus
+
+The stock image selects the OpenGL ES compatibility adapter. The optional
+64-bit guest driver supports binary OPAQUE_FD semaphores through the Linux
+DRM sync object provider. A temporary import restores the permanent payload
+after its wait. Export preserves the referenced object across subsequent
+signals. Simulated synchronization and timeline semaphores omit this capability.
+The patch also forwards Vulkan optimal image queries for opaque handles to
+the renderer. A dma-buf scanout still needs an explicit modifier.
+
+The guest image builder selects GL compositing with Vulkan WebGPU interop
+for this driver on native Wayland. Chrome 158 needs the explicit
+`ForceEnableWebGpuInterop` feature on Venus. It opts into this specific
+interop path despite Chrome's automatic restriction on the virtual adapter.
+Chrome keeps its sandbox and other GPU blocklist checks. Forcing Vulkan
+compositing instead failed the visible canvas check. The installed X11 path
+keeps the compatibility adapter.
+
+The builder uses a fresh temporary tree. It needs Meson, Ninja, Git,
+curl, patch and Mesa's Vulkan, DRM, X11 and Wayland build dependencies.
+It checks the Mesa 26.3.1 archive digest and the Venus protocol revision.
+The optional second argument supplies a local archive.
+
+```bash
+bash scripts/linux_app/build_venus.sh "$PWD/venus-core.so"
+# Add --venus-core-driver "$PWD/venus-core.so" to the build.py command above.
+# Or stage a new test copy of a trusted existing image with matching libraries.
+python3 scripts/venus_test/stage_scroll.py desktop.img core.img --venus-core-driver "$PWD/venus-core.so"
+compare=(python3 scripts/test_venus_guest.py core.img --kernel /boot/vmlinuz-linux-lts
+         --release "$RELEASE" --gpu 'RTX 2070' --wayland)
+"${compare[@]}" --app share --require-opaque
+"${compare[@]}" --staged --app chrome --require-core
+"${compare[@]}" --staged --app busy
+```
+
+The independent sharing probe exports two binary semaphores before their first
+signal. The receiver tests temporary import, invalid descriptor rejection
+and reuse over six cycles. The optimal image test checks every pixel after
+transfer between processes. Run the same probes on the original image for
+a negative control. The stock driver lacks opaque semaphore handles.
+
 ## GPU work during scrolling
 
 The optional guest probe counts command buffers accepted by a Venus Vulkan
@@ -146,7 +187,7 @@ requires a core request and `core-features-and-limits` on both the adapter and
 the device. The last command fails when only compatibility mode works. A
 positive GPU report or matrix output alone cannot pass it.
 
-The Linux KVM comparison on the RTX 2070 produced a compatibility device.
+The stock Linux KVM comparison on the RTX 2070 produced a compatibility device.
 The sharing test reported SYNC_FD semaphore import and export. It reported
 neither for OPAQUE_FD. The same guest transferred an OPAQUE_FD image with a
 SYNC_FD fence. These results distinguish two different uses of file descriptors.
@@ -239,6 +280,47 @@ wheel interval. All guest timestamps use the guest monotonic clock.
 An incomplete trace or a failed wheel phase fails the test. A late blue
 frame produces a separate diagnostic page. The controller saves that page
 as `late.bmp` and reports failure.
+
+The staged wheel test requires 64 valid timestamp bits and calibrated
+Vulkan timestamps for the device and guest monotonic clock. Only that test
+adds the query pool. The transfer records the GPU interval between the
+top and bottom of its command buffer. The observer pairs the longest wheel
+fence with its own GPU interval. Post time starts at the later of submit
+return and the GPU end marker. It ends at the first successful fence check.
+The reported error uses the calibration deviation. Post time includes fence
+propagation and polling. Timer lateness counts only the interval after
+both the last timer deadline and the latest possible GPU end, up to the
+start of that poll. Earlier polls and time inside the driver do not count
+toward this lower bound. The GPU end marker precedes the fence signal.
+
+## Concurrent guest input
+
+Use a disposable catalog with the same staged image and no home or network.
+A second launch of the busy entry creates an independent temporary guest.
+
+```text
+core chrometest+render=venus WebGPU scroll
+core gpubusy+render=venus WebGPU input
+```
+
+Open WebGPU input. Wait for the cyan canvas with the moving band. Run the
+first command. Open Apps and start another WebGPU input session. Keep the
+second session focused for the second command.
+
+```bash
+python3 scripts/capture_venus_input.py "$CRANOS_HOST" ./single --guests 1
+python3 scripts/capture_venus_input.py "$CRANOS_HOST" ./pair --guests 2
+```
+
+The controller sends 20 X keys through CranOS. Each key alternates the
+rendered colour between cyan and magenta. The output directory contains full
+desktop captures at quarter scale and per-key results. The kernel reports
+time from input queueing to the first desktop presentation after consumption.
+An animated frame may precede the app's response. The separate colour
+measurement bounds the response from above. It includes the HTTP request
+and screenshot transfer. The controller rejects competing input, a focus
+change or a background guest with no frame progress across two consecutive
+samples. Close the temporary guests and restore the original catalog.
 
 ## Installed shared groups
 

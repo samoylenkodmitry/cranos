@@ -23,12 +23,14 @@ if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
     if [[ ${CRANOS_WAYLAND:-0} == 1 ]]; then
         platform=wayland
     fi
-    # Keep Skia on GL. A forced Vulkan compositor lost the WebGPU canvas.
-    # Chrome exposes the WebGPU compatibility adapter through ANGLE.
-    gpu_flags=(
-        --use-gl=angle --use-angle=vulkan
-        --use-webgpu-adapter=opengles
-    )
+    # Keep Skia on GL. The patched Venus ICD can share optimal Vulkan
+    # images with ANGLE. Stock images need the OpenGL ES adapter.
+    gpu_flags=(--use-gl=angle --use-angle=vulkan)
+    if [[ $platform == wayland && -f /mnt/etc/cran-venus-core ]]; then
+        gpu_flags+=(--enable-features=ForceEnableWebGpuInterop)
+    else
+        gpu_flags+=(--use-webgpu-adapter=opengles)
+    fi
 fi
 /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \
     --no-default-browser-check --disable-background-networking \

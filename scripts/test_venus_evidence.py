@@ -1,10 +1,12 @@
 """Negative controls for the guest queue probe and CranOS framebuffer snapshots."""
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from capture_venus_input import CYAN, MAGENTA, colour, sample, summarize
 from capture_venus_scroll import difference, observe
 from test_venus_guest import verify
 
@@ -29,6 +31,8 @@ TIMINGS = "WHEEL first_submit_us=1025 sample_us=1241000 late=0\n" + "".join(
     f"TIMING {name} count=14 max_us=25000 timeout=1 error=0 "
     "wheel_count=3 wheel_max_us=17999 wheel_timeout=0 wheel_error=0\n"
     for name in ("buffer", "readback", "canvas", "submit", "fence"))
+TIMINGS += ("GPU_WHEEL calibrated=3 fence_ns=17999042 work_ns=64000 post_ns=17620000 "
+            "error_ns=4700 late_ns=16610000\n")
 
 
 class EvidenceTests(unittest.TestCase):
@@ -56,7 +60,12 @@ class EvidenceTests(unittest.TestCase):
                     staged.replace("TIMING submit", "unknown"), staged.replace("TIMING fence", "unknown"),
                     staged.replace("wheel_timeout=0", "wheel_timeout=1"),
                     staged.replace("wheel_count=3", "wheel_count=0"),
-                    staged.replace("17999", "25100")):
+                    staged.replace("17999", "25100"), staged.replace("GPU_WHEEL", "unknown"),
+                    staged.replace("calibrated=3", "calibrated=2"),
+                    staged.replace("work_ns=64000", "work_ns=0"),
+                    staged.replace("17999042", "15899301"),
+                    staged.replace("17620000", "1700000"),
+                    staged.replace("17620000", "18000000")):
             with self.assertRaises(SystemExit):
                 check(log)
 
@@ -135,6 +144,53 @@ class EvidenceTests(unittest.TestCase):
             result = observe(Capture(False), directory, 5)
             self.assertEqual(result["delta"]["cpu_blits"], 2)
             self.assertTrue((directory / "queues.bmp").exists())
+
+    def test_busy_requires_both_active_devices_and_visible_keys(self):
+        log = "GUEST_EXIT=0\nPASS_RENDERER_SANDBOX count=6\nPASS_BUSY keys=4 buffers=57\n"
+        verify("busy", log, "RTX", wayland=True, staged=True)
+        for bad in ("count=6", "keys=4", "buffers=57", "GUEST_EXIT=0"):
+            with self.assertRaises(SystemExit):
+                verify("busy", log.replace(bad, "missing"), "RTX", wayland=True, staged=True)
+
+        pair = [dict(instance=10, surface_id=30, focused=False, frames=5),
+                dict(instance=20, surface_id=40, focused=True, frames=8)]
+        before = dict(active=True, focused=True, saved=False, web=None, menu=False, instance=20,
+                      surface_id=40, sessions=pair, queued=0, dropped=0, rejected=0, presented=8,
+                      input_frames=3, consumed=4)
+        after = dict(before, sessions=[dict(s, frames=s["frames"] + 3) for s in pair],
+                     consumed=6, presented=11, input_frames=4, input_to_present_us=39000)
+        entry = sample(before, after, 2, 63000)
+        self.assertEqual(entry["frames"], [3, 3])
+        self.assertEqual(summarize([entry, entry])["first_present_us"]["p95"], 39000)
+        for bad in (dict(after, sessions=after["sessions"][1:]), dict(after, menu=True),
+                    dict(after, saved=True), dict(after, consumed=4), dict(after, dropped=1),
+                    dict(after, input_frames=3), dict(after, input_frames=5),
+                    dict(after, input_to_present_us=64000), dict(after, presented=8),
+                    dict(after, sessions=[dict(pair[0], instance=17), after["sessions"][1]])):
+            with self.assertRaises(ValueError):
+                sample(before, bad, 2, 63000)
+        stalled = dict(entry, frames=[0, 2])
+        with self.assertRaisesRegex(ValueError, "stalled"):
+            summarize([entry, stalled, stalled])
+        def frame(pixel):
+            header = bytearray(54)
+            header[:2] = b"BM"
+            struct.pack_into("<IIiiHHI", header, 10, 54, 40, 103, 100, 1, 24, 0)
+            return header + (pixel * 103 + bytes(3)) * 100
+        self.assertEqual(colour(frame(CYAN)), 0)
+        self.assertEqual(colour(frame(MAGENTA)), 1)
+        self.assertIsNone(colour(frame(bytes(3))))
+        with self.assertRaises(ValueError):
+            colour(frame(CYAN)[:-1])
+
+    def test_opaque_needs_alias_reuse_and_optimal_pixels(self):
+        log = ("GUEST_EXIT=0\npid=1 device=Venus RTX\nPASS_SHARED_IMAGE_SYNC_FD dma-buf\n"
+               "PASS_SHARED_IMAGE_SYNC_FD opaque-fd\nPASS_SHARED_IMAGE_SYNC_FD optimal\n"
+               "PASS_OPAQUE_SEMAPHORE cycles=6\n")
+        verify("share", log, "RTX", wayland=True, require_opaque=True)
+        for marker in ("optimal", "cycles=6", "opaque-fd", "dma-buf"):
+            with self.assertRaises(SystemExit):
+                verify("share", log.replace(marker, "missing"), "RTX", wayland=True, require_opaque=True)
 
     def test_desktop_is_independent_of_guest(self):
         start = dict(surface=7, instance=1, frames=21, cpu_imports=0, gpu_imports=0,

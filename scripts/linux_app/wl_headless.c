@@ -31,6 +31,7 @@
 #include "linux-dmabuf-v1-server-protocol.h"
 #include "viewporter-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
+#include "frame_probe.h"
 #include "wl_timing.h"
 #include "wl_late_buffer.h"
 
@@ -78,6 +79,7 @@ struct vk_state {
     void *staging_ptr;
     VkDeviceSize staging_size;
     int staging_coherent;
+    int scalar_readback;
 };
 
 struct dmabuf_params {
@@ -188,7 +190,7 @@ struct surface_state {
 struct readback {
     struct surface_state *surface;
     struct dmabuf_buffer *buffer;
-    uint64_t start, submitted, due;
+    uint64_t start, submitted, due, commit, observed;
     int latched, expired;
 };
 
@@ -220,6 +222,7 @@ struct server_state {
     char *clip_buf;
     size_t clip_len;
     uint64_t frame_count;
+    struct frame_probe probe;
 
     struct vk_state vk;
     struct readback transfer;
@@ -401,6 +404,7 @@ static int vk_ensure_staging(struct server_state *srv, VkDeviceSize needed) {
     }
 
     vk->staging_size = needed;
+    vk->scalar_readback = getenv("CRANOS_WL_SCALAR_READBACK") != NULL;
     vk->staging_coherent = coherent;
     return 0;
 }
@@ -916,6 +920,33 @@ static int submit_readback(struct server_state *srv, struct dmabuf_buffer *db) {
     return 0;
 }
 
+#if defined(__x86_64__)
+#include <smmintrin.h>
+
+// Read a whole cache line before touching the next one. Consecutive
+// MOVNTDQA loads can share the buffer for write-combining mappings.
+__attribute__((target("sse4.1")))
+static size_t read_lines(uint32_t *dst, const uint32_t *src, size_t count, int swap_rb, int alpha) {
+    const __m128i opaque = _mm_set1_epi32(alpha ? 0 : (int)0xff000000U);
+    const __m128i order = _mm_setr_epi8(2,1,0,3, 6,5,4,7, 10,9,8,11, 14,13,12,15);
+    // The device wrote this allocation. Keep WC loads inside the
+    // interval between the Vulkan fence and staging buffer reuse.
+    _mm_mfence();
+    size_t i = 0;
+    for (; i + 16 <= count; i += 16) {
+        __m128i line[4];
+        for (int k = 0; k < 4; ++k)
+            line[k] = _mm_stream_load_si128((__m128i *)(src + i + k * 4));
+        for (int k = 0; k < 4; ++k) {
+            __m128i v = swap_rb ? _mm_shuffle_epi8(line[k], order) : line[k];
+            _mm_storeu_si128((__m128i *)(dst + i + k * 4), _mm_or_si128(v, opaque));
+        }
+    }
+    _mm_mfence();
+    return i;
+}
+#endif
+
 static int copy_readback(struct vk_state *vk, struct dmabuf_buffer *db,
                          uint32_t *dst_xrgb, int *out_has_alpha) {
     VkFormat fmt;
@@ -936,6 +967,15 @@ static int copy_readback(struct vk_state *vk, struct dmabuf_buffer *db,
 
     size_t count = (size_t)db->width * (size_t)db->height;
     const uint32_t *src = (const uint32_t *)vk->staging_ptr;
+#if defined(__x86_64__)
+    if (!vk->scalar_readback && count >= 16 && !((uintptr_t)src & 63) &&
+        __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("ssse3")) {
+        size_t done = read_lines(dst_xrgb, src, count, swap_rb, has_alpha);
+        count -= done;
+        src += done;
+        dst_xrgb += done;
+    }
+#endif
     if (!swap_rb) {
         if (has_alpha) {
             memcpy(dst_xrgb, src, count * 4);
@@ -964,8 +1004,12 @@ static int ensure_canvas(struct server_state *srv, int32_t w, int32_t h) {
         w = MAX_CANVAS_W;
     if (h > MAX_CANVAS_H)
         h = MAX_CANVAS_H;
+    struct frame_probe probe = {.events = srv->probe.events};
+    if (probe_init(&probe, getenv("CRANOS_INPUT_PROBE"), w, h))
+        return -1;
     size_t n = (size_t)w * (size_t)h;
     if (srv->canvas && srv->canvas_pixels >= n) {
+        srv->probe = probe;
         srv->width = w;
         srv->height = h;
         return 0;
@@ -983,6 +1027,7 @@ static int ensure_canvas(struct server_state *srv, int32_t w, int32_t h) {
     }
     free(srv->canvas);
     free(srv->rgba_scratch);
+    srv->probe = probe;
     srv->canvas = c;
     srv->rgba_scratch = r;
     srv->canvas_pixels = n;
@@ -1190,6 +1235,11 @@ static void present_canvas(struct server_state *srv) {
 
     uint64_t start = timing_begin(&srv->timing);
     srv->frame_count++;
+    struct readback *job = &srv->transfer;
+    if (srv->probe.press && job->observed &&
+        probe_frame(&srv->probe, srv->canvas, job->commit, job->submitted,
+                    job->observed, srv->hypercall ? cranos_vmmcall : NULL) < 0)
+        fprintf(stderr, "frame probe rejected a response\n");
     int ok = !srv->dump_path || write_ppm_dump(srv);
 
     if (srv->hypercall) {
@@ -1472,6 +1522,7 @@ static void dispatch_button_event(struct server_state *srv, uint32_t btn, uint32
 }
 
 static void dispatch_input_event(struct server_state *srv, uint64_t e) {
+    probe_event(&srv->probe, e, srv->canvas);
     uint32_t t = now_msec();
     uint32_t kind = (uint32_t)(e >> 48);
     uint32_t a = (uint32_t)((e >> 24) & 0xffffffU);
@@ -1596,6 +1647,7 @@ static int on_input_timer(void *data) {
     }
 
     wl_display_flush_clients(srv->display);
+    probe_flush(&srv->probe);
     wl_event_source_timer_update(srv->input_timer, 16);
     return 0;
 }
@@ -1622,8 +1674,10 @@ static int on_event_fifo(int fd, uint32_t mask, void *data) {
             }
         }
     }
-    if (any)
+    if (any) {
         wl_display_flush_clients(srv->display);
+        probe_flush(&srv->probe);
+    }
     return 0;
 }
 
@@ -2049,6 +2103,7 @@ static void start_next_readback(struct server_state *srv) {
                 stop_readback(srv);
             continue;
         }
+        srv->transfer.commit = s->wait_start;
         srv->transfer.buffer = db;
         srv->transfer.surface = s;
         srv->transfer.latched = s->latched;
@@ -2118,6 +2173,7 @@ static int poll_readback(void *data) {
         stop_readback(srv);
         return 0;
     }
+    job->observed = now;
     struct surface_state *s = job->surface;
     if (s) {
         int was_mapped = s->mapped;

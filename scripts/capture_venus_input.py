@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure real key delivery to a dedicated gpubusy guest under CranOS."""
+"""Measure real key delivery to a busy WebGPU guest under CranOS."""
 import argparse
 import json
 import math
@@ -66,6 +66,27 @@ def sample(before, after, count, upper_us):
     return dict(first_present_us=first, colour_upper_us=upper_us, frames=frames)
 
 
+def response(before, after, elapsed_us):
+    """Host times start at enqueue. Guest durations start at receipt."""
+    mark = after.get("frame_timing")
+    if (not mark or mark["event"] != before["consumed"] + 1 or
+            after["consumed"] != before["consumed"] + 2 or
+            not before["presented"] < mark["frame"] <= after["presented"]):
+        raise ValueError("missing or stale response frame")
+    delivered, marked, published, presented = (
+        mark[name + "_us"] for name in ("delivered", "marked", "published", "presented"))
+    guest = mark["guest_us"]
+    if (len(guest) != 5 or guest != sorted(guest) or guest[0] < 0 or not guest[-1] or
+            not 0 <= delivered <= marked <= published <= presented <= elapsed_us or
+            presented < after["input_to_present_us"]):
+        raise ValueError("invalid response ordering")
+    flush, commit, submit, fence, ready = guest
+    return dict(delivery_us=delivered, dispatch_us=flush, client_us=commit - flush,
+                submit_us=submit - commit, readback_us=fence - submit, compose_us=ready - fence,
+                guest_gap_us=marked - delivered - ready, publish_us=published - marked,
+                desktop_us=presented - published, response_us=presented)
+
+
 def summarize(samples):
     if not samples:
         raise ValueError("empty trace")
@@ -75,14 +96,14 @@ def summarize(samples):
         if any(x + y == 0 for x, y in zip(a["frames"], b["frames"])):
             raise ValueError("background guest stalled during input")
     result = {}
-    for metric in ("first_present_us", "colour_upper_us"):
+    for metric in (key for key in samples[0] if key.endswith("_us")):
         series = sorted(s[metric] for s in samples)
         result[metric] = {f"p{p}": series[math.ceil(p * len(series) / 100) - 1]
                           for p in (50, 95, 100)}
     return result
 
 
-def measure(client, count, keys, path):
+def measure(client, count, keys, path, stages=False):
     if count not in (1, 2) or not 2 <= keys <= 100:
         raise ValueError("use one or two guests and 2 to 100 keys")
 
@@ -119,16 +140,31 @@ def measure(client, count, keys, path):
         code, _ = client.post_json("/input", dict(type="text", text="x"), timeout=5)
         if code != 200:
             raise RuntimeError(f"input rejected ({code})")
-        while True:
-            bmp = screen()
+        if stages:
+            # Avoid CPU and network work from screen polling during the response.
+            time.sleep(2)
+            observed = status()
             elapsed = (time.monotonic_ns() - start) // 1000
-            if elapsed > 5_000_000:
-                raise TimeoutError("no colour response within five seconds")
-            if colour(bmp) == 1 - state:
-                break
+            timing = response(before, observed, elapsed)
+            bmp = screen()
+            if colour(bmp) != 1 - state:
+                raise ValueError("marked response did not change the canvas colour")
+        else:
+            while True:
+                bmp = screen()
+                elapsed = (time.monotonic_ns() - start) // 1000
+                if elapsed > 5_000_000:
+                    raise TimeoutError("no colour response within five seconds")
+                if colour(bmp) == 1 - state:
+                    break
         state = 1 - state
         after = status()
         item = sample(before, after, count, elapsed)
+        if stages:
+            if observed["frame_timing"] != after["frame_timing"] or sessions(observed, count) != ids:
+                raise ValueError("response changed during capture")
+            del item["colour_upper_us"]
+            item.update(timing)
         print(i, item, flush=True)
         samples.append(item)
         (path / f"key-{i:02d}.bmp").write_bytes(bmp)
@@ -145,5 +181,7 @@ if __name__ == "__main__":
     parser.add_argument("capture", type=Path)
     parser.add_argument("--guests", type=int, choices=[1, 2], default=2)
     parser.add_argument("--keys", type=int, default=20)
+    parser.add_argument("--stages", action="store_true",
+                        help="measure the marked response in a gpuprobe guest without live screen polling")
     args = parser.parse_args()
-    print(measure(CranosClient(args.host), args.guests, args.keys, args.capture))
+    print(measure(CranosClient(args.host), args.guests, args.keys, args.capture, args.stages))

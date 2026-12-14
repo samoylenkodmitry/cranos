@@ -5,7 +5,11 @@ set -euo pipefail
 [[ -z ${CRANOS_HOME:-} && -z ${CRANOS_WEB:-} && -z ${CRANOS_VR_PORT:-} ]]
 export CRANOS_TEST_DISPLAY=1
 case "$1" in
-    gpubusy)
+    gpubusy|gpuprobe|gpuref)
+        if [[ $1 == gpuref ]]; then export CRANOS_WL_SCALAR_READBACK=1; fi
+        if [[ $1 != gpubusy ]]; then
+            export CRANOS_INPUT_PROBE=520,360
+        fi
         export CRANOS_BUSY=1
         # Real CranOS input must reach the compositor. KVM uses the test FIFO.
         if [[ ${CRANOS_WAYLAND_HYPERCALL:-1} == 1 ]]; then

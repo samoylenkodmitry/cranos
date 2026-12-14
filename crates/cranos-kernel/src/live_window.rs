@@ -251,23 +251,28 @@ pub fn import_xrgb(id: Binding, width: u32, height: u32, pixels: &mut [u8]) {
 
 pub fn publish(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>) -> bool {
     windows().find(id)
-        .is_some_and(|w| w.channel.publish(id, width, height, pixels))
+        .is_some_and(|w| w.channel.publish(id, width, height, pixels, cpu::now_nanos()))
+}
+
+pub fn mark(id: Binding, words: [u64; 3]) -> bool {
+    windows().find(id)
+        .is_some_and(|w| w.channel.mark(id, words, cpu::now_nanos()))
 }
 
 pub fn rejected(id: Binding) {
     if let Some(w) = windows().find(id) {
-        w.channel.rejected += 1;
+        w.channel.reject();
     }
 }
 
 pub fn poll(id: Binding) -> Option<u64> {
     let mut slot = windows();
     let w = slot.find(id)?;
-    let ev = w.channel.poll(id);
+    let now = cpu::now_nanos();
+    let ev = w.channel.poll(id, now);
     // Polling an empty input queue only means the bridge is idle. Give
     // the X server and client time to handle a delivered event on this
     // single vCPU. A normal scheduler checkpoint still occurs every poll.
-    let now = cpu::now_nanos();
     w.idle_until = cranos_runtime::surface::poll_deadline(
         &mut w.active_until, now, w.channel.frames, ev,
     );
@@ -473,7 +478,7 @@ pub fn sync(s: &mut UiShared) -> bool {
                 w.input_ns = w.input_ns.or(frame.input_ns);
                 changed = true;
             } else {
-                w.channel.rejected += 1;
+                w.channel.reject();
             }
         }
     }
@@ -491,6 +496,7 @@ pub fn presented() {
         && w.focused
     {
         w.presented = w.seq;
+        w.channel.presented(w.seq, cpu::now_nanos());
         if let Some(t) = w.input_ns.take() {
             w.latency_us = cpu::now_nanos().saturating_sub(t) / 1000;
             w.input_frames += 1;
@@ -509,6 +515,13 @@ pub fn status_json() -> String {
         item.channel.consumed, item.focused,
     )).collect();
     let c = &w.channel;
+    let timing = c.frame_timing().map_or_else(|| String::from("null"), |t| {
+        let us = |time: u64| time.saturating_sub(t.queued) / 1000;
+        format!(
+            r#"{{"event":{},"frame":{},"delivered_us":{},"guest_us":{:?},"marked_us":{},"published_us":{},"presented_us":{}}}"#,
+            t.event, t.frame, us(t.delivered), t.stages_us, us(t.marked), us(t.published), us(t.presented),
+        )
+    });
     let render = match w.render {
         None => String::from("null"),
         Some((backend, stats)) => {
@@ -527,7 +540,7 @@ pub fn status_json() -> String {
         concat!(
             r#"{{"active":true,"sessions":[{}],"menu":{},"saved":{},"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
             r#""frames":{},"rejected":{},"presented":{},"pending":{},"frame_bytes":{},"queued":{},"consumed":{},"dropped":{},"#,
-            r#""gpu_imports":{},"cpu_imports":{},"import_us":{},"render":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{}}}"#
+            r#""gpu_imports":{},"cpu_imports":{},"import_us":{},"render":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{},"frame_timing":{}}}"#
         ),
         sessions.join(","),
         slot.menu,
@@ -554,7 +567,8 @@ pub fn status_json() -> String {
         crate::net::guest::status(c.id),
         w.input_frames,
         w.latency_us,
-        w.max_tick_us
+        w.max_tick_us,
+        timing
     )
 }
 

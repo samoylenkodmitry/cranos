@@ -322,6 +322,75 @@ and screenshot transfer. The controller rejects competing input, a focus
 change or a background guest with no frame progress across two consecutive
 samples. Close the temporary guests and restore the original catalog.
 
+### Timing the response frame
+
+The two diagnostic launchers use the same staged image and GPU workload.
+The reference forces scalar buffer reads. The automatic path uses SSE4.1
+streaming loads for complete aligned cache lines on supported x86 CPUs.
+Both paths apply the same alpha and channel conversions. The scalar code
+handles the tail and unaligned input. The Vulkan fence and invalidation
+rules apply to both paths.
+
+The Linux KVM comparison checks four real key transitions in each mode.
+The guest prints one set of stage times per response through the console.
+
+```bash
+for mode in scalar auto; do
+  python3 scripts/test_venus_guest.py core.img --kernel /boot/vmlinuz-linux-lts \
+    --release "$RELEASE" --gpu 'RTX 2070' --app busy --wayland --staged --probe "$mode"
+done
+```
+
+The physical test needs a kernel with the frame marker call and a fresh
+staged guest. The original `gpubusy` launcher still works without markers.
+The temporary catalog for the staged image contains these entries.
+
+```text
+core gpuref+render=venus Scalar readback
+core gpuprobe+render=venus Automatic readback
+```
+
+Run one copy of the reference workload. Run the first command. Open another
+copy of the same workload and leave the second guest focused. Run the second
+command. Close both and repeat the procedure with automatic readback and
+new output directories.
+
+```bash
+python3 scripts/capture_venus_input.py "$HOST" ref-one --guests 1 --stages
+python3 scripts/capture_venus_input.py "$HOST" ref-two --guests 2 --stages
+```
+
+The bridge watches a fixed pixel in the test's solid colour region. The
+first change after key down marks the response. The controller leaves the
+machine alone for two seconds after each key. It verifies the desktop
+colour separately after the time measurement. A missing mark fails the
+test. The desktop can show an earlier animation before the response.
+
+CranOS measures delivery from input queueing until the guest reads the
+event. The guest measures five cumulative intervals on its own monotonic
+clock. They end at the client flush, receipt of the changed buffer at
+Wayland commit, return from Vulkan submission, successful fence check
+and completion of the CPU copy and composition. The submit phase includes
+producer availability and any earlier transfer. X11 uses the start of
+XGetImage for both commit and submission. The X11 readback ends when
+XGetImage returns.
+
+The optional window call `0xc4a00009` passes six unsigned 32-bit values.
+Each of RBX, RCX and RDX contains the earlier value in the high half.
+The first value is the one-based index of the consumed input event.
+The next five values are guest durations in microseconds. CranOS accepts
+one mark per press for the next frame of the same application instance.
+The mark expires on focus loss or a rejected frame. A superseding frame
+does not inherit it. The guest supplies no keys or pixels in this call.
+
+The host measures time from the marker to publication and from
+publication to desktop presentation. The total response uses only the
+host clock. The signed residual `guest_gap_us` compares elapsed times on
+the two clocks. It includes call overhead and any delay before the guest
+begins measurement. Stage data comes from the guest and cannot control
+scheduling. The endpoint reports desktop presentation. Panel scanout
+remains unmeasured.
+
 ## Installed shared groups
 
 The test needs a source image with the shared launcher and both members.

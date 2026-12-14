@@ -1,5 +1,7 @@
 // Driver-free checks for the explicit guest test layer.
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include "queue_layer.c"
 #include "queue_sample.h"
 
@@ -54,11 +56,21 @@ int main(void) {
     assert(submit2(q, 1, &op, NULL) == VK_SUCCESS);
     assert(submit2_khr(q, 1, &op, NULL) == VK_SUCCESS);
     assert(sample_client(name, &end) && scroll_activity(start, idle, end));
+    // A broken log must not change driver results or resume with a gap.
+    assert(!close(STDERR_FILENO));
+    errno = 0;
+    assert(submit2(q, 1, &op, NULL) == VK_SUCCESS);
+    assert(!errno);
+    int append = open(name, O_WRONLY | O_APPEND);
+    assert(append == STDERR_FILENO);
+    record(2);
+    struct sample final;
+    assert(sample_client(name, &final) && final.calls == end.calls);
     assert(dup2(saved, STDERR_FILENO) >= 0);
     close(saved);
     assert(idle.calls == 1 && idle.buffers == 5);
     assert(end.calls == 3 && end.buffers == 17);
-    assert(calls[0] == 3 && calls[1] == 2 && calls[2] == 2);
+    assert(calls[0] == 3 && calls[1] == 3 && calls[2] == 2);
     assert(!scroll_activity(start, (struct sample){2, 11}, end));
     assert(!scroll_activity(start, end, idle));
     assert(!intercept("vkQueueSubmit2KHR", NULL));

@@ -1,5 +1,6 @@
 // Explicit diagnostic layer for disposable Linux guests. The observer reads
 // the client's stderr. Neither the Wayland server nor the desktop contributes.
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -134,11 +135,16 @@ static void record(uint64_t buffers) {
     static _Atomic uint32_t records;
     if (!buffers || atomic_load(&records) >= 16384 || atomic_fetch_add(&records, 1) >= 16384)
         return;
+    int saved_errno = errno;
     char line[80];
     int len = snprintf(line, sizeof(line), "VENUS_SUBMIT %ld %llu\n", (long)getpid(),
                        (unsigned long long)buffers);
-    if (len > 0 && (size_t)len < sizeof(line))
-        (void)write(STDERR_FILENO, line, (size_t)len);
+    // Stop on a lost or partial record. Never retry a suffix that might
+    // be interleaved with Chrome output from another process.
+    if (len <= 0 || (size_t)len >= sizeof(line) ||
+        write(STDERR_FILENO, line, (size_t)len) != len)
+        atomic_store(&records, 16384);
+    errno = saved_errno;
 }
 
 static VkResult submit(VkQueue q, uint32_t n, const VkSubmitInfo *ops, VkFence fence) {

@@ -91,6 +91,44 @@ class Export(unittest.TestCase):
         self.assertIn("InstalledDepots", content)
         self.assertEqual((apps / "common/Example/Example.exe").read_bytes(), b"example")
 
+    def test_library_stages_multiple_games_and_rejects_duplicates_or_case_collisions(self):
+        def make_game(lib_root, appid, installdir, payload):
+            files = lib_root / "common" / installdir
+            files.mkdir(parents=True)
+            (files / "game.bin").write_bytes(payload)
+            manifest = lib_root / f"appmanifest_{appid}.acf"
+            manifest.write_text(
+                f'''"AppState"
+{{
+"appid" "{appid}"
+"Universe" "1"
+"name" "{installdir}"
+"StateFlags" "4"
+"installdir" "{installdir}"
+"SizeOnDisk" "{len(payload)}"
+"buildid" "100"
+"InstalledDepots" {{ "{appid}1" {{ "manifest" "123" "size" "{len(payload)}" }} }}
+}}
+''',
+                encoding="utf-8",
+            )
+            return manifest
+
+        steamvr = make_game(self.root, 250820, "SteamVR", b"vr")
+        beat_saber = make_game(self.root, 620980, "Beat Saber", b"saber")
+        install_game(steamvr, self.out)
+        install_game(beat_saber, self.out)
+        apps = self.out / "steamapps"
+        self.assertEqual((apps / "common/SteamVR/game.bin").read_bytes(), b"vr")
+        self.assertEqual((apps / "common/Beat Saber/game.bin").read_bytes(), b"saber")
+        self.assertTrue((apps / "appmanifest_250820.acf").is_file())
+        self.assertTrue((apps / "appmanifest_620980.acf").is_file())
+        with self.assertRaises(ValueError):
+            install_game(steamvr, self.out)
+        colliding = make_game(self.root / "second_lib", 999999, "steamvr", b"dup")
+        with self.assertRaises(ValueError):
+            install_game(colliding, self.out)
+
 
 if __name__ == "__main__":
     unittest.main()

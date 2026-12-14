@@ -110,12 +110,20 @@ def install_game(manifest, steam):
         raise ValueError("Unrecognized depot metadata")
     rows += ['\t"InstalledDepots"', '\t{' + depots[1] + '}', '}']
     apps = steam / "steamapps"
+    dest_dir = apps / "common" / name
+    dest_manifest = apps / manifest.name
+    if dest_manifest.exists() or dest_dir.exists():
+        raise ValueError(f"Duplicate Steam game installation: {manifest.name} ({name})")
+    if (apps / "common").is_dir() and any(
+        existing.name.lower() == name.lower() for existing in (apps / "common").iterdir()
+    ):
+        raise ValueError(f"Colliding Steam game directory: {name}")
     source_dir = manifest.parent / "common" / name
     if (source_dir.parent.is_symlink() or source_dir.is_symlink() or not source_dir.is_dir()
             or any(f.is_symlink() or not (f.is_dir() or f.is_file()) for f in source_dir.rglob("*"))):
         raise ValueError("A game needs a regular directory without links")
-    shutil.copytree(source_dir, apps / "common" / name)
-    (apps / manifest.name).write_text("\n".join(rows) + "\n", encoding="utf-8")
+    shutil.copytree(source_dir, dest_dir)
+    dest_manifest.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

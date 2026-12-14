@@ -5,6 +5,7 @@ The guest has no access to host profiles or the host X display. The web
 option grants public HTTP and HTTPS access to the catalog browser.
 """
 import argparse
+import ipaddress
 import os
 from pathlib import Path
 import platform
@@ -219,7 +220,7 @@ class Image:
             self.put(mesa / "share/vulkan/icd.d/lvp_icd.json", "usr/share/vulkan/icd.d/lvp_icd.json")
             self.binary("/usr/bin/vulkaninfo")
 
-    def wine(self, release, steam, game, fonts):
+    def wine(self, release, steam, games, fonts):
         # Initialize the prefix before importing any Windows program.
         if os.getuid() != 1000:
             raise ValueError("The Wine image needs the guest UID 1000 for its overlay files")
@@ -247,7 +248,7 @@ class Image:
             from steam_client import install, install_game
             client = self.root / "prefix/drive_c/Program Files (x86)/Steam"
             install(steam, client)
-            if game:
+            for game in games:
                 install_game(game, client)
             self.put(HERE / "steam.sh", "apps/steam.sh")
 
@@ -303,6 +304,66 @@ class Image:
             self.put("/usr/share/X11/app-defaults/" + name)
         for family in ("75dpi", "misc"):
             self.directory("/usr/share/fonts/" + family)
+
+
+DEFAULT_VR_TCP_PORT = 9950
+DEFAULT_VR_UDP_FIRST = 50000
+DEFAULT_VR_UDP_LAST = 50063
+RESERVED_VR_PORTS = {5900, 8080}
+NAT_EPHEMERAL_START = 32768
+NAT_EPHEMERAL_END = 49152
+
+
+def _valid_vr_port(port):
+    return (
+        1024 <= port <= 65535
+        and port not in RESERVED_VR_PORTS
+        and not (NAT_EPHEMERAL_START <= port < NAT_EPHEMERAL_END)
+    )
+
+
+def normalize_vr_peer(spec):
+    """Validate and normalize --vr-peer IP[:TCP_PORT[:UDP_FIRST-UDP_LAST]] to match guest_net.rs."""
+    parts = spec.split(":")
+    if len(parts) not in (1, 2, 3):
+        raise ValueError("expected IP, IP:TCP_PORT, or IP:TCP_PORT:UDP_FIRST-UDP_LAST")
+    try:
+        addr = ipaddress.IPv4Address(parts[0])
+    except ValueError as err:
+        raise ValueError(f"invalid IPv4 VR peer address: {parts[0]}") from err
+    octets = addr.packed
+    is_rfc1918 = (
+        octets[0] == 10
+        or (octets[0] == 172 and 16 <= octets[1] <= 31)
+        or (octets[0] == 192 and octets[1] == 168)
+    )
+    if (
+        not is_rfc1918
+        or octets in (bytes((10, 77, 0, 1)), bytes((10, 77, 0, 2)))
+        or octets[3] in (0, 255)
+    ):
+        raise ValueError(f"VR peer must be a unicast RFC1918 LAN IPv4 address: {parts[0]}")
+    if len(parts) == 1:
+        return f"{addr}:{DEFAULT_VR_TCP_PORT}:{DEFAULT_VR_UDP_FIRST}-{DEFAULT_VR_UDP_LAST}"
+    if not (parts[1].isascii() and parts[1].isdigit()):
+        raise ValueError(f"invalid VR TCP port: {parts[1]}")
+    tcp_port = int(parts[1])
+    if not _valid_vr_port(tcp_port):
+        raise ValueError(f"disallowed VR TCP port: {tcp_port}")
+    if len(parts) == 2:
+        return f"{addr}:{tcp_port}"
+    first_s, sep, last_s = parts[2].partition("-")
+    if not sep or not (first_s.isascii() and first_s.isdigit()) or not (last_s.isascii() and last_s.isdigit()):
+        raise ValueError(f"invalid VR UDP port range: {parts[2]}")
+    first, last = int(first_s), int(last_s)
+    if not (1024 <= first <= last <= 65535 and last - first < 64):
+        raise ValueError(f"VR UDP port range must span 1..=64 unprivileged ports: {parts[2]}")
+    if (
+        any(first <= reserved <= last for reserved in RESERVED_VR_PORTS)
+        or (first < NAT_EPHEMERAL_END and last >= NAT_EPHEMERAL_START)
+    ):
+        raise ValueError(f"VR UDP port range overlaps reserved or NAT ports: {parts[2]}")
+    return f"{addr}:{tcp_port}:{first}-{last}"
 
 
 def bind_homes(catalog, bindings):
@@ -365,10 +426,25 @@ def main():
                         help="optional built cranvr SteamVR driver directory (driver.vrdrivermanifest + bin/win64/driver_cranvr.dll; requires --wine or --steam)")
     parser.add_argument("--vr-net", metavar="KERNEL_RELEASE",
                         help="include /mnt/net and tun.ko for scoped offline VR LAN grants without enabling +web")
+    parser.add_argument("--vr-peer", metavar="IP[:TCP_PORT[:UDP_FIRST-UDP_LAST]]",
+                        help="emit +nvenc+vr=<peer> grant in LINUX.CFG (bare IP defaults to :9950:50000-50063; requires --venus and --cranvr-nvenc-host)")
     parser.add_argument("--dxvk", type=Path,
                         help="trusted DXVK directory (x64/ and optional x32/ d3d11/dxgi/d3d10core/d3d9 DLLs) for Wine/Steam")
-    parser.add_argument("--game", type=Path, help="one appmanifest file in a trusted Windows library")
+    parser.add_argument("--game", type=Path, action="append", default=[],
+                        help="one appmanifest file in a trusted Windows library (repeatable, e.g. SteamVR + game)")
     args = parser.parse_args()
+    vr_peer = None
+    if args.vr_peer:
+        if not args.venus:
+            parser.error("--vr-peer needs --venus")
+        if not args.cranvr_nvenc_host:
+            parser.error("--vr-peer needs --cranvr-nvenc-host")
+        if not (args.wine or args.steam):
+            parser.error("--vr-peer needs --wine or --steam")
+        try:
+            vr_peer = normalize_vr_peer(args.vr_peer)
+        except ValueError as error:
+            parser.error(str(error))
     if args.venus and args.lavapipe:
         parser.error("--venus and --lavapipe are mutually exclusive")
     if args.venus_check and not args.venus:
@@ -458,6 +534,7 @@ def main():
         if args.calculator:
             image.calculator()
             catalog += "desktop calc Calculator\n"
+        vr_opt = f"+nvenc+vr={vr_peer}" if vr_peer else ""
         if args.wine or args.steam:
             if not args.venus:
                 image.software_graphics(args.lavapipe)
@@ -466,14 +543,15 @@ def main():
                 image.install_dxvk(args.dxvk)
             if args.steamvr_driver:
                 image.install_steamvr_driver(args.steamvr_driver)
-            catalog += f"desktop wine{render_opt} Wine configuration\n"
+            wine_vr = vr_opt if not args.steam else ""
+            catalog += f"desktop wine{render_opt}{wine_vr} Wine configuration\n"
         if args.steam:
             label = "Steam for Windows"
             if args.steam_no_cef_sandbox:
                 print("Warning: Steam will run without its internal CEF sandbox in this image")
                 image.write("steam-no-cef-sandbox", "1\n")
                 label = "Steam (CEF sandbox off)"
-            catalog += f"desktop steam+web+ports=27015-27050+ram=3072{render_opt} {label}\n"
+            catalog += f"desktop steam+web+ports=27015-27050+ram=3072{render_opt}{vr_opt} {label}\n"
         if group:
             image.shared_session(group)
             grant = "+web" if args.share_web else ""

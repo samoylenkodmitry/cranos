@@ -163,9 +163,24 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dummy = Path(td) / "dummy"
             dummy.mkdir()
+            dummy_bin = Path(td) / "dummy_host"
+            dummy_bin.write_bytes(b"")
             for extra, msg in (
                 (["--cranvr-vk-layer", str(dummy)], "--cranvr-vk-layer needs --venus"),
                 (["--steamvr-driver", str(dummy)], "--steamvr-driver needs --wine or --steam"),
+                (["--vr-peer", "192.168.1.42"], "--vr-peer needs --venus"),
+                (["--venus", str(dummy), "--vr-peer", "192.168.1.42"], "--vr-peer needs --cranvr-nvenc-host"),
+                (
+                    ["--venus", str(dummy), "--cranvr-nvenc-host", str(dummy_bin), "--vr-peer", "192.168.1.42"],
+                    "--vr-peer needs --wine or --steam",
+                ),
+                (
+                    [
+                        "--venus", str(dummy), "--cranvr-nvenc-host", str(dummy_bin),
+                        "--wine", "6.18.0-test", "--vr-peer", "8.8.8.8",
+                    ],
+                    "VR peer must be a unicast RFC1918 LAN IPv4 address",
+                ),
             ):
                 with self.subTest(extra=extra):
                     res = subprocess.run(
@@ -463,6 +478,43 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 78, (res.stdout, res.stderr))
                 self.assertFalse(wine_marker.exists(), "Wine must not start when VR host is not ready")
                 self.assertTrue(preserved_file.exists(), "must not delete overridden control file")
+
+    def test_build_py_normalize_vr_peer_matches_guest_net_rules(self) -> None:
+        sys.path.insert(0, str(HERE))
+        try:
+            import build as build_mod
+        finally:
+            sys.path.remove(str(HERE))
+        self.assertEqual(
+            build_mod.normalize_vr_peer("192.168.1.42"),
+            "192.168.1.42:9950:50000-50063",
+        )
+        self.assertEqual(
+            build_mod.normalize_vr_peer("10.0.1.5:9950"),
+            "10.0.1.5:9950",
+        )
+        self.assertEqual(
+            build_mod.normalize_vr_peer("172.16.4.8:9950:9951-9966"),
+            "172.16.4.8:9950:9951-9966",
+        )
+        for bad in (
+            "8.8.8.8",
+            "10.77.0.1",
+            "10.77.0.2",
+            "192.168.1.0",
+            "192.168.1.255",
+            "192.168.1.42:5900",
+            "192.168.1.42:8080",
+            "192.168.1.42:32768",
+            "192.168.1.42:9950:8070-8090",
+            "192.168.1.42:9950:32760-32770",
+            "192.168.1.42:9950:50000-50064",
+            "192.168.1.42:9950:50010-50005",
+            "192.168.1.42:abc",
+            "192.168.1.42:9950²",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                build_mod.normalize_vr_peer(bad)
 
 
 if __name__ == "__main__":

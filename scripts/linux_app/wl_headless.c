@@ -100,6 +100,8 @@ struct dmabuf_buffer {
     VkImage image;
     VkDeviceMemory memory;
     int imported;
+    struct wl_resource *resource;
+    unsigned readers;
 };
 
 struct seat_resource {
@@ -127,7 +129,12 @@ struct surface_state {
     struct wl_resource *resource;
     struct wl_list all_link;
 
+    // At most one unsubmitted dma-buf. Only ready surfaces join the FIFO.
     struct late_buffer late;
+    struct dmabuf_buffer *queued;
+    struct wl_list ready_link;
+    uint64_t wait_start;
+    int latched;
     struct wl_resource *pending_buffer;
     struct wl_listener pending_destroy;
     int has_pending_buffer;
@@ -173,6 +180,15 @@ struct surface_state {
     int is_cursor;
 };
 
+// One command buffer, staging allocation and fence belong to this transfer.
+// The image survives both wl_buffer destruction and a cancelled surface.
+struct readback {
+    struct surface_state *surface;
+    struct dmabuf_buffer *buffer;
+    uint64_t start, submitted;
+    int latched, expired;
+};
+
 struct server_state {
     struct wl_display *display;
     struct wl_event_source *input_timer;
@@ -203,6 +219,9 @@ struct server_state {
     uint64_t frame_count;
 
     struct vk_state vk;
+    struct readback transfer;
+    struct wl_event_source *fence_timer;
+    struct wl_list ready;
 
     uint32_t *canvas;
     uint32_t *rgba_scratch;
@@ -533,8 +552,6 @@ fail:
 }
 
 static void vk_cleanup(struct vk_state *vk) {
-    if (vk->device)
-        vkDeviceWaitIdle(vk->device);
     if (vk->staging_ptr)
         vkUnmapMemory(vk->device, vk->staging_mem);
     if (vk->staging_buf)
@@ -726,32 +743,15 @@ static int vk_import_dmabuf(struct server_state *srv, struct dmabuf_buffer *db, 
     return 0;
 }
 
-static enum outcome vk_wait_sync_fd(int sync_fd, int timeout_ms) {
-    if (sync_fd < 0)
-        return FAILED;
-    uint64_t deadline = monotonic_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000000ULL;
-    for (;;) {
-        uint64_t now = monotonic_ns();
-        int rem_ms = 0;
-        if (now < deadline) {
-            uint64_t diff_ms = (deadline - now + 999999ULL) / 1000000ULL;
-            rem_ms = diff_ms > (uint64_t)timeout_ms ? timeout_ms : (int)diff_ms;
-        }
-        struct pollfd pfd = { .fd = sync_fd, .events = POLLIN };
-        int r = poll(&pfd, 1, rem_ms);
-        if (r < 0) {
-            if (errno == EINTR)
-                continue;
-            return FAILED;
-        }
-        if (r == 0)
-            return EXPIRED;
-        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
-            return FAILED;
-        if ((pfd.revents & POLLIN) != 0)
-            return FINISHED;
-        return FAILED;
-    }
+static enum outcome buffer_status(int fd) {
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    int r;
+    do {
+        r = poll(&pfd, 1, 0);
+    } while (r < 0 && errno == EINTR);
+    if (!r)
+        return EXPIRED;
+    return r > 0 && pfd.revents == POLLIN ? FINISHED : FAILED;
 }
 
 static uint64_t vk_readback_fence_timeout_ns(void) {
@@ -776,29 +776,8 @@ static int vk_readback_sync_timeout_ms(void) {
     return 500;
 }
 
-static int vk_readback_dmabuf(struct server_state *srv, struct dmabuf_buffer *db,
-                              uint32_t *dst_xrgb, int *out_has_alpha, int timeout_ms) {
+static int submit_readback(struct server_state *srv, struct dmabuf_buffer *db) {
     struct vk_state *vk = &srv->vk;
-    if (!vk->enabled || vk->lost || !db->imported || db->sync_fd < 0)
-        return -1;
-
-    VkFormat vk_fmt;
-    int swap_rb = 0, has_alpha = 0;
-    if (drm_format_to_vk(db->format, &vk_fmt, &swap_rb, &has_alpha) != 0)
-        return -1;
-    *out_has_alpha = has_alpha;
-
-    uint64_t start = timing_begin(&srv->timing);
-    enum outcome ready = vk_wait_sync_fd(db->sync_fd, timeout_ms);
-    timing_end(&srv->timing, BUFFER_READY, start, ready);
-    if (ready != FINISHED) {
-        fprintf(stderr, "wl_headless: dmabuf wait %s", ready == EXPIRED ? "timed out" : "failed");
-        if (start)
-            fprintf(stderr, " after %llu us", (unsigned long long)((monotonic_ns() - start) / 1000));
-        fputc('\n', stderr);
-        return ready == EXPIRED ? 1 : -1;
-    }
-
     VkDeviceSize byte_size = (VkDeviceSize)db->width * (VkDeviceSize)db->height * 4ULL;
     if (vk_ensure_staging(srv, byte_size) != 0)
         return -1;
@@ -876,9 +855,9 @@ static int vk_readback_dmabuf(struct server_state *srv, struct dmabuf_buffer *db
     };
     if (vkResetFences(vk->device, 1, &vk->fence) != VK_SUCCESS)
         return -1;
-    start = timing_begin(&srv->timing);
+    uint64_t start = monotonic_ns();
     VkResult sub_res = vkQueueSubmit(vk->queue, 1, &si, vk->fence);
-    uint64_t submitted = timing_begin(&srv->timing);
+    uint64_t submitted = monotonic_ns();
     timing_record_phase(&srv->timing, SUBMISSION, start, submitted,
                         sub_res == VK_SUCCESS ? FINISHED : FAILED);
     if (sub_res != VK_SUCCESS) {
@@ -889,24 +868,18 @@ static int vk_readback_dmabuf(struct server_state *srv, struct dmabuf_buffer *db
         }
         return -1;
     }
-    VkResult wait_res = vkWaitForFences(vk->device, 1, &vk->fence, VK_TRUE,
-                                        vk_readback_fence_timeout_ns());
-    uint64_t finished = timing_begin(&srv->timing);
-    enum outcome outcome = wait_res == VK_SUCCESS ? FINISHED : wait_res == VK_TIMEOUT ? EXPIRED : FAILED;
-    timing_record_phase(&srv->timing, FENCE_WAIT, submitted, finished, outcome);
-    timing_record_phase(&srv->timing, READBACK, start, finished, outcome);
-    if (wait_res != VK_SUCCESS) {
-        /* Submission is already in flight: drain before returning so neither cmd,
-         * staging_buf, nor db->image can be reused or freed while referenced by the GPU. */
-        fprintf(stderr, "wl_headless: vkWaitForFences failed (%d), draining queue\n", wait_res);
-        VkResult drain = vkQueueWaitIdle(vk->queue);
-        if (drain != VK_SUCCESS) {
-            fprintf(stderr, "wl_headless: queue drain failed (%d); stopping compositor\n", drain);
-            vk->lost = 1;
-        }
-        return -1;
-    }
+    srv->transfer.start = start;
+    srv->transfer.submitted = submitted;
+    return 0;
+}
 
+static int copy_readback(struct vk_state *vk, struct dmabuf_buffer *db,
+                         uint32_t *dst_xrgb, int *out_has_alpha) {
+    VkFormat fmt;
+    int swap_rb, has_alpha;
+    if (drm_format_to_vk(db->format, &fmt, &swap_rb, &has_alpha))
+        return -1;
+    *out_has_alpha = has_alpha;
     if (!vk->staging_coherent) {
         VkMappedMemoryRange rng = {
             .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
@@ -914,7 +887,8 @@ static int vk_readback_dmabuf(struct server_state *srv, struct dmabuf_buffer *db
             .offset = 0,
             .size = VK_WHOLE_SIZE,
         };
-        vkInvalidateMappedMemoryRanges(vk->device, 1, &rng);
+        if (vkInvalidateMappedMemoryRanges(vk->device, 1, &rng) != VK_SUCCESS)
+            return -1;
     }
 
     size_t count = (size_t)db->width * (size_t)db->height;
@@ -1617,7 +1591,6 @@ static void dmabuf_buffer_free(struct dmabuf_buffer *db) {
         return;
     struct vk_state *vk = &db->server->vk;
     if (vk->device && (db->image || db->memory)) {
-        vkDeviceWaitIdle(vk->device);
         if (db->image)
             vkDestroyImage(vk->device, db->image, NULL);
         if (db->memory)
@@ -1628,8 +1601,42 @@ static void dmabuf_buffer_free(struct dmabuf_buffer *db) {
     free(db);
 }
 
+static void release_reader(struct dmabuf_buffer *db) {
+    if (--db->readers)
+        return;
+    if (!db->resource)
+        dmabuf_buffer_free(db);
+    else if (!db->server->shutting_down)
+        wl_buffer_send_release(db->resource);
+}
+
+static void cancel_queued(struct surface_state *s) {
+    if (!s->queued)
+        return;
+    clear_late_buffer(&s->late);
+    wl_list_remove(&s->ready_link);
+    wl_list_init(&s->ready_link);
+    release_reader(s->queued);
+    s->queued = NULL;
+}
+
 static void dmabuf_buffer_destroy_handler(struct wl_resource *res) {
-    dmabuf_buffer_free(wl_resource_get_user_data(res));
+    struct dmabuf_buffer *db = wl_resource_get_user_data(res);
+    db->resource = NULL;
+    if (!db->readers) {
+        dmabuf_buffer_free(db);
+        return;
+    }
+
+    // Keep the image alive while removing queued references. Only a submitted
+    // transfer may retain the image beyond the lifetime of the resource.
+    ++db->readers;
+    struct surface_state *s;
+    wl_list_for_each(s, &db->server->surfaces, all_link) {
+        if (s->queued == db)
+            cancel_queued(s);
+    }
+    release_reader(db);
 }
 
 static const struct wl_buffer_interface dmabuf_buffer_impl = {
@@ -1738,13 +1745,7 @@ static int ingest_shm_buffer(struct surface_state *s, struct wl_shm_buffer *shm)
     return 0;
 }
 
-static int ingest_dmabuf_buffer(struct surface_state *s, struct dmabuf_buffer *db, int timeout_ms) {
-    if (!s->server->vk.enabled) {
-        s->mapped = 0;
-        return 0;
-    }
-    if (db->width <= 0 || db->height <= 0 || db->width > MAX_CANVAS_W || db->height > MAX_CANVAS_H)
-        return -1;
+static int apply_readback(struct surface_state *s, struct dmabuf_buffer *db) {
     /* Keep the previous surface buffer intact until Vulkan readback succeeds. */
     uint32_t *target = s->pixels;
     int new_alloc = 0;
@@ -1755,7 +1756,7 @@ static int ingest_dmabuf_buffer(struct surface_state *s, struct dmabuf_buffer *d
         new_alloc = 1;
     }
     int has_alpha = 0;
-    int rc = vk_readback_dmabuf(s->server, db, target, &has_alpha, timeout_ms);
+    int rc = copy_readback(&s->server->vk, db, target, &has_alpha);
     if (rc) {
         if (new_alloc)
             free(target);
@@ -1826,7 +1827,9 @@ static void surface_destroy_handler(struct wl_resource *res) {
         set_focused_surface(srv, next_window(srv, s));
 
     wl_list_remove(&s->all_link);
-    clear_late_buffer(&s->late, !srv->shutting_down);
+    cancel_queued(s);
+    if (srv->transfer.surface == s)
+        srv->transfer.surface = NULL;
     clear_pending_buffer(s);
     for (int i = 0; i < MAX_FRAME_CBS; ++i) {
         if (s->frame_cbs[i]) {
@@ -1931,7 +1934,7 @@ static void fire_frame_callbacks(struct surface_state *s, uint32_t t) {
     }
 }
 
-static void update_surface(struct surface_state *s, int active, int was_mapped, int updated) {
+static void update_surface(struct surface_state *s, int active, int was_mapped, int updated, int latched) {
     struct server_state *srv = s->server;
     struct surface_state *root = surface_root(s);
     if (srv->switch_windows && s->xdg_toplevel) {
@@ -1944,7 +1947,7 @@ static void update_surface(struct surface_state *s, int active, int was_mapped, 
     }
 
     /* Composite immediately for roots, popups, and desync subsurfaces. */
-    int should_present = updated && (!s->parent || !s->sub_sync || s->late.latched);
+    int should_present = updated && (!s->parent || !s->sub_sync || latched);
     if (!s->parent && !wl_list_empty(&s->children))
         should_present = 1;
     // Keep the background client's buffers and frame callbacks current.
@@ -1954,17 +1957,139 @@ static void update_surface(struct surface_state *s, int active, int was_mapped, 
         present_canvas(srv);
 }
 
-static void present_late_buffer(struct late_buffer *late) {
+static int poll_readback(void *data);
+static void buffer_ready(struct late_buffer *late, enum outcome result);
+
+static void stop_readback(struct server_state *srv) {
+    srv->vk.lost = 1;
+    wl_display_terminate(srv->display);
+}
+
+static int watch_producer(struct surface_state *s) {
+    uint64_t elapsed_ms = (monotonic_ns() - s->wait_start) / 1000000;
+    unsigned limit = vk_readback_sync_timeout_ms() + 2000;
+    return elapsed_ms < limit &&
+           defer_buffer(&s->late, wl_display_get_event_loop(s->server->display),
+                        s->queued->sync_fd, limit - elapsed_ms, buffer_ready);
+}
+
+static void start_next_readback(struct server_state *srv) {
+    while (!srv->transfer.buffer && !wl_list_empty(&srv->ready) && !srv->vk.lost) {
+        struct surface_state *s = wl_container_of(srv->ready.next, s, ready_link);
+        struct dmabuf_buffer *db = s->queued;
+        wl_list_remove(&s->ready_link);
+        wl_list_init(&s->ready_link);
+        // Recheck just before submission. A different producer may have
+        // acquired the image while this surface waited behind another.
+        enum outcome ready = buffer_status(db->sync_fd);
+        if (ready != FINISHED) {
+            if (ready == EXPIRED && watch_producer(s))
+                continue;
+            timing_end(&srv->timing, BUFFER_READY, s->wait_start, ready);
+            cancel_queued(s);
+            continue;
+        }
+        s->queued = NULL;
+        if (!srv->fence_timer)
+            srv->fence_timer = wl_event_loop_add_timer(wl_display_get_event_loop(srv->display),
+                                                        poll_readback, srv);
+        // Arm before submitting. Failure must leave the image safe to release.
+        if (!srv->fence_timer || wl_event_source_timer_update(srv->fence_timer, 1) < 0) {
+            release_reader(db);
+            stop_readback(srv);
+            return;
+        }
+        if (submit_readback(srv, db)) {
+            release_reader(db);
+            if (srv->vk.lost)
+                stop_readback(srv);
+            continue;
+        }
+        srv->transfer.buffer = db;
+        srv->transfer.surface = s;
+        srv->transfer.latched = s->latched;
+    }
+}
+
+static int poll_readback(void *data) {
+    struct server_state *srv = data;
+    struct readback *job = &srv->transfer;
+    if (!job->buffer)
+        return 0;
+    VkResult status = vkGetFenceStatus(srv->vk.device, srv->vk.fence);
+    uint64_t now = monotonic_ns();
+    if (status == VK_NOT_READY) {
+        if (!job->expired && now - job->submitted >= vk_readback_fence_timeout_ns()) {
+            // Discard the overdue frame but keep polling until it is safe to
+            // reuse its resources. A blocked queue must not block input.
+            job->expired = 1;
+            job->surface = NULL;
+            timing_record_phase(&srv->timing, FENCE_WAIT, job->submitted, now, EXPIRED);
+            timing_record_phase(&srv->timing, READBACK, job->start, now, EXPIRED);
+            fprintf(stderr, "wl_headless: readback fence timed out\n");
+        }
+        if (wl_event_source_timer_update(srv->fence_timer, job->expired ? 16 : 1) == 0)
+            return 0;
+        status = VK_ERROR_UNKNOWN;
+    }
+    if (!job->expired) {
+        enum outcome result = status == VK_SUCCESS ? FINISHED : FAILED;
+        timing_record_phase(&srv->timing, FENCE_WAIT, job->submitted, now, result);
+        timing_record_phase(&srv->timing, READBACK, job->start, now, result);
+    }
+    if (status != VK_SUCCESS) {
+        // Keep all references until shutdown drains the device.
+        fprintf(stderr, "wl_headless: readback fence failed (%d)\n", status);
+        stop_readback(srv);
+        return 0;
+    }
+    struct surface_state *s = job->surface;
+    if (s) {
+        int was_mapped = s->mapped;
+        struct surface_state *root = surface_root(s);
+        int active = root == srv->focused_surface || popup_visible(srv, root);
+        if (!apply_readback(s, job->buffer))
+            update_surface(s, active, was_mapped, 1, job->latched);
+    }
+    release_reader(job->buffer);
+    *job = (struct readback){0};
+    start_next_readback(srv);
+    return 0;
+}
+
+static void buffer_ready(struct late_buffer *late, enum outcome result) {
     struct surface_state *s = wl_container_of(late, s, late);
     struct server_state *srv = s->server;
-    struct surface_state *root = surface_root(s);
-    struct dmabuf_buffer *db = wl_resource_get_user_data(late->buffer);
-    int was_mapped = s->mapped;
-    // Recheck readiness without blocking in case another writer took the buffer.
-    if (db && !ingest_dmabuf_buffer(s, db, 0))
-        update_surface(s, root == srv->focused_surface || popup_visible(srv, root), was_mapped, 1);
-    if (srv->vk.lost)
-        wl_display_terminate(srv->display);
+    uint64_t now = monotonic_ns();
+    // Preserve the original slow-buffer diagnostic during the extra grace period.
+    enum outcome measured = result;
+    if (result == FINISHED && now - s->wait_start > (uint64_t)vk_readback_sync_timeout_ms() * 1000000)
+        measured = EXPIRED;
+    timing_record_phase(&srv->timing, BUFFER_READY, s->wait_start, now, measured);
+    if (result != FINISHED) {
+        cancel_queued(s);
+        return;
+    }
+    wl_list_insert(srv->ready.prev, &s->ready_link);
+    start_next_readback(srv);
+}
+
+static void queue_readback(struct surface_state *s, struct dmabuf_buffer *db) {
+    struct server_state *srv = s->server;
+    if (srv->vk.lost || !db->imported || db->sync_fd < 0) {
+        release_reader(db);
+        return;
+    }
+    s->queued = db;
+    s->latched = !s->parent || !s->sub_sync;
+    s->wait_start = monotonic_ns();
+    enum outcome ready = buffer_status(db->sync_fd);
+    if (ready == EXPIRED) {
+        if (watch_producer(s))
+            return;
+        ready = FAILED;
+    }
+    buffer_ready(&s->late, ready);
 }
 
 static void surface_commit(struct wl_client *client, struct wl_resource *res) {
@@ -1983,8 +2108,10 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     /* Apply double-buffered subsurface positions on parent commit. */
     struct surface_state *child;
     wl_list_for_each(child, &s->children, sub_link) {
-        if (child->late.buffer)
-            child->late.latched = 1;
+        if (child->queued)
+            child->latched = 1;
+        if (srv->transfer.surface == child)
+            srv->transfer.latched = 1;
         child->sub_x = child->pending_sub_x;
         child->sub_y = child->pending_sub_y;
     }
@@ -1995,9 +2122,23 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     int updated = 0;
     if (s->has_pending_buffer) {
         struct wl_resource *buf = s->pending_buffer;
-        clear_late_buffer(&s->late, s->late.buffer != buf);
+        struct dmabuf_buffer *db = NULL;
+        if (buf && wl_resource_instance_of(buf, &wl_buffer_interface, &dmabuf_buffer_impl))
+            db = wl_resource_get_user_data(buf);
+        // Acquire before dropping a previous use of the same wl_buffer.
+        if (db) {
+            db->resource = buf;
+            ++db->readers;
+        }
+        cancel_queued(s);
+        // A completed older GPU frame can still precede a queued one. Never
+        // paint over a newer synchronous commit or an explicit unmap.
+        if (!db && srv->transfer.surface == s)
+            srv->transfer.surface = NULL;
         clear_pending_buffer(s);
-        if (!buf) {
+        if (!buf || (db && !srv->vk.enabled)) {
+            if (db)
+                release_reader(db);
             s->mapped = 0;
             updated = 1;
         } else {
@@ -2010,32 +2151,15 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                 }
                 if (ingest_shm_buffer(s, shm) == 0)
                     updated = 1;
-            } else if (wl_resource_instance_of(buf, &wl_buffer_interface, &dmabuf_buffer_impl)) {
-                struct dmabuf_buffer *db = wl_resource_get_user_data(buf);
-                if (srv->verbose) {
-                    fprintf(stderr, "wl_headless: commit dmabuf %dx%d sub=%d sync=%d vp=%dx%d\n",
-                            db ? db->width : 0, db ? db->height : 0,
-                            s->parent != NULL, s->sub_sync, s->vp_w, s->vp_h);
-                }
-                if (db) {
-                    int rc = ingest_dmabuf_buffer(s, db, vk_readback_sync_timeout_ms());
-                    updated = rc == 0;
-                    if (rc > 0)
-                        defer_buffer(&s->late, wl_display_get_event_loop(srv->display),
-                                     buf, db->sync_fd, 2000, !s->parent || !s->sub_sync,
-                                     present_late_buffer);
-                }
+            } else if (db) {
+                queue_readback(s, db);
             }
-            if (srv->vk.lost) {
-                wl_display_terminate(srv->display);
-                return;
-            }
-            if (!s->late.buffer)
+            if (!db)
                 wl_buffer_send_release(buf);
         }
     }
 
-    update_surface(s, active, was_mapped, updated);
+    update_surface(s, active, was_mapped, updated, 0);
 
     uint32_t t = now_msec();
     fire_frame_callbacks(s, t);
@@ -2091,6 +2215,7 @@ static void compositor_create_surface(struct wl_client *client, struct wl_resour
     s->scale = 1;
     s->pending_scale = 1;
     s->sub_sync = 1;
+    wl_list_init(&s->ready_link);
     wl_list_init(&s->children);
     wl_list_init(&s->sub_link);
     struct wl_resource *sr = wl_resource_create(client, &wl_surface_interface,
@@ -3337,6 +3462,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    wl_list_init(&srv.ready);
     wl_list_init(&srv.surfaces);
     wl_list_init(&srv.outputs);
     wl_list_init(&srv.pointers);
@@ -3419,6 +3545,14 @@ int main(int argc, char **argv) {
         close(srv.event_fifo_fd);
     if (srv.input_timer)
         wl_event_source_remove(srv.input_timer);
+    if (srv.fence_timer)
+        wl_event_source_remove(srv.fence_timer);
+    if (srv.transfer.buffer) {
+        // Only shutdown can block. No GPU object may be destroyed early.
+        vkDeviceWaitIdle(srv.vk.device);
+        release_reader(srv.transfer.buffer);
+        srv.transfer = (struct readback){0};
+    }
     wl_display_destroy_clients(srv.display);
     wl_display_destroy(srv.display);
     vk_cleanup(&srv.vk);

@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use crate::mem;
 use crate::ring0;
 use cranos_runtime::guest::{Budget, Window};
-use cranos_runtime::guest_memory::{Lease, SLOTS};
+use cranos_runtime::guest_memory::{GuestRamLayout, Lease, SLOTS};
 
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_VM_CR: u32 = 0xC001_0114;
@@ -696,6 +696,39 @@ fn require_svm_caps() -> Result<SvmCaps, String> {
     Ok(caps)
 }
 
+unsafe fn write_linux_e820(
+    gbase: u64,
+    boot_params_gpa: u64,
+    ram_bytes: usize,
+    include_ecam: bool,
+) {
+    let layout = GuestRamLayout::new(ram_bytes);
+    let e820 = (gbase + boot_params_gpa + 0x2D0) as *mut u8;
+    let mut count = 0u8;
+    let mut push = |addr: u64, size: u64, ty: u32| {
+        let p = unsafe { e820.add((count as usize) * 20) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(addr.to_le_bytes().as_ptr(), p, 8);
+            core::ptr::copy_nonoverlapping(size.to_le_bytes().as_ptr(), p.add(8), 8);
+            core::ptr::copy_nonoverlapping(ty.to_le_bytes().as_ptr(), p.add(16), 4);
+        }
+        count += 1;
+    };
+    push(0, 0x0009_FC00, 1);
+    push(0x0010_0000, layout.low_bytes().saturating_sub(0x0010_0000), 1);
+    if include_ecam {
+        push(
+            crate::pci_passthrough::VIRTUAL_ECAM_BASE,
+            crate::pci_passthrough::VIRTUAL_ECAM_SIZE,
+            2,
+        );
+    }
+    if let Some(high) = layout.high_gpa_range() {
+        push(high.start, high.end - high.start, 1);
+    }
+    unsafe { wr_u8(gbase + boot_params_gpa, 0x1E8, count) };
+}
+
 unsafe fn map_npt_2mib(pages: &SvmProbePages, guest_hpa: u64, size_bytes: usize) {
     unsafe {
         core::ptr::write_bytes(pages.npt_pml4_pa as *mut u8, 0, 4096);
@@ -924,7 +957,7 @@ async unsafe fn run_guest_sliced(
         local_venus,
     } = launch;
     let _caps = require_svm_caps()?;
-    let bytes = mem_mib.clamp(4, MAX_NPT_PD_PAGES * 1024) << 20;
+    let bytes = mem_mib.clamp(4, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB) << 20;
     let ram = DisposableGuestRam::allocate(bytes)?;
     let pages = get_or_alloc_pages(ram.lease.slot())?;
     // The arena may have held a different guest or model. Clear every page
@@ -968,7 +1001,11 @@ async unsafe fn run_guest_sliced(
     //   5. display_outer_guard drops fifth: verifies post-FLR BAR1 aperture and redraws desktop.
     //   6. ram drops sixth: returns guest RAM to the arena only if not quarantined.
     //   7. venus_lease drops last: detaches from VenusBridge and stops GPU-service VM if last client.
-    let need_dynamic_npt = pci_passthrough.is_some() || venus_lease.is_some() || local_venus.is_some();
+    let ram_layout = GuestRamLayout::new(ram.size_bytes);
+    let need_dynamic_npt = pci_passthrough.is_some()
+        || venus_lease.is_some()
+        || local_venus.is_some()
+        || ram_layout.has_high_ram();
     let mut dynamic_npt = if need_dynamic_npt {
         Some(crate::npt::NptTable::new_guest_ram(ram.phys_base, ram.size_bytes)?)
     } else {
@@ -1020,7 +1057,7 @@ async unsafe fn run_guest_sliced(
     let display_inner_guard = display_outer_guard.as_ref().map(|_| DisplayBar1InnerGuard);
 
     let arena_bytes_during = ram.size_bytes;
-    if load_gpa < 0x8000 || load_gpa.saturating_add(image.len() as u64) > ram.size_bytes as u64 {
+    if load_gpa < 0x8000 || load_gpa.saturating_add(image.len() as u64) > ram_layout.low_bytes() {
         return Err(String::from("64-bit guest image out of disposable RAM bounds"));
     }
 
@@ -1108,7 +1145,7 @@ async unsafe fn run_guest_sliced(
             (0x08u16, 0x10u16, 0x17u32)
         };
         wr_u64(gbase, 0x2000, 0x3000 | 0x03);
-        let chunks = (ram.size_bytes >> 21).min(MAX_NPT_PD_PAGES * 512);
+        let chunks = ((ram_layout.low_bytes() as usize) >> 21).min(MAX_NPT_PD_PAGES * 512);
         let pds = chunks.div_ceil(512);
         for pd_i in 0..pds {
             let pd_gpa = 0x4000u64 + (pd_i as u64) * 0x1000;
@@ -1425,8 +1462,8 @@ async unsafe fn run_guest_sliced(
                             let is_rep = (exit_info1 & (1 << 3)) != 0;
                             let count = if is_rep { regs.rcx } else { 1 }.min(4096);
                             for _ in 0..count {
-                                if regs.rsi < ram.size_bytes as u64 {
-                                    let b = core::ptr::read_volatile((gbase + regs.rsi) as *const u8);
+                                if let Some(host) = ram_layout.host_addr(gbase, regs.rsi, 1) {
+                                    let b = core::ptr::read_volatile(host as *const u8);
                                     uart.write_port(port, b, &mut serial_out);
                                 }
                                 regs.rsi = regs.rsi.wrapping_add(1);
@@ -1606,7 +1643,8 @@ async unsafe fn run_guest_sliced(
                                 if !(1..=cranos_runtime::guest_net::MTU).contains(&len) { return None; }
                                 let cr3 = rd_u64(v, SAVE_CR3);
                                 let gpa = crate::svm_mmio::packet_page(gbase, ram.size_bytes, cr3, regs.rbx)?;
-                                let page = core::slice::from_raw_parts_mut((gbase + gpa) as *mut u8, len);
+                                let host = ram_layout.host_addr(gbase, gpa, len)?;
+                                let page = core::slice::from_raw_parts_mut(host as *mut u8, len);
                                 crate::net::guest::transfer(id, page, hc == HC_NET_SEND).map(|n| n as u64)
                             })();
                             wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
@@ -1626,8 +1664,9 @@ async unsafe fn run_guest_sliced(
                                     cr3,
                                     regs.rbx,
                                 )?;
+                                let host = ram_layout.host_addr(gbase, gpa, len)?;
                                 let page = core::slice::from_raw_parts_mut(
-                                    (gbase + gpa) as *mut u8,
+                                    host as *mut u8,
                                     len,
                                 );
                                 if hc == HC_USB_NET_RECV
@@ -1657,16 +1696,16 @@ async unsafe fn run_guest_sliced(
                             let stride = regs.rdx as usize;
                             let row_bytes = (w as usize).saturating_mul(4);
                             let span = stride.checked_mul(h as usize);
+                            let host_base = span.and_then(|s| ram_layout.host_addr(gbase, gpa, s));
                             let valid = w >= 1
                                 && w <= MAX_VM_WINDOW_W
                                 && h >= 1
                                 && h <= MAX_VM_WINDOW_H
-                                && stride >= row_bytes
-                                && span.and_then(|s| gpa.checked_add(s as u64)).is_some_and(|end| end <= ram.size_bytes as u64);
-                            if valid {
+                                && stride >= row_bytes;
+                            if valid && let Some(host_base) = host_base {
                                 window_rgba.resize(row_bytes * h as usize, 0);
                                 for y in 0..h as usize {
-                                    let src = (gbase + gpa + (y * stride) as u64) as *const u8;
+                                    let src = (host_base + (y * stride) as u64) as *const u8;
                                     core::ptr::copy_nonoverlapping(src, window_rgba[y * row_bytes..].as_mut_ptr(), row_bytes);
                                 }
                                 if let Some(id) = surface {
@@ -1789,11 +1828,11 @@ async unsafe fn run_guest_sliced(
                                             ok_rows = false;
                                             break 'rows;
                                         };
-                                        if gpa.checked_add(chunk as u64).is_none_or(|end| end > ram.size_bytes as u64) {
+                                        let Some(host) = ram_layout.host_addr(gbase, gpa, chunk) else {
                                             ok_rows = false;
                                             break 'rows;
-                                        }
-                                        let src = (gbase + gpa) as *const u8;
+                                        };
+                                        let src = host as *const u8;
                                         core::ptr::copy_nonoverlapping(src, window_staging[y * row_bytes + off..].as_mut_ptr(), chunk);
                                         off += chunk;
                                     }
@@ -2301,7 +2340,7 @@ pub fn boot_linux_bzimage_from_ext4(
                 wr_u16(gbase + BOOT_PARAMS_GPA, 0x224, 0xFE00); // heap_end_ptr
                 wr_u32(gbase + BOOT_PARAMS_GPA, 0x228, CMDLINE_GPA as u32);
                 if !initrd.is_empty() {
-                    let cap = (ram_bytes as u64).min(if initrd_addr_max != 0 { initrd_addr_max + 1 } else { 0x37FF_FFFF });
+                    let cap = GuestRamLayout::new(ram_bytes).low_bytes().min(if initrd_addr_max != 0 { initrd_addr_max + 1 } else { 0x37FF_FFFF });
                     let gpa = cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
                     if gpa > LOAD_GPA + payload.len() as u64 {
                         core::ptr::copy_nonoverlapping(initrd.as_ptr(), (gbase + gpa) as *mut u8, initrd.len());
@@ -2312,24 +2351,7 @@ pub fn boot_linux_bzimage_from_ext4(
                         placed_initrd_gpa = gpa;
                     }
                 }
-                wr_u8(gbase + BOOT_PARAMS_GPA, 0x1E8, if gpu_passthrough { 3 } else { 2 }); // e820_entries
-                let e820 = (gbase + BOOT_PARAMS_GPA + 0x2D0) as *mut u8;
-                let write_e820 = |idx: usize, addr: u64, size: u64, ty: u32| {
-                    let p = e820.add(idx * 20);
-                    core::ptr::copy_nonoverlapping(addr.to_le_bytes().as_ptr(), p, 8);
-                    core::ptr::copy_nonoverlapping(size.to_le_bytes().as_ptr(), p.add(8), 8);
-                    core::ptr::copy_nonoverlapping(ty.to_le_bytes().as_ptr(), p.add(16), 4);
-                };
-                write_e820(0, 0, 0x0009_FC00, 1);
-                write_e820(1, 0x0010_0000, (ram_bytes as u64).saturating_sub(0x0010_0000), 1);
-                if gpu_passthrough {
-                    write_e820(
-                        2,
-                        crate::pci_passthrough::VIRTUAL_ECAM_BASE,
-                        crate::pci_passthrough::VIRTUAL_ECAM_SIZE,
-                        2, // E820_RESERVED
-                    );
-                }
+                write_linux_e820(gbase, BOOT_PARAMS_GPA, ram_bytes, gpu_passthrough);
                 let clen = cmd.len().min(1023);
                 core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
                 wr_u8(gbase + CMDLINE_GPA, clen, 0);
@@ -2599,7 +2621,10 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     let passthrough_funcs = cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(&info.gpu_funcs)?;
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
-    let service_mem_mib = if crate::mem::model_arena_cap_range().1 >= (8 << 30) {
+    let arena_cap = crate::mem::model_arena_cap_range().1;
+    let service_mem_mib = if arena_cap >= (16 << 30) {
+        3072
+    } else if arena_cap >= (8 << 30) {
         2048
     } else {
         1024
@@ -2637,7 +2662,8 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 wr_u8(gbase + BOOT_PARAMS_GPA, 0x211, lf | 0x80);
                 wr_u16(gbase + BOOT_PARAMS_GPA, 0x224, 0xFE00);
                 wr_u32(gbase + BOOT_PARAMS_GPA, 0x228, CMDLINE_GPA as u32);
-                let cap = (ram_bytes as u64)
+                let cap = GuestRamLayout::new(ram_bytes)
+                    .low_bytes()
                     .min(if initrd_addr_max != 0 { initrd_addr_max + 1 } else { 0x37FF_FFFF });
                 let gpa = cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
                 if gpa > LOAD_GPA + payload.len() as u64 {
@@ -2647,22 +2673,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C0, (gpa >> 32) as u32);
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C4, (initrd.len() as u64 >> 32) as u32);
                 }
-                wr_u8(gbase + BOOT_PARAMS_GPA, 0x1E8, 3);
-                let e820 = (gbase + BOOT_PARAMS_GPA + 0x2D0) as *mut u8;
-                let write_e820 = |idx: usize, addr: u64, size: u64, ty: u32| {
-                    let p = e820.add(idx * 20);
-                    core::ptr::copy_nonoverlapping(addr.to_le_bytes().as_ptr(), p, 8);
-                    core::ptr::copy_nonoverlapping(size.to_le_bytes().as_ptr(), p.add(8), 8);
-                    core::ptr::copy_nonoverlapping(ty.to_le_bytes().as_ptr(), p.add(16), 4);
-                };
-                write_e820(0, 0, 0x0009_FC00, 1);
-                write_e820(1, 0x0010_0000, (ram_bytes as u64).saturating_sub(0x0010_0000), 1);
-                write_e820(
-                    2,
-                    crate::pci_passthrough::VIRTUAL_ECAM_BASE,
-                    crate::pci_passthrough::VIRTUAL_ECAM_SIZE,
-                    2,
-                );
+                write_linux_e820(gbase, BOOT_PARAMS_GPA, ram_bytes, true);
                 let clen = cmd.len().min(1023);
                 core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
                 wr_u8(gbase + CMDLINE_GPA, clen, 0);
@@ -2759,7 +2770,7 @@ async fn workspace_job_ex(
     }
     let payload = &bzimage[payload_off..];
     let min_mib = ((0x0400_0000usize + initrd.len()) >> 20).max(128);
-    let mem_mib = mem_mib.clamp(min_mib, 4096);
+    let mem_mib = mem_mib.clamp(min_mib, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB);
     let max_exits = max_exits.clamp(10_000, 20_000_000);
     let disk_bytes = disk_mib.clamp(2, 32) << 20;
     let mut ws_disk = alloc::vec![0u8; disk_bytes];
@@ -2808,7 +2819,7 @@ async fn workspace_job_ex(
                 wr_u8(gbase + BOOT_PARAMS_GPA, 0x211, lf | 0x80);
                 wr_u16(gbase + BOOT_PARAMS_GPA, 0x224, 0xFE00);
                 wr_u32(gbase + BOOT_PARAMS_GPA, 0x228, CMDLINE_GPA as u32);
-                let cap = (ram_bytes as u64).min(if initrd_addr_max != 0 { initrd_addr_max + 1 } else { 0x37FF_FFFF });
+                let cap = GuestRamLayout::new(ram_bytes).low_bytes().min(if initrd_addr_max != 0 { initrd_addr_max + 1 } else { 0x37FF_FFFF });
                 let gpa = cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
                 if gpa > LOAD_GPA + payload.len() as u64 {
                     core::ptr::copy_nonoverlapping(initrd.as_ptr(), (gbase + gpa) as *mut u8, initrd.len());
@@ -2817,16 +2828,7 @@ async fn workspace_job_ex(
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C0, (gpa >> 32) as u32);
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C4, (initrd.len() as u64 >> 32) as u32);
                 }
-                wr_u8(gbase + BOOT_PARAMS_GPA, 0x1E8, 2);
-                let e820 = (gbase + BOOT_PARAMS_GPA + 0x2D0) as *mut u8;
-                let write_e820 = |idx: usize, addr: u64, size: u64, ty: u32| {
-                    let p = e820.add(idx * 20);
-                    core::ptr::copy_nonoverlapping(addr.to_le_bytes().as_ptr(), p, 8);
-                    core::ptr::copy_nonoverlapping(size.to_le_bytes().as_ptr(), p.add(8), 8);
-                    core::ptr::copy_nonoverlapping(ty.to_le_bytes().as_ptr(), p.add(16), 4);
-                };
-                write_e820(0, 0, 0x0009_FC00, 1);
-                write_e820(1, 0x0010_0000, (ram_bytes as u64).saturating_sub(0x0010_0000), 1);
+                write_linux_e820(gbase, BOOT_PARAMS_GPA, ram_bytes, false);
                 let clen = cmd.len().min(1023);
                 core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
                 wr_u8(gbase + CMDLINE_GPA, clen, 0);

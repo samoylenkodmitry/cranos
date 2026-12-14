@@ -263,7 +263,6 @@ fn sparse_over_budget_diff_is_rejected_before_first_flush() {
     assert_eq!(flushes, 0);
     assert_eq!(npt.table_page_count(), count_before);
 }
-
 #[test]
 fn dynamic_translation_only_sees_installed_leaves() {
     let _guard = ALLOC_LOCK.lock().unwrap();
@@ -288,4 +287,97 @@ fn dynamic_translation_only_sees_installed_leaves() {
     }, || {}).unwrap();
     assert_eq!(table.dynamic_hpa(small.guest_gpa), None);
     assert_eq!(table.dynamic_hpa(GUEST_SHM), None);
+}
+
+fn walk_npt_gpa(root_pa: u64, gpa: u64) -> Option<u64> {
+    const MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    unsafe {
+        let pml4 = &*(root_pa as *const [u64; 512]);
+        let e4 = pml4[((gpa >> 39) & 0x1FF) as usize];
+        if (e4 & 1) == 0 {
+            return None;
+        }
+        let pdpt = &*((e4 & MASK) as *const [u64; 512]);
+        let e3 = pdpt[((gpa >> 30) & 0x1FF) as usize];
+        if (e3 & 1) == 0 {
+            return None;
+        }
+        let pd = &*((e3 & MASK) as *const [u64; 512]);
+        let e2 = pd[((gpa >> 21) & 0x1FF) as usize];
+        if (e2 & 1) == 0 {
+            return None;
+        }
+        if (e2 & (1 << 7)) != 0 {
+            return Some((e2 & 0x000F_FFFF_FFE0_0000) | (gpa & 0x1F_FFFF));
+        }
+        let pt = &*((e2 & MASK) as *const [u64; 512]);
+        let e1 = pt[((gpa >> 12) & 0x1FF) as usize];
+        if (e1 & 1) == 0 {
+            return None;
+        }
+        Some((e1 & MASK) | (gpa & 0xFFF))
+    }
+}
+
+#[test]
+fn split_high_ram_maps_above_4gib_and_rejects_overlap() {
+    use cranos_runtime::guest_memory::{HIGH_RAM_GPA_BASE, LOW_RAM_MAX_BYTES};
+
+    let _guard = ALLOC_LOCK.lock().unwrap();
+    let guest_hpa = 0x2_0000_0000u64;
+    let size_bytes = 6144usize << 20; // 3 GiB low + 3 GiB high
+    let mut npt = npt::NptTable::new_guest_ram(guest_hpa, size_bytes).unwrap();
+
+    // Low RAM top page maps 1:1 to backing low RAM.
+    let low_last = LOW_RAM_MAX_BYTES - PAGE_4K;
+    assert_eq!(walk_npt_gpa(npt.root_pa(), low_last), Some(guest_hpa + low_last));
+    // 32-bit MMIO hole [3 GiB, 4 GiB) is unmapped.
+    assert_eq!(walk_npt_gpa(npt.root_pa(), LOW_RAM_MAX_BYTES), None);
+    assert_eq!(walk_npt_gpa(npt.root_pa(), 0xD000_0000), None);
+    // High RAM [4 GiB, 7 GiB) maps immediately after low RAM in the contiguous arena.
+    assert_eq!(
+        walk_npt_gpa(npt.root_pa(), HIGH_RAM_GPA_BASE),
+        Some(guest_hpa + LOW_RAM_MAX_BYTES)
+    );
+    let high_last = HIGH_RAM_GPA_BASE + (3072u64 << 20) - PAGE_4K;
+    assert_eq!(
+        walk_npt_gpa(npt.root_pa(), high_last),
+        Some(guest_hpa + (size_bytes as u64) - PAGE_4K)
+    );
+    assert_eq!(
+        walk_npt_gpa(npt.root_pa(), HIGH_RAM_GPA_BASE + (3072u64 << 20)),
+        None
+    );
+
+    // dynamic_hpa never exposes either low or high guest RAM.
+    assert_eq!(npt.dynamic_hpa(low_last), None);
+    assert_eq!(npt.dynamic_hpa(HIGH_RAM_GPA_BASE), None);
+    assert_eq!(npt.dynamic_hpa(high_last), None);
+
+    // Dynamic NPT diff overlapping high RAM is rejected without flushing.
+    let mut flushes = 0usize;
+    let err = npt
+        .apply_diff(
+            &NptDiff {
+                map_spans: vec![leaf_4k(HIGH_RAM_GPA_BASE, SVC_RAM_HPA)],
+                unmap_guest_ranges: Vec::new(),
+            },
+            || flushes += 1,
+        )
+        .unwrap_err();
+    assert!(err.contains("overlaps guest RAM"));
+    assert_eq!(flushes, 0);
+
+    // Dynamic NPT diff in 16 GiB Venus SHM aperture succeeds alongside high RAM.
+    npt.apply_diff(
+        &NptDiff {
+            map_spans: vec![leaf_4k(GUEST_SHM, SVC_RAM_HPA)],
+            unmap_guest_ranges: Vec::new(),
+        },
+        || flushes += 1,
+    )
+    .unwrap();
+    assert_eq!(flushes, 1);
+    assert_eq!(walk_npt_gpa(npt.root_pa(), GUEST_SHM), Some(SVC_RAM_HPA));
+    assert_eq!(npt.dynamic_hpa(GUEST_SHM), Some(SVC_RAM_HPA));
 }

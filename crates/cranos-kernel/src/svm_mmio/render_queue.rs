@@ -2,6 +2,7 @@
 //! Only queue 0 has a defined use on this render-only device.
 use super::{SplitQueue, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev};
 use alloc::vec::Vec;
+use cranos_runtime::guest_memory::GuestRamLayout;
 use cranos_runtime::render::{Backend, Clear, Device, MAX_REQUEST, reference_clear};
 use cranos_runtime::surface::Binding;
 
@@ -74,19 +75,21 @@ unsafe fn read_request(
     size: usize,
 ) -> Option<(Vec<u8>, usize)> {
     let mut request = Vec::new();
+    let layout = GuestRamLayout::new(size);
     for _ in 0..q.num {
         let (addr, len, flags, next) = unsafe { q.read_desc(base, size, index) }?;
         let len = len as usize;
-        if len == 0 || addr.checked_add(len as u64)? > size as u64 {
+        if len == 0 {
             return None;
         }
+        let off = layout.gpa_to_offset(addr, len)?;
         if flags == VRING_DESC_F_WRITE && len >= 24 && request.len() >= 24 {
-            return Some((request, addr as usize));
+            return Some((request, off));
         }
         if flags != VRING_DESC_F_NEXT || request.len().checked_add(len)? > MAX_REQUEST {
             return None;
         }
-        let payload = unsafe { core::slice::from_raw_parts((base + addr) as *const u8, len) };
+        let payload = unsafe { core::slice::from_raw_parts((base + off as u64) as *const u8, len) };
         request.extend_from_slice(payload);
         index = next;
     }

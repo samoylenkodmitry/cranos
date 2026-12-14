@@ -13,6 +13,7 @@ use core::sync::atomic::{Ordering, fence};
 use crate::npt::NptTable;
 use crate::svm::GuestRegs;
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow};
+use cranos_runtime::guest_memory::GuestRamLayout;
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::render;
 use cranos_runtime::venus_bridge::VenusBridge;
@@ -532,7 +533,7 @@ impl<'a> MmioBus<'a> {
                 };
                 if (flags & VRING_DESC_F_WRITE) != 0 && len > 0 {
                     let cap = (len as usize).min(64 * 1024);
-                    if addr.checked_add(cap as u64).is_some_and(|e| e <= ram_bytes as u64) {
+                    if let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, cap) {
                         let chunk = match role {
                             GpuCtrlRole::Service => crate::gpu_bridge::drain_service_tx(cap),
                             GpuCtrlRole::GuestNvenc(grant) => {
@@ -543,7 +544,7 @@ impl<'a> MmioBus<'a> {
                             unsafe {
                                 core::ptr::copy_nonoverlapping(
                                     chunk.as_ptr(),
-                                    (gbase + addr) as *mut u8,
+                                    host as *mut u8,
                                     chunk.len(),
                                 );
                             }
@@ -650,26 +651,24 @@ impl<'a> MmioBus<'a> {
                 else {
                     break;
                 };
+                let layout = GuestRamLayout::new(ram_bytes);
                 let is_write = (flags & VRING_DESC_F_WRITE) != 0;
                 if qidx == 1 && !is_write {
                     let take = (len as usize).min(MAX_CONSOLE_BYTES.saturating_sub(self.console_out.len()));
-                    if let Some(end) = addr.checked_add(take as u64)
-                        && end <= ram_bytes as u64
-                    {
-                        let slice = unsafe { core::slice::from_raw_parts((gbase + addr) as *const u8, take) };
+                    if let Some(host) = layout.host_addr(gbase, addr, take) {
+                        let slice = unsafe { core::slice::from_raw_parts(host as *const u8, take) };
                         self.console_out.extend_from_slice(slice);
                     }
                 } else if qidx == 0 && is_write {
                     let avail = self.console_rx.len().saturating_sub(self.console_rx_pos);
                     let take = (len as usize).min(avail);
-                    if let Some(end) = addr.checked_add(take as u64)
-                        && end <= ram_bytes as u64
-                        && take > 0
+                    if take > 0
+                        && let Some(host) = layout.host_addr(gbase, addr, take)
                     {
                         unsafe {
                             core::ptr::copy_nonoverlapping(
                                 self.console_rx[self.console_rx_pos..].as_ptr(),
-                                (gbase + addr) as *mut u8,
+                                host as *mut u8,
                                 take,
                             );
                         }
@@ -847,9 +846,9 @@ unsafe fn service_gpu_ctrl_tx(
             };
             if (flags & VRING_DESC_F_WRITE) == 0
                 && len > 0
-                && addr.checked_add(len as u64).is_some_and(|e| e <= ram_bytes as u64)
+                && let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, len as usize)
             {
-                let slice = unsafe { core::slice::from_raw_parts((gbase + addr) as *const u8, len as usize) };
+                let slice = unsafe { core::slice::from_raw_parts(host as *const u8, len as usize) };
                 match role {
                     GpuCtrlRole::Service => {
                         let was_ready = crate::gpu_bridge::is_service_ready();
@@ -923,24 +922,25 @@ unsafe fn service_blk_dev(
                 let sector = unsafe { read_guest_u64(gbase, ram_bytes, h_addr.saturating_add(8)) };
                 let res = match (req_type, sector) {
                     (Some(VIRTIO_BLK_T_IN), Some(sec)) if count >= 3 => {
+                        let layout = GuestRamLayout::new(ram_bytes);
                         let mut cur_off = sec.checked_mul(512);
                         let mut total_bytes = 0u32;
                         let mut ok_all = true;
                         for &(d_addr, d_len, d_flags) in &chain[1..count - 1] {
                             let d_sz = d_len as usize;
-                            let dst_end = d_addr.checked_add(d_sz as u64);
                             let Some(off) = cur_off else {
                                 ok_all = false;
                                 break;
                             };
-                            if (d_flags & VRING_DESC_F_WRITE) == 0
-                                || (d_sz % 512) != 0
-                                || dst_end.is_none_or(|de| de > ram_bytes as u64)
-                            {
+                            let Some(host) = layout.host_addr(gbase, d_addr, d_sz) else {
+                                ok_all = false;
+                                break;
+                            };
+                            if (d_flags & VRING_DESC_F_WRITE) == 0 || (d_sz % 512) != 0 {
                                 ok_all = false;
                                 break;
                             }
-                            let dst = unsafe { core::slice::from_raw_parts_mut((gbase + d_addr) as *mut u8, d_sz) };
+                            let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, d_sz) };
                             if !backing.read_exact_at(off, dst) {
                                 ok_all = false;
                                 break;
@@ -956,23 +956,24 @@ unsafe fn service_blk_dev(
                         }
                     }
                     (Some(VIRTIO_BLK_T_OUT), Some(sec)) if backing.is_writable() && count >= 3 => {
+                        let layout = GuestRamLayout::new(ram_bytes);
                         let mut cur_off = sec.checked_mul(512);
                         let mut ok_all = true;
                         for &(d_addr, d_len, d_flags) in &chain[1..count - 1] {
                             let d_sz = d_len as usize;
-                            let src_end = d_addr.checked_add(d_sz as u64);
                             let Some(off) = cur_off else {
                                 ok_all = false;
                                 break;
                             };
-                            if (d_flags & VRING_DESC_F_WRITE) != 0
-                                || (d_sz % 512) != 0
-                                || src_end.is_none_or(|se| se > ram_bytes as u64)
-                            {
+                            let Some(host) = layout.host_addr(gbase, d_addr, d_sz) else {
+                                ok_all = false;
+                                break;
+                            };
+                            if (d_flags & VRING_DESC_F_WRITE) != 0 || (d_sz % 512) != 0 {
                                 ok_all = false;
                                 break;
                             }
-                            let src = unsafe { core::slice::from_raw_parts((gbase + d_addr) as *const u8, d_sz) };
+                            let src = unsafe { core::slice::from_raw_parts(host as *const u8, d_sz) };
                             if !backing.write_exact_at(off, src) {
                                 ok_all = false;
                                 break;
@@ -995,10 +996,10 @@ unsafe fn service_blk_dev(
                         let (d_addr, d_len, d_flags) = chain[1];
                         let take = dev_id.len().min(d_len as usize);
                         if (d_flags & VRING_DESC_F_WRITE) != 0
-                            && d_addr.checked_add(take as u64).is_some_and(|e| e <= ram_bytes as u64)
+                            && let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, d_addr, take)
                         {
                             unsafe {
-                                core::ptr::copy_nonoverlapping(dev_id.as_ptr(), (gbase + d_addr) as *mut u8, take);
+                                core::ptr::copy_nonoverlapping(dev_id.as_ptr(), host as *mut u8, take);
                             }
                             (VIRTIO_BLK_S_OK, (take as u32).saturating_add(1))
                         } else {
@@ -1011,8 +1012,8 @@ unsafe fn service_blk_dev(
                     }
                     _ => (VIRTIO_BLK_S_IOERR, 1),
                 };
-                if s_addr < ram_bytes as u64 {
-                    unsafe { core::ptr::write_volatile((gbase + s_addr) as *mut u8, res.0) };
+                if let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, s_addr, 1) {
+                    unsafe { core::ptr::write_volatile(host as *mut u8, res.0) };
                 }
                 res.1
             } else {
@@ -1028,45 +1029,33 @@ unsafe fn service_blk_dev(
 }
 
 unsafe fn read_guest_u16(gbase: u64, ram_bytes: usize, gpa: u64) -> Option<u16> {
-    if gpa.checked_add(2)? > ram_bytes as u64 {
-        return None;
-    }
-    Some(unsafe { core::ptr::read_unaligned((gbase + gpa) as *const u16) })
+    let host = GuestRamLayout::new(ram_bytes).host_addr(gbase, gpa, 2)?;
+    Some(unsafe { core::ptr::read_unaligned(host as *const u16) })
 }
 
 unsafe fn read_guest_u32(gbase: u64, ram_bytes: usize, gpa: u64) -> Option<u32> {
-    if gpa.checked_add(4)? > ram_bytes as u64 {
-        return None;
-    }
-    Some(unsafe { core::ptr::read_unaligned((gbase + gpa) as *const u32) })
+    let host = GuestRamLayout::new(ram_bytes).host_addr(gbase, gpa, 4)?;
+    Some(unsafe { core::ptr::read_unaligned(host as *const u32) })
 }
 
 unsafe fn read_guest_u64(gbase: u64, ram_bytes: usize, gpa: u64) -> Option<u64> {
-    if gpa.checked_add(8)? > ram_bytes as u64 {
-        return None;
-    }
-    Some(unsafe { core::ptr::read_unaligned((gbase + gpa) as *const u64) })
+    let host = GuestRamLayout::new(ram_bytes).host_addr(gbase, gpa, 8)?;
+    Some(unsafe { core::ptr::read_unaligned(host as *const u64) })
 }
 
 unsafe fn write_guest_u16(gbase: u64, ram_bytes: usize, gpa: u64, val: u16) -> bool {
-    let Some(end) = gpa.checked_add(2) else {
+    let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, gpa, 2) else {
         return false;
     };
-    if end > ram_bytes as u64 {
-        return false;
-    }
-    unsafe { core::ptr::write_unaligned((gbase + gpa) as *mut u16, val) };
+    unsafe { core::ptr::write_unaligned(host as *mut u16, val) };
     true
 }
 
 unsafe fn write_guest_u32(gbase: u64, ram_bytes: usize, gpa: u64, val: u32) -> bool {
-    let Some(end) = gpa.checked_add(4) else {
+    let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, gpa, 4) else {
         return false;
     };
-    if end > ram_bytes as u64 {
-        return false;
-    }
-    unsafe { core::ptr::write_unaligned((gbase + gpa) as *mut u32, val) };
+    unsafe { core::ptr::write_unaligned(host as *mut u32, val) };
     true
 }
 
@@ -1089,7 +1078,7 @@ pub unsafe fn user_read_gpa(gbase: u64, ram_bytes: usize, cr3: u64, gva: u64) ->
 pub unsafe fn packet_page(gbase:u64, ram_bytes:usize, cr3:u64, gva:u64) -> Option<u64> {
     if gva >= 1 << 47 || gva & 4095 != 0 { return None; }
     let gpa=unsafe { translate(gbase,ram_bytes,cr3,gva,7)? };
-    if gpa.checked_add(4096)? > ram_bytes as u64 { return None; }
+    GuestRamLayout::new(ram_bytes).gpa_to_offset(gpa, 4096)?;
     Some(gpa)
 }
 
@@ -1122,13 +1111,12 @@ unsafe fn translate(gbase:u64, ram_bytes:usize, cr3:u64, gva:u64, required:u64) 
 }
 
 unsafe fn fetch_guest_insn(gbase: u64, ram_bytes: usize, cr3: u64, rip: u64) -> Option<[u8; 15]> {
+    let layout = GuestRamLayout::new(ram_bytes);
     let mut buf = [0u8; 15];
     for (i, slot) in buf.iter_mut().enumerate() {
         let gpa = unsafe { translate_gva(gbase, ram_bytes, cr3, rip.wrapping_add(i as u64))? };
-        if gpa >= ram_bytes as u64 {
-            return None;
-        }
-        *slot = unsafe { core::ptr::read_volatile((gbase + gpa) as *const u8) };
+        let host = layout.host_addr(gbase, gpa, 1)?;
+        *slot = unsafe { core::ptr::read_volatile(host as *const u8) };
     }
     Some(buf)
 }

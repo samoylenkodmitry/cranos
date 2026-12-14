@@ -1,5 +1,6 @@
 //! A boot-owned list of Linux launch targets. Names carry no authority.
 //! Each entry selects a read-only image and one entry point inside that image.
+use crate::guest_memory::MAX_GUEST_RAM_MIB;
 use crate::guest_net::{Ports, VrPeerGrant};
 use crate::render::Backend;
 use alloc::{format, string::String, vec::Vec};
@@ -155,8 +156,8 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 Some(("render", "venus")) if render.is_none() => render = Some(Backend::Venus),
                 Some(("ram", value)) if memory.is_none() => {
                     let mib = decimal(value)? as usize;
-                    // Keep guest RAM below the virtual device windows at 0xd0000000.
-                    if !(256..=3072).contains(&mib) || !mib.is_multiple_of(2) {
+                    // Low RAM sits below 0xD000_0000 (up to 3 GiB); extra RAM maps above 4 GiB.
+                    if !(256..=MAX_GUEST_RAM_MIB).contains(&mib) || !mib.is_multiple_of(2) {
                         return Err("invalid guest memory size");
                     }
                     memory = Some(mib);
@@ -293,7 +294,7 @@ mod tests {
             "../root a A",
             "disk a;id A",
             "disk a+unknown A",
-            "disk x+ram=4096 A",
+            "disk x+ram=8194 A",
             "disk x+ram=255 A",
             "disk x+ram=511 A",
             "disk x+ram=512+ram=1024 A",

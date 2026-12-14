@@ -30,12 +30,12 @@ use cranos_runtime::venus_bridge::{GuestCompletion, GuestNptAction, VenusBridge}
 use crate::npt::NptTable;
 
 /// Guest physical base of each Venus app guest's VirtIO 1.2 `SHM` host-visible blob aperture.
-/// Placed at 16 GiB (well above the 3 GiB max app RAM, `0xD000_0000` MMIO, and `0xF800_0000` ECAM).
+/// Placed at 16 GiB (well above 8 GiB max split app RAM, `0xD000_0000` MMIO, and `0xF800_0000` ECAM).
 pub const VENUS_SHM_GUEST_BASE: u64 = 0x4_0000_0000;
-/// Size of each Venus app guest's host-visible `SHM` aperture (512 MiB).
-pub const VENUS_SHM_BYTES: u64 = 512 << 20;
-/// Per-client mapped blob quota (512 MiB).
-pub const VENUS_CLIENT_QUOTA_BYTES: u64 = 512 << 20;
+/// Size of each Venus app guest's host-visible `SHM` aperture (4 GiB).
+pub const VENUS_SHM_BYTES: u64 = 4096 << 20;
+/// Per-client blob allocation quota (4 GiB, covering both VRAM and host-visible blobs).
+pub const VENUS_CLIENT_QUOTA_BYTES: u64 = 4096 << 20;
 /// Maximum parallel Venus app guests served by one GPU-service micro-VM.
 pub const MAX_VENUS_CLIENTS: usize = 4;
 

@@ -1,6 +1,7 @@
 //! Headless virtio-gpu control queue. Implement only full RGBA8 texture
 //! clears and readback. No advertised OpenGL or Vulkan capability sets.
 //! The backend sees dimensions and a color, never client addresses or code.
+use crate::guest_memory::GuestRamLayout;
 use alloc::{vec, vec::Vec};
 
 pub const MAX_BYTES: usize = 256 * 1024;
@@ -189,19 +190,16 @@ impl Device {
                 }
                 let mut pages = Vec::new();
                 let mut total = 0usize;
+                let layout = GuestRamLayout::new(ram.len());
                 for e in entries.chunks_exact(4) {
-                    let addr =
-                        usize::try_from(e[0] as u64 | (e[1] as u64) << 32).map_err(|_| INVALID)?;
+                    let gpa = e[0] as u64 | (e[1] as u64) << 32;
                     let len = e[2] as usize;
-                    if addr % 4096 != 0
-                        || len == 0
-                        || len % 4096 != 0
-                        || addr.checked_add(len).is_none_or(|end| end > ram.len())
-                    {
+                    if !gpa.is_multiple_of(4096) || len == 0 || !len.is_multiple_of(4096) {
                         return Err(INVALID);
                     }
+                    let off = layout.gpa_to_offset(gpa, len).ok_or(INVALID)?;
                     total = total.checked_add(len).ok_or(INVALID)?;
-                    pages.push((addr, len));
+                    pages.push((off, len));
                 }
                 if total != t.pixels.len().next_multiple_of(4096) {
                     return Err(INVALID);

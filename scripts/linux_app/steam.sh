@@ -13,7 +13,17 @@ trap cleanup EXIT
 if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_VR_PORT:-} && -x /usr/bin/cranvr-nvenc-host ]]; then
     slot_sock="${CRANVR_SLOT_SOCKET:-/tmp/cranvr-slots.sock}"
     ctrl_file="${CRANVR_CONTROL_FILE:-/tmp/cranvr-control.txt}"
-    rm -f "$slot_sock" "$ctrl_file"
+    ready_polls="${CRANVR_READY_POLLS:-50}"
+    if [[ ! $ready_polls =~ ^[1-9][0-9]*$ ]]; then
+        echo "steam.sh: invalid CRANVR_READY_POLLS='$ready_polls'" >&2
+        exit 78
+    fi
+    if [[ -z ${CRANVR_SLOT_SOCKET:-} ]]; then
+        rm -f "$slot_sock"
+    fi
+    if [[ -z ${CRANVR_CONTROL_FILE:-} ]]; then
+        rm -f "$ctrl_file"
+    fi
     /usr/bin/cranvr-nvenc-host \
         --cranos-nvenc-device "$CRANOS_NVENC_DEVICE" \
         --drm-node /dev/dri/renderD128 \
@@ -25,7 +35,7 @@ if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_
         --mbps "${CRANVR_MBPS:-80}" &
     vr_host_pid=$!
     vr_ready=0
-    for _ in $(seq 1 "${CRANVR_READY_POLLS:-50}"); do
+    for ((i = 0; i < ready_polls; i++)); do
         if [[ -S $slot_sock && -s $ctrl_file ]] && kill -0 "$vr_host_pid" 2>/dev/null; then
             vr_ready=1
             break

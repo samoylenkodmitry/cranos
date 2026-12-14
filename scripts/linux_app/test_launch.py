@@ -176,6 +176,16 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                     self.assertNotEqual(res.returncode, 0)
                     self.assertIn(msg, res.stderr)
 
+    def _packaged_path(self, bin_dir: Path) -> str:
+        # Expose only tools actually packaged by build.py (no seq, no full host /usr/bin).
+        for tool in ("bash", "sleep", "rm", "mkdir"):
+            src = Path("/bin") / tool
+            if not src.exists():
+                src = Path("/usr/bin") / tool
+            if src.exists() and not (bin_dir / tool).exists():
+                (bin_dir / tool).symlink_to(src)
+        return str(bin_dir)
+
     def test_steam_sh_launches_cranvr_nvenc_host_and_exports_vr_env(self) -> None:
         steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as td:
@@ -220,7 +230,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                 text=True,
                 capture_output=True,
                 env={
-                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "PATH": self._packaged_path(bin_dir),
                     "WINEPREFIX": str(prefix),
                     "CRANOS_VENUS": "1",
                     "CRANOS_NVENC_DEVICE": "/dev/null",
@@ -249,9 +259,10 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
 
     def test_steam_sh_fails_closed_when_cranvr_nvenc_host_exits_or_stalls(self) -> None:
         steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
-        for mode, host_body in (
-            ("early_exit", "#!/bin/bash\nexit 1\n"),
-            ("never_ready", "#!/bin/bash\nexec sleep 30\n"),
+        for mode, host_body, polls in (
+            ("early_exit", "#!/bin/bash\nexit 1\n", "3"),
+            ("never_ready", "#!/bin/bash\nexec sleep 30\n", "3"),
+            ("invalid_polls", "#!/bin/bash\nexit 0\n", "abc"),
         ):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -260,13 +271,15 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                 prefix = root / "prefix"
                 (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
                 wine_marker = root / "wine_ran"
+                preserved_file = root / "keep_me.txt"
+                preserved_file.write_text("keep", encoding="utf-8")
 
                 fake_host = bin_dir / "cranvr-nvenc-host"
                 fake_host.write_text(host_body, encoding="utf-8")
                 fake_host.chmod(0o755)
 
                 fake_wine = bin_dir / "wine"
-                fake_wine.write_text(f"#!/bin/bash\ntouch '{wine_marker}'\n", encoding="utf-8")
+                fake_wine.write_text(f"#!/bin/bash\n: > '{wine_marker}'\n", encoding="utf-8")
                 fake_wine.chmod(0o755)
 
                 patched = steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host))
@@ -277,19 +290,20 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                     text=True,
                     capture_output=True,
                     env={
-                        "PATH": f"{bin_dir}:/usr/bin:/bin",
+                        "PATH": self._packaged_path(bin_dir),
                         "WINEPREFIX": str(prefix),
                         "CRANOS_VENUS": "1",
                         "CRANOS_NVENC_DEVICE": "/dev/null",
                         "CRANOS_VR_PORT": "9950",
                         "CRANVR_SLOT_SOCKET": str(root / "missing.sock"),
-                        "CRANVR_CONTROL_FILE": str(root / "missing.txt"),
-                        "CRANVR_READY_POLLS": "3",
+                        "CRANVR_CONTROL_FILE": str(preserved_file),
+                        "CRANVR_READY_POLLS": polls,
                     },
                     timeout=5,
                 )
                 self.assertEqual(res.returncode, 78, (res.stdout, res.stderr))
                 self.assertFalse(wine_marker.exists(), "Wine must not start when VR host is not ready")
+                self.assertTrue(preserved_file.exists(), "must not delete overridden control file")
 
 
 if __name__ == "__main__":

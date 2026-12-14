@@ -878,6 +878,7 @@ async unsafe fn run_guest_sliced(
     let mut next_device_irq = 0;
     let mut shutdown = None;
     let mut window_presents = 0u32;
+    let mut last_nvenc_frames = 0u64;
     let mut window_rejected = 0u32;
     let mut window_w = 0u32;
     let mut window_h = 0u32;
@@ -1047,7 +1048,18 @@ async unsafe fn run_guest_sliced(
                 {
                     budget.renew_service(elapsed);
                 } else {
-                    budget.suspend(elapsed, idle_poll, window_presents != 0);
+                    let (nvenc_active, nvenc_frames) = venus_lease
+                        .as_ref()
+                        .filter(|lease| lease.nvenc_enabled())
+                        .map_or((false, 0), |lease| {
+                            crate::gpu_bridge::nvenc_budget_state(lease.grant())
+                        });
+                    let nvenc_progressed = nvenc_active && nvenc_frames > last_nvenc_frames;
+                    if nvenc_progressed {
+                        last_nvenc_frames = nvenc_frames;
+                    }
+                    let has_output = window_presents != 0 || nvenc_active;
+                    budget.suspend(elapsed, idle_poll || nvenc_progressed, has_output);
                 }
                 yield_reason = YieldReason::None;
                 // VMEXIT has already restored host FP state. Never suspend

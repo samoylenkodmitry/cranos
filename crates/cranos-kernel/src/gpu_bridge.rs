@@ -512,6 +512,18 @@ pub fn guest_needs_wakeup(binding: Binding) -> bool {
         || svc.nvenc.has_active_session(grant)
 }
 
+/// Returns `(has_active_session, completed_frames)` for an opt-in NVENC app guest.
+pub fn nvenc_budget_state(grant: ClientGrant) -> (bool, u64) {
+    let guard = lock_state();
+    let ServiceState::Active(svc) = &*guard else {
+        return (false, 0);
+    };
+    (
+        svc.nvenc.has_active_session(grant),
+        svc.nvenc.completed_frames(grant),
+    )
+}
+
 /// Returns `true` when the app guest running `instance` has a completed Venus or NVENC reply ready.
 pub fn guest_has_ready_reply_for_instance(instance: u64) -> bool {
     let guard = lock_state();

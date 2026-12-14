@@ -157,6 +157,87 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                     res = run_net_block(root, env_prefix)
                     self.assertEqual(res.returncode, expected, (res.stdout, res.stderr))
 
+    def test_build_py_vr_layer_and_driver_flag_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dummy = Path(td) / "dummy"
+            dummy.mkdir()
+            for extra, msg in (
+                (["--cranvr-vk-layer", str(dummy)], "--cranvr-vk-layer needs --venus"),
+                (["--steamvr-driver", str(dummy)], "--steamvr-driver needs --wine or --steam"),
+            ):
+                with self.subTest(extra=extra):
+                    res = subprocess.run(
+                        ["python3", str(HERE / "build.py"), "--out", str(Path(td) / "out.img"), *extra],
+                        text=True,
+                        capture_output=True,
+                        timeout=5,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(msg, res.stderr)
+
+    def test_steam_sh_launches_cranvr_nvenc_host_and_exports_vr_env(self) -> None:
+        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            prefix = root / "prefix"
+            (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
+            log_file = root / "calls.log"
+
+            fake_host = bin_dir / "cranvr-nvenc-host"
+            fake_host.write_text(
+                f"#!/bin/bash\nprintf 'HOST:%s\\n' \"$*\" >> '{log_file}'\nexec sleep 30\n",
+                encoding="utf-8",
+            )
+            fake_host.chmod(0o755)
+
+            fake_wine = bin_dir / "wine"
+            fake_wine.write_text(
+                f"#!/bin/bash\n"
+                f"printf 'WINE:layer=%s sock=%s ctrl=%s dxvk=%s\\n' "
+                f"\"${{CRANVR_VK_LAYER:-}}\" \"${{CRANVR_SLOT_SOCKET:-}}\" "
+                f"\"${{BASALT_CONTROL:-}}\" \"${{DXVK_DEBUG:-}}\" >> '{log_file}'\n",
+                encoding="utf-8",
+            )
+            fake_wine.chmod(0o755)
+
+            fake_ws = bin_dir / "wineserver"
+            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            fake_ws.chmod(0o755)
+
+            patched = steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host))
+            script = root / "steam.sh"
+            script.write_text(patched, encoding="utf-8")
+            res = subprocess.run(
+                ["bash", str(script)],
+                text=True,
+                capture_output=True,
+                env={
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "WINEPREFIX": str(prefix),
+                    "CRANOS_VENUS": "1",
+                    "CRANOS_NVENC_DEVICE": "/dev/null",
+                    "CRANOS_VR_PORT": "9950",
+                },
+                timeout=5,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(
+                any(
+                    "HOST:--cranos-nvenc-device /dev/null --drm-node /dev/dri/renderD128 "
+                    "--slot-socket /tmp/cranvr-slots.sock --control-file /tmp/cranvr-control.txt "
+                    "--port 9950" in line
+                    for line in lines
+                ),
+                lines,
+            )
+            self.assertIn(
+                "WINE:layer=1 sock=/tmp/cranvr-slots.sock ctrl=Z:\\tmp\\cranvr-control.txt dxvk=markers",
+                lines,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

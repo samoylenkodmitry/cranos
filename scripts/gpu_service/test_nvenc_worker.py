@@ -64,7 +64,7 @@ def main():
             ],
             check=True,
         )
-        # 1. Standalone 2048x1024@90Hz VR stereo HEVC zero-copy VRAM self-test (linear + tiled CUDAARRAY).
+        # 1. Standalone 2048x1024@90Hz VR stereo HEVC zero-copy VRAM self-test (linear + tiled OPAQUE_FD & DMA_BUF).
         st = subprocess.run([str(bin_path), "--self-test"], check=True, text=True, capture_output=True)
         print(st.stdout.strip())
         assert st.stdout.count("NVENC_SELFTEST frame=") == 5
@@ -72,6 +72,10 @@ def main():
         assert "NVENC_SELFTEST_CYCLES cycles=16 ok=1" in st.stdout
         assert "NVENC_SELFTEST_TILED bytes=" in st.stdout
         assert "NVENC_SELFTEST_TILED_CYCLES cycles=16 ok=1" in st.stdout
+        assert "NVENC_SELFTEST_DMABUF bytes=" in st.stdout
+        assert "NVENC_SELFTEST_DMABUF_CYCLES cycles=8 ok=1" in st.stdout
+        assert "NVENC_SELFTEST_DMABUF_TILED bytes=" in st.stdout
+        assert "NVENC_SELFTEST_DMABUF_TILED_CYCLES cycles=8 ok=1" in st.stdout
 
         # 2. Isolated UNIX-socket SCM_RIGHTS server test: disconnect+reconnect + 2-FD leak check + SHUTDOWN.
         sock_path = Path(td) / "nvenc.sock"
@@ -123,23 +127,30 @@ def main():
                     os.close(w1)
                 fds_after = len(list(fd_dir.iterdir()))
                 assert fds_after == fds_before, f"worker leaked FDs: {fds_before} -> {fds_after}"
-                # Reject invalid non-zero pitch (< width*4) and undersized tiled mem_size (pitch=0) without leaking FD.
-                for seq_i, (bad_pitch, bad_sz) in enumerate([(128, 1920 * 1080 * 4), (0, 1024)], start=3):
+                # Reject invalid non-zero pitch (< width*4), undersized tiled mem_size (pitch=0),
+                # and non-zero offset on tiled DMA-BUF (op=9, pitch=0, offset=4096) without leaking FDs.
+                for seq_i, (op_i, bad_pitch, bad_sz, bad_off) in enumerate([
+                    (5, 128, 1920 * 1080 * 4, 0),
+                    (5, 0, 1024, 0),
+                    (9, 128, 1920 * 1080 * 4, 0),
+                    (9, 0, 1024, 0),
+                    (9, 0, 1920 * 1080 * 4, 4096),
+                ], start=3):
                     r2, w2 = os.pipe()
                     try:
-                        st_bad, _ = rpc(cli, 5, seq_i, struct.pack("<IIQQ", 0, bad_pitch, bad_sz, 0), fd=r2)
-                        assert st_bad != 0, f"expected rejection for pitch={bad_pitch} size={bad_sz}"
+                        st_bad, _ = rpc(cli, op_i, seq_i, struct.pack("<IIQQ", 0, bad_pitch, bad_sz, bad_off), fd=r2)
+                        assert st_bad != 0, f"expected rejection for op={op_i} pitch={bad_pitch} size={bad_sz} off={bad_off}"
                     finally:
                         os.close(r2)
                         os.close(w2)
                 fds_after2 = len(list(fd_dir.iterdir()))
                 assert fds_after2 == fds_before, f"worker leaked FDs on invalid register: {fds_before} -> {fds_after2}"
                 status, _ = rpc(
-                    cli, OP_RECONFIGURE, 5,
+                    cli, OP_RECONFIGURE, 8,
                     struct.pack("<IIII", 40_000_000, 60_000_000, 90, 1),
                 )
                 assert status == 0, f"RECONFIGURE failed: {status}"
-                status, _ = rpc(cli, OP_SHUTDOWN, 6)
+                status, _ = rpc(cli, OP_SHUTDOWN, 9)
                 assert status == 0
             finally:
                 cli.close()

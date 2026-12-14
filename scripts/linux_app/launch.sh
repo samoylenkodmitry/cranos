@@ -12,6 +12,29 @@ ln -s /mnt/opt /opt
 mkdir -p /tmp/.X11-unix /dev/shm /sys /run /tmp/home /tmp/run
 mount -n -t sysfs sysfs /sys
 mount -n -t tmpfs -o mode=1777,size=192m tmpfs /dev/shm
+grow_tmpfs() {
+    local line fs mp opts mem_kb=0 cur_kb=0
+    while read -r _ mp fs opts _; do
+        if [[ $mp == /tmp ]]; then
+            if [[ $fs == tmpfs && $opts =~ (^|,)size=([0-9]+)k(,|$) ]]; then
+                cur_kb=${BASH_REMATCH[2]}
+            else
+                cur_kb=0
+            fi
+        fi
+    done < /proc/mounts
+    (( cur_kb > 0 )) || return 0
+    while read -r line; do
+        if [[ $line =~ ^MemTotal:[[:space:]]+([0-9]+)[[:space:]]+kB$ ]]; then
+            mem_kb=${BASH_REMATCH[1]}
+            break
+        fi
+    done < /proc/meminfo
+    if (( mem_kb / 2 > cur_kb )); then
+        mount -n -o remount,size=50% /tmp
+    fi
+}
+grow_tmpfs
 chmod 1777 /tmp /tmp/.X11-unix
 # Keep private overlay metadata outside the user-writable directory.
 mkdir -m 700 /tmp/volume

@@ -876,93 +876,6 @@ struct ArpEntry {
     valid: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConnKind {
-    Http,
-    Vnc,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ApiConnState {
-    Free,
-    SynRecvd,
-    Established,
-    WaitingLlm,
-    Streaming,
-    FinWait,
-}
-
-struct ApiConn {
-    build: Option<crate::tools::BuildReceipt>,
-    kind: ConnKind,
-    state: ApiConnState,
-    local_port: u16,
-    peer_ip: [u8; 4],
-    peer_mac: [u8; 6],
-    peer_port: u16,
-    our_una: u32,
-    tx_acked: usize,
-    tx_sent: usize,
-    peer_seq: u32,
-    peer_wnd: u32,
-    peer_wscale: u8,
-    peer_mss: usize,
-    rx_buf: Vec<u8>,
-    tx_buf: Vec<u8>,
-    close_after_tx: bool,
-    last_ns: u64,
-    last_tx_ns: u64,
-    vnc: Option<crate::kvm::VncSession>,
-}
-
-impl ApiConn {
-    fn new() -> Self {
-        Self {
-            build: None,
-            kind: ConnKind::Http,
-            state: ApiConnState::Free,
-            local_port: API_PORT,
-            peer_ip: [0; 4],
-            peer_mac: [0; 6],
-            peer_port: 0,
-            our_una: 0x4352_0001,
-            tx_acked: 0,
-            tx_sent: 0,
-            peer_seq: 0,
-            peer_wnd: 65535,
-            peer_wscale: 0,
-            peer_mss: TCP_MSS,
-            rx_buf: Vec::new(),
-            tx_buf: Vec::new(),
-            close_after_tx: false,
-            last_ns: 0,
-            last_tx_ns: 0,
-            vnc: None,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.build = None;
-        self.state = ApiConnState::Free;
-        self.rx_buf.clear();
-        self.tx_buf.clear();
-        self.tx_acked = 0;
-        self.tx_sent = 0;
-        self.close_after_tx = false;
-        self.vnc = None;
-    }
-
-    #[inline]
-    fn our_nxt(&self) -> u32 {
-        self.our_una.wrapping_add((self.tx_sent - self.tx_acked) as u32)
-    }
-
-    #[inline]
-    fn has_unsent_or_inflight(&self) -> bool {
-        self.state != ApiConnState::Free && self.tx_acked < self.tx_buf.len()
-    }
-}
-
 pub enum PendingHttpAction {
     Tool {
         conn_idx: usize,
@@ -1053,6 +966,8 @@ pub enum PendingHttpAction {
 }
 
 pub mod guest;
+mod listener;
+use listener::{ApiConn, ApiConnState, ConnKind};
 pub mod usb;
 
 struct NetStack {
@@ -1076,6 +991,7 @@ struct NetStack {
     active_model_name: String,
     inference: Option<crate::llm_session::InferenceInfo>,
     api_requests_served: u64,
+    receive: listener::ReceiveStats,
     pending_reboot_at_ns: u64,
     pending_reboot_entry: Option<u16>,
 }
@@ -1667,7 +1583,7 @@ impl NetStack {
             let exfat_info = crate::exfat::summary_line();
             let ventoy_info = crate::iso9660::ventoy_status();
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"inference\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"inference\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -1698,7 +1614,12 @@ impl NetStack {
                 is_airgap(),
                 cpu::now_nanos() / 1_000_000_000,
                 WATCHDOG_LEFT_S.load(Ordering::Acquire),
-                self.api_requests_served
+                self.api_requests_served,
+                self.receive.syn_retries,
+                self.receive.late_syns,
+                self.receive.overlaps,
+                self.receive.gaps,
+                self.receive.full
             );
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && (path_base == "/kvm" || path_base == "/ui") {
@@ -3197,252 +3118,6 @@ impl NetStack {
         }
     }
 
-    fn handle_api_tcp(&mut self, src_mac: [u8; 6], src_ip: [u8; 4], tcp: &[u8]) {
-        if tcp.len() < 20 {
-            return;
-        }
-        let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
-        let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-        if dst_port != API_PORT && (dst_port == 0 || dst_port != self.vnc_port()) {
-            return;
-        }
-        let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
-        let ack_num = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
-        let data_off = ((tcp[12] >> 4) as usize) * 4;
-        if data_off < 20 || data_off > tcp.len() {
-            return;
-        }
-        let flags = tcp[13];
-        let peer_wnd = u16::from_be_bytes([tcp[14], tcp[15]]) as u32;
-        let payload = &tcp[data_off..];
-        let now = cpu::now_nanos();
-        LAST_REMOTE_ACTIVITY_NS.store(now, Ordering::Release);
-
-        let mut slot = None;
-        for (i, c) in self.api_conns.iter().enumerate() {
-            if c.state != ApiConnState::Free
-                && c.local_port == dst_port
-                && c.peer_ip == src_ip
-                && c.peer_port == src_port
-            {
-                slot = Some(i);
-                break;
-            }
-        }
-
-        if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
-            let idx = match slot {
-                Some(i) => i,
-                None => match self.api_conns.iter().position(|c| c.state == ApiConnState::Free) {
-                    Some(i) => i,
-                    None => return,
-                },
-            };
-            // Parse TCP SYN options (MSS kind=2, RFC 7323 Window Scale kind=3)
-            let mut peer_mss = TCP_MSS;
-            let mut peer_wscale = 0u8;
-            let mut peer_has_wscale = false;
-            if data_off > 20 {
-                let opts = &tcp[20..data_off];
-                let mut o = 0usize;
-                while o < opts.len() {
-                    match opts[o] {
-                        0 => break,
-                        1 => o += 1,
-                        kind => {
-                            if o + 1 >= opts.len() {
-                                break;
-                            }
-                            let olen = opts[o + 1] as usize;
-                            if olen < 2 || o + olen > opts.len() {
-                                break;
-                            }
-                            if kind == 2 && olen == 4 {
-                                let m = u16::from_be_bytes([opts[o + 2], opts[o + 3]]) as usize;
-                                peer_mss = m.clamp(536, TCP_MSS);
-                            } else if kind == 3 && olen == 3 {
-                                peer_wscale = opts[o + 2].min(14);
-                                peer_has_wscale = true;
-                            }
-                            o += olen;
-                        }
-                    }
-                }
-            }
-            let isn = 0x5100_0000u32.wrapping_add((now as u32) & 0x00FF_FFFF);
-            let peer_seq = seq.wrapping_add(1);
-            let kind = if dst_port == VNC_PORT { ConnKind::Vnc } else { ConnKind::Http };
-            self.api_conns[idx] = ApiConn {
-                build: None,
-                kind,
-                state: ApiConnState::SynRecvd,
-                local_port: dst_port,
-                peer_ip: src_ip,
-                peer_mac: src_mac,
-                peer_port: src_port,
-                our_una: isn.wrapping_add(1),
-                tx_acked: 0,
-                tx_sent: 0,
-                peer_seq,
-                peer_wnd: peer_wnd.max(1460),
-                peer_wscale,
-                peer_mss,
-                rx_buf: Vec::new(),
-                tx_buf: Vec::new(),
-                close_after_tx: false,
-                last_ns: now,
-                last_tx_ns: now,
-                vnc: if kind == ConnKind::Vnc { Some(crate::kvm::VncSession::new()) } else { None },
-            };
-            if peer_has_wscale {
-                // MSS=1460 (0x05B4) + WScale shift=2 (128 KiB RX window) + NOP padding (8 bytes)
-                let syn_opts = [2u8, 4, 0x05, 0xB4, 3, 3, 2, 1];
-                self.send_tcp_opts(src_mac, src_ip, dst_port, src_port, isn, peer_seq, TCP_SYN | TCP_ACK, &syn_opts, &[]);
-            } else {
-                let syn_opts = [2u8, 4, 0x05, 0xB4];
-                self.send_tcp_opts(src_mac, src_ip, dst_port, src_port, isn, peer_seq, TCP_SYN | TCP_ACK, &syn_opts, &[]);
-            }
-            return;
-        }
-
-        let Some(idx) = slot else {
-            return;
-        };
-        if (flags & TCP_RST) != 0 {
-            self.api_conns[idx].reset();
-            return;
-        }
-        self.api_conns[idx].last_ns = now;
-        let shift = self.api_conns[idx].peer_wscale;
-        self.api_conns[idx].peer_wnd = peer_wnd.saturating_mul(1u32 << shift);
-
-        if self.api_conns[idx].state == ApiConnState::SynRecvd && (flags & TCP_ACK) != 0 {
-            if ack_num == self.api_conns[idx].our_una {
-                self.api_conns[idx].state = ApiConnState::Established;
-                if self.api_conns[idx].kind == ConnKind::Vnc {
-                    let c = &mut self.api_conns[idx];
-                    if let Some(mut vnc) = c.vnc.take() {
-                        vnc.on_accept(&mut c.tx_buf);
-                        c.vnc = Some(vnc);
-                    }
-                    self.pump_tx(idx);
-                }
-            }
-        } else if (flags & TCP_ACK) != 0 {
-            let c = &mut self.api_conns[idx];
-            let delta = ack_num.wrapping_sub(c.our_una) as usize;
-            if c.state == ApiConnState::FinWait {
-                if ack_num == c.our_una || (flags & TCP_FIN) != 0 {
-                    if (flags & TCP_FIN) != 0 {
-                        let fin_ack = seq.wrapping_add(payload.len() as u32).wrapping_add(1);
-                        let our_seq = c.our_una;
-                        self.send_tcp(src_mac, src_ip, dst_port, src_port, our_seq, fin_ack, TCP_ACK, &[]);
-                    }
-                    self.api_conns[idx].reset();
-                    return;
-                }
-            } else {
-                let in_flight = c.tx_sent.saturating_sub(c.tx_acked);
-                if delta > 0 && delta <= in_flight {
-                    c.tx_acked += delta;
-                    c.our_una = ack_num;
-                    c.last_tx_ns = now;
-                    // O(1) compaction: clear immediately when drained, or amortize once >256 KiB acked
-                    if c.tx_acked == c.tx_buf.len() {
-                        c.tx_buf.clear();
-                        c.tx_acked = 0;
-                        c.tx_sent = 0;
-                    } else if c.tx_acked >= 262_144 && c.tx_acked * 2 >= c.tx_buf.len() {
-                        c.tx_buf.drain(..c.tx_acked);
-                        c.tx_sent -= c.tx_acked;
-                        c.tx_acked = 0;
-                    }
-                }
-            }
-        }
-
-        if self.api_conns[idx].state == ApiConnState::Established && !payload.is_empty() {
-            let max_rx = if self.api_conns[idx].kind == ConnKind::Vnc { 131_072 } else { 528_384 };
-            if seq == self.api_conns[idx].peer_seq {
-                if self.api_conns[idx].rx_buf.len() + payload.len() <= max_rx {
-                    self.api_conns[idx].rx_buf.extend_from_slice(payload);
-                }
-                self.api_conns[idx].peer_seq = seq.wrapping_add(payload.len() as u32);
-            }
-            let our_seq = self.api_conns[idx].our_nxt();
-            let peer_seq = self.api_conns[idx].peer_seq;
-            self.send_tcp(src_mac, src_ip, dst_port, src_port, our_seq, peer_seq, TCP_ACK, &[]);
-
-            match self.api_conns[idx].kind {
-                ConnKind::Http => {
-                    let ready = if let Some(hdr_end) = self
-                        .api_conns[idx]
-                        .rx_buf
-                        .windows(4)
-                        .position(|w| w == b"\r\n\r\n")
-                    {
-                        let hdr_s = core::str::from_utf8(&self.api_conns[idx].rx_buf[..hdr_end]).unwrap_or("");
-                        let mut content_len = 0usize;
-                        for line in hdr_s.lines() {
-                            if let Some((k, v)) = line.split_once(':')
-                                && k.trim().eq_ignore_ascii_case("content-length")
-                            {
-                                content_len = v.trim().parse::<usize>().unwrap_or(0);
-                            }
-                        }
-                        self.api_conns[idx].rx_buf.len() >= hdr_end + 4 + content_len
-                    } else {
-                        false
-                    };
-                    if ready {
-                        self.handle_api_http_request(idx);
-                    }
-                }
-                ConnKind::Vnc => {
-                    let c = &mut self.api_conns[idx];
-                    let keep = if let Some(mut vnc) = c.vnc.take() {
-                        let ok = vnc.on_rx(&mut c.rx_buf, &mut c.tx_buf);
-                        c.vnc = Some(vnc);
-                        ok
-                    } else {
-                        false
-                    };
-                    if !keep {
-                        self.api_conns[idx].close_after_tx = true;
-                    }
-                    self.pump_tx(idx);
-                }
-            }
-        }
-
-        if (flags & TCP_FIN) != 0 && self.api_conns[idx].state != ApiConnState::Free {
-            let fin_peer_seq = seq.wrapping_add(payload.len() as u32).wrapping_add(1);
-            self.api_conns[idx].peer_seq = fin_peer_seq;
-            if self.api_conns[idx].state == ApiConnState::FinWait {
-                let our_seq = self.api_conns[idx].our_una;
-                self.send_tcp(src_mac, src_ip, dst_port, src_port, our_seq, fin_peer_seq, TCP_ACK, &[]);
-                self.api_conns[idx].reset();
-            } else if !matches!(
-                self.api_conns[idx].state,
-                ApiConnState::WaitingLlm | ApiConnState::Streaming
-            ) && self.api_conns[idx].tx_acked >= self.api_conns[idx].tx_buf.len()
-            {
-                let our_seq = self.api_conns[idx].our_una;
-                self.send_tcp(src_mac, src_ip, dst_port, src_port, our_seq, fin_peer_seq, TCP_ACK | TCP_FIN, &[]);
-                self.api_conns[idx].reset();
-            } else {
-                let our_seq = self.api_conns[idx].our_nxt();
-                self.send_tcp(src_mac, src_ip, dst_port, src_port, our_seq, fin_peer_seq, TCP_ACK, &[]);
-                self.api_conns[idx].close_after_tx = true;
-            }
-            return;
-        }
-
-        if self.api_conns[idx].state == ApiConnState::Established {
-            self.pump_tx(idx);
-        }
-    }
-
     /// Processes background ARP requests, ICMP Echo pings to us, and incoming HTTP API packets.
     fn handle_background_frame(&mut self, frame: &[u8]) {
         if frame.len() < 14 {
@@ -3771,6 +3446,7 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         active_model_name: String::new(),
         inference: None,
         api_requests_served: 0,
+        receive: listener::ReceiveStats::default(),
         pending_reboot_at_ns: 0,
         pending_reboot_entry: None,
     };

@@ -12,6 +12,14 @@ This test measures the Linux application stack. CranOS boots its own GPU service
 and implements its own device. A CranOS hardware run must verify the same workloads
 before the roadmap can count them as working under CranOS.
 
+The compositor retries Vulkan instance creation only when Venus returns
+`VK_ERROR_INCOMPATIBLE_DRIVER` at startup. It waits 50 ms before the second
+attempt and 200 ms before the last attempt. Each retry appears in the guest log.
+Other errors stop startup immediately. The session requires a live display
+server and its socket within 100 waits of 30 ms each. It exits with status 12
+for Wayland or 10 for X11 if the check fails. The retry test injects errors.
+The cause of the intermittent error after a service restart remains unverified.
+
 ## Setup
 
 The test uses x86-64 Arch Linux with the LTS kernel and matching modules. The kernel

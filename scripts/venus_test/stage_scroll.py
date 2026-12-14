@@ -41,6 +41,10 @@ def stage(source, output, group=None, quad=None, core_driver=None):
         if not chrome or not fs("stat /wl_headless") or fs("stat /queues"):
             raise ValueError("expected an unmodified Chrome Venus image")
         build_compositor(root)
+        # Use the same startup gate as a fresh install on this private copy.
+        shutil.copyfile(HERE.parent / "linux_app/session.sh", root / "session.sh")
+        fs("rm /session.sh")
+        install("session.sh", "/session.sh")
         fs("rm /wl_headless")
         install("wl_headless", "/wl_headless")
         if core_driver:

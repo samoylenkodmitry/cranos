@@ -11,6 +11,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A live process can still be initializing. A client needs the actual socket.
+wait_for_display() {
+    local pid=$1 path=$2 i
+    for ((i=0;i<100;i++)); do
+        kill -0 "$pid" 2>/dev/null || return 1
+        [[ -S $path ]] && return 0
+        sleep .03
+    done
+    [[ -S $path ]] && kill -0 "$pid" 2>/dev/null
+}
+
 if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wts-override ]]; then
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};wtsapi32=n,b"
 fi
@@ -52,11 +63,7 @@ if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
         fi
         /mnt/wl_headless "${wl_args[@]}" &
         wl_pid=$!
-        for ((i=0;i<100;i++)); do
-            test -S "$XDG_RUNTIME_DIR/$wl_socket" && break
-            kill -0 "$wl_pid" || exit 12
-            sleep .03
-        done
+        wait_for_display "$wl_pid" "$XDG_RUNTIME_DIR/$wl_socket" || exit 12
         if [[ -x ${CRANOS_WL_OBSERVER:-} ]]; then
             "$CRANOS_WL_OBSERVER" &
             bridge=$!
@@ -77,11 +84,7 @@ if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
     if [[ -x /mnt/wl_headless && -x /usr/bin/Xwayland ]]; then
         /mnt/wl_headless --no-vulkan --width 1120 --height 700 --drm /dev/dri/renderD128 --socket xwayland-0 &
         wl_pid=$!
-        for ((i=0;i<100;i++)); do
-            test -S "$XDG_RUNTIME_DIR/xwayland-0" && break
-            kill -0 "$wl_pid" || exit 12
-            sleep .03
-        done
+        wait_for_display "$wl_pid" "$XDG_RUNTIME_DIR/xwayland-0" || exit 12
         WAYLAND_DISPLAY=xwayland-0 Xwayland :0 -shm -geometry 1120x700 -nolisten tcp -noreset &
         server=$!
     else
@@ -98,11 +101,7 @@ else
     server=$!
 fi
 
-for ((i=0;i<100;i++)); do
-    test -S /tmp/.X11-unix/X0 && break
-    kill -0 "$server" || exit 10
-    sleep .03
-done
+wait_for_display "$server" /tmp/.X11-unix/X0 || exit 10
 /mnt/x11 &
 bridge=$!
 /usr/bin/bash "$1" > /tmp/output 2>&1 &

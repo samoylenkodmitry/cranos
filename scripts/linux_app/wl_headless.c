@@ -32,6 +32,7 @@
 #include "viewporter-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
 #include "frame_probe.h"
+#include "desktop_mirror.h"
 #include "wl_startup.h"
 #include "wl_timing.h"
 #include "wl_late_buffer.h"
@@ -236,6 +237,8 @@ struct server_state {
     size_t clip_len;
     uint64_t frame_count;
     struct frame_probe probe;
+    struct desktop_mirror mirror;
+    int canvas_pending;
 
     struct vk_state vk;
     struct readback transfer;
@@ -1208,6 +1211,17 @@ static void swap_transfers(struct vk_state *vk) {
     vk->retained = tmp;
 }
 
+static int display_ready(struct server_state *srv) {
+    return !srv->mirror.interval || mirror_ready(&srv->mirror, monotonic_ns());
+}
+
+static void display_presented(struct server_state *srv) {
+    srv->canvas_pending = 0;
+    if (srv->mirror.streaming)
+        mirror_presented(&srv->mirror, monotonic_ns());
+    ++srv->frame_count;
+}
+
 // Only an unchanged opaque cover may skip the CPU compositor. The first
 // frame follows the regular path to establish focus and allocate fallback
 // pixels. The last presented transfer remains immutable during the next one.
@@ -1215,7 +1229,7 @@ static int present_transfer(struct surface_state *s, struct readback *job, probe
     struct server_state *srv = s->server;
     struct vk_state *vk = &srv->vk;
     struct dmabuf_buffer *db = job->buffer;
-    if (!vk->direct || !srv->hypercall || srv->dump_path || !vk->staging.coherent ||
+    if (!vk->direct || !srv->hypercall || !display_ready(srv) || srv->dump_path || !vk->staging.coherent ||
         !s->mapped || !s->pixels || s->is_cursor || s->xdg_popup ||
         !wl_list_empty(&s->children) || (vk->retained_owner && vk->retained_owner != s) ||
         db->width != srv->width || db->height != srv->height ||
@@ -1279,7 +1293,7 @@ static int present_transfer(struct surface_state *s, struct readback *job, probe
     vk->retained_owner = s;
     vk->retained_format = db->format;
     s->has_alpha = alpha;
-    srv->frame_count++;
+    display_presented(srv);
     timing_end(&srv->timing, DISPLAY, start, FINISHED);
     return 1;
 }
@@ -1304,6 +1318,10 @@ static void present_canvas(struct server_state *srv) {
     if (!srv->canvas || n == 0)
         return;
 
+    if (srv->started && !display_ready(srv)) {
+        srv->canvas_pending = 1;
+        return;
+    }
     restore_transfer(&srv->vk);
 
     /* Fill backdrop when root does not cover the entire canvas. */
@@ -1347,7 +1365,7 @@ static void present_canvas(struct server_state *srv) {
         srv->started = 1;
 
     uint64_t start = timing_begin(&srv->timing);
-    srv->frame_count++;
+    display_presented(srv);
     struct readback *job = &srv->transfer;
     if (srv->probe.press && job->observed &&
         probe_frame(&srv->probe, srv->canvas, job->commit, job->submitted,
@@ -1636,6 +1654,8 @@ static void dispatch_button_event(struct server_state *srv, uint32_t btn, uint32
 }
 
 static void dispatch_input_event(struct server_state *srv, uint64_t e) {
+    if (srv->mirror.interval)
+        mirror_input(&srv->mirror, monotonic_ns());
     probe_event(&srv->probe, e, srv->canvas);
     uint32_t t = now_msec();
     uint32_t kind = (uint32_t)(e >> 48);
@@ -1748,6 +1768,17 @@ static void dispatch_input_event(struct server_state *srv, uint64_t e) {
     }
 }
 
+static void start_next_readback(struct server_state *srv);
+
+static void retry_mirror(struct server_state *srv) {
+    // A final commit may have no successor. Revisit it on the input timer
+    // even if the encoder closes or the client stops drawing.
+    if (!wl_list_empty(&srv->ready))
+        start_next_readback(srv);
+    if (srv->canvas_pending)
+        present_canvas(srv);
+}
+
 static int on_input_timer(void *data) {
     struct server_state *srv = data;
     if (!srv->hypercall)
@@ -1760,6 +1791,7 @@ static int on_input_timer(void *data) {
         dispatch_input_event(srv, e);
     }
 
+    retry_mirror(srv);
     wl_display_flush_clients(srv->display);
     probe_flush(&srv->probe);
     wl_event_source_timer_update(srv->input_timer, 16);
@@ -2192,6 +2224,11 @@ static int watch_producer(struct surface_state *s) {
 
 static void start_next_readback(struct server_state *srv) {
     while (!srv->transfer.buffer && !wl_list_empty(&srv->ready) && !srv->vk.lost) {
+        // Leave one replaceable commit per surface in the existing queue.
+        // The normal commit path still fires callbacks and releases superseded
+        // buffers. An in-flight transfer always runs to its fence.
+        if (srv->started && !display_ready(srv))
+            return;
         struct surface_state *s = wl_container_of(srv->ready.next, s, ready_link);
         struct dmabuf_buffer *db = s->queued;
         wl_list_remove(&s->ready_link);
@@ -3892,6 +3929,7 @@ int main(int argc, char **argv) {
 
     struct wl_event_loop *loop = wl_display_get_event_loop(srv.display);
     if (srv.hypercall) {
+        srv.mirror = mirror_watch();
         srv.input_timer = wl_event_loop_add_timer(loop, on_input_timer, &srv);
         if (!srv.input_timer)
             return 1;
@@ -3919,6 +3957,8 @@ int main(int argc, char **argv) {
         close(srv.event_fifo_fd);
     if (srv.input_timer)
         wl_event_source_remove(srv.input_timer);
+    if (srv.mirror.interval)
+        close(srv.mirror.fd);
     if (srv.fence_timer)
         wl_event_source_remove(srv.fence_timer);
     if (srv.transfer.buffer) {

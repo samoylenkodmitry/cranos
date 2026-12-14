@@ -1008,7 +1008,6 @@ struct VmExecState<'a> {
     yield_reason: YieldReason,
     budget: Budget,
     policy_epoch: u64,
-    ap_active_cycles: u64,
     total_exits: u32,
     io_exits: u32,
     msr_exits: u32,
@@ -1122,10 +1121,6 @@ impl VmExecState<'_> {
         }
         if dedicated_ap {
             if elapsed >= self.slice_cycles {
-                if self.ap_active_cycles >= self.slice_cycles / 4 {
-                    crate::power::note_guest_activity(self.gpu_service_ctrl);
-                }
-                self.ap_active_cycles = 0;
                 if self.gpu_service_ctrl
                     && crate::gpu_bridge::is_service_ready()
                     && !crate::gpu_bridge::is_service_stopping()
@@ -1211,11 +1206,6 @@ impl VmExecState<'_> {
             self.halted = false;
         }
 
-        let vmrun_enter = if dedicated_ap {
-            unsafe { core::arch::x86_64::_rdtsc() }
-        } else {
-            0
-        };
         unsafe {
             execute_vmrun_regs(
                 v,
@@ -1225,10 +1215,6 @@ impl VmExecState<'_> {
                 &mut self.guest_fx,
             );
             wr_u8(v, VMCB_TLB_CONTROL, 0);
-        }
-        if dedicated_ap {
-            let vmrun_cycles = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(vmrun_enter);
-            self.ap_active_cycles = self.ap_active_cycles.saturating_add(vmrun_cycles);
         }
         self.budget.exited();
         self.total_exits = self.total_exits.saturating_add(1);
@@ -2340,7 +2326,6 @@ async unsafe fn run_guest_sliced(
         yield_reason: YieldReason::None,
         budget: Budget::new(window, MAX_GUEST_TSC_CYCLES, max_exits),
         policy_epoch: 0,
-        ap_active_cycles: 0,
         total_exits: 0,
         io_exits: 0,
         msr_exits: 0,

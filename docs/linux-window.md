@@ -177,3 +177,32 @@ The default Xvfb session allows Chrome to probe for a GPU. The optional [Linux r
 The hardware test in `scripts/test_demo_button.py` requires a disposable desktop at 1920 by 1080 with no active guest. The test uses the `CRANOS_TOKEN` environment variable and accepts `--host`. The dock opens Demo with the desktop pixel renderer. The explicit GPU demo endpoint remains available for driver testing.
 
 A guest yields to the desktop after polling an empty input queue. The host waits 16 ms before resuming an idle guest. It skips that delay during startup and for 250 ms after input. The normal execution budget still applies.
+
+## Experimental Venus frame import
+
+The disposable guest's `gpudirect` entry enables `CRANOS_WL_DIRECT=1`.
+The compositor starts with the normal canvas. It can then present a
+full-size root or a single opaque covering subsurface after the Vulkan
+transfer fence completes. Two coherent transfer buffers keep the previous
+frame available. A popup or a resize restores those pixels to the software
+compositor. A rejected import disables the experiment for that session.
+
+The optional `0xc4a0000d` call accepts a user virtual address in RBX.
+RCX contains width and height in the high and low 32 bits. RDX selects
+little-endian XRGB8888 (0) or XBGR8888 (1). Rows are tightly packed.
+The host checks each guest translation and nested page table entry. All
+bytes must belong to one active mapping of the calling Venus client in
+service RAM. The call rejects BAR1 and pending revocations. The host
+keeps the allocation pinned until the snapshot completes. A zero return
+indicates publication. All ones requests the regular canvas fallback.
+
+The `venus_imports` field in `/vm/window` counts successful direct imports.
+These imports also count toward `cpu_imports`. The GPU transfers the image
+into mapped memory. The host CPU still copies pixels into a private desktop
+frame and converts the channels. A rising count proves use of the direct
+path. It cannot establish GPU scanout.
+
+Compare `gpuprobe` and `gpudirect` from the same staged image with
+`scripts/capture_venus_input.py --stages`. Verify that the import count
+advances during every sample on the direct path. Compare desktop pixels
+and test a popup before accepting a timing improvement.

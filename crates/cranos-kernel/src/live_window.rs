@@ -67,6 +67,7 @@ struct Window {
     max_tick_us: u64,
     gpu_imports: u64,
     cpu_imports: u64,
+    venus_imports: u64,
     import_us: u64,
     render: Option<(Backend, Stats)>,
 }
@@ -174,6 +175,7 @@ impl Lease {
             max_tick_us: 0,
             gpu_imports: 0,
             cpu_imports: 0,
+            venus_imports: 0,
             import_us: 0,
             render: None,
         });
@@ -247,6 +249,20 @@ pub fn import_xrgb(id: Binding, width: u32, height: u32, pixels: &mut [u8]) {
         w.cpu_imports += 1;
     }
     w.import_us = cpu::now_nanos().saturating_sub(start) / 1000;
+}
+
+/// A direct Venus import still uses the CPU to snapshot the GPU output.
+pub fn publish_venus(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>, start: u64) -> bool {
+    let mut slot = windows();
+    let Some(w) = slot.find(id) else { return false };
+    let now = cpu::now_nanos();
+    if !w.channel.publish(id, width, height, pixels, now) {
+        return false;
+    }
+    w.cpu_imports += 1;
+    w.venus_imports += 1;
+    w.import_us = now.saturating_sub(start) / 1000;
+    true
 }
 
 pub fn publish(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>) -> bool {
@@ -542,7 +558,7 @@ pub fn status_json() -> String {
         concat!(
             r#"{{"active":true,"sessions":[{}],"menu":{},"saved":{},"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
             r#""frames":{},"rejected":{},"presented":{},"pending":{},"frame_bytes":{},"queued":{},"consumed":{},"dropped":{},"#,
-            r#""gpu_imports":{},"cpu_imports":{},"import_us":{},"render":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{},"frame_timing":{}}}"#
+            r#""gpu_imports":{},"cpu_imports":{},"venus_imports":{},"import_us":{},"render":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{},"frame_timing":{}}}"#
         ),
         sessions.join(","),
         slot.menu,
@@ -564,6 +580,7 @@ pub fn status_json() -> String {
         c.dropped,
         w.gpu_imports,
         w.cpu_imports,
+        w.venus_imports,
         w.import_us,
         render,
         crate::net::guest::status(c.id),

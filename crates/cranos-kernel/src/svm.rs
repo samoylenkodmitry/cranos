@@ -37,6 +37,7 @@ const HC_CLOCK: u64 = 0xC4A0_0005;
 const HC_NET_SEND: u64 = 0xC4A0_0006;
 const HC_NET_RECV: u64 = 0xC4A0_0007;
 const HC_WINDOW_XRGB_GVA: u64 = 0xC4A0_0008;
+const HC_VENUS_PRESENT: u64 = 0xC4A0_000D;
 const HC_WINDOW_MARK: u64 = 0xC4A0_0009;
 const HC_USB_NET_SEND: u64 = 0xC4A0_000A;
 const HC_USB_NET_RECV: u64 = 0xC4A0_000B;
@@ -1712,6 +1713,45 @@ async unsafe fn run_guest_sliced(
                                 0
                             };
                             wr_u64(v, SAVE_RAX, ev);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_VENUS_PRESENT => {
+                            let w = (regs.rcx >> 32) as u32;
+                            let h = regs.rcx as u32;
+                            let mut accepted = false;
+                            if let (Some(Window::Application(id, ..)), Some(lease), Some(npt)) =
+                                (window, venus_lease.as_ref(), dynamic_npt.as_ref())
+                                && (1..=MAX_VM_WINDOW_W).contains(&w)
+                                && (1..=MAX_VM_WINDOW_H).contains(&h)
+                                && regs.rdx <= 1
+                            {
+                                let start = crate::cpu::now_nanos();
+                                let cr3 = rd_u64(v, SAVE_CR3);
+                                window_staging.resize((w * h * 4) as usize, 0);
+                                if crate::gpu_bridge::copy_frame(lease.grant(), regs.rbx, &mut window_staging, |va| {
+                                    let gpa = crate::svm_mmio::user_read_gpa(gbase, ram.size_bytes, cr3, va)?;
+                                    Some((gpa, npt.dynamic_hpa(gpa)?))
+                                }) {
+                                    if regs.rdx == 0 {
+                                        cranos_runtime::surface::convert_xrgb(&mut window_staging);
+                                    } else {
+                                        for pixel in window_staging.chunks_exact_mut(4) {
+                                            pixel[3] = 255;
+                                        }
+                                    }
+                                    accepted = crate::live_window::publish_venus(id, w, h, &mut window_staging, start);
+                                }
+                            }
+                            if accepted {
+                                window_w = w;
+                                window_h = h;
+                                window_presents = window_presents.saturating_add(1);
+                                LAST_WINDOW_W.store(w as u64, Ordering::Relaxed);
+                                LAST_WINDOW_H.store(h as u64, Ordering::Relaxed);
+                                LAST_WINDOW_PRESENTS.fetch_add(1, Ordering::Relaxed);
+                            }
+                            // A rejected optional import falls back to the regular canvas.
+                            wr_u64(v, SAVE_RAX, if accepted { 0 } else { u64::MAX });
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_WINDOW_PRESENT_GVA | HC_WINDOW_XRGB_GVA => {

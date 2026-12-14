@@ -50,11 +50,20 @@
 #define HC_POLL_EVENT 0xc4a00002ULL
 #define HC_PRESENT_RGBA 0xc4a00004ULL
 #define HC_PRESENT_XRGB 0xc4a00008ULL
+#define HC_VENUS_PRESENT 0xc4a0000dULL
 
 struct dmabuf_format_entry {
     uint32_t format;
     uint32_t pad;
     uint64_t modifier;
+};
+
+struct transfer_buffer {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    void *ptr;
+    VkDeviceSize size;
+    int coherent;
 };
 
 struct vk_state {
@@ -75,11 +84,10 @@ struct vk_state {
     VkPhysicalDeviceMemoryProperties mem_props;
     PFN_vkGetMemoryFdPropertiesKHR get_fd_props;
     PFN_vkGetImageMemoryRequirements2 get_img_mem_req2;
-    VkBuffer staging_buf;
-    VkDeviceMemory staging_mem;
-    void *staging_ptr;
-    VkDeviceSize staging_size;
-    int staging_coherent;
+    struct transfer_buffer staging, retained;
+    struct surface_state *retained_owner;
+    uint32_t retained_format;
+    int direct;
     int scalar_readback;
 };
 
@@ -332,24 +340,22 @@ static uint32_t vk_find_mem_type(const VkPhysicalDeviceMemoryProperties *props,
     return UINT32_MAX;
 }
 
+static void release_transfer(VkDevice device, struct transfer_buffer *b) {
+    if (b->ptr)
+        vkUnmapMemory(device, b->mem);
+    if (b->buf)
+        vkDestroyBuffer(device, b->buf, NULL);
+    if (b->mem)
+        vkFreeMemory(device, b->mem, NULL);
+    *b = (struct transfer_buffer){0};
+}
+
 static int vk_ensure_staging(struct server_state *srv, VkDeviceSize needed) {
     struct vk_state *vk = &srv->vk;
-    if (vk->staging_buf && vk->staging_size >= needed)
+    if (vk->staging.buf && vk->staging.size >= needed)
         return 0;
 
-    if (vk->staging_ptr) {
-        vkUnmapMemory(vk->device, vk->staging_mem);
-        vk->staging_ptr = NULL;
-    }
-    if (vk->staging_buf) {
-        vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
-        vk->staging_buf = VK_NULL_HANDLE;
-    }
-    if (vk->staging_mem) {
-        vkFreeMemory(vk->device, vk->staging_mem, NULL);
-        vk->staging_mem = VK_NULL_HANDLE;
-    }
-    vk->staging_size = 0;
+    release_transfer(vk->device, &vk->staging);
 
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -357,11 +363,13 @@ static int vk_ensure_staging(struct server_state *srv, VkDeviceSize needed) {
         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
     };
-    if (vkCreateBuffer(vk->device, &bci, NULL, &vk->staging_buf) != VK_SUCCESS)
+    if (vkCreateBuffer(vk->device, &bci, NULL, &vk->staging.buf) != VK_SUCCESS) {
+        vk->staging.buf = VK_NULL_HANDLE;
         return -1;
+    }
 
     VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(vk->device, vk->staging_buf, &req);
+    vkGetBufferMemoryRequirements(vk->device, vk->staging.buf, &req);
 
     uint32_t idx = vk_find_mem_type(&vk->mem_props, req.memoryTypeBits,
                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -379,8 +387,8 @@ static int vk_ensure_staging(struct server_state *srv, VkDeviceSize needed) {
                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     }
     if (idx == UINT32_MAX) {
-        vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
-        vk->staging_buf = VK_NULL_HANDLE;
+        vkDestroyBuffer(vk->device, vk->staging.buf, NULL);
+        vk->staging.buf = VK_NULL_HANDLE;
         return -1;
     }
 
@@ -389,24 +397,25 @@ static int vk_ensure_staging(struct server_state *srv, VkDeviceSize needed) {
         .allocationSize = req.size,
         .memoryTypeIndex = idx,
     };
-    if (vkAllocateMemory(vk->device, &mai, NULL, &vk->staging_mem) != VK_SUCCESS) {
-        vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
-        vk->staging_buf = VK_NULL_HANDLE;
+    if (vkAllocateMemory(vk->device, &mai, NULL, &vk->staging.mem) != VK_SUCCESS) {
+        vk->staging.mem = VK_NULL_HANDLE;
+        vkDestroyBuffer(vk->device, vk->staging.buf, NULL);
+        vk->staging.buf = VK_NULL_HANDLE;
         return -1;
     }
-    if (vkBindBufferMemory(vk->device, vk->staging_buf, vk->staging_mem, 0) != VK_SUCCESS ||
-        vkMapMemory(vk->device, vk->staging_mem, 0, req.size, 0, &vk->staging_ptr) != VK_SUCCESS) {
-        vkFreeMemory(vk->device, vk->staging_mem, NULL);
-        vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
-        vk->staging_mem = VK_NULL_HANDLE;
-        vk->staging_buf = VK_NULL_HANDLE;
-        vk->staging_ptr = NULL;
+    if (vkBindBufferMemory(vk->device, vk->staging.buf, vk->staging.mem, 0) != VK_SUCCESS ||
+        vkMapMemory(vk->device, vk->staging.mem, 0, req.size, 0, &vk->staging.ptr) != VK_SUCCESS) {
+        vkDestroyBuffer(vk->device, vk->staging.buf, NULL);
+        vkFreeMemory(vk->device, vk->staging.mem, NULL);
+        vk->staging.mem = VK_NULL_HANDLE;
+        vk->staging.buf = VK_NULL_HANDLE;
+        vk->staging.ptr = NULL;
         return -1;
     }
 
-    vk->staging_size = needed;
+    vk->staging.size = needed;
     vk->scalar_readback = getenv("CRANOS_WL_SCALAR_READBACK") != NULL;
-    vk->staging_coherent = coherent;
+    vk->staging.coherent = coherent;
     return 0;
 }
 
@@ -593,12 +602,8 @@ fail:
 }
 
 static void vk_cleanup(struct vk_state *vk) {
-    if (vk->staging_ptr)
-        vkUnmapMemory(vk->device, vk->staging_mem);
-    if (vk->staging_buf)
-        vkDestroyBuffer(vk->device, vk->staging_buf, NULL);
-    if (vk->staging_mem)
-        vkFreeMemory(vk->device, vk->staging_mem, NULL);
+    release_transfer(vk->device, &vk->staging);
+    release_transfer(vk->device, &vk->retained);
     if (vk->timestamps)
         vkDestroyQueryPool(vk->device, vk->timestamps, NULL);
     if (vk->fence)
@@ -864,7 +869,7 @@ static int submit_readback(struct server_state *srv, struct dmabuf_buffer *db) {
         .imageExtent = { (uint32_t)db->width, (uint32_t)db->height, 1 },
     };
     vkCmdCopyImageToBuffer(vk->cmd, db->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           vk->staging_buf, 1, &region);
+                           vk->staging.buf, 1, &region);
 
     VkBufferMemoryBarrier host_bar = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -872,7 +877,7 @@ static int submit_readback(struct server_state *srv, struct dmabuf_buffer *db) {
         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = vk->staging_buf,
+        .buffer = vk->staging.buf,
         .offset = 0,
         .size = byte_size,
     };
@@ -956,10 +961,10 @@ static int copy_readback(struct vk_state *vk, struct dmabuf_buffer *db,
     if (drm_format_to_vk(db->format, &fmt, &swap_rb, &has_alpha))
         return -1;
     *out_has_alpha = has_alpha;
-    if (!vk->staging_coherent) {
+    if (!vk->staging.coherent) {
         VkMappedMemoryRange rng = {
             .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-            .memory = vk->staging_mem,
+            .memory = vk->staging.mem,
             .offset = 0,
             .size = VK_WHOLE_SIZE,
         };
@@ -968,7 +973,7 @@ static int copy_readback(struct vk_state *vk, struct dmabuf_buffer *db,
     }
 
     size_t count = (size_t)db->width * (size_t)db->height;
-    const uint32_t *src = (const uint32_t *)vk->staging_ptr;
+    const uint32_t *src = (const uint32_t *)vk->staging.ptr;
 #if defined(__x86_64__)
     if (!vk->scalar_readback && count >= 16 && !((uintptr_t)src & 63) &&
         __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("ssse3")) {
@@ -1188,12 +1193,109 @@ static int popup_visible(const struct server_state *srv, const struct surface_st
     return wl_resource_get_client(s->resource) == wl_resource_get_client(srv->focused_surface->resource);
 }
 
+static void swap_transfers(struct vk_state *vk) {
+    struct transfer_buffer tmp = vk->staging;
+    vk->staging = vk->retained;
+    vk->retained = tmp;
+}
+
+// Only an unchanged opaque cover may skip the CPU compositor. The first
+// frame follows the regular path to establish focus and allocate fallback
+// pixels. The last presented transfer remains immutable during the next one.
+static int present_transfer(struct surface_state *s, struct readback *job, probe_call call) {
+    struct server_state *srv = s->server;
+    struct vk_state *vk = &srv->vk;
+    struct dmabuf_buffer *db = job->buffer;
+    if (!vk->direct || !srv->hypercall || srv->dump_path || !vk->staging.coherent ||
+        !s->mapped || !s->pixels || s->is_cursor || s->xdg_popup ||
+        !wl_list_empty(&s->children) || (vk->retained_owner && vk->retained_owner != s) ||
+        db->width != srv->width || db->height != srv->height ||
+        s->buf_w != db->width || s->buf_h != db->height)
+        return 0;
+    int32_t dw, dh;
+    surface_effective_size(s, &dw, &dh);
+    if (dw != srv->width || dh != srv->height)
+        return 0;
+    VkFormat fmt;
+    int swap, alpha;
+    if (drm_format_to_vk(db->format, &fmt, &swap, &alpha))
+        return 0;
+    if (s->parent) {
+        if (s->parent != srv->focused_surface || s->sub_x || s->sub_y || alpha ||
+            wl_list_length(&s->parent->children) != 1 || (s->sub_sync && !job->latched))
+            return 0;
+    } else if (s != srv->focused_surface || !s->xdg_toplevel) {
+        return 0;
+    }
+    struct surface_state *other;
+    wl_list_for_each(other, &srv->surfaces, all_link) {
+        if (popup_visible(srv, other))
+            return 0;
+    }
+    size_t size = (size_t)dw * dh * 4;
+    if (vk->retained.size < size) {
+        if (vk->retained_owner)
+            return 0;
+        swap_transfers(vk);
+        int failed = vk_ensure_staging(srv, size);
+        swap_transfers(vk);
+        if (failed) {
+            vk->direct = 0;
+            return 0;
+        }
+    }
+
+    // Populate lazy user PTEs before VMMCALL. The host validates every page.
+    uint64_t start = timing_begin(&srv->timing);
+    const volatile unsigned char *src = vk->staging.ptr;
+    for (size_t off = 0; off < size; off += 4096)
+        (void)src[off];
+    (void)src[size - 1];
+    if (srv->probe.enabled) {
+        // Keep the same sample pixel for input probes on both paths.
+        uint32_t pixel = ((const uint32_t *)vk->staging.ptr)[srv->probe.pixel];
+        if (swap)
+            pixel = (pixel & 0xff00) | ((pixel & 255) << 16) | ((pixel >> 16) & 255);
+        srv->canvas[srv->probe.pixel] = pixel;
+        if (probe_frame(&srv->probe, srv->canvas, job->commit, job->submitted,
+                        job->observed, call) < 0)
+            fprintf(stderr, "frame probe rejected a response\n");
+    }
+    uint64_t dims = ((uint64_t)dw << 32) | (uint32_t)dh;
+    if (call(HC_VENUS_PRESENT, (uintptr_t)src, dims, swap)) {
+        vk->direct = 0;
+        return 0;
+    }
+    swap_transfers(vk);
+    vk->retained_owner = s;
+    vk->retained_format = db->format;
+    s->has_alpha = alpha;
+    srv->frame_count++;
+    timing_end(&srv->timing, DISPLAY, start, FINISHED);
+    return 1;
+}
+
+// A popup, resize or focus change needs the last pixels again. The retained
+// buffer is coherent and its fence completed before presentation.
+static void restore_transfer(struct vk_state *vk) {
+    struct surface_state *s = vk->retained_owner;
+    if (!s)
+        return;
+    struct dmabuf_buffer db = {.width = s->buf_w, .height = s->buf_h, .format = vk->retained_format};
+    swap_transfers(vk);
+    copy_readback(vk, &db, s->pixels, &s->has_alpha);
+    swap_transfers(vk);
+    vk->retained_owner = NULL;
+}
+
 static void present_canvas(struct server_state *srv) {
     if (srv->shutting_down)
         return;
     size_t n = (size_t)srv->width * (size_t)srv->height;
     if (!srv->canvas || n == 0)
         return;
+
+    restore_transfer(&srv->vk);
 
     /* Fill backdrop when root does not cover the entire canvas. */
     const uint32_t bg = 0xff10141cU;
@@ -1839,6 +1941,8 @@ static int ingest_shm_buffer(struct surface_state *s, struct wl_shm_buffer *shm)
         s->buf_w = w;
         s->buf_h = h;
     }
+    if (s->server->vk.retained_owner == s)
+        s->server->vk.retained_owner = NULL;
     s->has_alpha = has_alpha;
     s->mapped = 1;
     return 0;
@@ -1867,6 +1971,8 @@ static int apply_readback(struct surface_state *s, struct dmabuf_buffer *db) {
         s->buf_w = db->width;
         s->buf_h = db->height;
     }
+    if (s->server->vk.retained_owner == s)
+        s->server->vk.retained_owner = NULL;
     s->has_alpha = has_alpha;
     s->mapped = 1;
     return 0;
@@ -1877,6 +1983,8 @@ static void surface_destroy_handler(struct wl_resource *res) {
     if (!s)
         return;
     struct server_state *srv = s->server;
+    if (srv->vk.retained_owner == s)
+        srv->vk.retained_owner = NULL;
     int was_visible = !s->is_cursor &&
                       ((s->mapped && (s->xdg_toplevel != NULL || s->xdg_popup != NULL || s->parent != NULL)) ||
                        (s->xdg_toplevel != NULL && !wl_list_empty(&s->children)));
@@ -2181,7 +2289,7 @@ static int poll_readback(void *data) {
         int was_mapped = s->mapped;
         struct surface_state *root = surface_root(s);
         int active = root == srv->focused_surface || popup_visible(srv, root);
-        if (!apply_readback(s, job->buffer))
+        if (!present_transfer(s, job, cranos_vmmcall) && !apply_readback(s, job->buffer))
             update_surface(s, active, was_mapped, 1, job->latched);
     }
     release_reader(job->buffer);
@@ -3554,6 +3662,8 @@ int main(int argc, char **argv) {
     srv.vk.enabled = 1;
     srv.seat_focused = 1;
     const char *xrgb_env = getenv("CRANOS_XRGB");
+    const char *direct = getenv("CRANOS_WL_DIRECT");
+    srv.vk.direct = direct && !strcmp(direct, "1");
     srv.native_xrgb = xrgb_env && !strcmp(xrgb_env, "1");
     if (getenv("WL_HEADLESS_DEBUG"))
         srv.verbose = 1;

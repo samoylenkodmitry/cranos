@@ -750,6 +750,35 @@ pub fn push_guest_nvenc_rx(grant: ClientGrant, bytes: &[u8]) -> Result<(), Strin
     }
 }
 
+/// Copy an already fenced transfer buffer into private host memory. No
+/// guest pointer escapes this VM exit. The bridge lock pins the service
+/// arena and excludes revocation through the last read.
+pub fn copy_frame(
+    grant: ClientGrant,
+    address: u64,
+    output: &mut [u8],
+    translate: impl FnMut(u64) -> Option<(u64, u64)>,
+) -> bool {
+    let guard = lock_state();
+    let ServiceState::Active(svc) = &*guard else { return false };
+    if !svc.service_vm_alive || svc.stopping {
+        return false;
+    }
+    let Some(ranges) = svc.bridge.as_ref().and_then(|b| b.mapped_ram(grant, address, output.len(), translate)) else {
+        return false;
+    };
+    let mut remaining = output;
+    for range in ranges {
+        let len = (range.end - range.start) as usize;
+        let (part, rest) = remaining.split_at_mut(len);
+        // Only live, identity-mapped service RAM passed mapped_ram. The
+        // private destination cannot alias the guest arena.
+        unsafe { core::ptr::copy_nonoverlapping(range.start as *const u8, part.as_mut_ptr(), len) };
+        remaining = rest;
+    }
+    remaining.is_empty()
+}
+
 /// Submits one VirtIO-GPU `controlq` request from an isolated Venus app guest.
 pub fn submit_guest_cmd(
     grant: ClientGrant,

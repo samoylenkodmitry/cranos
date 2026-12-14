@@ -9,6 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow, VENUS_GUEST_FEATURES};
+use cranos_runtime::guest_memory::GuestRamLayout;
 use cranos_runtime::npt_plan::NptDiff;
 use cranos_runtime::venus_bridge::{
     CTRL_HDR_BYTES, GuestNptAction, MAX_PENDING_PER_CLIENT, VenusBridge, VirtioGpuConfig,
@@ -235,6 +236,7 @@ unsafe fn read_venus_chain(
     gbase: u64,
     ram_bytes: usize,
 ) -> Option<(Vec<u8>, Vec<(u64, usize)>, usize)> {
+    let layout = GuestRamLayout::new(ram_bytes);
     let mut req = Vec::new();
     let mut resp_descs = Vec::new();
     let mut resp_cap = 0usize;
@@ -243,9 +245,10 @@ unsafe fn read_venus_chain(
     for _ in 0..q.num {
         let (addr, len, flags, next) = unsafe { q.read_desc(gbase, ram_bytes, idx) }?;
         let len_usize = len as usize;
-        if len_usize == 0 || addr.checked_add(len as u64).is_none_or(|e| e > ram_bytes as u64) {
+        if len_usize == 0 {
             return None;
         }
+        let host = layout.host_addr(gbase, addr, len_usize)?;
         let is_write = (flags & VRING_DESC_F_WRITE) != 0;
         if is_write {
             seen_write = true;
@@ -255,7 +258,7 @@ unsafe fn read_venus_chain(
             if seen_write || req.len().checked_add(len_usize)? > MAX_VENUS_REQ_BYTES {
                 return None;
             }
-            let slice = unsafe { core::slice::from_raw_parts((gbase + addr) as *const u8, len_usize) };
+            let slice = unsafe { core::slice::from_raw_parts(host as *const u8, len_usize) };
             req.extend_from_slice(slice);
         }
         if (flags & VRING_DESC_F_NEXT) == 0 {
@@ -275,17 +278,18 @@ unsafe fn write_reply_descs(
     gbase: u64,
     ram_bytes: usize,
 ) -> u32 {
+    let layout = GuestRamLayout::new(ram_bytes);
     let mut off = 0usize;
     for &(addr, len) in descs {
         if off >= reply.len() {
             break;
         }
         let chunk = (reply.len() - off).min(len);
-        if addr.checked_add(chunk as u64).is_some_and(|e| e <= ram_bytes as u64) {
+        if let Some(host) = layout.host_addr(gbase, addr, chunk) {
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     reply[off..off + chunk].as_ptr(),
-                    (gbase + addr) as *mut u8,
+                    host as *mut u8,
                     chunk,
                 );
             }

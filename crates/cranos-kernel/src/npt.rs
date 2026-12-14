@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{Ordering, fence};
 
+use cranos_runtime::guest_memory::{GuestRamLayout, HIGH_RAM_GPA_BASE};
 use cranos_runtime::npt_plan::{NptDiff, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
 
 const NPT_PRESENT: u64 = 1 << 0;
@@ -51,12 +52,12 @@ fn alloc_zeroed_page() -> Result<Box<NptPage>, String> {
 pub struct NptTable {
     pml4: Box<NptPage>,
     pages: BTreeMap<u64, Box<NptPage>>,
-    ram_end: u64,
+    ram: GuestRamLayout,
 }
 
 impl NptTable {
-    /// Builds a fresh NPT mapping guest RAM `[0, size_bytes)` to `[guest_hpa, guest_hpa + size_bytes)`
-    /// via 2 MiB Write-Back leaf PDEs.
+    /// Builds a fresh NPT mapping guest RAM across `[0, low_bytes)` and, when `size_bytes > 3 GiB`,
+    /// high RAM `[HIGH_RAM_GPA_BASE, HIGH_RAM_GPA_BASE + high_bytes)` via 2 MiB Write-Back leaf PDEs.
     pub fn new_guest_ram(guest_hpa: u64, size_bytes: usize) -> Result<Self, String> {
         let size_u64 = size_bytes as u64;
         if size_bytes == 0
@@ -67,20 +68,27 @@ impl NptTable {
                 "NPT guest RAM {guest_hpa:#x} ({size_u64:#x} B) must be non-zero and 2 MiB aligned"
             ));
         }
+        let ram = GuestRamLayout::new(size_bytes);
         let mut table = Self {
             pml4: alloc_zeroed_page()?,
             pages: BTreeMap::new(),
-            ram_end: 0,
+            ram,
         };
-        let chunks = size_u64 / PAGE_2M;
         let mut pool = Vec::new();
-        for i in 0..chunks {
+        let low_chunks = ram.low_bytes() / PAGE_2M;
+        for i in 0..low_chunks {
             let gpa = i * PAGE_2M;
             let hpa = guest_hpa + gpa;
             let entry = (hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
             table.install_2m_leaf(gpa, entry, &mut pool)?;
         }
-        table.ram_end = size_u64;
+        let high_chunks = ram.high_bytes() / PAGE_2M;
+        for i in 0..high_chunks {
+            let gpa = HIGH_RAM_GPA_BASE + i * PAGE_2M;
+            let hpa = guest_hpa + ram.low_bytes() + i * PAGE_2M;
+            let entry = (hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
+            table.install_2m_leaf(gpa, entry, &mut pool)?;
+        }
         fence(Ordering::SeqCst);
         Ok(table)
     }
@@ -260,10 +268,13 @@ impl NptTable {
                 range.start, range.end
             ));
         }
-        if range.start < self.ram_end {
+        if self.ram.overlaps_guest_ram(range) {
             return Err(format!(
-                "dynamic NPT range {:#x}..{:#x} overlaps guest RAM 0..{:#x}",
-                range.start, range.end, self.ram_end
+                "dynamic NPT range {:#x}..{:#x} overlaps guest RAM (low=0..{:#x}, high={:?})",
+                range.start,
+                range.end,
+                self.ram.low_bytes(),
+                self.ram.high_gpa_range()
             ));
         }
         Ok(())
@@ -314,7 +325,9 @@ impl NptTable {
     /// Resolve a dynamic guest mapping without ever dereferencing a guest
     /// address. The caller must separately verify the active allocation grant.
     pub fn dynamic_hpa(&self, gpa: u64) -> Option<u64> {
-        if gpa < self.ram_end || gpa >= MAX_CANONICAL_GPA {
+        if gpa >= MAX_CANONICAL_GPA
+            || self.ram.overlaps_guest_ram(&(gpa..gpa.saturating_add(1)))
+        {
             return None;
         }
         let pd = self.pages.get(&self.lookup_pd_pa(gpa)?)?;

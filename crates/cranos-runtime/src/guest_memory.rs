@@ -1,8 +1,106 @@
 //! The model grows upwards. Guests occupy disjoint huge pages from the top.
 //! Slots also identify private SVM control pages. All offsets are arena-relative.
+use core::ops::Range;
 
 pub const SLOTS: usize = 4;
 const PAGE: usize = 2 << 20;
+
+/// Maximum contiguous low guest RAM below the `0xD000_0000` virtual MMIO / ECAM window (3 GiB).
+pub const LOW_RAM_MAX_BYTES: u64 = 3072 << 20;
+/// Guest physical base of high RAM above the 32-bit MMIO/ECAM hole (4 GiB).
+/// Placed well below `VENUS_SHM_GUEST_BASE` (`0x4_0000_0000`, 16 GiB).
+pub const HIGH_RAM_GPA_BASE: u64 = 0x1_0000_0000;
+/// Maximum guest RAM configurable via `LINUX.CFG` `ram=` (8 GiB: 3 GiB low + 5 GiB high).
+pub const MAX_GUEST_RAM_MIB: usize = 8192;
+
+/// Split x86_64 guest physical memory layout mapping a contiguous host arena allocation across:
+/// - Low RAM `[0, low_bytes)` -> backing offset `[0, low_bytes)` (up to 3 GiB, below `0xD000_0000`).
+/// - High RAM `[HIGH_RAM_GPA_BASE, HIGH_RAM_GPA_BASE + high_bytes)` -> backing offset `[low_bytes, total)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestRamLayout {
+    low_bytes: u64,
+    high_bytes: u64,
+}
+
+impl GuestRamLayout {
+    pub const fn new(size_bytes: usize) -> Self {
+        let total = size_bytes as u64;
+        if total <= LOW_RAM_MAX_BYTES {
+            Self {
+                low_bytes: total,
+                high_bytes: 0,
+            }
+        } else {
+            Self {
+                low_bytes: LOW_RAM_MAX_BYTES,
+                high_bytes: total - LOW_RAM_MAX_BYTES,
+            }
+        }
+    }
+
+    pub const fn total_bytes(self) -> u64 {
+        self.low_bytes + self.high_bytes
+    }
+
+    pub const fn low_bytes(self) -> u64 {
+        self.low_bytes
+    }
+
+    pub const fn high_bytes(self) -> u64 {
+        self.high_bytes
+    }
+
+    pub const fn has_high_ram(self) -> bool {
+        self.high_bytes > 0
+    }
+
+    pub const fn high_gpa_range(self) -> Option<Range<u64>> {
+        if self.high_bytes == 0 {
+            None
+        } else {
+            Some(HIGH_RAM_GPA_BASE..(HIGH_RAM_GPA_BASE + self.high_bytes))
+        }
+    }
+
+    /// Translates a guest physical range `[gpa, gpa + len)` to an offset within the contiguous
+    /// backing RAM allocation, rejecting accesses that touch the 32-bit MMIO hole or cross regions.
+    pub const fn gpa_to_offset(self, gpa: u64, len: usize) -> Option<usize> {
+        let Some(end) = gpa.checked_add(len as u64) else {
+            return None;
+        };
+        if end <= self.low_bytes {
+            return Some(gpa as usize);
+        }
+        if self.high_bytes > 0
+            && gpa >= HIGH_RAM_GPA_BASE
+            && end <= HIGH_RAM_GPA_BASE + self.high_bytes
+        {
+            return Some((self.low_bytes + (gpa - HIGH_RAM_GPA_BASE)) as usize);
+        }
+        None
+    }
+
+    /// Translates a guest physical range `[gpa, gpa + len)` to its host virtual/physical address.
+    pub const fn host_addr(self, gbase: u64, gpa: u64, len: usize) -> Option<u64> {
+        let Some(off) = self.gpa_to_offset(gpa, len) else {
+            return None;
+        };
+        gbase.checked_add(off as u64)
+    }
+
+    /// Returns whether `range` intersects either low or high guest RAM.
+    pub const fn overlaps_guest_ram(self, range: &Range<u64>) -> bool {
+        if range.start >= range.end {
+            return false;
+        }
+        if range.start < self.low_bytes {
+            return true;
+        }
+        self.high_bytes > 0
+            && range.start < HIGH_RAM_GPA_BASE + self.high_bytes
+            && range.end > HIGH_RAM_GPA_BASE
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lease {
@@ -175,5 +273,52 @@ mod tests {
             assert_eq!(a.reserve(8 * PAGE, 0, 0).unwrap().bytes(), PAGE);
         }
         assert!(a.reserve(8 * PAGE, 0, 1).is_err());
+    }
+
+    #[test]
+    fn guest_ram_layout_splits_above_3gib_without_crossing_mmio_hole() {
+        let small = GuestRamLayout::new(3072 << 20);
+        assert_eq!(small.low_bytes(), LOW_RAM_MAX_BYTES);
+        assert_eq!(small.high_bytes(), 0);
+        assert!(!small.has_high_ram());
+        assert_eq!(small.high_gpa_range(), None);
+        assert_eq!(small.gpa_to_offset(0xBFF0_0000, 0x10_0000), Some(0xBFF0_0000));
+        assert_eq!(small.gpa_to_offset(0xC000_0000, 4096), None);
+        assert_eq!(small.gpa_to_offset(HIGH_RAM_GPA_BASE, 4096), None);
+
+        let large = GuestRamLayout::new(6144 << 20);
+        assert_eq!(large.low_bytes(), LOW_RAM_MAX_BYTES);
+        assert_eq!(large.high_bytes(), 3072 << 20);
+        assert!(large.has_high_ram());
+        assert_eq!(
+            large.high_gpa_range(),
+            Some(HIGH_RAM_GPA_BASE..(HIGH_RAM_GPA_BASE + (3072 << 20)))
+        );
+        // Low RAM maps 1:1.
+        assert_eq!(large.gpa_to_offset(0x0010_0000, 4096), Some(0x0010_0000));
+        // 32-bit MMIO hole [3 GiB, 4 GiB) is rejected.
+        assert_eq!(large.gpa_to_offset(0xC000_0000, 4096), None);
+        assert_eq!(large.gpa_to_offset(0xD000_0000, 4096), None);
+        assert_eq!(large.gpa_to_offset(0xFFFF_F000, 4096), None);
+        // Boundary-crossing range at top of low RAM is rejected.
+        assert_eq!(large.gpa_to_offset(0xBFFF_F000, 8192), None);
+        // High RAM [4 GiB, 7 GiB) maps immediately after low_bytes in the contiguous backing arena.
+        assert_eq!(
+            large.gpa_to_offset(HIGH_RAM_GPA_BASE, 4096),
+            Some(LOW_RAM_MAX_BYTES as usize)
+        );
+        assert_eq!(
+            large.gpa_to_offset(HIGH_RAM_GPA_BASE + (3072 << 20) - 4096, 4096),
+            Some((6144 << 20) - 4096)
+        );
+        assert_eq!(large.gpa_to_offset(HIGH_RAM_GPA_BASE + (3072 << 20), 4096), None);
+        assert_eq!(large.gpa_to_offset(u64::MAX - 16, 64), None);
+
+        // NPT overlap protection covers both low and high RAM but leaves MMIO hole and 16 GiB SHM free.
+        assert!(large.overlaps_guest_ram(&(0x1000..0x2000)));
+        assert!(!large.overlaps_guest_ram(&(0xC000_0000..0x1_0000_0000)));
+        assert!(large.overlaps_guest_ram(&(0xF000_0000..0x1_0000_1000)));
+        assert!(large.overlaps_guest_ram(&(HIGH_RAM_GPA_BASE..HIGH_RAM_GPA_BASE + 4096)));
+        assert!(!large.overlaps_guest_ram(&(0x4_0000_0000..0x5_0000_0000)));
     }
 }

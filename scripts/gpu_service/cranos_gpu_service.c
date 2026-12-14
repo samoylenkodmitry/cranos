@@ -50,7 +50,7 @@ _Static_assert(CRANOS_PFNMAP_MAX_RUNS == 32768u, "pfnmap max runs mismatch");
 
 #define MAX_FENCE_QUEUE          256u
 #define MAX_PFN_RUNS             32768u
-#define MAX_PINNED_BLOBS         1024u
+#define MAX_PINNED_BLOBS         4096u
 _Static_assert(sizeof(struct cranos_gpu_map_blob_resp)
                + MAX_PFN_RUNS * sizeof(struct cranos_gpu_pfn_run) <= CRANOS_GPU_MAX_PAYLOAD,
                "map_blob PFN runs exceed max GPU payload");

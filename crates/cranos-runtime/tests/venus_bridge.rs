@@ -1332,7 +1332,6 @@ fn poll_waiting_fences_paced_throttles_retries_and_resets_after_retirement() {
         1
     );
 }
-
 #[test]
 fn mapped_ram_checks_the_live_pin_for_every_translation() {
     let (mut bridge, first, sibling) = two_clients_during_map();
@@ -1361,4 +1360,49 @@ fn mapped_ram_checks_the_live_pin_for_every_translation() {
     bridge.submit_guest_cmd(first, 5, &req, 64).unwrap();
     assert_eq!(bridge.pending_unmap_span_count(), 1);
     assert_eq!(bridge.mapped_ram(first, 12, 8120, good), None);
+}
+
+#[test]
+fn heavy_vr_client_exceeds_old_512_blob_and_512mib_quota_ceilings() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x0002_0000_0000,
+        service_ram_bytes: 3072u64 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 4).unwrap();
+    let mut revocations = Vec::new();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    let shm = ShmWindow::new(0x0004_0000_0000, 4096u64 << 20).unwrap();
+    let client = bridge.register_client(shm, 4096u64 << 20, 1120, 700).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+
+    let mut cc = ctrl_hdr(VIRTIO_GPU_CMD_CTX_CREATE, 0, 0, 1, 0);
+    cc.extend_from_slice(&5u32.to_le_bytes());
+    cc.extend_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+    let mut name = [0u8; 64];
+    name[..5].copy_from_slice(b"venus");
+    cc.extend_from_slice(&name);
+    bridge.submit_guest_cmd(client, 1, &cc, 64).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    assert_eq!(
+        u32::from_le_bytes(bridge.pop_guest_completion(client).unwrap().reply[0..4].try_into().unwrap()),
+        VIRTIO_GPU_RESP_OK_NODATA
+    );
+
+    // Allocate 600 blobs of 2 MiB each (1,200 MiB total, exceeding both the old 512-blob count
+    // limit and the old 512 MiB client quota) and confirm every RESOURCE_CREATE_BLOB succeeds.
+    for i in 1..=600u32 {
+        let mut cb = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, 0, 0, 1, 0);
+        cb.extend_from_slice(&i.to_le_bytes());
+        cb.extend_from_slice(&VIRTIO_GPU_BLOB_MEM_HOST3D.to_le_bytes());
+        cb.extend_from_slice(&1u32.to_le_bytes());
+        cb.extend_from_slice(&0u32.to_le_bytes());
+        cb.extend_from_slice(&(i as u64).to_le_bytes());
+        cb.extend_from_slice(&(2u64 << 20).to_le_bytes());
+        bridge.submit_guest_cmd(client, (i % 60 + 1) as u16, &cb, 64).unwrap();
+        pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+        let comp = bridge.pop_guest_completion(client).unwrap();
+        let resp = u32::from_le_bytes(comp.reply[0..4].try_into().unwrap());
+        assert_eq!(resp, VIRTIO_GPU_RESP_OK_NODATA, "blob {i} failed with {resp:#x}");
+    }
 }

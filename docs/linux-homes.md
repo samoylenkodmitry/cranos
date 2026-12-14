@@ -2,7 +2,7 @@
 
 A trusted catalog entry can grant one writable block volume to an installed guest. The launcher shows **Saved** and **Temporary** for that entry. A saved launch mounts the volume under a root-only directory. The guest sees its files at `/tmp/home`. A temporary launch receives a fresh directory without the disk. An entry without a grant keeps its original temporary behavior.
 
-The guest reads UTC from the host before it mounts a saved home. This works without a web grant. Linux uses the host TSC rate for elapsed time. The scheduler checks the time since the last delivered timer interrupt when an idle guest resumes. This lets applications commit delayed writes while the desktop receives no input.
+The guest reads UTC from the host before it mounts a saved home. This works without a web grant. Linux uses the host TSC rate for elapsed time. Each cooperative Linux guest programs channel zero of its own interval timer. CranOS measures the deadline in host TSC cycles. A device interrupt can wake an idle guest before the timer expires. A timer interrupt remains pending until the guest can accept it. The scheduler combines missed periodic ticks into one interrupt after a pause. This lets applications commit delayed writes while the desktop receives no input.
 
 A group shares one guest account. The group needs its own volume. The individual launch entries keep their own grants. Every group member can read and change the shared home. Two guests cannot open the same volume for writing. The parser rejects repeated IDs. The launcher rejects a missing or ambiguous volume and does not fall back to a temporary profile.
 
@@ -54,4 +54,16 @@ The Wine test needs a [Wine image](windows.md) built with the same version of th
 python3 scripts/test_linux_homes.py --wine --efi dist/cranos.efi \
   --kernel /boot/vmlinuz-linux-lts --initrd dist/homes/CRANOSBL.CPO \
   --bundle dist/linux/wine --capture dist/homes/wine
+```
+
+
+## Guest clock test
+
+The [Linux timer driver](https://github.com/torvalds/linux/blob/master/drivers/clocksource/i8253.c) programs a periodic counter or a one-shot deadline. The CranOS timer handles the binary channel zero modes used by that driver. The implementation leaves the channel two calibration path unchanged.
+
+The following test uses a disposable CranOS boot disk under KVM with nested AMD SVM. It needs the same desktop image and Linux kernel as the application tests. It compares an idle three-second sleep inside a Linux job with host elapsed time. It subtracts startup cost and checks the number of VM exits. The final job checks reuse after the sleep.
+
+```bash
+python3 scripts/test_guest_clock.py --efi dist/cranos.efi \
+  --image "$BUNDLE/desktop.img" --initrd "$INITRD" --kernel /boot/vmlinuz-linux-lts
 ```

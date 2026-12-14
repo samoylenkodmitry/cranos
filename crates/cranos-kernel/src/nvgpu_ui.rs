@@ -189,6 +189,9 @@ pub fn is_ready() -> bool {
 /// Runs a non-destructive 4-scanline + 1-corner-pixel XOR readback test before enabling DMA.
 pub fn attach() -> String {
     detach();
+    if !fb::bar1_writes_allowed() {
+        return String::from("bar1-suspended");
+    }
     let Some(info) = fb::live_fb_info() else {
         return String::from("no-live-fb");
     };

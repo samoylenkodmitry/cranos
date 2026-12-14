@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use std::sync::Mutex;
 
+use cranos_runtime::bar1_console::grantable_bar1_excluding_console;
 use cranos_runtime::gpu_protocol::{FrameDecoder, Opcode, ServiceBackingRegions};
 use cranos_runtime::gpu_service::{ClientGrant, RevocationId, ShmWindow};
 use cranos_runtime::npt_plan::NptDiff;
@@ -41,6 +42,7 @@ pub const MAX_VENUS_CLIENTS: usize = 4;
 struct ActiveService {
     bridge: Option<VenusBridge>,
     nvenc: NvencBridge,
+    raw_bar1: Option<(Range<u64>, u64)>,
     client_bindings: Vec<(Binding, ClientGrant)>,
     service_rx_decoder: FrameDecoder,
     service_tx_buf: VecDeque<u8>,
@@ -57,6 +59,7 @@ impl ActiveService {
         Self {
             bridge: None,
             nvenc: NvencBridge::new(false),
+            raw_bar1: None,
             client_bindings: Vec::new(),
             service_rx_decoder: FrameDecoder::new(),
             service_tx_buf: VecDeque::new(),
@@ -68,6 +71,10 @@ impl ActiveService {
             failed: None,
         }
     }
+}
+
+fn grantable_service_bar1(raw_bar1: Option<(Range<u64>, u64)>) -> Option<(Range<u64>, u64)> {
+    grantable_bar1_excluding_console(raw_bar1, crate::fb::console_geometry())
 }
 
 fn live_nvenc_resource(
@@ -376,12 +383,13 @@ pub fn attach_service_backing(
     let regions = ServiceBackingRegions {
         service_ram_hpa,
         service_ram_bytes,
-        gpu_bar1,
+        gpu_bar1: grantable_service_bar1(gpu_bar1.clone()),
     };
     let bridge = VenusBridge::new(regions, MAX_VENUS_CLIENTS)?;
     let mut guard = lock_state();
     match &mut *guard {
         ServiceState::Active(svc) => {
+            svc.raw_bar1 = gpu_bar1;
             svc.bridge = Some(bridge);
             Ok(())
         }
@@ -391,35 +399,44 @@ pub fn attach_service_backing(
 
 /// Updates the GPU-service VM's live BAR1 mapping after guest PCI BAR enumeration/relocation.
 pub fn update_service_bar1(gpu_bar1: Option<(Range<u64>, u64)>) {
-    if let ServiceState::Active(svc) = &mut *lock_state()
-        && let Some(bridge) = svc.bridge.as_mut()
+    let grantable = grantable_service_bar1(gpu_bar1.clone());
     {
-        bridge.set_gpu_bar1(gpu_bar1);
+        if let ServiceState::Active(svc) = &mut *lock_state() {
+            svc.raw_bar1 = gpu_bar1.clone();
+            if let Some(bridge) = svc.bridge.as_mut() {
+                bridge.set_gpu_bar1(grantable);
+            }
+        }
     }
+    crate::fb::on_service_bar1_changed(gpu_bar1);
 }
 
 /// Called when the GPU-service micro-VM exits (clean shutdown or fault).
 pub fn notify_service_vm_exited(error: Option<String>) {
-    let mut guard = lock_state();
-    let should_reset = match &mut *guard {
-        ServiceState::Active(svc) => {
-            svc.service_vm_alive = false;
-            if let Some(err) = error {
-                svc.failed = Some(err);
+    {
+        let mut guard = lock_state();
+        let should_reset = match &mut *guard {
+            ServiceState::Active(svc) => {
+                svc.service_vm_alive = false;
+                svc.raw_bar1 = None;
+                if let Some(err) = error {
+                    svc.failed = Some(err);
+                }
+                if let Some(bridge) = svc.bridge.as_mut() {
+                    bridge.mark_service_dead();
+                }
+                svc.nvenc.mark_service_dead();
+                svc.client_bindings.clear();
+                svc.service_tx_buf.clear();
+                svc.refcount == 0
             }
-            if let Some(bridge) = svc.bridge.as_mut() {
-                bridge.mark_service_dead();
-            }
-            svc.nvenc.mark_service_dead();
-            svc.client_bindings.clear();
-            svc.service_tx_buf.clear();
-            svc.refcount == 0
+            ServiceState::Idle => false,
+        };
+        if should_reset {
+            *guard = ServiceState::Idle;
         }
-        ServiceState::Idle => false,
-    };
-    if should_reset {
-        *guard = ServiceState::Idle;
     }
+    crate::fb::suspend_bar1_for_teardown();
 }
 
 /// Read the service and its client count under the same lock. A reservation
@@ -619,6 +636,7 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
     let before_nvenc_tx = svc.nvenc.total_guest_tx_bytes();
     svc.service_rx_decoder.push_bytes(bytes)?;
     let mut first_err: Option<String> = None;
+    let mut verify_bar1_after_unlock: Option<Option<(Range<u64>, u64)>> = None;
     while let Some(frame) = svc.service_rx_decoder.next_frame()? {
         if NvencBridge::is_nvenc_service_frame(frame.header.opcode, frame.header.seq) {
             let bridge_ref = svc.bridge.as_ref();
@@ -634,6 +652,7 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
         let is_hello = frame.header.opcode == Opcode::Hello;
         let encoded = frame.encode()?;
         if let Some(bridge) = svc.bridge.as_mut() {
+            let was_ready = bridge.is_service_ready();
             if let Err(err) = bridge.push_service_rx(&encoded)
                 && first_err.is_none()
             {
@@ -641,6 +660,9 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
             }
             if is_hello && let Some(hello) = bridge.hello() {
                 svc.nvenc.set_nvenc_available(hello.nvenc_available);
+                if !was_ready && bridge.is_service_ready() && !svc.stopping && svc.service_vm_alive {
+                    verify_bar1_after_unlock = Some(svc.raw_bar1.clone());
+                }
             }
         }
         drain_venus_invalidations(svc);
@@ -652,6 +674,10 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
     let after_nvenc_tx = svc.nvenc.total_guest_tx_bytes();
     if after_ready > before_ready || after_nvenc_tx > before_nvenc_tx {
         svc.guest_reply_epoch = svc.guest_reply_epoch.wrapping_add(1);
+    }
+    drop(guard);
+    if let Some(raw_bar1) = verify_bar1_after_unlock {
+        crate::fb::try_verify_service_bar1_console(raw_bar1);
     }
     if let Some(err) = first_err {
         Err(err)
@@ -761,11 +787,28 @@ pub fn quarantine_guest_npt_unmap(rev_id: RevocationId) {
     }
 }
 
+fn opt_u32_json(v: Option<u32>) -> String {
+    match v {
+        Some(n) => format!("{n}"),
+        None => String::from("null"),
+    }
+}
+
 /// JSON diagnostic summary of the on-demand GPU-service micro-VM and Venus bridge.
 pub fn status_json() -> String {
+    let bar1 = crate::fb::bar1_console_diag();
+    let bar1_fields = format!(
+        r#","bar1_writes_allowed":{},"bar1_shift_bytes":{},"bar1_top_shadow":{},"bar1_top_pixel":{},"bar1_mid_shadow":{},"bar1_mid_pixel":{}"#,
+        bar1.writes_allowed,
+        bar1.shift_bytes,
+        opt_u32_json(bar1.top_shadow),
+        opt_u32_json(bar1.top_pixel),
+        opt_u32_json(bar1.mid_shadow),
+        opt_u32_json(bar1.mid_pixel),
+    );
     match &*lock_state() {
-        ServiceState::Idle => String::from(
-            r#"{"active":false,"ready":false,"clients":0,"active_spans":0,"pending_unmaps":0}"#,
+        ServiceState::Idle => format!(
+            r#"{{"active":false,"ready":false,"clients":0,"active_spans":0,"pending_unmaps":0{bar1_fields}}}"#,
         ),
         ServiceState::Active(svc) => {
             let (ready, clients, spans, unmaps, waiting_fences, inflight, queued, tx_bytes, ready_completions) =
@@ -784,7 +827,7 @@ pub fn status_json() -> String {
                     None => (false, 0, 0, 0, false, 0, 0, svc.service_tx_buf.len(), 0),
                 };
             format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{}}}"#,
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{}{bar1_fields}}}"#,
                 svc.service_vm_alive,
                 svc.stopping,
                 ready,
@@ -821,18 +864,27 @@ fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
 }
 
 fn release_client_ref() {
-    let mut guard = lock_state();
-    let should_reset = match &mut *guard {
-        ServiceState::Active(svc) => {
-            svc.refcount = svc.refcount.saturating_sub(1);
-            if svc.refcount == 0 {
-                svc.stopping = true;
+    let mut started_stopping = false;
+    {
+        let mut guard = lock_state();
+        let should_reset = match &mut *guard {
+            ServiceState::Active(svc) => {
+                svc.refcount = svc.refcount.saturating_sub(1);
+                if svc.refcount == 0 {
+                    if !svc.stopping {
+                        started_stopping = true;
+                    }
+                    svc.stopping = true;
+                }
+                svc.refcount == 0 && !svc.service_vm_alive
             }
-            svc.refcount == 0 && !svc.service_vm_alive
+            ServiceState::Idle => false,
+        };
+        if should_reset {
+            *guard = ServiceState::Idle;
         }
-        ServiceState::Idle => false,
-    };
-    if should_reset {
-        *guard = ServiceState::Idle;
+    }
+    if started_stopping {
+        crate::fb::suspend_bar1_for_teardown();
     }
 }

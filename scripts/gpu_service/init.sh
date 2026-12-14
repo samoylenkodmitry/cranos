@@ -56,7 +56,7 @@ fi
 for mod in cec drm_display_helper ttm drm_ttm_helper nvidia nvidia-modeset nvidia-uvm nvidia-drm; do
     if [[ -f $MOD_DIR/$mod.ko ]]; then
         if [[ $mod == nvidia ]]; then
-            insmod "$MOD_DIR/$mod.ko" NVreg_DynamicPowerManagement=0 NVreg_EnableMSI=1
+            insmod "$MOD_DIR/$mod.ko" NVreg_DynamicPowerManagement=0 NVreg_EnableMSI=1 NVreg_GpuInitOnProbe=1
         elif [[ $mod == nvidia-drm ]]; then
             insmod "$MOD_DIR/$mod.ko" modeset=1 fbdev=0
         else

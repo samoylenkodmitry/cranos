@@ -74,10 +74,7 @@ impl ActiveService {
 }
 
 fn grantable_service_bar1(raw_bar1: Option<(Range<u64>, u64)>) -> Option<(Range<u64>, u64)> {
-    let geom = crate::fb::console_geometry();
-    let console_phys = geom.map(|g| g.phys_base);
-    let reserved = geom.and_then(|g| g.reserved_bytes()).unwrap_or(0);
-    grantable_bar1_excluding_console(raw_bar1, console_phys, reserved)
+    grantable_bar1_excluding_console(raw_bar1, crate::fb::console_geometry())
 }
 
 fn live_nvenc_resource(
@@ -790,11 +787,28 @@ pub fn quarantine_guest_npt_unmap(rev_id: RevocationId) {
     }
 }
 
+fn opt_u32_json(v: Option<u32>) -> String {
+    match v {
+        Some(n) => format!("{n}"),
+        None => String::from("null"),
+    }
+}
+
 /// JSON diagnostic summary of the on-demand GPU-service micro-VM and Venus bridge.
 pub fn status_json() -> String {
+    let bar1 = crate::fb::bar1_console_diag();
+    let bar1_fields = format!(
+        r#","bar1_writes_allowed":{},"bar1_shift_bytes":{},"bar1_top_shadow":{},"bar1_top_pixel":{},"bar1_mid_shadow":{},"bar1_mid_pixel":{}"#,
+        bar1.writes_allowed,
+        bar1.shift_bytes,
+        opt_u32_json(bar1.top_shadow),
+        opt_u32_json(bar1.top_pixel),
+        opt_u32_json(bar1.mid_shadow),
+        opt_u32_json(bar1.mid_pixel),
+    );
     match &*lock_state() {
-        ServiceState::Idle => String::from(
-            r#"{"active":false,"ready":false,"clients":0,"active_spans":0,"pending_unmaps":0}"#,
+        ServiceState::Idle => format!(
+            r#"{{"active":false,"ready":false,"clients":0,"active_spans":0,"pending_unmaps":0{bar1_fields}}}"#,
         ),
         ServiceState::Active(svc) => {
             let (ready, clients, spans, unmaps, waiting_fences, inflight, queued, tx_bytes, ready_completions) =
@@ -813,7 +827,7 @@ pub fn status_json() -> String {
                     None => (false, 0, 0, 0, false, 0, 0, svc.service_tx_buf.len(), 0),
                 };
             format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{}}}"#,
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{}{bar1_fields}}}"#,
                 svc.service_vm_alive,
                 svc.stopping,
                 ready,

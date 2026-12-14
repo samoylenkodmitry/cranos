@@ -63,7 +63,86 @@ pub(crate) fn console_geometry() -> Option<ConsoleGeometry> {
     })
 }
 
-pub(crate) fn begin_service_bar1_probe() -> u64 {
+fn sync_bar1_atomics(lifecycle: &Bar1ConsoleLifecycle) {
+    if lifecycle.host_bar1_allowed() {
+        BAR1_VRAM_SHIFT_BYTES.store(lifecycle.vram_shift_bytes(), Ordering::Release);
+        BAR1_WRITES_ALLOWED.store(true, Ordering::Release);
+    } else {
+        BAR1_WRITES_ALLOWED.store(false, Ordering::Release);
+        BAR1_VRAM_SHIFT_BYTES.store(0, Ordering::Release);
+    }
+}
+
+pub(crate) struct Bar1ConsoleDiag {
+    pub writes_allowed: bool,
+    pub shift_bytes: u64,
+    pub top_shadow: Option<u32>,
+    pub top_pixel: Option<u32>,
+    pub mid_shadow: Option<u32>,
+    pub mid_pixel: Option<u32>,
+}
+
+pub(crate) fn bar1_console_diag() -> Bar1ConsoleDiag {
+    let writes_allowed = bar1_writes_allowed();
+    let shift_bytes = bar1_vram_shift_bytes();
+    if !writes_allowed {
+        return Bar1ConsoleDiag {
+            writes_allowed: false,
+            shift_bytes: 0,
+            top_shadow: None,
+            top_pixel: None,
+            mid_shadow: None,
+            mid_pixel: None,
+        };
+    }
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return Bar1ConsoleDiag {
+            writes_allowed,
+            shift_bytes,
+            top_shadow: None,
+            top_pixel: None,
+            mid_shadow: None,
+            mid_pixel: None,
+        };
+    }
+    let fb = unsafe { &*ptr };
+    let w = fb.width as usize;
+    let h = fb.height as usize;
+    if w == 0 || h == 0 || fb.shadow.len() != w * h {
+        return Bar1ConsoleDiag {
+            writes_allowed,
+            shift_bytes,
+            top_shadow: None,
+            top_pixel: None,
+            mid_shadow: None,
+            mid_pixel: None,
+        };
+    }
+    let tx = (w / 4).min(w - 1);
+    let ty = 4usize.min(h - 1);
+    let mx = (w / 4).min(w - 1);
+    let my = (h / 2).min(h - 1);
+    unsafe { _mm_sfence() };
+    Bar1ConsoleDiag {
+        writes_allowed,
+        shift_bytes,
+        top_shadow: Some(fb.shadow[ty * w + tx]),
+        top_pixel: fb.bar1_pixel_ptr(tx, ty).map(|p| unsafe { p.read_volatile() }),
+        mid_shadow: Some(fb.shadow[my * w + mx]),
+        mid_pixel: fb.bar1_pixel_ptr(mx, my).map(|p| unsafe { p.read_volatile() }),
+    }
+}
+
+pub(crate) fn begin_service_bar1_probe() -> Option<u64> {
+    let was_host_owned = {
+        let st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(st.lifecycle.state(), Bar1AccessState::HostOwned)
+    };
+    if !was_host_owned {
+        return None;
+    }
+
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if !ptr.is_null() && bar1_writes_allowed() {
         let fb = unsafe { &mut *ptr };
@@ -71,8 +150,21 @@ pub(crate) fn begin_service_bar1_probe() -> u64 {
             fb.hide_cursor();
         }
     }
-    BAR1_WRITES_ALLOWED.store(false, Ordering::Release);
-    BAR1_VRAM_SHIFT_BYTES.store(0, Ordering::Release);
+
+    let generation = {
+        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let next_gen = st.next_generation.wrapping_add(1).max(1);
+        if !st.lifecycle.begin_probe(next_gen) {
+            return None;
+        }
+        st.next_generation = next_gen;
+        st.active_generation = next_gen;
+        st.advertised_lfb_base = None;
+        st.reserved_bytes = 0;
+        st.snapshot = None;
+        sync_bar1_atomics(&st.lifecycle);
+        next_gen
+    };
     unsafe { _mm_sfence() };
 
     let mut snapshot = None;
@@ -119,14 +211,27 @@ pub(crate) fn begin_service_bar1_probe() -> u64 {
     }
 
     let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
-    st.next_generation = st.next_generation.wrapping_add(1).max(1);
-    let generation = st.next_generation;
-    st.active_generation = generation;
-    st.advertised_lfb_base = None;
-    st.reserved_bytes = reserved_bytes;
-    st.snapshot = snapshot;
-    st.lifecycle.begin_probe(generation);
-    generation
+    if st.active_generation == generation {
+        st.reserved_bytes = reserved_bytes;
+        st.snapshot = snapshot;
+    }
+    Some(generation)
+}
+
+pub(crate) fn cancel_disjoint_bar1_probe(generation: u64) {
+    let cancelled = {
+        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = st.lifecycle.cancel_disjoint_probe(generation);
+        if ok {
+            st.advertised_lfb_base = None;
+            st.snapshot = None;
+            sync_bar1_atomics(&st.lifecycle);
+        }
+        ok
+    };
+    if cancelled {
+        redraw_full_shadow_to_bar1();
+    }
 }
 
 pub(crate) fn record_advertised_screen_info(generation: u64, guest_bar1_base: u64, reserved_bytes: u64) {
@@ -201,9 +306,8 @@ pub(crate) fn try_verify_service_bar1_console(raw_bar1: Option<(Range<u64>, u64)
             reserved_bytes,
             check,
         );
-        if let Some(m) = mapping {
-            BAR1_VRAM_SHIFT_BYTES.store(m.vram_base_bytes(), Ordering::Release);
-            BAR1_WRITES_ALLOWED.store(true, Ordering::Release);
+        if mapping.is_some() {
+            sync_bar1_atomics(&st.lifecycle);
         }
         mapping
     };
@@ -337,8 +441,7 @@ pub(crate) fn on_service_bar1_changed(raw_bar1: Option<(Range<u64>, u64)>) {
         let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
         let r = st.lifecycle.on_service_bar1_change(raw_bar1);
         if r {
-            BAR1_WRITES_ALLOWED.store(false, Ordering::Release);
-            BAR1_VRAM_SHIFT_BYTES.store(0, Ordering::Release);
+            sync_bar1_atomics(&st.lifecycle);
         }
         r
     };
@@ -352,15 +455,19 @@ pub(crate) fn on_service_bar1_changed(raw_bar1: Option<(Range<u64>, u64)>) {
 }
 
 pub(crate) fn suspend_bar1_for_teardown() {
-    BAR1_WRITES_ALLOWED.store(false, Ordering::Release);
-    BAR1_VRAM_SHIFT_BYTES.store(0, Ordering::Release);
-    {
+    let suspended = {
         let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
-        st.lifecycle.begin_teardown();
-    }
-    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
-    if !ptr.is_null() {
-        unsafe { (*ptr).cursor_drawn = false };
+        let changed = st.lifecycle.begin_teardown();
+        if changed {
+            sync_bar1_atomics(&st.lifecycle);
+        }
+        changed
+    };
+    if suspended {
+        let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            unsafe { (*ptr).cursor_drawn = false };
+        }
     }
 }
 
@@ -374,14 +481,11 @@ pub(crate) fn restore_host_bar1_and_redraw(
     let restored = {
         let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
         let ok = st.lifecycle.restore_host(flr_ok, quarantined, bar1_aperture_ok);
-        BAR1_VRAM_SHIFT_BYTES.store(0, Ordering::Release);
         if ok {
             st.advertised_lfb_base = None;
             st.snapshot = None;
-            BAR1_WRITES_ALLOWED.store(true, Ordering::Release);
-        } else {
-            BAR1_WRITES_ALLOWED.store(false, Ordering::Release);
         }
+        sync_bar1_atomics(&st.lifecycle);
         ok
     };
     let blk_val = bar1_block_diag.unwrap_or(0);
@@ -1001,7 +1105,6 @@ pub fn canvas_end_script() -> (bool, bool) {
                 }
                 let w = fb.width as usize;
                 let h = fb.height as usize;
-                let stride = fb.stride as usize;
                 unsafe {
                     let bb = &*(&raw const CANVAS_BACKBUF);
                     if bb.len() >= w * h {

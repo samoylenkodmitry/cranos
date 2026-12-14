@@ -359,20 +359,46 @@ unsafe fn wr_u64(base: u64, off: usize, v: u64) {
     unsafe { write_volatile((base as *mut u8).add(off) as *mut u64, v) };
 }
 struct DisplayBar1OuterGuard {
-    generation: u64,
+    generation: Option<u64>,
     func0: cranos_runtime::iommu_domain::PciFuncInfo,
+    expected_bar1_base: u64,
+    saved_bar1_block: Option<u32>,
     finished: bool,
 }
 
 impl DisplayBar1OuterGuard {
-    fn acquire(func0: cranos_runtime::iommu_domain::PciFuncInfo) -> Self {
-        let _ = crate::pci_passthrough::snapshot_host_bar1_block(func0);
+    fn acquire_if_overlapping(func0: cranos_runtime::iommu_domain::PciFuncInfo) -> Option<Self> {
+        let console = crate::fb::console_geometry()?;
+        let (bar1_base, max_bar1_size) =
+            crate::pci_passthrough::read_func0_bar1_base_and_max_size(func0)?;
+        if cranos_runtime::bar1_console::classify_bar1_console_overlap(
+            console,
+            bar1_base,
+            max_bar1_size,
+        ) == cranos_runtime::bar1_console::Bar1ConsoleOverlap::Disjoint
+        {
+            return None;
+        }
         let generation = crate::fb::begin_service_bar1_probe();
-        Self {
+        let saved_bar1_block = if generation.is_some() {
+            crate::pci_passthrough::snapshot_host_bar1_block(func0)
+        } else {
+            None
+        };
+        Some(Self {
             generation,
             func0,
+            expected_bar1_base: bar1_base,
+            saved_bar1_block,
             finished: false,
+        })
+    }
+
+    fn release_disjoint(mut self) {
+        if let Some(generation) = self.generation {
+            crate::fb::cancel_disjoint_bar1_probe(generation);
         }
+        self.finished = true;
     }
 
     fn finish(mut self, flr_ok: bool) {
@@ -382,15 +408,15 @@ impl DisplayBar1OuterGuard {
 
     fn restore(&self, flr_ok: bool) {
         let quarantined = crate::iommu::is_quarantined();
-        let (aperture_ok, bar1_blk, restored_from) =
-            if let Some(geom) = crate::fb::console_geometry() {
-                crate::pci_passthrough::verify_and_restore_host_bar1_aperture(
-                    self.func0,
-                    geom.phys_base,
-                )
-            } else {
-                (true, None, None)
-            };
+        let (aperture_ok, bar1_blk, restored_from) = if !flr_ok || quarantined {
+            (false, None, None)
+        } else {
+            crate::pci_passthrough::verify_and_restore_host_bar1_aperture(
+                self.func0,
+                self.expected_bar1_base,
+                self.saved_bar1_block,
+            )
+        };
         crate::fb::restore_host_bar1_and_redraw(
             flr_ok,
             quarantined,
@@ -917,7 +943,8 @@ async unsafe fn run_guest_sliced(
         }
         _ => None,
     };
-    let display_outer_guard = bare_metal_func0.map(DisplayBar1OuterGuard::acquire);
+    let mut display_outer_guard =
+        bare_metal_func0.and_then(DisplayBar1OuterGuard::acquire_if_overlapping);
     let iommu_guard = match gpu_iommu {
         Some(info) => Some(crate::iommu::GpuIsolationGuard::attach_with_quarantine(
             info,
@@ -964,6 +991,27 @@ async unsafe fn run_guest_sliced(
         }
         _ => None,
     };
+    let mut exact_bar1_overlap = None;
+    if let (Some(console), Some((_, host_bar1_base, bar1_size))) = (
+        crate::fb::console_geometry(),
+        pci_rt
+            .as_ref()
+            .and_then(crate::pci_passthrough::GpuPassthroughRuntime::primary_bar1_spec),
+    ) {
+        let overlap = cranos_runtime::bar1_console::classify_bar1_console_overlap(
+            console,
+            host_bar1_base,
+            bar1_size,
+        );
+        if overlap == cranos_runtime::bar1_console::Bar1ConsoleOverlap::Disjoint {
+            if let Some(outer) = display_outer_guard.take() {
+                outer.release_disjoint();
+            }
+        } else if let Some(ref mut outer) = display_outer_guard {
+            outer.expected_bar1_base = host_bar1_base;
+        }
+        exact_bar1_overlap = Some(overlap);
+    }
     let display_inner_guard = display_outer_guard.as_ref().map(|_| DisplayBar1InnerGuard);
 
     let arena_bytes_during = ram.size_bytes;
@@ -1069,7 +1117,10 @@ async unsafe fn run_guest_sliced(
         core::ptr::copy_nonoverlapping(image.as_ptr(), (gbase + load_gpa) as *mut u8, image.len());
         setup_hook(gbase, ram.size_bytes);
         if gpu_service_ctrl
+            && exact_bar1_overlap
+                == Some(cranos_runtime::bar1_console::Bar1ConsoleOverlap::BaseAligned)
             && let Some(ref outer) = display_outer_guard
+            && let Some(generation) = outer.generation
             && let Some(bar1_spec) = pci_rt
                 .as_ref()
                 .and_then(crate::pci_passthrough::GpuPassthroughRuntime::primary_bar1_spec)
@@ -1078,7 +1129,7 @@ async unsafe fn run_guest_sliced(
                 gbase,
                 ram.size_bytes,
                 initial_rsi,
-                outer.generation,
+                generation,
                 bar1_spec,
             );
         }

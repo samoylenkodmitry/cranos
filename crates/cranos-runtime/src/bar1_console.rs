@@ -105,7 +105,7 @@ impl ConsoleGeometry {
     /// Returns the linear pixel index displaced by `delta_bytes` when it stays within visible
     /// framebuffer pixels (`0 <= byte_off + delta_bytes < framebuffer_bytes` and `col < width`).
     pub fn shifted_visible_pixel_index(&self, x: u32, y: u32, delta_bytes: i64) -> Option<usize> {
-        if delta_bytes % 4 != 0 {
+        if !delta_bytes.unsigned_abs().is_multiple_of(4) {
             return None;
         }
         let fb_bytes = self.framebuffer_bytes()?;
@@ -150,7 +150,7 @@ pub fn clip_bar1_row_words(
     stride_pixels: usize,
     shift_bytes: u64,
 ) -> Option<Bar1RowClip> {
-    if copy_w == 0 || shift_bytes % 4 != 0 {
+    if copy_w == 0 || !shift_bytes.is_multiple_of(4) {
         return None;
     }
     let pitch_bytes = u64::try_from(stride_pixels).ok()?.checked_mul(4)?;
@@ -431,27 +431,84 @@ impl PanelSnapshot {
     }
 }
 
+/// Relationship between the active UEFI GOP framebuffer and the passed-through GPU's BAR1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar1ConsoleOverlap {
+    /// UEFI GOP lies completely outside the passed-through GPU's BAR1 (e.g. separate display GPU).
+    Disjoint,
+    /// UEFI GOP starts exactly at `bar1_base` and fits inside `bar1_size` (`NV_IS_CONSOLE_MAPPED`).
+    BaseAligned,
+    /// UEFI GOP overlaps `bar1_base..bar1_base+bar1_size` at a non-zero offset or partially;
+    /// host BAR1 must stay suspended across passthrough without advertising `screen_info`.
+    OffsetOrPartial,
+}
+
+/// Classifies whether the host UEFI GOP framebuffer is disjoint from, base-aligned with, or
+/// offset-overlapping the passed-through GPU's BAR1 physical aperture.
+/// Fails closed (`OffsetOrPartial`) on unrepresentable non-zero console geometry or overflow.
+pub fn classify_bar1_console_overlap(
+    console: ConsoleGeometry,
+    host_bar1_base: u64,
+    bar1_size: u64,
+) -> Bar1ConsoleOverlap {
+    if console.phys_base == 0 || host_bar1_base == 0 || bar1_size == 0 {
+        return Bar1ConsoleOverlap::Disjoint;
+    }
+    let Some(fb_bytes) = console.framebuffer_bytes() else {
+        return Bar1ConsoleOverlap::OffsetOrPartial;
+    };
+    if fb_bytes == 0 {
+        return Bar1ConsoleOverlap::OffsetOrPartial;
+    }
+    let Some(gop_end) = console.phys_base.checked_add(fb_bytes) else {
+        return Bar1ConsoleOverlap::OffsetOrPartial;
+    };
+    let Some(bar1_end) = host_bar1_base.checked_add(bar1_size) else {
+        return Bar1ConsoleOverlap::OffsetOrPartial;
+    };
+    if gop_end <= host_bar1_base || bar1_end <= console.phys_base {
+        return Bar1ConsoleOverlap::Disjoint;
+    }
+    if console.phys_base == host_bar1_base
+        && console.reserved_bytes().is_some_and(|r| r > 0 && r <= bar1_size)
+    {
+        Bar1ConsoleOverlap::BaseAligned
+    } else {
+        Bar1ConsoleOverlap::OffsetOrPartial
+    }
+}
+
 /// Excludes the 64 KiB-aligned preserved console prefix from the BAR1 range exposed to untrusted
 /// Venus app PFN grants while leaving the raw BAR1 mapping untouched for display verification.
+/// Returns the full BAR1 window when disjoint, the post-prefix remainder when base-aligned, and
+/// `None` (failing closed on BAR1 grants while leaving service RAM grants intact) on nonzero or
+/// partial BAR1 overlap / unrepresentable console geometry.
 pub fn grantable_bar1_excluding_console(
     raw_bar1: Option<(Range<u64>, u64)>,
-    console_phys_base: Option<u64>,
-    reserved_bytes: u64,
+    console: Option<ConsoleGeometry>,
 ) -> Option<(Range<u64>, u64)> {
     let (guest_range, host_base) = raw_bar1?;
     if guest_range.start >= guest_range.end {
         return None;
     }
-    if console_phys_base != Some(host_base) || reserved_bytes == 0 {
+    let Some(console) = console else {
         return Some((guest_range, host_base));
+    };
+    let bar1_size = guest_range.end.checked_sub(guest_range.start)?;
+    host_base.checked_add(bar1_size)?;
+    match classify_bar1_console_overlap(console, host_base, bar1_size) {
+        Bar1ConsoleOverlap::Disjoint => Some((guest_range, host_base)),
+        Bar1ConsoleOverlap::OffsetOrPartial => None,
+        Bar1ConsoleOverlap::BaseAligned => {
+            let aligned = console.reserved_bytes()?;
+            let new_guest_start = guest_range.start.checked_add(aligned)?;
+            let new_host_base = host_base.checked_add(aligned)?;
+            if new_guest_start >= guest_range.end {
+                return None;
+            }
+            Some((new_guest_start..guest_range.end, new_host_base))
+        }
     }
-    let aligned = align_up_64k(reserved_bytes)?;
-    let new_guest_start = guest_range.start.checked_add(aligned)?;
-    let new_host_base = host_base.checked_add(aligned)?;
-    if new_guest_start >= guest_range.end {
-        return None;
-    }
-    Some((new_guest_start..guest_range.end, new_host_base))
 }
 
 /// Host BAR1 display access state across GPU-service startup, runtime, and teardown.
@@ -502,9 +559,39 @@ impl Bar1ConsoleLifecycle {
         )
     }
 
+    /// Returns the verified BAR1 VRAM byte shift (`0` when `HostOwned`, suspended, or `Direct`).
+    pub const fn vram_shift_bytes(&self) -> u64 {
+        match self.state {
+            Bar1AccessState::ServiceVerified { mapping, .. } => mapping.vram_base_bytes(),
+            Bar1AccessState::HostOwned
+            | Bar1AccessState::ProbingSuspended { .. }
+            | Bar1AccessState::TeardownSuspended { .. } => 0,
+        }
+    }
+
     /// Suspends all direct host BAR1 accesses before guest IOMMU attach and PCI BAR probing.
-    pub fn begin_probe(&mut self, generation: u64) {
+    /// Rejects starting a new probe unless currently `HostOwned` (e.g. if a previous teardown
+    /// left the aperture suspended in `TeardownSuspended`).
+    pub fn begin_probe(&mut self, generation: u64) -> bool {
+        if !matches!(self.state, Bar1AccessState::HostOwned) {
+            return false;
+        }
         self.state = Bar1AccessState::ProbingSuspended { generation };
+        true
+    }
+
+    /// Cancels an active probe and returns to `HostOwned` when exact BAR sizing proves the
+    /// passed-through GPU's BAR1 is disjoint from the UEFI GOP framebuffer before guest start.
+    pub fn cancel_disjoint_probe(&mut self, generation: u64) -> bool {
+        if matches!(
+            self.state,
+            Bar1AccessState::ProbingSuspended { generation: active } if active == generation
+        ) {
+            self.state = Bar1AccessState::HostOwned;
+            true
+        } else {
+            false
+        }
     }
 
     /// Transitions from `ProbingSuspended` to `ServiceVerified` only when the active service
@@ -570,14 +657,17 @@ impl Bar1ConsoleLifecycle {
     }
 
     /// Re-suspends host BAR1 accesses prior to service shutdown, PCI teardown, or FLR.
-    pub fn begin_teardown(&mut self) {
+    /// Returns `false` (no-op) when already `HostOwned` so post-restore exit notifications or
+    /// early pre-probe spawn failures never re-close an active host BAR1 gate.
+    pub fn begin_teardown(&mut self) -> bool {
         let generation = match self.state {
-            Bar1AccessState::HostOwned => return,
+            Bar1AccessState::HostOwned => return false,
             Bar1AccessState::ProbingSuspended { generation }
             | Bar1AccessState::ServiceVerified { generation, .. }
             | Bar1AccessState::TeardownSuspended { generation } => generation,
         };
         self.state = Bar1AccessState::TeardownSuspended { generation };
+        true
     }
 
     /// Restores host BAR1 ownership only after FLR succeeds, the IOMMU domain is not quarantined,
@@ -590,7 +680,7 @@ impl Bar1ConsoleLifecycle {
             self.state = Bar1AccessState::HostOwned;
             true
         } else {
-            self.begin_teardown();
+            let _ = self.begin_teardown();
             false
         }
     }

@@ -1,8 +1,9 @@
 use cranos_runtime::bar1_console::{
-    Bar1AccessState, Bar1ConsoleLifecycle, Bar1RowClip, CONSOLE_RESERVE_ALIGN, ConsoleBar1Mapping,
-    ConsoleGeometry, PANEL_SAMPLE_COUNT, PanelSnapshot, ScreenInfoPlan,
+    Bar1AccessState, Bar1ConsoleLifecycle, Bar1ConsoleOverlap, Bar1RowClip, CONSOLE_RESERVE_ALIGN,
+    ConsoleBar1Mapping, ConsoleGeometry, PANEL_SAMPLE_COUNT, PanelSnapshot, ScreenInfoPlan,
     TU106_ZERO_FB_SHIFT_BYTES, VIDEO_CAPABILITY_64BIT_BASE, VIDEO_TYPE_EFI,
-    bar1_pixel_word_offset, clip_bar1_row_words, grantable_bar1_excluding_console,
+    bar1_pixel_word_offset, classify_bar1_console_overlap, clip_bar1_row_words,
+    grantable_bar1_excluding_console,
 };
 use cranos_runtime::gpu_protocol::{PfnRun, ServiceBackingRegions, validate_pfn_runs_to_spans};
 use cranos_runtime::gpu_service::BlobCacheMode;
@@ -72,13 +73,20 @@ fn efi_screen_info_encodes_exact_geometry_and_64bit_extension() {
 fn grantable_bar1_excludes_console_prefix_and_translates_first_allowed_page() {
     let raw_start = 0xE000_0000u64;
     let raw_end = raw_start + (256 << 20);
-    let reserved = 8_323_072u64; // align_up(1920 * 4 * 1080, 65536)
+    let console = ConsoleGeometry {
+        phys_base: raw_start,
+        width: 1920,
+        height: 1080,
+        stride_pixels: 1920,
+        is_bgrx: true,
+    };
+    let reserved = console.reserved_bytes().unwrap(); // align_up(1920 * 4 * 1080, 65536) = 8_323_072
+    assert_eq!(reserved, 8_323_072);
     assert_eq!(reserved % CONSOLE_RESERVE_ALIGN, 0);
 
     let grantable = grantable_bar1_excluding_console(
         Some((raw_start..raw_end, raw_start)),
-        Some(raw_start),
-        reserved,
+        Some(console),
     )
     .expect("remainder past 8 MiB console in 256 MiB BAR1 must remain grantable");
     assert_eq!(grantable.0.start, raw_start + reserved);
@@ -146,10 +154,70 @@ fn grantable_bar1_excludes_console_prefix_and_translates_first_allowed_page() {
     assert!(
         grantable_bar1_excluding_console(
             Some((raw_start..(raw_start + reserved), raw_start)),
-            Some(raw_start),
-            reserved,
+            Some(console),
         )
         .is_none()
+    );
+
+    // Disjoint separate display GPU keeps the entire BAR1 window grantable.
+    let separate_gpu = ConsoleGeometry {
+        phys_base: 0xC000_0000,
+        ..console
+    };
+    assert_eq!(
+        grantable_bar1_excluding_console(
+            Some((raw_start..raw_end, raw_start)),
+            Some(separate_gpu),
+        ),
+        Some((raw_start..raw_end, raw_start))
+    );
+
+    // Nonzero in-BAR1 console offset MUST fail closed on BAR1 grants (None) while service RAM
+    // grants remain unaffected.
+    let offset_console = ConsoleGeometry {
+        phys_base: raw_start + (1 << 20),
+        ..console
+    };
+    assert_eq!(
+        grantable_bar1_excluding_console(
+            Some((raw_start..raw_end, raw_start)),
+            Some(offset_console),
+        ),
+        None
+    );
+    let ram_only_regions = ServiceBackingRegions {
+        service_ram_hpa: 0x0002_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let ram_spans = validate_pfn_runs_to_spans(
+        &ram_only_regions,
+        guest_map_gpa,
+        4096,
+        BlobCacheMode::Cached,
+        &[PfnRun {
+            guest_pfn: 16,
+            page_count: 1,
+        }],
+    )
+    .expect("service RAM grants must stay available when BAR1 grants are closed");
+    assert_eq!(ram_spans[0].host_hpa, 0x0002_0000_0000 + (16 << 12));
+
+    // Unrepresentable pitch (stride_pixels * 4 > u16::MAX) must fail closed, never Disjoint.
+    let bad_pitch = ConsoleGeometry {
+        phys_base: 0xC000_0000,
+        width: 1920,
+        height: 1080,
+        stride_pixels: 20_000,
+        is_bgrx: true,
+    };
+    assert_eq!(
+        classify_bar1_console_overlap(bad_pitch, raw_start, 256 << 20),
+        Bar1ConsoleOverlap::OffsetOrPartial
+    );
+    assert_eq!(
+        grantable_bar1_excluding_console(Some((raw_start..raw_end, raw_start)), Some(bad_pitch)),
+        None
     );
 }
 
@@ -271,8 +339,10 @@ fn lifecycle_gates_probe_relocation_teardown_and_rejects_ambiguous_or_partial_sa
     assert!(!check_missing_plus.verified());
 
     // Probe suspends host BAR1; partial mismatch keeps it suspended.
-    lc.begin_probe(1);
+    assert!(lc.begin_probe(1));
     assert!(!lc.host_bar1_allowed());
+    assert_eq!(lc.vram_shift_bytes(), 0);
+    assert!(!lc.begin_probe(2));
     assert_eq!(
         lc.verify_service(
             1,
@@ -301,6 +371,7 @@ fn lifecycle_gates_probe_relocation_teardown_and_rejects_ambiguous_or_partial_sa
         })
     );
     assert!(lc.host_bar1_allowed());
+    assert_eq!(lc.vram_shift_bytes(), TU106_ZERO_FB_SHIFT_BYTES);
     assert!(matches!(
         lc.state(),
         Bar1AccessState::ServiceVerified {
@@ -315,6 +386,7 @@ fn lifecycle_gates_probe_relocation_teardown_and_rejects_ambiguous_or_partial_sa
     // Guest BAR relocation or MEM_SPACE off immediately revokes verified access.
     assert!(lc.on_service_bar1_change(None));
     assert!(!lc.host_bar1_allowed());
+    assert_eq!(lc.vram_shift_bytes(), 0);
     assert!(matches!(lc.state(), Bar1AccessState::ProbingSuspended { generation: 1 }));
 
     // Direct 16/16 + pre_minus_64k match verifies uniquely as ConsoleBar1Mapping::Direct.
@@ -331,7 +403,12 @@ fn lifecycle_gates_probe_relocation_teardown_and_rejects_ambiguous_or_partial_sa
         ),
         Some(ConsoleBar1Mapping::Direct)
     );
-    lc.begin_teardown();
+    assert!(lc.begin_teardown());
+    assert!(!lc.host_bar1_allowed());
+    assert_eq!(lc.vram_shift_bytes(), 0);
+
+    // Starting a new probe while still in TeardownSuspended must be rejected.
+    assert!(!lc.begin_probe(2));
     assert!(!lc.host_bar1_allowed());
 
     // Quarantined domain or virtual BAR1_BLOCK must keep host BAR1 closed.
@@ -345,7 +422,59 @@ fn lifecycle_gates_probe_relocation_teardown_and_rejects_ambiguous_or_partial_sa
     // Clean FLR + unquarantined + physical BAR1 aperture restores host ownership.
     assert!(lc.restore_host(true, false, true));
     assert!(lc.host_bar1_allowed());
+    assert_eq!(lc.vram_shift_bytes(), 0);
     assert_eq!(lc.state(), Bar1AccessState::HostOwned);
+
+    // Post-restore exit notifications or early spawn failures in HostOwned must be no-ops.
+    assert!(!lc.begin_teardown());
+    assert!(lc.host_bar1_allowed());
+    assert_eq!(lc.state(), Bar1AccessState::HostOwned);
+
+    // Disjoint probe cancellation returns to HostOwned only for matching generation.
+    assert!(lc.begin_probe(2));
+    assert!(!lc.cancel_disjoint_probe(1));
+    assert!(!lc.host_bar1_allowed());
+    assert!(lc.cancel_disjoint_probe(2));
+    assert!(lc.host_bar1_allowed());
+    assert_eq!(lc.state(), Bar1AccessState::HostOwned);
+}
+
+#[test]
+fn console_overlap_distinguishes_separate_gpu_base_aligned_and_nonzero_in_bar_offset() {
+    let base = 0xE000_0000u64;
+    let size = 256u64 << 20;
+    let make = |phys_base| ConsoleGeometry {
+        phys_base,
+        width: 1920,
+        height: 1080,
+        stride_pixels: 2048,
+        is_bgrx: true,
+    };
+
+    // Exact match at BAR1 offset 0 -> BaseAligned.
+    assert_eq!(
+        classify_bar1_console_overlap(make(base), base, size),
+        Bar1ConsoleOverlap::BaseAligned
+    );
+    // Separate GPU below or above BAR1 -> Disjoint.
+    assert_eq!(
+        classify_bar1_console_overlap(make(0xC000_0000), base, size),
+        Bar1ConsoleOverlap::Disjoint
+    );
+    assert_eq!(
+        classify_bar1_console_overlap(make(base + size), base, size),
+        Bar1ConsoleOverlap::Disjoint
+    );
+    // Non-zero offset inside BAR1 -> OffsetOrPartial (must suspend, must not treat as separate GPU).
+    assert_eq!(
+        classify_bar1_console_overlap(make(base + 0x10_0000), base, size),
+        Bar1ConsoleOverlap::OffsetOrPartial
+    );
+    // BAR1 smaller than console -> OffsetOrPartial.
+    assert_eq!(
+        classify_bar1_console_overlap(make(base), base, 4 << 20),
+        Bar1ConsoleOverlap::OffsetOrPartial
+    );
 }
 
 #[test]

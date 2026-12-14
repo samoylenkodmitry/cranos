@@ -212,6 +212,13 @@ desktop counters cover that wider interval and all windows. The CPU and GPU
 import counts cover only the guest surface. The capture rejects a changed
 guest or a counter reset. Restore the original catalog after the test.
 
+The compositor keeps one late dma-buf per surface if the implicit wait
+expires. It watches the buffer for up to two more seconds through the
+Wayland event loop. A newer commit with a buffer or an explicit unmap
+cancels the watch. The compositor rechecks readiness before readback.
+A late frame can therefore appear even if the client sends no more frames.
+The test still counts the original timeout.
+
 The guest measures the first successful Vulkan submission after the first
 wheel event. It samples the client log before it waits for a late frame.
 The compositor records the implicit dma-buf wait and the Vulkan readback

@@ -56,6 +56,8 @@ jobs:
           with tempfile.TemporaryDirectory() as tmp:
               build_compositor(Path(tmp))
           PY
+          cc -Wall -Wextra -Werror -O2 scripts/venus_test/wl_late_test.c -lwayland-server -o "$RUNNER_TEMP/wl-late-test"
+          "$RUNNER_TEMP/wl-late-test"
           bash -n scripts/venus_test/queue_launch.sh
           cc -Wall -Wextra -Werror scripts/venus_test/wl_observer.c -o "$RUNNER_TEMP/cranos-wl-observer"
           python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_linux_homes.py scripts/test_venus_guest.py scripts/venus_test/stage_scroll.py

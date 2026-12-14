@@ -409,6 +409,11 @@ impl<'a> MmioBus<'a> {
             || (LAPIC_BASE..LAPIC_END).contains(&gpa)
     }
 
+    /// Returns `true` when `gpa` targets the `0xD000_5000` GPU-service / NVENC control window.
+    pub const fn is_gpu_ctrl_mmio(gpa: u64) -> bool {
+        gpa >= GPU_CTRL_BASE && gpa < GPU_CTRL_END
+    }
+
     pub fn enable_render(&mut self, owner: cranos_runtime::surface::Binding, backend: render::Backend) {
         self.render = Some(render_queue::Control::new(owner, backend));
     }

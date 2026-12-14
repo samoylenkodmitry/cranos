@@ -426,6 +426,14 @@ impl VenusBridge {
         self.clients.iter().map(|c| c.ready.len()).sum()
     }
 
+    /// Returns `true` when completed VirtIO-GPU responses or NPT unmaps await delivery to `grant`.
+    pub fn has_guest_ready_completions(&self, grant: ClientGrant) -> bool {
+        self.clients
+            .iter()
+            .find(|c| c.grant == grant)
+            .is_some_and(|c| !c.ready.is_empty())
+    }
+
     /// Returns `true` when at least one fenced `SUBMIT_3D` awaits GPU fence retirement.
     pub fn has_waiting_fences(&self) -> bool {
         !self.waiting_fences.is_empty()

@@ -1105,4 +1105,48 @@ fn taint_during_inflight_init_and_tx_overflow_release_encoder_with_no_success_re
         b2.drain_guest_tx(g2, 1024).is_empty(),
         "overflow-tainted channel must clear unread output"
     );
+    assert!(!b2.has_active_session(g2));
+    assert!(!b2.has_any_guest_tx());
+    assert_eq!(b2.total_guest_tx_bytes(), 0);
+}
+
+#[test]
+fn nvenc_bridge_wakeup_predicates_track_session_tx_and_service_death() {
+    let g1 = grant(41);
+    let g2 = grant(42);
+    let lookup = |_: ClientGrant, _: u32| None;
+    let mut b = NvencBridge::new(true);
+    b.register_client(g1).unwrap();
+    b.register_client(g2).unwrap();
+
+    assert!(!b.has_active_session(g1));
+    assert!(!b.has_active_session(g2));
+    assert!(!b.has_any_guest_tx());
+    assert_eq!(b.service_tx_count(), 0);
+
+    // INIT queues a service frame and activates the session for g1 only after reply.
+    b.push_guest_rx(g1, &build_guest_req(GUEST_OP_INIT, 1, &init_payload(2048, 1094)), lookup)
+        .unwrap();
+    assert_eq!(b.service_tx_count(), 1);
+    assert!(!b.has_active_session(g1));
+
+    let init_req = b.pop_service_tx_frame().unwrap();
+    assert_eq!(b.service_tx_count(), 0);
+    b.handle_service_frame(service_reply(&init_req, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    assert!(b.has_active_session(g1));
+    assert!(!b.has_active_session(g2));
+    assert!(b.has_any_guest_tx());
+    assert_eq!(b.total_guest_tx_bytes(), GUEST_NVENC_HDR_BYTES);
+
+    // Draining g1's reply clears TX readiness while keeping the active VR session live.
+    let _ = b.drain_guest_tx(g1, 256);
+    assert!(!b.has_any_guest_tx());
+    assert_eq!(b.total_guest_tx_bytes(), 0);
+    assert!(b.has_active_session(g1));
+
+    // Service death clears active sessions and enqueues error replies only for in-flight requests.
+    b.mark_service_dead();
+    assert!(!b.has_active_session(g1));
+    assert!(!b.has_active_session(g2));
 }

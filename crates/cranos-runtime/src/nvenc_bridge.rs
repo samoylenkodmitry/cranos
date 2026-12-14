@@ -355,6 +355,11 @@ impl NvencBridge {
         !self.service_tx_frames.is_empty()
     }
 
+    /// Number of queued host->service `"CGPU"` NVENC frames awaiting transmission.
+    pub fn service_tx_count(&self) -> usize {
+        self.service_tx_frames.len()
+    }
+
     /// Returns `true` while any NVENC request is queued for transmission or awaiting a reply
     /// from the GPU-service micro-VM.
     pub fn has_pending_service_ops(&self) -> bool {
@@ -373,6 +378,24 @@ impl NvencBridge {
             .iter()
             .find(|c| c.grant == grant)
             .is_some_and(|c| !c.tx_buf.is_empty())
+    }
+
+    /// Returns `true` when any opt-in VR guest has `"CNVG"` reply bytes queued for delivery.
+    pub fn has_any_guest_tx(&self) -> bool {
+        self.clients.iter().any(|c| !c.tx_buf.is_empty())
+    }
+
+    /// Total queued `"CNVG"` reply bytes across all opt-in VR guests.
+    pub fn total_guest_tx_bytes(&self) -> usize {
+        self.clients.iter().map(|c| c.tx_buf.len()).sum()
+    }
+
+    /// Returns `true` when `grant` owns an active hardware NVENC streaming session.
+    pub fn has_active_session(&self, grant: ClientGrant) -> bool {
+        self.clients
+            .iter()
+            .find(|c| c.grant == grant)
+            .is_some_and(|c| !c.tainted && c.session.is_some())
     }
 
     /// Drains up to `max_bytes` of `"CNVG"` reply bytes into `grant`'s `virtio-console` RX ring.

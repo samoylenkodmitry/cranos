@@ -1107,3 +1107,39 @@ fn resource_incarnation_is_monotonic_across_unref_recreate_and_client_close() {
     assert!(bridge.live_resource_info(c1, 10).is_none());
     assert_eq!(bridge.drain_invalidated_resources(), vec![(c1, 10)]);
 }
+
+#[test]
+fn has_guest_ready_completions_tracks_only_the_target_client() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x0002_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 2).unwrap();
+    let mut revoked = Vec::new();
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+    let c1 = bridge
+        .register_client(ShmWindow::new(0x4_0000_0000, 16 << 20).unwrap(), 16 << 20, 800, 600)
+        .unwrap();
+    let c2 = bridge
+        .register_client(ShmWindow::new(0x4_0000_0000, 16 << 20).unwrap(), 16 << 20, 800, 600)
+        .unwrap();
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+
+    assert!(!bridge.has_guest_ready_completions(c1));
+    assert!(!bridge.has_guest_ready_completions(c2));
+
+    // Local display info completes immediately for c1 without marking c2 ready.
+    let disp_cmd = ctrl_hdr(VIRTIO_GPU_CMD_GET_DISPLAY_INFO, 0, 0, 0, 0);
+    bridge.submit_guest_cmd(c1, 1, &disp_cmd, 512).unwrap();
+    assert!(bridge.has_guest_ready_completions(c1));
+    assert!(!bridge.has_guest_ready_completions(c2));
+
+    let comp = bridge.pop_guest_completion(c1).unwrap();
+    assert_eq!(comp.token, 1);
+    assert!(!bridge.has_guest_ready_completions(c1));
+
+    // Closed clients never report ready completions.
+    bridge.close_client(c1).unwrap();
+    assert!(!bridge.has_guest_ready_completions(c1));
+}

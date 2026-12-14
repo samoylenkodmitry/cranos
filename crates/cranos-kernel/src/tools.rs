@@ -189,18 +189,17 @@ pub const APP_SLOTS: usize = cranos_runtime::guest_memory::SLOTS - 2;
 struct GuestJobs {
     build: BuildSlot,
     apps: [crate::build_job::Slot<()>; APP_SLOTS],
-    next: usize,
+    picker: cranos_runtime::guest::TurnPicker,
 }
 static GUESTS: std::sync::Mutex<GuestJobs> = std::sync::Mutex::new(GuestJobs {
     build: BuildSlot::new(),
     apps: [const { crate::build_job::Slot::new() }; APP_SLOTS],
-    next: 0,
+    picker: cranos_runtime::guest::TurnPicker::new(),
 });
 // Independent lock (ordered strictly below GUESTS) so an app future can spawn the on-demand
 // GPU-service micro-VM during its poll slice without deadlocking `GUESTS`.
 static GPU_SERVICE_SLOT: std::sync::Mutex<crate::build_job::Slot<()>> =
     std::sync::Mutex::new(crate::build_job::Slot::new());
-static GPU_POLL_TURN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn guests() -> std::sync::MutexGuard<'static, GuestJobs> {
     GUESTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -230,38 +229,60 @@ pub fn start_gpu_service_vm() -> Result<(), String> {
 // Poll one runnable job per desktop pass. An idle X11 client cannot suppress
 // a compiler or another app. Every guest restores the host before yielding.
 pub fn poll_guest() -> bool {
+    use cranos_runtime::guest::{SlotState, Turn};
+
     crate::gpu_bridge::poll_waiting_fences();
-    let prefer_gpu = GPU_POLL_TURN.fetch_xor(true, core::sync::atomic::Ordering::Relaxed);
-    if prefer_gpu && crate::gpu_bridge::service_needs_poll() {
-        let mut gpu = gpu_service_slot();
-        if gpu.busy() {
-            gpu.tick(cpu::now_nanos);
-            return true;
+    let slot_ids = {
+        let jobs = guests();
+        let mut ids = [None; APP_SLOTS + 1];
+        for (i, slot) in jobs.apps.iter().enumerate() {
+            ids[i] = slot.running_id();
         }
+        ids[APP_SLOTS] = jobs.build.running_id();
+        ids
+    };
+    let mut slot_states = [SlotState::Idle; APP_SLOTS + 1];
+    for (i, id) in slot_ids.into_iter().enumerate() {
+        let Some(id) = id else { continue };
+        let app = i < APP_SLOTS;
+        if crate::live_window::sleeping(id, app) {
+            continue;
+        }
+        slot_states[i] = if app && crate::gpu_bridge::guest_has_ready_reply_for_instance(id) {
+            SlotState::GpuReplyReady
+        } else {
+            SlotState::Runnable
+        };
     }
-    {
-        let mut jobs = guests();
-        for _ in 0..=APP_SLOTS {
-            let i = jobs.next;
-            jobs.next = (i + 1) % (APP_SLOTS + 1);
-            let app = i < APP_SLOTS;
-            let id = if app { jobs.apps[i].running_id() } else { jobs.build.running_id() };
-            let Some(id) = id else { continue };
-            if crate::live_window::sleeping(id, app) { continue; }
-            if app {
+    let gpu_busy = gpu_service_slot().busy();
+    let service_needs_poll = gpu_busy && crate::gpu_bridge::service_needs_poll();
+    let service_has_urgent_tx = gpu_busy && crate::gpu_bridge::has_urgent_service_work();
+    let turn = guests().picker.pick(
+        gpu_busy,
+        service_needs_poll,
+        service_has_urgent_tx,
+        &slot_states,
+    );
+    match turn {
+        Some(Turn::GpuService) => {
+            let mut gpu = gpu_service_slot();
+            if gpu.busy() {
+                gpu.tick(cpu::now_nanos);
+                return true;
+            }
+            false
+        }
+        Some(Turn::Guest(i)) => {
+            let mut jobs = guests();
+            if i < APP_SLOTS {
                 jobs.apps[i].tick(cpu::now_nanos);
             } else {
                 jobs.build.tick(cpu::now_nanos);
             }
-            return true;
+            true
         }
+        None => false,
     }
-    let mut gpu = gpu_service_slot();
-    if gpu.busy() {
-        gpu.tick(cpu::now_nanos);
-        return true;
-    }
-    false
 }
 
 pub fn cancel_build(id: u64) {

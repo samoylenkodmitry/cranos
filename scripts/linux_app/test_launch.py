@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Verify NVENC HVC device discovery and network fail-closed checks in scripts/linux_app/launch.sh."""
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -237,6 +238,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                     "CRANOS_VR_PORT": "9950",
                     "CRANVR_SLOT_SOCKET": str(sock_file),
                     "CRANVR_CONTROL_FILE": str(ctrl_file),
+                    "CRANVR_EYE_HEIGHT": "1094",
                 },
                 timeout=8,
             )
@@ -246,7 +248,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                 any(
                     f"HOST:--cranos-nvenc-device /dev/null --drm-node /dev/dri/renderD128 "
                     f"--slot-socket {sock_file} --control-file {ctrl_file} "
-                    f"--port 9950" in line
+                    f"--port 9950 --fps 90 --eye-width 1024 --mbps 80 --eye-height 1094" in line
                     for line in lines
                 ),
                 lines,
@@ -256,6 +258,163 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                 f"WINE:layer=1 sock={sock_file} ctrl={expected_ctrl} dxvk=markers",
                 lines,
             )
+
+    def test_steam_sh_registers_steamvr_driver_and_unblocks_safe_mode(self) -> None:
+        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            prefix = root / "prefix"
+            steam_dir = prefix / "drive_c/Program Files (x86)/Steam"
+            (steam_dir / "steamapps/common/SteamVR").mkdir(parents=True)
+            (steam_dir / "config").mkdir(parents=True)
+            (prefix / "drive_c/cranvr/steamvr").mkdir(parents=True)
+            (prefix / "drive_c/cranvr/steamvr/driver.vrdrivermanifest").write_text("{}", encoding="utf-8")
+            (prefix / "drive_c/users/Public").mkdir(parents=True)
+            (prefix / "drive_c/users/app").mkdir(parents=True)
+            vrsettings = steam_dir / "config/steamvr.vrsettings"
+            vrsettings.write_text(
+                '{\r\n'
+                '   "driver_other" : {\r\n'
+                '      "blocked_by_safe_mode" : true\r\n'
+                '   },\r\n'
+                '   "driver_cranvr" : {\r\n'
+                '      "enable" : true,\r\n'
+                '      "blocked_by_safe_mode" : true\r\n'
+                '   }\r\n'
+                '}\r\n',
+                encoding="utf-8",
+            )
+            sock_file = root / "slots.sock"
+            ctrl_file = root / "control.txt"
+            fake_host = bin_dir / "cranvr-nvenc-host"
+            fake_host.write_text(
+                f"#!/bin/bash\n"
+                f"exec '{sys.executable}' -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
+                encoding="utf-8",
+            )
+            fake_host.chmod(0o755)
+            fake_wine = bin_dir / "wine"
+            fake_wine.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            fake_wine.chmod(0o755)
+            fake_ws = bin_dir / "wineserver"
+            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            fake_ws.chmod(0o755)
+
+            script = root / "steam.sh"
+            script.write_text(steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)), encoding="utf-8")
+            res = subprocess.run(
+                ["bash", str(script)],
+                text=True,
+                capture_output=True,
+                env={
+                    "PATH": self._packaged_path(bin_dir),
+                    "WINEPREFIX": str(prefix),
+                    "CRANOS_VENUS": "1",
+                    "CRANOS_NVENC_DEVICE": "/dev/null",
+                    "CRANOS_VR_PORT": "9950",
+                    "CRANVR_SLOT_SOCKET": str(sock_file),
+                    "CRANVR_CONTROL_FILE": str(ctrl_file),
+                },
+                timeout=8,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            vrpath = prefix / "drive_c/users/app/AppData/Local/openvr/openvrpaths.vrpath"
+            self.assertTrue(vrpath.is_file(), "openvrpaths.vrpath must be created for non-Public user")
+            parsed_path = json.loads(vrpath.read_text(encoding="utf-8"))
+            self.assertEqual(parsed_path["jsonid"], "vrpathreg")
+            self.assertEqual(parsed_path["version"], 1)
+            self.assertEqual(parsed_path["external_drivers"], [r"C:\cranvr\steamvr"])
+            self.assertEqual(
+                parsed_path["runtime"],
+                [r"C:\Program Files (x86)\Steam\steamapps\common\SteamVR"],
+            )
+            self.assertEqual(parsed_path["config"], [r"C:\Program Files (x86)\Steam\config"])
+            self.assertEqual(parsed_path["log"], [r"C:\Program Files (x86)\Steam\logs"])
+
+            parsed_settings = json.loads(vrsettings.read_text(encoding="utf-8"))
+            self.assertFalse(parsed_settings["driver_cranvr"]["blocked_by_safe_mode"])
+            self.assertTrue(parsed_settings["driver_cranvr"]["enable"])
+            self.assertTrue(
+                parsed_settings["driver_other"]["blocked_by_safe_mode"],
+                "unrelated driver safe-mode state must remain untouched",
+            )
+
+            # Also verify compact single-line JSON with escaped quotes inside driver_cranvr.
+            vrsettings.write_text(
+                '{"driver_other":{"blocked_by_safe_mode":true},"driver_cranvr":{"note":"a}\\"b","blocked_by_safe_mode":true}}',
+                encoding="utf-8",
+            )
+            res2 = subprocess.run(
+                ["bash", str(script)],
+                text=True,
+                capture_output=True,
+                env={
+                    "PATH": self._packaged_path(bin_dir),
+                    "WINEPREFIX": str(prefix),
+                    "CRANOS_VENUS": "1",
+                    "CRANOS_NVENC_DEVICE": "/dev/null",
+                    "CRANOS_VR_PORT": "9950",
+                    "CRANVR_SLOT_SOCKET": str(sock_file),
+                    "CRANVR_CONTROL_FILE": str(ctrl_file),
+                },
+                timeout=8,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            parsed_compact = json.loads(vrsettings.read_text(encoding="utf-8"))
+            self.assertFalse(parsed_compact["driver_cranvr"]["blocked_by_safe_mode"])
+            self.assertEqual(parsed_compact["driver_cranvr"]["note"], 'a}"b')
+            self.assertTrue(parsed_compact["driver_other"]["blocked_by_safe_mode"])
+
+    def test_steam_sh_skips_vrpath_when_steamvr_not_installed(self) -> None:
+        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            prefix = root / "prefix"
+            (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
+            (prefix / "drive_c/cranvr/steamvr").mkdir(parents=True)
+            (prefix / "drive_c/cranvr/steamvr/driver.vrdrivermanifest").write_text("{}", encoding="utf-8")
+            (prefix / "drive_c/users/app").mkdir(parents=True)
+            sock_file = root / "slots.sock"
+            ctrl_file = root / "control.txt"
+            fake_host = bin_dir / "cranvr-nvenc-host"
+            fake_host.write_text(
+                f"#!/bin/bash\n"
+                f"exec '{sys.executable}' -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
+                encoding="utf-8",
+            )
+            fake_host.chmod(0o755)
+            fake_wine = bin_dir / "wine"
+            fake_wine.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            fake_wine.chmod(0o755)
+            fake_ws = bin_dir / "wineserver"
+            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            fake_ws.chmod(0o755)
+
+            script = root / "steam.sh"
+            script.write_text(steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)), encoding="utf-8")
+            res = subprocess.run(
+                ["bash", str(script)],
+                text=True,
+                capture_output=True,
+                env={
+                    "PATH": self._packaged_path(bin_dir),
+                    "WINEPREFIX": str(prefix),
+                    "CRANOS_VENUS": "1",
+                    "CRANOS_NVENC_DEVICE": "/dev/null",
+                    "CRANOS_VR_PORT": "9950",
+                    "CRANVR_SLOT_SOCKET": str(sock_file),
+                    "CRANVR_CONTROL_FILE": str(ctrl_file),
+                },
+                timeout=8,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            vrpath = prefix / "drive_c/users/app/AppData/Local/openvr/openvrpaths.vrpath"
+            self.assertFalse(vrpath.exists(), "must not register missing SteamVR runtime")
 
     def test_steam_sh_fails_closed_when_cranvr_nvenc_host_exits_or_stalls(self) -> None:
         steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")

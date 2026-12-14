@@ -7,7 +7,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum phase { BUFFER_READY, READBACK, DISPLAY, PHASES };
+enum phase { BUFFER_READY, READBACK, DISPLAY, SUBMISSION, FENCE_WAIT, PHASES };
 enum outcome { FINISHED, EXPIRED, FAILED };
 enum { MAX_RECORDS = 4096 };
 
@@ -36,10 +36,11 @@ static inline uint64_t timing_begin(const struct timing_log *log) {
     return log->fd >= 0 ? monotonic_ns() : 0;
 }
 
-static inline void timing_end(struct timing_log *log, enum phase phase, uint64_t start, enum outcome outcome) {
+static inline void timing_record_phase(struct timing_log *log, enum phase phase,
+                                       uint64_t start, uint64_t end, enum outcome outcome) {
     if (log->fd < 0)
         return;
-    struct timing_record record = {start, monotonic_ns() - start, phase, outcome};
+    struct timing_record record = {start, end - start, phase, outcome};
     if (write(log->fd, &record, sizeof(record)) != sizeof(record)) {
         // A failed write can leave a seemingly complete prefix.
         fprintf(stderr, "wl_headless: incomplete timing trace\n");
@@ -53,6 +54,11 @@ static inline void timing_end(struct timing_log *log, enum phase phase, uint64_t
         close(log->fd);
         log->fd = -1;
     }
+}
+
+static inline void timing_end(struct timing_log *log, enum phase phase, uint64_t start, enum outcome outcome) {
+    if (log->fd >= 0)
+        timing_record_phase(log, phase, start, monotonic_ns(), outcome);
 }
 
 // Reject a partial or saturated log. The observer takes a snapshot before

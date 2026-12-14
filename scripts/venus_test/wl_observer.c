@@ -484,7 +484,7 @@ static int read_timings(struct report *report, uint64_t wheel_ns, uint64_t first
     report->sample_us = (end_ns - wheel_ns) / 1000;
     printf("WHEEL first_submit_us=%llu sample_us=%llu late=%d\n",
            (unsigned long long)report->submit_us, (unsigned long long)report->sample_us, report->late);
-    const char *names[] = {"buffer", "readback", "canvas"};
+    const char *names[] = {"buffer", "readback", "canvas", "submit", "fence"};
     for (int i = 0; i < PHASES; i++) {
         const struct phase_stats *a = &report->all[i], *w = &report->wheel[i];
         printf("TIMING %s count=%u max_us=%llu timeout=%u error=%u wheel_count=%u wheel_max_us=%llu "
@@ -516,7 +516,7 @@ static int show_counts(struct sample start, struct sample idle, struct sample en
     fprintf(page, "<p>First submission %llu us &middot; Sample %llu us &middot; %s</p>",
             (unsigned long long)timing->submit_us, (unsigned long long)timing->sample_us,
             timing->late ? "Late" : "On time");
-    const char *names[] = {"Buffer", "Readback", "Canvas"};
+    const char *names[] = {"Buffer", "Readback", "Canvas", "Submit", "Fence"};
     for (int i = 0; i < PHASES; ++i) {
         const struct phase_stats *a = &timing->all[i];
         fprintf(page, "<div>%s max %llu us &middot; Wheel %llu us &middot; %u timeouts &middot; %u errors</div>",

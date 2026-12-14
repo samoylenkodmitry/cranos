@@ -878,8 +878,11 @@ static int vk_readback_dmabuf(struct server_state *srv, struct dmabuf_buffer *db
         return -1;
     start = timing_begin(&srv->timing);
     VkResult sub_res = vkQueueSubmit(vk->queue, 1, &si, vk->fence);
+    uint64_t submitted = timing_begin(&srv->timing);
+    timing_record_phase(&srv->timing, SUBMISSION, start, submitted,
+                        sub_res == VK_SUCCESS ? FINISHED : FAILED);
     if (sub_res != VK_SUCCESS) {
-        timing_end(&srv->timing, READBACK, start, FAILED);
+        timing_record_phase(&srv->timing, READBACK, start, submitted, FAILED);
         if (sub_res == VK_ERROR_DEVICE_LOST) {
             fprintf(stderr, "wl_headless: vkQueueSubmit device lost\n");
             vk->lost = 1;
@@ -888,8 +891,10 @@ static int vk_readback_dmabuf(struct server_state *srv, struct dmabuf_buffer *db
     }
     VkResult wait_res = vkWaitForFences(vk->device, 1, &vk->fence, VK_TRUE,
                                         vk_readback_fence_timeout_ns());
-    timing_end(&srv->timing, READBACK, start,
-               wait_res == VK_SUCCESS ? FINISHED : wait_res == VK_TIMEOUT ? EXPIRED : FAILED);
+    uint64_t finished = timing_begin(&srv->timing);
+    enum outcome outcome = wait_res == VK_SUCCESS ? FINISHED : wait_res == VK_TIMEOUT ? EXPIRED : FAILED;
+    timing_record_phase(&srv->timing, FENCE_WAIT, submitted, finished, outcome);
+    timing_record_phase(&srv->timing, READBACK, start, finished, outcome);
     if (wait_res != VK_SUCCESS) {
         /* Submission is already in flight: drain before returning so neither cmd,
          * staging_buf, nor db->image can be reused or freed while referenced by the GPU. */

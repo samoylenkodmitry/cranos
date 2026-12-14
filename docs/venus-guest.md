@@ -222,7 +222,10 @@ The test still counts the original timeout.
 The guest measures the first successful Vulkan submission after the first
 wheel event. It samples the client log before it waits for a late frame.
 The compositor records the implicit dma-buf wait and the Vulkan readback
-from queue submission through fence completion. Canvas time includes the
+from queue submission through fence completion. The submit interval measures
+the compositor's call to `vkQueueSubmit`. The fence interval ends when the
+compositor observes completion. It includes scheduling delay. The two maxima
+can come from different frames. Canvas time includes the
 PPM snapshot and any CranOS display call. Each row shows the maximum
 duration across the run and the maximum for phases started during the
 wheel interval. All guest timestamps use the guest monotonic clock.

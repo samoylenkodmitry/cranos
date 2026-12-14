@@ -20,6 +20,7 @@ pub struct Entry {
     pub extra: Option<Ports>,
     pub vr_grant: Option<VrPeerGrant>,
     pub memory_mib: usize,
+    pub vcpus: usize,
 }
 
 impl Entry {
@@ -42,6 +43,7 @@ impl Entry {
             Some(Backend::Venus) => {
                 "export CRANOS_VENUS=1\nexport CRANOS_WAYLAND=1\nbash /render.sh || exit 1\n"
             }
+            Some(Backend::DirectGpu) => "export CRANOS_DIRECT_GPU=1\n",
             Some(_) => "bash /render.sh || exit 1\n",
             None => "",
         };
@@ -103,6 +105,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let mut extra = None;
         let mut vr_grant = None;
         let mut memory = None;
+        let mut vcpus = None;
         let mut render = None;
         let mut nvenc = false;
         for parameter in parameters {
@@ -154,6 +157,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 Some(("render", "gpu")) if render.is_none() => render = Some(Backend::Hardware),
                 Some(("render", "cpu")) if render.is_none() => render = Some(Backend::Reference),
                 Some(("render", "venus")) if render.is_none() => render = Some(Backend::Venus),
+                Some(("render", "direct")) if render.is_none() => render = Some(Backend::DirectGpu),
                 Some(("ram", value)) if memory.is_none() => {
                     let mib = decimal(value)? as usize;
                     // Low RAM sits below 0xD000_0000 (up to 3 GiB); extra RAM maps above 4 GiB.
@@ -161,6 +165,13 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                         return Err("invalid guest memory size");
                     }
                     memory = Some(mib);
+                }
+                Some(("vcpus", value)) if vcpus.is_none() => {
+                    let count = decimal(value)? as usize;
+                    if !(1..=crate::mp_table::MAX_VM_VCPUS).contains(&count) {
+                        return Err("invalid guest vCPU count");
+                    }
+                    vcpus = Some(count);
                 }
                 _ => return Err("unknown or repeated Linux application option"),
             }
@@ -171,8 +182,8 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         if nvenc && render != Some(Backend::Venus) {
             return Err("nvenc requires render=venus");
         }
-        if vr_grant.is_some() && !nvenc {
-            return Err("VR peer grant requires nvenc");
+        if vr_grant.is_some() && !nvenc && render != Some(Backend::DirectGpu) {
+            return Err("VR peer grant requires nvenc or render=direct");
         }
         let label = label.trim();
         if !identifier(image)
@@ -203,6 +214,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             extra,
             vr_grant,
             memory_mib: memory.unwrap_or(1344),
+            vcpus: vcpus.unwrap_or(1),
         });
     }
     Ok(entries)
@@ -354,5 +366,38 @@ mod tests {
         );
         assert!(entries[1].script().contains("CRANOS_VR_PORT=9950"));
         assert!(!entries[1].script().contains("CRANOS_VR_UDP_PORTS"));
+    }
+
+    #[test]
+    fn direct_gpu_and_vcpus_grants_validate_bounds_and_export_env() {
+        let entries = parse(
+            b"vrbs steam+web+ports=27015-27050+ram=6144+vcpus=6+render=direct+vr=192.168.1.42:9950:50000-50063 Beat Saber Direct\n\
+              vrbs steam2+web+ram=6144+vcpus=4+render=venus+nvenc+vr=192.168.1.42:9950 Beat Saber Venus\n",
+        )
+        .unwrap();
+        assert_eq!(entries[0].render, Some(Backend::DirectGpu));
+        assert_eq!(entries[0].vcpus, 6);
+        assert!(!entries[0].nvenc);
+        assert!(entries[0].script().contains("CRANOS_DIRECT_GPU=1"));
+        assert!(entries[0].script().contains("CRANOS_VR_PORT=9950"));
+        assert!(entries[0].script().contains("CRANOS_VR_UDP_PORTS=50000-50063"));
+        assert!(!entries[0].script().contains("192.168.1.42"));
+        assert!(!entries[0].script().contains("CRANOS_VENUS=1"));
+
+        assert_eq!(entries[1].render, Some(Backend::Venus));
+        assert_eq!(entries[1].vcpus, 4);
+        assert!(entries[1].script().contains("CRANOS_VENUS=1"));
+        assert!(!entries[1].script().contains("CRANOS_DIRECT_GPU=1"));
+
+        for bad in [
+            "disk a+vcpus=0 A",
+            "disk a+vcpus=9 A",
+            "disk a+vcpus=2+vcpus=4 A",
+            "disk a+vcpus=abc A",
+            "disk a+render=direct+nvenc A",
+            "disk a+render=direct+render=venus A",
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 }

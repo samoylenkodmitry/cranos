@@ -30,6 +30,7 @@ pub enum Backend {
     Reference,
     Hardware,
     Venus,
+    DirectGpu,
 }
 
 #[derive(Clone, Copy, Default)]

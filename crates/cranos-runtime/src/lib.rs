@@ -22,6 +22,7 @@ pub mod lifecycle;
 pub mod linux_app;
 #[cfg(target_os = "zkvm")]
 mod math;
+pub mod mp_table;
 pub mod npt_plan;
 pub mod pci_passthrough;
 pub mod pit;
@@ -35,6 +36,7 @@ pub mod surface;
 pub mod tasks;
 pub mod touchpad;
 pub mod usb_ncm;
+pub mod vlapic;
 pub mod xhci_quirks;
 
 /// The caller must deliver the completed effects even when continuation is impossible.

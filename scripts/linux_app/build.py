@@ -194,6 +194,50 @@ class Image:
         dst = self.root / "prefix/drive_c/cranvr/steamvr"
         shutil.copytree(src, dst, dirs_exist_ok=True)
 
+    def install_wts_override(self, dll_path):
+        """Install clean-room Win64 wtsapi32.dll override so SteamVR sees an unlocked console session."""
+        src = Path(dll_path)
+        if not src.is_file():
+            raise ValueError(f"missing wtsapi32.dll override: {src}")
+        self.put(src, "prefix/drive_c/windows/system32/wtsapi32.dll", overwrite=True)
+        self.write("etc/cran-wts-override", "1\n")
+
+    def vr_audio(self, build, release):
+        """Build ALSA loopback capture helper and package snd-aloop + dmix config for VR game audio."""
+        vr_audio_bin = build / "vr_audio"
+        subprocess.run([
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "vr_audio.c",
+            "-o", vr_audio_bin, "-lasound",
+        ], check=True)
+        self.binary(vr_audio_bin, "vr_audio")
+        for mod in ("soundcore", "snd", "snd-timer", "snd-pcm", "snd-aloop"):
+            self.module(release, mod)
+        self.put("/usr/share/alsa/alsa.conf")
+        for sub in ("cards", "pcm", "ctl"):
+            self.directory("/usr/share/alsa/" + sub)
+        self.write("etc/asound.conf", """pcm.cranvr_dmix {
+    type dmix
+    ipc_key 48000
+    slave {
+        pcm "hw:Loopback,0,0"
+        format S16_LE
+        rate 48000
+        channels 2
+        period_size 240
+        buffer_size 960
+    }
+}
+pcm.!default {
+    type plug
+    slave.pcm "cranvr_dmix"
+}
+ctl.!default {
+    type hw
+    card Loopback
+}
+""")
+        self.write("etc/cran-vr-audio", "1\n")
+
     def install_dxvk(self, dxvk_dir):
         """Install DXVK Direct3D-over-Vulkan DLLs into the Wine prefix."""
         src = Path(dxvk_dir)
@@ -429,6 +473,8 @@ def main():
                         help="optional directory containing cranvr_vk_layer.c (or libcranvr_vk_layer.so) and cranvr_vk_layer.json (requires --venus)")
     parser.add_argument("--steamvr-driver", type=Path,
                         help="optional built cranvr SteamVR driver directory (driver.vrdrivermanifest + bin/win64/driver_cranvr.dll; requires --wine or --steam)")
+    parser.add_argument("--wine-wts-dll", type=Path,
+                        help="optional prebuilt Win64 wtsapi32.dll override for unlocked SteamVR console sessions (requires --wine or --steam)")
     parser.add_argument("--vr-net", metavar="KERNEL_RELEASE",
                         help="include /mnt/net and tun.ko for scoped offline VR LAN grants without enabling +web")
     parser.add_argument("--vr-peer", metavar="IP[:TCP_PORT[:UDP_FIRST-UDP_LAST]]",
@@ -464,6 +510,10 @@ def main():
         parser.error("--cranvr-vk-layer needs --venus")
     if args.steamvr_driver and not (args.wine or args.steam):
         parser.error("--steamvr-driver needs --wine or --steam")
+    if args.wine_wts_dll and not (args.wine or args.steam):
+        parser.error("--wine-wts-dll needs --wine or --steam")
+    if args.wine_wts_dll and not args.wine_wts_dll.is_file():
+        parser.error(f"missing --wine-wts-dll file: {args.wine_wts_dll}")
     if args.vr_net and args.web and args.vr_net != args.web:
         parser.error("--vr-net and --web need the same kernel release")
     if args.vr_net and args.wine and args.vr_net != args.wine:
@@ -548,6 +598,24 @@ def main():
                 image.install_dxvk(args.dxvk)
             if args.steamvr_driver:
                 image.install_steamvr_driver(args.steamvr_driver)
+            wts_dll = args.wine_wts_dll
+            if not wts_dll and args.steamvr_driver:
+                bundled_wts = args.steamvr_driver / "bin/win64/wtsapi32.dll"
+                if bundled_wts.is_file():
+                    wts_dll = bundled_wts
+                elif shutil.which("x86_64-w64-mingw32-gcc"):
+                    built_wts = temp / "wtsapi32.dll"
+                    subprocess.run([
+                        "x86_64-w64-mingw32-gcc", "-shared", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-static-libgcc", HERE / "wtsapi32.c", HERE / "wtsapi32.def",
+                        "-ladvapi32", "-o", built_wts,
+                    ], check=True)
+                    wts_dll = built_wts
+            if wts_dll:
+                image.install_wts_override(wts_dll)
+            audio_release = args.wine or net_release
+            if args.cranvr_nvenc_host and audio_release:
+                image.vr_audio(temp, audio_release)
             wine_vr = vr_opt if not args.steam else ""
             catalog += f"desktop wine{render_opt}{wine_vr} Wine configuration\n"
         if args.steam:

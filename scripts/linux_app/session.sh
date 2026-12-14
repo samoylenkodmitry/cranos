@@ -11,6 +11,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wts-override ]]; then
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};wtsapi32=n"
+fi
+
 if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
     export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json
     export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json

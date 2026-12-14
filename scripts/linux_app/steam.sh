@@ -2,7 +2,12 @@
 set -eu
 cd "$WINEPREFIX/drive_c/Program Files (x86)/Steam"
 vr_host_pid=
+vr_audio_pid=
 cleanup() {
+    if [[ -n $vr_audio_pid ]]; then
+        kill "$vr_audio_pid" 2>/dev/null || true
+        wait "$vr_audio_pid" 2>/dev/null || true
+    fi
     if [[ -n $vr_host_pid ]]; then
         kill "$vr_host_pid" 2>/dev/null || true
         wait "$vr_host_pid" 2>/dev/null || true
@@ -118,6 +123,16 @@ if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_
     if [[ -n ${CRANVR_EYE_HEIGHT:-} ]]; then
         vr_host_args+=(--eye-height "$CRANVR_EYE_HEIGHT")
     fi
+    vr_audio_bin="${CRANVR_AUDIO_BIN:-/mnt/vr_audio}"
+    vr_audio_dev="${CRANVR_AUDIO_CAPTURE_DEV:-/dev/snd/pcmC0D1c}"
+    audio_sock=
+    if [[ -x $vr_audio_bin && -c $vr_audio_dev ]]; then
+        audio_sock="${CRANVR_AUDIO_SOCKET:-/tmp/cranvr-audio.sock}"
+        if [[ -z ${CRANVR_AUDIO_SOCKET:-} ]]; then
+            rm -f "$audio_sock"
+        fi
+        vr_host_args+=(--audio-socket "$audio_sock")
+    fi
     /usr/bin/cranvr-nvenc-host "${vr_host_args[@]}" &
     vr_host_pid=$!
     vr_ready=0
@@ -135,6 +150,10 @@ if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_
     if [[ $vr_ready != 1 ]]; then
         echo "steam.sh: timed out waiting for cranvr-nvenc-host socket $slot_sock" >&2
         exit 78
+    fi
+    if [[ -n $audio_sock ]]; then
+        "$vr_audio_bin" "$audio_sock" "${CRANVR_AUDIO_ALSA_DEV:-hw:Loopback,1,0}" &
+        vr_audio_pid=$!
     fi
     register_steamvr_driver
     export CRANVR_VK_LAYER=1

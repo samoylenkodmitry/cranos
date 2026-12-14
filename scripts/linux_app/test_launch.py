@@ -165,6 +165,8 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             dummy.mkdir()
             dummy_bin = Path(td) / "dummy_host"
             dummy_bin.write_bytes(b"")
+            dummy_file = Path(td) / "wtsapi32.dll"
+            dummy_file.write_bytes(b"MZ")
             for extra, msg in (
                 (["--cranvr-vk-layer", str(dummy)], "--cranvr-vk-layer needs --venus"),
                 (["--steamvr-driver", str(dummy)], "--steamvr-driver needs --wine or --steam"),
@@ -180,6 +182,11 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                         "--wine", "6.18.0-test", "--vr-peer", "8.8.8.8",
                     ],
                     "VR peer must be a unicast RFC1918 LAN IPv4 address",
+                ),
+                (["--wine-wts-dll", str(dummy_file)], "--wine-wts-dll needs --wine or --steam"),
+                (
+                    ["--wine", "6.18.0-test", "--wine-wts-dll", str(Path(td) / "missing.dll")],
+                    "missing --wine-wts-dll file",
                 ),
             ):
                 with self.subTest(extra=extra):
@@ -516,6 +523,88 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 build_mod.normalize_vr_peer(bad)
 
+    def test_steam_sh_wires_vr_audio_helper_only_when_capture_device_exists(self) -> None:
+        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            prefix = root / "prefix"
+            (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
+            log_file = root / "calls.log"
+            sock_file = root / "slots.sock"
+            ctrl_file = root / "control.txt"
+            audio_sock = root / "audio.sock"
+
+            fake_host = bin_dir / "cranvr-nvenc-host"
+            fake_host.write_text(
+                f"#!/bin/bash\n"
+                f"printf 'HOST:%s\\n' \"$*\" >> '{log_file}'\n"
+                f"exec '{sys.executable}' -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
+                encoding="utf-8",
+            )
+            fake_host.chmod(0o755)
+            fake_audio = bin_dir / "vr_audio"
+            fake_audio.write_text(
+                f"#!/bin/bash\n"
+                f"printf 'AUDIO:%s\\n' \"$*\" >> '{log_file}'\n"
+                f"exec sleep 30\n",
+                encoding="utf-8",
+            )
+            fake_audio.chmod(0o755)
+            fake_wine = bin_dir / "wine"
+            fake_wine.write_text("#!/bin/bash\nsleep 0.2\nexit 0\n", encoding="utf-8")
+            fake_wine.chmod(0o755)
+            fake_ws = bin_dir / "wineserver"
+            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            fake_ws.chmod(0o755)
+
+            script = root / "steam.sh"
+            script.write_text(steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)), encoding="utf-8")
+            res = subprocess.run(
+                ["bash", str(script)],
+                text=True,
+                capture_output=True,
+                env={
+                    "PATH": self._packaged_path(bin_dir),
+                    "WINEPREFIX": str(prefix),
+                    "CRANOS_VENUS": "1",
+                    "CRANOS_NVENC_DEVICE": "/dev/null",
+                    "CRANOS_VR_PORT": "9950",
+                    "CRANVR_SLOT_SOCKET": str(sock_file),
+                    "CRANVR_CONTROL_FILE": str(ctrl_file),
+                    "CRANVR_AUDIO_BIN": str(fake_audio),
+                    "CRANVR_AUDIO_CAPTURE_DEV": "/dev/null",
+                    "CRANVR_AUDIO_SOCKET": str(audio_sock),
+                },
+                timeout=8,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any(f"--audio-socket {audio_sock}" in line for line in lines), lines)
+            self.assertIn(f"AUDIO:{audio_sock} hw:Loopback,1,0", lines)
+
+    def test_session_sh_appends_wtsapi32_override_when_marker_present(self) -> None:
+        session_sh = (HERE / "session.sh").read_text(encoding="utf-8")
+        snippet = session_sh[
+            session_sh.index("if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wts-override") : session_sh.index(
+                "if [[ ${CRANOS_VENUS:-0}"
+            )
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "mnt/etc").mkdir(parents=True)
+            (root / "mnt/etc/cran-wts-override").write_text("1\n", encoding="utf-8")
+            patched = snippet.replace("/mnt/etc/cran-wts-override", f"{root}/mnt/etc/cran-wts-override")
+            res = subprocess.run(
+                ["bash", "-c", f"set -euo pipefail; {patched}\nprintf '%s\\n' \"$WINEDLLOVERRIDES\""],
+                text=True,
+                capture_output=True,
+                env={"PATH": "/usr/bin:/bin", "WINEPREFIX": str(root / "pfx"), "WINEDLLOVERRIDES": "mscoree,mshtml="},
+                timeout=5,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "mscoree,mshtml=;wtsapi32=n")
 
 if __name__ == "__main__":
     unittest.main()

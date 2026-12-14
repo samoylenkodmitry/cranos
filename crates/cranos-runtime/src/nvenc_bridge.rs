@@ -208,6 +208,7 @@ struct GuestNvencClient {
     tainted: bool,
     unconfirmed_teardown: bool,
     session: Option<ActiveSession>,
+    completed_frames: u64,
     slots: [Option<BoundSlot>; MAX_NVENC_SLOTS as usize],
     pending: Option<PendingServiceOp>,
     deferred_unbinds: VecDeque<u32>,
@@ -222,6 +223,7 @@ impl GuestNvencClient {
             tainted: false,
             unconfirmed_teardown: false,
             session: None,
+            completed_frames: 0,
             slots: [None; MAX_NVENC_SLOTS as usize],
             pending: None,
             deferred_unbinds: VecDeque::new(),
@@ -396,6 +398,17 @@ impl NvencBridge {
             .iter()
             .find(|c| c.grant == grant)
             .is_some_and(|c| !c.tainted && c.session.is_some())
+    }
+
+    /// Returns the monotonic count of hardware-encoded NVENC frames delivered to `grant`.
+    ///
+    /// Returns `0` once the client channel is tainted or unregistered.
+    pub fn completed_frames(&self, grant: ClientGrant) -> u64 {
+        self.clients
+            .iter()
+            .find(|c| c.grant == grant)
+            .filter(|c| !c.tainted)
+            .map_or(0, |c| c.completed_frames)
     }
 
     /// Drains up to `max_bytes` of `"CNVG"` reply bytes into `grant`'s `virtio-console` RX ring.
@@ -1553,6 +1566,8 @@ impl NvencBridge {
         self.clients[idx].tx_buf.extend(hdr);
         self.clients[idx].tx_buf.extend(meta);
         self.clients[idx].tx_buf.extend(bitstream);
+        self.clients[idx].completed_frames =
+            self.clients[idx].completed_frames.saturating_add(1);
     }
 
     fn flush_deferred_unbinds(&mut self, idx: usize) {

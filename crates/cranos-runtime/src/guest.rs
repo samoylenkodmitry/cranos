@@ -51,12 +51,13 @@ impl Budget {
     }
 
     /// A normal scheduling tick always consumes the current allowance.
-    /// An idle poll from a live desktop client after its first frame starts
-    /// a new allowance. A hung guest cannot accumulate unused cycles.
-    pub fn suspend(&mut self, elapsed: u64, idle: bool, has_frame: bool) {
+    /// An idle yield (or completed hardware NVENC frame) from a live desktop
+    /// or VR application once it has produced output starts a new allowance.
+    /// A hung guest cannot accumulate unused cycles.
+    pub fn suspend(&mut self, elapsed: u64, idle: bool, has_output: bool) {
         if matches!(self.window, Some(Window::Application(..)))
             && idle
-            && has_frame
+            && has_output
             && self.can_enter(elapsed)
         {
             self.remaining_cycles = self.cycles;

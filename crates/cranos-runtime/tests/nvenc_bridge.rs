@@ -1150,3 +1150,172 @@ fn nvenc_bridge_wakeup_predicates_track_session_tx_and_service_death() {
     assert!(!b.has_active_session(g1));
     assert!(!b.has_active_session(g2));
 }
+
+#[test]
+fn nvenc_bridge_completed_frames_tracks_delivered_frames_and_renews_headless_vr_budget() {
+    use cranos_runtime::guest::{Budget, Window};
+    use cranos_runtime::surface::Binding;
+
+    let g = grant(55);
+    let mut resources: BTreeMap<(u64, u32), LiveResourceInfo> = BTreeMap::new();
+    resources.insert(
+        (55, 7),
+        LiveResourceInfo {
+            incarnation: 1,
+            size: 16 << 20,
+        },
+    );
+    let lookup = |gr: ClientGrant, rh: u32| resources.get(&(gr.client_generation, rh)).copied();
+
+    let mut b = NvencBridge::new(true);
+    b.register_client(g).unwrap();
+    assert!(!b.has_active_session(g));
+    assert_eq!(b.completed_frames(g), 0);
+
+    let id = Binding {
+        instance: 9,
+        surface: 1,
+    };
+    // Before OP_INIT, a headless VR guest (window_presents == 0) cannot renew its budget.
+    let mut budget = Budget::new(Some(Window::Application(id, None, None)), 10, 2);
+    budget.exited();
+    budget.suspend(8, true, b.has_active_session(g));
+    assert!(budget.can_enter(1));
+    assert!(!budget.can_enter(2));
+
+    // OP_INIT activates the session: idle yields renew budget, while busy-loops still expire.
+    b.push_guest_rx(g, &build_guest_req(GUEST_OP_INIT, 1, &init_payload(2048, 1094)), lookup)
+        .unwrap();
+    let init_req = b.pop_service_tx_frame().unwrap();
+    b.handle_service_frame(service_reply(&init_req, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    let _ = b.drain_guest_tx(g, 256);
+    assert!(b.has_active_session(g));
+    assert_eq!(b.completed_frames(g), 0);
+
+    let mut vr_budget = Budget::new(Some(Window::Application(id, None, None)), 10, 2);
+    vr_budget.exited();
+    // Idle yield with active NVENC session renews full allowance.
+    vr_budget.suspend(8, true, b.has_active_session(g));
+    assert!(vr_budget.can_enter(9));
+    // Non-idle slice with no new encoded frame still drains budget (hung guest protection).
+    vr_budget.suspend(8, false, b.has_active_session(g));
+    assert!(vr_budget.can_enter(1));
+    assert!(!vr_budget.can_enter(2));
+
+    // Bind slot 0 and complete one single-chunk encoded frame.
+    b.push_guest_rx(
+        g,
+        &build_guest_req(GUEST_OP_BIND_RESOURCE, 2, &bind_payload(7, 0, 0, 12 << 20, 0)),
+        lookup,
+    )
+    .unwrap();
+    let bind_req = b.pop_service_tx_frame().unwrap();
+    b.handle_service_frame(service_reply(&bind_req, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    let (_, st, _, body) = parse_guest_reply(&b.drain_guest_tx(g, 256));
+    assert_eq!(st, GUEST_STATUS_OK);
+    let slot_gen = u64::from_le_bytes(body.try_into().unwrap());
+
+    let mut last_frames = b.completed_frames(g);
+    b.push_guest_rx(
+        g,
+        &build_guest_req(GUEST_OP_ENCODE_SLOT, 3, &encode_payload(0, 0, slot_gen, 1)),
+        lookup,
+    )
+    .unwrap();
+    let enc_req = b.pop_service_tx_frame().unwrap();
+    let bs1 = [0x00u8, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAA, 0xBB];
+    let mut enc_resp = Vec::with_capacity(24 + bs1.len());
+    enc_resp.extend_from_slice(&1u64.to_le_bytes());
+    enc_resp.extend_from_slice(&(bs1.len() as u32).to_le_bytes());
+    enc_resp.extend_from_slice(&(bs1.len() as u32).to_le_bytes());
+    enc_resp.extend_from_slice(&900u32.to_le_bytes());
+    enc_resp.extend_from_slice(&3u32.to_le_bytes());
+    enc_resp.extend_from_slice(&bs1);
+    b.handle_service_frame(service_reply(&enc_req, WireStatus::Ok, enc_resp), lookup)
+        .unwrap();
+    let _ = b.drain_guest_tx(g, 1024);
+    assert_eq!(b.completed_frames(g), 1);
+
+    // Completed hardware frame renews even a 100%-CPU VR guest without VMEXIT_HLT.
+    let progressed = b.has_active_session(g) && b.completed_frames(g) > last_frames;
+    assert!(progressed);
+    last_frames = b.completed_frames(g);
+    vr_budget.suspend(1, progressed, b.has_active_session(g));
+    assert!(vr_budget.can_enter(9));
+
+    // Multi-chunk frame advances completed_frames only after the final chunk arrives.
+    b.push_guest_rx(
+        g,
+        &build_guest_req(GUEST_OP_ENCODE_SLOT, 4, &encode_payload(0, 0, slot_gen, 2)),
+        lookup,
+    )
+    .unwrap();
+    let enc2 = b.pop_service_tx_frame().unwrap();
+    let full_bs: Vec<u8> = vec![0x5Au8; MAX_PAYLOAD + 64];
+    let first_len = MAX_PAYLOAD - 24;
+    let mut p1 = Vec::with_capacity(24 + first_len);
+    p1.extend_from_slice(&2u64.to_le_bytes());
+    p1.extend_from_slice(&(full_bs.len() as u32).to_le_bytes());
+    p1.extend_from_slice(&(first_len as u32).to_le_bytes());
+    p1.extend_from_slice(&1100u32.to_le_bytes());
+    p1.extend_from_slice(&1u32.to_le_bytes());
+    p1.extend_from_slice(&full_bs[..first_len]);
+    b.handle_service_frame(service_reply(&enc2, WireStatus::Ok, p1), lookup)
+        .unwrap();
+    assert_eq!(b.completed_frames(g), 1);
+    let chunk_req = b.pop_service_tx_frame().unwrap();
+    b.handle_service_frame(
+        service_reply(&chunk_req, WireStatus::Ok, full_bs[first_len..].to_vec()),
+        lookup,
+    )
+    .unwrap();
+    let _ = b.drain_guest_tx(g, full_bs.len() + 256);
+    assert_eq!(b.completed_frames(g), 2);
+    assert!(b.completed_frames(g) > last_frames);
+    last_frames = b.completed_frames(g);
+
+    // Invalidated in-flight encode returns STALE_SLOT and must NOT increment completed_frames.
+    b.push_guest_rx(
+        g,
+        &build_guest_req(GUEST_OP_ENCODE_SLOT, 5, &encode_payload(0, 0, slot_gen, 3)),
+        lookup,
+    )
+    .unwrap();
+    let enc3 = b.pop_service_tx_frame().unwrap();
+    b.invalidate_resource(g, 7);
+    let mut enc3_resp = Vec::with_capacity(24 + bs1.len());
+    enc3_resp.extend_from_slice(&3u64.to_le_bytes());
+    enc3_resp.extend_from_slice(&(bs1.len() as u32).to_le_bytes());
+    enc3_resp.extend_from_slice(&(bs1.len() as u32).to_le_bytes());
+    enc3_resp.extend_from_slice(&800u32.to_le_bytes());
+    enc3_resp.extend_from_slice(&1u32.to_le_bytes());
+    enc3_resp.extend_from_slice(&bs1);
+    b.handle_service_frame(service_reply(&enc3, WireStatus::Ok, enc3_resp), lookup)
+        .unwrap();
+    let (_, st3, _, _) = parse_guest_reply(&b.drain_guest_tx(g, 256));
+    assert_eq!(st3, GUEST_STATUS_STALE_SLOT);
+    assert_eq!(b.completed_frames(g), last_frames);
+    // Complete the deferred internal unbind queued by invalidate_resource before OP_SHUTDOWN.
+    let unbind_req = b.pop_service_tx_frame().unwrap();
+    assert_eq!(unbind_req.header.opcode, Opcode::NvencUnbindSlot);
+    b.handle_service_frame(service_reply(&unbind_req, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+
+    // OP_SHUTDOWN keeps completed_frames monotonic so re-init does not fake new progress.
+    b.push_guest_rx(g, &build_guest_req(GUEST_OP_SHUTDOWN, 6, &[]), lookup)
+        .unwrap();
+    let sd_req = b.pop_service_tx_frame().unwrap();
+    assert_eq!(sd_req.header.opcode, Opcode::NvencShutdown);
+    b.handle_service_frame(service_reply(&sd_req, WireStatus::Ok, Vec::new()), lookup)
+        .unwrap();
+    let _ = b.drain_guest_tx(g, 256);
+    assert!(!b.has_active_session(g));
+    assert_eq!(b.completed_frames(g), 2);
+
+    // Tainting the client clears completed_frames to 0.
+    assert!(b.push_guest_rx(g, &[0u8; GUEST_NVENC_HDR_BYTES], lookup).is_err());
+    assert!(b.is_client_tainted(g));
+    assert_eq!(b.completed_frames(g), 0);
+}

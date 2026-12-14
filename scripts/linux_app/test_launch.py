@@ -610,5 +610,51 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), "mscoree,mshtml=;wtsapi32=n,b")
 
+    def test_steam_sh_passes_cef_disable_gpu_and_xwayland_size_under_venus(self) -> None:
+        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            prefix = root / "prefix"
+            (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
+            log_file = root / "wine.log"
+
+            fake_wine = bin_dir / "wine"
+            fake_wine.write_text(
+                f"#!/bin/bash\nprintf '%s\\n' \"$*\" >> '{log_file}'\n",
+                encoding="utf-8",
+            )
+            fake_wine.chmod(0o755)
+            fake_ws = bin_dir / "wineserver"
+            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            fake_ws.chmod(0o755)
+
+            script = root / "steam.sh"
+            script.write_text(steam_sh, encoding="utf-8")
+            res = subprocess.run(
+                ["bash", str(script)],
+                text=True,
+                capture_output=True,
+                env={
+                    "PATH": self._packaged_path(bin_dir),
+                    "WINEPREFIX": str(prefix),
+                    "CRANOS_VENUS": "1",
+                },
+                timeout=8,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            args = log_file.read_text(encoding="utf-8").strip()
+            self.assertIn("/desktop=Games,1120x700", args)
+            self.assertIn("-cef-disable-gpu", args)
+
+    def test_session_sh_isolates_xwayland_socket_from_winewayland_autoprobe(self) -> None:
+        session_sh = (HERE / "session.sh").read_text(encoding="utf-8")
+        fallback = session_sh[session_sh.index("# The fallback X server"):]
+        self.assertIn("unset CRANOS_WAYLAND WAYLAND_DISPLAY", fallback)
+        self.assertIn("--socket xwayland-0", fallback)
+        self.assertIn("WAYLAND_DISPLAY=xwayland-0 Xwayland :0 -shm", fallback)
+        self.assertNotIn("wayland-0", fallback.replace("xwayland-0", ""))
+
 if __name__ == "__main__":
     unittest.main()

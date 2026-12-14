@@ -69,16 +69,16 @@ if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
         exit "$rc"
     fi
     # The fallback X server owns the display for all its clients.
-    unset CRANOS_WAYLAND
+    unset CRANOS_WAYLAND WAYLAND_DISPLAY
     if [[ -x /mnt/wl_headless && -x /usr/bin/Xwayland ]]; then
-        /mnt/wl_headless --no-vulkan --width 1120 --height 700 --drm /dev/dri/renderD128 --socket wayland-0 &
+        /mnt/wl_headless --no-vulkan --width 1120 --height 700 --drm /dev/dri/renderD128 --socket xwayland-0 &
         wl_pid=$!
         for ((i=0;i<100;i++)); do
-            test -S "$XDG_RUNTIME_DIR/wayland-0" && break
+            test -S "$XDG_RUNTIME_DIR/xwayland-0" && break
             kill -0 "$wl_pid" || exit 12
             sleep .03
         done
-        WAYLAND_DISPLAY=wayland-0 Xwayland :0 -geometry 1120x700 -nolisten tcp -noreset &
+        WAYLAND_DISPLAY=xwayland-0 Xwayland :0 -shm -geometry 1120x700 -nolisten tcp -noreset &
         server=$!
     else
         Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset +extension GLX &

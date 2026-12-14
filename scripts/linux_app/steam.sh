@@ -165,12 +165,10 @@ if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_
     export DXVK_DEBUG=markers
 fi
 
-options=(-language english)
+options=(-cef-disable-gpu -language english)
 desktop_size=1120x700
-if [[ ${CRANOS_VENUS:-0} == 1 ]]; then
+if [[ ${CRANOS_WAYLAND:-0} == 1 ]]; then
     desktop_size=1024x640
-else
-    options+=(-cef-disable-gpu)
 fi
 if [[ -f /mnt/steam-no-cef-sandbox ]]; then
     options+=(-no-cef-sandbox)

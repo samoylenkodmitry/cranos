@@ -64,7 +64,7 @@ fi
 
 for name in "${members[@]}"; do
     if [[ ${backend[$name]} == x11 ]]; then
-        DISPLAY=:0 GDK_BACKEND=x11 bash "/mnt/apps/$name.sh" &
+        ( unset WAYLAND_DISPLAY CRANOS_WAYLAND; DISPLAY=:0 GDK_BACKEND=x11 exec bash "/mnt/apps/$name.sh" ) &
     else
         bash "/mnt/apps/$name.sh" &
     fi

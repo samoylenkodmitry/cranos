@@ -383,6 +383,21 @@ producer availability and any earlier transfer. X11 uses the start of
 XGetImage for both commit and submission. The X11 readback ends when
 XGetImage returns.
 
+The updated disposable WebGPU page also records browser timing. The
+controller accepts `--browser` in place of `--stages` for that page. The
+shader writes a strip above the response pixel on the first draw after
+each key. The strip holds the event sequence and two intervals rounded
+to milliseconds. The controller reads the existing quarter-size screenshot
+after the two-second wait. It checks the sequence and checksum. It rejects
+mixed frames and intervals outside the encoding range of 0 to 4094 ms.
+
+* `event_age_us` measures the DOM event timestamp to the key handler.
+* `animation_wait_us` measures the handler to the next animation callback.
+* `client_remainder_us` subtracts both values from `client_us`. This signed
+  estimate includes other browser work and delivery of the new buffer.
+  The DOM timestamp can differ from the Wayland flush time. The remainder
+  cannot isolate GPU execution.
+
 The optional window call `0xc4a00009` passes six unsigned 32-bit values.
 Each of RBX, RCX and RDX contains the earlier value in the high half.
 The first value is the one-based index of the consumed input event.

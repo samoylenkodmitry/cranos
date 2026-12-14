@@ -14,7 +14,7 @@ CYAN = bytes.fromhex("ffff00")  # 24-bit BGR
 MAGENTA = bytes.fromhex("ff00ff")
 
 
-def colour(bmp):
+def bitmap_rows(bmp):
     # Raw byte searches confuse cyan with a one-byte shift of magenta.
     offset, header, width, height, planes, bits, compression = struct.unpack_from("<IIiiHHI", bmp, 10)
     pitch = (3 * width + 3) & ~3
@@ -22,10 +22,14 @@ def colour(bmp):
             not height or planes != 1 or bits != 24 or compression or
             len(bmp) < offset + abs(height) * pitch):
         raise ValueError("expected uncompressed 24-bit desktop bitmap")
-    a = b = 0
     for row in range(abs(height)):
         start = offset + row * pitch
-        pixels = bmp[start:start + width * 3]
+        yield bmp[start:start + width * 3]
+
+
+def colour(bmp):
+    a = b = 0
+    for pixels in bitmap_rows(bmp):
         for blue, green, red in zip(pixels[::3], pixels[1::3], pixels[2::3]):
             if blue == 255:
                 a += green == 255 and red == 0
@@ -35,6 +39,46 @@ def colour(bmp):
     if b > 5000 and a < 100:
         return 1
     return None
+
+
+def browser_stamp(bmp):
+    """Read the test canvas after presentation, without sampling during input."""
+    rows = []
+    for pixels in bitmap_rows(bmp):
+        for level in (127, 128):
+            guard = bytes((0, level, 255)) * 3
+            start = pixels.find(guard)
+            if start < 0 or start % 3:
+                continue
+            width = (pixels.rfind(guard) + len(guard) - start) // 3
+            if width < 160:
+                continue
+            bits = 0
+            for cell in range(40):
+                x = start + 3 * ((44 + cell * 24) * width // 1024)
+                pixel = pixels[x:x + 3]
+                if pixel == b"\xff\0\0":
+                    bits |= 1 << cell
+                elif pixel != b"\0\0\xff":
+                    break
+            else:
+                seq, age = bits >> 12 & 255, bits & 4095
+                wait, check = bits >> 20 & 4095, bits >> 32
+                if check == (0xa5 ^ seq ^ age ^ (age >> 8) ^ wait ^ (wait >> 8)) & 255:
+                    rows.append((seq, age, wait))
+    if len(rows) < 2 or len(set(rows)) != 1 or 4095 in rows[0]:
+        raise ValueError("missing, torn or invalid browser timing")
+    return rows[0]
+
+
+def browser_timing(bmp, expected, client_us):
+    seq, age, wait = browser_stamp(bmp)
+    if seq != expected:
+        raise ValueError("stale or skipped browser input")
+    # An event timestamp can precede the guest's flush. Keep the signed
+    # difference. It includes work outside the two JavaScript intervals.
+    return dict(event_age_us=age * 1000, animation_wait_us=wait * 1000,
+                client_remainder_us=client_us - (age + wait) * 1000)
 
 
 def sessions(window, count):
@@ -103,7 +147,8 @@ def summarize(samples):
     return result
 
 
-def measure(client, count, keys, path, stages=False):
+def measure(client, count, keys, path, stages=False, browser=False):
+    stages = stages or browser
     if count not in (1, 2) or not 2 <= keys <= 100:
         raise ValueError("use one or two guests and 2 to 100 keys")
 
@@ -126,6 +171,10 @@ def measure(client, count, keys, path, stages=False):
     state = colour(initial)
     if state is None:
         raise ValueError("busy canvas missing")
+    if browser:
+        sequence, _, _ = browser_stamp(initial)
+        if sequence % 2 != state:
+            raise ValueError("browser sequence and canvas colour disagree")
     (path / "initial.bmp").write_bytes(initial)
     time.sleep(2)
     before = status()
@@ -165,6 +214,9 @@ def measure(client, count, keys, path, stages=False):
                 raise ValueError("response changed during capture")
             del item["colour_upper_us"]
             item.update(timing)
+            if browser:
+                sequence = (sequence + 1) % 256
+                item.update(browser_timing(bmp, sequence, timing["client_us"]))
         print(i, item, flush=True)
         samples.append(item)
         (path / f"key-{i:02d}.bmp").write_bytes(bmp)
@@ -183,5 +235,7 @@ if __name__ == "__main__":
     parser.add_argument("--keys", type=int, default=20)
     parser.add_argument("--stages", action="store_true",
                         help="measure the marked response in a gpuprobe guest without live screen polling")
+    parser.add_argument("--browser", action="store_true",
+                        help="include event age and wait for the first draw on the updated busy page (implies --stages)")
     args = parser.parse_args()
-    print(measure(CranosClient(args.host), args.guests, args.keys, args.capture, args.stages))
+    print(measure(CranosClient(args.host), args.guests, args.keys, args.capture, args.stages, args.browser))

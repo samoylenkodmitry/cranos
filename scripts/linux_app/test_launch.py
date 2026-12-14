@@ -308,6 +308,39 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 11, (res.stdout, res.stderr))
 
+        # Case 5: helper creates usb0 but stalls without publishing CRANOS_NET_READY -> fail closed.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "mnt").mkdir()
+            (root / "sys/class/net").mkdir(parents=True)
+            ready_file = root / "net.ready"
+            net_stub = root / "mnt/net"
+            net_stub.write_text(
+                f"#!/bin/sh\nmkdir -p '{root}/sys/class/net/usb0'\nexec sleep 10\n",
+                encoding="utf-8",
+            )
+            net_stub.chmod(0o755)
+            script = (
+                NET_BLOCK.replace("/mnt/net", f"{root}/mnt/net")
+                .replace("/sys/class/net", f"{root}/sys/class/net")
+                .replace("sleep .03", "sleep .005")
+            )
+            prelude = (
+                "set -euo pipefail; "
+                "ip() { printf '%s\\n' \"$*\"; }; "
+                "trap 'kill \"${network:-}\" 2>/dev/null || true' EXIT; "
+                f"CRANOS_NET_READY='{ready_file}'; "
+                "CRANOS_VR_PORT=9950; "
+            )
+            res = subprocess.run(
+                ["bash", "-c", prelude + script],
+                text=True,
+                capture_output=True,
+                env={"PATH": "/usr/bin:/bin"},
+                timeout=5,
+            )
+            self.assertEqual(res.returncode, 11, (res.stdout, res.stderr))
+
     def test_build_py_vr_layer_and_driver_flag_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             dummy = Path(td) / "dummy"

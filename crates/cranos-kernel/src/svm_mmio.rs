@@ -1074,6 +1074,15 @@ pub unsafe fn translate_gva(gbase: u64, ram_bytes: usize, cr3: u64, gva: u64) ->
     unsafe { translate(gbase, ram_bytes, cr3, gva, 1) }
 }
 
+/// The returned GPA can belong to a shared aperture. Only the current
+/// guest's NPT and a live grant can authorize an actual read.
+pub unsafe fn user_read_gpa(gbase: u64, ram_bytes: usize, cr3: u64, gva: u64) -> Option<u64> {
+    if gva >= 1 << 47 {
+        return None;
+    }
+    unsafe { translate(gbase, ram_bytes, cr3, gva, 5) }
+}
+
 // Guest packet buffers must occupy one resident, writable user page. A
 // single vCPU owns the page tables until the next VMRUN. No mapping lives
 // across a scheduling point.

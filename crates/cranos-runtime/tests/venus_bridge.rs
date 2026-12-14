@@ -433,6 +433,9 @@ fn delayed_async_fence_polling_bar1_vram_mapping_quarantine_and_service_death() 
         GuestNptAction::Map(spans) => {
             assert_eq!(spans[0].memory_type, NptMemoryType::WriteCombining);
             assert_eq!(spans[0].host_hpa, 0x3_E000_0000);
+            assert_eq!(bridge.mapped_ram(c1, 0, 4, |_| {
+                Some((spans[0].guest_gpa, spans[0].host_hpa))
+            }), None);
         }
         other => panic!("expected BAR1 Map action, got {other:?}"),
     }
@@ -1272,4 +1275,34 @@ fn poll_waiting_fences_paced_throttles_retries_and_resets_after_retirement() {
             .unwrap(),
         1
     );
+}
+
+#[test]
+fn mapped_ram_checks_the_live_pin_for_every_translation() {
+    let (mut bridge, first, sibling) = two_clients_during_map();
+    pump_mock_service(&mut bridge, None, &mut Vec::new(), |_| 0x2000);
+    assert_eq!(bridge.pop_guest_completion(first).unwrap().token, 3);
+    let Some(GuestNptAction::Map(spans)) = bridge.pop_guest_completion(first).unwrap().npt_action else {
+        panic!("missing map")
+    };
+    let gpa = spans[0].guest_gpa;
+    let hpa = spans[0].host_hpa;
+    let good = |v| Some((gpa + v, hpa + v));
+    let stale = ClientGrant { service_generation: first.service_generation + 1, ..first };
+    assert_eq!(bridge.mapped_ram(first, 12, 8120, good), Some(vec![hpa + 12..hpa + 8132]));
+    assert_eq!(bridge.mapped_ram(stale, 12, 8120, good), None);
+    assert_eq!(bridge.mapped_ram(sibling, 12, 8120, good), None);
+    assert_eq!(bridge.mapped_ram(first, 0, 0, good), None);
+    assert_eq!(bridge.mapped_ram(first, 0, 16385, good), None);
+    assert_eq!(bridge.mapped_ram(first, u64::MAX, 2, good), None);
+    assert_eq!(bridge.mapped_ram(first, 0, 8192, |v| good(v % 4096)), None);
+    assert_eq!(bridge.mapped_ram(first, 0, 8192, |v| (v == 0).then_some((gpa, hpa))), None);
+    assert_eq!(bridge.mapped_ram(first, 0, 1024, |v| Some((gpa + v, hpa + 4096 + v))), None);
+    assert_eq!(bridge.mapped_ram(first, 0, 1024, |v| Some((gpa + v, u64::MAX))), None);
+    let mut req = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, 0, 0, 1, 0);
+    req.extend_from_slice(&1u32.to_le_bytes());
+    req.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(first, 5, &req, 64).unwrap();
+    assert_eq!(bridge.pending_unmap_span_count(), 1);
+    assert_eq!(bridge.mapped_ram(first, 12, 8120, good), None);
 }

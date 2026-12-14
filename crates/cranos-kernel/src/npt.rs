@@ -311,6 +311,25 @@ impl NptTable {
         }
     }
 
+    /// Resolve a dynamic guest mapping without ever dereferencing a guest
+    /// address. The caller must separately verify the active allocation grant.
+    pub fn dynamic_hpa(&self, gpa: u64) -> Option<u64> {
+        if gpa < self.ram_end || gpa >= MAX_CANONICAL_GPA {
+            return None;
+        }
+        let pd = self.pages.get(&self.lookup_pd_pa(gpa)?)?;
+        let entry = pd.0[((gpa >> 21) & 511) as usize];
+        if entry & NPT_PRESENT == 0 {
+            return None;
+        }
+        if entry & NPT_PS_HUGE != 0 {
+            return Some((entry & NPT_ADDR_MASK & !(PAGE_2M - 1)) | (gpa & (PAGE_2M - 1)));
+        }
+        let pt = self.pages.get(&(entry & NPT_ADDR_MASK))?;
+        let leaf = pt.0[((gpa >> 12) & 511) as usize];
+        (leaf & NPT_PRESENT != 0).then_some((leaf & NPT_ADDR_MASK) | (gpa & (PAGE_4K - 1)))
+    }
+
     fn lookup_pd_pa(&self, gpa: u64) -> Option<u64> {
         let i4 = ((gpa >> 39) & 0x1FF) as usize;
         let i3 = ((gpa >> 30) & 0x1FF) as usize;

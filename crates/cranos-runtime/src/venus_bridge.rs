@@ -387,6 +387,50 @@ impl VenusBridge {
         self.hello.is_some()
     }
 
+    /// Resolve a contiguous slice of a single live Venus mapping in service
+    /// RAM. Reject BAR1, stale pins and holes before the caller reads any byte.
+    /// The caller keeps the bridge locked and the guest stopped through the copy.
+    pub fn mapped_ram(
+        &self,
+        grant: ClientGrant,
+        address: u64,
+        bytes: usize,
+        mut translate: impl FnMut(u64) -> Option<(u64, u64)>,
+    ) -> Option<Vec<Range<u64>>> {
+        let end = address.checked_add(bytes as u64)?;
+        if bytes == 0 || end > 1 << 47 || !self.is_client_ready(grant) {
+            return None;
+        }
+        let ram = &self.backing_regions;
+        let ram_end = ram.service_ram_hpa.checked_add(ram.service_ram_bytes)?;
+        let mut regions: Vec<Range<u64>> = Vec::new();
+        let mut expected = None;
+        let mut va = address;
+        while va < end {
+            let len = (end - va).min(BLOB_PAGE_SIZE - va % BLOB_PAGE_SIZE);
+            let (gpa, hpa) = translate(va)?;
+            let host_end = hpa.checked_add(len)?;
+            if hpa < ram.service_ram_hpa || host_end > ram_end
+                || va % BLOB_PAGE_SIZE != gpa % BLOB_PAGE_SIZE
+                || va % BLOB_PAGE_SIZE != hpa % BLOB_PAGE_SIZE
+            {
+                return None;
+            }
+            let pin = self.page_table.live_pin(grant, gpa, hpa, len)?;
+            if expected.is_some_and(|next| next != (pin, gpa)) {
+                return None;
+            }
+            expected = Some((pin, gpa.checked_add(len)?));
+            if let Some(last) = regions.last_mut().filter(|r| r.end == hpa) {
+                last.end = host_end;
+            } else {
+                regions.push(hpa..host_end);
+            }
+            va += len;
+        }
+        Some(regions)
+    }
+
     /// Number of currently registered app-guest clients.
     pub fn active_client_count(&self) -> usize {
         self.clients.len()

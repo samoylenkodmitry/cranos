@@ -5,7 +5,8 @@ set -euo pipefail
 [[ -z ${CRANOS_HOME:-} && -z ${CRANOS_WEB:-} && -z ${CRANOS_VR_PORT:-} ]]
 export CRANOS_TEST_DISPLAY=1
 case "$1" in
-    gpubusy|gpuprobe|gpuref)
+    gpubusy|gpuprobe|gpuref|gpudirect)
+        if [[ $1 == gpudirect ]]; then export CRANOS_WL_DIRECT=1; fi
         if [[ $1 == gpuref ]]; then export CRANOS_WL_SCALAR_READBACK=1; fi
         if [[ $1 != gpubusy ]]; then
             export CRANOS_INPUT_PROBE=520,360

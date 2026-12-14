@@ -119,7 +119,7 @@ static void check_readback(void) {
     for (unsigned i = 0; i < 96; ++i)
         src[i] = 0x03567891U * (i + 1);
     for (unsigned off = 0; off <= 1; ++off) {
-        struct vk_state vk = {.staging_ptr = src + off, .staging_coherent = 1};
+        struct vk_state vk = {.staging.ptr = src + off, .staging.coherent = 1};
         for (unsigned fmt = 0; fmt < 4; ++fmt) {
             for (int n = 1; n <= 80; ++n) {
                 struct dmabuf_buffer db = {.width = n, .height = 1, .format = formats[fmt]};
@@ -164,8 +164,58 @@ static void check_probe(void) {
     assert(!p.press);
 }
 
+static int imports, reject_import;
+
+static uint64_t import_frame(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t swap) {
+    assert(op == HC_VENUS_PRESENT && ptr && dims == ((uint64_t)2 << 32 | 1));
+    assert(swap == 1);
+    ++imports;
+    return reject_import ? UINT64_MAX : 0;
+}
+
+static void check_direct(void) {
+    uint32_t pixels_a[2] = {0x80112233, 0x80445566};
+    uint32_t pixels_b[2] = {0x80778899, 0x80010203};
+    uint32_t old[2] = {17, 23};
+    struct server_state host = {.width = 2, .height = 1, .hypercall = 1};
+    host.timing.fd = -1;
+    host.vk.direct = 1;
+    host.vk.staging = (struct transfer_buffer){.ptr = pixels_a, .size = 8, .coherent = 1};
+    host.vk.retained = (struct transfer_buffer){.ptr = pixels_b, .size = 8, .coherent = 1};
+    struct surface_state root = {.server = &host, .buf_w = 2, .buf_h = 1, .mapped = 1,
+                                 .pixels = old, .xdg_toplevel = (void *)1};
+    struct dmabuf_buffer db = {.width = 2, .height = 1, .format = DRM_FORMAT_XBGR8888};
+    struct readback job = {.buffer = &db, .surface = &root};
+    wl_list_init(&root.children);
+    wl_list_init(&host.surfaces);
+    wl_list_insert(&host.surfaces, &root.all_link);
+    host.focused_surface = &root;
+    assert(present_transfer(&root, &job, import_frame));
+    assert(imports == 1 && old[0] == 17 && host.vk.retained.ptr == pixels_a);
+    assert(present_transfer(&root, &job, import_frame));
+    assert(imports == 2 && old[0] == 17 && host.vk.retained.ptr == pixels_b);
+    struct surface_state popup = {.xdg_popup = (void *)1, .mapped = 1};
+    wl_list_insert(&host.surfaces, &popup.all_link);
+    assert(!present_transfer(&root, &job, import_frame));
+    restore_transfer(&host.vk);
+    assert(old[0] == 0xff998877 && old[1] == 0xff030201 && !host.vk.retained_owner);
+    wl_list_remove(&popup.all_link);
+    root.scale = 2;
+    assert(!present_transfer(&root, &job, import_frame));
+    root.scale = 1;
+    host.vk.staging.coherent = 0;
+    assert(!present_transfer(&root, &job, import_frame));
+    host.vk.staging.coherent = 1;
+    reject_import = 1;
+    assert(!present_transfer(&root, &job, import_frame));
+    assert(imports == 3 && !host.vk.direct && host.vk.staging.ptr == pixels_a);
+    assert(!apply_readback(&root, &db));
+    assert(old[0] == 0xff332211 && old[1] == 0xff665544);
+}
+
 int main(void) {
     check_readback();
+    check_direct();
     check_probe();
     srv.display = wl_display_create();
     assert(srv.display);
@@ -175,8 +225,8 @@ int main(void) {
     wl_list_init(&srv.surfaces);
     wl_list_init(&srv.keyboards);
     wl_list_init(&srv.pointers);
-    srv.vk = (struct vk_state){.enabled = 1, .staging_buf = (VkBuffer)1,
-        .staging_size = sizeof(pixels), .staging_ptr = pixels, .staging_coherent = 1};
+    srv.vk = (struct vk_state){.enabled = 1, .staging.buf = (VkBuffer)1,
+        .staging.size = sizeof(pixels), .staging.ptr = pixels, .staging.coherent = 1};
     loop = wl_display_get_event_loop(srv.display);
     int sockets[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));

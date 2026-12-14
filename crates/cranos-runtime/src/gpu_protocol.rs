@@ -1126,6 +1126,7 @@ enum PageGrantState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GrantedPageSpan {
+    guest_start: u64,
     grant: ClientGrant,
     resource_id: u32,
     mapping_generation: u64,
@@ -1213,6 +1214,7 @@ impl GrantedBlobPageTable {
             self.entries.insert(
                 span.host_hpa,
                 GrantedPageSpan {
+                    guest_start: span.guest_gpa,
                     grant,
                     resource_id,
                     mapping_generation,
@@ -1222,6 +1224,17 @@ impl GrantedBlobPageTable {
             );
         }
         Ok(spans)
+    }
+
+    /// Match both sides of one installed translation to its still-active pin.
+    pub(crate) fn live_pin(&self, grant: ClientGrant, gpa: u64, hpa: u64, len: u64) -> Option<u64> {
+        let (_, span) = self.entries.range(..=hpa).next_back()?;
+        (span.state == PageGrantState::Active
+            && span.grant == grant
+            && len > 0
+            && hpa.checked_add(len)? <= span.host_range.end
+            && span.guest_start.checked_add(hpa - span.host_range.start)? == gpa)
+            .then_some(span.mapping_generation)
     }
 
     /// Marks all active host ranges of `(grant, resource_id, mapping_generation)` as pending

@@ -263,3 +263,29 @@ fn sparse_over_budget_diff_is_rejected_before_first_flush() {
     assert_eq!(flushes, 0);
     assert_eq!(npt.table_page_count(), count_before);
 }
+
+#[test]
+fn dynamic_translation_only_sees_installed_leaves() {
+    let _guard = ALLOC_LOCK.lock().unwrap();
+    let mut table = npt::NptTable::new_guest_ram(0x4000_0000, PAGE_2M as usize).unwrap();
+    let huge = NptSpan {
+        page_size: NptPageSize::Page2M,
+        ..leaf_4k(GUEST_SHM, SVC_RAM_HPA)
+    };
+    let small = leaf_4k(GUEST_SHM + PAGE_2M, SVC_RAM_HPA + 2 * PAGE_2M);
+    table.apply_diff(&NptDiff {
+        map_spans: vec![huge, small],
+        unmap_guest_ranges: vec![],
+    }, || {}).unwrap();
+    assert_eq!(table.dynamic_hpa(4096), None);
+    assert_eq!(table.dynamic_hpa(GUEST_SHM | (1 << 48)), None);
+    assert_eq!(table.dynamic_hpa(GUEST_SHM + PAGE_2M - 1), Some(SVC_RAM_HPA + PAGE_2M - 1));
+    assert_eq!(table.dynamic_hpa(small.guest_gpa + 7), Some(small.host_hpa + 7));
+    assert_eq!(table.dynamic_hpa(small.guest_gpa + PAGE_4K), None);
+    table.apply_diff(&NptDiff {
+        map_spans: vec![],
+        unmap_guest_ranges: vec![GUEST_SHM..small.guest_gpa + PAGE_4K],
+    }, || {}).unwrap();
+    assert_eq!(table.dynamic_hpa(small.guest_gpa), None);
+    assert_eq!(table.dynamic_hpa(GUEST_SHM), None);
+}

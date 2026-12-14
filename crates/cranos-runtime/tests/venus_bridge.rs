@@ -919,6 +919,62 @@ fn close_during_map_releases_only_a_successful_late_pin() {
 }
 
 #[test]
+fn cancellation_probe_holds_only_an_explicit_unmap_for_its_live_grant() {
+    for (cmd, lose_peer) in [
+        (VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, false),
+        (VIRTIO_GPU_CMD_RESOURCE_UNREF, false),
+        (VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, true),
+    ] {
+        let (mut bridge, first, sibling) = two_clients_during_map();
+        let mut revoked = Vec::new();
+        pump_mock_service(&mut bridge, None, &mut revoked, |_| 0x2000);
+        assert_eq!(bridge.pop_guest_completion(first).unwrap().token, 3);
+        let map = bridge.pop_guest_completion(first).unwrap();
+        assert!(matches!(map.npt_action, Some(GuestNptAction::Map(_))));
+        let stale = ClientGrant { service_generation: first.service_generation + 1, ..first };
+        assert!(!bridge.arm_unmap_probe(stale));
+        assert!(bridge.arm_unmap_probe(first));
+        assert!(!bridge.arm_unmap_probe(first));
+        assert_eq!(bridge.pending_probe(first), None);
+        if lose_peer {
+            assert!(bridge.close_client(sibling).unwrap().is_empty());
+        }
+        let mut req = ctrl_hdr(cmd, 0, 0, 1, 0);
+        req.extend_from_slice(&1u32.to_le_bytes());
+        req.extend_from_slice(&0u32.to_le_bytes());
+        bridge.submit_guest_cmd(first, 5, &req, 64).unwrap();
+        assert_eq!(bridge.pending_probe(stale), None);
+        assert_eq!(bridge.pending_probe(sibling), None);
+        let hit = bridge.pending_probe(first);
+        if lose_peer || cmd == VIRTIO_GPU_CMD_RESOURCE_UNREF {
+            assert_eq!(hit, None);
+            assert_eq!(bridge.pop_guest_completion(first).unwrap().token, 5);
+        } else {
+            assert!(hit.is_some());
+            assert!(bridge.pop_guest_completion(first).is_none());
+        }
+        let actions = bridge.close_client(first).unwrap();
+        let [GuestNptAction::Unmap { revocation_id, .. }] = actions.as_slice() else {
+            panic!("missing revocation");
+        };
+        if let Some(id) = hit {
+            assert_eq!(*revocation_id, id);
+        }
+        assert_eq!(bridge.pending_probe(first), None);
+        assert_eq!(bridge.pending_unmap_span_count(), 1);
+        assert!(revoked.is_empty());
+        bridge.confirm_guest_npt_unmapped(*revocation_id).unwrap();
+        pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+        assert_eq!(bridge.pending_unmap_span_count(), 0);
+        assert_eq!(revoked.len(), 1);
+        if !lose_peer {
+            assert!(bridge.is_client_ready(sibling));
+            assert!(!bridge.arm_unmap_probe(sibling));
+        }
+    }
+}
+
+#[test]
 fn close_recovers_unconfirmed_unmaps_even_after_the_guest_takes_the_completion() {
     for cmd in [VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB, VIRTIO_GPU_CMD_RESOURCE_UNREF] {
         for take_completion in [false, true] {

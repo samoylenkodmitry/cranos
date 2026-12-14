@@ -548,6 +548,15 @@ static int show_counts(struct sample start, struct sample idle, struct sample en
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--cancel-on-unmap")) {
+#if defined(__x86_64__)
+        uint64_t op = 0xc4a0000c;
+        __asm__ volatile("vmmcall" : "+a"(op) : : "memory");
+        return op != 0;
+#else
+        return 1;
+#endif
+    }
     if (argc == 2 && !strcmp(argv[1], "--prepare-fifo")) {
         umask(0);
         return mkfifo("/tmp/wl_events", 0666) != 0;

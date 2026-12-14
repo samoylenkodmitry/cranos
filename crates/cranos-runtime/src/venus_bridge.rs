@@ -275,8 +275,16 @@ struct QueuedGuestCmd {
     resp_cap: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnmapProbe {
+    Off,
+    Armed,
+    Pending(RevocationId),
+}
+
 #[derive(Clone, Debug)]
 struct ClientState {
+    unmap_probe: UnmapProbe,
     grant: ClientGrant,
     shm: ShmWindow,
     quota_bytes: u64,
@@ -563,8 +571,38 @@ impl VenusBridge {
             pending_count: 0,
             queued_cmds: VecDeque::new(),
             ready: VecDeque::new(),
+            unmap_probe: UnmapProbe::Off,
         });
         Ok(grant)
+    }
+
+    fn has_live_sibling(&self, grant: ClientGrant) -> bool {
+        self.clients.iter().any(|c| c.grant != grant && c.opened && !c.dead)
+    }
+
+    /// Opt one disposable guest into cancellation on its own next explicit
+    /// UNMAP_BLOB. The scheduler must check for a hit after each guest poll.
+    pub fn arm_unmap_probe(&mut self, grant: ClientGrant) -> bool {
+        if !self.has_live_sibling(grant) {
+            return false;
+        }
+        let Some(c) = self.clients.iter_mut().find(|c| c.grant == grant) else {
+            return false;
+        };
+        if !c.opened || c.dead || c.unmap_probe != UnmapProbe::Off {
+            return false;
+        }
+        c.unmap_probe = UnmapProbe::Armed;
+        true
+    }
+
+    /// Only a still-pinned revocation owned by this generation can trigger a cancel.
+    pub fn pending_probe(&self, grant: ClientGrant) -> Option<RevocationId> {
+        let c = self.clients.iter().find(|c| c.grant == grant)?;
+        let UnmapProbe::Pending(id) = c.unmap_probe else {
+            return None;
+        };
+        self.pending_unmaps.iter().any(|u| u.grant == grant && u.revocation_id == id).then_some(id)
     }
 
     /// Returns whether `grant`'s isolated worker in the GPU-service VM has completed `CLIENT_OPEN`.
@@ -1053,6 +1091,17 @@ impl VenusBridge {
                 };
                 let size = res.size;
                 let action = self.begin_blob_unmap(grant, res_id, mapped, size, false);
+                if self.clients[client_idx].unmap_probe == UnmapProbe::Armed {
+                    self.clients[client_idx].unmap_probe = UnmapProbe::Off;
+                    if self.has_live_sibling(grant)
+                        && let GuestNptAction::Unmap { revocation_id, .. } = &action
+                    {
+                        // Leave this command unacknowledged until the scheduler
+                        // drops the guest. close_client owns the pending range.
+                        self.clients[client_idx].unmap_probe = UnmapProbe::Pending(*revocation_id);
+                        return Ok(());
+                    }
+                }
                 let reply = truncate_reply(hdr.reply_bytes(VIRTIO_GPU_RESP_OK_NODATA, &[]), resp_cap);
                 self.clients[client_idx].ready.push_back(GuestCompletion {
                     token,

@@ -424,3 +424,34 @@ for the first launcher to exit. The surviving window must accept input
 without another focus switch. Chrome changes tabs. Calculator takes a
 digit. The Wine test changes its D3D11 texture on a keypress. The observer
 checks all 76,800 pixels. Each run needs a fresh temporary session.
+
+## Cancellation during a pending unmap
+
+The disposable image supports a physical test on CranOS with two clients.
+A temporary catalog can use the same staged image for both entries.
+
+```text
+core gpuprobe+render=venus Rendering sibling
+core gpuunmap+render=venus Cancel during UNMAP
+```
+
+Start the first guest. Record its instance, surface and advancing frame
+count from `/vm/window`. Record the baseline span count and the previous
+`last_unmap_cancel` from `/gpu/service/status`. Start the second guest.
+Its observer uses `0xc4a0000c` before Chrome starts. The call takes no
+arguments. It can arm only the calling Venus guest without a home volume.
+The bridge requires a live sibling at both arm and trigger time.
+
+The next valid RESOURCE_UNMAP_BLOB from that guest moves its mapping to
+pending revocation. The bridge withholds the reply. The scheduler cancels
+the suspended job after its poll returns. The ordinary drop path retires
+the guest page table before the client lease confirms the revocation.
+An implicit unmap on resource release cannot trigger this test.
+
+A pass requires a new `last_unmap_cancel` with the second guest's instance
+and surface plus the revocation ID. A window disappearing alone fails
+the test. Check that only the first client remains, its frames advance
+and its input works. Check for zero pending unmaps and a return to the
+baseline span count. Close the first guest and check that all spans
+retire and the host recovers its display. Linux KVM can run the ordinary
+rendering workloads. The cancellation call requires the CranOS host.

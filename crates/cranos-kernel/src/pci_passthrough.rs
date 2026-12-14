@@ -72,6 +72,8 @@ struct HostFuncMeta {
     bars: Vec<BarSpec>,
     msi: Option<MsiCapSpec>,
     msix: Option<MsixCapSpec>,
+    ecam_phys: Option<u64>,
+    msix_table_mapped: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -407,6 +409,7 @@ pub struct GpuPassthroughRuntime {
     pending_guest_vectors: [u64; 4],
     npt_sync_count: u32,
     msix_trap_exits: u32,
+    msi_target_apic_id: u32,
     silenced: bool,
 }
 
@@ -474,18 +477,52 @@ impl GpuPassthroughRuntime {
         iommu_isolated: bool,
         guest_ram_bytes: u64,
     ) -> Result<Self, String> {
+        let bare_metal = backend.as_bare_metal();
         let funcs: Vec<HostFuncMeta> = specs
             .iter()
-            .map(|s| HostFuncMeta {
-                guest_addr: PciAddress {
-                    bus: 0,
-                    dev: s.guest_dev,
-                    func: s.guest_func,
-                },
-                host_addr: s.host_addr,
-                bars: s.bars.clone(),
-                msi: s.msi,
-                msix: s.msix,
+            .map(|s| {
+                let ecam_phys = if bare_metal {
+                    ring0::map_ecam_func_uc(s.host_addr.bus, s.host_addr.dev, s.host_addr.func)
+                } else {
+                    None
+                };
+                let msix_table_mapped = if !bare_metal {
+                    true
+                } else if let Some(msix) = s.msix
+                    && let Some(bar) = s
+                        .bars
+                        .iter()
+                        .find(|b| b.index == msix.table_bar && b.kind != BarKind::Io)
+                {
+                    let table_pa = bar.host_base.saturating_add(msix.table_offset as u64);
+                    let table_bytes = (msix.table_size as u64) * 16;
+                    if table_pa != 0
+                        && (msix.table_offset as u64).saturating_add(table_bytes) <= bar.size
+                    {
+                        ring0::map_mmio_uc(
+                            table_pa & !0xFFF,
+                            ((table_pa & 0xFFF) + table_bytes + 0xFFF) & !0xFFF,
+                        )
+                        .is_ok()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                HostFuncMeta {
+                    guest_addr: PciAddress {
+                        bus: 0,
+                        dev: s.guest_dev,
+                        func: s.guest_func,
+                    },
+                    host_addr: s.host_addr,
+                    bars: s.bars.clone(),
+                    msi: s.msi,
+                    msix: s.msix,
+                    ecam_phys,
+                    msix_table_mapped,
+                }
             })
             .collect();
         let bus = PciPassthroughBus::new(specs, iommu_isolated)?;
@@ -502,8 +539,15 @@ impl GpuPassthroughRuntime {
             pending_guest_vectors: [0; 4],
             npt_sync_count: 0,
             msix_trap_exits: 0,
+            msi_target_apic_id: smp::bsp_apic_id(),
             silenced: false,
         })
+    }
+
+    /// Routes physical GPU MSI / MSI-X interrupts to a specific host Local APIC ID
+    /// (for example, a dedicated AP core running the GPU-service micro-VM).
+    pub fn set_msi_target_apic_id(&mut self, apic_id: u32) {
+        self.msi_target_apic_id = apic_id;
     }
 
     /// Number of dynamic NPT diff transitions executed during this guest session.
@@ -608,11 +652,12 @@ impl GpuPassthroughRuntime {
             }
             if self.backend.as_bare_metal()
                 && let Some(meta) = self.funcs.iter().find(|f| f.guest_addr == addr)
+                && let Some(ecam_phys) = meta.ecam_phys
             {
                 let aligned = reg & 0xFFC;
                 let shift = ((reg & 3) as u32) * 8;
                 let dword =
-                    ring0::pci_read32_ext(meta.host_addr.bus, meta.host_addr.dev, meta.host_addr.func, aligned);
+                    unsafe { core::ptr::read_volatile((ecam_phys + aligned as u64) as *const u32) };
                 return (dword >> shift) & width.mask();
             }
             return width.mask();
@@ -867,9 +912,10 @@ impl GpuPassthroughRuntime {
                 })
                 .unwrap_or(0..0);
             let host_shared_mapped = if self.backend.as_bare_metal() {
-                let host_trap_start = m.host_base + (trap_range.start - m.guest_base);
-                let trap_len = trap_range.end - trap_range.start;
-                ring0::map_mmio_uc(host_trap_start, trap_len).is_ok()
+                self.funcs
+                    .iter()
+                    .find(|f| f.guest_addr == m.guest_addr)
+                    .is_some_and(|f| f.msix_table_mapped)
             } else {
                 true
             };
@@ -1013,8 +1059,8 @@ impl GpuPassthroughRuntime {
         }
 
         // 5. Program physical MSI / MSI-X hardware to each route's stable host vector slot.
-        let bsp_apic = (smp::bsp_apic_id() & 0xFF) as u32;
-        let host_msi_addr = 0xFEE0_0000u32 | (bsp_apic << 12);
+        let target_apic = (self.msi_target_apic_id & 0xFF) as u32;
+        let host_msi_addr = 0xFEE0_0000u32 | (target_apic << 12);
 
         for f in &self.funcs {
             let a = f.host_addr;
@@ -1061,11 +1107,7 @@ impl GpuPassthroughRuntime {
                     let table_bytes = (msix.table_size as u64) * 16;
                     if table_pa != 0
                         && (msix.table_offset as u64).saturating_add(table_bytes) <= bar.size
-                        && ring0::map_mmio_uc(
-                            table_pa & !0xFFF,
-                            ((table_pa & 0xFFF) + table_bytes + 0xFFF) & !0xFFF,
-                        )
-                        .is_ok()
+                        && f.msix_table_mapped
                     {
                         for entry in 0..msix.table_size {
                             let entry_pa = table_pa + (entry as u64) * 16;

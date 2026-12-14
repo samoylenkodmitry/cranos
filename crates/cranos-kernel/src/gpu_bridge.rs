@@ -17,9 +17,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
-use std::sync::Mutex;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use cranos_runtime::bar1_console::grantable_bar1_excluding_console;
+use cranos_runtime::bar1_console::{ConsoleGeometry, grantable_bar1_excluding_console};
 use cranos_runtime::gpu_protocol::{FrameDecoder, Opcode, ServiceBackingRegions};
 use cranos_runtime::gpu_service::{ClientGrant, RevocationId, ShmWindow};
 use cranos_runtime::npt_plan::NptDiff;
@@ -28,6 +28,7 @@ use cranos_runtime::surface::Binding;
 use cranos_runtime::venus_bridge::{GuestCompletion, GuestNptAction, RendererDrain, VenusBridge};
 
 use crate::npt::NptTable;
+use crate::sync::{SpinMutex, SpinMutexGuard};
 
 /// Guest physical base of each Venus app guest's VirtIO 1.2 `SHM` host-visible blob aperture.
 /// Placed at 16 GiB (well above 8 GiB max split app RAM, `0xD000_0000` MMIO, and `0xF800_0000` ECAM).
@@ -42,7 +43,10 @@ pub const MAX_VENUS_CLIENTS: usize = 4;
 struct ActiveService {
     bridge: Option<VenusBridge>,
     nvenc: NvencBridge,
+    console_geom: Option<ConsoleGeometry>,
     raw_bar1: Option<(Range<u64>, u64)>,
+    pending_bar1_changed: Option<Option<(Range<u64>, u64)>>,
+    pending_bar1_verify: Option<Option<(Range<u64>, u64)>>,
     client_bindings: Vec<(Binding, ClientGrant)>,
     last_unmap_cancel: Option<(Binding, RevocationId)>,
     service_rx_decoder: FrameDecoder,
@@ -60,7 +64,10 @@ impl ActiveService {
         Self {
             bridge: None,
             nvenc: NvencBridge::new(false),
+            console_geom: None,
             raw_bar1: None,
+            pending_bar1_changed: None,
+            pending_bar1_verify: None,
             client_bindings: Vec::new(),
             last_unmap_cancel: None,
             service_rx_decoder: FrameDecoder::new(),
@@ -75,8 +82,11 @@ impl ActiveService {
     }
 }
 
-fn grantable_service_bar1(raw_bar1: Option<(Range<u64>, u64)>) -> Option<(Range<u64>, u64)> {
-    grantable_bar1_excluding_console(raw_bar1, crate::fb::console_geometry())
+fn grantable_service_bar1(
+    raw_bar1: Option<(Range<u64>, u64)>,
+    console_geom: Option<ConsoleGeometry>,
+) -> Option<(Range<u64>, u64)> {
+    grantable_bar1_excluding_console(raw_bar1, console_geom)
 }
 
 fn live_nvenc_resource(
@@ -125,11 +135,47 @@ enum ServiceState {
     Active(Box<ActiveService>),
 }
 
-static GPU_SERVICE: Mutex<ServiceState> = Mutex::new(ServiceState::Idle);
-static LAST_RENDERER_DRAIN: Mutex<&'static str> = Mutex::new("none");
+static GPU_SERVICE: SpinMutex<ServiceState> = SpinMutex::new(ServiceState::Idle);
+static LAST_RENDERER_DRAIN: SpinMutex<&'static str> = SpinMutex::new("none");
+static SERVICE_DEDICATED_AP: AtomicBool = AtomicBool::new(false);
 
-fn lock_state() -> std::sync::MutexGuard<'static, ServiceState> {
-    GPU_SERVICE.lock().unwrap_or_else(|e| e.into_inner())
+fn lock_state() -> SpinMutexGuard<'static, ServiceState> {
+    GPU_SERVICE.lock()
+}
+
+pub fn set_service_dedicated_ap(active: bool) {
+    SERVICE_DEDICATED_AP.store(active, Ordering::Release);
+}
+
+pub fn is_service_dedicated_ap() -> bool {
+    SERVICE_DEDICATED_AP.load(Ordering::Acquire)
+}
+
+#[inline]
+fn notify_service_tx_ready() {
+    if is_service_dedicated_ap() {
+        crate::smp::wake_dedicated_ap();
+    }
+}
+
+/// Drains deferred host BAR1/console updates produced by the GPU-service VM on BSP.
+pub fn drain_pending_fb_updates() {
+    let (changed, verify) = {
+        let mut guard = lock_state();
+        match &mut *guard {
+            ServiceState::Active(svc) => (
+                svc.pending_bar1_changed.take(),
+                svc.pending_bar1_verify.take(),
+            ),
+            ServiceState::Idle => (None, None),
+        }
+    };
+    if let Some(raw_bar1) = changed {
+        crate::fb::on_service_bar1_changed(raw_bar1);
+    }
+    if let Some(raw_bar1) = verify {
+        crate::fb::try_verify_service_bar1_console(raw_bar1);
+    }
 }
 
 /// RAII lease representing one isolated Linux app guest connected to the GPU-service micro-VM.
@@ -337,6 +383,7 @@ pub async fn acquire_venus_client(
             ServiceState::Idle => return Err(String::from("GPU-service micro-VM unavailable")),
         }
     };
+    notify_service_tx_ready();
     rollback.grant = Some(grant);
 
     // Wait cooperatively for isolated client worker fork + Venus renderer init.
@@ -383,15 +430,17 @@ pub fn attach_service_backing(
     service_ram_bytes: u64,
     gpu_bar1: Option<(Range<u64>, u64)>,
 ) -> Result<(), String> {
+    let console_geom = crate::fb::console_geometry();
     let regions = ServiceBackingRegions {
         service_ram_hpa,
         service_ram_bytes,
-        gpu_bar1: grantable_service_bar1(gpu_bar1.clone()),
+        gpu_bar1: grantable_service_bar1(gpu_bar1.clone(), console_geom),
     };
     let bridge = VenusBridge::new(regions, MAX_VENUS_CLIENTS)?;
     let mut guard = lock_state();
     match &mut *guard {
         ServiceState::Active(svc) => {
+            svc.console_geom = console_geom;
             svc.raw_bar1 = gpu_bar1;
             svc.bridge = Some(bridge);
             Ok(())
@@ -402,16 +451,22 @@ pub fn attach_service_backing(
 
 /// Updates the GPU-service VM's live BAR1 mapping after guest PCI BAR enumeration/relocation.
 pub fn update_service_bar1(gpu_bar1: Option<(Range<u64>, u64)>) {
-    let grantable = grantable_service_bar1(gpu_bar1.clone());
+    let run_on_bsp = !is_service_dedicated_ap();
     {
         if let ServiceState::Active(svc) = &mut *lock_state() {
+            let grantable = grantable_service_bar1(gpu_bar1.clone(), svc.console_geom);
             svc.raw_bar1 = gpu_bar1.clone();
             if let Some(bridge) = svc.bridge.as_mut() {
                 bridge.set_gpu_bar1(grantable);
             }
+            if !run_on_bsp {
+                svc.pending_bar1_changed = Some(gpu_bar1.clone());
+            }
         }
     }
-    crate::fb::on_service_bar1_changed(gpu_bar1);
+    if run_on_bsp {
+        crate::fb::on_service_bar1_changed(gpu_bar1);
+    }
 }
 
 /// Called when the GPU-service micro-VM exits (clean shutdown or fault).
@@ -435,7 +490,7 @@ pub fn notify_service_vm_exited(error: Option<String>) {
                     Some(RendererDrain::Legacy) => "legacy",
                     _ => "interrupted",
                 };
-                *LAST_RENDERER_DRAIN.lock().unwrap_or_else(|e| e.into_inner()) = outcome;
+                *LAST_RENDERER_DRAIN.lock() = outcome;
                 svc.nvenc.mark_service_dead();
                 svc.client_bindings.clear();
                 svc.service_tx_buf.clear();
@@ -624,15 +679,20 @@ pub fn service_needs_poll() -> bool {
 /// Cooperatively enqueues `OP_POLL_FENCES` for live clients with pending GPU fences.
 pub fn poll_waiting_fences() {
     let now_ns = crate::cpu::now_nanos();
-    if let ServiceState::Active(svc) = &mut *lock_state()
+    let enqueued = if let ServiceState::Active(svc) = &mut *lock_state()
         && svc.service_vm_alive
         && !svc.stopping
         && let Some(bridge) = svc.bridge.as_mut()
     {
-        let _ = bridge.poll_waiting_fences_paced(
-            now_ns,
-            cranos_runtime::venus_bridge::FENCE_POLL_INTERVAL_NS,
-        );
+        bridge
+            .poll_waiting_fences_paced(now_ns, cranos_runtime::venus_bridge::FENCE_POLL_INTERVAL_NS)
+            .unwrap_or(0)
+            > 0
+    } else {
+        false
+    };
+    if enqueued {
+        notify_service_tx_ready();
     }
 }
 
@@ -719,9 +779,19 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
     if after_ready > before_ready || after_nvenc_tx > before_nvenc_tx {
         svc.guest_reply_epoch = svc.guest_reply_epoch.wrapping_add(1);
     }
-    drop(guard);
+    let run_on_bsp = !is_service_dedicated_ap();
     if let Some(raw_bar1) = verify_bar1_after_unlock {
-        crate::fb::try_verify_service_bar1_console(raw_bar1);
+        if run_on_bsp {
+            drop(guard);
+            crate::fb::try_verify_service_bar1_console(raw_bar1);
+        } else {
+            if let ServiceState::Active(svc) = &mut *guard {
+                svc.pending_bar1_verify = Some(raw_bar1);
+            }
+            drop(guard);
+        }
+    } else {
+        drop(guard);
     }
     if let Some(err) = first_err {
         Err(err)
@@ -751,22 +821,30 @@ pub fn push_guest_nvenc_rx(grant: ClientGrant, bytes: &[u8]) -> Result<(), Strin
     if bytes.is_empty() {
         return Ok(());
     }
-    let mut guard = lock_state();
-    match &mut *guard {
-        ServiceState::Active(svc) => {
-            let before = svc.nvenc.service_tx_count();
-            let bridge_ref = svc.bridge.as_ref();
-            let res = svc
-                .nvenc
-                .push_guest_rx(grant, bytes, |g, rh| live_nvenc_resource(bridge_ref, g, rh));
-            if svc.nvenc.service_tx_count() > before {
-                svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
-                crate::power::note_guest_activity(true);
+    let mut wake = false;
+    let res = {
+        let mut guard = lock_state();
+        match &mut *guard {
+            ServiceState::Active(svc) => {
+                let before = svc.nvenc.service_tx_count();
+                let bridge_ref = svc.bridge.as_ref();
+                let res = svc
+                    .nvenc
+                    .push_guest_rx(grant, bytes, |g, rh| live_nvenc_resource(bridge_ref, g, rh));
+                if svc.nvenc.service_tx_count() > before {
+                    svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+                    crate::power::note_guest_activity(true);
+                    wake = true;
+                }
+                res
             }
-            res
+            ServiceState::Idle => Err(String::from("GPU-service micro-VM not active")),
         }
-        ServiceState::Idle => Err(String::from("GPU-service micro-VM not active")),
+    };
+    if wake {
+        notify_service_tx_ready();
     }
+    res
 }
 
 /// Copy an already fenced transfer buffer into private host memory. No
@@ -805,27 +883,35 @@ pub fn submit_guest_cmd(
     req_bytes: &[u8],
     resp_cap: usize,
 ) -> Result<(), String> {
-    let mut guard = lock_state();
-    match &mut *guard {
-        ServiceState::Active(svc) => {
-            let (res, grew) = {
-                let bridge = svc
-                    .bridge
-                    .as_mut()
-                    .ok_or_else(|| String::from("GPU-service bridge not initialized"))?;
-                let before = bridge.service_tx_len();
-                let res = bridge.submit_guest_cmd(grant, token, req_bytes, resp_cap);
-                (res, bridge.service_tx_len() > before)
-            };
-            if grew {
-                svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
-                crate::power::note_guest_activity(true);
+    let mut wake = false;
+    let res = {
+        let mut guard = lock_state();
+        match &mut *guard {
+            ServiceState::Active(svc) => {
+                let (res, grew) = {
+                    let bridge = svc
+                        .bridge
+                        .as_mut()
+                        .ok_or_else(|| String::from("GPU-service bridge not initialized"))?;
+                    let before = bridge.service_tx_len();
+                    let res = bridge.submit_guest_cmd(grant, token, req_bytes, resp_cap);
+                    (res, bridge.service_tx_len() > before)
+                };
+                if grew {
+                    svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+                    crate::power::note_guest_activity(true);
+                    wake = true;
+                }
+                drain_venus_invalidations(svc);
+                res
             }
-            drain_venus_invalidations(svc);
-            res
+            ServiceState::Idle => Err(String::from("GPU-service micro-VM not active")),
         }
-        ServiceState::Idle => Err(String::from("GPU-service micro-VM not active")),
+    };
+    if wake {
+        notify_service_tx_ready();
     }
+    res
 }
 
 /// Takes the most recent bridge-level service error detail for kernel diagnostics.
@@ -846,10 +932,16 @@ pub fn pop_guest_completion(grant: ClientGrant) -> Option<GuestCompletion> {
 
 /// Confirms guest NPT unmap + TLB flush so the supervisor can release its pinned blob.
 pub fn confirm_guest_npt_unmapped(rev_id: RevocationId) {
+    let mut wake = false;
     if let ServiceState::Active(svc) = &mut *lock_state()
         && let Some(bridge) = svc.bridge.as_mut()
     {
+        let before = bridge.service_tx_len();
         let _ = bridge.confirm_guest_npt_unmapped(rev_id);
+        wake = bridge.service_tx_len() > before;
+    }
+    if wake {
+        notify_service_tx_ready();
     }
 }
 
@@ -872,10 +964,11 @@ fn opt_u32_json(v: Option<u32>) -> String {
 /// JSON diagnostic summary of the on-demand GPU-service micro-VM and Venus bridge.
 pub fn status_json() -> String {
     let bar1 = crate::fb::bar1_console_diag();
+    let dedicated_ap = is_service_dedicated_ap();
     let guard = lock_state();
-    let drain = *LAST_RENDERER_DRAIN.lock().unwrap_or_else(|e| e.into_inner());
+    let drain = *LAST_RENDERER_DRAIN.lock();
     let bar1_fields = format!(
-        r#","last_renderer_drain":"{drain}","bar1_writes_allowed":{},"bar1_shift_bytes":{},"bar1_top_shadow":{},"bar1_top_pixel":{},"bar1_mid_shadow":{},"bar1_mid_pixel":{}"#,
+        r#","dedicated_ap":{dedicated_ap},"last_renderer_drain":"{drain}","bar1_writes_allowed":{},"bar1_shift_bytes":{},"bar1_top_shadow":{},"bar1_top_pixel":{},"bar1_mid_shadow":{},"bar1_mid_pixel":{}"#,
         bar1.writes_allowed,
         bar1.shift_bytes,
         opt_u32_json(bar1.top_shadow),
@@ -931,7 +1024,7 @@ pub fn status_json() -> String {
 }
 
 fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
-    match &mut *lock_state() {
+    let actions = match &mut *lock_state() {
         ServiceState::Active(svc) => {
             svc.client_bindings.retain(|&(_, g)| g != grant);
             svc.nvenc.close_client(grant);
@@ -944,7 +1037,9 @@ fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
             actions
         }
         ServiceState::Idle => Vec::new(),
-    }
+    };
+    notify_service_tx_ready();
+    actions
 }
 
 fn release_client_ref() {
@@ -973,6 +1068,7 @@ fn release_client_ref() {
         }
     }
     if started_stopping {
+        notify_service_tx_ready();
         crate::fb::suspend_bar1_for_teardown();
     }
 }

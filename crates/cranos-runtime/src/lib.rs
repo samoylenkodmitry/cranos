@@ -1,5 +1,6 @@
 #![no_std]
 extern crate alloc;
+pub mod ap_service;
 pub mod application;
 pub mod audio;
 pub mod bar1_console;

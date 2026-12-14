@@ -8,10 +8,11 @@
 //! - `0xD000_4000`: optional writable block volume (IRQ 3)
 
 use alloc::vec::Vec;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 
 use crate::npt::NptTable;
 use crate::svm::GuestRegs;
+use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow};
 use cranos_runtime::guest_memory::GuestRamLayout;
 use cranos_runtime::pci_passthrough::AccessWidth;
@@ -255,11 +256,97 @@ fn set_hi(dst: &mut Option<&mut u64>, val: u32) {
 }
 
 /// Backing storage attached to a guest `virtio-blk` MMIO device.
+/// Lock-free single-slot mailbox allowing a dedicated AP VM to proxy read-only
+/// `virtio-blk` reads to BSP so `ext4` and `nvme` remain strictly BSP-only.
+pub struct ApBlkChannel {
+    mailbox: ApBlkMailbox,
+    offset: AtomicU64,
+    dst_ptr: AtomicPtr<u8>,
+    dst_len: AtomicUsize,
+}
+
+impl ApBlkChannel {
+    pub const fn new() -> Self {
+        Self {
+            mailbox: ApBlkMailbox::new(),
+            offset: AtomicU64::new(0),
+            dst_ptr: AtomicPtr::new(core::ptr::null_mut()),
+            dst_len: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.mailbox.has_pending()
+    }
+
+    /// Resets the channel to `Idle` before starting a new dedicated AP session.
+    pub fn reset(&self) {
+        self.mailbox.reset();
+    }
+
+    /// Aborts any pending or future AP block read so teardown/cancellation can never deadlock.
+    pub fn abort(&self) {
+        self.mailbox.abort();
+    }
+
+    /// Called on BSP to service one pending AP `virtio-blk` read against `file`.
+    pub fn service_once(&self, file: &mut crate::ext4::OpenFile) -> bool {
+        if !self.mailbox.has_pending() {
+            return false;
+        }
+        let offset = self.offset.load(Ordering::Relaxed);
+        let ptr = self.dst_ptr.load(Ordering::Relaxed);
+        let len = self.dst_len.load(Ordering::Relaxed);
+        let ok = if ptr.is_null() {
+            false
+        } else {
+            let dst = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+            let mut done = 0usize;
+            let mut all_ok = true;
+            while done < dst.len() {
+                match file.read_at(offset + done as u64, &mut dst[done..]) {
+                    Ok(0) | Err(_) => {
+                        all_ok = false;
+                        break;
+                    }
+                    Ok(n) => done += n,
+                }
+            }
+            all_ok
+        };
+        let _ = self.mailbox.complete(ok);
+        true
+    }
+
+    fn read_exact_blocking(&self, offset: u64, dst: &mut [u8]) -> bool {
+        if self.mailbox.is_aborted() {
+            return false;
+        }
+        self.offset.store(offset, Ordering::Relaxed);
+        self.dst_ptr.store(dst.as_mut_ptr(), Ordering::Relaxed);
+        self.dst_len.store(dst.len(), Ordering::Relaxed);
+        if !self.mailbox.submit() {
+            return false;
+        }
+        loop {
+            if let Some(ok) = self.mailbox.poll_result() {
+                return ok;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
 pub enum BlkBacking<'a> {
     Slice(&'a [u8]),
     RamRw(&'a mut [u8]),
     File(crate::ext4::OpenFile),
     Volume(crate::guest_volume::Volume),
+    ApProxy {
+        len: u64,
+        channel: &'a ApBlkChannel,
+    },
 }
 
 impl BlkBacking<'_> {
@@ -270,6 +357,7 @@ impl BlkBacking<'_> {
             Self::RamRw(s) => s.len() as u64,
             Self::File(f) => f.size(),
             Self::Volume(v) => v.len,
+            Self::ApProxy { len, .. } => *len,
         }
     }
 
@@ -304,6 +392,7 @@ impl BlkBacking<'_> {
                 }
                 true
             }
+            Self::ApProxy { channel, .. } => channel.read_exact_blocking(offset, dst),
         }
     }
 

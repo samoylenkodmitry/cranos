@@ -57,3 +57,24 @@ fn latch_and_channel_two_do_not_disturb_irq_zero() {
     assert!(!t.due(1006));
     assert!(t.due(1007));
 }
+
+#[test]
+fn deliver_if_due_preserves_deadline_when_rejected_and_advances_once_accepted() {
+    let mut t = Timer::new(HZ);
+    assert!(!t.deliver_if_due(100, || true));
+
+    // Oneshot: rejected delivery keeps IRQ 0 due; accepted delivery clears it.
+    program(&mut t, 0x38, 25, 100);
+    assert!(!t.deliver_if_due(124, || true));
+    assert!(!t.deliver_if_due(125, || false));
+    assert!(t.due(125));
+    assert!(t.deliver_if_due(130, || true));
+    assert!(!t.due(130));
+    assert!(!t.deliver_if_due(500, || true));
+
+    // Periodic: accepted delivery advances to the next period so device IRQs run next.
+    program(&mut t, 0x34, 10, 1000);
+    assert!(t.deliver_if_due(1010, || true));
+    assert!(!t.deliver_if_due(1019, || true));
+    assert!(t.deliver_if_due(1020, || true));
+}

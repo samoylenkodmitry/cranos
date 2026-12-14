@@ -166,7 +166,8 @@ impl VrPeerGrant {
     fn allows_inbound(self, proto: u8, dst_port: u16) -> bool {
         match proto {
             TCP => dst_port == self.tcp_port,
-            UDP => self.udp_ports.is_some_and(|u| u.contains(dst_port)),
+            // Allow UDP discovery on the VR control port alongside the bounded media range.
+            UDP => dst_port == self.tcp_port || self.udp_ports.is_some_and(|u| u.contains(dst_port)),
             _ => false,
         }
     }
@@ -420,13 +421,24 @@ impl Router {
     }
 
     pub fn incoming(&mut self, p: &[u8], now: u64) -> bool {
-        if p.len() < 28 || p[16..20] != self.link.ip || !packet(p) {
+        if p.len() < 28 || !packet(p) {
+            return false;
+        }
+        let mask = u32::from_be_bytes(self.link.mask);
+        let subnet_bcast = (u32::from_be_bytes(self.link.ip) & mask) | !mask;
+        let dst_u32 = u32::from_be_bytes([p[16], p[17], p[18], p[19]]);
+        let is_bcast = dst_u32 == u32::MAX || (mask != 0 && dst_u32 == subnet_bcast);
+        if !is_bcast && p[16..20] != self.link.ip {
             return false;
         }
         // Scoped inbound LAN VR streaming listener (strictly matched to peer IP + granted ports).
         if let Some(grant) = self.vr_grant
             && p[12..16] == grant.peer
-            && grant.allows_inbound(p[9], word(p, 22))
+            && if is_bcast {
+                p[9] == UDP && word(p, 22) == grant.tcp_port
+            } else {
+                grant.allows_inbound(p[9], word(p, 22))
+            }
         {
             let proto = p[9];
             let peer_port = word(p, 20);
@@ -467,6 +479,9 @@ impl Router {
             self.high_water = self.high_water.max(self.pending.len());
             self.received += 1;
             return true;
+        }
+        if is_bcast {
+            return false;
         }
         if !(self.first..self.first + PER_SLOT).contains(&word(p, 22)) {
             return false;
@@ -768,6 +783,32 @@ mod tests {
         udp_bad[22..24].copy_from_slice(&9967u16.to_be_bytes());
         checksums(&mut udp_bad);
         assert!(!vr.incoming(&udp_bad, 3));
+
+        // Broadcast UDP discovery query on the VR control port from Quest reaches the VR guest
+        // and accepts a unicast reply back to Quest; stranger or non-VR guests deny it.
+        let mut disc_in = data(UDP, [255, 255, 255, 255], 9950);
+        disc_in[12..16].copy_from_slice(&quest);
+        disc_in[20..22].copy_from_slice(&53123u16.to_be_bytes());
+        checksums(&mut disc_in);
+        assert!(!normal_web.incoming(&disc_in, 3));
+        assert!(vr.incoming(&disc_in, 3));
+        let disc_delivered = vr.pop().unwrap();
+        assert_eq!(&disc_delivered[16..20], &CLIENT);
+        assert_eq!(word(&disc_delivered, 22), 9950);
+        let mut disc_out = response(&disc_delivered);
+        assert_eq!(vr.outgoing(&mut disc_out, 4), Some(quest));
+        assert_eq!(&disc_out[12..16], &lan_link.ip);
+        assert_eq!(word(&disc_out, 20), 9950);
+        assert_eq!(word(&disc_out, 22), 53123);
+
+        let mut stranger_disc = disc_in.clone();
+        stranger_disc[12..16].copy_from_slice(&stranger);
+        checksums(&mut stranger_disc);
+        assert!(!vr.incoming(&stranger_disc, 4));
+        let mut wrong_bcast_port = disc_in.clone();
+        wrong_bcast_port[22..24].copy_from_slice(&9955u16.to_be_bytes());
+        checksums(&mut wrong_bcast_port);
+        assert!(!vr.incoming(&wrong_bcast_port, 4));
 
         // Closing a VR TCP flow with FIN must not be re-extended to 300s by trailing ACKs.
         let mut fin_in = syn.clone();

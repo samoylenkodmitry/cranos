@@ -294,7 +294,9 @@ pub fn sleeping(instance: u64, app: bool) -> bool {
         }
         w.channel.id
     };
-    !crate::net::guest::readable(id) && !crate::gpu_bridge::guest_needs_wakeup(id)
+    !crate::net::guest::readable(id)
+        && !crate::net::usb::readable(id)
+        && !crate::gpu_bridge::guest_needs_wakeup(id)
 }
 
 fn focused(d: &DesktopState) -> bool {

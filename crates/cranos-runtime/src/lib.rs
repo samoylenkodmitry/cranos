@@ -32,6 +32,7 @@ pub mod service;
 pub mod surface;
 pub mod tasks;
 pub mod touchpad;
+pub mod usb_ncm;
 pub mod xhci_quirks;
 
 /// The caller must deliver the completed effects even when continuation is impossible.

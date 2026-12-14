@@ -160,39 +160,153 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                     self.assertEqual(res.returncode, expected, (res.stdout, res.stderr))
 
     def test_vr_network_brings_up_usb0_alongside_or_without_cran0(self) -> None:
-        for ifaces, expect_cran0 in ((("cran0", "usb0"), True), (("usb0",), False)):
-            with self.subTest(ifaces=ifaces), tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                (root / "mnt").mkdir()
-                net_stub = root / "mnt/net"
-                net_stub.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
-                net_stub.chmod(0o755)
-                for iface in ifaces:
-                    (root / "sys/class/net" / iface).mkdir(parents=True)
-                script = (
-                    NET_BLOCK.replace("/mnt/net", f"{root}/mnt/net")
-                    .replace("/sys/class/net", f"{root}/sys/class/net")
-                )
-                prelude = (
-                    "set -euo pipefail; "
-                    "ip() { printf '%s\\n' \"$*\"; }; "
-                    "trap 'kill \"${network:-}\" 2>/dev/null || true' EXIT; "
-                    "CRANOS_VR_PORT=9950; "
-                )
-                res = subprocess.run(
-                    ["bash", "-c", prelude + script],
-                    text=True,
-                    capture_output=True,
-                    env={"PATH": "/usr/bin:/bin"},
-                    timeout=5,
-                )
-                self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
-                lines = res.stdout.splitlines()
-                self.assertIn("link set usb0 up", lines)
-                if expect_cran0:
-                    self.assertIn("link set cran0 up", lines)
-                else:
-                    self.assertNotIn("link set cran0 up", lines)
+        # Case 1: dual-interface helper delayed between usb0 and cran0 registration must wait
+        # for CRANOS_NET_READY and configure both cran0 (with default route) and usb0.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "mnt").mkdir()
+            (root / "sys/class/net").mkdir(parents=True)
+            ready_file = root / "net.ready"
+            net_stub = root / "mnt/net"
+            net_stub.write_text(
+                f"#!/bin/sh\n"
+                f"mkdir -p '{root}/sys/class/net/usb0'\n"
+                f"sleep 0.15\n"
+                f"mkdir -p '{root}/sys/class/net/cran0'\n"
+                f": > \"$CRANOS_NET_READY\"\n"
+                f"exec sleep 5\n",
+                encoding="utf-8",
+            )
+            net_stub.chmod(0o755)
+            script = (
+                NET_BLOCK.replace("/mnt/net", f"{root}/mnt/net")
+                .replace("/sys/class/net", f"{root}/sys/class/net")
+            )
+            prelude = (
+                "set -euo pipefail; "
+                "ip() { printf '%s\\n' \"$*\"; }; "
+                "trap 'kill \"${network:-}\" 2>/dev/null || true' EXIT; "
+                f"CRANOS_NET_READY='{ready_file}'; "
+                "CRANOS_VR_PORT=9950; "
+            )
+            res = subprocess.run(
+                ["bash", "-c", prelude + script],
+                text=True,
+                capture_output=True,
+                env={"PATH": "/usr/bin:/bin"},
+                timeout=5,
+            )
+            self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
+            lines = res.stdout.splitlines()
+            self.assertIn("addr add 10.77.0.2/30 dev cran0", lines)
+            self.assertIn("link set cran0 up", lines)
+            self.assertIn("route add default dev cran0", lines)
+            self.assertIn("link set usb0 up", lines)
+
+        # Case 2: USB-only helper publishes readiness with usb0 only.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "mnt").mkdir()
+            (root / "sys/class/net").mkdir(parents=True)
+            ready_file = root / "net.ready"
+            net_stub = root / "mnt/net"
+            net_stub.write_text(
+                f"#!/bin/sh\n"
+                f"mkdir -p '{root}/sys/class/net/usb0'\n"
+                f": > \"$CRANOS_NET_READY\"\n"
+                f"exec sleep 5\n",
+                encoding="utf-8",
+            )
+            net_stub.chmod(0o755)
+            script = (
+                NET_BLOCK.replace("/mnt/net", f"{root}/mnt/net")
+                .replace("/sys/class/net", f"{root}/sys/class/net")
+            )
+            prelude = (
+                "set -euo pipefail; "
+                "ip() { printf '%s\\n' \"$*\"; }; "
+                "trap 'kill \"${network:-}\" 2>/dev/null || true' EXIT; "
+                f"CRANOS_NET_READY='{ready_file}'; "
+                "CRANOS_VR_PORT=9950; "
+            )
+            res = subprocess.run(
+                ["bash", "-c", prelude + script],
+                text=True,
+                capture_output=True,
+                env={"PATH": "/usr/bin:/bin"},
+                timeout=5,
+            )
+            self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
+            lines = res.stdout.splitlines()
+            self.assertIn("link set usb0 up", lines)
+            self.assertNotIn("link set cran0 up", lines)
+
+        # Case 3: legacy helper creates only cran0 and never writes CRANOS_NET_READY.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "mnt").mkdir()
+            (root / "sys/class/net").mkdir(parents=True)
+            ready_file = root / "net.ready"
+            net_stub = root / "mnt/net"
+            net_stub.write_text(
+                f"#!/bin/sh\n"
+                f"mkdir -p '{root}/sys/class/net/cran0'\n"
+                f"exec sleep 5\n",
+                encoding="utf-8",
+            )
+            net_stub.chmod(0o755)
+            script = (
+                NET_BLOCK.replace("/mnt/net", f"{root}/mnt/net")
+                .replace("/sys/class/net", f"{root}/sys/class/net")
+            )
+            prelude = (
+                "set -euo pipefail; "
+                "ip() { printf '%s\\n' \"$*\"; }; "
+                "trap 'kill \"${network:-}\" 2>/dev/null || true' EXIT; "
+                f"CRANOS_NET_READY='{ready_file}'; "
+                "CRANOS_WEB=1; "
+            )
+            res = subprocess.run(
+                ["bash", "-c", prelude + script],
+                text=True,
+                capture_output=True,
+                env={"PATH": "/usr/bin:/bin"},
+                timeout=5,
+            )
+            self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
+            lines = res.stdout.splitlines()
+            self.assertIn("link set cran0 up", lines)
+            self.assertNotIn("link set usb0 up", lines)
+
+        # Case 4: helper stays alive but creates neither cran0 nor usb0 -> must fail closed.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "mnt").mkdir()
+            (root / "sys/class/net").mkdir(parents=True)
+            ready_file = root / "net.ready"
+            net_stub = root / "mnt/net"
+            net_stub.write_text("#!/bin/sh\nexec sleep 10\n", encoding="utf-8")
+            net_stub.chmod(0o755)
+            script = (
+                NET_BLOCK.replace("/mnt/net", f"{root}/mnt/net")
+                .replace("/sys/class/net", f"{root}/sys/class/net")
+                .replace("sleep .03", "sleep .005")
+            )
+            prelude = (
+                "set -euo pipefail; "
+                "ip() { printf '%s\\n' \"$*\"; }; "
+                "trap 'kill \"${network:-}\" 2>/dev/null || true' EXIT; "
+                f"CRANOS_NET_READY='{ready_file}'; "
+                "CRANOS_VR_PORT=9950; "
+            )
+            res = subprocess.run(
+                ["bash", "-c", prelude + script],
+                text=True,
+                capture_output=True,
+                env={"PATH": "/usr/bin:/bin"},
+                timeout=5,
+            )
+            self.assertEqual(res.returncode, 11, (res.stdout, res.stderr))
 
     def test_build_py_vr_layer_and_driver_flag_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:

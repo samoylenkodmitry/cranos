@@ -94,17 +94,26 @@ if [[ ${CRANOS_NVENC:-0} == 1 ]]; then
 fi
 if [[ ${CRANOS_WEB:-0} == 1 || -n ${CRANOS_VR_PORT:-} ]]; then
     [[ -x /mnt/net ]] || exit 77
-    /mnt/net &
+    net_ready="${CRANOS_NET_READY:-/tmp/cranos-net.ready}"
+    rm -f "$net_ready"
+    CRANOS_NET_READY="$net_ready" /mnt/net &
     network=$!
     for ((i=0;i<100;i++)); do
-        if [[ -d /sys/class/net/cran0 || -d /sys/class/net/usb0 ]]; then
-            if [[ -z ${CRANOS_VR_PORT:-} || -d /sys/class/net/usb0 || $i -ge 3 ]]; then
-                break
-            fi
+        if [[ -f $net_ready ]]; then
+            break
+        fi
+        # Preserve compatibility with older /mnt/net helpers that only open cran0 without writing
+        # $net_ready; a new dual-interface helper registers usb0 first and writes $net_ready last.
+        if [[ -d /sys/class/net/cran0 && ! -d /sys/class/net/usb0 ]]; then
+            break
         fi
         kill -0 "$network" || exit 11
         sleep .03
     done
+    if [[ ! -d /sys/class/net/cran0 && ! -d /sys/class/net/usb0 ]]; then
+        kill "$network" 2>/dev/null || true
+        exit 11
+    fi
     if [[ -d /sys/class/net/cran0 ]]; then
         ip addr add 10.77.0.2/30 dev cran0
         ip link set cran0 up

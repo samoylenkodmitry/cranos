@@ -103,9 +103,18 @@ int main(void) {
         fail("tun.ko");
     close(mod);
 
-    // Register usb0 before cran0 so launch.sh sees usb0 ready as soon as cran0 appears.
+    // Register all granted interfaces before publishing readiness so launch.sh never races
+    // between usb0 and cran0 on a dual-interface VR guest.
     int usb_fd = usb_ok ? open_tun_tap("usb0", IFF_TAP | IFF_NO_PI) : -1;
     int lan_fd = lan_ok ? open_tun_tap("cran0", IFF_TUN | IFF_NO_PI) : -1;
+
+    const char *ready_path = getenv("CRANOS_NET_READY");
+    if (ready_path && ready_path[0]) {
+        int rfd = open(ready_path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+        if (rfd < 0)
+            fail("ready");
+        close(rfd);
+    }
 
     if (setgroups(0, NULL) || setgid(65534) || setuid(65534))
         fail("drop credentials");

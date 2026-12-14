@@ -3,17 +3,22 @@
 import array
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import unittest
 
 
+def packet(width=1024, height=640, pitch=4096, version=1):
+    return struct.pack("=IIII", version, width, height, pitch)
+
+
 class WorkerTest(unittest.TestCase):
-    def exchange(self, *, width=1024, height=640, payload=None, descriptors=0,
+    def exchange(self, *, payload=None, descriptors=0, stage=None,
                  kind=socket.SOCK_SEQPACKET, expected=1):
         client, worker = socket.socketpair(type=kind)
         with client, worker, subprocess.Popen(
-            [BINARY, str(width), str(height)], stdin=worker, stderr=subprocess.PIPE
+            [BINARY], stdin=worker, stderr=subprocess.PIPE
         ) as process:
             worker.close()
             try:
@@ -32,6 +37,8 @@ class WorkerTest(unittest.TestCase):
             self.assertNotIn(b'vkCreateInstance', error)
             if expected:
                 self.assertIn(b'display worker:', error)
+                if stage:
+                    self.assertIn(stage, error)
 
     def test_close_before_first_frame(self):
         self.exchange(expected=0)
@@ -40,17 +47,21 @@ class WorkerTest(unittest.TestCase):
         self.exchange(kind=socket.SOCK_STREAM)
 
     def test_invalid_geometry(self):
-        for w, h in ((0, 1), (67, 33), (4097, 1), (64, 0), (64, 2161), ('64x', 1)):
-            with self.subTest(w=w, h=h):
-                self.exchange(width=w, height=h)
+        for data in (packet(width=0), packet(width=4097), packet(height=0),
+                     packet(height=2161), packet(pitch=4092), packet(pitch=4097),
+                     packet(pitch=65540), packet(version=0)):
+            with self.subTest(data=data):
+                self.exchange(payload=data, descriptors=2, stage=b'valid_display_frame')
 
     def test_malformed_or_truncated_frame(self):
-        for data, count in ((b'\x02', 0), (b'\x02', 1), (b'\x02', 3), (b'\x01', 2), (b'\x02Z', 2)):
+        for data, count in ((packet(), 0), (packet(), 1), (packet(), 3),
+                            (packet()[:-1], 2), (packet() + b'Z', 2)):
             with self.subTest(data=data, count=count):
                 self.exchange(payload=data, descriptors=count)
 
     def test_socket_cannot_substitute_for_a_fence(self):
-        self.exchange(payload=b'\x02', descriptors=2)
+        for data in (packet(), packet(485, 319, 2048)):
+            self.exchange(payload=data, descriptors=2, stage=b'SYNC_IOC_FILE_INFO')
 
 
 if __name__ == '__main__':

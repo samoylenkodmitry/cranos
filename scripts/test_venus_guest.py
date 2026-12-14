@@ -166,7 +166,7 @@ def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, r
         renderer = r"^info:\s+Found device: .*Venus"
     elif app == "share":
         required += ["PASS_SHARED_IMAGE_SYNC_FD dma-buf", "PASS_SHARED_IMAGE_SYNC_FD opaque-fd"]
-        required.append("PASS_DISPLAY_TRANSFER frames=2 pixels=1310720")
+        required.append("PASS_DISPLAY_TRANSFER frames=3 pixels=1465435")
         if require_opaque:
             required += ["PASS_OPAQUE_SEMAPHORE cycles=6", "PASS_SHARED_IMAGE_SYNC_FD optimal"]
         renderer = r"^pid=\d+ device=.*Venus"

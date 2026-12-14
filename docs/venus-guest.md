@@ -72,19 +72,25 @@ It copies the entire image into a new device-local allocation with
 `vkCmdCopyImage`. A second fence holds both allocations through completion.
 The worker exports the result as a new DMA-BUF with its own sync file.
 It never maps the pixels. A separate consumer reads back the result for
-verification. Two different 1024 by 640 patterns exercise the same worker.
-The test rejects a returned source descriptor and checks all 1,310,720 pixels.
+verification. The same worker copies two different 1024 by 640 patterns
+and then a 485 by 319 pattern with padded rows. The test rejects a returned
+source descriptor and checks all 1,465,435 pixels.
 
 The worker accepts a private Unix `SOCK_SEQPACKET` socket on standard input.
-Its launcher supplies a fixed width and height in pixels. Rows use four bytes
-per pixel with zero offset and no padding. Each packet contains a single
-byte with value 2 plus a DMA-BUF and a sync file in that order via
-`SCM_RIGHTS`. The reply has the same format. The producer keeps the source
+Each packet contains four native 32-bit unsigned integers. The fields are
+version 1, width and height in pixels, then row pitch in bytes. The maximum
+frame size is 4096 by 2160. Rows start at offset zero. Each row contains four
+bytes per pixel plus optional padding to a multiple of four bytes. The pitch
+limit is 65536 bytes. A DMA-BUF and a sync file accompany each packet in
+that order via `SCM_RIGHTS`. The reply reports the target allocation's pitch.
+The worker can change dimensions without recreating its Vulkan device.
+The producer keeps the source
 unchanged until completion. The launcher must discard a failed connection.
 A worker belongs to one client. A peer close releases that worker's state.
 
-The following commands run the same check on a Linux host with a single
-compatible Vulkan device on `renderD128`.
+The following commands run the same check on a Linux host. The worker
+and test endpoints select the device matching `renderD128` across all Vulkan
+drivers. A software driver may appear first in the list.
 
 ```bash
 cc -O2 -Wall -Wextra -Werror scripts/gpu_service/cranos_display_worker.c -lvulkan -o display-worker
@@ -100,6 +106,8 @@ the Mesa Venus driver reporting a render device number of 0:0. The packaged
 worker requires the actual device number of renderD128. CranOS still needs a route
 from an authorized Venus resource to this worker and a display target under
 host control. The current desktop path still uses the CPU snapshot from #92.
+The worker waits for completion before it replies. Reuse of target buffers
+will require an explicit release from the display consumer.
 
 ## Checks and limits
 

@@ -1,5 +1,5 @@
 // Private GPU service path for fenced, single-plane linear BGRX frames.
-// The trusted launcher fixes the geometry and gives each client a separate
+// The launcher gives each client a separate
 // SOCK_SEQPACKET pair. No display ownership, mode change or CPU pixel mapping.
 #define _GNU_SOURCE
 #include <linux/sync_file.h>
@@ -12,9 +12,9 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <unistd.h>
-#include <vulkan/vulkan.h>
+#include "render_device.h"
+#include "display_frame.h"
 
 #define DMA VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
 #define SYNC VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT
@@ -37,7 +37,7 @@ static VkQueue queue;
 static uint32_t family;
 static VkCommandPool pool;
 static VkCommandBuffer cmd;
-static VkExtent3D extent;
+static VkExtent3D extent, limit;
 static const VkImageSubresourceRange color = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
 struct frame {
@@ -50,28 +50,11 @@ static void setup(void) {
                              .apiVersion = VK_API_VERSION_1_2};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     VK(vkCreateInstance(&ci, NULL, &instance));
-    uint32_t count = 1;
-    VK(vkEnumeratePhysicalDevices(instance, &count, &gpu));
-    REQUIRE(count == 1);
-    VkPhysicalDeviceDrmPropertiesEXT drm = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
-#ifdef CRANOS_TEST_VENUS
-    VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-    drm.pNext = &driver;
-#endif
-    VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drm};
-    vkGetPhysicalDeviceProperties2(gpu, &props);
-    struct stat node;
-    REQUIRE(!stat("/dev/dri/renderD128", &node) && S_ISCHR(node.st_mode));
-    REQUIRE(drm.hasRender);
-    int matches = drm.renderMajor == major(node.st_rdev) && drm.renderMinor == minor(node.st_rdev);
-#ifdef CRANOS_TEST_VENUS
-    // The single-device KVM fixture reports 0:0 through Venus. This path
-    // is absent from the service image, which requires an exact match.
-    REQUIRE(driver.driverID == VK_DRIVER_ID_MESA_VENUS);
-    matches |= drm.renderMajor == 0 && drm.renderMinor == 0;
-#endif
-    REQUIRE(matches);
-    fprintf(stderr, "display worker: renderD128 %s\n", props.properties.deviceName);
+    gpu = default_render_device(instance);
+    REQUIRE(gpu);
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(gpu, &props);
+    fprintf(stderr, "display worker: renderD128 %s\n", props.deviceName);
     uint64_t linear = 0;
     VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
@@ -88,10 +71,9 @@ static void setup(void) {
     VK(vkGetPhysicalDeviceImageFormatProperties2(gpu, &query, &formats));
     unsigned both = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
     REQUIRE((caps.externalMemoryProperties.externalMemoryFeatures & both) == both);
-    REQUIRE(formats.imageFormatProperties.maxExtent.width >= extent.width &&
-            formats.imageFormatProperties.maxExtent.height >= extent.height);
+    limit = formats.imageFormatProperties.maxExtent;
     VkQueueFamilyProperties families[32];
-    count = 32;
+    uint32_t count = 32;
     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, families);
     for (family = 0; family < count; family++)
         if (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) break;
@@ -116,9 +98,9 @@ static void setup(void) {
     VK(vkAllocateCommandBuffers(device, &ai, &cmd));
 }
 
-static struct frame create_image(int fd) {
+static struct frame create_image(int fd, struct display_frame *frame) {
     uint64_t linear = 0;
-    VkSubresourceLayout layout = {.rowPitch = extent.width * 4};
+    VkSubresourceLayout layout = {.rowPitch = frame->pitch};
     VkImageDrmFormatModifierExplicitCreateInfoEXT import = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
         .drmFormatModifierPlaneCount = 1, .pPlaneLayouts = &layout};
@@ -135,7 +117,10 @@ static struct frame create_image(int fd) {
     VK(vkCreateImage(device, &ci, NULL, &f.image));
     VkImageSubresource plane = {.aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT};
     vkGetImageSubresourceLayout(device, f.image, &plane, &layout);
-    REQUIRE(!layout.offset && layout.rowPitch == extent.width * 4);
+    REQUIRE(!layout.offset && layout.rowPitch <= UINT32_MAX);
+    if (fd >= 0) REQUIRE(layout.rowPitch == frame->pitch);
+    frame->pitch = (uint32_t)layout.rowPitch;
+    REQUIRE(valid_display_frame(*frame));
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(device, f.image, &req);
     if (fd >= 0) {
@@ -183,7 +168,9 @@ static void barrier(VkImage image, int write, int release) {
         0, 0, NULL, 0, NULL, 1, &b);
 }
 
-static void transfer(int fds[2]) {
+static void transfer(int fds[2], struct display_frame *frame) {
+    REQUIRE(frame->width <= limit.width && frame->height <= limit.height);
+    extent = (VkExtent3D){frame->width, frame->height, 1};
     VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence acquire, done, exported;
     VK(vkCreateFence(device, &fi, NULL, &acquire));
@@ -194,7 +181,8 @@ static void transfer(int fds[2]) {
     VK(vkWaitForFences(device, 1, &acquire, VK_TRUE, 1000000000ULL));
     vkDestroyFence(device, acquire, NULL);
 
-    struct frame source = create_image(fds[0]), target = create_image(-1);
+    struct frame source = create_image(fds[0], frame);
+    struct frame target = create_image(-1, frame);
     VkExportFenceCreateInfo ef = {.sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO, .handleTypes = SYNC};
     fi.pNext = &ef;
     VK(vkCreateFence(device, &fi, NULL, &exported));
@@ -229,15 +217,8 @@ static void transfer(int fds[2]) {
     vkDestroyFence(device, done, NULL);
 }
 
-int main(int argc, char **argv) {
+int main(void) {
     // stdin is a private socket, never a device node or a public listener.
-    REQUIRE(argc == 3);
-    char *end;
-    unsigned long w = strtoul(argv[1], &end, 10);
-    REQUIRE(!*end && w && w <= 4096 && w % 64 == 0);
-    unsigned long h = strtoul(argv[2], &end, 10);
-    REQUIRE(!*end && h && h <= 2160);
-    extent = (VkExtent3D){w, h, 1};
     int kind;
     socklen_t size = sizeof(kind);
     REQUIRE(!getsockopt(0, SOL_SOCKET, SO_TYPE, &kind, &size) && kind == SOCK_SEQPACKET);
@@ -248,8 +229,8 @@ int main(int argc, char **argv) {
     signal(SIGALRM, SIG_DFL);
     for (int initialized = 0;; initialized = 1) {
         int fds[2];
-        unsigned char count;
-        struct iovec iov = {&count, 1};
+        struct display_frame frame;
+        struct iovec iov = {&frame, sizeof(frame)};
         union { struct cmsghdr header; char buf[CMSG_SPACE(sizeof(fds))]; } control = {0};
         struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1,
             .msg_control = control.buf, .msg_controllen = sizeof(control.buf)};
@@ -263,7 +244,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         struct cmsghdr *hdr = CMSG_FIRSTHDR(&msg);
-        REQUIRE(n == 1 && count == 2 && !(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)));
+        REQUIRE(n == sizeof(frame) && valid_display_frame(frame) && !(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)));
         REQUIRE(hdr && hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS &&
                 hdr->cmsg_len == CMSG_LEN(sizeof(fds)) && !CMSG_NXTHDR(&msg, hdr));
         memcpy(fds, CMSG_DATA(hdr), sizeof(fds));
@@ -271,9 +252,9 @@ int main(int argc, char **argv) {
         struct sync_file_info sync = {0};
         REQUIRE(!ioctl(fds[1], SYNC_IOC_FILE_INFO, &sync) && sync.status >= 0);
         if (!initialized) setup();
-        transfer(fds);
+        transfer(fds, &frame);
         memcpy(CMSG_DATA(hdr), fds, sizeof(fds));
-        REQUIRE(sendmsg(0, &msg, MSG_NOSIGNAL) == 1);
+        REQUIRE(sendmsg(0, &msg, MSG_NOSIGNAL) == sizeof(frame));
         close(fds[0]);
         close(fds[1]);
         alarm(0);

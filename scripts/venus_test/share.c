@@ -6,7 +6,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <vulkan/vulkan.h>
+#include "../gpu_service/render_device.h"
+#include "../gpu_service/display_frame.h"
 
 #define CHECK(x)                                                                                        \
     do {                                                                                                \
@@ -51,8 +52,13 @@ static void setup(void) {
                                .pApplicationInfo = &info};
     VK(vkCreateInstance(&ci, NULL, &instance));
     uint32_t count = 1;
-    VK(vkEnumeratePhysicalDevices(instance, &count, &phys));
-    CHECK(count == 1);
+    if (host_test) {
+        phys = default_render_device(instance);
+        CHECK(phys);
+    } else {
+        VK(vkEnumeratePhysicalDevices(instance, &count, &phys));
+        CHECK(count == 1);
+    }
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(phys, &props);
     printf("pid=%d device=%s\n", getpid(), props.deviceName);
@@ -142,7 +148,7 @@ static VkDeviceMemory allocate(VkMemoryRequirements req, VkMemoryPropertyFlags f
     exit(1);
 }
 
-static void transfer(int socket, int *fds, int producer) {
+static void transfer(int socket, int *fds, int producer, struct display_frame *frame) {
     union {
         struct cmsghdr header;
         char bytes[CMSG_SPACE(2 * sizeof(int))];
@@ -150,6 +156,7 @@ static void transfer(int socket, int *fds, int producer) {
     // A SYNC_FD of -1 means already signalled. Require an actual FD for this test.
     char count = 2;
     struct iovec io = {.iov_base = &count, .iov_len = 1};
+    if (frame) io = (struct iovec){frame, sizeof(*frame)};
     struct msghdr msg = {.msg_iov = &io,
                          .msg_iovlen = 1,
                          .msg_control = control.bytes,
@@ -161,11 +168,14 @@ static void transfer(int socket, int *fds, int producer) {
         hdr->cmsg_type = SCM_RIGHTS;
         hdr->cmsg_len = CMSG_LEN(count * sizeof(int));
         memcpy(CMSG_DATA(hdr), fds, count * sizeof(int));
-        CHECK(sendmsg(socket, &msg, 0) == 1);
+        CHECK(sendmsg(socket, &msg, 0) == (ssize_t)io.iov_len);
         for (int i = 0; i < count; ++i)
             close(fds[i]);
     } else {
-        CHECK(recvmsg(socket, &msg, MSG_CMSG_CLOEXEC) == 1 && !(msg.msg_flags & MSG_CTRUNC));
+        CHECK(recvmsg(socket, &msg, MSG_CMSG_CLOEXEC) == (ssize_t)io.iov_len);
+        CHECK(!(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)));
+        if (frame)
+            CHECK(valid_display_frame(*frame) && frame->width == width && frame->height == height);
         CHECK(count == 2 && CMSG_FIRSTHDR(&msg));
         CHECK(hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS &&
               hdr->cmsg_len == CMSG_LEN(count * sizeof(int)));
@@ -174,6 +184,11 @@ static void transfer(int socket, int *fds, int producer) {
 }
 
 static void run(int socket, int producer) {
+    if (sequence) {
+        width = sequence == 3 ? 485 : 1024;
+        height = sequence == 3 ? 319 : 640;
+    }
+    struct display_frame frame = {1, width, height, width * 4};
     setup();
     int fds[] = {-1, -1};
     VkExportFenceCreateInfo ef = {.sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
@@ -183,7 +198,7 @@ static void run(int socket, int producer) {
     VkFence fence;
     VK(vkCreateFence(dev, &fi, NULL, &fence));
     if (!producer) {
-        transfer(socket, fds, 0);
+        transfer(socket, fds, 0, sequence ? &frame : NULL);
         printf("received memory fd=%d sync fd=%d\n", fds[0], fds[1]);
         VkImportFenceFdInfoKHR in = {.sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR,
                                      .fence = fence,
@@ -198,7 +213,7 @@ static void run(int socket, int producer) {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
         .drmFormatModifierCount = 1,
         .pDrmFormatModifiers = &linear};
-    VkSubresourceLayout layout = {.rowPitch = width * 4};
+    VkSubresourceLayout layout = {.rowPitch = frame.pitch};
     VkImageDrmFormatModifierExplicitCreateInfoEXT explicit = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
         .drmFormatModifierPlaneCount = 1,
@@ -222,7 +237,9 @@ static void run(int socket, int producer) {
         VkImageSubresource sub = {.aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT};
         vkGetImageSubresourceLayout(dev, image, &sub, &layout);
         printf("linear pitch=%lu offset=%lu\n", layout.rowPitch, layout.offset);
-        CHECK(layout.rowPitch == width * 4 && layout.offset == 0);
+        CHECK(!layout.offset && layout.rowPitch <= UINT32_MAX);
+        frame.pitch = (uint32_t)layout.rowPitch;
+        CHECK(valid_display_frame(frame) && (sequence || frame.pitch == width * 4));
     }
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(dev, image, &req);
@@ -319,13 +336,13 @@ static void run(int socket, int producer) {
         if (display_fd >= 0) {
             struct stat src, dst;
             CHECK(!fstat(fds[0], &src));
-            transfer(display_fd, fds, 1);
-            transfer(display_fd, fds, 0);
+            transfer(display_fd, fds, 1, &frame);
+            transfer(display_fd, fds, 0, &frame);
             CHECK(!fstat(fds[0], &dst));
             // A relayed source fd is not a service-owned copy.
             CHECK(src.st_dev != dst.st_dev || src.st_ino != dst.st_ino);
         }
-        transfer(socket, fds, 1);
+        transfer(socket, fds, 1, sequence ? &frame : NULL);
     }
     VK(vkQueueWaitIdle(queue));
     if (!producer) {
@@ -379,9 +396,9 @@ static void semaphore_test(int socket, int producer) {
                                            .semaphore = sem[i], .handleType = opaque};
             VK(PROC(GetSemaphoreFdKHR)(dev, &get, &fds[i]));
         }
-        transfer(socket, fds, 1);
+        transfer(socket, fds, 1, NULL);
     } else {
-        transfer(socket, fds, 0);
+        transfer(socket, fds, 0, NULL);
         VkImportSemaphoreFdInfoKHR in = {.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
                                          .semaphore = sem[0], .handleType = opaque};
         for (int i = 0; i < 2; ++i) {
@@ -425,10 +442,6 @@ int main(int argc, char **argv) {
     int display = argc == 3 && (!strcmp(argv[1], "display") || !strcmp(argv[1], "host-display"));
     CHECK(argc == 2 || display);
     host_test = display && !strcmp(argv[1], "host-display");
-    if (display) {
-        width = 1024;
-        height = 640;
-    }
     int semaphore = !strcmp(argv[1], "semaphore");
     if (display || semaphore || !strcmp(argv[1], "dma-buf"))
         handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
@@ -448,7 +461,7 @@ int main(int argc, char **argv) {
     if (!child) {
         close(sockets[0]);
         if (display) {
-            for (sequence = 1; sequence <= 2; sequence++)
+            for (sequence = 1; sequence <= 3; sequence++)
                 run(sockets[1], 0);
         } else {
             (semaphore ? semaphore_test : run)(sockets[1], 0);
@@ -466,12 +479,12 @@ int main(int argc, char **argv) {
             close(pair[0]);
             CHECK(dup2(pair[1], STDIN_FILENO) >= 0);
             close(pair[1]);
-            execl(argv[2], argv[2], "1024", "640", (char *)NULL);
+            execl(argv[2], argv[2], (char *)NULL);
             _exit(127);
         }
         close(pair[1]);
         display_fd = pair[0];
-        for (sequence = 1; sequence <= 2; sequence++)
+        for (sequence = 1; sequence <= 3; sequence++)
             run(sockets[0], 1);
         close(display_fd);
         int result;
@@ -483,7 +496,7 @@ int main(int argc, char **argv) {
     CHECK(waitpid(child, &status, 0) == child);
     CHECK(status == 0);
     if (display)
-        puts("PASS_DISPLAY_TRANSFER frames=2 pixels=1310720");
+        puts("PASS_DISPLAY_TRANSFER frames=3 pixels=1465435");
     else if (semaphore)
         puts("PASS_OPAQUE_SEMAPHORE cycles=6");
     else

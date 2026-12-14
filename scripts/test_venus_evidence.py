@@ -235,9 +235,9 @@ class EvidenceTests(unittest.TestCase):
     def test_opaque_needs_alias_reuse_and_optimal_pixels(self):
         log = ("GUEST_EXIT=0\npid=1 device=Venus RTX\nPASS_SHARED_IMAGE_SYNC_FD dma-buf\n"
                "PASS_SHARED_IMAGE_SYNC_FD opaque-fd\nPASS_SHARED_IMAGE_SYNC_FD optimal\n"
-               "PASS_OPAQUE_SEMAPHORE cycles=6\n")
+               "PASS_OPAQUE_SEMAPHORE cycles=6\nPASS_DISPLAY_TRANSFER frames=3 pixels=1465435\n")
         verify("share", log, "RTX", wayland=True, require_opaque=True)
-        for marker in ("optimal", "cycles=6", "opaque-fd", "dma-buf"):
+        for marker in ("optimal", "cycles=6", "opaque-fd", "dma-buf", "pixels=1465435"):
             with self.assertRaises(SystemExit):
                 verify("share", log.replace(marker, "missing"), "RTX", wayland=True, require_opaque=True)
 

@@ -68,6 +68,11 @@ jobs:
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"
           "$RUNNER_TEMP/venus-queue-test"
+          cc -Wall -Wextra -Werror -O2 scripts/gpu_service/cranos_display_worker.c -lvulkan -o "$RUNNER_TEMP/display-worker"
+          cc -Wall -Wextra -Werror -O2 scripts/venus_test/share.c -lvulkan -o "$RUNNER_TEMP/share"
+          cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_render_device.c -o "$RUNNER_TEMP/test-render-device"
+          "$RUNNER_TEMP/test-render-device"
+          python3 scripts/gpu_service/test_display_worker.py "$RUNNER_TEMP/display-worker"
           python3 scripts/test_venus_evidence.py
           python3 scripts/test_guest_volume.py
           python3 scripts/linux_app/test_steam_client.py

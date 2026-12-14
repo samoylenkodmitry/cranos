@@ -190,6 +190,10 @@ class ServiceImage:
 
         daemon = self.build_daemon(build_dir)
         self.binary(daemon, "usr/bin/cranos_gpu_service")
+        display = build_dir / "cranos_display_worker"
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror",
+                        HERE / "cranos_display_worker.c", "-lvulkan", "-o", display], check=True)
+        self.binary(display, "usr/bin/cranos_display_worker")
         if Path("/usr/include/ffnvcodec/nvEncodeAPI.h").is_file():
             nvenc_bin = build_dir / "cranos_nvenc_worker"
             subprocess.run(

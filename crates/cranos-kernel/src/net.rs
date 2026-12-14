@@ -1053,6 +1053,7 @@ pub enum PendingHttpAction {
 }
 
 pub mod guest;
+pub mod usb;
 
 struct NetStack {
     nic: NicHw,
@@ -2498,6 +2499,9 @@ impl NetStack {
             }
         } else if method == "GET" && path_base == "/gpu/service/status" {
             let body = format!("{}\n", crate::gpu_bridge::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/usb/net/status" {
+            let body = format!("{}\n", crate::net::usb::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/remote/status" {
             let body = crate::remote_window::status_json();

@@ -373,6 +373,36 @@ pub struct UsbDeviceInfo {
 }
 
 const MSC_BOUNCE_BYTES: usize = 65_536;
+const NCM_RX_SLOTS: usize = 8;
+const NCM_TX_SLOTS: usize = 8;
+const NCM_SLOT_BYTES: usize = cranos_runtime::usb_ncm::DEFAULT_NTB_SIZE;
+
+struct NcmDevice {
+    port: u8,
+    route: u32,
+    slot_id: u8,
+    in_ep: u8,
+    in_dci: u8,
+    out_ep: u8,
+    out_dci: u8,
+    out_mps: u16,
+    in_ntb_size: u32,
+    params: cranos_runtime::usb_ncm::NtbParams,
+    ep0_ring: TrbRing,
+    in_ring: TrbRing,
+    out_ring: TrbRing,
+    rx_buf_phys: u64,
+    tx_buf_phys: u64,
+    rx_head: usize,
+    rx_tail: usize,
+    tx_tail: usize,
+    tx_in_flight: usize,
+    tx_seq: u16,
+    rx_errors: u32,
+    tx_errors: u32,
+    in_halted: bool,
+    out_halted: bool,
+}
 
 /// Metadata for an attached USB Mass Storage (Bulk-Only Transport) logical unit.
 #[derive(Clone, Debug)]
@@ -433,6 +463,7 @@ struct XhciController {
     evt_cycle: bool,
     hid_devices: Vec<HidDevice>,
     msc_devices: Vec<Option<UsbDisk>>,
+    ncm_device: Option<NcmDevice>,
     usb_devices: Vec<UsbDeviceInfo>,
     port_bound_slot: [u8; MAX_PORTS_TRACKED],
     port_child_slots: Vec<(u8, u8)>,
@@ -693,6 +724,74 @@ impl XhciController {
         }
         if let Some((s, d)) = requeue {
             self.ring_doorbell(s, d as u32);
+            return;
+        }
+        let mut ncm_requeue: Option<(u8, u8)> = None;
+        if let Some(ncm) = self.ncm_device.as_mut()
+            && ncm.slot_id == slot_id
+        {
+            if dci == ncm.in_dci {
+                if ncm.in_halted {
+                    return;
+                }
+                let cur_buf = ncm.rx_buf_phys + (ncm.rx_head as u64) * NCM_SLOT_BYTES as u64;
+                ncm.rx_head = (ncm.rx_head + 1) % NCM_RX_SLOTS;
+                if cc == 1 || cc == 13 {
+                    let got_len = (ncm.in_ntb_size as usize).saturating_sub(residual);
+                    if got_len > 0 {
+                        let data =
+                            unsafe { core::slice::from_raw_parts(cur_buf as *const u8, got_len) };
+                        if cranos_runtime::usb_ncm::decode_ntb16(data, crate::net::usb::push_from_usb)
+                            .is_err()
+                        {
+                            crate::net::usb::note_rx_error();
+                        }
+                    }
+                } else if !matches!(cc, 26..=28) {
+                    ncm.rx_errors = ncm.rx_errors.saturating_add(1);
+                    if ncm.rx_errors <= 8 {
+                        kprintln!(
+                            "[xhci] NCM RX port={} slot={} dci={} err cc={}",
+                            ncm.port,
+                            ncm.slot_id,
+                            ncm.in_dci,
+                            cc
+                        );
+                    }
+                    if matches!(cc, 3 | 4 | 6) {
+                        ncm.in_halted = true;
+                        return;
+                    }
+                }
+                let next_buf = ncm.rx_buf_phys + (ncm.rx_tail as u64) * NCM_SLOT_BYTES as u64;
+                ncm.rx_tail = (ncm.rx_tail + 1) % NCM_RX_SLOTS;
+                ncm.in_ring.push(
+                    next_buf,
+                    ncm.in_ntb_size,
+                    (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
+                );
+                ncm_requeue = Some((ncm.slot_id, ncm.in_dci));
+            } else if dci == ncm.out_dci {
+                ncm.tx_in_flight = ncm.tx_in_flight.saturating_sub(1);
+                if cc != 1 && cc != 13 && !matches!(cc, 26..=28) {
+                    ncm.tx_errors = ncm.tx_errors.saturating_add(1);
+                    if ncm.tx_errors <= 8 {
+                        kprintln!(
+                            "[xhci] NCM TX port={} slot={} dci={} err cc={}",
+                            ncm.port,
+                            ncm.slot_id,
+                            ncm.out_dci,
+                            cc
+                        );
+                    }
+                    if matches!(cc, 3 | 4 | 6) {
+                        ncm.out_halted = true;
+                    }
+                }
+            }
+        }
+        if let Some((s, d)) = ncm_requeue {
+            self.ring_doorbell(s, d as u32);
         }
     }
 
@@ -747,6 +846,91 @@ impl XhciController {
                 }
             }
             self.ring_doorbell(slot_id, dci as u32);
+        }
+    }
+
+    fn recover_halted_ncm(&mut self) {
+        let needs_recovery = self
+            .ncm_device
+            .as_ref()
+            .is_some_and(|d| d.in_halted || d.out_halted);
+        if !needs_recovery {
+            return;
+        }
+        let Some(mut ncm) = self.ncm_device.take() else {
+            return;
+        };
+        let mut ring_in = false;
+        if ncm.in_halted {
+            self.clear_ep_halt(
+                ncm.slot_id,
+                &mut ncm.ep0_ring,
+                ncm.in_dci,
+                ncm.in_ep,
+                &mut ncm.in_ring,
+            );
+            ncm.in_halted = false;
+            ncm.rx_head = 0;
+            ncm.rx_tail = 0;
+            for slot_idx in 0..NCM_RX_SLOTS {
+                let slot_buf = ncm.rx_buf_phys + (slot_idx as u64) * NCM_SLOT_BYTES as u64;
+                ncm.in_ring.push(
+                    slot_buf,
+                    ncm.in_ntb_size,
+                    (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
+                );
+            }
+            ring_in = true;
+        }
+        if ncm.out_halted {
+            self.clear_ep_halt(
+                ncm.slot_id,
+                &mut ncm.ep0_ring,
+                ncm.out_dci,
+                ncm.out_ep,
+                &mut ncm.out_ring,
+            );
+            ncm.out_halted = false;
+            ncm.tx_tail = 0;
+            ncm.tx_in_flight = 0;
+        }
+        let (slot_id, in_dci) = (ncm.slot_id, ncm.in_dci);
+        self.ncm_device = Some(ncm);
+        if ring_in {
+            self.ring_doorbell(slot_id, in_dci as u32);
+        }
+    }
+
+    fn pump_ncm_tx(&mut self) {
+        let mut ring_info: Option<(u8, u8)> = None;
+        if let Some(ncm) = self.ncm_device.as_mut() {
+            while !ncm.out_halted && ncm.tx_in_flight < NCM_TX_SLOTS {
+                let slot_idx = ncm.tx_tail;
+                let slot_phys = ncm.tx_buf_phys + (slot_idx as u64) * NCM_SLOT_BYTES as u64;
+                let slot_slice = unsafe {
+                    core::slice::from_raw_parts_mut(slot_phys as *mut u8, NCM_SLOT_BYTES)
+                };
+                let Some(block_len) = crate::net::usb::encode_next_ntb16(
+                    ncm.tx_seq,
+                    &ncm.params,
+                    ncm.out_mps,
+                    slot_slice,
+                ) else {
+                    break;
+                };
+                ncm.tx_seq = ncm.tx_seq.wrapping_add(1);
+                ncm.out_ring.push(
+                    slot_phys,
+                    block_len as u32,
+                    (TRB_TYPE_NORMAL << 10) | (1 << 5),
+                );
+                ncm.tx_tail = (slot_idx + 1) % NCM_TX_SLOTS;
+                ncm.tx_in_flight += 1;
+                ring_info = Some((ncm.slot_id, ncm.out_dci));
+            }
+        }
+        if let Some((slot_id, out_dci)) = ring_info {
+            self.ring_doorbell(slot_id, out_dci as u32);
         }
     }
 
@@ -824,9 +1008,18 @@ impl XhciController {
                                 data_got = d_len.saturating_sub(residual);
                                 continue;
                             }
+                            if cc == 6 {
+                                self.reset_ep0_halt(slot_id, ep0_ring);
+                            }
                             return None;
                         }
-                        return if cc == 1 || cc == 13 { Some(data_got) } else { None };
+                        if cc == 1 || cc == 13 {
+                            return Some(data_got);
+                        }
+                        if cc == 6 {
+                            self.reset_ep0_halt(slot_id, ep0_ring);
+                        }
+                        return None;
                     }
                     self.dispatch_transfer_event(ev);
                 } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
@@ -847,6 +1040,13 @@ impl XhciController {
     ) -> bool {
         self.control_transfer_len(slot_id, ep0_ring, setup_packet, data_buf)
             .is_some()
+    }
+
+    fn reset_ep0_halt(&mut self, slot_id: u8, ep0_ring: &mut TrbRing) {
+        let ep_ctrl = (1u32 << 16) | ((slot_id as u32) << 24);
+        let _ = self.send_command(0, (TRB_TYPE_RESET_EP << 10) | ep_ctrl);
+        let deq = (ep0_ring.phys + (ep0_ring.enq as u64) * 16) | u64::from(ep0_ring.cycle);
+        let _ = self.send_command(deq, (TRB_TYPE_SET_TR_DEQ << 10) | ep_ctrl);
     }
 
     fn clear_ep_halt(
@@ -1313,6 +1513,245 @@ impl XhciController {
         ProbeOutcome::Bound(slot_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn bind_ncm(
+        &mut self,
+        route: UsbRoute,
+        speed: u32,
+        slot_id: u8,
+        dev_ctx: u64,
+        in_ctx: u64,
+        desc_buf: u64,
+        mut ep0_ring: TrbRing,
+        vendor: u16,
+        product: u16,
+        ncm: cranos_runtime::usb_ncm::NcmConfig,
+    ) -> ProbeOutcome {
+        let in_dci = (ncm.bulk_in_ep & 0x0F) * 2 + 1;
+        let out_dci = (ncm.bulk_out_ep & 0x0F) * 2;
+        if !(2..32).contains(&in_dci) || !(2..32).contains(&out_dci) {
+            self.disable_slot(slot_id);
+            return ProbeOutcome::NonHid;
+        }
+
+        // CDC-NCM 1.0 §7.2: put Data interface into alt 0 before querying/setting NTB parameters.
+        if ncm.data_alt != 0 {
+            let _ = self.control_transfer(
+                slot_id,
+                &mut ep0_ring,
+                make_setup(0x01, 0x0B, 0, ncm.data_iface as u16, 0),
+                None,
+            );
+        }
+
+        let params = if self.control_transfer_len(
+            slot_id,
+            &mut ep0_ring,
+            make_setup(0xA1, 0x80, 0, ncm.comm_iface as u16, 28),
+            Some((desc_buf, 28, true)),
+        ) == Some(28)
+        {
+            let raw = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, 28) };
+            cranos_runtime::usb_ncm::NtbParams::parse(raw).unwrap_or_default()
+        } else {
+            cranos_runtime::usb_ncm::NtbParams::default()
+        };
+
+        // CDC-NCM 1.0 §6.2.4: only issue SET_NTB_FORMAT(NTB16 = 0) when NTB32 is also supported.
+        if params.supports_ntb32 {
+            let _ = self.control_transfer(
+                slot_id,
+                &mut ep0_ring,
+                make_setup(0x21, 0x84, 0, ncm.comm_iface as u16, 0),
+                None,
+            );
+        }
+        let in_ntb_size = params.negotiated_in_size(NCM_SLOT_BYTES);
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                in_ntb_size.to_le_bytes().as_ptr(),
+                desc_buf as *mut u8,
+                4,
+            );
+        }
+        let _ = self.control_transfer(
+            slot_id,
+            &mut ep0_ring,
+            make_setup(0x21, 0x86, 0, ncm.comm_iface as u16, 4),
+            Some((desc_buf, 4, false)),
+        );
+
+        // Activate CDC Data alternate setting carrying the Bulk IN/OUT endpoints.
+        if !self.control_transfer(
+            slot_id,
+            &mut ep0_ring,
+            make_setup(0x01, 0x0B, ncm.data_alt as u16, ncm.data_iface as u16, 0),
+            None,
+        ) && ncm.data_alt != 0
+        {
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
+        }
+
+        // Enable promiscuous + all-multicast + directed + broadcast + multicast so IPv6 NDP
+        // and ff02::1 link-local discovery flow transparently to the VR guest TAP interface.
+        let _ = self.control_transfer(
+            slot_id,
+            &mut ep0_ring,
+            make_setup(0x21, 0x43, 0x001F, ncm.comm_iface as u16, 0),
+            None,
+        );
+
+        let mut mac = [
+            0x02,
+            0x43,
+            0x52,
+            0x4E,
+            (vendor & 0xFF) as u8,
+            (product & 0xFF) as u8,
+        ];
+        if ncm.mac_string_idx != 0
+            && let Some(got) = self.control_transfer_len(
+                slot_id,
+                &mut ep0_ring,
+                make_setup(0x80, 6, 0x0300 | (ncm.mac_string_idx as u16), 0x0409, 64),
+                Some((desc_buf, 64, true)),
+            )
+            && got >= 26
+        {
+            let s = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, got) };
+            if let Some(parsed) = cranos_runtime::usb_ncm::parse_mac_utf16le(s) {
+                mac = parsed;
+            }
+        }
+
+        let (Some(mut in_ring), Some(out_ring), Some(rx_buf_phys), Some(tx_buf_phys)) = (
+            TrbRing::new(),
+            TrbRing::new(),
+            mem::alloc_dma_zeroed(NCM_RX_SLOTS * NCM_SLOT_BYTES, 65_536),
+            mem::alloc_dma_zeroed(NCM_TX_SLOTS * NCM_SLOT_BYTES, 65_536),
+        ) else {
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
+        };
+
+        unsafe {
+            core::ptr::write_bytes(in_ctx as *mut u8, 0, 33 * self.ctx_size);
+            core::ptr::copy_nonoverlapping(
+                dev_ctx as *const u8,
+                (in_ctx + self.ctx_size as u64) as *mut u8,
+                self.ctx_size,
+            );
+            let add_flags = 1u32 | (1u32 << in_dci) | (1u32 << out_dci);
+            let max_entries = in_dci.max(out_dci) as u32;
+            self.ctx_ptr(in_ctx, 0).add(1).write_volatile(add_flags);
+            let slot_c = self.ctx_ptr(in_ctx, 1);
+            let cur_d0 = slot_c.add(0).read_volatile();
+            let new_entries = ((cur_d0 >> 27) & 0x1F).max(max_entries);
+            slot_c
+                .add(0)
+                .write_volatile((cur_d0 & !(0x1F << 27)) | (new_entries << 27));
+            for (dci, ep_type, mps, burst, ring_phys) in [
+                (
+                    in_dci,
+                    6u32,
+                    ncm.bulk_in_mps as u32,
+                    ncm.bulk_in_burst as u32,
+                    in_ring.phys,
+                ),
+                (
+                    out_dci,
+                    2u32,
+                    ncm.bulk_out_mps as u32,
+                    ncm.bulk_out_burst as u32,
+                    out_ring.phys,
+                ),
+            ] {
+                let ep_c = self.ctx_ptr(in_ctx, dci as usize + 1);
+                ep_c.add(1)
+                    .write_volatile((3 << 1) | (ep_type << 3) | (burst << 8) | (mps << 16));
+                let deq = ring_phys | 1;
+                ep_c.add(2).write_volatile(deq as u32);
+                ep_c.add(3).write_volatile((deq >> 32) as u32);
+                ep_c.add(4).write_volatile(4096);
+            }
+        }
+        if self
+            .send_command(
+                in_ctx,
+                (TRB_TYPE_CONFIGURE_EP << 10) | ((slot_id as u32) << 24),
+            )
+            .is_none()
+        {
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
+        }
+
+        for slot_idx in 0..NCM_RX_SLOTS {
+            let slot_buf = rx_buf_phys + (slot_idx as u64) * NCM_SLOT_BYTES as u64;
+            in_ring.push(
+                slot_buf,
+                in_ntb_size,
+                (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
+            );
+        }
+        self.ring_doorbell(slot_id, in_dci as u32);
+
+        kprintln!(
+            "[xhci] Bound USB CDC-NCM {:04x}:{:04x} on {:02x}:{:02x}.{} port={} (slot={} speed={} mps={}/{} burst={}/{} ntb={}/{} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+            vendor,
+            product,
+            self.pci_loc.0,
+            self.pci_loc.1,
+            self.pci_loc.2,
+            format_port(route.root_port, route.route_string),
+            slot_id,
+            speed,
+            ncm.bulk_in_mps,
+            ncm.bulk_out_mps,
+            ncm.bulk_in_burst,
+            ncm.bulk_out_burst,
+            in_ntb_size,
+            params.out_max_size,
+            mac[0],
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5],
+        );
+
+        crate::net::usb::attach_device(vendor, product, mac);
+        self.ncm_device = Some(NcmDevice {
+            port: route.root_port,
+            route: route.route_string,
+            slot_id,
+            in_ep: ncm.bulk_in_ep,
+            in_dci,
+            out_ep: ncm.bulk_out_ep,
+            out_dci,
+            out_mps: ncm.bulk_out_mps,
+            in_ntb_size,
+            params,
+            ep0_ring,
+            in_ring,
+            out_ring,
+            rx_buf_phys,
+            tx_buf_phys,
+            rx_head: 0,
+            rx_tail: 0,
+            tx_tail: 0,
+            tx_in_flight: 0,
+            tx_seq: 0,
+            rx_errors: 0,
+            tx_errors: 0,
+            in_halted: false,
+            out_halted: false,
+        });
+        self.record_bound_slot(route, slot_id);
+        ProbeOutcome::Bound(slot_id)
+    }
+
     fn record_bound_slot(&mut self, route: UsbRoute, slot_id: u8) {
         if route.depth == 0 {
             let idx = (route.root_port as usize).min(MAX_PORTS_TRACKED - 1);
@@ -1349,6 +1788,15 @@ impl XhciController {
             if slot_opt.as_ref().is_some_and(|d| d.port == port) {
                 *slot_opt = None;
             }
+        }
+        if self.ncm_device.as_ref().is_some_and(|d| d.port == port) {
+            let route = self.ncm_device.as_ref().map_or(0, |d| d.route);
+            self.ncm_device = None;
+            crate::net::usb::detach_device();
+            kprintln!(
+                "[xhci] Unplugged USB CDC-NCM device on port {}",
+                format_port(port, route)
+            );
         }
         self.usb_devices.retain(|d| d.port != port);
         let mut child_slots = Vec::new();
@@ -1857,7 +2305,7 @@ impl XhciController {
             return ProbeOutcome::Retryable;
         }
         let cfg_hdr = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, 9) };
-        let total_len = u16::from_le_bytes([cfg_hdr[2], cfg_hdr[3]]).min(1024);
+        let total_len = u16::from_le_bytes([cfg_hdr[2], cfg_hdr[3]]).min(2048);
         let cfg_val = cfg_hdr[5];
         if total_len < 9 {
             self.disable_slot(slot_id);
@@ -2008,14 +2456,24 @@ impl XhciController {
             pos += len;
         }
 
+        let (dev_vendor, dev_product) = (usb_info.vendor, usb_info.product);
         self.usb_devices
             .retain(|d| !(d.port == route.root_port && d.route == route.route_string));
         if usb_info.vendor != 0 || !usb_info.interfaces.is_empty() {
             self.usb_devices.push(usb_info);
         }
 
-        let probe_hub = is_hub && found.is_empty() && found_msc.is_none() && route.depth < MAX_HUB_DEPTH;
-        if found.is_empty() && found_msc.is_none() && !probe_hub {
+        let found_ncm = if self.ncm_device.is_none() && !crate::net::usb::is_attached() {
+            cranos_runtime::usb_ncm::parse_ncm_config(cfg)
+        } else {
+            None
+        };
+        let probe_hub = is_hub
+            && found.is_empty()
+            && found_msc.is_none()
+            && found_ncm.is_none()
+            && route.depth < MAX_HUB_DEPTH;
+        if found.is_empty() && found_msc.is_none() && found_ncm.is_none() && !probe_hub {
             if is_hub {
                 kprintln!(
                     "[xhci] Skipping USB hub beyond max depth {} on port {}",
@@ -2057,6 +2515,23 @@ impl XhciController {
             && let Some(msc) = found_msc
         {
             return self.bind_msc(route, speed, slot_id, dev_ctx, in_ctx, ep0_ring, msc);
+        }
+
+        if found.is_empty()
+            && let Some(ncm) = found_ncm
+        {
+            return self.bind_ncm(
+                route,
+                speed,
+                slot_id,
+                dev_ctx,
+                in_ctx,
+                desc_buf,
+                ep0_ring,
+                dev_vendor,
+                dev_product,
+                ncm,
+            );
         }
 
         // 6. Configure ALL HID Interrupt IN endpoints of this (possibly composite)
@@ -2261,6 +2736,7 @@ impl XhciController {
                 }
                 if self.port_bound_slot[idx] != 0
                     || self.hid_devices.iter().any(|d| d.port == port)
+                    || self.ncm_device.as_ref().is_some_and(|d| d.port == port)
                 {
                     self.detach_port(port);
                 }
@@ -2269,15 +2745,20 @@ impl XhciController {
                 continue;
             }
 
-            // Connected: if CSC fired on an already-bound port, detach stale device first.
+            // Connected: if CSC fired, detach any prior device and reset probe state so a
+            // device that soft-reenumerated (e.g. Quest 3 switching 2833:5013 -> 2833:5018 NCM)
+            // is re-probed immediately.
             if csc {
                 self.wr32(paddr, (sc & 0x0E01_C3E0) | (sc & 0x00FE_0000));
-                if self.port_bound_slot[idx] != 0 {
+                if self.port_bound_slot[idx] != 0
+                    || self.hid_devices.iter().any(|d| d.port == port)
+                    || self.ncm_device.as_ref().is_some_and(|d| d.port == port)
+                {
                     self.detach_port(port);
-                    self.port_probe_attempts[idx] = 0;
-                    self.port_next_retry_ns[idx] = now_ns + 150_000_000;
-                    continue;
                 }
+                self.port_probe_attempts[idx] = 0;
+                self.port_next_retry_ns[idx] = now_ns + 150_000_000;
+                continue;
             }
 
             if self.port_bound_slot[idx] != 0 {
@@ -2325,8 +2806,10 @@ impl XhciController {
                 _ => {}
             }
         }
+        self.pump_ncm_tx();
         if scan_hotplug {
             self.recover_halted_hid();
+            self.recover_halted_ncm();
             let hotplug_ports = core::mem::take(&mut self.pending_hotplug);
             self.scan_hotplug_ports(cpu::now_nanos(), &hotplug_ports);
         }
@@ -2422,6 +2905,7 @@ fn init_one(pci: PciXhci, has_intel_ehci: bool, pml4_phys: u64) -> Option<XhciCo
         evt_cycle: true,
         hid_devices: Vec::new(),
         msc_devices: Vec::new(),
+        ncm_device: None,
         usb_devices: Vec::new(),
         port_bound_slot: [0; MAX_PORTS_TRACKED],
         port_child_slots: Vec::new(),
@@ -2622,14 +3106,19 @@ pub fn shutdown() {
     }
 }
 
-/// Fast mid-inference poll that drains HID mouse/keyboard transfer events without
-/// performing port hot-plug resets or delays (< 2 microseconds).
+/// Fast mid-inference poll that drains HID/NCM transfer events and pumps outbound NCM frames
+/// without performing port hot-plug resets or delays (< 2 microseconds).
 pub fn poll_transfers_only() {
     unsafe {
         for ctrl in &mut *(&raw mut XHCI_CONTROLLERS) {
             ctrl.poll_transfers_only();
         }
     }
+}
+
+/// Immediately submits queued outbound USB CDC-NCM frames and drains completed transfers.
+pub fn pump_usb_net() {
+    poll_transfers_only();
 }
 
 pub fn controller_count() -> usize {

@@ -38,6 +38,8 @@ const HC_NET_SEND: u64 = 0xC4A0_0006;
 const HC_NET_RECV: u64 = 0xC4A0_0007;
 const HC_WINDOW_XRGB_GVA: u64 = 0xC4A0_0008;
 const HC_WINDOW_MARK: u64 = 0xC4A0_0009;
+const HC_USB_NET_SEND: u64 = 0xC4A0_000A;
+const HC_USB_NET_RECV: u64 = 0xC4A0_000B;
 const MAX_VM_WINDOW_W: u32 = 1920;
 const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -1608,6 +1610,44 @@ async unsafe fn run_guest_sliced(
                             wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
+                        HC_USB_NET_SEND | HC_USB_NET_RECV => {
+                            let result = (|| -> Option<u64> {
+                                let Window::Application(id, ..) = window? else { return None };
+                                let len = regs.rcx as usize;
+                                if !(1..=cranos_runtime::usb_ncm::MAX_ETH_FRAME).contains(&len) {
+                                    return None;
+                                }
+                                let cr3 = rd_u64(v, SAVE_CR3);
+                                let gpa = crate::svm_mmio::packet_page(
+                                    gbase,
+                                    ram.size_bytes,
+                                    cr3,
+                                    regs.rbx,
+                                )?;
+                                let page = core::slice::from_raw_parts_mut(
+                                    (gbase + gpa) as *mut u8,
+                                    len,
+                                );
+                                if hc == HC_USB_NET_RECV
+                                    && crate::net::usb::is_owner(id)
+                                    && !crate::net::usb::readable(id)
+                                {
+                                    crate::xhci::poll_transfers_only();
+                                }
+                                let res = crate::net::usb::transfer(
+                                    id,
+                                    page,
+                                    hc == HC_USB_NET_SEND,
+                                )
+                                .map(|n| n as u64);
+                                if hc == HC_USB_NET_SEND && matches!(res, Some(n) if n > 0) {
+                                    crate::xhci::pump_usb_net();
+                                }
+                                res
+                            })();
+                            wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
                         HC_WINDOW_PRESENT => {
                             let gpa = regs.rbx;
                             let w = (regs.rcx >> 32) as u32;
@@ -2382,13 +2422,22 @@ pub async fn run_installed(
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
     }
+    let _usb_net = if target.vr_grant.is_some() {
+        crate::net::usb::Lease::open(id).ok()
+    } else {
+        None
+    };
     let _network = if target.web || target.vr_grant.is_some() {
-        Some(crate::net::guest::Lease::open_with_grants(
+        match crate::net::guest::Lease::open_with_grants(
             id,
             target.web,
             target.extra,
             target.vr_grant,
-        )?)
+        ) {
+            Ok(lease) => Some(lease),
+            Err(_) if !target.web && _usb_net.is_some() && crate::net::usb::is_attached() => None,
+            Err(err) => return Err(err),
+        }
     } else {
         None
     };

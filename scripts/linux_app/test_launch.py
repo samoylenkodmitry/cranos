@@ -159,6 +159,41 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                     res = run_net_block(root, env_prefix)
                     self.assertEqual(res.returncode, expected, (res.stdout, res.stderr))
 
+    def test_vr_network_brings_up_usb0_alongside_or_without_cran0(self) -> None:
+        for ifaces, expect_cran0 in ((("cran0", "usb0"), True), (("usb0",), False)):
+            with self.subTest(ifaces=ifaces), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "mnt").mkdir()
+                net_stub = root / "mnt/net"
+                net_stub.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+                net_stub.chmod(0o755)
+                for iface in ifaces:
+                    (root / "sys/class/net" / iface).mkdir(parents=True)
+                script = (
+                    NET_BLOCK.replace("/mnt/net", f"{root}/mnt/net")
+                    .replace("/sys/class/net", f"{root}/sys/class/net")
+                )
+                prelude = (
+                    "set -euo pipefail; "
+                    "ip() { printf '%s\\n' \"$*\"; }; "
+                    "trap 'kill \"${network:-}\" 2>/dev/null || true' EXIT; "
+                    "CRANOS_VR_PORT=9950; "
+                )
+                res = subprocess.run(
+                    ["bash", "-c", prelude + script],
+                    text=True,
+                    capture_output=True,
+                    env={"PATH": "/usr/bin:/bin"},
+                    timeout=5,
+                )
+                self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
+                lines = res.stdout.splitlines()
+                self.assertIn("link set usb0 up", lines)
+                if expect_cran0:
+                    self.assertIn("link set cran0 up", lines)
+                else:
+                    self.assertNotIn("link set cran0 up", lines)
+
     def test_build_py_vr_layer_and_driver_flag_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             dummy = Path(td) / "dummy"

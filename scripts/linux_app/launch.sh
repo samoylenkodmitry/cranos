@@ -97,13 +97,22 @@ if [[ ${CRANOS_WEB:-0} == 1 || -n ${CRANOS_VR_PORT:-} ]]; then
     /mnt/net &
     network=$!
     for ((i=0;i<100;i++)); do
-        test -d /sys/class/net/cran0 && break
+        if [[ -d /sys/class/net/cran0 || -d /sys/class/net/usb0 ]]; then
+            if [[ -z ${CRANOS_VR_PORT:-} || -d /sys/class/net/usb0 || $i -ge 3 ]]; then
+                break
+            fi
+        fi
         kill -0 "$network" || exit 11
         sleep .03
     done
-    ip addr add 10.77.0.2/30 dev cran0
-    ip link set cran0 up
-    ip route add default dev cran0
+    if [[ -d /sys/class/net/cran0 ]]; then
+        ip addr add 10.77.0.2/30 dev cran0
+        ip link set cran0 up
+        ip route add default dev cran0
+    fi
+    if [[ -d /sys/class/net/usb0 ]]; then
+        ip link set usb0 up
+    fi
     if [[ -n ${CRANOS_VR_UDP_PORTS:-} ]]; then
         printf '%s\n' "${CRANOS_VR_UDP_PORTS/-/ }" >/proc/sys/net/ipv4/ip_local_port_range
     fi

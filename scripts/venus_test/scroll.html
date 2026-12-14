@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Wheel test</title>
+<body style="margin:0;background:#3388cc"><div style="height:600px;background:#dd7722"><div style="width:128px;height:600px;background:#118844"></div></div><div style="height:2000px"></div>
+<script>
+if (location.pathname === "/mnt/queues/scroll.html") {
+    addEventListener("keydown", event => {
+        if (event.key === "Enter") location.href = "file:///tmp/queues.html";
+    });
+}
+</script>

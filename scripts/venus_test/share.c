@@ -65,6 +65,13 @@ static void setup(void) {
     VkExternalSemaphoreProperties sp = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
     vkGetPhysicalDeviceExternalSemaphoreProperties(phys, &si, &sp);
     printf("SYNC_FD fence=%#x semaphore=%#x\n", fp.externalFenceFeatures, sp.externalSemaphoreFeatures);
+    // Linux Vulkan clients can require opaque semaphore FDs independently
+    // of the opaque memory FD and the sync file used in this image exchange.
+    si.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    vkGetPhysicalDeviceExternalSemaphoreProperties(phys, &si, &sp);
+    printf("OPAQUE_FD semaphore=%#x import=%d export=%d\n", sp.externalSemaphoreFeatures,
+           !!(sp.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT),
+           !!(sp.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT));
     VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
         .drmFormatModifier = 0};

@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
@@ -34,6 +35,13 @@ static uint32_t family;
 static VkExternalMemoryHandleTypeFlagBits handle;
 static const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
 static int optimal;
+static int display_fd = -1;
+static int host_test;
+static unsigned width = 64, height = 64, sequence;
+
+static uint32_t pattern(unsigned i) {
+    return 0xff000000u | ((i * 0x4321u + sequence * 0x123457u) & 0xffffffu);
+}
 static VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
 static void setup(void) {
@@ -48,7 +56,7 @@ static void setup(void) {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(phys, &props);
     printf("pid=%d device=%s\n", getpid(), props.deviceName);
-    CHECK(strstr(props.deviceName, "Venus"));
+    CHECK(host_test || strstr(props.deviceName, "Venus"));
     VkQueueFamilyProperties families[32];
     count = 32;
     vkGetPhysicalDeviceQueueFamilyProperties(phys, &count, families);
@@ -190,7 +198,7 @@ static void run(int socket, int producer) {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
         .drmFormatModifierCount = 1,
         .pDrmFormatModifiers = &linear};
-    VkSubresourceLayout layout = {.rowPitch = 64 * 4};
+    VkSubresourceLayout layout = {.rowPitch = width * 4};
     VkImageDrmFormatModifierExplicitCreateInfoEXT explicit = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
         .drmFormatModifierPlaneCount = 1,
@@ -203,7 +211,7 @@ static void run(int socket, int producer) {
                             .imageType = VK_IMAGE_TYPE_2D,
                             .format = format,
                             .tiling = optimal ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-                            .extent = {64, 64, 1},
+                            .extent = {width, height, 1},
                             .mipLevels = 1,
                             .arrayLayers = 1,
                             .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -214,7 +222,7 @@ static void run(int socket, int producer) {
         VkImageSubresource sub = {.aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT};
         vkGetImageSubresourceLayout(dev, image, &sub, &layout);
         printf("linear pitch=%lu offset=%lu\n", layout.rowPitch, layout.offset);
-        CHECK(layout.rowPitch == 64 * 4 && layout.offset == 0);
+        CHECK(layout.rowPitch == width * 4 && layout.offset == 0);
     }
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(dev, image, &req);
@@ -255,11 +263,32 @@ static void run(int socket, int producer) {
         .dstAccessMask = producer ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                          NULL, 0, NULL, 1, &barrier);
-    VkDeviceMemory readback = VK_NULL_HANDLE;
+    VkDeviceMemory staging = VK_NULL_HANDLE;
     VkBuffer buffer = VK_NULL_HANDLE;
-    if (producer) {
+    if (!producer || sequence) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                 .size = width * height * 4,
+                                 .usage = producer ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VK(vkCreateBuffer(dev, &bi, NULL, &buffer));
+        vkGetBufferMemoryRequirements(dev, buffer, &req);
+        staging = allocate(
+            req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, NULL);
+        VK(vkBindBufferMemory(dev, buffer, staging, 0));
+    }
+    if (producer && sequence) {
+        uint32_t *pixels;
+        VK(vkMapMemory(dev, staging, 0, VK_WHOLE_SIZE, 0, (void **)&pixels));
+        for (unsigned i = 0; i < width * height; i++)
+            pixels[i] = pattern(i);
+        vkUnmapMemory(dev, staging);
+        VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    .imageExtent = {width, height, 1}};
+        vkCmdCopyBufferToImage(cmd, buffer, image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    } else if (producer) {
         const VkClearColorValue color = {.float32 = {1, 0, 1, 1}};
         vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_GENERAL, &color, 1, &barrier.subresourceRange);
+    }
+    if (producer) {
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = 0;
         barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -267,16 +296,8 @@ static void run(int socket, int producer) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                              0, 0, NULL, 0, NULL, 1, &barrier);
     } else {
-        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                                 .size = 64 * 64 * 4,
-                                 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-        VK(vkCreateBuffer(dev, &bi, NULL, &buffer));
-        vkGetBufferMemoryRequirements(dev, buffer, &req);
-        readback = allocate(
-            req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, NULL);
-        VK(vkBindBufferMemory(dev, buffer, readback, 0));
         VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                    .imageExtent = {64, 64, 1}};
+                                    .imageExtent = {width, height, 1}};
         vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &region);
         VkMemoryBarrier host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                 .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -295,17 +316,28 @@ static void run(int socket, int producer) {
         VkMemoryGetFdInfoKHR m = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = mem, .handleType = handle};
         VK(PROC(GetMemoryFdKHR)(dev, &m, &fds[0]));
+        if (display_fd >= 0) {
+            struct stat src, dst;
+            CHECK(!fstat(fds[0], &src));
+            transfer(display_fd, fds, 1);
+            transfer(display_fd, fds, 0);
+            CHECK(!fstat(fds[0], &dst));
+            // A relayed source fd is not a service-owned copy.
+            CHECK(src.st_dev != dst.st_dev || src.st_ino != dst.st_ino);
+        }
         transfer(socket, fds, 1);
     }
     VK(vkQueueWaitIdle(queue));
     if (!producer) {
         uint32_t *pixels;
-        VK(vkMapMemory(dev, readback, 0, VK_WHOLE_SIZE, 0, (void **)&pixels));
-        for (int i = 0; i < 4096; ++i)
-            CHECK(pixels[i] == 0xffff00ff);
-        vkUnmapMemory(dev, readback);
+        VK(vkMapMemory(dev, staging, 0, VK_WHOLE_SIZE, 0, (void **)&pixels));
+        for (unsigned i = 0; i < width * height; ++i)
+            CHECK(pixels[i] == (sequence ? pattern(i) : 0xffff00ff));
+        vkUnmapMemory(dev, staging);
+    }
+    if (buffer) {
         vkDestroyBuffer(dev, buffer, NULL);
-        vkFreeMemory(dev, readback, NULL);
+        vkFreeMemory(dev, staging, NULL);
     }
     vkDestroyCommandPool(dev, pool, NULL);
     vkDestroyFence(dev, fence, NULL);
@@ -390,9 +422,15 @@ static void semaphore_test(int socket, int producer) {
 }
 
 int main(int argc, char **argv) {
-    CHECK(argc == 2);
+    int display = argc == 3 && (!strcmp(argv[1], "display") || !strcmp(argv[1], "host-display"));
+    CHECK(argc == 2 || display);
+    host_test = display && !strcmp(argv[1], "host-display");
+    if (display) {
+        width = 1024;
+        height = 640;
+    }
     int semaphore = !strcmp(argv[1], "semaphore");
-    if (semaphore || !strcmp(argv[1], "dma-buf"))
+    if (display || semaphore || !strcmp(argv[1], "dma-buf"))
         handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     else {
         optimal = !strcmp(argv[1], "optimal");
@@ -409,15 +447,44 @@ int main(int argc, char **argv) {
     CHECK(child >= 0);
     if (!child) {
         close(sockets[0]);
-        (semaphore ? semaphore_test : run)(sockets[1], 0);
+        if (display) {
+            for (sequence = 1; sequence <= 2; sequence++)
+                run(sockets[1], 0);
+        } else {
+            (semaphore ? semaphore_test : run)(sockets[1], 0);
+        }
         return 0;
     }
     close(sockets[1]);
-    (semaphore ? semaphore_test : run)(sockets[0], 1);
+    if (display) {
+        int pair[2];
+        CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
+        pid_t worker = fork();
+        CHECK(worker >= 0);
+        if (!worker) {
+            close(sockets[0]);
+            close(pair[0]);
+            CHECK(dup2(pair[1], STDIN_FILENO) >= 0);
+            close(pair[1]);
+            execl(argv[2], argv[2], "1024", "640", (char *)NULL);
+            _exit(127);
+        }
+        close(pair[1]);
+        display_fd = pair[0];
+        for (sequence = 1; sequence <= 2; sequence++)
+            run(sockets[0], 1);
+        close(display_fd);
+        int result;
+        CHECK(waitpid(worker, &result, 0) == worker && !result);
+    } else {
+        (semaphore ? semaphore_test : run)(sockets[0], 1);
+    }
     int status;
     CHECK(waitpid(child, &status, 0) == child);
     CHECK(status == 0);
-    if (semaphore)
+    if (display)
+        puts("PASS_DISPLAY_TRANSFER frames=2 pixels=1310720");
+    else if (semaphore)
         puts("PASS_OPAQUE_SEMAPHORE cycles=6");
     else
         printf("PASS_SHARED_IMAGE_SYNC_FD %s\n", argv[1]);

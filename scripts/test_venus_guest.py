@@ -72,7 +72,10 @@ def build(root, args):
         exe.chmod(0o755)
     if args.app == "share":
         subprocess.run([*cc, SOURCES / "share.c", "-lvulkan", "-o", root / "share"], check=True)
-        command = "set -e\n/share dma-buf\n/share opaque-fd\n"
+        subprocess.run([*cc, "-DCRANOS_TEST_VENUS",
+                        SOURCES.parent / "gpu_service/cranos_display_worker.c",
+                        "-lvulkan", "-o", root / "display-worker"], check=True)
+        command = "set -e\n/share dma-buf\n/share opaque-fd\n/share display /display-worker\n"
         if args.require_opaque:
             command += "/share semaphore\n/share optimal\n"
         (root / "share.sh").write_text(command)
@@ -163,6 +166,7 @@ def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, r
         renderer = r"^info:\s+Found device: .*Venus"
     elif app == "share":
         required += ["PASS_SHARED_IMAGE_SYNC_FD dma-buf", "PASS_SHARED_IMAGE_SYNC_FD opaque-fd"]
+        required.append("PASS_DISPLAY_TRANSFER frames=2 pixels=1310720")
         if require_opaque:
             required += ["PASS_OPAQUE_SEMAPHORE cycles=6", "PASS_SHARED_IMAGE_SYNC_FD optimal"]
         renderer = r"^pid=\d+ device=.*Venus"

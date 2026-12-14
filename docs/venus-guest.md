@@ -63,6 +63,44 @@ x86_64-w64-mingw32-gcc -O2 scripts/venus_test/quad.c -o quad.exe \
   -ld3d11 -ld3dcompiler -ldxguid
 ```
 
+## GPU service frame transfer
+
+The sharing test also runs the display worker from the GPU service image
+build. A producer exports a linear B8G8R8A8 image and a sync file. The worker
+imports both into its own Vulkan device and waits for the producer fence.
+It copies the entire image into a new device-local allocation with
+`vkCmdCopyImage`. A second fence holds both allocations through completion.
+The worker exports the result as a new DMA-BUF with its own sync file.
+It never maps the pixels. A separate consumer reads back the result for
+verification. Two different 1024 by 640 patterns exercise the same worker.
+The test rejects a returned source descriptor and checks all 1,310,720 pixels.
+
+The worker accepts a private Unix `SOCK_SEQPACKET` socket on standard input.
+Its launcher supplies a fixed width and height in pixels. Rows use four bytes
+per pixel with zero offset and no padding. Each packet contains a single
+byte with value 2 plus a DMA-BUF and a sync file in that order via
+`SCM_RIGHTS`. The reply has the same format. The producer keeps the source
+unchanged until completion. The launcher must discard a failed connection.
+A worker belongs to one client. A peer close releases that worker's state.
+
+The following commands run the same check on a Linux host with a single
+compatible Vulkan device on `renderD128`.
+
+```bash
+cc -O2 -Wall -Wextra -Werror scripts/gpu_service/cranos_display_worker.c -lvulkan -o display-worker
+cc -O2 -Wall -Wextra -Werror scripts/venus_test/share.c -lvulkan -o share
+python3 scripts/gpu_service/test_display_worker.py ./display-worker
+./share host-display ./display-worker
+```
+
+The worker has no display control API. It leaves the firmware display alone.
+The normal service startup leaves the worker dormant. The KVM test runs the
+three processes inside a disposable Linux guest. Only that test build accepts
+the Mesa Venus driver reporting a render device number of 0:0. The packaged
+worker requires the actual device number of renderD128. CranOS still needs a route
+from an authorized Venus resource to this worker and a display target under
+host control. The current desktop path still uses the CPU snapshot from #92.
+
 ## Checks and limits
 
 * The default check requires DRI3 on the live X server and Zink over Venus on
@@ -86,7 +124,9 @@ x86_64-w64-mingw32-gcc -O2 scripts/venus_test/quad.c -o quad.exe \
   The page fixture checks a vertical edge across 240 rows before the scroll.
   The original 1120-pixel window skewed text despite correct solid colors.
   The Venus launcher uses a 1024 by 640 window and the bundled Vulkan loader.
-  Chrome keeps its GPU blocklist and sandbox enabled.
+  The launcher keeps Chrome's GPU blocklist and renderer sandbox settings.
+  The physical #94 test reported `Sandboxed: false` for Chrome's GPU process.
+  The renderer checks below cover separate processes.
 * The Wine check uses a windowed DXGI swapchain. It presents a D3D11 textured
   quad five times and requires an exact pixel match for all 76,800 pixels.
   This check covers the graphics path before Steam or a VR runtime starts.
@@ -151,7 +191,7 @@ The guest image builder selects GL compositing with Vulkan WebGPU interop
 for this driver on native Wayland. Chrome 158 needs the explicit
 `ForceEnableWebGpuInterop` feature on Venus. It opts into this specific
 interop path despite Chrome's automatic restriction on the virtual adapter.
-Chrome keeps its sandbox and other GPU blocklist checks. Forcing Vulkan
+The launcher leaves the other GPU blocklist checks intact. Forcing Vulkan
 compositing instead failed the visible canvas check. The installed X11 path
 keeps the compatibility adapter.
 

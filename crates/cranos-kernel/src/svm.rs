@@ -40,6 +40,7 @@ const HC_WINDOW_XRGB_GVA: u64 = 0xC4A0_0008;
 const HC_WINDOW_MARK: u64 = 0xC4A0_0009;
 const HC_USB_NET_SEND: u64 = 0xC4A0_000A;
 const HC_USB_NET_RECV: u64 = 0xC4A0_000B;
+const HC_CANCEL_ON_UNMAP: u64 = 0xC4A0_000C;
 const MAX_VM_WINDOW_W: u32 = 1920;
 const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -1682,6 +1683,12 @@ async unsafe fn run_guest_sliced(
                                 window_rejected = window_rejected.saturating_add(1);
                                 wr_u64(v, SAVE_RAX, u64::MAX);
                             }
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_CANCEL_ON_UNMAP => {
+                            let accepted = matches!(window, Some(Window::Application(id, _, None))
+                                if venus_lease.is_some() && crate::gpu_bridge::arm_unmap_probe(id));
+                            wr_u64(v, SAVE_RAX, if accepted { 0 } else { u64::MAX });
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_WINDOW_MARK => {

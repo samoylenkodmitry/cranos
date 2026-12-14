@@ -275,7 +275,16 @@ pub fn poll_guest() -> bool {
         Some(Turn::Guest(i)) => {
             let mut jobs = guests();
             if i < APP_SLOTS {
-                jobs.apps[i].tick(cpu::now_nanos);
+                let slot = &mut jobs.apps[i];
+                slot.tick(cpu::now_nanos);
+                // Only cancel a suspended guest. The regular slot drop releases
+                // its NPT before the lease confirms any outstanding revocations.
+                if let Some(id) = slot.running_id()
+                    && let Some(hit) = crate::gpu_bridge::pending_unmap_probe(id)
+                    && slot.cancel(id, || ())
+                {
+                    crate::gpu_bridge::record_unmap_cancel(hit);
+                }
             } else {
                 jobs.build.tick(cpu::now_nanos);
             }

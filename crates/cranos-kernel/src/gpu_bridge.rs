@@ -44,6 +44,7 @@ struct ActiveService {
     nvenc: NvencBridge,
     raw_bar1: Option<(Range<u64>, u64)>,
     client_bindings: Vec<(Binding, ClientGrant)>,
+    last_unmap_cancel: Option<(Binding, RevocationId)>,
     service_rx_decoder: FrameDecoder,
     service_tx_buf: VecDeque<u8>,
     service_tx_epoch: u64,
@@ -61,6 +62,7 @@ impl ActiveService {
             nvenc: NvencBridge::new(false),
             raw_bar1: None,
             client_bindings: Vec::new(),
+            last_unmap_cancel: None,
             service_rx_decoder: FrameDecoder::new(),
             service_tx_buf: VecDeque::new(),
             service_tx_epoch: 0,
@@ -541,6 +543,30 @@ pub fn nvenc_budget_state(grant: ClientGrant) -> (bool, u64) {
     )
 }
 
+/// The guest cannot nominate another instance or supply a grant.
+pub fn arm_unmap_probe(binding: Binding) -> bool {
+    let mut guard = lock_state();
+    let ServiceState::Active(svc) = &mut *guard else { return false };
+    let Some(&(_, grant)) = svc.client_bindings.iter().find(|&&(b, _)| b == binding) else {
+        return false;
+    };
+    svc.bridge.as_mut().is_some_and(|b| b.arm_unmap_probe(grant))
+}
+
+/// Return a snapshot. Dropping the guest re-enters this lock to close the client.
+pub fn pending_unmap_probe(instance: u64) -> Option<(Binding, RevocationId)> {
+    let guard = lock_state();
+    let ServiceState::Active(svc) = &*guard else { return None };
+    let &(id, grant) = svc.client_bindings.iter().find(|&&(id, _)| id.instance == instance)?;
+    Some((id, svc.bridge.as_ref()?.pending_probe(grant)?))
+}
+
+pub fn record_unmap_cancel(hit: (Binding, RevocationId)) {
+    if let ServiceState::Active(svc) = &mut *lock_state() {
+        svc.last_unmap_cancel = Some(hit);
+    }
+}
+
 /// Returns `true` when the app guest running `instance` has a completed Venus or NVENC reply ready.
 pub fn guest_has_ready_reply_for_instance(instance: u64) -> bool {
     let guard = lock_state();
@@ -811,6 +837,13 @@ pub fn status_json() -> String {
             r#"{{"active":false,"ready":false,"clients":0,"active_spans":0,"pending_unmaps":0{bar1_fields}}}"#,
         ),
         ServiceState::Active(svc) => {
+            let cancel = match svc.last_unmap_cancel {
+                Some((id, rev)) => format!(
+                    r#"{{"instance":{},"surface_id":{},"revocation":{}}}"#,
+                    id.instance, id.surface, rev.0
+                ),
+                None => String::from("null"),
+            };
             let (ready, clients, spans, unmaps, waiting_fences, inflight, queued, tx_bytes, ready_completions) =
                 match svc.bridge.as_ref() {
                     Some(b) => (
@@ -827,7 +860,7 @@ pub fn status_json() -> String {
                     None => (false, 0, 0, 0, false, 0, 0, svc.service_tx_buf.len(), 0),
                 };
             format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{}{bar1_fields}}}"#,
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
                 svc.service_vm_alive,
                 svc.stopping,
                 ready,

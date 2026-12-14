@@ -10,7 +10,7 @@ case "$1" in
         if [[ $1 != gpubusy ]]; then
             export CRANOS_INPUT_PROBE=520,360
         fi
-        export CRANOS_BUSY=1
+        export CRANOS_BUSY=1 CRANOS_WL_SYNC_FILE=1
         # Real CranOS input must reach the compositor. KVM uses the test FIFO.
         if [[ ${CRANOS_WAYLAND_HYPERCALL:-1} == 1 ]]; then
             exec bash /mnt/queues/launch.sh chrome

@@ -14,6 +14,8 @@
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
+#include <linux/sync_file.h>
+#include <sys/ioctl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -68,6 +70,7 @@ struct vk_state {
     VkCommandPool cmd_pool;
     VkCommandBuffer cmd;
     VkFence fence;
+    PFN_vkGetFenceFdKHR export_fence;
     VkQueryPool timestamps;
     PFN_vkGetCalibratedTimestampsEXT calibrate;
     float timestamp_period;
@@ -190,8 +193,11 @@ struct surface_state {
 struct readback {
     struct surface_state *surface;
     struct dmabuf_buffer *buffer;
-    uint64_t start, submitted, due, commit, observed;
+    uint64_t start, submitted, commit, observed;
     int latched, expired;
+    int exported, sync_fd;
+    uint64_t signaled;
+    struct wl_event_source *sync_source;
 };
 
 struct server_state {
@@ -506,12 +512,28 @@ static int vk_init(struct server_state *srv) {
             goto fail;
         vk->timestamp_period = props.limits.timestampPeriod;
     }
-    static const char *const k_exts[] = {
+    int external = measure || getenv("CRANOS_WL_SYNC_FILE") != NULL;
+    if (external) {
+        VkPhysicalDeviceExternalFenceInfo fi = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO,
+            .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+        };
+        VkExternalFenceProperties fp = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES};
+        vkGetPhysicalDeviceExternalFenceProperties(vk->phys, &fi, &fp);
+        if (!(fp.externalFenceFeatures & VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT))
+            goto fail;
+    }
+    const char *k_exts[] = {
         VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
         VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
-        VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
+        NULL, NULL,
     };
+    unsigned features = sizeof(k_exts) / sizeof(*k_exts) - 2;
+    if (measure)
+        k_exts[features++] = VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+    if (external)
+        k_exts[features++] = VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -523,7 +545,7 @@ static int vk_init(struct server_state *srv) {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
-        .enabledExtensionCount = (uint32_t)(sizeof(k_exts) / sizeof(k_exts[0])) - !measure,
+        .enabledExtensionCount = features,
         .ppEnabledExtensionNames = k_exts,
     };
     res = vkCreateDevice(vk->phys, &dci, NULL, &vk->device);
@@ -570,7 +592,17 @@ static int vk_init(struct server_state *srv) {
     if (vkAllocateCommandBuffers(vk->device, &cbai, &vk->cmd) != VK_SUCCESS)
         goto fail;
 
+    if (external) {
+        vk->export_fence = (PFN_vkGetFenceFdKHR)vkGetDeviceProcAddr(vk->device, "vkGetFenceFdKHR");
+        if (!vk->export_fence)
+            goto fail;
+    }
+    VkExportFenceCreateInfo ef = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
     VkFenceCreateInfo fci = {
+        .pNext = external ? &ef : NULL,
         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
     };
     if (vkCreateFence(vk->device, &fci, NULL, &vk->fence) != VK_SUCCESS)
@@ -2070,6 +2102,62 @@ static int watch_producer(struct surface_state *s) {
                         s->queued->sync_fd, limit - elapsed_ms, buffer_ready);
 }
 
+static int sync_ready(int fd, uint32_t mask, void *data) {
+    (void)mask;
+    struct server_state *srv = data;
+    if (srv->transfer.sync_source && srv->transfer.sync_fd == fd)
+        return poll_readback(data);
+    return 0;
+}
+
+static void watch_fence(struct server_state *srv) {
+    struct readback *job = &srv->transfer;
+    VkFenceGetFdInfoKHR fi = {
+        .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
+        .fence = srv->vk.fence,
+        .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    if (srv->vk.export_fence(srv->vk.device, &fi, &job->sync_fd) != VK_SUCCESS)
+        return;
+    // Export resets the VkFence. The timer must also check the descriptor.
+    job->exported = 1;
+    if (job->sync_fd < 0)
+        return;
+    job->sync_source = wl_event_loop_add_fd(wl_display_get_event_loop(srv->display),
+                                           job->sync_fd, WL_EVENT_READABLE, sync_ready, srv);
+    uint64_t timeout = vk_readback_fence_timeout_ns() / 1000000;
+    if (job->sync_source && timeout > 1 && timeout <= INT32_MAX)
+        wl_event_source_timer_update(srv->fence_timer, (int)timeout);
+}
+
+static VkResult sync_status(struct readback *job) {
+    int fd = job->sync_fd;
+    if (fd < 0)
+        return VK_SUCCESS;
+    struct sync_fence_info info[4] = {0};
+    struct sync_file_info file = {.num_fences = 4, .sync_fence_info = (uintptr_t)info};
+    if (ioctl(fd, SYNC_IOC_FILE_INFO, &file) < 0)
+        return errno == EINTR ? VK_NOT_READY : VK_ERROR_UNKNOWN;
+    if (!file.status)
+        return VK_NOT_READY;
+    if (file.status != 1 || !file.num_fences || file.num_fences > 4)
+        return VK_ERROR_UNKNOWN;
+    for (unsigned i = 0; i < file.num_fences; ++i) {
+        if (info[i].status != 1)
+            return VK_ERROR_UNKNOWN;
+        if (info[i].timestamp_ns > job->signaled)
+            job->signaled = info[i].timestamp_ns;
+    }
+    return VK_SUCCESS;
+}
+
+static void release_sync(struct readback *job) {
+    if (job->sync_source)
+        wl_event_source_remove(job->sync_source);
+    if (job->exported && job->sync_fd >= 0)
+        close(job->sync_fd);
+}
+
 static void start_next_readback(struct server_state *srv) {
     while (!srv->transfer.buffer && !wl_list_empty(&srv->ready) && !srv->vk.lost) {
         struct surface_state *s = wl_container_of(srv->ready.next, s, ready_link);
@@ -2090,7 +2178,6 @@ static void start_next_readback(struct server_state *srv) {
         if (!srv->fence_timer)
             srv->fence_timer = wl_event_loop_add_timer(wl_display_get_event_loop(srv->display),
                                                         poll_readback, srv);
-        srv->transfer.due = monotonic_ns() + 1000000;
         // Arm before submitting. Failure must leave the image safe to release.
         if (!srv->fence_timer || wl_event_source_timer_update(srv->fence_timer, 1) < 0) {
             release_reader(db);
@@ -2103,6 +2190,8 @@ static void start_next_readback(struct server_state *srv) {
                 stop_readback(srv);
             continue;
         }
+        if (srv->vk.export_fence)
+            watch_fence(srv);
         srv->transfer.commit = s->wait_start;
         srv->transfer.buffer = db;
         srv->transfer.surface = s;
@@ -2111,7 +2200,7 @@ static void start_next_readback(struct server_state *srv) {
 }
 
 // The fence already signalled. Neither query retrieval nor clock calibration
-// belongs to the interval ending at the first successful vkGetFenceStatus.
+// belongs to the interval ending at the first successful fence check.
 static struct gpu_sample gpu_sample(struct vk_state *vk, const struct readback *job,
                                     uint64_t polled, uint64_t observed) {
     struct gpu_sample sample = {0};
@@ -2123,7 +2212,7 @@ static struct gpu_sample gpu_sample(struct vk_state *vk, const struct readback *
     if (vkGetQueryPoolResults(vk->device, vk->timestamps, 0, 2, sizeof(ticks), ticks,
                               sizeof(*ticks), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS ||
         vk->calibrate(vk->device, 2, domains, pair, &deviation) != VK_SUCCESS ||
-        !split_fence(&sample, job->start, observed, job->due, polled, ticks, pair,
+        !split_fence(&sample, job->start, observed, job->signaled, polled, ticks, pair,
                      deviation, vk->timestamp_period)) {
         fprintf(stderr, "wl_headless: missing or inconsistent GPU timestamp pair\n");
     }
@@ -2131,8 +2220,10 @@ static struct gpu_sample gpu_sample(struct vk_state *vk, const struct readback *
     // portion of post-completion delay inside the reported fence interval.
     if (sample.post_ns > observed - job->submitted)
         sample.post_ns = observed - job->submitted;
-    if (sample.late_ns > sample.post_ns)
-        sample.late_ns = sample.post_ns;
+    if (sample.after_signal_ns > observed - job->submitted)
+        sample.after_signal_ns = observed - job->submitted;
+    if (sample.dispatch_ns > sample.after_signal_ns)
+        sample.dispatch_ns = sample.after_signal_ns;
     return sample;
 }
 
@@ -2142,7 +2233,8 @@ static int poll_readback(void *data) {
     if (!job->buffer)
         return 0;
     uint64_t polled = srv->vk.timestamps ? monotonic_ns() : 0;
-    VkResult status = vkGetFenceStatus(srv->vk.device, srv->vk.fence);
+    VkResult status = job->exported ? sync_status(job) :
+                      vkGetFenceStatus(srv->vk.device, srv->vk.fence);
     uint64_t now = monotonic_ns();
     if (status == VK_NOT_READY) {
         if (!job->expired && now - job->submitted >= vk_readback_fence_timeout_ns()) {
@@ -2154,7 +2246,6 @@ static int poll_readback(void *data) {
             timing_record_phase(&srv->timing, READBACK, job->start, now, EXPIRED);
             fprintf(stderr, "wl_headless: readback fence timed out\n");
         }
-        job->due = now + 1000000;
         if (wl_event_source_timer_update(srv->fence_timer, job->expired ? 16 : 1) == 0)
             return 0;
         status = VK_ERROR_UNKNOWN;
@@ -2182,6 +2273,7 @@ static int poll_readback(void *data) {
         if (!apply_readback(s, job->buffer))
             update_surface(s, active, was_mapped, 1, job->latched);
     }
+    release_sync(job);
     release_reader(job->buffer);
     *job = (struct readback){0};
     start_next_readback(srv);
@@ -3681,6 +3773,7 @@ int main(int argc, char **argv) {
     if (srv.transfer.buffer) {
         // Only shutdown can block. No GPU object may be destroyed early.
         vkDeviceWaitIdle(srv.vk.device);
+        release_sync(&srv.transfer);
         release_reader(srv.transfer.buffer);
         srv.transfer = (struct readback){0};
     }

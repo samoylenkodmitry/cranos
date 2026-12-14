@@ -106,12 +106,13 @@ def valid_timings(log):
             return False
         if phase == "fence":
             pairs = re.findall(r"^GPU_WHEEL calibrated=(\d+) fence_ns=(\d+) work_ns=(\d+) "
-                               r"post_ns=(\d+) error_ns=(\d+) late_ns=(\d+)\s*$", log, re.M)
+                               r"post_ns=(\d+) error_ns=(\d+) after_signal_ns=(\d+) dispatch_ns=(\d+)\s*$", log, re.M)
             if len(pairs) != 1:
                 return False
-            sampled, wait, gpu, post, uncertainty, late = map(int, pairs[0])
+            sampled, wait, gpu, post, uncertainty, after, dispatch = map(int, pairs[0])
             if (sampled != work or wait // 1000 != during or not gpu or
-                    not late <= post <= wait or uncertainty >= 1_000_000_000):
+                    post > wait or uncertainty >= 1_000_000_000 or
+                    not dispatch <= after <= min(wait, post + uncertainty)):
                 return False
     return True
 

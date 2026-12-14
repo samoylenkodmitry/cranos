@@ -14,11 +14,11 @@ enum { MAX_RECORDS = 4096 };
 // The three spans refer to one submission. The GPU clock has a separate
 // epoch. Subtract ticks before converting them to avoid losing precision.
 struct gpu_sample {
-    uint64_t work_ns, post_ns, uncertainty_ns, late_ns;
+    uint64_t work_ns, post_ns, uncertainty_ns, after_signal_ns, dispatch_ns;
 };
 
 static inline int split_fence(struct gpu_sample *out, uint64_t start, uint64_t observed,
-                              uint64_t due, uint64_t polled, const uint64_t ticks[2],
+                              uint64_t signaled, uint64_t polled, const uint64_t ticks[2],
                               const uint64_t clock_pair[2], uint64_t deviation, double period) {
     if (!(period > 0) || observed <= start || polled > observed ||
         ticks[0] >= ticks[1] || ticks[1] > clock_pair[0] || clock_pair[1] < observed)
@@ -35,12 +35,13 @@ static inline int split_fence(struct gpu_sample *out, uint64_t start, uint64_t o
         (end >= start ? end - start : 0) + deviation < (uint64_t)work)
         return 0;
     uint64_t post = end >= observed ? 0 : end < start ? span : observed - end;
-    // The last event-loop timer might have been due before the GPU finished.
-    // Only count lateness known to follow the GPU marker, even at max deviation.
-    uint64_t latest = post > deviation ? observed - (post - deviation) : observed;
-    if (due > latest)
-        latest = due;
-    *out = (struct gpu_sample){(uint64_t)work, post, deviation, polled > latest ? polled - latest : 0};
+    // The guest kernel timestamps the final signal in CLOCK_MONOTONIC.
+    // A signal during the check leaves no delay before callback entry.
+    if (!signaled || signaled < start || signaled > observed ||
+        (end > signaled && end - signaled > deviation))
+        return 0;
+    *out = (struct gpu_sample){(uint64_t)work, post, deviation, observed - signaled,
+                               polled > signaled ? polled - signaled : 0};
     return 1;
 }
 
@@ -122,7 +123,10 @@ static inline int timing_summary(const char *path, uint64_t from, uint64_t until
         s->failed += r.outcome == FAILED;
         if (r.gpu.work_ns) {
             if (r.phase != FENCE_WAIT || r.outcome != FINISHED ||
-                r.gpu.late_ns > r.gpu.post_ns || r.gpu.post_ns > r.elapsed_ns) {
+                r.gpu.post_ns > r.elapsed_ns || r.gpu.after_signal_ns > r.elapsed_ns ||
+                r.gpu.dispatch_ns > r.gpu.after_signal_ns ||
+                (r.gpu.after_signal_ns > r.gpu.post_ns &&
+                 r.gpu.after_signal_ns - r.gpu.post_ns > r.gpu.uncertainty_ns)) {
                 fclose(f);
                 return 0;
             }

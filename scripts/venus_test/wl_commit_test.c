@@ -5,6 +5,8 @@
 #include <assert.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <linux/sync_file.h>
 #include <vulkan/vulkan.h>
 
 static unsigned submits, polls, busy;
@@ -25,6 +27,32 @@ static VkResult fake_status(void) {
     return fence_result;
 }
 
+static int signal_fd;
+static VkResult fake_export(VkDevice device, const VkFenceGetFdInfoKHR *info, int *fd) {
+    (void)device;
+    assert(busy && info->handleType == VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT);
+    if (signal_fd < 0)
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    *fd = signal_fd;
+    return VK_SUCCESS;
+}
+
+static int fake_info(int fd, unsigned long op, struct sync_file_info *file) {
+    assert(fd == signal_fd && op == SYNC_IOC_FILE_INFO);
+    uint64_t val;
+    if (eventfd_read(fd, &val))
+        return 0;
+    struct sync_fence_info *info = (void *)(uintptr_t)file->sync_fence_info;
+    assert(file->num_fences >= 2);
+    file->num_fences = 2;
+    file->status = info[0].status = info[1].status = 1;
+    info[0].timestamp_ns = 32;
+    info[1].timestamp_ns = 29;
+    busy = 0;
+    return 0;
+}
+
+#define ioctl fake_info
 #define vkResetCommandBuffer(cmd, flags) (assert(!busy), VK_SUCCESS)
 #define vkBeginCommandBuffer(cmd, info) ((void)(info), VK_SUCCESS)
 #define vkCmdPipelineBarrier(cmd, a, b, flags, n, p, nb, buf, ni, img) ((void)(buf), (void)(img))
@@ -274,6 +302,30 @@ int main(void) {
     expect_release(second);
     advance(VK_SUCCESS);
     assert(b->pixels[0] == 0xffff0000);
+    expect_release(third);
+
+    // A successful sync-file export consumes the Vulkan fence. Only a
+    // descriptor event can complete this job before its two-second watchdog.
+    srv.vk.export_fence = fake_export;
+    unsigned before = polls;
+    signal_fd = eventfd(0, EFD_NONBLOCK);
+    assert(signal_fd >= 0);
+    commit(b, second);
+    assert(busy && srv.transfer.sync_source);
+    move_pointer(399);
+    commit(b, NULL);
+    expect_release(NULL);
+    assert(!eventfd_write(signal_fd, 1));
+    assert(!wl_event_loop_dispatch(loop, 100));
+    expect_release(second);
+    assert(!busy && !b->mapped && polls == before && !srv.transfer.sync_source);
+    assert(fcntl(signal_fd, F_GETFD) == -1 && errno == EBADF);
+
+    // An unsuccessful export leaves the Vulkan fence intact.
+    signal_fd = -1;
+    commit(b, third);
+    assert(busy && !srv.transfer.exported);
+    advance(VK_SUCCESS);
     expect_release(third);
 
     wl_event_source_remove(srv.fence_timer);

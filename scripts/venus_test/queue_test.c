@@ -26,11 +26,15 @@ static void check_trace(const char *name) {
     struct gpu_sample g;
     uint64_t epoch = 1797261060109124640ULL;
     uint64_t ticks[] = {epoch, epoch + 4}, cal[] = {epoch + 12, 130};
-    // 8 ns of GPU work, completion at 114, guest poll at 123 and observation at 125.
+    // 8 ns of GPU work, GPU end at 114, signal at 117, callback at 123, check at 125.
     assert(split_fence(&g, 105, 125, 117, 123, ticks, cal, 1, 2));
-    assert(g.work_ns == 8 && g.post_ns == 11 && g.late_ns == 6 && g.uncertainty_ns == 1);
-    assert(split_fence(&g, 105, 125, 109, 123, ticks, cal, 2, 2));
-    assert(g.late_ns == 7);
+    assert(g.work_ns == 8 && g.post_ns == 11 && g.after_signal_ns == 8 && g.dispatch_ns == 6 && g.uncertainty_ns == 1);
+    assert(split_fence(&g, 105, 125, 124, 123, ticks, cal, 2, 2));
+    assert(g.after_signal_ns == 1 && !g.dispatch_ns);
+    assert(split_fence(&g, 105, 125, 112, 123, ticks, cal, 2, 2));
+    assert(!split_fence(&g, 105, 125, 111, 123, ticks, cal, 2, 2));
+    assert(!split_fence(&g, 105, 125, 126, 123, ticks, cal, 2, 2));
+    assert(!split_fence(&g, 105, 125, 0, 123, ticks, cal, 2, 2));
     assert(!split_fence(&g, 116, 125, 117, 123, ticks, cal, 1, 2));
     assert(!split_fence(&g, 105, 111, 107, 110, ticks, cal, 1, 2));
     assert(!split_fence(&g, 105, 125, 117, 123, ticks, cal, 1, 0));

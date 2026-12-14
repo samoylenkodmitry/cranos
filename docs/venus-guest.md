@@ -287,11 +287,21 @@ adds the query pool. The transfer records the GPU interval between the
 top and bottom of its command buffer. The observer pairs the longest wheel
 fence with its own GPU interval. Post time starts at the later of submit
 return and the GPU end marker. It ends at the first successful fence check.
-The reported error uses the calibration deviation. Post time includes fence
-propagation and polling. Timer lateness counts only the interval after
-both the last timer deadline and the latest possible GPU end, up to the
-start of that poll. Earlier polls and time inside the driver do not count
-toward this lower bound. The GPU end marker precedes the fence signal.
+The reported error uses the calibration deviation.
+
+This experimental branch uses a Linux sync file for the staged wheel
+test and the busy input entries. The compositor exports the transfer fence
+after submission. Wayland watches the file descriptor. A watchdog still
+checks overdue transfers. A successful export consumes the Vulkan fence
+payload. The compositor then checks the descriptor even on timeout.
+The wheel test requires an actual kernel signal timestamp on every sample.
+
+Post time includes signal propagation and callback dispatch. The signal
+to check interval starts at the later of submit return and the last guest
+kernel fence timestamp. The dispatch interval ends at callback entry.
+A signal during the check contributes zero dispatch delay. These timings
+apply only to the exported fence path. The normal launchers keep the
+timer and Vulkan fence described above.
 
 ## Concurrent guest input
 

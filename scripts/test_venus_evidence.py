@@ -32,7 +32,7 @@ TIMINGS = "WHEEL first_submit_us=1025 sample_us=1241000 late=0\n" + "".join(
     "wheel_count=3 wheel_max_us=17999 wheel_timeout=0 wheel_error=0\n"
     for name in ("buffer", "readback", "canvas", "submit", "fence"))
 TIMINGS += ("GPU_WHEEL calibrated=3 fence_ns=17999042 work_ns=64000 post_ns=17620000 "
-            "error_ns=4700 late_ns=16610000\n")
+            "error_ns=4700 after_signal_ns=16610000 dispatch_ns=16609000\n")
 
 
 class EvidenceTests(unittest.TestCase):
@@ -63,6 +63,9 @@ class EvidenceTests(unittest.TestCase):
                     staged.replace("17999", "25100"), staged.replace("GPU_WHEEL", "unknown"),
                     staged.replace("calibrated=3", "calibrated=2"),
                     staged.replace("work_ns=64000", "work_ns=0"),
+                    staged.replace("16609000", "16610001"),
+                    staged.replace("16610000", "17624701"),
+                    staged.replace("after_signal_ns", "unknown"),
                     staged.replace("17999042", "15899301"),
                     staged.replace("17620000", "1700000"),
                     staged.replace("17620000", "18000000")):

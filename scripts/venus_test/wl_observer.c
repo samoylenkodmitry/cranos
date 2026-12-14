@@ -496,10 +496,10 @@ static int read_timings(struct report *report, uint64_t wheel_ns, uint64_t first
     }
     const struct phase_stats *f = &report->wheel[FENCE_WAIT];
     const struct gpu_sample *g = &f->peak;
-    printf("GPU_WHEEL calibrated=%u fence_ns=%llu work_ns=%llu post_ns=%llu error_ns=%llu late_ns=%llu\n",
+    printf("GPU_WHEEL calibrated=%u fence_ns=%llu work_ns=%llu post_ns=%llu error_ns=%llu after_signal_ns=%llu dispatch_ns=%llu\n",
            f->calibrated, (unsigned long long)f->max_ns, (unsigned long long)g->work_ns,
            (unsigned long long)g->post_ns, (unsigned long long)g->uncertainty_ns,
-           (unsigned long long)g->late_ns);
+           (unsigned long long)g->after_signal_ns, (unsigned long long)g->dispatch_ns);
     return (valid && f->calibrated == f->count && g->work_ns) || report->late;
 }
 
@@ -532,11 +532,12 @@ static int show_counts(struct sample start, struct sample idle, struct sample en
     const struct phase_stats *f = &timing->wheel[FENCE_WAIT];
     const struct gpu_sample *g = &f->peak;
     fprintf(page, "<p>Longest wheel fence (%u sampled) &middot; GPU %llu us &middot; "
-                  "Post %llu &plusmn; %llu us &middot; Timer late &ge; %llu us</p>",
+                  "Post %llu &plusmn; %llu us &middot; Signal to check %llu us &middot; Dispatch %llu us</p>",
             f->calibrated, (unsigned long long)(g->work_ns / 1000),
             (unsigned long long)(g->post_ns / 1000),
             (unsigned long long)((g->uncertainty_ns + 999) / 1000),
-            (unsigned long long)(g->late_ns / 1000));
+            (unsigned long long)(g->after_signal_ns / 1000),
+            (unsigned long long)(g->dispatch_ns / 1000));
     if (fclose(page))
         return 1;
     sleep(3);

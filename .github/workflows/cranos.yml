@@ -50,12 +50,14 @@ jobs:
           cc -Wall -Wextra -Werror $(pkg-config --cflags libdrm) scripts/linux_app/rendercheck.c -o "$RUNNER_TEMP/cranos-rendercheck"
           cc -Wall -Wextra -Werror scripts/linux_app/net.c -o "$RUNNER_TEMP/cranos-net"
           python3 - <<'PY'
-          import tempfile
+          import os
           from pathlib import Path
           from scripts.linux_app.build import build_compositor
-          with tempfile.TemporaryDirectory() as tmp:
-              build_compositor(Path(tmp))
+          build_compositor(Path(os.environ["RUNNER_TEMP"]))
           PY
+          cc -Wall -Wextra -Werror -O2 -I"$RUNNER_TEMP/wl" scripts/venus_test/wl_commit_test.c \
+            "$RUNNER_TEMP/wl/"*-protocol.c -lwayland-server -lxkbcommon -lvulkan -o "$RUNNER_TEMP/wl-commit-test"
+          "$RUNNER_TEMP/wl-commit-test"
           cc -Wall -Wextra -Werror -O2 scripts/venus_test/wl_late_test.c -lwayland-server -o "$RUNNER_TEMP/wl-late-test"
           "$RUNNER_TEMP/wl-late-test"
           bash -n scripts/venus_test/queue_launch.sh

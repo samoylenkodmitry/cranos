@@ -23,6 +23,14 @@ PASS_VENUS_SCROLL idle_buffers=0 submits=6 buffers=9
 """
 
 
+STAGED = CHROME.replace("GL_RENDERER : ", "WEBGL_RENDERER ").replace(
+    "You are adequately sandboxed.", "PASS_RENDERER_SANDBOX count=3")
+TIMINGS = "WHEEL first_submit_us=1025 sample_us=1241000 late=0\n" + "".join(
+    f"TIMING {name} count=14 max_us=25000 timeout=1 error=0 "
+    "wheel_count=3 wheel_max_us=17999 wheel_timeout=0 wheel_error=0\n"
+    for name in ("buffer", "readback", "canvas"))
+
+
 class EvidenceTests(unittest.TestCase):
     def test_core_requires_device_and_canvas(self):
         def check(log):
@@ -39,14 +47,30 @@ class EvidenceTests(unittest.TestCase):
         def check(log):
             verify("chrome", log, "RTX", wayland=True, queue_counts=True, staged=True)
 
-        staged = CHROME.replace("GL_RENDERER : ", "WEBGL_RENDERER ")
-        staged = staged.replace("You are adequately sandboxed.", "PASS_RENDERER_SANDBOX count=3")
+        staged = STAGED + TIMINGS
         check(staged)
         for log in (CHROME, staged.replace("Venus", "SwiftShader Venus"),
                     staged.replace("count=3", "count=0"),
-                    staged.replace("RTX", "unavailable")):
+                    staged.replace("RTX", "unavailable"), STAGED, staged.replace("late=0", "late=1"),
+                    staged.replace("1025", "1241001"), staged.replace("TIMING buffer", "unknown"),
+                    staged.replace("wheel_timeout=0", "wheel_timeout=1"),
+                    staged.replace("wheel_count=3", "wheel_count=0"),
+                    staged.replace("17999", "25100")):
             with self.assertRaises(SystemExit):
                 check(log)
+
+    def test_staged_groups_need_correct_member_and_close_order(self):
+        log = STAGED.split("PASS_SCROLL_PIXELS")[0] + "PASS_GROUP_CLOSE calc chrome\n"
+        verify("shared", log, "RTX", wayland=True, staged=True)
+        with self.assertRaises(SystemExit):
+            verify("shared", log, "RTX", wayland=True, staged=True, close_first="calc")
+        wine = log.replace("calc", "wine")
+        with self.assertRaises(SystemExit):
+            verify("shared", wine, "RTX", wayland=True, staged=True)
+        with self.assertRaises(SystemExit):
+            verify("shared-wine", wine, "RTX", wayland=True, staged=True, close_first="chrome")
+        wine += "DXVK: 3.2.1\nPASS_DXGI_PRESENT\nPASS_QUAD_PIXELS\ninfo: Found device: Venus RTX\n"
+        verify("shared-wine", wine, "RTX", wayland=True, staged=True, close_first="chrome")
 
     def test_chrome_requires_more_work_than_idle(self):
         def check(log):
@@ -95,6 +119,12 @@ class EvidenceTests(unittest.TestCase):
             directory = Path(temp)
             with self.assertRaisesRegex(ValueError, "guest changed"):
                 observe(Capture(True), directory, 5)
+            self.assertFalse((directory / "queues.bmp").exists())
+            late = Capture(False)
+            late.colors = iter(("2277dd", "cc8833", "322149", "322149"))
+            with self.assertRaisesRegex(RuntimeError, "missed the scroll deadline"):
+                observe(late, directory, 5)
+            self.assertTrue((directory / "late.bmp").exists())
             self.assertFalse((directory / "queues.bmp").exists())
             result = observe(Capture(False), directory, 5)
             self.assertEqual(result["delta"]["cpu_blits"], 2)

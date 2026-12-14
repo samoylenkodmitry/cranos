@@ -168,8 +168,9 @@ physical instruction counts or the time to fence completion.
 
 ## CranOS scroll test
 
-A Linux host with Vulkan headers and e2fsprogs can prepare a separate image
-from a trusted Chrome Venus image. The tool writes only to a new file. Use
+The staging tool rebuilds the compositor on Linux. It needs the Wayland scanner
+and protocol files, the Vulkan and xkbcommon development files, and e2fsprogs.
+The source must be a trusted Chrome Venus image. The tool writes only to a new file. Use
 a disposable installation with one guest and no saved home or network grant.
 
 ```bash
@@ -210,3 +211,48 @@ stationary orange sample through one second after the blue sample. The
 desktop counters cover that wider interval and all windows. The CPU and GPU
 import counts cover only the guest surface. The capture rejects a changed
 guest or a counter reset. Restore the original catalog after the test.
+
+The guest measures the first successful Vulkan submission after the first
+wheel event. It samples the client log before it waits for a late frame.
+The compositor records the implicit dma-buf wait and the Vulkan readback
+from queue submission through fence completion. Canvas time includes the
+PPM snapshot and any CranOS display call. Each row shows the maximum
+duration across the run and the maximum for phases started during the
+wheel interval. All guest timestamps use the guest monotonic clock.
+An incomplete trace or a failed wheel phase fails the test. A late blue
+frame produces a separate diagnostic page. The controller saves that page
+as `late.bmp` and reports failure.
+
+## Installed shared groups
+
+The test needs a source image with the shared launcher and both members.
+The Wine group needs DXVK and a MinGW compiler or the compiled quad from
+the same revision via `--quad`. These commands create two disposable copies.
+
+```bash
+python3 scripts/venus_test/stage_scroll.py desktop.img mixed.img --group calc
+python3 scripts/venus_test/stage_scroll.py desktop.img native.img --group wine
+options=(--staged --wayland --kernel /boot/vmlinuz-linux-lts --release "$RELEASE" --gpu 'RTX 2070')
+for first in calc chrome; do
+  python3 scripts/test_venus_guest.py mixed.img "${options[@]}" --app shared --close-first "$first"
+done
+for first in wine chrome; do
+  python3 scripts/test_venus_guest.py native.img "${options[@]}" --app shared-wine --close-first "$first"
+done
+```
+
+The same copies accept these temporary catalog entries.
+
+```text
+mixed closepeer+ram=2048+render=venus Close Calculator
+mixed closechrome+ram=2048+render=venus Close Chrome before Calculator
+native closepeer+ram=2048+render=venus Close Wine
+native closechrome+ram=2048+render=venus Close Chrome before Wine
+```
+
+The observer checks Chrome's WebGPU matrix and the renderer sandbox.
+It switches to the other member and checks its pixels. The observer waits
+for the first launcher to exit. The surviving window must accept input
+without another focus switch. Chrome changes tabs. Calculator takes a
+digit. The Wine test changes its D3D11 texture on a keypress. The observer
+checks all 76,800 pixels. Each run needs a fresh temporary session.

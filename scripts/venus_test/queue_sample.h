@@ -8,7 +8,9 @@ struct sample {
     uint64_t calls, buffers;
 };
 
-static int sample_client(const char *path, struct sample *out) {
+static int sample_after(const char *path, struct sample *out, uint64_t since, uint64_t *first) {
+    if (first)
+        *first = 0;
     FILE *f = fopen(path, "r");
     if (!f)
         return 0;
@@ -18,19 +20,25 @@ static int sample_client(const char *path, struct sample *out) {
         if (strncmp(line, "VENUS_SUBMIT ", 13))
             continue;
         long pid;
-        unsigned long long count;
+        unsigned long long count, when;
         char tail;
-        if (sscanf(line + 13, "%ld %llu%c", &pid, &count, &tail) != 3 ||
-            tail != '\n' || pid <= 0 || !count || count > UINT32_MAX) {
+        if (sscanf(line + 13, "%ld %llu %llu%c", &pid, &count, &when, &tail) != 4 ||
+            tail != '\n' || pid <= 0 || !when || !count || count > UINT32_MAX) {
             fclose(f);
             return 0;
         }
+        if (first && when >= since && (!*first || when < *first))
+            *first = when;
         ++out->calls;
         out->buffers += count;
     }
     int ok = !ferror(f);
     fclose(f);
     return ok;
+}
+
+static int sample_client(const char *path, struct sample *out) {
+    return sample_after(path, out, 0, NULL);
 }
 
 static int scroll_activity(struct sample start, struct sample idle, struct sample end) {

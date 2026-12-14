@@ -34,7 +34,10 @@ def build(root, args):
         (root / link).symlink_to(target)
     install_modules(root, args.release)
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
-    program = "chrometest" if args.staged else args.app
+    program = args.app
+    if args.staged:
+        program = "chrometest" if args.app == "chrome" else (
+            "closechrome" if args.close_first == "chrome" else "closepeer")
     subprocess.run([*cc, "-static", f'-DAPP="{program}"', f"-DSTAGED={int(args.staged)}",
                     f'-DCLOSE_FIRST="{args.close_first or "chrome"}"',
                     f"-DWAYLAND={int(args.wayland)}", f"-DQUEUE_COUNTS={int(args.queue_counts)}",
@@ -57,7 +60,7 @@ def build(root, args):
         server.write_text('#!/usr/bin/bash\nexport MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu '
                           'GALLIUM_DRIVER=virgl\nexec /usr/bin/Xwayland "$@"\n')
         server.chmod(0o755)
-    if args.app in ("wine", "shared-wine"):
+    if args.app in ("wine", "shared-wine") and not args.staged:
         exe = root / "d3dcheck.exe"
         if args.quad:
             shutil.copyfile(args.quad, exe)
@@ -83,6 +86,22 @@ def valid_counts(idle, submits, buffers):
     return 0 < submits <= buffers and buffers > idle
 
 
+def valid_timings(log):
+    wheel = re.findall(r"^WHEEL first_submit_us=(\d+) sample_us=(\d+) late=0\s*$", log, re.M)
+    if len(wheel) != 1 or not 0 < int(wheel[0][0]) <= int(wheel[0][1]):
+        return False
+    for phase in ("buffer", "readback", "canvas"):
+        stats = re.findall(rf"^TIMING {phase} count=(\d+) max_us=(\d+) timeout=(\d+) error=(\d+) "
+                           r"wheel_count=(\d+) wheel_max_us=(\d+) wheel_timeout=0 wheel_error=0\s*$",
+                           log, re.M)
+        if len(stats) != 1:
+            return False
+        count, peak, expired, failed, work, during = map(int, stats[0])
+        if not (0 < work <= count - expired - failed and 0 < during <= peak):
+            return False
+    return True
+
+
 def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, require_core=False,
            staged=False):
     required = ["GUEST_EXIT=0"]
@@ -91,9 +110,15 @@ def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, r
     if app == "shared-wine":
         # Require independent adapter names and presentation from both clients.
         verify("wine", log, gpu, wayland=True)
-        required.append("PASS_NATIVE_GROUP")
+        if staged:
+            required.append(f"PASS_GROUP_CLOSE wine {close_first or 'wine'}")
+        else:
+            required.append("PASS_NATIVE_GROUP")
     if app == "shared":
-        required += ["PASS_SHARED_SWITCH", f"PASS_SHARED_CLOSE {close_first or 'chrome'}"]
+        if staged:
+            required.append(f"PASS_GROUP_CLOSE calc {close_first or 'chrome'}")
+        else:
+            required += ["PASS_SHARED_SWITCH", f"PASS_SHARED_CLOSE {close_first or 'chrome'}"]
     if app in ("chrome", "shared", "shared-wine"):
         if not staged:
             required += [f"*   {feature}: Hardware accelerated"
@@ -101,7 +126,8 @@ def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, r
             required.append("You are adequately sandboxed.")
         elif not re.search(r"^PASS_RENDERER_SANDBOX count=[1-9][0-9]*\s*$", log, re.M):
             required.append("kernel sandbox evidence for live renderers")
-        required.append("PASS_SCROLL_PIXELS")
+        if not staged or app == "chrome":
+            required.append("PASS_SCROLL_PIXELS")
         required += ["PASS_WEBGPU_MATRIX 65536", "PASS_WEBGPU_CANVAS"]
         renderer = r"^WEBGL_RENDERER .*ANGLE.*Venus" if staged else r"^GL_RENDERER\s*:.*ANGLE.*Venus"
     elif app == "wine":
@@ -117,6 +143,8 @@ def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, r
         required += ["PASS_VENUS_ZINK_GUEST"]
         renderer = r"^OpenGL renderer string: zink .*Venus"
     missing = [item for item in required if item not in log]
+    if staged and app == "chrome" and not valid_timings(log):
+        missing.append("on-time wheel sample with complete compositor timings")
     if require_core and not re.search(r"^PASS_WEBGPU_MATRIX 65536 [^\r\n]* level=core\s*$", log, re.M):
         missing.append("core WebGPU device with matrix readback")
     if queue_counts:
@@ -146,7 +174,7 @@ def main():
     parser.add_argument("--gpu", required=True, help="expected hardware name in the application renderer")
     parser.add_argument("--app", default="venuscheck",
                         choices=("venuscheck", "share", "chrome", "wine", "shared", "shared-wine"))
-    parser.add_argument("--close-first", choices=("chrome", "calc"),
+    parser.add_argument("--close-first", choices=("chrome", "calc", "wine"),
                         help="first program to close during the shared window test (default chrome)")
     parser.add_argument("--quad", type=Path, help="precompiled quad.c executable for Wine")
     parser.add_argument("--wayland", action="store_true",
@@ -161,17 +189,23 @@ def main():
                         help="fail unless the Chrome page gets a core WebGPU device")
     args = parser.parse_args()
     if args.staged:
-        if not args.wayland or args.app != "chrome":
-            parser.error("--staged requires --wayland --app chrome")
-        args.queue_counts = True
+        if not args.wayland or args.app not in ("chrome", "shared", "shared-wine"):
+            parser.error("--staged requires a native Wayland browser or shared group")
+        if args.app == "chrome":
+            args.queue_counts = True
+        if args.app == "shared" and not args.close_first:
+            args.close_first = "chrome"
     if args.queue_counts and (not args.wayland or args.app not in ("chrome", "wine")):
         parser.error("--queue-counts requires --wayland and --app chrome or wine")
     if args.require_core and args.app not in ("chrome", "shared", "shared-wine"):
         parser.error("--require-core requires a Chrome workload")
     if args.app in ("shared", "shared-wine") and not args.wayland:
         parser.error("the shared group check requires --wayland")
-    if args.close_first and args.app != "shared":
-        parser.error("--close-first requires --app shared")
+    if args.close_first:
+        mixed = args.app == "shared" and args.close_first in ("chrome", "calc")
+        native = args.app == "shared-wine" and args.staged and args.close_first in ("chrome", "wine")
+        if not mixed and not native:
+            parser.error("--close-first requires the matching shared group")
     if args.wayland and args.virgl_xwayland:
         parser.error("--wayland and --virgl-xwayland are mutually exclusive")
     if not args.gpu.strip() or (args.quad and args.app not in ("wine", "shared-wine")):

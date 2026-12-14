@@ -4,6 +4,47 @@
 #include <fcntl.h>
 #include "queue_layer.c"
 #include "queue_sample.h"
+#include "../linux_app/wl_timing.h"
+
+static void check_samples(const char *name) {
+    FILE *f = fopen(name, "w");
+    assert(f);
+    fputs("VENUS_SUBMIT 9 4 99\nVENUS_SUBMIT 8 1 150\nVENUS_SUBMIT 9 3 100\n", f);
+    assert(!fclose(f));
+    struct sample sample;
+    uint64_t first;
+    assert(sample_after(name, &sample, 100, &first) && first == 100);
+    assert(sample.calls == 3 && sample.buffers == 8);
+    assert(sample_after(name, &sample, 151, &first) && first == 0);
+    f = fopen(name, "a");
+    assert(f);
+    fputs("VENUS_SUBMIT 1 1 15", f);
+    assert(!fclose(f) && !sample_client(name, &sample));
+}
+
+static void check_trace(const char *name) {
+    const struct timing_record trace[] = {
+        {10, 111, BUFFER_READY, FINISHED}, {20, 5, BUFFER_READY, FINISHED},
+        {21, 8, BUFFER_READY, EXPIRED}, {25, 7, READBACK, FAILED},
+        {32, 2, DISPLAY, FINISHED}, {40, 222, DISPLAY, FINISHED},
+    };
+    int fd = open(name, O_WRONLY | O_TRUNC);
+    assert(fd >= 0 && write(fd, trace, sizeof(trace)) == sizeof(trace));
+    struct phase_stats stats[PHASES] = {0};
+    assert(timing_summary(name, 20, 40, stats));
+    assert(stats[BUFFER_READY].count == 2 && stats[BUFFER_READY].expired == 1);
+    assert(stats[BUFFER_READY].max_ns == 8 && !stats[BUFFER_READY].failed);
+    assert(stats[READBACK].failed == 1 && !stats[READBACK].expired);
+    assert(stats[DISPLAY].max_ns == 2);
+    assert(write(fd, trace, 1) == 1 && !timing_summary(name, 0, 40, stats));
+    assert(!ftruncate(fd, 0) && !timing_summary(name, 0, 40, stats));
+    struct timing_record bad = {1, 1, PHASES, FINISHED};
+    assert(pwrite(fd, &bad, sizeof(bad), 0) == sizeof(bad));
+    assert(!timing_summary(name, 0, 40, stats));
+    assert(!ftruncate(fd, 0) && !ftruncate(fd, MAX_RECORDS * sizeof(bad)));
+    assert(!timing_summary(name, 0, 40, stats));
+    close(fd);
+}
 
 static VkResult result;
 static unsigned calls[3];
@@ -78,6 +119,8 @@ int main(void) {
     assert(!intercept("vkQueueSubmit2KHR", NULL));
     assert(lookup(&key_a, 1) == &a && !lookup(&key_a, 0));
     assert(lookup(&key_b, 1) == &b && !tables);
+    check_samples(name);
+    check_trace(name);
     assert(!unlink(name));
     puts("PASS queue dispatch, driver errors and idle control");
 }

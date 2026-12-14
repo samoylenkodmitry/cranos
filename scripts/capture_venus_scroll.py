@@ -63,6 +63,9 @@ def observe(client, directory, timeout):
             after = snapshot(get("/vm/window"))
             (directory / "after.bmp").write_bytes(bmp)
             print("Scroll interval", difference(before, after), flush=True)
+        elif before and bmp.count(bytes.fromhex("322149")) > 5000:
+            (directory / "late.bmp").write_bytes(client.get("/screen.bmp?scale=1")[0])
+            raise RuntimeError("guest missed the scroll deadline")
         elif after and bmp.count(bytes.fromhex("3a2411")) > 5000:
             report = client.get("/screen.bmp?scale=1")[0]
             check_window(get("/vm/window"))

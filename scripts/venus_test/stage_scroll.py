@@ -4,12 +4,15 @@ import argparse
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from linux_app.build import build_compositor
 
 
-def stage(source, output):
+def stage(source, output, group=None, quad=None):
     with tempfile.TemporaryDirectory(dir=output.resolve().parent) as tmp:
         root = Path(tmp)
         copy = root / "probe.img"
@@ -21,6 +24,9 @@ def stage(source, output):
                                            stderr=subprocess.DEVNULL)
 
         def install(name, dest):
+            # The guest compositor and observer run under the guest user.
+            executable = name in ("observer", "wl_headless", "quad.exe")
+            (root / name).chmod(0o755 if executable else 0o644)
             fs(f"write {name} {dest}")
             if fs(f"cat {dest}") != (root / name).read_bytes():
                 raise ValueError(f"failed to install {dest}")
@@ -34,6 +40,9 @@ def stage(source, output):
         chrome = fs("cat /apps/chrome.sh")
         if not chrome or not fs("stat /wl_headless") or fs("stat /queues"):
             raise ValueError("expected an unmodified Chrome Venus image")
+        build_compositor(root)
+        fs("rm /wl_headless")
+        install("wl_headless", "/wl_headless")
         # Keep the installed Chrome binary, sandbox and GPU arguments. Select
         # the test tabs by number to avoid rendering address bar suggestions.
         last = b'"$page"'
@@ -51,6 +60,37 @@ def stage(source, output):
         fs("mkdir /queues")
         for name in ("queue_layer.so", "queue_layer.json", "observer", "webgpu.html", "scroll.html", "launch.sh"):
             install(name, f"/queues/{name}")
+        if group:
+            if not fs("stat /apps/shared.sh") or not fs(f"stat /apps/{group}.sh"):
+                raise ValueError("missing installed shared group or member")
+            (root / "group").write_text(f"chrome {group}\n")
+            fs("rm /etc/cran-group")
+            install("group", "/etc/cran-group")
+            if group == "wine":
+                if quad:
+                    shutil.copyfile(quad, root / "quad.exe")
+                else:
+                    subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", HERE / "quad.c",
+                                    "-ld3d11", "-ld3dcompiler", "-ldxguid",
+                                    "-o", root / "quad.exe"], check=True)
+                install("quad.exe", "/queues/quad.exe")
+                script = fs("cat /apps/wine.sh")
+                if b"/d3dcheck.exe" not in script:
+                    raise ValueError("missing Wine test launcher")
+            # A disappearing surface alone does not prove that the member
+            # exited. Record the lifetime of each installed launcher.
+            for member in ("chrome", group):
+                script = f"/apps/{member}.sh"
+                client = fs(f"cat {script}")
+                if member == "wine":
+                    client = client.replace(b"/d3dcheck.exe", b"/mnt/queues/quad.exe")
+                (root / "client").write_bytes(client)
+                install("client", f"/queues/{member}.sh")
+                (root / "wrapper").write_text(
+                    f'bash /mnt/queues/{member}.sh "$@"\nrc=$?\n'
+                    f': > /tmp/{member}-exited\nexit "$rc"\n')
+                fs(f"rm {script}")
+                install("wrapper", script)
         fs("rm /launch.sh")
         install("queue_launch.sh", "/launch.sh")
         subprocess.run(["e2fsck", "-fn", copy], check=True)
@@ -62,5 +102,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--group", choices=("calc", "wine"), help="test a trusted Chrome pair")
+    parser.add_argument("--quad", type=Path, help="prebuilt quad.exe for the Wine pair")
     args = parser.parse_args()
-    stage(args.source, args.output)
+    if args.quad and args.group != "wine":
+        parser.error("--quad requires --group wine")
+    stage(args.source, args.output, args.group, args.quad)

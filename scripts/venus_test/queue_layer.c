@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include <vulkan/vk_layer.h>
 
 struct dispatch {
@@ -140,9 +141,12 @@ static void record(uint64_t buffers) {
     if (!buffers || atomic_load(&records) >= 16384 || atomic_fetch_add(&records, 1) >= 16384)
         return;
     int saved_errno = errno;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    unsigned long long when = (unsigned long long)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
     char line[80];
-    int len = snprintf(line, sizeof(line), "VENUS_SUBMIT %ld %llu\n", (long)getpid(),
-                       (unsigned long long)buffers);
+    int len = snprintf(line, sizeof(line), "VENUS_SUBMIT %ld %llu %llu\n", (long)getpid(),
+                       (unsigned long long)buffers, when);
     // Stop on a lost or partial record. Never retry a suffix that might
     // be interleaved with Chrome output from another process.
     if (len <= 0 || (size_t)len >= sizeof(line) ||

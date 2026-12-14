@@ -16,6 +16,30 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
+def build_compositor(build):
+    wl_dir = build / "wl"
+    wl_dir.mkdir(exist_ok=True)
+    for name, xml in (
+        ("xdg-shell", "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"),
+        ("linux-dmabuf-v1", "/usr/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml"),
+        ("viewporter", "/usr/share/wayland-protocols/stable/viewporter/viewporter.xml"),
+    ):
+        subprocess.run(["wayland-scanner", "server-header", xml,
+                        wl_dir / f"{name}-server-protocol.h"], check=True)
+        subprocess.run(["wayland-scanner", "private-code", xml,
+                        wl_dir / f"{name}-protocol.c"], check=True)
+    wl_bin = build / "wl_headless"
+    subprocess.run([
+        "cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{wl_dir}",
+        HERE / "wl_headless.c",
+        wl_dir / "xdg-shell-protocol.c",
+        wl_dir / "linux-dmabuf-v1-protocol.c",
+        wl_dir / "viewporter-protocol.c",
+        "-o", wl_bin, "-lwayland-server", "-lxkbcommon", "-lvulkan",
+    ], check=True)
+    return wl_bin
+
+
 class Image:
     def __init__(self, root):
         self.root = root
@@ -104,26 +128,7 @@ class Image:
             self.binary("/usr/lib/" + lib)
         self.binary("/usr/bin/vulkaninfo")
         self.binary("/usr/bin/Xwayland")
-        wl_dir = build / "wl"
-        wl_dir.mkdir(exist_ok=True)
-        for name, xml in (
-            ("xdg-shell", "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"),
-            ("linux-dmabuf-v1", "/usr/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml"),
-            ("viewporter", "/usr/share/wayland-protocols/stable/viewporter/viewporter.xml"),
-        ):
-            subprocess.run(["wayland-scanner", "server-header", xml,
-                            wl_dir / f"{name}-server-protocol.h"], check=True)
-            subprocess.run(["wayland-scanner", "private-code", xml,
-                            wl_dir / f"{name}-protocol.c"], check=True)
-        wl_bin = build / "wl_headless"
-        subprocess.run([
-            "cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{wl_dir}",
-            HERE / "wl_headless.c",
-            wl_dir / "xdg-shell-protocol.c",
-            wl_dir / "linux-dmabuf-v1-protocol.c",
-            wl_dir / "viewporter-protocol.c",
-            "-o", wl_bin, "-lwayland-server", "-lxkbcommon", "-lvulkan",
-        ], check=True)
+        wl_bin = build_compositor(build)
         self.binary(wl_bin, "wl_headless")
         gbm_so = build / "venus_gbm.so"
         subprocess.run([

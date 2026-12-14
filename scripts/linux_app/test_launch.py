@@ -608,7 +608,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                 timeout=5,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(res.stdout.strip(), "mscoree,mshtml=;wtsapi32=n")
+            self.assertEqual(res.stdout.strip(), "mscoree,mshtml=;wtsapi32=n,b")
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,7 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wts-override ]]; then
-    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};wtsapi32=n"
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};wtsapi32=n,b"
 fi
 
 if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then

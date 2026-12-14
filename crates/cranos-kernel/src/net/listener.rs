@@ -1,0 +1,483 @@
+//! Receive path shared by the HTTP and VNC listeners. The host tests replace
+//! the NIC and dispatch callbacks while running this state machine unchanged.
+
+use super::{
+    API_PORT, LAST_REMOTE_ACTIVITY_NS, NetStack, TCP_ACK, TCP_FIN, TCP_MSS, TCP_RST, TCP_SYN,
+    VNC_PORT, cpu,
+};
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConnKind {
+    Http,
+    Vnc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ApiConnState {
+    Free,
+    SynRecvd,
+    Established,
+    WaitingLlm,
+    Streaming,
+    FinWait,
+}
+
+pub(super) struct ApiConn {
+    pub(super) build: Option<crate::tools::BuildReceipt>,
+    pub(super) kind: ConnKind,
+    pub(super) state: ApiConnState,
+    pub(super) local_port: u16,
+    pub(super) peer_ip: [u8; 4],
+    pub(super) peer_mac: [u8; 6],
+    pub(super) peer_port: u16,
+    pub(super) our_una: u32,
+    pub(super) tx_acked: usize,
+    pub(super) tx_sent: usize,
+    pub(super) peer_seq: u32,
+    pub(super) peer_wnd: u32,
+    peer_wscale: Option<u8>,
+    pub(super) peer_mss: usize,
+    pub(super) rx_buf: Vec<u8>,
+    pub(super) tx_buf: Vec<u8>,
+    pub(super) close_after_tx: bool,
+    pub(super) last_ns: u64,
+    pub(super) last_tx_ns: u64,
+    pub(super) vnc: Option<crate::kvm::VncSession>,
+}
+
+impl ApiConn {
+    pub(super) fn new() -> Self {
+        Self {
+            build: None,
+            kind: ConnKind::Http,
+            state: ApiConnState::Free,
+            local_port: API_PORT,
+            peer_ip: [0; 4],
+            peer_mac: [0; 6],
+            peer_port: 0,
+            our_una: 0x4352_0001,
+            tx_acked: 0,
+            tx_sent: 0,
+            peer_seq: 0,
+            peer_wnd: 65535,
+            peer_wscale: None,
+            peer_mss: TCP_MSS,
+            rx_buf: Vec::new(),
+            tx_buf: Vec::new(),
+            close_after_tx: false,
+            last_ns: 0,
+            last_tx_ns: 0,
+            vnc: None,
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.build = None;
+        self.state = ApiConnState::Free;
+        self.rx_buf.clear();
+        self.tx_buf.clear();
+        self.tx_acked = 0;
+        self.tx_sent = 0;
+        self.close_after_tx = false;
+        self.vnc = None;
+    }
+
+    fn request_complete(&self) -> bool {
+        let Some(end) = self.rx_buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return false;
+        };
+        let headers = core::str::from_utf8(&self.rx_buf[..end]).unwrap_or("");
+        let mut len = 0;
+        for line in headers.lines() {
+            if let Some((key, value)) = line.split_once(':')
+                && key.trim().eq_ignore_ascii_case("content-length")
+            {
+                len = value.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+        self.rx_buf.len() - (end + 4) >= len
+    }
+
+    #[inline]
+    pub(super) fn our_nxt(&self) -> u32 {
+        self.our_una
+            .wrapping_add((self.tx_sent - self.tx_acked) as u32)
+    }
+
+    #[inline]
+    pub(super) fn has_unsent_or_inflight(&self) -> bool {
+        self.state != ApiConnState::Free && self.tx_acked < self.tx_buf.len()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ReceiveStats {
+    pub(super) syn_retries: u64,
+    pub(super) late_syns: u64,
+    pub(super) overlaps: u64,
+    pub(super) gaps: u64,
+    pub(super) full: u64,
+}
+
+impl NetStack {
+    fn reply_syn(&mut self, idx: usize) {
+        let c = &self.api_conns[idx];
+        // The original SYN determines whether both endpoints use window scaling.
+        let opts: &[u8] = if c.peer_wscale.is_some() {
+            &[2, 4, 0x05, 0xb4, 3, 3, 2, 1]
+        } else {
+            &[2, 4, 0x05, 0xb4]
+        };
+        self.send_tcp_opts(
+            c.peer_mac,
+            c.peer_ip,
+            c.local_port,
+            c.peer_port,
+            c.our_una.wrapping_sub(1),
+            c.peer_seq,
+            TCP_SYN | TCP_ACK,
+            opts,
+            &[],
+        );
+    }
+
+    fn ack_received(&mut self, idx: usize) {
+        let c = &self.api_conns[idx];
+        self.send_tcp(
+            c.peer_mac,
+            c.peer_ip,
+            c.local_port,
+            c.peer_port,
+            c.our_nxt(),
+            c.peer_seq,
+            TCP_ACK,
+            &[],
+        );
+    }
+
+    fn dispatch_received(&mut self, idx: usize) {
+        let c = &mut self.api_conns[idx];
+        match c.kind {
+            ConnKind::Http => {
+                if c.request_complete() {
+                    self.handle_api_http_request(idx);
+                }
+            }
+            ConnKind::Vnc => {
+                if !c
+                    .vnc
+                    .as_mut()
+                    .is_some_and(|v| v.on_rx(&mut c.rx_buf, &mut c.tx_buf))
+                {
+                    c.close_after_tx = true;
+                }
+                self.pump_tx(idx);
+            }
+        }
+    }
+
+    pub(super) fn handle_api_tcp(&mut self, src_mac: [u8; 6], src_ip: [u8; 4], tcp: &[u8]) {
+        if tcp.len() < 20 {
+            return;
+        }
+        let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+        let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+        if dst_port != API_PORT && (dst_port == 0 || dst_port != self.vnc_port()) {
+            return;
+        }
+        let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+        let ack_num = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
+        let data_off = ((tcp[12] >> 4) as usize) * 4;
+        if data_off < 20 || data_off > tcp.len() {
+            return;
+        }
+        let flags = tcp[13];
+        let peer_wnd = u16::from_be_bytes([tcp[14], tcp[15]]) as u32;
+        let payload = &tcp[data_off..];
+        let now = cpu::now_nanos();
+        LAST_REMOTE_ACTIVITY_NS.store(now, Ordering::Release);
+
+        let mut slot = None;
+        for (i, c) in self.api_conns.iter().enumerate() {
+            if c.state != ApiConnState::Free
+                && c.local_port == dst_port
+                && c.peer_ip == src_ip
+                && c.peer_port == src_port
+            {
+                slot = Some(i);
+                break;
+            }
+        }
+
+        if (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0 {
+            let idx = match slot {
+                Some(i) => {
+                    let c = &mut self.api_conns[i];
+                    match c.state {
+                        ApiConnState::SynRecvd if c.peer_seq == seq.wrapping_add(1) => {
+                            // A delayed first reply may still reach the peer. Both
+                            // replies must accept the same ACK, including a data ACK.
+                            self.receive.syn_retries += 1;
+                            c.last_ns = now;
+                            self.reply_syn(i);
+                            return;
+                        }
+                        ApiConnState::Established
+                        | ApiConnState::WaitingLlm
+                        | ApiConnState::Streaming => {
+                            // A late SYN must never replace live request or VNC state.
+                            self.receive.late_syns += 1;
+                            self.ack_received(i);
+                            return;
+                        }
+                        _ => i,
+                    }
+                }
+                None => match self
+                    .api_conns
+                    .iter()
+                    .position(|c| c.state == ApiConnState::Free)
+                {
+                    Some(i) => i,
+                    None => {
+                        self.receive.full += 1;
+                        return;
+                    }
+                },
+            };
+            // Parse TCP SYN options (MSS kind=2, RFC 7323 Window Scale kind=3)
+            let mut peer_mss = TCP_MSS;
+            let mut peer_wscale = None;
+            if data_off > 20 {
+                let opts = &tcp[20..data_off];
+                let mut o = 0usize;
+                while o < opts.len() {
+                    match opts[o] {
+                        0 => break,
+                        1 => o += 1,
+                        kind => {
+                            if o + 1 >= opts.len() {
+                                break;
+                            }
+                            let olen = opts[o + 1] as usize;
+                            if olen < 2 || o + olen > opts.len() {
+                                break;
+                            }
+                            if kind == 2 && olen == 4 {
+                                let m = u16::from_be_bytes([opts[o + 2], opts[o + 3]]) as usize;
+                                peer_mss = m.clamp(536, TCP_MSS);
+                            } else if kind == 3 && olen == 3 {
+                                peer_wscale = Some(opts[o + 2].min(14));
+                            }
+                            o += olen;
+                        }
+                    }
+                }
+            }
+            let isn = 0x5100_0000u32.wrapping_add((now as u32) & 0x00FF_FFFF);
+            let peer_seq = seq.wrapping_add(1);
+            let kind = if dst_port == VNC_PORT {
+                ConnKind::Vnc
+            } else {
+                ConnKind::Http
+            };
+            self.api_conns[idx] = ApiConn {
+                build: None,
+                kind,
+                state: ApiConnState::SynRecvd,
+                local_port: dst_port,
+                peer_ip: src_ip,
+                peer_mac: src_mac,
+                peer_port: src_port,
+                our_una: isn.wrapping_add(1),
+                tx_acked: 0,
+                tx_sent: 0,
+                peer_seq,
+                peer_wnd: peer_wnd.max(1460),
+                peer_wscale,
+                peer_mss,
+                rx_buf: Vec::new(),
+                tx_buf: Vec::new(),
+                close_after_tx: false,
+                last_ns: now,
+                last_tx_ns: now,
+                vnc: if kind == ConnKind::Vnc {
+                    Some(crate::kvm::VncSession::new())
+                } else {
+                    None
+                },
+            };
+            self.reply_syn(idx);
+            return;
+        }
+
+        let Some(idx) = slot else {
+            return;
+        };
+        if (flags & TCP_RST) != 0 {
+            self.api_conns[idx].reset();
+            return;
+        }
+        self.api_conns[idx].last_ns = now;
+        let shift = self.api_conns[idx].peer_wscale.unwrap_or(0);
+        self.api_conns[idx].peer_wnd = peer_wnd.saturating_mul(1u32 << shift);
+
+        if self.api_conns[idx].state == ApiConnState::SynRecvd && (flags & TCP_ACK) != 0 {
+            if ack_num == self.api_conns[idx].our_una {
+                self.api_conns[idx].state = ApiConnState::Established;
+                if self.api_conns[idx].kind == ConnKind::Vnc {
+                    let c = &mut self.api_conns[idx];
+                    if let Some(mut vnc) = c.vnc.take() {
+                        vnc.on_accept(&mut c.tx_buf);
+                        c.vnc = Some(vnc);
+                    }
+                    self.pump_tx(idx);
+                }
+            }
+        } else if (flags & TCP_ACK) != 0 {
+            let c = &mut self.api_conns[idx];
+            let delta = ack_num.wrapping_sub(c.our_una) as usize;
+            if c.state == ApiConnState::FinWait {
+                if ack_num == c.our_una || (flags & TCP_FIN) != 0 {
+                    if (flags & TCP_FIN) != 0 {
+                        let fin_ack = seq.wrapping_add(payload.len() as u32).wrapping_add(1);
+                        let our_seq = c.our_una;
+                        self.send_tcp(
+                            src_mac,
+                            src_ip,
+                            dst_port,
+                            src_port,
+                            our_seq,
+                            fin_ack,
+                            TCP_ACK,
+                            &[],
+                        );
+                    }
+                    self.api_conns[idx].reset();
+                    return;
+                }
+            } else {
+                let in_flight = c.tx_sent.saturating_sub(c.tx_acked);
+                if delta > 0 && delta <= in_flight {
+                    c.tx_acked += delta;
+                    c.our_una = ack_num;
+                    c.last_tx_ns = now;
+                    // O(1) compaction: clear immediately when drained, or amortize once >256 KiB acked
+                    if c.tx_acked == c.tx_buf.len() {
+                        c.tx_buf.clear();
+                        c.tx_acked = 0;
+                        c.tx_sent = 0;
+                    } else if c.tx_acked >= 262_144 && c.tx_acked * 2 >= c.tx_buf.len() {
+                        c.tx_buf.drain(..c.tx_acked);
+                        c.tx_sent -= c.tx_acked;
+                        c.tx_acked = 0;
+                    }
+                }
+            }
+        }
+
+        if self.api_conns[idx].state == ApiConnState::Established && !payload.is_empty() {
+            let c = &mut self.api_conns[idx];
+            // A retransmission may start in an earlier segment. Only the suffix
+            // at RCV.NXT is new. A gap wraps to a large offset, even at rollover.
+            let skip = c.peer_seq.wrapping_sub(seq);
+            let fresh = payload.get(skip as usize..).unwrap_or_default();
+            if skip > 0 && !fresh.is_empty() {
+                self.receive.overlaps += 1;
+            } else if (skip as i32) < 0 {
+                self.receive.gaps += 1;
+            }
+            let max_rx = if c.kind == ConnKind::Vnc {
+                131_072
+            } else {
+                528_384
+            };
+            if c.rx_buf.len() + fresh.len() > max_rx {
+                // No more room for this message. Do not acknowledge discarded bytes.
+                let our_seq = c.our_nxt();
+                let peer_seq = c.peer_seq;
+                c.reset();
+                self.send_tcp(
+                    src_mac,
+                    src_ip,
+                    dst_port,
+                    src_port,
+                    our_seq,
+                    peer_seq,
+                    TCP_RST | TCP_ACK,
+                    &[],
+                );
+                return;
+            }
+            c.rx_buf.extend_from_slice(fresh);
+            c.peer_seq = c.peer_seq.wrapping_add(fresh.len() as u32);
+            let dispatch = !fresh.is_empty() && !c.close_after_tx;
+            self.ack_received(idx);
+            if dispatch {
+                self.dispatch_received(idx);
+            }
+        }
+        if (flags & TCP_FIN) != 0 && self.api_conns[idx].state != ApiConnState::Free {
+            let end = seq.wrapping_add(payload.len() as u32);
+            if end != self.api_conns[idx].peer_seq {
+                // FIN occupies sequence space after its payload. A hole must
+                // be filled before closing the receive side.
+                self.ack_received(idx);
+                return;
+            }
+            let fin_peer_seq = end.wrapping_add(1);
+            self.api_conns[idx].peer_seq = fin_peer_seq;
+            if self.api_conns[idx].state == ApiConnState::FinWait {
+                let our_seq = self.api_conns[idx].our_una;
+                self.send_tcp(
+                    src_mac,
+                    src_ip,
+                    dst_port,
+                    src_port,
+                    our_seq,
+                    fin_peer_seq,
+                    TCP_ACK,
+                    &[],
+                );
+                self.api_conns[idx].reset();
+            } else if !matches!(
+                self.api_conns[idx].state,
+                ApiConnState::WaitingLlm | ApiConnState::Streaming
+            ) && self.api_conns[idx].tx_acked >= self.api_conns[idx].tx_buf.len()
+            {
+                let our_seq = self.api_conns[idx].our_una;
+                self.send_tcp(
+                    src_mac,
+                    src_ip,
+                    dst_port,
+                    src_port,
+                    our_seq,
+                    fin_peer_seq,
+                    TCP_ACK | TCP_FIN,
+                    &[],
+                );
+                self.api_conns[idx].reset();
+            } else {
+                let our_seq = self.api_conns[idx].our_nxt();
+                self.send_tcp(
+                    src_mac,
+                    src_ip,
+                    dst_port,
+                    src_port,
+                    our_seq,
+                    fin_peer_seq,
+                    TCP_ACK,
+                    &[],
+                );
+                self.api_conns[idx].close_after_tx = true;
+            }
+            return;
+        }
+
+        if self.api_conns[idx].state == ApiConnState::Established {
+            self.pump_tx(idx);
+        }
+    }
+}

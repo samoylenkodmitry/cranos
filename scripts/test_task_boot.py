@@ -240,6 +240,8 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                     assert vnc.recv(length, socket.MSG_WAITALL).startswith(b"CranOS")
             health = request("/health")
             assert health["auth_required"] == bool(console_token)
+            for field in ("syn_retries", "late_syns", "overlaps", "gaps", "full"):
+                assert isinstance(health["tcp_rx"][field], int) and health["tcp_rx"][field] >= 0
             assert health["vnc_port"] == (0 if no_vnc else 5900)
             if console_token:
                 try:

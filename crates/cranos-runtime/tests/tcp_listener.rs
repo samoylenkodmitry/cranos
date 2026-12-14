@@ -1,0 +1,243 @@
+//! Feed an in-memory connection through the kernel listener. No NIC, hardware
+//! timer or guest instance is needed to reproduce retransmission orderings.
+extern crate alloc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[allow(dead_code)]
+#[path = "../../cranos-kernel/src/net/listener.rs"]
+mod listener;
+use listener::{ApiConn, ApiConnState};
+
+static LAST_REMOTE_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
+const API_PORT: u16 = 8080;
+const VNC_PORT: u16 = 5900;
+const TCP_MSS: usize = 1460;
+const TCP_SYN: u8 = 2;
+const TCP_ACK: u8 = 16;
+const TCP_RST: u8 = 4;
+const TCP_FIN: u8 = 1;
+
+mod cpu {
+    use super::*;
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    pub fn now_nanos() -> u64 {
+        NOW.fetch_add(1_000_001, Ordering::Relaxed)
+    }
+}
+mod tools {
+    pub struct BuildReceipt;
+}
+mod kvm {
+    pub struct VncSession;
+    impl VncSession {
+        pub fn new() -> Self {
+            Self
+        }
+        pub fn on_accept(&mut self, tx: &mut Vec<u8>) {
+            tx.push(1);
+        }
+        pub fn on_rx(&mut self, _: &mut Vec<u8>, _: &mut Vec<u8>) -> bool {
+            true
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Reply {
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    options: Vec<u8>,
+}
+
+struct NetStack {
+    receive: listener::ReceiveStats,
+    api_conns: [ApiConn; 1],
+    port: u16,
+    requests: Vec<Vec<u8>>,
+    replies: Vec<Reply>,
+}
+
+impl NetStack {
+    fn new(port: u16) -> Self {
+        Self {
+            api_conns: [ApiConn::new()],
+            receive: listener::ReceiveStats::default(),
+            port,
+            requests: vec![],
+            replies: vec![],
+        }
+    }
+    fn pump_tx(&mut self, _: usize) {}
+    fn vnc_port(&self) -> u16 {
+        VNC_PORT
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_tcp_opts(
+        &mut self,
+        _: [u8; 6],
+        _: [u8; 4],
+        _: u16,
+        _: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        opts: &[u8],
+        _: &[u8],
+    ) {
+        self.replies.push(Reply {
+            seq,
+            ack,
+            flags,
+            options: opts.to_vec(),
+        });
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn send_tcp(
+        &mut self,
+        mac: [u8; 6],
+        ip: [u8; 4],
+        local: u16,
+        peer: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        data: &[u8],
+    ) {
+        self.send_tcp_opts(mac, ip, local, peer, seq, ack, flags, &[], data);
+    }
+    fn handle_api_http_request(&mut self, idx: usize) {
+        self.requests
+            .push(std::mem::take(&mut self.api_conns[idx].rx_buf));
+        self.api_conns[idx].close_after_tx = true;
+    }
+    fn packet(&mut self, flags: u8, seq: u32, ack: u32, data: &[u8]) {
+        let mut h = vec![0; 20];
+        h[..2].copy_from_slice(&50001u16.to_be_bytes());
+        h[2..4].copy_from_slice(&self.port.to_be_bytes());
+        h[4..8].copy_from_slice(&seq.to_be_bytes());
+        h[8..12].copy_from_slice(&ack.to_be_bytes());
+        h[12] = 80;
+        h[13] = flags;
+        h.extend_from_slice(data);
+        self.handle_api_tcp([1; 6], [192, 0, 2, 1], &h);
+    }
+    fn open(&mut self, seq: u32) -> u32 {
+        self.packet(TCP_SYN, seq, 0, &[]);
+        let reply = self.replies.last().unwrap();
+        assert_eq!(reply.flags, TCP_SYN | TCP_ACK);
+        assert_eq!(reply.ack, seq.wrapping_add(1));
+        reply.seq.wrapping_add(1)
+    }
+}
+
+const POST: &[u8] = b"POST /input HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc";
+
+#[test]
+fn original_reply_still_opens_connection_after_repeated_syn() {
+    let mut n = NetStack::new(API_PORT);
+    let ack = n.open(100);
+    n.open(100);
+    n.packet(TCP_ACK, 101, ack, POST);
+    assert_eq!(n.requests, [POST]);
+    assert_eq!(n.replies[0], n.replies[1]);
+}
+
+#[test]
+fn repeated_syn_does_not_discard_received_headers() {
+    let mut n = NetStack::new(API_PORT);
+    let ack = n.open(100);
+    let cut = POST.len() - 3;
+    n.packet(TCP_ACK, 101, ack, &POST[..cut]);
+    n.packet(TCP_SYN, 100, 0, &[]);
+    n.packet(TCP_ACK, 101 + cut as u32, ack, &POST[cut..]);
+    assert_eq!(n.requests, [POST]);
+}
+
+#[test]
+fn retransmission_can_overlap_and_extend_a_partial_post() {
+    for isn in [100, u32::MAX - 4] {
+        let mut n = NetStack::new(API_PORT);
+        let ack = n.open(isn);
+        let seq = isn.wrapping_add(1);
+        n.packet(TCP_ACK, seq, ack, &POST[..POST.len() - 2]);
+        n.packet(TCP_ACK, seq, ack, POST);
+        n.packet(TCP_ACK, seq, ack, POST);
+        assert_eq!(n.requests, [POST]);
+        assert_eq!(
+            n.replies.last().unwrap().ack,
+            seq.wrapping_add(POST.len() as u32)
+        );
+    }
+}
+
+#[test]
+fn delayed_syn_preserves_vnc_session_and_queued_bytes() {
+    let mut n = NetStack::new(VNC_PORT);
+    let ack = n.open(400);
+    n.packet(TCP_ACK, 401, ack, b"hello");
+    n.packet(TCP_SYN, 400, 0, &[]);
+    assert!(n.api_conns[0].state == ApiConnState::Established);
+    assert_eq!(n.api_conns[0].tx_buf, [1]);
+    assert_eq!(n.api_conns[0].rx_buf, b"hello");
+}
+
+#[test]
+fn gap_and_reset_do_not_deliver_partial_request() {
+    let mut n = NetStack::new(API_PORT);
+    let ack = n.open(100);
+    n.packet(TCP_ACK, 120, ack, POST);
+    assert_eq!(n.replies.last().unwrap().ack, 101);
+    n.packet(TCP_ACK, 101, ack, &POST[..15]);
+    n.packet(TCP_RST, 116, ack, &[]);
+    n.packet(TCP_ACK, 116, ack, &POST[15..]);
+    assert!(n.requests.is_empty());
+    let ack = n.open(900);
+    n.packet(TCP_ACK, 901, ack, POST);
+    assert_eq!(n.requests, [POST]);
+}
+
+#[test]
+fn duplicate_open_preserves_original_window_negotiation() {
+    let mut n = NetStack::new(API_PORT);
+    let mut syn = [0u8; 24];
+    syn[..2].copy_from_slice(&50001u16.to_be_bytes());
+    syn[2..4].copy_from_slice(&API_PORT.to_be_bytes());
+    syn[12] = 6 << 4;
+    syn[13] = TCP_SYN;
+    syn[20..].copy_from_slice(&[3, 3, 0, 1]);
+    n.handle_api_tcp([1; 6], [192, 0, 2, 1], &syn);
+    // Zero is a valid shift. The retry omits the window scale option.
+    n.open(0);
+    assert_eq!(n.replies[0], n.replies[1]);
+    assert_eq!(n.replies[0].options.len(), 8);
+    assert_eq!(n.receive.syn_retries, 1);
+}
+
+#[test]
+fn out_of_order_fin_cannot_skip_missing_bytes() {
+    let mut n = NetStack::new(API_PORT);
+    let ack = n.open(50);
+    n.packet(TCP_ACK, 51, ack, &POST[..4]);
+    n.packet(TCP_ACK | TCP_FIN, 59, ack, &POST[8..]);
+    assert!(n.api_conns[0].state == ApiConnState::Established);
+    assert_eq!(n.replies.last().unwrap().ack, 55);
+    assert_eq!(n.receive.gaps, 1);
+    n.packet(TCP_ACK, 53, ack, &POST[2..]);
+    assert_eq!(n.requests, [POST]);
+    assert_eq!(n.receive.overlaps, 1);
+}
+
+#[test]
+fn receive_limit_never_acknowledges_dropped_bytes() {
+    let mut n = NetStack::new(VNC_PORT);
+    let ack = n.open(30);
+    n.packet(TCP_ACK, 31, ack, &[]);
+    n.api_conns[0].rx_buf.resize(131_072, 0);
+    n.packet(TCP_ACK, 31, ack, b"x");
+    assert!(n.api_conns[0].state == ApiConnState::Free);
+    let reset = n.replies.last().unwrap();
+    assert_eq!(reset.ack, 31);
+    assert_eq!(reset.flags, TCP_RST | TCP_ACK);
+}

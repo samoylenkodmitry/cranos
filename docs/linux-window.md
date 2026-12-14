@@ -102,6 +102,15 @@ The mouse paints tiles. The bottom row selects the color. Keys 1 through 8 selec
 
 ## Launch from chat or HTTP
 
+The HTTP and VNC listeners share cumulative TCP counters in `GET /health`
+under `tcp_rx`. A repeated handshake increments `syn_retries`. A SYN on
+a live stream increments `late_syns`. A segment that extends previously
+accepted bytes increments `overlaps`. A segment that starts beyond the
+next expected byte increments `gaps`. A new connection without a free slot
+increments `full`. Compare snapshots across a test. These counters cover
+all clients. A timeout can occur after an input event took effect. Check
+the guest event count before sending more input.
+
 A local model can call `vm_exec` with action `window`. The following request to `POST /tool` opens the sketch pad.
 
 ```json

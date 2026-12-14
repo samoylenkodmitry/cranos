@@ -78,6 +78,8 @@ static VkResult create_instance(const VkInstanceCreateInfo *info,
 }
 
 static void destroy_instance(VkInstance instance, const VkAllocationCallbacks *alloc) {
+    if (!instance)
+        return;
     struct dispatch *d = lookup(instance, 1);
     PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)d->gipa(instance, "vkDestroyInstance");
     destroy(instance, alloc);
@@ -124,6 +126,8 @@ static VkResult create_device(VkPhysicalDevice phys, const VkDeviceCreateInfo *i
 }
 
 static void destroy_device(VkDevice dev, const VkAllocationCallbacks *alloc) {
+    if (!dev)
+        return;
     struct dispatch *d = lookup(dev, 1);
     d->destroy(dev, alloc);
     free(d);

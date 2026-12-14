@@ -27,6 +27,8 @@ static VkResult extension(VkQueue q, uint32_t count, const VkSubmitInfo2 *ops, V
 }
 
 int main(void) {
+    destroy_instance(VK_NULL_HANDLE, NULL);
+    destroy_device(VK_NULL_HANDLE, NULL);
     char name[] = "/tmp/venus-queue-test.XXXXXX";
     int file = mkstemp(name);
     assert(file >= 0);

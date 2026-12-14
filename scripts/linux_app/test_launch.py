@@ -612,49 +612,188 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
 
     def test_steam_sh_passes_cef_disable_gpu_and_xwayland_size_under_venus(self) -> None:
         steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            prefix = root / "prefix"
-            (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
-            log_file = root / "wine.log"
+        for label, extra_env, expected_size in (
+            ("standalone_x11", {}, "1120x700"),
+            ("mixed_group_x11_geometry", {"CRANOS_X11_GEOMETRY": "1024x640"}, "1024x640"),
+            ("wayland_fallback", {"CRANOS_WAYLAND": "1"}, "1024x640"),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                prefix = root / "prefix"
+                (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
+                log_file = root / "wine.log"
 
-            fake_wine = bin_dir / "wine"
-            fake_wine.write_text(
-                f"#!/bin/bash\nprintf '%s\\n' \"$*\" >> '{log_file}'\n",
-                encoding="utf-8",
-            )
-            fake_wine.chmod(0o755)
-            fake_ws = bin_dir / "wineserver"
-            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-            fake_ws.chmod(0o755)
+                fake_wine = bin_dir / "wine"
+                fake_wine.write_text(
+                    f"#!/bin/bash\nprintf '%s\\n' \"$*\" >> '{log_file}'\n",
+                    encoding="utf-8",
+                )
+                fake_wine.chmod(0o755)
+                fake_ws = bin_dir / "wineserver"
+                fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+                fake_ws.chmod(0o755)
 
-            script = root / "steam.sh"
-            script.write_text(steam_sh, encoding="utf-8")
-            res = subprocess.run(
-                ["bash", str(script)],
-                text=True,
-                capture_output=True,
-                env={
+                script = root / "steam.sh"
+                script.write_text(steam_sh, encoding="utf-8")
+                env = {
                     "PATH": self._packaged_path(bin_dir),
                     "WINEPREFIX": str(prefix),
                     "CRANOS_VENUS": "1",
-                },
-                timeout=8,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            args = log_file.read_text(encoding="utf-8").strip()
-            self.assertIn("/desktop=Games,1120x700", args)
-            self.assertIn("-cef-disable-gpu", args)
+                    **extra_env,
+                }
+                res = subprocess.run(
+                    ["bash", str(script)],
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=8,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                args = log_file.read_text(encoding="utf-8").strip()
+                self.assertIn(f"/desktop=Games,{expected_size}", args)
+                self.assertIn("-cef-disable-gpu", args)
 
     def test_session_sh_isolates_xwayland_socket_from_winewayland_autoprobe(self) -> None:
         session_sh = (HERE / "session.sh").read_text(encoding="utf-8")
-        fallback = session_sh[session_sh.index("# The fallback X server"):]
+        wayland_branch = session_sh[: session_sh.index("# The fallback X server")]
+        self.assertIn("wl_socket=cranos-group-0", wayland_branch)
+        self.assertIn("export WAYLAND_DISPLAY=$wl_socket", wayland_branch)
+        self.assertIn('--socket "$wl_socket"', wayland_branch)
+
+        fallback = session_sh[session_sh.index("# The fallback X server") :]
         self.assertIn("unset CRANOS_WAYLAND WAYLAND_DISPLAY", fallback)
         self.assertIn("--socket xwayland-0", fallback)
         self.assertIn("WAYLAND_DISPLAY=xwayland-0 Xwayland :0 -shm", fallback)
         self.assertNotIn("wayland-0", fallback.replace("xwayland-0", ""))
+
+    def test_mixed_group_chrome_steam_isolates_wayland_socket_and_x11_geometry(self) -> None:
+        shared_sh = (HERE / "shared.sh").read_text(encoding="utf-8")
+        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+        self.assertIn("x11_geometry=1024x640", shared_sh)
+        self.assertIn('Xwayland :0 -shm -geometry "$x11_geometry"', shared_sh)
+        self.assertIn(
+            'unset WAYLAND_DISPLAY CRANOS_WAYLAND; CRANOS_X11_GEOMETRY=$x11_geometry DISPLAY=:0 GDK_BACKEND=x11 exec bash "/mnt/apps/$name.sh"',
+            shared_sh,
+        )
+
+        # shared.sh uses Bash 4+ associative arrays (`declare -A`) inside the Linux guest.
+        bash_bin = None
+        for cand in ("/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/bin/bash", "bash"):
+            try:
+                ver = subprocess.run(
+                    [cand, "-c", 'printf "%s" "${BASH_VERSINFO[0]}"'],
+                    text=True,
+                    capture_output=True,
+                    timeout=2,
+                )
+            except OSError:
+                continue
+            if ver.returncode == 0 and ver.stdout.isdigit() and int(ver.stdout) >= 4:
+                bash_bin = cand
+                break
+        if bash_bin is None:
+            return
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            mnt = root / "mnt"
+            (mnt / "etc").mkdir(parents=True)
+            (mnt / "apps").mkdir(parents=True)
+            (mnt / "etc/cran-group").write_text("chrome steam\n", encoding="utf-8")
+            (mnt / "apps/steam.x11").write_text("", encoding="utf-8")
+
+            prefix = root / "prefix"
+            (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
+            log_file = root / "mixed.log"
+            x0_sock = root / "X0"
+
+            (mnt / "apps/chrome.sh").write_text(
+                f"#!/bin/bash\nprintf 'CHROME:wl=%s cw=%s disp=%s\\n' "
+                f"\"${{WAYLAND_DISPLAY:-}}\" \"${{CRANOS_WAYLAND:-}}\" \"${{DISPLAY:-}}\" >> '{log_file}'\n",
+                encoding="utf-8",
+            )
+            (mnt / "apps/steam.sh").write_text(steam_sh, encoding="utf-8")
+
+            fake_xw = bin_dir / "Xwayland"
+            fake_xw.write_text(
+                f"#!/bin/bash\n"
+                f"printf 'XWAYLAND:wl=%s args=%s\\n' \"${{WAYLAND_DISPLAY:-}}\" \"$*\" >> '{log_file}'\n"
+                f"exec '{sys.executable}' -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(30)' '{x0_sock}'\n",
+                encoding="utf-8",
+            )
+            fake_xw.chmod(0o755)
+
+            fake_xfwm = bin_dir / "xfwm4"
+            fake_xfwm.write_text("#!/bin/bash\nexec sleep 30\n", encoding="utf-8")
+            fake_xfwm.chmod(0o755)
+
+            fake_xprop = bin_dir / "xprop"
+            fake_xprop.write_text(
+                "#!/bin/bash\nprintf '_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x1\\n'\n",
+                encoding="utf-8",
+            )
+            fake_xprop.chmod(0o755)
+
+            fake_wine = bin_dir / "wine"
+            fake_wine.write_text(
+                f"#!/bin/bash\nprintf 'STEAM_WINE:wl=%s cw=%s disp=%s geom=%s args=%s\\n' "
+                f"\"${{WAYLAND_DISPLAY:-}}\" \"${{CRANOS_WAYLAND:-}}\" \"${{DISPLAY:-}}\" "
+                f"\"${{CRANOS_X11_GEOMETRY:-}}\" \"$*\" >> '{log_file}'\n",
+                encoding="utf-8",
+            )
+            fake_wine.chmod(0o755)
+
+            fake_ws = bin_dir / "wineserver"
+            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            fake_ws.chmod(0o755)
+
+            # Use local UID and temporary /mnt and X0 paths so bash executes the real shared.sh logic.
+            patched = (
+                shared_sh
+                .replace("[[ $UID == 1000 ]]", "true")
+                .replace("/mnt/", f"{mnt}/")
+                .replace("/tmp/.X11-unix/X0", str(x0_sock))
+            )
+            script = root / "shared.sh"
+            script.write_text(patched, encoding="utf-8")
+            res = subprocess.run(
+                [bash_bin, str(script)],
+                text=True,
+                capture_output=True,
+                env={
+                    "PATH": self._packaged_path(bin_dir),
+                    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dev/null",
+                    "WAYLAND_DISPLAY": "cranos-group-0",
+                    "CRANOS_WAYLAND": "1",
+                    "CRANOS_VENUS": "1",
+                    "WINEPREFIX": str(prefix),
+                },
+                timeout=8,
+            )
+            self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(
+                any(
+                    line.startswith("XWAYLAND:wl=cranos-group-0 ")
+                    and "-shm -geometry 1024x640" in line
+                    for line in lines
+                ),
+                lines,
+            )
+            self.assertIn("CHROME:wl=cranos-group-0 cw=1 disp=", lines)
+            self.assertTrue(
+                any(
+                    line.startswith("STEAM_WINE:wl= cw= disp=:0 geom=1024x640 ")
+                    and "/desktop=Games,1024x640" in line
+                    and "-cef-disable-gpu" in line
+                    for line in lines
+                ),
+                lines,
+            )
 
 if __name__ == "__main__":
     unittest.main()

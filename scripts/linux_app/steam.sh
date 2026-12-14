@@ -166,8 +166,8 @@ if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_
 fi
 
 options=(-cef-disable-gpu -language english)
-desktop_size=1120x700
-if [[ ${CRANOS_WAYLAND:-0} == 1 ]]; then
+desktop_size=${CRANOS_X11_GEOMETRY:-1120x700}
+if [[ -z ${CRANOS_X11_GEOMETRY:-} && ${CRANOS_WAYLAND:-0} == 1 ]]; then
     desktop_size=1024x640
 fi
 if [[ -f /mnt/steam-no-cef-sandbox ]]; then

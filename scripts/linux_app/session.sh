@@ -26,11 +26,15 @@ if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
     fi
     app_name=${1##*/}
     if [[ ${CRANOS_WAYLAND:-0} == 1 && ! -e /mnt/apps/${app_name%.sh}.x11 && -x /mnt/wl_headless ]]; then
-        export WAYLAND_DISPLAY=wayland-0
+        wl_socket=wayland-0
+        if [[ $app_name == shared.sh ]]; then
+            wl_socket=cranos-group-0
+        fi
+        export WAYLAND_DISPLAY=$wl_socket
         export GBM_BACKEND=venus
         export GBM_BACKENDS_PATH=/usr/lib/gbm
         unset DISPLAY
-        wl_args=(--width 1024 --height 640 --drm /dev/dri/renderD128 --socket wayland-0)
+        wl_args=(--width 1024 --height 640 --drm /dev/dri/renderD128 --socket "$wl_socket")
         if [[ $app_name == shared.sh ]]; then
             wl_args+=(--switch-windows)
         fi
@@ -49,7 +53,7 @@ if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
         /mnt/wl_headless "${wl_args[@]}" &
         wl_pid=$!
         for ((i=0;i<100;i++)); do
-            test -S "$XDG_RUNTIME_DIR/wayland-0" && break
+            test -S "$XDG_RUNTIME_DIR/$wl_socket" && break
             kill -0 "$wl_pid" || exit 12
             sleep .03
         done

@@ -10,6 +10,87 @@ cleanup() {
 }
 trap cleanup EXIT
 
+unblock_steamvr_driver() {
+    local vrsettings="$1"
+    [[ -f $vrsettings ]] || return 0
+    local text
+    text=$(<"$vrsettings")
+    [[ $text == *'"driver_cranvr"'* && $text == *'"blocked_by_safe_mode"'* ]] || return 0
+    local key_re='("driver_cranvr"[[:space:]]*:[[:space:]]*)\{'
+    [[ $text =~ $key_re ]] || return 0
+    local match="${BASH_REMATCH[0]}"
+    local prefix="${text%%"$match"*}"
+    local rest="${text#*"$match"}"
+    local len=${#rest}
+    local i=0 depth=1 in_str=0 esc=0 ch
+    while (( i < len && depth > 0 )); do
+        ch="${rest:i:1}"
+        if (( in_str )); then
+            if (( esc )); then
+                esc=0
+            elif [[ $ch == '\' ]]; then
+                esc=1
+            elif [[ $ch == '"' ]]; then
+                in_str=0
+            fi
+        else
+            case "$ch" in
+                '"') in_str=1 ;;
+                '{') (( depth += 1 )) ;;
+                '}') (( depth -= 1 )) ;;
+            esac
+        fi
+        (( i += 1 ))
+    done
+    (( depth == 0 )) || return 0
+    local body="${rest:0:i}"
+    local suffix="${rest:i}"
+    local blocked_re='("blocked_by_safe_mode"[[:space:]]*:[[:space:]]*)true([^[:alnum:]_]|$)'
+    if [[ $body =~ $blocked_re ]]; then
+        local bmatch="${BASH_REMATCH[0]}"
+        local brepl="${BASH_REMATCH[1]}false${BASH_REMATCH[2]}"
+        local bpre="${body%%"$bmatch"*}"
+        local bpost="${body#*"$bmatch"}"
+        body="${bpre}${brepl}${bpost}"
+        printf '%s\n' "${prefix}${match}${body}${suffix}" > "$vrsettings"
+    fi
+}
+
+register_steamvr_driver() {
+    local steam_dir="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
+    local driver_manifest="$WINEPREFIX/drive_c/cranvr/steamvr/driver.vrdrivermanifest"
+    local steamvr_dir="$steam_dir/steamapps/common/SteamVR"
+    if [[ -f $driver_manifest && -d $steamvr_dir ]]; then
+        local users_dir="$WINEPREFIX/drive_c/users"
+        local user_dir=""
+        local cand
+        for cand in "${USER:-}" "${LOGNAME:-}"; do
+            if [[ -n $cand && -d "$users_dir/$cand" ]]; then
+                user_dir="$users_dir/$cand"
+                break
+            fi
+        done
+        if [[ -z $user_dir && -d $users_dir ]]; then
+            for cand in "$users_dir"/*; do
+                if [[ -d $cand && ${cand##*/} != Public ]]; then
+                    user_dir="$cand"
+                    break
+                fi
+            done
+        fi
+        if [[ -n $user_dir ]]; then
+            local openvr_dir="$user_dir/AppData/Local/openvr"
+            local vrpath="$openvr_dir/openvrpaths.vrpath"
+            local expected='{"config": ["C:\\Program Files (x86)\\Steam\\config"], "external_drivers": ["C:\\cranvr\\steamvr"], "jsonid": "vrpathreg", "log": ["C:\\Program Files (x86)\\Steam\\logs"], "runtime": ["C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR"], "version": 1}'
+            mkdir -p "$openvr_dir"
+            if [[ ! -f $vrpath || $(<"$vrpath") != "$expected" ]]; then
+                printf '%s' "$expected" > "$vrpath"
+            fi
+        fi
+    fi
+    unblock_steamvr_driver "$steam_dir/config/steamvr.vrsettings"
+}
+
 if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_VR_PORT:-} && -x /usr/bin/cranvr-nvenc-host ]]; then
     slot_sock="${CRANVR_SLOT_SOCKET:-/tmp/cranvr-slots.sock}"
     ctrl_file="${CRANVR_CONTROL_FILE:-/tmp/cranvr-control.txt}"
@@ -24,15 +105,20 @@ if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_
     if [[ -z ${CRANVR_CONTROL_FILE:-} ]]; then
         rm -f "$ctrl_file"
     fi
-    /usr/bin/cranvr-nvenc-host \
-        --cranos-nvenc-device "$CRANOS_NVENC_DEVICE" \
-        --drm-node /dev/dri/renderD128 \
-        --slot-socket "$slot_sock" \
-        --control-file "$ctrl_file" \
-        --port "$CRANOS_VR_PORT" \
-        --fps "${CRANVR_FPS:-90}" \
-        --eye-width "${CRANVR_EYE_WIDTH:-1024}" \
-        --mbps "${CRANVR_MBPS:-80}" &
+    vr_host_args=(
+        --cranos-nvenc-device "$CRANOS_NVENC_DEVICE"
+        --drm-node /dev/dri/renderD128
+        --slot-socket "$slot_sock"
+        --control-file "$ctrl_file"
+        --port "$CRANOS_VR_PORT"
+        --fps "${CRANVR_FPS:-90}"
+        --eye-width "${CRANVR_EYE_WIDTH:-1024}"
+        --mbps "${CRANVR_MBPS:-80}"
+    )
+    if [[ -n ${CRANVR_EYE_HEIGHT:-} ]]; then
+        vr_host_args+=(--eye-height "$CRANVR_EYE_HEIGHT")
+    fi
+    /usr/bin/cranvr-nvenc-host "${vr_host_args[@]}" &
     vr_host_pid=$!
     vr_ready=0
     for ((i = 0; i < ready_polls; i++)); do
@@ -50,6 +136,7 @@ if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_
         echo "steam.sh: timed out waiting for cranvr-nvenc-host socket $slot_sock" >&2
         exit 78
     fi
+    register_steamvr_driver
     export CRANVR_VK_LAYER=1
     export CRANVR_SLOT_SOCKET="$slot_sock"
     export BASALT_CONTROL="Z:${ctrl_file//\//\\}"

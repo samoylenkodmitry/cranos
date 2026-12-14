@@ -448,6 +448,7 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
     struct cranos_gpu_client_open_resp init_resp;
     memset(&init_resp, 0, sizeof(init_resp));
     init_resp.worker_pid = (uint32_t)getpid();
+    init_resp.flags = CRANOS_GPU_CLIENT_FLAG_RENDERER_DRAIN;
     init_resp.venus_capset_max_ver = max_ver;
     init_resp.venus_capset_max_size = max_size;
     if (rc != 0 || max_size == 0) {
@@ -1330,6 +1331,25 @@ int main(int argc, char **argv) {
             struct cranos_gpu_hello_resp hello;
             probe_service_caps(&hello, false);
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, 0, hdr.seq, &hello, sizeof(hello));
+            continue;
+        }
+
+        if (hdr.opcode == CRANOS_GPU_OP_RENDERER_DRAIN) {
+            // Only a service-wide terminal request can acknowledge the last
+            // renderer exit. Never force an unpin or stop a sibling to reply.
+            uint32_t status = CRANOS_GPU_OK;
+            if (hdr.client_generation || hdr.payload_len || hdr.status_or_flags || !hdr.seq) {
+                status = CRANOS_GPU_ERR_INVALID;
+            } else {
+                for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; ++i) {
+                    if (g_clients[i].in_use) status = CRANOS_GPU_ERR_RENDERER;
+                }
+                for (uint32_t i = 0; i < MAX_PINNED_BLOBS; ++i) {
+                    if (g_pins[i].in_use) status = CRANOS_GPU_ERR_RENDERER;
+                }
+            }
+            if (!send_msg(out_fd, hdr.opcode, status, hdr.client_generation, hdr.seq, NULL, 0)
+                || status == CRANOS_GPU_OK) break;
             continue;
         }
 

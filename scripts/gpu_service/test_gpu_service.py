@@ -47,6 +47,8 @@ OP_NVENC_ENCODE_SLOT = 21
 OP_NVENC_UNBIND_SLOT = 22
 OP_NVENC_SHUTDOWN = 23
 OP_NVENC_READ_CHUNK = 24
+OP_RENDERER_DRAIN = 25
+CLIENT_FLAG_RENDERER_DRAIN = 1
 
 OK = 0
 ERR_INVALID = 1
@@ -383,13 +385,18 @@ def main():
             st, body = rpc(s_client, OP_CLIENT_OPEN, 10, seq)
             seq += 1
             assert st == OK
-            pid_a, ver_a, sz_a, _ = struct.unpack("<IIII", body)
+            pid_a, ver_a, sz_a, flags = struct.unpack("<IIII", body)
+            assert flags & CLIENT_FLAG_RENDERER_DRAIN
 
             st, body = rpc(s_client, OP_CLIENT_OPEN, 20, seq)
             seq += 1
             assert st == OK
             pid_b, ver_b, sz_b, _ = struct.unpack("<IIII", body)
             assert pid_a != pid_b and sz_a == cap_size and sz_b == cap_size
+            for gen, payload, expected in ((10, b"", ERR_INVALID), (0, b"x", ERR_INVALID),
+                                           (0, b"", ERR_RENDERER)):
+                assert rpc(s_client, OP_RENDERER_DRAIN, gen, seq, payload) == (expected, b"")
+                seq += 1
             print(f"OPENED isolated workers: client10_pid={pid_a} client20_pid={pid_b}")
 
             # Reject stale/non-monotonic client_generation reuse
@@ -627,10 +634,28 @@ def main():
             assert st == OK and len(caps20) == cap_size
             print(f"NON-READING WORKER ISOLATION: 1 MiB blocked write timed out in {elapsed:.2f}s; client 20 still serves Venus capset")
 
+            # Keep one pin past the last close. A drain request must not free it.
+            context = struct.pack("<IIII", 1, CAPSET_VENUS, 5, 0) + b"drain"
+            assert rpc(s_client, OP_CTX_CREATE, 20, seq, context)[0] == OK
+            seq += 1
+            assert rpc(s_client, OP_CREATE_BLOB, 20, seq, blob_req)[0] == OK
+            seq += 1
+            assert rpc(s_client, OP_CTX_ATTACH_RESOURCE, 20, seq, struct.pack("<II", 1, 10))[0] == OK
+            seq += 1
+            assert rpc(s_client, OP_MAP_BLOB, 20, seq, struct.pack("<IIQ", 10, 0, 2002))[0] == OK
+            seq += 1
             for gen in (20, 30, 40):
                 st, _ = rpc(s_client, OP_CLIENT_CLOSE, gen, seq)
                 seq += 1
                 assert st == OK
+            assert rpc(s_client, OP_RENDERER_DRAIN, 0, seq) == (ERR_RENDERER, b"")
+            seq += 1
+            assert rpc(s_client, OP_CONFIRM_REVOCATION, 20, seq, struct.pack("<Q", 2002))[0] == OK
+            seq += 1
+            assert rpc(s_client, OP_RENDERER_DRAIN, 0, seq) == (OK, b"")
+            s_client.settimeout(2)
+            assert s_client.recv(1) == b""
+            print("RENDERER DRAIN: rejected live clients and held pin, confirmed final release")
         finally:
             s_client.close()
             proc.wait(timeout=10)

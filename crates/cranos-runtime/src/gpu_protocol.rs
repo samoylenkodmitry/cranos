@@ -79,6 +79,7 @@ pub enum Opcode {
     NvencUnbindSlot = 22,
     NvencShutdown = 23,
     NvencReadChunk = 24,
+    RendererDrain = 25,
 }
 
 impl Opcode {
@@ -108,6 +109,7 @@ impl Opcode {
             22 => Some(Self::NvencUnbindSlot),
             23 => Some(Self::NvencShutdown),
             24 => Some(Self::NvencReadChunk),
+            25 => Some(Self::RendererDrain),
             _ => None,
         }
     }
@@ -706,6 +708,9 @@ impl HelloResp {
         })
     }
 }
+
+/// The supervisor can confirm that all renderer workers and pins are gone.
+pub const CLIENT_FLAG_RENDERER_DRAIN: u32 = 1;
 
 /// Decoded `OP_CLIENT_OPEN` response payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

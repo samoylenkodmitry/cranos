@@ -25,7 +25,7 @@ use cranos_runtime::gpu_service::{ClientGrant, RevocationId, ShmWindow};
 use cranos_runtime::npt_plan::NptDiff;
 use cranos_runtime::nvenc_bridge::{LiveResourceInfo, NvencBridge};
 use cranos_runtime::surface::Binding;
-use cranos_runtime::venus_bridge::{GuestCompletion, GuestNptAction, VenusBridge};
+use cranos_runtime::venus_bridge::{GuestCompletion, GuestNptAction, RendererDrain, VenusBridge};
 
 use crate::npt::NptTable;
 
@@ -126,6 +126,7 @@ enum ServiceState {
 }
 
 static GPU_SERVICE: Mutex<ServiceState> = Mutex::new(ServiceState::Idle);
+static LAST_RENDERER_DRAIN: Mutex<&'static str> = Mutex::new("none");
 
 fn lock_state() -> std::sync::MutexGuard<'static, ServiceState> {
     GPU_SERVICE.lock().unwrap_or_else(|e| e.into_inner())
@@ -427,6 +428,14 @@ pub fn notify_service_vm_exited(error: Option<String>) {
                 if let Some(bridge) = svc.bridge.as_mut() {
                     bridge.mark_service_dead();
                 }
+                let outcome = match svc.bridge.as_ref().map(VenusBridge::renderer_drain) {
+                    Some(RendererDrain::Confirmed) => "confirmed",
+                    Some(RendererDrain::Rejected) => "rejected",
+                    Some(RendererDrain::TimedOut) => "timeout",
+                    Some(RendererDrain::Legacy) => "legacy",
+                    _ => "interrupted",
+                };
+                *LAST_RENDERER_DRAIN.lock().unwrap_or_else(|e| e.into_inner()) = outcome;
                 svc.nvenc.mark_service_dead();
                 svc.client_bindings.clear();
                 svc.service_tx_buf.clear();
@@ -584,9 +593,14 @@ pub fn guest_has_ready_reply_for_instance(instance: u64) -> bool {
         })
 }
 
-/// Returns `true` when all Venus app guests have detached and the GPU-service VM should exit.
+/// Stop VMRUN only after the negotiated renderer drain or its deadline.
+/// The stopping flag already excludes new leases during this interval.
 pub fn is_service_stopping() -> bool {
-    matches!(&*lock_state(), ServiceState::Active(svc) if svc.stopping)
+    let mut guard = lock_state();
+    let ServiceState::Active(svc) = &mut *guard else { return false };
+    svc.stopping && !svc.bridge.as_mut().is_some_and(|bridge| {
+        bridge.waiting_for_renderers(crate::cpu::now_nanos())
+    })
 }
 
 /// Returns `true` when the GPU-service VM should receive priority scheduling ticks.
@@ -676,9 +690,13 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
             continue;
         }
         let is_hello = frame.header.opcode == Opcode::Hello;
+        let is_drain = frame.header.opcode == Opcode::RendererDrain;
         let encoded = frame.encode()?;
         if let Some(bridge) = svc.bridge.as_mut() {
             let was_ready = bridge.is_service_ready();
+            if is_drain {
+                bridge.waiting_for_renderers(crate::cpu::now_nanos());
+            }
             if let Err(err) = bridge.push_service_rx(&encoded)
                 && first_err.is_none()
             {
@@ -852,8 +870,10 @@ fn opt_u32_json(v: Option<u32>) -> String {
 /// JSON diagnostic summary of the on-demand GPU-service micro-VM and Venus bridge.
 pub fn status_json() -> String {
     let bar1 = crate::fb::bar1_console_diag();
+    let guard = lock_state();
+    let drain = *LAST_RENDERER_DRAIN.lock().unwrap_or_else(|e| e.into_inner());
     let bar1_fields = format!(
-        r#","bar1_writes_allowed":{},"bar1_shift_bytes":{},"bar1_top_shadow":{},"bar1_top_pixel":{},"bar1_mid_shadow":{},"bar1_mid_pixel":{}"#,
+        r#","last_renderer_drain":"{drain}","bar1_writes_allowed":{},"bar1_shift_bytes":{},"bar1_top_shadow":{},"bar1_top_pixel":{},"bar1_mid_shadow":{},"bar1_mid_pixel":{}"#,
         bar1.writes_allowed,
         bar1.shift_bytes,
         opt_u32_json(bar1.top_shadow),
@@ -861,7 +881,7 @@ pub fn status_json() -> String {
         opt_u32_json(bar1.mid_shadow),
         opt_u32_json(bar1.mid_pixel),
     );
-    match &*lock_state() {
+    match &*guard {
         ServiceState::Idle => format!(
             r#"{{"active":false,"ready":false,"clients":0,"active_spans":0,"pending_unmaps":0{bar1_fields}}}"#,
         ),
@@ -935,6 +955,10 @@ fn release_client_ref() {
                 if svc.refcount == 0 {
                     if !svc.stopping {
                         started_stopping = true;
+                        if svc.service_vm_alive && let Some(bridge) = svc.bridge.as_mut() {
+                            bridge.begin_renderer_drain(crate::cpu::now_nanos());
+                            svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+                        }
                     }
                     svc.stopping = true;
                 }

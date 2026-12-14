@@ -11,19 +11,38 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_VR_PORT:-} && -x /usr/bin/cranvr-nvenc-host ]]; then
+    slot_sock="${CRANVR_SLOT_SOCKET:-/tmp/cranvr-slots.sock}"
+    ctrl_file="${CRANVR_CONTROL_FILE:-/tmp/cranvr-control.txt}"
+    rm -f "$slot_sock" "$ctrl_file"
     /usr/bin/cranvr-nvenc-host \
         --cranos-nvenc-device "$CRANOS_NVENC_DEVICE" \
         --drm-node /dev/dri/renderD128 \
-        --slot-socket /tmp/cranvr-slots.sock \
-        --control-file /tmp/cranvr-control.txt \
+        --slot-socket "$slot_sock" \
+        --control-file "$ctrl_file" \
         --port "$CRANOS_VR_PORT" \
         --fps "${CRANVR_FPS:-90}" \
         --eye-width "${CRANVR_EYE_WIDTH:-1024}" \
         --mbps "${CRANVR_MBPS:-80}" &
     vr_host_pid=$!
+    vr_ready=0
+    for _ in $(seq 1 "${CRANVR_READY_POLLS:-50}"); do
+        if [[ -S $slot_sock && -s $ctrl_file ]] && kill -0 "$vr_host_pid" 2>/dev/null; then
+            vr_ready=1
+            break
+        fi
+        if ! kill -0 "$vr_host_pid" 2>/dev/null; then
+            echo "steam.sh: cranvr-nvenc-host exited before initializing $slot_sock" >&2
+            exit 78
+        fi
+        sleep 0.1
+    done
+    if [[ $vr_ready != 1 ]]; then
+        echo "steam.sh: timed out waiting for cranvr-nvenc-host socket $slot_sock" >&2
+        exit 78
+    fi
     export CRANVR_VK_LAYER=1
-    export CRANVR_SLOT_SOCKET=/tmp/cranvr-slots.sock
-    export BASALT_CONTROL='Z:\tmp\cranvr-control.txt'
+    export CRANVR_SLOT_SOCKET="$slot_sock"
+    export BASALT_CONTROL="Z:${ctrl_file//\//\\}"
     export DXVK_DEBUG=markers
 fi
 

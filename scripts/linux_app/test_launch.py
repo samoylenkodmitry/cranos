@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -184,10 +185,15 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             prefix = root / "prefix"
             (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
             log_file = root / "calls.log"
+            sock_file = root / "slots.sock"
+            ctrl_file = root / "control.txt"
 
             fake_host = bin_dir / "cranvr-nvenc-host"
             fake_host.write_text(
-                f"#!/bin/bash\nprintf 'HOST:%s\\n' \"$*\" >> '{log_file}'\nexec sleep 30\n",
+                f"#!/bin/bash\n"
+                f"printf 'HOST:%s\\n' \"$*\" >> '{log_file}'\n"
+                f"sleep 0.2\n"
+                f"exec '{sys.executable}' -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
                 encoding="utf-8",
             )
             fake_host.chmod(0o755)
@@ -219,24 +225,71 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                     "CRANOS_VENUS": "1",
                     "CRANOS_NVENC_DEVICE": "/dev/null",
                     "CRANOS_VR_PORT": "9950",
+                    "CRANVR_SLOT_SOCKET": str(sock_file),
+                    "CRANVR_CONTROL_FILE": str(ctrl_file),
                 },
-                timeout=5,
+                timeout=8,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             lines = log_file.read_text(encoding="utf-8").splitlines()
             self.assertTrue(
                 any(
-                    "HOST:--cranos-nvenc-device /dev/null --drm-node /dev/dri/renderD128 "
-                    "--slot-socket /tmp/cranvr-slots.sock --control-file /tmp/cranvr-control.txt "
-                    "--port 9950" in line
+                    f"HOST:--cranos-nvenc-device /dev/null --drm-node /dev/dri/renderD128 "
+                    f"--slot-socket {sock_file} --control-file {ctrl_file} "
+                    f"--port 9950" in line
                     for line in lines
                 ),
                 lines,
             )
+            expected_ctrl = "Z:" + str(ctrl_file).replace("/", "\\")
             self.assertIn(
-                "WINE:layer=1 sock=/tmp/cranvr-slots.sock ctrl=Z:\\tmp\\cranvr-control.txt dxvk=markers",
+                f"WINE:layer=1 sock={sock_file} ctrl={expected_ctrl} dxvk=markers",
                 lines,
             )
+
+    def test_steam_sh_fails_closed_when_cranvr_nvenc_host_exits_or_stalls(self) -> None:
+        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+        for mode, host_body in (
+            ("early_exit", "#!/bin/bash\nexit 1\n"),
+            ("never_ready", "#!/bin/bash\nexec sleep 30\n"),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                prefix = root / "prefix"
+                (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
+                wine_marker = root / "wine_ran"
+
+                fake_host = bin_dir / "cranvr-nvenc-host"
+                fake_host.write_text(host_body, encoding="utf-8")
+                fake_host.chmod(0o755)
+
+                fake_wine = bin_dir / "wine"
+                fake_wine.write_text(f"#!/bin/bash\ntouch '{wine_marker}'\n", encoding="utf-8")
+                fake_wine.chmod(0o755)
+
+                patched = steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host))
+                script = root / "steam.sh"
+                script.write_text(patched, encoding="utf-8")
+                res = subprocess.run(
+                    ["bash", str(script)],
+                    text=True,
+                    capture_output=True,
+                    env={
+                        "PATH": f"{bin_dir}:/usr/bin:/bin",
+                        "WINEPREFIX": str(prefix),
+                        "CRANOS_VENUS": "1",
+                        "CRANOS_NVENC_DEVICE": "/dev/null",
+                        "CRANOS_VR_PORT": "9950",
+                        "CRANVR_SLOT_SOCKET": str(root / "missing.sock"),
+                        "CRANVR_CONTROL_FILE": str(root / "missing.txt"),
+                        "CRANVR_READY_POLLS": "3",
+                    },
+                    timeout=5,
+                )
+                self.assertEqual(res.returncode, 78, (res.stdout, res.stderr))
+                self.assertFalse(wine_marker.exists(), "Wine must not start when VR host is not ready")
 
 
 if __name__ == "__main__":

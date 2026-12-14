@@ -1,6 +1,6 @@
 # Windows applications under CranOS
 
-The [Linux launcher](linux-window.md) starts a disposable AMD SVM guest. Wine runs inside that guest as UID 1000. The Wine configuration tool and the Steam client use the same X11 and input path as Chrome. The guest mounts a writable overlay on a read-only Wine prefix. A temporary launch discards its files on close. A [saved launch](linux-homes.md) keeps the upper layer on the application's private volume. Each boot creates a clean overlay work directory. The current guest uses Mesa software rendering. It has no path to the host GPU or headset.
+The [Linux launcher](linux-window.md) starts a disposable AMD SVM guest. Wine runs inside that guest as UID 1000. The Wine configuration tool and the Steam client use the same X11 and input path as Chrome. The guest mounts a writable overlay on a read-only Wine prefix. A temporary launch discards its files on close. A [saved launch](linux-homes.md) keeps the upper layer on the application's private volume. Each boot creates a clean overlay work directory. The base Wine example uses Mesa software rendering. A [Venus guest](venus-guest.md) can use the host GPU through the CranOS GPU service.
 
 ## Wine
 
@@ -35,7 +35,13 @@ The second command accepts the original Steam directory directly. A separate exp
 
 The optional `--lavapipe /path/to/vulkan-swrast/usr` includes the CPU Vulkan driver. The machine needs vulkan-tools and matching Mesa dependencies. The catalog gives Steam 3072 MiB and public TCP and UDP ports 27015 through 27050 in addition to web access. The [Valve port list](https://help.steampowered.com/en/faqs/view/2ea8-4d75-da21-31eb) covers other services. The Steam grant leaves local network access disabled.
 
-Wine 11.22 crashed in Steam's embedded browser helper during the initial tests. The optional `--steam-no-cef-sandbox` build flag disables the Chromium Embedded Framework sandbox inside Steam. This reduces isolation between web content and other processes in the guest. The launcher labels that session **Steam (CEF sandbox off)**. The flag leaves Chrome and other guests unchanged. Treat this mode as a short compatibility test. Avoid entering a password or storing a login in it. Use the [Steam mobile app](https://store.steampowered.com/mobile/?show=steamapp) for any owner-approved sign-in. Keep the QR code and account screens out of recordings. A new launch requires a new sign-in. Local saves in the overlay disappear at close.
+Wine 11.22 crashed in Steam's embedded browser helper during the initial tests. The optional `--steam-no-cef-sandbox` build flag disables the Chromium Embedded Framework sandbox inside Steam. This reduces isolation between web content and other processes in the guest. The launcher labels that session **Steam (CEF sandbox off)**. The flag leaves Chrome and other guests unchanged. Treat this mode as a short compatibility test. Avoid entering a password or storing a login in it. Use the [Steam mobile app](https://store.steampowered.com/mobile/?show=steamapp) for any owner-approved sign-in. Keep the QR code and account screens out of recordings. A temporary launch discards the login and local saves on close.
+
+## SteamVR capture
+
+The VR launcher starts the CranVR encoder in the guest before Steam. The SteamVR driver creates stereo textures in `vrserver.exe`. The CranVR Vulkan layer recognizes the slot names on those textures. The layer stays enabled for the Wine session because its manifest uses an environment variable shared by the child processes.
+
+The launcher appends `[vrserver.exe];dxvk.enableDebugUtils=True` to `DXVK_CONFIG`. DXVK 3.2.1 forwards image names for that process. Other programs keep their own settings. The Windows build ignores configuration strings of 260 characters or more. The launcher keeps the original string and falls back to the previous global markers setting if the added section would reach that limit. An explicit `DXVK_DEBUG` setting remains in effect.
 
 ## Boot test
 

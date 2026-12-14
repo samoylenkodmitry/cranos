@@ -162,7 +162,16 @@ if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_
     export CRANVR_VK_LAYER=1
     export CRANVR_SLOT_SOCKET="$slot_sock"
     export BASALT_CONTROL="Z:${ctrl_file//\//\\}"
-    export DXVK_DEBUG=markers
+    # The SteamVR driver names the stereo textures in vrserver. DXVK 3.2.1
+    # forwards those names with Capture alone. Leave game annotations off.
+    vr_config="${DXVK_CONFIG:+$DXVK_CONFIG;}[vrserver.exe];dxvk.enableDebugUtils=True"
+    # Windows DXVK drops the entire variable at MAX_PATH. Preserve a long
+    # caller configuration and keep the previous capture path in that case.
+    if (( ${#vr_config} < 260 )); then
+        export DXVK_CONFIG="$vr_config"
+    else
+        export DXVK_DEBUG="${DXVK_DEBUG:-markers}"
+    fi
 fi
 
 options=(-cef-disable-gpu -language english)

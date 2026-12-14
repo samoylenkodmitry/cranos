@@ -157,6 +157,37 @@ class Image:
         self.binary(probe_bin, "nvenc_guest_probe")
         self.put(HERE / "nvencprobe.sh", "apps/nvencprobe.sh")
 
+    def install_cranvr_vk_layer(self, build, layer_dir):
+        """Build or install libcranvr_vk_layer.so + implicit_layer.d JSON for zero-copy VR slot export."""
+        src = Path(layer_dir)
+        manifest = src / "cranvr_vk_layer.json"
+        if not manifest.is_file():
+            raise ValueError(f"missing cranvr_vk_layer.json under {src}")
+        prebuilt = src / "libcranvr_vk_layer.so"
+        source = src / "cranvr_vk_layer.c"
+        if prebuilt.is_file():
+            so_path = prebuilt
+        elif source.is_file():
+            so_path = build / "libcranvr_vk_layer.so"
+            subprocess.run([
+                "cc", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+                source, "-o", so_path, "-lpthread",
+            ], check=True)
+        else:
+            raise ValueError(f"missing libcranvr_vk_layer.so or cranvr_vk_layer.c under {src}")
+        self.binary(so_path, "usr/lib/libcranvr_vk_layer.so")
+        self.put(manifest, "usr/share/vulkan/implicit_layer.d/cranvr_vk_layer.json")
+
+    def install_steamvr_driver(self, driver_dir):
+        """Install cranvr's SteamVR driver (driver.vrdrivermanifest + driver_cranvr.dll) into Wine C:\\cranvr\\steamvr."""
+        src = Path(driver_dir)
+        manifest = src / "driver.vrdrivermanifest"
+        dll = src / "bin/win64/driver_cranvr.dll"
+        if not manifest.is_file() or not dll.is_file():
+            raise ValueError(f"missing driver.vrdrivermanifest or bin/win64/driver_cranvr.dll under {src}")
+        dst = self.root / "prefix/drive_c/cranvr/steamvr"
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+
     def install_dxvk(self, dxvk_dir):
         """Install DXVK Direct3D-over-Vulkan DLLs into the Wine prefix."""
         src = Path(dxvk_dir)
@@ -328,6 +359,10 @@ def main():
                         help="include a Milestone 7 Vulkan -> NVENC side-channel probe in LINUX.CFG (requires --venus)")
     parser.add_argument("--cranvr-nvenc-host", type=Path,
                         help="optional prebuilt Linux x86_64 cranvr-nvenc-host binary to include for VR streaming (requires --web or --vr-net)")
+    parser.add_argument("--cranvr-vk-layer", type=Path,
+                        help="optional directory containing cranvr_vk_layer.c (or libcranvr_vk_layer.so) and cranvr_vk_layer.json (requires --venus)")
+    parser.add_argument("--steamvr-driver", type=Path,
+                        help="optional built cranvr SteamVR driver directory (driver.vrdrivermanifest + bin/win64/driver_cranvr.dll; requires --wine or --steam)")
     parser.add_argument("--vr-net", metavar="KERNEL_RELEASE",
                         help="include /mnt/net and tun.ko for scoped offline VR LAN grants without enabling +web")
     parser.add_argument("--dxvk", type=Path,
@@ -344,6 +379,10 @@ def main():
         parser.error(f"missing --cranvr-nvenc-host binary: {args.cranvr_nvenc_host}")
     if args.cranvr_nvenc_host and not (args.web or args.vr_net):
         parser.error("--cranvr-nvenc-host needs --web or --vr-net with the guest kernel release")
+    if args.cranvr_vk_layer and not args.venus:
+        parser.error("--cranvr-vk-layer needs --venus")
+    if args.steamvr_driver and not (args.wine or args.steam):
+        parser.error("--steamvr-driver needs --wine or --steam")
     if args.vr_net and args.web and args.vr_net != args.web:
         parser.error("--vr-net and --web need the same kernel release")
     if args.vr_net and args.wine and args.vr_net != args.wine:
@@ -414,6 +453,8 @@ def main():
             catalog += "desktop nvencprobe+render=venus+nvenc NVENC Guest Probe\n"
         if args.cranvr_nvenc_host:
             image.binary(args.cranvr_nvenc_host, "usr/bin/cranvr-nvenc-host")
+        if args.cranvr_vk_layer:
+            image.install_cranvr_vk_layer(temp, args.cranvr_vk_layer)
         if args.calculator:
             image.calculator()
             catalog += "desktop calc Calculator\n"
@@ -423,6 +464,8 @@ def main():
             image.wine(args.wine or args.web, args.steam, args.game, args.wine_font)
             if args.dxvk:
                 image.install_dxvk(args.dxvk)
+            if args.steamvr_driver:
+                image.install_steamvr_driver(args.steamvr_driver)
             catalog += f"desktop wine{render_opt} Wine configuration\n"
         if args.steam:
             label = "Steam for Windows"

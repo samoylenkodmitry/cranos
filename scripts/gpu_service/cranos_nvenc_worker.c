@@ -86,6 +86,7 @@ struct cached_slot {
     CUarray cu_arr;
     NV_ENC_REGISTERED_PTR reg_ptr;
     VkBuffer vk_buf;
+    VkImage vk_img;
     VkDeviceMemory vk_mem;
 };
 
@@ -117,6 +118,8 @@ struct vk_dmabuf_ctx {
     PFN_vkBeginCommandBuffer begin_cmd_buf;
     PFN_vkEndCommandBuffer end_cmd_buf;
     PFN_vkCmdCopyBuffer cmd_copy_buf;
+    PFN_vkCmdPipelineBarrier cmd_pipeline_barrier;
+    PFN_vkCmdCopyImageToBuffer cmd_copy_img_to_buf;
     PFN_vkCreateFence create_fence;
     PFN_vkDestroyFence destroy_fence;
     PFN_vkWaitForFences wait_fences;
@@ -126,9 +129,13 @@ struct vk_dmabuf_ctx {
     PFN_vkCreateBuffer create_buf;
     PFN_vkDestroyBuffer destroy_buf;
     PFN_vkGetBufferMemoryRequirements get_buf_reqs;
+    PFN_vkCreateImage create_img;
+    PFN_vkDestroyImage destroy_img;
+    PFN_vkGetImageMemoryRequirements get_img_reqs;
     PFN_vkAllocateMemory alloc_mem;
     PFN_vkFreeMemory free_mem;
     PFN_vkBindBufferMemory bind_buf_mem;
+    PFN_vkBindImageMemory bind_img_mem;
     PFN_vkGetMemoryFdKHR get_mem_fd;
     PFN_vkGetMemoryFdPropertiesKHR get_mem_fd_props;
 };
@@ -265,6 +272,9 @@ static void nvenc_release_surface(struct nvenc_session *s, struct cached_slot *s
         if (s->vk.dev != VK_NULL_HANDLE) {
             if (s->vk.queue != VK_NULL_HANDLE && s->vk.queue_wait_idle) {
                 s->vk.queue_wait_idle(s->vk.queue);
+            }
+            if (slot->vk_img != VK_NULL_HANDLE && s->vk.destroy_img) {
+                s->vk.destroy_img(s->vk.dev, slot->vk_img, NULL);
             }
             if (slot->vk_buf != VK_NULL_HANDLE && s->vk.destroy_buf) {
                 s->vk.destroy_buf(s->vk.dev, slot->vk_buf, NULL);
@@ -810,6 +820,8 @@ static int vk_dmabuf_ensure(struct nvenc_session *s) {
     vk->begin_cmd_buf = (PFN_vkBeginCommandBuffer)get_dev_proc(vk->dev, "vkBeginCommandBuffer");
     vk->end_cmd_buf = (PFN_vkEndCommandBuffer)get_dev_proc(vk->dev, "vkEndCommandBuffer");
     vk->cmd_copy_buf = (PFN_vkCmdCopyBuffer)get_dev_proc(vk->dev, "vkCmdCopyBuffer");
+    vk->cmd_pipeline_barrier = (PFN_vkCmdPipelineBarrier)get_dev_proc(vk->dev, "vkCmdPipelineBarrier");
+    vk->cmd_copy_img_to_buf = (PFN_vkCmdCopyImageToBuffer)get_dev_proc(vk->dev, "vkCmdCopyImageToBuffer");
     vk->create_fence = (PFN_vkCreateFence)get_dev_proc(vk->dev, "vkCreateFence");
     vk->destroy_fence = (PFN_vkDestroyFence)get_dev_proc(vk->dev, "vkDestroyFence");
     vk->wait_fences = (PFN_vkWaitForFences)get_dev_proc(vk->dev, "vkWaitForFences");
@@ -819,17 +831,23 @@ static int vk_dmabuf_ensure(struct nvenc_session *s) {
     vk->create_buf = (PFN_vkCreateBuffer)get_dev_proc(vk->dev, "vkCreateBuffer");
     vk->destroy_buf = (PFN_vkDestroyBuffer)get_dev_proc(vk->dev, "vkDestroyBuffer");
     vk->get_buf_reqs = (PFN_vkGetBufferMemoryRequirements)get_dev_proc(vk->dev, "vkGetBufferMemoryRequirements");
+    vk->create_img = (PFN_vkCreateImage)get_dev_proc(vk->dev, "vkCreateImage");
+    vk->destroy_img = (PFN_vkDestroyImage)get_dev_proc(vk->dev, "vkDestroyImage");
+    vk->get_img_reqs = (PFN_vkGetImageMemoryRequirements)get_dev_proc(vk->dev, "vkGetImageMemoryRequirements");
     vk->alloc_mem = (PFN_vkAllocateMemory)get_dev_proc(vk->dev, "vkAllocateMemory");
     vk->free_mem = (PFN_vkFreeMemory)get_dev_proc(vk->dev, "vkFreeMemory");
     vk->bind_buf_mem = (PFN_vkBindBufferMemory)get_dev_proc(vk->dev, "vkBindBufferMemory");
+    vk->bind_img_mem = (PFN_vkBindImageMemory)get_dev_proc(vk->dev, "vkBindImageMemory");
     vk->get_mem_fd = (PFN_vkGetMemoryFdKHR)get_dev_proc(vk->dev, "vkGetMemoryFdKHR");
     vk->get_mem_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)get_dev_proc(vk->dev, "vkGetMemoryFdPropertiesKHR");
     if (!vk->destroy_dev || !vk->get_queue || !vk->create_cmd_pool || !vk->destroy_cmd_pool
         || !vk->alloc_cmd_bufs || !vk->reset_cmd_buf || !vk->begin_cmd_buf || !vk->end_cmd_buf
-        || !vk->cmd_copy_buf || !vk->create_fence || !vk->destroy_fence || !vk->wait_fences
+        || !vk->cmd_copy_buf || !vk->cmd_pipeline_barrier || !vk->cmd_copy_img_to_buf
+        || !vk->create_fence || !vk->destroy_fence || !vk->wait_fences
         || !vk->reset_fences || !vk->queue_submit || !vk->queue_wait_idle || !vk->create_buf
-        || !vk->destroy_buf || !vk->get_buf_reqs || !vk->alloc_mem || !vk->free_mem
-        || !vk->bind_buf_mem || !vk->get_mem_fd || !vk->get_mem_fd_props) {
+        || !vk->destroy_buf || !vk->get_buf_reqs || !vk->create_img || !vk->destroy_img
+        || !vk->get_img_reqs || !vk->alloc_mem || !vk->free_mem
+        || !vk->bind_buf_mem || !vk->bind_img_mem || !vk->get_mem_fd || !vk->get_mem_fd_props) {
         vk_dmabuf_destroy(s);
         return CRANOS_NVENC_ERR_CUDA;
     }
@@ -941,13 +959,20 @@ static int nvenc_import_dmabuf_slot(
         close(ext_fd);
         return CRANOS_NVENC_ERR_NOT_INIT;
     }
-    /* Wire protocol carries linear pitch + offset with no DRM format modifier; keep tiled
-     * pitch == 0 restricted to the OPAQUE_FD dedicated CUDA-array path. */
-    if (pitch == 0 || pitch < s->width * 4u) {
+    bool tiled = (pitch == 0);
+    if (tiled) {
+        /* Dedicated VK_IMAGE_TILING_OPTIMAL DMA-BUF imports bind at offset 0. */
+        if (offset != 0) {
+            close(ext_fd);
+            return CRANOS_NVENC_ERR_INVALID;
+        }
+    } else if (pitch < s->width * 4u) {
         close(ext_fd);
         return CRANOS_NVENC_ERR_INVALID;
     }
-    uint64_t min_bytes = (uint64_t)pitch * (uint64_t)s->height;
+    uint64_t min_bytes = tiled
+        ? ((uint64_t)s->width * (uint64_t)s->height * 4ULL)
+        : ((uint64_t)pitch * (uint64_t)s->height);
     if (mem_size == 0 || offset > mem_size || min_bytes > mem_size - offset) {
         close(ext_fd);
         return CRANOS_NVENC_ERR_INVALID;
@@ -973,6 +998,92 @@ static int nvenc_import_dmabuf_slot(
         fprintf(stderr, "nvenc: vkGetMemoryFdPropertiesKHR(DMA_BUF) failed\n");
         close(ext_fd);
         return CRANOS_NVENC_ERR_CUDA;
+    }
+
+    if (tiled) {
+        VkExternalMemoryImageCreateInfo emi = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        };
+        VkImageCreateInfo ici = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &emi,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = (s->buffer_fmt == NV_ENC_BUFFER_FORMAT_ABGR)
+                ? VK_FORMAT_R8G8B8A8_UNORM
+                : VK_FORMAT_B8G8R8A8_UNORM,
+            .extent = { s->width, s->height, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                | VK_IMAGE_USAGE_SAMPLED_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        VkImage img = VK_NULL_HANDLE;
+        if (vk->create_img(vk->dev, &ici, NULL, &img) != VK_SUCCESS) {
+            close(ext_fd);
+            return CRANOS_NVENC_ERR_CUDA;
+        }
+        VkMemoryRequirements imr;
+        vk->get_img_reqs(vk->dev, img, &imr);
+        VkDeviceSize alloc_size = (mem_size >= (uint64_t)imr.size) ? mem_size : imr.size;
+        if ((uint64_t)alloc_size > (uint64_t)fd_sz) {
+            vk->destroy_img(vk->dev, img, NULL);
+            close(ext_fd);
+            return CRANOS_NVENC_ERR_INVALID;
+        }
+        uint32_t valid_bits = imr.memoryTypeBits & fdp.memoryTypeBits;
+        int mt = vk_find_mem_type(&vk->mem_props, valid_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt < 0) {
+            fprintf(stderr, "nvenc: no DEVICE_LOCAL tiled DMA-BUF memory type (img=0x%x fd=0x%x)\n",
+                    imr.memoryTypeBits, fdp.memoryTypeBits);
+            vk->destroy_img(vk->dev, img, NULL);
+            close(ext_fd);
+            return CRANOS_NVENC_ERR_CUDA;
+        }
+        VkMemoryDedicatedAllocateInfo dai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .image = img,
+        };
+        VkImportMemoryFdInfoKHR imp = {
+            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+            .pNext = &dai,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            .fd = ext_fd,
+        };
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &imp,
+            .allocationSize = alloc_size,
+            .memoryTypeIndex = (uint32_t)mt,
+        };
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (vk->alloc_mem(vk->dev, &mai, NULL, &mem) != VK_SUCCESS) {
+            fprintf(stderr, "nvenc: vkAllocateMemory(tiled DMA_BUF import) failed\n");
+            vk->destroy_img(vk->dev, img, NULL);
+            close(ext_fd);
+            return CRANOS_NVENC_ERR_CUDA;
+        }
+        if (vk->bind_img_mem(vk->dev, img, mem, 0) != VK_SUCCESS) {
+            vk->free_mem(vk->dev, mem, NULL);
+            vk->destroy_img(vk->dev, img, NULL);
+            return CRANOS_NVENC_ERR_CUDA;
+        }
+
+        out->in_use = true;
+        out->tiled = true;
+        out->is_dmabuf = true;
+        out->pitch = 0;
+        out->offset = 0;
+        out->mem_size = mem_size;
+        out->vk_img = img;
+        out->vk_mem = mem;
+        return CRANOS_NVENC_OK;
     }
 
     VkExternalMemoryBufferCreateInfo embi = {
@@ -1062,28 +1173,69 @@ static int nvenc_copy_dmabuf_to_staging(struct nvenc_session *s, const struct ca
     };
     if (vk->begin_cmd_buf(vk->cmd_buf, &bi) != VK_SUCCESS) return CRANOS_NVENC_ERR_CUDA;
 
-    uint32_t row_bytes = s->width * 4u;
-    if (slot->pitch == row_bytes) {
-        VkBufferCopy reg = {
-            .srcOffset = slot->offset,
-            .dstOffset = 0,
-            .size = (VkDeviceSize)row_bytes * (VkDeviceSize)s->height,
+    if (slot->tiled) {
+        VkImageMemoryBarrier to_src = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = slot->vk_img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
         };
-        vk->cmd_copy_buf(vk->cmd_buf, slot->vk_buf, vk->staging_buf, 1, &reg);
+        vk->cmd_pipeline_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                 0, NULL, 0, NULL, 1, &to_src);
+        VkBufferImageCopy region = {
+            .bufferOffset = 0,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageOffset = { 0, 0, 0 },
+            .imageExtent = { s->width, s->height, 1 },
+        };
+        vk->cmd_copy_img_to_buf(vk->cmd_buf, slot->vk_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                vk->staging_buf, 1, &region);
+        VkImageMemoryBarrier to_gen = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .dstAccessMask = 0,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = slot->vk_img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        };
+        vk->cmd_pipeline_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                                 0, NULL, 0, NULL, 1, &to_gen);
     } else {
-        if (vk->row_copies_cap < s->height) {
-            VkBufferCopy *nc = (VkBufferCopy *)realloc(
-                vk->row_copies, (size_t)s->height * sizeof(VkBufferCopy));
-            if (!nc) return CRANOS_NVENC_ERR_CUDA;
-            vk->row_copies = nc;
-            vk->row_copies_cap = s->height;
+        uint32_t row_bytes = s->width * 4u;
+        if (slot->pitch == row_bytes) {
+            VkBufferCopy reg = {
+                .srcOffset = slot->offset,
+                .dstOffset = 0,
+                .size = (VkDeviceSize)row_bytes * (VkDeviceSize)s->height,
+            };
+            vk->cmd_copy_buf(vk->cmd_buf, slot->vk_buf, vk->staging_buf, 1, &reg);
+        } else {
+            if (vk->row_copies_cap < s->height) {
+                VkBufferCopy *nc = (VkBufferCopy *)realloc(
+                    vk->row_copies, (size_t)s->height * sizeof(VkBufferCopy));
+                if (!nc) return CRANOS_NVENC_ERR_CUDA;
+                vk->row_copies = nc;
+                vk->row_copies_cap = s->height;
+            }
+            for (uint32_t y = 0; y < s->height; y++) {
+                vk->row_copies[y].srcOffset = slot->offset + (VkDeviceSize)y * (VkDeviceSize)slot->pitch;
+                vk->row_copies[y].dstOffset = (VkDeviceSize)y * (VkDeviceSize)row_bytes;
+                vk->row_copies[y].size = row_bytes;
+            }
+            vk->cmd_copy_buf(vk->cmd_buf, slot->vk_buf, vk->staging_buf, s->height, vk->row_copies);
         }
-        for (uint32_t y = 0; y < s->height; y++) {
-            vk->row_copies[y].srcOffset = slot->offset + (VkDeviceSize)y * (VkDeviceSize)slot->pitch;
-            vk->row_copies[y].dstOffset = (VkDeviceSize)y * (VkDeviceSize)row_bytes;
-            vk->row_copies[y].size = row_bytes;
-        }
-        vk->cmd_copy_buf(vk->cmd_buf, slot->vk_buf, vk->staging_buf, s->height, vk->row_copies);
     }
 
     if (vk->end_cmd_buf(vk->cmd_buf) != VK_SUCCESS) return CRANOS_NVENC_ERR_CUDA;
@@ -1527,18 +1679,31 @@ static int run_self_test(void) {
                         break;
                     }
                     if (cycle == 0) {
-                        /* Negative control on a LIVE slot: pitch == 0 DMABUF must fail closed with
-                         * ERR_INVALID AND leave the active slot intact for the subsequent encode. */
+                        /* Negative controls on a LIVE slot: undersized pitch and non-zero tiled
+                         * offset must fail closed with ERR_INVALID AND leave slot 2 intact. */
                         int bad_fd = -1;
                         if (get_mem_fd(dev, &dgfi, &bad_fd) != VK_SUCCESS || bad_fd < 0) {
                             test_ok = 0;
                             break;
                         }
-                        struct cranos_nvenc_register_slot_req bad_req = {
-                            .slot_id = 2, .pitch = 0, .mem_size = dreq.size, .offset = db_off,
+                        struct cranos_nvenc_register_slot_req bad_pitch = {
+                            .slot_id = 2, .pitch = 4, .mem_size = dreq.size, .offset = db_off,
                         };
-                        if (nvenc_register_slot(&sess, bad_fd, &bad_req, true) != CRANOS_NVENC_ERR_INVALID) {
-                            fprintf(stderr, "nvenc self-test: pitch=0 DMABUF was not rejected\n");
+                        if (nvenc_register_slot(&sess, bad_fd, &bad_pitch, true) != CRANOS_NVENC_ERR_INVALID) {
+                            fprintf(stderr, "nvenc self-test: undersized pitch DMABUF was not rejected\n");
+                            test_ok = 0;
+                            break;
+                        }
+                        bad_fd = -1;
+                        if (get_mem_fd(dev, &dgfi, &bad_fd) != VK_SUCCESS || bad_fd < 0) {
+                            test_ok = 0;
+                            break;
+                        }
+                        struct cranos_nvenc_register_slot_req bad_off = {
+                            .slot_id = 2, .pitch = 0, .mem_size = dreq.size, .offset = 4096,
+                        };
+                        if (nvenc_register_slot(&sess, bad_fd, &bad_off, true) != CRANOS_NVENC_ERR_INVALID) {
+                            fprintf(stderr, "nvenc self-test: non-zero offset tiled DMABUF was not rejected\n");
                             test_ok = 0;
                             break;
                         }
@@ -1567,6 +1732,118 @@ static int run_self_test(void) {
             }
             if (db_mem) free_mem(dev, db_mem, NULL);
             destroy_img(dev, db_img, NULL);
+        }
+    }
+
+    /* Tiled VK_IMAGE_TILING_OPTIMAL DMA-BUF self-test (matches real DXVK/Vulkan render targets
+     * exported by Mesa Venus / virglrenderer as VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF). */
+    if (test_ok && create_img && destroy_img && get_img_req && bind_img) {
+        VkExternalMemoryImageCreateInfo temi = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        };
+        VkImageCreateInfo timci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &temi,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_B8G8R8A8_UNORM,
+            .extent = { W, H, 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                | VK_IMAGE_USAGE_SAMPLED_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        VkImage tdb_img = VK_NULL_HANDLE;
+        VkDeviceMemory tdb_mem = VK_NULL_HANDLE;
+        if (create_img(dev, &timci, NULL, &tdb_img) != VK_SUCCESS) {
+            test_ok = 0;
+        } else {
+            VkMemoryRequirements tdreq;
+            get_img_req(dev, tdb_img, &tdreq);
+            int tdmt = vk_find_mem_type(&mp, tdreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VkExportMemoryAllocateInfo tdexp = {
+                .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+                .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            };
+            VkMemoryDedicatedAllocateInfo tdded = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                .pNext = &tdexp,
+                .image = tdb_img,
+            };
+            VkMemoryAllocateInfo tdmai = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .pNext = &tdded,
+                .allocationSize = tdreq.size,
+                .memoryTypeIndex = (uint32_t)tdmt,
+            };
+            if (tdmt < 0 || alloc_mem(dev, &tdmai, NULL, &tdb_mem) != VK_SUCCESS
+                || bind_img(dev, tdb_img, tdb_mem, 0) != VK_SUCCESS) {
+                test_ok = 0;
+            } else {
+                VkMemoryGetFdInfoKHR tdgfi = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+                    .memory = tdb_mem,
+                    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                };
+                for (int cycle = 0; test_ok && cycle < 8; cycle++) {
+                    nvenc_unregister_slot(&sess, 3);
+                    int tdfd = -1;
+                    if (get_mem_fd(dev, &tdgfi, &tdfd) != VK_SUCCESS || tdfd < 0) {
+                        test_ok = 0;
+                        break;
+                    }
+                    struct cranos_nvenc_register_slot_req tdreg = {
+                        .slot_id = 3, .pitch = 0, .mem_size = tdreq.size, .offset = 0,
+                    };
+                    if (nvenc_register_slot(&sess, tdfd, &tdreg, true) != CRANOS_NVENC_OK) {
+                        test_ok = 0;
+                        break;
+                    }
+                    if (cycle == 0) {
+                        int bad_fd = -1;
+                        if (get_mem_fd(dev, &tdgfi, &bad_fd) != VK_SUCCESS || bad_fd < 0) {
+                            test_ok = 0;
+                            break;
+                        }
+                        struct cranos_nvenc_register_slot_req bad_sz = {
+                            .slot_id = 3, .pitch = 0, .mem_size = 4096, .offset = 0,
+                        };
+                        if (nvenc_register_slot(&sess, bad_fd, &bad_sz, true) != CRANOS_NVENC_ERR_INVALID) {
+                            fprintf(stderr, "nvenc self-test: undersized tiled DMABUF was not rejected\n");
+                            test_ok = 0;
+                            break;
+                        }
+                    }
+                    struct cranos_nvenc_encode_slot_req tdsreq = {
+                        .slot_id = 3,
+                        .flags = (cycle == 0) ? CRANOS_NVENC_FLAG_FORCE_IDR : 0,
+                        .frame_index = 400u + (uint64_t)cycle,
+                    };
+                    struct cranos_nvenc_encode_resp eresp;
+                    if (nvenc_encode_slot(&sess, &tdsreq, bs, CRANOS_NVENC_MAX_BITSTREAM, &eresp) != CRANOS_NVENC_OK
+                        || eresp.bitstream_bytes < 16
+                        || !(bs[0] == 0 && bs[1] == 0 && bs[2] == 0 && bs[3] == 1)) {
+                        test_ok = 0;
+                        break;
+                    }
+                    if (cycle == 0) {
+                        printf("NVENC_SELFTEST_DMABUF_TILED bytes=%u encode_us=%u\n",
+                               eresp.bitstream_bytes, eresp.encode_us);
+                    }
+                }
+                if (test_ok) {
+                    nvenc_unregister_slot(&sess, 3);
+                    printf("NVENC_SELFTEST_DMABUF_TILED_CYCLES cycles=8 ok=1\n");
+                }
+            }
+            if (tdb_mem) free_mem(dev, tdb_mem, NULL);
+            destroy_img(dev, tdb_img, NULL);
         }
     }
 

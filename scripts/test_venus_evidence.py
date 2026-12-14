@@ -28,7 +28,7 @@ STAGED = CHROME.replace("GL_RENDERER : ", "WEBGL_RENDERER ").replace(
 TIMINGS = "WHEEL first_submit_us=1025 sample_us=1241000 late=0\n" + "".join(
     f"TIMING {name} count=14 max_us=25000 timeout=1 error=0 "
     "wheel_count=3 wheel_max_us=17999 wheel_timeout=0 wheel_error=0\n"
-    for name in ("buffer", "readback", "canvas"))
+    for name in ("buffer", "readback", "canvas", "submit", "fence"))
 
 
 class EvidenceTests(unittest.TestCase):
@@ -53,6 +53,7 @@ class EvidenceTests(unittest.TestCase):
                     staged.replace("count=3", "count=0"),
                     staged.replace("RTX", "unavailable"), STAGED, staged.replace("late=0", "late=1"),
                     staged.replace("1025", "1241001"), staged.replace("TIMING buffer", "unknown"),
+                    staged.replace("TIMING submit", "unknown"), staged.replace("TIMING fence", "unknown"),
                     staged.replace("wheel_timeout=0", "wheel_timeout=1"),
                     staged.replace("wheel_count=3", "wheel_count=0"),
                     staged.replace("17999", "25100")):

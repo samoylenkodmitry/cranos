@@ -90,7 +90,7 @@ def valid_timings(log):
     wheel = re.findall(r"^WHEEL first_submit_us=(\d+) sample_us=(\d+) late=0\s*$", log, re.M)
     if len(wheel) != 1 or not 0 < int(wheel[0][0]) <= int(wheel[0][1]):
         return False
-    for phase in ("buffer", "readback", "canvas"):
+    for phase in ("buffer", "readback", "canvas", "submit", "fence"):
         stats = re.findall(rf"^TIMING {phase} count=(\d+) max_us=(\d+) timeout=(\d+) error=(\d+) "
                            r"wheel_count=(\d+) wheel_max_us=(\d+) wheel_timeout=0 wheel_error=0\s*$",
                            log, re.M)

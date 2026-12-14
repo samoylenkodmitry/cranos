@@ -26,6 +26,7 @@ static void check_trace(const char *name) {
     const struct timing_record trace[] = {
         {10, 111, BUFFER_READY, FINISHED}, {20, 5, BUFFER_READY, FINISHED},
         {21, 8, BUFFER_READY, EXPIRED}, {25, 7, READBACK, FAILED},
+        {25, 1, SUBMISSION, FINISHED}, {26, 6, FENCE_WAIT, EXPIRED},
         {32, 2, DISPLAY, FINISHED}, {40, 222, DISPLAY, FINISHED},
     };
     int fd = open(name, O_WRONLY | O_TRUNC);
@@ -35,6 +36,8 @@ static void check_trace(const char *name) {
     assert(stats[BUFFER_READY].count == 2 && stats[BUFFER_READY].expired == 1);
     assert(stats[BUFFER_READY].max_ns == 8 && !stats[BUFFER_READY].failed);
     assert(stats[READBACK].failed == 1 && !stats[READBACK].expired);
+    assert(stats[SUBMISSION].max_ns == 1 && stats[SUBMISSION].count == 1);
+    assert(stats[FENCE_WAIT].max_ns == 6 && stats[FENCE_WAIT].expired == 1);
     assert(stats[DISPLAY].max_ns == 2);
     assert(write(fd, trace, 1) == 1 && !timing_summary(name, 0, 40, stats));
     assert(!ftruncate(fd, 0) && !timing_summary(name, 0, 40, stats));

@@ -212,17 +212,27 @@ desktop counters cover that wider interval and all windows. The CPU and GPU
 import counts cover only the guest surface. The capture rejects a changed
 guest or a counter reset. Restore the original catalog after the test.
 
-The compositor keeps one late dma-buf per surface if the implicit wait
-expires. It watches the buffer for up to two more seconds through the
-Wayland event loop. A newer commit with a buffer or an explicit unmap
-cancels the watch. The compositor rechecks readiness before readback.
-A late frame can therefore appear even if the client sends no more frames.
-The test still counts the original timeout.
+The compositor checks the implicit dma-buf fence without blocking. The
+Wayland event loop watches a busy buffer for the original timeout plus two
+seconds. The trace marks a late buffer even if it becomes ready during that
+grace period. Each surface can queue one unsubmitted buffer. A newer buffer
+replaces that pending buffer. Ready surfaces share one Vulkan transfer in
+arrival order.
+
+The event loop checks the transfer fence on a one millisecond timer. Input
+continues during both waits. A timeout discards the frame. The compositor
+then checks the fence every 16 milliseconds until it can reuse the staging
+allocation. It holds the imported image through completion even if the
+client closes its window. An unmap or a newer shared-memory image cancels
+presentation of the old transfer. A device error stops the compositor.
 
 The guest measures the first successful Vulkan submission after the first
 wheel event. It samples the client log before it waits for a late frame.
 The compositor records the implicit dma-buf wait and the Vulkan readback
-from queue submission through fence completion. Canvas time includes the
+from queue submission through fence completion. The submit interval measures
+the compositor's call to `vkQueueSubmit`. The fence interval ends when the
+compositor observes completion. It includes scheduling delay. The two maxima
+can come from different frames. Canvas time includes the
 PPM snapshot and any CranOS display call. Each row shows the maximum
 duration across the run and the maximum for phases started during the
 wheel interval. All guest timestamps use the guest monotonic clock.

@@ -48,6 +48,17 @@ if [[ " ${members[*]} " == *" wine "* || " ${members[*]} " == *" steam "* ]]; th
     chown 1000:1000 /tmp/home/prefix
     export WINEPREFIX=/tmp/home/prefix WINEDEBUG=fixme-all WINEDLLOVERRIDES="mscoree,mshtml="
 fi
+if [[ -f /mnt/etc/cran-vr-audio && ( -n ${CRANOS_VR_PORT:-} || ${CRANOS_VR_AUDIO:-0} == 1 ) ]]; then
+    for mod in soundcore snd snd-timer snd-pcm; do
+        insmod "/mnt/$mod.ko"
+    done
+    insmod /mnt/snd-aloop.ko index=0 id=Loopback enable=1 pcm_substreams=1
+    for dev in /dev/snd/*; do
+        [[ -c $dev ]] || continue
+        chown 1000:1000 "$dev"
+        chmod 600 "$dev"
+    done
+fi
 chown 1000:1000 /tmp/home /tmp/run
 chmod 700 /tmp/home /tmp/run
 export XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home LANG=C.UTF-8 DISPLAY=:0

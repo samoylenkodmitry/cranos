@@ -9,13 +9,17 @@
 #include <string.h>
 #include <unistd.h>
 #include "frame_probe.h"
+#include "x11_mirror.h"
 
+#ifndef CRANOS_X11_TEST
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     __asm__ volatile("vmmcall" : "+a"(op) : "b"(ptr), "c"(dims), "d"(stride) : "memory");
     return op;
 }
+#endif
 
 int main(void) {
+    struct x11_mirror mirror = mirror_watch();
     Display *d = NULL;
     for (int i = 0; !d && i < 200; ++i) {
         d = XOpenDisplay(NULL);
@@ -45,19 +49,22 @@ int main(void) {
     int damage_event, damage_error;
     Damage damage = XDamageQueryExtension(d, &damage_event, &damage_error)
         ? XDamageCreate(d, root, XDamageReportNonEmpty) : None;
-    int started = 0;
+    int started = 0, dirty = 1;
     unsigned idle = 0;
     for (;;) {
         // Keep polling input when the display is idle. A periodic refresh
         // covers servers that omit notifications for child windows.
-        int dirty = !damage || !started || ++idle >= 30;
+        if (!damage || !started || ++idle >= 30)
+            dirty = 1;
         while (XPending(d)) {
             XEvent ev;
             XNextEvent(d, &ev);
             if (damage && ev.type == damage_event + XDamageNotify)
                 dirty = 1;
         }
-        if (dirty) {
+        // Keep damage pending until we actually sample the latest frame.
+        if (dirty && (!started || mirror.fd < 0 || mirror_due(&mirror, probe_clock()))) {
+            dirty = 0;
             idle = 0;
             if (damage)
                 XDamageSubtract(d, damage, None, None);
@@ -97,6 +104,8 @@ int main(void) {
             uint64_t e = call(0xc4a00002, 0, 0, 0);
             if (!e)
                 break;
+            if (mirror.fd >= 0)
+                mirror.interactive_until = probe_clock() + 500000000ULL;
             probe_event(&probe, e, last);
             unsigned a = (e >> 24) & 0xffffff, b = e & 0xffffff;
             switch (e >> 48) {

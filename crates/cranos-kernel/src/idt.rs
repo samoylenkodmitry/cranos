@@ -832,6 +832,8 @@ extern "C" fn isr_lapic_eoi() {
     );
 }
 
+/// Dedicated EOI-only host IDT vector used for AP-core SVM preemption timer and wakeup IPIs.
+pub const AP_SVM_WAKE_VECTOR: u8 = 0x42;
 /// First host IDT vector reserved for passthrough GPU physical MSI/MSI-X delivery.
 pub const GPU_MSI_VECTOR_BASE: u8 = 0x50;
 /// Number of contiguous host IDT vectors (`0x50..=0x5F`) reserved for GPU passthrough interrupts.
@@ -839,6 +841,11 @@ pub const GPU_MSI_VECTOR_COUNT: usize = 16;
 
 #[unsafe(no_mangle)]
 static GPU_MSI_PENDING: AtomicU32 = AtomicU32::new(0);
+
+/// Returns `true` if any physical GPU MSI/MSI-X slot is currently latched.
+pub fn has_gpu_msi_pending() -> bool {
+    GPU_MSI_PENDING.load(Ordering::Acquire) != 0
+}
 
 /// Atomically drains the latched bitmask of fired host GPU MSI/MSI-X slots (`0..16`).
 pub fn take_gpu_msi_pending() -> u32 {

@@ -69,6 +69,7 @@ mod sandbox;
 mod search_index;
 mod serial;
 mod smp;
+mod sync;
 mod tls;
 mod tasks;
 mod interactive;

@@ -122,6 +122,7 @@ static PROFILE: AtomicU8 = AtomicU8::new(PowerProfile::Auto as u8);
 static TARGET_TEMP_C: AtomicU8 = AtomicU8::new(95);
 static TARGET_PSTATE: AtomicU8 = AtomicU8::new(0);
 static TARGET_BOOST: AtomicBool = AtomicBool::new(false);
+static POLICY_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_TEMP_C: AtomicU8 = AtomicU8::new(0);
 static LAST_GPU_TEMP_C: AtomicU8 = AtomicU8::new(0);
 static LAST_CPU_DUTY: AtomicU8 = AtomicU8::new(0);
@@ -152,6 +153,7 @@ unsafe fn inl(port: u16) -> u32 {
 }
 
 fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+    let _guard = crate::sync::PCI_CF8_LOCK.lock();
     let addr = 0x8000_0000u32
         | ((bus as u32) << 16)
         | ((dev as u32) << 11)
@@ -164,6 +166,7 @@ fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
 }
 
 fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+    let _guard = crate::sync::PCI_CF8_LOCK.lock();
     let addr = 0x8000_0000u32
         | ((bus as u32) << 16)
         | ((dev as u32) << 11)
@@ -385,6 +388,16 @@ pub fn apply_current_core_policy() {
     }
 }
 
+/// Applies the active P-state and boost setting on the calling core if BSP updated the policy.
+#[inline]
+pub fn sync_current_core_policy(last_epoch: &mut u64) {
+    let cur = POLICY_EPOCH.load(Ordering::Acquire);
+    if cur != *last_epoch {
+        apply_current_core_policy();
+        *last_epoch = cur;
+    }
+}
+
 fn apply_policy_all_cores(pstate: u8, boost: bool) {
     if !HAS_AMD_PSTATES.load(Ordering::Acquire) {
         return;
@@ -396,6 +409,7 @@ fn apply_policy_all_cores(pstate: u8, boost: bool) {
     if prev_p == clamped && prev_b == boost {
         return;
     }
+    POLICY_EPOCH.fetch_add(1, Ordering::Release);
     let cores = smp::physical_cores();
     smp::parallel_run(cores, &|_wid, _total| {
         apply_current_core_policy();

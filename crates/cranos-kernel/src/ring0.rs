@@ -64,6 +64,7 @@ unsafe fn inw(port: u16) -> u16 {
 }
 
 pub fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+    let _guard = crate::sync::PCI_CF8_LOCK.lock();
     let addr = 0x8000_0000u32
         | ((bus as u32) << 16)
         | ((dev as u32) << 11)
@@ -79,6 +80,7 @@ pub(crate) fn pci_enable_bus_master(bus: u8, dev: u8, func: u8) {
     let cur = pci_read32(bus, dev, func, 0x04);
     let want = cur | 0x0000_0006; // Memory Space + Bus Master Enable
     if want != cur {
+        let _guard = crate::sync::PCI_CF8_LOCK.lock();
         let addr = 0x8000_0000u32
             | ((bus as u32) << 16)
             | ((dev as u32) << 11)
@@ -95,6 +97,7 @@ pub fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) -> Result<(
     if !is_write_unlocked() {
         return Err("Ring-0 writes are LOCKED (press F8 or click Ring-0 to unlock)");
     }
+    let _guard = crate::sync::PCI_CF8_LOCK.lock();
     let addr = 0x8000_0000u32
         | ((bus as u32) << 16)
         | ((dev as u32) << 11)
@@ -105,6 +108,13 @@ pub fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) -> Result<(
         outl(PCI_CONFIG_DATA, val);
     }
     Ok(())
+}
+
+/// Pre-maps the 4 KiB PCIe ECAM page for `(bus, dev, func)` as uncacheable on BSP
+/// and returns its host physical base so AP cores can read extended config space
+/// directly without mutating host page tables or touching single-core fault traps.
+pub fn map_ecam_func_uc(bus: u8, dev: u8, func: u8) -> Option<u64> {
+    ecam_config_addr(bus, dev, func, 0)
 }
 
 fn ecam_config_addr(bus: u8, dev: u8, func: u8, offset: u16) -> Option<u64> {
@@ -206,7 +216,10 @@ pub fn jit_arena_phys() -> u64 {
     JIT_ARENA_PHYS.load(Ordering::Acquire)
 }
 
+static MMIO_MAP_LOCK: crate::sync::SpinMutex<()> = crate::sync::SpinMutex::new(());
+
 pub fn map_mmio_uc(phys: u64, size: u64) -> Result<(), &'static str> {
+    let _guard = MMIO_MAP_LOCK.lock();
     let pml4 = PML4_PHYS.load(Ordering::Acquire);
     if pml4 == 0 {
         return Err("ring0 not initialized");

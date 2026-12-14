@@ -8,7 +8,7 @@
 //! - `0xD000_4000`: optional writable block volume (IRQ 3)
 
 use alloc::vec::Vec;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 
 use crate::npt::NptTable;
 use crate::svm::GuestRegs;
@@ -255,11 +255,118 @@ fn set_hi(dst: &mut Option<&mut u64>, val: u32) {
 }
 
 /// Backing storage attached to a guest `virtio-blk` MMIO device.
+/// Lock-free single-slot mailbox allowing a dedicated AP VM to proxy read-only
+/// `virtio-blk` reads to BSP so `ext4` and `nvme` remain strictly BSP-only.
+pub struct ApBlkChannel {
+    state: AtomicU8,
+    offset: AtomicU64,
+    dst_ptr: AtomicPtr<u8>,
+    dst_len: AtomicUsize,
+}
+
+impl ApBlkChannel {
+    const IDLE: u8 = 0;
+    const PENDING: u8 = 1;
+    const DONE_OK: u8 = 2;
+    const DONE_ERR: u8 = 3;
+    const ABORTED: u8 = 4;
+
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::IDLE),
+            offset: AtomicU64::new(0),
+            dst_ptr: AtomicPtr::new(core::ptr::null_mut()),
+            dst_len: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::PENDING
+    }
+
+    /// Resets the channel to `Idle` before starting a new dedicated AP session.
+    pub fn reset(&self) {
+        self.state.store(Self::IDLE, Ordering::Release);
+    }
+
+    /// Aborts any pending or future AP block read so teardown/cancellation can never deadlock.
+    pub fn abort(&self) {
+        self.state.store(Self::ABORTED, Ordering::Release);
+    }
+
+    /// Called on BSP to service one pending AP `virtio-blk` read against `file`.
+    pub fn service_once(&self, file: &mut crate::ext4::OpenFile) -> bool {
+        if self.state.load(Ordering::Acquire) != Self::PENDING {
+            return false;
+        }
+        let offset = self.offset.load(Ordering::Relaxed);
+        let ptr = self.dst_ptr.load(Ordering::Relaxed);
+        let len = self.dst_len.load(Ordering::Relaxed);
+        let ok = if ptr.is_null() {
+            false
+        } else {
+            let dst = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+            let mut done = 0usize;
+            let mut all_ok = true;
+            while done < dst.len() {
+                match file.read_at(offset + done as u64, &mut dst[done..]) {
+                    Ok(0) | Err(_) => {
+                        all_ok = false;
+                        break;
+                    }
+                    Ok(n) => done += n,
+                }
+            }
+            all_ok
+        };
+        let next = if ok { Self::DONE_OK } else { Self::DONE_ERR };
+        let _ = self
+            .state
+            .compare_exchange(Self::PENDING, next, Ordering::Release, Ordering::Acquire);
+        true
+    }
+
+    fn read_exact_blocking(&self, offset: u64, dst: &mut [u8]) -> bool {
+        if self.state.load(Ordering::Acquire) == Self::ABORTED {
+            return false;
+        }
+        self.offset.store(offset, Ordering::Relaxed);
+        self.dst_ptr.store(dst.as_mut_ptr(), Ordering::Relaxed);
+        self.dst_len.store(dst.len(), Ordering::Relaxed);
+        if self
+            .state
+            .compare_exchange(Self::IDLE, Self::PENDING, Ordering::Release, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        loop {
+            match self.state.load(Ordering::Acquire) {
+                Self::DONE_OK => {
+                    self.state.store(Self::IDLE, Ordering::Release);
+                    return true;
+                }
+                Self::DONE_ERR => {
+                    self.state.store(Self::IDLE, Ordering::Release);
+                    return false;
+                }
+                Self::ABORTED => return false,
+                _ => core::hint::spin_loop(),
+            }
+        }
+    }
+}
+
 pub enum BlkBacking<'a> {
     Slice(&'a [u8]),
     RamRw(&'a mut [u8]),
     File(crate::ext4::OpenFile),
     Volume(crate::guest_volume::Volume),
+    ApProxy {
+        len: u64,
+        channel: &'a ApBlkChannel,
+    },
 }
 
 impl BlkBacking<'_> {
@@ -270,6 +377,7 @@ impl BlkBacking<'_> {
             Self::RamRw(s) => s.len() as u64,
             Self::File(f) => f.size(),
             Self::Volume(v) => v.len,
+            Self::ApProxy { len, .. } => *len,
         }
     }
 
@@ -304,6 +412,7 @@ impl BlkBacking<'_> {
                 }
                 true
             }
+            Self::ApProxy { channel, .. } => channel.read_exact_blocking(offset, dst),
         }
     }
 

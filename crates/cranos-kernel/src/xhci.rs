@@ -26,6 +26,7 @@ unsafe fn inl(port: u16) -> u32 {
 }
 
 fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+    let _guard = crate::sync::PCI_CF8_LOCK.lock();
     let addr = 0x8000_0000u32
         | ((bus as u32) << 16)
         | ((dev as u32) << 11)
@@ -38,6 +39,7 @@ fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
 }
 
 fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+    let _guard = crate::sync::PCI_CF8_LOCK.lock();
     let addr = 0x8000_0000u32
         | ((bus as u32) << 16)
         | ((dev as u32) << 11)

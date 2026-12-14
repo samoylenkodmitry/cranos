@@ -45,8 +45,16 @@ static LAPIC_READY: AtomicBool = AtomicBool::new(false);
 static LAPIC_X2APIC: AtomicBool = AtomicBool::new(false);
 static LAPIC_MMIO: AtomicU64 = AtomicU64::new(0);
 static LAPIC_TIMER_READY: AtomicBool = AtomicBool::new(false);
+static LAPIC_TICKS_PER_MS: AtomicU32 = AtomicU32::new(0);
 static BSP_APIC_ID: AtomicU32 = AtomicU32::new(0);
 static USE_MWAIT_IDLE: AtomicBool = AtomicBool::new(false);
+static PRIMARY_APIC_IDS: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
+
+static DEDICATED_SLOT: AtomicUsize = AtomicUsize::new(0);
+static DEDICATED_APIC_ID: AtomicU32 = AtomicU32::new(0);
+static DEDICATED_FN: AtomicUsize = AtomicUsize::new(0);
+static DEDICATED_CTX: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static DEDICATED_DONE: AtomicBool = AtomicBool::new(true);
 
 // Fixed physical addresses in conventional low memory (< 1 MiB) for real-mode SIPI startup.
 const TRAMPOLINE_PHYS: u64 = 0x8000; // SIPI vector 0x08
@@ -238,6 +246,11 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
 
     // Claim a dense physical-core slot (1..PHYSICAL_CORES) before signalling ready.
     let primary_slot = PHYSICAL_CORES.fetch_add(1, Ordering::AcqRel);
+    if primary_slot < MAX_WORKERS
+        && let Some(lapic) = current_lapic()
+    {
+        PRIMARY_APIC_IDS[primary_slot].store(lapic.current_id(), Ordering::Release);
+    }
     mailbox.ready.store(1, Ordering::Release);
 
     // Tight zero-jitter spin-barrier loop during active inference, transitioning
@@ -281,6 +294,32 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
             continue;
         }
         last_epoch = cur;
+        if DEDICATED_SLOT.load(Ordering::Acquire) == primary_slot {
+            let f_raw = DEDICATED_FN.swap(0, Ordering::AcqRel);
+            if f_raw != 0 {
+                let ctx = DEDICATED_CTX.load(Ordering::Acquire);
+                let lapic = current_lapic();
+                if let Some(ref l) = lapic {
+                    l.enable();
+                    l.start_periodic_timer_ticks(
+                        crate::idt::AP_SVM_WAKE_VECTOR as u32,
+                        LAPIC_TICKS_PER_MS.load(Ordering::Acquire),
+                    );
+                }
+                let f: extern "C" fn(*mut ()) = unsafe { core::mem::transmute(f_raw) };
+                f(ctx);
+                if let Some(ref l) = lapic {
+                    l.stop_timer(crate::idt::AP_SVM_WAKE_VECTOR as u32);
+                }
+                DEDICATED_DONE.store(true, Ordering::Release);
+                while DEDICATED_SLOT.load(Ordering::Acquire) == primary_slot {
+                    core::hint::spin_loop();
+                }
+                last_epoch = DISPATCH.epoch.load(Ordering::Acquire);
+                idle_spins = 80_000;
+            }
+            continue;
+        }
         let total = DISPATCH.active_workers.load(Ordering::Relaxed);
         if primary_slot < total {
             idle_spins = 0;
@@ -416,6 +455,8 @@ impl Lapic {
             return false;
         }
         let ticks_per_sec = elapsed * 200;
+        let ticks_per_ms = (ticks_per_sec / 1000).clamp(500, u32::MAX as u64) as u32;
+        LAPIC_TICKS_PER_MS.store(ticks_per_ms, Ordering::Release);
         let period_ticks = (ticks_per_sec / (hz as u64)).clamp(500, u32::MAX as u64) as u32;
         // Periodic mode (bit 17 = 1), unmasked (bit 16 = 0), vector 0x40
         self.write_reg(
@@ -426,6 +467,31 @@ impl Lapic {
         self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, period_ticks);
         true
     }
+
+    fn start_periodic_timer_ticks(&self, vector: u32, period_ticks: u32) {
+        if period_ticks == 0 {
+            return;
+        }
+        self.mask_non_timer_lvts();
+        self.write_reg(LAPIC_TIMER_DCR, IA32_X2APIC_TIMER_DCR_MSR, 0x3);
+        self.write_reg(LAPIC_LVT_TIMER, IA32_X2APIC_LVT_TIMER_MSR, (1 << 17) | vector);
+        self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, period_ticks);
+    }
+
+    fn stop_timer(&self, vector: u32) {
+        self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0);
+        self.write_reg(LAPIC_LVT_TIMER, IA32_X2APIC_LVT_TIMER_MSR, (1 << 16) | vector);
+    }
+}
+
+fn current_lapic() -> Option<Lapic> {
+    if !LAPIC_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(Lapic {
+        mmio: LAPIC_MMIO.load(Ordering::Relaxed),
+        x2apic: LAPIC_X2APIC.load(Ordering::Relaxed),
+    })
 }
 
 /// Sends End-Of-Interrupt to the calling core's Local APIC (invoked from `idt::isr_lapic_eoi`).
@@ -490,6 +556,7 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
 
     let bsp_id = lapic.current_id();
     BSP_APIC_ID.store(bsp_id, Ordering::Release);
+    PRIMARY_APIC_IDS[0].store(bsp_id, Ordering::Release);
 
     let mut target_aps: Vec<u32> = madt
         .apic_ids
@@ -577,11 +644,76 @@ pub fn physical_cores() -> usize {
     PHYSICAL_CORES.load(Ordering::Acquire).max(1)
 }
 
+/// Returns the Local APIC ID of the highest physical AP core available for dedicated VM execution,
+/// or `None` on single-core systems or when the APIC ID cannot fit in 8-bit xAPIC MSI routing.
+pub fn dedicated_ap_apic_id() -> Option<u32> {
+    let phys = physical_cores();
+    if phys < 2 || !lapic_timer_ready() || LAPIC_TICKS_PER_MS.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let slot = phys - 1;
+    if slot >= MAX_WORKERS {
+        return None;
+    }
+    let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+    (apic_id < 0xFF).then_some(apic_id)
+}
+
+/// Dispatches `f(ctx)` onto the reserved highest physical AP core with its own 1000 Hz
+/// preemption timer on `idt::AP_SVM_WAKE_VECTOR`. Only one dedicated AP task may run at a time.
+pub unsafe fn spawn_dedicated_ap(f: extern "C" fn(*mut ()), ctx: *mut ()) -> Option<u32> {
+    let apic_id = dedicated_ap_apic_id()?;
+    let slot = physical_cores() - 1;
+    if DEDICATED_SLOT
+        .compare_exchange(0, slot, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    DEDICATED_DONE.store(false, Ordering::Release);
+    DEDICATED_APIC_ID.store(apic_id, Ordering::Release);
+    DEDICATED_CTX.store(ctx, Ordering::Release);
+    DEDICATED_FN.store(f as usize, Ordering::Release);
+    // Wake the reserved AP from MWAIT without dispatching WorkFn on other APs.
+    DISPATCH.active_workers.store(0, Ordering::Relaxed);
+    DISPATCH.epoch.fetch_add(1, Ordering::Release);
+    Some(apic_id)
+}
+
+/// Returns `true` once the dedicated AP has exited `f(ctx)`, stopped its timer, and acknowledged.
+pub fn is_dedicated_ap_done() -> bool {
+    DEDICATED_DONE.load(Ordering::Acquire)
+}
+
+/// Releases the reserved dedicated AP slot back to `parallel_run` after [`is_dedicated_ap_done`].
+pub fn release_dedicated_ap() {
+    while !DEDICATED_DONE.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    DEDICATED_SLOT.store(0, Ordering::Release);
+}
+
+/// Sends a fixed edge-triggered IPI (`AP_SVM_WAKE_VECTOR`) from BSP to the active dedicated AP
+/// so it wakes from `HLT` or exits `VMRUN` within microseconds to pump new RPC work or stop.
+pub fn wake_dedicated_ap() {
+    if DEDICATED_SLOT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if let Some(lapic) = current_lapic() {
+        let dest = DEDICATED_APIC_ID.load(Ordering::Acquire);
+        let icr_lo = (crate::idt::AP_SVM_WAKE_VECTOR as u32) | 0x4000;
+        lapic.send_ipi(dest, icr_lo);
+    }
+}
+
 /// Runs `f(worker_id, num_workers)` across `num_workers` bare-metal cores
 /// simultaneously using our lock-free atomic spin barrier.
 /// Worker 0 runs on the calling core (BSP); workers 1..num_workers run on APs.
 pub fn parallel_run<F: Fn(usize, usize) + Sync>(max_workers: usize, f: &F) {
-    let workers = max_workers.min(physical_cores()).max(1);
+    let reserved = usize::from(DEDICATED_SLOT.load(Ordering::Acquire) != 0);
+    let workers = max_workers
+        .min(physical_cores().saturating_sub(reserved))
+        .max(1);
     if workers == 1 {
         f(0, 1);
         return;

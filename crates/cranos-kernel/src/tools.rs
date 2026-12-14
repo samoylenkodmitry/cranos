@@ -232,6 +232,20 @@ pub fn poll_guest() -> bool {
     use cranos_runtime::guest::{SlotState, Turn};
 
     crate::gpu_bridge::poll_waiting_fences();
+    let dedicated_ap = crate::gpu_bridge::is_service_dedicated_ap();
+    let mut serviced_ap_bsp = false;
+    if dedicated_ap {
+        crate::gpu_bridge::drain_pending_fb_updates();
+        if crate::svm::gpu_service_ap_needs_bsp_tick() {
+            let mut gpu = gpu_service_slot();
+            if gpu.busy() {
+                gpu.tick(cpu::now_nanos);
+                serviced_ap_bsp = true;
+            }
+        } else if !crate::gpu_bridge::is_service_ready() {
+            serviced_ap_bsp = true;
+        }
+    }
     let slot_ids = {
         let jobs = guests();
         let mut ids = [None; APP_SLOTS + 1];
@@ -254,7 +268,7 @@ pub fn poll_guest() -> bool {
             SlotState::Runnable
         };
     }
-    let gpu_busy = gpu_service_slot().busy();
+    let gpu_busy = gpu_service_slot().busy() && !dedicated_ap;
     let service_needs_poll = gpu_busy && crate::gpu_bridge::service_needs_poll();
     let service_has_urgent_tx = gpu_busy && crate::gpu_bridge::has_urgent_service_work();
     let turn = guests().picker.pick(
@@ -270,7 +284,7 @@ pub fn poll_guest() -> bool {
                 gpu.tick(cpu::now_nanos);
                 return true;
             }
-            false
+            serviced_ap_bsp
         }
         Some(Turn::Guest(i)) => {
             let mut jobs = guests();
@@ -290,7 +304,7 @@ pub fn poll_guest() -> bool {
             }
             true
         }
-        None => false,
+        None => serviced_ap_bsp,
     }
 }
 

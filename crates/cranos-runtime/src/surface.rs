@@ -24,9 +24,25 @@ pub struct Frame {
     pub input_ns: Option<u64>,
 }
 
+/// Optional, guest-reported stage durations for a diagnostic frame. The
+/// guest measures elapsed microseconds from receiving one input event.
+/// Only the host measures queueing, publication and desktop presentation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameTiming {
+    pub event: u64,
+    pub frame: u64,
+    pub queued: u64,
+    pub delivered: u64,
+    pub stages_us: [u32; 5],
+    pub marked: u64,
+    pub published: u64,
+    pub presented: u64,
+}
+
 pub struct Channel {
     pub id: Binding,
     events: VecDeque<(u64, u64)>,
+    timing: Option<FrameTiming>,
     pending: Option<Frame>,
     input_ns: Option<u64>,
     pub frames: u64,
@@ -40,6 +56,7 @@ impl Channel {
         Self {
             id,
             events: VecDeque::new(),
+            timing: None,
             pending: None,
             input_ns: None,
             frames: 0,
@@ -56,6 +73,7 @@ impl Channel {
         // A lost release must not leave the guest drawing after focus changes.
         if kind == FOCUS && a == 0 {
             self.events.clear();
+            self.timing = None;
             self.input_ns = None;
         }
         if matches!(kind, MOTION | RESIZE)
@@ -86,7 +104,7 @@ impl Channel {
     pub fn queued(&self) -> usize {
         self.events.len()
     }
-    pub fn poll(&mut self, id: Binding) -> u64 {
+    pub fn poll(&mut self, id: Binding, delivered: u64) -> u64 {
         if id != self.id {
             return 0;
         }
@@ -96,11 +114,57 @@ impl Channel {
         self.consumed += 1;
         if matches!((event >> 48) as u16, BUTTON | KEY | WHEEL) && event & 0xffffff != 0 {
             self.input_ns.get_or_insert(now);
+            self.timing = Some(FrameTiming {
+                event: self.consumed,
+                frame: 0,
+                queued: now,
+                delivered,
+                stages_us: [0; 5],
+                marked: 0,
+                published: 0,
+                presented: 0,
+            });
         }
         event
     }
 
-    pub fn publish(&mut self, id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>) -> bool {
+    /// Tag only the next frame. Never apply a delayed report to a new press
+    /// or carry the mark to a replacement when a frame is dropped.
+    pub fn mark(&mut self, id: Binding, words: [u64; 3], now: u64) -> bool {
+        let Some(t) = &mut self.timing else { return false };
+        let [a, b, c] = words;
+        let stages = [a as u32, (b >> 32) as u32, b as u32, (c >> 32) as u32, c as u32];
+        if self.id != id || t.event != a >> 32 || t.frame != 0 || now < t.delivered
+            || !stages.is_sorted() || stages[4] == 0 || stages[4] > 10_000_000
+        {
+            return false;
+        }
+        t.frame = self.frames + 1;
+        t.stages_us = stages;
+        t.marked = now;
+        true
+    }
+
+    pub fn reject(&mut self) {
+        self.rejected += 1;
+        if self.timing.is_some_and(|t| t.frame > self.frames) {
+            self.timing = None;
+        }
+    }
+
+    pub fn presented(&mut self, seq: u64, now: u64) {
+        if let Some(t) = &mut self.timing
+            && t.frame == seq && t.published != 0 && t.presented == 0
+        {
+            t.presented = now;
+        }
+    }
+
+    pub fn frame_timing(&self) -> Option<FrameTiming> {
+        self.timing.filter(|t| t.presented != 0)
+    }
+
+    pub fn publish(&mut self, id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>, now: u64) -> bool {
         if id != self.id {
             return false;
         }
@@ -108,10 +172,15 @@ impl Channel {
             || !(1..=1080).contains(&height)
             || pixels.len() != width as usize * height as usize * 4
         {
-            self.rejected += 1;
+            self.reject();
             return false;
         }
         self.frames += 1;
+        if let Some(t) = &mut self.timing
+            && t.frame == self.frames
+        {
+            t.published = now;
+        }
         let old = self.pending.take();
         let input_ns = old
             .as_ref()

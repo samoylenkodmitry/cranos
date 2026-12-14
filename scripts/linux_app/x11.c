@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "frame_probe.h"
 
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     __asm__ volatile("vmmcall" : "+a"(op) : "b"(ptr), "c"(dims), "d"(stride) : "memory");
@@ -27,6 +28,9 @@ int main(void) {
     }
     unsigned w = DisplayWidth(d, 0), h = DisplayHeight(d, 0);
     if (!w || !h || w > 1920 || h > 1080)
+        return 3;
+    struct frame_probe probe = {0};
+    if (probe_init(&probe, getenv("CRANOS_INPUT_PROBE"), w, h))
         return 3;
     Window root = DefaultRootWindow(d);
     size_t n = (size_t)w * h;
@@ -57,11 +61,13 @@ int main(void) {
             idle = 0;
             if (damage)
                 XDamageSubtract(d, damage, None, None);
+            uint64_t begin = probe.press ? probe_clock() : 0;
             XImage *x = XGetImage(d, root, 0, 0, w, h, AllPlanes, ZPixmap);
             if (!x || x->bits_per_pixel != 32 || x->bytes_per_line != (int)w * 4 ||
                 x->red_mask != 0xff0000 || x->green_mask != 0xff00 ||
                 x->blue_mask != 0xff || x->byte_order != LSBFirst)
                 return 5;
+            uint64_t copied = probe.press ? probe_clock() : 0;
             const uint32_t *src = (const uint32_t *)x->data;
             if (!started) {
                 for (size_t i = 0; i < n && !started; ++i)
@@ -74,6 +80,10 @@ int main(void) {
                         rgba[i] = 0xff000000 | (src[i] & 0xff) << 16 |
                                   (src[i] & 0xff00) | ((src[i] >> 16) & 0xff);
                 }
+                // XGetImage is synchronous. The request begins both the
+                // producer observation and readback phases on this path.
+                if (probe_frame(&probe, src, begin, begin, copied, call) < 0)
+                    return 7;
                 if (call(native ? 0xc4a00008 : 0xc4a00004, (uintptr_t)(native ? src : rgba),
                          ((uint64_t)w << 32) | h, w * 4))
                     return 6;
@@ -87,6 +97,7 @@ int main(void) {
             uint64_t e = call(0xc4a00002, 0, 0, 0);
             if (!e)
                 break;
+            probe_event(&probe, e, last);
             unsigned a = (e >> 24) & 0xffffff, b = e & 0xffffff;
             switch (e >> 48) {
             case 1:
@@ -120,6 +131,7 @@ int main(void) {
                 }
             }
             XFlush(d);
+            probe_flush(&probe);
         }
     }
 }

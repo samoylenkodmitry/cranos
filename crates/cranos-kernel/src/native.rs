@@ -124,7 +124,7 @@ impl App {
             } else {
                 let v = self.view.as_mut().ok_or("input without a window")?;
                 if v.channel.queued() > 0 {
-                    v.channel.poll(v.channel.id)
+                    v.channel.poll(v.channel.id, cpu::now_nanos())
                 } else {
                     (TICK as u64) << 48
                 }
@@ -142,7 +142,7 @@ impl App {
             && target == Some(view.channel.id)
         {
             let channel = &mut view.channel;
-            if !channel.publish(channel.id, width, height, &mut pixels) {
+            if !channel.publish(channel.id, width, height, &mut pixels, cpu::now_nanos()) {
                 return Err("frame rejected".into());
             }
             let frame = channel.take().ok_or("missing frame")?;

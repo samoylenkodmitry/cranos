@@ -37,6 +37,7 @@ const HC_CLOCK: u64 = 0xC4A0_0005;
 const HC_NET_SEND: u64 = 0xC4A0_0006;
 const HC_NET_RECV: u64 = 0xC4A0_0007;
 const HC_WINDOW_XRGB_GVA: u64 = 0xC4A0_0008;
+const HC_WINDOW_MARK: u64 = 0xC4A0_0009;
 const MAX_VM_WINDOW_W: u32 = 1920;
 const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -1641,6 +1642,12 @@ async unsafe fn run_guest_sliced(
                                 window_rejected = window_rejected.saturating_add(1);
                                 wr_u64(v, SAVE_RAX, u64::MAX);
                             }
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_WINDOW_MARK => {
+                            let accepted = matches!(window, Some(Window::Application(id, ..))
+                                if crate::live_window::mark(id, [regs.rbx, regs.rcx, regs.rdx]));
+                            wr_u64(v, SAVE_RAX, if accepted { 0 } else { u64::MAX });
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_WINDOW_POLL_EVENT => {

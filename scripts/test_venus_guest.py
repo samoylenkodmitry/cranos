@@ -36,7 +36,7 @@ def build(root, args):
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
     program = args.app
     if args.app == "busy":
-        program = "gpubusy"
+        program = {None: "gpubusy", "scalar": "gpuref", "auto": "gpuprobe"}[args.probe]
     elif args.staged:
         program = "chrometest" if args.app == "chrome" else (
             "closechrome" if args.close_first == "chrome" else "closepeer")
@@ -117,7 +117,7 @@ def valid_timings(log):
 
 
 def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, require_core=False,
-           staged=False, require_opaque=False):
+           staged=False, require_opaque=False, probe=None):
     required = ["GUEST_EXIT=0"]
     if not wayland:
         required.append("PASS_DRI3")
@@ -126,6 +126,14 @@ def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, r
                 not re.search(r"^PASS_RENDERER_SANDBOX count=[1-9][0-9]*\s*$", log, re.M) or
                 not re.search(r"^PASS_BUSY keys=4 buffers=[1-9][0-9]*\s*$", log, re.M)):
             raise SystemExit("missing busy guest key transitions or hardware submissions")
+        if probe:
+            rows = re.findall(r"^INPUT_STAGES (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\s*$", log, re.M)
+            if [int(r[0]) for r in rows] != [1, 3, 5, 7]:
+                raise SystemExit("missing or reordered key timings")
+            for row in rows:
+                us = list(map(int, row[1:]))
+                if us != sorted(us) or not 0 < us[-1] <= 10_000_000:
+                    raise SystemExit("invalid stage timings")
         return
     if app == "shared-wine":
         # Require independent adapter names and presentation from both clients.
@@ -211,7 +219,11 @@ def main():
                         help="fail unless the Chrome page gets a core WebGPU device")
     parser.add_argument("--require-opaque", action="store_true",
                         help="test reusable binary semaphores and optimal opaque Vulkan images")
+    parser.add_argument("--probe", choices=("auto", "scalar"),
+                        help="require four input traces with automatic or scalar readback")
     args = parser.parse_args()
+    if args.probe and args.app != "busy":
+        parser.error("--probe requires --app busy")
     if args.require_opaque and args.app != "share":
         parser.error("--require-opaque requires --app share")
     if args.app == "busy" and not args.staged:
@@ -270,7 +282,7 @@ def main():
         result.check_returncode()
         verify(args.app, result.stdout, args.gpu, wayland=args.wayland, close_first=args.close_first,
                queue_counts=args.queue_counts, require_core=args.require_core, staged=args.staged,
-               require_opaque=args.require_opaque)
+               require_opaque=args.require_opaque, probe=args.probe)
         print(f"PASS {args.app} Linux KVM comparison ({server})")
 
 

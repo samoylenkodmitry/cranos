@@ -111,7 +111,62 @@ static void move_pointer(int x) {
     close(input[1]);
 }
 
+static void check_readback(void) {
+    _Alignas(64) uint32_t src[96];
+    uint32_t ref[96], got[96];
+    const uint32_t formats[] = {DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888,
+                                DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888};
+    for (unsigned i = 0; i < 96; ++i)
+        src[i] = 0x03567891U * (i + 1);
+    for (unsigned off = 0; off <= 1; ++off) {
+        struct vk_state vk = {.staging_ptr = src + off, .staging_coherent = 1};
+        for (unsigned fmt = 0; fmt < 4; ++fmt) {
+            for (int n = 1; n <= 80; ++n) {
+                struct dmabuf_buffer db = {.width = n, .height = 1, .format = formats[fmt]};
+                memset(ref, 0x35, sizeof(ref));
+                memcpy(got, ref, sizeof(ref));
+                int a, b;
+                vk.scalar_readback = 1;
+                assert(!copy_readback(&vk, &db, ref + 1, &a));
+                vk.scalar_readback = 0;
+                assert(!copy_readback(&vk, &db, got + 1, &b));
+                assert(a == b && !memcmp(ref, got, sizeof(ref)));
+            }
+        }
+    }
+}
+
+static uint64_t marker(uint64_t op, uintptr_t a, uint64_t b, uint64_t c) {
+    assert(op == HC_WINDOW_MARK && (a >> 32) == 1);
+    assert((uint32_t)a <= b >> 32 && (uint32_t)b <= c >> 32);
+    assert((uint32_t)c >= c >> 32);
+    return 0;
+}
+
+static void check_probe(void) {
+    struct frame_probe p = {0};
+    uint32_t screen[2] = {0};
+    assert(probe_init(&p, "2,0", 2, 1));
+    assert(!probe_init(&p, "1,0", 2, 1));
+    probe_event(&p, (3ULL << 48) | 1, screen);
+    probe_flush(&p);
+    uint64_t t = probe_clock();
+    assert(!probe_frame(&p, screen, t, t, t, marker));
+    screen[1] = 5;
+    assert(probe_frame(&p, screen, t, t, t, marker) == 1);
+    assert(!probe_frame(&p, screen, t, t, t, marker));
+    probe_event(&p, (3ULL << 48) | 1, screen);
+    probe_flush(&p);
+    screen[1] = 6;
+    assert(probe_frame(&p, screen, 0, t, t, marker) == -1);
+    probe_event(&p, (3ULL << 48) | 1, screen);
+    probe_event(&p, 6ULL << 48, screen);
+    assert(!p.press);
+}
+
 int main(void) {
+    check_readback();
+    check_probe();
     srv.display = wl_display_create();
     assert(srv.display);
     srv.timing.fd = -1;

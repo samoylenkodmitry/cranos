@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from capture_venus_input import CYAN, MAGENTA, colour, sample, summarize
+from capture_venus_input import CYAN, MAGENTA, colour, response, sample, summarize
 from capture_venus_scroll import difference, observe
 from test_venus_guest import verify
 
@@ -145,9 +145,31 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(result["delta"]["cpu_blits"], 2)
             self.assertTrue((directory / "queues.bmp").exists())
 
+    def test_response_requires_the_matching_frame_and_ordered_stages(self):
+        before = dict(consumed=4, presented=11)
+        mark = dict(event=5, frame=15, guest_us=[3, 75, 81, 90, 94],
+                    delivered_us=30, marked_us=125, published_us=128, presented_us=150)
+        after = dict(consumed=6, presented=17, frame_timing=mark, input_to_present_us=70)
+        data = response(before, after, 174)
+        self.assertEqual(data["client_us"], 72)
+        self.assertEqual(data["guest_gap_us"], 1)
+        self.assertEqual(sum(data.values()) - data["response_us"], 150)
+        for bad in (None, dict(mark, event=4), dict(mark, frame=11), dict(mark, frame=18),
+                    dict(mark, guest_us=[3, 85, 81, 90, 94]), dict(mark, presented_us=201),
+                    dict(mark, published_us=153)):
+            with self.assertRaises(ValueError):
+                response(before, dict(after, frame_timing=bad), 174)
+        with self.assertRaises(ValueError):
+            response(before, dict(after, consumed=8), 174)
+
     def test_busy_requires_both_active_devices_and_visible_keys(self):
         log = "GUEST_EXIT=0\nPASS_RENDERER_SANDBOX count=6\nPASS_BUSY keys=4 buffers=57\n"
         verify("busy", log, "RTX", wayland=True, staged=True)
+        stamps = "".join(f"INPUT_STAGES {i} 5 45 60 90 140\n" for i in (1, 3, 5, 7))
+        verify("busy", log + stamps, "RTX", wayland=True, staged=True, probe="auto")
+        for bad in ("", stamps.replace("STAGES 5", "STAGES 1"), stamps.replace("60", "91")):
+            with self.assertRaises(SystemExit):
+                verify("busy", log + bad, "RTX", wayland=True, staged=True, probe="scalar")
         for bad in ("count=6", "keys=4", "buffers=57", "GUEST_EXIT=0"):
             with self.assertRaises(SystemExit):
                 verify("busy", log.replace(bad, "missing"), "RTX", wayland=True, staged=True)

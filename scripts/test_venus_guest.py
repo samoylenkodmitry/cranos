@@ -76,6 +76,8 @@ def build(root, args):
                         SOURCES.parent / "gpu_service/cranos_display_worker.c",
                         "-lvulkan", "-o", root / "display-worker"], check=True)
         command = "set -e\n/share dma-buf\n/share opaque-fd\n/share display /display-worker\n"
+        command += ("/share display /display-worker 17 &\nfirst=$!\n"
+                    "/share display /display-worker 23\nwait $first\n")
         if args.require_opaque:
             command += "/share semaphore\n/share optimal\n"
         (root / "share.sh").write_text(command)
@@ -167,6 +169,8 @@ def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, r
     elif app == "share":
         required += ["PASS_SHARED_IMAGE_SYNC_FD dma-buf", "PASS_SHARED_IMAGE_SYNC_FD opaque-fd"]
         required.append("PASS_DISPLAY_TRANSFER frames=3 pixels=1465435")
+        required += [f"PASS_DISPLAY_RING client={client} frames=6 pixels=2430225 reused=2"
+                     for client in (17, 23)]
         if require_opaque:
             required += ["PASS_OPAQUE_SEMAPHORE cycles=6", "PASS_SHARED_IMAGE_SYNC_FD optimal"]
         renderer = r"^pid=\d+ device=.*Venus"

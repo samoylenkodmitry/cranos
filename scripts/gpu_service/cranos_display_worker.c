@@ -154,13 +154,26 @@ static void release_image(struct frame f) {
     vkFreeMemory(device, f.memory, NULL);
 }
 
-static void barrier(VkImage image, int write, int release) {
+struct target {
+    struct frame frame;
+    uint32_t width, height, pitch;
+    int fd;
+};
+
+static void discard(struct target *t) {
+    if (!t->frame.image) return;
+    close(t->fd);
+    release_image(t->frame);
+    *t = (struct target){0};
+}
+
+static void barrier(VkImage image, int write, int release, int fresh) {
     VkAccessFlags access = write ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT;
     VkImageMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .image = image, .subresourceRange = color,
-        .oldLayout = write && !release ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
+        .oldLayout = fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .srcQueueFamilyIndex = release || write ? family : EXTERNAL,
+        .srcQueueFamilyIndex = release || fresh ? family : EXTERNAL,
         .dstQueueFamilyIndex = release ? EXTERNAL : family,
         .srcAccessMask = release ? access : 0, .dstAccessMask = release ? 0 : access};
     vkCmdPipelineBarrier(cmd, release ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -168,7 +181,7 @@ static void barrier(VkImage image, int write, int release) {
         0, 0, NULL, 0, NULL, 1, &b);
 }
 
-static void transfer(int fds[2], struct display_frame *frame) {
+static void transfer(int fds[2], struct display_frame *frame, struct target *target) {
     REQUIRE(frame->width <= limit.width && frame->height <= limit.height);
     extent = (VkExtent3D){frame->width, frame->height, 1};
     VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -182,7 +195,16 @@ static void transfer(int fds[2], struct display_frame *frame) {
     vkDestroyFence(device, acquire, NULL);
 
     struct frame source = create_image(fds[0], frame);
-    struct frame target = create_image(-1, frame);
+    if (target->width != frame->width || target->height != frame->height)
+        discard(target);
+    int fresh = !target->frame.image;
+    if (fresh) {
+        target->frame = create_image(-1, frame);
+        target->width = frame->width;
+        target->height = frame->height;
+        target->pitch = frame->pitch;
+    }
+    frame->pitch = target->pitch;
     VkExportFenceCreateInfo ef = {.sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO, .handleTypes = SYNC};
     fi.pNext = &ef;
     VK(vkCreateFence(device, &fi, NULL, &exported));
@@ -190,13 +212,13 @@ static void transfer(int fds[2], struct display_frame *frame) {
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VK(vkBeginCommandBuffer(cmd, &begin));
-    barrier(source.image, 0, 0);
-    barrier(target.image, 1, 0);
+    barrier(source.image, 0, 0, 0);
+    barrier(target->frame.image, 1, 0, fresh);
     VkImageSubresourceLayers layer = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1};
     VkImageCopy copy = {.srcSubresource = layer, .dstSubresource = layer, .extent = extent};
-    vkCmdCopyImage(cmd, source.image, VK_IMAGE_LAYOUT_GENERAL, target.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-    barrier(source.image, 0, 1);
-    barrier(target.image, 1, 1);
+    vkCmdCopyImage(cmd, source.image, VK_IMAGE_LAYOUT_GENERAL, target->frame.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    barrier(source.image, 0, 1, 0);
+    barrier(target->frame.image, 1, 1, 0);
     VK(vkEndCommandBuffer(cmd));
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
     VK(vkQueueSubmit(queue, 1, &submit, exported));
@@ -208,16 +230,32 @@ static void transfer(int fds[2], struct display_frame *frame) {
     VK(PROC(GetFenceFdKHR)(device, &sync, &fds[1]));
     REQUIRE(fds[1] >= 0);
     VK(vkWaitForFences(device, 1, &done, VK_TRUE, 1000000000ULL));
-    VkMemoryGetFdInfoKHR output = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
-        .memory = target.memory, .handleType = DMA};
-    VK(PROC(GetMemoryFdKHR)(device, &output, &fds[0]));
+    if (fresh) {
+        VkMemoryGetFdInfoKHR output = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+            .memory = target->frame.memory, .handleType = DMA};
+        VK(PROC(GetMemoryFdKHR)(device, &output, &target->fd));
+    }
+    // sendmsg duplicates this reference for the consumer. Keep our own
+    // reference stable across submissions until a released target resizes.
+    fds[0] = target->fd;
     release_image(source);
-    release_image(target);
     vkDestroyFence(device, exported, NULL);
     vkDestroyFence(device, done, NULL);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    struct display_slots slots = {0};
+    struct target targets[DISPLAY_TARGETS] = {0};
+    if (argc != 1) {
+        REQUIRE(argc == 3 && !strcmp(argv[1], "--client"));
+        REQUIRE(*argv[2] && !argv[2][strspn(argv[2], "0123456789")]);
+        unsigned long long value = strtoull(argv[2], NULL, 10);
+        REQUIRE(value && value <= UINT32_MAX);
+        slots.generation = (uint32_t)value;
+    }
+    // Legacy peers use one-off allocations and cannot opt into recycling
+    // by changing the packet size mid-stream.
+    size_t bytes = slots.generation ? sizeof(struct display_request) : sizeof(struct display_frame);
     // stdin is a private socket, never a device node or a public listener.
     int kind;
     socklen_t size = sizeof(kind);
@@ -229,14 +267,15 @@ int main(void) {
     signal(SIGALRM, SIG_DFL);
     for (int initialized = 0;; initialized = 1) {
         int fds[2];
-        struct display_frame frame;
-        struct iovec iov = {&frame, sizeof(frame)};
+        struct display_request request = {0};
+        struct iovec iov = {&request, bytes};
         union { struct cmsghdr header; char buf[CMSG_SPACE(sizeof(fds))]; } control = {0};
         struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1,
             .msg_control = control.buf, .msg_controllen = sizeof(control.buf)};
         ssize_t n = recvmsg(0, &msg, MSG_CMSG_CLOEXEC);
         if (!n && !msg.msg_controllen) {
             if (initialized) {
+                for (int i = 0; i < DISPLAY_TARGETS; i++) discard(&targets[i]);
                 vkDestroyCommandPool(device, pool, NULL);
                 vkDestroyDevice(device, NULL);
                 vkDestroyInstance(instance, NULL);
@@ -244,7 +283,10 @@ int main(void) {
             return 0;
         }
         struct cmsghdr *hdr = CMSG_FIRSTHDR(&msg);
-        REQUIRE(n == sizeof(frame) && valid_display_frame(frame) && !(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)));
+        REQUIRE(n == (ssize_t)bytes && valid_display_frame(request.frame) &&
+                !(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)));
+        int slot = slots.generation ? reserve_target(&slots, &request) : 0;
+        REQUIRE(slot >= 0);
         REQUIRE(hdr && hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS &&
                 hdr->cmsg_len == CMSG_LEN(sizeof(fds)) && !CMSG_NXTHDR(&msg, hdr));
         memcpy(fds, CMSG_DATA(hdr), sizeof(fds));
@@ -252,10 +294,10 @@ int main(void) {
         struct sync_file_info sync = {0};
         REQUIRE(!ioctl(fds[1], SYNC_IOC_FILE_INFO, &sync) && sync.status >= 0);
         if (!initialized) setup();
-        transfer(fds, &frame);
+        transfer(fds, &request.frame, &targets[slot]);
         memcpy(CMSG_DATA(hdr), fds, sizeof(fds));
-        REQUIRE(sendmsg(0, &msg, MSG_NOSIGNAL) == sizeof(frame));
-        close(fds[0]);
+        REQUIRE(sendmsg(0, &msg, MSG_NOSIGNAL) == (ssize_t)bytes);
+        if (!slots.generation) discard(&targets[slot]);
         close(fds[1]);
         alarm(0);
     }

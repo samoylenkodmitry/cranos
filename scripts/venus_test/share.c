@@ -1,4 +1,5 @@
 // Two independent Vulkan devices in separate processes. Pass only exported Linux FDs.
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,10 +39,13 @@ static const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
 static int optimal;
 static int display_fd = -1;
 static int host_test;
+static unsigned client;
+static uint64_t released;
+#define RING_FRAMES 6
 static unsigned width = 64, height = 64, sequence;
 
 static uint32_t pattern(unsigned i) {
-    return 0xff000000u | ((i * 0x4321u + sequence * 0x123457u) & 0xffffffu);
+    return 0xff000000u | ((i * 0x4321u + sequence * 0x123457u + client * 0x98765u) & 0xffffffu);
 }
 static VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
@@ -156,7 +160,11 @@ static void transfer(int socket, int *fds, int producer, struct display_frame *f
     // A SYNC_FD of -1 means already signalled. Require an actual FD for this test.
     char count = 2;
     struct iovec io = {.iov_base = &count, .iov_len = 1};
-    if (frame) io = (struct iovec){frame, sizeof(*frame)};
+    struct display_request request = {0};
+    if (frame) {
+        request = (struct display_request){*frame, client, 0, sequence, released};
+        io = (struct iovec){&request, client ? sizeof(request) : sizeof(*frame)};
+    }
     struct msghdr msg = {.msg_iov = &io,
                          .msg_iovlen = 1,
                          .msg_control = control.bytes,
@@ -174,8 +182,14 @@ static void transfer(int socket, int *fds, int producer, struct display_frame *f
     } else {
         CHECK(recvmsg(socket, &msg, MSG_CMSG_CLOEXEC) == (ssize_t)io.iov_len);
         CHECK(!(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)));
-        if (frame)
+        if (frame) {
+            *frame = request.frame;
             CHECK(valid_display_frame(*frame) && frame->width == width && frame->height == height);
+            if (client) {
+                CHECK(request.generation == client && !request.reserved && request.serial == sequence);
+                CHECK(request.released == (sequence > 2 ? sequence - 2 : 0));
+            }
+        }
         CHECK(count == 2 && CMSG_FIRSTHDR(&msg));
         CHECK(hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS &&
               hdr->cmsg_len == CMSG_LEN(count * sizeof(int)));
@@ -183,10 +197,19 @@ static void transfer(int socket, int *fds, int producer, struct display_frame *f
     }
 }
 
+static void receive_release(int socket, uint64_t expected) {
+    CHECK(recv(socket, &released, sizeof(released), MSG_TRUNC) == sizeof(released));
+    CHECK(released == expected);
+}
+
+static int same_allocation(struct stat a, struct stat b) {
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
 static void run(int socket, int producer) {
     if (sequence) {
-        width = sequence == 3 ? 485 : 1024;
-        height = sequence == 3 ? 319 : 640;
+        width = sequence >= (client ? 4u : 3u) ? 485 : 1024;
+        height = sequence >= (client ? 4u : 3u) ? 319 : 640;
     }
     struct display_frame frame = {1, width, height, width * 4};
     setup();
@@ -199,6 +222,12 @@ static void run(int socket, int producer) {
     VK(vkCreateFence(dev, &fi, NULL, &fence));
     if (!producer) {
         transfer(socket, fds, 0, sequence ? &frame : NULL);
+        if (client && sequence < RING_FRAMES) {
+            // Deliberately hold this image until the next one is ready.
+            // A writer that recycles early will corrupt our pattern.
+            struct pollfd p = {.fd = socket, .events = POLLIN};
+            CHECK(poll(&p, 1, 10000) == 1 && (p.revents & POLLIN));
+        }
         printf("received memory fd=%d sync fd=%d\n", fds[0], fds[1]);
         VkImportFenceFdInfoKHR in = {.sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR,
                                      .fence = fence,
@@ -322,6 +351,15 @@ static void run(int socket, int producer) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
                              &host, 0, NULL, 0, NULL);
     }
+    if (!producer && client) {
+        barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.dstAccessMask = 0;
+        barrier.srcQueueFamilyIndex = family;
+        barrier.dstQueueFamilyIndex = EXT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             0, 0, NULL, 0, NULL, 1, &barrier);
+    }
     VK(vkEndCommandBuffer(cmd));
     VkSubmitInfo submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
@@ -336,11 +374,19 @@ static void run(int socket, int producer) {
         if (display_fd >= 0) {
             struct stat src, dst;
             CHECK(!fstat(fds[0], &src));
+            if (client && sequence > 2) receive_release(socket, sequence - 2);
             transfer(display_fd, fds, 1, &frame);
             transfer(display_fd, fds, 0, &frame);
             CHECK(!fstat(fds[0], &dst));
             // A relayed source fd is not a service-owned copy.
-            CHECK(src.st_dev != dst.st_dev || src.st_ino != dst.st_ino);
+            CHECK(!same_allocation(src, dst));
+            if (client) {
+                static struct stat previous[2];
+                unsigned index = (sequence - 1) % 2;
+                if (sequence > 1) CHECK(!same_allocation(previous[1 - index], dst));
+                if (sequence == 3 || sequence == 6) CHECK(same_allocation(previous[index], dst));
+                previous[index] = dst;
+            }
         }
         transfer(socket, fds, 1, sequence ? &frame : NULL);
     }
@@ -362,6 +408,10 @@ static void run(int socket, int producer) {
     vkFreeMemory(dev, mem, NULL);
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(instance, NULL);
+    if (client && !producer) {
+        uint64_t id = sequence;
+        CHECK(send(socket, &id, sizeof(id), MSG_NOSIGNAL) == sizeof(id));
+    }
 }
 
 // Export before either signal. Import two references into a single peer
@@ -439,8 +489,15 @@ static void semaphore_test(int socket, int producer) {
 }
 
 int main(int argc, char **argv) {
-    int display = argc == 3 && (!strcmp(argv[1], "display") || !strcmp(argv[1], "host-display"));
+    int display = (argc == 3 || argc == 4) &&
+                  (!strcmp(argv[1], "display") || !strcmp(argv[1], "host-display"));
     CHECK(argc == 2 || display);
+    if (argc == 4) {
+        client = strtoul(argv[3], NULL, 10);
+        CHECK(client);
+        alarm(45);
+    }
+    unsigned frames = client ? RING_FRAMES : 3;
     host_test = display && !strcmp(argv[1], "host-display");
     int semaphore = !strcmp(argv[1], "semaphore");
     if (display || semaphore || !strcmp(argv[1], "dma-buf"))
@@ -461,7 +518,7 @@ int main(int argc, char **argv) {
     if (!child) {
         close(sockets[0]);
         if (display) {
-            for (sequence = 1; sequence <= 3; sequence++)
+            for (sequence = 1; sequence <= frames; sequence++)
                 run(sockets[1], 0);
         } else {
             (semaphore ? semaphore_test : run)(sockets[1], 0);
@@ -479,13 +536,20 @@ int main(int argc, char **argv) {
             close(pair[0]);
             CHECK(dup2(pair[1], STDIN_FILENO) >= 0);
             close(pair[1]);
-            execl(argv[2], argv[2], (char *)NULL);
+            if (client)
+                execl(argv[2], argv[2], "--client", argv[3], (char *)NULL);
+            else
+                execl(argv[2], argv[2], (char *)NULL);
             _exit(127);
         }
         close(pair[1]);
         display_fd = pair[0];
-        for (sequence = 1; sequence <= 3; sequence++)
+        for (sequence = 1; sequence <= frames; sequence++)
             run(sockets[0], 1);
+        if (client) {
+            receive_release(sockets[0], frames - 1);
+            receive_release(sockets[0], frames);
+        }
         close(display_fd);
         int result;
         CHECK(waitpid(worker, &result, 0) == worker && !result);
@@ -495,7 +559,9 @@ int main(int argc, char **argv) {
     int status;
     CHECK(waitpid(child, &status, 0) == child);
     CHECK(status == 0);
-    if (display)
+    if (client)
+        printf("PASS_DISPLAY_RING client=%u frames=6 pixels=2430225 reused=2\n", client);
+    else if (display)
         puts("PASS_DISPLAY_TRANSFER frames=3 pixels=1465435");
     else if (semaphore)
         puts("PASS_OPAQUE_SEMAPHORE cycles=6");

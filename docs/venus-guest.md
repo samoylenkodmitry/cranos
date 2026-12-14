@@ -97,7 +97,39 @@ cc -O2 -Wall -Wextra -Werror scripts/gpu_service/cranos_display_worker.c -lvulka
 cc -O2 -Wall -Wextra -Werror scripts/venus_test/share.c -lvulkan -o share
 python3 scripts/gpu_service/test_display_worker.py ./display-worker
 ./share host-display ./display-worker
+./share host-display ./display-worker 17 &
+first=$!
+./share host-display ./display-worker 23
+wait "$first"
 ```
+
+### Reusable display targets
+
+The launcher can start one worker per client with `--client GENERATION`.
+The launcher supplies a nonzero 32-bit generation and a private socket.
+Only the trusted consumer holds the peer socket. Each request starts with
+the original frame header. The next two native 32-bit fields contain the
+generation and a reserved zero. Two native 64-bit fields follow. The first
+is a strictly increasing nonzero frame ID. The second names one earlier
+frame that the consumer has finished reading. Zero requests a vacant slot.
+The reply echoes these fields and reports the target pitch. Both directions
+still carry the DMA-BUF and sync file. A worker without arguments accepts
+only the original packet and allocates a fresh target for each frame.
+
+The worker keeps at most two output images. The consumer releases a target
+only after the final reader finishes and returns ownership to the external
+queue family. The producer fence covers the source image only. The next
+write acquires ownership of the released target. A resize replaces only
+that target. A stale release, a full pool or a generation mismatch ends the
+connection. A launcher must give a new client a fresh socket and process.
+The generation check cannot authenticate an untrusted socket holder.
+
+The sharing test starts two independent clients with different patterns.
+Each reader defers access until the next output arrives. It checks every
+pixel after the delay. The reader returns ownership before it acknowledges
+the frame. Each client checks that the third frame uses the first target
+again. It then repeats the check at 485 by 319. The test runs inside a
+single Linux KVM guest. It covers the private worker protocol.
 
 The worker has no display control API. It leaves the firmware display alone.
 The normal service startup leaves the worker dormant. The KVM test runs the
@@ -106,8 +138,9 @@ the Mesa Venus driver reporting a render device number of 0:0. The packaged
 worker requires the actual device number of renderD128. CranOS still needs a route
 from an authorized Venus resource to this worker and a display target under
 host control. The current desktop path still uses the CPU snapshot from #92.
-The worker waits for completion before it replies. Reuse of target buffers
-will require an explicit release from the display consumer.
+The worker waits for completion before it replies. A future display
+consumer must wait for the page flip that retires the previous target
+before it can release that target.
 
 ## Checks and limits
 

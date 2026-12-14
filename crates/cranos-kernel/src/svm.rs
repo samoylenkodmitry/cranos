@@ -1020,10 +1020,16 @@ async unsafe fn run_guest_sliced(
         let mut pic_imr = 0xFFu8;
         let mut host_fx = FxState::reset_default();
         let mut guest_fx = FxState::reset_default();
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum YieldReason {
+            None,
+            Idle,
+            RpcHandoff,
+        }
         let slice_cycles = (crate::cpu::tsc_hz() / 250).max(1);
         let mut budget = Budget::new(window, MAX_GUEST_TSC_CYCLES, max_exits);
         let mut slice_start = core::arch::x86_64::_rdtsc();
-        let mut yield_to_desktop = false;
+        let mut yield_reason = YieldReason::None;
         let tick_cycles = (crate::cpu::tsc_hz() / 1000).max(1);
         loop {
             if gpu_service_ctrl && crate::gpu_bridge::is_service_stopping() {
@@ -1033,17 +1039,17 @@ async unsafe fn run_guest_sliced(
             if !budget.can_enter(elapsed) {
                 break;
             }
-            if cooperative && (yield_to_desktop || elapsed >= slice_cycles) {
+            if cooperative && (yield_reason != YieldReason::None || elapsed >= slice_cycles) {
+                let idle_poll = yield_reason == YieldReason::Idle;
                 if gpu_service_ctrl
                     && crate::gpu_bridge::is_service_ready()
                     && !crate::gpu_bridge::is_service_stopping()
                 {
                     budget.renew_service(elapsed);
                 } else {
-                    budget.suspend(elapsed, yield_to_desktop, window_presents != 0);
+                    budget.suspend(elapsed, idle_poll, window_presents != 0);
                 }
-                let idle_poll = yield_to_desktop;
-                yield_to_desktop = false;
+                yield_reason = YieldReason::None;
                 // VMEXIT has already restored host FP state. Never suspend
                 // with the guest HSAVE page or SVME installed. Dropping the
                 // suspended future releases its arena via DisposableGuestRam.
@@ -1132,7 +1138,7 @@ async unsafe fn run_guest_sliced(
             }
             if halted {
                 if rd_u64(v, VMCB_EVENTINJ) & (1 << 31) == 0 {
-                    yield_to_desktop = true;
+                    yield_reason = YieldReason::Idle;
                     continue;
                 }
                 halted = false;
@@ -1401,7 +1407,9 @@ async unsafe fn run_guest_sliced(
                         HC_WINDOW_POLL_EVENT => {
                             let ev = if let Some(id) = surface {
                                 let Some(ev) = crate::live_window::poll(id) else { break };
-                                yield_to_desktop = ev == 0;
+                                if ev == 0 {
+                                    yield_reason = YieldReason::Idle;
+                                }
                                 ev
                             } else if event_cursor < input_events.len() {
                                 let e = input_events[event_cursor];
@@ -1545,44 +1553,70 @@ async unsafe fn run_guest_sliced(
                         wr_u64(v, SAVE_RAX, rax);
                         wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
                         let _ = inject_gpu_msi(v, &mut pci_rt);
-                    } else if let Some(ilen) = crate::svm_mmio::emulate_npf(
-                        &mut mmio_bus,
-                        gbase,
-                        ram.size_bytes,
-                        cr3,
-                        rip,
-                        exit_info2,
-                        &mut rax,
-                        &mut regs,
-                    ) {
-                        mmio_exits = mmio_exits.saturating_add(1);
-                        wr_u64(v, SAVE_RAX, rax);
-                        wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
-                        if let Some(pump) = local_venus_pump.as_deref_mut()
-                            && let Some(bridge) = mmio_bus.local_venus_bridge_mut()
-                        {
-                            pump(bridge);
-                        }
-                        if let Some(npt) = dynamic_npt.as_mut()
-                            && mmio_bus.venus_grant().is_some()
-                        {
-                            let _ = mmio_bus.pump_venus_completions(
-                                npt,
-                                || wr_u8(v, VMCB_TLB_CONTROL, 1),
-                                gbase,
-                                ram.size_bytes,
-                            );
-                        }
-                        if mmio_bus.has_gpu_ctrl() {
-                            let _ = mmio_bus.pump_gpu_ctrl(gbase, ram.size_bytes);
-                        }
-                        if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
-                            && let Some(irq) = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq)
-                        {
-                            inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
-                        }
                     } else {
-                        break;
+                        let track_gpu_rpc = cooperative
+                            && (gpu_service_ctrl || venus_lease.is_some())
+                            && crate::svm_mmio::MmioBus::is_gpu_ctrl_mmio(exit_info2);
+                        let prev_service_tx_epoch = if track_gpu_rpc && !gpu_service_ctrl {
+                            crate::gpu_bridge::service_tx_epoch()
+                        } else {
+                            0
+                        };
+                        let prev_guest_reply_epoch = if track_gpu_rpc && gpu_service_ctrl {
+                            crate::gpu_bridge::guest_reply_epoch()
+                        } else {
+                            0
+                        };
+                        if let Some(ilen) = crate::svm_mmio::emulate_npf(
+                            &mut mmio_bus,
+                            gbase,
+                            ram.size_bytes,
+                            cr3,
+                            rip,
+                            exit_info2,
+                            &mut rax,
+                            &mut regs,
+                        ) {
+                            mmio_exits = mmio_exits.saturating_add(1);
+                            wr_u64(v, SAVE_RAX, rax);
+                            wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
+                            if let Some(pump) = local_venus_pump.as_deref_mut()
+                                && let Some(bridge) = mmio_bus.local_venus_bridge_mut()
+                            {
+                                pump(bridge);
+                            }
+                            if let Some(npt) = dynamic_npt.as_mut()
+                                && mmio_bus.venus_grant().is_some()
+                            {
+                                let _ = mmio_bus.pump_venus_completions(
+                                    npt,
+                                    || wr_u8(v, VMCB_TLB_CONTROL, 1),
+                                    gbase,
+                                    ram.size_bytes,
+                                );
+                            }
+                            if mmio_bus.has_gpu_ctrl() {
+                                let _ = mmio_bus.pump_gpu_ctrl(gbase, ram.size_bytes);
+                            }
+                            if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
+                                && let Some(irq) = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq)
+                            {
+                                inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
+                            }
+                            if track_gpu_rpc {
+                                if !gpu_service_ctrl {
+                                    if crate::gpu_bridge::service_tx_epoch() != prev_service_tx_epoch {
+                                        yield_reason = YieldReason::RpcHandoff;
+                                    }
+                                } else if crate::gpu_bridge::guest_reply_epoch() != prev_guest_reply_epoch
+                                    && !crate::gpu_bridge::has_service_tx()
+                                {
+                                    yield_reason = YieldReason::RpcHandoff;
+                                }
+                            }
+                        } else {
+                            break;
+                        }
                     }
                 }
                 VMEXIT_HLT => {
@@ -1609,12 +1643,12 @@ async unsafe fn run_guest_sliced(
                             wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
                             wr_u64(v, SAVE_RIP, next_pc);
                             halted = true;
-                            yield_to_desktop = true;
+                            yield_reason = YieldReason::Idle;
                             continue;
                         }
                         let irq = dev_irq.unwrap_or(0);
                         if (gpu_service_ctrl || venus_lease.is_some()) && cooperative && dev_irq.is_none() {
-                            yield_to_desktop = true;
+                            yield_reason = YieldReason::Idle;
                         }
                         if inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick) {
                             wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
@@ -2096,7 +2130,7 @@ pub async fn run_installed(
         None
     };
     let venus_lease = if target.render == Some(cranos_runtime::render::Backend::Venus) {
-        Some(crate::gpu_bridge::acquire_venus_client(1120, 700, target.nvenc).await?)
+        Some(crate::gpu_bridge::acquire_venus_client(id, 1120, 700, target.nvenc).await?)
     } else {
         None
     };

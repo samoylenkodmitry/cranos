@@ -78,6 +78,131 @@ impl Budget {
     }
 }
 
+/// Scheduling state of one application or build guest slot during a desktop poll pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotState {
+    /// No guest is active in this slot, or the guest is idle-sleeping.
+    Idle,
+    /// Guest is runnable with no completed GPU/NVENC reply waiting.
+    Runnable,
+    /// Guest is runnable and has a completed GPU/NVENC reply waiting to be consumed.
+    GpuReplyReady,
+}
+
+/// Which cooperative guest executes on the current desktop poll pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    GpuService,
+    Guest(usize),
+}
+
+/// Cooperative turn selector for the on-demand GPU-service micro-VM and app/build guests.
+///
+/// Prioritizes low-latency RPC handoff (`app -> gpu-service -> waiting app`) while bounding
+/// consecutive reply preemptions so runnable non-GPU guests cannot starve.
+#[derive(Clone, Copy, Debug)]
+pub struct TurnPicker {
+    next_guest: usize,
+    last_gpu_service: bool,
+    reply_streak: u8,
+}
+
+const MAX_REPLY_STREAK: u8 = 3;
+
+impl TurnPicker {
+    pub const fn new() -> Self {
+        Self {
+            next_guest: 0,
+            last_gpu_service: false,
+            reply_streak: 0,
+        }
+    }
+
+    pub fn pick(
+        &mut self,
+        gpu_busy: bool,
+        service_needs_poll: bool,
+        service_has_urgent_tx: bool,
+        slots: &[SlotState],
+    ) -> Option<Turn> {
+        let count = slots.len();
+        if gpu_busy && service_has_urgent_tx && !self.last_gpu_service {
+            self.last_gpu_service = true;
+            return Some(Turn::GpuService);
+        }
+
+        if count > 0 {
+            let has_plain_runnable = slots.iter().any(|&s| s == SlotState::Runnable);
+            let allow_reply_priority = !has_plain_runnable || self.reply_streak < MAX_REPLY_STREAK;
+            if allow_reply_priority
+                && let Some(idx) = self.find_from(slots, |s| s == SlotState::GpuReplyReady)
+            {
+                self.next_guest = (idx + 1) % count;
+                self.last_gpu_service = false;
+                self.reply_streak = if has_plain_runnable {
+                    self.reply_streak.saturating_add(1)
+                } else {
+                    0
+                };
+                return Some(Turn::Guest(idx));
+            }
+            if !allow_reply_priority
+                && let Some(idx) = self.find_from(slots, |s| s == SlotState::Runnable)
+            {
+                self.next_guest = (idx + 1) % count;
+                self.last_gpu_service = false;
+                self.reply_streak = 0;
+                return Some(Turn::Guest(idx));
+            }
+        }
+
+        if gpu_busy && service_needs_poll && !self.last_gpu_service {
+            self.last_gpu_service = true;
+            return Some(Turn::GpuService);
+        }
+
+        if count > 0
+            && let Some(idx) = self.find_from(slots, |s| s != SlotState::Idle)
+        {
+            self.next_guest = (idx + 1) % count;
+            self.last_gpu_service = false;
+            self.reply_streak = 0;
+            return Some(Turn::Guest(idx));
+        }
+
+        if gpu_busy {
+            self.last_gpu_service = true;
+            return Some(Turn::GpuService);
+        }
+        None
+    }
+
+    fn find_from(
+        &self,
+        slots: &[SlotState],
+        mut pred: impl FnMut(SlotState) -> bool,
+    ) -> Option<usize> {
+        let count = slots.len();
+        if count == 0 {
+            return None;
+        }
+        let start = self.next_guest % count;
+        for offset in 0..count {
+            let idx = (start + offset) % count;
+            if pred(slots[idx]) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+}
+
+impl Default for TurnPicker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +243,96 @@ mod tests {
         b.exited();
         b.suspend(1, true, true);
         assert!(!b.can_enter(0));
+    }
+
+    #[test]
+    fn turn_picker_routes_rpc_ping_pong_to_waiting_guest_without_extra_hops() {
+        let mut p = TurnPicker::new();
+        // Guest 1 submits an urgent GPU/NVENC RPC while Guest 0 is also runnable.
+        assert_eq!(
+            p.pick(true, true, true, &[SlotState::Runnable, SlotState::Runnable]),
+            Some(Turn::GpuService),
+        );
+        // Service finishes and delivers a reply to Guest 1; Guest 1 runs immediately ahead of Guest 0.
+        assert_eq!(
+            p.pick(true, true, false, &[SlotState::Runnable, SlotState::GpuReplyReady]),
+            Some(Turn::Guest(1)),
+        );
+        // Guest 1 submits its next urgent RPC; service immediately gets the next turn.
+        assert_eq!(
+            p.pick(true, true, true, &[SlotState::Runnable, SlotState::Runnable]),
+            Some(Turn::GpuService),
+        );
+    }
+
+    #[test]
+    fn turn_picker_bounds_reply_preemption_so_non_gpu_guests_never_starve() {
+        let mut p = TurnPicker::new();
+        let mut plain_turns = 0;
+        let mut reply_turns = 0;
+        for _ in 0..8 {
+            // Simulate continuous reply readiness on slot 1 alongside a runnable plain guest on slot 0.
+            match p.pick(true, true, false, &[SlotState::Runnable, SlotState::GpuReplyReady]) {
+                Some(Turn::Guest(1)) => reply_turns += 1,
+                Some(Turn::Guest(0)) => plain_turns += 1,
+                Some(Turn::GpuService) => {}
+                other => panic!("unexpected turn: {other:?}"),
+            }
+        }
+        assert!(reply_turns >= 3);
+        assert!(plain_turns >= 1, "plain runnable guest starved");
+
+        // Even with two constantly reply-ready GPU guests, a third plain guest must still run.
+        let mut p3 = TurnPicker::new();
+        let mut third_turns = 0;
+        for _ in 0..8 {
+            if p3.pick(
+                true,
+                true,
+                false,
+                &[
+                    SlotState::GpuReplyReady,
+                    SlotState::GpuReplyReady,
+                    SlotState::Runnable,
+                ],
+            ) == Some(Turn::Guest(2))
+            {
+                third_turns += 1;
+            }
+        }
+        assert!(third_turns >= 1, "third plain guest starved behind two GPU guests");
+    }
+
+    #[test]
+    fn turn_picker_alternates_fairly_between_multiple_guests_with_ready_replies() {
+        let mut p = TurnPicker::new();
+        assert_eq!(
+            p.pick(true, true, false, &[SlotState::GpuReplyReady, SlotState::GpuReplyReady]),
+            Some(Turn::Guest(0)),
+        );
+        assert_eq!(
+            p.pick(true, true, false, &[SlotState::GpuReplyReady, SlotState::GpuReplyReady]),
+            Some(Turn::Guest(1)),
+        );
+        assert_eq!(
+            p.pick(true, true, false, &[SlotState::GpuReplyReady, SlotState::GpuReplyReady]),
+            Some(Turn::Guest(0)),
+        );
+    }
+
+    #[test]
+    fn turn_picker_tracks_fallback_service_turn_so_waking_guest_runs_next() {
+        let mut p = TurnPicker::new();
+        // All app guests sleeping -> fallback runs gpu-service and sets last_gpu_service.
+        assert_eq!(
+            p.pick(true, true, false, &[SlotState::Idle, SlotState::Idle]),
+            Some(Turn::GpuService),
+        );
+        // Guest 0 wakes up with a ready reply; even if service_has_urgent_tx is true (e.g. fence poll),
+        // Guest 0 runs immediately instead of running gpu-service twice in a row.
+        assert_eq!(
+            p.pick(true, true, true, &[SlotState::GpuReplyReady, SlotState::Idle]),
+            Some(Turn::Guest(0)),
+        );
     }
 }

@@ -275,12 +275,21 @@ pub fn poll(id: Binding) -> Option<u64> {
 }
 
 pub fn sleeping(instance: u64, app: bool) -> bool {
-    windows().items.iter().any(|w| {
-        w.channel.id.instance == instance && w.app.is_some() == app
-            && w.channel.queued() == 0
-            && cpu::now_nanos() < w.idle_until
-            && !crate::net::guest::readable(w.channel.id)
-    })
+    let id = {
+        let slots = windows();
+        let Some(w) = slots
+            .items
+            .iter()
+            .find(|w| w.channel.id.instance == instance && w.app.is_some() == app)
+        else {
+            return false;
+        };
+        if w.channel.queued() != 0 || cpu::now_nanos() >= w.idle_until {
+            return false;
+        }
+        w.channel.id
+    };
+    !crate::net::guest::readable(id) && !crate::gpu_bridge::guest_needs_wakeup(id)
 }
 
 fn focused(d: &DesktopState) -> bool {

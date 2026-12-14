@@ -36,6 +36,7 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_NVENC_UNBIND_SLOT   = 22,
     CRANOS_GPU_OP_NVENC_SHUTDOWN      = 23,
     CRANOS_GPU_OP_NVENC_READ_CHUNK    = 24,
+    CRANOS_GPU_OP_RENDERER_DRAIN      = 25,
 };
 
 enum cranos_gpu_status {
@@ -66,6 +67,8 @@ struct cranos_gpu_hello_resp {
     uint32_t venus_capset_max_size;
     uint32_t nvenc_available;
 };
+
+#define CRANOS_GPU_CLIENT_FLAG_RENDERER_DRAIN 1u
 
 struct cranos_gpu_client_open_resp {
     uint32_t worker_pid;

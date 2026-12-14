@@ -1,8 +1,10 @@
+use cranos_runtime::gpu_protocol::CLIENT_FLAG_RENDERER_DRAIN;
 use cranos_runtime::gpu_protocol::{
     Frame, FrameDecoder, FrameHeader, Opcode, ServiceBackingRegions, WireStatus,
 };
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow, VIRTIO_GPU_CAPSET_VENUS};
 use cranos_runtime::npt_plan::{NptMemoryType, NptPageSize, PAGE_4K};
+use cranos_runtime::venus_bridge::{RENDERER_DRAIN_TIMEOUT_NS, RendererDrain};
 use cranos_runtime::venus_bridge::{
     GuestNptAction, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
     VIRTIO_GPU_CMD_CTX_CREATE, VIRTIO_GPU_CMD_CTX_DESTROY, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
@@ -97,7 +99,7 @@ fn pump_mock_service(
             }
             Opcode::ClientOpen => {
                 let mut p = Vec::new();
-                for v in [1000 + gen_id, 0, 16, 0] {
+                for v in [1000 + gen_id, 0, 16, CLIENT_FLAG_RENDERER_DRAIN] {
                     p.extend_from_slice(&v.to_le_bytes());
                 }
                 rx.extend_from_slice(&reply_frame(
@@ -1404,5 +1406,118 @@ fn heavy_vr_client_exceeds_old_512_blob_and_512mib_quota_ceilings() {
         let comp = bridge.pop_guest_completion(client).unwrap();
         let resp = u32::from_le_bytes(comp.reply[0..4].try_into().unwrap());
         assert_eq!(resp, VIRTIO_GPU_RESP_OK_NODATA, "blob {i} failed with {resp:#x}");
+    }
+}
+
+fn service_frames(bridge: &mut VenusBridge) -> Vec<Frame> {
+    let mut decoder = FrameDecoder::new();
+    decoder.push_bytes(&bridge.drain_service_tx(1 << 20)).unwrap();
+    let mut frames = Vec::new();
+    while let Some(frame) = decoder.next_frame().unwrap() {
+        frames.push(frame);
+    }
+    frames
+}
+
+#[test]
+fn renderer_drain_follows_both_closes_and_late_map_revocation() {
+    let (mut bridge, first, sibling) = two_clients_during_map();
+    let request = service_frames(&mut bridge).pop().unwrap();
+    assert_eq!(request.header.opcode, Opcode::MapBlob);
+    assert!(bridge.close_client(first).unwrap().is_empty());
+    bridge.begin_renderer_drain(4);
+    assert_eq!(bridge.renderer_drain(), RendererDrain::Available);
+    assert!(bridge.is_client_ready(sibling));
+    assert!(bridge.close_client(sibling).unwrap().is_empty());
+    bridge.begin_renderer_drain(5);
+    assert!(bridge.waiting_for_renderers(6));
+    let closes = service_frames(&mut bridge);
+    assert_eq!(closes.len(), 2);
+    assert!(closes.iter().all(|f| f.header.opcode == Opcode::ClientClose));
+    let reply = reply_frame(
+        Opcode::MapBlob,
+        WireStatus::Ok,
+        request.header.client_generation,
+        request.header.seq,
+        map_payload(0x2000),
+    );
+    bridge.push_service_rx(&reply).unwrap();
+    let frames = service_frames(&mut bridge);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].header.opcode, Opcode::ConfirmRevocation);
+    assert_eq!(frames[0].payload, request.payload[8..16]);
+    let drain = &frames[1];
+    assert_eq!(drain.header.opcode, Opcode::RendererDrain);
+    assert_eq!(drain.header.client_generation, 0);
+    assert!(drain.payload.is_empty());
+    assert!(bridge.needs_service_poll());
+    let seq = drain.header.seq;
+    for (generation, wrong_seq) in [(0, seq - 1), (1, seq)] {
+        bridge
+            .push_service_rx(&reply_frame(Opcode::RendererDrain, WireStatus::Ok, generation, wrong_seq, vec![]))
+            .unwrap();
+        assert!(bridge.waiting_for_renderers(7));
+    }
+    let ack = reply_frame(Opcode::RendererDrain, WireStatus::Ok, 0, seq, vec![]);
+    bridge.push_service_rx(&ack[..31]).unwrap();
+    assert!(bridge.waiting_for_renderers(8));
+    bridge.push_service_rx(&ack[31..]).unwrap();
+    assert_eq!(bridge.renderer_drain(), RendererDrain::Confirmed);
+    assert!(!bridge.needs_service_poll());
+}
+
+#[test]
+fn renderer_drain_requires_support_and_rejects_stale_or_failed_completion() {
+    for expected in [
+        RendererDrain::Legacy,
+        RendererDrain::TimedOut,
+        RendererDrain::Rejected,
+        RendererDrain::Confirmed,
+    ] {
+        let regions = ServiceBackingRegions {
+            service_ram_hpa: 0x0002_0000_0000,
+            service_ram_bytes: 512 << 20,
+            gpu_bar1: None,
+        };
+        let mut bridge = VenusBridge::new(regions, 1).unwrap();
+        pump_mock_service(&mut bridge, None, &mut Vec::new(), |_| 0);
+        let shm = ShmWindow::new(0x0004_0000_0000, 16 << 20).unwrap();
+        let client = bridge.register_client(shm, 8 << 20, 1024, 640).unwrap();
+        let open = service_frames(&mut bridge).pop().unwrap();
+        let mut payload = vec![0; 16];
+        if expected != RendererDrain::Legacy {
+            payload[12..].copy_from_slice(&CLIENT_FLAG_RENDERER_DRAIN.to_le_bytes());
+        }
+        let response = reply_frame(
+            Opcode::ClientOpen,
+            WireStatus::Ok,
+            open.header.client_generation,
+            open.header.seq,
+            payload,
+        );
+        bridge.push_service_rx(&response).unwrap();
+        bridge.close_client(client).unwrap();
+        bridge.begin_renderer_drain(100);
+        bridge.begin_renderer_drain(200);
+        let frames = service_frames(&mut bridge);
+        if expected == RendererDrain::Legacy {
+            assert_eq!(frames.len(), 1);
+            assert!(!bridge.waiting_for_renderers(101));
+            assert_eq!(bridge.renderer_drain(), expected);
+            continue;
+        }
+        assert_eq!(frames.len(), 2);
+        assert!(bridge.register_client(shm, 8 << 20, 1024, 640).is_err());
+        let seq = frames[1].header.seq;
+        assert!(bridge.waiting_for_renderers(99 + RENDERER_DRAIN_TIMEOUT_NS));
+        match expected {
+            RendererDrain::TimedOut => assert!(!bridge.waiting_for_renderers(100 + RENDERER_DRAIN_TIMEOUT_NS)),
+            RendererDrain::Rejected => bridge
+                .push_service_rx(&reply_frame(Opcode::RendererDrain, WireStatus::Renderer, 0, seq, vec![]))
+                .unwrap(),
+            _ => {}
+        }
+        bridge.push_service_rx(&reply_frame(Opcode::RendererDrain, WireStatus::Ok, 0, seq, vec![])).unwrap();
+        assert_eq!(bridge.renderer_drain(), expected);
     }
 }

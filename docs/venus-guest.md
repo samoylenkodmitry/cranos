@@ -496,6 +496,34 @@ without another focus switch. Chrome changes tabs. Calculator takes a
 digit. The Wine test changes its D3D11 texture on a keypress. The observer
 checks all 76,800 pixels. Each run needs a fresh temporary session.
 
+## Last client shutdown
+
+A successful `CLIENT_OPEN` reply advertises support for renderer shutdown
+in bit zero of the flags field. Older service images keep the previous exit
+path. CranOS blocks new leases when the last client leaves. The host keeps
+the service VM runnable for up to one second so its supervisor can process
+the final close and revocation requests. A successful late map reply needs
+a revocation even if its client has already closed.
+
+The host appends `RENDERER_DRAIN` (opcode 25) after those requests. The
+supervisor rejects a request while any renderer slot or pinned buffer remains.
+The supervisor also refuses an active encoder owner. A disconnected encoder
+can still hold imported surfaces. The single-threaded encoder must finish
+cleanup before it accepts a new connection. The supervisor uses that
+connection to confirm release within 350 ms after an unconfirmed disconnect.
+Only an empty success reply with the requested sequence and generation zero
+confirms release. The host records a timeout if the deadline expires first.
+The device still needs DMA drain and reset for every outcome. Renderer
+shutdown alone gives no assurance about display ownership.
+
+The `last_renderer_drain` field in `/gpu/service/status` reports the previous
+service exit. A physical test needs a rebuilt service image and matching EFI.
+Close one of two Venus clients and verify that the other still accepts input.
+Close the last one and check for `confirmed` with no active spans or pending
+unmaps. Check the restored console pixels independently. The Linux supervisor
+test in `scripts/gpu_service/test_gpu_service.py` also holds a pin across the
+final close and checks that only revocation permits a successful reply.
+
 ## Cancellation during a pending unmap
 
 The disposable image supports a physical test on CranOS with two clients.

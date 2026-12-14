@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::gpu_protocol::{
-    CreateBlobReq, FenceEvent, FenceSubmissionLedger, Frame, FrameDecoder, GrantedBlobPageTable,
+    CLIENT_FLAG_RENDERER_DRAIN, ClientOpenResp, CreateBlobReq, FenceEvent, FenceSubmissionLedger, Frame, FrameDecoder, GrantedBlobPageTable,
     HelloResp, MapBlobResp, Opcode, ServiceBackingRegions, WireStatus,
 };
 use crate::gpu_service::{
@@ -302,6 +302,21 @@ struct ClientState {
     ready: VecDeque<GuestCompletion>,
 }
 
+/// Only the supervisor can observe both worker exit and final unpin. This
+/// acknowledgement never substitutes for a PCI DMA drain or console recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RendererDrain {
+    Legacy,
+    Available,
+    Waiting { start_ns: u64, seq: Option<u64> },
+    Confirmed,
+    Rejected,
+    TimedOut,
+}
+
+/// Bound a missing reply, including time spent on any late MAP response.
+pub const RENDERER_DRAIN_TIMEOUT_NS: u64 = 1_000_000_000;
+
 /// Cooperative multi-client VirtIO-GPU Venus bridge orchestrating `N` app guests over one
 /// framed GPU-service micro-VM byte stream.
 pub struct VenusBridge {
@@ -314,6 +329,7 @@ pub struct VenusBridge {
     next_revocation_id: u64,
     backing_regions: ServiceBackingRegions,
     hello: Option<HelloResp>,
+    renderer_drain: RendererDrain,
     page_table: GrantedBlobPageTable,
     fences: FenceSubmissionLedger,
     clients: Vec<ClientState>,
@@ -342,6 +358,7 @@ impl VenusBridge {
             next_revocation_id: 1,
             backing_regions,
             hello: None,
+            renderer_drain: RendererDrain::Legacy,
             page_table: GrantedBlobPageTable::new(),
             fences: FenceSubmissionLedger::new(),
             clients: Vec::new(),
@@ -451,6 +468,7 @@ impl VenusBridge {
     pub fn needs_service_poll(&self) -> bool {
         !self.is_service_ready()
             || self.has_service_tx()
+            || matches!(self.renderer_drain, RendererDrain::Waiting { .. })
             || !self.inflight_ops.is_empty()
             || self.has_waiting_fences()
             || self.active_client_count() > 0
@@ -540,9 +558,59 @@ impl VenusBridge {
         Ok(to_poll.len())
     }
 
+    /// Run only after the last lease has closed and its NPT actions have finished.
+    pub fn begin_renderer_drain(&mut self, now_ns: u64) {
+        if !self.clients.is_empty() || self.renderer_drain != RendererDrain::Available {
+            return;
+        }
+        self.renderer_drain = RendererDrain::Waiting { start_ns: now_ns, seq: None };
+        self.queue_renderer_drain();
+    }
+
+    pub const fn renderer_drain(&self) -> RendererDrain {
+        self.renderer_drain
+    }
+
+    /// Timeouts are terminal. A late success must never turn one into a clean exit.
+    pub fn waiting_for_renderers(&mut self, now_ns: u64) -> bool {
+        let RendererDrain::Waiting { start_ns, .. } = self.renderer_drain else {
+            return false;
+        };
+        if now_ns.saturating_sub(start_ns) >= RENDERER_DRAIN_TIMEOUT_NS {
+            self.renderer_drain = RendererDrain::TimedOut;
+            return false;
+        }
+        true
+    }
+
+    fn queue_renderer_drain(&mut self) {
+        let RendererDrain::Waiting { start_ns, seq: None } = self.renderer_drain else {
+            return;
+        };
+        // close_client retains outstanding MAPs. A late successful reply
+        // appends a CONFIRM_REVOCATION that must precede the final request.
+        if !self.inflight_ops.is_empty() {
+            return;
+        }
+        let seq = self.alloc_seq();
+        let request = Frame::new_request(Opcode::RendererDrain, 0, seq, Vec::new());
+        self.renderer_drain = if self.pending_unmaps.is_empty()
+            && self.pending_unmap_span_count() == 0
+            && self.active_page_span_count() == 0
+            && request.and_then(|frame| self.enqueue_frame(&frame)).is_ok()
+        {
+            RendererDrain::Waiting { start_ns, seq: Some(seq) }
+        } else {
+            RendererDrain::Rejected
+        };
+    }
+
     /// Marks the entire GPU-service micro-VM dead (e.g. unexpected VM exit/crash), failing all
     /// live clients and emitting `GuestNptAction::Unmap` for every mapped blob.
     pub fn mark_service_dead(&mut self) {
+        if matches!(self.renderer_drain, RendererDrain::Waiting { .. }) {
+            self.renderer_drain = RendererDrain::Rejected;
+        }
         let grants: Vec<ClientGrant> = self
             .clients
             .iter()
@@ -581,6 +649,9 @@ impl VenusBridge {
         scanout_w: u32,
         scanout_h: u32,
     ) -> Result<ClientGrant, String> {
+        if !matches!(self.renderer_drain, RendererDrain::Legacy | RendererDrain::Available) {
+            return Err(String::from("GPU service is shutting down"));
+        }
         if self.clients.len() >= self.max_clients {
             return Err(format!("GPU client limit ({}) reached", self.max_clients));
         }
@@ -1440,6 +1511,7 @@ impl VenusBridge {
         if let Some(grant) = completed_grant {
             self.drain_client_queue(grant)?;
         }
+        self.queue_renderer_drain();
         Ok(())
     }
 
@@ -1461,9 +1533,27 @@ impl VenusBridge {
                 {
                     if status == WireStatus::Ok {
                         c.opened = true;
+                        if ClientOpenResp::decode(&frame.payload)
+                            .is_ok_and(|r| r.flags & CLIENT_FLAG_RENDERER_DRAIN != 0)
+                        {
+                            self.renderer_drain = RendererDrain::Available;
+                        }
                     } else {
                         c.dead = true;
                     }
+                }
+                return Ok(None);
+            }
+            Opcode::RendererDrain => {
+                if let RendererDrain::Waiting { seq: Some(seq), .. } = self.renderer_drain
+                    && frame.header.seq == seq
+                    && frame.header.client_generation == 0
+                {
+                    self.renderer_drain = if status == WireStatus::Ok && frame.payload.is_empty() {
+                        RendererDrain::Confirmed
+                    } else {
+                        RendererDrain::Rejected
+                    };
                 }
                 return Ok(None);
             }

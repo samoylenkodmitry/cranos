@@ -448,6 +448,7 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
     struct cranos_gpu_client_open_resp init_resp;
     memset(&init_resp, 0, sizeof(init_resp));
     init_resp.worker_pid = (uint32_t)getpid();
+    init_resp.flags = CRANOS_GPU_CLIENT_FLAG_RENDERER_DRAIN;
     init_resp.venus_capset_max_ver = max_ver;
     init_resp.venus_capset_max_size = max_size;
     if (rc != 0 || max_size == 0) {
@@ -811,6 +812,9 @@ static bool g_test_hang_probe = false;
 static const char *g_nvenc_socket_path = NULL;
 static int g_nvenc_fd = -1;
 static uint32_t g_nvenc_owner_gen = 0;
+// Socket close relinquishes local ownership before the worker necessarily
+// finishes freeing its imported surfaces. Preserve this across disconnects.
+static bool g_nvenc_release_pending = false;
 static uint64_t g_nvenc_seq = 0;
 static uint8_t *g_nvenc_rx_buf = NULL;
 static uint8_t *g_nvenc_last_bs = NULL;
@@ -947,6 +951,7 @@ static bool nvenc_release_session_confirmed(void) {
             confirmed = true;
         }
     }
+    if (confirmed) g_nvenc_release_pending = false;
     nvenc_drop_session();
     return confirmed;
 }
@@ -989,6 +994,25 @@ static int nvenc_connect_deadline(const char *path, int64_t deadline_ns) {
         }
     }
     return fd;
+}
+
+static bool nvenc_drain_complete(void) {
+    if (g_nvenc_owner_gen != 0 || g_nvenc_fd >= 0) return false;
+    if (!g_nvenc_release_pending) return true;
+
+    // The worker serves one connection at a time. It closes every imported
+    // surface before accepting the next connection. Only wait at last exit,
+    // never on a sibling's close. Stay within the host's one-second budget.
+    int64_t deadline = deadline_after_ms(350);
+    int fd = nvenc_connect_deadline(g_nvenc_socket_path, deadline);
+    if (fd < 0) return false;
+    struct cranos_nvenc_hdr reply;
+    bool ok = nvenc_rpc_deadline(fd, CRANOS_NVENC_OP_CLOSE_SESSION, NULL, 0, -1,
+                                 &reply, NULL, 0, deadline)
+              && reply.status == CRANOS_NVENC_OK && reply.payload_len == 0;
+    close(fd);
+    if (ok) g_nvenc_release_pending = false;
+    return ok;
 }
 
 static bool client_has_quarantined_worker(uint32_t gen) {
@@ -1333,6 +1357,28 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        if (hdr.opcode == CRANOS_GPU_OP_RENDERER_DRAIN) {
+            // Only a service-wide terminal request can acknowledge the last
+            // renderer exit. Never force an unpin or stop a sibling to reply.
+            uint32_t status = CRANOS_GPU_OK;
+            if (hdr.client_generation || hdr.payload_len || hdr.status_or_flags || !hdr.seq) {
+                status = CRANOS_GPU_ERR_INVALID;
+            } else {
+                for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; ++i) {
+                    if (g_clients[i].in_use) status = CRANOS_GPU_ERR_RENDERER;
+                }
+                for (uint32_t i = 0; i < MAX_PINNED_BLOBS; ++i) {
+                    if (g_pins[i].in_use) status = CRANOS_GPU_ERR_RENDERER;
+                }
+                if (status == CRANOS_GPU_OK && !nvenc_drain_complete()) {
+                    status = CRANOS_GPU_ERR_RENDERER;
+                }
+            }
+            if (!send_msg(out_fd, hdr.opcode, status, hdr.client_generation, hdr.seq, NULL, 0)
+                || status == CRANOS_GPU_OK) break;
+            continue;
+        }
+
         if (hdr.opcode == CRANOS_GPU_OP_CONFIRM_REVOCATION) {
             if (hdr.payload_len != sizeof(struct cranos_gpu_confirm_revocation_req)) {
                 send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID,
@@ -1489,6 +1535,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             struct cranos_nvenc_hdr nhdr;
+            g_nvenc_release_pending = true;
             if (!nvenc_rpc_deadline(nfd, CRANOS_NVENC_OP_INIT, req_buf, hdr.payload_len, -1,
                                     &nhdr, NULL, 0, nv_deadline)) {
                 close(nfd);

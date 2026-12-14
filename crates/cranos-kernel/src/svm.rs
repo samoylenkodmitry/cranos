@@ -686,7 +686,12 @@ impl Uart16550 {
     fn write_port(&mut self, port: u16, val: u8, out: &mut Vec<u8>) {
         let dlab = (self.lcr & 0x80) != 0;
         match port {
-            0x3F8 if !dlab && out.len() < MAX_SERIAL_BYTES => out.push(val),
+            0x3F8 if !dlab => {
+                if out.len() >= MAX_SERIAL_BYTES {
+                    out.drain(..4096);
+                }
+                out.push(val);
+            }
             0x3F9 if !dlab => self.ier = val,
             0x3FB => self.lcr = val,
             0x3FC => self.mcr = val,
@@ -988,8 +993,9 @@ async unsafe fn run_guest_sliced(
             let can_deliver = icw_step == 0
                 && vec_base >= 0x20
                 && (imr & (1u8 << irq)) == 0
-                && (rd_u64(vmcb, SAVE_RFLAGS) & (1 << 9)) != 0;
-            if can_deliver && (rd_u64(vmcb, VMCB_EVENTINJ) & (1 << 31)) == 0 {
+                && (rd_u64(vmcb, SAVE_RFLAGS) & (1 << 9)) != 0
+                && (rd_u64(vmcb, VMCB_EVENTINJ) & (1 << 31)) == 0;
+            if can_deliver {
                 wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | (vec_base.wrapping_add(irq) as u64));
                 if irq == 0 {
                     *tick = core::arch::x86_64::_rdtsc();
@@ -1014,6 +1020,21 @@ async unsafe fn run_guest_sliced(
             } else {
                 false
             }
+        };
+        let deliver_due_pit = |vmcb: u64,
+                               pit: &mut cranos_runtime::pit::Timer,
+                               icw_step: u8,
+                               vec_base: u8,
+                               imr: u8,
+                               tick: &mut u64|
+         -> bool {
+            if (rd_u64(vmcb, VMCB_INT_SHADOW) & 1) != 0
+                || (rd_u64(vmcb, VMCB_EVENTINJ) & (1 << 31)) != 0
+            {
+                return false;
+            }
+            let now = core::arch::x86_64::_rdtsc();
+            pit.deliver_if_due(now, || inject_pic_irq(vmcb, icw_step, vec_base, imr, 0, tick))
         };
         let mut pic_icw_step = 0u8;
         let mut pic_has_icw4 = false;
@@ -1092,6 +1113,9 @@ async unsafe fn run_guest_sliced(
                         ram.size_bytes,
                     );
                 }
+                // Real 8259A PIC priority 0: deliver any overdue PIT timer tick before
+                // device IRQs so continuous GPU/control/audio traffic never starves hrtimers.
+                let _ = deliver_due_pit(v, &mut pit, pic_icw_step, pic_vec_base, pic_imr, &mut last_tick);
                 // The host can service every physical timer interrupt while
                 // this guest sleeps. The display bridge may then yield again
                 // before the next tick, starving other Linux tasks indefinitely.
@@ -1112,41 +1136,42 @@ async unsafe fn run_guest_sliced(
             }
             if mmio_bus.has_gpu_ctrl() {
                 let _ = mmio_bus.pump_gpu_ctrl(gbase, ram.size_bytes);
-                if mmio_bus.gpu_ctrl_irq_pending() && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
-                    inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, 3, &mut last_tick);
-                }
             }
-            if let Some(npt) = dynamic_npt.as_mut()
+            let venus_progressed = if let Some(npt) = dynamic_npt.as_mut()
                 && mmio_bus.venus_grant().is_some()
             {
-                let progressed = mmio_bus.pump_venus_completions(
+                mmio_bus.pump_venus_completions(
                     npt,
                     || wr_u8(v, VMCB_TLB_CONTROL, 1),
                     gbase,
                     ram.size_bytes,
-                );
-                if (progressed || mmio_bus.render_irq_pending())
-                    && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
-                {
-                    inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, 7, &mut last_tick);
-                }
+                )
+            } else {
+                false
+            };
+            // Real 8259A PIC priority 0: an expired PIT deadline fires once per period
+            // ahead of device IRQs and GPU MSIs; pending device IRQs stay latched for the next exit.
+            let _ = deliver_due_pit(v, &mut pit, pic_icw_step, pic_vec_base, pic_imr, &mut last_tick);
+            if mmio_bus.has_gpu_ctrl()
+                && mmio_bus.gpu_ctrl_irq_pending()
+                && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
+            {
+                inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, 3, &mut last_tick);
+            }
+            if (venus_progressed || mmio_bus.render_irq_pending())
+                && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
+            {
+                inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, 7, &mut last_tick);
             }
             let _ = inject_gpu_msi(v, &mut pci_rt);
             // The device pumps above may have supplied the wakeup. A masked
             // or shadowed IRQ must remain due until the guest can accept it.
             if pit.configured() && rd_u64(v, VMCB_EVENTINJ) & (1 << 31) == 0
                 && rd_u64(v, VMCB_INT_SHADOW) & 1 == 0
+                && halted
+                && let Some(irq) = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq)
             {
-                let now = core::arch::x86_64::_rdtsc();
-                if halted || pit.due(now) {
-                    if let Some(irq) = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq) {
-                        inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
-                    } else if pit.due(now)
-                        && inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, 0, &mut last_tick)
-                    {
-                        pit.delivered(now);
-                    }
-                }
+                inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
             }
             if halted {
                 if rd_u64(v, VMCB_EVENTINJ) & (1 << 31) == 0 {
@@ -1174,8 +1199,11 @@ async unsafe fn run_guest_sliced(
                     } else {
                         asm!("nop; nop", options(nomem, nostack));
                     }
-                    // Deliver pending passthrough GPU MSI/MSI-X or `virtio-blk` IRQ ahead of periodic 8259 IRQ 0 ticks.
-                    if !inject_gpu_msi(v, &mut pci_rt) && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 {
+                    // Deliver due PIT IRQ 0 first (8259A priority 0), then GPU MSI or device PIC IRQs.
+                    if !deliver_due_pit(v, &mut pit, pic_icw_step, pic_vec_base, pic_imr, &mut last_tick)
+                        && !inject_gpu_msi(v, &mut pci_rt)
+                        && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
+                    {
                         if let Some(irq) = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq)
                             .or_else(|| (!pit.configured()).then_some(0))
                         {
@@ -1564,7 +1592,9 @@ async unsafe fn run_guest_sliced(
                         mmio_exits = mmio_exits.saturating_add(1);
                         wr_u64(v, SAVE_RAX, rax);
                         wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
-                        let _ = inject_gpu_msi(v, &mut pci_rt);
+                        if !deliver_due_pit(v, &mut pit, pic_icw_step, pic_vec_base, pic_imr, &mut last_tick) {
+                            let _ = inject_gpu_msi(v, &mut pci_rt);
+                        }
                     } else {
                         let track_gpu_rpc = cooperative
                             && (gpu_service_ctrl || venus_lease.is_some())
@@ -1610,7 +1640,8 @@ async unsafe fn run_guest_sliced(
                             if mmio_bus.has_gpu_ctrl() {
                                 let _ = mmio_bus.pump_gpu_ctrl(gbase, ram.size_bytes);
                             }
-                            if (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
+                            if !deliver_due_pit(v, &mut pit, pic_icw_step, pic_vec_base, pic_imr, &mut last_tick)
+                                && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
                                 && let Some(irq) = pending_device_irq(&mmio_bus, pic_imr, &mut next_device_irq)
                             {
                                 inject_pic_irq(v, pic_icw_step, pic_vec_base, pic_imr, irq, &mut last_tick);
@@ -1640,7 +1671,15 @@ async unsafe fn run_guest_sliced(
                     if mmio_bus.has_gpu_ctrl() {
                         let _ = mmio_bus.pump_gpu_ctrl(gbase, ram.size_bytes);
                     }
-                    if inject_gpu_msi(v, &mut pci_rt) {
+                    if (rd_u64(v, SAVE_RFLAGS) & (1 << 9)) != 0
+                        && (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0
+                    {
+                        // HLT retires any STI interrupt shadow before interrupt priority selection.
+                        wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
+                    }
+                    if deliver_due_pit(v, &mut pit, pic_icw_step, pic_vec_base, pic_imr, &mut last_tick)
+                        || inject_gpu_msi(v, &mut pci_rt)
+                    {
                         wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
                         wr_u64(v, SAVE_RIP, next_pc);
                         intr_exits = intr_exits.saturating_add(1);

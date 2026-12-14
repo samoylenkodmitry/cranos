@@ -119,4 +119,18 @@ impl Timer {
             });
         }
     }
+
+    /// Invokes `deliver` when a configured timer deadline has expired, advancing
+    /// the deadline only if the guest PIC accepted IRQ 0.
+    pub fn deliver_if_due(&mut self, now: u64, deliver: impl FnOnce() -> bool) -> bool {
+        if !self.configured() || !self.due(now) {
+            return false;
+        }
+        if deliver() {
+            self.delivered(now);
+            true
+        } else {
+            false
+        }
+    }
 }

@@ -73,6 +73,8 @@ pub const VIRTIO_GPU_BLOB_MEM_HOST3D: u32 = 0x0002;
 pub const CTRL_HDR_BYTES: usize = 24;
 /// Maximum simultaneous in-flight VirtIO-GPU controlq requests per guest client.
 pub const MAX_PENDING_PER_CLIENT: usize = 64;
+/// Minimum interval between cooperative `OP_POLL_FENCES` retries for a client with waiting fences.
+pub const FENCE_POLL_INTERVAL_NS: u64 = 1_000_000;
 
 /// VirtIO-GPU MMIO device configuration registers (`0x100..=0x110`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,6 +286,7 @@ struct ClientState {
     opened: bool,
     dead: bool,
     poll_fences_inflight: bool,
+    last_fence_poll_ns: Option<u64>,
     contexts: Vec<u32>,
     resources: Vec<BlobResource>,
     pending_count: usize,
@@ -444,20 +447,43 @@ impl VenusBridge {
     /// Called cooperatively by the hypervisor scheduler so asynchronous RTX draws complete
     /// without flooding the GPU-service control stream.
     pub fn poll_waiting_fences(&mut self) -> Result<usize, String> {
+        self.poll_waiting_fences_paced(0, 0)
+    }
+
+    /// Enqueues at most one `OP_POLL_FENCES` per live client with pending fences, spacing retries
+    /// by at least `min_interval_ns` while allowing the first poll of each waiting batch immediately.
+    pub fn poll_waiting_fences_paced(
+        &mut self,
+        now_ns: u64,
+        min_interval_ns: u64,
+    ) -> Result<usize, String> {
         let mut to_poll: Vec<(usize, u32)> = Vec::new();
-        for (idx, client) in self.clients.iter().enumerate() {
-            if client.dead || !client.opened || client.poll_fences_inflight {
+        for (idx, client) in self.clients.iter_mut().enumerate() {
+            if client.dead || !client.opened {
                 continue;
             }
-            if self.waiting_fences.iter().any(|wf| wf.grant == client.grant) {
-                to_poll.push((idx, client.grant.client_generation as u32));
+            let has_waiting = self.waiting_fences.iter().any(|wf| wf.grant == client.grant);
+            if !has_waiting {
+                client.last_fence_poll_ns = None;
+                continue;
             }
+            if client.poll_fences_inflight {
+                continue;
+            }
+            if min_interval_ns > 0
+                && let Some(last) = client.last_fence_poll_ns
+                && now_ns.saturating_sub(last) < min_interval_ns
+            {
+                continue;
+            }
+            to_poll.push((idx, client.grant.client_generation as u32));
         }
         for &(idx, client_gen) in &to_poll {
             let seq = self.alloc_seq();
             let frame = Frame::poll_fences(client_gen, seq)?;
             self.enqueue_frame(&frame)?;
             self.clients[idx].poll_fences_inflight = true;
+            self.clients[idx].last_fence_poll_ns = Some(now_ns);
         }
         Ok(to_poll.len())
     }
@@ -531,6 +557,7 @@ impl VenusBridge {
             opened: false,
             dead: false,
             poll_fences_inflight: false,
+            last_fence_poll_ns: None,
             contexts: Vec::new(),
             resources: Vec::new(),
             pending_count: 0,
@@ -1528,6 +1555,9 @@ impl VenusBridge {
                         service_fence_id,
                     )?;
                     self.enqueue_frame(&fframe)?;
+                    if !self.waiting_fences.iter().any(|wf| wf.grant == op.grant) {
+                        self.clients[client_idx].last_fence_poll_ns = None;
+                    }
                     self.waiting_fences.push(WaitingFenceCompletion {
                         grant: op.grant,
                         ctx_id,

@@ -566,13 +566,16 @@ pub fn service_needs_poll() -> bool {
 
 /// Cooperatively enqueues `OP_POLL_FENCES` for live clients with pending GPU fences.
 pub fn poll_waiting_fences() {
+    let now_ns = crate::cpu::now_nanos();
     if let ServiceState::Active(svc) = &mut *lock_state()
         && svc.service_vm_alive
         && !svc.stopping
         && let Some(bridge) = svc.bridge.as_mut()
-        && bridge.has_waiting_fences()
     {
-        let _ = bridge.poll_waiting_fences();
+        let _ = bridge.poll_waiting_fences_paced(
+            now_ns,
+            cranos_runtime::venus_bridge::FENCE_POLL_INTERVAL_NS,
+        );
     }
 }
 

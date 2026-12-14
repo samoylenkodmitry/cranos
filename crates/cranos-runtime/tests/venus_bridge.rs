@@ -1143,3 +1143,133 @@ fn has_guest_ready_completions_tracks_only_the_target_client() {
     bridge.close_client(c1).unwrap();
     assert!(!bridge.has_guest_ready_completions(c1));
 }
+
+#[test]
+fn poll_waiting_fences_paced_throttles_retries_and_resets_after_retirement() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x0002_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 2).unwrap();
+    let mut revoked = Vec::new();
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+    let c1 = bridge
+        .register_client(ShmWindow::new(0x4_0000_0000, 16 << 20).unwrap(), 16 << 20, 800, 600)
+        .unwrap();
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+
+    // Create context 1.
+    let mut ctx = ctrl_hdr(VIRTIO_GPU_CMD_CTX_CREATE, 0, 0, 1, 0);
+    ctx.extend_from_slice(&5u32.to_le_bytes());
+    ctx.extend_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+    ctx.extend_from_slice(b"venus");
+    ctx.resize(96, 0);
+    bridge.submit_guest_cmd(c1, 1, &ctx, 64).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+    let _ = bridge.pop_guest_completion(c1).unwrap();
+
+    // Submit fenced SUBMIT_3D #1 -> reply OK + empty CREATE_FENCE reply leaves fence waiting.
+    let submit_fenced = |bridge: &mut VenusBridge, tok: u16, fid: u64| {
+        let mut sub = ctrl_hdr(
+            VIRTIO_GPU_CMD_SUBMIT_3D,
+            VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX,
+            fid,
+            1,
+            1,
+        );
+        sub.extend_from_slice(&0u32.to_le_bytes());
+        sub.extend_from_slice(&0u32.to_le_bytes());
+        bridge.submit_guest_cmd(c1, tok, &sub, 64).unwrap();
+        let tx = bridge.drain_service_tx(1 << 20);
+        let mut dec = FrameDecoder::new();
+        dec.push_bytes(&tx).unwrap();
+        let sc = dec.next_frame().unwrap().unwrap();
+        assert_eq!(sc.header.opcode, Opcode::SubmitCmd);
+        bridge
+            .push_service_rx(&reply_frame(
+                Opcode::SubmitCmd,
+                WireStatus::Ok,
+                c1.client_generation as u32,
+                sc.header.seq,
+                Vec::new(),
+            ))
+            .unwrap();
+        let tx2 = bridge.drain_service_tx(1 << 20);
+        dec.push_bytes(&tx2).unwrap();
+        let cf = dec.next_frame().unwrap().unwrap();
+        assert_eq!(cf.header.opcode, Opcode::CreateFence);
+        let svc_fid = u64::from_le_bytes(cf.payload[16..24].try_into().unwrap());
+        bridge
+            .push_service_rx(&reply_frame(
+                Opcode::CreateFence,
+                WireStatus::Ok,
+                c1.client_generation as u32,
+                cf.header.seq,
+                Vec::new(),
+            ))
+            .unwrap();
+        svc_fid
+    };
+
+    let interval = cranos_runtime::venus_bridge::FENCE_POLL_INTERVAL_NS;
+    let svc_fid1 = submit_fenced(&mut bridge, 2, 10);
+    assert!(bridge.has_waiting_fences());
+
+    // First poll of a waiting batch fires immediately.
+    assert_eq!(bridge.poll_waiting_fences_paced(5_000_000, interval).unwrap(), 1);
+    let mut dec = FrameDecoder::new();
+    dec.push_bytes(&bridge.drain_service_tx(1 << 20)).unwrap();
+    let pf1 = dec.next_frame().unwrap().unwrap();
+    assert_eq!(pf1.header.opcode, Opcode::PollFences);
+    bridge
+        .push_service_rx(&reply_frame(
+            Opcode::PollFences,
+            WireStatus::Ok,
+            c1.client_generation as u32,
+            pf1.header.seq,
+            Vec::new(),
+        ))
+        .unwrap();
+
+    // Retry within FENCE_POLL_INTERVAL_NS is suppressed; once interval elapses, retry fires.
+    assert_eq!(
+        bridge
+            .poll_waiting_fences_paced(5_000_000 + interval - 1, interval)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        bridge
+            .poll_waiting_fences_paced(5_000_000 + interval, interval)
+            .unwrap(),
+        1
+    );
+    dec.push_bytes(&bridge.drain_service_tx(1 << 20)).unwrap();
+    let pf2 = dec.next_frame().unwrap().unwrap();
+    let mut ev = Vec::new();
+    ev.extend_from_slice(&1u32.to_le_bytes());
+    ev.extend_from_slice(&1u32.to_le_bytes());
+    ev.extend_from_slice(&svc_fid1.to_le_bytes());
+    bridge
+        .push_service_rx(&reply_frame(
+            Opcode::PollFences,
+            WireStatus::Ok,
+            c1.client_generation as u32,
+            pf2.header.seq,
+            ev,
+        ))
+        .unwrap();
+    assert!(!bridge.has_waiting_fences());
+    assert_eq!(bridge.pop_guest_completion(c1).unwrap().token, 2);
+
+    // Starting a new fence batch immediately after the previous batch retires (even without
+    // an intervening idle poll) must poll immediately instead of waiting out the old cooldown.
+    let _svc_fid2 = submit_fenced(&mut bridge, 3, 11);
+    assert_eq!(
+        bridge
+            .poll_waiting_fences_paced(5_000_000 + interval + 20, interval)
+            .unwrap(),
+        1
+    );
+}

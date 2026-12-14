@@ -293,8 +293,8 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             (steam_dir / "config").mkdir(parents=True)
             (prefix / "drive_c/cranvr/steamvr").mkdir(parents=True)
             (prefix / "drive_c/cranvr/steamvr/driver.vrdrivermanifest").write_text("{}", encoding="utf-8")
+            (prefix / "drive_c/users/Default").mkdir(parents=True)
             (prefix / "drive_c/users/Public").mkdir(parents=True)
-            (prefix / "drive_c/users/app").mkdir(parents=True)
             vrsettings = steam_dir / "config/steamvr.vrsettings"
             vrsettings.write_text(
                 '{\r\n'
@@ -344,7 +344,11 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
 
             vrpath = prefix / "drive_c/users/app/AppData/Local/openvr/openvrpaths.vrpath"
-            self.assertTrue(vrpath.is_file(), "openvrpaths.vrpath must be created for non-Public user")
+            self.assertTrue(vrpath.is_file(), "openvrpaths.vrpath must be created for app user")
+            self.assertFalse(
+                (prefix / "drive_c/users/Default/AppData/Local/openvr/openvrpaths.vrpath").exists(),
+                "openvrpaths.vrpath must not be written under Default when app dir does not exist yet",
+            )
             parsed_path = json.loads(vrpath.read_text(encoding="utf-8"))
             self.assertEqual(parsed_path["jsonid"], "vrpathreg")
             self.assertEqual(parsed_path["version"], 1)

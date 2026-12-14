@@ -77,11 +77,14 @@ register_steamvr_driver() {
         done
         if [[ -z $user_dir && -d $users_dir ]]; then
             for cand in "$users_dir"/*; do
-                if [[ -d $cand && ${cand##*/} != Public ]]; then
+                if [[ -d $cand && ${cand##*/} != Public && ${cand##*/} != Default ]]; then
                     user_dir="$cand"
                     break
                 fi
             done
+        fi
+        if [[ -z $user_dir ]]; then
+            user_dir="$users_dir/${USER:-${LOGNAME:-app}}"
         fi
         if [[ -n $user_dir ]]; then
             local openvr_dir="$user_dir/AppData/Local/openvr"

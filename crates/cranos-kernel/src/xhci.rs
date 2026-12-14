@@ -3,6 +3,7 @@ use core::arch::asm;
 use core::sync::atomic::{Ordering, fence};
 
 use cranos_runtime::hid_mouse::MouseReport;
+use cranos_runtime::xhci_quirks::{should_route_intel_xhci_ports, XhciPciId, PCI_VENDOR_INTEL};
 
 use crate::cpu;
 use crate::input::{self, InputEvent};
@@ -48,31 +49,25 @@ fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
     }
 }
 
-const PCI_VENDOR_INTEL: u16 = 0x8086;
 const INTEL_XHCI_USB2PR: u8 = 0xD0;
 const INTEL_XHCI_USB2PRM: u8 = 0xD4;
 const INTEL_XHCI_USB3_PSSEN: u8 = 0xD8;
 const INTEL_XHCI_USB3PRM: u8 = 0xDC;
 
-/// Intel 7/8/9-series PCH xHCI controllers (Panther Point, Lynx Point, C220) default
-/// USB2/USB3 ports to the companion EHCI controller unless explicitly switched over.
-fn is_intel_switchable_xhci(vendor: u16, device: u16) -> bool {
-    vendor == PCI_VENDOR_INTEL
-        && matches!(device, 0x1E31 | 0x8C31 | 0x8CB1 | 0x9C31 | 0x9CB1)
-}
-
-fn route_intel_xhci_ports(bus: u8, dev: u8, func: u8, vendor: u16, device: u16) {
-    if !is_intel_switchable_xhci(vendor, device) {
+fn route_intel_xhci_ports(pci: &PciXhci, has_intel_ehci: bool) {
+    if !should_route_intel_xhci_ports(pci.id, has_intel_ehci) {
         return;
     }
-    let usb3_mask = pci_read32(bus, dev, func, INTEL_XHCI_USB3PRM);
-    pci_write32(bus, dev, func, INTEL_XHCI_USB3_PSSEN, usb3_mask);
-    let usb2_mask = pci_read32(bus, dev, func, INTEL_XHCI_USB2PRM);
-    pci_write32(bus, dev, func, INTEL_XHCI_USB2PR, usb2_mask);
+    let usb3_mask = pci_read32(pci.bus, pci.dev, pci.func, INTEL_XHCI_USB3PRM);
+    pci_write32(pci.bus, pci.dev, pci.func, INTEL_XHCI_USB3_PSSEN, usb3_mask);
+    let usb2_mask = pci_read32(pci.bus, pci.dev, pci.func, INTEL_XHCI_USB2PRM);
+    pci_write32(pci.bus, pci.dev, pci.func, INTEL_XHCI_USB2PR, usb2_mask);
     crate::kprintln!(
-        "[xhci] Intel PCH {:04x}:{:04x} routed ports to xHCI: usb3={:#x} usb2={:#x}",
-        vendor,
-        device,
+        "[xhci] Intel PCH {:04x}:{:04x} (sub {:04x}:{:04x}) routed ports to xHCI: usb3={:#x} usb2={:#x}",
+        pci.id.vendor,
+        pci.id.device,
+        pci.id.subsystem_vendor,
+        pci.id.subsystem_device,
         usb3_mask,
         usb2_mask
     );
@@ -83,13 +78,13 @@ struct PciXhci {
     bus: u8,
     dev: u8,
     func: u8,
-    vendor: u16,
-    device: u16,
+    id: XhciPciId,
     bar0: u64,
 }
 
-fn find_all_xhci_pci() -> Vec<PciXhci> {
+fn find_all_xhci_pci() -> (Vec<PciXhci>, bool) {
     let mut found = Vec::new();
+    let mut has_intel_ehci = false;
     for bus in 0..=255u8 {
         for dev in 0..32u8 {
             for func in 0..8u8 {
@@ -104,10 +99,15 @@ fn find_all_xhci_pci() -> Vec<PciXhci> {
                 let class = (class_reg >> 24) as u8;
                 let subclass = ((class_reg >> 16) & 0xFF) as u8;
                 let prog_if = ((class_reg >> 8) & 0xFF) as u8;
+                let vendor = (id & 0xFFFF) as u16;
+                if class == 0x0C && subclass == 0x03 && prog_if == 0x20 && vendor == PCI_VENDOR_INTEL {
+                    has_intel_ehci = true;
+                }
                 if class == 0x0C && subclass == 0x03 && prog_if == 0x30 {
-                    let vendor = (id & 0xFFFF) as u16;
                     let device = (id >> 16) as u16;
-                    route_intel_xhci_ports(bus, dev, func, vendor, device);
+                    let subsys = pci_read32(bus, dev, func, 0x2C);
+                    let subsystem_vendor = (subsys & 0xFFFF) as u16;
+                    let subsystem_device = (subsys >> 16) as u16;
 
                     // Enable Memory Space + Bus Master
                     let cmd = pci_read32(bus, dev, func, 0x04);
@@ -126,8 +126,12 @@ fn find_all_xhci_pci() -> Vec<PciXhci> {
                             bus,
                             dev,
                             func,
-                            vendor,
-                            device,
+                            id: XhciPciId {
+                                vendor,
+                                device,
+                                subsystem_vendor,
+                                subsystem_device,
+                            },
                             bar0,
                         });
                     }
@@ -141,7 +145,7 @@ fn find_all_xhci_pci() -> Vec<PciXhci> {
             }
         }
     }
-    found
+    (found, has_intel_ehci)
 }
 
 #[repr(C, align(16))]
@@ -2339,14 +2343,14 @@ impl XhciController {
 
 static mut XHCI_CONTROLLERS: Vec<XhciController> = Vec::new();
 
-fn init_one(pci: PciXhci, pml4_phys: u64) -> Option<XhciController> {
+fn init_one(pci: PciXhci, has_intel_ehci: bool, pml4_phys: u64) -> Option<XhciController> {
     kprintln!(
         "[xhci] PCI {:02x}:{:02x}.{} [{:04x}:{:04x}] BAR0={:#x}",
         pci.bus,
         pci.dev,
         pci.func,
-        pci.vendor,
-        pci.device,
+        pci.id.vendor,
+        pci.id.device,
         pci.bar0
     );
 
@@ -2476,6 +2480,11 @@ fn init_one(pci: PciXhci, pml4_phys: u64) -> Option<XhciController> {
         return None;
     }
 
+    // Route Intel 7/8/9-series PCH switchable USB2/USB3 ports only after BAR0
+    // validation, BIOS handoff, and controller reset succeed so a dead controller
+    // cannot steal input devices from the companion EHCI controller.
+    route_intel_xhci_ports(&pci, has_intel_ehci);
+
     // MaxSlotsEn
     ctrl.wr32(op_base + 0x38, max_slots as u32);
 
@@ -2562,14 +2571,14 @@ fn init_one(pci: PciXhci, pml4_phys: u64) -> Option<XhciController> {
 }
 
 pub fn init(pml4_phys: u64) -> (usize, usize) {
-    let controllers = find_all_xhci_pci();
+    let (controllers, has_intel_ehci) = find_all_xhci_pci();
     if controllers.is_empty() {
         kprintln!("[xhci] No xHCI controller found on PCI");
         return (0, 0);
     }
     let mut ready = Vec::new();
     for pci in controllers {
-        if let Some(ctrl) = init_one(pci, pml4_phys) {
+        if let Some(ctrl) = init_one(pci, has_intel_ehci, pml4_phys) {
             ready.push(ctrl);
         }
     }

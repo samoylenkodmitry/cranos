@@ -48,6 +48,36 @@ fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
     }
 }
 
+const PCI_VENDOR_INTEL: u16 = 0x8086;
+const INTEL_XHCI_USB2PR: u8 = 0xD0;
+const INTEL_XHCI_USB2PRM: u8 = 0xD4;
+const INTEL_XHCI_USB3_PSSEN: u8 = 0xD8;
+const INTEL_XHCI_USB3PRM: u8 = 0xDC;
+
+/// Intel 7/8/9-series PCH xHCI controllers (Panther Point, Lynx Point, C220) default
+/// USB2/USB3 ports to the companion EHCI controller unless explicitly switched over.
+fn is_intel_switchable_xhci(vendor: u16, device: u16) -> bool {
+    vendor == PCI_VENDOR_INTEL
+        && matches!(device, 0x1E31 | 0x8C31 | 0x8CB1 | 0x9C31 | 0x9CB1)
+}
+
+fn route_intel_xhci_ports(bus: u8, dev: u8, func: u8, vendor: u16, device: u16) {
+    if !is_intel_switchable_xhci(vendor, device) {
+        return;
+    }
+    let usb3_mask = pci_read32(bus, dev, func, INTEL_XHCI_USB3PRM);
+    pci_write32(bus, dev, func, INTEL_XHCI_USB3_PSSEN, usb3_mask);
+    let usb2_mask = pci_read32(bus, dev, func, INTEL_XHCI_USB2PRM);
+    pci_write32(bus, dev, func, INTEL_XHCI_USB2PR, usb2_mask);
+    crate::kprintln!(
+        "[xhci] Intel PCH {:04x}:{:04x} routed ports to xHCI: usb3={:#x} usb2={:#x}",
+        vendor,
+        device,
+        usb3_mask,
+        usb2_mask
+    );
+}
+
 #[derive(Clone, Copy)]
 struct PciXhci {
     bus: u8,
@@ -75,6 +105,10 @@ fn find_all_xhci_pci() -> Vec<PciXhci> {
                 let subclass = ((class_reg >> 16) & 0xFF) as u8;
                 let prog_if = ((class_reg >> 8) & 0xFF) as u8;
                 if class == 0x0C && subclass == 0x03 && prog_if == 0x30 {
+                    let vendor = (id & 0xFFFF) as u16;
+                    let device = (id >> 16) as u16;
+                    route_intel_xhci_ports(bus, dev, func, vendor, device);
+
                     // Enable Memory Space + Bus Master
                     let cmd = pci_read32(bus, dev, func, 0x04);
                     pci_write32(bus, dev, func, 0x04, cmd | 0x06);
@@ -92,8 +126,8 @@ fn find_all_xhci_pci() -> Vec<PciXhci> {
                             bus,
                             dev,
                             func,
-                            vendor: (id & 0xFFFF) as u16,
-                            device: (id >> 16) as u16,
+                            vendor,
+                            device,
                             bar0,
                         });
                     }

@@ -213,6 +213,96 @@ static void check_direct(void) {
     assert(old[0] == 0xff332211 && old[1] == 0xff665544);
 }
 
+static struct wl_resource *wm;
+
+static struct surface_state *popup_at(struct wl_resource *parent, struct wl_resource *positioner,
+                                      int32_t x, int32_t y, int32_t w, int32_t h) {
+    struct surface_state *s = surface();
+    wm_base_get_xdg_surface(client, wm, 0, s->resource);
+    xdg_surface_get_popup(client, s->xdg_surface, 0, parent, positioner);
+    surface_commit(client, s->resource);
+    wl_client_flush(client);
+    // xdg_popup.configure followed by xdg_surface.configure.
+    uint32_t msg[9];
+    assert(recv(wire, msg, sizeof(msg), MSG_DONTWAIT) == (ssize_t)sizeof(msg));
+    assert(msg[0] == wl_resource_get_id(s->xdg_popup) && (msg[1] & 0xffff) == XDG_POPUP_CONFIGURE);
+    assert((int32_t)msg[2] == x && (int32_t)msg[3] == y);
+    assert((int32_t)msg[4] == w && (int32_t)msg[5] == h);
+    assert(msg[6] == wl_resource_get_id(s->xdg_surface) && (msg[7] & 0xffff) == XDG_SURFACE_CONFIGURE);
+    return s;
+}
+
+static void dismiss(struct surface_state *s) {
+    wl_resource_destroy(s->xdg_popup);
+    wl_resource_destroy(s->xdg_surface);
+    wl_resource_destroy(s->resource);
+}
+
+static void check_popup(void) {
+    wm = wl_resource_create(client, &xdg_wm_base_interface, 2, 0);
+    struct surface_state *root = surface();
+    wm_base_get_xdg_surface(client, wm, 0, root->resource);
+    xdg_surface_set_geom(client, root->xdg_surface, 10, 15, 620, 610);
+    surface_commit(client, root->resource);
+    struct wl_resource *p = wl_resource_create(client, &xdg_positioner_interface, 2, 0);
+    struct positioner_state position = {0};
+    wl_resource_set_implementation(p, &positioner_impl, &position, NULL);
+    positioner_impl.set_size(client, p, 200, 100);
+    positioner_impl.set_anchor_rect(client, p, 580, 40, 20, 10);
+    positioner_impl.set_anchor(client, p, XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT);
+    positioner_impl.set_gravity(client, p, XDG_POSITIONER_GRAVITY_BOTTOM_LEFT);
+    positioner_impl.set_offset(client, p, 3, 2);
+    struct surface_state *menu = popup_at(root->xdg_surface, p, 403, 52, 200, 100);
+    assert(menu->popup_x == 413 && menu->popup_y == 67);
+    xdg_surface_set_geom(client, menu->xdg_surface, 6, 4, 200, 100);
+    assert(menu->popup_x == 413);
+    surface_commit(client, menu->resource);
+    assert(menu->popup_x == 407 && menu->popup_y == 63);
+    menu->mapped = 1;
+    menu->buf_w = 212;
+    menu->buf_h = 108;
+    menu->pixels = calloc(menu->buf_w * menu->buf_h, sizeof(uint32_t));
+    srv.canvas = calloc(srv.width * srv.height, sizeof(uint32_t));
+    assert(menu->pixels && srv.canvas);
+    menu->pixels[6 * menu->buf_w + 7] = 0xff123456;
+    present_canvas(&srv);
+    assert(srv.canvas[69 * srv.width + 414] == 0xff123456);
+    int32_t sx, sy;
+    assert(pick_pointer_target(&srv, 414, 69, &sx, &sy) == menu && sx == 7 && sy == 6);
+
+    // The child flips to the left. The parent and child retain separate geometry.
+    positioner_impl.set_anchor_rect(client, p, 180, 10, 20, 10);
+    positioner_impl.set_gravity(client, p, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+    positioner_impl.set_constraint_adjustment(client, p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X);
+    struct surface_state *child = popup_at(menu->xdg_surface, p, -17, 22, 200, 100);
+    assert(child->popup_x == 396 && child->popup_y == 89);
+    dismiss(child);
+    dismiss(menu);
+    assert(srv.canvas[69 * srv.width + 414] != 0xff123456);
+    free(srv.canvas);
+    srv.canvas = NULL;
+    assert(!pick_pointer_target(&srv, 414, 69, &sx, &sy));
+
+    positioner_impl.set_anchor_rect(client, p, 570, 580, 20, 10);
+    positioner_impl.set_constraint_adjustment(client, p, 0);
+    dismiss(popup_at(root->xdg_surface, p, 593, 592, 200, 100));
+    positioner_impl.set_constraint_adjustment(client, p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
+                                              XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y);
+    dismiss(popup_at(root->xdg_surface, p, 430, 482, 200, 100));
+    positioner_impl.set_constraint_adjustment(client, p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
+                                              XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y);
+    dismiss(popup_at(root->xdg_surface, p, 430, 592, 200, 33));
+    positioner_impl.set_anchor(client, p, XDG_POSITIONER_ANCHOR_NONE);
+    positioner_impl.set_gravity(client, p, XDG_POSITIONER_GRAVITY_NONE);
+    positioner_impl.set_anchor_rect(client, p, 200, 100, 40, 30);
+    dismiss(popup_at(root->xdg_surface, p, 123, 67, 200, 100));
+    wl_resource_destroy(p);
+    wl_resource_destroy(root->xdg_surface);
+    wl_resource_destroy(root->resource);
+    wl_resource_destroy(wm);
+    puts("PASS popup configure, constraints, nested geometry, pointer target and dismissal");
+}
+
 int main(void) {
     check_readback();
     check_direct();
@@ -233,6 +323,7 @@ int main(void) {
     client = wl_client_create(srv.display, sockets[0]);
     assert(client);
     wire = sockets[1];
+    check_popup();
     struct surface_state *a = surface(), *b = surface();
     struct wl_resource *first = buffer(0), *second = buffer(1), *third = buffer(1);
     struct dmabuf_buffer *db = wl_resource_get_user_data(first);

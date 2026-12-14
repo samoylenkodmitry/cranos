@@ -130,6 +130,8 @@ struct region_state {
 struct positioner_state {
     int32_t width;
     int32_t height;
+    int has_rect;
+    uint32_t anchor, gravity, adjustment;
     int32_t anchor_x;
     int32_t anchor_y;
     int32_t anchor_w;
@@ -164,7 +166,9 @@ struct surface_state {
     struct wl_resource *xdg_toplevel;
     struct wl_resource *xdg_popup;
     struct surface_state *popup_parent;
-    int32_t popup_x;
+    int32_t geom_x, geom_y, pending_geom_x, pending_geom_y;
+    int32_t popup_rel_x, popup_rel_y; // Configure relative to the parent's window.
+    int32_t popup_x; // Surface origin on the canvas, including decoration margins.
     int32_t popup_y;
     int32_t popup_w;
     int32_t popup_h;
@@ -1083,8 +1087,8 @@ static void blit_surface(struct server_state *srv, const struct surface_state *s
 
     int32_t x0 = ox < 0 ? 0 : ox;
     int32_t y0 = oy < 0 ? 0 : oy;
-    int32_t x1 = ox + dw > srv->width ? srv->width : ox + dw;
-    int32_t y1 = oy + dh > srv->height ? srv->height : oy + dh;
+    int32_t x1 = (int64_t)ox + dw > srv->width ? srv->width : ox + dw;
+    int32_t y1 = (int64_t)oy + dh > srv->height ? srv->height : oy + dh;
     if (x0 >= x1 || y0 >= y1)
         return;
 
@@ -1121,12 +1125,17 @@ static void blit_surface(struct server_state *srv, const struct surface_state *s
     }
 }
 
+static int32_t coordinate(int64_t value) {
+    return value > INT32_MAX ? INT32_MAX : value < INT32_MIN ? INT32_MIN : (int32_t)value;
+}
+
 static void composite_tree(struct server_state *srv, const struct surface_state *s,
                            int32_t ox, int32_t oy, int is_root) {
     blit_surface(srv, s, ox, oy, is_root);
     const struct surface_state *child;
     wl_list_for_each(child, &s->children, sub_link) {
-        composite_tree(srv, child, ox + child->sub_x, oy + child->sub_y, 0);
+        composite_tree(srv, child, coordinate((int64_t)ox + child->sub_x),
+                       coordinate((int64_t)oy + child->sub_y), 0);
     }
 }
 
@@ -1469,7 +1478,8 @@ static struct surface_state *pick_pointer_target(struct server_state *srv,
             continue;
         int32_t w, h;
         surface_effective_size(s, &w, &h);
-        if (x >= s->popup_x && x < s->popup_x + w && y >= s->popup_y && y < s->popup_y + h) {
+        if (x >= s->popup_x && x < (int64_t)s->popup_x + w &&
+            y >= s->popup_y && y < (int64_t)s->popup_y + h) {
             *out_sx = x - s->popup_x;
             *out_sy = y - s->popup_y;
             return s;
@@ -2122,7 +2132,7 @@ static void send_xdg_configure(struct surface_state *s) {
         xdg_surface_send_configure(s->xdg_surface, ++s->server->serial);
         s->configured = 1;
     } else if (s->xdg_popup) {
-        xdg_popup_send_configure(s->xdg_popup, s->popup_x, s->popup_y, s->popup_w, s->popup_h);
+        xdg_popup_send_configure(s->xdg_popup, s->popup_rel_x, s->popup_rel_y, s->popup_w, s->popup_h);
         xdg_surface_send_configure(s->xdg_surface, ++s->server->serial);
         s->configured = 1;
     }
@@ -2333,11 +2343,29 @@ static void queue_readback(struct surface_state *s, struct dmabuf_buffer *db) {
     buffer_ready(&s->late, ready);
 }
 
+// Toplevel surfaces fill the canvas. A popup's window can be inset
+// from its surface by the width of a shadow on each side.
+static int64_t window_origin(const struct surface_state *s, int vertical) {
+    if (!s)
+        return 0;
+    return vertical ? (int64_t)s->popup_y + s->geom_y : (int64_t)s->popup_x + s->geom_x;
+}
+
+static void commit_geometry(struct surface_state *s) {
+    s->geom_x = s->pending_geom_x;
+    s->geom_y = s->pending_geom_y;
+    if (s->xdg_popup) {
+        s->popup_x = coordinate(window_origin(s->popup_parent, 0) + s->popup_rel_x - s->geom_x);
+        s->popup_y = coordinate(window_origin(s->popup_parent, 1) + s->popup_rel_y - s->geom_y);
+    }
+}
+
 static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     struct surface_state *s = wl_resource_get_user_data(res);
     struct server_state *srv = s->server;
 
+    commit_geometry(s);
     if ((s->xdg_toplevel || s->xdg_popup) && !s->configured)
         send_xdg_configure(s);
 
@@ -3024,16 +3052,47 @@ static void bind_ddm(struct wl_client *client, void *data, uint32_t version, uin
 static void positioner_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
     (void)c;
     struct positioner_state *p = wl_resource_get_user_data(r);
-    if (p) { p->width = w; p->height = h; }
+    if (w <= 0 || h <= 0) {
+        wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT, "invalid popup size");
+        return;
+    }
+    p->width = w;
+    p->height = h;
 }
 static void positioner_set_anchor_rect(struct wl_client *c, struct wl_resource *r,
                                        int32_t x, int32_t y, int32_t w, int32_t h) {
     (void)c;
     struct positioner_state *p = wl_resource_get_user_data(r);
-    if (p) { p->anchor_x = x; p->anchor_y = y; p->anchor_w = w; p->anchor_h = h; }
+    if (w < 0 || h < 0) {
+        wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT, "negative anchor extent");
+        return;
+    }
+    p->has_rect = 1;
+    p->anchor_x = x;
+    p->anchor_y = y;
+    p->anchor_w = w;
+    p->anchor_h = h;
 }
-static void positioner_set_u32(struct wl_client *c, struct wl_resource *r, uint32_t v) {
-    (void)c; (void)r; (void)v;
+static void positioner_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t v) {
+    (void)c;
+    struct positioner_state *p = wl_resource_get_user_data(r);
+    if (v > XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT)
+        wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT, "invalid anchor");
+    else
+        p->anchor = v;
+}
+static void positioner_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t v) {
+    (void)c;
+    struct positioner_state *p = wl_resource_get_user_data(r);
+    if (v > XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT)
+        wl_resource_post_error(r, XDG_POSITIONER_ERROR_INVALID_INPUT, "invalid gravity");
+    else
+        p->gravity = v;
+}
+static void positioner_set_adjustment(struct wl_client *c, struct wl_resource *r, uint32_t v) {
+    (void)c;
+    struct positioner_state *p = wl_resource_get_user_data(r);
+    p->adjustment = v;
 }
 static void positioner_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {
     (void)c;
@@ -3048,9 +3107,9 @@ static const struct xdg_positioner_interface positioner_impl = {
     .destroy = destroy_resource_cb,
     .set_size = positioner_set_size,
     .set_anchor_rect = positioner_set_anchor_rect,
-    .set_anchor = positioner_set_u32,
-    .set_gravity = positioner_set_u32,
-    .set_constraint_adjustment = positioner_set_u32,
+    .set_anchor = positioner_set_anchor,
+    .set_gravity = positioner_set_gravity,
+    .set_constraint_adjustment = positioner_set_adjustment,
     .set_offset = positioner_set_offset,
 };
 
@@ -3168,6 +3227,68 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
     wl_resource_set_implementation(tr, &toplevel_impl, s, xdg_toplevel_destroy_handler);
 }
 
+// Anchor and gravity use the same nine xdg-shell directions.
+static int direction(uint32_t edge, int vertical) {
+    static const signed char axes[][2] = {
+        [XDG_POSITIONER_ANCHOR_NONE] = {0, 0},
+        [XDG_POSITIONER_ANCHOR_TOP] = {0, -1},
+        [XDG_POSITIONER_ANCHOR_BOTTOM] = {0, 1},
+        [XDG_POSITIONER_ANCHOR_LEFT] = {-1, 0},
+        [XDG_POSITIONER_ANCHOR_RIGHT] = {1, 0},
+        [XDG_POSITIONER_ANCHOR_TOP_LEFT] = {-1, -1},
+        [XDG_POSITIONER_ANCHOR_BOTTOM_LEFT] = {-1, 1},
+        [XDG_POSITIONER_ANCHOR_TOP_RIGHT] = {1, -1},
+        [XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT] = {1, 1},
+    };
+    return axes[edge][vertical];
+}
+
+static int32_t edge_distance(int direction, int32_t size) {
+    return direction < 0 ? 0 : direction > 0 ? size : size / 2;
+}
+
+static int32_t place_axis(const struct positioner_state *p, int vertical, int64_t parent,
+                          int32_t limit, int32_t *size) {
+    int anchor = direction(p->anchor, vertical);
+    int gravity = direction(p->gravity, vertical);
+    int32_t span = vertical ? p->anchor_h : p->anchor_w;
+    int64_t base = parent + (vertical ? p->anchor_y : p->anchor_x)
+                          + (vertical ? p->offset_y : p->offset_x);
+    int64_t pos = base + edge_distance(anchor, span) - edge_distance(-gravity, *size);
+    // Each X flag is followed by its Y flag. Apply flip, slide, resize in order.
+    uint32_t flags = p->adjustment >> vertical;
+    if ((pos < 0 || pos + *size > limit) && (flags & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X)) {
+        int64_t flip = base + edge_distance(-anchor, span) - edge_distance(gravity, *size);
+        if (flip >= 0 && flip + *size <= limit)
+            pos = flip;
+    }
+    if (flags & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X) {
+        int64_t end = (int64_t)limit - *size;
+        if (end < 0)
+            pos = gravity < 0 ? end : 0;
+        else
+            pos = pos < 0 ? 0 : pos > end ? end : pos;
+    }
+    if (flags & XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X) {
+        int64_t end = pos + *size;
+        if (end > limit)
+            end = limit;
+        if (pos < 0)
+            pos = 0;
+        if (pos >= limit)
+            pos = limit - 1;
+        *size = end > pos ? (int32_t)(end - pos) : 1;
+    }
+    return coordinate(pos - parent);
+}
+
+static void place_popup(struct surface_state *s, const struct positioner_state *p) {
+    s->popup_w = p->width;
+    s->popup_h = p->height;
+    s->popup_rel_x = place_axis(p, 0, window_origin(s->popup_parent, 0), s->server->width, &s->popup_w);
+    s->popup_rel_y = place_axis(p, 1, window_origin(s->popup_parent, 1), s->server->height, &s->popup_h);
+}
+
 static void xdg_surface_get_popup(struct wl_client *client, struct wl_resource *res,
                                   uint32_t id, struct wl_resource *parent_xdg,
                                   struct wl_resource *pos_res) {
@@ -3182,25 +3303,35 @@ static void xdg_surface_get_popup(struct wl_client *client, struct wl_resource *
                                "xdg_surface already has a role");
         return;
     }
+    struct positioner_state *pos = pos_res ? wl_resource_get_user_data(pos_res) : NULL;
+    if (!pos || !pos->has_rect || !pos->width || !pos->height) {
+        wl_resource_post_error(res, XDG_WM_BASE_ERROR_INVALID_POSITIONER, "incomplete popup positioner");
+        return;
+    }
     struct wl_resource *pr = wl_resource_create(client, &xdg_popup_interface,
                                                 wl_resource_get_version(res), id);
     if (!pr) {
         wl_client_post_no_memory(client);
         return;
     }
-    struct positioner_state *pos = pos_res ? wl_resource_get_user_data(pos_res) : NULL;
     s->xdg_popup = pr;
     s->popup_parent = parent_xdg ? wl_resource_get_user_data(parent_xdg) : NULL;
-    s->popup_x = pos ? (pos->anchor_x + pos->offset_x) : 0;
-    s->popup_y = pos ? (pos->anchor_y + pos->offset_y) : 0;
-    s->popup_w = (pos && pos->width > 0) ? pos->width : 200;
-    s->popup_h = (pos && pos->height > 0) ? pos->height : 200;
+    place_popup(s, pos);
     wl_resource_set_implementation(pr, &popup_impl, s, xdg_popup_destroy_handler);
 }
 
 static void xdg_surface_set_geom(struct wl_client *c, struct wl_resource *r,
                                  int32_t x, int32_t y, int32_t w, int32_t h) {
-    (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (w <= 0 || h <= 0) {
+        wl_resource_post_error(r, XDG_SURFACE_ERROR_INVALID_SIZE, "invalid window geometry");
+        return;
+    }
+    if (s) {
+        s->pending_geom_x = x;
+        s->pending_geom_y = y;
+    }
 }
 static void xdg_surface_ack(struct wl_client *c, struct wl_resource *r, uint32_t ser) {
     (void)c; (void)r; (void)ser;

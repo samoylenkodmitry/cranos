@@ -24,6 +24,7 @@ mod math;
 pub mod npt_plan;
 pub mod pci_passthrough;
 pub mod pit;
+pub mod power_policy;
 pub mod process;
 pub mod render;
 pub mod saved_apps;

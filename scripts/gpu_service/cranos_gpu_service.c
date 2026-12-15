@@ -184,7 +184,6 @@ static uint8_t *g_tx_coalesce_buf = NULL;
 static int g_host_in_fd = -1;
 static int g_host_out_fd = -1;
 static bool g_use_hypercall = false;
-static int64_t g_last_host_rx_ns = 0;
 
 #if defined(__x86_64__)
 static inline uint64_t cranos_vmmcall3(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3) {
@@ -234,17 +233,12 @@ static uint64_t hc_gpu_svc_recv(void *buf, size_t cap, uint64_t flags) {
     }
     return UINT64_MAX;
 }
-
-static inline void hc_cpu_pause(void) {
-    __asm__ volatile("pause" ::: "memory");
-}
 #else
 static bool probe_cranos_hypercall(void) { return false; }
 static bool hc_gpu_svc_send(const void *buf, size_t len) { (void)buf; (void)len; return false; }
 static uint64_t hc_gpu_svc_recv(void *buf, size_t cap, uint64_t flags) {
     (void)buf; (void)cap; (void)flags; return UINT64_MAX;
 }
-static inline void hc_cpu_pause(void) {}
 #endif
 
 static void drain_wake_bytes(int fd) {
@@ -1378,7 +1372,6 @@ static bool host_rx_read_exact(int fd, struct host_rx_buf *rx, void *dst, size_t
             uint64_t hc_n = hc_gpu_svc_recv(rx->buf, sizeof(rx->buf), 0);
             if (hc_n != UINT64_MAX && hc_n > 0) {
                 rx->len = (size_t)hc_n;
-                g_last_host_rx_ns = monotonic_ns();
                 continue;
             }
             if (hc_gpu_svc_recv(NULL, 0, CRANOS_HC_RECV_ARM_WAKE) == 1u) {
@@ -1453,7 +1446,6 @@ static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint
             if (hc_n != UINT64_MAX && hc_n > 0) {
                 in_rx->pos = 0;
                 in_rx->len = (size_t)hc_n;
-                g_last_host_rx_ns = monotonic_ns();
                 have_buffered = true;
             }
         }
@@ -1479,27 +1471,6 @@ static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint
             if (rc > 0) {
                 if (!drain_aux_events(out_fd, resp_buf, fds, nv_idx)) return false;
                 continue;
-            }
-            /* Adaptive short spin while actively servicing frames avoids PIC IRQ 3 + HLT
-             * wakeups between back-to-back Venus/NVENC RPCs. */
-            int64_t now = monotonic_ns();
-            if (g_last_host_rx_ns > 0 && now - g_last_host_rx_ns < 2000000LL) {
-                int64_t spin_until = now + 40000LL;
-                while (monotonic_ns() < spin_until) {
-                    uint64_t hc_n = hc_gpu_svc_recv(in_rx->buf, sizeof(in_rx->buf), 0);
-                    if (hc_n != UINT64_MAX && hc_n > 0) {
-                        in_rx->pos = 0;
-                        in_rx->len = (size_t)hc_n;
-                        g_last_host_rx_ns = monotonic_ns();
-                        return true;
-                    }
-                    int prc = poll(fds, 2 + CRANOS_GPU_MAX_CLIENTS, 0);
-                    if (prc > 0) {
-                        if (!drain_aux_events(out_fd, resp_buf, fds, nv_idx)) return false;
-                        break;
-                    }
-                    hc_cpu_pause();
-                }
             }
             if (hc_gpu_svc_recv(NULL, 0, CRANOS_HC_RECV_ARM_WAKE) == 1u) {
                 continue;

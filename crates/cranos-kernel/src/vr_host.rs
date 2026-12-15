@@ -1,0 +1,3555 @@
+//! Bare-metal Protocol v26 CranVR host running directly inside `cranos-kernel`.
+//!
+//! Operates directly on CranOS's bare-metal Ethernet (`net.rs`) and USB 3.0 CDC-NCM IPv6
+//! (`net::usb` + `cranos_runtime::usb_ipv6`) transports, CranOS's native desktop and isolated
+//! windows (`desktop_bridge.rs`), and the on-demand stateless `gpu-service` RTX 2070 NVENC
+//! co-processor (`gpu_bridge.rs` channels `0..4`).
+//!
+//! Zero Linux networking, zero guest VM hypercalls, and zero Quest keys ever cross into any VM.
+//! When no desktop display, lifted window, or crop recording is active, no `gpu-service` VM runs.
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
+use std::sync::{Mutex, MutexGuard};
+
+use cranos_runtime::gpu_protocol::NvencInitReq;
+use cranos_runtime::gpu_service::HOST_NVENC_CHANNELS;
+use cranos_runtime::host_desktop::{
+    BridgeStatus, CatalogItem, DesktopPixelFormat, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT,
+    TrackedWindow,
+};
+use cranos_runtime::host_nvenc::HostNvencEvent;
+use cranos_runtime::usb_ipv6::{UsbIpv6Event, UsbIpv6Stack};
+use cranvr_common::menu::{
+    Button, Buttons, Choice, ChoiceShape, Item, Opt, Page, Request, Style, Toggle, Tone,
+};
+use cranvr_host_core::{
+    CaptureSource, DisplayRect, Rect as CoreRect, WindowInfo, crop_rect_for_capture, format_title,
+    locate_window, parse_crop_subject, pick_at,
+};
+use cranvr_proto::discovery::{Answer, DEFAULT_PORT};
+use cranvr_proto::fec::ParityController;
+use cranvr_proto::identity::{Identity, KEY_LEN, fingerprint, format_code, to_hex};
+use cranvr_proto::media::{DEFAULT_SHARD_LEN, FrameMeta};
+use cranvr_proto::message::{
+    CaptureKind, CaptureOrigin, ClientCaps, ClientCaptureCommand, ClientDatagram, ClientMsg,
+    Cursor, CutoutImage, DESKTOP_STREAM, DesktopParams, DesktopWish, DisplayInfo, DisplayList,
+    Focus, HostDatagram, HostMsg, HostWishes, KeyCode, KeyModifiers, LiftedWindow, Pong,
+    Recording, RejectReason, Screenshot, StreamParams, WindowRequest, WindowTarget,
+    negotiate, window_stream,
+};
+use cranvr_proto::session::{HostSessionCore, HostSessionEvent, SessionMediaMode};
+use cranvr_proto::wire::{Codec, Pose, Rect};
+
+use crate::desktop_bridge::{self, DesktopStateView};
+use crate::gpu_bridge::{self, HostVrServiceLease};
+use crate::net::{self, CRANVR_MEDIA_PORT, CRANVR_PORT, VrNetEvent};
+use crate::vr_captures::{
+    self, ActiveMp4Recording, BareMetalClientCaptureReceiver, ClientCaptureNotice, ParameterSets,
+    RecordingTarget, cut_desktop_polygon, encode_desktop_screenshot_png, inspect_annex_b,
+    save_capture,
+};
+use crate::{cpu, fb, kprintln, vr_runtime};
+
+const HOST_DISPLAY_NAME: &str = "CranOS";
+const MAX_LIFTED_SLOTS: usize = 3; // Channels 1, 2, 3 (ch 3 yields to crop recorder when active)
+const CROP_RECORDER_CHANNEL: usize = 3;
+const CROP_RECORDER_STREAM: u8 = 255;
+const APPROVAL_TIMEOUT_NS: u64 = 180_000_000_000;
+const LEASE_RETRY_BACKOFF_NS: u64 = 3_000_000_000;
+const CURSOR_HEARTBEAT_NS: u64 = 100_000_000;
+const WINDOW_SYNC_INTERVAL_NS: u64 = 200_000_000;
+const MENU_STATUS_INTERVAL_NS: u64 = 1_000_000_000;
+const HYBRID_TCP_SHARD_LEN: usize = 16_384;
+const DESKTOP_BITRATE_BPS: u64 = 30_000_000;
+const WINDOW_BITRATE_BPS: u64 = 16_000_000;
+const CROP_BITRATE_BPS: u64 = 20_000_000;
+
+/// Outbound IPv4 network actions buffered while holding `VR_HOST` and flushed after unlocking
+/// so `VR_HOST` and `NET_STATE` never nest in opposing lock orders.
+enum Ipv4Outbound {
+    TcpSend {
+        conn_id: u32,
+        data: Vec<u8>,
+    },
+    TcpClose {
+        conn_id: u32,
+    },
+    UdpSend {
+        dst_ip: [u8; 4],
+        dst_mac: Option<[u8; 6]>,
+        src_port: u16,
+        dst_port: u16,
+        payload: Vec<u8>,
+    },
+    UdpSendBatch {
+        dst_ip: [u8; 4],
+        dst_mac: Option<[u8; 6]>,
+        src_port: u16,
+        dst_port: u16,
+        payloads: Vec<Vec<u8>>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeerTransport {
+    Ipv4 {
+        conn_id: u32,
+        peer_ip: [u8; 4],
+        peer_mac: [u8; 6],
+        udp_port: Option<u16>,
+    },
+    UsbIpv6 {
+        conn_id: u32,
+        peer_ip: [u8; 16],
+        peer_mac: [u8; 6],
+        udp_port: Option<u16>,
+    },
+}
+
+impl PeerTransport {
+    fn is_cable(self) -> bool {
+        matches!(self, Self::UsbIpv6 { .. })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ipv4 { .. } => "ethernet",
+            Self::UsbIpv6 { .. } => "usb-ipv6",
+        }
+    }
+
+    fn matches_ipv4_conn(self, conn_id: u32) -> bool {
+        matches!(self, Self::Ipv4 { conn_id: c, .. } if c == conn_id)
+    }
+
+    fn matches_usb_conn(self, conn_id: u32) -> bool {
+        matches!(self, Self::UsbIpv6 { conn_id: c, .. } if c == conn_id)
+    }
+}
+
+struct PendingApproval {
+    client_key: [u8; KEY_LEN],
+    code: u32,
+    caps: ClientCaps,
+    requested_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChannelConfig {
+    stream: u8,
+    window_id: Option<u32>,
+    crop_px: Option<[u32; 4]>,
+    width: u32,
+    height: u32,
+    points: [u32; 2],
+    fps: u32,
+    bitrate_bps: u32,
+    codec: Codec,
+    pixel_format: DesktopPixelFormat,
+}
+
+impl ChannelConfig {
+    fn is_crop_recorder(self) -> bool {
+        self.stream == CROP_RECORDER_STREAM
+    }
+
+    fn nvenc_codec_u32(self) -> u32 {
+        match self.codec {
+            Codec::Hevc => 0,
+            _ => 1,
+        }
+    }
+
+    fn nvenc_format_u32(self) -> u32 {
+        match self.pixel_format {
+            DesktopPixelFormat::Bgrx8 => 0,
+            DesktopPixelFormat::Rgbx8 => 1,
+        }
+    }
+}
+
+enum ChannelPhase {
+    Idle,
+    InitPending {
+        cfg: ChannelConfig,
+    },
+    AllocSlot {
+        cfg: ChannelConfig,
+        next_slot: u32,
+        pitches: [u32; 2],
+    },
+    Ready {
+        cfg: ChannelConfig,
+        in_flight: [bool; 2],
+        next_slot: u32,
+        frame_index: u32,
+        last_content_seq: u64,
+        last_submit_ns: u64,
+        force_idr: bool,
+        params: ParameterSets,
+        sent_params: bool,
+    },
+    Closing {
+        has_slot: [bool; 2],
+        in_flight: [bool; 2],
+        freeing: [bool; 2],
+        shutdown_sent: bool,
+    },
+}
+
+impl ChannelPhase {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    fn is_closing(&self) -> bool {
+        matches!(self, Self::Closing { .. })
+    }
+
+    fn config(&self) -> Option<ChannelConfig> {
+        match self {
+            Self::InitPending { cfg }
+            | Self::AllocSlot { cfg, .. }
+            | Self::Ready { cfg, .. } => Some(*cfg),
+            Self::Idle | Self::Closing { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LiftedEntry {
+    slot: usize, // 0..MAX_LIFTED_SLOTS -> channel = 1 + slot, stream = WINDOW_STREAM + slot
+    window_id: u32,
+    title: String,
+    bounds_uv: [f32; 4],
+    size_px: [u32; 2],
+    points: [u32; 2],
+    wish: Option<DesktopWish>,
+}
+
+struct ActiveSession {
+    transport: PeerTransport,
+    core: HostSessionCore,
+    caps: Option<ClientCaps>,
+    stream: Option<StreamParams>,
+    pending_approval: Option<PendingApproval>,
+    parity: ParityController,
+    desktop_grant_id: Option<u64>,
+    desktop_wish: DesktopWish,
+    lifted: Vec<LiftedEntry>,
+    last_mouse_seq: Option<u32>,
+    last_cursor_seq: u64,
+    last_cursor_tx_ns: u64,
+    cursor_out_seq: u32,
+    last_window_sync_ns: u64,
+    last_menu_status_ns: u64,
+    last_menu_json: String,
+    menu_notice: Option<String>,
+    capture_source: CaptureSource,
+    sync_headset_captures: bool,
+    screen_share_recording: bool,
+    screen_share_capturing: bool,
+    recording_state: Recording,
+    screenshot_state: Screenshot,
+    active_recording: Option<ActiveMp4Recording>,
+    client_capture_rx: BareMetalClientCaptureReceiver,
+    encoded_frames_window: u32,
+    encoded_bytes_window: u64,
+    telemetry_window_start_ns: u64,
+    measured_fps: f32,
+    measured_mbps: f32,
+    frames_sent_total: u64,
+    discovery_replies_session: u64,
+}
+
+impl ActiveSession {
+    fn new(transport: PeerTransport, identity: Identity) -> Self {
+        Self {
+            transport,
+            core: HostSessionCore::new(identity, true),
+            caps: None,
+            stream: None,
+            pending_approval: None,
+            parity: ParityController::new(0.05, 0.35),
+            desktop_grant_id: None,
+            desktop_wish: DesktopWish {
+                enabled: false,
+                max_width: 1920,
+                max_fps: 60,
+            },
+            lifted: Vec::new(),
+            last_mouse_seq: None,
+            last_cursor_seq: 0,
+            last_cursor_tx_ns: 0,
+            cursor_out_seq: 0,
+            last_window_sync_ns: 0,
+            last_menu_status_ns: 0,
+            last_menu_json: String::new(),
+            menu_notice: None,
+            capture_source: CaptureSource::Auto,
+            sync_headset_captures: false,
+            screen_share_recording: false,
+            screen_share_capturing: false,
+            recording_state: Recording::default(),
+            screenshot_state: Screenshot::default(),
+            active_recording: None,
+            client_capture_rx: BareMetalClientCaptureReceiver::default(),
+            encoded_frames_window: 0,
+            encoded_bytes_window: 0,
+            telemetry_window_start_ns: 0,
+            measured_fps: 0.0,
+            measured_mbps: 0.0,
+            frames_sent_total: 0,
+            discovery_replies_session: 0,
+        }
+    }
+
+    fn set_recording_note(&mut self, running: bool, note: Option<String>) {
+        self.recording_state.running = running;
+        self.recording_state.blocked = None;
+        if let Some(text) = note {
+            self.recording_state.note = Some(text);
+            self.recording_state.note_id = self.recording_state.note_id.wrapping_add(1).max(1);
+        }
+    }
+
+    fn set_screenshot_note(&mut self, capturing: bool, note: Option<String>) {
+        self.screenshot_state.capturing = capturing;
+        self.screenshot_state.blocked = None;
+        if let Some(text) = note {
+            self.screenshot_state.note = Some(text);
+            self.screenshot_state.note_id = self.screenshot_state.note_id.wrapping_add(1).max(1);
+        }
+    }
+
+    fn preferred_video_codec(&self) -> Codec {
+        if self
+            .caps
+            .as_ref()
+            .is_some_and(|c| c.codecs.contains(&Codec::Hevc))
+        {
+            Codec::Hevc
+        } else {
+            Codec::H264
+        }
+    }
+}
+
+type LeaseFuture = Pin<Box<dyn Future<Output = Result<HostVrServiceLease, String>> + Send>>;
+
+struct VrHostState {
+    initialized: bool,
+    identity: Option<Identity>,
+    paired_keys: Vec<[u8; KEY_LEN]>,
+    usb_stack: Option<UsbIpv6Stack>,
+    usb_pending_tx: Option<Vec<u8>>,
+    session: Option<ActiveSession>,
+
+    // On-demand stateless GPU-service NVENC co-processor lease + 4 independent channels.
+    lease: Option<HostVrServiceLease>,
+    lease_acquiring: Option<LeaseFuture>,
+    lease_retry_after_ns: u64,
+    lease_error: Option<String>,
+    channels: [ChannelPhase; HOST_NVENC_CHANNELS],
+    channel_retry_after_ns: [u64; HOST_NVENC_CHANNELS],
+
+    // Persistent reusable pixel & NAL scratch buffers (zero steady-state frame allocations).
+    capture_scratch: Vec<u8>,
+    scale_scratch: Vec<u8>,
+    nal_scratch: Vec<u8>,
+
+    // Diagnostic counters.
+    discovery_replies: u64,
+    sessions_accepted: u64,
+}
+
+impl VrHostState {
+    fn new() -> Self {
+        Self {
+            initialized: false,
+            identity: None,
+            paired_keys: Vec::new(),
+            usb_stack: None,
+            usb_pending_tx: None,
+            session: None,
+            lease: None,
+            lease_acquiring: None,
+            lease_retry_after_ns: 0,
+            lease_error: None,
+            channels: [
+                ChannelPhase::Idle,
+                ChannelPhase::Idle,
+                ChannelPhase::Idle,
+                ChannelPhase::Idle,
+            ],
+            channel_retry_after_ns: [0; HOST_NVENC_CHANNELS],
+            capture_scratch: Vec::new(),
+            scale_scratch: Vec::new(),
+            nal_scratch: Vec::new(),
+            discovery_replies: 0,
+            sessions_accepted: 0,
+        }
+    }
+
+    fn ensure_init(&mut self) {
+        if self.initialized {
+            return;
+        }
+        self.initialized = true;
+        let id = vr_captures::load_or_create_identity();
+        let fp = fingerprint(&id.public_key());
+        self.paired_keys = vr_captures::load_paired_keys();
+        kprintln!(
+            "[vr] bare-metal CranVR host ready (proto=v{}, fp={}, paired={})",
+            cranvr_proto::PROTOCOL_VERSION,
+            to_hex(&fp),
+            self.paired_keys.len()
+        );
+        self.identity = Some(id);
+    }
+
+    fn identity_clone(&self) -> Identity {
+        self.identity.clone().expect("vr_host initialized")
+    }
+
+    fn fingerprint(&self) -> [u8; 8] {
+        fingerprint(&self.identity.as_ref().expect("vr_host initialized").public_key())
+    }
+
+    fn any_channel_active(&self) -> bool {
+        self.channels.iter().any(|c| !c.is_idle())
+    }
+
+    fn any_nvenc_demand(&self) -> bool {
+        let Some(sess) = self.session.as_ref() else {
+            return false;
+        };
+        if !sess.core.is_running() {
+            return false;
+        }
+        if sess.desktop_wish.enabled {
+            return true;
+        }
+        if sess
+            .lifted
+            .iter()
+            .any(|l| l.wish.is_some_and(|w| w.enabled))
+        {
+            return true;
+        }
+        matches!(
+            sess.active_recording.as_ref().map(|r| r.target),
+            Some(RecordingTarget::CropChannel { .. })
+        )
+    }
+
+    fn emit_tcp_to_peer(
+        &mut self,
+        transport: PeerTransport,
+        data: Vec<u8>,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        match transport {
+            PeerTransport::Ipv4 { conn_id, .. } => {
+                outbox.push(Ipv4Outbound::TcpSend { conn_id, data });
+            }
+            PeerTransport::UsbIpv6 { conn_id, .. } => {
+                if let Some(stack) = self.usb_stack.as_mut() {
+                    let _ = stack.tcp_send(conn_id, &data, now_ns);
+                }
+            }
+        }
+    }
+
+    fn close_peer(
+        &mut self,
+        transport: PeerTransport,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        match transport {
+            PeerTransport::Ipv4 { conn_id, .. } => {
+                outbox.push(Ipv4Outbound::TcpClose { conn_id });
+            }
+            PeerTransport::UsbIpv6 { conn_id, .. } => {
+                if let Some(stack) = self.usb_stack.as_mut() {
+                    stack.tcp_close(conn_id, now_ns);
+                }
+            }
+        }
+    }
+
+    fn emit_udp_to_peer(
+        &mut self,
+        transport: PeerTransport,
+        payload: &[u8],
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        match transport {
+            PeerTransport::Ipv4 {
+                peer_ip,
+                peer_mac,
+                udp_port: Some(port),
+                ..
+            } => {
+                outbox.push(Ipv4Outbound::UdpSend {
+                    dst_ip: peer_ip,
+                    dst_mac: Some(peer_mac),
+                    src_port: CRANVR_MEDIA_PORT,
+                    dst_port: port,
+                    payload: payload.to_vec(),
+                });
+            }
+            PeerTransport::UsbIpv6 {
+                peer_ip,
+                peer_mac,
+                udp_port: Some(port),
+                ..
+            } => {
+                if let Some(stack) = self.usb_stack.as_mut() {
+                    let _ = stack.send_udp(
+                        peer_ip,
+                        Some(peer_mac),
+                        CRANVR_MEDIA_PORT,
+                        port,
+                        payload,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_udp_batch_to_peer(
+        &mut self,
+        transport: PeerTransport,
+        payloads: Vec<Vec<u8>>,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        if payloads.is_empty() {
+            return;
+        }
+        match transport {
+            PeerTransport::Ipv4 {
+                peer_ip,
+                peer_mac,
+                udp_port: Some(port),
+                ..
+            } => {
+                outbox.push(Ipv4Outbound::UdpSendBatch {
+                    dst_ip: peer_ip,
+                    dst_mac: Some(peer_mac),
+                    src_port: CRANVR_MEDIA_PORT,
+                    dst_port: port,
+                    payloads,
+                });
+            }
+            PeerTransport::UsbIpv6 {
+                peer_ip,
+                peer_mac,
+                udp_port: Some(port),
+                ..
+            } => {
+                if let Some(stack) = self.usb_stack.as_mut() {
+                    for pkt in payloads {
+                        let _ = stack.send_udp(
+                            peer_ip,
+                            Some(peer_mac),
+                            CRANVR_MEDIA_PORT,
+                            port,
+                            &pkt,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn teardown_session(&mut self, reason: &str, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+        if let Some(mut sess) = self.session.take() {
+            kprintln!(
+                "[vr] session closed ({}, reason={}, frames={})",
+                sess.transport.label(),
+                reason,
+                sess.frames_sent_total
+            );
+            if let Some(rec) = sess.active_recording.take() {
+                match rec.finish_and_store() {
+                    Ok((name, summary)) => {
+                        kprintln!(
+                            "[vr] finalized MP4 on disconnect: {} ({} frames, {} ms)",
+                            name,
+                            summary.video_frames,
+                            summary.duration_ms
+                        );
+                    }
+                    Err(err) => kprintln!("[vr] discarded incomplete recording on disconnect: {err}"),
+                }
+            }
+            sess.client_capture_rx.clear();
+            if sess.desktop_grant_id.take().is_some() {
+                desktop_bridge::revoke_host_desktop();
+            }
+            vr_runtime::on_session_disconnected();
+            self.close_peer(sess.transport, now_ns, outbox);
+        }
+        for ch in 0..HOST_NVENC_CHANNELS {
+            self.begin_channel_close(ch);
+        }
+        self.lease_acquiring = None;
+    }
+
+    fn begin_channel_close(&mut self, ch: usize) {
+        let next = match &mut self.channels[ch] {
+            ChannelPhase::Idle | ChannelPhase::Closing { .. } => return,
+            ChannelPhase::InitPending { .. } => ChannelPhase::Closing {
+                has_slot: [false, false],
+                in_flight: [false, false],
+                freeing: [false, false],
+                shutdown_sent: false,
+            },
+            ChannelPhase::AllocSlot { next_slot, .. } => ChannelPhase::Closing {
+                has_slot: [*next_slot >= 1, false],
+                in_flight: [false, false],
+                freeing: [false, false],
+                shutdown_sent: false,
+            },
+            ChannelPhase::Ready { in_flight, .. } => ChannelPhase::Closing {
+                has_slot: [true, true],
+                in_flight: *in_flight,
+                freeing: [false, false],
+                shutdown_sent: false,
+            },
+        };
+        self.channels[ch] = next;
+        self.drive_channel_close(ch);
+    }
+
+    fn drive_channel_close(&mut self, ch: usize) {
+        let ChannelPhase::Closing {
+            has_slot,
+            in_flight,
+            freeing,
+            shutdown_sent,
+        } = &mut self.channels[ch]
+        else {
+            return;
+        };
+        if !gpu_bridge::is_host_nvenc_available() {
+            self.channels[ch] = ChannelPhase::Idle;
+            return;
+        }
+        if freeing[0] || freeing[1] || *shutdown_sent {
+            return;
+        }
+        for slot in 0..2usize {
+            if has_slot[slot] {
+                if in_flight[slot] {
+                    return;
+                }
+                if gpu_bridge::host_nvenc_free_slot(ch, slot as u32).is_ok() {
+                    freeing[slot] = true;
+                }
+                return;
+            }
+        }
+        if gpu_bridge::host_nvenc_shutdown(ch).is_ok() {
+            *shutdown_sent = true;
+        } else {
+            self.channels[ch] = ChannelPhase::Idle;
+        }
+    }
+
+    fn handle_discovery_udp_ipv4(
+        &mut self,
+        src_ip: [u8; 4],
+        src_mac: [u8; 6],
+        src_port: u16,
+        payload: &[u8],
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        let Some(reply) = Answer::reply_to(
+            payload,
+            DEFAULT_PORT,
+            self.fingerprint(),
+            HOST_DISPLAY_NAME,
+        ) else {
+            return;
+        };
+        self.discovery_replies = self.discovery_replies.wrapping_add(1);
+        if let Some(sess) = self.session.as_mut() {
+            sess.discovery_replies_session = sess.discovery_replies_session.wrapping_add(1);
+        }
+        outbox.push(Ipv4Outbound::UdpSend {
+            dst_ip: src_ip,
+            dst_mac: Some(src_mac),
+            src_port: CRANVR_PORT,
+            dst_port: src_port,
+            payload: reply,
+        });
+    }
+
+    fn handle_discovery_udp_usb(
+        &mut self,
+        src_ip: [u8; 16],
+        src_mac: [u8; 6],
+        src_port: u16,
+        payload: &[u8],
+    ) {
+        let Some(reply) = Answer::reply_to(
+            payload,
+            DEFAULT_PORT,
+            self.fingerprint(),
+            HOST_DISPLAY_NAME,
+        ) else {
+            return;
+        };
+        self.discovery_replies = self.discovery_replies.wrapping_add(1);
+        if let Some(stack) = self.usb_stack.as_mut() {
+            let _ = stack.send_udp(src_ip, Some(src_mac), CRANVR_PORT, src_port, &reply);
+        }
+    }
+
+    fn accept_transport_conn(
+        &mut self,
+        transport: PeerTransport,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        if self.session.is_some() {
+            kprintln!(
+                "[vr] rejecting extra {} connection while session active",
+                transport.label()
+            );
+            let mut rejector = HostSessionCore::new(self.identity_clone(), true);
+            let mut out = Vec::new();
+            rejector.reject(RejectReason::Busy, &mut out);
+            self.emit_tcp_to_peer(transport, out, now_ns, outbox);
+            self.close_peer(transport, now_ns, outbox);
+            return;
+        }
+        kprintln!("[vr] accepted {} TCP control connection", transport.label());
+        self.session = Some(ActiveSession::new(transport, self.identity_clone()));
+    }
+
+    fn feed_session_tcp(
+        &mut self,
+        transport_match: impl Fn(PeerTransport) -> bool,
+        bytes: &[u8],
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        let matches = self
+            .session
+            .as_ref()
+            .is_some_and(|s| transport_match(s.transport));
+        if !matches {
+            return;
+        }
+        let mut out_tcp = Vec::new();
+        let (transport, events_res) = {
+            let sess = self.session.as_mut().expect("checked");
+            let tr = sess.transport;
+            let res = sess.core.feed_tcp(bytes, &mut out_tcp);
+            (tr, res)
+        };
+        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        match events_res {
+            Ok(events) => {
+                for ev in events {
+                    self.handle_session_event(ev, now_ns, outbox);
+                    if self.session.is_none() {
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                self.teardown_session(&format!("protocol error: {err}"), now_ns, outbox);
+            }
+        }
+    }
+
+    fn feed_session_udp_ipv4(
+        &mut self,
+        src_ip: [u8; 4],
+        src_mac: [u8; 6],
+        src_port: u16,
+        mut payload: Vec<u8>,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        let Some(sess) = self.session.as_mut() else {
+            return;
+        };
+        let PeerTransport::Ipv4 { peer_ip, .. } = sess.transport else {
+            return;
+        };
+        if peer_ip != src_ip {
+            return;
+        }
+        let mut out_tcp = Vec::new();
+        let ev = match sess.core.feed_udp(&mut payload, &mut out_tcp) {
+            Ok(ev) => ev,
+            Err(_) => return,
+        };
+        if let PeerTransport::Ipv4 {
+            peer_mac: pm,
+            udp_port,
+            ..
+        } = &mut sess.transport
+        {
+            *pm = src_mac;
+            *udp_port = Some(src_port);
+        }
+        let transport = sess.transport;
+        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        if let Some(event) = ev {
+            self.handle_session_event(event, now_ns, outbox);
+        }
+    }
+
+    fn feed_session_udp_usb(
+        &mut self,
+        src_ip: [u8; 16],
+        src_mac: [u8; 6],
+        src_port: u16,
+        mut payload: Vec<u8>,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        let Some(sess) = self.session.as_mut() else {
+            return;
+        };
+        let PeerTransport::UsbIpv6 { peer_ip, .. } = sess.transport else {
+            return;
+        };
+        if peer_ip != src_ip {
+            return;
+        }
+        let mut out_tcp = Vec::new();
+        let ev = match sess.core.feed_udp(&mut payload, &mut out_tcp) {
+            Ok(ev) => ev,
+            Err(_) => return,
+        };
+        if let PeerTransport::UsbIpv6 {
+            peer_mac: pm,
+            udp_port,
+            ..
+        } = &mut sess.transport
+        {
+            *pm = src_mac;
+            *udp_port = Some(src_port);
+        }
+        let transport = sess.transport;
+        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        if let Some(event) = ev {
+            self.handle_session_event(event, now_ns, outbox);
+        }
+    }
+
+    fn accept_authenticated_session(
+        &mut self,
+        caps: ClientCaps,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        let Some(sess) = self.session.as_mut() else {
+            return;
+        };
+        let transport = sess.transport;
+        let is_cable = transport.is_cable() || caps.cable;
+        let wishes = HostWishes {
+            eye_width: 0,
+            eye_width_unfoveated: 0,
+            refresh_hz: 120.0,
+            bitrate_bps: if is_cable { 120_000_000 } else { 80_000_000 },
+            codecs: vec![Codec::Hevc, Codec::H264],
+            foveation: None,
+            full_range: true,
+            slices: 1,
+        };
+        let mut out_tcp = Vec::new();
+        let stream = match negotiate(&wishes, &caps) {
+            Ok(s) => s,
+            Err(reason) => {
+                sess.core.reject(reason, &mut out_tcp);
+                self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+                self.teardown_session("negotiation rejected", now_ns, outbox);
+                return;
+            }
+        };
+        let (mode, shard_len) = if caps.tcp_only {
+            (SessionMediaMode::Tcp, HYBRID_TCP_SHARD_LEN)
+        } else if transport.is_cable() {
+            (
+                SessionMediaMode::Hybrid {
+                    udp_port: CRANVR_MEDIA_PORT,
+                },
+                HYBRID_TCP_SHARD_LEN,
+            )
+        } else {
+            (
+                SessionMediaMode::Udp {
+                    udp_port: CRANVR_MEDIA_PORT,
+                },
+                DEFAULT_SHARD_LEN,
+            )
+        };
+        let media_ready_now = match sess.core.accept(stream.clone(), mode, shard_len, &mut out_tcp)
+        {
+            Ok(ready) => ready,
+            Err(err) => {
+                self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+                self.teardown_session(&format!("accept failed: {err}"), now_ns, outbox);
+                return;
+            }
+        };
+        sess.caps = Some(caps.clone());
+        sess.stream = Some(stream);
+        sess.pending_approval = None;
+        sess.telemetry_window_start_ns = now_ns;
+        self.sessions_accepted = self.sessions_accepted.wrapping_add(1);
+        kprintln!(
+            "[vr] accepted '{}' over {} (mode={:?}, shard={}B)",
+            caps.name,
+            transport.label(),
+            mode,
+            shard_len
+        );
+        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        if media_ready_now {
+            self.on_media_ready(now_ns, outbox);
+        }
+    }
+
+    fn on_media_ready(&mut self, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+        let Some(sess) = self.session.as_mut() else {
+            return;
+        };
+        let transport = sess.transport;
+        if sess.desktop_grant_id.is_none() {
+            sess.desktop_grant_id = Some(desktop_bridge::grant_host_desktop());
+        }
+        if let (Some(caps), Some(stream)) = (sess.caps.clone(), sess.stream.clone()) {
+            vr_runtime::on_session_connected(caps, stream);
+        }
+        let (disp_w, disp_h) = fb::screen_dims();
+        let display_list = DisplayList {
+            displays: vec![DisplayInfo {
+                stream: DESKTOP_STREAM,
+                name: String::from("CranOS Display"),
+                points: [disp_w.max(1), disp_h.max(1)],
+                removable: false,
+            }],
+            can_add: false,
+            notice: None,
+        };
+        let (game_runs, game_screen, tracking_wish, mic_wanted) = vr_runtime::initial_sync();
+        let mut out_tcp = Vec::new();
+        let _ = sess
+            .core
+            .send_control(&HostMsg::Displays(display_list), &mut out_tcp);
+        let _ = sess
+            .core
+            .send_control(&HostMsg::GameRuns(game_runs), &mut out_tcp);
+        if game_screen.is_some() {
+            let _ = sess
+                .core
+                .send_control(&HostMsg::GameScreen(game_screen), &mut out_tcp);
+        }
+        let _ = sess
+            .core
+            .send_control(&HostMsg::TrackingWish(tracking_wish), &mut out_tcp);
+        let _ = sess
+            .core
+            .send_control(&HostMsg::Microphone(mic_wanted), &mut out_tcp);
+        let _ = sess
+            .core
+            .send_control(&HostMsg::Recording(sess.recording_state.clone()), &mut out_tcp);
+        let _ = sess.core.send_control(
+            &HostMsg::Screenshot(sess.screenshot_state.clone()),
+            &mut out_tcp,
+        );
+        let _ = sess.core.send_control(&HostMsg::Windows(Vec::new()), &mut out_tcp);
+
+        let status_json = build_menu_status_json(sess);
+        let _ = sess
+            .core
+            .send_control(&HostMsg::MenuStatus(status_json), &mut out_tcp);
+        let catalog = sess
+            .desktop_grant_id
+            .and_then(|g| desktop_bridge::state_snapshot(g).ok())
+            .map(|s| s.catalog)
+            .unwrap_or_default();
+        let menu_json = build_menu_json(sess, &catalog);
+        sess.last_menu_json = menu_json.clone();
+        let _ = sess
+            .core
+            .send_control(&HostMsg::Menu(menu_json), &mut out_tcp);
+        sess.last_menu_status_ns = now_ns;
+        sess.last_window_sync_ns = now_ns;
+
+        if sess.sync_headset_captures && sess.caps.as_ref().is_some_and(|c| c.media_sync) {
+            let _ = sess.core.send_control(
+                &HostMsg::ClientCapture(ClientCaptureCommand::SetAutoSync(true)),
+                &mut out_tcp,
+            );
+        }
+        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        kprintln!("[vr] MediaReady on {} (zero Linux active until desktop shown)", transport.label());
+    }
+
+    fn handle_session_event(
+        &mut self,
+        event: HostSessionEvent,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        match event {
+            HostSessionEvent::Authenticated { client_key, caps } => {
+                if self.paired_keys.contains(&client_key) {
+                    self.accept_authenticated_session(caps, now_ns, outbox);
+                } else {
+                    let Some(sess) = self.session.as_mut() else {
+                        return;
+                    };
+                    let transport = sess.transport;
+                    sess.caps = Some(caps);
+                    let mut out_tcp = Vec::new();
+                    if let Err(err) = sess.core.start_approval(HOST_DISPLAY_NAME, &mut out_tcp) {
+                        self.teardown_session(&format!("approval start failed: {err}"), now_ns, outbox);
+                        return;
+                    }
+                    self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+                }
+            }
+            HostSessionEvent::ApprovalCode { client_key, code } => {
+                let formatted = format_code(code);
+                let client_name = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.caps.as_ref().map(|c| c.name.clone()))
+                    .unwrap_or_else(|| String::from("Headset"));
+                if let Some(sess) = self.session.as_mut() {
+                    let caps = sess.caps.clone().expect("caps present before approval");
+                    sess.pending_approval = Some(PendingApproval {
+                        client_key,
+                        code,
+                        caps,
+                        requested_ns: now_ns,
+                    });
+                }
+                let toast = format!(
+                    "CranVR pair '{client_name}' code: {formatted} (POST /vr/pair/approve)"
+                );
+                kprintln!("[vr] {toast}");
+                desktop_bridge::show_host_toast(&toast);
+            }
+            HostSessionEvent::MediaReady => {
+                self.on_media_ready(now_ns, outbox);
+            }
+            HostSessionEvent::Control(msg) => {
+                self.handle_control_msg(msg, now_ns, outbox);
+            }
+            HostSessionEvent::Datagram(dg) => {
+                self.handle_datagram(dg, now_ns, outbox);
+            }
+        }
+    }
+
+    fn handle_control_msg(
+        &mut self,
+        msg: ClientMsg,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        match msg {
+            ClientMsg::Bye => {
+                self.teardown_session("client Bye", now_ns, outbox);
+            }
+            ClientMsg::RequestKeyFrame { stream, .. } => {
+                if stream == 0 {
+                    vr_runtime::request_eye_keyframe();
+                } else {
+                    for ch in &mut self.channels {
+                        if let ChannelPhase::Ready { cfg, force_idr, .. } = ch
+                            && cfg.stream == stream
+                        {
+                            *force_idr = true;
+                        }
+                    }
+                }
+            }
+            ClientMsg::Views(v) => vr_runtime::push_views(v),
+            ClientMsg::Recenter(r) => vr_runtime::push_recenter(r),
+            ClientMsg::Floor(y) => vr_runtime::push_floor(y),
+            ClientMsg::TrackingOffer(f) => vr_runtime::push_tracking_offer(f),
+            ClientMsg::Focus(focus) => {
+                vr_runtime::push_focus(focus);
+                if focus == Focus::Hidden
+                    && let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id)
+                {
+                    let _ = desktop_bridge::release_inputs(grant);
+                }
+            }
+            ClientMsg::Display(req) => {
+                // Bare-metal CranOS exposes its physical GOP framebuffer as a single primary panel.
+                let notice = match req {
+                    cranvr_proto::message::DisplayRequest::Add => {
+                        Some(String::from("CranOS exposes its primary bare-metal display."))
+                    }
+                    cranvr_proto::message::DisplayRequest::Remove { .. } => {
+                        Some(String::from("The primary CranOS display cannot be removed."))
+                    }
+                };
+                if let Some(sess) = self.session.as_mut() {
+                    let transport = sess.transport;
+                    let (disp_w, disp_h) = fb::screen_dims();
+                    let list = DisplayList {
+                        displays: vec![DisplayInfo {
+                            stream: DESKTOP_STREAM,
+                            name: String::from("CranOS Display"),
+                            points: [disp_w.max(1), disp_h.max(1)],
+                            removable: false,
+                        }],
+                        can_add: false,
+                        notice,
+                    };
+                    let mut out_tcp = Vec::new();
+                    let _ = sess.core.send_control(&HostMsg::Displays(list), &mut out_tcp);
+                    self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+                }
+            }
+            ClientMsg::DisplayWish { stream, wish } => {
+                self.handle_display_wish(stream, wish, now_ns, outbox);
+            }
+            ClientMsg::KeyText(text) => {
+                if let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) {
+                    let _ = desktop_bridge::inject_key_text(grant, &text);
+                }
+            }
+            ClientMsg::Key { code, modifiers } => {
+                if let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) {
+                    let _ = desktop_bridge::inject_key(
+                        grant,
+                        keycode_to_u16(code),
+                        modifiers_to_u8(modifiers),
+                    );
+                }
+            }
+            ClientMsg::Window(req) => {
+                self.handle_window_request(req, now_ns, outbox);
+            }
+            ClientMsg::ScreenCutout(req) => {
+                self.handle_screen_cutout(req, now_ns, outbox);
+            }
+            ClientMsg::Console(raw) => {
+                self.handle_console_request(&raw, now_ns, outbox);
+            }
+            ClientMsg::ClientCapture(ev) => {
+                self.handle_client_capture_event(ev, now_ns, outbox);
+            }
+            ClientMsg::HeadsetPage(_) | ClientMsg::Hello(_) | ClientMsg::PairNonce(_) => {}
+        }
+    }
+
+    fn handle_datagram(
+        &mut self,
+        dg: ClientDatagram,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        match dg {
+            ClientDatagram::Ping(ping) => {
+                let pong = HostDatagram::Pong(Pong {
+                    id: ping.id,
+                    ping_sent: ping.sent,
+                    received: now_ns,
+                    sent: cpu::now_nanos(),
+                });
+                self.send_host_datagram(&pong, now_ns, outbox);
+            }
+            ClientDatagram::Loss(report) => {
+                if let Some(sess) = self.session.as_mut() {
+                    sess.parity.on_report(&report);
+                }
+            }
+            ClientDatagram::Tracking(t) => vr_runtime::push_tracking(t),
+            ClientDatagram::InputHold(ih) => vr_runtime::push_input_hold(ih),
+            ClientDatagram::Microphone(mic) => vr_runtime::push_microphone(mic),
+            ClientDatagram::DisplayMouse { stream, mouse } => {
+                let Some(sess) = self.session.as_mut() else {
+                    return;
+                };
+                if let Some(prev) = sess.last_mouse_seq
+                    && (mouse.seq.wrapping_sub(prev) as i32) <= 0
+                {
+                    return;
+                }
+                sess.last_mouse_seq = Some(mouse.seq);
+                let Some(grant) = sess.desktop_grant_id else {
+                    return;
+                };
+                if stream == DESKTOP_STREAM {
+                    let (hit, u, v) = match mouse.hit {
+                        Some([u, v]) => (true, u, v),
+                        None => (false, 0.0, 0.0),
+                    };
+                    let _ = desktop_bridge::inject_mouse(
+                        grant,
+                        hit,
+                        u,
+                        v,
+                        mouse.buttons,
+                        mouse.scroll[1],
+                    );
+                } else if let Some(lifted) = sess
+                    .lifted
+                    .iter()
+                    .find(|l| window_stream(l.slot as u8) == stream)
+                {
+                    let (hit, u, v) = match mouse.hit {
+                        Some([lu, lv]) => {
+                            let [u0, v0, u1, v1] = lifted.bounds_uv;
+                            (
+                                true,
+                                u0 + lu.clamp(0.0, 1.0) * (u1 - u0),
+                                v0 + lv.clamp(0.0, 1.0) * (v1 - v0),
+                            )
+                        }
+                        None => (false, 0.0, 0.0),
+                    };
+                    if hit && mouse.buttons != 0 {
+                        let _ = desktop_bridge::focus_window(grant, lifted.window_id);
+                    }
+                    let _ = desktop_bridge::inject_mouse(
+                        grant,
+                        hit,
+                        u,
+                        v,
+                        mouse.buttons,
+                        mouse.scroll[1],
+                    );
+                }
+            }
+            ClientDatagram::Hello { .. }
+            | ClientDatagram::FrameTiming(_)
+            | ClientDatagram::Pong(_)
+            | ClientDatagram::Hands(_)
+            | ClientDatagram::Body(_)
+            | ClientDatagram::Face(_)
+            | ClientDatagram::Eyes(_) => {}
+        }
+    }
+
+    fn send_host_datagram(
+        &mut self,
+        dg: &HostDatagram,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        let mut out_tcp = Vec::new();
+        let mut udp_pkt: Option<Vec<u8>> = None;
+        let transport = {
+            let Some(sess) = self.session.as_mut() else {
+                return;
+            };
+            if sess
+                .core
+                .send_datagram(dg, &mut out_tcp, |raw| udp_pkt = Some(raw.to_vec()))
+                .is_err()
+            {
+                return;
+            }
+            sess.transport
+        };
+        if let Some(pkt) = udp_pkt {
+            self.emit_udp_to_peer(transport, &pkt, outbox);
+        }
+        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+    }
+
+    fn handle_display_wish(
+        &mut self,
+        stream: u8,
+        wish: DesktopWish,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        if stream == DESKTOP_STREAM {
+            if let Some(sess) = self.session.as_mut() {
+                let was_enabled = sess.desktop_wish.enabled;
+                sess.desktop_wish = wish;
+                if was_enabled && !wish.enabled {
+                    let transport = sess.transport;
+                    let mut out_tcp = Vec::new();
+                    let _ = sess.core.send_control(
+                        &HostMsg::DisplayStream {
+                            stream: DESKTOP_STREAM,
+                            params: None,
+                        },
+                        &mut out_tcp,
+                    );
+                    self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+                }
+            }
+            if !wish.enabled {
+                self.begin_channel_close(0);
+            }
+            return;
+        }
+        let Some(slot_idx) = cranvr_proto::message::window_index(stream).map(usize::from) else {
+            return;
+        };
+        let ch = 1 + slot_idx;
+        if ch >= HOST_NVENC_CHANNELS {
+            return;
+        }
+        let mut notify_stopped = false;
+        if let Some(sess) = self.session.as_mut()
+            && let Some(entry) = sess.lifted.iter_mut().find(|l| l.slot == slot_idx)
+        {
+            let was = entry.wish.is_some_and(|w| w.enabled);
+            entry.wish = wish.enabled.then_some(wish);
+            if was && !wish.enabled {
+                notify_stopped = true;
+            }
+        }
+        if !wish.enabled {
+            self.begin_channel_close(ch);
+            if notify_stopped && let Some(sess) = self.session.as_mut() {
+                let transport = sess.transport;
+                let mut out_tcp = Vec::new();
+                let _ = sess.core.send_control(
+                    &HostMsg::DisplayStream {
+                        stream,
+                        params: None,
+                    },
+                    &mut out_tcp,
+                );
+                self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+            }
+        }
+    }
+
+    fn handle_window_request(
+        &mut self,
+        req: WindowRequest,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) else {
+            return;
+        };
+        let Ok(state) = desktop_bridge::state_snapshot(grant) else {
+            return;
+        };
+        let disp = primary_display_rect(&state);
+        let infos = tracked_to_window_infos(&state.windows);
+
+        match req {
+            WindowRequest::Probe { stream, at } => {
+                let target = if stream == DESKTOP_STREAM {
+                    pick_at(&infos, &disp, at).map(|(w, clipped)| WindowTarget {
+                        stream,
+                        at,
+                        window_id: w.id,
+                        title: w.title.clone(),
+                        size_px: clipped.size_px,
+                    })
+                } else {
+                    None
+                };
+                if let Some(sess) = self.session.as_mut() {
+                    let transport = sess.transport;
+                    let mut out_tcp = Vec::new();
+                    let _ = sess
+                        .core
+                        .send_control(&HostMsg::WindowTarget(target), &mut out_tcp);
+                    self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+                }
+            }
+            WindowRequest::Lift { stream, at } => {
+                if stream != DESKTOP_STREAM {
+                    return;
+                }
+                let Some((win, clipped)) = pick_at(&infos, &disp, at) else {
+                    return;
+                };
+                if let Some(sess) = self.session.as_mut() {
+                    if let Some(existing) = sess.lifted.iter_mut().find(|l| l.window_id == win.id) {
+                        existing.title = win.title.clone();
+                        existing.bounds_uv = clipped.bounds_uv;
+                        existing.size_px = clipped.size_px;
+                        existing.points = clipped.points;
+                    } else {
+                        let crop_busy = matches!(
+                            sess.active_recording.as_ref().map(|r| r.target),
+                            Some(RecordingTarget::CropChannel { .. })
+                        );
+                        let max_slots = if crop_busy {
+                            MAX_LIFTED_SLOTS - 1
+                        } else {
+                            MAX_LIFTED_SLOTS
+                        };
+                        let free_slot = (0..max_slots)
+                            .find(|&s| !sess.lifted.iter().any(|l| l.slot == s));
+                        if let Some(slot) = free_slot {
+                            sess.lifted.push(LiftedEntry {
+                                slot,
+                                window_id: win.id,
+                                title: win.title.clone(),
+                                bounds_uv: clipped.bounds_uv,
+                                size_px: clipped.size_px,
+                                points: clipped.points,
+                                wish: None,
+                            });
+                        }
+                    }
+                    let msg = HostMsg::Windows(lifted_wire_list(&sess.lifted));
+                    let transport = sess.transport;
+                    let mut out_tcp = Vec::new();
+                    let _ = sess.core.send_control(&msg, &mut out_tcp);
+                    self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+                }
+            }
+            WindowRequest::Drop { window_id } => {
+                let mut dropped_slot = None;
+                let mut out_tcp = Vec::new();
+                let mut transport = None;
+                if let Some(sess) = self.session.as_mut() {
+                    if let Some(pos) = sess.lifted.iter().position(|l| l.window_id == window_id) {
+                        let entry = sess.lifted.remove(pos);
+                        dropped_slot = Some(entry.slot);
+                        let _ = sess.core.send_control(
+                            &HostMsg::DisplayStream {
+                                stream: window_stream(entry.slot as u8),
+                                params: None,
+                            },
+                            &mut out_tcp,
+                        );
+                    }
+                    let _ = sess.core.send_control(
+                        &HostMsg::Windows(lifted_wire_list(&sess.lifted)),
+                        &mut out_tcp,
+                    );
+                    transport = Some(sess.transport);
+                }
+                if let Some(slot) = dropped_slot {
+                    self.begin_channel_close(1 + slot);
+                }
+                if let Some(tr) = transport {
+                    self.emit_tcp_to_peer(tr, out_tcp, now_ns, outbox);
+                }
+            }
+            WindowRequest::Focus { window_id } => {
+                let _ = desktop_bridge::focus_window(grant, window_id);
+            }
+        }
+    }
+
+    fn handle_screen_cutout(
+        &mut self,
+        req: cranvr_proto::message::CutoutRequest,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) else {
+            return;
+        };
+        let reply = if req.stream != DESKTOP_STREAM {
+            CutoutImage {
+                id: req.id,
+                size_px: [0, 0],
+                bounds_uv: [0.0; 4],
+                png: Vec::new(),
+                saved_path: None,
+                error: Some(String::from("Unknown display stream.")),
+            }
+        } else {
+            match self.snapshot_display_into_scratch(grant, 0) {
+                Ok(meta) => {
+                    let pixels = &self.capture_scratch[..meta.byte_len];
+                    match cut_desktop_polygon(
+                        meta.width,
+                        meta.height,
+                        meta.stride_bytes as usize,
+                        meta.pixel_format,
+                        pixels,
+                        &req.polygon_uv,
+                    ) {
+                        Ok(out) => {
+                            let saved_path = save_capture(
+                                "cranvr-cutout",
+                                "png",
+                                "image/png",
+                                "cutout",
+                                out.png.clone(),
+                            )
+                            .ok()
+                            .map(|name| format!("/vr/captures/{name}"));
+                            CutoutImage {
+                                id: req.id,
+                                size_px: out.size_px,
+                                bounds_uv: out.bounds_uv,
+                                png: out.png,
+                                saved_path,
+                                error: None,
+                            }
+                        }
+                        Err(err) => CutoutImage {
+                            id: req.id,
+                            size_px: [0, 0],
+                            bounds_uv: [0.0; 4],
+                            png: Vec::new(),
+                            saved_path: None,
+                            error: Some(err),
+                        },
+                    }
+                }
+                Err(status) => CutoutImage {
+                    id: req.id,
+                    size_px: [0, 0],
+                    bounds_uv: [0.0; 4],
+                    png: Vec::new(),
+                    saved_path: None,
+                    error: Some(format!("Display snapshot unavailable ({status:?}).")),
+                },
+            }
+        };
+        if let Some(sess) = self.session.as_mut() {
+            let transport = sess.transport;
+            let mut out_tcp = Vec::new();
+            let _ = sess
+                .core
+                .send_control(&HostMsg::ScreenCutout(reply), &mut out_tcp);
+            self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        }
+    }
+
+    fn handle_console_request(&mut self, raw: &str, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return;
+        };
+        let Some(req) = Request::from_json(&val) else {
+            return;
+        };
+
+        let mut out_tcp = Vec::new();
+        let mut notice: Option<String> = None;
+
+        match req {
+            Request::Run { id, subject } => match id.as_str() {
+                "recording.toggle" => {
+                    self.toggle_recording(now_ns, &mut out_tcp);
+                }
+                "recording.crop" => {
+                    if let Some((stream, bounds_uv)) = parse_crop_subject(subject.as_deref()) {
+                        self.start_crop_recording(stream, bounds_uv, &mut out_tcp);
+                    } else {
+                        notice = Some(String::from("Could not read display crop bounds."));
+                    }
+                }
+                "screenshot.take" => {
+                    self.take_screenshot(&mut out_tcp);
+                }
+                other => {
+                    if let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) {
+                        match desktop_bridge::run_catalog_action(grant, other, subject.as_deref()) {
+                            Ok(msg) => notice = Some(msg),
+                            Err(err) => notice = Some(format!("Action failed ({err:?}).")),
+                        }
+                    }
+                }
+            },
+            Request::Set { id, value, .. } => {
+                if let Some(sess) = self.session.as_mut() {
+                    match id.as_str() {
+                        "capture_source" => {
+                            if let Some(src) = CaptureSource::from_key(&value) {
+                                sess.capture_source = src;
+                            }
+                        }
+                        "sync_headset_captures" => {
+                            let on = matches!(value.as_str(), "on" | "true" | "1");
+                            sess.sync_headset_captures = on;
+                            if sess.caps.as_ref().is_some_and(|c| c.media_sync) {
+                                let _ = sess.core.send_control(
+                                    &HostMsg::ClientCapture(ClientCaptureCommand::SetAutoSync(on)),
+                                    &mut out_tcp,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if let Some(sess) = self.session.as_mut() {
+            if notice.is_some() {
+                sess.menu_notice = notice;
+            }
+            let catalog = sess
+                .desktop_grant_id
+                .and_then(|g| desktop_bridge::state_snapshot(g).ok())
+                .map(|s| s.catalog)
+                .unwrap_or_default();
+            let menu = build_menu_json(sess, &catalog);
+            sess.last_menu_json = menu.clone();
+            let _ = sess.core.send_control(&HostMsg::Menu(menu), &mut out_tcp);
+            let transport = sess.transport;
+            self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        }
+    }
+
+    fn toggle_recording(&mut self, _now_ns: u64, out_tcp: &mut Vec<u8>) {
+        let Some(sess) = self.session.as_mut() else {
+            return;
+        };
+        if sess.screen_share_recording {
+            let _ = sess.core.send_control(
+                &HostMsg::ClientCapture(ClientCaptureCommand::StopVideo),
+                out_tcp,
+            );
+            return;
+        }
+        if let Some(rec) = sess.active_recording.take() {
+            let was_crop = matches!(rec.target, RecordingTarget::CropChannel { .. });
+            match rec.finish_and_store() {
+                Ok((name, summary)) => {
+                    kprintln!(
+                        "[vr] saved MP4 {} ({}x{}, {} frames, {} ms)",
+                        name,
+                        summary.width,
+                        summary.height,
+                        summary.video_frames,
+                        summary.duration_ms
+                    );
+                    sess.set_recording_note(false, Some(format!("Saved: {name}")));
+                }
+                Err(err) => {
+                    sess.set_recording_note(false, Some(err));
+                }
+            }
+            let _ = sess
+                .core
+                .send_control(&HostMsg::Recording(sess.recording_state.clone()), out_tcp);
+            if was_crop {
+                self.begin_channel_close(CROP_RECORDER_CHANNEL);
+            }
+            return;
+        }
+
+        // Start a new recording.
+        if sess.capture_source == CaptureSource::HeadsetScreenShare
+            && sess.caps.as_ref().is_some_and(|c| c.screen_capture)
+        {
+            sess.screen_share_recording = true;
+            sess.set_recording_note(true, None);
+            let _ = sess.core.send_control(
+                &HostMsg::ClientCapture(ClientCaptureCommand::StartVideo {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    bitrate_bps: 20_000_000,
+                }),
+                out_tcp,
+            );
+            let _ = sess
+                .core
+                .send_control(&HostMsg::Recording(sess.recording_state.clone()), out_tcp);
+            return;
+        }
+
+        let rt = vr_runtime::summary();
+        let started = if rt.game_runs
+            && let Some(stream) = sess.stream.as_ref()
+        {
+            let w = stream.eye_size[0].saturating_mul(2).max(2);
+            let h = stream.eye_size[1].max(2);
+            let fps = (stream.refresh_hz.round() as u32).clamp(30, 120);
+            vr_runtime::request_eye_keyframe();
+            ActiveMp4Recording::start(
+                RecordingTarget::Stream(0),
+                "cranvr-game",
+                w,
+                h,
+                fps,
+                stream.codec,
+            )
+        } else if sess.desktop_wish.enabled {
+            let (w, h, fps, codec) = match &mut self.channels[0] {
+                ChannelPhase::Ready { cfg, force_idr, .. } => {
+                    *force_idr = true;
+                    (cfg.width, cfg.height, cfg.fps, cfg.codec)
+                }
+                _ => {
+                    let (sw, sh) = fb::screen_dims();
+                    let (tw, th) = target_desktop_dims(sw, sh, sess.desktop_wish.max_width);
+                    (
+                        tw,
+                        th,
+                        u32::from(sess.desktop_wish.max_fps).clamp(15, 120),
+                        sess.preferred_video_codec(),
+                    )
+                }
+            };
+            ActiveMp4Recording::start(
+                RecordingTarget::Stream(DESKTOP_STREAM),
+                "cranvr-desktop",
+                w,
+                h,
+                fps,
+                codec,
+            )
+        } else {
+            Err(String::from(
+                "Show the CranOS desktop or start a VR app to record.",
+            ))
+        };
+
+        match started {
+            Ok(rec) => {
+                sess.active_recording = Some(rec);
+                sess.set_recording_note(true, None);
+            }
+            Err(err) => {
+                sess.set_recording_note(false, Some(err));
+            }
+        }
+        let _ = sess
+            .core
+            .send_control(&HostMsg::Recording(sess.recording_state.clone()), out_tcp);
+    }
+
+    fn start_crop_recording(&mut self, stream: u8, bounds_uv: [f32; 4], out_tcp: &mut Vec<u8>) {
+        if stream != DESKTOP_STREAM {
+            if let Some(sess) = self.session.as_mut() {
+                sess.set_recording_note(
+                    false,
+                    Some(String::from("Crop recording requires the CranOS display.")),
+                );
+                let _ = sess
+                    .core
+                    .send_control(&HostMsg::Recording(sess.recording_state.clone()), out_tcp);
+            }
+            return;
+        }
+        let (disp_w, disp_h) = fb::screen_dims();
+        let Some(crop_px) = crop_rect_for_capture(bounds_uv, [disp_w, disp_h]) else {
+            if let Some(sess) = self.session.as_mut() {
+                sess.set_recording_note(false, Some(String::from("Crop region is too small.")));
+                let _ = sess
+                    .core
+                    .send_control(&HostMsg::Recording(sess.recording_state.clone()), out_tcp);
+            }
+            return;
+        };
+        // Reclaim channel 3 if a 3rd lifted window was using it.
+        self.begin_channel_close(CROP_RECORDER_CHANNEL);
+        if let Some(sess) = self.session.as_mut() {
+            if let Some(prev) = sess.active_recording.take() {
+                let _ = prev.finish_and_store();
+            }
+            let codec = sess.preferred_video_codec();
+            match ActiveMp4Recording::start(
+                RecordingTarget::CropChannel { stream, crop_px },
+                "cranvr-crop",
+                crop_px[2],
+                crop_px[3],
+                60,
+                codec,
+            ) {
+                Ok(rec) => {
+                    sess.active_recording = Some(rec);
+                    sess.set_recording_note(true, None);
+                }
+                Err(err) => {
+                    sess.set_recording_note(false, Some(err));
+                }
+            }
+            let _ = sess
+                .core
+                .send_control(&HostMsg::Recording(sess.recording_state.clone()), out_tcp);
+        }
+    }
+
+    fn take_screenshot(&mut self, out_tcp: &mut Vec<u8>) {
+        let Some(sess) = self.session.as_mut() else {
+            return;
+        };
+        if sess.capture_source == CaptureSource::HeadsetScreenShare
+            && sess.caps.as_ref().is_some_and(|c| c.screen_capture)
+        {
+            sess.screen_share_capturing = true;
+            sess.set_screenshot_note(true, None);
+            let _ = sess.core.send_control(
+                &HostMsg::ClientCapture(ClientCaptureCommand::TakeScreenshot {
+                    width: 1920,
+                    height: 1080,
+                }),
+                out_tcp,
+            );
+            let _ = sess.core.send_control(
+                &HostMsg::Screenshot(sess.screenshot_state.clone()),
+                out_tcp,
+            );
+            return;
+        }
+        let Some(grant) = sess.desktop_grant_id else {
+            sess.set_screenshot_note(false, Some(String::from("Desktop capture unavailable.")));
+            let _ = sess.core.send_control(
+                &HostMsg::Screenshot(sess.screenshot_state.clone()),
+                out_tcp,
+            );
+            return;
+        };
+        let note = match self.snapshot_display_into_scratch(grant, 0) {
+            Ok(meta) => {
+                let pixels = &self.capture_scratch[..meta.byte_len];
+                match encode_desktop_screenshot_png(
+                    meta.width,
+                    meta.height,
+                    meta.stride_bytes as usize,
+                    meta.pixel_format,
+                    pixels,
+                ) {
+                    Ok(png) => match save_capture(
+                        "cranvr-screenshot",
+                        "png",
+                        "image/png",
+                        "screenshot",
+                        png,
+                    ) {
+                        Ok(name) => format!("Saved: {name}"),
+                        Err(err) => err,
+                    },
+                    Err(err) => err,
+                }
+            }
+            Err(status) => format!("Screenshot failed ({status:?})."),
+        };
+        if let Some(sess) = self.session.as_mut() {
+            sess.set_screenshot_note(false, Some(note));
+            let _ = sess.core.send_control(
+                &HostMsg::Screenshot(sess.screenshot_state.clone()),
+                out_tcp,
+            );
+        }
+    }
+
+    fn handle_client_capture_event(
+        &mut self,
+        ev: cranvr_proto::message::ClientCaptureEvent,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        let Some(sess) = self.session.as_mut() else {
+            return;
+        };
+        let Some(notice) = sess.client_capture_rx.on_event(ev) else {
+            return;
+        };
+        let mut out_tcp = Vec::new();
+        match notice {
+            ClientCaptureNotice::State {
+                recording,
+                capturing,
+                finalizing,
+            } => {
+                sess.screen_share_recording = recording || finalizing;
+                sess.screen_share_capturing = capturing;
+                sess.recording_state.running =
+                    sess.screen_share_recording || sess.active_recording.is_some();
+                sess.screenshot_state.capturing = capturing;
+                let _ = sess
+                    .core
+                    .send_control(&HostMsg::Recording(sess.recording_state.clone()), &mut out_tcp);
+                let _ = sess.core.send_control(
+                    &HostMsg::Screenshot(sess.screenshot_state.clone()),
+                    &mut out_tcp,
+                );
+            }
+            ClientCaptureNotice::SyncStatus {
+                enabled,
+                permitted,
+                blocked,
+            } => {
+                sess.sync_headset_captures = enabled;
+                if enabled && (!permitted || blocked) {
+                    sess.menu_notice = Some(String::from(
+                        "Allow media access on the headset to sync Quest captures.",
+                    ));
+                }
+            }
+            ClientCaptureNotice::Error { kind, message } => match kind {
+                CaptureKind::Screenshot => {
+                    sess.screen_share_capturing = false;
+                    sess.set_screenshot_note(false, Some(message));
+                    let _ = sess.core.send_control(
+                        &HostMsg::Screenshot(sess.screenshot_state.clone()),
+                        &mut out_tcp,
+                    );
+                }
+                CaptureKind::Video => {
+                    sess.screen_share_recording = false;
+                    sess.set_recording_note(sess.active_recording.is_some(), Some(message));
+                    let _ = sess.core.send_control(
+                        &HostMsg::Recording(sess.recording_state.clone()),
+                        &mut out_tcp,
+                    );
+                }
+            },
+            ClientCaptureNotice::Saved { kind, origin, name } => {
+                let label = match origin {
+                    CaptureOrigin::ScreenShare => format!("Saved: {name}"),
+                    CaptureOrigin::LibrarySync => format!("Synced: {name}"),
+                };
+                kprintln!("[vr] headset capture stored: /vr/captures/{name}");
+                match kind {
+                    CaptureKind::Screenshot => {
+                        sess.screen_share_capturing = false;
+                        sess.set_screenshot_note(false, Some(label));
+                        let _ = sess.core.send_control(
+                            &HostMsg::Screenshot(sess.screenshot_state.clone()),
+                            &mut out_tcp,
+                        );
+                    }
+                    CaptureKind::Video => {
+                        sess.screen_share_recording = false;
+                        sess.set_recording_note(sess.active_recording.is_some(), Some(label));
+                        let _ = sess.core.send_control(
+                            &HostMsg::Recording(sess.recording_state.clone()),
+                            &mut out_tcp,
+                        );
+                    }
+                }
+            }
+        }
+        let transport = sess.transport;
+        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+    }
+
+    fn snapshot_display_into_scratch(
+        &mut self,
+        grant_id: u64,
+        after_content_seq: u64,
+    ) -> Result<desktop_bridge::CapturedFrameMeta, BridgeStatus> {
+        let (w, h) = fb::screen_dims();
+        let need = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if need == 0 {
+            return Err(BridgeStatus::Unchanged);
+        }
+        if self.capture_scratch.len() < need {
+            self.capture_scratch.resize(need, 0);
+        }
+        let dst = &mut self.capture_scratch[..need];
+        desktop_bridge::capture_display(grant_id, after_content_seq, need, |off, chunk| {
+            let Some(end) = off.checked_add(chunk.len()) else {
+                return false;
+            };
+            if end > dst.len() {
+                return false;
+            }
+            dst[off..end].copy_from_slice(chunk);
+            true
+        })
+    }
+
+    fn snapshot_window_into_scratch(
+        &mut self,
+        grant_id: u64,
+        window_id: u32,
+        after_content_seq: u64,
+    ) -> Result<desktop_bridge::CapturedFrameMeta, BridgeStatus> {
+        let (w, h) = fb::screen_dims();
+        let cap = (w as usize)
+            .saturating_mul(h as usize)
+            .saturating_mul(4)
+            .max(4 * 1024 * 1024);
+        if self.capture_scratch.len() < cap {
+            self.capture_scratch.resize(cap, 0);
+        }
+        let dst = &mut self.capture_scratch[..cap];
+        desktop_bridge::capture_window(grant_id, window_id, after_content_seq, cap, |off, chunk| {
+            let Some(end) = off.checked_add(chunk.len()) else {
+                return false;
+            };
+            if end > dst.len() {
+                return false;
+            }
+            dst[off..end].copy_from_slice(chunk);
+            true
+        })
+    }
+
+    fn poll_gpu_lease(&mut self, now_ns: u64) {
+        let want_nvenc = self.any_nvenc_demand();
+        if want_nvenc {
+            if self.lease.is_none()
+                && self.lease_acquiring.is_none()
+                && now_ns >= self.lease_retry_after_ns
+            {
+                kprintln!("[vr] acquiring on-demand GPU-service NVENC lease");
+                self.lease_acquiring = Some(Box::pin(gpu_bridge::acquire_host_vr_service()));
+            }
+            if let Some(fut) = self.lease_acquiring.as_mut() {
+                let mut cx = Context::from_waker(Waker::noop());
+                if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
+                    self.lease_acquiring = None;
+                    match res {
+                        Ok(lease) => {
+                            kprintln!("[vr] GPU-service hardware NVENC co-processor ready");
+                            self.lease = Some(lease);
+                            self.lease_error = None;
+                        }
+                        Err(err) => {
+                            kprintln!("[vr] GPU-service NVENC lease failed: {err}");
+                            self.lease_error = Some(err.clone());
+                            self.lease_retry_after_ns = now_ns.saturating_add(LEASE_RETRY_BACKOFF_NS);
+                            if let Some(sess) = self.session.as_mut() {
+                                sess.menu_notice = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.lease_acquiring = None;
+            for ch in 0..HOST_NVENC_CHANNELS {
+                self.begin_channel_close(ch);
+            }
+            if self.lease.is_some() && !self.any_channel_active() {
+                kprintln!("[vr] releasing idle GPU-service NVENC lease (zero Linux at rest)");
+                self.lease = None;
+            }
+        }
+    }
+
+    fn poll_nvenc_events(&mut self, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+        while let Some(ev) = gpu_bridge::pop_host_nvenc_event() {
+            match ev {
+                HostNvencEvent::ServiceLost => {
+                    kprintln!("[vr] GPU-service NVENC lost; resetting host channels");
+                    for ch in 0..HOST_NVENC_CHANNELS {
+                        self.channels[ch] = ChannelPhase::Idle;
+                    }
+                    self.lease = None;
+                    self.lease_acquiring = None;
+                    self.lease_retry_after_ns = now_ns.saturating_add(LEASE_RETRY_BACKOFF_NS);
+                }
+                HostNvencEvent::Initialized { channel, result } => {
+                    if channel >= HOST_NVENC_CHANNELS {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => {
+                            if let ChannelPhase::InitPending { cfg } = self.channels[channel] {
+                                let pitch = cfg.width * 4;
+                                if gpu_bridge::host_nvenc_alloc_slot(channel, 0, pitch).is_ok() {
+                                    self.channels[channel] = ChannelPhase::AllocSlot {
+                                        cfg,
+                                        next_slot: 0,
+                                        pitches: [0, 0],
+                                    };
+                                } else {
+                                    self.begin_channel_close(channel);
+                                }
+                            } else if self.channels[channel].is_closing() {
+                                self.drive_channel_close(channel);
+                            }
+                        }
+                        Err(err) => {
+                            kprintln!("[vr] host NVENC ch{channel} init failed: {err}");
+                            self.channels[channel] = ChannelPhase::Idle;
+                            self.channel_retry_after_ns[channel] =
+                                now_ns.saturating_add(LEASE_RETRY_BACKOFF_NS);
+                        }
+                    }
+                }
+                HostNvencEvent::SlotAllocated {
+                    channel,
+                    slot_id,
+                    result,
+                } => {
+                    if channel >= HOST_NVENC_CHANNELS || slot_id >= 2 {
+                        continue;
+                    }
+                    match result {
+                        Ok(desc) => {
+                            if let ChannelPhase::AllocSlot {
+                                cfg,
+                                next_slot,
+                                mut pitches,
+                            } = self.channels[channel]
+                                && next_slot == slot_id
+                            {
+                                pitches[slot_id as usize] = desc.pitch_bytes;
+                                if slot_id == 0 {
+                                    if gpu_bridge::host_nvenc_alloc_slot(
+                                        channel,
+                                        1,
+                                        cfg.width * 4,
+                                    )
+                                    .is_ok()
+                                    {
+                                        self.channels[channel] = ChannelPhase::AllocSlot {
+                                            cfg,
+                                            next_slot: 1,
+                                            pitches,
+                                        };
+                                    } else {
+                                        self.channels[channel] = ChannelPhase::Closing {
+                                            has_slot: [true, false],
+                                            in_flight: [false, false],
+                                            freeing: [false, false],
+                                            shutdown_sent: false,
+                                        };
+                                        self.drive_channel_close(channel);
+                                    }
+                                } else {
+                                    self.channels[channel] = ChannelPhase::Ready {
+                                        cfg,
+                                        in_flight: [false, false],
+                                        next_slot: 0,
+                                        frame_index: 0,
+                                        last_content_seq: 0,
+                                        last_submit_ns: 0,
+                                        force_idr: true,
+                                        params: ParameterSets::default(),
+                                        sent_params: false,
+                                    };
+                                    if !cfg.is_crop_recorder() {
+                                        self.send_display_stream_params(cfg, now_ns, outbox);
+                                    }
+                                }
+                            } else if let ChannelPhase::Closing { has_slot, .. } =
+                                &mut self.channels[channel]
+                            {
+                                has_slot[slot_id as usize] = true;
+                                self.drive_channel_close(channel);
+                            }
+                        }
+                        Err(err) => {
+                            kprintln!(
+                                "[vr] host NVENC ch{channel} slot{slot_id} alloc failed: {err}"
+                            );
+                            let had0 = slot_id == 1;
+                            self.channels[channel] = ChannelPhase::Closing {
+                                has_slot: [had0, false],
+                                in_flight: [false, false],
+                                freeing: [false, false],
+                                shutdown_sent: false,
+                            };
+                            self.channel_retry_after_ns[channel] =
+                                now_ns.saturating_add(LEASE_RETRY_BACKOFF_NS);
+                            self.drive_channel_close(channel);
+                        }
+                    }
+                }
+                HostNvencEvent::Encoded {
+                    channel,
+                    slot_id,
+                    frame_index,
+                    result,
+                } => {
+                    if channel >= HOST_NVENC_CHANNELS || slot_id >= 2 {
+                        continue;
+                    }
+                    if let ChannelPhase::Closing { in_flight, .. } = &mut self.channels[channel] {
+                        in_flight[slot_id as usize] = false;
+                        self.drive_channel_close(channel);
+                        continue;
+                    }
+                    let mut encoded_ready = None;
+                    if let ChannelPhase::Ready {
+                        cfg,
+                        in_flight,
+                        params,
+                        sent_params,
+                        force_idr,
+                        ..
+                    } = &mut self.channels[channel]
+                    {
+                        in_flight[slot_id as usize] = false;
+                        match result {
+                            Ok(frame) => {
+                                let info = inspect_annex_b(
+                                    cfg.codec,
+                                    &frame.bitstream,
+                                    params,
+                                    &mut self.nal_scratch,
+                                );
+                                let send_cfg = if (info.params_changed || !*sent_params)
+                                    && !params.is_empty()
+                                {
+                                    *sent_params = true;
+                                    Some(params.as_bytes().to_vec())
+                                } else {
+                                    None
+                                };
+                                let cached_params = params.as_bytes().to_vec();
+                                encoded_ready = Some((
+                                    *cfg,
+                                    frame_index as u32,
+                                    info.keyframe,
+                                    send_cfg,
+                                    cached_params,
+                                    frame.bitstream,
+                                ));
+                            }
+                            Err(err) => {
+                                kprintln!("[vr] host NVENC ch{channel} encode error: {err}");
+                                *force_idr = true;
+                            }
+                        }
+                    }
+                    if let Some((cfg, frame_idx, keyframe, send_cfg, cached_params, bitstream)) =
+                        encoded_ready
+                    {
+                        self.deliver_encoded_channel_frame(
+                            cfg,
+                            frame_idx,
+                            keyframe,
+                            send_cfg,
+                            &cached_params,
+                            &bitstream,
+                            now_ns,
+                            outbox,
+                        );
+                    }
+                }
+                HostNvencEvent::SlotFreed {
+                    channel, slot_id, ..
+                } => {
+                    if channel >= HOST_NVENC_CHANNELS || slot_id >= 2 {
+                        continue;
+                    }
+                    if let ChannelPhase::Closing {
+                        has_slot, freeing, ..
+                    } = &mut self.channels[channel]
+                    {
+                        has_slot[slot_id as usize] = false;
+                        freeing[slot_id as usize] = false;
+                        self.drive_channel_close(channel);
+                    }
+                }
+                HostNvencEvent::Shutdown { channel, .. } => {
+                    if channel < HOST_NVENC_CHANNELS {
+                        self.channels[channel] = ChannelPhase::Idle;
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_display_stream_params(
+        &mut self,
+        cfg: ChannelConfig,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        let Some(sess) = self.session.as_mut() else {
+            return;
+        };
+        let params = DesktopParams {
+            stream: cfg.stream,
+            codec: cfg.codec,
+            size: [cfg.width, cfg.height],
+            points: [cfg.points[0] as f32, cfg.points[1] as f32],
+            max_fps: cfg.fps as f32,
+            bitrate_bps: u64::from(cfg.bitrate_bps),
+            full_range: true,
+            flipped: false,
+            cursor_in_video: false,
+        };
+        let mut out_tcp = Vec::new();
+        let _ = sess.core.send_control(
+            &HostMsg::DisplayStream {
+                stream: cfg.stream,
+                params: Some(params),
+            },
+            &mut out_tcp,
+        );
+        let transport = sess.transport;
+        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn deliver_encoded_channel_frame(
+        &mut self,
+        cfg: ChannelConfig,
+        frame_idx: u32,
+        keyframe: bool,
+        send_cfg: Option<Vec<u8>>,
+        cached_params: &[u8],
+        bitstream: &[u8],
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) {
+        let mut out_tcp = Vec::new();
+        let mut udp_pkts: Vec<Vec<u8>> = Vec::new();
+        let mut auto_finish_crop = false;
+        let transport = {
+            let Some(sess) = self.session.as_mut() else {
+                return;
+            };
+            if cfg.is_crop_recorder() {
+                if let Some(rec) = sess.active_recording.as_mut()
+                    && matches!(rec.target, RecordingTarget::CropChannel { .. })
+                {
+                    rec.push_video(now_ns, keyframe, cached_params, bitstream);
+                    if rec.is_full() {
+                        auto_finish_crop = true;
+                    }
+                }
+                sess.transport
+            } else {
+                if let Some(config) = send_cfg {
+                    let _ = sess.core.send_control(
+                        &HostMsg::DecoderConfig {
+                            stream: cfg.stream,
+                            codec: cfg.codec,
+                            config,
+                        },
+                        &mut out_tcp,
+                    );
+                }
+                let meta = FrameMeta {
+                    stream: cfg.stream,
+                    frame: frame_idx,
+                    slice: 0,
+                    key: keyframe,
+                    tracking_sample: 0,
+                    target_display: 0,
+                    sent: now_ns,
+                    eye_poses: [Pose::IDENTITY; 2],
+                    slices: vec![Rect {
+                        x: 0,
+                        y: 0,
+                        w: cfg.width,
+                        h: cfg.height,
+                    }],
+                };
+                if let Ok(stats) = sess.core.send_unit(
+                    &meta,
+                    bitstream,
+                    &sess.parity,
+                    &mut out_tcp,
+                    |raw| udp_pkts.push(raw.to_vec()),
+                ) {
+                    sess.frames_sent_total = sess.frames_sent_total.wrapping_add(1);
+                    sess.encoded_frames_window = sess.encoded_frames_window.wrapping_add(1);
+                    sess.encoded_bytes_window =
+                        sess.encoded_bytes_window.saturating_add(stats.bytes as u64);
+                }
+                if let Some(rec) = sess.active_recording.as_mut()
+                    && rec.target == RecordingTarget::Stream(cfg.stream)
+                {
+                    rec.push_video(now_ns, keyframe, cached_params, bitstream);
+                    if rec.is_full() {
+                        auto_finish_crop = true;
+                    }
+                }
+                sess.transport
+            }
+        };
+        if auto_finish_crop {
+            self.toggle_recording(now_ns, &mut out_tcp);
+        }
+        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        self.emit_udp_batch_to_peer(transport, udp_pkts, outbox);
+    }
+
+    fn desired_channel_config(&self, ch: usize) -> Option<ChannelConfig> {
+        let sess = self.session.as_ref()?;
+        if !sess.core.is_running() || self.lease.is_none() || !gpu_bridge::is_host_nvenc_available()
+        {
+            return None;
+        }
+        let codec = sess.preferred_video_codec();
+        let (disp_w, disp_h, disp_fmt) = fb::live_fb_info().map_or(
+            (0, 0, DesktopPixelFormat::Bgrx8),
+            |i| {
+                (
+                    i.width,
+                    i.height,
+                    if i.is_bgrx {
+                        DesktopPixelFormat::Bgrx8
+                    } else {
+                        DesktopPixelFormat::Rgbx8
+                    },
+                )
+            },
+        );
+        if disp_w < 64 || disp_h < 64 {
+            return None;
+        }
+        if ch == 0 {
+            if !sess.desktop_wish.enabled {
+                return None;
+            }
+            let (w, h) = target_desktop_dims(disp_w, disp_h, sess.desktop_wish.max_width);
+            return Some(ChannelConfig {
+                stream: DESKTOP_STREAM,
+                window_id: None,
+                crop_px: None,
+                width: w,
+                height: h,
+                points: [disp_w, disp_h],
+                fps: u32::from(sess.desktop_wish.max_fps).clamp(15, 120),
+                bitrate_bps: DESKTOP_BITRATE_BPS as u32,
+                codec,
+                pixel_format: disp_fmt,
+            });
+        }
+        if ch == CROP_RECORDER_CHANNEL
+            && let Some(rec) = sess.active_recording.as_ref()
+            && let RecordingTarget::CropChannel { crop_px, .. } = rec.target
+        {
+            return Some(ChannelConfig {
+                stream: CROP_RECORDER_STREAM,
+                window_id: None,
+                crop_px: Some(crop_px),
+                width: crop_px[2] & !1,
+                height: crop_px[3] & !1,
+                points: [crop_px[2], crop_px[3]],
+                fps: 60,
+                bitrate_bps: CROP_BITRATE_BPS as u32,
+                codec,
+                pixel_format: disp_fmt,
+            });
+        }
+        let slot = ch - 1;
+        let entry = sess.lifted.iter().find(|l| l.slot == slot)?;
+        let wish = entry.wish.filter(|w| w.enabled)?;
+        let (w, h) = target_desktop_dims(entry.size_px[0], entry.size_px[1], wish.max_width);
+        let grant = sess.desktop_grant_id?;
+        let win_fmt = desktop_bridge::state_snapshot(grant)
+            .ok()
+            .and_then(|s| {
+                s.windows
+                    .into_iter()
+                    .find(|win| win.window_id == entry.window_id)
+            })
+            .map_or(disp_fmt, |win| {
+                if win.isolated_surface {
+                    DesktopPixelFormat::Rgbx8
+                } else {
+                    disp_fmt
+                }
+            });
+        Some(ChannelConfig {
+            stream: window_stream(slot as u8),
+            window_id: Some(entry.window_id),
+            crop_px: None,
+            width: w,
+            height: h,
+            points: entry.points,
+            fps: u32::from(wish.max_fps).clamp(15, 120),
+            bitrate_bps: WINDOW_BITRATE_BPS as u32,
+            codec,
+            pixel_format: win_fmt,
+        })
+    }
+
+    fn pump_nvenc_channels(&mut self, now_ns: u64) {
+        if !gpu_bridge::is_host_nvenc_available() {
+            return;
+        }
+        let grant_id = match self.session.as_ref().and_then(|s| s.desktop_grant_id) {
+            Some(g) => g,
+            None => return,
+        };
+
+        for ch in 0..HOST_NVENC_CHANNELS {
+            let desired = self.desired_channel_config(ch);
+            match (&self.channels[ch], desired) {
+                (ChannelPhase::Idle, Some(cfg)) => {
+                    if now_ns < self.channel_retry_after_ns[ch] {
+                        continue;
+                    }
+                    let req = NvencInitReq {
+                        width: cfg.width,
+                        height: cfg.height,
+                        fps_num: cfg.fps,
+                        fps_den: 1,
+                        bitrate_bps: cfg.bitrate_bps,
+                        max_bitrate_bps: cfg.bitrate_bps.saturating_add(cfg.bitrate_bps / 2),
+                        codec: cfg.nvenc_codec_u32(),
+                        format: cfg.nvenc_format_u32(),
+                    };
+                    if gpu_bridge::host_nvenc_init(ch, req).is_ok() {
+                        self.channels[ch] = ChannelPhase::InitPending { cfg };
+                    }
+                }
+                (ChannelPhase::Closing { .. }, _) => {
+                    self.drive_channel_close(ch);
+                }
+                (phase, None) if !phase.is_idle() => {
+                    self.begin_channel_close(ch);
+                }
+                (phase, Some(want)) if phase.config().is_some_and(|cur| cur != want) => {
+                    self.begin_channel_close(ch);
+                }
+                _ => {}
+            }
+
+            // Submit a new frame when channel is Ready, paced, and has a free double-buffer slot.
+            let submit_plan = match &self.channels[ch] {
+                ChannelPhase::Ready {
+                    cfg,
+                    in_flight,
+                    next_slot,
+                    frame_index,
+                    last_content_seq,
+                    last_submit_ns,
+                    force_idr,
+                    ..
+                } => {
+                    let interval_ns = 1_000_000_000u64 / u64::from(cfg.fps.max(1));
+                    let due = *last_submit_ns == 0
+                        || now_ns.saturating_sub(*last_submit_ns) >= interval_ns;
+                    let slot = *next_slot as usize;
+                    if due && !in_flight[slot] {
+                        Some((*cfg, *next_slot, *frame_index, *last_content_seq, *force_idr))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            let Some((cfg, slot_id, frame_idx, last_seq, force_idr)) = submit_plan else {
+                continue;
+            };
+            let after_seq = if force_idr || cfg.is_crop_recorder() {
+                0
+            } else {
+                last_seq
+            };
+            let snap_res = if let Some(win_id) = cfg.window_id {
+                self.snapshot_window_into_scratch(grant_id, win_id, after_seq)
+            } else {
+                self.snapshot_display_into_scratch(grant_id, after_seq)
+            };
+            let Ok(meta) = snap_res else {
+                continue;
+            };
+            if meta.pixel_format != cfg.pixel_format {
+                self.begin_channel_close(ch);
+                continue;
+            }
+            let write_res = if let Some([cx, cy, cw, ch_px]) = cfg.crop_px {
+                let row_bytes = (cw as usize) * 4;
+                let src_stride = meta.stride_bytes as usize;
+                let start = (cy as usize)
+                    .saturating_mul(src_stride)
+                    .saturating_add((cx as usize).saturating_mul(4));
+                let need_end = start
+                    .saturating_add((ch_px as usize).saturating_sub(1).saturating_mul(src_stride))
+                    .saturating_add(row_bytes);
+                if need_end <= meta.byte_len && cw == cfg.width && ch_px == cfg.height {
+                    gpu_bridge::host_nvenc_write_slot_rows(
+                        ch,
+                        slot_id,
+                        row_bytes,
+                        src_stride,
+                        &self.capture_scratch[start..meta.byte_len],
+                    )
+                } else {
+                    Err(String::from("crop bounds exceeded display snapshot"))
+                }
+            } else if meta.width == cfg.width && meta.height == cfg.height {
+                gpu_bridge::host_nvenc_write_slot_rows(
+                    ch,
+                    slot_id,
+                    (cfg.width as usize) * 4,
+                    meta.stride_bytes as usize,
+                    &self.capture_scratch[..meta.byte_len],
+                )
+            } else {
+                downsample_32bpp(
+                    &self.capture_scratch[..meta.byte_len],
+                    meta.width,
+                    meta.height,
+                    meta.stride_bytes as usize,
+                    cfg.width,
+                    cfg.height,
+                    &mut self.scale_scratch,
+                );
+                gpu_bridge::host_nvenc_write_slot_rows(
+                    ch,
+                    slot_id,
+                    (cfg.width as usize) * 4,
+                    (cfg.width as usize) * 4,
+                    &self.scale_scratch[..(cfg.width as usize * cfg.height as usize * 4)],
+                )
+            };
+            if write_res.is_ok()
+                && gpu_bridge::host_nvenc_encode_slot(ch, slot_id, u64::from(frame_idx), force_idr)
+                    .is_ok()
+                && let ChannelPhase::Ready {
+                    in_flight,
+                    next_slot,
+                    frame_index,
+                    last_content_seq,
+                    last_submit_ns,
+                    force_idr: fidr,
+                    ..
+                } = &mut self.channels[ch]
+            {
+                in_flight[slot_id as usize] = true;
+                *next_slot = 1 - slot_id;
+                *frame_index = frame_index.wrapping_add(1);
+                *last_content_seq = meta.content_seq;
+                *last_submit_ns = now_ns;
+                *fidr = false;
+            }
+        }
+    }
+
+    fn poll_cursor_and_session_updates(&mut self, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+        // 1. Pairing approval timeout
+        let timed_out = self.session.as_ref().is_some_and(|s| {
+            s.pending_approval
+                .as_ref()
+                .is_some_and(|p| now_ns.saturating_sub(p.requested_ns) >= APPROVAL_TIMEOUT_NS)
+        });
+        if timed_out {
+            if let Some(sess) = self.session.as_mut() {
+                let transport = sess.transport;
+                let mut out_tcp = Vec::new();
+                sess.core.reject(RejectReason::NoAnswer, &mut out_tcp);
+                self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+            }
+            self.teardown_session("pairing approval timeout", now_ns, outbox);
+            return;
+        }
+
+        if !self.session.as_ref().is_some_and(|s| s.core.is_running()) {
+            return;
+        }
+
+        // 2. Separate cursor datagram (independent of content_seq)
+        let cursor_dg = {
+            let sess = self.session.as_mut().expect("checked");
+            if sess.desktop_wish.enabled {
+                let c = fb::cursor_snapshot();
+                let changed = c.seq != sess.last_cursor_seq;
+                let hb = now_ns.saturating_sub(sess.last_cursor_tx_ns) >= CURSOR_HEARTBEAT_NS;
+                if changed || hb {
+                    let (dw, dh) = fb::screen_dims();
+                    sess.last_cursor_seq = c.seq;
+                    sess.last_cursor_tx_ns = now_ns;
+                    sess.cursor_out_seq = sess.cursor_out_seq.wrapping_add(1);
+                    Some(HostDatagram::DisplayCursor {
+                        stream: DESKTOP_STREAM,
+                        cursor: Cursor {
+                            seq: sess.cursor_out_seq,
+                            u: (c.x as f32 / dw.max(1) as f32).clamp(0.0, 1.0),
+                            v: (c.y as f32 / dh.max(1) as f32).clamp(0.0, 1.0),
+                            on: c.on,
+                        },
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(dg) = cursor_dg {
+            self.send_host_datagram(&dg, now_ns, outbox);
+        }
+
+        // 3. Universal VR bus outbound eye frames, audio, haptics, and game state
+        let outbound = vr_runtime::take_outbound();
+        let mut out_tcp = Vec::new();
+        let mut udp_pkts: Vec<Vec<u8>> = Vec::new();
+        let mut closed_slots: Vec<usize> = Vec::new();
+        let transport = {
+            let sess = self.session.as_mut().expect("checked");
+            if let Some(runs) = outbound.game_runs {
+                let _ = sess
+                    .core
+                    .send_control(&HostMsg::GameRuns(runs), &mut out_tcp);
+            }
+            if let Some(screen) = outbound.game_screen {
+                let _ = sess
+                    .core
+                    .send_control(&HostMsg::GameScreen(screen), &mut out_tcp);
+            }
+            if let Some(wish) = outbound.tracking_wish {
+                let _ = sess
+                    .core
+                    .send_control(&HostMsg::TrackingWish(wish), &mut out_tcp);
+            }
+            if let Some(mic) = outbound.mic_wanted {
+                let _ = sess
+                    .core
+                    .send_control(&HostMsg::Microphone(mic), &mut out_tcp);
+            }
+            if let Some((codec, config)) = outbound.eye_config {
+                let _ = sess.core.send_control(
+                    &HostMsg::DecoderConfig {
+                        stream: 0,
+                        codec,
+                        config,
+                    },
+                    &mut out_tcp,
+                );
+            }
+            for eye in outbound.eye_frames {
+                if let Some(rec) = sess.active_recording.as_mut()
+                    && rec.target == RecordingTarget::Stream(0)
+                {
+                    rec.push_video(now_ns, eye.meta.key, &[], &eye.bitstream);
+                }
+                let _ = sess.core.send_unit(
+                    &eye.meta,
+                    &eye.bitstream,
+                    &sess.parity,
+                    &mut out_tcp,
+                    |raw| udp_pkts.push(raw.to_vec()),
+                );
+            }
+            for hap in outbound.haptics {
+                let _ = sess
+                    .core
+                    .send_datagram(&HostDatagram::Haptics(hap), &mut out_tcp, |raw| {
+                        udp_pkts.push(raw.to_vec())
+                    });
+            }
+            for aud in outbound.audio {
+                if let Some(rec) = sess.active_recording.as_mut() {
+                    rec.push_audio(&aud.pcm);
+                }
+                let _ = sess
+                    .core
+                    .send_datagram(&HostDatagram::Audio(aud), &mut out_tcp, |raw| {
+                        udp_pkts.push(raw.to_vec())
+                    });
+            }
+
+            // 4. Lifted window live bounds/close tracking
+            if !sess.lifted.is_empty()
+                && now_ns.saturating_sub(sess.last_window_sync_ns) >= WINDOW_SYNC_INTERVAL_NS
+                && let Some(grant) = sess.desktop_grant_id
+                && let Ok(state) = desktop_bridge::state_snapshot(grant)
+            {
+                sess.last_window_sync_ns = now_ns;
+                let disp = primary_display_rect(&state);
+                let infos = tracked_to_window_infos(&state.windows);
+                let mut changed = false;
+                let mut kept = Vec::with_capacity(sess.lifted.len());
+                for mut entry in core::mem::take(&mut sess.lifted) {
+                    if let Some((win, _, clipped)) =
+                        locate_window(&infos, entry.window_id, &[disp], DESKTOP_STREAM)
+                    {
+                        if entry.bounds_uv != clipped.bounds_uv
+                            || entry.size_px != clipped.size_px
+                            || entry.title != win.title
+                        {
+                            entry.bounds_uv = clipped.bounds_uv;
+                            entry.size_px = clipped.size_px;
+                            entry.points = clipped.points;
+                            entry.title = win.title.clone();
+                            changed = true;
+                        }
+                        kept.push(entry);
+                    } else {
+                        changed = true;
+                        closed_slots.push(entry.slot);
+                        let _ = sess.core.send_control(
+                            &HostMsg::DisplayStream {
+                                stream: window_stream(entry.slot as u8),
+                                params: None,
+                            },
+                            &mut out_tcp,
+                        );
+                    }
+                }
+                sess.lifted = kept;
+                if changed {
+                    let _ = sess.core.send_control(
+                        &HostMsg::Windows(lifted_wire_list(&sess.lifted)),
+                        &mut out_tcp,
+                    );
+                }
+            }
+
+            // 5. Periodic 1 Hz telemetry & catalog menu refresh
+            if now_ns.saturating_sub(sess.last_menu_status_ns) >= MENU_STATUS_INTERVAL_NS {
+                let dt_s = (now_ns.saturating_sub(sess.telemetry_window_start_ns) as f32)
+                    / 1_000_000_000.0;
+                if dt_s > 0.25 {
+                    sess.measured_fps = (sess.encoded_frames_window as f32) / dt_s;
+                    sess.measured_mbps =
+                        ((sess.encoded_bytes_window as f32) * 8.0) / (dt_s * 1_000_000.0);
+                    sess.encoded_frames_window = 0;
+                    sess.encoded_bytes_window = 0;
+                    sess.telemetry_window_start_ns = now_ns;
+                }
+                sess.last_menu_status_ns = now_ns;
+                let status = build_menu_status_json(sess);
+                let _ = sess
+                    .core
+                    .send_control(&HostMsg::MenuStatus(status), &mut out_tcp);
+                if let Some(grant) = sess.desktop_grant_id
+                    && let Ok(state) = desktop_bridge::state_snapshot(grant)
+                {
+                    let menu = build_menu_json(sess, &state.catalog);
+                    if menu != sess.last_menu_json {
+                        sess.last_menu_json = menu.clone();
+                        let _ = sess.core.send_control(&HostMsg::Menu(menu), &mut out_tcp);
+                    }
+                }
+            }
+            sess.transport
+        };
+
+        for slot in closed_slots {
+            self.begin_channel_close(1 + slot);
+        }
+        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        self.emit_udp_batch_to_peer(transport, udp_pkts, outbox);
+    }
+
+    fn poll_usb_transport(&mut self, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+        let attached = net::usb::is_attached();
+        if attached && self.usb_stack.is_none() {
+            net::usb::set_host_active(true);
+            let dev_mac = net::usb::device_mac();
+            let stack = UsbIpv6Stack::new(dev_mac, CRANVR_PORT);
+            let ip = stack.host_ip();
+            kprintln!(
+                "[vr] bare-metal USB 3.0 IPv6 link up ({:02x}{:02x}::{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x})",
+                ip[0], ip[1], ip[8], ip[9], ip[10], ip[11], ip[12], ip[13], ip[14], ip[15]
+            );
+            self.usb_stack = Some(stack);
+        } else if !attached && self.usb_stack.is_some() {
+            kprintln!("[vr] USB 3.0 CDC-NCM detached");
+            self.usb_stack = None;
+            self.usb_pending_tx = None;
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.transport.is_cable())
+            {
+                self.teardown_session("USB cable detached", now_ns, outbox);
+            }
+            return;
+        }
+
+        let mut events = Vec::new();
+        if let Some(stack) = self.usb_stack.as_mut() {
+            for _ in 0..128 {
+                let Some(frame) = net::usb::host_recv() else {
+                    break;
+                };
+                stack.handle_frame(&frame, now_ns);
+            }
+            stack.poll_timers(now_ns);
+            while let Some(ev) = stack.pop_event() {
+                events.push(ev);
+            }
+        }
+
+        for ev in events {
+            match ev {
+                UsbIpv6Event::Udp {
+                    src_ip,
+                    src_mac,
+                    src_port,
+                    dst_port,
+                    payload,
+                } => {
+                    if dst_port == CRANVR_PORT {
+                        self.handle_discovery_udp_usb(src_ip, src_mac, src_port, &payload);
+                    } else if dst_port == CRANVR_MEDIA_PORT {
+                        self.feed_session_udp_usb(src_ip, src_mac, src_port, payload, now_ns, outbox);
+                    }
+                }
+                UsbIpv6Event::TcpAccepted {
+                    conn_id,
+                    peer_ip,
+                    peer_mac,
+                    ..
+                } => {
+                    self.accept_transport_conn(
+                        PeerTransport::UsbIpv6 {
+                            conn_id,
+                            peer_ip,
+                            peer_mac,
+                            udp_port: None,
+                        },
+                        now_ns,
+                        outbox,
+                    );
+                }
+                UsbIpv6Event::TcpData { conn_id, data } => {
+                    self.feed_session_tcp(|tr| tr.matches_usb_conn(conn_id), &data, now_ns, outbox);
+                }
+                UsbIpv6Event::TcpClosed { conn_id } => {
+                    if self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.transport.matches_usb_conn(conn_id))
+                    {
+                        self.teardown_session("USB TCP closed", now_ns, outbox);
+                    }
+                }
+            }
+        }
+
+        self.flush_usb_tx();
+    }
+
+    fn flush_usb_tx(&mut self) {
+        if let Some(frame) = self.usb_pending_tx.take()
+            && !net::usb::host_send(&frame)
+        {
+            self.usb_pending_tx = Some(frame);
+            return;
+        }
+        if let Some(stack) = self.usb_stack.as_mut() {
+            while let Some(frame) = stack.pop_tx_frame() {
+                if !net::usb::host_send(&frame) {
+                    self.usb_pending_tx = Some(frame);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static VR_HOST: Mutex<Option<VrHostState>> = Mutex::new(None);
+
+fn host_lock() -> MutexGuard<'static, Option<VrHostState>> {
+    VR_HOST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn with_host<R>(f: impl FnOnce(&mut VrHostState) -> R) -> R {
+    let mut guard = host_lock();
+    let st = guard.get_or_insert_with(VrHostState::new);
+    st.ensure_init();
+    f(st)
+}
+
+fn flush_ipv4_outbox(outbox: Vec<Ipv4Outbound>) {
+    for item in outbox {
+        match item {
+            Ipv4Outbound::TcpSend { conn_id, data } => {
+                let _ = net::vr_tcp_send(conn_id, &data);
+            }
+            Ipv4Outbound::TcpClose { conn_id } => {
+                net::vr_tcp_close(conn_id);
+            }
+            Ipv4Outbound::UdpSend {
+                dst_ip,
+                dst_mac,
+                src_port,
+                dst_port,
+                payload,
+            } => {
+                let _ = net::vr_udp_send(dst_ip, dst_mac, src_port, dst_port, &payload);
+            }
+            Ipv4Outbound::UdpSendBatch {
+                dst_ip,
+                dst_mac,
+                src_port,
+                dst_port,
+                payloads,
+            } => {
+                net::vr_udp_send_batch(dst_ip, dst_mac, src_port, dst_port, &payloads);
+            }
+        }
+    }
+}
+
+/// Polls bare-metal CranVR transports (Ethernet IPv4 + USB 3.0 IPv6), Protocol v26 session logic,
+/// on-demand GPU-service NVENC channels, separate cursor updates, and universal VR bus queues.
+pub fn poll() {
+    let mut ipv4_events = Vec::new();
+    net::drain_vr_events(&mut ipv4_events);
+
+    let now_ns = cpu::now_nanos();
+    let mut outbox = Vec::new();
+
+    with_host(|st| {
+        for ev in ipv4_events {
+            match ev {
+                VrNetEvent::Udp {
+                    src_ip,
+                    src_mac,
+                    src_port,
+                    dst_port,
+                    payload,
+                } => {
+                    if dst_port == CRANVR_PORT {
+                        st.handle_discovery_udp_ipv4(
+                            src_ip, src_mac, src_port, &payload, &mut outbox,
+                        );
+                    } else if dst_port == CRANVR_MEDIA_PORT {
+                        st.feed_session_udp_ipv4(
+                            src_ip, src_mac, src_port, payload, now_ns, &mut outbox,
+                        );
+                    }
+                }
+                VrNetEvent::TcpAccepted {
+                    conn_id,
+                    peer_ip,
+                    peer_mac,
+                } => {
+                    st.accept_transport_conn(
+                        PeerTransport::Ipv4 {
+                            conn_id,
+                            peer_ip,
+                            peer_mac,
+                            udp_port: None,
+                        },
+                        now_ns,
+                        &mut outbox,
+                    );
+                }
+                VrNetEvent::TcpData { conn_id, data } => {
+                    st.feed_session_tcp(
+                        |tr| tr.matches_ipv4_conn(conn_id),
+                        &data,
+                        now_ns,
+                        &mut outbox,
+                    );
+                }
+                VrNetEvent::TcpClosed { conn_id } => {
+                    if st
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.transport.matches_ipv4_conn(conn_id))
+                    {
+                        st.teardown_session("Ethernet TCP closed", now_ns, &mut outbox);
+                    }
+                }
+            }
+        }
+
+        st.poll_usb_transport(now_ns, &mut outbox);
+        st.poll_gpu_lease(now_ns);
+        st.poll_nvenc_events(now_ns, &mut outbox);
+        st.pump_nvenc_channels(now_ns);
+        st.poll_cursor_and_session_updates(now_ns, &mut outbox);
+
+        // Flush any USB frames queued during session/NVENC work.
+        st.flush_usb_tx();
+    });
+
+    flush_ipv4_outbox(outbox);
+}
+
+/// Returns `true` when bare-metal CranVR has active streaming or GPU-service acquisition work.
+pub fn is_busy() -> bool {
+    let guard = host_lock();
+    let Some(st) = guard.as_ref() else {
+        return false;
+    };
+    st.lease_acquiring.is_some() || st.any_nvenc_demand() || st.any_channel_active()
+}
+
+/// Approves a pending Quest 3 pairing request (if `expected_code` is provided, verifies exact
+/// match), persists the headset public key to ESP FAT32, and starts streaming immediately.
+pub fn approve_pending_pairing(expected_code: Option<u32>) -> Result<String, String> {
+    let now_ns = cpu::now_nanos();
+    let mut outbox = Vec::new();
+    let res = with_host(|st| {
+        let Some(sess) = st.session.as_mut() else {
+            return Err(String::from("No headset awaiting approval."));
+        };
+        let Some(pending) = sess.pending_approval.take() else {
+            return Err(String::from("No pending pairing code."));
+        };
+        if let Some(code) = expected_code
+            && code != pending.code
+        {
+            sess.pending_approval = Some(pending);
+            return Err(String::from("Pairing code does not match."));
+        }
+        if !st.paired_keys.contains(&pending.client_key) {
+            st.paired_keys.push(pending.client_key);
+            vr_captures::save_paired_keys(&st.paired_keys);
+        }
+        let name = pending.caps.name.clone();
+        let code_str = format_code(pending.code);
+        st.accept_authenticated_session(pending.caps, now_ns, &mut outbox);
+        st.flush_usb_tx();
+        Ok(format!("Approved '{name}' (code {code_str})"))
+    });
+    // NOTE: when invoked from HTTP inside `NET_STATE`, the outbox flush must happen outside
+    // `NET_STATE`, so `approve_pending_pairing` is invoked from `PendingHttpAction` on BSP!
+    flush_ipv4_outbox(outbox);
+    res
+}
+
+/// Denies a pending Quest 3 pairing request and closes the connection.
+pub fn deny_pending_pairing() -> Result<String, String> {
+    let now_ns = cpu::now_nanos();
+    let mut outbox = Vec::new();
+    let res = with_host(|st| {
+        let Some(sess) = st.session.as_mut() else {
+            return Err(String::from("No headset awaiting approval."));
+        };
+        if sess.pending_approval.is_none() {
+            return Err(String::from("No pending pairing code."));
+        }
+        let transport = sess.transport;
+        let mut out_tcp = Vec::new();
+        sess.core.reject(RejectReason::Denied, &mut out_tcp);
+        st.emit_tcp_to_peer(transport, out_tcp, now_ns, &mut outbox);
+        st.teardown_session("pairing denied by user", now_ns, &mut outbox);
+        st.flush_usb_tx();
+        Ok(String::from("Denied pending headset pairing."))
+    });
+    flush_ipv4_outbox(outbox);
+    res
+}
+
+/// Diagnostic JSON status for `GET /vr/status`. Safe to call while holding `NET_STATE` because
+/// it acquires only `VR_HOST` (leaf lock).
+pub fn status_json() -> String {
+    with_host(|st| {
+        let fp = to_hex(&st.fingerprint());
+        let usb_ip = st.usb_stack.as_ref().map(|s| {
+            let ip = s.host_ip();
+            format!(
+                "{:02x}{:02x}::{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}",
+                ip[0], ip[1], ip[8], ip[9], ip[10], ip[11], ip[12], ip[13], ip[14], ip[15]
+            )
+        });
+        let rt = vr_runtime::summary();
+        let active_channels = st.channels.iter().filter(|c| !c.is_idle()).count();
+        let pending = st.session.as_ref().and_then(|s| s.pending_approval.as_ref()).map(|p| {
+            serde_json::json!({
+                "client": p.caps.name,
+                "code": format_code(p.code),
+                "code_raw": p.code,
+                "key_hex": to_hex(&p.client_key),
+            })
+        });
+        let session = st.session.as_ref().map(|s| {
+            serde_json::json!({
+                "transport": s.transport.label(),
+                "running": s.core.is_running(),
+                "client": s.caps.as_ref().map(|c| c.name.as_str()),
+                "desktop_enabled": s.desktop_wish.enabled,
+                "lifted_windows": s.lifted.len(),
+                "recording": s.recording_state.running,
+                "frames_sent": s.frames_sent_total,
+                "fps": s.measured_fps,
+                "mbps": s.measured_mbps,
+                "capture_source": s.capture_source.key(),
+                "sync_headset_captures": s.sync_headset_captures,
+            })
+        });
+        serde_json::json!({
+            "protocol_version": cranvr_proto::PROTOCOL_VERSION,
+            "host_name": HOST_DISPLAY_NAME,
+            "fingerprint": fp,
+            "paired_count": st.paired_keys.len(),
+            "usb_ipv6": usb_ip,
+            "discovery_replies": st.discovery_replies,
+            "sessions_accepted": st.sessions_accepted,
+            "gpu_lease_held": st.lease.is_some(),
+            "gpu_lease_acquiring": st.lease_acquiring.is_some(),
+            "gpu_lease_error": st.lease_error,
+            "nvenc_active_channels": active_channels,
+            "captures_stored": vr_captures::capture_count(),
+            "pending_approval": pending,
+            "session": session,
+            "vr_runtime": {
+                "game_runs": rt.game_runs,
+                "game_name": rt.game_name,
+                "game_fps": rt.game_fps,
+                "focus": match rt.focus {
+                    Focus::Focused => "focused",
+                    Focus::Visible => "visible",
+                    Focus::Hidden => "hidden",
+                },
+                "tracking_samples": rt.tracking_samples,
+                "eye_frames_submitted": rt.eye_frames_submitted,
+                "mic_packets_received": rt.mic_packets_received,
+            }
+        })
+        .to_string()
+    })
+}
+
+// ============================================================================
+// Pure Helpers: Scaling, Menu, Window Geometry & Key Mapping
+// ============================================================================
+
+fn target_desktop_dims(src_w: u32, src_h: u32, max_width: u32) -> (u32, u32) {
+    let base_w = src_w.max(64) & !1;
+    let base_h = src_h.max(64) & !1;
+    if max_width == 0 || max_width >= base_w {
+        return (base_w, base_h);
+    }
+    let w = max_width.clamp(64, base_w) & !1;
+    let h = (((u64::from(w) * u64::from(base_h)) / u64::from(base_w.max(1))) as u32)
+        .clamp(64, base_h)
+        & !1;
+    (w, h)
+}
+
+fn downsample_32bpp(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+    dst: &mut Vec<u8>,
+) {
+    let need = (dst_w as usize) * (dst_h as usize) * 4;
+    if dst.len() < need {
+        dst.resize(need, 0);
+    }
+    let sw = src_w.max(1) as usize;
+    let sh = src_h.max(1) as usize;
+    let dw = dst_w.max(1) as usize;
+    let dh = dst_h.max(1) as usize;
+    for dy in 0..dh {
+        let sy = (dy * sh) / dh;
+        let srow = sy * src_stride;
+        let drow = dy * dw * 4;
+        for dx in 0..dw {
+            let sx = (dx * sw) / dw;
+            let si = srow + sx * 4;
+            let di = drow + dx * 4;
+            if si + 4 <= src.len() {
+                dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            }
+        }
+    }
+}
+
+fn primary_display_rect(state: &DesktopStateView) -> DisplayRect {
+    DisplayRect {
+        stream: DESKTOP_STREAM,
+        display_id: 0,
+        bounds: CoreRect {
+            x: 0.0,
+            y: 0.0,
+            w: f64::from(state.width.max(1)),
+            h: f64::from(state.height.max(1)),
+        },
+        pixels: [state.width.max(2), state.height.max(2)],
+    }
+}
+
+fn tracked_to_window_infos(windows: &[TrackedWindow]) -> Vec<WindowInfo> {
+    windows
+        .iter()
+        .map(|w| WindowInfo {
+            id: w.window_id,
+            pid: 1,
+            layer: 0,
+            alpha: 1.0,
+            bounds: CoreRect {
+                x: f64::from(w.bounds.x),
+                y: f64::from(w.bounds.y),
+                w: f64::from(w.bounds.width),
+                h: f64::from(w.bounds.height),
+            },
+            title: format_title(Some(&w.title), Some(&w.owner), w.window_id),
+        })
+        .collect()
+}
+
+fn lifted_wire_list(entries: &[LiftedEntry]) -> Vec<LiftedWindow> {
+    entries
+        .iter()
+        .map(|e| LiftedWindow {
+            window_id: e.window_id,
+            parent_stream: DESKTOP_STREAM,
+            crop_stream: window_stream(e.slot as u8),
+            title: e.title.clone(),
+            bounds_uv: e.bounds_uv,
+            size_px: e.size_px,
+            points: e.points,
+        })
+        .collect()
+}
+
+fn build_menu_status_json(sess: &ActiveSession) -> String {
+    let rt = vr_runtime::summary();
+    let refresh = sess.stream.as_ref().map_or(90.0, |s| s.refresh_hz);
+    let mbps_set = sess
+        .stream
+        .as_ref()
+        .map(|s| (s.bitrate_bps as f32) / 1_000_000.0);
+    serde_json::json!({
+        "refresh": refresh,
+        "fps": sess.measured_fps,
+        "game_fps": rt.game_fps,
+        "latency_ms": Option::<f32>::None,
+        "mbps": Some(sess.measured_mbps),
+        "mbps_set": mbps_set,
+        "game": rt.game_name,
+    })
+    .to_string()
+}
+
+fn build_menu_json(sess: &ActiveSession, catalog: &[CatalogItem]) -> String {
+    let mut app_items = Vec::new();
+    app_items.push(Item::Heading {
+        text: String::from("CranOS Desktop"),
+    });
+    app_items.push(Item::Buttons(Buttons {
+        title: String::from("Desktop controls"),
+        detail: String::from("Layout & workspaces"),
+        hint: String::new(),
+        buttons: vec![
+            Button::run("Toggle Tile/Float", "cranos.layout"),
+            Button::run("Workspace 1", "cranos.workspace").of("0"),
+            Button::run("Workspace 2", "cranos.workspace").of("1"),
+        ],
+    }));
+
+    let linux_items: Vec<&CatalogItem> = catalog.iter().filter(|c| c.kind == "linux").collect();
+    if !linux_items.is_empty() {
+        app_items.push(Item::Heading {
+            text: String::from("Container Apps & Games"),
+        });
+        for item in linux_items {
+            app_items.push(Item::Buttons(Buttons {
+                title: item.title.clone(),
+                detail: item.detail.clone(),
+                hint: String::new(),
+                buttons: vec![
+                    Button::run(
+                        if item.running { "Running" } else { "Launch" },
+                        "cranos.open",
+                    )
+                    .of(item.id.clone())
+                    .styled(Style::Primary),
+                ],
+            }));
+        }
+    }
+
+    let native_items: Vec<&CatalogItem> = catalog.iter().filter(|c| c.kind == "cranos").collect();
+    if !native_items.is_empty() {
+        app_items.push(Item::Heading {
+            text: String::from("Native CranOS Apps"),
+        });
+        for item in native_items {
+            let mut btns = vec![
+                Button::run(if item.running { "Focus" } else { "Open" }, "cranos.open")
+                    .of(item.id.clone())
+                    .styled(if item.running {
+                        Style::Normal
+                    } else {
+                        Style::Primary
+                    }),
+            ];
+            if item.running {
+                btns.push(
+                    Button::run("Close", "cranos.close")
+                        .of(item.id.clone())
+                        .styled(Style::Danger),
+                );
+            }
+            app_items.push(Item::Buttons(Buttons {
+                title: item.title.clone(),
+                detail: item.detail.clone(),
+                hint: String::new(),
+                buttons: btns,
+            }));
+        }
+    }
+
+    let cranos_page = Page {
+        id: String::from("cranos"),
+        title: String::from("CranOS"),
+        short: String::from("CranOS"),
+        listed: true,
+        items: app_items,
+    };
+
+    let record_page = Page {
+        id: String::from("record"),
+        title: String::from("Record"),
+        short: String::from("Record"),
+        listed: true,
+        items: vec![
+            Item::Heading {
+                text: String::from("Record and screenshot"),
+            },
+            Item::Buttons(Buttons {
+                title: String::from("Capture now"),
+                detail: String::new(),
+                hint: String::new(),
+                buttons: vec![
+                    Button::run(
+                        if sess.recording_state.running {
+                            "Stop recording"
+                        } else {
+                            "Record what I see"
+                        },
+                        "recording.toggle",
+                    )
+                    .styled(if sess.recording_state.running {
+                        Style::Danger
+                    } else {
+                        Style::Primary
+                    }),
+                    Button::run("Take screenshot", "screenshot.take"),
+                ],
+            }),
+            Item::Choice(Choice {
+                id: String::from("capture_source"),
+                subject: None,
+                label: String::from("Capture source"),
+                hint: String::new(),
+                value: String::from(sess.capture_source.key()),
+                options: vec![
+                    Opt::new(CaptureSource::Auto.key(), "Automatic"),
+                    Opt::new(CaptureSource::HostDirect.key(), "Host (Game / Display)"),
+                    Opt::new(
+                        CaptureSource::HeadsetScreenShare.key(),
+                        "Headset (Screen share)",
+                    ),
+                ],
+                restarts: false,
+                shape: ChoiceShape::Stepper,
+            }),
+            Item::Toggle(Toggle {
+                id: String::from("sync_headset_captures"),
+                subject: None,
+                label: String::from("Sync Quest captures"),
+                hint: String::new(),
+                on: sess.sync_headset_captures,
+                restarts: false,
+            }),
+            Item::Text {
+                text: String::from(
+                    "Bare-metal CranOS records zero-reencode RTX NVENC HEVC with zero Linux networking.",
+                ),
+                tone: Tone::Muted,
+            },
+        ],
+    };
+
+    serde_json::json!({
+        "pages": [cranos_page, record_page],
+        "notice": sess.menu_notice.as_deref(),
+    })
+    .to_string()
+}
+
+fn modifiers_to_u8(m: KeyModifiers) -> u8 {
+    let mut bits = 0u8;
+    if m.shift {
+        bits |= MOD_SHIFT;
+    }
+    if m.control {
+        bits |= MOD_CTRL;
+    }
+    if m.option {
+        bits |= MOD_ALT;
+    }
+    if m.command {
+        bits |= MOD_META;
+    }
+    bits
+}
+
+fn keycode_to_u16(code: KeyCode) -> u16 {
+    match code {
+        KeyCode::A => 0,
+        KeyCode::B => 1,
+        KeyCode::C => 2,
+        KeyCode::D => 3,
+        KeyCode::E => 4,
+        KeyCode::F => 5,
+        KeyCode::G => 6,
+        KeyCode::H => 7,
+        KeyCode::I => 8,
+        KeyCode::J => 9,
+        KeyCode::K => 10,
+        KeyCode::L => 11,
+        KeyCode::M => 12,
+        KeyCode::N => 13,
+        KeyCode::O => 14,
+        KeyCode::P => 15,
+        KeyCode::Q => 16,
+        KeyCode::R => 17,
+        KeyCode::S => 18,
+        KeyCode::T => 19,
+        KeyCode::U => 20,
+        KeyCode::V => 21,
+        KeyCode::W => 22,
+        KeyCode::X => 23,
+        KeyCode::Y => 24,
+        KeyCode::Z => 25,
+        KeyCode::Digit0 => 26,
+        KeyCode::Digit1 => 27,
+        KeyCode::Digit2 => 28,
+        KeyCode::Digit3 => 29,
+        KeyCode::Digit4 => 30,
+        KeyCode::Digit5 => 31,
+        KeyCode::Digit6 => 32,
+        KeyCode::Digit7 => 33,
+        KeyCode::Digit8 => 34,
+        KeyCode::Digit9 => 35,
+        KeyCode::Return => 36,
+        KeyCode::Tab => 37,
+        KeyCode::Space => 38,
+        KeyCode::Backspace => 39,
+        KeyCode::Delete => 40,
+        KeyCode::Escape => 41,
+        KeyCode::Left => 42,
+        KeyCode::Right => 43,
+        KeyCode::Up => 44,
+        KeyCode::Down => 45,
+        KeyCode::Home => 46,
+        KeyCode::End => 47,
+        KeyCode::PageUp => 48,
+        KeyCode::PageDown => 49,
+        KeyCode::Minus => 50,
+        KeyCode::Equal => 51,
+        KeyCode::LeftBracket => 52,
+        KeyCode::RightBracket => 53,
+        KeyCode::Backslash => 54,
+        KeyCode::Semicolon => 55,
+        KeyCode::Quote => 56,
+        KeyCode::Grave => 57,
+        KeyCode::Comma => 58,
+        KeyCode::Period => 59,
+        KeyCode::Slash => 60,
+        KeyCode::F1 => 61,
+        KeyCode::F2 => 62,
+        KeyCode::F3 => 63,
+        KeyCode::F4 => 64,
+        KeyCode::F5 => 65,
+        KeyCode::F6 => 66,
+        KeyCode::F7 => 67,
+        KeyCode::F8 => 68,
+        KeyCode::F9 => 69,
+        KeyCode::F10 => 70,
+        KeyCode::F11 => 71,
+        KeyCode::F12 => 72,
+    }
+}

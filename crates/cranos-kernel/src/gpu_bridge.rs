@@ -814,7 +814,6 @@ pub async fn acquire_venus_client(
 
 /// RAII lease keeping the on-demand GPU-service micro-VM alive for bare-metal host NVENC
 /// encoding even when zero Linux app guests are running.
-#[expect(dead_code)]
 pub struct HostVrServiceLease {
     active: bool,
 }
@@ -831,7 +830,6 @@ impl Drop for HostVrServiceLease {
 
 /// Acquires a host-only VR lease on the stateless GPU-service NVENC co-processor, booting the
 /// on-demand GPU-service micro-VM if idle and waiting until `OP_HELLO` confirms NVENC is ready.
-#[expect(dead_code)]
 pub async fn acquire_host_vr_service() -> Result<HostVrServiceLease, String> {
     loop {
         let need_wait = match &*lock_state_ro() {
@@ -936,7 +934,6 @@ pub async fn acquire_host_vr_service() -> Result<HostVrServiceLease, String> {
 }
 
 /// Initializes one of the 4 independent host-only NVENC channels (`0..4`).
-#[expect(dead_code)]
 pub fn host_nvenc_init(channel: usize, req: NvencInitReq) -> Result<(), String> {
     let mut wake = false;
     let res = {
@@ -962,7 +959,6 @@ pub fn host_nvenc_init(channel: usize, req: NvencInitReq) -> Result<(), String> 
 }
 
 /// Requests a long-term pinned shrink-sealed host-RAM pixel slot (`0` or `1`) on `channel`.
-#[expect(dead_code)]
 pub fn host_nvenc_alloc_slot(
     channel: usize,
     slot_id: u32,
@@ -994,7 +990,6 @@ pub fn host_nvenc_alloc_slot(
 /// Copies packed linear pixel rows into a pinned WB host NVENC slot without holding `GPU_SERVICE`
 /// during the copy, guaranteeing writer revocation before `FREE_HOST_SLOT` and before VM RAM
 /// reclamation.
-#[expect(dead_code)]
 pub fn host_nvenc_write_slot_rows(
     channel: usize,
     slot_id: u32,
@@ -1054,7 +1049,6 @@ pub fn host_nvenc_write_slot_rows(
 }
 
 /// Submits a ready host NVENC slot (`0` or `1`) on `channel` for hardware encoding.
-#[expect(dead_code)]
 pub fn host_nvenc_encode_slot(
     channel: usize,
     slot_id: u32,
@@ -1088,7 +1082,6 @@ pub fn host_nvenc_encode_slot(
 }
 
 /// Explicitly frees a ready or orphan pinned host NVENC slot (`0` or `1`) after all writers stop.
-#[expect(dead_code)]
 pub fn host_nvenc_free_slot(channel: usize, slot_id: u32) -> Result<(), String> {
     let mut wake = false;
     let res = {
@@ -1114,7 +1107,6 @@ pub fn host_nvenc_free_slot(channel: usize, slot_id: u32) -> Result<(), String> 
 }
 
 /// Shuts down one host NVENC channel (`0..4`). Allocated slots remain pinned as orphans until freed.
-#[expect(dead_code)]
 pub fn host_nvenc_shutdown(channel: usize) -> Result<(), String> {
     let mut wake = false;
     let res = {
@@ -1140,7 +1132,6 @@ pub fn host_nvenc_shutdown(channel: usize) -> Result<(), String> {
 }
 
 /// Pops the oldest completion event across host NVENC channels.
-#[expect(dead_code)]
 pub fn pop_host_nvenc_event() -> Option<HostNvencEvent> {
     match &mut *lock_state() {
         ServiceState::Active(svc) => svc.host_nvenc.pop_event(),
@@ -1158,7 +1149,6 @@ pub fn pop_host_nvenc_channel_event(channel: usize) -> Option<HostNvencEvent> {
 }
 
 /// Returns `true` when host NVENC channels are ready for bare-metal encoding.
-#[expect(dead_code)]
 pub fn is_host_nvenc_available() -> bool {
     matches!(
         &*lock_state_ro(),
@@ -2086,7 +2076,6 @@ fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
     actions
 }
 
-#[expect(dead_code)]
 fn release_host_vr_ref() {
     let mut wake_tx = false;
     {

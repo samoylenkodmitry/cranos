@@ -11,6 +11,7 @@ pub mod files;
 pub mod gpu_protocol;
 pub mod gpu_service;
 pub mod host_desktop;
+pub mod host_nvenc;
 pub mod nvenc_bridge;
 pub mod venus_bridge;
 pub mod guest;

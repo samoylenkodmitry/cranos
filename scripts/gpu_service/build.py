@@ -236,6 +236,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel-release", required=True, help="target guest kernel release (e.g. 6.18.65-1-lts)")
     parser.add_argument("--out", required=True, type=Path, help="new output ext4 image path (must not exist)")
+    parser.add_argument("--check-console", action="store_true",
+                        help="check the render device's KMS return target at startup without a modeset")
     args = parser.parse_args()
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         parser.error("build on the x86-64 Linux host with NVIDIA packages installed")
@@ -248,6 +250,8 @@ def main():
         tree.mkdir()
         img = ServiceImage(tree)
         img.populate(tmp, args.kernel_release)
+        if args.check_console:
+            (tree / "etc/cranos-check-console").touch()
 
         total_bytes = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file() and not p.is_symlink())
         img_bytes = ((total_bytes + max(96 << 20, total_bytes // 5) + (1 << 20) - 1) >> 20) << 20

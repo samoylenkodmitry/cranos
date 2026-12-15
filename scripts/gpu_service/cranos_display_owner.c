@@ -1,59 +1,12 @@
 // Optional GPU service launcher. The owner alone holds the primary node.
 // Usage: cranos_display_owner CARD GENERATION PROGRAM [ARGS...]
+//        cranos_display_owner --check-console CARD
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>
 #include <sys/wait.h>
 #include "display_link.h"
-#include "display_scanout.h"
-
-// Accept one existing, unscaled console. Never guess a mode, take over
-// another DRM master, or enable a panel without a return framebuffer.
-static int find_console(struct display_scanout *s, drmModeModeInfo *mode) {
-    if (!drmIsMaster(s->fd)) return -1;
-    drmModeRes *r = drmModeGetResources(s->fd);
-    if (!r) return -1;
-    int ok = 0;
-    for (int i = 0; i < r->count_crtcs; ++i) {
-        drmModeCrtc *c = drmModeGetCrtc(s->fd, r->crtcs[i]);
-        if (!c) goto done;
-        if (c->mode_valid || c->buffer_id) {
-            if (s->crtc || !c->mode_valid || !c->buffer_id || c->x || c->y) {
-                drmModeFreeCrtc(c);
-                goto done;
-            }
-            s->crtc = c->crtc_id;
-            s->original = c->buffer_id;
-            s->width = c->width;
-            s->height = c->height;
-            *mode = c->mode;
-            s->mode = mode;
-        }
-        drmModeFreeCrtc(c);
-    }
-    if (!s->crtc || !s->width || !s->height || s->width > 4096 || s->height > 2160)
-        goto done;
-    for (int i = 0; i < r->count_connectors; ++i) {
-        drmModeConnector *out = drmModeGetConnectorCurrent(s->fd, r->connectors[i]);
-        if (!out) goto done;
-        uint32_t encoder = out->encoder_id;
-        int connected = out->connection == DRM_MODE_CONNECTED;
-        drmModeFreeConnector(out);
-        if (!encoder) continue;
-        drmModeEncoder *e = drmModeGetEncoder(s->fd, encoder);
-        if (!e) goto done;
-        int attached = e->crtc_id == s->crtc;
-        drmModeFreeEncoder(e);
-        if (attached) {
-            if (!connected || s->connector) goto done;
-            s->connector = r->connectors[i];
-        }
-    }
-    ok = s->connector && display_is_current(s, s->original);
-done:
-    drmModeFreeResources(r);
-    return ok ? 0 : -1;
-}
+#include "display_console.h"
 
 static int receive_frame(int sock, struct display_scanout *s, uint32_t generation,
                          uint64_t *released) {
@@ -106,13 +59,21 @@ static int restore_console(struct display_scanout *s, struct display_ack *ack) {
 }
 
 int main(int argc, char **argv) {
-    uint32_t generation;
-    if (argc < 4 || display_number(argv[2], &generation)) return 1;
-    struct display_scanout s = {.fd = open(argv[1], O_RDWR | O_CLOEXEC)};
+    uint32_t generation = 0;
+    int check = argc > 1 && !strcmp(argv[1], "--check-console");
+    if (check ? argc != 3 : (argc < 4 || display_number(argv[2], &generation))) return 1;
+    struct display_scanout s = {.fd = open(argv[check ? 2 : 1], O_RDWR | O_CLOEXEC)};
     drmModeModeInfo mode;
     if (s.fd < 0 || find_console(&s, &mode)) {
-        fprintf(stderr, "display owner needs one active console and a free DRM master\n");
+        fprintf(stderr, "display owner return=unavailable crtc=%u fb=%u connector=%u\n",
+                s.crtc, s.original, s.connector);
         return 1;
+    }
+    if (check) {
+        if (close(s.fd)) return 1;
+        fprintf(stderr, "display owner return=test-only crtc=%u fb=%u connector=%u size=%ux%u\n",
+                s.crtc, s.original, s.connector, s.width, s.height);
+        return 0;
     }
     // The separate pipe survives a renderer crash. Only the owner
     // can confirm recovery to the supervisor during RENDERER_DRAIN.
@@ -147,7 +108,7 @@ int main(int argc, char **argv) {
         rc = receive_frame(pair[0], &s, generation, &released);
     } while (rc > 0);
     struct display_ack end = {0};
-    int restored = !restore_console(&s, &end);
+    int restored = !restore_console(&s, &end) && console_restored(&s);
     if (close(s.fd)) restored = 0;
     if (restored) {
         if (write(done[1], "R", 1) != 1 && errno != EPIPE) restored = 0;
@@ -157,7 +118,7 @@ int main(int argc, char **argv) {
     close(done[1]);
     close(pair[0]);
     fprintf(stderr, "display owner generation=%u last=%llu restored=%d error=%d\n",
-            generation, (unsigned long long)s.newest, restored, rc != 0);
+            generation, (unsigned long long)s.newest, restored, rc != 0 || !restored);
     int status;
     if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || !restored || rc)
         return 1;

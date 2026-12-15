@@ -246,6 +246,25 @@ passes that socket only to the selected client generation. The default
 boot script leaves this launcher inactive. A firmware framebuffer alone
 cannot supply the KMS return framebuffer.
 
+The image builder accepts `--check-console` for a diagnostic boot. The
+startup script matches the primary card to the device of `renderD128`.
+It runs `cranos_display_owner --check-console CARD` before the daemon.
+The service keeps `modeset=1 fbdev=0`. The check never enables a panel
+or launches a renderer. The ordinary service starts even if the check fails.
+
+The owner requires a free DRM master and one connected output. The active
+primary plane must show an uncropped XRGB8888 framebuffer at native scale.
+The check rejects a second active plane. The driver must accept the
+current framebuffer on that plane with `DRM_MODE_ATOMIC_TEST_ONLY`.
+The owner repeats these checks before it confirms restoration. The
+connector, CRTC, mode and framebuffer must match the original state.
+
+The physical test uses a separate service image. Record the serial result
+at startup and check the normal desktop after guest cancellation. A
+`return=unavailable` result leaves scanout blocked. A `return=test-only`
+result gives the candidate dimensions. A live flip still needs a matching
+renderer target and a separate test of firmware recovery after GPU reset.
+
 The renderer sends a completed target and its fence as file descriptors.
 The owner waits for a successful fence and verifies the live framebuffer
 after each page flip. The reply identifies the submitted serial and the
@@ -273,6 +292,7 @@ cc -Wall -Wextra -Werror -O2 cranos_display_owner.c $(pkg-config --cflags --libs
 cc -Wall -Wextra -Werror -O2 test_display_kms.c $(pkg-config --cflags --libs libdrm) -o producer
 card=/dev/dri/card0
 test "$(basename "$(readlink -f /sys/class/drm/card0/device)")" = vkms || exit 1
+./owner --check-console "$card" || exit 1
 ./owner "$card" 77 ./producer "$card" normal
 ./owner "$card" 77 ./producer "$card" cancel
 ! ./owner "$card" 77 ./producer "$card" stale

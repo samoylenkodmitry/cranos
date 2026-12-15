@@ -4,7 +4,7 @@ use cranos_runtime::gpu_protocol::{
 };
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow, VIRTIO_GPU_CAPSET_VENUS};
 use cranos_runtime::npt_plan::{NptMemoryType, NptPageSize, PAGE_4K};
-use cranos_runtime::venus_bridge::{RENDERER_DRAIN_TIMEOUT_NS, RendererDrain};
+use cranos_runtime::venus_bridge::{CancelHit, RENDERER_DRAIN_TIMEOUT_NS, RendererDrain};
 use cranos_runtime::venus_bridge::{
     GuestNptAction, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE,
     VIRTIO_GPU_CMD_CTX_CREATE, VIRTIO_GPU_CMD_CTX_DESTROY, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
@@ -962,14 +962,14 @@ fn cancellation_probe_holds_only_an_explicit_unmap_for_its_live_grant() {
             assert_eq!(hit, None);
             assert_eq!(bridge.pop_guest_completion(first).unwrap().token, 5);
         } else {
-            assert!(hit.is_some());
+            assert!(matches!(hit, Some(CancelHit::Unmap(_))));
             assert!(bridge.pop_guest_completion(first).is_none());
         }
         let actions = bridge.close_client(first).unwrap();
         let [GuestNptAction::Unmap { revocation_id, .. }] = actions.as_slice() else {
             panic!("missing revocation");
         };
-        if let Some(id) = hit {
+        if let Some(CancelHit::Unmap(id)) = hit {
             assert_eq!(*revocation_id, id);
         }
         assert_eq!(bridge.pending_probe(first), None);
@@ -1600,35 +1600,43 @@ fn only_opted_in_service_guests_advertise_a_display() {
     }
 }
 
+fn display_command(cmd: u32, ctx: u32, words: &[u32]) -> Vec<u8> {
+    let mut bytes = ctrl_hdr(cmd, 0, 0, ctx, 0);
+    for word in words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
+fn display_commands() -> [Vec<u8>; 4] {
+    use cranos_runtime::venus_bridge::{
+        VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE, VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_SET_SCANOUT_BLOB,
+    };
+    let mut ctx = display_command(VIRTIO_GPU_CMD_CTX_CREATE, 1, &[0, VIRTIO_GPU_CAPSET_VENUS]);
+    ctx.resize(96, 0);
+    let blob = display_command(
+        VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, 1,
+        &[7, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE, 0, 1, 0, 4096, 0],
+    );
+    let bind = display_command(
+        VIRTIO_GPU_CMD_SET_SCANOUT_BLOB, 0,
+        &[0, 0, 32, 32, 0, 7, 32, 32, 1, 0, 128, 0, 0, 0, 0, 0, 0, 0],
+    );
+    let flush = display_command(VIRTIO_GPU_CMD_RESOURCE_FLUSH, 0, &[1, 0, 31, 32, 7, 0]);
+    [ctx, blob, bind, flush]
+}
+
 #[test]
 fn display_copy_is_fenced_and_scoped_to_the_live_blob_and_guest() {
     use cranos_runtime::venus_bridge::{
-        VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
-        VIRTIO_GPU_CMD_SET_SCANOUT, VIRTIO_GPU_CMD_SET_SCANOUT_BLOB, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+        VIRTIO_GPU_CMD_SET_SCANOUT, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
     };
     let (mut bridge, a, b) = two_open_clients();
-    let command = |cmd, ctx, words: &[u32]| {
-        let mut bytes = ctrl_hdr(cmd, 0, 0, ctx, 0);
-        for word in words {
-            bytes.extend_from_slice(&word.to_le_bytes());
-        }
-        bytes
-    };
     let response = |bridge: &mut VenusBridge, guest, expected: u32| {
         let reply = bridge.pop_guest_completion(guest).unwrap();
         assert_eq!(reply.reply[..4], expected.to_le_bytes());
     };
-    let mut ctx = command(VIRTIO_GPU_CMD_CTX_CREATE, 1, &[0, VIRTIO_GPU_CAPSET_VENUS]);
-    ctx.resize(96, 0);
-    let blob = command(
-        VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, 1,
-        &[7, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE, 0, 1, 0, 4096, 0],
-    );
-    let bind = command(
-        VIRTIO_GPU_CMD_SET_SCANOUT_BLOB, 0,
-        &[0, 0, 32, 32, 0, 7, 32, 32, 1, 0, 128, 0, 0, 0, 0, 0, 0, 0],
-    );
-    let flush = command(VIRTIO_GPU_CMD_RESOURCE_FLUSH, 0, &[1, 0, 31, 32, 7, 0]);
+    let [ctx, blob, bind, flush] = display_commands();
     let reply = |bridge: &mut VenusBridge, f: &Frame, status| {
         let h = &f.header;
         bridge.push_service_rx(&reply_frame(h.opcode, status, h.client_generation, h.seq, vec![])).unwrap();
@@ -1652,7 +1660,7 @@ fn display_copy_is_fenced_and_scoped_to_the_live_blob_and_guest() {
         bridge.submit_guest_cmd(guest, 4, &bind, 64).unwrap();
         response(&mut bridge, guest, VIRTIO_GPU_RESP_OK_NODATA);
         // Linux uses SET_SCANOUT (without BLOB) for a disabled output.
-        let disable = command(VIRTIO_GPU_CMD_SET_SCANOUT, 0, &[0; 6]);
+        let disable = display_command(VIRTIO_GPU_CMD_SET_SCANOUT, 0, &[0; 6]);
         bridge.submit_guest_cmd(guest, 40, &disable, 64).unwrap();
         response(&mut bridge, guest, VIRTIO_GPU_RESP_OK_NODATA);
         bridge.submit_guest_cmd(guest, 41, &flush, 64).unwrap();
@@ -1660,7 +1668,7 @@ fn display_copy_is_fenced_and_scoped_to_the_live_blob_and_guest() {
         bridge.submit_guest_cmd(guest, 42, &bind, 64).unwrap();
         response(&mut bridge, guest, VIRTIO_GPU_RESP_OK_NODATA);
         for words in [[0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 7]] {
-            let wrong = command(VIRTIO_GPU_CMD_SET_SCANOUT, 0, &words);
+            let wrong = display_command(VIRTIO_GPU_CMD_SET_SCANOUT, 0, &words);
             bridge.submit_guest_cmd(guest, 43, &wrong, 64).unwrap();
             response(&mut bridge, guest, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
         }
@@ -1684,7 +1692,7 @@ fn display_copy_is_fenced_and_scoped_to_the_live_blob_and_guest() {
     assert!(bridge.pop_guest_completion(a).is_none());
     assert_eq!(bridge.display_copies(), 0);
     assert_eq!(service_frames(&mut bridge)[0].header.opcode, Opcode::ClientClose);
-    let unref = command(VIRTIO_GPU_CMD_RESOURCE_UNREF, 0, &[7, 0]);
+    let unref = display_command(VIRTIO_GPU_CMD_RESOURCE_UNREF, 0, &[7, 0]);
     bridge.submit_guest_cmd(b, 7, &unref, 64).unwrap();
     bridge.submit_guest_cmd(b, 8, &blob, 64).unwrap();
     bridge.submit_guest_cmd(b, 9, &flush, 64).unwrap();
@@ -1706,9 +1714,11 @@ fn display_copy_is_fenced_and_scoped_to_the_live_blob_and_guest() {
     bridge.submit_guest_cmd(b, 11, &flush, 64).unwrap();
     let replacement = service_frames(&mut bridge).remove(0);
     assert_ne!(replacement.payload[16..], copies[1].payload[16..]);
+    assert_eq!(bridge.client_display_copies(b), Some(1));
     reply(&mut bridge, &replacement, WireStatus::Unsupported);
     response(&mut bridge, b, VIRTIO_GPU_RESP_ERR_UNSPEC);
     assert_eq!(bridge.display_copies(), 1);
+    assert_eq!(bridge.client_display_copies(b), Some(1));
     let mut disable = bind;
     disable[44..48].fill(0);
     bridge.submit_guest_cmd(b, 12, &disable, 64).unwrap();
@@ -1716,4 +1726,81 @@ fn display_copy_is_fenced_and_scoped_to_the_live_blob_and_guest() {
     bridge.submit_guest_cmd(b, 13, &flush, 64).unwrap();
     response(&mut bridge, b, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
     assert!(!bridge.has_service_tx());
+}
+
+#[test]
+fn display_cancel_requires_two_drawing_generations_and_preserves_the_survivor() {
+    for (reply_first, lose_peer) in [(false, false), (true, false), (true, true)] {
+        let (mut bridge, a, b) = two_open_clients();
+        let [ctx, blob, bind, flush] = display_commands();
+        let stale = ClientGrant { service_generation: b.service_generation + 1, ..b };
+        let finish = |bridge: &mut VenusBridge, f: &Frame, status| {
+            let h = &f.header;
+            bridge.push_service_rx(&reply_frame(h.opcode, status, h.client_generation, h.seq, vec![])).unwrap();
+        };
+        for guest in [a, b] {
+            bridge.submit_guest_cmd(guest, 1, &ctx, 64).unwrap();
+            pump_mock_service(&mut bridge, None, &mut Vec::new(), |_| 0);
+            assert_eq!(bridge.pop_guest_completion(guest).unwrap().token, 1);
+            bridge.submit_guest_cmd(guest, 2, &blob, 64).unwrap();
+            let create = service_frames(&mut bridge).remove(0);
+            finish(&mut bridge, &create, WireStatus::Ok);
+            assert_eq!(bridge.pop_guest_completion(guest).unwrap().token, 2);
+            bridge.submit_guest_cmd(guest, 3, &bind, 64).unwrap();
+            assert_eq!(bridge.pop_guest_completion(guest).unwrap().token, 3);
+            if guest == a {
+                assert!(!bridge.arm_display_probe(b));
+            } else {
+                assert!(!bridge.arm_display_probe(stale));
+                assert!(bridge.arm_display_probe(b));
+                assert!(!bridge.arm_display_probe(b));
+                assert!(!bridge.arm_unmap_probe(b));
+            }
+            bridge.submit_guest_cmd(guest, 4, &flush, 64).unwrap();
+            let copy = service_frames(&mut bridge).remove(0);
+            assert!(bridge.pending_probe(guest).is_none());
+            finish(&mut bridge, &copy, WireStatus::Ok);
+            assert_eq!(bridge.pop_guest_completion(guest).unwrap().token, 4);
+            assert_eq!(bridge.client_display_copies(guest), Some(1));
+        }
+        if lose_peer {
+            bridge.close_client(a).unwrap();
+            service_frames(&mut bridge);
+        }
+        bridge.submit_guest_cmd(b, 5, &flush, 64).unwrap();
+        let copy = service_frames(&mut bridge).remove(0);
+        assert_eq!(bridge.pending_probe(stale), None);
+        assert_eq!(bridge.pending_probe(a), None);
+        assert_eq!(bridge.pending_probe(b), (!lose_peer).then_some(CancelHit::Display {
+            seq: copy.header.seq, copies: 1, renderer_pending: true,
+        }));
+        if reply_first {
+            finish(&mut bridge, &copy, WireStatus::Ok);
+            if lose_peer {
+                assert_eq!(bridge.pop_guest_completion(b).unwrap().token, 5);
+                assert!(bridge.pending_probe(b).is_none());
+                continue;
+            }
+            assert_eq!(bridge.pending_probe(b), Some(CancelHit::Display {
+                seq: copy.header.seq, copies: 2, renderer_pending: false,
+            }));
+            assert!(bridge.pop_guest_completion(b).is_none());
+            bridge.submit_guest_cmd(b, 6, &flush, 64).unwrap();
+            assert!(!bridge.has_service_tx());
+        }
+        bridge.close_client(b).unwrap();
+        if !reply_first {
+            finish(&mut bridge, &copy, WireStatus::Ok);
+        }
+        assert!(bridge.client_display_copies(b).is_none());
+        assert!(bridge.pending_probe(b).is_none());
+        assert_eq!(service_frames(&mut bridge)[0].header.opcode, Opcode::ClientClose);
+        assert_eq!(bridge.client_display_copies(a), Some(1));
+        bridge.submit_guest_cmd(a, 7, &flush, 64).unwrap();
+        let survivor = service_frames(&mut bridge).remove(0);
+        finish(&mut bridge, &survivor, WireStatus::Ok);
+        assert_eq!(bridge.pop_guest_completion(a).unwrap().token, 7);
+        assert_eq!(bridge.client_display_copies(a), Some(2));
+        assert_eq!(bridge.display_copies(), if reply_first { 4 } else { 3 });
+    }
 }

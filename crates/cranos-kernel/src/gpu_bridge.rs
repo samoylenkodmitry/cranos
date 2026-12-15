@@ -25,7 +25,7 @@ use cranos_runtime::gpu_service::{ClientGrant, RevocationId, ShmWindow};
 use cranos_runtime::npt_plan::NptDiff;
 use cranos_runtime::nvenc_bridge::{LiveResourceInfo, NvencBridge};
 use cranos_runtime::surface::Binding;
-use cranos_runtime::venus_bridge::{GuestCompletion, GuestNptAction, RendererDrain, VenusBridge};
+use cranos_runtime::venus_bridge::{CancelHit, GuestCompletion, GuestNptAction, RendererDrain, VenusBridge};
 
 use crate::npt::NptTable;
 use crate::sync::{SpinMutex, SpinMutexGuard};
@@ -51,6 +51,7 @@ struct ActiveService {
     client_slots: [Option<ClientGrant>; MAX_VENUS_CLIENTS],
     client_slots_overflow: bool,
     last_unmap_cancel: Option<(Binding, RevocationId)>,
+    last_display_cancel: Option<DisplayCancel>,
     service_rx_decoder: FrameDecoder,
     service_tx_buf: VecDeque<u8>,
     service_tx_epoch: u64,
@@ -74,6 +75,7 @@ impl ActiveService {
             client_slots: [None; MAX_VENUS_CLIENTS],
             client_slots_overflow: false,
             last_unmap_cancel: None,
+            last_display_cancel: None,
             service_rx_decoder: FrameDecoder::new(),
             service_tx_buf: VecDeque::new(),
             service_tx_epoch: 0,
@@ -925,27 +927,45 @@ pub fn nvenc_budget_state(grant: ClientGrant) -> (bool, u64) {
     )
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DisplayCancel {
+    id: Binding,
+    generation: u64,
+    seq: u64,
+    copies: u64,
+    renderer_pending: bool,
+}
+
 /// The guest cannot nominate another instance or supply a grant.
-pub fn arm_unmap_probe(binding: Binding) -> bool {
+pub fn arm_cancel_probe(binding: Binding, display: bool) -> bool {
     let mut guard = lock_state();
     let ServiceState::Active(svc) = &mut *guard else { return false };
     let Some(&(_, grant)) = svc.client_bindings.iter().find(|&&(b, _)| b == binding) else {
         return false;
     };
-    svc.bridge.as_mut().is_some_and(|b| b.arm_unmap_probe(grant))
+    svc.bridge.as_mut().is_some_and(|b| {
+        if display { b.arm_display_probe(grant) } else { b.arm_unmap_probe(grant) }
+    })
 }
 
 /// Return a snapshot. Dropping the guest re-enters this lock to close the client.
-pub fn pending_unmap_probe(instance: u64) -> Option<(Binding, RevocationId)> {
+pub fn pending_cancel_probe(instance: u64) -> Option<(Binding, ClientGrant, CancelHit)> {
     let guard = lock_state();
     let ServiceState::Active(svc) = &*guard else { return None };
     let &(id, grant) = svc.client_bindings.iter().find(|&&(id, _)| id.instance == instance)?;
-    Some((id, svc.bridge.as_ref()?.pending_probe(grant)?))
+    Some((id, grant, svc.bridge.as_ref()?.pending_probe(grant)?))
 }
 
-pub fn record_unmap_cancel(hit: (Binding, RevocationId)) {
+pub fn record_probe_cancel((id, grant, hit): (Binding, ClientGrant, CancelHit)) {
     if let ServiceState::Active(svc) = &mut *lock_state() {
-        svc.last_unmap_cancel = Some(hit);
+        match hit {
+            CancelHit::Unmap(rev) => svc.last_unmap_cancel = Some((id, rev)),
+            CancelHit::Display { seq, copies, renderer_pending } => {
+                svc.last_display_cancel = Some(DisplayCancel {
+                    id, generation: grant.client_generation, seq, copies, renderer_pending,
+                });
+            }
+        }
     }
 }
 
@@ -1336,6 +1356,20 @@ pub fn status_json() -> String {
                 ),
                 None => String::from("null"),
             };
+            let display_cancel = match svc.last_display_cancel {
+                Some(hit) => format!(
+                    r#"{{"instance":{},"surface_id":{},"generation":{},"seq":{},"copies":{},"renderer_pending":{}}}"#,
+                    hit.id.instance, hit.id.surface, hit.generation, hit.seq, hit.copies, hit.renderer_pending
+                ),
+                None => String::from("null"),
+            };
+            let display_clients = svc.client_bindings.iter().filter_map(|&(id, grant)| {
+                let copies = svc.bridge.as_ref()?.client_display_copies(grant)?;
+                Some(format!(
+                    r#"{{"instance":{},"surface_id":{},"generation":{},"copies":{}}}"#,
+                    id.instance, id.surface, grant.client_generation, copies
+                ))
+            }).collect::<Vec<_>>().join(",");
             let notifications = svc.bridge.as_ref().map_or(0, VenusBridge::fence_notifications);
             let service_polls = svc.bridge.as_ref().map_or(0, VenusBridge::service_fence_polls);
             let display_copies = svc.bridge.as_ref().map_or(0, VenusBridge::display_copies);
@@ -1355,7 +1389,7 @@ pub fn status_json() -> String {
                     None => (false, 0, 0, 0, false, 0, 0, svc.service_tx_buf.len(), 0),
                 };
             format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"display_clients":[{display_clients}],"last_display_cancel":{display_cancel},"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
                 svc.service_vm_alive,
                 svc.stopping,
                 ready,

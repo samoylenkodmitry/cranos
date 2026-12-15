@@ -44,6 +44,7 @@ pub(crate) const HC_WINDOW_MARK: u64 = 0xC4A0_0009;
 pub(crate) const HC_USB_NET_SEND: u64 = 0xC4A0_000A;
 pub(crate) const HC_USB_NET_RECV: u64 = 0xC4A0_000B;
 pub(crate) const HC_CANCEL_ON_UNMAP: u64 = 0xC4A0_000C;
+pub(crate) const HC_CANCEL_ON_DISPLAY: u64 = 0xC4A0_000E;
 pub(crate) const MAX_VM_WINDOW_W: u32 = 1920;
 pub(crate) const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -2041,9 +2042,10 @@ impl VmExecState<'_> {
                         }
                         unsafe { wr_u64(v, SAVE_RIP, next_pc) };
                     }
-                    HC_CANCEL_ON_UNMAP => {
+                    HC_CANCEL_ON_UNMAP | HC_CANCEL_ON_DISPLAY => {
                         let accepted = matches!(self.window, Some(Window::Application(id, _, None))
-                            if self.venus_grant.is_some() && crate::gpu_bridge::arm_unmap_probe(id));
+                            if self.venus_grant.is_some()
+                                && crate::gpu_bridge::arm_cancel_probe(id, hc == HC_CANCEL_ON_DISPLAY));
                         unsafe {
                             wr_u64(v, SAVE_RAX, if accepted { 0 } else { u64::MAX });
                             wr_u64(v, SAVE_RIP, next_pc);

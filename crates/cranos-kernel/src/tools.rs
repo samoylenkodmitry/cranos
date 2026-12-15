@@ -306,10 +306,10 @@ pub fn poll_guest() -> bool {
                 // Only cancel a suspended guest. The regular slot drop releases
                 // its NPT before the lease confirms any outstanding revocations.
                 if let Some(id) = slot.running_id()
-                    && let Some(hit) = crate::gpu_bridge::pending_unmap_probe(id)
+                    && let Some(hit) = crate::gpu_bridge::pending_cancel_probe(id)
                     && slot.cancel(id, || ())
                 {
-                    crate::gpu_bridge::record_unmap_cancel(hit);
+                    crate::gpu_bridge::record_probe_cancel(hit);
                 }
             } else {
                 jobs.build.tick(cpu::now_nanos);

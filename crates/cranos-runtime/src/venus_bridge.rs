@@ -341,15 +341,25 @@ struct QueuedGuestCmd {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UnmapProbe {
+enum CancelProbe {
     Off,
-    Armed,
-    Pending(RevocationId),
+    Unmap,
+    PendingUnmap(RevocationId),
+    Display,
+    PendingDisplay(u64),
+}
+
+/// The scheduler observes this state before it drops a diagnostic guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelHit {
+    Unmap(RevocationId),
+    Display { seq: u64, copies: u64, renderer_pending: bool },
 }
 
 #[derive(Clone, Debug)]
 struct ClientState {
-    unmap_probe: UnmapProbe,
+    cancel_probe: CancelProbe,
+    display_copies: u64,
     grant: ClientGrant,
     shm: ShmWindow,
     quota_bytes: u64,
@@ -784,7 +794,8 @@ impl VenusBridge {
             pending_count: 0,
             queued_cmds: VecDeque::new(),
             ready: VecDeque::new(),
-            unmap_probe: UnmapProbe::Off,
+            cancel_probe: CancelProbe::Off,
+            display_copies: 0,
         });
         Ok(grant)
     }
@@ -796,26 +807,60 @@ impl VenusBridge {
     /// Opt one disposable guest into cancellation on its own next explicit
     /// UNMAP_BLOB. The scheduler must check for a hit after each guest poll.
     pub fn arm_unmap_probe(&mut self, grant: ClientGrant) -> bool {
+        self.arm_probe(grant, CancelProbe::Unmap)
+    }
+
+    /// A display cancellation requires a sibling with at least one confirmed
+    /// copy. Only this guest can request its own cancellation.
+    pub fn arm_display_probe(&mut self, grant: ClientGrant) -> bool {
+        self.drawing_sibling(grant) && self.arm_probe(grant, CancelProbe::Display)
+    }
+
+    fn drawing_sibling(&self, grant: ClientGrant) -> bool {
+        self.clients.iter().any(|c| c.grant != grant && c.opened && !c.dead && c.display_copies != 0)
+    }
+
+    fn arm_probe(&mut self, grant: ClientGrant, probe: CancelProbe) -> bool {
         if !self.has_live_sibling(grant) {
             return false;
         }
         let Some(c) = self.clients.iter_mut().find(|c| c.grant == grant) else {
             return false;
         };
-        if !c.opened || c.dead || c.unmap_probe != UnmapProbe::Off {
+        if !c.opened || c.dead || c.cancel_probe != CancelProbe::Off {
             return false;
         }
-        c.unmap_probe = UnmapProbe::Armed;
+        c.cancel_probe = probe;
         true
     }
 
-    /// Only a still-pinned revocation owned by this generation can trigger a cancel.
-    pub fn pending_probe(&self, grant: ClientGrant) -> Option<RevocationId> {
-        let c = self.clients.iter().find(|c| c.grant == grant)?;
-        let UnmapProbe::Pending(id) = c.unmap_probe else {
-            return None;
-        };
-        self.pending_unmaps.iter().any(|u| u.grant == grant && u.revocation_id == id).then_some(id)
+    /// This count belongs to one open renderer generation. A failed or stale
+    /// reply cannot advance the client counter.
+    pub fn client_display_copies(&self, grant: ClientGrant) -> Option<u64> {
+        self.clients.iter().find(|c| c.grant == grant && c.opened && !c.dead).map(|c| c.display_copies)
+    }
+
+    /// Report an outstanding revocation or a display FLUSH after the first
+    /// confirmed copy. A fast service can reply before the scheduler runs.
+    /// In that case the bridge holds the guest reply instead.
+    pub fn pending_probe(&self, grant: ClientGrant) -> Option<CancelHit> {
+        let c = self.clients.iter().find(|c| c.grant == grant && c.opened && !c.dead)?;
+        let copies = c.display_copies;
+        match c.cancel_probe {
+            CancelProbe::PendingUnmap(id) => self.pending_unmaps.iter()
+                .any(|u| u.grant == grant && u.revocation_id == id)
+                .then_some(CancelHit::Unmap(id)),
+            CancelProbe::PendingDisplay(seq) => {
+                Some(CancelHit::Display { seq, copies, renderer_pending: false })
+            }
+            CancelProbe::Display if copies != 0 && self.drawing_sibling(grant) => {
+                let op = self.inflight_ops.iter().find(|op| {
+                    op.grant == grant && matches!(op.kind, PendingKind::DisplayCopy)
+                })?;
+                Some(CancelHit::Display { seq: op.seq, copies, renderer_pending: true })
+            }
+            _ => None,
+        }
     }
 
     /// Returns whether `grant`'s isolated worker in the GPU-service VM has completed `CLIENT_OPEN`.
@@ -873,7 +918,7 @@ impl VenusBridge {
             return Ok(());
         }
         if !self.clients[client_idx].queued_cmds.is_empty()
-            || self.client_has_state_barrier(grant)
+            || self.client_has_state_barrier(client_idx)
             || (is_teardown_cmd(hdr.cmd_type) && self.client_has_inflight_op(grant))
         {
             self.clients[client_idx].queued_cmds.push_back(QueuedGuestCmd {
@@ -890,8 +935,11 @@ impl VenusBridge {
         self.inflight_ops.iter().any(|op| op.grant == grant)
     }
 
-    fn client_has_state_barrier(&self, grant: ClientGrant) -> bool {
-        self.pending_unmaps.iter().any(|u| u.grant == grant)
+    fn client_has_state_barrier(&self, client_idx: usize) -> bool {
+        let client = &self.clients[client_idx];
+        let grant = client.grant;
+        matches!(client.cancel_probe, CancelProbe::PendingDisplay(_))
+            || self.pending_unmaps.iter().any(|u| u.grant == grant)
             || self.inflight_ops.iter().any(|op| {
                 op.grant == grant
                     && matches!(
@@ -908,7 +956,7 @@ impl VenusBridge {
 
     fn drain_client_queue(&mut self, grant: ClientGrant) -> Result<(), String> {
         while let Some(client_idx) = self.clients.iter().position(|c| c.grant == grant) {
-            if self.clients[client_idx].dead || self.client_has_state_barrier(grant) {
+            if self.clients[client_idx].dead || self.client_has_state_barrier(client_idx) {
                 break;
             }
             let Some(next_teardown) = self.clients[client_idx]
@@ -1341,14 +1389,14 @@ impl VenusBridge {
                 };
                 let size = res.size;
                 let action = self.begin_blob_unmap(grant, res_id, mapped, size, false);
-                if self.clients[client_idx].unmap_probe == UnmapProbe::Armed {
-                    self.clients[client_idx].unmap_probe = UnmapProbe::Off;
+                if self.clients[client_idx].cancel_probe == CancelProbe::Unmap {
+                    self.clients[client_idx].cancel_probe = CancelProbe::Off;
                     if self.has_live_sibling(grant)
                         && let GuestNptAction::Unmap { revocation_id, .. } = &action
                     {
                         // Leave this command unacknowledged until the scheduler
                         // drops the guest. close_client owns the pending range.
-                        self.clients[client_idx].unmap_probe = UnmapProbe::Pending(*revocation_id);
+                        self.clients[client_idx].cancel_probe = CancelProbe::PendingUnmap(*revocation_id);
                         return Ok(());
                     }
                 }
@@ -1924,6 +1972,14 @@ impl VenusBridge {
             PendingKind::DisplayCopy => {
                 let code = if frame.payload.is_empty() {
                     self.display_copies = self.display_copies.saturating_add(1);
+                    let client = &mut self.clients[client_idx];
+                    client.display_copies = client.display_copies.saturating_add(1);
+                    if client.cancel_probe == CancelProbe::Display && client.display_copies > 1
+                        && self.drawing_sibling(op.grant)
+                    {
+                        self.clients[client_idx].cancel_probe = CancelProbe::PendingDisplay(op.seq);
+                        return Ok(Some(op.grant));
+                    }
                     VIRTIO_GPU_RESP_OK_NODATA
                 } else {
                     VIRTIO_GPU_RESP_ERR_UNSPEC

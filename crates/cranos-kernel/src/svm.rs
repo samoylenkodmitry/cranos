@@ -2834,7 +2834,11 @@ async unsafe fn run_guest_sliced(
                                 core::arch::x86_64::_rdtsc().wrapping_sub(state.slice_start);
                             let idle_poll = state.yield_reason == YieldReason::Idle;
                             if !idle_poll {
-                                crate::power::note_guest_activity(state.gpu_service_ctrl);
+                                crate::power::note_guest_activity(
+                                    state.gpu_service_ctrl
+                                        || state.direct_gpu
+                                        || state.venus_grant.is_some(),
+                                );
                             }
                             if state.gpu_service_ctrl
                                 && crate::gpu_bridge::is_service_ready()

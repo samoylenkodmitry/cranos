@@ -98,6 +98,35 @@ pub const fn evaluate_workload(
     }
 }
 
+/// Advances the CPU thermal throttle tier (`0..=3`) with hysteresis for an effective
+/// temperature aligned to a 95 C target (`eff_cpu_c`):
+/// - Tier 0 (`< 93 C`, recover `<= 89 C`): P0 + CPB boost ON
+/// - Tier 1 (`93..95 C`, recover `<= 93 C`): P0 + CPB boost OFF
+/// - Tier 2 (`96..97 C`, recover `<= 95 C`): P1 + CPB boost OFF
+/// - Tier 3 (`>= 98 C`): P2 + CPB boost OFF
+pub const fn advance_thermal_tier(current_tier: u8, eff_cpu_c: u8) -> u8 {
+    let mut tier = current_tier;
+    if eff_cpu_c >= 98 {
+        tier = 3;
+    } else if eff_cpu_c >= 96 {
+        if tier < 2 {
+            tier = 2;
+        }
+    } else if eff_cpu_c >= 93 && tier < 1 {
+        tier = 1;
+    }
+    if tier == 3 && eff_cpu_c <= 95 {
+        tier = 2;
+    }
+    if tier == 2 && eff_cpu_c <= 93 {
+        tier = 1;
+    }
+    if tier == 1 && eff_cpu_c <= 89 {
+        tier = 0;
+    }
+    tier
+}
+
 /// Computes the AMD Zen P-state (`0..=max_p`) and CPB boost enable flag for
 /// the current profile, workload activity, and thermal tier (`0..=3`).
 pub const fn select_pstate(

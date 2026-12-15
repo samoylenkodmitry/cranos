@@ -733,8 +733,10 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
             let now = core::arch::x86_64::_rdtsc();
             if now.wrapping_sub(slice_start) >= slice_cycles {
                 crate::power::sync_current_core_policy(&mut policy_epoch);
-                if vcpu_id == 0 && !halted {
-                    crate::power::note_guest_activity(false);
+                if !halted {
+                    crate::power::note_guest_activity(
+                        shared.direct_gpu || shared.venus_grant.is_some(),
+                    );
                 }
                 slice_start = now;
             }
@@ -1792,6 +1794,9 @@ pub(crate) async fn run_smp_guest<'a>(
     let handles = args.reservation.into_handles();
     // Seed the lock-free UTC epoch anchor on BSP so `HC_CLOCK` runs directly on AP cores.
     let _ = crate::power::rtc_utc();
+    if args.direct_gpu || args.venus_grant.is_some() {
+        crate::power::pre_spin_for_gpu_workload();
+    }
 
     SMP_APP_BLK_CHANNEL.reset();
     SMP_APP_VOL_CHANNEL.reset();

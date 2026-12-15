@@ -1332,13 +1332,38 @@ fn poll_waiting_fences_paced_throttles_retries_and_resets_after_retirement() {
 
     // Starting a new fence batch immediately after the previous batch retires (even without
     // an intervening idle poll) must poll immediately instead of waiting out the old cooldown.
-    let _svc_fid2 = submit_fenced(&mut bridge, 3, 11);
-    assert_eq!(
-        bridge
-            .poll_waiting_fences_paced(5_000_000 + interval + 20, interval)
-            .unwrap(),
-        1
-    );
+    let svc_fid2 = submit_fenced(&mut bridge, 3, 11);
+    let start = 5_000_000 + interval + 20;
+    // No desktop pass. The service must make an immediate request and
+    // schedule a retry by itself on a subsequent timer wake.
+    assert!(!bridge.has_service_tx()); // A passive port check would return idle.
+    assert!(bridge.prepare_service_read(start).unwrap());
+    let first = service_frames(&mut bridge).remove(0);
+    assert_eq!(first.header.opcode, Opcode::PollFences);
+    assert_eq!(bridge.poll_waiting_fences_paced(start, interval).unwrap(), 0);
+    assert!(!bridge.prepare_service_read(start + 1).unwrap());
+    let generation = c1.client_generation as u32;
+    bridge.push_service_rx(&reply_frame(
+        Opcode::PollFences, WireStatus::Ok, generation, first.header.seq, vec![],
+    )).unwrap();
+    assert!(!bridge.prepare_service_read(start + interval - 1).unwrap());
+    assert!(bridge.prepare_service_read(start + interval).unwrap());
+    let retry = service_frames(&mut bridge).remove(0);
+    assert_eq!(retry.header.opcode, Opcode::PollFences);
+    assert_eq!(bridge.service_fence_polls(), 2);
+    // A delayed response must suppress duplicates from either scheduler.
+    assert!(!bridge.prepare_service_read(start + 4 * interval).unwrap());
+    assert_eq!(bridge.poll_waiting_fences_paced(start + 4 * interval, interval).unwrap(), 0);
+    let mut ev = vec![];
+    ev.extend_from_slice(&1u32.to_le_bytes());
+    ev.extend_from_slice(&1u32.to_le_bytes());
+    ev.extend_from_slice(&svc_fid2.to_le_bytes());
+    bridge.push_service_rx(&reply_frame(
+        Opcode::PollFences, WireStatus::Ok, generation, retry.header.seq, ev,
+    )).unwrap();
+    assert_eq!(bridge.pop_guest_completion(c1).unwrap().token, 3);
+    assert!(!bridge.prepare_service_read(start + 5 * interval).unwrap());
+    assert_eq!(bridge.service_fence_polls(), 2);
 }
 #[test]
 fn mapped_ram_checks_the_live_pin_for_every_translation() {

@@ -383,6 +383,7 @@ pub struct VenusBridge {
     next_mapping_generation: u64,
     next_resource_incarnation: u64,
     display_copies: u64,
+    service_fence_polls: u64,
     next_revocation_id: u64,
     backing_regions: ServiceBackingRegions,
     hello: Option<HelloResp>,
@@ -413,6 +414,7 @@ impl VenusBridge {
             next_mapping_generation: 1,
             next_resource_incarnation: 1,
             display_copies: 0,
+            service_fence_polls: 0,
             next_revocation_id: 1,
             backing_regions,
             hello: None,
@@ -573,6 +575,19 @@ impl VenusBridge {
     /// Returns `true` when at least one fenced `SUBMIT_3D` awaits GPU fence retirement.
     pub fn has_waiting_fences(&self) -> bool {
         !self.waiting_fences.is_empty()
+    }
+
+    /// Keep the dedicated service CPU independent of desktop refreshes.
+    /// Both callers use the same per-client deadline and outstanding request.
+    pub fn prepare_service_read(&mut self, now_ns: u64) -> Result<bool, String> {
+        let n = self.poll_waiting_fences_paced(now_ns, FENCE_POLL_INTERVAL_NS)?;
+        self.service_fence_polls = self.service_fence_polls.saturating_add(n as u64);
+        Ok(self.has_service_tx())
+    }
+
+    /// Number of polls scheduled by the service CPU without a desktop pass.
+    pub fn service_fence_polls(&self) -> u64 {
+        self.service_fence_polls
     }
 
     /// Enqueues at most one `OP_POLL_FENCES` per live client that currently has pending fences.

@@ -658,7 +658,7 @@ impl<'a> MmioBus<'a> {
         while budget > 0 {
             budget -= 1;
             let has_tx = match role {
-                GpuCtrlRole::Service => crate::gpu_bridge::has_service_tx(),
+                GpuCtrlRole::Service => crate::gpu_bridge::service_port_ready(),
                 GpuCtrlRole::GuestNvenc(grant) => crate::gpu_bridge::has_guest_nvenc_tx(grant),
             };
             if !has_tx {

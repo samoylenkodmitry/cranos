@@ -433,6 +433,13 @@ uncertainty. These intervals overlap. A negative result after the marker
 can include GPU work outside the measured commands or delayed signal
 delivery. The trace alone cannot separate those causes.
 
+The CranOS service port checks for due fence polls on the dedicated CPU
+before it reads the next request. This path can make progress during a
+long desktop pass. The desktop and the service share one outstanding poll
+and one millisecond retry spacing per client. A new waiting batch can poll
+immediately. The `service_fence_polls` counter records polls issued by the
+service CPU. It does not count replies or measure elapsed time.
+
 ## Concurrent guest input
 
 Use a disposable catalog with the same staged image and no home or network.

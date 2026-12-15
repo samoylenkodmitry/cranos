@@ -1238,7 +1238,7 @@ static bool nvenc_complete(struct client_slot *slot, int out_fd, uint8_t *resp_b
     }
     if (nv->host_op == CRANOS_GPU_OP_NVENC_SHUTDOWN) {
         /* Discard the cancelled frame, then fence this very connection.
-         * Opening a new socket cannot confirm another thread's teardown. */
+         * Opening a new socket cannot confirm another session's teardown. */
         return nvenc_begin(slot, out_fd, nv->host_op, nv->host_seq,
                            CRANOS_NVENC_OP_CLOSE_SESSION, NULL, 0, -1);
     }

@@ -247,7 +247,7 @@ def main():
                     str(HERE / "cranos_nvenc_worker.c"),
                     "-o",
                     str(nvenc_exe),
-                    "-pthread", "-ldl",
+                    "-ldl",
                 ],
                 check=True,
             )
@@ -256,7 +256,8 @@ def main():
             assert "NVENC_SELFTEST_TILED_CYCLES cycles=16 ok=1" in nv_self, nv_self
             assert "NVENC_SELFTEST_DMABUF_CYCLES cycles=8 ok=1" in nv_self, nv_self
             print("NVENC WORKER SELF-TEST: OPAQUE (16x) + TILED (16x) + DMABUF (8x + pitch=0 reject) verified")
-            nvenc_proc = subprocess.Popen([str(nvenc_exe), "--socket", str(nvenc_sock)])
+            nvenc_proc = subprocess.Popen([str(nvenc_exe), "--socket", str(nvenc_sock)],
+                                          start_new_session=True)
             for _ in range(100):
                 if nvenc_sock.exists():
                     break
@@ -679,22 +680,22 @@ def main():
                 st, _ = rpc(s_client, OP_NVENC_INIT, 20, seq, nv_init)
                 seq += 1
                 assert st == OK
-                os.kill(nvenc_proc.pid, signal.SIGSTOP)
+                os.killpg(nvenc_proc.pid, signal.SIGSTOP)
                 t0 = time.monotonic()
                 st, _ = rpc(s_client, OP_NVENC_SHUTDOWN, 20, seq)
                 sd_elapsed = time.monotonic() - t0
                 seq += 1
-                os.kill(nvenc_proc.pid, signal.SIGCONT)
+                os.killpg(nvenc_proc.pid, signal.SIGCONT)
                 assert st == ERR_RENDERER and sd_elapsed < 2.5, (
                     f"expected bounded ERR_RENDERER on stalled nvenc shutdown, got {st} in {sd_elapsed:.2f}s"
                 )
                 # Hung NVENC worker must also time out boundedly on OP_NVENC_INIT without wedging Venus clients.
-                os.kill(nvenc_proc.pid, signal.SIGSTOP)
+                os.killpg(nvenc_proc.pid, signal.SIGSTOP)
                 t0 = time.monotonic()
                 st, _ = rpc(s_client, OP_NVENC_INIT, 20, seq, nv_init)
                 nv_elapsed = time.monotonic() - t0
                 seq += 1
-                os.kill(nvenc_proc.pid, signal.SIGCONT)
+                os.killpg(nvenc_proc.pid, signal.SIGCONT)
                 assert st == ERR_RENDERER and nv_elapsed < 2.5, (
                     f"expected bounded ERR_RENDERER on hung nvenc worker, got {st} in {nv_elapsed:.2f}s"
                 )

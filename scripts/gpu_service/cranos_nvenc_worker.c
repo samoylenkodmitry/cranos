@@ -11,7 +11,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <pthread.h>
+#include <sys/prctl.h>
+#include <sys/signalfd.h>
+#include <sys/wait.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -356,8 +358,7 @@ static int nvenc_init_session(struct nvenc_session *s, const struct cranos_nvenc
     if (s->api.device_get(&dev, 0) != CUDA_SUCCESS) return CRANOS_NVENC_ERR_CUDA;
     s->has_cu_uuid = (s->api.device_get_uuid != NULL
                       && s->api.device_get_uuid(&s->cu_uuid, dev) == CUDA_SUCCESS);
-    /* Each socket owns a reference and a current context on its own thread.
-     * Releasing a desktop session must not reset a concurrent eye encoder. */
+    /* A session owns the primary context in its own process. */
     CUcontext ctx;
     if (s->api.retain(&ctx, dev) != CUDA_SUCCESS) return CRANOS_NVENC_ERR_CUDA;
     if (s->api.ctx_push(ctx) != CUDA_SUCCESS) {
@@ -1937,13 +1938,14 @@ static int run_self_test(void) {
     return test_ok ? 0 : 9;
 }
 
-/* The accept loop reserves a place before starting each thread. A handler
- * holds its place through nvenc_close(), including on EOF or cancellation. */
+/* Separate CUDA contexts in one process still share driver threads. On
+ * the RTX 2070 a driver thread faulted after one of two encoders closed.
+ * Fork from the single-threaded listener before loading any driver. Only
+ * the listener updates the count, including after a child crashes. */
 #define MAX_CONNECTIONS 16
-static pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t clients_changed = PTHREAD_COND_INITIALIZER;
-static unsigned clients;
-static atomic_bool g_stop;
+#define EXIT_SHUTDOWN 42
+static atomic_uint *clients;
+static volatile sig_atomic_t g_stop;
 static int g_stop_pipe[2] = { -1, -1 };
 
 static void on_stop_signal(int sig) {
@@ -2080,20 +2082,13 @@ static bool send_reply(int sock, uint16_t op, uint32_t status, uint64_t seq,
 /* Only the final service drain waits for other connections. A dedicated
  * connection may not acknowledge it while a sibling still has work. */
 static bool drain_clients(void) {
-    struct timespec limit;
-    clock_gettime(CLOCK_REALTIME, &limit);
-    limit.tv_nsec += 250000000L;
-    if (limit.tv_nsec >= 1000000000L) {
-        limit.tv_sec++;
-        limit.tv_nsec -= 1000000000L;
+    int64_t deadline = monotonic_us() + 250000;
+    while (atomic_load(clients) > 1 && !g_stop) {
+        if (monotonic_us() >= deadline) return false;
+        struct pollfd wake = { .fd = g_stop_pipe[0], .events = POLLIN };
+        if (poll(&wake, 1, 1) > 0) return false;
     }
-    pthread_mutex_lock(&clients_lock);
-    while (clients > 1 && !g_stop) {
-        if (pthread_cond_timedwait(&clients_changed, &clients_lock, &limit)) break;
-    }
-    bool drained = clients == 1 && !g_stop;
-    pthread_mutex_unlock(&clients_lock);
-    return drained;
+    return !g_stop && atomic_load(clients) == 1;
 }
 
 static int serve_client(int fd, bool *out_shutdown) {
@@ -2269,37 +2264,94 @@ static int serve_client(int fd, bool *out_shutdown) {
     return 0;
 }
 
-static void *client_thread(void *arg) {
-    int fd = (int)(intptr_t)arg;
+static void start_client(int fd, int srv, int child_events, const sigset_t *old_mask) {
+    if (atomic_load(clients) >= MAX_CONNECTIONS) return;
+    pid_t listener = getpid();
+    atomic_fetch_add(clients, 1);
+    pid_t pid = fork();
+    if (pid < 0) {
+        atomic_fetch_sub(clients, 1);
+        return;
+    }
+    if (pid != 0) return;
+    close(srv);
+    close(child_events);
+    close(g_stop_pipe[1]);
+    g_stop_pipe[1] = -1;
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != listener ||
+        sigprocmask(SIG_SETMASK, old_mask, NULL)) _exit(1);
     bool shutdown_req = false;
-    serve_client(fd, &shutdown_req);
+    int rc = serve_client(fd, &shutdown_req);
     close(fd);
-    pthread_mutex_lock(&clients_lock);
-    /* Legacy single-client SHUTDOWN stops a standalone daemon. A desktop
-     * client may never tear down somebody else's active encoder. */
-    if (--clients == 0 && shutdown_req) on_stop_signal(0);
-    pthread_cond_broadcast(&clients_changed);
-    pthread_mutex_unlock(&clients_lock);
-    return NULL;
+    _exit(shutdown_req ? EXIT_SHUTDOWN : rc);
 }
 
-static bool start_client(int fd) {
-    pthread_mutex_lock(&clients_lock);
-    bool start = clients < MAX_CONNECTIONS && !g_stop;
-    if (start) clients++;
-    pthread_mutex_unlock(&clients_lock);
-    if (!start) return false;
-
-    pthread_t thread;
-    if (pthread_create(&thread, NULL, client_thread, (void *)(intptr_t)fd) == 0) {
-        pthread_detach(thread);
-        return true;
+static void reap_clients(void) {
+    int status;
+    while (waitpid(-1, &status, WNOHANG) > 0) {
+        unsigned before = atomic_fetch_sub(clients, 1);
+        if (WIFSIGNALED(status))
+            fprintf(stderr, "nvenc: session exited on signal %d\n", WTERMSIG(status));
+        /* Legacy SHUTDOWN only stops a standalone daemon. */
+        if (before == 1 && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SHUTDOWN)
+            on_stop_signal(0);
     }
-    pthread_mutex_lock(&clients_lock);
-    clients--;
-    pthread_cond_broadcast(&clients_changed);
-    pthread_mutex_unlock(&clients_lock);
-    return false;
+}
+
+static int accept_clients(int srv) {
+    sigset_t blocked, old_mask;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &blocked, &old_mask)) return 3;
+    int child_events = signalfd(-1, &blocked, SFD_CLOEXEC | SFD_NONBLOCK);
+    if (child_events < 0) return 3;
+    clients = mmap(NULL, sizeof(*clients), PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (clients == MAP_FAILED) {
+        close(child_events);
+        return 3;
+    }
+    atomic_init(clients, 0);
+    struct pollfd fds[] = {
+        { .fd = srv, .events = POLLIN },
+        { .fd = child_events, .events = POLLIN },
+        { .fd = g_stop_pipe[0], .events = POLLIN },
+    };
+    int rc = 0;
+    while (!g_stop) {
+        if (poll(fds, 3, -1) < 0) {
+            if (errno == EINTR) continue;
+            rc = 3;
+            break;
+        }
+        if (fds[1].revents) {
+            struct signalfd_siginfo event;
+            while (read(child_events, &event, sizeof(event)) > 0) {}
+            reap_clients();
+        }
+        if (g_stop || fds[2].revents) break;
+        if (!fds[0].revents) continue;
+        int fd = accept4(srv, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            rc = 3;
+            break;
+        }
+        start_client(fd, srv, child_events, &old_mask);
+        close(fd);
+    }
+    /* No reader consumes this byte. All idle sockets wake at once. The
+     * parent death signal covers a child stuck inside the driver. */
+    on_stop_signal(0);
+    int64_t deadline = monotonic_us() + 1500000;
+    while (atomic_load(clients) && monotonic_us() < deadline) {
+        reap_clients();
+        if (atomic_load(clients)) usleep(1000);
+    }
+    if (atomic_load(clients)) rc = 3;
+    close(child_events);
+    munmap(clients, sizeof(*clients));
+    return rc;
 }
 
 int main(int argc, char **argv) {
@@ -2333,22 +2385,8 @@ int main(int argc, char **argv) {
         sigaction(SIGINT, &sa, NULL);
         signal(SIGPIPE, SIG_IGN);
 
-        int rc = 0;
-        while (!g_stop) {
-            if (!wait_fd_or_stop(srv, POLLIN)) break;
-            int cli = accept4(srv, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-            if (cli < 0) {
-                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                rc = 3;
-                break;
-            }
-            if (!start_client(cli)) close(cli);
-        }
+        int rc = accept_clients(srv);
         close(srv);
-        on_stop_signal(0);
-        pthread_mutex_lock(&clients_lock);
-        while (clients) pthread_cond_wait(&clients_changed, &clients_lock);
-        pthread_mutex_unlock(&clients_lock);
         close(g_stop_pipe[0]);
         close(g_stop_pipe[1]);
         g_stop_pipe[0] = -1;

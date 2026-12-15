@@ -264,6 +264,9 @@ pub fn on_session_disconnected() {
     st.eye_stream_update_dirty = false;
     st.latest_tracking = None;
     st.latest_input_hold = None;
+    st.latest_views = None;
+    st.latest_recenter = None;
+    st.floor_y = None;
     st.mic_pcm.clear();
     st.host_pcm_ring.clear();
     st.host_audio_next_ns = 0;
@@ -272,6 +275,7 @@ pub fn on_session_disconnected() {
     st.pending_eye_frames.clear();
     st.pending_haptics.clear();
     st.pending_audio.clear();
+    st.last_game_audio_ns = 0;
 }
 
 pub fn push_tracking(sample: Tracking) {
@@ -533,6 +537,9 @@ pub fn on_game_detached() {
     st.last_eye_config = None;
     st.pending_eye_config = None;
     st.pending_eye_frames.clear();
+    st.pending_haptics.clear();
+    st.pending_audio.clear();
+    st.last_game_audio_ns = 0;
     if st.game_screen.is_some() {
         st.game_screen = None;
         st.game_screen_dirty = true;

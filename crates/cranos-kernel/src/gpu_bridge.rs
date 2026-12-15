@@ -2062,11 +2062,31 @@ pub fn pump_vr_bus(now_ns: u64) {
         if let ServiceState::Active(svc) = &mut *guard {
             let had_tx_before = svc.vr_bus.has_any_guest_tx();
             let mut pushed_any_tx = false;
+
+            // If the headset disconnected, revoke the active grant and GameRuns immediately even
+            // if the guest never sends GameDetach; keep the VrBus peer intact so a subsequent
+            // GameDetach from the guest still completes cleanly.
+            if !snap.connected
+                && let Some(active) = svc.vr_bus_attached.take()
+            {
+                let _ = svc.nvenc.set_vr_bus_enabled(active, false);
+                for peer in &mut svc.vr_bus_peers {
+                    if peer.grant == active {
+                        peer.attached_codec = None;
+                    }
+                    peer.last_session_epoch = 0;
+                }
+                actions.push(HostVrAction::GameDetach);
+            }
+
             for peer_idx in 0..svc.vr_bus_peers.len() {
                 let grant = svc.vr_bus_peers[peer_idx].grant;
                 while let Some(ev) = svc.vr_bus.pop_event(grant) {
                     match ev {
                         BusGuestEvent::Hello => {
+                            let busy_other = svc
+                                .vr_bus_attached
+                                .is_some_and(|active| active != grant);
                             let peer = &mut svc.vr_bus_peers[peer_idx];
                             peer.hello_seen = true;
                             peer.last_session_epoch = snap.session_epoch;
@@ -2075,9 +2095,17 @@ pub fn pump_vr_bus(now_ns: u64) {
                             peer.last_views_epoch = 0;
                             peer.last_recenter_epoch = 0;
                             peer.last_floor_epoch = 0;
+                            let hello_state = if busy_other {
+                                cranos_runtime::vr_bus::SessionState {
+                                    connected: false,
+                                    ..snap.session_state
+                                }
+                            } else {
+                                snap.session_state
+                            };
                             if svc
                                 .vr_bus
-                                .send(grant, BusMessage::SessionState(snap.session_state))
+                                .send(grant, BusMessage::SessionState(hello_state))
                                 .is_ok()
                             {
                                 pushed_any_tx = true;
@@ -2106,18 +2134,18 @@ pub fn pump_vr_bus(now_ns: u64) {
                             }
                         }
                         BusGuestEvent::GameAttach(attach) => {
-                            if snap.connected {
-                                if let Some(prev) = svc.vr_bus_attached
-                                    && prev != grant
-                                {
-                                    let _ = svc.nvenc.set_vr_bus_enabled(prev, false);
-                                }
+                            let busy_other = svc
+                                .vr_bus_attached
+                                .is_some_and(|active| active != grant);
+                            if snap.connected && !busy_other {
                                 if svc.nvenc.set_vr_bus_enabled(grant, true).is_ok() {
                                     svc.vr_bus_attached = Some(grant);
                                     let peer = &mut svc.vr_bus_peers[peer_idx];
                                     peer.attached_codec = Some(attach.codec);
                                     peer.annex_b_params = ParameterSets::default();
                                     peer.last_session_epoch = snap.session_epoch;
+                                    peer.last_tracking_epoch = 0;
+                                    peer.last_input_hold_epoch = 0;
                                     // Explicit SessionState echo after enabling op 7 eliminates
                                     // the cross-device race between hvc2 GameAttach and hvc1 op 7.
                                     let _ = svc
@@ -2140,9 +2168,15 @@ pub fn pump_vr_bus(now_ns: u64) {
                                 }
                             } else {
                                 let _ = svc.nvenc.set_vr_bus_enabled(grant, false);
-                                let _ = svc
-                                    .vr_bus
-                                    .send(grant, BusMessage::SessionState(snap.session_state));
+                                let _ = svc.vr_bus.send(
+                                    grant,
+                                    BusMessage::SessionState(
+                                        cranos_runtime::vr_bus::SessionState {
+                                            connected: false,
+                                            ..snap.session_state
+                                        },
+                                    ),
+                                );
                                 pushed_any_tx = true;
                             }
                         }
@@ -2151,6 +2185,12 @@ pub fn pump_vr_bus(now_ns: u64) {
                             svc.vr_bus_peers[peer_idx].attached_codec = None;
                             if svc.vr_bus_attached == Some(grant) {
                                 svc.vr_bus_attached = None;
+                                // Wake any waiting peers with the live SessionState on release.
+                                for other in &mut svc.vr_bus_peers {
+                                    if other.grant != grant {
+                                        other.last_session_epoch = 0;
+                                    }
+                                }
                                 actions.push(HostVrAction::GameDetach);
                             }
                         }
@@ -2219,20 +2259,30 @@ pub fn pump_vr_bus(now_ns: u64) {
                         }
                     }
                 }
+            }
 
-                // Sync host session changes and headset tracking/inputs down to ready peers.
+            // Pass 2: sync host session changes, focus-gated tracking/inputs, and eye-frame drain
+            // across all peers so a GameDetach in pass 1 wakes waiting peers on the same poll.
+            for peer_idx in 0..svc.vr_bus_peers.len() {
+                let grant = svc.vr_bus_peers[peer_idx].grant;
+                let busy_other = svc
+                    .vr_bus_attached
+                    .is_some_and(|active| active != grant);
                 let peer = &mut svc.vr_bus_peers[peer_idx];
                 if peer.hello_seen {
                     if peer.last_session_epoch != snap.session_epoch {
                         peer.last_session_epoch = snap.session_epoch;
-                        if !snap.connected {
-                            // Revoke NVENC op 7 immediately on headset loss while keeping VrBus
-                            // attachment alive until the guest sends GameDetach cleanly.
-                            let _ = svc.nvenc.set_vr_bus_enabled(grant, false);
-                        }
+                        let peer_state = if busy_other {
+                            cranos_runtime::vr_bus::SessionState {
+                                connected: false,
+                                ..snap.session_state
+                            }
+                        } else {
+                            snap.session_state
+                        };
                         if svc
                             .vr_bus
-                            .send(grant, BusMessage::SessionState(snap.session_state))
+                            .send(grant, BusMessage::SessionState(peer_state))
                             .is_ok()
                         {
                             pushed_any_tx = true;
@@ -2254,22 +2304,6 @@ pub fn pump_vr_bus(now_ns: u64) {
                         }
                     }
                     if snap.connected {
-                        if let Some((ep, ref t)) = snap.tracking
-                            && ep != peer.last_tracking_epoch
-                            && let Some(b) = cached_encode!(tracking_bytes, t)
-                            && svc.vr_bus.send(grant, BusMessage::Tracking(b)).is_ok()
-                        {
-                            peer.last_tracking_epoch = ep;
-                            pushed_any_tx = true;
-                        }
-                        if let Some((ep, ref ih)) = snap.input_hold
-                            && ep != peer.last_input_hold_epoch
-                            && let Some(b) = cached_encode!(input_hold_bytes, ih)
-                            && svc.vr_bus.send(grant, BusMessage::InputHold(b)).is_ok()
-                        {
-                            peer.last_input_hold_epoch = ep;
-                            pushed_any_tx = true;
-                        }
                         if let Some((ep, ref v)) = snap.views
                             && ep != peer.last_views_epoch
                             && let Some(b) = cached_encode!(views_bytes, v)
@@ -2294,6 +2328,24 @@ pub fn pump_vr_bus(now_ns: u64) {
                             pushed_any_tx = true;
                         }
                         if svc.vr_bus_attached == Some(grant) {
+                            if snap.session_state.focus {
+                                if let Some((ep, ref t)) = snap.tracking
+                                    && ep != peer.last_tracking_epoch
+                                    && let Some(b) = cached_encode!(tracking_bytes, t)
+                                    && svc.vr_bus.send(grant, BusMessage::Tracking(b)).is_ok()
+                                {
+                                    peer.last_tracking_epoch = ep;
+                                    pushed_any_tx = true;
+                                }
+                                if let Some((ep, ref ih)) = snap.input_hold
+                                    && ep != peer.last_input_hold_epoch
+                                    && let Some(b) = cached_encode!(input_hold_bytes, ih)
+                                    && svc.vr_bus.send(grant, BusMessage::InputHold(b)).is_ok()
+                                {
+                                    peer.last_input_hold_epoch = ep;
+                                    pushed_any_tx = true;
+                                }
+                            }
                             if snap.request_idr
                                 && svc.vr_bus.send(grant, BusMessage::RequestIdr).is_ok()
                             {
@@ -2610,6 +2662,9 @@ fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
             svc.vr_bus_peers.retain(|p| p.grant != grant);
             if svc.vr_bus_attached == Some(grant) {
                 svc.vr_bus_attached = None;
+                for other in &mut svc.vr_bus_peers {
+                    other.last_session_epoch = 0;
+                }
                 detached_vr_game = true;
             }
             let actions = svc

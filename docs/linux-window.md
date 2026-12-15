@@ -168,7 +168,11 @@ The test measures the interval from host input routing to the end of the first f
 
 The launcher advertises native XRGB support through `CRANOS_XRGB=1`. Older images still send RGBA. A new image keeps the RGBA path when an older host launches it. The X11 bridge uses XDamage notifications and periodically checks for missing updates.
 
-The X11 bridge and native Wayland compositor limit desktop updates to two per second during a VR stream. A guest with `CRANOS_VR_PORT` watches the dedicated `CRANOS_NVENC_DEVICE` with inotify. The encoder opens the device after a client connects. Its last close restores normal capture. The bridge also restores normal capture if the watch fails. The listening server alone leaves the display at its usual rate.
+The X11 bridge and native Wayland compositor limit desktop updates to two per second during a VR stream. A guest with `CRANOS_VR_PORT` tracks the encoder session. The listening server alone leaves the display at its usual rate.
+
+The shared GPU path watches the dedicated `CRANOS_NVENC_DEVICE` with inotify. The encoder opens the device after a client connects. Its last close restores normal capture.
+
+The direct GPU path uses `CRANOS_NVENC_SOCKET` when the guest has no encoder device. The encoder client connects once per streaming session. The bridge checks Linux's `/proc/net/unix` for a connected stream with that exact socket path. The check runs at most once per 100 ms while the desktop has work. The bridge never connects to the encoder. A disconnect or a failed observation restores normal capture.
 
 X11 checks the deadline before `XGetImage`. Wayland checks before Vulkan readback and desktop composition. A new Wayland commit can replace an older queued image. The compositor releases the older buffer and lets any submitted transfer finish. The input timer revisits pending work even when a client stops drawing.
 

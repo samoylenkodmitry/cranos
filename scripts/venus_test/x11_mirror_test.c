@@ -5,12 +5,14 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <pty.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include "../linux_app/frame_probe.h"
 
-static unsigned tick, reads, frames;
+static unsigned tick, elapsed, reads, frames;
 static uint64_t call(uint64_t, uintptr_t, uint64_t, uint64_t);
 #define CRANOS_X11_TEST
-#define probe_clock() (tick * 10000000ULL)
+#define probe_clock() ((tick + elapsed) * 10000000ULL)
 #define XGetImage(...) (++reads, XGetImage(__VA_ARGS__))
 #define XPending(d) (XSync(d, False), XPending(d))
 #define main run_x11
@@ -21,8 +23,30 @@ static Display *writer;
 static Window root;
 static char tty[128];
 static int encoder, wheel;
+static int listener = -1, client;
+static struct sockaddr_un endpoint = {.sun_family = AF_UNIX};
 static unsigned pixel;
 static int paced;
+
+static void start_stream(void) {
+    if (listener < 0) {
+        encoder = open(tty, O_RDWR | O_NOCTTY);
+    } else {
+        client = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(client >= 0 && !connect(client, (struct sockaddr *)&endpoint, sizeof(endpoint)));
+        encoder = accept(listener, NULL, NULL);
+        elapsed += 10; // Let the next socket observation run.
+    }
+    assert(encoder >= 0);
+}
+
+static void stop_stream(void) {
+    assert(!close(encoder));
+    if (listener >= 0) {
+        assert(!close(client));
+        elapsed += 10;
+    }
+}
 
 static void paint(unsigned color) {
     XSetWindowBackground(writer, root, color);
@@ -49,8 +73,7 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     case 2:
         // A listening host alone must not slow down the desktop.
         assert(reads == 3 && frames == 3);
-        encoder = open(tty, O_RDWR | O_NOCTTY);
-        assert(encoder >= 0);
+        start_stream();
         break;
     case 102:
         // 100 distinct repaints over one second. No catch-up burst.
@@ -70,12 +93,11 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     }
     case 154:
         assert(pixel == (paced ? 154U : 155U));
-        assert(!close(encoder));
+        stop_stream();
         break;
     case 155:
         assert(pixel == 156);
-        encoder = open(tty, O_RDWR | O_NOCTTY);
-        assert(encoder >= 0);
+        start_stream();
         break;
     case 157:
         assert(pixel == (paced ? 157U : 158U));
@@ -85,10 +107,14 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     case 206:
         // One damage event survived the wait, with no further repaints.
         assert(pixel == 158);
-        assert(!close(encoder));
+        stop_stream();
         break;
     case 207:
         assert(pixel == 208);
+        if (listener >= 0) {
+            assert(!close(listener));
+            assert(!unlink(endpoint.sun_path));
+        }
         puts("PASS desktop, wheel, disconnect and reconnect");
         exit(0);
     }
@@ -99,14 +125,23 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
 }
 
 int main(void) {
-    int master, slave;
-    assert(!openpty(&master, &slave, tty, NULL, NULL));
-    assert(!close(slave));
-    assert(!setenv("CRANOS_NVENC_DEVICE", tty, 1));
+    const char *path = getenv("CRANOS_NVENC_SOCKET");
+    if (path) {
+        assert(strlen(path) < sizeof(endpoint.sun_path));
+        strcpy(endpoint.sun_path, path);
+        listener = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(listener >= 0 && !bind(listener, (struct sockaddr *)&endpoint, sizeof(endpoint)));
+        assert(!listen(listener, 1));
+    } else {
+        int master, slave;
+        assert(!openpty(&master, &slave, tty, NULL, NULL));
+        assert(!close(slave));
+        assert(!setenv("CRANOS_NVENC_DEVICE", tty, 1));
+    }
     assert(!setenv("CRANOS_XRGB", "1", 1));
     paced = getenv("CRANOS_VR_PORT") && !getenv("CRANOS_VR_MIRROR_FPS");
     struct desktop_mirror watch = mirror_watch();
-    if (paced) {
+    if (paced && !path) {
         assert(watch.fd >= 0);
         int wd = inotify_add_watch(watch.fd, tty, IN_MASK_ADD | IN_OPEN);
         assert(wd >= 0 && !inotify_rm_watch(watch.fd, wd));

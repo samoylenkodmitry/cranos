@@ -6,7 +6,7 @@ use crate::render::Backend;
 use alloc::{format, string::String, vec::Vec};
 
 pub const MAX_BYTES: usize = 4096;
-const MAX_ENTRIES: usize = 5;
+pub const MAX_ENTRIES: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -369,9 +369,19 @@ mod tests {
             assert!(parse(text.as_bytes()).is_err(), "{row}");
         }
         assert!(parse(&[0xff]).is_err());
+        assert!(parse(&[b' '; MAX_BYTES]).is_ok());
         assert!(parse(&[b' '; MAX_BYTES + 1]).is_err());
-        assert!(parse(b"one a A\none b B\none c C\none d D\none e E").is_ok());
-        assert!(parse(b"one a A\none b B\none c C\none d D\none e E\none f F").is_err());
+        let eight = b"one a A\none b B\none c C\none d D\none e E\none f F\none g G\none h H\n";
+        assert_eq!(parse(eight).unwrap().len(), MAX_ENTRIES);
+        let mut exact_max = eight.to_vec();
+        exact_max.resize(MAX_BYTES, b' ');
+        assert_eq!(parse(&exact_max).unwrap().len(), MAX_ENTRIES);
+        exact_max.push(b' ');
+        assert!(parse(&exact_max).is_err());
+        assert!(
+            parse(b"one a A\none b B\none c C\none d D\none e E\none f F\none g G\none h H\none i I")
+                .is_err()
+        );
     }
 
     #[test]

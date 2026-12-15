@@ -134,7 +134,8 @@ class ImageCatalogTests(unittest.TestCase):
             (["--vcpus", "0"], "invalid choice"),
             (["--vcpus", "9"], "invalid choice"),
             (["--direct-gpu", "--venus", ".", "--steam", ".", "--web", "one",
-              "--calculator"], "five entries"),
+              "--calculator", "--venus-check", "--nvenc-probe",
+              "--share", "chrome,steam"], "eight entries"),
         ):
             with self.subTest(flags=flags):
                 result = subprocess.run(
@@ -143,6 +144,53 @@ class ImageCatalogTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
+
+    def test_six_and_eight_entry_catalog_roundtrip_and_limits(self):
+        sys.path.insert(0, str(HERE))
+        try:
+            import build
+        finally:
+            sys.path.pop(0)
+        # Six entries (2 Chrome + Calc + Wine + 2 Steam) roundtrip through build.py and cranos-runtime.
+        rows6, scripts6 = self.catalog("--direct-gpu", "--venus", ".", extra=("--calculator",))
+        self.assertEqual(len(rows6), 6)
+        self.assertEqual(len(scripts6), 2)
+        # Eight entries (add VenusCheck + NVENC probe) also roundtrip through the runtime parser.
+        rows8, _ = self.catalog(
+            "--direct-gpu", "--venus", ".",
+            extra=("--calculator", "--venus-check", "--nvenc-probe"),
+        )
+        self.assertEqual(len(rows8), build.MAX_CATALOG_ENTRIES)
+        # Byte-limit enforcement in both builder and runtime parser.
+        oversized = ("one a A\n" * 1) + (" " * (build.MAX_CATALOG_BYTES - 7))
+        self.assertEqual(len(oversized.encode("utf-8")), build.MAX_CATALOG_BYTES + 1)
+        bad_bytes = subprocess.run(
+            ["cargo", "+nightly", "run", "-q", "-p", "cranos-runtime", "--example", "linux_catalog"],
+            cwd=HERE.parents[1], input=oversized, text=True, capture_output=True,
+        )
+        self.assertNotEqual(bad_bytes.returncode, 0)
+        orig_limit = build.MAX_CATALOG_BYTES
+        try:
+            build.MAX_CATALOG_BYTES = 16
+            import io
+            from contextlib import redirect_stderr
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                build.parse_args(["--out", "unused", "--calculator"])
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("exceeds 16 bytes", err.getvalue())
+        finally:
+            build.MAX_CATALOG_BYTES = orig_limit
+        # Duplicate label and duplicate target rejection in the runtime parser.
+        for dup in (
+            "desktop a Same\ndesktop b Same\n",
+            "desktop a+render=venus First\ndesktop a+render=venus Second\n",
+        ):
+            bad_dup = subprocess.run(
+                ["cargo", "+nightly", "run", "-q", "-p", "cranos-runtime", "--example", "linux_catalog"],
+                cwd=HERE.parents[1], input=dup, text=True, capture_output=True,
+            )
+            self.assertNotEqual(bad_dup.returncode, 0, dup)
 
     def test_chrome_uses_the_selected_wayland_renderer(self):
         with tempfile.TemporaryDirectory() as td:

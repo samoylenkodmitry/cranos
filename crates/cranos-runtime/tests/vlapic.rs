@@ -107,7 +107,7 @@ fn sub_millisecond_timer_deadline_and_host_oneshot_ticks() {
     assert_eq!(lapic.next_timer_deadline(), Some(1_000 + 1_750_000));
     assert_eq!(lapic.remaining_timer_cycles(1_000), Some(1_750_000));
     assert_eq!(
-        oneshot_host_lapic_ticks(1_750_000, tsc_hz, host_ticks_per_ms),
+        oneshot_host_lapic_ticks(1_750_000, tsc_hz, host_ticks_per_ms, 16),
         Some(3_125)
     );
 
@@ -118,18 +118,24 @@ fn sub_millisecond_timer_deadline_and_host_oneshot_ticks() {
 
     // Overdue deadline returns Some(0) cycles and clamps to 1 host tick (never 0).
     assert_eq!(lapic.remaining_timer_cycles(2_000_000), Some(0));
-    assert_eq!(oneshot_host_lapic_ticks(0, tsc_hz, host_ticks_per_ms), Some(1));
-    assert_eq!(oneshot_host_lapic_ticks(1, tsc_hz, host_ticks_per_ms), Some(1));
+    assert_eq!(oneshot_host_lapic_ticks(0, tsc_hz, host_ticks_per_ms, 16), Some(1));
+    assert_eq!(oneshot_host_lapic_ticks(1, tsc_hz, host_ticks_per_ms, 16), Some(1));
 
-    // >= 1 ms stays on the default 1 ms periodic timer (None).
+    // 8.33 ms (120 Hz frame) fits cleanly inside a 16 ms one-shot without 1 kHz interruptions.
     assert_eq!(
-        oneshot_host_lapic_ticks(3_500_000, tsc_hz, host_ticks_per_ms),
-        None
+        oneshot_host_lapic_ticks(29_155_000, tsc_hz, host_ticks_per_ms, 16),
+        Some(52_063)
+    );
+    // Deadlines beyond max_horizon_ms cap cleanly at max_horizon_ms * host_ticks_per_ms.
+    assert_eq!(
+        oneshot_host_lapic_ticks(100_000_000, tsc_hz, host_ticks_per_ms, 16),
+        Some(16 * host_ticks_per_ms)
     );
     assert_eq!(
-        oneshot_host_lapic_ticks(10_000_000, tsc_hz, host_ticks_per_ms),
-        None
+        oneshot_host_lapic_ticks(3_500_000, tsc_hz, host_ticks_per_ms, 1),
+        Some(host_ticks_per_ms)
     );
-    assert_eq!(oneshot_host_lapic_ticks(100, 0, host_ticks_per_ms), None);
-    assert_eq!(oneshot_host_lapic_ticks(100, tsc_hz, 0), None);
+    assert_eq!(oneshot_host_lapic_ticks(100, 0, host_ticks_per_ms, 16), None);
+    assert_eq!(oneshot_host_lapic_ticks(100, tsc_hz, 0, 16), None);
+    assert_eq!(oneshot_host_lapic_ticks(100, tsc_hz, host_ticks_per_ms, 0), None);
 }

@@ -23,10 +23,10 @@ use crate::npt::NptTable;
 use crate::pci_passthrough::GpuPassthroughRuntime;
 use crate::smp::ApHandle;
 use crate::svm::{
-    EFER_LMA, EFER_LME, EFER_NXE, EFER_SVME, FxState, GuestRegs, HC_CANCEL_ON_UNMAP, HC_CLOCK,
-    HC_NET_RECV, HC_NET_SEND, HC_SHUTDOWN, HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT,
-    HC_WINDOW_MARK, HC_WINDOW_POLL_EVENT, HC_WINDOW_PRESENT, HC_WINDOW_PRESENT_GVA,
-    HC_WINDOW_XRGB_GVA, LAST_WINDOW_H, LAST_WINDOW_PRESENTS, LAST_WINDOW_W, MAX_VM_WINDOW_H,
+    EFER_LMA, EFER_LME, EFER_NXE, EFER_SVME, GuestRegs, HC_CANCEL_ON_UNMAP, HC_CLOCK, HC_NET_RECV,
+    HC_NET_SEND, HC_SHUTDOWN, HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_WINDOW_MARK,
+    HC_WINDOW_POLL_EVENT, HC_WINDOW_PRESENT, HC_WINDOW_PRESENT_GVA, HC_WINDOW_XRGB_GVA,
+    INTERCEPT_XSETBV, LAST_WINDOW_H, LAST_WINDOW_PRESENTS, LAST_WINDOW_W, MAX_VM_WINDOW_H,
     MAX_VM_WINDOW_W, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3, SAVE_CR4,
     SAVE_CS, SAVE_CSTAR, SAVE_DR6, SAVE_DR7, SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_FS_BASE,
     SAVE_G_PAT, SAVE_GDTR, SAVE_GS, SAVE_GS_BASE, SAVE_IDTR, SAVE_KERNEL_GS_BASE, SAVE_LDTR,
@@ -36,8 +36,9 @@ use crate::svm::{
     VMCB_INTERCEPT_EXCEPTIONS, VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA,
     VMCB_MSRPM_BASE_PA, VMCB_N_CR3, VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMEXIT_CPUID,
     VMEXIT_HLT, VMEXIT_INTR, VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_PAUSE,
-    VMEXIT_VMMCALL, Window, execute_vmrun_regs, pending_device_irq, rd_u64, rdmsr, wr_u8, wr_u32,
-    wr_u64, write_seg, wrmsr,
+    VMEXIT_VMMCALL, VMEXIT_XSETBV, Window, XsaveState, handle_guest_xsetbv, pending_device_irq,
+    probe_host_xsave_avx, rd_u64, rdmsr, run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg,
+    wrmsr,
 };
 use crate::svm_mmio::{ApBlkChannel, MmioBus, MmioOp};
 use crate::sync::SpinMutex;
@@ -370,11 +371,14 @@ struct SmpShared<'a> {
     pub(crate) window: Option<Window>,
     pub(crate) surface: Option<Binding>,
     pub(crate) direct_gpu: bool,
+    pub(crate) has_gpu_ctrl: bool,
     pub(crate) venus_grant: Option<(cranos_runtime::gpu_service::ClientGrant, bool)>,
     // Drop order matches `svm.rs`: `devices` (`pci_rt`) drops before `npt`.
     pub(crate) devices: SpinMutex<SmpDevices<'a>>,
     pub(crate) npt: SpinMutex<Option<NptTable>>,
     pub(crate) npt_gen: AtomicU64,
+    pub(crate) vcpu0_pit_unmasked: AtomicBool,
+    pub(crate) vcpu0_dev_irq_hint: AtomicBool,
     pub(crate) stop: AtomicBool,
     notify: [VcpuNotify; MAX_VM_VCPUS],
     proxy: BspVmProxy,
@@ -493,12 +497,22 @@ impl Drop for DedicatedApGroupGuard<'_, '_> {
     }
 }
 
-unsafe fn init_vmcb_64_bsp(v: u64, shared: &SmpShared<'_>, entry_gpa: u64, initial_rsp: u64) {
+unsafe fn init_vmcb_64_bsp(
+    v: u64,
+    shared: &SmpShared<'_>,
+    entry_gpa: u64,
+    initial_rsp: u64,
+    intercept_xsetbv: bool,
+) {
     unsafe {
         core::ptr::write_bytes(v as *mut u8, 0, 4096);
         wr_u32(v, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8);
         wr_u32(v, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-        wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1));
+        wr_u32(
+            v,
+            VMCB_INTERCEPT_MISC2,
+            (1 << 0) | (1 << 1) | if intercept_xsetbv { INTERCEPT_XSETBV } else { 0 },
+        );
         wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
         wr_u64(v, VMCB_IOPM_BASE_PA, shared.iopm_pa);
         wr_u64(v, VMCB_MSRPM_BASE_PA, shared.msrpm_pa);
@@ -529,12 +543,21 @@ unsafe fn init_vmcb_64_bsp(v: u64, shared: &SmpShared<'_>, entry_gpa: u64, initi
     }
 }
 
-unsafe fn init_vmcb_real_mode_sipi(v: u64, shared: &SmpShared<'_>, sipi_vector: u8) {
+unsafe fn init_vmcb_real_mode_sipi(
+    v: u64,
+    shared: &SmpShared<'_>,
+    sipi_vector: u8,
+    intercept_xsetbv: bool,
+) {
     unsafe {
         core::ptr::write_bytes(v as *mut u8, 0, 4096);
         wr_u32(v, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8);
         wr_u32(v, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-        wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1));
+        wr_u32(
+            v,
+            VMCB_INTERCEPT_MISC2,
+            (1 << 0) | (1 << 1) | if intercept_xsetbv { INTERCEPT_XSETBV } else { 0 },
+        );
         wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
         wr_u64(v, VMCB_IOPM_BASE_PA, shared.iopm_pa);
         wr_u64(v, VMCB_MSRPM_BASE_PA, shared.msrpm_pa);
@@ -574,7 +597,8 @@ unsafe fn init_vmcb_real_mode_sipi(v: u64, shared: &SmpShared<'_>, sipi_vector: 
 enum ApHostTimer {
     Periodic1ms,
     Oneshot {
-        deadline_tsc: u64,
+        deadline_tsc: Option<u64>,
+        horizon_ms: u32,
         expired_possible: bool,
     },
 }
@@ -584,19 +608,47 @@ fn sync_ap_host_timer(
     now_tsc: u64,
     tsc_hz: u64,
     host_ticks_per_ms: u32,
+    need_1ms_poll: bool,
+    halted: bool,
     host_timer: &mut ApHostTimer,
 ) {
+    let max_horizon_ms = if need_1ms_poll {
+        1
+    } else if halted {
+        16
+    } else {
+        4
+    };
     if let Some(deadline) = vlapic.next_timer_deadline()
         && let Some(rem) = vlapic.remaining_timer_cycles(now_tsc)
-        && let Some(ticks) =
-            cranos_runtime::vlapic::oneshot_host_lapic_ticks(rem, tsc_hz, host_ticks_per_ms)
+        && let Some(ticks) = cranos_runtime::vlapic::oneshot_host_lapic_ticks(
+            rem,
+            tsc_hz,
+            host_ticks_per_ms,
+            if need_1ms_poll { 1 } else { 16 },
+        )
     {
         let desired = ApHostTimer::Oneshot {
-            deadline_tsc: deadline,
+            deadline_tsc: Some(deadline),
+            horizon_ms: if need_1ms_poll { 1 } else { 16 },
             expired_possible: false,
         };
         if *host_timer != desired {
             crate::smp::arm_ap_oneshot_timer_ticks(ticks);
+            *host_timer = desired;
+        }
+        return;
+    }
+    if !need_1ms_poll && host_ticks_per_ms > 0 {
+        let desired = ApHostTimer::Oneshot {
+            deadline_tsc: None,
+            horizon_ms: max_horizon_ms,
+            expired_possible: false,
+        };
+        if *host_timer != desired {
+            crate::smp::arm_ap_oneshot_timer_ticks(
+                host_ticks_per_ms.saturating_mul(max_horizon_ms).max(1),
+            );
             *host_timer = desired;
         }
         return;
@@ -627,10 +679,20 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
         core::ptr::write_bytes(runner.pages.host_vmcb_pa as *mut u8, 0, 4096);
     }
 
+    let host_xsave = probe_host_xsave_avx();
+    let intercept_xsetbv = host_xsave.is_some();
     let mut regs = GuestRegs::default();
     if vcpu_id == 0 {
         regs.rsi = runner.initial_rsi;
-        unsafe { init_vmcb_64_bsp(v, shared, runner.entry_gpa, runner.initial_rsp) };
+        unsafe {
+            init_vmcb_64_bsp(
+                v,
+                shared,
+                runner.entry_gpa,
+                runner.initial_rsp,
+                intercept_xsetbv,
+            )
+        };
     } else {
         // Wait in C1 HLT until guest vCPU 0 sends SIPI (or the VM stops).
         let sipi = loop {
@@ -643,11 +705,12 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
             }
             unsafe { asm!("sti; hlt; cli", options(nomem, nostack)) };
         };
-        unsafe { init_vmcb_real_mode_sipi(v, shared, sipi) };
+        unsafe { init_vmcb_real_mode_sipi(v, shared, sipi, intercept_xsetbv) };
     }
 
-    let mut host_fx = FxState::reset_default();
-    let mut guest_fx = FxState::reset_default();
+    let mut host_fx = XsaveState::reset_default();
+    let mut guest_fx = XsaveState::reset_default();
+    let mut guest_xcr0: u64 = 1;
     let mut vlapic = VirtualLapic::new(vcpu_id, shared.tsc_hz);
     let mut apic_base: u64 = 0xFEE0_0800 | if vcpu_id == 0 { 0x100 } else { 0 };
     let mut local_npt_gen = shared.npt_gen.load(Ordering::Acquire);
@@ -709,12 +772,20 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
             }
 
             // 2. vCPU 0 services Venus completions, direct-GPU MSIs, and legacy PIC/PIT IRQs.
-            // Drain physical GPU MSI-X unconditionally (even when `vCPU 0` already has a timer
-            // vector in `VMCB_EVENTINJ`) so GPU completions targeting `vCPU 1..N` are dispatched
-            // via IPI immediately instead of waiting for `vCPU 0`'s next `#VMEXIT`.
+            // Lock `shared.devices` only when a host GPU MSI fired, Venus/gpu_ctrl is active,
+            // legacy PIT IRQ 0 is unmasked, or a device MMIO/IO exit raised `vcpu0_dev_irq_hint`.
             if vcpu_id == 0 {
+                let msi_pending = shared.direct_gpu && crate::idt::has_gpu_msi_pending();
+                let eventinj_free = (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0;
+                let need_dev_poll = msi_pending
+                    || (eventinj_free
+                        && (shared.has_gpu_ctrl
+                            || shared.venus_grant.is_some()
+                            || shared.vcpu0_pit_unmasked.load(Ordering::Acquire)
+                            || shared.vcpu0_dev_irq_hint.swap(false, Ordering::AcqRel)));
+                if need_dev_poll {
                 let mut dev = shared.devices.lock();
-                if let Some(pci) = dev.pci_rt.as_mut() {
+                if msi_pending && let Some(pci) = dev.pci_rt.as_mut() {
                     let mut any_msi = false;
                     pci.drain_pending_guest_irqs(|msi_vec, dest_id, logical| {
                         any_msi = true;
@@ -805,13 +876,24 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     VMCB_EVENTINJ,
                                     (1u64 << 31) | (d.pic_vec_base.wrapping_add(irq) as u64),
                                 );
+                                let mut peek_more = d.next_device_irq;
+                                if pending_device_irq(&d.mmio_bus, d.pic_imr, &mut peek_more)
+                                    .is_some()
+                                {
+                                    shared.vcpu0_dev_irq_hint.store(true, Ordering::Release);
+                                }
                             }
                         }
-                    } else if pic_ok && !vintr_armed {
+                    } else if pic_ok {
                         let mut peek_next = d.next_device_irq;
-                        let pic_pending = ((d.pic_imr & 1) == 0 && d.pit.due(now))
-                            || pending_device_irq(&d.mmio_bus, d.pic_imr, &mut peek_next).is_some();
-                        if pic_pending {
+                        let dev_pending =
+                            pending_device_irq(&d.mmio_bus, d.pic_imr, &mut peek_next).is_some();
+                        if dev_pending {
+                            shared.vcpu0_dev_irq_hint.store(true, Ordering::Release);
+                        }
+                        let pic_pending =
+                            ((d.pic_imr & 1) == 0 && d.pit.due(now)) || dev_pending;
+                        if pic_pending && !vintr_armed {
                             wr_u32(v, VMCB_INT_CTL, V_IRQ_ARM);
                             wr_u8(v, VMCB_INT_CTL + 4, d.pic_vec_base);
                             wr_u32(
@@ -823,7 +905,11 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                         }
                     }
                 }
+                }
             }
+
+            let need_1ms_poll = vcpu_id == 0
+                && (shared.has_gpu_ctrl || shared.vcpu0_pit_unmasked.load(Ordering::Acquire));
 
             if halted {
                 if (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0 {
@@ -835,6 +921,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                         || vlapic.timer_due(check_now)
                         || (vcpu_id == 0
                             && (crate::idt::has_gpu_msi_pending()
+                                || shared.vcpu0_dev_irq_hint.load(Ordering::Acquire)
                                 || shared.venus_grant.is_some_and(|(g, nv)| {
                                     crate::gpu_bridge::has_guest_work_for_grant(g, nv)
                                 })));
@@ -844,6 +931,8 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             check_now,
                             shared.tsc_hz,
                             host_ticks_per_ms,
+                            need_1ms_poll,
+                            true,
                             &mut host_timer,
                         );
                         asm!("sti; hlt; cli", options(nomem, nostack));
@@ -870,14 +959,18 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                 core::arch::x86_64::_rdtsc(),
                 shared.tsc_hz,
                 host_ticks_per_ms,
+                need_1ms_poll,
+                false,
                 &mut host_timer,
             );
-            execute_vmrun_regs(
+            run_vmrun_with_state(
                 v,
                 runner.pages.host_vmcb_pa,
                 &mut regs,
                 &mut host_fx,
                 &mut guest_fx,
+                host_xsave,
+                guest_xcr0,
             );
             wr_u8(v, VMCB_TLB_CONTROL, 0);
 
@@ -911,43 +1004,34 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     let sub = regs.rcx as u32;
                     let (mut a, mut b, mut c, mut d) = match leaf {
                         0x4000_0000 => (0x4000_0000, 0x6E61_7243, 0x694D_534F, 0x566F_7263),
-                        0xA | 0xB | 0xF | 0x10 | 0x1F | 0x8000_001D | 0x8000_001E | 0x8000_001F => {
-                            (0, 0, 0, 0)
-                        }
+                        0xD => cranos_runtime::svm_xstate::cpuid_xsave_leaf(
+                            sub,
+                            guest_xcr0,
+                            host_xsave.map_or(0, |x| x.host_sub1_eax),
+                            host_xsave.is_some(),
+                        ),
+                        0xA | 0xB | 0xC | 0xF | 0x10 | 0x1F | 0x8000_001D | 0x8000_001E
+                        | 0x8000_001F => (0, 0, 0, 0),
                         _ => crate::ring0::cpuid_read(leaf, sub),
                     };
                     if leaf == 0 {
-                        a = a.min(0x9);
+                        a = a.min(if host_xsave.is_some() { 0xD } else { 0x9 });
                     } else if leaf == 1 {
-                        // Hide MWAIT, FMA, x2APIC, TSC-Deadline, XSAVE, OSXSAVE, AVX, F16C;
-                        // expose HYPERVISOR, APIC, HTT. VirtualLapic implements classic LAPIC
-                        // timer (0x380/0x390), not MSR_IA32_TSC_DEADLINE (0x6E0).
-                        let hide = (1 << 3)
-                            | (1 << 12)
-                            | (1 << 21)
-                            | (1 << 24)
-                            | (1 << 26)
-                            | (1 << 27)
-                            | (1 << 28)
-                            | (1 << 29);
-                        c = (c & !hide) | (1 << 31);
+                        c = cranos_runtime::svm_xstate::filter_cpuid_leaf1_ecx(
+                            c,
+                            rd_u64(v, SAVE_CR4),
+                            host_xsave.is_some(),
+                        );
                         b = (b & 0x0000_FFFF)
                             | ((vcpu_id as u32) << 24)
                             | ((shared.vcpu_count as u32) << 16);
                         d |= (1 << 9) | (1 << 28);
                     } else if leaf == 7 && sub == 0 {
-                        // Hide AVX2, AVX-512, and RDT-M (12) / RDT-A (15) (resctrl requires host L3/QOS MSRs).
-                        b &= !((1 << 5)
-                            | (1 << 12)
-                            | (1 << 15)
-                            | (1 << 16)
-                            | (1 << 17)
-                            | (1 << 21)
-                            | (1 << 26)
-                            | (1 << 27)
-                            | (1 << 28)
-                            | (1 << 30)
-                            | (1 << 31));
+                        b = cranos_runtime::svm_xstate::filter_cpuid_leaf7_ebx(
+                            b,
+                            host_xsave.is_some(),
+                            true,
+                        );
                         c &= !(1 << 22); // Hide RDPID (host TSC_AUX is not virtualized per vCPU)
                     } else if leaf == 0x8000_0001 {
                         // Hide nested SVM, IBS, SKINIT, WDT, TopoExt, unemulated PMU/uncore, MONITORX.
@@ -973,6 +1057,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     regs.rdx = d as u64;
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     wr_u64(v, SAVE_RIP, if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 2 });
+                }
+                VMEXIT_XSETBV => {
+                    handle_guest_xsetbv(v, &regs, host_xsave, &mut guest_xcr0);
                 }
                 VMEXIT_MSR => {
                     let msr = regs.rcx as u32;
@@ -1117,6 +1204,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                 if (byte & 0x10) != 0 {
                                     dev.pic_icw_step = 1;
                                     dev.pic_has_icw4 = (byte & 1) != 0;
+                                    shared.vcpu0_pit_unmasked.store(false, Ordering::Release);
                                 }
                             } else if port == 0x21 {
                                 match dev.pic_icw_step {
@@ -1128,6 +1216,13 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     3 => dev.pic_icw_step = 0,
                                     _ => dev.pic_imr = byte,
                                 }
+                                let pit_active = dev.pic_icw_step == 0
+                                    && dev.pic_vec_base >= 0x20
+                                    && (dev.pic_imr & 1) == 0;
+                                shared
+                                    .vcpu0_pit_unmasked
+                                    .store(pit_active, Ordering::Release);
+                                shared.vcpu0_dev_irq_hint.store(true, Ordering::Release);
                             } else {
                                 let d = &mut *dev;
                                 d.uart.write_port(port, byte, &mut d.serial_out);
@@ -1283,7 +1378,8 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             if dev.mmio_bus.has_gpu_ctrl() {
                                 let _ = dev.mmio_bus.pump_gpu_ctrl(shared.gbase, shared.ram_size);
                             }
-                            // Wake vCPU 0 if a secondary vCPU triggered a virtio IRQ.
+                            // Signal vCPU 0 to check virtio/device PIC IRQs on its next pass.
+                            shared.vcpu0_dev_irq_hint.store(true, Ordering::Release);
                             if vcpu_id != 0 {
                                 crate::smp::wake_ap(
                                     shared.notify[0].host_apic_id.load(Ordering::Acquire),
@@ -1699,6 +1795,7 @@ pub(crate) async fn run_smp_guest<'a>(
 
     SMP_APP_BLK_CHANNEL.reset();
     SMP_APP_VOL_CHANNEL.reset();
+    let has_gpu_ctrl = args.devices.mmio_bus.has_gpu_ctrl();
     let shared = Box::new(SmpShared {
         gbase: args.gbase,
         ram_size: args.ram_size,
@@ -1711,9 +1808,12 @@ pub(crate) async fn run_smp_guest<'a>(
         window: args.window,
         surface: args.surface,
         direct_gpu: args.direct_gpu,
+        has_gpu_ctrl,
         venus_grant: args.venus_grant,
         npt: SpinMutex::new(args.npt),
         npt_gen: AtomicU64::new(0),
+        vcpu0_pit_unmasked: AtomicBool::new(false),
+        vcpu0_dev_irq_hint: AtomicBool::new(true),
         devices: SpinMutex::new(args.devices),
         stop: AtomicBool::new(false),
         notify: [const { VcpuNotify::new() }; MAX_VM_VCPUS],

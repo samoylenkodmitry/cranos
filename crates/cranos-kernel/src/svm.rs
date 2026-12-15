@@ -107,6 +107,8 @@ pub(crate) const VMEXIT_HLT: u64 = 0x78;
 pub(crate) const VMEXIT_IOIO: u64 = 0x7B;
 pub(crate) const VMEXIT_MSR: u64 = 0x7C;
 pub(crate) const VMEXIT_VMMCALL: u64 = 0x81;
+pub(crate) const VMEXIT_XSETBV: u64 = 0x8D;
+pub(crate) const INTERCEPT_XSETBV: u32 = 1 << 13;
 pub(crate) const VMEXIT_NPF: u64 = 0x400;
 const SHARED_FB_GPA: u64 = 0x0010_0000;
 const MAX_SERIAL_BYTES: usize = 64 * 1024;
@@ -528,6 +530,11 @@ unsafe fn configure_gpu_service_screen_info(
 }
 
 #[inline]
+pub(crate) unsafe fn rd_u8(base: u64, off: usize) -> u8 {
+    unsafe { ((base as usize + off) as *const u8).read_volatile() }
+}
+
+#[inline]
 pub(crate) unsafe fn rd_u64(base: u64, off: usize) -> u64 {
     unsafe { core::ptr::read_volatile((base as *const u8).add(off) as *const u64) }
 }
@@ -542,14 +549,105 @@ pub(crate) unsafe fn write_seg(vmcb: u64, off: usize, selector: u16, attrib: u16
 }
 
 #[repr(C, align(64))]
-pub(crate) struct FxState([u8; 512]);
+pub(crate) struct XsaveState([u8; 832]);
 
-impl FxState {
+impl XsaveState {
     pub(crate) fn reset_default() -> Self {
-        let mut s = Self([0u8; 512]);
+        let mut s = Self([0u8; 832]);
         s.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
         s.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+        // XSTATE_BV = x87 | SSE so XRSTOR64 loads FCW/MXCSR and initializes YMM_Hi128 to zero.
+        s.0[512..520].copy_from_slice(&0x3u64.to_le_bytes());
         s
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct HostXsaveCaps {
+    pub(crate) host_xcr0: u64,
+    pub(crate) host_sub1_eax: u32,
+}
+
+#[repr(C)]
+struct Xcr0Pair {
+    host: u64,
+    guest: u64,
+}
+
+/// Probes whether the current physical core supports standard 832-byte `XSAVE64`/`XRSTOR64`
+/// with `x87 | SSE | AVX` enabled in host `XCR0`.
+pub(crate) fn probe_host_xsave_avx() -> Option<HostXsaveCaps> {
+    let (_, _, c1, _) = ring0::cpuid_read(1, 0);
+    let required = (1u32 << 26) | (1u32 << 27) | (1u32 << 28); // XSAVE | OSXSAVE | AVX
+    if (c1 & required) != required {
+        return None;
+    }
+    let (a0, _, _, _) = ring0::cpuid_read(0xD, 0);
+    if (a0 & 0x7) != 0x7 {
+        return None;
+    }
+    let (a2, b2, _, _) = ring0::cpuid_read(0xD, 2);
+    if a2 != cranos_runtime::svm_xstate::YMM_HI_SIZE
+        || b2 != cranos_runtime::svm_xstate::YMM_HI_OFFSET
+    {
+        return None;
+    }
+    let (lo, hi): (u32, u32);
+    unsafe {
+        asm!(
+            "xgetbv",
+            in("ecx") 0u32,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack)
+        );
+    }
+    let host_xcr0 = (lo as u64) | ((hi as u64) << 32);
+    if (host_xcr0 & 0x7) != 0x7 {
+        return None;
+    }
+    let (host_sub1_eax, _, _, _) = ring0::cpuid_read(0xD, 1);
+    Some(HostXsaveCaps {
+        host_xcr0,
+        host_sub1_eax,
+    })
+}
+
+/// Handles `VMEXIT_XSETBV` (`0x8D`), validating the guest `XCR0` value and injecting `#GP(0)`
+/// on privilege, `CR4.OSXSAVE`, or invalid-bit violations.
+pub(crate) unsafe fn handle_guest_xsetbv(
+    vmcb_pa: u64,
+    regs: &GuestRegs,
+    host_xsave: Option<HostXsaveCaps>,
+    guest_xcr0: &mut u64,
+) {
+    let cpl = unsafe { rd_u8(vmcb_pa, SAVE_CPL) };
+    let cr4 = unsafe { rd_u64(vmcb_pa, SAVE_CR4) };
+    let eax = unsafe { rd_u64(vmcb_pa, SAVE_RAX) } as u32;
+    let valid = host_xsave.and_then(|caps| {
+        if cpl != 0 || (cr4 & (1 << 18)) == 0 {
+            return None;
+        }
+        cranos_runtime::svm_xstate::validate_guest_xsetbv(
+            regs.rcx as u32,
+            eax,
+            regs.rdx as u32,
+            caps.host_xcr0,
+        )
+    });
+    if let Some(new_xcr0) = valid {
+        *guest_xcr0 = new_xcr0;
+        let nrip = unsafe { rd_u64(vmcb_pa, VMCB_NEXT_RIP) };
+        let next = if nrip != 0 {
+            nrip
+        } else {
+            unsafe { rd_u64(vmcb_pa, SAVE_RIP) }.wrapping_add(3)
+        };
+        unsafe { wr_u64(vmcb_pa, SAVE_RIP, next) };
+    } else {
+        // Inject #GP(0): Valid | ErrorCodeValid | Exception (3) | Vector 13.
+        unsafe { wr_u64(vmcb_pa, VMCB_EVENTINJ, (1u64 << 31) | (1u64 << 11) | (3u64 << 8) | 13) };
     }
 }
 
@@ -560,8 +658,8 @@ pub(crate) unsafe fn execute_vmrun_regs(
     vmcb_pa: u64,
     host_vmcb_pa: u64,
     regs: *mut GuestRegs,
-    host_fx: *mut FxState,
-    guest_fx: *mut FxState,
+    host_fx: *mut XsaveState,
+    guest_fx: *mut XsaveState,
 ) {
     unsafe {
         asm!(
@@ -651,6 +749,166 @@ pub(crate) unsafe fn execute_vmrun_regs(
             out("r9") _,
             options(preserves_flags)
         );
+    }
+}
+
+/// Executes one AMD `SVM` `VMRUN` entry/exit cycle preserving full `x87 | SSE | AVX` state
+/// (`XSAVE64`/`XRSTOR64` with mask `0x7`) and isolated guest `XCR0`.
+#[inline(never)]
+pub(crate) unsafe fn execute_vmrun_regs_xsave(
+    vmcb_pa: u64,
+    host_vmcb_pa: u64,
+    regs: *mut GuestRegs,
+    host_xs: *mut XsaveState,
+    guest_xs: *mut XsaveState,
+    host_xcr0: u64,
+    guest_xcr0: u64,
+) {
+    let xcr0 = Xcr0Pair {
+        host: host_xcr0,
+        guest: guest_xcr0,
+    };
+    let xcr0_ptr = &xcr0 as *const Xcr0Pair;
+    unsafe {
+        asm!(
+            "push rbx",
+            "push rbp",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "pushfq",
+            "cli",
+            "clgi",
+            "test dword ptr [rax + {int_ctl}], {mask}",
+            "jz 2f",
+            "sti",
+            "2:",
+            "mov r9, rax",
+            "mov eax, 7",
+            "xor edx, edx",
+            "xsave64 [r10]",
+            "mov eax, 7",
+            "xor edx, edx",
+            "xrstor64 [r11]",
+            "mov rax, [rsi + 8]",
+            "cmp rax, [rsi + 0]",
+            "je 3f",
+            "mov rdx, rax",
+            "shr rdx, 32",
+            "xor ecx, ecx",
+            "xsetbv",
+            "3:",
+            "mov rax, r8",
+            "vmsave rax",
+            "mov rax, r9",
+            "vmload rax",
+            "push rsi",
+            "push r10",
+            "push r11",
+            "push r8",
+            "push rdi",
+            "mov rbx, [rdi + 0]",
+            "mov rcx, [rdi + 8]",
+            "mov rdx, [rdi + 16]",
+            "mov rsi, [rdi + 24]",
+            "mov rbp, [rdi + 40]",
+            "mov r8,  [rdi + 48]",
+            "mov r9,  [rdi + 56]",
+            "mov r10, [rdi + 64]",
+            "mov r11, [rdi + 72]",
+            "mov r12, [rdi + 80]",
+            "mov r13, [rdi + 88]",
+            "mov r14, [rdi + 96]",
+            "mov r15, [rdi + 104]",
+            "mov rdi, [rdi + 32]",
+            "vmrun rax",
+            "cli",
+            "xchg rdi, [rsp]",
+            "mov [rdi + 0],   rbx",
+            "mov [rdi + 8],   rcx",
+            "mov [rdi + 16],  rdx",
+            "mov [rdi + 24],  rsi",
+            "mov [rdi + 40],  rbp",
+            "mov [rdi + 48],  r8",
+            "mov [rdi + 56],  r9",
+            "mov [rdi + 64],  r10",
+            "mov [rdi + 72],  r11",
+            "mov [rdi + 80],  r12",
+            "mov [rdi + 88],  r13",
+            "mov [rdi + 96],  r14",
+            "mov [rdi + 104], r15",
+            "pop rcx",
+            "mov [rdi + 32],  rcx",
+            "vmsave rax",
+            "pop rax",
+            "vmload rax",
+            "pop r11",
+            "pop r10",
+            "pop rsi",
+            "mov rax, [rsi + 0]",
+            "cmp rax, [rsi + 8]",
+            "je 4f",
+            "mov rdx, rax",
+            "shr rdx, 32",
+            "xor ecx, ecx",
+            "xsetbv",
+            "4:",
+            "mov eax, 7",
+            "xor edx, edx",
+            "xsave64 [r11]",
+            "mov eax, 7",
+            "xor edx, edx",
+            "xrstor64 [r10]",
+            "stgi",
+            "popfq",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            int_ctl = const VMCB_INT_CTL,
+            mask = const V_INTR_MASKING,
+            inout("rax") vmcb_pa => _,
+            inout("r8") host_vmcb_pa => _,
+            inout("rdi") regs => _,
+            inout("r10") host_xs => _,
+            inout("r11") guest_xs => _,
+            inout("rsi") xcr0_ptr => _,
+            out("rcx") _,
+            out("rdx") _,
+            out("r9") _,
+            options(preserves_flags)
+        );
+    }
+}
+
+/// Dispatches `execute_vmrun_regs_xsave` when host XSAVE+AVX is available, else `FXSAVE64`.
+#[inline]
+pub(crate) unsafe fn run_vmrun_with_state(
+    vmcb_pa: u64,
+    host_vmcb_pa: u64,
+    regs: *mut GuestRegs,
+    host_xs: *mut XsaveState,
+    guest_xs: *mut XsaveState,
+    host_xsave: Option<HostXsaveCaps>,
+    guest_xcr0: u64,
+) {
+    unsafe {
+        if let Some(caps) = host_xsave {
+            execute_vmrun_regs_xsave(
+                vmcb_pa,
+                host_vmcb_pa,
+                regs,
+                host_xs,
+                guest_xs,
+                caps.host_xcr0,
+                guest_xcr0,
+            );
+        } else {
+            execute_vmrun_regs(vmcb_pa, host_vmcb_pa, regs, host_xs, guest_xs);
+        }
     }
 }
 
@@ -825,8 +1083,8 @@ pub fn run_vmrun_probe() -> Result<String, String> {
         wr_u64(v, SAVE_G_PAT, 0x0007_0406_0007_0406);
 
         let mut regs = GuestRegs::default();
-        let mut host_fx = FxState::reset_default();
-        let mut guest_fx = FxState::reset_default();
+        let mut host_fx = XsaveState::reset_default();
+        let mut guest_fx = XsaveState::reset_default();
         let orig_efer = rdmsr(MSR_EFER);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
@@ -997,8 +1255,10 @@ struct VmExecState<'a> {
     timed: bool,
     input_events: &'a [u64],
     regs: GuestRegs,
-    host_fx: FxState,
-    guest_fx: FxState,
+    host_fx: XsaveState,
+    guest_fx: XsaveState,
+    host_xsave: Option<HostXsaveCaps>,
+    guest_xcr0: u64,
     serial_out: Vec<u8>,
     uart: Uart16550,
     apic_base: u64,
@@ -1215,12 +1475,14 @@ impl VmExecState<'_> {
         }
 
         unsafe {
-            execute_vmrun_regs(
+            run_vmrun_with_state(
                 v,
                 self.pages.host_vmcb_pa,
                 &mut self.regs,
                 &mut self.host_fx,
                 &mut self.guest_fx,
+                self.host_xsave,
+                self.guest_xcr0,
             );
             wr_u8(v, VMCB_TLB_CONTROL, 0);
         }
@@ -1368,33 +1630,32 @@ impl VmExecState<'_> {
                 self.cpuid_exits = self.cpuid_exits.saturating_add(1);
                 let leaf = unsafe { rd_u64(v, SAVE_RAX) } as u32;
                 let sub = self.regs.rcx as u32;
-                let (a, mut b, mut c, d) = match leaf {
+                let (mut a, mut b, mut c, d) = match leaf {
                     0x4000_0000 => (0x4000_0000, 0x6E61_7243, 0x694D_534F, 0x566F_7263),
+                    0xD => cranos_runtime::svm_xstate::cpuid_xsave_leaf(
+                        sub,
+                        self.guest_xcr0,
+                        self.host_xsave.map_or(0, |x| x.host_sub1_eax),
+                        self.host_xsave.is_some(),
+                    ),
                     0x8000_001F => (0, 0, 0, 0), // Hide AMD SME/SEV encryption bits from micro-VM
                     _ => ring0::cpuid_read(leaf, sub),
                 };
-                if leaf == 1 {
-                    // Hide MWAIT, FMA, x2APIC, TSC-Deadline, XSAVE, OSXSAVE, AVX, F16C; expose HYPERVISOR.
-                    let hide = (1 << 3)
-                        | (1 << 12)
-                        | (1 << 21)
-                        | (1 << 24)
-                        | (1 << 26)
-                        | (1 << 27)
-                        | (1 << 28)
-                        | (1 << 29);
-                    c = (c & !hide) | (1 << 31);
+                if leaf == 0 {
+                    a = a.min(if self.host_xsave.is_some() { 0xD } else { 0x9 });
+                } else if leaf == 1 {
+                    let cr4 = unsafe { rd_u64(v, SAVE_CR4) };
+                    c = cranos_runtime::svm_xstate::filter_cpuid_leaf1_ecx(
+                        c,
+                        cr4,
+                        self.host_xsave.is_some(),
+                    );
                 } else if leaf == 7 && sub == 0 {
-                    // Hide AVX2 and AVX-512 feature bits matching cleared XSAVE/AVX above.
-                    b &= !((1 << 5)
-                        | (1 << 16)
-                        | (1 << 17)
-                        | (1 << 21)
-                        | (1 << 26)
-                        | (1 << 27)
-                        | (1 << 28)
-                        | (1 << 30)
-                        | (1 << 31));
+                    b = cranos_runtime::svm_xstate::filter_cpuid_leaf7_ebx(
+                        b,
+                        self.host_xsave.is_some(),
+                        false,
+                    );
                 } else if leaf == 0x8000_0001 {
                     c &= !(1 << 2); // Hide nested SVM
                 }
@@ -1410,6 +1671,9 @@ impl VmExecState<'_> {
                 };
                 unsafe { wr_u64(v, SAVE_RIP, next_rip) };
             }
+            VMEXIT_XSETBV => unsafe {
+                handle_guest_xsetbv(v, &self.regs, self.host_xsave, &mut self.guest_xcr0);
+            },
             VMEXIT_MSR => {
                 self.msr_exits = self.msr_exits.saturating_add(1);
                 let msr = self.regs.rcx as u32;
@@ -2225,9 +2489,11 @@ async unsafe fn run_guest_sliced(
         core::ptr::write_bytes(pages.hsave_pa as *mut u8, 0, 4096);
         core::ptr::write_bytes(pages.vmcb_pa as *mut u8, 0, 4096);
         core::ptr::write_bytes(pages.host_vmcb_pa as *mut u8, 0, 4096);
-        // Intercept all legacy x86 I/O ports (0x0000..=0xFFFF) and MSR bitmap ranges to isolate the host.
+        // Intercept all legacy x86 I/O ports (0x0000..=0xFFFF) and all host MSRs except
+        // VMLOAD/VMSAVE + VMCB.G_PAT isolated MSRs and read-only IA32_TSC.
         core::ptr::write_bytes(pages.iopm_pa as *mut u8, 0xFF, 12288);
-        core::ptr::write_bytes(pages.msrpm_pa as *mut u8, 0xFF, 8192);
+        let msrpm = &mut *(pages.msrpm_pa as *mut [u8; cranos_runtime::svm_msrpm::MSRPM_BYTES]);
+        cranos_runtime::svm_msrpm::init_guest_msrpm(msrpm);
         let npt_root_pa = if let Some(ref npt) = dynamic_npt {
             npt.root_pa()
         } else {
@@ -2289,7 +2555,12 @@ async unsafe fn run_guest_sliced(
             VMCB_INTERCEPT_MISC1,
             (1 << 0) | (1 << 1) | (1 << 18) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31),
         );
-        wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1)); // VMRUN | VMMCALL
+        let host_xsave = probe_host_xsave_avx();
+        wr_u32(
+            v,
+            VMCB_INTERCEPT_MISC2,
+            (1 << 0) | (1 << 1) | if host_xsave.is_some() { INTERCEPT_XSETBV } else { 0 },
+        ); // VMRUN | VMMCALL [| XSETBV]
         // Linux keeps guest IF clear during early startup. Let the physical
         // LAPIC tick (and GPU MSI vectors when passthrough is active) return
         // control to the host even during that interval. Guest PIC delivery
@@ -2470,8 +2741,10 @@ async unsafe fn run_guest_sliced(
                 rsi: initial_rsi,
                 ..Default::default()
             },
-            host_fx: FxState::reset_default(),
-            guest_fx: FxState::reset_default(),
+            host_fx: XsaveState::reset_default(),
+            guest_fx: XsaveState::reset_default(),
+            host_xsave: probe_host_xsave_avx(),
+            guest_xcr0: 1,
             serial_out: Vec::new(),
             uart: Uart16550::default(),
             apic_base: 0xFEE0_0900,

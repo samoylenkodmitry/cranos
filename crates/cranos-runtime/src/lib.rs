@@ -33,6 +33,8 @@ pub mod saved_apps;
 pub mod scheduler;
 pub mod service;
 pub mod surface;
+pub mod svm_msrpm;
+pub mod svm_xstate;
 pub mod tasks;
 pub mod touchpad;
 pub mod usb_ncm;

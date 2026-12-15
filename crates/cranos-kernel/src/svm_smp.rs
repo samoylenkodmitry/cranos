@@ -62,6 +62,7 @@ static SMP_PAGES_LOCK: SpinMutex<Option<[VcpuDmaPages; MAX_VM_VCPUS]>> = SpinMut
 static SMP_APP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SMP_APP_INSTANCE: AtomicU64 = AtomicU64::new(0);
 pub static SMP_APP_BLK_CHANNEL: ApBlkChannel = ApBlkChannel::new();
+pub static SMP_APP_VOL_CHANNEL: ApBlkChannel = ApBlkChannel::new();
 static SMP_PROXY_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Returns the running instance ID of an active SMP AP app that needs an immediate BSP tick.
@@ -69,7 +70,10 @@ pub fn smp_app_pending_instance() -> Option<u64> {
     if !SMP_APP_ACTIVE.load(Ordering::Acquire) {
         return None;
     }
-    if SMP_APP_BLK_CHANNEL.has_pending() || SMP_PROXY_PENDING.load(Ordering::Acquire) {
+    if SMP_APP_BLK_CHANNEL.has_pending()
+        || SMP_APP_VOL_CHANNEL.has_pending()
+        || SMP_PROXY_PENDING.load(Ordering::Acquire)
+    {
         let id = SMP_APP_INSTANCE.load(Ordering::Acquire);
         (id != 0).then_some(id)
     } else {
@@ -88,6 +92,42 @@ pub fn release_smp_slot() {
     SMP_APP_INSTANCE.store(0, Ordering::Release);
     SMP_PROXY_PENDING.store(false, Ordering::Release);
     SMP_APP_ACTIVE.store(false, Ordering::Release);
+}
+
+/// RAII reservation of unstarted dedicated AP cores and the single SMP app slot.
+/// Cancels every reserved AP and releases the SMP slot if launch fails or is cancelled
+/// before `run_smp_guest` takes ownership.
+pub(crate) struct SmpVcpuReservation {
+    handles: Vec<ApHandle>,
+}
+
+impl SmpVcpuReservation {
+    pub fn new(handles: Vec<ApHandle>) -> Self {
+        Self { handles }
+    }
+
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    pub fn first_apic_id(&self) -> Option<u32> {
+        self.handles.first().map(|h| h.apic_id)
+    }
+
+    pub fn into_handles(mut self) -> Vec<ApHandle> {
+        core::mem::take(&mut self.handles)
+    }
+}
+
+impl Drop for SmpVcpuReservation {
+    fn drop(&mut self) {
+        if !self.handles.is_empty() {
+            for h in self.handles.drain(..) {
+                crate::smp::cancel_unstarted_ap(h);
+            }
+            release_smp_slot();
+        }
+    }
 }
 
 fn ensure_vcpu_dma_pages() -> Result<[VcpuDmaPages; MAX_VM_VCPUS], String> {
@@ -501,6 +541,7 @@ impl Drop for DedicatedApGroupGuard<'_, '_> {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         SMP_APP_BLK_CHANNEL.abort();
+        SMP_APP_VOL_CHANNEL.abort();
         self.shared.proxy.abort();
         self.shared.wake_all_aps();
         let mut spins = 0u32;
@@ -1616,7 +1657,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
 }
 
 pub(crate) struct SmpRunArgs<'a> {
-    pub handles: Vec<ApHandle>,
+    pub reservation: SmpVcpuReservation,
     pub pages: &'static SvmProbePages,
     pub gbase: u64,
     pub ram_size: usize,
@@ -1632,6 +1673,7 @@ pub(crate) struct SmpRunArgs<'a> {
     pub npt: Option<NptTable>,
     pub devices: SmpDevices<'a>,
     pub bsp_blk_ro: Option<crate::ext4::OpenFile>,
+    pub bsp_volume: Option<crate::guest_volume::Volume>,
 }
 
 /// Runs a multi-vCPU Linux guest across `args.handles` physical AP cores while BSP
@@ -1639,26 +1681,15 @@ pub(crate) struct SmpRunArgs<'a> {
 pub(crate) async fn run_smp_guest<'a>(
     args: SmpRunArgs<'a>,
 ) -> Result<(Option<NptTable>, SmpDevices<'a>), String> {
-    let vcpu_count = args.handles.len();
+    let vcpu_count = args.reservation.len();
     if !(2..=MAX_VM_VCPUS).contains(&vcpu_count) {
-        for h in args.handles {
-            crate::smp::cancel_unstarted_ap(h);
-        }
-        release_smp_slot();
         return Err(String::from("invalid SMP vCPU handle count"));
     }
-    let dma_pages = match ensure_vcpu_dma_pages() {
-        Ok(p) => p,
-        Err(e) => {
-            for h in args.handles {
-                crate::smp::cancel_unstarted_ap(h);
-            }
-            release_smp_slot();
-            return Err(e);
-        }
-    };
+    let dma_pages = ensure_vcpu_dma_pages()?;
+    let handles = args.reservation.into_handles();
 
     SMP_APP_BLK_CHANNEL.reset();
+    SMP_APP_VOL_CHANNEL.reset();
     let shared = Box::new(SmpShared {
         gbase: args.gbase,
         ram_size: args.ram_size,
@@ -1679,20 +1710,20 @@ pub(crate) async fn run_smp_guest<'a>(
         notify: [const { VcpuNotify::new() }; MAX_VM_VCPUS],
         proxy: BspVmProxy::new(),
     });
-    for (i, h) in args.handles.iter().enumerate() {
+    for (i, h) in handles.iter().enumerate() {
         shared.notify[i].host_apic_id.store(h.apic_id, Ordering::Release);
     }
     if let Some(id) = args.surface {
         SMP_APP_INSTANCE.store(id.instance, Ordering::Release);
     }
     if args.venus_grant.is_some() {
-        crate::gpu_bridge::set_smp_client_wake_apic(Some(args.handles[0].apic_id));
+        crate::gpu_bridge::set_smp_client_wake_apic(Some(handles[0].apic_id));
     }
 
     let runners = {
         let shared_static_ptr = (&*shared as *const SmpShared<'a>) as *const SmpShared<'static>;
         let mut runners: Vec<VcpuRunner> = Vec::with_capacity(vcpu_count);
-        for (i, &h) in args.handles.iter().enumerate() {
+        for (i, &h) in handles.iter().enumerate() {
             runners.push(VcpuRunner {
                 shared: shared_static_ptr,
                 vcpu_id: i as u8,
@@ -1706,7 +1737,7 @@ pub(crate) async fn run_smp_guest<'a>(
         let runners = runners.into_boxed_slice();
         let mut dispatch: Vec<(ApHandle, extern "C" fn(*mut ()), *mut ())> =
             Vec::with_capacity(vcpu_count);
-        for (i, &h) in args.handles.iter().enumerate() {
+        for (i, &h) in handles.iter().enumerate() {
             dispatch.push((
                 h,
                 smp_vcpu_entry,
@@ -1717,14 +1748,18 @@ pub(crate) async fn run_smp_guest<'a>(
         runners
     };
 
-    // Declared AFTER `shared` and `runners` so async cancellation drops `ap_guard` first,
-    // stopping and joining every AP core before `runners`, `shared`, `NptTable`, or RAM drop.
+    // Declared BEFORE `ap_guard` so async cancellation drops `ap_guard` first (aborting the
+    // channels and joining every AP) before BSP releases the ext4 file or NVMe volume lease.
+    let mut bsp_blk_file = args.bsp_blk_ro;
+    let mut bsp_vol = args.bsp_volume;
+
+    // Declared AFTER `shared`, `runners`, and BSP storage handles so async cancellation drops
+    // `ap_guard` first, stopping and joining every AP core before any shared resource drops.
     let ap_guard = DedicatedApGroupGuard {
-        handles: args.handles,
+        handles,
         shared: &shared,
     };
 
-    let mut bsp_blk_file = args.bsp_blk_ro;
     let boot_start_ns = crate::cpu::now_nanos();
     let mut next_bar1_verify_ns = boot_start_ns.saturating_add(1_500_000_000);
     while !ap_guard.handles.iter().all(|&h| crate::smp::is_ap_done(h)) {
@@ -1733,6 +1768,11 @@ pub(crate) async fn run_smp_guest<'a>(
             let mut did_work = false;
             if let Some(ref mut file) = bsp_blk_file
                 && SMP_APP_BLK_CHANNEL.service_once(file)
+            {
+                did_work = true;
+            }
+            if let Some(ref mut vol) = bsp_vol
+                && SMP_APP_VOL_CHANNEL.service_volume_once(vol)
             {
                 did_work = true;
             }
@@ -1746,12 +1786,13 @@ pub(crate) async fn run_smp_guest<'a>(
         let now_ns = crate::cpu::now_nanos();
         if shared.direct_gpu && !crate::fb::bar1_writes_allowed() && now_ns >= next_bar1_verify_ns {
             next_bar1_verify_ns = now_ns.saturating_add(500_000_000);
-            let bar1 = shared
-                .devices
-                .lock()
-                .pci_rt
-                .as_ref()
-                .and_then(crate::pci_passthrough::GpuPassthroughRuntime::primary_bar1_mapping);
+            // Non-blocking try_lock prevents AB-BA deadlock if an AP holds `devices` while
+            // waiting for BSP to service `SMP_APP_BLK_CHANNEL` or `SMP_APP_VOL_CHANNEL`.
+            let bar1 = shared.devices.try_lock().and_then(|dev| {
+                dev.pci_rt
+                    .as_ref()
+                    .and_then(crate::pci_passthrough::GpuPassthroughRuntime::primary_bar1_mapping)
+            });
             if bar1.is_some() {
                 crate::fb::try_verify_service_bar1_console(bar1);
             }

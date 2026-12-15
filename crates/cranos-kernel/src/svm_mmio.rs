@@ -8,7 +8,7 @@
 //! - `0xD000_4000`: optional writable block volume (IRQ 3)
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 
 use crate::npt::NptTable;
 use crate::svm::GuestRegs;
@@ -256,13 +256,16 @@ fn set_hi(dst: &mut Option<&mut u64>, val: u32) {
 }
 
 /// Backing storage attached to a guest `virtio-blk` MMIO device.
-/// Lock-free single-slot mailbox allowing a dedicated AP VM to proxy read-only
-/// `virtio-blk` reads to BSP so `ext4` and `nvme` remain strictly BSP-only.
+/// Lock-free single-slot mailbox allowing a dedicated AP VM to proxy
+/// `virtio-blk` reads (and persistent volume writes) to BSP so `ext4` and `nvme`
+/// remain strictly BSP-only.
 pub struct ApBlkChannel {
     mailbox: ApBlkMailbox,
     offset: AtomicU64,
     dst_ptr: AtomicPtr<u8>,
     dst_len: AtomicUsize,
+    is_write: AtomicBool,
+    failed: AtomicBool,
 }
 
 impl ApBlkChannel {
@@ -272,6 +275,8 @@ impl ApBlkChannel {
             offset: AtomicU64::new(0),
             dst_ptr: AtomicPtr::new(core::ptr::null_mut()),
             dst_len: AtomicUsize::new(0),
+            is_write: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
         }
     }
 
@@ -280,12 +285,19 @@ impl ApBlkChannel {
         self.mailbox.has_pending()
     }
 
+    #[inline]
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
     /// Resets the channel to `Idle` before starting a new dedicated AP session.
     pub fn reset(&self) {
+        self.is_write.store(false, Ordering::Relaxed);
+        self.failed.store(false, Ordering::Relaxed);
         self.mailbox.reset();
     }
 
-    /// Aborts any pending or future AP block read so teardown/cancellation can never deadlock.
+    /// Aborts any pending or future AP block operation so teardown/cancellation can never deadlock.
     pub fn abort(&self) {
         self.mailbox.abort();
     }
@@ -319,22 +331,57 @@ impl ApBlkChannel {
         true
     }
 
-    fn read_exact_blocking(&self, offset: u64, dst: &mut [u8]) -> bool {
+    /// Called on BSP to service one pending AP `virtio-blk` read or write against `volume`.
+    pub fn service_volume_once(&self, volume: &mut crate::guest_volume::Volume) -> bool {
+        if !self.mailbox.has_pending() {
+            return false;
+        }
+        let offset = self.offset.load(Ordering::Relaxed);
+        let ptr = self.dst_ptr.load(Ordering::Relaxed);
+        let len = self.dst_len.load(Ordering::Relaxed);
+        let is_write = self.is_write.load(Ordering::Relaxed);
+        let ok = if ptr.is_null() {
+            false
+        } else if is_write {
+            let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+            volume.write(offset, src)
+        } else {
+            let dst = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+            volume.read(offset, dst)
+        };
+        if volume.failed() {
+            self.failed.store(true, Ordering::Release);
+        }
+        let _ = self.mailbox.complete(ok);
+        true
+    }
+
+    fn transfer_blocking(&self, offset: u64, ptr: *mut u8, len: usize, is_write: bool) -> bool {
         if self.mailbox.is_aborted() {
             return false;
         }
         self.offset.store(offset, Ordering::Relaxed);
-        self.dst_ptr.store(dst.as_mut_ptr(), Ordering::Relaxed);
-        self.dst_len.store(dst.len(), Ordering::Relaxed);
+        self.dst_ptr.store(ptr, Ordering::Relaxed);
+        self.dst_len.store(len, Ordering::Relaxed);
+        self.is_write.store(is_write, Ordering::Relaxed);
         if !self.mailbox.submit() {
             return false;
         }
+        crate::smp::wake_bsp();
         loop {
             if let Some(ok) = self.mailbox.poll_result() {
                 return ok;
             }
             core::hint::spin_loop();
         }
+    }
+
+    fn read_exact_blocking(&self, offset: u64, dst: &mut [u8]) -> bool {
+        self.transfer_blocking(offset, dst.as_mut_ptr(), dst.len(), false)
+    }
+
+    fn write_exact_blocking(&self, offset: u64, src: &[u8]) -> bool {
+        self.transfer_blocking(offset, src.as_ptr().cast_mut(), src.len(), true)
     }
 }
 
@@ -344,6 +391,10 @@ pub enum BlkBacking<'a> {
     File(crate::ext4::OpenFile),
     Volume(crate::guest_volume::Volume),
     ApProxy {
+        len: u64,
+        channel: &'a ApBlkChannel,
+    },
+    ApVolumeProxy {
         len: u64,
         channel: &'a ApBlkChannel,
     },
@@ -357,12 +408,12 @@ impl BlkBacking<'_> {
             Self::RamRw(s) => s.len() as u64,
             Self::File(f) => f.size(),
             Self::Volume(v) => v.len,
-            Self::ApProxy { len, .. } => *len,
+            Self::ApProxy { len, .. } | Self::ApVolumeProxy { len, .. } => *len,
         }
     }
 
     fn is_writable(&self) -> bool {
-        matches!(self, Self::RamRw(_) | Self::Volume(_))
+        matches!(self, Self::RamRw(_) | Self::Volume(_) | Self::ApVolumeProxy { .. })
     }
 
     fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> bool {
@@ -392,7 +443,9 @@ impl BlkBacking<'_> {
                 }
                 true
             }
-            Self::ApProxy { channel, .. } => channel.read_exact_blocking(offset, dst),
+            Self::ApProxy { channel, .. } | Self::ApVolumeProxy { channel, .. } => {
+                channel.read_exact_blocking(offset, dst)
+            }
         }
     }
 
@@ -402,6 +455,9 @@ impl BlkBacking<'_> {
         };
         match self {
             Self::Volume(v) => v.write(offset, src),
+            Self::ApVolumeProxy { len, channel } if end <= *len => {
+                channel.write_exact_blocking(offset, src)
+            }
             Self::RamRw(s) if end <= s.len() as u64 => {
                 s[offset as usize..end as usize].copy_from_slice(src);
                 true
@@ -668,12 +724,23 @@ impl<'a> MmioBus<'a> {
         self.volume = Some((VirtioMmioDev::new(VIRTIO_DEV_BLK, 0, 1), BlkBacking::Volume(volume)));
     }
 
+    pub fn attach_volume_proxy(&mut self, len: u64, channel: &'a ApBlkChannel) {
+        self.volume = Some((
+            VirtioMmioDev::new(VIRTIO_DEV_BLK, 0, 1),
+            BlkBacking::ApVolumeProxy { len, channel },
+        ));
+    }
+
     pub fn volume_irq_pending(&self) -> bool {
         self.volume.as_ref().is_some_and(|(dev, _)| dev.irq_status & 1 != 0)
     }
 
     pub fn volume_failed(&self) -> bool {
-        matches!(&self.volume, Some((_, BlkBacking::Volume(v))) if v.failed())
+        match &self.volume {
+            Some((_, BlkBacking::Volume(v))) => v.failed(),
+            Some((_, BlkBacking::ApVolumeProxy { channel, .. })) => channel.failed(),
+            _ => false,
+        }
     }
 
     fn read32(&self, gpa: u64) -> u32 {

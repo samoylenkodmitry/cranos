@@ -71,6 +71,17 @@ impl Entry {
     }
 }
 
+/// Returns `true` when launching `candidate` as a saved session conflicts with an already-running
+/// saved session at `running` (either the same catalog index or a sibling render mode sharing the
+/// same home volume).
+pub fn saved_home_conflict(entries: &[Entry], running: usize, candidate: usize) -> bool {
+    running == candidate
+        || entries
+            .get(running)
+            .zip(entries.get(candidate))
+            .is_some_and(|(a, b)| a.home.is_some() && a.home == b.home)
+}
+
 fn identifier(word: &str) -> bool {
     !word.is_empty()
         && word.len() <= 48
@@ -123,7 +134,10 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 Some(("home", value)) if home.is_none() => {
                     let id =
                         crate::block_volume::Id::parse(value).ok_or("invalid Linux home ID")?;
-                    if entries.iter().any(|entry| entry.home == Some(id)) {
+                    if entries.iter().any(|entry| {
+                        entry.home == Some(id)
+                            && (entry.image != image || entry.program != program)
+                    }) {
                         return Err("home already belongs to another installation");
                     }
                     home = Some(id);
@@ -197,10 +211,10 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         if entries.len() == MAX_ENTRIES {
             return Err("too many Linux entries");
         }
-        if entries
-            .iter()
-            .any(|e| e.label == label || (e.image == image && e.program == program))
-        {
+        if entries.iter().any(|e| {
+            e.label == label
+                || (e.image == image && e.program == program && e.render == render)
+        }) {
             return Err("duplicate Linux entry");
         }
         entries.push(Entry {
@@ -370,24 +384,66 @@ mod tests {
 
     #[test]
     fn direct_gpu_and_vcpus_grants_validate_bounds_and_export_env() {
-        let entries = parse(
-            b"vrbs steam+web+ports=27015-27050+ram=6144+vcpus=6+render=direct+vr=192.168.1.42:9950:50000-50063 Beat Saber Direct\n\
-              vrbs steam2+web+ram=6144+vcpus=4+render=venus+nvenc+vr=192.168.1.42:9950 Beat Saber Venus\n",
-        )
-        .unwrap();
+        let home = "abcdef1234567890abcdef1234567890";
+        let cfg = format!(
+            "vrbs steam+web+ports=27015-27050+ram=6144+vcpus=6+render=direct+home={home}+vr=192.168.1.42:9950:50000-50063 Beat Saber Direct\n\
+             vrbs steam+web+ram=6144+vcpus=6+render=venus+nvenc+home={home}+vr=192.168.1.42:9950 Beat Saber Venus\n"
+        );
+        let entries = parse(cfg.as_bytes()).unwrap();
         assert_eq!(entries[0].render, Some(Backend::DirectGpu));
         assert_eq!(entries[0].vcpus, 6);
+        assert_eq!(entries[0].home, entries[1].home);
         assert!(!entries[0].nvenc);
         assert!(entries[0].script().contains("CRANOS_DIRECT_GPU=1"));
+        assert!(entries[0].script().contains("CRANOS_HOME=1"));
         assert!(entries[0].script().contains("CRANOS_VR_PORT=9950"));
         assert!(entries[0].script().contains("CRANOS_VR_UDP_PORTS=50000-50063"));
         assert!(!entries[0].script().contains("192.168.1.42"));
         assert!(!entries[0].script().contains("CRANOS_VENUS=1"));
 
         assert_eq!(entries[1].render, Some(Backend::Venus));
-        assert_eq!(entries[1].vcpus, 4);
+        assert_eq!(entries[1].vcpus, 6);
         assert!(entries[1].script().contains("CRANOS_VENUS=1"));
+        assert!(entries[1].script().contains("CRANOS_HOME=1"));
         assert!(!entries[1].script().contains("CRANOS_DIRECT_GPU=1"));
+
+        // Duplicate same image+program+render must still be rejected, and another installation cannot share home.
+        assert!(
+            parse(
+                b"vrbs steam+render=direct Direct A\nvrbs steam+render=direct Direct B\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                format!(
+                    "vrbs steam+render=direct+home={home} Steam Direct\n\
+                     vrbs other+render=venus+home={home} Other Venus\n"
+                )
+                .as_bytes()
+            )
+            .is_err()
+        );
+
+        // Same-index and sibling-renderer saved-home conflict detection (Temporary skips this check).
+        let other_home = "11111111111111111111111111111111";
+        let mixed = parse(
+            format!(
+                "vrbs steam+render=direct+home={home} Steam Direct\n\
+                 vrbs steam+render=venus+nvenc+home={home} Steam Venus\n\
+                 desktop chrome+home={other_home} Chrome\n\
+                 desktop calc Calc\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(saved_home_conflict(&mixed, 0, 0));
+        assert!(saved_home_conflict(&mixed, 0, 1));
+        assert!(saved_home_conflict(&mixed, 1, 0));
+        assert!(!saved_home_conflict(&mixed, 0, 2));
+        assert!(!saved_home_conflict(&mixed, 0, 3));
+        assert!(saved_home_conflict(&mixed, 3, 3));
+        assert!(saved_home_conflict(&[], 0, 0));
 
         for bad in [
             "disk a+vcpus=0 A",

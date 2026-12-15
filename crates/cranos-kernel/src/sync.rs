@@ -43,6 +43,14 @@ impl<T> SpinMutex<T> {
         SpinMutexGuard { mutex: self }
     }
 
+    #[inline]
+    pub fn try_lock(&self) -> Option<SpinMutexGuard<'_, T>> {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| SpinMutexGuard { mutex: self })
+    }
+
     pub fn into_inner(self) -> T {
         self.data.into_inner()
     }

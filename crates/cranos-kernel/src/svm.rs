@@ -926,7 +926,7 @@ struct GuestLaunch<'a> {
     gpu_service_ctrl: bool,
     direct_gpu: bool,
     dedicated_ap: Option<(u32, crate::ext4::OpenFile)>,
-    smp_vcpus: Option<(Vec<crate::smp::ApHandle>, Option<crate::ext4::OpenFile>)>,
+    smp_vcpus: Option<(crate::svm_smp::SmpVcpuReservation, Option<crate::ext4::OpenFile>)>,
     venus_lease: Option<crate::gpu_bridge::VenusClientLease>,
     local_venus: Option<(
         cranos_runtime::gpu_service::ClientGrant,
@@ -2188,6 +2188,7 @@ async unsafe fn run_guest_sliced(
         mmio_bus.enable_venus_local(grant, shm, bridge);
         local_venus_pump = Some(pump);
     }
+    let mut bsp_volume = None;
     if let Some(Window::Application(owner, render, volume)) = window {
         if let Some(backend) = render
             && backend != cranos_runtime::render::Backend::Venus
@@ -2196,15 +2197,21 @@ async unsafe fn run_guest_sliced(
             mmio_bus.enable_render(owner, backend);
         }
         if let Some(id) = volume {
-            mmio_bus.attach_volume(crate::guest_volume::Volume::open(id)?);
+            let vol = crate::guest_volume::Volume::open(id)?;
+            if smp_vcpus.is_some() {
+                mmio_bus.attach_volume_proxy(vol.len, &crate::svm_smp::SMP_APP_VOL_CHANNEL);
+                bsp_volume = Some(vol);
+            } else {
+                mmio_bus.attach_volume(vol);
+            }
         }
     }
     if let (Some((ap_apic_id, _)), Some(pci)) = (dedicated_ap.as_ref(), pci_rt.as_mut()) {
         pci.set_msi_target_apic_id(*ap_apic_id);
-    } else if let (Some((handles, _)), Some(pci)) = (smp_vcpus.as_ref(), pci_rt.as_mut())
-        && let Some(first) = handles.first()
+    } else if let (Some((reservation, _)), Some(pci)) = (smp_vcpus.as_ref(), pci_rt.as_mut())
+        && let Some(first_apic) = reservation.first_apic_id()
     {
-        pci.set_msi_target_apic_id(first.apic_id);
+        pci.set_msi_target_apic_id(first_apic);
     }
 
     let npt_root_pa = unsafe {
@@ -2344,7 +2351,7 @@ async unsafe fn run_guest_sliced(
         guest_r11,
         guest_r12,
         serial_out,
-    ) = if let Some((smp_handles, bsp_blk_ro)) = smp_vcpus {
+    ) = if let Some((reservation, bsp_blk_ro)) = smp_vcpus {
         let smp_dev = crate::svm_smp::SmpDevices {
             pci_rt,
             mmio_bus,
@@ -2381,7 +2388,7 @@ async unsafe fn run_guest_sliced(
             guest_cr4: 0,
         };
         let (npt_out, dev) = crate::svm_smp::run_smp_guest(crate::svm_smp::SmpRunArgs {
-            handles: smp_handles,
+            reservation,
             pages,
             gbase,
             ram_size: ram.size_bytes,
@@ -2397,6 +2404,7 @@ async unsafe fn run_guest_sliced(
             npt: dynamic_npt,
             devices: smp_dev,
             bsp_blk_ro,
+            bsp_volume,
         })
         .await?;
         (
@@ -3159,7 +3167,7 @@ pub async fn run_installed(
         None
     };
     let is_gpu_heavy = venus_lease.is_some() || direct_gpu_lease.is_some();
-    let requested_vcpus = if target.home.is_some() { 1 } else { target.vcpus as u8 };
+    let requested_vcpus = target.vcpus as u8;
     let res = workspace_job_ex(
         "vol0:/boot/vmlinuz-linux-lts",
         "/EFI/cranos/CRANOSBL.CPO",
@@ -3491,7 +3499,13 @@ async fn workspace_job_ex(
             },
             None => crate::svm_mmio::BlkBacking::Slice(&[]),
         };
-        (blk, Some((smp_handles, opened_blk_ro.take())))
+        (
+            blk,
+            Some((
+                crate::svm_smp::SmpVcpuReservation::new(smp_handles),
+                opened_blk_ro.take(),
+            )),
+        )
     } else {
         let blk = match opened_blk_ro.take() {
             Some(f) => crate::svm_mmio::BlkBacking::File(f),
@@ -3499,7 +3513,7 @@ async fn workspace_job_ex(
         };
         (blk, None)
     };
-    let smp_vcpu_count = smp_vcpus.as_ref().map_or(1usize, |(h, _)| h.len());
+    let smp_vcpu_count = smp_vcpus.as_ref().map_or(1usize, |(r, _)| r.len());
     let mp_tables = if smp_vcpu_count >= 2 {
         let leaf1 = ring0::cpuid_read(1, 0);
         Some(cranos_runtime::mp_table::build_mp_tables(

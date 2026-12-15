@@ -25,6 +25,7 @@ use cranos_runtime::host_desktop::{
     TrackedWindow,
 };
 use cranos_runtime::host_nvenc::HostNvencEvent;
+use cranos_runtime::video_meter::VideoMeter;
 use cranos_runtime::usb_ipv6::{UsbIpv6Event, UsbIpv6Stack};
 use cranvr_common::menu::{
     Button, Buttons, Choice, ChoiceShape, Item, Opt, Page, Request, Style, Toggle, Tone,
@@ -261,12 +262,8 @@ struct ActiveSession {
     active_recording: Option<ActiveMp4Recording>,
     eye_config_bytes: Vec<u8>,
     client_capture_rx: BareMetalClientCaptureReceiver,
-    encoded_frames_window: u32,
-    encoded_bytes_window: u64,
-    telemetry_window_start_ns: u64,
-    measured_fps: f32,
-    measured_mbps: f32,
-    frames_sent_total: u64,
+    displays: VideoMeter,
+    eyes: VideoMeter,
     discovery_replies_session: u64,
 }
 
@@ -303,14 +300,18 @@ impl ActiveSession {
             active_recording: None,
             eye_config_bytes: Vec::new(),
             client_capture_rx: BareMetalClientCaptureReceiver::default(),
-            encoded_frames_window: 0,
-            encoded_bytes_window: 0,
-            telemetry_window_start_ns: 0,
-            measured_fps: 0.0,
-            measured_mbps: 0.0,
-            frames_sent_total: 0,
+            displays: VideoMeter::default(),
+            eyes: VideoMeter::default(),
             discovery_replies_session: 0,
         }
+    }
+
+    fn video(&self, game_runs: bool) -> &VideoMeter {
+        if game_runs { &self.eyes } else { &self.displays }
+    }
+
+    fn frames_sent(&self) -> u64 {
+        self.displays.frames.saturating_add(self.eyes.frames)
     }
 
     fn set_recording_note(&mut self, running: bool, note: Option<String>) {
@@ -585,7 +586,7 @@ impl VrHostState {
                 "[vr] session closed ({}, reason={}, frames={})",
                 sess.transport.label(),
                 reason,
-                sess.frames_sent_total
+                sess.frames_sent()
             );
             if let Some(rec) = sess.active_recording.take() {
                 match rec.finish_and_store() {
@@ -935,7 +936,8 @@ impl VrHostState {
         sess.caps = Some(caps.clone());
         sess.stream = Some(stream);
         sess.pending_approval = None;
-        sess.telemetry_window_start_ns = now_ns;
+        sess.displays.restart(now_ns);
+        sess.eyes.restart(now_ns);
         self.sessions_accepted = self.sessions_accepted.wrapping_add(1);
         kprintln!(
             "[vr] accepted '{}' over {} (mode={:?}, shard={}B)",
@@ -2360,18 +2362,14 @@ impl VrHostState {
                         h: cfg.height,
                     }],
                 };
-                if let Ok(stats) = sess.core.send_unit(
+                let result = sess.core.send_unit(
                     &meta,
                     bitstream,
                     &sess.parity,
                     &mut out_tcp,
                     |raw| udp_pkts.push(raw.to_vec()),
-                ) {
-                    sess.frames_sent_total = sess.frames_sent_total.wrapping_add(1);
-                    sess.encoded_frames_window = sess.encoded_frames_window.wrapping_add(1);
-                    sess.encoded_bytes_window =
-                        sess.encoded_bytes_window.saturating_add(stats.bytes as u64);
-                }
+                );
+                sess.displays.record(result.ok().map(|stats| stats.bytes));
                 if let Some(rec) = sess.active_recording.as_mut()
                     && rec.target == RecordingTarget::Stream(cfg.stream)
                 {
@@ -2706,6 +2704,7 @@ impl VrHostState {
                     .send_control(&HostMsg::StreamUpdate(updated), &mut out_tcp);
             }
             if let Some(runs) = outbound.game_runs {
+                sess.eyes.restart(now_ns);
                 let _ = sess
                     .core
                     .send_control(&HostMsg::GameRuns(runs), &mut out_tcp);
@@ -2747,13 +2746,17 @@ impl VrHostState {
                         &eye.bitstream,
                     );
                 }
-                let _ = sess.core.send_unit(
+                let result = sess.core.send_unit(
                     &eye.meta,
                     &eye.bitstream,
                     &sess.parity,
                     &mut out_tcp,
                     |raw| udp_pkts.push(raw.to_vec()),
                 );
+                if result.is_err() {
+                    vr_runtime::request_eye_keyframe();
+                }
+                sess.eyes.record(result.ok().map(|stats| stats.bytes));
             }
             for hap in outbound.haptics {
                 let _ = sess
@@ -2822,16 +2825,8 @@ impl VrHostState {
 
             // 5. Periodic 1 Hz telemetry & catalog menu refresh
             if now_ns.saturating_sub(sess.last_menu_status_ns) >= MENU_STATUS_INTERVAL_NS {
-                let dt_s = (now_ns.saturating_sub(sess.telemetry_window_start_ns) as f32)
-                    / 1_000_000_000.0;
-                if dt_s > 0.25 {
-                    sess.measured_fps = (sess.encoded_frames_window as f32) / dt_s;
-                    sess.measured_mbps =
-                        ((sess.encoded_bytes_window as f32) * 8.0) / (dt_s * 1_000_000.0);
-                    sess.encoded_frames_window = 0;
-                    sess.encoded_bytes_window = 0;
-                    sess.telemetry_window_start_ns = now_ns;
-                }
+                sess.eyes.sample(now_ns);
+                sess.displays.sample(now_ns);
                 sess.last_menu_status_ns = now_ns;
                 let status = build_menu_status_json(sess);
                 let _ = sess
@@ -2994,7 +2989,13 @@ fn flush_ipv4_outbox(outbox: Vec<Ipv4Outbound>) {
                 dst_port,
                 payload,
             } => {
-                let _ = net::vr_udp_send(dst_ip, dst_mac, src_port, dst_port, &payload);
+                net::vr_udp_send_batch(
+                    dst_ip,
+                    dst_mac,
+                    src_port,
+                    dst_port,
+                    core::slice::from_ref(&payload),
+                );
             }
             Ipv4Outbound::UdpSendBatch {
                 dst_ip,
@@ -3180,7 +3181,9 @@ pub fn status_json() -> String {
                 "key_hex": to_hex(&p.client_key),
             })
         });
+        let udp = net::vr_udp_counts();
         let session = st.session.as_ref().map(|s| {
+            let video = s.video(rt.game_runs);
             serde_json::json!({
                 "transport": s.transport.label(),
                 "running": s.core.is_running(),
@@ -3188,9 +3191,13 @@ pub fn status_json() -> String {
                 "desktop_enabled": s.desktop_wish.enabled,
                 "lifted_windows": s.lifted.len(),
                 "recording": s.recording_state.running,
-                "frames_sent": s.frames_sent_total,
-                "fps": s.measured_fps,
-                "mbps": s.measured_mbps,
+                "frames_sent": s.frames_sent(),
+                "eye_frames_sent": s.eyes.frames,
+                "eye_packetization_errors": s.eyes.failures,
+                "display_frames_sent": s.displays.frames,
+                "display_packetization_errors": s.displays.failures,
+                "fps": video.fps,
+                "mbps": video.mbps,
                 "capture_source": s.capture_source.key(),
                 "sync_headset_captures": s.sync_headset_captures,
             })
@@ -3213,7 +3220,10 @@ pub fn status_json() -> String {
             "vr_runtime": {
                 "game_runs": rt.game_runs,
                 "game_name": rt.game_name,
-                "game_fps": rt.game_fps,
+                "game_fps": st.session.as_ref().filter(|_| rt.game_runs).map_or(0.0, |s| s.eyes.input_fps),
+                "eye_queue_overflows": rt.eye_queue_overflows,
+                "ipv4_udp_attempted": udp.0,
+                "ipv4_udp_rejected": udp.1,
                 "focus": match rt.focus {
                     Focus::Focused => "focused",
                     Focus::Visible => "visible",
@@ -3327,6 +3337,7 @@ fn lifted_wire_list(entries: &[LiftedEntry]) -> Vec<LiftedWindow> {
 
 fn build_menu_status_json(sess: &ActiveSession) -> String {
     let rt = vr_runtime::summary();
+    let video = sess.video(rt.game_runs);
     let refresh = sess.stream.as_ref().map_or(90.0, |s| s.refresh_hz);
     let mbps_set = sess
         .stream
@@ -3334,10 +3345,10 @@ fn build_menu_status_json(sess: &ActiveSession) -> String {
         .map(|s| (s.bitrate_bps as f32) / 1_000_000.0);
     serde_json::json!({
         "refresh": refresh,
-        "fps": sess.measured_fps,
-        "game_fps": rt.game_fps,
+        "fps": video.fps,
+        "game_fps": if rt.game_runs { sess.eyes.input_fps } else { 0.0 },
         "latency_ms": Option::<f32>::None,
-        "mbps": Some(sess.measured_mbps),
+        "mbps": Some(video.mbps),
         "mbps_set": mbps_set,
         "game": rt.game_name,
     })

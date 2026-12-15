@@ -183,6 +183,26 @@ read-only debugfs mount. This fallback requires exactly two live terminals.
 The launcher exits with status 76 on missing or ambiguous device assignments.
 The client waits for the host to accept the game before opening the encoder.
 
+### Video measurements
+
+The headset menu and `GET /vr/status` report host rates for the eye stream
+during a game. They report the combined desktop channels when no game runs.
+The `refresh` value gives the negotiated headset rate. The `game_fps` value
+counts eye frames per second at the input of the packetizer. The `fps` value
+counts frames per second after successful packetization. The `mbps` value
+includes protocol overhead and parity. The receiver measures delivery and
+decode rates separately.
+
+Each session tracks `eye_frames_sent` and `display_frames_sent` at the same
+packetization boundary. Their sum gives `frames_sent`. The session reports
+`eye_packetization_errors` and `display_packetization_errors` separately.
+The `vr_runtime` object tracks queue overflows and IPv4 UDP counts since
+boot. The `eye_queue_overflows` counter records discarded eye frames.
+The `ipv4_udp_attempted` and `ipv4_udp_rejected` counters cover local
+CranVR datagrams across all channels. A receiver can still lose packets
+after the network driver accepts them. Compare counter differences over
+the same interval as the receiver capture.
+
 ## Graphics checks
 
 The launcher advertises native XRGB support through `CRANOS_XRGB=1`. Older images still send RGBA. A new image keeps the RGBA path when an older host launches it. The X11 bridge uses XDamage notifications and periodically checks for missing updates.

@@ -64,7 +64,7 @@ pub struct VrOutboundBatch {
 #[derive(Clone, Debug)]
 pub struct VrRuntimeSummary {
     pub game_runs: bool,
-    pub game_fps: f32,
+    pub eye_queue_overflows: u64,
     pub game_name: Option<String>,
     pub focus: Focus,
     pub tracking_samples: u64,
@@ -121,7 +121,7 @@ struct VrRuntimeState {
 
     game_runs: bool,
     game_runs_dirty: bool,
-    game_fps: f32,
+    eye_queue_overflows: u64,
     game_name: Option<String>,
     game_screen: Option<GameScreen>,
     game_screen_dirty: bool,
@@ -164,7 +164,7 @@ impl VrRuntimeState {
             host_audio_next_ns: 0,
             game_runs: false,
             game_runs_dirty: false,
-            game_fps: 0.0,
+            eye_queue_overflows: 0,
             game_name: None,
             game_screen: None,
             game_screen_dirty: false,
@@ -437,7 +437,7 @@ pub fn summary() -> VrRuntimeSummary {
     let st = state();
     VrRuntimeSummary {
         game_runs: st.game_runs,
-        game_fps: st.game_fps,
+        eye_queue_overflows: st.eye_queue_overflows,
         game_name: st.game_name.clone(),
         focus: st.focus,
         tracking_samples: st.tracking_samples,
@@ -514,7 +514,6 @@ pub fn on_game_attached(name: String, eye_w: u32, eye_h: u32, fps: u32, codec: C
         st.game_runs_dirty = true;
     }
     st.game_name = Some(name);
-    st.game_fps = fps as f32;
     st.last_eye_config = None;
     st.pending_eye_config = None;
     st.keyframe_requested_eye = true;
@@ -538,7 +537,6 @@ pub fn on_game_detached() {
         st.game_runs_dirty = true;
     }
     st.game_name = None;
-    st.game_fps = 0.0;
     st.last_eye_config = None;
     st.pending_eye_config = None;
     st.pending_eye_frames.clear();
@@ -593,6 +591,8 @@ pub fn submit_eye_frame(meta: FrameMeta, bitstream: Vec<u8>) {
     }
     if st.pending_eye_frames.len() >= MAX_PENDING_EYE_FRAMES {
         st.pending_eye_frames.pop_front();
+        st.eye_queue_overflows = st.eye_queue_overflows.saturating_add(1);
+        st.keyframe_requested_eye = true;
     }
     st.pending_eye_frames
         .push_back(SubmittedEyeFrame { meta, bitstream });

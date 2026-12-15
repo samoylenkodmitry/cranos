@@ -194,7 +194,10 @@ static inline uint64_t cranos_vmmcall3(uint64_t op, uint64_t a1, uint64_t a2, ui
 
 static bool probe_cranos_hypercall(void) {
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (!__get_cpuid(0x40000000u, &eax, &ebx, &ecx, &edx)) return false;
+    if (!__get_cpuid(1u, &eax, &ebx, &ecx, &edx)) return false;
+    if ((ecx & (1u << 31)) == 0) return false;
+    /* __get_cpuid() clamps against basic leaf 0 and skips hypervisor leaf 0x40000000. */
+    __cpuid(0x40000000u, eax, ebx, ecx, edx);
     if (ebx != 0x6E617243u || ecx != 0x694D534Fu || edx != 0x566F7263u) return false;
     return cranos_vmmcall3(CRANOS_HC_GPU_SVC_RECV, 0, 0, 0) == 0;
 }

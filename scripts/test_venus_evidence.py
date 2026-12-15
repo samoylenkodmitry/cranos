@@ -214,7 +214,11 @@ class EvidenceTests(unittest.TestCase):
 
     def test_busy_requires_both_active_devices_and_visible_keys(self):
         log = "GUEST_EXIT=0\nPASS_RENDERER_SANDBOX count=6\nPASS_BUSY keys=4 buffers=57\n"
-        verify("busy", log, "RTX", wayland=True, staged=True)
+        for marker in ("", "PASS_BUSY_RESIZE 896x645 samples=1\n", "PASS_BUSY_RESIZE 1024x640 samples=16\n"):
+            with self.assertRaises(SystemExit):
+                verify("busy", log + marker, "RTX", wayland=True, staged=True)
+        resized = log + "PASS_BUSY_RESIZE 896x645 samples=16\n"
+        verify("busy", resized, "RTX", wayland=True, staged=True)
         stamps = "".join(f"INPUT_STAGES {i} 5 45 60 90 140\n" for i in (1, 3, 5, 7))
         verify("busy", log + stamps, "RTX", wayland=True, staged=True, probe="auto")
         for bad in ("", stamps.replace("STAGES 5", "STAGES 1"), stamps.replace("60", "91")):
@@ -222,7 +226,7 @@ class EvidenceTests(unittest.TestCase):
                 verify("busy", log + bad, "RTX", wayland=True, staged=True, probe="scalar")
         for bad in ("count=6", "keys=4", "buffers=57", "GUEST_EXIT=0"):
             with self.assertRaises(SystemExit):
-                verify("busy", log.replace(bad, "missing"), "RTX", wayland=True, staged=True)
+                verify("busy", resized.replace(bad, "missing"), "RTX", wayland=True, staged=True)
 
         pair = [dict(instance=10, surface_id=30, focused=False, frames=5),
                 dict(instance=20, surface_id=40, focused=True, frames=8)]

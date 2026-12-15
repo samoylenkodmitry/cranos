@@ -123,19 +123,31 @@ class ImageCatalogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "etc").mkdir()
-            (root / "etc/cran-venus-core").touch()
             chrome = (HERE / "chrome.sh").read_text().replace("/mnt/", td + "/")
             chrome = chrome.replace("/dev/dri/renderD128", "/dev/null")
             chrome = chrome.replace("/opt/google/chrome/chrome", "echo")
-            for mode in ("CRANOS_DIRECT_GPU", "CRANOS_VENUS"):
-                with self.subTest(mode=mode):
+            for mode, wayland, core in (
+                ("CRANOS_DIRECT_GPU", True, True),
+                ("CRANOS_VENUS", True, True),
+                ("CRANOS_VENUS", False, True),
+                ("CRANOS_VENUS", True, False),
+            ):
+                with self.subTest(mode=mode, wayland=wayland, core=core):
+                    marker = root / "etc/cran-venus-core"
+                    if core:
+                        marker.touch()
+                    else:
+                        marker.unlink(missing_ok=True)
                     result = subprocess.run(
                         ["bash", "-c", chrome], text=True, capture_output=True, check=True,
-                        env={"HOME": td, "CRANOS_WAYLAND": "1", mode: "1"},
+                        env={"HOME": td, "CRANOS_WAYLAND": str(int(wayland)), mode: "1"},
                     )
-                    self.assertIn("--ozone-platform=wayland", result.stdout)
-                    self.assertIn("--use-angle=vulkan", result.stdout)
-                    self.assertEqual("ForceEnableWebGpuInterop" in result.stdout, mode == "CRANOS_VENUS")
+                    args = result.stdout.split()
+                    self.assertIn("--ozone-platform=wayland" if wayland else "--ozone-platform=x11", args)
+                    self.assertIn("--use-angle=vulkan", args)
+                    venus_window = mode == "CRANOS_VENUS" and wayland
+                    self.assertEqual("--double-buffer-compositing" in args, venus_window)
+                    self.assertEqual("ForceEnableWebGpuInterop" in result.stdout, venus_window and core)
 
     def test_both_renderers_start_steam_from_one_tree(self):
         _, scripts = self.catalog("--direct-gpu", "--venus", ".",

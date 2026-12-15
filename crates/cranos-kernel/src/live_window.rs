@@ -143,7 +143,15 @@ impl Lease {
         {
             return Err("guest window busy");
         }
-        if saved && slots.items.iter().any(|w| w.saved && w.app == app) {
+        if saved
+            && let Some(candidate) = app
+            && slots.items.iter().any(|w| {
+                w.saved
+                    && w.app.is_some_and(|running| {
+                        linux_app::saved_home_conflict(catalog(), running, candidate)
+                    })
+            })
+        {
             return Err("Saved session already running. Use Resume or Temporary.");
         }
         slots.blur();
@@ -683,9 +691,13 @@ pub fn GuestView(
                     let launch = start.clone();
                     let saved = entry.home.is_some();
                     let label = entry.label.clone();
-                    // Resume already owns the saved home. Only offer a fresh
-                    // session until its writer has closed.
-                    if saved && running.iter().any(|&(app, _, owns)| app == index && owns) {
+                    // Resume already owns the saved home (including sibling GPU modes of the same
+                    // installation). Only offer a fresh session until its writer has closed.
+                    if saved
+                        && running
+                            .iter()
+                            .any(|&(app, _, owns)| owns && linux_app::saved_home_conflict(entries, app, index))
+                    {
                         DeBtn(
                             format!("{label}    Temporary"),
                             Color::from_rgb_u8(67, 78, 98),

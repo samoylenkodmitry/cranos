@@ -950,7 +950,7 @@ pub fn arm_cancel_probe(binding: Binding, display: bool) -> bool {
 
 /// Return a snapshot. Dropping the guest re-enters this lock to close the client.
 pub fn pending_cancel_probe(instance: u64) -> Option<(Binding, ClientGrant, CancelHit)> {
-    let guard = lock_state();
+    let guard = lock_state_ro();
     let ServiceState::Active(svc) = &*guard else { return None };
     let &(id, grant) = svc.client_bindings.iter().find(|&&(id, _)| id.instance == instance)?;
     Some((id, grant, svc.bridge.as_ref()?.pending_probe(grant)?))
@@ -1333,7 +1333,7 @@ pub fn status_json() -> String {
     let bar1 = crate::fb::bar1_console_diag();
     let dedicated_ap = is_service_dedicated_ap();
     let direct_gpu = is_direct_gpu_active();
-    let guard = lock_state();
+    let guard = lock_state_ro();
     let drain = *LAST_RENDERER_DRAIN.lock();
     let bar1_fields = format!(
         r#","dedicated_ap":{dedicated_ap},"direct_gpu":{direct_gpu},"last_renderer_drain":"{drain}","bar1_writes_allowed":{},"bar1_shift_bytes":{},"bar1_top_shadow":{},"bar1_top_pixel":{},"bar1_mid_shadow":{},"bar1_mid_pixel":{}"#,

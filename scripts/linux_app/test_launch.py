@@ -46,6 +46,186 @@ def run_nvenc_block(root: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+class ImageCatalogTests(unittest.TestCase):
+    HOME = "ab" * 16
+
+    def catalog(self, *modes, extra=()):
+        # Exercise the builder on every host without copying installed packages.
+        sys.path.insert(0, str(HERE))
+        try:
+            from build import parse_args
+        finally:
+            sys.path.pop(0)
+        _, text = parse_args([
+            "--out", "unused", "--web", "test", "--steam", ".", "--vcpus", "6", "--ram", "6144",
+            "--home", "steam=" + self.HOME, "--vr-peer", "192.168.1.42",
+            "--cranvr-nvenc-host", sys.executable, "--cranvr-vk-layer", ".",
+            *modes, *extra,
+        ])
+        parsed = subprocess.run(
+            ["cargo", "+nightly", "run", "-q", "-p", "cranos-runtime", "--example", "linux_catalog"],
+            cwd=HERE.parents[1], input=text, text=True, capture_output=True, check=True,
+        )
+        scripts = [script for script in parsed.stdout.split("#!/usr/bin/bash\n")
+                   if script.endswith("/mnt/launch.sh steam\n")]
+        return text.splitlines(), scripts
+
+    def test_gpu_catalog_matches_runtime(self):
+        for flags, expected in (
+            (("--direct-gpu",), ["direct"]),
+            (("--venus", "."), ["venus"]),
+            (("--direct-gpu", "--venus", "."), ["direct", "venus"]),
+        ):
+            with self.subTest(flags=flags):
+                rows, scripts = self.catalog(*flags)
+                steam = [row for row in rows if row.startswith("desktop steam+")]
+                self.assertEqual(len(steam), len(expected))
+                self.assertEqual(len(scripts), len(expected))
+                for mode, row, script in zip(expected, steam, scripts):
+                    self.assertIn("+ram=6144+vcpus=6", row)
+                    self.assertIn("+render=" + mode, row)
+                    self.assertIn("+home=" + self.HOME, row)
+                    self.assertIn("export CRANOS_HOME=1", script)
+                    self.assertIn("export CRANOS_VR_PORT=9950", script)
+                    self.assertIn("export CRANOS_VR_UDP_PORTS=50000-50063", script)
+                    self.assertEqual("export CRANOS_DIRECT_GPU=1" in script, mode == "direct")
+                    self.assertEqual("export CRANOS_NVENC=1" in script, mode == "venus")
+                self.assertFalse(any("+vr=" in r or "+home=" in r for r in rows if r not in steam))
+
+    def test_invalid_image_options_fail_before_staging(self):
+        for flags, message in (
+            (["--direct-gpu"], "guest kernel release"),
+            (["--direct-gpu", "one", "--wine", "two"], "same kernel release"),
+            (["--direct-gpu", "one", "--lavapipe", "."], "--lavapipe"),
+            (["--direct-gpu", "one", "--venus-check"], "--venus-check needs --venus"),
+            (["--direct-gpu", "one", "--nvenc-probe"], "--nvenc-probe needs --venus"),
+            (["--direct-gpu", "one", "--vr-peer", "192.168.1.42"], "needs --cranvr-nvenc-host"),
+            (["--nvenc-worker", sys.executable], "needs --direct-gpu"),
+            (["--direct-gpu", "one", "--nvenc-worker", "."], "executable file"),
+            (["--wineserver", sys.executable], "needs --wine or --steam"),
+            (["--wine", "one", "--wineserver", "."], "executable file"),
+            (["--ram", "257"], "even number"),
+            (["--ram", "8194"], "even number"),
+            (["--vcpus", "0"], "invalid choice"),
+            (["--vcpus", "9"], "invalid choice"),
+            (["--direct-gpu", "--venus", ".", "--steam", ".", "--web", "one",
+              "--calculator"], "five entries"),
+        ):
+            with self.subTest(flags=flags):
+                result = subprocess.run(
+                    [sys.executable, str(HERE / "build.py"), "--out", "unused", *flags],
+                    text=True, capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_chrome_uses_the_selected_wayland_renderer(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "etc").mkdir()
+            (root / "etc/cran-venus-core").touch()
+            chrome = (HERE / "chrome.sh").read_text().replace("/mnt/", td + "/")
+            chrome = chrome.replace("/dev/dri/renderD128", "/dev/null")
+            chrome = chrome.replace("/opt/google/chrome/chrome", "echo")
+            for mode in ("CRANOS_DIRECT_GPU", "CRANOS_VENUS"):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(
+                        ["bash", "-c", chrome], text=True, capture_output=True, check=True,
+                        env={"HOME": td, "CRANOS_WAYLAND": "1", mode: "1"},
+                    )
+                    self.assertIn("--ozone-platform=wayland", result.stdout)
+                    self.assertIn("--use-angle=vulkan", result.stdout)
+                    self.assertEqual("ForceEnableWebGpuInterop" in result.stdout, mode == "CRANOS_VENUS")
+
+    def test_both_renderers_start_steam_from_one_tree(self):
+        _, scripts = self.catalog("--direct-gpu", "--venus", ".",
+                                  extra=("--wineserver", sys.executable, "--nvenc-worker", sys.executable))
+        direct, venus = scripts
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            root = Path(td)
+            for directory in ("bin", "mnt/apps", "dev/dri", "sys/class/tty", "tmp/.X11-unix",
+                              "prefix/drive_c/Program Files (x86)/Steam"):
+                (root / directory).mkdir(parents=True)
+            for device in ("nvidiactl", "nvidia0", "nvidia-modeset", "nvidia-uvm", "dri/renderD128", "hvc0"):
+                (root / "dev" / device).symlink_to("/dev/null")
+            (root / "mnt/apps/steam.x11").touch()
+
+            def install(file, body):
+                path = root / file
+                path.write_text(body)
+                path.chmod(0o755)
+
+            def guest_paths(body):
+                return re.sub(r"/(?:mnt/|sys/class/|dev/(?=nvidia|hvc|dri|\$)|tmp/|usr/bin/)",
+                              lambda m: str(root) + m[0].replace("/usr/bin/", "/bin/"), body)
+
+            # Real Unix sockets let the compositor observe the encoder at process startup.
+            server = f"#!{sys.executable}\n" + r'''
+import os, socket, sys, time
+from pathlib import Path
+name = Path(sys.argv[0]).name
+env = os.environ
+tmp = Path(env["HOME"]) / "tmp"
+if name == "cranos_nvenc_worker":
+    target = sys.argv[2]
+elif name == "wl_headless":
+    target = tmp / "xwayland-0"
+    (tmp / "display").write_text(env["VK_DRIVER_FILES"] + " " + env.get("CRANOS_NVENC_SOCKET", ""))
+elif name == "Xwayland":
+    target = tmp / ".X11-unix/X0"
+else:
+    target = sys.argv[sys.argv.index("--slot-socket") + 1]
+    (tmp / "host").write_text(" ".join(sys.argv[1:]))
+    Path(sys.argv[sys.argv.index("--control-file") + 1]).write_text("ready")
+s = socket.socket(socket.AF_UNIX)
+s.bind(str(target))
+s.listen(1)
+time.sleep(12)
+'''
+            for program in ("bin/cranos_nvenc_worker", "bin/cranvr-nvenc-host", "bin/Xwayland", "mnt/wl_headless"):
+                install(program, server)
+            install("bin/wine", '#!/bin/bash\ntest "$CRANVR_VK_LAYER" = 1 && touch "$HOME/tmp/started"\n')
+            install("bin/wineserver", "#!/bin/bash\nexit 0\n")
+            install("mnt/x11", "#!/bin/bash\nexec sleep 12\n")
+            (root / "bin/bash").symlink_to("/bin/bash")
+            install("mnt/apps/steam.sh", guest_paths((HERE / "steam.sh").read_text()))
+            session = (HERE / "session.sh").read_text().replace('test "$UID" = 1000', ':')
+            # macOS ships Bash 3 without wait -n.
+            session = session.replace('wait -n ', 'wait "$client" || rc=$? # ') if sys.platform == "darwin" else session
+            install("mnt/session.sh", guest_paths(session))
+            gpu = LAUNCH_SH[LAUNCH_SH.index("if [[ ${CRANOS_DIRECT_GPU:-0}"):LAUNCH_SH.index("if [[ ${CRANOS_WEB:-0}")]
+            env = {"HOME": td, "PATH": f"{td}/bin:/usr/bin:/bin", "XDG_RUNTIME_DIR": td + "/tmp",
+                   "WINEPREFIX": td + "/prefix", "DISPLAY": ":0"}
+
+            def launch(script):
+                exports = "\n".join(line for line in script.splitlines() if line.startswith("export "))
+                body = ("set -eu; chown() { :; }; chmod() { :; }; mknod() { exit 90; };\n"
+                        + exports + "\n" + guest_paths(gpu)
+                        + '\ntrap \'kill ${nvenc_worker_pid:-} 2>/dev/null || true\' EXIT\n'
+                        + 'bash "$HOME/mnt/session.sh" "$HOME/mnt/apps/steam.sh"\n')
+                return subprocess.run(["bash", "-c", body], env=env, text=True, capture_output=True, timeout=8)
+
+            tmp = root / "tmp"
+            for mode, script in (("direct", direct), ("venus", venus)):
+                with self.subTest(mode=mode):
+                    result = launch(script)
+                    self.assertEqual(result.returncode, 0, (result.stderr, result.stdout))
+                    self.assertTrue((tmp / "started").is_file())
+                    driver = "nvidia" if mode == "direct" else "virtio"
+                    socket_name = str(tmp / "cranos-nvenc.sock") if mode == "direct" else ""
+                    self.assertEqual((tmp / "display").read_text(),
+                                     f"/usr/share/vulkan/icd.d/{driver}_icd.json {socket_name}")
+                    backend = f"--nvenc-socket {socket_name}" if mode == "direct" else f"--cranos-nvenc-device {td}/dev/hvc0"
+                    self.assertTrue((tmp / "host").read_text().startswith(backend + " "))
+                    for path in tmp.rglob("*"):
+                        if not path.is_dir():
+                            path.unlink()
+            install("bin/cranos_nvenc_worker", "#!/bin/bash\nexit 1\n")
+            self.assertEqual(launch(direct).returncode, 78)
+            self.assertFalse((tmp / "display").exists())
+            self.assertFalse((tmp / "started").exists())
+
+
 class DisplayStartupTests(unittest.TestCase):
     def test_display_needs_a_live_process_and_socket(self):
         session = (HERE / "session.sh").read_text(encoding="utf-8")

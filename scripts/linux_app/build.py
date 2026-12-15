@@ -12,6 +12,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
@@ -121,16 +122,32 @@ class Image:
         self.put(HERE / "shared.sh", "apps/shared.sh")
         self.write("etc/cran-group", " ".join(programs) + "\n")
 
-    def venus_graphics(self, build, venus_dir, core_driver=None):
-        """Install Mesa Venus Vulkan ICD (`libvulkan_virtio.so`), pure-Vulkan Wayland compositor + `venus_gbm.so`, and Xwayland fallback."""
+    def gpu_graphics(self, build):
+        """Both GPU modes need a compositor, the X11 fallback and Vulkan."""
         self.software_graphics(None)
-        for lib in ("libvulkan.so.1", "libgbm.so.1", "libGLESv2.so.2",
-                    "dri/zink_dri.so", "dri/virtio_gpu_dri.so"):
+        for lib in ("libvulkan.so.1", "libgbm.so.1", "libGLESv2.so.2"):
             self.binary("/usr/lib/" + lib)
         self.binary("/usr/bin/vulkaninfo")
         self.binary("/usr/bin/Xwayland")
-        wl_bin = build_compositor(build)
-        self.binary(wl_bin, "wl_headless")
+        self.binary(build_compositor(build), "wl_headless")
+
+    def direct_graphics(self, build, release, worker):
+        sys.path.insert(0, str(HERE.parent))
+        try:
+            from gpu_service.build import NvidiaImage
+        finally:
+            sys.path.pop(0)
+        gpu = NvidiaImage(self.root)
+        gpu.driver(build, release)
+        gpu.nvenc_worker(build, worker)
+        self.binary("/usr/bin/mknod")
+        self.binary("/usr/lib/gbm/nvidia-drm_gbm.so")
+        for manifest in Path("/usr/share/egl/egl_external_platform.d").glob("*nvidia*.json"):
+            self.put(manifest)
+
+    def venus_graphics(self, build, venus_dir, core_driver=None):
+        for lib in ("dri/zink_dri.so", "dri/virtio_gpu_dri.so"):
+            self.binary("/usr/lib/" + lib)
         gbm_so = build / "venus_gbm.so"
         subprocess.run([
             "cc", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
@@ -271,13 +288,13 @@ ctl.!default {
             self.put(mesa / "share/vulkan/icd.d/lvp_icd.json", "usr/share/vulkan/icd.d/lvp_icd.json")
             self.binary("/usr/bin/vulkaninfo")
 
-    def wine(self, release, steam, games, fonts):
+    def wine(self, release, steam, games, fonts, wineserver):
         # Initialize the prefix before importing any Windows program.
         if os.getuid() != 1000:
             raise ValueError("The Wine image needs the guest UID 1000 for its overlay files")
         self.module(release, "overlay")
-        for program in ("wine", "wineserver"):
-            self.binary("/usr/bin/" + program)
+        self.binary("/usr/bin/wine")
+        self.binary(wineserver or "/usr/bin/wineserver", "usr/bin/wineserver")
         for lib in ("libXext.so.6", "libXi.so.6", "libXcursor.so.1", "libXfixes.so.3", "libXrandr.so.2",
                     "libXinerama.so.1", "libXcomposite.so.1", "libXrender.so.1", "libgnutls.so.30",
                     "libvulkan.so.1", "libdbus-1.so.3", "libunwind.so.8", "libgssapi_krb5.so.2",
@@ -421,6 +438,7 @@ def normalize_vr_peer(spec):
 def bind_homes(catalog, bindings):
     """Apply boot-owner grants without copying a profile into the system image."""
     pending = {}
+    used = set()
     for binding in bindings:
         name, _, identity = binding.partition("=")
         if not re.fullmatch("[0-9A-Fa-f]{32}", identity) or int(identity, 16) == 0:
@@ -431,16 +449,73 @@ def bind_homes(catalog, bindings):
     result = []
     for row in catalog.splitlines():
         image, spec, label = row.split(" ", 2)
-        identity = pending.pop(spec.split("+")[0], None)
+        name = spec.split("+")[0]
+        identity = pending.get(name)
         if identity:
+            used.add(name)
             spec += "+home=" + identity
         result.append(f"{image} {spec} {label}\n")
-    if pending:
+    if pending.keys() - used:
         raise ValueError("home needs an installed program or shared group")
     return "".join(result)
 
 
-def main():
+def catalog_for(args):
+    """Emit only the grants of the selected installation, repeated across its render modes."""
+    rows = []
+    modes = []
+    if args.direct_gpu:
+        modes.append("direct")
+    if args.venus:
+        modes.append("venus")
+
+    def add(spec, label, *, renderers=(), vr=False, ram=None):
+        if args.ram or ram:
+            spec += f"+ram={args.ram or ram}"
+        if args.vcpus:
+            spec += f"+vcpus={args.vcpus}"
+        for mode in renderers or (None,):
+            options = f"+render={mode}" if mode else ""
+            if vr and args.vr_peer:
+                if mode == "venus":
+                    options += "+nvenc"
+                options += "+vr=" + args.vr_peer
+            suffix = f" ({mode.title()})" if len(renderers) > 1 else ""
+            if len(label + suffix) > 36:
+                raise ValueError("Linux catalog label exceeds 36 characters")
+            rows.append(f"desktop {spec}{options} {label}{suffix}\n")
+
+    if not args.no_chrome:
+        add("chrome+web" if args.web else "chrome",
+            "Google Chrome (Web)" if args.web else "Google Chrome", renderers=modes)
+    if args.venus_check:
+        add("venuscheck+render=venus", "Venus GPU Check")
+    if args.nvenc_probe:
+        add("nvencprobe+render=venus+nvenc", "NVENC Guest Probe")
+    if args.calculator:
+        add("calc", "Calculator")
+    if args.wine or args.steam:
+        # A Steam image needs only one configuration tool. Leave room for both browser modes.
+        add("wine", "Wine configuration", renderers=modes[-1:] if args.steam else modes,
+            vr=not args.steam)
+    if args.steam:
+        label = "Steam (CEF sandbox off)" if args.steam_no_cef_sandbox else "Steam for Windows"
+        add("steam+web+ports=27015-27050", label, renderers=modes, vr=True, ram=3072)
+    if args.share:
+        grant = "+web" if args.share_web else ""
+        if args.share_steam_ports:
+            grant += "+ports=27015-27050"
+        label = "Shared web" if args.share_web else "Shared"
+        if "steam" in args.share and args.steam_no_cef_sandbox:
+            label = "Shared CEF off"
+        group_mib = 3072 if "steam" in args.share else 2048
+        add(f"shared{grant}", f"{label} {','.join(args.share)}", renderers=modes, ram=group_mib)
+    if len(rows) > 5:
+        raise ValueError("Linux catalog exceeds five entries. Omit optional apps or checks")
+    return bind_homes("".join(rows), args.home)
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path, help="new directory for the image and catalog")
     parser.add_argument("--zim", type=Path, help="a local archive to serve within the browser guest")
@@ -464,6 +539,14 @@ def main():
                         help="experimental Wine workaround that disables Steam's internal browser sandbox")
     parser.add_argument("--no-chrome", action="store_true", help="omit Chrome when building for Wine")
     parser.add_argument("--lavapipe", type=Path, help="trusted Mesa package directory containing lib and share")
+    parser.add_argument("--direct-gpu", nargs="?", const="", metavar="KERNEL_RELEASE",
+                        help="include exclusive NVIDIA support. The kernel defaults to --web, --wine or --vr-net")
+    parser.add_argument("--nvenc-worker", type=Path,
+                        help="trusted prebuilt cranos_nvenc_worker for --direct-gpu (default: compile from source)")
+    parser.add_argument("--ram", type=int, metavar="MIB", help="override guest RAM for each entry")
+    parser.add_argument("--vcpus", type=int, choices=range(1, 9), help="guest CPU count for each entry")
+    parser.add_argument("--wineserver", type=Path,
+                        help="trusted wineserver matching the installed Wine build")
     parser.add_argument("--venus", type=Path,
                         help="trusted Mesa vulkan-virtio directory (lib/libvulkan_virtio.so + share/vulkan/icd.d/virtio_icd.json) for RTX 2070 Venus + Zink")
     parser.add_argument("--venus-core-driver", type=Path,
@@ -475,7 +558,7 @@ def main():
     parser.add_argument("--cranvr-nvenc-host", type=Path,
                         help="optional prebuilt Linux x86_64 cranvr-nvenc-host binary to include for VR streaming (requires --web or --vr-net)")
     parser.add_argument("--cranvr-vk-layer", type=Path,
-                        help="optional directory containing cranvr_vk_layer.c (or libcranvr_vk_layer.so) and cranvr_vk_layer.json (requires --venus)")
+                        help="optional directory containing cranvr_vk_layer.c (or libcranvr_vk_layer.so) and cranvr_vk_layer.json (requires --venus or --direct-gpu)")
     parser.add_argument("--steamvr-driver", type=Path,
                         help="optional built cranvr SteamVR driver directory (driver.vrdrivermanifest + bin/win64/driver_cranvr.dll; requires --wine or --steam)")
     parser.add_argument("--wine-wts-dll", type=Path,
@@ -483,26 +566,40 @@ def main():
     parser.add_argument("--vr-net", metavar="KERNEL_RELEASE",
                         help="include /mnt/net and tun.ko for scoped offline VR LAN grants without enabling +web")
     parser.add_argument("--vr-peer", metavar="IP[:TCP_PORT[:UDP_FIRST-UDP_LAST]]",
-                        help="emit +nvenc+vr=<peer> grant in LINUX.CFG (bare IP defaults to :9950:50000-50063; requires --venus and --cranvr-nvenc-host)")
+                        help="grant one VR peer to --venus or --direct-gpu (requires --cranvr-nvenc-host)")
     parser.add_argument("--dxvk", type=Path,
                         help="trusted DXVK directory (x64/ and optional x32/ d3d11/dxgi/d3d10core/d3d9 DLLs) for Wine/Steam")
     parser.add_argument("--game", type=Path, action="append", default=[],
                         help="one appmanifest file in a trusted Windows library (repeatable, e.g. SteamVR + game)")
-    args = parser.parse_args()
-    vr_peer = None
+    args = parser.parse_args(argv)
+    if args.ram is not None and (args.ram % 2 or not 256 <= args.ram <= 8192):
+        parser.error("--ram needs an even number of MiB from 256 through 8192")
+    if args.direct_gpu is not None:
+        args.direct_gpu = args.direct_gpu or args.web or args.wine or args.vr_net
+        if not args.direct_gpu:
+            parser.error("--direct-gpu needs a guest kernel release")
+        if any(release and release != args.direct_gpu for release in (args.web, args.wine, args.vr_net)):
+            parser.error("--direct-gpu needs the same kernel release as the other guest modules")
+    if args.nvenc_worker and not args.direct_gpu:
+        parser.error("--nvenc-worker needs --direct-gpu")
+    if args.wineserver and not (args.wine or args.steam):
+        parser.error("--wineserver needs --wine or --steam")
+    for flag, path in (("--wineserver", args.wineserver), ("--nvenc-worker", args.nvenc_worker)):
+        if path and not (path.is_file() and os.access(path, os.X_OK)):
+            parser.error(f"{flag} needs an executable file: {path}")
     if args.vr_peer:
-        if not args.venus:
-            parser.error("--vr-peer needs --venus")
+        if not (args.venus or args.direct_gpu):
+            parser.error("--vr-peer needs --venus or --direct-gpu")
         if not args.cranvr_nvenc_host:
             parser.error("--vr-peer needs --cranvr-nvenc-host")
         if not (args.wine or args.steam):
             parser.error("--vr-peer needs --wine or --steam")
         try:
-            vr_peer = normalize_vr_peer(args.vr_peer)
+            args.vr_peer = normalize_vr_peer(args.vr_peer)
         except ValueError as error:
             parser.error(str(error))
-    if args.venus and args.lavapipe:
-        parser.error("--venus and --lavapipe are mutually exclusive")
+    if (args.venus or args.direct_gpu) and args.lavapipe:
+        parser.error("--lavapipe excludes --venus and --direct-gpu")
     if args.venus_core_driver and not args.venus:
         parser.error("--venus-core-driver needs --venus")
     if args.venus_check and not args.venus:
@@ -513,8 +610,8 @@ def main():
         parser.error(f"missing --cranvr-nvenc-host binary: {args.cranvr_nvenc_host}")
     if args.cranvr_nvenc_host and not (args.web or args.vr_net):
         parser.error("--cranvr-nvenc-host needs --web or --vr-net with the guest kernel release")
-    if args.cranvr_vk_layer and not args.venus:
-        parser.error("--cranvr-vk-layer needs --venus")
+    if args.cranvr_vk_layer and not (args.venus or args.direct_gpu):
+        parser.error("--cranvr-vk-layer needs --venus or --direct-gpu")
     if args.steamvr_driver and not (args.wine or args.steam):
         parser.error("--steamvr-driver needs --wine or --steam")
     if args.wine_wts_dll and not (args.wine or args.steam):
@@ -543,8 +640,6 @@ def main():
         parser.error("--no-chrome needs a Windows application and excludes --zim and --url")
     if args.url and (not args.web or not re.fullmatch(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9_.%/-]*)?", args.url)):
         parser.error("--url needs --web and a public HTTPS URL without credentials")
-    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
-        parser.error("build on the Linux machine with the installed applications")
     if args.article and (not args.zim or not re.fullmatch(r"[A-Za-z0-9_./%-]+", args.article)):
         parser.error("--article requires --zim and an encoded article path")
     group = args.share.split(",") if args.share is not None else []
@@ -559,17 +654,31 @@ def main():
         ] if enabled}
         if len(group) < 2 or len(set(group)) != len(group) or not set(group) <= available:
             parser.error("--share needs distinct installed program names (chrome, calc, wine, steam)")
+    args.share = group
+    try:
+        catalog = catalog_for(args)
+    except ValueError as error:
+        parser.error(str(error))
+    return args, catalog
+
+
+def main():
+    args, catalog = parse_args()
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        raise SystemExit("build on the Linux machine with the installed applications")
     if args.out.exists():
-        parser.error("output directory already exists")
+        raise SystemExit("output directory already exists")
     with tempfile.TemporaryDirectory(dir=args.out.parent) as temporary:
         temp = Path(temporary)
         tree = temp / "tree"
         image = Image(tree)
         image.base(temp)
-        catalog = ""
+        if args.venus or args.direct_gpu:
+            image.gpu_graphics(temp)
+        if args.direct_gpu:
+            image.direct_graphics(temp, args.direct_gpu, args.nvenc_worker)
         if args.venus:
             image.venus_graphics(temp, args.venus, args.venus_core_driver)
-        render_opt = "+render=venus" if args.venus else ""
         net_release = args.web or args.vr_net
         if net_release:
             image.network(
@@ -579,28 +688,21 @@ def main():
             )
         if not args.no_chrome:
             image.browser(args.zim, args.article)
-            if args.venus:
+            if args.venus or args.direct_gpu:
                 # ANGLE loads the package's Vulkan loader beside the Chrome binary.
                 image.put("/opt/google/chrome/libvulkan.so.1")
-            catalog += (f"desktop chrome+web{render_opt} Google Chrome (Web)\n" if args.web
-                        else f"desktop chrome{render_opt} Google Chrome\n")
-        if args.venus_check:
-            catalog += "desktop venuscheck+render=venus Venus GPU Check\n"
         if args.nvenc_probe:
             image.nvenc_probe(temp)
-            catalog += "desktop nvencprobe+render=venus+nvenc NVENC Guest Probe\n"
         if args.cranvr_nvenc_host:
             image.binary(args.cranvr_nvenc_host, "usr/bin/cranvr-nvenc-host")
         if args.cranvr_vk_layer:
             image.install_cranvr_vk_layer(temp, args.cranvr_vk_layer)
         if args.calculator:
             image.calculator()
-            catalog += "desktop calc Calculator\n"
-        vr_opt = f"+nvenc+vr={vr_peer}" if vr_peer else ""
         if args.wine or args.steam:
-            if not args.venus:
+            if not (args.venus or args.direct_gpu):
                 image.software_graphics(args.lavapipe)
-            image.wine(args.wine or args.web, args.steam, args.game, args.wine_font)
+            image.wine(args.wine or args.web, args.steam, args.game, args.wine_font, args.wineserver)
             if args.dxvk:
                 image.install_dxvk(args.dxvk)
             if args.steamvr_driver:
@@ -623,29 +725,11 @@ def main():
             audio_release = args.wine or net_release
             if args.cranvr_nvenc_host and audio_release:
                 image.vr_audio(temp, audio_release)
-            wine_vr = vr_opt if not args.steam else ""
-            catalog += f"desktop wine{render_opt}{wine_vr} Wine configuration\n"
-        if args.steam:
-            label = "Steam for Windows"
-            if args.steam_no_cef_sandbox:
-                print("Warning: Steam will run without its internal CEF sandbox in this image")
-                image.write("steam-no-cef-sandbox", "1\n")
-                label = "Steam (CEF sandbox off)"
-            catalog += f"desktop steam+web+ports=27015-27050+ram=3072{render_opt}{vr_opt} {label}\n"
-        if group:
-            image.shared_session(group)
-            grant = "+web" if args.share_web else ""
-            if args.share_steam_ports:
-                grant += "+ports=27015-27050"
-            label = "Shared web" if args.share_web else "Shared"
-            if "steam" in group and args.steam_no_cef_sandbox:
-                label = "Shared CEF off"
-            group_mib = 3072 if "steam" in group else 2048
-            catalog += f"desktop shared{grant}+ram={group_mib}{render_opt} {label} {','.join(group)}\n"
-        try:
-            catalog = bind_homes(catalog, args.home)
-        except ValueError as error:
-            parser.error(str(error))
+        if args.steam_no_cef_sandbox:
+            print("Warning: Steam will run without its internal CEF sandbox in this image")
+            image.write("steam-no-cef-sandbox", "1\n")
+        if args.share:
+            image.shared_session(args.share)
         files = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file())
         size = files + max(192 << 20, files // 8)
         result = temp / "output"

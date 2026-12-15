@@ -16,7 +16,6 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 KERNEL_MODULES = (
-    "virtio_mmio",
     "wmi",
     "video",
     "cec",
@@ -32,6 +31,11 @@ KERNEL_MODULES = (
 NVIDIA_LIB_PREFIXES = (
     "libGLX_nvidia.so",
     "libEGL_nvidia.so",
+    "libGLESv1_CM_nvidia.so",
+    "libGLESv2_nvidia.so",
+    "libnvcuvid.so",
+    "libnvidia-egl-",
+    "libnvidia-wayland-client.so",
     "libnvidia-glcore.so",
     "libnvidia-eglcore.so",
     "libnvidia-glsi.so",
@@ -51,7 +55,7 @@ NVIDIA_LIB_PREFIXES = (
 )
 
 
-class ServiceImage:
+class NvidiaImage:
     def __init__(self, root: Path):
         self.root = root
 
@@ -115,6 +119,53 @@ class ServiceImage:
         )
         self.put(mod_dir / f"{name}.ko", f"modules/{name}.ko")
 
+    def driver(self, build_dir: Path, release: str):
+        """Install the same headless driver stack in either kind of GPU owner."""
+        for mod in KERNEL_MODULES:
+            self.module(release, mod)
+        self.build_kernel_module(build_dir, release, "acpi_video_headless")
+
+        version = subprocess.check_output(
+            ["modinfo", "-k", release, "-F", "version", "nvidia"], text=True
+        ).strip()
+        if not re.fullmatch(r"\d+(?:\.\d+)+", version):
+            raise ValueError("missing NVIDIA kernel driver version")
+        firmware = Path("/usr/lib/firmware/nvidia") / version
+        if not any(firmware.glob("gsp_*.bin")):
+            raise ValueError(f"missing NVIDIA GSP firmware for driver {version}")
+        for fw in firmware.glob("*.bin"):
+            self.put(fw)
+
+        # The Vulkan loader opens GLX and EGL at runtime. ldd cannot find these dependencies.
+        self.put(Path("/usr/share/vulkan/icd.d/nvidia_icd.json"))
+        self.put(Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json"))
+        self.binary(Path("/usr/lib/libEGL.so.1"))
+        self.binary(Path("/usr/lib/libvulkan.so.1"))
+        for name in ("libGLX_nvidia.so.0", "libEGL_nvidia.so.0", "libcuda.so.1", "libnvidia-encode.so.1"):
+            path = Path("/usr/lib") / name
+            if not path.is_file() or not path.resolve().name.endswith("." + version):
+                raise ValueError(f"{path} does not match NVIDIA kernel driver {version}")
+
+        usr_lib = Path("/usr/lib")
+        for prefix in NVIDIA_LIB_PREFIXES:
+            for candidate in sorted(usr_lib.glob(prefix + "*")):
+                if candidate.is_symlink():
+                    target = candidate.resolve()
+                    if target.is_file():
+                        self.binary(target, "usr/lib/" + target.name)
+                        self.put_symlink("usr/lib/" + candidate.name, target.name)
+                elif candidate.is_file():
+                    self.binary(candidate, "usr/lib/" + candidate.name)
+
+    def nvenc_worker(self, build_dir: Path, worker: Path | None = None):
+        if worker is None:
+            worker = build_dir / "cranos_nvenc_worker"
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror",
+                            HERE / "cranos_nvenc_worker.c", "-o", worker, "-ldl"], check=True)
+        self.binary(worker, "usr/bin/cranos_nvenc_worker")
+
+
+class ServiceImage(NvidiaImage):
     def build_daemon(self, build_dir: Path) -> Path:
         daemon = build_dir / "cranos_gpu_service"
         cflags = subprocess.check_output(["pkg-config", "--cflags", "virglrenderer"], text=True).split()
@@ -150,43 +201,13 @@ class ServiceImage:
         self.put_symlink("lib", "usr/lib")
         self.put_symlink("bin", "usr/bin")
 
-        # Kernel modules for the exact guest kernel release.
-        for mod in KERNEL_MODULES:
-            self.module(release, mod)
-        self.build_kernel_module(build_dir, release, "acpi_video_headless")
+        self.module(release, "virtio_mmio")
+        self.driver(build_dir, release)
         self.build_kernel_module(build_dir, release, "cranos_pfnmap", ("cranos_pfnmap_uapi.h",))
-
-        # NVIDIA GSP firmware (copy every installed driver version directory under /usr/lib/firmware/nvidia/).
-        fw_root = Path("/usr/lib/firmware/nvidia")
-        for version_dir in sorted(fw_root.iterdir()):
-            if version_dir.is_dir() and re.fullmatch(r"\d+\.\d+(\.\d+)?", version_dir.name):
-                for fw in version_dir.glob("*.bin"):
-                    self.put(fw, f"usr/lib/firmware/nvidia/{version_dir.name}/{fw.name}")
-
-        # Vulkan loader + NVIDIA ICD + virglrenderer + virgl_render_server.
-        # libGLX_nvidia.so.0 dynamically dlopen()s libEGL.so.1 inside vk_icdGetInstanceProcAddr;
-        # ldd does not list it, so bundle libEGL.so.1 (and its libGLdispatch.so.0 dep) explicitly.
-        self.put(Path("/usr/share/vulkan/icd.d/nvidia_icd.json"))
-        egl_vendor = Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json")
-        if egl_vendor.is_file():
-            self.put(egl_vendor)
-        self.binary(Path("/usr/lib/libEGL.so.1"))
-        self.binary(Path("/usr/lib/libvulkan.so.1"))
         self.binary(Path("/usr/lib/libvirglrenderer.so.1"))
         render_server = Path("/usr/lib/virgl_render_server")
         if render_server.is_file():
             self.binary(render_server, "usr/lib/virgl_render_server")
-
-        usr_lib = Path("/usr/lib")
-        for prefix in NVIDIA_LIB_PREFIXES:
-            for candidate in sorted(usr_lib.glob(prefix + "*")):
-                if candidate.is_symlink():
-                    target = candidate.resolve()
-                    if target.is_file():
-                        self.binary(target, "usr/lib/" + target.name)
-                        self.put_symlink("usr/lib/" + candidate.name, target.name)
-                elif candidate.is_file():
-                    self.binary(candidate, "usr/lib/" + candidate.name)
 
         daemon = self.build_daemon(build_dir)
         self.binary(daemon, "usr/bin/cranos_gpu_service")
@@ -195,22 +216,7 @@ class ServiceImage:
                         HERE / "cranos_display_worker.c", "-lvulkan", "-o", display], check=True)
         self.binary(display, "usr/bin/cranos_display_worker")
         if Path("/usr/include/ffnvcodec/nvEncodeAPI.h").is_file():
-            nvenc_bin = build_dir / "cranos_nvenc_worker"
-            subprocess.run(
-                [
-                    "cc",
-                    "-O2",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    str(HERE / "cranos_nvenc_worker.c"),
-                    "-o",
-                    str(nvenc_bin),
-                    "-ldl",
-                ],
-                check=True,
-            )
-            self.binary(nvenc_bin, "usr/bin/cranos_nvenc_worker")
+            self.nvenc_worker(build_dir)
 
 
 def main():

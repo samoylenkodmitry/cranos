@@ -17,7 +17,7 @@ fi
 gpu_flags=()
 size=1120,700
 platform=x11
-if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
+if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri/renderD128 ]]; then
     # Use a 256-byte aligned row for the linear Xwayland presentation buffer.
     size=1024,640
     if [[ ${CRANOS_WAYLAND:-0} == 1 ]]; then
@@ -26,9 +26,9 @@ if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
     # Keep Skia on GL. The patched Venus ICD can share optimal Vulkan
     # images with ANGLE. Stock images need the OpenGL ES adapter.
     gpu_flags=(--use-gl=angle --use-angle=vulkan)
-    if [[ $platform == wayland && -f /mnt/etc/cran-venus-core ]]; then
+    if [[ ${CRANOS_VENUS:-0} == 1 && $platform == wayland && -f /mnt/etc/cran-venus-core ]]; then
         gpu_flags+=(--enable-features=ForceEnableWebGpuInterop)
-    else
+    elif [[ ${CRANOS_VENUS:-0} == 1 ]]; then
         gpu_flags+=(--use-webgpu-adapter=opengles)
     fi
 fi

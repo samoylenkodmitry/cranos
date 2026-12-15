@@ -37,6 +37,28 @@ The optional `--lavapipe /path/to/vulkan-swrast/usr` includes the CPU Vulkan dri
 
 Wine 11.22 crashed in Steam's embedded browser helper during the initial tests. The optional `--steam-no-cef-sandbox` build flag disables the Chromium Embedded Framework sandbox inside Steam. This reduces isolation between web content and other processes in the guest. The launcher labels that session **Steam (CEF sandbox off)**. The flag leaves Chrome and other guests unchanged. Treat this mode as a short compatibility test. Avoid entering a password or storing a login in it. Use the [Steam mobile app](https://store.steampowered.com/mobile/?show=steamapp) for any owner-approved sign-in. Keep the QR code and account screens out of recordings. A temporary launch discards the login and local saves on close.
 
+## One image with two GPU modes
+
+The builder accepts `--direct-gpu` for exclusive NVIDIA access. The `--venus` option selects the shared GPU service. Both flags together add two Steam entries to `LINUX.CFG`. Both entries use the same `desktop.img`. Direct mode needs exclusive use of the GPU. Venus lets Chrome and Steam share the GPU across guests.
+
+The Arch builder needs matching kernel headers and NVIDIA modules for the **guest** kernel. The driver libraries and GSP firmware must match the module version. The builder compiles the local encoder with the FFmpeg NVENC headers. The optional `--nvenc-worker FILE` supplies a trusted prebuilt worker. The optional `--wineserver FILE` replaces the guest server before Wine creates the prefix. The server must match the Wine installation.
+
+The following command uses a private Steam export and an existing [home volume](linux-homes.md). The VR peer variable names one private IPv4 address. The game and SteamVR variables point to local app manifests.
+
+```sh
+python3 scripts/linux_app/build.py --out dist/linux/gpu-apps \
+    --web "$KERNEL_RELEASE" --steam dist/linux/client --no-chrome \
+    --direct-gpu --venus "$VENUS_DIR" --ram 6144 --vcpus 6 --home "steam=$STEAM_ID" \
+    --dxvk "$DXVK_DIR" --game "$STEAMVR_MANIFEST" --game "$GAME_MANIFEST" \
+    --steamvr-driver "$DRIVER_DIR" --cranvr-vk-layer "$LAYER_DIR" \
+    --cranvr-nvenc-host "$NVENC_HOST" --vr-peer "$VR_PEER"
+cargo +nightly run -q -p cranos-runtime --example linux_catalog < dist/linux/gpu-apps/LINUX.CFG
+```
+
+The last command checks the catalog with the CranOS parser and prints the startup scripts. The direct entry uses a local encoder socket. The Venus entry requests the GPU service encoder through `+nvenc`. The VR peer grant applies only to Steam in this example. The Wine configuration tool keeps one entry. The catalog accepts five entries. The builder checks that limit before copying any packages.
+
+The `--direct-gpu` option takes its kernel release from `--web`, `--wine` or `--vr-net`. A local browser image can use `--direct-gpu "$KERNEL_RELEASE"` without a network grant. The `--vcpus` option accepts 1 through 8. The `--ram` option sets the memory limit for each entry in even MiB from 256 through 8192. Both options preserve the existing defaults when omitted.
+
 ## SteamVR capture
 
 The VR launcher starts the CranVR encoder in the guest before Steam. The SteamVR driver creates stereo textures in `vrserver.exe`. The CranVR Vulkan layer recognizes the slot names on those textures. The layer stays enabled for the Wine session because its manifest uses an environment variable shared by the child processes.

@@ -38,6 +38,24 @@ fn streaming_frame_codec_matches_c_header_layout_and_rejects_corrupt_frames() {
     }
     assert_eq!(decoded, Some(frame));
 
+    // Burst-decode multiple back-to-back frames split across arbitrary chunk boundaries
+    // to exercise FrameDecoder cursor advancement and compaction without losing bytes.
+    let mut burst = Vec::new();
+    let mut expected_seqs = Vec::new();
+    for seq in 1u64..=32 {
+        let f = Frame::create_fence(7, seq, 1, 0, 2, seq * 10).unwrap();
+        burst.extend_from_slice(&f.encode().unwrap());
+        expected_seqs.push(seq);
+    }
+    let mut got_seqs = Vec::new();
+    for chunk in burst.chunks(37) {
+        dec.push_bytes(chunk).unwrap();
+        while let Some(f) = dec.next_frame().unwrap() {
+            got_seqs.push(f.header.seq);
+        }
+    }
+    assert_eq!(got_seqs, expected_seqs);
+
     // Reject bad magic, non-zero reserved bits, and oversized payloads fail-closed.
     let mut bad_magic = encoded.clone();
     bad_magic[0] ^= 0xFF;

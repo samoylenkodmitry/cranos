@@ -670,42 +670,74 @@ impl Frame {
 #[derive(Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    head: usize,
 }
 
 impl FrameDecoder {
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: Vec::new(),
+            head: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buf.clear();
+        self.head = 0;
+    }
+
+    fn compact_if_needed(&mut self, incoming: usize) {
+        if self.head == 0 {
+            return;
+        }
+        let unread = self.buf.len() - self.head;
+        if unread == 0 {
+            self.reset();
+            return;
+        }
+        let cap = (HEADER_BYTES + MAX_PAYLOAD) * 2;
+        if self.buf.len().saturating_add(incoming) > cap || self.head >= unread {
+            self.buf.copy_within(self.head.., 0);
+            self.buf.truncate(unread);
+            self.head = 0;
+        }
     }
 
     /// Appends incoming stream bytes (rejecting overflow past 2x max frame capacity).
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<(), String> {
         let cap = (HEADER_BYTES + MAX_PAYLOAD) * 2;
-        if self.buf.len().saturating_add(chunk.len()) > cap {
-            self.buf.clear();
+        let unread = self.buf.len() - self.head;
+        if unread.saturating_add(chunk.len()) > cap {
+            self.reset();
             return Err(String::from("GPU wire stream buffer overflow"));
         }
+        self.compact_if_needed(chunk.len());
         self.buf.extend_from_slice(chunk);
         Ok(())
     }
 
     /// Decodes the next complete frame if buffered, returning `Ok(None)` when more bytes are needed.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
-        if self.buf.len() < HEADER_BYTES {
+        let unread = &self.buf[self.head..];
+        if unread.len() < HEADER_BYTES {
             return Ok(None);
         }
-        let header = match FrameHeader::decode(&self.buf[..HEADER_BYTES]) {
+        let header = match FrameHeader::decode(&unread[..HEADER_BYTES]) {
             Ok(h) => h,
             Err(err) => {
-                self.buf.clear();
+                self.reset();
                 return Err(err);
             }
         };
         let total = HEADER_BYTES + header.payload_len as usize;
-        if self.buf.len() < total {
+        if unread.len() < total {
             return Ok(None);
         }
-        let payload = self.buf[HEADER_BYTES..total].to_vec();
-        self.buf.drain(..total);
+        let payload = unread[HEADER_BYTES..total].to_vec();
+        self.head += total;
+        if self.head == self.buf.len() {
+            self.reset();
+        }
         Ok(Some(Frame { header, payload }))
     }
 }

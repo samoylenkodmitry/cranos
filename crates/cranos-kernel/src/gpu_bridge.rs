@@ -54,6 +54,7 @@ struct ActiveService {
     last_display_cancel: Option<DisplayCancel>,
     service_rx_decoder: FrameDecoder,
     service_tx_buf: VecDeque<u8>,
+    venus_tx_mid_frame: bool,
     service_tx_epoch: u64,
     guest_reply_epoch: u64,
     refcount: usize,
@@ -78,6 +79,7 @@ impl ActiveService {
             last_display_cancel: None,
             service_rx_decoder: FrameDecoder::new(),
             service_tx_buf: VecDeque::new(),
+            venus_tx_mid_frame: false,
             service_tx_epoch: 0,
             guest_reply_epoch: 0,
             refcount: 1,
@@ -127,12 +129,6 @@ fn refill_service_tx_buf(svc: &mut ActiveService) {
         && let Ok(encoded) = frame.encode()
     {
         svc.service_tx_buf.extend(encoded);
-        return;
-    }
-    if let Some(bridge) = svc.bridge.as_mut()
-        && bridge.has_service_tx()
-    {
-        svc.service_tx_buf.extend(bridge.drain_service_tx(usize::MAX));
     }
 }
 
@@ -1078,11 +1074,23 @@ pub fn drain_service_tx_into(dst: &mut [u8]) -> usize {
     };
     let mut copied = 0usize;
     while copied < dst.len() {
-        if svc.service_tx_buf.is_empty() {
+        if svc.service_tx_buf.is_empty() && !svc.venus_tx_mid_frame {
             refill_service_tx_buf(svc);
-            if svc.service_tx_buf.is_empty() {
-                break;
+        }
+        if svc.service_tx_buf.is_empty() {
+            if let Some(bridge) = svc.bridge.as_mut()
+                && bridge.has_service_tx()
+            {
+                let n = bridge.drain_service_tx_into(&mut dst[copied..]);
+                copied += n;
+                svc.venus_tx_mid_frame = bridge.has_service_tx();
+                if n == 0 {
+                    break;
+                }
+                continue;
             }
+            svc.venus_tx_mid_frame = false;
+            break;
         }
         let rem = dst.len() - copied;
         let (front, back) = svc.service_tx_buf.as_slices();
@@ -1131,13 +1139,12 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
         }
         let is_hello = frame.header.opcode == Opcode::Hello;
         let is_drain = frame.header.opcode == Opcode::RendererDrain;
-        let encoded = frame.encode()?;
         if let Some(bridge) = svc.bridge.as_mut() {
             let was_ready = bridge.is_service_ready();
             if is_drain {
                 bridge.waiting_for_renderers(crate::cpu::now_nanos());
             }
-            if let Err(err) = bridge.push_service_rx(&encoded)
+            if let Err(err) = bridge.handle_service_frame(frame)
                 && first_err.is_none()
             {
                 first_err = Some(err);

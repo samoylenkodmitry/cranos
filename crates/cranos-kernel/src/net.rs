@@ -4194,29 +4194,16 @@ pub fn vr_tcp_close(conn_id: u32) {
     }
 }
 
-pub fn vr_udp_send(
-    dst_ip: [u8; 4],
-    dst_mac: Option<[u8; 6]>,
-    src_port: u16,
-    dst_port: u16,
-    payload: &[u8],
-) -> bool {
-    if !is_ready() {
-        return false;
-    }
-    let mut guard = NET_STATE.lock();
-    let Some(st) = guard.as_mut() else {
-        return false;
-    };
-    if st.ip == [0; 4] {
-        return false;
-    }
-    let mac = dst_mac.or_else(|| st.arp_lookup(st.next_hop(dst_ip)));
-    let Some(mac) = mac else {
-        return false;
-    };
-    let src_ip = st.ip;
-    st.send_udp(mac, src_ip, dst_ip, src_port, dst_port, payload)
+// Read by /vr/status while NET_STATE may already be held. Count local
+// acceptance at the NIC, separately from receiver-reported packet loss.
+static VR_UDP_ATTEMPTED: AtomicU64 = AtomicU64::new(0);
+static VR_UDP_REJECTED: AtomicU64 = AtomicU64::new(0);
+
+pub fn vr_udp_counts() -> (u64, u64) {
+    (
+        VR_UDP_ATTEMPTED.load(Ordering::Relaxed),
+        VR_UDP_REJECTED.load(Ordering::Relaxed),
+    )
 }
 
 pub fn vr_udp_send_batch(
@@ -4226,23 +4213,26 @@ pub fn vr_udp_send_batch(
     dst_port: u16,
     payloads: &[Vec<u8>],
 ) {
-    if payloads.is_empty() || !is_ready() {
+    if payloads.is_empty() {
         return;
     }
-    let mut guard = NET_STATE.lock();
-    let Some(st) = guard.as_mut() else {
-        return;
-    };
-    if st.ip == [0; 4] {
-        return;
+    let count = payloads.len() as u64;
+    VR_UDP_ATTEMPTED.fetch_add(count, Ordering::Relaxed);
+    let mut rejected = count;
+    if is_ready()
+        && let Some(st) = NET_STATE.lock().as_mut()
+        && st.ip != [0; 4]
+        && let Some(mac) = dst_mac.or_else(|| st.arp_lookup(st.next_hop(dst_ip)))
+    {
+        let src_ip = st.ip;
+        for payload in payloads {
+            if st.send_udp(mac, src_ip, dst_ip, src_port, dst_port, payload) {
+                rejected -= 1;
+            }
+        }
     }
-    let mac = dst_mac.or_else(|| st.arp_lookup(st.next_hop(dst_ip)));
-    let Some(mac) = mac else {
-        return;
-    };
-    let src_ip = st.ip;
-    for payload in payloads {
-        let _ = st.send_udp(mac, src_ip, dst_ip, src_port, dst_port, payload);
+    if rejected != 0 {
+        VR_UDP_REJECTED.fetch_add(rejected, Ordering::Relaxed);
     }
 }
 

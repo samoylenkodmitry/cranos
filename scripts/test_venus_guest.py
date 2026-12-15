@@ -118,6 +118,15 @@ def valid_timings(log):
             if (sampled != work or wait // 1000 != during or not gpu or
                     not late <= post <= wait or uncertainty >= 1_000_000_000):
                 return False
+            history = re.findall(r"^FENCE_POLLS first_ns=(\d+) count=(\d+) call_ns=(\d+) final_ns=(\d+) "
+                                 r"negative_ns=(\d+) timer_ns=(\d+)\s*$", log, re.M)
+            if len(history) != 1:
+                return False
+            first, polls, calls, final, negative, timers = map(int, history[0])
+            if (not polls or final > calls or calls + timers > wait or negative > post or
+                    (negative and polls < 2) or first > wait + uncertainty or
+                    abs(first - max(0, wait - post - gpu)) > uncertainty):
+                return False
     return True
 
 

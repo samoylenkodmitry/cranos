@@ -15,6 +15,7 @@ enum { MAX_RECORDS = 4096 };
 // epoch. Subtract ticks before converting them to avoid losing precision.
 struct gpu_sample {
     uint64_t work_ns, post_ns, uncertainty_ns, late_ns;
+    uint64_t first_ns, polls, call_ns, final_ns, negative_ns, timer_ns;
 };
 
 static inline int split_fence(struct gpu_sample *out, uint64_t start, uint64_t observed,
@@ -40,8 +41,45 @@ static inline int split_fence(struct gpu_sample *out, uint64_t start, uint64_t o
     uint64_t latest = post > deviation ? observed - (post - deviation) : observed;
     if (due > latest)
         latest = due;
-    *out = (struct gpu_sample){(uint64_t)work, post, deviation, polled > latest ? polled - latest : 0};
+    *out = (struct gpu_sample){
+        .work_ns = (uint64_t)work, .post_ns = post, .uncertainty_ns = deviation,
+        .late_ns = polled > latest ? polled - latest : 0,
+        .first_ns = end > (uint64_t)work ? end - (uint64_t)work : 0,
+    };
     return 1;
+}
+
+struct poll_history {
+    uint64_t polls, call_ns, timer_ns, last_negative;
+};
+
+static inline void record_poll(struct poll_history *p, uint64_t due, uint64_t begin,
+                               uint64_t end, int negative) {
+    ++p->polls;
+    p->call_ns += end - begin;
+    if (begin > due)
+        p->timer_ns += begin - due;
+    if (negative)
+        p->last_negative = begin;
+}
+
+static inline void finish_sample(struct gpu_sample *s, const struct poll_history *p,
+                                 uint64_t submitted, uint64_t polled, uint64_t observed) {
+    // Clip GPU overlap with QueueSubmit to the measured fence interval.
+    s->first_ns = s->first_ns > submitted ? s->first_ns - submitted : 0;
+    if (s->post_ns > observed - submitted)
+        s->post_ns = observed - submitted;
+    if (s->late_ns > s->post_ns)
+        s->late_ns = s->post_ns;
+    s->polls = p->polls;
+    s->call_ns = p->call_ns;
+    s->timer_ns = p->timer_ns;
+    s->final_ns = observed - polled;
+    // A NOT_READY query that *started* after the latest possible GPU
+    // marker proves that a later check was needed, even on an idle loop.
+    uint64_t latest = observed - s->post_ns + s->uncertainty_ns;
+    if (p->last_negative > latest)
+        s->negative_ns = p->last_negative - latest;
 }
 
 struct timing_record {
@@ -122,7 +160,10 @@ static inline int timing_summary(const char *path, uint64_t from, uint64_t until
         s->failed += r.outcome == FAILED;
         if (r.gpu.work_ns) {
             if (r.phase != FENCE_WAIT || r.outcome != FINISHED ||
-                r.gpu.late_ns > r.gpu.post_ns || r.gpu.post_ns > r.elapsed_ns) {
+                r.gpu.late_ns > r.gpu.post_ns || r.gpu.post_ns > r.elapsed_ns ||
+                !r.gpu.polls || r.gpu.final_ns > r.gpu.call_ns || r.gpu.call_ns > r.elapsed_ns ||
+                r.gpu.timer_ns > r.elapsed_ns - r.gpu.call_ns || r.gpu.negative_ns > r.gpu.post_ns ||
+                (r.gpu.negative_ns && r.gpu.polls < 2) || r.gpu.first_ns > r.elapsed_ns + r.gpu.uncertainty_ns) {
                 fclose(f);
                 return 0;
             }

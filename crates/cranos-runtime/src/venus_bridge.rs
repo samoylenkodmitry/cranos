@@ -43,6 +43,9 @@ pub const VIRTIO_GPU_CMD_RESOURCE_UNREF: u32 = 0x0102;
 pub const VIRTIO_GPU_CMD_GET_CAPSET_INFO: u32 = 0x0108;
 pub const VIRTIO_GPU_CMD_GET_CAPSET: u32 = 0x0109;
 pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: u32 = 0x010C;
+pub const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
+pub const VIRTIO_GPU_CMD_SET_SCANOUT_BLOB: u32 = 0x010D;
+pub const VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE: u32 = 2;
 pub const VIRTIO_GPU_CMD_CTX_CREATE: u32 = 0x0200;
 pub const VIRTIO_GPU_CMD_CTX_DESTROY: u32 = 0x0201;
 pub const VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
@@ -187,7 +190,57 @@ struct BlobResource {
     resource_id: u32,
     incarnation: u64,
     size: u64,
+    create_seq: u64,
+    shareable: bool,
     mapped: Option<MappedBlobState>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DisplayBinding {
+    resource_id: u32,
+    create_seq: u64,
+    width: u32,
+    height: u32,
+    pitch: u32,
+}
+
+impl DisplayBinding {
+    // Only complete dedicated images at offset zero. The producer must
+    // release external ownership before flushing. Copy the whole image
+    // even when a guest reports partial damage.
+    fn bind(client: &ClientState, req: &[u8]) -> Result<Option<Self>, u32> {
+        if req.len() < 96 || read_u32(req, 40) != 0 {
+            return Err(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
+        }
+        let resource_id = read_u32(req, 44);
+        if resource_id == 0 {
+            return Ok(None);
+        }
+        let blob = client.resources.iter().find(|r| r.resource_id == resource_id)
+            .ok_or(VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID)?;
+        let width = read_u32(req, 48);
+        let height = read_u32(req, 52);
+        let pitch = read_u32(req, 64);
+        if !blob.shareable || !matches!(read_u32(req, 56), 1 | 2)
+            || !(1..=4096).contains(&width) || !(1..=2160).contains(&height)
+            || !(4 * width..=65536).contains(&pitch) || !pitch.is_multiple_of(4)
+            || u64::from(height) * u64::from(pitch) > blob.size
+            || read_u64(req, 24) != 0 || read_u32(req, 32) != width || read_u32(req, 36) != height
+            || req[68..96].iter().any(|&b| b != 0)
+        {
+            return Err(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
+        }
+        Ok(Some(Self { resource_id, create_seq: blob.create_seq, width, height, pitch }))
+    }
+
+    fn accepts(self, client: &ClientState, req: &[u8]) -> bool {
+        req.len() >= 48 && read_u32(req, 40) == self.resource_id
+            && (1..=self.width.saturating_sub(read_u32(req, 24))).contains(&read_u32(req, 32))
+            && (1..=self.height.saturating_sub(read_u32(req, 28))).contains(&read_u32(req, 36))
+            && client.resources.iter().any(|r| {
+                r.resource_id == self.resource_id && r.create_seq == self.create_seq
+            })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -212,7 +265,9 @@ enum PendingKind {
     Submit3d {
         fence: Option<(u32, u32, u64)>, // (ctx_id, ring_idx, service_fence_id)
     },
+    DisplayCopy,
     CreateBlob {
+        shareable: bool,
         resource_id: u32,
         size: u64,
     },
@@ -297,6 +352,7 @@ struct ClientState {
     last_fence_poll_ns: Option<u64>,
     contexts: Vec<u32>,
     resources: Vec<BlobResource>,
+    display: Option<DisplayBinding>,
     pending_count: usize,
     queued_cmds: VecDeque<QueuedGuestCmd>,
     ready: VecDeque<GuestCompletion>,
@@ -326,6 +382,7 @@ pub struct VenusBridge {
     next_seq: u64,
     next_mapping_generation: u64,
     next_resource_incarnation: u64,
+    display_copies: u64,
     next_revocation_id: u64,
     backing_regions: ServiceBackingRegions,
     hello: Option<HelloResp>,
@@ -355,6 +412,7 @@ impl VenusBridge {
             next_seq: 1,
             next_mapping_generation: 1,
             next_resource_incarnation: 1,
+            display_copies: 0,
             next_revocation_id: 1,
             backing_regions,
             hello: None,
@@ -459,6 +517,11 @@ impl VenusBridge {
     /// Number of currently registered app-guest clients.
     pub fn active_client_count(&self) -> usize {
         self.clients.len()
+    }
+
+    /// Completed GPU copies. This counter says nothing about physical scanout.
+    pub fn display_copies(&self) -> u64 {
+        self.display_copies
     }
 
     /// Returns `true` when the GPU-service micro-VM requires cooperative scheduling ticks:
@@ -683,6 +746,7 @@ impl VenusBridge {
             last_fence_poll_ns: None,
             contexts: Vec::new(),
             resources: Vec::new(),
+            display: None,
             pending_count: 0,
             queued_cmds: VecDeque::new(),
             ready: VecDeque::new(),
@@ -759,13 +823,13 @@ impl VenusBridge {
             .position(|c| c.grant == grant)
             .ok_or_else(|| String::from("unknown GPU client grant"))?;
         if self.clients[client_idx].dead {
-            self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, resp_cap);
+            self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, resp_cap);
             return Ok(());
         }
         let total_pending = self.clients[client_idx].pending_count
             + self.clients[client_idx].queued_cmds.len();
         if total_pending >= MAX_PENDING_PER_CLIENT {
-            self.push_immediate_error(
+            self.push_immediate_reply(
                 client_idx,
                 token,
                 hdr,
@@ -802,6 +866,7 @@ impl VenusBridge {
                             | PendingKind::CtxDestroy { .. }
                             | PendingKind::CreateBlob { .. }
                             | PendingKind::MapBlob { .. }
+                            | PendingKind::DisplayCopy
                             | PendingKind::UnrefResource
                     )
             })
@@ -863,16 +928,16 @@ impl VenusBridge {
             }
             VIRTIO_GPU_CMD_GET_CAPSET_INFO => {
                 if req_bytes.len() < 32 {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let idx = read_u32(req_bytes, 24);
                 let Some(hello) = self.hello else {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, resp_cap);
                     return Ok(());
                 };
                 if idx != 0 || hello.venus_capset_max_size == 0 {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let mut extra = [0u8; 16];
@@ -889,13 +954,13 @@ impl VenusBridge {
             }
             VIRTIO_GPU_CMD_GET_CAPSET => {
                 if req_bytes.len() < 32 || !self.clients[client_idx].opened {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let capset_id = read_u32(req_bytes, 24);
                 let capset_ver = read_u32(req_bytes, 28);
                 if capset_id != VIRTIO_GPU_CAPSET_VENUS {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let seq = self.alloc_seq();
@@ -904,7 +969,7 @@ impl VenusBridge {
             }
             VIRTIO_GPU_CMD_CTX_CREATE => {
                 if req_bytes.len() < 96 || !self.clients[client_idx].opened {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let ctx_id = hdr.ctx_id;
@@ -916,7 +981,7 @@ impl VenusBridge {
                     || self.clients[client_idx].contexts.contains(&ctx_id)
                     || self.clients[client_idx].contexts.len() >= MAX_CONTEXTS_PER_CLIENT
                 {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_cap);
                     return Ok(());
                 }
                 let name = core::str::from_utf8(&req_bytes[32..32 + nlen]).unwrap_or("venus");
@@ -932,7 +997,7 @@ impl VenusBridge {
                 if dup_inflight_ctx
                     || self.clients[client_idx].contexts.len() + inflight_ctxs >= MAX_CONTEXTS_PER_CLIENT
                 {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_cap);
                     return Ok(());
                 }
                 let seq = self.alloc_seq();
@@ -950,7 +1015,7 @@ impl VenusBridge {
             VIRTIO_GPU_CMD_CTX_DESTROY => {
                 let ctx_id = hdr.ctx_id;
                 if !self.clients[client_idx].contexts.contains(&ctx_id) {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_cap);
                     return Ok(());
                 }
                 self.fences.destroy_context(grant, ctx_id);
@@ -959,7 +1024,7 @@ impl VenusBridge {
                     if wf.grant == grant && wf.ctx_id == ctx_id {
                         self.clients[client_idx].pending_count =
                             self.clients[client_idx].pending_count.saturating_sub(1);
-                        self.push_immediate_error(client_idx, wf.token, wf.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, wf.resp_cap);
+                        self.push_immediate_reply(client_idx, wf.token, wf.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, wf.resp_cap);
                     } else {
                         rem_wf.push(wf);
                     }
@@ -979,14 +1044,14 @@ impl VenusBridge {
             }
             VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE | VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE => {
                 if req_bytes.len() < 32 {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let res_id = read_u32(req_bytes, 24);
                 let ok = self.clients[client_idx].contexts.contains(&hdr.ctx_id)
                     && self.clients[client_idx].resources.iter().any(|r| r.resource_id == res_id);
                 if !ok {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_cap);
                     return Ok(());
                 }
                 let attach = hdr.cmd_type == VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE;
@@ -1008,18 +1073,18 @@ impl VenusBridge {
             }
             VIRTIO_GPU_CMD_SUBMIT_3D => {
                 if req_bytes.len() < 32 || !self.clients[client_idx].contexts.contains(&hdr.ctx_id) {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_cap);
                     return Ok(());
                 }
                 let cmd_len = read_u32(req_bytes, 24) as usize;
                 if req_bytes.len() < 32 + cmd_len {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let cmd_slice = &req_bytes[32..32 + cmd_len];
                 let seq = self.alloc_seq();
                 let Ok(frame) = Frame::submit_cmd(grant.client_generation as u32, seq, hdr.ctx_id, cmd_slice) else {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 };
                 let fence = if (hdr.flags & VIRTIO_GPU_FLAG_FENCE) != 0 && hdr.fence_id != 0 {
@@ -1030,7 +1095,7 @@ impl VenusBridge {
                     };
                     // Bind fence to active context (synthetic resource_id=1, gen=1 for non-present submits).
                     let Ok(svc_fence) = self.fences.record_submit(grant, hdr.ctx_id, ring_idx, hdr.fence_id, 1, 1) else {
-                        self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                        self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                         return Ok(());
                     };
                     Some((hdr.ctx_id, ring_idx, svc_fence))
@@ -1049,7 +1114,7 @@ impl VenusBridge {
             }
             VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB => {
                 if req_bytes.len() < 56 || !self.clients[client_idx].opened {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let res_id = read_u32(req_bytes, 24);
@@ -1081,7 +1146,7 @@ impl VenusBridge {
                         .is_none_or(|u| u > c.quota_bytes)
                     || !c.contexts.contains(&hdr.ctx_id)
                 {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let seq = self.alloc_seq();
@@ -1104,22 +1169,46 @@ impl VenusBridge {
                     hdr,
                     resp_cap,
                     PendingKind::CreateBlob {
+                        shareable: blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE != 0,
                         resource_id: res_id,
                         size,
                     },
                     &frame,
                 )
             }
+            VIRTIO_GPU_CMD_SET_SCANOUT_BLOB => {
+                let code = match DisplayBinding::bind(&self.clients[client_idx], req_bytes) {
+                    Ok(binding) => {
+                        self.clients[client_idx].display = binding;
+                        VIRTIO_GPU_RESP_OK_NODATA
+                    }
+                    Err(code) => code,
+                };
+                self.push_immediate_reply(client_idx, token, hdr, code, resp_cap);
+                Ok(())
+            }
+            VIRTIO_GPU_CMD_RESOURCE_FLUSH => {
+                let client = &self.clients[client_idx];
+                let Some(b) = client.display.filter(|b| b.accepts(client, req_bytes)) else {
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
+                };
+                let seq = self.alloc_seq();
+                let frame = Frame::display_copy(
+                    grant.client_generation as u32, seq, b.resource_id, b.width, b.height, b.pitch, b.create_seq,
+                )?;
+                self.enqueue_service_op(client_idx, seq, token, hdr, resp_cap, PendingKind::DisplayCopy, &frame)
+            }
             VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB => {
                 if req_bytes.len() < 40 {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let res_id = read_u32(req_bytes, 24);
                 let guest_offset = read_u64(req_bytes, 32);
                 let c = &self.clients[client_idx];
                 let Some(res) = c.resources.iter().find(|r| r.resource_id == res_id) else {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_cap);
                     return Ok(());
                 };
                 let size = res.size;
@@ -1127,7 +1216,7 @@ impl VenusBridge {
                     || !guest_offset.is_multiple_of(BLOB_PAGE_SIZE)
                     || guest_offset.checked_add(size).is_none_or(|end| end > c.shm.len)
                 {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let req_range = guest_offset..(guest_offset + size);
@@ -1153,7 +1242,7 @@ impl VenusBridge {
                         }
                 });
                 if overlaps_existing || overlaps_inflight {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let guest_gpa = c.shm.guest_base + guest_offset;
@@ -1188,7 +1277,7 @@ impl VenusBridge {
             }
             VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB => {
                 if req_bytes.len() < 32 {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let res_id = read_u32(req_bytes, 24);
@@ -1197,11 +1286,11 @@ impl VenusBridge {
                     .iter_mut()
                     .find(|r| r.resource_id == res_id)
                 else {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_cap);
                     return Ok(());
                 };
                 let Some(mapped) = res.mapped.take() else {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 };
                 let size = res.size;
@@ -1227,7 +1316,7 @@ impl VenusBridge {
             }
             VIRTIO_GPU_CMD_RESOURCE_UNREF => {
                 if req_bytes.len() < 32 {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
                     return Ok(());
                 }
                 let res_id = read_u32(req_bytes, 24);
@@ -1236,10 +1325,13 @@ impl VenusBridge {
                     .iter()
                     .position(|r| r.resource_id == res_id)
                 else {
-                    self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_cap);
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_cap);
                     return Ok(());
                 };
                 let res = self.clients[client_idx].resources.remove(res_pos);
+                if self.clients[client_idx].display.is_some_and(|b| b.resource_id == res_id) {
+                    self.clients[client_idx].display = None;
+                }
                 self.invalidated_resources.push((grant, res.resource_id));
                 self.clients[client_idx].used_bytes =
                     self.clients[client_idx].used_bytes.saturating_sub(res.size);
@@ -1282,7 +1374,7 @@ impl VenusBridge {
                 }
             }
             _ => {
-                self.push_immediate_error(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, resp_cap);
+                self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, resp_cap);
                 Ok(())
             }
         }
@@ -1490,7 +1582,7 @@ impl VenusBridge {
         Ok(())
     }
 
-    fn push_immediate_error(
+    fn push_immediate_reply(
         &mut self,
         client_idx: usize,
         token: u16,
@@ -1587,7 +1679,7 @@ impl VenusBridge {
                             let wf = self.waiting_fences.remove(wf_pos);
                             self.clients[client_idx].pending_count =
                                 self.clients[client_idx].pending_count.saturating_sub(1);
-                            self.push_immediate_error(
+                            self.push_immediate_reply(
                                 client_idx,
                                 wf.token,
                                 wf.hdr,
@@ -1640,20 +1732,21 @@ impl VenusBridge {
             PendingKind::CreateBlob { .. } => Opcode::CreateBlob,
             PendingKind::MapBlob { .. } => Opcode::MapBlob,
             PendingKind::UnrefResource => Opcode::UnrefResource,
+            PendingKind::DisplayCopy => Opcode::DisplayCopy,
         };
         if frame.header.opcode != expected_opcode
             || frame.header.client_generation != op.grant.client_generation as u32
         {
             self.clients[client_idx].pending_count =
                 self.clients[client_idx].pending_count.saturating_sub(1);
-            self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
+            self.push_immediate_reply(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
             return Ok(Some(op.grant));
         }
 
         if status == WireStatus::WorkerDead {
             self.clients[client_idx].pending_count =
                 self.clients[client_idx].pending_count.saturating_sub(1);
-            self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
+            self.push_immediate_reply(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
             self.mark_client_dead(op.grant);
             return Ok(None);
         }
@@ -1663,7 +1756,7 @@ impl VenusBridge {
                 PendingKind::MapBlob { resource_id, size, .. } => {
                     format!(" res={resource_id} size={size:#x}")
                 }
-                PendingKind::CreateBlob { resource_id, size } => {
+                PendingKind::CreateBlob { resource_id, size, .. } => {
                     format!(" res={resource_id} size={size:#x}")
                 }
                 _ => String::new(),
@@ -1677,7 +1770,7 @@ impl VenusBridge {
             ));
             self.clients[client_idx].pending_count =
                 self.clients[client_idx].pending_count.saturating_sub(1);
-            self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
+            self.push_immediate_reply(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
             return Ok(Some(op.grant));
         }
 
@@ -1760,12 +1853,23 @@ impl VenusBridge {
                     });
                 }
             }
-            PendingKind::CreateBlob { resource_id, size } => {
+            PendingKind::DisplayCopy => {
+                let code = if frame.payload.is_empty() {
+                    self.display_copies = self.display_copies.saturating_add(1);
+                    VIRTIO_GPU_RESP_OK_NODATA
+                } else {
+                    VIRTIO_GPU_RESP_ERR_UNSPEC
+                };
+                self.push_immediate_reply(client_idx, op.token, op.hdr, code, op.resp_cap);
+            }
+            PendingKind::CreateBlob { resource_id, size, shareable } => {
                 let incarnation = self.alloc_resource_incarnation();
                 self.clients[client_idx].used_bytes += size;
                 self.clients[client_idx].resources.push(BlobResource {
                     resource_id,
                     incarnation,
+                    create_seq: op.seq,
+                    shareable,
                     size,
                     mapped: None,
                 });
@@ -1791,7 +1895,7 @@ impl VenusBridge {
                     .is_some_and(|r| r.mapped.is_none() && r.size == size);
                 if !res_ready {
                     self.release_pin(op.grant, mapping_generation)?;
-                    self.push_immediate_error(
+                    self.push_immediate_reply(
                         client_idx,
                         op.token,
                         op.hdr,
@@ -1808,7 +1912,7 @@ impl VenusBridge {
                             other.map(|m| (m.mapped_size, m.pfn_runs.len(), m.cache_mode)),
                         ));
                         self.release_pin(op.grant, mapping_generation)?;
-                        self.push_immediate_error(
+                        self.push_immediate_reply(
                             client_idx,
                             op.token,
                             op.hdr,
@@ -1845,7 +1949,7 @@ impl VenusBridge {
                             parsed.pfn_runs.len(),
                         ));
                         self.release_pin(op.grant, mapping_generation)?;
-                        self.push_immediate_error(
+                        self.push_immediate_reply(
                             client_idx,
                             op.token,
                             op.hdr,
@@ -1933,7 +2037,7 @@ impl VenusBridge {
         let queued = core::mem::take(&mut self.clients[client_idx].queued_cmds);
         for cmd in queued {
             if let Some(hdr) = CtrlHdr::parse(&cmd.req_bytes) {
-                self.push_immediate_error(client_idx, cmd.token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, cmd.resp_cap);
+                self.push_immediate_reply(client_idx, cmd.token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, cmd.resp_cap);
             }
         }
         let mut rem_ops = Vec::with_capacity(self.inflight_ops.len());
@@ -1941,7 +2045,7 @@ impl VenusBridge {
             if op.grant == grant {
                 self.clients[client_idx].pending_count =
                     self.clients[client_idx].pending_count.saturating_sub(1);
-                self.push_immediate_error(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
+                self.push_immediate_reply(client_idx, op.token, op.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, op.resp_cap);
                 if !matches!(op.kind, PendingKind::MapBlob { .. }) {
                     continue;
                 }
@@ -1955,7 +2059,7 @@ impl VenusBridge {
             if wf.grant == grant {
                 self.clients[client_idx].pending_count =
                     self.clients[client_idx].pending_count.saturating_sub(1);
-                self.push_immediate_error(client_idx, wf.token, wf.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, wf.resp_cap);
+                self.push_immediate_reply(client_idx, wf.token, wf.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, wf.resp_cap);
             } else {
                 rem_wf.push(wf);
             }

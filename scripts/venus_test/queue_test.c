@@ -31,6 +31,17 @@ static void check_trace(const char *name) {
     assert(g.work_ns == 8 && g.post_ns == 11 && g.late_ns == 6 && g.uncertainty_ns == 1);
     assert(split_fence(&g, 105, 125, 109, 123, ticks, cal, 2, 2));
     assert(g.late_ns == 7);
+    struct poll_history history = {0};
+    record_poll(&history, 110, 112, 113, 1);
+    record_poll(&history, 114, 118, 119, 1);
+    record_poll(&history, 120, 123, 125, 0);
+    finish_sample(&g, &history, 105, 123, 125);
+    assert(g.first_ns == 1 && g.polls == 3 && g.call_ns == 4 && g.final_ns == 2);
+    assert(g.negative_ns == 2 && g.timer_ns == 9);
+    // Both GPU markers may precede the return from QueueSubmit.
+    assert(split_fence(&g, 105, 125, 122, 123, ticks, cal, 2, 2));
+    finish_sample(&g, &history, 120, 123, 125);
+    assert(!g.first_ns && g.post_ns == 5 && !g.negative_ns);
     assert(!split_fence(&g, 116, 125, 117, 123, ticks, cal, 1, 2));
     assert(!split_fence(&g, 105, 111, 107, 110, ticks, cal, 1, 2));
     assert(!split_fence(&g, 105, 125, 117, 123, ticks, cal, 1, 0));

@@ -80,6 +80,7 @@ pub enum Opcode {
     NvencShutdown = 23,
     NvencReadChunk = 24,
     RendererDrain = 25,
+    DisplayCopy = 26,
 }
 
 impl Opcode {
@@ -110,6 +111,7 @@ impl Opcode {
             23 => Some(Self::NvencShutdown),
             24 => Some(Self::NvencReadChunk),
             25 => Some(Self::RendererDrain),
+            26 => Some(Self::DisplayCopy),
             _ => None,
         }
     }
@@ -420,6 +422,24 @@ impl Frame {
         payload.extend_from_slice(&req.blob_id.to_le_bytes());
         payload.extend_from_slice(&req.size.to_le_bytes());
         Self::new_request(Opcode::CreateBlob, client_generation, seq, payload)
+    }
+
+    /// One linear, origin-aligned BGRX/BGRA image in a live renderer blob.
+    pub fn display_copy(
+        client_generation: u32,
+        seq: u64,
+        res_handle: u32,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        create_seq: u64,
+    ) -> Result<Self, String> {
+        let mut payload = Vec::with_capacity(24);
+        for value in [res_handle, width, height, pitch] {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        payload.extend_from_slice(&create_seq.to_le_bytes());
+        Self::new_request(Opcode::DisplayCopy, client_generation, seq, payload)
     }
 
     pub fn map_blob(

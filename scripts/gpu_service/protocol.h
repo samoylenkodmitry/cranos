@@ -37,6 +37,7 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_NVENC_SHUTDOWN      = 23,
     CRANOS_GPU_OP_NVENC_READ_CHUNK    = 24,
     CRANOS_GPU_OP_RENDERER_DRAIN      = 25,
+    CRANOS_GPU_OP_DISPLAY_COPY        = 26,
 };
 
 enum cranos_gpu_status {
@@ -117,6 +118,14 @@ struct cranos_gpu_create_blob_req {
 struct cranos_gpu_create_blob_resp {
     uint32_t map_info;
     uint32_t reserved;
+};
+
+/* A completed, dedicated, single-plane BGRX image at offset zero.
+ * The owning renderer compares create_seq with the live resource's tag. */
+struct cranos_gpu_display_copy_req {
+    uint32_t res_handle;
+    uint32_t width, height, pitch;
+    uint64_t create_seq;
 };
 
 struct cranos_gpu_resource_req {

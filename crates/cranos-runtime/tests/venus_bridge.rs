@@ -856,7 +856,7 @@ fn service_poll_predicate_covers_lockless_shm_ring_clients_and_idle_teardown() {
     assert!(!bridge.needs_service_poll());
 }
 
-fn two_clients_during_map() -> (VenusBridge, ClientGrant, ClientGrant) {
+fn two_open_clients() -> (VenusBridge, ClientGrant, ClientGrant) {
     let regions = ServiceBackingRegions {
         service_ram_hpa: 0x0002_0000_0000,
         service_ram_bytes: 512 << 20,
@@ -869,6 +869,12 @@ fn two_clients_during_map() -> (VenusBridge, ClientGrant, ClientGrant) {
     let first = bridge.register_client(shm, 8 << 20, 1024, 640).unwrap();
     let sibling = bridge.register_client(shm, 8 << 20, 1024, 640).unwrap();
     pump_mock_service(&mut bridge, None, &mut revocations, |_| 0);
+    (bridge, first, sibling)
+}
+
+fn two_clients_during_map() -> (VenusBridge, ClientGrant, ClientGrant) {
+    let (mut bridge, first, sibling) = two_open_clients();
+    let mut revocations = Vec::new();
     submit_blob_commands(&mut bridge, first);
     // Complete context and blob creation. The next batch contains ATTACH and MAP.
     for token in 1..=2 {
@@ -1520,4 +1526,109 @@ fn renderer_drain_requires_support_and_rejects_stale_or_failed_completion() {
         bridge.push_service_rx(&reply_frame(Opcode::RendererDrain, WireStatus::Ok, 0, seq, vec![])).unwrap();
         assert_eq!(bridge.renderer_drain(), expected);
     }
+}
+
+#[test]
+fn display_copy_is_fenced_and_scoped_to_the_live_blob_and_guest() {
+    use cranos_runtime::venus_bridge::{
+        VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+        VIRTIO_GPU_CMD_SET_SCANOUT_BLOB, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+    };
+    let (mut bridge, a, b) = two_open_clients();
+    let command = |cmd, ctx, words: &[u32]| {
+        let mut bytes = ctrl_hdr(cmd, 0, 0, ctx, 0);
+        for word in words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let response = |bridge: &mut VenusBridge, guest, expected: u32| {
+        let reply = bridge.pop_guest_completion(guest).unwrap();
+        assert_eq!(reply.reply[..4], expected.to_le_bytes());
+    };
+    let mut ctx = command(VIRTIO_GPU_CMD_CTX_CREATE, 1, &[0, VIRTIO_GPU_CAPSET_VENUS]);
+    ctx.resize(96, 0);
+    let blob = command(
+        VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, 1,
+        &[7, VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE, 0, 1, 0, 4096, 0],
+    );
+    let bind = command(
+        VIRTIO_GPU_CMD_SET_SCANOUT_BLOB, 0,
+        &[0, 0, 32, 32, 0, 7, 32, 32, 1, 0, 128, 0, 0, 0, 0, 0, 0, 0],
+    );
+    let flush = command(VIRTIO_GPU_CMD_RESOURCE_FLUSH, 0, &[1, 0, 31, 32, 7, 0]);
+    let reply = |bridge: &mut VenusBridge, f: &Frame, status| {
+        let h = &f.header;
+        bridge.push_service_rx(&reply_frame(h.opcode, status, h.client_generation, h.seq, vec![])).unwrap();
+    };
+    let mut copies = Vec::new();
+    for guest in [a, b] {
+        bridge.submit_guest_cmd(guest, 1, &ctx, 64).unwrap();
+        pump_mock_service(&mut bridge, None, &mut Vec::new(), |_| 0);
+        response(&mut bridge, guest, VIRTIO_GPU_RESP_OK_NODATA);
+        bridge.submit_guest_cmd(guest, 2, &blob, 64).unwrap();
+        let create = service_frames(&mut bridge).remove(0);
+        reply(&mut bridge, &create, WireStatus::Ok);
+        response(&mut bridge, guest, VIRTIO_GPU_RESP_OK_NODATA);
+        // Bad geometry, format, offset, plane, stride, allocation size or scanout.
+        for (off, val) in [(24, 1u32), (40, 1), (56, 3), (80, 4), (68, 4), (64, 124), (64, 132)] {
+            let mut bad = bind.clone();
+            bad[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            bridge.submit_guest_cmd(guest, 3, &bad, 64).unwrap();
+            response(&mut bridge, guest, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
+        }
+        bridge.submit_guest_cmd(guest, 4, &bind, 64).unwrap();
+        response(&mut bridge, guest, VIRTIO_GPU_RESP_OK_NODATA);
+        let mut bad = flush.clone();
+        bad[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        bridge.submit_guest_cmd(guest, 5, &bad, 64).unwrap();
+        response(&mut bridge, guest, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
+        bridge.submit_guest_cmd(guest, 6, &flush, 64).unwrap();
+        assert!(bridge.pop_guest_completion(guest).is_none());
+        let frames = service_frames(&mut bridge);
+        assert_eq!(frames.len(), 1);
+        let copy = &frames[0];
+        assert_eq!(copy.header.opcode, Opcode::DisplayCopy);
+        assert_eq!(copy.header.client_generation, guest.client_generation as u32);
+        assert_eq!(copy.payload.len(), 24);
+        assert_eq!(&copy.payload[16..], &create.header.seq.to_le_bytes());
+        copies.push(copy.clone());
+    }
+    bridge.close_client(a).unwrap();
+    reply(&mut bridge, &copies[0], WireStatus::Ok);
+    assert!(bridge.pop_guest_completion(a).is_none());
+    assert_eq!(bridge.display_copies(), 0);
+    assert_eq!(service_frames(&mut bridge)[0].header.opcode, Opcode::ClientClose);
+    let unref = command(VIRTIO_GPU_CMD_RESOURCE_UNREF, 0, &[7, 0]);
+    bridge.submit_guest_cmd(b, 7, &unref, 64).unwrap();
+    bridge.submit_guest_cmd(b, 8, &blob, 64).unwrap();
+    bridge.submit_guest_cmd(b, 9, &flush, 64).unwrap();
+    assert!(!bridge.has_service_tx());
+    reply(&mut bridge, &copies[1], WireStatus::Ok);
+    response(&mut bridge, b, VIRTIO_GPU_RESP_OK_NODATA);
+    assert_eq!(bridge.display_copies(), 1);
+    for op in [Opcode::UnrefResource, Opcode::CreateBlob] {
+        let f = service_frames(&mut bridge).remove(0);
+        assert_eq!(f.header.opcode, op);
+        reply(&mut bridge, &f, WireStatus::Ok);
+        response(&mut bridge, b, VIRTIO_GPU_RESP_OK_NODATA);
+    }
+    // The old binding must not authorize a flush on the replacement.
+    response(&mut bridge, b, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
+    assert!(!bridge.has_service_tx());
+    bridge.submit_guest_cmd(b, 10, &bind, 64).unwrap();
+    response(&mut bridge, b, VIRTIO_GPU_RESP_OK_NODATA);
+    bridge.submit_guest_cmd(b, 11, &flush, 64).unwrap();
+    let replacement = service_frames(&mut bridge).remove(0);
+    assert_ne!(replacement.payload[16..], copies[1].payload[16..]);
+    reply(&mut bridge, &replacement, WireStatus::Unsupported);
+    response(&mut bridge, b, VIRTIO_GPU_RESP_ERR_UNSPEC);
+    assert_eq!(bridge.display_copies(), 1);
+    let mut disable = bind;
+    disable[44..48].fill(0);
+    bridge.submit_guest_cmd(b, 12, &disable, 64).unwrap();
+    response(&mut bridge, b, VIRTIO_GPU_RESP_OK_NODATA);
+    bridge.submit_guest_cmd(b, 13, &flush, 64).unwrap();
+    response(&mut bridge, b, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
+    assert!(!bridge.has_service_tx());
 }

@@ -205,6 +205,7 @@ struct readback {
     struct surface_state *surface;
     struct dmabuf_buffer *buffer;
     uint64_t start, submitted, due, commit, observed;
+    struct poll_history history;
     int latched, expired;
 };
 
@@ -2281,12 +2282,8 @@ static struct gpu_sample gpu_sample(struct vk_state *vk, const struct readback *
                      deviation, vk->timestamp_period)) {
         fprintf(stderr, "wl_headless: missing or inconsistent GPU timestamp pair\n");
     }
-    // The GPU may finish before vkQueueSubmit returns. Only measure the
-    // portion of post-completion delay inside the reported fence interval.
-    if (sample.post_ns > observed - job->submitted)
-        sample.post_ns = observed - job->submitted;
-    if (sample.late_ns > sample.post_ns)
-        sample.late_ns = sample.post_ns;
+    if (sample.work_ns)
+        finish_sample(&sample, &job->history, job->submitted, polled, observed);
     return sample;
 }
 
@@ -2298,6 +2295,12 @@ static int poll_readback(void *data) {
     uint64_t polled = srv->vk.timestamps ? monotonic_ns() : 0;
     VkResult status = vkGetFenceStatus(srv->vk.device, srv->vk.fence);
     uint64_t now = monotonic_ns();
+    if (srv->vk.timestamps) {
+        // The first timer was armed before submission. Exclude time spent
+        // inside vkQueueSubmit from the fence observation interval.
+        uint64_t due = job->due > job->submitted ? job->due : job->submitted;
+        record_poll(&job->history, due, polled, now, status == VK_NOT_READY);
+    }
     if (status == VK_NOT_READY) {
         if (!job->expired && now - job->submitted >= vk_readback_fence_timeout_ns()) {
             // Discard the overdue frame but keep polling until it is safe to

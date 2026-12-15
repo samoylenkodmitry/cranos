@@ -15,6 +15,22 @@ pub const MP_CFG_GPA: u64 = 0x000F_0100;
 pub const GUEST_LAPIC_BASE: u32 = 0xFEE0_0000;
 /// Maximum vCPUs supported per SMP micro-VM.
 pub const MAX_VM_VCPUS: usize = 8;
+/// Maximum vCPUs reserved for the shared GPU-service micro-VM (`cranos_gpu_service` +
+/// per-client `virglrenderer` + `cranos_nvenc_worker` running in parallel without preemption).
+pub const GPU_SERVICE_MAX_VCPUS: usize = 3;
+
+/// Chooses the dedicated physical AP count for the shared GPU-service micro-VM so high-core
+/// systems give Venus renderers, NVENC, and the supervisor parallel cores while preserving
+/// ample AP capacity for concurrent multi-vCPU app guests (e.g. 6–8 vCPU VR games).
+pub const fn gpu_service_vcpu_count(available_aps: usize) -> usize {
+    if available_aps >= 10 {
+        GPU_SERVICE_MAX_VCPUS
+    } else if available_aps >= 4 {
+        2
+    } else {
+        1
+    }
+}
 
 /// Clamps a requested guest vCPU count against the host's available physical APs.
 /// Always leaves at least 1 core (BSP) for CranOS desktop/network/storage.

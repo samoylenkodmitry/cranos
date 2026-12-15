@@ -1,5 +1,6 @@
 use cranos_runtime::mp_table::{
-    GUEST_LAPIC_BASE, MAX_VM_VCPUS, MP_CFG_GPA, build_mp_tables, clamp_vcpu_count,
+    GPU_SERVICE_MAX_VCPUS, GUEST_LAPIC_BASE, MAX_VM_VCPUS, MP_CFG_GPA, build_mp_tables,
+    clamp_vcpu_count, gpu_service_vcpu_count,
 };
 
 #[test]
@@ -53,4 +54,15 @@ fn rejects_invalid_vcpu_counts_and_clamps_to_host_aps() {
     assert_eq!(clamp_vcpu_count(6, 0), 1);
     assert_eq!(clamp_vcpu_count(6, 4), 4);
     assert_eq!(clamp_vcpu_count(16, 15), MAX_VM_VCPUS);
+}
+
+#[test]
+fn gpu_service_vcpu_sizing_scales_with_available_aps() {
+    assert_eq!(gpu_service_vcpu_count(0), 1);
+    assert_eq!(gpu_service_vcpu_count(1), 1);
+    assert_eq!(gpu_service_vcpu_count(3), 1);
+    assert_eq!(gpu_service_vcpu_count(4), 2);
+    assert_eq!(gpu_service_vcpu_count(9), 2);
+    assert_eq!(gpu_service_vcpu_count(10), GPU_SERVICE_MAX_VCPUS);
+    assert_eq!(gpu_service_vcpu_count(15), GPU_SERVICE_MAX_VCPUS);
 }

@@ -144,8 +144,10 @@ enum ServiceState {
 static GPU_SERVICE: SpinMutex<ServiceState> = SpinMutex::new(ServiceState::Idle);
 static LAST_RENDERER_DRAIN: SpinMutex<&'static str> = SpinMutex::new("none");
 static SERVICE_DEDICATED_AP: AtomicBool = AtomicBool::new(false);
+static SERVICE_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
 static SERVICE_POLLING: AtomicBool = AtomicBool::new(false);
 static SERVICE_IPI_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static PENDING_FB_UPDATES_HINT: AtomicBool = AtomicBool::new(false);
 static SMP_CLIENT_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
 static SMP_CLIENT_POLLING: AtomicBool = AtomicBool::new(false);
 static SERVICE_READY_HINT: AtomicBool = AtomicBool::new(false);
@@ -201,6 +203,7 @@ fn sync_atomic_hints(state: &ServiceState) {
             FENCE_POLL_QUIET_UNTIL_NS.store(0, Ordering::Release);
             SERVICE_READY_HINT.store(false, Ordering::Release);
             SERVICE_WAITING_FENCES_HINT.store(false, Ordering::Release);
+            PENDING_FB_UPDATES_HINT.store(false, Ordering::Release);
             SERVICE_TX_HINT.store(false, Ordering::SeqCst);
             SERVICE_STOPPING_HINT.store(false, Ordering::SeqCst);
         }
@@ -257,6 +260,10 @@ fn sync_atomic_hints(state: &ServiceState) {
             GUEST_HINTS_OVERFLOW.store(svc.client_slots_overflow, Ordering::Release);
             SERVICE_READY_HINT.store(ready, Ordering::Release);
             SERVICE_WAITING_FENCES_HINT.store(waiting_fences, Ordering::Release);
+            PENDING_FB_UPDATES_HINT.store(
+                svc.pending_bar1_changed.is_some() || svc.pending_bar1_verify.is_some(),
+                Ordering::Release,
+            );
             SERVICE_TX_HINT.store(has_tx, Ordering::SeqCst);
             SERVICE_STOPPING_HINT.store(svc.stopping, Ordering::SeqCst);
         }
@@ -393,8 +400,22 @@ fn lock_state_ro() -> SpinMutexGuard<'static, ServiceState> {
 pub fn set_service_dedicated_ap(active: bool) {
     if !active {
         SERVICE_POLLING.store(false, Ordering::Release);
+        SERVICE_WAKE_APIC.store(u32::MAX, Ordering::Release);
     }
     SERVICE_DEDICATED_AP.store(active, Ordering::Release);
+}
+
+/// Registers or clears the physical APIC ID of an SMP `gpu_service` micro-VM's vCPU 0 so app
+/// guests wake it directly via IPI when Venus/NVENC requests arrive.
+pub fn set_service_wake_apic(apic_id: Option<u32>) {
+    if apic_id.is_none() {
+        SERVICE_POLLING.store(false, Ordering::Release);
+    }
+    SERVICE_WAKE_APIC.store(apic_id.unwrap_or(u32::MAX), Ordering::Release);
+}
+
+pub fn has_pending_fb_updates() -> bool {
+    PENDING_FB_UPDATES_HINT.load(Ordering::Acquire)
 }
 
 pub fn is_service_dedicated_ap() -> bool {
@@ -428,7 +449,12 @@ fn notify_service_tx_ready() {
         if SERVICE_POLLING.load(Ordering::SeqCst) {
             SERVICE_IPI_SKIPPED.fetch_add(1, Ordering::Relaxed);
         } else {
-            crate::smp::wake_dedicated_ap();
+            let apic = SERVICE_WAKE_APIC.load(Ordering::Acquire);
+            if apic != u32::MAX {
+                crate::smp::wake_ap(apic);
+            } else {
+                crate::smp::wake_dedicated_ap();
+            }
         }
     }
 }
@@ -755,6 +781,8 @@ pub fn update_service_bar1(gpu_bar1: Option<(Range<u64>, u64)>) {
     }
     if run_on_bsp {
         crate::fb::on_service_bar1_changed(gpu_bar1);
+    } else {
+        crate::smp::wake_bsp();
     }
 }
 
@@ -1142,6 +1170,7 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
                 svc.pending_bar1_verify = Some(raw_bar1);
             }
             drop(guard);
+            crate::smp::wake_bsp();
         }
     } else {
         drop(guard);

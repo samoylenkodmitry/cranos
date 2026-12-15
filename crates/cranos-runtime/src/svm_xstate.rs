@@ -87,6 +87,40 @@ pub const fn filter_cpuid_leaf7_ebx(ebx: u32, xsave_enabled: bool, hide_rdt: boo
     ebx & !hide
 }
 
+/// Filters guest `CPUID(7, 0).EDX`, hiding unemulated speculation-control MSRs
+/// (`MD_CLEAR`, `IBRS`/`IBPB`, `STIBP`, `L1D_FLUSH`, `ARCH_CAPABILITIES`,
+/// `CORE_CAPABILITIES`, `SSBD`) so Linux does not trap on no-op `WRMSR`s every
+/// context switch.
+pub const fn filter_cpuid_leaf7_edx(edx: u32) -> u32 {
+    let hide = (1u32 << 10)
+        | (1u32 << 26)
+        | (1u32 << 27)
+        | (1u32 << 28)
+        | (1u32 << 29)
+        | (1u32 << 30)
+        | (1u32 << 31);
+    edx & !hide
+}
+
+/// Filters guest `CPUID(0x8000_0008).EBX`, hiding unemulated AMD speculation-control
+/// and CPPC MSR features (`IBPB`, `IBRS`, `STIBP`, `IbrsAlwaysOn`, `StibpAlwaysOn`,
+/// `IbrsPreferred`, `SSBD`, `VirtSsbd`, `CPPC`, `PSFD`, `IBPB_RET`) so Linux skips
+/// trapped no-op `WRMSR 0x48`/`0x49` exits on `switch_mm`.
+pub const fn filter_cpuid_ext8_ebx(ebx: u32) -> u32 {
+    let hide = (1u32 << 12)
+        | (1u32 << 14)
+        | (1u32 << 15)
+        | (1u32 << 16)
+        | (1u32 << 17)
+        | (1u32 << 18)
+        | (1u32 << 24)
+        | (1u32 << 25)
+        | (1u32 << 27)
+        | (1u32 << 28)
+        | (1u32 << 30);
+    ebx & !hide
+}
+
 /// Synthesizes `CPUID(0xD, subleaf)` for a guest using the fixed 832-byte `XSAVE` area.
 /// `host_sub1_eax` is the host's `CPUID(0xD, 1).EAX` so `XSAVEOPT` (bit 0) is only exposed
 /// when the underlying CPU implements it.

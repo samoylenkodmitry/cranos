@@ -1,6 +1,6 @@
 use cranos_runtime::vlapic::{
-    IcrAction, IpiDest, VLAPIC_BUS_HZ, VirtualLapic, cpuid_x2apic_topology_leaf,
-    oneshot_host_lapic_ticks,
+    HaltPollState, IcrAction, IpiDest, VLAPIC_BUS_HZ, VirtualLapic, cpuid_x2apic_topology_leaf,
+    oneshot_host_lapic_ticks, pci_msi_ipi_dest,
 };
 
 #[test]
@@ -210,4 +210,52 @@ fn x2apic_msr_interface_handles_id_ldr_eoi_icr_self_ipi_timer_and_topology() {
     assert_eq!(cpuid_x2apic_topology_leaf(0, 3, 6), (0, 1, 1 << 8, 3));
     assert_eq!(cpuid_x2apic_topology_leaf(1, 3, 6), (3, 6, (2 << 8) | 1, 3));
     assert_eq!(cpuid_x2apic_topology_leaf(2, 3, 6), (0, 0, 2, 3));
+}
+
+#[test]
+fn pci_msi_routing_matches_both_xapic_and_x2apic_physical_and_logical_modes() {
+    assert_eq!(pci_msi_ipi_dest(3, false, false), IpiDest::Physical(3));
+    assert_eq!(pci_msi_ipi_dest(3, false, true), IpiDest::Physical(3));
+    assert_eq!(pci_msi_ipi_dest(0x08, true, false), IpiDest::Logical(0x08));
+    assert_eq!(pci_msi_ipi_dest(0x08, true, true), IpiDest::LogicalX2(0x08));
+
+    // In x2APIC cluster mode, Linux programs DM=1 with dest_id = (1 << cpu) without writing
+    // legacy xAPIC LDR; pci_msi_ipi_dest(..., true, true) must match the target vCPU's x2APIC ID.
+    let mut lapic = VirtualLapic::new(3, 3_000_000_000);
+    lapic.set_x2apic(true);
+    assert_eq!(lapic.ldr(), 0);
+    assert!(lapic.matches_dest(pci_msi_ipi_dest(1 << 3, true, true), 0));
+    assert!(!lapic.matches_dest(pci_msi_ipi_dest(1 << 2, true, true), 0));
+    assert!(lapic.matches_dest(pci_msi_ipi_dest(3, false, true), 0));
+}
+
+#[test]
+fn adaptive_halt_poll_grows_on_busy_wakeups_and_decays_to_zero_when_idle() {
+    let mut poll = HaltPollState::new(3_000_000_000, 4, 30);
+    assert_eq!(poll.poll_cycles(), 0);
+    assert_eq!(poll.max_cycles(), 90_000);
+
+    // Long idle C1 sleep keeps polling disabled (0 cycles).
+    poll.record_block(1_000_000);
+    assert_eq!(poll.poll_cycles(), 0);
+
+    // Quick wakeup (< 30 us) seeds polling at least start_us (4 us = 12,000 cycles).
+    poll.record_block(18_000);
+    assert_eq!(poll.poll_cycles(), 18_000);
+
+    // Consecutive spin hits double the window up to max_us (30 us = 90,000 cycles).
+    poll.record_hit();
+    assert_eq!(poll.poll_cycles(), 36_000);
+    poll.record_hit();
+    assert_eq!(poll.poll_cycles(), 72_000);
+    poll.record_hit();
+    assert_eq!(poll.poll_cycles(), 90_000);
+
+    // Consecutive misses decay cleanly back to 0 so idle vCPUs return to hardware C1.
+    poll.record_miss();
+    assert_eq!(poll.poll_cycles(), 45_000);
+    poll.record_miss();
+    assert_eq!(poll.poll_cycles(), 22_500);
+    poll.record_miss();
+    assert_eq!(poll.poll_cycles(), 0);
 }

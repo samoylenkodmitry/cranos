@@ -514,3 +514,96 @@ pub const fn cpuid_x2apic_topology_leaf(
         _ => (0, 0, subleaf, id),
     }
 }
+
+/// Resolves a PCI MSI/MSI-X `(dest_id, logical)` route into an [`IpiDest`].
+///
+/// Physical destination mode (`DM = 0`) addresses physical APIC IDs directly in both
+/// `xAPIC` and `x2APIC`. Logical destination mode (`DM = 1`) uses the flat `LDR` mask
+/// in `xAPIC` and the cluster-0 `x2APIC` logical mask (`1 << apic_id`) in `x2APIC`.
+pub const fn pci_msi_ipi_dest(dest_id: u8, logical: bool, x2apic: bool) -> IpiDest {
+    if !logical {
+        IpiDest::Physical(dest_id)
+    } else if x2apic {
+        IpiDest::LogicalX2(dest_id as u32)
+    } else {
+        IpiDest::Logical(dest_id)
+    }
+}
+
+/// Bounded adaptive KVM-style halt-poll controller for dedicated-AP SMP vCPUs.
+///
+/// Short-lived `HLT` sleeps (e.g. `futex` / reschedule IPI handoffs under 120 Hz VR
+/// workloads) stay warm up to `max_cycles`, waking via shared memory without entering
+/// hardware C1 or requiring a cross-core physical IPI. Truly idle vCPUs decay back to
+/// `0` cycles and sleep immediately in hardware C1 `HLT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HaltPollState {
+    cur_cycles: u64,
+    start_cycles: u64,
+    max_cycles: u64,
+}
+
+impl HaltPollState {
+    /// Creates an adaptive halt-poll controller for `tsc_hz`, starting at `0` (idle) and
+    /// scaling between `start_us` and `max_us` microseconds on busy wakeups.
+    pub const fn new(tsc_hz: u64, start_us: u64, max_us: u64) -> Self {
+        let cycles_per_us = tsc_hz / 1_000_000;
+        let max_cycles = cycles_per_us.saturating_mul(max_us);
+        let start_cycles = cycles_per_us.saturating_mul(start_us);
+        let start_cycles = if start_cycles > max_cycles {
+            max_cycles
+        } else {
+            start_cycles
+        };
+        Self {
+            cur_cycles: 0,
+            start_cycles,
+            max_cycles,
+        }
+    }
+
+    /// Current spin budget in host TSC cycles before falling back to physical `HLT`.
+    pub const fn poll_cycles(&self) -> u64 {
+        self.cur_cycles
+    }
+
+    /// Maximum allowed spin budget in host TSC cycles.
+    pub const fn max_cycles(&self) -> u64 {
+        self.max_cycles
+    }
+
+    /// Records a wakeup caught inside the spin window, growing the budget up to `max_cycles`.
+    pub fn record_hit(&mut self) {
+        if self.max_cycles == 0 {
+            self.cur_cycles = 0;
+            return;
+        }
+        let next = if self.cur_cycles == 0 {
+            self.start_cycles
+        } else {
+            self.cur_cycles.saturating_mul(2)
+        };
+        self.cur_cycles = next.min(self.max_cycles);
+    }
+
+    /// Records a spin timeout followed by physical `HLT`, shrinking back toward `0`.
+    pub fn record_miss(&mut self) {
+        let next = self.cur_cycles / 2;
+        self.cur_cycles = if next < self.start_cycles { 0 } else { next };
+    }
+
+    /// Seeds polling when a physical `HLT` woke faster than `max_cycles`; leaves truly
+    /// idle sleeps at `0` so idle vCPUs stay in hardware C1.
+    pub fn record_block(&mut self, block_cycles: u64) {
+        if self.max_cycles == 0 {
+            self.cur_cycles = 0;
+            return;
+        }
+        if block_cycles < self.max_cycles {
+            let grown = self.cur_cycles.max(self.start_cycles).max(block_cycles);
+            self.cur_cycles = grown.min(self.max_cycles);
+        } else {
+            self.record_miss();
+        }
+    }
+}

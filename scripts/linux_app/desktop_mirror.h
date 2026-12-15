@@ -20,14 +20,18 @@ struct desktop_mirror {
     uint64_t check_at;
 };
 
+static inline int vr_session(void) {
+    const char *port = getenv("CRANOS_VR_PORT");
+    return port && *port;
+}
+
 static inline struct desktop_mirror mirror_watch(void) {
     struct desktop_mirror m = {.fd = -1};
-    const char *port = getenv("CRANOS_VR_PORT");
     const char *device = getenv("CRANOS_NVENC_DEVICE");
     const char *socket_path = getenv("CRANOS_NVENC_SOCKET");
     const char *rate = getenv("CRANOS_VR_MIRROR_FPS");
     struct stat st;
-    if (!port || !*port)
+    if (!vr_session())
         return m;
     char *end;
     long fps = rate ? strtol(rate, &end, 10) : 2;

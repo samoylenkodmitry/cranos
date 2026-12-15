@@ -198,6 +198,7 @@ struct surface_state {
     int32_t buf_h;
     int has_alpha;
     int mapped;
+    enum { MAP_UNCHANGED, MAP_SHOW, MAP_HIDE } pending_map;
     int is_cursor;
 };
 
@@ -1210,9 +1211,21 @@ static struct surface_state *surface_root(struct surface_state *s) {
     return s;
 }
 
-// Some clients put all their pixels in subsurfaces.
+// A client can put every pixel in a subsurface. An empty child alone
+// must not take focus or become an Alt+Tab destination.
+static int tree_mapped(const struct surface_state *s) {
+    if (s->mapped)
+        return 1;
+    const struct surface_state *child;
+    wl_list_for_each(child, &s->children, sub_link) {
+        if (tree_mapped(child))
+            return 1;
+    }
+    return 0;
+}
+
 static int window_ready(const struct surface_state *s) {
-    return s && s->xdg_toplevel && (s->mapped || !wl_list_empty(&s->children));
+    return s && s->xdg_toplevel && tree_mapped(s);
 }
 
 // A shared guest uses one maximized toplevel at a time. A background
@@ -2041,7 +2054,6 @@ static int ingest_shm_buffer(struct surface_state *s, struct wl_shm_buffer *shm)
     if (s->server->vk.retained_owner == s)
         s->server->vk.retained_owner = NULL;
     s->has_alpha = has_alpha;
-    s->mapped = 1;
     return 0;
 }
 
@@ -2071,7 +2083,6 @@ static int apply_readback(struct surface_state *s, struct dmabuf_buffer *db) {
     if (s->server->vk.retained_owner == s)
         s->server->vk.retained_owner = NULL;
     s->has_alpha = has_alpha;
-    s->mapped = 1;
     return 0;
 }
 
@@ -2239,16 +2250,33 @@ static void fire_frame_callbacks(struct surface_state *s, uint32_t t) {
     }
 }
 
-static void update_surface(struct surface_state *s, int active, int was_mapped, int updated, int latched) {
+// A synchronized child changes visibility on the parent commit.
+// The GPU fence can complete on either side of that commit.
+static void set_mapped(struct surface_state *s, int mapped, int latched) {
+    if (s->parent && s->sub_sync && !latched) {
+        s->pending_map = mapped ? MAP_SHOW : MAP_HIDE;
+        return;
+    }
+    s->mapped = mapped;
+    s->pending_map = MAP_UNCHANGED;
+}
+
+static void latch_mapping(struct surface_state *s) {
+    if (s->pending_map != MAP_UNCHANGED)
+        set_mapped(s, s->pending_map == MAP_SHOW, 1);
+}
+
+static void update_surface(struct surface_state *s, int active, int was_ready, int updated, int latched) {
     struct server_state *srv = s->server;
     struct surface_state *root = surface_root(s);
-    if (srv->switch_windows && s->xdg_toplevel) {
-        if (window_ready(s) && (!srv->focused_surface || (s->mapped && !was_mapped)))
-            set_focused_surface(srv, s);
-        else if (!window_ready(s) && srv->focused_surface == s)
-            set_focused_surface(srv, next_window(srv, s));
-    } else if (!srv->focused_surface && window_ready(s)) {
-        set_focused_surface(srv, s);
+    if (srv->switch_windows && root->xdg_toplevel) {
+        int ready = window_ready(root);
+        if (ready && (!srv->focused_surface || !was_ready))
+            set_focused_surface(srv, root);
+        else if (!ready && srv->focused_surface == root)
+            set_focused_surface(srv, next_window(srv, root));
+    } else if (!srv->focused_surface && window_ready(root)) {
+        set_focused_surface(srv, root);
     }
 
     /* Composite immediately for roots, popups, and desync subsurfaces. */
@@ -2392,11 +2420,13 @@ static int poll_readback(void *data) {
     job->observed = now;
     struct surface_state *s = job->surface;
     if (s) {
-        int was_mapped = s->mapped;
         struct surface_state *root = surface_root(s);
+        int was_ready = window_ready(root);
         int active = root == srv->focused_surface || popup_visible(srv, root);
-        if (!present_transfer(s, job, cranos_vmmcall) && !apply_readback(s, job->buffer))
-            update_surface(s, active, was_mapped, 1, job->latched);
+        if (!present_transfer(s, job, cranos_vmmcall) && !apply_readback(s, job->buffer)) {
+            set_mapped(s, 1, job->latched);
+            update_surface(s, active, was_ready, 1, job->latched);
+        }
     }
     struct venus_output *out = &srv->vk.output;
     if (out->recorded) {
@@ -2491,9 +2521,12 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     s->vp_w = s->pending_vp_w;
     s->vp_h = s->pending_vp_h;
 
+    struct surface_state *root = surface_root(s);
+    int was_ready = window_ready(root);
     /* Apply double-buffered subsurface positions on parent commit. */
     struct surface_state *child;
     wl_list_for_each(child, &s->children, sub_link) {
+        latch_mapping(child);
         if (child->queued)
             child->latched = 1;
         if (srv->transfer.surface == child)
@@ -2502,9 +2535,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         child->sub_y = child->pending_sub_y;
     }
 
-    struct surface_state *root = surface_root(s);
     int active = root == srv->focused_surface || popup_visible(srv, root);
-    int was_mapped = s->mapped;
     int updated = 0;
     if (s->has_pending_buffer) {
         output_forget(&srv->vk.output, s);
@@ -2526,7 +2557,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         if (!buf || (db && !srv->vk.enabled)) {
             if (db)
                 release_reader(db);
-            s->mapped = 0;
+            set_mapped(s, 0, 0);
             updated = 1;
         } else {
             struct wl_shm_buffer *shm = wl_shm_buffer_get(buf);
@@ -2536,8 +2567,10 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                             wl_shm_buffer_get_width(shm), wl_shm_buffer_get_height(shm),
                             s->parent != NULL, s->sub_sync, s->vp_w, s->vp_h);
                 }
-                if (ingest_shm_buffer(s, shm) == 0)
+                if (ingest_shm_buffer(s, shm) == 0) {
+                    set_mapped(s, 1, 0);
                     updated = 1;
+                }
             } else if (db) {
                 queue_readback(s, db);
             }
@@ -2546,7 +2579,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         }
     }
 
-    update_surface(s, active, was_mapped, updated, 0);
+    update_surface(s, active, was_ready, updated, 0);
 
     uint32_t t = now_msec();
     fire_frame_callbacks(s, t);
@@ -2704,8 +2737,15 @@ static void subsurface_set_sync(struct wl_client *c, struct wl_resource *r) {
 static void subsurface_set_desync(struct wl_client *c, struct wl_resource *r) {
     (void)c;
     struct surface_state *s = wl_resource_get_user_data(r);
-    if (s)
-        s->sub_sync = 0;
+    if (!s)
+        return;
+    s->sub_sync = 0;
+    if (s->pending_map != MAP_UNCHANGED) {
+        struct surface_state *root = surface_root(s);
+        int was_ready = window_ready(root);
+        latch_mapping(s);
+        update_surface(s, root == s->server->focused_surface, was_ready, 1, 1);
+    }
 }
 
 static void subsurface_destroy_handler(struct wl_resource *r) {
@@ -2721,7 +2761,7 @@ static void subsurface_destroy_handler(struct wl_resource *r) {
         wl_list_init(&s->sub_link);
         s->parent = NULL;
     }
-    s->mapped = 0;
+    set_mapped(s, 0, 1);
     if (srv->switch_windows && !srv->shutting_down && !window_ready(srv->focused_surface))
         set_focused_surface(srv, next_window(srv, s));
     if (was_visible)
@@ -3311,7 +3351,7 @@ static const struct xdg_toplevel_interface toplevel_impl = {
 static void xdg_toplevel_destroy_handler(struct wl_resource *res) {
     struct surface_state *s = wl_resource_get_user_data(res);
     if (s && s->xdg_toplevel == res) {
-        int was_visible = s->mapped;
+        int was_visible = window_ready(s);
         struct server_state *srv = s->server;
         s->xdg_toplevel = NULL;
         s->mapped = 0;
@@ -3903,6 +3943,14 @@ static int init_xkb_keymap(struct server_state *srv) {
     return 0;
 }
 
+static void configure_desktop(struct server_state *srv) {
+    // A VR guest can start a launcher before its companion window.
+    // Window selection also applies before connection and with pacing off.
+    if (vr_session())
+        srv->switch_windows = 1;
+    srv->mirror = mirror_watch();
+}
+
 int main(int argc, char **argv) {
     struct server_state srv;
     memset(&srv, 0, sizeof(srv));
@@ -4024,7 +4072,7 @@ int main(int argc, char **argv) {
     }
 
     struct wl_event_loop *loop = wl_display_get_event_loop(srv.display);
-    srv.mirror = mirror_watch();
+    configure_desktop(&srv);
     if (srv.hypercall || srv.mirror.interval) {
         srv.input_timer = wl_event_loop_add_timer(loop, on_input_timer, &srv);
         if (!srv.input_timer)

@@ -20,7 +20,8 @@ static uint64_t call(uint64_t, uintptr_t, uint64_t, uint64_t);
 #undef main
 
 static Display *writer;
-static Window root;
+static Window root, companion;
+static const unsigned companion_color = 0x1122cc;
 static char tty[128];
 static int encoder, wheel;
 static int listener = -1, client;
@@ -99,27 +100,35 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
         assert(pixel == 156);
         start_stream();
         break;
+    case 156:
+        // Map a companion over the launcher just after a capture. A
+        // background repaint must not hide it or consume its damage.
+        companion = XCreateSimpleWindow(writer, root, 0, 0, 160, 100, 0, 0, companion_color);
+        XMapRaised(writer, companion);
+        break;
     case 157:
-        assert(pixel == (paced ? 157U : 158U));
+        assert(pixel == (paced ? 157U : companion_color));
         // Advance time without triggering the 30-poll fallback refresh.
         tick = 205;
         break;
     case 206:
         // One damage event survived the wait, with no further repaints.
-        assert(pixel == 158);
+        assert(pixel == companion_color);
+        XDestroyWindow(writer, companion);
+        XSync(writer, False);
         stop_stream();
         break;
     case 207:
-        assert(pixel == 208);
+        assert(pixel == 158);
         if (listener >= 0) {
             assert(!close(listener));
             assert(!unlink(endpoint.sun_path));
         }
-        puts("PASS desktop, wheel, disconnect and reconnect");
+        puts("PASS desktop, wheel, reconnect, raised window and close");
         exit(0);
     }
     ++tick;
-    if (tick <= 157 || tick == 207)
+    if (tick <= 157)
         paint(tick + 1);
     return 0;
 }

@@ -170,6 +170,8 @@ The launcher advertises native XRGB support through `CRANOS_XRGB=1`. Older image
 
 The X11 bridge and native Wayland compositor limit desktop updates to two per second during a VR stream. A guest with `CRANOS_VR_PORT` tracks the encoder session. The listening server alone leaves the display at its usual rate.
 
+The native Wayland compositor selects each new VR window when its first content becomes visible. A launcher can repaint in the background without covering the companion window. Left Alt+Tab cycles through visible windows. The compositor restores another window when the active one closes. A client can draw the entire window in a child surface. A synchronized child waits for its parent commit. This selection policy applies before the encoder connects and when pacing is disabled. The X11 bridge captures the window order inside the X server.
+
 The shared GPU path watches the dedicated `CRANOS_NVENC_DEVICE` with inotify. The encoder opens the device after a client connects. Its last close restores normal capture.
 
 The direct GPU path uses `CRANOS_NVENC_SOCKET` when the guest has no encoder device. The encoder client connects once per streaming session. The bridge checks Linux's `/proc/net/unix` for a connected stream with that exact socket path. The check runs at most once per 100 ms while the desktop has work. The bridge never connects to the encoder. A disconnect or a failed observation restores normal capture.

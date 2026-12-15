@@ -38,10 +38,10 @@ use cranvr_proto::fec::ParityController;
 use cranvr_proto::identity::{Identity, KEY_LEN, fingerprint, format_code, to_hex};
 use cranvr_proto::media::{DEFAULT_SHARD_LEN, FrameMeta};
 use cranvr_proto::message::{
-    CaptureKind, CaptureOrigin, ClientCaps, ClientCaptureCommand, ClientDatagram, ClientMsg,
-    Cursor, CutoutImage, DESKTOP_STREAM, DesktopParams, DesktopWish, DisplayInfo, DisplayList,
-    Focus, HostDatagram, HostMsg, HostWishes, KeyCode, KeyModifiers, LiftedWindow, Pong,
-    Recording, RejectReason, Screenshot, StreamParams, WindowRequest, WindowTarget,
+    AudioFormat, CaptureKind, CaptureOrigin, ClientCaps, ClientCaptureCommand, ClientDatagram,
+    ClientMsg, Cursor, CutoutImage, DESKTOP_STREAM, DesktopParams, DesktopWish, DisplayInfo,
+    DisplayList, Focus, HostDatagram, HostMsg, HostWishes, KeyCode, KeyModifiers, LiftedWindow,
+    Pong, Recording, RejectReason, Screenshot, StreamParams, WindowRequest, WindowTarget,
     negotiate, window_stream,
 };
 use cranvr_proto::session::{HostSessionCore, HostSessionEvent, SessionMediaMode};
@@ -259,6 +259,7 @@ struct ActiveSession {
     recording_state: Recording,
     screenshot_state: Screenshot,
     active_recording: Option<ActiveMp4Recording>,
+    eye_config_bytes: Vec<u8>,
     client_capture_rx: BareMetalClientCaptureReceiver,
     encoded_frames_window: u32,
     encoded_bytes_window: u64,
@@ -300,6 +301,7 @@ impl ActiveSession {
             recording_state: Recording::default(),
             screenshot_state: Screenshot::default(),
             active_recording: None,
+            eye_config_bytes: Vec::new(),
             client_capture_rx: BareMetalClientCaptureReceiver::default(),
             encoded_frames_window: 0,
             encoded_bytes_window: 0,
@@ -881,7 +883,7 @@ impl VrHostState {
             slices: 1,
         };
         let mut out_tcp = Vec::new();
-        let stream = match negotiate(&wishes, &caps) {
+        let mut stream = match negotiate(&wishes, &caps) {
             Ok(s) => s,
             Err(reason) => {
                 sess.core.reject(reason, &mut out_tcp);
@@ -890,6 +892,7 @@ impl VrHostState {
                 return;
             }
         };
+        stream.audio = Some(AudioFormat::HOST_CAPTURE);
         let (mode, shard_len) = if caps.tcp_only {
             (SessionMediaMode::Tcp, HYBRID_TCP_SHARD_LEN)
         } else if transport.is_cable() {
@@ -2677,12 +2680,18 @@ impl VrHostState {
         }
 
         // 3. Universal VR bus outbound eye frames, audio, haptics, and game state
-        let outbound = vr_runtime::take_outbound();
+        let outbound = vr_runtime::take_outbound(now_ns);
         let mut out_tcp = Vec::new();
         let mut udp_pkts: Vec<Vec<u8>> = Vec::new();
         let mut closed_slots: Vec<usize> = Vec::new();
         let transport = {
             let sess = self.session.as_mut().expect("checked");
+            if let Some(updated) = outbound.eye_stream_update {
+                sess.stream = Some(updated.clone());
+                let _ = sess
+                    .core
+                    .send_control(&HostMsg::StreamUpdate(updated), &mut out_tcp);
+            }
             if let Some(runs) = outbound.game_runs {
                 let _ = sess
                     .core
@@ -2704,6 +2713,7 @@ impl VrHostState {
                     .send_control(&HostMsg::Microphone(mic), &mut out_tcp);
             }
             if let Some((codec, config)) = outbound.eye_config {
+                sess.eye_config_bytes = config.clone();
                 let _ = sess.core.send_control(
                     &HostMsg::DecoderConfig {
                         stream: 0,
@@ -2717,7 +2727,12 @@ impl VrHostState {
                 if let Some(rec) = sess.active_recording.as_mut()
                     && rec.target == RecordingTarget::Stream(0)
                 {
-                    rec.push_video(now_ns, eye.meta.key, &[], &eye.bitstream);
+                    rec.push_video(
+                        now_ns,
+                        eye.meta.key,
+                        &sess.eye_config_bytes,
+                        &eye.bitstream,
+                    );
                 }
                 let _ = sess.core.send_unit(
                     &eye.meta,
@@ -2988,6 +3003,7 @@ pub fn poll() {
     net::drain_vr_events(&mut ipv4_events);
 
     let now_ns = cpu::now_nanos();
+    gpu_bridge::pump_vr_bus(now_ns);
     let mut outbox = Vec::new();
 
     with_host(|st| {
@@ -3057,10 +3073,14 @@ pub fn poll() {
     });
 
     flush_ipv4_outbox(outbox);
+    gpu_bridge::pump_vr_bus(cpu::now_nanos());
 }
 
 /// Returns `true` when bare-metal CranVR has active streaming or GPU-service acquisition work.
 pub fn is_busy() -> bool {
+    if vr_runtime::is_connected() && gpu_bridge::has_vr_bus_clients() {
+        return true;
+    }
     let guard = host_lock();
     let Some(st) = guard.as_ref() else {
         return false;

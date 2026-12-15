@@ -569,7 +569,7 @@ struct SmpShared<'a> {
     pub(crate) direct_gpu: bool,
     pub(crate) gpu_service_ctrl: bool,
     pub(crate) has_gpu_ctrl: bool,
-    pub(crate) venus_grant: Option<(cranos_runtime::gpu_service::ClientGrant, bool)>,
+    pub(crate) venus_grant: Option<crate::gpu_bridge::VenusGuestInfo>,
     // Drop order matches `svm.rs`: `devices` (`pci_rt`) drops before `npt`.
     pub(crate) devices: SpinMutex<SmpDevices<'a>>,
     pub(crate) npt: SpinMutex<Option<NptTable>>,
@@ -1180,9 +1180,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     || (shared.gpu_service_ctrl
                                         && (crate::gpu_bridge::is_service_stopping()
                                             || crate::gpu_bridge::service_vcpu0_needs_wake()))
-                                    || shared.venus_grant.is_some_and(|(g, nv)| {
-                                        crate::gpu_bridge::has_guest_work_for_grant(g, nv)
-                                    })))
+                                    || shared.venus_grant.is_some_and(
+                                        crate::gpu_bridge::has_guest_work_for_grant,
+                                    )))
                     };
                     let check_now = core::arch::x86_64::_rdtsc();
                     if check_wake(check_now) {
@@ -1980,7 +1980,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             let w = (regs.rcx >> 32) as u32;
                             let h = regs.rcx as u32;
                             let mut accepted = false;
-                            if let (Some(Window::Application(id, ..)), Some((grant, _))) =
+                            if let (Some(Window::Application(id, ..)), Some(info)) =
                                 (shared.window, shared.venus_grant)
                                 && (1..=MAX_VM_WINDOW_W).contains(&w)
                                 && (1..=MAX_VM_WINDOW_H).contains(&h)
@@ -1993,7 +1993,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     let npt_guard = shared.npt.lock();
                                     npt_guard.as_ref().is_some_and(|npt| {
                                         crate::gpu_bridge::copy_frame(
-                                            grant,
+                                            info.grant,
                                             regs.rbx,
                                             &mut present_buf,
                                             |va| {
@@ -2240,7 +2240,7 @@ pub(crate) struct SmpRunArgs<'a> {
     pub surface: Option<Binding>,
     pub direct_gpu: bool,
     pub gpu_service_ctrl: bool,
-    pub venus_grant: Option<(cranos_runtime::gpu_service::ClientGrant, bool)>,
+    pub venus_grant: Option<crate::gpu_bridge::VenusGuestInfo>,
     pub npt: Option<NptTable>,
     pub devices: SmpDevices<'a>,
     pub bsp_blk_ro: Option<crate::ext4::OpenFile>,

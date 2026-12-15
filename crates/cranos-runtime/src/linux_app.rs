@@ -17,6 +17,7 @@ pub struct Entry {
     pub home: Option<crate::block_volume::Id>,
     pub render: Option<Backend>,
     pub nvenc: bool,
+    pub vrbus: bool,
     pub extra: Option<Ports>,
     pub vr_grant: Option<VrPeerGrant>,
     pub memory_mib: usize,
@@ -52,6 +53,11 @@ impl Entry {
         } else {
             ""
         };
+        let vrbus = if self.vrbus {
+            "export CRANOS_VR_BUS=1\n"
+        } else {
+            ""
+        };
         let vr = match self.vr_grant {
             Some(vr) => match vr.udp_ports {
                 Some(udp) => format!(
@@ -65,7 +71,7 @@ impl Entry {
             None => String::new(),
         };
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{home}{render}{nvenc}{vr}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{home}{render}{nvenc}{vrbus}{vr}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
@@ -119,6 +125,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let mut vcpus = None;
         let mut render = None;
         let mut nvenc = false;
+        let mut vrbus = false;
         for parameter in parameters {
             let decimal = |value: &str| {
                 if !value.bytes().all(|c| c.is_ascii_digit()) {
@@ -131,6 +138,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             match parameter.split_once('=') {
                 None if parameter == "web" && !web => web = true,
                 None if parameter == "nvenc" && !nvenc => nvenc = true,
+                None if parameter == "vrbus" && !vrbus => vrbus = true,
                 Some(("home", value)) if home.is_none() => {
                     let id =
                         crate::block_volume::Id::parse(value).ok_or("invalid Linux home ID")?;
@@ -196,6 +204,12 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         if nvenc && render != Some(Backend::Venus) {
             return Err("nvenc requires render=venus");
         }
+        if vrbus && (!nvenc || render != Some(Backend::Venus)) {
+            return Err("vrbus requires render=venus and nvenc");
+        }
+        if vrbus && vr_grant.is_some() {
+            return Err("vrbus cannot be combined with legacy vr peer grant");
+        }
         if vr_grant.is_some() && !nvenc && render != Some(Backend::DirectGpu) {
             return Err("VR peer grant requires nvenc or render=direct");
         }
@@ -225,6 +239,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             web,
             render,
             nvenc,
+            vrbus,
             extra,
             vr_grant,
             memory_mib: memory.unwrap_or(1344),
@@ -452,8 +467,30 @@ mod tests {
             "disk a+vcpus=abc A",
             "disk a+render=direct+nvenc A",
             "disk a+render=direct+render=venus A",
+            "disk a+vrbus A",
+            "disk a+render=venus+vrbus A",
+            "disk a+render=venus+nvenc+vrbus+vrbus A",
+            "disk a+render=venus+nvenc+vrbus+vr=192.168.1.42:9950 A",
         ] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn vrbus_exports_env_without_guest_network_or_legacy_vr_port() {
+        let entries =
+            parse(b"vrbs steam+render=venus+nvenc+vrbus+ram=6144+vcpus=6 Beat Saber Bare-Metal\n")
+                .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].nvenc);
+        assert!(entries[0].vrbus);
+        assert!(!entries[0].web);
+        assert!(entries[0].vr_grant.is_none());
+        let script = entries[0].script();
+        assert!(script.contains("CRANOS_VENUS=1"));
+        assert!(script.contains("CRANOS_NVENC=1"));
+        assert!(script.contains("CRANOS_VR_BUS=1"));
+        assert!(!script.contains("CRANOS_WEB=1"));
+        assert!(!script.contains("CRANOS_VR_PORT="));
     }
 }

@@ -1461,7 +1461,7 @@ struct VmExecState<'a> {
     surface: Option<cranos_runtime::surface::Binding>,
     gpu_service_ctrl: bool,
     direct_gpu: bool,
-    venus_grant: Option<(cranos_runtime::gpu_service::ClientGrant, bool)>,
+    venus_grant: Option<crate::gpu_bridge::VenusGuestInfo>,
     cooperative: bool,
     timed: bool,
     input_events: &'a [u64],
@@ -2249,7 +2249,7 @@ impl VmExecState<'_> {
                         let w = (self.regs.rcx >> 32) as u32;
                         let h = self.regs.rcx as u32;
                         let mut accepted = false;
-                        if let (Some(Window::Application(id, ..)), Some((grant, _)), Some(npt)) =
+                        if let (Some(Window::Application(id, ..)), Some(info), Some(npt)) =
                             (self.window, self.venus_grant, self.dynamic_npt.as_ref())
                             && (1..=MAX_VM_WINDOW_W).contains(&w)
                             && (1..=MAX_VM_WINDOW_H).contains(&h)
@@ -2259,7 +2259,7 @@ impl VmExecState<'_> {
                             let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                             self.window_staging.resize((w * h * 4) as usize, 0);
                             if crate::gpu_bridge::copy_frame(
-                                grant,
+                                info.grant,
                                 self.regs.rbx,
                                 &mut self.window_staging,
                                 |va| {
@@ -2816,13 +2816,14 @@ async unsafe fn run_guest_sliced(
     } else {
         None
     };
-    let venus_grant = venus_lease
-        .as_ref()
-        .map(|lease| (lease.grant(), lease.nvenc_enabled()));
+    let venus_grant = venus_lease.as_ref().map(|lease| lease.guest_info());
     if let Some(ref vlease) = venus_lease {
         mmio_bus.enable_venus(vlease.grant(), vlease.shm());
         if vlease.nvenc_enabled() {
             mmio_bus.enable_guest_nvenc(vlease.grant());
+        }
+        if vlease.vrbus_enabled() {
+            mmio_bus.enable_guest_vr_bus(vlease.grant());
         }
     } else if let Some((grant, shm, bridge, pump)) = local_venus {
         mmio_bus.enable_venus_local(grant, shm, bridge);
@@ -3227,9 +3228,9 @@ async unsafe fn run_guest_sliced(
                             } else {
                                 let (nvenc_active, nvenc_frames) = state
                                     .venus_grant
-                                    .filter(|&(_, nvenc)| nvenc)
-                                    .map_or((false, 0), |(grant, _)| {
-                                        crate::gpu_bridge::nvenc_budget_state(grant)
+                                    .filter(|info| info.nvenc)
+                                    .map_or((false, 0), |info| {
+                                        crate::gpu_bridge::nvenc_budget_state(info.grant)
                                     });
                                 let nvenc_progressed =
                                     nvenc_active && nvenc_frames > state.last_nvenc_frames;
@@ -3825,7 +3826,10 @@ pub async fn run_installed(
         None
     };
     let venus_lease = if target.render == Some(cranos_runtime::render::Backend::Venus) {
-        Some(crate::gpu_bridge::acquire_venus_client(id, 1120, 700, target.nvenc).await?)
+        Some(
+            crate::gpu_bridge::acquire_venus_client(id, 1120, 700, target.nvenc, target.vrbus)
+                .await?,
+        )
     } else {
         None
     };

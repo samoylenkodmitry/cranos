@@ -302,3 +302,31 @@ fn unfoveated_eye_width_stays_within_nvenc_and_quest3_ceiling() {
     assert_eq!(unfoveated_eye_width([0, 0]), 64);
     assert_eq!(unfoveated_eye_width([16, 16]), 64);
 }
+
+#[test]
+fn negotiated_nvenc_eye_size_rejects_out_of_range_and_odd_extents() {
+    use cranos_runtime::vr_bus::{
+        MAX_NVENC_EYE_HEIGHT, MAX_NVENC_EYE_WIDTH, is_valid_nvenc_eye_size,
+    };
+
+    // Valid lower, Quest 3 unfoveated, and upper NVENC bounds.
+    assert!(is_valid_nvenc_eye_size([64, 64]));
+    assert!(is_valid_nvenc_eye_size([1680, 1796]));
+    assert!(is_valid_nvenc_eye_size([MAX_NVENC_EYE_WIDTH, MAX_NVENC_EYE_HEIGHT]));
+
+    // Invalid lower bounds (including degenerate [0, 0] -> negotiated [64, 0]).
+    assert!(!is_valid_nvenc_eye_size([0, 0]));
+    assert!(!is_valid_nvenc_eye_size([64, 0]));
+    assert!(!is_valid_nvenc_eye_size([62, 64]));
+    assert!(!is_valid_nvenc_eye_size([64, 62]));
+
+    // Invalid upper bounds (including extreme aspect [64, 8192] and 4128 px stereo).
+    assert!(!is_valid_nvenc_eye_size([64, 8192]));
+    assert!(!is_valid_nvenc_eye_size([2064, 2208]));
+    assert!(!is_valid_nvenc_eye_size([MAX_NVENC_EYE_WIDTH + 2, 1024]));
+    assert!(!is_valid_nvenc_eye_size([1024, MAX_NVENC_EYE_HEIGHT + 2]));
+
+    // Odd dimensions are rejected by NVENC.
+    assert!(!is_valid_nvenc_eye_size([1025, 1024]));
+    assert!(!is_valid_nvenc_eye_size([1024, 1025]));
+}

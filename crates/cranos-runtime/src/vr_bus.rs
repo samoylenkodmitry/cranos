@@ -49,6 +49,19 @@ pub const fn unfoveated_eye_width(native_eye: [u32; 2]) -> u32 {
     if even < 64 { 64 } else { even }
 }
 
+/// Returns `true` when a negotiated per-eye `[width, height]` is even and fits within
+/// Turing NVENC's `64..=4096` side-by-side stereo width and height limits so headset and
+/// VR-bus guests always observe identical extents.
+pub const fn is_valid_nvenc_eye_size(eye_size: [u32; 2]) -> bool {
+    let [w, h] = eye_size;
+    w >= 64
+        && w <= MAX_NVENC_EYE_WIDTH
+        && h >= 64
+        && h <= MAX_NVENC_EYE_HEIGHT
+        && (w & 1) == 0
+        && (h & 1) == 0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BusError {
     InvalidFrame,

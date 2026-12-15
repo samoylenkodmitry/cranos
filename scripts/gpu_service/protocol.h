@@ -39,6 +39,8 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_RENDERER_DRAIN      = 25,
     CRANOS_GPU_OP_DISPLAY_COPY        = 26,
     CRANOS_GPU_OP_FENCE_READY         = 27,
+    /* create_fence_req + nonempty word-aligned Venus stream. Reply as CREATE_FENCE. */
+    CRANOS_GPU_OP_SUBMIT_FENCED       = 28,
 };
 
 enum cranos_gpu_status {
@@ -74,6 +76,9 @@ struct cranos_gpu_hello_resp {
 /* CLIENT_OPEN request and response. Allow FENCE_READY with seq zero.
  * Ordinary POLL_FENCES requests and responses remain independent. */
 #define CRANOS_GPU_CLIENT_FLAG_FENCE_READY 2u
+#define CRANOS_GPU_CLIENT_FLAG_SUBMIT_FENCED 4u
+/* Arm the renderer watch before replying. The host retains a timed safety poll. */
+#define CRANOS_GPU_CLIENT_FLAG_EVENT_FIRST 8u
 
 struct cranos_gpu_client_open_resp {
     uint32_t worker_pid;

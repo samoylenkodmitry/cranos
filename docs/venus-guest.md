@@ -588,8 +588,8 @@ delivery. The trace alone cannot separate those causes.
 The CranOS service port checks for due fence polls on the dedicated CPU
 before it reads the next request. This path can make progress during a
 long desktop pass. The desktop and the service share one outstanding poll
-and one millisecond retry spacing per client. A new waiting batch can poll
-immediately. The `service_fence_polls` counter records polls issued by the
+and one millisecond retry spacing per client. The negotiated client flags
+control the first poll. The `service_fence_polls` counter records polls issued by the
 service CPU. It does not count replies or measure elapsed time.
 
 The optional `--trace-fences` switch on the staged Chrome KVM run requires
@@ -619,8 +619,12 @@ notification never acknowledges a pending poll. The fence ledger
 suppresses duplicate completions. The kernel counts accepted batches
 in `fence_notifications`.
 
-The first explicit poll still runs immediately. The service retains the
-one millisecond retry when a descriptor is missing or a wake fails.
+A worker that accepts both `FENCE_READY` (2) and `EVENT_FIRST` (8) gets
+one interval for notification. The first scheduled check starts the
+one millisecond timer. Later submissions cannot extend the wait. The
+next check after expiry sends a poll if any fences still need retirement.
+Older peers keep the immediate first poll. The timer provides a fallback
+for missing descriptors and lost notifications. Scheduling can delay a check.
 A full pipe leaves the batch in the worker for a subsequent poll.
 The host test exercises the packaged service on Linux with two live
 Venus contexts.
@@ -634,6 +638,61 @@ same initial poll in both modes and drains its reply even if an event
 arrives first. The test also pauses a sibling worker for one delivery
 and disables renderer threading in a separate run. GPU queue latency
 needs a physical run with the matching service image and EFI.
+
+## Fenced command transport and latency
+
+The client and worker negotiate `SUBMIT_FENCED` (4) independently
+during `CLIENT_OPEN`. Opcode 28 carries the 24-byte `CREATE_FENCE`
+payload followed by a nonempty array of command words. The worker
+submits the commands before it creates the fence. A rejection fails the
+descriptor. A successful reply can include completed fences. The guest
+receives success only after retirement. Empty submissions still use
+`CREATE_FENCE` alone. Older peers and commands too large for the combined
+frame use the ordered `SUBMIT_CMD` and `CREATE_FENCE` sequence.
+
+The GPU status field `fence_clients` reports counters per live generation.
+The counts `fused`, `split` and `empty` separate submission types. The
+`polls` field includes both CPUs. The `notifications` field counts batches.
+Two samples of the same generation give interval means. Divide the change
+in each time sum by the change in the matching count. Skip a zero count.
+
+| Time sum | Count | Interval in host nanoseconds |
+| --- | --- | --- |
+| `ack_ns` | `acks` | Bridge dispatch to successful fence reply, including any split submission |
+| `retire_ns` | `retired` | Bridge dispatch to observed retirement |
+| `dequeue_ns` | `dequeued` | Observed retirement to kernel removal of the ready response |
+
+The first two intervals overlap. The fields `max_retire_ns` and
+`max_dequeue_ns` cover the whole generation. The last observation
+precedes the VirtIO reply. These counters omit guest thread wakeup
+and do not measure GPU execution time.
+
+The Linux socket test compares all four combinations of command fusion
+and first-poll timing. The optional baseline supplies the old service
+for the split, immediate-poll case. Each sample submits a Venus version
+query and a ring-zero CPU fence.
+
+~~~sh
+python3 scripts/gpu_service/test_fenced_submit.py ./cranos_gpu_service --baseline ./old-daemon --count 1500
+~~~
+
+The Vulkan test compares a native device with a disposable Linux KVM
+Venus guest. Both runs use empty queue submissions. The test alternates
+fence and timeline waits for 20 warmup pairs and 200 measured pairs.
+A separate thread then waits for each of 200 signals. The submitter
+sleeps for 500 microseconds before each signal. The `early` count records
+how often the waiter started first. The `timeouts` count records the
+first 10 ms wait expiring. A bounded retry checks eventual completion.
+The reported wake times exclude the deliberate delay.
+
+~~~sh
+cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/share.c -lvulkan -o share
+./share host-timeline
+python3 scripts/test_venus_guest.py "$image" --kernel "$kernel" --release "$release" --gpu "$gpu" --wayland --app timeline
+~~~
+
+Neither Linux comparison exercises the CranOS scheduler. A shared GPU
+test on CranOS needs the matching EFI and GPU service image.
 
 ## Concurrent guest input
 

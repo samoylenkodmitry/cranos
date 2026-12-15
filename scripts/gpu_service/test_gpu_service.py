@@ -726,7 +726,9 @@ def main():
             assert plen == 16, f"unexpected initial PTY HELLO payload_len={plen}"
             h_body = read_fd_exact(master_fd, plen)
             max_c, v_ver, v_sz, _ = struct.unpack("<IIII", h_body)
-            assert max_c == 8 and v_sz == 160, f"bad PTY HELLO payload: {(max_c, v_ver, v_sz)}"
+            assert (max_c, v_ver, v_sz) == (max_clients, cap_ver, cap_size), (
+                f"PTY HELLO differs from the socket: {(max_c, v_ver, v_sz)}"
+            )
 
             tricky_seq = 0x13110D0A03030A0D
             req_frame = struct.pack(HDR_FMT, MAGIC, VERSION, OP_HELLO, 0, 0, 0, 0, tricky_seq)

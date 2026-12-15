@@ -82,6 +82,7 @@ pub enum Opcode {
     RendererDrain = 25,
     DisplayCopy = 26,
     FenceReady = 27,
+    SubmitFenced = 28,
 }
 
 impl Opcode {
@@ -114,6 +115,7 @@ impl Opcode {
             25 => Some(Self::RendererDrain),
             26 => Some(Self::DisplayCopy),
             27 => Some(Self::FenceReady),
+            28 => Some(Self::SubmitFenced),
             _ => None,
         }
     }
@@ -302,7 +304,8 @@ impl Frame {
             return Err(String::from("client_generation must be non-zero"));
         }
         let mut frame = Self::new_request(Opcode::ClientOpen, client_generation, seq, Vec::new())?;
-        frame.header.status_or_flags = CLIENT_FLAG_FENCE_READY;
+        frame.header.status_or_flags =
+            CLIENT_FLAG_FENCE_READY | CLIENT_FLAG_SUBMIT_FENCED | CLIENT_FLAG_EVENT_FIRST;
         Ok(frame)
     }
 
@@ -508,17 +511,42 @@ impl Frame {
         ring_idx: u32,
         fence_id: u64,
     ) -> Result<Self, String> {
-        let mut payload = Vec::with_capacity(24);
-        payload.extend_from_slice(&ctx_id.to_le_bytes());
-        payload.extend_from_slice(&flags.to_le_bytes());
-        payload.extend_from_slice(&ring_idx.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        payload.extend_from_slice(&fence_id.to_le_bytes());
+        let payload = Self::fence_payload(ctx_id, flags, ring_idx, fence_id, &[]);
         Self::new_request(Opcode::CreateFence, client_generation, seq, payload)
     }
 
     pub fn poll_fences(client_generation: u32, seq: u64) -> Result<Self, String> {
         Self::new_request(Opcode::PollFences, client_generation, seq, Vec::new())
+    }
+
+    /// One CREATE_FENCE header followed by a nonempty Venus command stream.
+    /// The worker submits the command before it creates the fence.
+    pub fn submit_fenced(
+        client_generation: u32,
+        seq: u64,
+        ctx_id: u32,
+        ring_idx: u32,
+        fence_id: u64,
+        command: &[u8],
+    ) -> Result<Self, String> {
+        if ctx_id == 0 || fence_id == 0 || command.is_empty()
+            || !command.len().is_multiple_of(4) || command.len() > MAX_FENCED_COMMAND
+        {
+            return Err(String::from("invalid fenced Venus submission"));
+        }
+        let payload = Self::fence_payload(ctx_id, 0, ring_idx, fence_id, command);
+        Self::new_request(Opcode::SubmitFenced, client_generation, seq, payload)
+    }
+
+    fn fence_payload(ctx_id: u32, flags: u32, ring_idx: u32, fence_id: u64, command: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(24 + command.len());
+        payload.extend_from_slice(&ctx_id.to_le_bytes());
+        payload.extend_from_slice(&flags.to_le_bytes());
+        payload.extend_from_slice(&ring_idx.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&fence_id.to_le_bytes());
+        payload.extend_from_slice(command);
+        payload
     }
 
     pub fn export_blob_info(
@@ -769,6 +797,11 @@ impl HelloResp {
 pub const CLIENT_FLAG_RENDERER_DRAIN: u32 = 1;
 /// The client accepts unsolicited FENCE_READY frames on sequence zero.
 pub const CLIENT_FLAG_FENCE_READY: u32 = 2;
+/// A nonempty command can share a single transaction with its fence.
+pub const CLIENT_FLAG_SUBMIT_FENCED: u32 = 4;
+/// The worker watches the renderer before replying. Delay the first safety poll.
+pub const CLIENT_FLAG_EVENT_FIRST: u32 = 8;
+pub const MAX_FENCED_COMMAND: usize = MAX_PAYLOAD - 24;
 
 /// Decoded `OP_CLIENT_OPEN` response payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1556,6 +1589,11 @@ impl FenceSubmissionLedger {
             mapping_generation,
         });
         Ok(service_fence_id)
+    }
+
+    /// A rejected submission cannot retire earlier work on the same queue.
+    pub fn cancel_submit(&mut self, grant: ClientGrant, service_fence_id: u64) {
+        self.inflight.retain(|f| f.grant != grant || f.service_fence_id != service_fence_id);
     }
 
     /// Retires in-flight fences on the currently active `(grant, ctx_id, ring_idx)` with

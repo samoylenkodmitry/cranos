@@ -1913,3 +1913,213 @@ fn empty_fenced_submit_3d_skips_noop_submit_cmd_while_nonempty_submits_first() {
     assert_eq!(fence_frames.len(), 1);
     assert_eq!(fence_frames[0].header.opcode, Opcode::CreateFence);
 }
+
+mod fenced_transport {
+    use super::*;
+    use cranos_runtime::gpu_protocol::{
+        CLIENT_FLAG_EVENT_FIRST, CLIENT_FLAG_SUBMIT_FENCED, MAX_FENCED_COMMAND, MAX_PAYLOAD,
+    };
+    use cranos_runtime::venus_bridge::FENCE_POLL_INTERVAL_NS;
+
+    const FEATURES: u32 = CLIENT_FLAG_FENCE_READY | CLIENT_FLAG_SUBMIT_FENCED | CLIENT_FLAG_EVENT_FIRST;
+
+    fn setup(flags: u32) -> (VenusBridge, ClientGrant) {
+        let regions = ServiceBackingRegions {
+            service_ram_hpa: 0x0002_0000_0000,
+            service_ram_bytes: 512 << 20,
+            gpu_bar1: None,
+        };
+        let mut bridge = VenusBridge::new(regions, 2).unwrap();
+        pump_mock_service(&mut bridge, None, &mut Vec::new(), |_| 0);
+        let grant = open_client(&mut bridge, flags, 0x0004_0000_0000);
+        (bridge, grant)
+    }
+
+    fn open_client(bridge: &mut VenusBridge, flags: u32, base: u64) -> ClientGrant {
+        let shm = ShmWindow::new(base, 16 << 20).unwrap();
+        let grant = bridge.register_client(shm, 8 << 20, 1024, 640).unwrap();
+        let open = service_frames(bridge).remove(0);
+        assert_eq!(open.header.status_or_flags & FEATURES, FEATURES);
+        let body = [123u32, 0, 156, flags].into_iter().flat_map(u32::to_le_bytes).collect();
+        answer(bridge, &open, WireStatus::Ok, body);
+        let mut ctx = ctrl_hdr(VIRTIO_GPU_CMD_CTX_CREATE, 0, 0, 1, 0);
+        ctx.extend_from_slice(&5u32.to_le_bytes());
+        ctx.extend_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+        ctx.extend_from_slice(b"venus");
+        ctx.resize(96, 0);
+        bridge.submit_guest_cmd(grant, 1, &ctx, 64).unwrap();
+        pump_mock_service(bridge, None, &mut Vec::new(), |_| 0);
+        assert_eq!(bridge.pop_guest_completion(grant).unwrap().token, 1);
+        grant
+    }
+
+    fn answer(bridge: &mut VenusBridge, f: &Frame, status: WireStatus, data: Vec<u8>) {
+        let h = f.header;
+        bridge.push_service_rx(&reply_frame(h.opcode, status, h.client_generation, h.seq, data)).unwrap();
+    }
+
+    fn submit(bridge: &mut VenusBridge, grant: ClientGrant, id: u16, size: usize) {
+        let mut cmd = ctrl_hdr(
+            VIRTIO_GPU_CMD_SUBMIT_3D,
+            VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX,
+            u64::from(id), 1, 3,
+        );
+        cmd.extend_from_slice(&(size as u32).to_le_bytes());
+        cmd.extend_from_slice(&[0; 4]);
+        cmd.resize(32 + size, 0xab);
+        bridge.submit_guest_cmd(grant, id, &cmd, 64).unwrap();
+    }
+
+    fn event(f: &Frame) -> Vec<u8> {
+        [&f.payload[..4], &f.payload[8..12], &f.payload[16..24]].concat()
+    }
+
+    #[test]
+    fn event_first_without_a_notification_channel_still_polls_immediately() {
+        let (mut b, g) = setup(CLIENT_FLAG_SUBMIT_FENCED | CLIENT_FLAG_EVENT_FIRST);
+        submit(&mut b, g, 2, 8);
+        let frame = service_frames(&mut b).remove(0);
+        assert_eq!(frame.header.opcode, Opcode::SubmitFenced);
+        answer(&mut b, &frame, WireStatus::Ok, vec![]);
+        assert!(b.prepare_service_read(0).unwrap());
+        let poll = service_frames(&mut b).remove(0);
+        assert_eq!(poll.header.opcode, Opcode::PollFences);
+        answer(&mut b, &poll, WireStatus::Ok, event(&frame));
+        assert_eq!(b.pop_guest_completion(g).unwrap().token, 2);
+    }
+
+    #[test]
+    fn fused_worker_failure_only_fails_its_own_descriptors() {
+        let (mut b, g) = setup(FEATURES);
+        let sibling = open_client(&mut b, FEATURES, 0x0005_0000_0000);
+        submit(&mut b, g, 2, 8);
+        let failed = service_frames(&mut b).remove(0);
+        submit(&mut b, sibling, 2, 8);
+        let ok = service_frames(&mut b).remove(0);
+        answer(&mut b, &failed, WireStatus::WorkerDead, vec![]);
+        assert!(b.is_client_dead(g));
+        assert!(b.is_client_ready(sibling));
+        assert_eq!(b.pop_guest_completion(g).unwrap().reply[..4], VIRTIO_GPU_RESP_ERR_UNSPEC.to_le_bytes());
+        answer(&mut b, &failed, WireStatus::Ok, event(&failed));
+        assert!(b.pop_guest_completion(g).is_none());
+        assert!(b.pop_guest_completion(sibling).is_none());
+        answer(&mut b, &ok, WireStatus::Ok, event(&ok));
+        assert_eq!(b.pop_guest_completion(sibling).unwrap().reply[..4], VIRTIO_GPU_RESP_OK_NODATA.to_le_bytes());
+        assert!(!b.has_waiting_fences());
+    }
+
+    #[test]
+    fn one_request_and_event_complete_the_descriptor_without_a_poll() {
+        let (mut b, g) = setup(FEATURES);
+        b.set_fence_clock(|| 100);
+        submit(&mut b, g, 37, 12);
+        let tx = service_frames(&mut b);
+        assert_eq!(tx.len(), 1);
+        let frame = &tx[0];
+        assert_eq!(frame.header.opcode, Opcode::SubmitFenced);
+        assert_eq!(frame.payload[..16], [1u32, 0, 3, 0].map(u32::to_le_bytes).concat());
+        assert_eq!(frame.payload[24..], [0xab; 12]);
+        assert!(!b.prepare_service_read(101).unwrap());
+        let gen_id = frame.header.client_generation;
+        let bad = reply_frame(Opcode::CreateFence, WireStatus::Renderer, gen_id, frame.header.seq, vec![]);
+        b.push_service_rx(&bad).unwrap();
+        b.set_fence_clock(|| 150);
+        answer(&mut b, frame, WireStatus::Ok, vec![]);
+        answer(&mut b, frame, WireStatus::Renderer, vec![]);
+        assert!(b.pop_guest_completion(g).is_none());
+        assert_eq!(b.poll_waiting_fences_paced(1000, FENCE_POLL_INTERVAL_NS).unwrap(), 0);
+        b.set_fence_clock(|| 300);
+        let notification = reply_frame(Opcode::FenceReady, WireStatus::Ok, gen_id, 0, event(frame));
+        b.push_service_rx(&notification).unwrap();
+        b.set_fence_clock(|| 325);
+        let result = b.pop_guest_completion(g).unwrap();
+        assert_eq!(result.token, 37);
+        assert_eq!(&result.reply[8..16], &37u64.to_le_bytes());
+        assert_eq!(result.reply[20], 3);
+        let f = b.fence_stats(g).unwrap();
+        assert_eq!((f.fused, f.polls, f.notifications, f.acknowledgements), (1, 0, 1, 1));
+        assert_eq!((f.ack_ns, f.retire_ns, f.dequeue_ns), (50, 200, 25));
+        b.push_service_rx(&notification).unwrap();
+        assert!(b.pop_guest_completion(g).is_none());
+        assert!(!b.prepare_service_read(2_000_000).unwrap());
+        assert_eq!(b.fence_stats(g).unwrap().retired, 1);
+    }
+
+    #[test]
+    fn safety_poll_survives_a_stream_of_submits_and_late_replies() {
+        let (mut b, g) = setup(FEATURES);
+        let interval = FENCE_POLL_INTERVAL_NS;
+        submit(&mut b, g, 2, 0);
+        let empty = service_frames(&mut b).remove(0);
+        assert_eq!(empty.header.opcode, Opcode::CreateFence);
+        answer(&mut b, &empty, WireStatus::Ok, vec![]);
+        assert!(!b.prepare_service_read(0).unwrap());
+        submit(&mut b, g, 3, 4);
+        let next = service_frames(&mut b).remove(0);
+        answer(&mut b, &next, WireStatus::Ok, vec![]);
+        assert!(!b.prepare_service_read(interval - 1).unwrap());
+        assert!(b.prepare_service_read(interval).unwrap());
+        let poll = service_frames(&mut b).remove(0);
+        assert_eq!(poll.header.opcode, Opcode::PollFences);
+        let mut stale = poll.clone();
+        stale.header.seq -= 1;
+        answer(&mut b, &stale, WireStatus::Ok, event(&next));
+        assert!(b.pop_guest_completion(g).is_none());
+        assert!(!b.prepare_service_read(4 * interval).unwrap());
+        answer(&mut b, &poll, WireStatus::Ok, event(&next));
+        assert_eq!(b.pop_guest_completion(g).unwrap().token, 2);
+        assert_eq!(b.pop_guest_completion(g).unwrap().token, 3);
+        assert!(!b.has_waiting_fences());
+        assert_eq!(b.fence_stats(g).unwrap().polls, 1);
+    }
+
+    #[test]
+    fn failed_submissions_cannot_retire_an_older_fence_or_exhaust_the_ledger() {
+        let (mut b, g) = setup(FEATURES);
+        submit(&mut b, g, 2, 8);
+        let first = service_frames(&mut b).remove(0);
+        answer(&mut b, &first, WireStatus::Ok, vec![]);
+        for id in 3..303 {
+            submit(&mut b, g, id, 8);
+            let bad = service_frames(&mut b).remove(0);
+            answer(&mut b, &bad, WireStatus::Renderer, vec![]);
+            let done = b.pop_guest_completion(g).unwrap();
+            assert_eq!(done.token, id);
+            assert_eq!(done.reply[..4], VIRTIO_GPU_RESP_ERR_UNSPEC.to_le_bytes());
+            let late = reply_frame(Opcode::FenceReady, WireStatus::Ok, g.client_generation as u32, 0, event(&bad));
+            b.push_service_rx(&late).unwrap();
+            assert!(b.pop_guest_completion(g).is_none());
+        }
+        b.close_client(g).unwrap();
+        answer(&mut b, &first, WireStatus::Ok, event(&first));
+        assert!(b.fence_stats(g).is_none());
+        assert!(!b.has_waiting_fences());
+    }
+
+    #[test]
+    fn oversized_fused_payload_uses_ordered_legacy_wire_and_limit_checks() {
+        let (mut b, g) = setup(FEATURES);
+        assert!(Frame::submit_fenced(1, 1, 1, 0, 1, &vec![0; MAX_FENCED_COMMAND]).is_ok());
+        for size in [0, 3, MAX_FENCED_COMMAND + 4] {
+            assert!(Frame::submit_fenced(1, 1, 1, 0, 1, &vec![0; size]).is_err());
+        }
+        submit(&mut b, g, 2, MAX_PAYLOAD - 8);
+        submit(&mut b, g, 3, 4);
+        let mut decoder = FrameDecoder::new();
+        decoder.push_bytes(&b.drain_service_tx(MAX_PAYLOAD + 32)).unwrap();
+        let first = decoder.next_frame().unwrap().unwrap();
+        assert_eq!(first.header.opcode, Opcode::SubmitCmd);
+        assert!(!b.has_service_tx());
+        answer(&mut b, &first, WireStatus::Ok, vec![]);
+        let tx = service_frames(&mut b);
+        assert_eq!(tx.len(), 2);
+        assert_eq!(tx[0].header.opcode, Opcode::CreateFence);
+        assert_eq!(tx[1].header.opcode, Opcode::SubmitFenced);
+        answer(&mut b, &tx[0], WireStatus::Ok, vec![]);
+        answer(&mut b, &tx[1], WireStatus::Ok, event(&tx[1]));
+        assert_eq!(b.pop_guest_completion(g).unwrap().token, 2);
+        assert_eq!(b.pop_guest_completion(g).unwrap().token, 3);
+        let stats = b.fence_stats(g).unwrap();
+        assert_eq!((stats.split, stats.fused), (1, 1));
+    }
+}

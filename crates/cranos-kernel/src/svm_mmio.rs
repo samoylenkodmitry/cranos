@@ -39,6 +39,9 @@ const RENDER_END: u64 = RENDER_BASE + 0x200;
 /// Base GPA of the GPU-service micro-VM `virtio-console` control stream (`IRQ 3`).
 pub const GPU_CTRL_BASE: u64 = 0xD000_5000;
 const GPU_CTRL_END: u64 = GPU_CTRL_BASE + 0x200;
+/// Base GPA of the opt-in VR app-guest `virtio-console` `"CVRB"` VR session bus (`IRQ 3`).
+pub const VR_BUS_BASE: u64 = 0xD000_6000;
+const VR_BUS_END: u64 = VR_BUS_BASE + 0x200;
 
 const IOAPIC_BASE: u64 = 0xFEC0_0000;
 const IOAPIC_END: u64 = IOAPIC_BASE + 0x1000;
@@ -473,6 +476,8 @@ enum GpuCtrlRole {
     Service,
     /// Opt-in VR app-guest `0xD000_5000` guest<->host `"CNVG"` NVENC side channel.
     GuestNvenc(ClientGrant),
+    /// Opt-in VR app-guest `0xD000_6000` guest<->host `"CVRB"` VR session bus.
+    GuestVrBus(ClientGrant),
 }
 
 /// Guest-visible MMIO peripheral bus backed by disposable slices or streamed read-only ext4 files.
@@ -494,6 +499,7 @@ pub struct MmioBus<'a> {
     venus: Option<venus_queue::VenusDevice>,
     local_venus_bridge: Option<&'a mut VenusBridge>,
     gpu_ctrl: Option<(VirtioMmioDev, GpuCtrlRole)>,
+    vr_bus: Option<(VirtioMmioDev, ClientGrant)>,
     console_out: Vec<u8>,
     console_rx: &'a [u8],
     console_rx_pos: usize,
@@ -527,6 +533,7 @@ impl<'a> MmioBus<'a> {
             venus: None,
             local_venus_bridge: None,
             gpu_ctrl: None,
+            vr_bus: None,
             console: VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2),
             blk: VirtioMmioDev::new(VIRTIO_DEV_BLK, VIRTIO_BLK_F_RO, 1),
             volume: None,
@@ -550,14 +557,15 @@ impl<'a> MmioBus<'a> {
             || (VOLUME_BASE..VOLUME_END).contains(&gpa)
             || (RENDER_BASE..RENDER_END).contains(&gpa)
             || (GPU_CTRL_BASE..GPU_CTRL_END).contains(&gpa)
+            || (VR_BUS_BASE..VR_BUS_END).contains(&gpa)
             || (IOAPIC_BASE..IOAPIC_END).contains(&gpa)
             || (FCH_PM_BASE..FCH_PM_END).contains(&gpa)
             || (LAPIC_BASE..LAPIC_END).contains(&gpa)
     }
 
-    /// Returns `true` when `gpa` targets the `0xD000_5000` GPU-service / NVENC control window.
+    /// Returns `true` when `gpa` targets the `0xD000_5000` GPU/NVENC or `0xD000_6000` VR-bus window.
     pub const fn is_gpu_ctrl_mmio(gpa: u64) -> bool {
-        gpa >= GPU_CTRL_BASE && gpa < GPU_CTRL_END
+        (gpa >= GPU_CTRL_BASE && gpa < GPU_CTRL_END) || (gpa >= VR_BUS_BASE && gpa < VR_BUS_END)
     }
 
     pub fn enable_render(&mut self, owner: cranos_runtime::surface::Binding, backend: render::Backend) {
@@ -594,8 +602,12 @@ impl<'a> MmioBus<'a> {
         ));
     }
 
+    pub fn enable_guest_vr_bus(&mut self, grant: ClientGrant) {
+        self.vr_bus = Some((VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2), grant));
+    }
+
     pub fn has_gpu_ctrl(&self) -> bool {
-        self.gpu_ctrl.is_some()
+        self.gpu_ctrl.is_some() || self.vr_bus.is_some()
     }
 
     pub fn render_irq_pending(&self) -> bool {
@@ -607,6 +619,10 @@ impl<'a> MmioBus<'a> {
         self.gpu_ctrl
             .as_ref()
             .is_some_and(|(dev, _)| (dev.irq_status & 1) != 0)
+            || self
+                .vr_bus
+                .as_ref()
+                .is_some_and(|(dev, _)| (dev.irq_status & 1) != 0)
     }
 
     /// Returns the guest-side Venus client grant when VirtIO-GPU Venus is attached.
@@ -637,114 +653,18 @@ impl<'a> MmioBus<'a> {
         }
     }
 
-    /// Feeds queued host->service framed requests into any available RX buffers on `0xD000_5000`.
-    ///
-    /// Waits until `cranos_gpu_service` has opened `/dev/hvc0` in raw TTY mode and sent its
-    /// initial readiness `OP_HELLO` frame so early pre-open cooked TTY echo/discard cannot corrupt
-    /// or lose the first control frames.
+    /// Feeds queued host->guest framed requests into available RX buffers on `0xD000_5000`
+    /// (GPU service / NVENC) and `0xD000_6000` (VR session bus).
     pub unsafe fn pump_gpu_ctrl(&mut self, gbase: u64, ram_bytes: usize) -> bool {
-        let Some((dev, role)) = self.gpu_ctrl.as_mut() else {
-            return false;
-        };
-        let role = *role;
-        if (dev.status & 4) == 0 {
-            return false;
-        }
-        if matches!(role, GpuCtrlRole::Service) && !crate::gpu_bridge::is_service_ready() {
-            return false;
-        }
-        if matches!(role, GpuCtrlRole::Service) && crate::gpu_bridge::is_service_hypercall_active() {
-            if !crate::gpu_bridge::has_service_hypercall_wake() {
-                return false;
-            }
-            let Some(head) = (unsafe { dev.queues[0].pop_avail(gbase, ram_bytes) }) else {
-                return false;
-            };
-            let mut idx = head;
-            let mut wrote = false;
-            for _ in 0..MAX_QUEUE_SIZE {
-                let Some((addr, len, flags, next)) =
-                    (unsafe { dev.queues[0].read_desc(gbase, ram_bytes, idx) })
-                else {
-                    break;
-                };
-                if (flags & VRING_DESC_F_WRITE) != 0
-                    && len > 0
-                    && let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, 1)
-                {
-                    unsafe { core::ptr::write_volatile(host as *mut u8, 0) };
-                    wrote = true;
-                    break;
-                }
-                if (flags & VRING_DESC_F_NEXT) == 0 {
-                    break;
-                }
-                idx = next;
-            }
-            if !wrote {
-                dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
-                return false;
-            }
-            if unsafe { dev.queues[0].push_used(gbase, ram_bytes, head, 1) } {
-                dev.irq_status |= 1;
-                crate::gpu_bridge::clear_service_hypercall_wake();
-                return true;
-            }
-            return false;
-        }
         let mut progressed = false;
-        let mut budget = MAX_QUEUE_SIZE;
-        while budget > 0 {
-            budget -= 1;
-            let has_tx = match role {
-                GpuCtrlRole::Service => crate::gpu_bridge::service_port_ready(),
-                GpuCtrlRole::GuestNvenc(grant) => crate::gpu_bridge::has_guest_nvenc_tx(grant),
-            };
-            if !has_tx {
-                break;
-            }
-            let Some(head) = (unsafe { dev.queues[0].pop_avail(gbase, ram_bytes) }) else {
-                break;
-            };
-            let mut idx = head;
-            let mut written = 0u32;
-            let mut got_any = false;
-            for _ in 0..MAX_QUEUE_SIZE {
-                let Some((addr, len, flags, next)) =
-                    (unsafe { dev.queues[0].read_desc(gbase, ram_bytes, idx) })
-                else {
-                    break;
-                };
-                if (flags & VRING_DESC_F_WRITE) != 0 && len > 0 {
-                    let cap = (len as usize).min(64 * 1024);
-                    if let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, cap) {
-                        let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, cap) };
-                        let n = match role {
-                            GpuCtrlRole::Service => crate::gpu_bridge::drain_service_tx_into(dst),
-                            GpuCtrlRole::GuestNvenc(grant) => {
-                                crate::gpu_bridge::drain_guest_nvenc_tx_into(grant, dst)
-                            }
-                        };
-                        if n > 0 {
-                            written = written.saturating_add(n as u32);
-                            got_any = true;
-                        }
-                    }
-                }
-                if (flags & VRING_DESC_F_NEXT) == 0 {
-                    break;
-                }
-                idx = next;
-            }
-            if !got_any {
-                // Rewind avail cursor so the unused RX descriptor stays available for later TX bytes.
-                dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
-                break;
-            }
-            if unsafe { dev.queues[0].push_used(gbase, ram_bytes, head, written) } {
-                dev.irq_status |= 1;
-                progressed = true;
-            }
+        if let Some((dev, role)) = self.gpu_ctrl.as_mut() {
+            let role = *role;
+            progressed |= unsafe { pump_console_ctrl(dev, role, gbase, ram_bytes) };
+        }
+        if let Some((dev, grant)) = self.vr_bus.as_mut() {
+            let grant = *grant;
+            progressed |=
+                unsafe { pump_console_ctrl(dev, GpuCtrlRole::GuestVrBus(grant), gbase, ram_bytes) };
         }
         progressed
     }
@@ -787,6 +707,12 @@ impl<'a> MmioBus<'a> {
                 .gpu_ctrl
                 .as_ref()
                 .map_or(0, |(dev, _)| dev.read32((gpa - GPU_CTRL_BASE) as u32, 0));
+        }
+        if (VR_BUS_BASE..VR_BUS_END).contains(&gpa) {
+            return self
+                .vr_bus
+                .as_ref()
+                .map_or(0, |(dev, _)| dev.read32((gpa - VR_BUS_BASE) as u32, 0));
         }
         if (RENDER_BASE..RENDER_END).contains(&gpa) {
             if let Some(venus) = self.venus.as_ref() {
@@ -893,11 +819,29 @@ impl<'a> MmioBus<'a> {
                     if qidx == 1 {
                         unsafe { service_gpu_ctrl_tx(dev, role, gbase, ram_bytes) };
                         unsafe {
-                            let _ = self.pump_gpu_ctrl(gbase, ram_bytes);
+                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes);
                         }
                     } else if qidx == 0 {
                         unsafe {
-                            let _ = self.pump_gpu_ctrl(gbase, ram_bytes);
+                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if (VR_BUS_BASE..VR_BUS_END).contains(&gpa) {
+            if let Some((dev, grant)) = self.vr_bus.as_mut() {
+                let role = GpuCtrlRole::GuestVrBus(*grant);
+                if let Some(qidx) = dev.write32((gpa - VR_BUS_BASE) as u32, val) {
+                    if qidx == 1 {
+                        unsafe { service_gpu_ctrl_tx(dev, role, gbase, ram_bytes) };
+                        unsafe {
+                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes);
+                        }
+                    } else if qidx == 0 {
+                        unsafe {
+                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes);
                         }
                     }
                 }
@@ -1014,6 +958,117 @@ impl<'a> MmioBus<'a> {
     }
 }
 
+unsafe fn pump_console_ctrl(
+    dev: &mut VirtioMmioDev,
+    role: GpuCtrlRole,
+    gbase: u64,
+    ram_bytes: usize,
+) -> bool {
+    if (dev.status & 4) == 0 {
+        return false;
+    }
+    if matches!(role, GpuCtrlRole::Service) && !crate::gpu_bridge::is_service_ready() {
+        return false;
+    }
+    if matches!(role, GpuCtrlRole::Service) && crate::gpu_bridge::is_service_hypercall_active() {
+        if !crate::gpu_bridge::has_service_hypercall_wake() {
+            return false;
+        }
+        let Some(head) = (unsafe { dev.queues[0].pop_avail(gbase, ram_bytes) }) else {
+            return false;
+        };
+        let mut idx = head;
+        let mut wrote = false;
+        for _ in 0..MAX_QUEUE_SIZE {
+            let Some((addr, len, flags, next)) =
+                (unsafe { dev.queues[0].read_desc(gbase, ram_bytes, idx) })
+            else {
+                break;
+            };
+            if (flags & VRING_DESC_F_WRITE) != 0
+                && len > 0
+                && let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, 1)
+            {
+                unsafe { core::ptr::write_volatile(host as *mut u8, 0) };
+                wrote = true;
+                break;
+            }
+            if (flags & VRING_DESC_F_NEXT) == 0 {
+                break;
+            }
+            idx = next;
+        }
+        if !wrote {
+            dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
+            return false;
+        }
+        if unsafe { dev.queues[0].push_used(gbase, ram_bytes, head, 1) } {
+            dev.irq_status |= 1;
+            crate::gpu_bridge::clear_service_hypercall_wake();
+            return true;
+        }
+        return false;
+    }
+    let mut progressed = false;
+    let mut budget = MAX_QUEUE_SIZE;
+    while budget > 0 {
+        budget -= 1;
+        let has_tx = match role {
+            GpuCtrlRole::Service => crate::gpu_bridge::service_port_ready(),
+            GpuCtrlRole::GuestNvenc(grant) => crate::gpu_bridge::has_guest_nvenc_tx(grant),
+            GpuCtrlRole::GuestVrBus(grant) => crate::gpu_bridge::has_guest_vr_bus_tx(grant),
+        };
+        if !has_tx {
+            break;
+        }
+        let Some(head) = (unsafe { dev.queues[0].pop_avail(gbase, ram_bytes) }) else {
+            break;
+        };
+        let mut idx = head;
+        let mut written = 0u32;
+        let mut got_any = false;
+        for _ in 0..MAX_QUEUE_SIZE {
+            let Some((addr, len, flags, next)) =
+                (unsafe { dev.queues[0].read_desc(gbase, ram_bytes, idx) })
+            else {
+                break;
+            };
+            if (flags & VRING_DESC_F_WRITE) != 0 && len > 0 {
+                let cap = (len as usize).min(64 * 1024);
+                if let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, cap) {
+                    let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, cap) };
+                    let n = match role {
+                        GpuCtrlRole::Service => crate::gpu_bridge::drain_service_tx_into(dst),
+                        GpuCtrlRole::GuestNvenc(grant) => {
+                            crate::gpu_bridge::drain_guest_nvenc_tx_into(grant, dst)
+                        }
+                        GpuCtrlRole::GuestVrBus(grant) => {
+                            crate::gpu_bridge::drain_guest_vr_bus_tx_into(grant, dst)
+                        }
+                    };
+                    if n > 0 {
+                        written = written.saturating_add(n as u32);
+                        got_any = true;
+                    }
+                }
+            }
+            if (flags & VRING_DESC_F_NEXT) == 0 {
+                break;
+            }
+            idx = next;
+        }
+        if !got_any {
+            dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
+            break;
+        }
+        if unsafe { dev.queues[0].push_used(gbase, ram_bytes, head, written) } {
+            dev.irq_status |= 1;
+            progressed = true;
+        }
+    }
+    progressed
+}
+
 unsafe fn service_gpu_ctrl_tx(
     dev: &mut VirtioMmioDev,
     role: GpuCtrlRole,
@@ -1053,6 +1108,11 @@ unsafe fn service_gpu_ctrl_tx(
                     GpuCtrlRole::GuestNvenc(grant) => {
                         if let Err(err) = crate::gpu_bridge::push_guest_nvenc_rx(grant, slice) {
                             crate::kprintln!("[nvenc-guest] rx error: {err}");
+                        }
+                    }
+                    GpuCtrlRole::GuestVrBus(grant) => {
+                        if let Err(err) = crate::gpu_bridge::push_guest_vr_bus_rx(grant, slice) {
+                            crate::kprintln!("[vr-bus] rx error: {err}");
                         }
                     }
                 }

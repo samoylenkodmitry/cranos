@@ -1161,8 +1161,10 @@ impl Output {
         }
         let frames = pcm.len() / FRAME_BYTES;
         let duration = frames as u64 * 1_000_000_000 / SAMPLE_RATE as u64;
+        let now = cpu::now_nanos();
+        crate::vr_runtime::push_host_pcm_s16le(pcm, now);
         OWNER.store(self.0, Ordering::Release);
-        ASYNC_STOP_NS.store(cpu::now_nanos() + duration + 8_000_000, Ordering::Release);
+        ASYNC_STOP_NS.store(now + duration + 8_000_000, Ordering::Release);
         Ok(())
     }
 }
@@ -1200,13 +1202,13 @@ pub fn play_pcm_f32_stereo(samples: &[f32]) -> bool {
         let bytes = count * 2;
         let frames = (count / 2) as u64;
         let actual_ms = (frames * 1000) / 48_000;
+        let pcm_slice = core::slice::from_raw_parts(c.pcm_phys as *const u8, bytes);
+        let now = cpu::now_nanos();
+        crate::vr_runtime::push_host_pcm_s16le(pcm_slice, now);
         if !c.reset_and_start_stream(bytes) {
             return false;
         }
-        ASYNC_STOP_NS.store(
-            cpu::now_nanos() + (actual_ms + 8) * 1_000_000,
-            Ordering::Release,
-        );
+        ASYNC_STOP_NS.store(now + (actual_ms + 8) * 1_000_000, Ordering::Release);
         true
     }
 }
@@ -1249,10 +1251,13 @@ fn play_event_async(ev: StepEvent) -> bool {
             return false;
         }
         let (bytes, actual_ms) = render_events_into_pcm(c.pcm_phys, &[ev], 0.70);
+        let pcm_slice = core::slice::from_raw_parts(c.pcm_phys as *const u8, bytes);
+        let now = cpu::now_nanos();
+        crate::vr_runtime::push_host_pcm_s16le(pcm_slice, now);
         if !c.reset_and_start_stream(bytes) {
             return false;
         }
-        ASYNC_STOP_NS.store(cpu::now_nanos() + (actual_ms + 15) * 1_000_000, Ordering::Release);
+        ASYNC_STOP_NS.store(now + (actual_ms + 15) * 1_000_000, Ordering::Release);
     }
     true
 }
@@ -1289,6 +1294,8 @@ fn play_events_blocking(events: &[StepEvent]) -> Result<(usize, u64), &'static s
                 return Err("HDA stop timed out");
             }
             let (bytes, dur_ms) = render_events_into_pcm(c.pcm_phys, slice, 0.74);
+            let pcm_slice = core::slice::from_raw_parts(c.pcm_phys as *const u8, bytes);
+            crate::vr_runtime::push_host_pcm_s16le(pcm_slice, cpu::now_nanos());
             if !c.reset_and_start_stream(bytes) {
                 return Err("HDA start timed out");
             }

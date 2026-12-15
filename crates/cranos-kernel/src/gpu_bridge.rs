@@ -32,9 +32,15 @@ use cranos_runtime::venus_bridge::{
     CancelHit, GuestCompletion, GuestNptAction, RENDERER_DRAIN_TIMEOUT_NS, RendererDrain,
     VenusBridge,
 };
+use cranos_runtime::vr_bus::{
+    AudioFormat as BusAudioFormat, Codec as BusCodec, GameAttach as BusGameAttach,
+    GuestEvent as BusGuestEvent, Message as BusMessage, VrBus,
+};
 
 use crate::npt::NptTable;
 use crate::sync::{SpinMutex, SpinMutexGuard};
+use crate::vr_captures::{ParameterSets, inspect_annex_b};
+use crate::vr_runtime::{self, SubmittedEyeFrame};
 
 /// Guest physical base of each Venus app guest's VirtIO 1.2 `SHM` host-visible blob aperture.
 /// Placed at 16 GiB (well above 8 GiB max split app RAM, `0xD000_0000` MMIO, and `0xF800_0000` ECAM).
@@ -46,10 +52,53 @@ pub const VENUS_CLIENT_QUOTA_BYTES: u64 = 4096 << 20;
 /// Maximum parallel Venus app guests served by one GPU-service micro-VM.
 pub const MAX_VENUS_CLIENTS: usize = 4;
 
+/// Per-guest Venus + opt-in side-channel flags passed to VM execution loops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VenusGuestInfo {
+    pub grant: ClientGrant,
+    pub nvenc: bool,
+    pub vrbus: bool,
+}
+
+struct VrBusPeerState {
+    grant: ClientGrant,
+    hello_seen: bool,
+    attached_codec: Option<BusCodec>,
+    last_session_epoch: u64,
+    last_tracking_epoch: u64,
+    last_input_hold_epoch: u64,
+    last_views_epoch: u64,
+    last_recenter_epoch: u64,
+    last_floor_epoch: u64,
+    annex_b_params: ParameterSets,
+    annex_b_scratch: Vec<u8>,
+}
+
+impl VrBusPeerState {
+    fn new(grant: ClientGrant) -> Self {
+        Self {
+            grant,
+            hello_seen: false,
+            attached_codec: None,
+            last_session_epoch: 0,
+            last_tracking_epoch: 0,
+            last_input_hold_epoch: 0,
+            last_views_epoch: 0,
+            last_recenter_epoch: 0,
+            last_floor_epoch: 0,
+            annex_b_params: ParameterSets::default(),
+            annex_b_scratch: Vec::new(),
+        }
+    }
+}
+
 struct ActiveService {
     bridge: Option<VenusBridge>,
     nvenc: NvencBridge,
     host_nvenc: HostNvencPool,
+    vr_bus: VrBus,
+    vr_bus_peers: Vec<VrBusPeerState>,
+    vr_bus_attached: Option<ClientGrant>,
     console_geom: Option<ConsoleGeometry>,
     raw_bar1: Option<(Range<u64>, u64)>,
     pending_bar1_changed: Option<Option<(Range<u64>, u64)>>,
@@ -78,6 +127,9 @@ impl ActiveService {
             bridge: None,
             nvenc: NvencBridge::new(false),
             host_nvenc: HostNvencPool::new(),
+            vr_bus: VrBus::new(),
+            vr_bus_peers: Vec::new(),
+            vr_bus_attached: None,
             console_geom: None,
             raw_bar1: None,
             pending_bar1_changed: None,
@@ -174,6 +226,9 @@ static GUEST_VENUS_READY_GENS: [AtomicU64; MAX_VENUS_CLIENTS] =
     [const { AtomicU64::new(0) }; MAX_VENUS_CLIENTS];
 static GUEST_NVENC_READY_GENS: [AtomicU64; MAX_VENUS_CLIENTS] =
     [const { AtomicU64::new(0) }; MAX_VENUS_CLIENTS];
+static GUEST_VR_BUS_READY_GENS: [AtomicU64; MAX_VENUS_CLIENTS] =
+    [const { AtomicU64::new(0) }; MAX_VENUS_CLIENTS];
+static VR_BUS_CLIENT_COUNT: AtomicU32 = AtomicU32::new(0);
 static GUEST_HINTS_OVERFLOW: AtomicBool = AtomicBool::new(false);
 static FENCE_POLL_QUIET_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
 static DIRECT_GPU_OWNER: SpinMutex<Option<Binding>> = SpinMutex::new(None);
@@ -213,7 +268,9 @@ fn sync_atomic_hints(state: &ServiceState) {
             for i in 0..MAX_VENUS_CLIENTS {
                 GUEST_VENUS_READY_GENS[i].store(0, Ordering::SeqCst);
                 GUEST_NVENC_READY_GENS[i].store(0, Ordering::SeqCst);
+                GUEST_VR_BUS_READY_GENS[i].store(0, Ordering::SeqCst);
             }
+            VR_BUS_CLIENT_COUNT.store(0, Ordering::Release);
             SERVICE_GEN_HINT.store(0, Ordering::Release);
             GUEST_HINTS_OVERFLOW.store(false, Ordering::Release);
             FENCE_POLL_QUIET_UNTIL_NS.store(0, Ordering::Release);
@@ -251,7 +308,7 @@ fn sync_atomic_hints(state: &ServiceState) {
                 SERVICE_GEN_HINT.store(sgen, Ordering::Release);
             }
             for i in 0..MAX_VENUS_CLIENTS {
-                let (vgen, ngen) = match svc.client_slots[i] {
+                let (vgen, ngen, bgen) = match svc.client_slots[i] {
                     Some(g) => (
                         if svc
                             .bridge
@@ -267,12 +324,19 @@ fn sync_atomic_hints(state: &ServiceState) {
                         } else {
                             0
                         },
+                        if svc.vr_bus.has_guest_tx(g) {
+                            g.client_generation
+                        } else {
+                            0
+                        },
                     ),
-                    None => (0, 0),
+                    None => (0, 0, 0),
                 };
                 GUEST_VENUS_READY_GENS[i].store(vgen, Ordering::SeqCst);
                 GUEST_NVENC_READY_GENS[i].store(ngen, Ordering::SeqCst);
+                GUEST_VR_BUS_READY_GENS[i].store(bgen, Ordering::SeqCst);
             }
+            VR_BUS_CLIENT_COUNT.store(svc.vr_bus_peers.len() as u32, Ordering::Release);
             if sgen == 0 {
                 SERVICE_GEN_HINT.store(0, Ordering::Release);
             }
@@ -371,12 +435,13 @@ fn notify_smp_client_reply_ready() {
     }
 }
 
-/// Returns `true` when `grant` has pending Venus completions or opt-in NVENC reply bytes.
+/// Returns `true` when `info.grant` has pending Venus completions, NVENC replies, or VR-bus bytes.
 #[inline]
-pub fn has_guest_work_for_grant(grant: ClientGrant, nvenc: bool) -> bool {
+pub fn has_guest_work_for_grant(info: VenusGuestInfo) -> bool {
     if !GUEST_HINTS_OVERFLOW.load(Ordering::Acquire) {
-        return guest_slot_ready(&GUEST_VENUS_READY_GENS, grant)
-            || (nvenc && guest_slot_ready(&GUEST_NVENC_READY_GENS, grant));
+        return guest_slot_ready(&GUEST_VENUS_READY_GENS, info.grant)
+            || (info.nvenc && guest_slot_ready(&GUEST_NVENC_READY_GENS, info.grant))
+            || (info.vrbus && guest_slot_ready(&GUEST_VR_BUS_READY_GENS, info.grant));
     }
     let guard = lock_state_ro();
     let ServiceState::Active(svc) = &*guard else {
@@ -385,9 +450,10 @@ pub fn has_guest_work_for_grant(grant: ClientGrant, nvenc: bool) -> bool {
     let venus_ready = svc
         .bridge
         .as_ref()
-        .is_some_and(|b| b.has_guest_ready_completions(grant));
-    let nvenc_ready = nvenc && svc.nvenc.has_guest_tx(grant);
-    venus_ready || nvenc_ready
+        .is_some_and(|b| b.has_guest_ready_completions(info.grant));
+    let nvenc_ready = info.nvenc && svc.nvenc.has_guest_tx(info.grant);
+    let vrbus_ready = info.vrbus && svc.vr_bus.has_guest_tx(info.grant);
+    venus_ready || nvenc_ready || vrbus_ready
 }
 
 /// Returns `true` while an app VM owns the physical GPU in exclusive `render=direct` mode.
@@ -565,6 +631,7 @@ pub struct VenusClientLease {
     grant: ClientGrant,
     shm: ShmWindow,
     nvenc: bool,
+    vrbus: bool,
     detached: bool,
 }
 
@@ -579,6 +646,18 @@ impl VenusClientLease {
 
     pub const fn nvenc_enabled(&self) -> bool {
         self.nvenc
+    }
+
+    pub const fn vrbus_enabled(&self) -> bool {
+        self.vrbus
+    }
+
+    pub const fn guest_info(&self) -> VenusGuestInfo {
+        VenusGuestInfo {
+            grant: self.grant,
+            nvenc: self.nvenc,
+            vrbus: self.vrbus,
+        }
     }
 
     /// Explicitly unmaps all active Venus blobs from `npt`, flushes the guest TLB, confirms (or
@@ -658,13 +737,14 @@ impl Drop for AcquireGuard {
 }
 
 /// Acquires an isolated Venus client grant, booting the on-demand GPU-service micro-VM first if
-/// it is not already running. When `nvenc` is `true`, also registers the guest on the opt-in
-/// `0xD000_5000` NVENC side channel.
+/// it is not already running. When `nvenc` is `true`, also registers the guest on `0xD000_5000`;
+/// when `vrbus` is `true`, also registers it on the `0xD000_6000` `"CVRB"` VR session bus.
 pub async fn acquire_venus_client(
     binding: Binding,
     scanout_w: u32,
     scanout_h: u32,
     nvenc: bool,
+    vrbus: bool,
 ) -> Result<VenusClientLease, String> {
     let shm = ShmWindow::new(VENUS_SHM_GUEST_BASE, VENUS_SHM_BYTES)?;
 
@@ -759,6 +839,16 @@ pub async fn acquire_venus_client(
                         return Err(err);
                     }
                 }
+                if vrbus {
+                    if let Err(err) = svc.vr_bus.register_client(grant) {
+                        if nvenc {
+                            svc.nvenc.close_client(grant);
+                        }
+                        let _ = bridge.close_client(grant);
+                        return Err(format!("VR bus registration failed: {err}"));
+                    }
+                    svc.vr_bus_peers.push(VrBusPeerState::new(grant));
+                }
                 svc.client_bindings.retain(|&(b, _)| b != binding);
                 svc.client_bindings.push((binding, grant));
                 if let Some(slot) = svc.client_slots.iter_mut().find(|s| s.is_none()) {
@@ -808,6 +898,7 @@ pub async fn acquire_venus_client(
         grant,
         shm,
         nvenc,
+        vrbus,
         detached: false,
     })
 }
@@ -1245,6 +1336,7 @@ pub fn update_service_bar1(gpu_bar1: Option<(Range<u64>, u64)>) {
 
 /// Called when the GPU-service micro-VM exits (clean shutdown or fault).
 pub fn notify_service_vm_exited(error: Option<String>) {
+    let mut detached_vr_game = false;
     {
         let mut guard = lock_state();
         let should_reset = match &mut *guard {
@@ -1268,6 +1360,12 @@ pub fn notify_service_vm_exited(error: Option<String>) {
                 *LAST_RENDERER_DRAIN.lock() = outcome;
                 svc.host_nvenc.mark_service_dead();
                 svc.nvenc.mark_service_dead();
+                if svc.vr_bus_attached.take().is_some() {
+                    detached_vr_game = true;
+                }
+                for peer in svc.vr_bus_peers.drain(..) {
+                    svc.vr_bus.close_client(peer.grant);
+                }
                 svc.client_bindings.clear();
                 svc.service_tx_buf.clear();
                 svc.refcount == 0
@@ -1277,6 +1375,9 @@ pub fn notify_service_vm_exited(error: Option<String>) {
         if should_reset {
             *guard = ServiceState::Idle;
         }
+    }
+    if detached_vr_game {
+        vr_runtime::on_game_detached();
     }
     crate::fb::suspend_bar1_for_teardown();
 }
@@ -1748,7 +1849,8 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
         .as_ref()
         .map_or(0, VenusBridge::ready_completion_count);
     let after_nvenc_tx = svc.nvenc.total_guest_tx_bytes();
-    let woke_host_vr = svc.host_nvenc.event_count() > before_host_events;
+    let woke_host_vr = svc.host_nvenc.event_count() > before_host_events
+        || (!svc.vr_bus_peers.is_empty() && after_nvenc_tx > before_nvenc_tx);
     let woke_guest = after_ready > before_ready || after_nvenc_tx > before_nvenc_tx;
     if woke_guest {
         svc.guest_reply_epoch = svc.guest_reply_epoch.wrapping_add(1);
@@ -1839,6 +1941,447 @@ pub fn push_guest_nvenc_rx(grant: ClientGrant, bytes: &[u8]) -> Result<(), Strin
         notify_service_tx_ready();
     }
     res
+}
+
+/// Returns `true` when at least one opt-in VR app guest is attached to `0xD000_6000`.
+#[inline]
+pub fn has_vr_bus_clients() -> bool {
+    VR_BUS_CLIENT_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Returns `true` when `"CVRB"` host->guest bytes are queued for opt-in VR guest `grant`.
+#[inline]
+pub fn has_guest_vr_bus_tx(grant: ClientGrant) -> bool {
+    if !GUEST_HINTS_OVERFLOW.load(Ordering::Acquire) {
+        return guest_slot_ready(&GUEST_VR_BUS_READY_GENS, grant);
+    }
+    matches!(
+        &*lock_state_ro(),
+        ServiceState::Active(svc) if svc.vr_bus.has_guest_tx(grant)
+    )
+}
+
+/// Drains up to `dst.len()` bytes of `"CVRB"` host->guest bytes directly into `grant` without
+/// heap allocation, returning bytes written.
+pub fn drain_guest_vr_bus_tx_into(grant: ClientGrant, dst: &mut [u8]) -> usize {
+    if dst.is_empty() {
+        return 0;
+    }
+    match &mut *lock_state() {
+        ServiceState::Active(svc) => svc.vr_bus.drain_guest_tx_into(grant, dst),
+        ServiceState::Idle => 0,
+    }
+}
+
+/// Feeds incoming `"CVRB"` bytes from opt-in VR guest `grant`'s `0xD000_6000` TX queue.
+/// Any malformed or overflowing frame immediately revokes `CNVG` op 7 authorization for `grant`.
+pub fn push_guest_vr_bus_rx(grant: ClientGrant, bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let res = {
+        let mut guard = lock_state();
+        match &mut *guard {
+            ServiceState::Active(svc) => match svc.vr_bus.push_guest_rx(grant, bytes) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    let _ = svc.nvenc.set_vr_bus_enabled(grant, false);
+                    Err(format!("{err}"))
+                }
+            },
+            ServiceState::Idle => Err(String::from("GPU-service micro-VM not active")),
+        }
+    };
+    if SMP_CLIENT_WAKE_APIC.load(Ordering::Acquire) != u32::MAX {
+        crate::smp::wake_bsp();
+    }
+    res
+}
+
+enum HostVrAction {
+    GameAttach(BusGameAttach),
+    GameDetach,
+    EyeConfig(cranvr_proto::wire::Codec, Vec<u8>),
+    EyeFrame(SubmittedEyeFrame),
+    GameAudio(Vec<u8>),
+    Haptic(cranvr_proto::message::Haptics),
+    GameScreen(Option<cranvr_proto::message::GameScreen>),
+    MicWanted(bool),
+    TrackingWish(cranvr_proto::tracking::Features),
+}
+
+fn bus_codec_to_proto(codec: BusCodec) -> cranvr_proto::wire::Codec {
+    match codec {
+        BusCodec::Hevc => cranvr_proto::wire::Codec::Hevc,
+        BusCodec::H264 => cranvr_proto::wire::Codec::H264,
+    }
+}
+
+fn pose_from_bus(arr: [f32; 7]) -> cranvr_proto::wire::Pose {
+    cranvr_proto::wire::Pose {
+        orientation: [arr[0], arr[1], arr[2], arr[3]],
+        position: [arr[4], arr[5], arr[6]],
+    }
+}
+
+/// Pumps the opt-in `0xD000_6000` `"CVRB"` VR session bus and drains zero-detour `CNVG` op 7
+/// RTX 2070 stereo eye frames directly into `vr_runtime`.
+///
+/// Lock order: never holds `VR_RUNTIME` and `GPU_SERVICE` at the same time. Fast-exits in one
+/// atomic load when no VR-bus guest is active.
+pub fn pump_vr_bus(now_ns: u64) {
+    if VR_BUS_CLIENT_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    macro_rules! encode_proto {
+        ($val:expr) => {{
+            let mut buf = Vec::new();
+            cranvr_proto::wire::encode($val, &mut buf).ok().map(|()| buf)
+        }};
+    }
+    let snap = vr_runtime::snapshot_for_bus();
+    let mut tracking_bytes: Option<Vec<u8>> = None;
+    let mut input_hold_bytes: Option<Vec<u8>> = None;
+    let mut views_bytes: Option<Vec<u8>> = None;
+    let mut recenter_bytes: Option<Vec<u8>> = None;
+
+    macro_rules! cached_encode {
+        ($cache:expr, $val:expr) => {{
+            if $cache.is_none() {
+                $cache = encode_proto!($val);
+            }
+            $cache.as_deref()
+        }};
+    }
+
+    let mut actions: Vec<HostVrAction> = Vec::new();
+    let mut woke_guest = false;
+
+    {
+        let mut guard = lock_state();
+        if let ServiceState::Active(svc) = &mut *guard {
+            let had_tx_before = svc.vr_bus.has_any_guest_tx();
+            let mut pushed_any_tx = false;
+            for peer_idx in 0..svc.vr_bus_peers.len() {
+                let grant = svc.vr_bus_peers[peer_idx].grant;
+                while let Some(ev) = svc.vr_bus.pop_event(grant) {
+                    match ev {
+                        BusGuestEvent::Hello => {
+                            let peer = &mut svc.vr_bus_peers[peer_idx];
+                            peer.hello_seen = true;
+                            peer.last_session_epoch = snap.session_epoch;
+                            peer.last_tracking_epoch = 0;
+                            peer.last_input_hold_epoch = 0;
+                            peer.last_views_epoch = 0;
+                            peer.last_recenter_epoch = 0;
+                            peer.last_floor_epoch = 0;
+                            if svc
+                                .vr_bus
+                                .send(grant, BusMessage::SessionState(snap.session_state))
+                                .is_ok()
+                            {
+                                pushed_any_tx = true;
+                            }
+                            if snap.connected {
+                                if let Some((ep, ref v)) = snap.views
+                                    && let Some(b) = cached_encode!(views_bytes, v)
+                                    && svc.vr_bus.send(grant, BusMessage::Views(b)).is_ok()
+                                {
+                                    peer.last_views_epoch = ep;
+                                    pushed_any_tx = true;
+                                }
+                                if let Some((ep, y)) = snap.floor
+                                    && svc.vr_bus.send(grant, BusMessage::Floor(y)).is_ok()
+                                {
+                                    peer.last_floor_epoch = ep;
+                                    pushed_any_tx = true;
+                                }
+                                if let Some((ep, ref r)) = snap.recenter
+                                    && let Some(b) = cached_encode!(recenter_bytes, r)
+                                    && svc.vr_bus.send(grant, BusMessage::Recenter(b)).is_ok()
+                                {
+                                    peer.last_recenter_epoch = ep;
+                                    pushed_any_tx = true;
+                                }
+                            }
+                        }
+                        BusGuestEvent::GameAttach(attach) => {
+                            if snap.connected {
+                                if let Some(prev) = svc.vr_bus_attached
+                                    && prev != grant
+                                {
+                                    let _ = svc.nvenc.set_vr_bus_enabled(prev, false);
+                                }
+                                if svc.nvenc.set_vr_bus_enabled(grant, true).is_ok() {
+                                    svc.vr_bus_attached = Some(grant);
+                                    let peer = &mut svc.vr_bus_peers[peer_idx];
+                                    peer.attached_codec = Some(attach.codec);
+                                    peer.annex_b_params = ParameterSets::default();
+                                    peer.last_session_epoch = snap.session_epoch;
+                                    // Explicit SessionState echo after enabling op 7 eliminates
+                                    // the cross-device race between hvc2 GameAttach and hvc1 op 7.
+                                    let _ = svc
+                                        .vr_bus
+                                        .send(grant, BusMessage::SessionState(snap.session_state));
+                                    let _ = svc.vr_bus.send(grant, BusMessage::RequestIdr);
+                                    pushed_any_tx = true;
+                                    actions.push(HostVrAction::GameAttach(attach));
+                                } else {
+                                    let _ = svc.vr_bus.send(
+                                        grant,
+                                        BusMessage::SessionState(
+                                            cranos_runtime::vr_bus::SessionState {
+                                                connected: false,
+                                                ..snap.session_state
+                                            },
+                                        ),
+                                    );
+                                    pushed_any_tx = true;
+                                }
+                            } else {
+                                let _ = svc.nvenc.set_vr_bus_enabled(grant, false);
+                                let _ = svc
+                                    .vr_bus
+                                    .send(grant, BusMessage::SessionState(snap.session_state));
+                                pushed_any_tx = true;
+                            }
+                        }
+                        BusGuestEvent::GameDetach => {
+                            let _ = svc.nvenc.set_vr_bus_enabled(grant, false);
+                            svc.vr_bus_peers[peer_idx].attached_codec = None;
+                            if svc.vr_bus_attached == Some(grant) {
+                                svc.vr_bus_attached = None;
+                                actions.push(HostVrAction::GameDetach);
+                            }
+                        }
+                        BusGuestEvent::DecoderConfig(cfg) => {
+                            if svc.vr_bus_attached == Some(grant) {
+                                let codec = bus_codec_to_proto(
+                                    svc.vr_bus_peers[peer_idx]
+                                        .attached_codec
+                                        .unwrap_or(BusCodec::Hevc),
+                                );
+                                actions.push(HostVrAction::EyeConfig(codec, cfg));
+                            }
+                        }
+                        BusGuestEvent::GameAudio {
+                            format,
+                            sequence: _,
+                            data,
+                        } => {
+                            if svc.vr_bus_attached == Some(grant)
+                                && format == BusAudioFormat::Pcm16
+                            {
+                                actions.push(HostVrAction::GameAudio(data));
+                            }
+                        }
+                        BusGuestEvent::Haptic {
+                            hand,
+                            duration_s,
+                            freq,
+                            amplitude,
+                        } => {
+                            if svc.vr_bus_attached == Some(grant) {
+                                actions.push(HostVrAction::Haptic(
+                                    cranvr_proto::message::Haptics {
+                                        hand,
+                                        duration_ns: (duration_s.max(0.0) * 1_000_000_000.0) as u64,
+                                        frequency: freq,
+                                        amplitude,
+                                    },
+                                ));
+                            }
+                        }
+                        BusGuestEvent::GameScreen(bytes) => {
+                            if svc.vr_bus_attached == Some(grant) {
+                                let screen = if bytes.is_empty() {
+                                    None
+                                } else {
+                                    cranvr_proto::wire::decode::<cranvr_proto::message::GameScreen>(
+                                        &bytes,
+                                    )
+                                    .ok()
+                                };
+                                actions.push(HostVrAction::GameScreen(screen));
+                            }
+                        }
+                        BusGuestEvent::MicWanted(wanted) => {
+                            if svc.vr_bus_attached == Some(grant) {
+                                actions.push(HostVrAction::MicWanted(wanted));
+                            }
+                        }
+                        BusGuestEvent::TrackingWish(bits) => {
+                            if svc.vr_bus_attached == Some(grant) {
+                                actions.push(HostVrAction::TrackingWish(
+                                    cranvr_proto::tracking::Features(bits as u8).known(),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                // Sync host session changes and headset tracking/inputs down to ready peers.
+                let peer = &mut svc.vr_bus_peers[peer_idx];
+                if peer.hello_seen {
+                    if peer.last_session_epoch != snap.session_epoch {
+                        peer.last_session_epoch = snap.session_epoch;
+                        if !snap.connected {
+                            // Revoke NVENC op 7 immediately on headset loss while keeping VrBus
+                            // attachment alive until the guest sends GameDetach cleanly.
+                            let _ = svc.nvenc.set_vr_bus_enabled(grant, false);
+                        }
+                        if svc
+                            .vr_bus
+                            .send(grant, BusMessage::SessionState(snap.session_state))
+                            .is_ok()
+                        {
+                            pushed_any_tx = true;
+                        }
+                        if snap.connected {
+                            if let Some((ep, ref v)) = snap.views
+                                && let Some(b) = cached_encode!(views_bytes, v)
+                                && svc.vr_bus.send(grant, BusMessage::Views(b)).is_ok()
+                            {
+                                peer.last_views_epoch = ep;
+                                pushed_any_tx = true;
+                            }
+                            if let Some((ep, y)) = snap.floor
+                                && svc.vr_bus.send(grant, BusMessage::Floor(y)).is_ok()
+                            {
+                                peer.last_floor_epoch = ep;
+                                pushed_any_tx = true;
+                            }
+                        }
+                    }
+                    if snap.connected {
+                        if let Some((ep, ref t)) = snap.tracking
+                            && ep != peer.last_tracking_epoch
+                            && let Some(b) = cached_encode!(tracking_bytes, t)
+                            && svc.vr_bus.send(grant, BusMessage::Tracking(b)).is_ok()
+                        {
+                            peer.last_tracking_epoch = ep;
+                            pushed_any_tx = true;
+                        }
+                        if let Some((ep, ref ih)) = snap.input_hold
+                            && ep != peer.last_input_hold_epoch
+                            && let Some(b) = cached_encode!(input_hold_bytes, ih)
+                            && svc.vr_bus.send(grant, BusMessage::InputHold(b)).is_ok()
+                        {
+                            peer.last_input_hold_epoch = ep;
+                            pushed_any_tx = true;
+                        }
+                        if let Some((ep, ref v)) = snap.views
+                            && ep != peer.last_views_epoch
+                            && let Some(b) = cached_encode!(views_bytes, v)
+                            && svc.vr_bus.send(grant, BusMessage::Views(b)).is_ok()
+                        {
+                            peer.last_views_epoch = ep;
+                            pushed_any_tx = true;
+                        }
+                        if let Some((ep, ref r)) = snap.recenter
+                            && ep != peer.last_recenter_epoch
+                            && let Some(b) = cached_encode!(recenter_bytes, r)
+                            && svc.vr_bus.send(grant, BusMessage::Recenter(b)).is_ok()
+                        {
+                            peer.last_recenter_epoch = ep;
+                            pushed_any_tx = true;
+                        }
+                        if let Some((ep, y)) = snap.floor
+                            && ep != peer.last_floor_epoch
+                            && svc.vr_bus.send(grant, BusMessage::Floor(y)).is_ok()
+                        {
+                            peer.last_floor_epoch = ep;
+                            pushed_any_tx = true;
+                        }
+                        if svc.vr_bus_attached == Some(grant) {
+                            if snap.request_idr
+                                && svc.vr_bus.send(grant, BusMessage::RequestIdr).is_ok()
+                            {
+                                pushed_any_tx = true;
+                            }
+                            for mic in &snap.mic_chunks {
+                                if svc.vr_bus.send(grant, BusMessage::MicAudio(mic)).is_ok() {
+                                    pushed_any_tx = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Drain completed zero-detour RTX 2070 stereo eye frames directly into host RAM.
+                while let Some(frame) = svc.nvenc.pop_vr_eye_frame(grant) {
+                    if svc.vr_bus_attached != Some(grant) || !snap.connected {
+                        continue;
+                    }
+                    let peer = &mut svc.vr_bus_peers[peer_idx];
+                    let codec = bus_codec_to_proto(peer.attached_codec.unwrap_or(BusCodec::Hevc));
+                    let info = inspect_annex_b(
+                        codec,
+                        &frame.bitstream,
+                        &mut peer.annex_b_params,
+                        &mut peer.annex_b_scratch,
+                    );
+                    let is_key = info.keyframe || frame.picture_type == 3;
+                    if (info.params_changed || is_key) && !peer.annex_b_params.is_empty() {
+                        actions.push(HostVrAction::EyeConfig(
+                            codec,
+                            peer.annex_b_params.as_bytes().to_vec(),
+                        ));
+                    }
+                    let eye_poses = match frame.eye_poses {
+                        Some([l, r]) => [pose_from_bus(l), pose_from_bus(r)],
+                        None => [cranvr_proto::wire::Pose::IDENTITY; 2],
+                    };
+                    let meta = cranvr_proto::media::FrameMeta {
+                        stream: 0,
+                        frame: frame.frame_index as u32,
+                        slice: 0,
+                        key: is_key,
+                        tracking_sample: frame.pose_seq,
+                        target_display: frame.target_display_ns,
+                        sent: now_ns,
+                        eye_poses,
+                        slices: Vec::new(),
+                    };
+                    actions.push(HostVrAction::EyeFrame(SubmittedEyeFrame {
+                        meta,
+                        bitstream: frame.bitstream,
+                    }));
+                }
+            }
+            if svc.vr_bus.has_any_guest_tx() && (!had_tx_before || pushed_any_tx) {
+                woke_guest = true;
+            }
+        }
+    }
+
+    if woke_guest {
+        notify_smp_client_reply_ready();
+    }
+
+    for action in actions {
+        match action {
+            HostVrAction::GameAttach(attach) => {
+                vr_runtime::on_game_attached(
+                    attach.name,
+                    attach.eye_w,
+                    attach.eye_h,
+                    attach.fps,
+                    bus_codec_to_proto(attach.codec),
+                );
+            }
+            HostVrAction::GameDetach => vr_runtime::on_game_detached(),
+            HostVrAction::EyeConfig(codec, cfg) => {
+                vr_runtime::submit_eye_config_if_changed(codec, cfg);
+            }
+            HostVrAction::EyeFrame(eye) => vr_runtime::submit_eye_frame(eye.meta, eye.bitstream),
+            HostVrAction::GameAudio(pcm) => vr_runtime::submit_game_audio_pcm(pcm, now_ns),
+            HostVrAction::Haptic(h) => vr_runtime::submit_haptics(h),
+            HostVrAction::GameScreen(s) => vr_runtime::set_game_screen(s),
+            HostVrAction::MicWanted(w) => vr_runtime::set_mic_wanted(w),
+            HostVrAction::TrackingWish(f) => vr_runtime::set_tracking_wish(f),
+        }
+    }
 }
 
 /// Copy an already fenced transfer buffer into private host memory. No
@@ -2053,6 +2596,7 @@ pub fn status_json() -> String {
 }
 
 fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
+    let mut detached_vr_game = false;
     let actions = match &mut *lock_state() {
         ServiceState::Active(svc) => {
             svc.client_bindings.retain(|&(_, g)| g != grant);
@@ -2062,6 +2606,12 @@ fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
                 }
             }
             svc.nvenc.close_client(grant);
+            svc.vr_bus.close_client(grant);
+            svc.vr_bus_peers.retain(|p| p.grant != grant);
+            if svc.vr_bus_attached == Some(grant) {
+                svc.vr_bus_attached = None;
+                detached_vr_game = true;
+            }
             let actions = svc
                 .bridge
                 .as_mut()
@@ -2072,6 +2622,9 @@ fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
         }
         ServiceState::Idle => Vec::new(),
     };
+    if detached_vr_game {
+        vr_runtime::on_game_detached();
+    }
     notify_service_tx_ready();
     actions
 }

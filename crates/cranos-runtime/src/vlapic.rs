@@ -181,6 +181,23 @@ impl VirtualLapic {
             .is_some_and(|d| (now_tsc.wrapping_sub(d) as i64) >= 0)
     }
 
+    /// Returns the absolute host TSC deadline of the next unmasked virtual LAPIC
+    /// timer interrupt, or `None` when disabled, masked, invalid vector, or disarmed.
+    pub fn next_timer_deadline(&self) -> Option<u64> {
+        if !self.software_enabled() || self.timer_masked() || self.timer_vector() < 0x10 {
+            return None;
+        }
+        self.timer_deadline_tsc
+    }
+
+    /// Returns the remaining host TSC cycles until the next unmasked virtual LAPIC
+    /// timer interrupt (`Some(0)` if already due), or `None` if no interrupt is armed.
+    pub fn remaining_timer_cycles(&self, now_tsc: u64) -> Option<u64> {
+        let deadline = self.next_timer_deadline()?;
+        let left = deadline.wrapping_sub(now_tsc) as i64;
+        Some(if left > 0 { left as u64 } else { 0 })
+    }
+
     /// Reads a 32-bit virtual LAPIC MMIO register (`offset = gpa - 0xFEE0_0000`).
     pub fn read32(&self, offset: u32, now_tsc: u64, irr: &[u64; 4]) -> u32 {
         match offset {
@@ -327,4 +344,26 @@ fn highest_bit(bits: &[u64; 4]) -> Option<u8> {
         }
     }
     None
+}
+
+/// Converts remaining virtual LAPIC timer cycles into host LAPIC one-shot ticks when
+/// the deadline falls within the host's 1 ms periodic cadence, or `None` when the
+/// default 1 ms periodic timer is already early enough.
+pub fn oneshot_host_lapic_ticks(
+    rem_cycles: u64,
+    tsc_hz: u64,
+    host_ticks_per_ms: u32,
+) -> Option<u32> {
+    if tsc_hz == 0 || host_ticks_per_ms == 0 {
+        return None;
+    }
+    let cycles_per_ms = tsc_hz / 1000;
+    if cycles_per_ms == 0 || rem_cycles >= cycles_per_ms {
+        return None;
+    }
+    let num = (rem_cycles as u128)
+        .saturating_mul(host_ticks_per_ms as u128)
+        .saturating_add((cycles_per_ms - 1) as u128);
+    let ticks = (num / (cycles_per_ms as u128)) as u32;
+    Some(ticks.clamp(1, host_ticks_per_ms))
 }

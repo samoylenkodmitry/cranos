@@ -498,14 +498,44 @@ impl Lapic {
             return;
         }
         self.mask_non_timer_lvts();
+        self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0);
         self.write_reg(LAPIC_TIMER_DCR, IA32_X2APIC_TIMER_DCR_MSR, 0x3);
         self.write_reg(LAPIC_LVT_TIMER, IA32_X2APIC_LVT_TIMER_MSR, (1 << 17) | vector);
         self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, period_ticks);
     }
 
+    fn start_oneshot_timer_ticks(&self, vector: u32, ticks: u32) {
+        if ticks == 0 {
+            return;
+        }
+        self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0);
+        self.write_reg(LAPIC_TIMER_DCR, IA32_X2APIC_TIMER_DCR_MSR, 0x3);
+        self.write_reg(LAPIC_LVT_TIMER, IA32_X2APIC_LVT_TIMER_MSR, vector);
+        self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, ticks);
+    }
+
     fn stop_timer(&self, vector: u32) {
         self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0);
         self.write_reg(LAPIC_LVT_TIMER, IA32_X2APIC_LVT_TIMER_MSR, (1 << 16) | vector);
+    }
+}
+
+pub fn ap_lapic_ticks_per_ms() -> u32 {
+    LAPIC_TICKS_PER_MS.load(Ordering::Acquire)
+}
+
+pub fn arm_ap_oneshot_timer_ticks(ticks: u32) {
+    if let Some(lapic) = current_lapic() {
+        lapic.start_oneshot_timer_ticks(crate::idt::AP_SVM_WAKE_VECTOR as u32, ticks.max(1));
+    }
+}
+
+pub fn restore_ap_periodic_timer() {
+    if let Some(lapic) = current_lapic() {
+        lapic.start_periodic_timer_ticks(
+            crate::idt::AP_SVM_WAKE_VECTOR as u32,
+            LAPIC_TICKS_PER_MS.load(Ordering::Acquire),
+        );
     }
 }
 

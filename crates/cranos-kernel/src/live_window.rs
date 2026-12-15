@@ -259,8 +259,14 @@ pub fn import_xrgb(id: Binding, width: u32, height: u32, pixels: &mut [u8]) {
     w.import_us = cpu::now_nanos().saturating_sub(start) / 1000;
 }
 
-/// A direct Venus import still uses the CPU to snapshot the GPU output.
-pub fn publish_venus(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>, start: u64) -> bool {
+fn publish_imported(
+    id: Binding,
+    width: u32,
+    height: u32,
+    pixels: &mut Vec<u8>,
+    start: u64,
+    venus: bool,
+) -> bool {
     let mut slot = windows();
     let Some(w) = slot.find(id) else { return false };
     let now = cpu::now_nanos();
@@ -268,9 +274,21 @@ pub fn publish_venus(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>,
         return false;
     }
     w.cpu_imports += 1;
-    w.venus_imports += 1;
+    if venus {
+        w.venus_imports += 1;
+    }
     w.import_us = now.saturating_sub(start) / 1000;
     true
+}
+
+/// A direct Venus import still uses the CPU to snapshot the GPU output.
+pub fn publish_venus(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>, start: u64) -> bool {
+    publish_imported(id, width, height, pixels, start, true)
+}
+
+/// Publishes an XRGB frame already converted to RGBA on a dedicated SMP AP core.
+pub fn publish_cpu_xrgb(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>, start: u64) -> bool {
+    publish_imported(id, width, height, pixels, start, false)
 }
 
 pub fn publish(id: Binding, width: u32, height: u32, pixels: &mut Vec<u8>) -> bool {

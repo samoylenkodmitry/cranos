@@ -132,7 +132,8 @@ if [[ ${CRANOS_DIRECT_GPU:-0} == 1 ]]; then
     elif [[ -x /mnt/cranos_nvenc_worker ]]; then
         nvenc_worker=/mnt/cranos_nvenc_worker
     fi
-    if [[ -n $nvenc_worker && -n ${CRANOS_VR_PORT:-} ]]; then
+    if [[ -n ${CRANOS_VR_PORT:-} ]]; then
+        [[ -n $nvenc_worker ]] || { echo "Missing direct GPU encoder worker" >&2; exit 78; }
         nvenc_sock="${CRANOS_NVENC_SOCKET:-/tmp/cranos-nvenc.sock}"
         rm -f "$nvenc_sock"
         VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
@@ -145,10 +146,13 @@ if [[ ${CRANOS_DIRECT_GPU:-0} == 1 ]]; then
             kill -0 "$nvenc_worker_pid" 2>/dev/null || break
             sleep .05
         done
-        if [[ -S $nvenc_sock ]]; then
-            chmod 666 "$nvenc_sock"
-            export CRANOS_NVENC_SOCKET="$nvenc_sock"
+        if [[ ! -S $nvenc_sock ]] || ! kill -0 "$nvenc_worker_pid" 2>/dev/null; then
+            kill "$nvenc_worker_pid" 2>/dev/null || true
+            echo "Direct GPU encoder failed to open its socket" >&2
+            exit 78
         fi
+        chmod 666 "$nvenc_sock"
+        export CRANOS_NVENC_SOCKET="$nvenc_sock"
     fi
 fi
 if [[ ${CRANOS_NVENC:-0} == 1 ]]; then

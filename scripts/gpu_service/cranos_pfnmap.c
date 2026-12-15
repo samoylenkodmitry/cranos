@@ -8,7 +8,8 @@
  * uses the upstream follow_pfnmap_start()/follow_pfnmap_end() API under
  * mmap_read_lock(), rejects dynamic/movable DMA-BUF exporters, verifies
  * writability and cache-mode homogeneity on every mapped page, and never
- * touches or mutates guest-visible buffer contents.
+ * touches or mutates guest-visible buffer contents. The separate PIN ioctl
+ * holds sealed shmem pages for host encoder slots until control fd close.
  */
 #include <linux/capability.h>
 #include <linux/dma-buf.h>
@@ -18,6 +19,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/shmem_fs.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 
@@ -65,10 +67,122 @@ static u32 decode_pgprot_cache_mode(pgprot_t prot, unsigned long addr_mask, u64 
 static int cranos_pfnmap_open(struct inode *inode, struct file *filp)
 {
 	(void)inode;
-	(void)filp;
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
+	filp->private_data = NULL;
 	return 0;
+}
+
+/* A pagemap snapshot or mlock alone cannot prevent page migration while
+ * CranOS writes pixels. Hold the file and its pinned folios independently
+ * of the lifetime of any encoder mapping. */
+struct slot_pin {
+	struct file *file;
+	struct folio **folios;
+	unsigned long count;
+};
+
+static void drop_slot_pin(struct slot_pin *pin)
+{
+	if (!pin)
+		return;
+	if (pin->count)
+		unpin_folios(pin->folios, pin->count);
+	kvfree(pin->folios);
+	if (pin->file)
+		fput(pin->file);
+	kfree(pin);
+}
+
+static int cranos_pfnmap_release(struct inode *inode, struct file *filp)
+{
+	drop_slot_pin(filp->private_data);
+	return 0;
+}
+
+static long pin_slot(struct file *filp, void __user *arg)
+{
+	struct cranos_pfnmap_pin_req req;
+	struct cranos_pfnmap_run *runs = NULL;
+	struct slot_pin *pin;
+	struct inode *inode;
+	unsigned int seals, required = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL |
+				       F_SEAL_FUTURE_WRITE;
+	unsigned long pages, done = 0;
+	pgoff_t offset = 0;
+	long n, ret = -EINVAL;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (req.reserved || req.out_runs || !req.runs_ptr || !req.max_runs ||
+	    req.max_runs > CRANOS_PFNMAP_MAX_RUNS || req.memfd < 0 ||
+	    !req.size || (req.size & ~PAGE_MASK) || req.size > CRANOS_PFNMAP_MAX_SLOT_BYTES)
+		return -EINVAL;
+	pages = req.size >> PAGE_SHIFT;
+	pin = kzalloc(sizeof(*pin), GFP_KERNEL);
+	if (!pin)
+		return -ENOMEM;
+	/* Only the winning caller can own or replace the pending pin. */
+	if (cmpxchg(&filp->private_data, NULL, pin)) {
+		kfree(pin);
+		return -EBUSY;
+	}
+	pin->file = fget(req.memfd);
+	if (!pin->file || !(pin->file->f_mode & FMODE_WRITE) ||
+	    !shmem_mapping(pin->file->f_mapping))
+		goto fail;
+	inode = file_inode(pin->file);
+	seals = READ_ONCE(SHMEM_I(inode)->seals);
+	if (!S_ISREG(inode->i_mode) || (seals & required) != required ||
+	    (seals & F_SEAL_WRITE) || i_size_read(inode) != req.size)
+		goto fail;
+
+	pin->folios = kvcalloc(pages, sizeof(*pin->folios), GFP_KERNEL);
+	runs = kvcalloc(req.max_runs, sizeof(*runs), GFP_KERNEL);
+	if (!pin->folios || !runs) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	n = memfd_pin_folios(pin->file, 0, req.size - 1, pin->folios, pages, &offset);
+	if (n <= 0) {
+		ret = n ? n : -EFAULT;
+		goto fail;
+	}
+	pin->count = n;
+	if (offset)
+		goto fail;
+	for (long i = 0; i < n; ++i) {
+		struct folio *folio = pin->folios[i];
+		u64 pfn = folio_pfn(folio);
+		unsigned long step = min(folio_nr_pages(folio), pages - done);
+		struct cranos_pfnmap_run *last = req.out_runs ? &runs[req.out_runs - 1] : NULL;
+
+		if (!step || !pfn || folio_pos(folio) != (done << PAGE_SHIFT))
+			goto fail;
+		if (last && last->guest_pfn + last->page_count == pfn)
+			last->page_count += step;
+		else if (req.out_runs < req.max_runs)
+			runs[req.out_runs++] = (struct cranos_pfnmap_run){ pfn, step };
+		else {
+			ret = -ENOSPC;
+			goto fail;
+		}
+		done += step;
+	}
+	if (done != pages)
+		goto fail;
+	if (copy_to_user(u64_to_user_ptr(req.runs_ptr), runs, req.out_runs * sizeof(*runs)) ||
+	    copy_to_user(arg, &req, sizeof(req))) {
+		ret = -EFAULT;
+		goto fail;
+	}
+	kvfree(runs);
+	return 0;
+fail:
+	kvfree(runs);
+	drop_slot_pin(pin);
+	WRITE_ONCE(filp->private_data, NULL);
+	return ret;
 }
 
 static long cranos_pfnmap_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
@@ -84,9 +198,10 @@ static long cranos_pfnmap_ioctl(struct file *filp, unsigned int cmd, unsigned lo
 	bool all_special = true;
 	int ret = 0;
 
-	(void)filp;
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
+	if (cmd == CRANOS_PFNMAP_IOC_PIN)
+		return pin_slot(filp, (void __user *)arg);
 	if (cmd != CRANOS_PFNMAP_IOC_RESOLVE)
 		return -ENOTTY;
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
@@ -251,6 +366,7 @@ out_put_dmabuf:
 static const struct file_operations cranos_pfnmap_fops = {
 	.owner          = THIS_MODULE,
 	.open           = cranos_pfnmap_open,
+	.release        = cranos_pfnmap_release,
 	.unlocked_ioctl = cranos_pfnmap_ioctl,
 	.llseek         = noop_llseek,
 };
@@ -277,4 +393,4 @@ module_exit(cranos_pfnmap_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_IMPORT_NS("DMA_BUF");
-MODULE_DESCRIPTION("CranOS GPU-service static VM_PFNMAP DMA-BUF PFN and PAT resolver");
+MODULE_DESCRIPTION("CranOS GPU-service DMA-BUF resolver and sealed shmem slot pins");

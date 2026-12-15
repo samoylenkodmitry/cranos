@@ -140,10 +140,51 @@ def check_desktop_sessions(path):
         assert rpc(clients[0], OP_ENCODE_SHM, 10, struct.pack("<IIQ", 0, 1, 9))[0] == 1
         assert rpc(clients[0], OP_CLOSE, 11) == (0, b"")
         verify(codecs[1], encode(clients[1], 12), colors[1])
+        # The driver fault appeared after the sibling's close reply, during
+        # subsequent frames. Exercise the surviving session across that gap.
+        for frame in range(13, 21):
+            time.sleep(0.1)
+            assert encode(clients[1], frame)
+        verify(codecs[1], encode(clients[1], 21), colors[1])
         clients[1].close()  # EOF still releases its registered memfd and CUDA buffer.
     with connect() as probe:
-        assert rpc(probe, OP_DRAIN, 13) == (0, b"")
+        assert rpc(probe, OP_DRAIN, 22) == (0, b"")
     print("PASS two simultaneous SHM streams, HEVC/BGRA and H264/RGBA decoded pixels, reuse and drain")
+
+
+def session_pids(listener, count):
+    children = Path(f"/proc/{listener}/task/{listener}/children")
+    for _ in range(100):
+        sessions = set(map(int, children.read_text().split()))
+        if len(sessions) == count:
+            return sessions
+        time.sleep(0.01)
+    raise AssertionError((sessions, count))
+
+
+def check_session_crash(path, listener):
+    init = struct.pack("<8I", 320, 192, 60, 1, 6_000_000, 8_000_000, 0, 0)
+    with socket.socket(socket.AF_UNIX) as a, socket.socket(socket.AF_UNIX) as b:
+        a.settimeout(4)
+        b.settimeout(4)
+        a.connect(str(path))
+        assert rpc(a, OP_INIT, 1, init) == (0, b"")
+        first, = session_pids(listener, 1)
+        b.connect(str(path))
+        assert rpc(b, OP_INIT, 1, init) == (0, b"")
+        both = session_pids(listener, 2)
+        assert first in both
+        pidfd = os.pidfd_open(first)
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        finally:
+            os.close(pidfd)
+        assert a.recv(1) == b""
+        assert session_pids(listener, 1) == both - {first}
+        assert rpc(b, OP_RECONFIGURE, 2, struct.pack("<4I", 5_000_000, 8_000_000, 60, 1)) == (0, b"")
+        assert rpc(b, OP_CLOSE, 3) == (0, b"")
+    session_pids(listener, 0)
+    print("PASS encoder process crash, sibling reconfiguration and reap")
 
 
 def main():
@@ -153,7 +194,7 @@ def main():
             [
                 "cc", "-O2", "-Wall", "-Wextra", "-Werror",
                 str(HERE / "cranos_nvenc_worker.c"),
-                "-o", str(bin_path), "-pthread", "-ldl",
+                "-o", str(bin_path), "-ldl",
             ],
             check=True,
         )
@@ -179,6 +220,7 @@ def main():
                     break
                 time.sleep(0.02)
             check_desktop_sessions(sock_path)
+            check_session_crash(sock_path, proc.pid)
             # First client initializes and disconnects abruptly without SHUTDOWN; daemon must stay alive.
             cli0 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             cli0.connect(str(sock_path))
@@ -199,7 +241,8 @@ def main():
                     struct.pack("<IIIIIIII", 1920, 1080, 90, 1, 60_000_000, 80_000_000, 0, 0),
                 )
                 assert status == 0, f"INIT failed: {status}"
-                fd_dir = Path(f"/proc/{proc.pid}/fd")
+                session, = session_pids(proc.pid, 1)
+                fd_dir = Path(f"/proc/{session}/fd")
                 fds_before = len(list(fd_dir.iterdir()))
                 # Send TWO FDs in one SCM_RIGHTS message; worker must close both, reject, and leak zero FDs.
                 r1, w1 = os.pipe()

@@ -207,7 +207,7 @@ class NvidiaImage:
         if worker is None:
             worker = build_dir / "cranos_nvenc_worker"
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror",
-                            HERE / "cranos_nvenc_worker.c", "-o", worker, "-pthread", "-ldl"], check=True)
+                            HERE / "cranos_nvenc_worker.c", "-o", worker, "-ldl"], check=True)
         self.binary(worker, "usr/bin/cranos_nvenc_worker")
 
 

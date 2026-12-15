@@ -42,6 +42,14 @@ def build_compositor(build):
     return wl_bin
 
 
+def build_output(build):
+    exe = build / "venus-output"
+    drm = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libdrm"], text=True).split()
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2", HERE / "venus_output.c",
+                    *drm, "-o", exe], check=True)
+    return exe
+
+
 class Image:
     def __init__(self, root):
         self.root = root
@@ -551,6 +559,8 @@ def parse_args(argv=None):
                         help="trusted Mesa vulkan-virtio directory (lib/libvulkan_virtio.so + share/vulkan/icd.d/virtio_icd.json) for RTX 2070 Venus + Zink")
     parser.add_argument("--venus-core-driver", type=Path,
                         help="trusted 64-bit driver from build_venus.sh for Wayland WebGPU (requires --venus)")
+    parser.add_argument("--venus-output", action="store_true",
+                        help="mirror eligible compositor frames to an advertised virtual output (requires --venus)")
     parser.add_argument("--venus-check", action="store_true",
                         help="include a Venus Vulkan/Zink hardware check entry in LINUX.CFG (requires --venus)")
     parser.add_argument("--nvenc-probe", action="store_true",
@@ -602,6 +612,8 @@ def parse_args(argv=None):
         parser.error("--lavapipe excludes --venus and --direct-gpu")
     if args.venus_core_driver and not args.venus:
         parser.error("--venus-core-driver needs --venus")
+    if args.venus_output and not args.venus:
+        parser.error("--venus-output needs --venus")
     if args.venus_check and not args.venus:
         parser.error("--venus-check needs --venus")
     if args.nvenc_probe and not args.venus:
@@ -679,6 +691,8 @@ def main():
             image.direct_graphics(temp, args.direct_gpu, args.nvenc_worker)
         if args.venus:
             image.venus_graphics(temp, args.venus, args.venus_core_driver)
+            if args.venus_output:
+                image.binary(build_output(temp), "venus-output")
         net_release = args.web or args.vr_net
         if net_release:
             image.network(

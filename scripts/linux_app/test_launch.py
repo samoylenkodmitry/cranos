@@ -15,7 +15,7 @@ NVENC_BLOCK = LAUNCH_SH[
     LAUNCH_SH.index("if [[ ${CRANOS_NVENC:-0}") : LAUNCH_SH.index("if [[ ${CRANOS_WEB:-0}")
 ]
 NET_BLOCK = LAUNCH_SH[
-    LAUNCH_SH.index("if [[ ${CRANOS_WEB:-0}") : LAUNCH_SH.index("exec setpriv")
+    LAUNCH_SH.index("if [[ ${CRANOS_WEB:-0}") : LAUNCH_SH.index("session=(")
 ]
 
 

@@ -8,12 +8,14 @@
 #include <drm_fourcc.h>
 #include "display_frame.h"
 
-// The owner supplies an exclusive KMS fd and an already lit CRTC. This
-// consumer never opens a card or changes modes. Keep the original FB live.
+// The owner supplies an exclusive KMS fd and a CRTC. An idle virtual
+// output also needs its connector and mode. Preserve an existing FB.
 // A timeout leaves both buffers pinned until the owner recovers the CRTC.
 struct display_scanout {
     int fd;
     uint32_t crtc, original, width, height;
+    uint32_t connector;
+    drmModeModeInfo *mode;
     uint32_t active, pending;
     uint64_t active_serial, newest;
     int completed;
@@ -31,7 +33,7 @@ static void display_flip_done(int fd, unsigned seq, unsigned sec, unsigned us, v
 static int display_is_current(struct display_scanout *s, uint32_t fb) {
     drmModeCrtc *c = drmModeGetCrtc(s->fd, s->crtc);
     if (!c) return 0;
-    int ok = c->mode_valid && c->buffer_id == fb &&
+    int ok = !fb ? !c->mode_valid && !c->buffer_id : c->mode_valid && c->buffer_id == fb &&
              c->width == s->width && c->height == s->height && !c->x && !c->y;
     drmModeFreeCrtc(c);
     return ok;
@@ -42,19 +44,29 @@ static int display_is_current(struct display_scanout *s, uint32_t fb) {
 static int display_flip(struct display_scanout *s, uint32_t fb, uint64_t serial,
                         uint64_t *retired) {
     *retired = 0;
-    if (!s->original || s->pending || !fb || fb == s->active ||
+    if (s->pending || fb == s->active || (serial && !fb) ||
         (serial ? fb == s->original || serial <= s->newest : fb != s->original || !s->active) ||
         !display_is_current(s, s->active ? s->active : s->original))
         return -1;
     s->completed = 0;
-    if (drmModePageFlip(s->fd, s->crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, s))
-        return -1;
-    s->pending = fb;
-    drmEventContext ev = {.version = 2, .page_flip_handler = display_flip_done};
-    struct pollfd p = {.fd = s->fd, .events = POLLIN};
-    if (poll(&p, 1, 1000) != 1 || p.revents != POLLIN || drmHandleEvent(s->fd, &ev) ||
-        !s->completed || !display_is_current(s, fb))
-        return -1;
+    // A previously disabled virtual output has no console framebuffer.
+    // A synchronous modeset starts it. Disable it before the final release.
+    if (!s->original && (!s->active || !serial)) {
+        if (!s->connector || !s->mode ||
+            drmModeSetCrtc(s->fd, s->crtc, fb, 0, 0, fb ? &s->connector : NULL,
+                           fb ? 1 : 0, fb ? s->mode : NULL)) return -1;
+        s->pending = fb ? fb : s->active;
+        if (!display_is_current(s, fb)) return -1;
+    } else {
+        if (drmModePageFlip(s->fd, s->crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, s))
+            return -1;
+        s->pending = fb;
+        drmEventContext ev = {.version = 2, .page_flip_handler = display_flip_done};
+        struct pollfd p = {.fd = s->fd, .events = POLLIN};
+        if (poll(&p, 1, 1000) != 1 || p.revents != POLLIN || drmHandleEvent(s->fd, &ev) ||
+            !s->completed || !display_is_current(s, fb))
+            return -1;
+    }
     if (s->active && drmModeRmFB(s->fd, s->active)) return -1;
     *retired = s->active_serial;
     s->active_serial = serial;

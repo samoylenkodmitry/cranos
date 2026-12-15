@@ -167,6 +167,49 @@ and the return to the same console. The test checks virtual output
 ownership. It does not exercise a physical connector or verify the
 pixels on a monitor.
 
+### Live compositor output
+
+The optional virtual output mirrors eligible Wayland frames. The kernel
+build flag `CRANOS_FEATURES=venus-output` advertises one output to
+service-backed Venus guests. The local render device stays headless.
+The Linux image builder accepts `--venus-output` with `--venus`.
+An ordinary build keeps both options off. Existing homes need no changes.
+
+The launcher passes a guest primary descriptor to an unprivileged display
+owner. The owner checks the VirtIO driver and the single connector. It
+starts the session with a private socket. The session closes its copy of
+the socket before it starts the clients. The compositor blits the imported
+image to a dedicated linear target in the same Vulkan submission as the
+existing desktop readback. It exports the target only after the local fence
+signals. The owner checks the sync file and presents the target. The owner
+restores the original framebuffer on disconnect. A previously inactive
+output returns to the disabled state instead.
+
+The compositor can mirror one opaque surface at the origin. A smaller
+window gets the same background as the CPU canvas. Shared sessions can
+retain an extra target for a static window across a focus switch. The
+producer skips a new copy while it awaits the previous flip. The virtual
+output can keep the last eligible image during a popup or a more complex
+layout. The ordinary desktop still handles the complete composition.
+This option adds a GPU copy and keeps the existing host snapshot.
+
+The KVM comparison builds the same compositor and owner in a temporary
+initramfs. It mounts the launch scripts over the read-only guest image.
+The comparison samples five pixels directly from the GPU target after
+scaling. Ordinary sessions omit the samples. The checks require matching
+serials, complete flushes and console recovery. The Chrome test requires
+the WebGPU result and the wheel transition. The Wine test checks all four
+quad colours and the background. The shared image must contain the
+`chrome,wine` group. The `--idle-output` option tests the initial modeset
+and the final disable without a guest framebuffer console.
+
+~~~sh
+options=(--kernel /boot/vmlinuz-linux-lts --release "$RELEASE" --gpu 'RTX 2070' --wayland --test-output)
+python3 scripts/test_venus_guest.py desktop.img "${options[@]}" --app chrome
+python3 scripts/test_venus_guest.py desktop.img "${options[@]}" --app wine --idle-output
+python3 scripts/test_venus_guest.py native.img "${options[@]}" --app shared-wine
+~~~
+
 ## Copying a Venus image in its renderer
 
 The bridge accepts a full origin-aligned `SET_SCANOUT_BLOB` for virtual
@@ -187,10 +230,10 @@ The control channel carries no pixel data or file descriptors. The kernel
 counts successful replies in `display_copies`. Each worker keeps two targets.
 The worker currently has no external reader.
 
-The headless device still advertises zero scanouts. The normal desktop
-uses a staging buffer. The CranOS guest still needs an advertised
-output and a producer in its desktop compositor. The service needs a
-physical display owner with a recovery path to the firmware console.
+The default device still advertises zero scanouts. The optional live
+output needs a test of the guest and service together under CranOS.
+The service still needs a physical display owner and a recovery path
+to the firmware console.
 
 The following Linux tests require a Vulkan render device with DMA-BUF
 support and a Venus build of virglrenderer.

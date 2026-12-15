@@ -44,10 +44,18 @@ def build(root, args):
             "closechrome" if args.close_first == "chrome" else "closepeer")
     subprocess.run([*cc, "-static", f'-DAPP="{program}"', f"-DSTAGED={int(args.staged)}",
                     f'-DCLOSE_FIRST="{args.close_first or "chrome"}"',
-                    f"-DTEST_FLIPS={int(args.test_flips)}", f"-DWAYLAND={int(args.wayland)}",
+                    f"-DTEST_OUTPUT={int(args.test_output)}", f"-DTEST_FLIPS={int(args.test_flips)}", f"-DWAYLAND={int(args.wayland)}",
                     f"-DQUEUE_COUNTS={int(args.queue_counts)}",
                     SOURCES / "init.c",
                     "-o", root / "init"], check=True)
+    if args.test_output:
+        from linux_app.build import build_compositor, build_output
+        with tempfile.TemporaryDirectory() as build_dir:
+            for builder in (build_compositor, build_output):
+                binary = builder(Path(build_dir))
+                shutil.copy2(binary, root / binary.name)
+        for script in ("launch.sh", "session.sh"):
+            shutil.copyfile(SOURCES.parent / "linux_app" / script, root / script)
     if args.queue_counts and not args.staged:
         layers = root / "layers"
         layers.mkdir()
@@ -148,7 +156,7 @@ def valid_counts(idle, submits, buffers):
     return 0 < submits <= buffers and buffers > idle
 
 
-def check_flip_trace(lines):
+def check_flip_trace(lines, expected=(6, 2), *, group=False, idle=False):
     """Correlate guest page flips with VirtIO resources on output zero."""
     sizes = {}
     runs, frames = [], []
@@ -173,25 +181,51 @@ def check_flip_trace(lines):
             kind, resource, rect = command.split(", ", 2)
             resource = resource.removeprefix("res ")
             if kind == "set_scanout_blob id 0":
-                if not baseline or rect != extent or sizes.get(resource, 0) < 1280 * 800 * 4:
+                if (not baseline or (baseline == "0x0") != idle or rect != extent or
+                        sizes.get(resource, 0) < 1280 * 800 * 4):
                     raise ValueError("missing baseline or incomplete display blob")
                 pending = resource
                 frames.append(resource)
             elif kind == "set_scanout id 0":
                 if frames:
-                    if resource != baseline or rect != extent:
+                    restored = "w 0, h 0, x 0, y 0" if idle else extent
+                    if resource != baseline or rect != restored:
                         raise ValueError("different framebuffer after handback")
                     runs.append(frames)
                     frames = []
-                    pending = resource
-                baseline = None if resource == "0x0" else resource
+                    pending = None if idle else resource
+                baseline = resource
             else:
                 raise ValueError("unexpected output")
-    if pending or frames or [len(run) for run in runs] != [6, 2]:
+    if pending or frames or tuple(len(run) for run in runs) != expected:
         raise ValueError("incomplete scanout or handback")
     for run in runs:
-        if len(set(run)) != 2 or run != run[:2] * (len(run) // 2):
-            raise ValueError("display targets did not alternate")
+        # A shared session may retain one inactive window across an Alt+Tab.
+        limit = 3 if group else 2
+        if not 2 <= len(set(run)) <= limit or any(a == b for a, b in zip(run, run[1:])):
+            raise ValueError("display target reused before retirement or pool limit exceeded")
+
+
+def check_live_output(log, lines, app, idle=False):
+    summaries = [line for line in log.splitlines() if line.startswith("VENUS_OUTPUT ")]
+    if len(summaries) != 1:
+        raise ValueError("missing or duplicate output summary")
+    match = re.fullmatch(r"VENUS_OUTPUT frames=(\d+) width=1280 height=800 restored=1 error=0", summaries[0])
+    if not match or int(match[1]) < 2:
+        raise ValueError("missing compositor frames or console handback")
+    frames = int(match[1])
+    check_flip_trace(lines, (frames,), group=app == "shared-wine", idle=idle)
+    samples = re.findall(r"OUTPUT_SAMPLE (\d+) ((?:[a-f0-9]{6} ){4}[a-f0-9]{6})", log)
+    if [int(serial) for serial, _ in samples] != list(range(1, frames + 1)):
+        raise ValueError("incomplete compositor target samples")
+    if app in ("wine", "shared-wine"):
+        if not any(rgb == "ff0000 00ff00 0000ff 00ffff 10141c" for _, rgb in samples):
+            raise ValueError("missing scaled DXGI quad or background")
+    if app in ("chrome", "shared-wine"):
+        centres = iter(rgb.split()[-1] for _, rgb in samples)
+        if any(colour not in centres for colour in ("00ff00", "dd7722", "3388cc")):
+            raise ValueError("missing WebGPU or wheel response on display target")
+    return frames
 
 
 def valid_timings(log):
@@ -321,6 +355,10 @@ def main():
     parser.add_argument("--kernel", required=True)
     parser.add_argument("--release", required=True)
     parser.add_argument("--rendernode", default="/dev/dri/renderD128")
+    parser.add_argument("--test-output", action="store_true",
+                        help="present live compositor images on the disposable VirtIO display")
+    parser.add_argument("--idle-output", action="store_true",
+                        help="start and restore a disabled virtual output without a guest console")
     parser.add_argument("--test-flips", action="store_true",
                         help="check DRM page flips in the disposable VirtIO display guest")
     parser.add_argument("--trace-fences", action="store_true",
@@ -346,6 +384,10 @@ def main():
     parser.add_argument("--probe", choices=("auto", "scalar"),
                         help="require four input traces with automatic or scalar readback")
     args = parser.parse_args()
+    if args.idle_output and not args.test_output:
+        parser.error("--idle-output requires --test-output")
+    if args.test_output and (args.staged or not args.wayland or args.app not in ("chrome", "wine", "shared-wine")):
+        parser.error("--test-output requires an unstaged Wayland Chrome or Wine session")
     if args.test_flips and not (args.app == "share" and args.wayland):
         parser.error("--test-flips requires --app share --wayland")
     if args.trace_fences and not (args.staged and args.app == "chrome" and args.wayland):
@@ -400,10 +442,12 @@ def main():
                "-drive", f"if=none,id=app,file={image},format=raw,readonly=on",
                "-device", "virtio-blk-pci,drive=app",
                "-append", "console=ttyS0 loglevel=4 panic=-1"]
-        if args.trace_fences or args.test_flips:
+        if args.idle_output:
+            cmd[-1] += " drm_kms_helper.fbdev_emulation=0"
+        if args.trace_fences or args.test_flips or args.test_output:
             trace = Path(temp) / "gpu.log"
             events = Path(temp) / "events"
-            if args.test_flips:
+            if args.test_flips or args.test_output:
                 events.write_text("virtio_gpu_cmd_res_create_blob\nvirtio_gpu_cmd_set_scanout_blob\n"
                                   "virtio_gpu_cmd_set_scanout\nvirtio_gpu_cmd_res_flush\n")
             else:
@@ -430,6 +474,10 @@ def main():
             with trace.open(errors="replace") as lines:
                 check_flip_trace(lines)
             print("PASS_VIRTIO_SCANOUT blob_flips=8 handbacks=2")
+        if args.test_output:
+            with trace.open(errors="replace") as lines:
+                frames = check_live_output(result.stdout, lines, args.app, args.idle_output)
+            print(f"PASS_LIVE_OUTPUT blob_flips={frames} handbacks=1")
         print(f"PASS {args.app} Linux KVM comparison ({server})")
 
 

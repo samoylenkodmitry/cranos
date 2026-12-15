@@ -1590,10 +1590,21 @@ fn renderer_drain_requires_support_and_rejects_stale_or_failed_completion() {
 }
 
 #[test]
+fn only_opted_in_service_guests_advertise_a_display() {
+    for local in [false, true] {
+        for enabled in [false, true] {
+            let config = VirtioGpuConfig::for_venus_client(local, enabled);
+            assert_eq!(config.read_mmio_reg(0x108), u32::from(enabled && !local));
+            assert_eq!(config.read_mmio_reg(0x10c), 1);
+        }
+    }
+}
+
+#[test]
 fn display_copy_is_fenced_and_scoped_to_the_live_blob_and_guest() {
     use cranos_runtime::venus_bridge::{
         VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
-        VIRTIO_GPU_CMD_SET_SCANOUT_BLOB, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+        VIRTIO_GPU_CMD_SET_SCANOUT, VIRTIO_GPU_CMD_SET_SCANOUT_BLOB, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
     };
     let (mut bridge, a, b) = two_open_clients();
     let command = |cmd, ctx, words: &[u32]| {
@@ -1640,6 +1651,19 @@ fn display_copy_is_fenced_and_scoped_to_the_live_blob_and_guest() {
         }
         bridge.submit_guest_cmd(guest, 4, &bind, 64).unwrap();
         response(&mut bridge, guest, VIRTIO_GPU_RESP_OK_NODATA);
+        // Linux uses SET_SCANOUT (without BLOB) for a disabled output.
+        let disable = command(VIRTIO_GPU_CMD_SET_SCANOUT, 0, &[0; 6]);
+        bridge.submit_guest_cmd(guest, 40, &disable, 64).unwrap();
+        response(&mut bridge, guest, VIRTIO_GPU_RESP_OK_NODATA);
+        bridge.submit_guest_cmd(guest, 41, &flush, 64).unwrap();
+        response(&mut bridge, guest, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
+        bridge.submit_guest_cmd(guest, 42, &bind, 64).unwrap();
+        response(&mut bridge, guest, VIRTIO_GPU_RESP_OK_NODATA);
+        for words in [[0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 7]] {
+            let wrong = command(VIRTIO_GPU_CMD_SET_SCANOUT, 0, &words);
+            bridge.submit_guest_cmd(guest, 43, &wrong, 64).unwrap();
+            response(&mut bridge, guest, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER);
+        }
         let mut bad = flush.clone();
         bad[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
         bridge.submit_guest_cmd(guest, 5, &bad, 64).unwrap();

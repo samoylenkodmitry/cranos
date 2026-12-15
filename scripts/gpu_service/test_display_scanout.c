@@ -28,6 +28,16 @@ int drmModePageFlip(int fd, uint32_t crtc, uint32_t fb, uint32_t flags, void *co
     return 0;
 }
 
+int drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y,
+                   uint32_t *connectors, int count, drmModeModeInfoPtr mode) {
+    assert(fd == 9 && crtc == 7 && !x && !y && !queued);
+    if (fb) assert(connectors && *connectors == 8 && count == 1 && mode);
+    else assert(!connectors && !count && !mode);
+    live.mode_valid = !!fb;
+    live.buffer_id = fb;
+    return 0;
+}
+
 static int test_poll(struct pollfd *fds, nfds_t n, int ms) {
     assert(n == 1 && fds->fd == 9 && fds->events == POLLIN && ms > 0 && ms <= 1000);
     assert(queued && queued->pending == next_fb && !removed);
@@ -77,4 +87,13 @@ int main(void) {
     assert(!display_flip(&s, 5, 0, &retired) && retired == 2 && removed == 12);
     assert(!s.active && !s.pending && live.buffer_id == s.original);
     assert(display_flip(&s, 13, 2, &retired) < 0 && !retired);
+
+    live.buffer_id = live.mode_valid = removed = 0;
+    s = (struct display_scanout){.fd = 9, .crtc = 7, .width = 1280, .height = 800,
+                                 .connector = 8, .mode = &live.mode};
+    assert(!display_flip(&s, 11, 1, &retired) && !retired && !s.completed && live.mode_valid);
+    assert(!display_flip(&s, 12, 2, &retired) && retired == 1 && s.completed && removed == 11);
+    removed = 0;
+    assert(!display_flip(&s, 0, 0, &retired) && retired == 2 && removed == 12);
+    assert(!live.mode_valid && !s.pending && !s.active);
 }

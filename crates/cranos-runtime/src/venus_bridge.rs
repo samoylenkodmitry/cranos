@@ -43,6 +43,7 @@ pub const VIRTIO_GPU_CMD_RESOURCE_UNREF: u32 = 0x0102;
 pub const VIRTIO_GPU_CMD_GET_CAPSET_INFO: u32 = 0x0108;
 pub const VIRTIO_GPU_CMD_GET_CAPSET: u32 = 0x0109;
 pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: u32 = 0x010C;
+pub const VIRTIO_GPU_CMD_SET_SCANOUT: u32 = 0x0103;
 pub const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
 pub const VIRTIO_GPU_CMD_SET_SCANOUT_BLOB: u32 = 0x010D;
 pub const VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE: u32 = 2;
@@ -102,6 +103,15 @@ impl VirtioGpuConfig {
             num_scanouts: 1,
             num_capsets: 1,
             blob_alignment: BLOB_PAGE_SIZE as u32,
+        }
+    }
+
+    /// Only the service-backed device can consume display blobs.
+    pub const fn for_venus_client(local_only: bool, advertise_output: bool) -> Self {
+        if advertise_output && !local_only {
+            Self::venus_default()
+        } else {
+            Self::venus_headless()
         }
     }
 
@@ -1199,6 +1209,18 @@ impl VenusBridge {
                     },
                     &frame,
                 )
+            }
+            VIRTIO_GPU_CMD_SET_SCANOUT => {
+                // Linux turns off even a blob scanout with the legacy
+                // SET_SCANOUT command. Never bind a legacy 2D resource.
+                let code = if req_bytes.len() >= 48 && read_u64(req_bytes, 40) == 0 {
+                    self.clients[client_idx].display = None;
+                    VIRTIO_GPU_RESP_OK_NODATA
+                } else {
+                    VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+                };
+                self.push_immediate_reply(client_idx, token, hdr, code, resp_cap);
+                Ok(())
             }
             VIRTIO_GPU_CMD_SET_SCANOUT_BLOB => {
                 let code = match DisplayBinding::bind(&self.clients[client_idx], req_bytes) {

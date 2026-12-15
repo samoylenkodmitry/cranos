@@ -6,6 +6,19 @@ on:
 permissions:
   contents: read
 jobs:
+  gpu-service:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and exercise the pinned Venus renderer and server
+        run: |
+          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu[@]}" update -qq
+          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends meson ninja-build patch pkg-config libepoxy-dev libgbm-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers
+          python3 scripts/gpu_service/test_virgl_image.py
   kernel:
     runs-on: ubuntu-latest
     timeout-minutes: 35

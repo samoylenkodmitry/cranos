@@ -299,7 +299,40 @@ test "$(basename "$(readlink -f /sys/class/drm/card0/device)")" = vkms || exit 1
 ! ./owner "$card" 77 ./producer "$card" size
 ~~~
 
+### GPU service image
+
+The image builder compiles virglrenderer 1.3.0 with the upstream
+[queue fence fix](https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/9dd172116e7939ebb570b2b2f32633c968ca35e3).
+The renderer waits locally on its private queue fences. A request for
+exportable fences added about 10 ms to these waits on NVIDIA 620.73.04.
+The patch removes that request. Guest applications retain fence export.
+The build stages the matching library and render server together. The
+server can include the queue implementation in its own executable.
+
+The x86-64 Arch Linux build needs the target kernel headers and matching
+NVIDIA modules with their userspace libraries. The renderer build uses
+Meson, Ninja and GNU patch. The compiler needs pkg-config with libepoxy,
+GBM, libdrm and Vulkan headers. The image builder uses e2fsprogs.
+
+~~~sh
+python3 scripts/gpu_service/build.py --kernel-release "$release" --out gpu-service.img
+~~~
+
+The builder checks the archive SHA-256 before extraction and the patched
+queue source SHA-256 before compilation. The `--virgl-archive PATH` option
+accepts a local copy of the [same archive](https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/virglrenderer-1.3.0/virglrenderer-virglrenderer-1.3.0.tar.gz).
+The `--system-virgl` option selects the installed distribution pair for
+comparison. The builder leaves the host installation unchanged.
+
 ### Renderer integration tests
+
+The image test builds the service with its pinned renderer. It checks
+the staged files and runs the worker tests with those binaries on Linux.
+It also accepts `--virgl-archive PATH`.
+
+~~~sh
+python3 scripts/gpu_service/test_virgl_image.py
+~~~
 
 The following Linux tests require a Vulkan render device with DMA-BUF
 support and a Venus build of virglrenderer.

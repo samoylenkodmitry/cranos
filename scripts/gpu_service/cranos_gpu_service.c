@@ -38,12 +38,17 @@
 #include <time.h>
 #include <unistd.h>
 
+// libvirglrenderer 1.0 exports per-context polling behind this guard.
+#ifndef VIRGL_RENDERER_UNSTABLE_APIS
+#define VIRGL_RENDERER_UNSTABLE_APIS
+#endif
 #include <virgl/virglrenderer.h>
 
 #include "cranos_pfnmap_uapi.h"
 #include "nvenc_protocol.h"
 #include "protocol.h"
 #include "venus_display.h"
+#include "display_link.h"
 
 _Static_assert(sizeof(struct cranos_pfnmap_run) == sizeof(struct cranos_gpu_pfn_run),
                "pfnmap run ABI size mismatch");
@@ -465,6 +470,26 @@ static int init_venus_renderer(uint32_t *out_ver, uint32_t *out_size, bool threa
     return 0;
 }
 
+static struct display_link scanout = {.fd = -1};
+static int display_receipt = -1;
+
+static bool display_drained(void) {
+    if (display_receipt < 0) return true;
+    if (scanout.fd >= 0) {
+        // The selected generation never ran. End its unused connection.
+        close(scanout.fd);
+        scanout.fd = -1;
+    }
+    char byte;
+    // The host sends a single terminal request. Leave room for NVENC's
+    // separate 350 ms deadline within its one-second shutdown budget.
+    if (!read_exact_deadline(display_receipt, &byte, 1, deadline_after_ms(350)) ||
+        byte != 'R') return false;
+    close(display_receipt);
+    display_receipt = -1;
+    return true;
+}
+
 static void run_client_worker(int sock_fd, uint32_t client_gen, int notify) {
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     signal(SIGPIPE, SIG_IGN);
@@ -750,9 +775,13 @@ static void run_client_worker(int sock_fd, uint32_t client_gen, int notify) {
                 struct display_frame frame;
                 int output[2];
                 status = copy_display_blob(&display, hdr.client_generation, hdr.seq, &req, output, &frame);
-                // No scanout consumer yet. The completed target stays in this
-                // client's pool. No external reader can delay its next use.
-                if (status == CRANOS_GPU_OK) close(output[1]);
+                // The two targets alternate. Never start the next copy until
+                // the owner confirms that the previous target left the CRTC.
+                if (status == CRANOS_GPU_OK) {
+                    if (scanout.fd >= 0 && display_submit(&scanout, frame, hdr.seq, output))
+                        _exit(3);
+                    close(output[1]);
+                }
             }
             send_msg(sock_fd, hdr.opcode, status, client_gen, hdr.seq, NULL, 0);
             break;
@@ -823,6 +852,7 @@ static void run_client_worker(int sock_fd, uint32_t client_gen, int notify) {
         }
     }
 
+    if (display_finish(&scanout)) _exit(3);
     release_display(display.targets);
     virgl_renderer_cleanup(NULL);
     free(req_buf);
@@ -1450,6 +1480,8 @@ static void probe_service_caps(struct cranos_gpu_hello_resp *resp, bool self_tes
     if (pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         close(sv[0]);
+        if (scanout.fd >= 0) close(scanout.fd);
+        if (display_receipt >= 0) close(display_receipt);
         if (g_test_hang_probe) {
             for (;;) pause();
         }
@@ -1551,6 +1583,14 @@ int main(int argc, char **argv) {
             if (v < 100) v = 100;
             if (v > 60000) v = 60000;
             g_worker_reply_timeout_ms = v;
+        } else if (strcmp(argv[i], "--display-fd") == 0) {
+            uint32_t fd;
+            if (i + 3 >= argc || display_connect(&scanout, argv[i + 1], argv[i + 2]) ||
+                display_number(argv[i + 3], &fd) || fd < 3 || fd > INT32_MAX ||
+                (int)fd == scanout.fd || fcntl(fd, F_SETFD, FD_CLOEXEC) ||
+                !set_nonblocking(fd)) return 1;
+            display_receipt = (int)fd;
+            i += 3;
         } else if (strcmp(argv[i], "--nvenc-socket") == 0 && i + 1 < argc) {
             g_nvenc_socket_path = argv[++i];
         } else if (strcmp(argv[i], "--test-hang-probe") == 0) {
@@ -1568,6 +1608,9 @@ int main(int argc, char **argv) {
         g_pins[i].fd = -1;
     }
 
+    if (scanout.fd >= 0 && (self_test || scanout.fd == in_fd || scanout.fd == out_fd ||
+                            display_receipt == in_fd || display_receipt == out_fd))
+        return 1;
     if (self_test) {
         return run_self_test();
     }
@@ -1644,7 +1687,7 @@ int main(int argc, char **argv) {
                 for (uint32_t i = 0; i < MAX_PINNED_BLOBS; ++i) {
                     if (g_pins[i].in_use) status = CRANOS_GPU_ERR_RENDERER;
                 }
-                if (status == CRANOS_GPU_OK && !nvenc_drain_complete()) {
+                if (status == CRANOS_GPU_OK && (!nvenc_drain_complete() || !display_drained())) {
                     status = CRANOS_GPU_ERR_RENDERER;
                 }
             }
@@ -1721,7 +1764,16 @@ int main(int argc, char **argv) {
                     if (g_pins[i].fd >= 0) close(g_pins[i].fd);
                 }
                 if (g_nvenc_fd >= 0) close(g_nvenc_fd);
+                if (display_receipt >= 0) close(display_receipt);
+                if (scanout.fd >= 0 && scanout.generation != gen) {
+                    close(scanout.fd);
+                    scanout.fd = -1;
+                }
                 run_client_worker(sv[1], gen, pipefd[1]);
+            }
+            if (scanout.fd >= 0 && scanout.generation == gen) {
+                close(scanout.fd);
+                scanout.fd = -1;
             }
             if (pipefd[1] >= 0) close(pipefd[1]);
             close(sv[1]);

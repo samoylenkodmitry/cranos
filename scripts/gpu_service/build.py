@@ -187,6 +187,13 @@ class ServiceImage(NvidiaImage):
         )
         return daemon
 
+    def build_display_owner(self, build_dir: Path) -> Path:
+        exe = build_dir / "cranos_display_owner"
+        drm = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libdrm"], text=True).split()
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror",
+                        HERE / "cranos_display_owner.c", *drm, "-o", exe], check=True)
+        return exe
+
     def populate(self, build_dir: Path, release: str):
         # Minimal base shell utilities + init script.
         for prog in ("bash", "awk", "cat", "grep", "insmod", "ln", "ls", "mkdir", "mknod", "mount", "rmmod", "sleep"):
@@ -205,12 +212,18 @@ class ServiceImage(NvidiaImage):
         self.driver(build_dir, release)
         self.build_kernel_module(build_dir, release, "cranos_pfnmap", ("cranos_pfnmap_uapi.h",))
         self.binary(Path("/usr/lib/libvirglrenderer.so.1"))
-        render_server = Path("/usr/lib/virgl_render_server")
-        if render_server.is_file():
-            self.binary(render_server, "usr/lib/virgl_render_server")
+        # The first capability query can race a failed server exec.
+        # Preserve the executable at its distribution-specific path.
+        servers = [Path("/usr/lib/virgl_render_server"), Path("/usr/libexec/virgl_render_server")]
+        if not any(path.is_file() for path in servers):
+            raise FileNotFoundError("the GPU service requires virgl_render_server")
+        for path in servers:
+            if path.is_file():
+                self.binary(path)
 
         daemon = self.build_daemon(build_dir)
         self.binary(daemon, "usr/bin/cranos_gpu_service")
+        self.binary(self.build_display_owner(build_dir), "usr/bin/cranos_display_owner")
         display = build_dir / "cranos_display_worker"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror",
                         HERE / "cranos_display_worker.c", "-lvulkan", "-o", display], check=True)

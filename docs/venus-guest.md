@@ -228,12 +228,58 @@ common Vulkan transfer code waits for the producer and checks the fence
 status. It copies the image into a private target and waits for completion.
 The control channel carries no pixel data or file descriptors. The kernel
 counts successful replies in `display_copies`. Each worker keeps two targets.
-The worker currently has no external reader.
+The default launcher keeps these targets private. The optional display
+owner reads them through a private socket.
 
 The default device still advertises zero scanouts. The optional live
 output needs a test of the guest and service together under CranOS.
-The service still needs a physical display owner and a recovery path
-to the firmware console.
+Physical handback to the firmware console remains unverified.
+
+### GPU service display owner
+
+The GPU service image includes an optional launcher. A trusted service
+launch can use `cranos_display_owner CARD GENERATION PROGRAM [ARGS...]`.
+The input card must have one active console with its own return framebuffer.
+The renderer output must match its dimensions. The launcher keeps the
+primary descriptor and gives the GPU daemon a private socket. The daemon
+passes that socket only to the selected client generation. The default
+boot script leaves this launcher inactive. A firmware framebuffer alone
+cannot supply the KMS return framebuffer.
+
+The renderer sends a completed target and its fence as file descriptors.
+The owner waits for a successful fence and verifies the live framebuffer
+after each page flip. The reply identifies the submitted serial and the
+previous target. The worker can then reuse the previous target. A timeout
+or a mismatched reply ends that worker. The owner restores the console
+when the worker disconnects. A separate pipe confirms restoration to
+the supervisor even if the worker died. The terminal renderer drain
+allows 350 ms for this receipt. A missing receipt fails the drain.
+
+The owner imports the target directly. This path has no CPU frame copy.
+The ordinary CranOS desktop still takes its own snapshot. The next
+physical test needs a verified return framebuffer and a way to suspend
+the desktop snapshot while a guest controls the output.
+
+The following test uses a private Linux VM with an active `vkms` console.
+The commands assume the virtual card is the VM's only card and the
+caller has DRM master access. The producer uses two DRM buffers in place
+of the renderer's two Vulkan targets. It checks six flips and restoration.
+The final two invocations must reject the selected stream. The owner
+must report `restored=1` in all four runs.
+
+~~~sh
+cd scripts/gpu_service
+cc -Wall -Wextra -Werror -O2 cranos_display_owner.c $(pkg-config --cflags --libs libdrm) -o owner
+cc -Wall -Wextra -Werror -O2 test_display_kms.c $(pkg-config --cflags --libs libdrm) -o producer
+card=/dev/dri/card0
+test "$(basename "$(readlink -f /sys/class/drm/card0/device)")" = vkms || exit 1
+./owner "$card" 77 ./producer "$card" normal
+./owner "$card" 77 ./producer "$card" cancel
+! ./owner "$card" 77 ./producer "$card" stale
+! ./owner "$card" 77 ./producer "$card" size
+~~~
+
+### Renderer integration tests
 
 The following Linux tests require a Vulkan render device with DMA-BUF
 support and a Venus build of virglrenderer.

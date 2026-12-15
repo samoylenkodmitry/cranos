@@ -198,6 +198,12 @@ impl VcpuNotify {
     }
 }
 
+enum WindowPresentMode {
+    Rgba,
+    GpuXrgb,
+    CpuXrgb { start_ns: u64 },
+}
+
 /// Host hypercall request proxied synchronously from an AP vCPU to BSP so BSP-only
 /// drivers (`net`, `xhci`, `live_window`, `rtc`) never run concurrently on AP cores.
 enum ProxyRequest {
@@ -220,7 +226,7 @@ enum ProxyRequest {
         w: u32,
         h: u32,
         buf: *mut Vec<u8>,
-        xrgb: bool,
+        mode: WindowPresentMode,
     },
     WindowVenusPresent {
         id: Binding,
@@ -288,6 +294,8 @@ impl BspVmProxy {
         SMP_PROXY_PENDING.store(true, Ordering::Release);
         crate::smp::wake_bsp();
         loop {
+            // Once submitted, wait for BSP to either complete `service_once` or abort on
+            // `DedicatedApGroupGuard::drop` so stack-owned request buffers stay alive for BSP.
             if let Some(ok) = self.mailbox.poll_result() {
                 if !ok {
                     return None;
@@ -295,9 +303,6 @@ impl BspVmProxy {
                 let val = unsafe { *self.reply_u64.get() };
                 let flag = unsafe { *self.reply_flag.get() };
                 return Some((val, flag));
-            }
-            if stop.load(Ordering::Acquire) {
-                return None;
             }
             core::hint::spin_loop();
         }
@@ -339,12 +344,20 @@ impl BspVmProxy {
                     out_val = n;
                 }
             }
-            ProxyRequest::WindowPresent { id, w, h, buf, xrgb } => {
+            ProxyRequest::WindowPresent { id, w, h, buf, mode } => {
                 let pixels = unsafe { &mut *buf };
-                if xrgb {
-                    crate::live_window::import_xrgb(id, w, h, pixels);
+                match mode {
+                    WindowPresentMode::Rgba => {
+                        crate::live_window::publish(id, w, h, pixels);
+                    }
+                    WindowPresentMode::GpuXrgb => {
+                        crate::live_window::import_xrgb(id, w, h, pixels);
+                        crate::live_window::publish(id, w, h, pixels);
+                    }
+                    WindowPresentMode::CpuXrgb { start_ns } => {
+                        crate::live_window::publish_cpu_xrgb(id, w, h, pixels, start_ns);
+                    }
                 }
-                crate::live_window::publish(id, w, h, pixels);
                 out_val = 0;
             }
             ProxyRequest::WindowVenusPresent {
@@ -637,6 +650,43 @@ unsafe fn init_vmcb_real_mode_sipi(v: u64, shared: &SmpShared<'_>, sipi_vector: 
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApHostTimer {
+    Periodic1ms,
+    Oneshot {
+        deadline_tsc: u64,
+        expired_possible: bool,
+    },
+}
+
+fn sync_ap_host_timer(
+    vlapic: &VirtualLapic,
+    now_tsc: u64,
+    tsc_hz: u64,
+    host_ticks_per_ms: u32,
+    host_timer: &mut ApHostTimer,
+) {
+    if let Some(deadline) = vlapic.next_timer_deadline()
+        && let Some(rem) = vlapic.remaining_timer_cycles(now_tsc)
+        && let Some(ticks) =
+            cranos_runtime::vlapic::oneshot_host_lapic_ticks(rem, tsc_hz, host_ticks_per_ms)
+    {
+        let desired = ApHostTimer::Oneshot {
+            deadline_tsc: deadline,
+            expired_possible: false,
+        };
+        if *host_timer != desired {
+            crate::smp::arm_ap_oneshot_timer_ticks(ticks);
+            *host_timer = desired;
+        }
+        return;
+    }
+    if *host_timer != ApHostTimer::Periodic1ms {
+        crate::smp::restore_ap_periodic_timer();
+        *host_timer = ApHostTimer::Periodic1ms;
+    }
+}
+
 extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
     let runner = unsafe { &*(ctx as *const VcpuRunner) };
     let shared = unsafe { &*runner.shared };
@@ -686,6 +736,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
     let mut slice_start = unsafe { core::arch::x86_64::_rdtsc() };
     let mut halted = false;
     let mut vintr_armed = false;
+    let host_ticks_per_ms = crate::smp::ap_lapic_ticks_per_ms();
+    let mut host_timer = ApHostTimer::Periodic1ms;
+    let mut present_buf: Vec<u8> = Vec::new();
 
     unsafe {
         let orig_efer = rdmsr(MSR_EFER);
@@ -858,7 +911,20 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     crate::gpu_bridge::has_guest_work_for_grant(g, nv)
                                 })));
                     if !wake_now {
+                        sync_ap_host_timer(
+                            &vlapic,
+                            check_now,
+                            shared.tsc_hz,
+                            host_ticks_per_ms,
+                            &mut host_timer,
+                        );
                         asm!("sti; hlt; cli", options(nomem, nostack));
+                        if let ApHostTimer::Oneshot {
+                            expired_possible, ..
+                        } = &mut host_timer
+                        {
+                            *expired_possible = true;
+                        }
                     }
                     continue;
                 }
@@ -871,6 +937,13 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                 local_npt_gen = cur_gen;
             }
 
+            sync_ap_host_timer(
+                &vlapic,
+                core::arch::x86_64::_rdtsc(),
+                shared.tsc_hz,
+                host_ticks_per_ms,
+                &mut host_timer,
+            );
             execute_vmrun_regs(
                 v,
                 runner.pages.host_vmcb_pa,
@@ -886,6 +959,12 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
 
             match exit_code {
                 VMEXIT_INTR | VMEXIT_NMI => {
+                    if let ApHostTimer::Oneshot {
+                        expired_possible, ..
+                    } = &mut host_timer
+                    {
+                        *expired_possible = true;
+                    }
                     let host_if: u64;
                     asm!("pushfq; pop {}", out(reg) host_if, options(nomem));
                     if (host_if & 0x200) == 0 {
@@ -1445,14 +1524,14 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             {
                                 let start = crate::cpu::now_nanos();
                                 let cr3 = rd_u64(v, SAVE_CR3);
-                                let mut staging = alloc::vec![0u8; (w * h * 4) as usize];
+                                present_buf.resize((w * h * 4) as usize, 0);
                                 let copied = {
                                     let npt_guard = shared.npt.lock();
                                     npt_guard.as_ref().is_some_and(|npt| {
                                         crate::gpu_bridge::copy_frame(
                                             grant,
                                             regs.rbx,
-                                            &mut staging,
+                                            &mut present_buf,
                                             |va| {
                                                 let gpa = crate::svm_mmio::user_read_gpa(
                                                     shared.gbase,
@@ -1467,9 +1546,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                 };
                                 if copied {
                                     if regs.rdx == 0 {
-                                        cranos_runtime::surface::convert_xrgb(&mut staging);
+                                        cranos_runtime::surface::convert_xrgb(&mut present_buf);
                                     } else {
-                                        for px in staging.chunks_exact_mut(4) {
+                                        for px in present_buf.chunks_exact_mut(4) {
                                             px[3] = 255;
                                         }
                                     }
@@ -1479,7 +1558,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                             id,
                                             w,
                                             h,
-                                            buf: &mut staging as *mut Vec<u8>,
+                                            buf: &mut present_buf as *mut Vec<u8>,
                                             start_ns: start,
                                         },
                                         &shared.stop,
@@ -1511,10 +1590,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                 && (1..=MAX_VM_WINDOW_H).contains(&h)
                                 && stride >= row_bytes
                                 && stride.checked_mul(h as usize).is_some();
-                            let mut buf = Vec::new();
                             let mut ok_copy = false;
                             if dims_ok {
-                                buf.resize(row_bytes * h as usize, 0);
+                                present_buf.resize(row_bytes * h as usize, 0);
                                 if hc == HC_WINDOW_PRESENT {
                                     if let Some(span) = stride.checked_mul(h as usize)
                                         && let Some(host_base) =
@@ -1523,7 +1601,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                         for y in 0..h as usize {
                                             core::ptr::copy_nonoverlapping(
                                                 (host_base + (y * stride) as u64) as *const u8,
-                                                buf[y * row_bytes..].as_mut_ptr(),
+                                                present_buf[y * row_bytes..].as_mut_ptr(),
                                                 row_bytes,
                                             );
                                         }
@@ -1564,7 +1642,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                             };
                                             core::ptr::copy_nonoverlapping(
                                                 host as *const u8,
-                                                buf[y * row_bytes + off..].as_mut_ptr(),
+                                                present_buf[y * row_bytes + off..].as_mut_ptr(),
                                                 chunk,
                                             );
                                             off += chunk;
@@ -1575,14 +1653,27 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             }
                             if ok_copy {
                                 if let Some(id) = shared.surface {
+                                    let mode = if hc != HC_WINDOW_XRGB_GVA {
+                                        WindowPresentMode::Rgba
+                                    } else if crate::nvgpu_ui::is_ready()
+                                        && crate::vram_arbiter::can_submit_ui_gpu()
+                                    {
+                                        WindowPresentMode::GpuXrgb
+                                    } else {
+                                        let import_start = crate::cpu::now_nanos();
+                                        cranos_runtime::surface::convert_xrgb(&mut present_buf);
+                                        WindowPresentMode::CpuXrgb {
+                                            start_ns: import_start,
+                                        }
+                                    };
                                     let _ = shared.proxy.call(
                                         runner.host_apic_id,
                                         ProxyRequest::WindowPresent {
                                             id,
                                             w,
                                             h,
-                                            buf: &mut buf as *mut Vec<u8>,
-                                            xrgb: hc == HC_WINDOW_XRGB_GVA,
+                                            buf: &mut present_buf as *mut Vec<u8>,
+                                            mode,
                                         },
                                         &shared.stop,
                                     );
@@ -1592,7 +1683,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                 dev.window_h = h;
                                 dev.window_presents = dev.window_presents.saturating_add(1);
                                 if shared.surface.is_none() {
-                                    dev.window_rgba = buf;
+                                    dev.window_rgba = core::mem::take(&mut present_buf);
                                 }
                                 LAST_WINDOW_W.store(w as u64, Ordering::Relaxed);
                                 LAST_WINDOW_H.store(h as u64, Ordering::Relaxed);

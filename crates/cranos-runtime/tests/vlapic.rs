@@ -1,4 +1,6 @@
-use cranos_runtime::vlapic::{IcrAction, IpiDest, VLAPIC_BUS_HZ, VirtualLapic};
+use cranos_runtime::vlapic::{
+    IcrAction, IpiDest, VLAPIC_BUS_HZ, VirtualLapic, oneshot_host_lapic_ticks,
+};
 
 #[test]
 fn icr_decodes_init_sipi_fixed_and_ignores_init_deassert() {
@@ -86,4 +88,48 @@ fn periodic_and_oneshot_lapic_timer_advance_cleanly_on_tsc() {
     assert_eq!(lapic.poll_timer(10_000 + 3_000_000), Some(0xEC));
     assert_eq!(lapic.poll_timer(10_000 + 4_000_000), None);
     assert_eq!(lapic.poll_timer(10_000 + 6_000_000), Some(0xEC));
+}
+
+#[test]
+fn sub_millisecond_timer_deadline_and_host_oneshot_ticks() {
+    let tsc_hz = 3_500_000_000u64; // 3.5 GHz => 3,500,000 cycles/ms
+    let host_ticks_per_ms = 6_250u32; // 100 MHz / 16 / 1000
+    let mut lapic = VirtualLapic::new(0, tsc_hz);
+    // Disabled SVR -> no deadline exposed.
+    lapic.write32(0x3E0, 0xB, 0);
+    lapic.write32(0x320, 0xEC, 0); // one-shot, unmasked
+    lapic.write32(0x380, (VLAPIC_BUS_HZ / 2000) as u32, 1_000); // 0.5 ms
+    assert_eq!(lapic.next_timer_deadline(), None);
+    assert_eq!(lapic.remaining_timer_cycles(1_000), None);
+
+    // Enable SVR -> 0.5 ms remaining => half of host_ticks_per_ms.
+    lapic.write32(0x0F0, 0x01FF, 1_000);
+    assert_eq!(lapic.next_timer_deadline(), Some(1_000 + 1_750_000));
+    assert_eq!(lapic.remaining_timer_cycles(1_000), Some(1_750_000));
+    assert_eq!(
+        oneshot_host_lapic_ticks(1_750_000, tsc_hz, host_ticks_per_ms),
+        Some(3_125)
+    );
+
+    // Mask LVT timer -> no sub-ms host wake requested.
+    lapic.write32(0x320, (1 << 16) | 0xEC, 1_000);
+    assert_eq!(lapic.next_timer_deadline(), None);
+    lapic.write32(0x320, 0xEC, 1_000);
+
+    // Overdue deadline returns Some(0) cycles and clamps to 1 host tick (never 0).
+    assert_eq!(lapic.remaining_timer_cycles(2_000_000), Some(0));
+    assert_eq!(oneshot_host_lapic_ticks(0, tsc_hz, host_ticks_per_ms), Some(1));
+    assert_eq!(oneshot_host_lapic_ticks(1, tsc_hz, host_ticks_per_ms), Some(1));
+
+    // >= 1 ms stays on the default 1 ms periodic timer (None).
+    assert_eq!(
+        oneshot_host_lapic_ticks(3_500_000, tsc_hz, host_ticks_per_ms),
+        None
+    );
+    assert_eq!(
+        oneshot_host_lapic_ticks(10_000_000, tsc_hz, host_ticks_per_ms),
+        None
+    );
+    assert_eq!(oneshot_host_lapic_ticks(100, 0, host_ticks_per_ms), None);
+    assert_eq!(oneshot_host_lapic_ticks(100, tsc_hz, 0), None);
 }

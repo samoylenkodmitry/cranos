@@ -2803,13 +2803,19 @@ async unsafe fn run_guest_sliced(
     let gbase = ram.phys_base;
     let mut mmio_bus = crate::svm_mmio::MmioBus::new_with_rw(blk_ro, blk_rw, console_rx);
     let mut local_venus_pump: Option<&mut (dyn FnMut(&mut cranos_runtime::venus_bridge::VenusBridge) + Send)> = None;
-    if gpu_service_ctrl {
+    let _service_backing_guard = if gpu_service_ctrl {
         mmio_bus.enable_gpu_ctrl();
         let bar1 = pci_rt
             .as_ref()
             .and_then(crate::pci_passthrough::GpuPassthroughRuntime::primary_bar1_mapping);
-        crate::gpu_bridge::attach_service_backing(ram.phys_base, ram.size_bytes as u64, bar1)?;
-    }
+        Some(crate::gpu_bridge::attach_service_backing(
+            ram.phys_base,
+            ram.size_bytes as u64,
+            bar1,
+        )?)
+    } else {
+        None
+    };
     let venus_grant = venus_lease
         .as_ref()
         .map(|lease| (lease.grant(), lease.nvenc_enabled()));

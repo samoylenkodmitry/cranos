@@ -24,7 +24,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::gpu_service::{BlobCacheMode, ClientGrant, RevocationId};
+use crate::gpu_service::{
+    BlobCacheMode, ClientGrant, HOST_NVENC_GEN_MIN, RevocationId, is_host_nvenc_generation,
+};
 use crate::npt_plan::{MAX_PHYS_ADDR, NptMemoryType, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
 
 /// Wire magic `"CGPU"` (`0x4347_5055`).
@@ -83,6 +85,9 @@ pub enum Opcode {
     DisplayCopy = 26,
     FenceReady = 27,
     SubmitFenced = 28,
+    NvencAllocHostSlot = 29,
+    NvencEncodeHostSlot = 30,
+    NvencFreeHostSlot = 31,
 }
 
 impl Opcode {
@@ -116,6 +121,9 @@ impl Opcode {
             26 => Some(Self::DisplayCopy),
             27 => Some(Self::FenceReady),
             28 => Some(Self::SubmitFenced),
+            29 => Some(Self::NvencAllocHostSlot),
+            30 => Some(Self::NvencEncodeHostSlot),
+            31 => Some(Self::NvencFreeHostSlot),
             _ => None,
         }
     }
@@ -218,6 +226,10 @@ impl FrameHeader {
 
 /// Maximum cached swapchain slots supported by the GPU-service NVENC worker.
 pub const MAX_NVENC_SLOTS: u32 = 8;
+/// Maximum pinned host-RAM pixel slots per reserved host NVENC channel (`0` or `1`).
+pub const MAX_HOST_NVENC_SLOTS: u32 = 2;
+/// Maximum byte length permitted for one pinned host NVENC pixel slot (`64 MiB`).
+pub const MAX_HOST_NVENC_SLOT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Request arguments for `OP_NVENC_INIT` (matching `struct cranos_gpu_nvenc_init_req`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,8 +312,10 @@ impl Frame {
     }
 
     pub fn client_open(client_generation: u32, seq: u64) -> Result<Self, String> {
-        if client_generation == 0 {
-            return Err(String::from("client_generation must be non-zero"));
+        if client_generation == 0 || is_host_nvenc_generation(client_generation) {
+            return Err(String::from(
+                "client_generation must be non-zero and below reserved host range",
+            ));
         }
         let mut frame = Self::new_request(Opcode::ClientOpen, client_generation, seq, Vec::new())?;
         frame.header.status_or_flags =
@@ -310,8 +324,10 @@ impl Frame {
     }
 
     pub fn client_close(client_generation: u32, seq: u64) -> Result<Self, String> {
-        if client_generation == 0 {
-            return Err(String::from("client_generation must be non-zero"));
+        if client_generation == 0 || is_host_nvenc_generation(client_generation) {
+            return Err(String::from(
+                "client_generation must be non-zero and below reserved host range",
+            ));
         }
         Self::new_request(Opcode::ClientClose, client_generation, seq, Vec::new())
     }
@@ -598,8 +614,10 @@ impl Frame {
         seq: u64,
         req: NvencBindReq,
     ) -> Result<Self, String> {
-        if client_generation == 0 {
-            return Err(String::from("client_generation must be non-zero"));
+        if client_generation == 0 || is_host_nvenc_generation(client_generation) {
+            return Err(String::from(
+                "client_generation must be non-zero and below reserved host range",
+            ));
         }
         if req.slot_id >= MAX_NVENC_SLOTS {
             return Err(format!("NVENC slot {} exceeds max {MAX_NVENC_SLOTS}", req.slot_id));
@@ -624,8 +642,10 @@ impl Frame {
         flags: u32,
         frame_index: u64,
     ) -> Result<Self, String> {
-        if client_generation == 0 {
-            return Err(String::from("client_generation must be non-zero"));
+        if client_generation == 0 || is_host_nvenc_generation(client_generation) {
+            return Err(String::from(
+                "client_generation must be non-zero and below reserved host range",
+            ));
         }
         if slot_id >= MAX_NVENC_SLOTS {
             return Err(format!("NVENC slot {slot_id} exceeds max {MAX_NVENC_SLOTS}"));
@@ -642,8 +662,10 @@ impl Frame {
         seq: u64,
         slot_id: u32,
     ) -> Result<Self, String> {
-        if client_generation == 0 {
-            return Err(String::from("client_generation must be non-zero"));
+        if client_generation == 0 || is_host_nvenc_generation(client_generation) {
+            return Err(String::from(
+                "client_generation must be non-zero and below reserved host range",
+            ));
         }
         if slot_id >= MAX_NVENC_SLOTS {
             return Err(format!("NVENC slot {slot_id} exceeds max {MAX_NVENC_SLOTS}"));
@@ -679,6 +701,100 @@ impl Frame {
         payload.extend_from_slice(&offset.to_le_bytes());
         payload.extend_from_slice(&max_len.to_le_bytes());
         Self::new_request(Opcode::NvencReadChunk, client_generation, seq, payload)
+    }
+
+    pub fn nvenc_alloc_host_slot(
+        client_generation: u32,
+        seq: u64,
+        slot_id: u32,
+        pitch_bytes: u32,
+    ) -> Result<Self, String> {
+        if !is_host_nvenc_generation(client_generation) {
+            return Err(String::from(
+                "ALLOC_HOST_SLOT requires reserved host client_generation",
+            ));
+        }
+        if seq == 0 {
+            return Err(String::from("ALLOC_HOST_SLOT seq must be non-zero"));
+        }
+        if slot_id >= MAX_HOST_NVENC_SLOTS {
+            return Err(format!(
+                "host NVENC slot {slot_id} exceeds max {MAX_HOST_NVENC_SLOTS}"
+            ));
+        }
+        if pitch_bytes == 0 || !pitch_bytes.is_multiple_of(4) {
+            return Err(format!(
+                "host NVENC pitch {pitch_bytes} must be non-zero and 4-byte aligned"
+            ));
+        }
+        let mut payload = Vec::with_capacity(8);
+        payload.extend_from_slice(&slot_id.to_le_bytes());
+        payload.extend_from_slice(&pitch_bytes.to_le_bytes());
+        Self::new_request(Opcode::NvencAllocHostSlot, client_generation, seq, payload)
+    }
+
+    pub fn nvenc_encode_host_slot(
+        client_generation: u32,
+        seq: u64,
+        slot_id: u32,
+        flags: u32,
+        frame_index: u64,
+        slot_generation: u64,
+    ) -> Result<Self, String> {
+        if !is_host_nvenc_generation(client_generation) {
+            return Err(String::from(
+                "ENCODE_HOST_SLOT requires reserved host client_generation",
+            ));
+        }
+        if seq == 0 {
+            return Err(String::from("ENCODE_HOST_SLOT seq must be non-zero"));
+        }
+        if slot_id >= MAX_HOST_NVENC_SLOTS {
+            return Err(format!(
+                "host NVENC slot {slot_id} exceeds max {MAX_HOST_NVENC_SLOTS}"
+            ));
+        }
+        if (flags & !1u32) != 0 {
+            return Err(format!("invalid host NVENC encode flags {flags:#x}"));
+        }
+        if slot_generation == 0 {
+            return Err(String::from("ENCODE_HOST_SLOT slot_generation must be non-zero"));
+        }
+        let mut payload = Vec::with_capacity(24);
+        payload.extend_from_slice(&slot_id.to_le_bytes());
+        payload.extend_from_slice(&flags.to_le_bytes());
+        payload.extend_from_slice(&frame_index.to_le_bytes());
+        payload.extend_from_slice(&slot_generation.to_le_bytes());
+        Self::new_request(Opcode::NvencEncodeHostSlot, client_generation, seq, payload)
+    }
+
+    pub fn nvenc_free_host_slot(
+        client_generation: u32,
+        seq: u64,
+        slot_id: u32,
+        slot_generation: u64,
+    ) -> Result<Self, String> {
+        if !is_host_nvenc_generation(client_generation) {
+            return Err(String::from(
+                "FREE_HOST_SLOT requires reserved host client_generation",
+            ));
+        }
+        if seq == 0 {
+            return Err(String::from("FREE_HOST_SLOT seq must be non-zero"));
+        }
+        if slot_id >= MAX_HOST_NVENC_SLOTS {
+            return Err(format!(
+                "host NVENC slot {slot_id} exceeds max {MAX_HOST_NVENC_SLOTS}"
+            ));
+        }
+        if slot_generation == 0 {
+            return Err(String::from("FREE_HOST_SLOT slot_generation must be non-zero"));
+        }
+        let mut payload = Vec::with_capacity(16);
+        payload.extend_from_slice(&slot_id.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&slot_generation.to_le_bytes());
+        Self::new_request(Opcode::NvencFreeHostSlot, client_generation, seq, payload)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, String> {
@@ -986,6 +1102,48 @@ impl MapBlobResp {
     }
 }
 
+/// Decoded `OP_ALLOC_HOST_SLOT` response payload (`u64 slot_generation` + WB `MapBlobResp`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllocHostSlotResp {
+    pub slot_generation: u64,
+    pub map: MapBlobResp,
+}
+
+impl AllocHostSlotResp {
+    pub fn decode(payload: &[u8]) -> Result<Self, String> {
+        if payload.len() < 24 {
+            return Err(format!(
+                "ALLOC_HOST_SLOT response too short ({} < 24)",
+                payload.len()
+            ));
+        }
+        let slot_generation = read_u64(payload, 0);
+        if slot_generation == 0 {
+            return Err(String::from("ALLOC_HOST_SLOT slot_generation must be non-zero"));
+        }
+        let raw_map_info = read_u32(payload, 16);
+        if raw_map_info != BlobCacheMode::Cached as u32 {
+            return Err(format!(
+                "ALLOC_HOST_SLOT requires exact WB map_info=1, got {raw_map_info:#x}"
+            ));
+        }
+        let map = MapBlobResp::decode(&payload[8..])?;
+        if map.cache_mode != BlobCacheMode::Cached {
+            return Err(String::from("ALLOC_HOST_SLOT cache_mode must be WriteBack"));
+        }
+        if map.mapped_size > MAX_HOST_NVENC_SLOT_BYTES {
+            return Err(format!(
+                "ALLOC_HOST_SLOT mapped_size {:#x} exceeds limit {MAX_HOST_NVENC_SLOT_BYTES:#x}",
+                map.mapped_size
+            ));
+        }
+        Ok(Self {
+            slot_generation,
+            map,
+        })
+    }
+}
+
 /// Decoded retired fence event from `OP_CREATE_FENCE` / `OP_POLL_FENCES`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FenceEvent {
@@ -1213,6 +1371,56 @@ pub fn validate_pfn_runs_to_spans(
     Ok(spans)
 }
 
+/// Validates untrusted `ALLOC_HOST_SLOT` PFN runs against GPU-service RAM ONLY (`gpu_bar1 = None`)
+/// and exact `WriteBack` caching, returning logical-order host physical RAM ranges covering
+/// `expected_size` bytes with zero aliasing.
+pub fn validate_host_slot_pfn_runs(
+    regions: &ServiceBackingRegions,
+    expected_size: u64,
+    resp: &AllocHostSlotResp,
+) -> Result<Vec<Range<u64>>, String> {
+    if expected_size == 0
+        || expected_size > MAX_HOST_NVENC_SLOT_BYTES
+        || !expected_size.is_multiple_of(PAGE_4K)
+    {
+        return Err(format!(
+            "invalid host slot expected size {expected_size:#x}"
+        ));
+    }
+    if resp.slot_generation == 0 {
+        return Err(String::from("ALLOC_HOST_SLOT slot_generation must be non-zero"));
+    }
+    if resp.map.cache_mode != BlobCacheMode::Cached {
+        return Err(String::from("host NVENC slot must use WriteBack cache mode"));
+    }
+    if resp.map.mapped_size != expected_size {
+        return Err(format!(
+            "host NVENC slot mapped_size {:#x} != expected {expected_size:#x}",
+            resp.map.mapped_size
+        ));
+    }
+    let ram_only = ServiceBackingRegions {
+        service_ram_hpa: regions.service_ram_hpa,
+        service_ram_bytes: regions.service_ram_bytes,
+        gpu_bar1: None,
+    };
+    let spans = validate_pfn_runs_to_spans(
+        &ram_only,
+        0,
+        expected_size,
+        BlobCacheMode::Cached,
+        &resp.map.pfn_runs,
+    )?;
+    let mut ranges = Vec::with_capacity(spans.len());
+    for span in spans {
+        if span.memory_type != NptMemoryType::WriteBack {
+            return Err(String::from("host NVENC slot translated to non-WriteBack span"));
+        }
+        ranges.push(span.host_hpa..(span.host_hpa + span.byte_len()));
+    }
+    Ok(ranges)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageGrantState {
     Active,
@@ -1331,6 +1539,109 @@ impl GrantedBlobPageTable {
             && hpa.checked_add(len)? <= span.host_range.end
             && span.guest_start.checked_add(hpa - span.host_range.start)? == gpa)
             .then_some(span.mapping_generation)
+    }
+
+    /// Reserves validated host-RAM spans owned by a reserved host NVENC channel so neither a
+    /// sibling host slot nor any Venus `MAP_BLOB` can alias these physical pages.
+    pub fn reserve_host_spans(
+        &mut self,
+        grant: ClientGrant,
+        slot_id: u32,
+        slot_generation: u64,
+        host_ranges: &[Range<u64>],
+    ) -> Result<(), String> {
+        let cgen = u32::try_from(grant.client_generation)
+            .map_err(|_| String::from("host span grant client_generation overflows u32"))?;
+        if !is_host_nvenc_generation(cgen) || slot_generation == 0 || host_ranges.is_empty() {
+            return Err(String::from(
+                "host span reservation requires reserved host generation, non-zero slot_generation, and non-empty ranges",
+            ));
+        }
+        if self.entries.len().saturating_add(host_ranges.len()) > MAX_GRANTED_PAGE_SPANS {
+            return Err(format!(
+                "granted host page span table limit ({MAX_GRANTED_PAGE_SPANS}) reached"
+            ));
+        }
+        let mut sorted: Vec<(u64, u64)> = Vec::with_capacity(host_ranges.len());
+        for range in host_ranges {
+            if range.start >= range.end
+                || !range.start.is_multiple_of(PAGE_4K)
+                || !range.end.is_multiple_of(PAGE_4K)
+                || range.end > MAX_PHYS_ADDR
+            {
+                return Err(format!(
+                    "invalid host NVENC span {:#x}..{:#x}",
+                    range.start, range.end
+                ));
+            }
+            if let Some((_, existing)) = self.entries.range(..range.end).next_back()
+                && existing.host_range.end > range.start
+            {
+                return Err(format!(
+                    "host NVENC span {:#x}..{:#x} overlaps already-granted range {:#x}..{:#x}",
+                    range.start, range.end, existing.host_range.start, existing.host_range.end
+                ));
+            }
+            sorted.push((range.start, range.end));
+        }
+        sorted.sort_unstable_by_key(|&(start, _)| start);
+        for pair in sorted.windows(2) {
+            if pair[1].0 < pair[0].1 {
+                return Err(format!(
+                    "host NVENC spans alias internally {:#x}..{:#x} and {:#x}..{:#x}",
+                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                ));
+            }
+        }
+        let resource_id = slot_id.checked_add(1).ok_or_else(|| String::from("slot_id overflow"))?;
+        for range in host_ranges {
+            self.entries.insert(
+                range.start,
+                GrantedPageSpan {
+                    guest_start: 0,
+                    grant,
+                    resource_id,
+                    mapping_generation: slot_generation,
+                    host_range: range.clone(),
+                    state: PageGrantState::Active,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Releases reserved host-RAM spans for one host NVENC slot after `FREE_HOST_SLOT` succeeds.
+    pub fn release_host_spans(
+        &mut self,
+        grant: ClientGrant,
+        slot_id: u32,
+        slot_generation: u64,
+    ) -> usize {
+        let Some(resource_id) = slot_id.checked_add(1) else {
+            return 0;
+        };
+        let before = self.entries.len();
+        self.entries.retain(|_, e| {
+            !(e.grant == grant
+                && e.resource_id == resource_id
+                && e.mapping_generation == slot_generation)
+        });
+        before - self.entries.len()
+    }
+
+    /// Releases every reserved host NVENC span on GPU-service VM loss before memory reclamation.
+    pub fn release_all_host_spans(&mut self) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, e| e.grant.client_generation < HOST_NVENC_GEN_MIN as u64);
+        before - self.entries.len()
+    }
+
+    pub fn host_span_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| e.grant.client_generation >= HOST_NVENC_GEN_MIN as u64)
+            .count()
     }
 
     /// Marks all active host ranges of `(grant, resource_id, mapping_generation)` as pending

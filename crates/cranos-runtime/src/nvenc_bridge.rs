@@ -28,7 +28,7 @@ use crate::gpu_protocol::{
     Frame, MAX_NVENC_SLOTS, MAX_PAYLOAD, NvencBindReq, NvencEncodeResp, NvencInitReq, Opcode,
     WireStatus,
 };
-use crate::gpu_service::ClientGrant;
+use crate::gpu_service::{ClientGrant, HOST_NVENC_GEN_MIN, is_host_nvenc_generation};
 
 /// Wire magic `"CNVG"` (`0x434E_5647`) shared with `cranvr-nvenc-host::cranos_nvenc`.
 pub const GUEST_NVENC_MAGIC: u32 = 0x434E_5647;
@@ -232,7 +232,7 @@ impl GuestNvencClient {
 
     fn client_gen_u32(&self) -> Option<u32> {
         let g = u32::try_from(self.grant.client_generation).ok()?;
-        (g != 0).then_some(g)
+        (g != 0 && !is_host_nvenc_generation(g)).then_some(g)
     }
 
     fn clear_session(&mut self) {
@@ -310,7 +310,10 @@ impl NvencBridge {
 
     /// Registers an opt-in VR app guest for the `0xD000_5000` NVENC side channel.
     pub fn register_client(&mut self, grant: ClientGrant) -> Result<(), String> {
-        if grant.client_generation == 0 || u32::try_from(grant.client_generation).is_err() {
+        if grant.client_generation == 0
+            || grant.client_generation >= HOST_NVENC_GEN_MIN as u64
+            || u32::try_from(grant.client_generation).is_err()
+        {
             return Err(String::from("invalid NVENC client_generation"));
         }
         if self.clients.iter().any(|c| c.grant == grant) {

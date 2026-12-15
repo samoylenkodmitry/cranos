@@ -26,6 +26,33 @@ pub const BLOB_PAGE_SIZE: u64 = 4096;
 pub const MAX_CONTEXTS_PER_CLIENT: usize = 64;
 /// Maximum simultaneous mapped host-visible blobs permitted per isolated app guest.
 pub const MAX_BLOBS_PER_CLIENT: usize = 4096;
+/// Number of reserved host-only bare-metal NVENC channels on the trusted `CGPU` stream.
+pub const HOST_NVENC_CHANNELS: usize = 4;
+/// Lowest `client_generation` reserved for host-only NVENC channels (`0xFFFF_FFFC..=0xFFFF_FFFF`).
+pub const HOST_NVENC_GEN_MIN: u32 = u32::MAX - (HOST_NVENC_CHANNELS as u32) + 1;
+
+/// Returns `true` when `client_generation` lies in the reserved host-only NVENC range.
+pub const fn is_host_nvenc_generation(client_generation: u32) -> bool {
+    client_generation >= HOST_NVENC_GEN_MIN
+}
+
+/// Maps a host NVENC channel index (`0..HOST_NVENC_CHANNELS`) to its reserved `CGPU` generation.
+pub const fn host_nvenc_channel_gen(channel: usize) -> Option<u32> {
+    if channel < HOST_NVENC_CHANNELS {
+        Some(HOST_NVENC_GEN_MIN + channel as u32)
+    } else {
+        None
+    }
+}
+
+/// Maps a reserved host NVENC `CGPU` generation back to its channel index (`0..HOST_NVENC_CHANNELS`).
+pub const fn host_nvenc_channel_index(client_generation: u32) -> Option<usize> {
+    if client_generation >= HOST_NVENC_GEN_MIN {
+        Some((client_generation - HOST_NVENC_GEN_MIN) as usize)
+    } else {
+        None
+    }
+}
 
 /// VirtIO-GPU feature bit: 3D VirGL/Venus support.
 pub const VIRTIO_GPU_F_VIRGL: u32 = 1 << 0;
@@ -293,6 +320,11 @@ impl GpuServiceBroker {
             ));
         }
         let client_generation = self.next_client_generation;
+        if client_generation >= HOST_NVENC_GEN_MIN as u64 {
+            return Err(String::from(
+                "GPU client generation counter reached reserved host range",
+            ));
+        }
         self.next_client_generation = client_generation
             .checked_add(1)
             .ok_or_else(|| String::from("GPU client generation counter exhausted"))?;

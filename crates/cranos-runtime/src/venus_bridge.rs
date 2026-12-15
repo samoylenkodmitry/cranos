@@ -34,8 +34,9 @@ use crate::gpu_protocol::{
     HelloResp, MapBlobResp, Opcode, ServiceBackingRegions, WireStatus,
 };
 use crate::gpu_service::{
-    BLOB_PAGE_SIZE, ClientGrant, MAX_BLOBS_PER_CLIENT, MAX_CONTEXTS_PER_CLIENT, RevocationId,
-    ShmWindow, VIRTIO_GPU_CAPSET_VENUS,
+    BLOB_PAGE_SIZE, ClientGrant, HOST_NVENC_GEN_MIN, MAX_BLOBS_PER_CLIENT,
+    MAX_CONTEXTS_PER_CLIENT, RevocationId, ShmWindow, VIRTIO_GPU_CAPSET_VENUS,
+    host_nvenc_channel_gen,
 };
 use crate::npt_plan::NptSpan;
 
@@ -830,6 +831,11 @@ impl VenusBridge {
             return Err(String::from("client blob quota must be non-zero and 4 KiB aligned"));
         }
         let client_gen = self.next_client_generation;
+        if client_gen >= HOST_NVENC_GEN_MIN {
+            return Err(String::from(
+                "client_generation reached reserved host NVENC range",
+            ));
+        }
         self.next_client_generation = self
             .next_client_generation
             .checked_add(1)
@@ -1735,6 +1741,60 @@ impl VenusBridge {
 
     pub fn pending_unmap_span_count(&self) -> usize {
         self.page_table.pending_unmap_count()
+    }
+
+    pub const fn service_generation(&self) -> u64 {
+        self.service_generation
+    }
+
+    pub fn backing_regions(&self) -> &ServiceBackingRegions {
+        &self.backing_regions
+    }
+
+    /// Reserves validated host-RAM spans owned by a reserved host NVENC channel inside the
+    /// unified physical page ledger so Venus `MAP_BLOB` and host NVENC slots never alias.
+    pub fn reserve_host_slot_spans(
+        &mut self,
+        channel: usize,
+        slot_id: u32,
+        slot_generation: u64,
+        host_ranges: &[Range<u64>],
+    ) -> Result<(), String> {
+        let cgen = host_nvenc_channel_gen(channel)
+            .ok_or_else(|| format!("invalid host NVENC channel {channel}"))?;
+        let grant = ClientGrant {
+            service_generation: self.service_generation,
+            client_generation: cgen as u64,
+        };
+        self.page_table
+            .reserve_host_spans(grant, slot_id, slot_generation, host_ranges)
+    }
+
+    /// Releases a host NVENC slot's reserved physical spans after `FREE_HOST_SLOT` succeeds.
+    pub fn release_host_slot_spans(
+        &mut self,
+        channel: usize,
+        slot_id: u32,
+        slot_generation: u64,
+    ) -> usize {
+        let Some(cgen) = host_nvenc_channel_gen(channel) else {
+            return 0;
+        };
+        let grant = ClientGrant {
+            service_generation: self.service_generation,
+            client_generation: cgen as u64,
+        };
+        self.page_table
+            .release_host_spans(grant, slot_id, slot_generation)
+    }
+
+    /// Releases every reserved host NVENC span on GPU-service VM loss before memory reclamation.
+    pub fn release_all_host_slot_spans(&mut self) -> usize {
+        self.page_table.release_all_host_spans()
+    }
+
+    pub fn host_slot_span_count(&self) -> usize {
+        self.page_table.host_span_count()
     }
 
     fn alloc_seq(&mut self) -> u64 {

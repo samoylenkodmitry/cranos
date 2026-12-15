@@ -440,6 +440,15 @@ and one millisecond retry spacing per client. A new waiting batch can poll
 immediately. The `service_fence_polls` counter records polls issued by the
 service CPU. It does not count replies or measure elapsed time.
 
+The optional `--trace-fences` switch on the staged Chrome KVM run requires
+QEMU with timestamped VirtIO GPU log events. The test pairs submit requests
+with replies by fence ID. It reports the request count and latency range
+for the compositor context across the entire run. It rejects missing
+replies. The virtual device response interval includes renderer work.
+The guest wheel sample covers only the longest fence during scrolling.
+The two statistics cover different intervals. The temporary directory
+holds the raw trace until the test exits.
+
 ## Concurrent guest input
 
 Use a disposable catalog with the same staged image and no home or network.

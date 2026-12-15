@@ -4,9 +4,11 @@
 This is a Linux comparison. It does not boot CranOS. See docs/venus-guest.md.
 """
 import argparse
+from datetime import datetime, timedelta
 from pathlib import Path
 import re
 import shutil
+from statistics import median
 import subprocess
 import tempfile
 
@@ -90,6 +92,49 @@ def build(root, args):
                        input="".join(f"{p.relative_to(root)}\n" for p in sorted(root.rglob("*"))).encode(),
                        cwd=root, stdout=out, check=True)
     return archive
+
+
+def compositor_fences(lines):
+    """Pair QEMU control events across all contexts before selecting the compositor."""
+    names = {}
+    pending = {}
+    samples = []
+    submit = None
+    for line in lines:
+        match = re.match(r"^(\S+) virtio_gpu_(cmd_ctx_create|cmd_ctx_submit|fence_ctrl|fence_resp) (.*)$",
+                         line.rstrip())
+        if not match:
+            continue
+        stamp, event, fields = match.groups()
+        now = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if event == "cmd_ctx_create":
+            ctx, name = fields.removeprefix("ctx ").split(", name ", 1)
+            names[ctx] = name
+        elif event == "cmd_ctx_submit":
+            submit = fields.removeprefix("ctx ").split(", size ", 1)[0]
+            continue
+        elif event == "fence_ctrl":
+            key, kind = fields.removeprefix("fence ").split(", type ", 1)
+            if key in pending:
+                raise ValueError("duplicate pending fence")
+            # QEMU emits cmd_ctx_submit immediately before the fenced
+            # SUBMIT_3D. Other requests may also carry a fence ID.
+            if int(kind, 16) == 0x207:
+                if submit not in names:
+                    raise ValueError("missing context for submit fence")
+                pending[key] = now, names[submit] == "wl_headless"
+            else:
+                pending[key] = now, False
+        else:
+            item = pending.pop(fields.removeprefix("fence "), None)
+            if not item or now < item[0]:
+                raise ValueError("missing or reordered fence request")
+            if item[1]:
+                samples.append((now - item[0]) // timedelta(microseconds=1))
+        submit = None
+    if pending or not samples:
+        raise ValueError("incomplete compositor fence trace")
+    return samples
 
 
 def valid_counts(idle, submits, buffers):
@@ -218,6 +263,8 @@ def main():
     parser.add_argument("--kernel", required=True)
     parser.add_argument("--release", required=True)
     parser.add_argument("--rendernode", default="/dev/dri/renderD128")
+    parser.add_argument("--trace-fences", action="store_true",
+                        help="measure QEMU compositor fence requests and replies for staged Chrome")
     parser.add_argument("--gpu", required=True, help="expected hardware name in the application renderer")
     parser.add_argument("--app", default="venuscheck",
                         choices=("venuscheck", "share", "busy", "chrome", "wine", "shared", "shared-wine"))
@@ -239,6 +286,8 @@ def main():
     parser.add_argument("--probe", choices=("auto", "scalar"),
                         help="require four input traces with automatic or scalar readback")
     args = parser.parse_args()
+    if args.trace_fences and not (args.staged and args.app == "chrome" and args.wayland):
+        parser.error("--trace-fences requires --staged --app chrome --wayland")
     if args.probe and args.app != "busy":
         parser.error("--probe requires --app busy")
     if args.require_opaque and args.app != "share":
@@ -289,8 +338,14 @@ def main():
                "-drive", f"if=none,id=app,file={image},format=raw,readonly=on",
                "-device", "virtio-blk-pci,drive=app",
                "-append", "console=ttyS0 loglevel=4 panic=-1"]
+        if args.trace_fences:
+            trace = Path(temp) / "fences.log"
+            events = Path(temp) / "events"
+            events.write_text("virtio_gpu_cmd_ctx_create\nvirtio_gpu_cmd_ctx_submit\n"
+                              "virtio_gpu_fence_ctrl\nvirtio_gpu_fence_resp\n")
+            cmd += ["-msg", "timestamp=on", "-D", str(trace), "-trace", f"events={events}"]
         try:
-            result = subprocess.run(cmd, stdout=subprocess.PIPE, text=True,
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
                                     errors="replace", timeout=75)
         except subprocess.TimeoutExpired as error:
             print((error.stdout or b"").decode(errors="replace"))
@@ -300,6 +355,11 @@ def main():
         verify(args.app, result.stdout, args.gpu, wayland=args.wayland, close_first=args.close_first,
                queue_counts=args.queue_counts, require_core=args.require_core, staged=args.staged,
                require_opaque=args.require_opaque, probe=args.probe)
+        if args.trace_fences:
+            with trace.open(errors="replace") as lines:
+                samples = compositor_fences(lines)
+            print(f"QEMU_FENCES count={len(samples)} min_us={min(samples)} "
+                  f"median_us={median(samples):g} max_us={max(samples)}")
         print(f"PASS {args.app} Linux KVM comparison ({server})")
 
 

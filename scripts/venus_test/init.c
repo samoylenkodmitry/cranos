@@ -60,6 +60,11 @@ int main(void) {
 #else
     check(mount("/observer", "/mnt/x11", NULL, MS_BIND, NULL), "observer");
 #endif
+#if TEST_OUTPUT
+    check(mount("/launch.sh", "/mnt/launch.sh", NULL, MS_BIND, NULL), "output launcher");
+    check(mount("/session.sh", "/mnt/session.sh", NULL, MS_BIND, NULL), "output session");
+    check(mount("/wl_headless", "/mnt/wl_headless", NULL, MS_BIND, NULL), "output compositor");
+#endif
     int share = !strcmp(APP, "share");
     int pair = !strcmp(APP, "shared-wine");
     if (share)
@@ -99,6 +104,9 @@ int main(void) {
 #if QUEUE_COUNTS && !STAGED
             "VK_LAYER_PATH=/layers", "VK_INSTANCE_LAYERS=VK_LAYER_CRANOS_queue_counts",
             "CRANOS_TEST_QUEUES=1",
+#endif
+#if TEST_OUTPUT
+            "CRANOS_WL_OUTPUT_SAMPLES=1",
 #endif
             "CLOSE_FIRST=" CLOSE_FIRST,
             "CRANOS_WAYLAND=1",            "CRANOS_WAYLAND_HYPERCALL=0",

@@ -27,8 +27,8 @@ static VkResult fake_status(void) {
 
 #define vkResetCommandBuffer(cmd, flags) (assert(!busy), VK_SUCCESS)
 #define vkBeginCommandBuffer(cmd, info) ((void)(info), VK_SUCCESS)
-#define vkCmdPipelineBarrier(cmd, a, b, flags, n, p, nb, buf, ni, img) ((void)(buf), (void)(img))
-#define vkCmdCopyImageToBuffer(cmd, img, layout, buf, n, regions) ((void)(regions))
+#define vkCmdPipelineBarrier(cmd, a, b, flags, n, p, nb, buf, ni, img) ((void)(p), (void)(buf), (void)(img))
+#define vkCmdCopyImageToBuffer(cmd, img, layout, buf, n, regions) ((void)(buf), (void)(regions))
 #define vkEndCommandBuffer(cmd) VK_SUCCESS
 #define vkResetFences(device, count, fences) (assert(!busy), VK_SUCCESS)
 #define vkQueueSubmit(queue, n, info, fence) ((void)(info), submit())
@@ -190,6 +190,9 @@ static void check_direct(void) {
     wl_list_init(&host.surfaces);
     wl_list_insert(&host.surfaces, &root.all_link);
     host.focused_surface = &root;
+    host.width = 4;
+    assert(single_surface(&root, &job, 1) && !single_surface(&root, &job, 0));
+    host.width = 2;
     assert(present_transfer(&root, &job, import_frame));
     assert(imports == 1 && old[0] == 17 && host.vk.retained.ptr == pixels_a);
     assert(present_transfer(&root, &job, import_frame));
@@ -197,6 +200,7 @@ static void check_direct(void) {
     struct surface_state popup = {.xdg_popup = (void *)1, .mapped = 1};
     wl_list_insert(&host.surfaces, &popup.all_link);
     assert(!present_transfer(&root, &job, import_frame));
+    assert(!single_surface(&root, &job, 1));
     restore_transfer(&host.vk);
     assert(old[0] == 0xff998877 && old[1] == 0xff030201 && !host.vk.retained_owner);
     wl_list_remove(&popup.all_link);
@@ -370,7 +374,34 @@ static void check_mirror(struct surface_state *s, struct wl_resource *one,
     puts("PASS mirror pacing, superseded buffer release, unmap, final frame and input");
 }
 
+static void check_output_retirement(void) {
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+    assert(dup2(pair[0], OUTPUT_SOCKET) == OUTPUT_SOCKET);
+    close(pair[0]);
+    struct venus_output out = {.enabled = 1, .submitted = 2, .waiting = 1};
+    struct surface_state a = {0}, b = {0};
+    out.shown = &out.images[1];
+    out.images[0].owner = &a;
+    out.images[1].owner = &b;
+    assert(!output_ready(&out) && out.waiting && out.enabled);
+    uint64_t retired = 1;
+    assert(send(pair[1], &retired, sizeof(retired), 0) == sizeof(retired));
+    assert(output_ready(&out) && !out.waiting);
+    assert(output_next(&out, 0) == &out.images[0]);
+    assert(output_next(&out, 1) == &out.images[2]);
+    output_forget(&out, &a);
+    assert(!out.images[0].owner && out.images[1].owner == &b);
+    assert(output_next(&out, 1) == &out.images[0]);
+    out.waiting = 1;
+    retired = 2;
+    assert(send(pair[1], &retired, sizeof(retired), 0) == sizeof(retired));
+    assert(!output_ready(&out) && !out.enabled);
+    close(pair[1]);
+}
+
 int main(void) {
+    check_output_retirement();
     check_readback();
     check_direct();
     check_probe();

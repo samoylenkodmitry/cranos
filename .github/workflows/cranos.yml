@@ -62,7 +62,8 @@ jobs:
           python3 - <<'PY'
           import os
           from pathlib import Path
-          from scripts.linux_app.build import build_compositor
+          from scripts.linux_app.build import build_compositor, build_output
+          build_output(Path(os.environ["RUNNER_TEMP"]))
           build_compositor(Path(os.environ["RUNNER_TEMP"]))
           PY
           cc -Wall -Wextra -Werror -O2 -I"$RUNNER_TEMP/wl" scripts/venus_test/wl_commit_test.c \

@@ -218,4 +218,12 @@ if [[ ${CRANOS_WEB:-0} == 1 || -n ${CRANOS_VR_PORT:-} ]]; then
     fi
     kill -0 "$network"
 fi
-exec setpriv --reuid=1000 --regid=1000 --clear-groups /usr/bin/bash /mnt/session.sh "/mnt/apps/$1.sh"
+session=(/usr/bin/bash /mnt/session.sh "/mnt/apps/$1.sh")
+if [[ ${CRANOS_VENUS:-0} == 1 && ${CRANOS_WAYLAND:-0} == 1 && -c /dev/dri/card0 ]]; then
+    owner=/mnt/venus-output
+    if [[ -x /venus-output ]]; then owner=/venus-output; fi
+    if [[ -x $owner && ! -e /mnt/apps/$1.x11 ]]; then
+        exec setpriv --reuid=1000 --regid=1000 --clear-groups "$owner" "${session[@]}" 197<>/dev/dri/card0
+    fi
+fi
+exec setpriv --reuid=1000 --regid=1000 --clear-groups "${session[@]}"

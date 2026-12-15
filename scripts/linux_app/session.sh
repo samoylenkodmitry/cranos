@@ -73,6 +73,10 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         fi
         /mnt/wl_headless "${wl_args[@]}" &
         wl_pid=$!
+        if [[ -n ${CRANOS_WL_OUTPUT:-} ]]; then
+            exec 198>&-
+            unset CRANOS_WL_OUTPUT
+        fi
         wait_for_display "$wl_pid" "$XDG_RUNTIME_DIR/$wl_socket" || exit 12
         if [[ -x ${CRANOS_WL_OBSERVER:-} ]]; then
             "$CRANOS_WL_OBSERVER" &

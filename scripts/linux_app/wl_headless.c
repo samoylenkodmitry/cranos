@@ -36,6 +36,7 @@
 #include "wl_startup.h"
 #include "wl_timing.h"
 #include "wl_late_buffer.h"
+#include "venus_output.h"
 
 #define DRM_FORMAT_XRGB8888 0x34325258U
 #define DRM_FORMAT_ARGB8888 0x34325241U
@@ -68,6 +69,7 @@ struct transfer_buffer {
 };
 
 struct vk_state {
+    struct venus_output output;
     int enabled;
     int initialized;
     int lost;
@@ -216,6 +218,7 @@ struct server_state {
     int32_t height;
     dev_t drm_rdev;
     struct dmabuf_format_entry format_entries[128];
+    int blit_source[128], blit_target;
     int format_table_fd;
     uint32_t format_table_size;
     uint16_t format_count;
@@ -504,6 +507,9 @@ static int vk_init(struct server_state *srv) {
         goto fail;
     }
 
+    if (!(qprops[vk->queue_family].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+        output_disable(&vk->output);
+
     // Only the disposable latency run requests this extension. Keep production
     // and shared sessions independent of query support and readback overhead.
     int measure = srv->timing.fd >= 0 && getenv("CRANOS_WL_GPU_TIMING");
@@ -610,6 +616,7 @@ fail:
 }
 
 static void vk_cleanup(struct vk_state *vk) {
+    output_cleanup(&vk->output, vk->device);
     release_transfer(vk->device, &vk->staging);
     release_transfer(vk->device, &vk->retained);
     if (vk->timestamps)
@@ -834,8 +841,10 @@ static int vk_readback_sync_timeout_ms(void) {
 
 static int submit_readback(struct server_state *srv, struct dmabuf_buffer *db) {
     struct vk_state *vk = &srv->vk;
+    vk->output.recorded = NULL;
     VkDeviceSize byte_size = (VkDeviceSize)db->width * (VkDeviceSize)db->height * 4ULL;
-    if (vk_ensure_staging(srv, byte_size) != 0)
+    VkDeviceSize sample_bytes = vk->output.probe ? OUTPUT_SAMPLE_BYTES : 0;
+    if (vk_ensure_staging(srv, byte_size + sample_bytes) != 0)
         return -1;
 
     if (vkResetCommandBuffer(vk->cmd, 0) != VK_SUCCESS)
@@ -879,6 +888,20 @@ static int submit_readback(struct server_state *srv, struct dmabuf_buffer *db) {
     vkCmdCopyImageToBuffer(vk->cmd, db->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            vk->staging.buf, 1, &region);
 
+    if (vk->output.enabled && srv->blit_target &&
+        db->width <= srv->width && db->height <= srv->height) {
+        uint64_t modifier = db->modifier == DRM_FORMAT_MOD_INVALID ? DRM_FORMAT_MOD_LINEAR : db->modifier;
+        for (uint16_t i = 0; i < srv->format_count; i++) {
+            if (srv->blit_source[i] && srv->format_entries[i].format == db->format &&
+                srv->format_entries[i].modifier == modifier) {
+                output_record(&vk->output, vk->device, vk->cmd, vk->queue_family,
+                              db->image, db->width, db->height, srv->width, srv->height,
+                              vk->staging.buf, byte_size, srv->switch_windows);
+                break;
+            }
+        }
+    }
+
     VkBufferMemoryBarrier host_bar = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -887,7 +910,7 @@ static int submit_readback(struct server_state *srv, struct dmabuf_buffer *db) {
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .buffer = vk->staging.buf,
         .offset = 0,
-        .size = byte_size,
+        .size = byte_size + sample_bytes,
     };
     VkImageMemoryBarrier release = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -1226,25 +1249,25 @@ static void display_presented(struct server_state *srv) {
 // Only an unchanged opaque cover may skip the CPU compositor. The first
 // frame follows the regular path to establish focus and allocate fallback
 // pixels. The last presented transfer remains immutable during the next one.
-static int present_transfer(struct surface_state *s, struct readback *job, probe_call call) {
+static int single_surface(struct surface_state *s, struct readback *job, int backdrop) {
     struct server_state *srv = s->server;
-    struct vk_state *vk = &srv->vk;
     struct dmabuf_buffer *db = job->buffer;
-    if (!vk->direct || !srv->hypercall || !display_ready(srv) || srv->dump_path || !vk->staging.coherent ||
-        !s->mapped || !s->pixels || s->is_cursor || s->xdg_popup ||
-        !wl_list_empty(&s->children) || (vk->retained_owner && vk->retained_owner != s) ||
-        db->width != srv->width || db->height != srv->height ||
+    int full = db->width == srv->width && db->height == srv->height;
+    if ((!full && !backdrop) || !s->mapped || !s->pixels || s->is_cursor || s->xdg_popup ||
+        !wl_list_empty(&s->children) ||
         s->buf_w != db->width || s->buf_h != db->height)
         return 0;
     int32_t dw, dh;
     surface_effective_size(s, &dw, &dh);
-    if (dw != srv->width || dh != srv->height)
+    if (dw != db->width || dh != db->height || dw > srv->width || dh > srv->height)
         return 0;
     VkFormat fmt;
     int swap, alpha;
     if (drm_format_to_vk(db->format, &fmt, &swap, &alpha))
         return 0;
     if (s->parent) {
+        if (!full && (s->parent->buf_w > dw || s->parent->buf_h > dh))
+            return 0;
         if (s->parent != srv->focused_surface || s->sub_x || s->sub_y || alpha ||
             wl_list_length(&s->parent->children) != 1 || (s->sub_sync && !job->latched))
             return 0;
@@ -1253,9 +1276,42 @@ static int present_transfer(struct surface_state *s, struct readback *job, probe
     }
     struct surface_state *other;
     wl_list_for_each(other, &srv->surfaces, all_link) {
+        if (!full && !srv->switch_windows && other != srv->focused_surface &&
+            other->xdg_toplevel && window_ready(other))
+            return 0;
         if (popup_visible(srv, other))
             return 0;
     }
+    return 1;
+}
+
+static void output_focus(struct server_state *srv) {
+    struct venus_output *out = &srv->vk.output;
+    if (!out->enabled || out->recorded || !srv->focused_surface) return;
+    for (int i = 0; i < OUTPUT_SLOTS; i++) {
+        struct output_image *t = &out->images[i];
+        if (!t->owner) continue;
+        struct dmabuf_buffer db = {.width = t->width, .height = t->height, .format = t->format};
+        struct readback job = {.buffer = &db, .latched = 1};
+        if (single_surface(t->owner, &job, 1)) {
+            output_present(out, t);
+            return;
+        }
+    }
+}
+
+static int present_transfer(struct surface_state *s, struct readback *job, probe_call call) {
+    struct server_state *srv = s->server;
+    struct vk_state *vk = &srv->vk;
+    struct dmabuf_buffer *db = job->buffer;
+    if (!vk->direct || !srv->hypercall || !display_ready(srv) || srv->dump_path || !vk->staging.coherent ||
+        (vk->retained_owner && vk->retained_owner != s) || !single_surface(s, job, 0))
+        return 0;
+    int32_t dw = srv->width, dh = srv->height;
+    VkFormat fmt;
+    int swap, alpha;
+    if (drm_format_to_vk(db->format, &fmt, &swap, &alpha))
+        return 0;
     size_t size = (size_t)dw * dh * 4;
     if (vk->retained.size < size) {
         if (vk->retained_owner)
@@ -1372,6 +1428,7 @@ static void present_canvas(struct server_state *srv) {
         probe_frame(&srv->probe, srv->canvas, job->commit, job->submitted,
                     job->observed, srv->hypercall ? cranos_vmmcall : NULL) < 0)
         fprintf(stderr, "frame probe rejected a response\n");
+    output_focus(srv);
     int ok = !srv->dump_path || write_ppm_dump(srv);
 
     if (srv->hypercall) {
@@ -2025,6 +2082,7 @@ static void surface_destroy_handler(struct wl_resource *res) {
     struct server_state *srv = s->server;
     if (srv->vk.retained_owner == s)
         srv->vk.retained_owner = NULL;
+    output_forget(&srv->vk.output, s);
     int was_visible = !s->is_cursor &&
                       ((s->mapped && (s->xdg_toplevel != NULL || s->xdg_popup != NULL || s->parent != NULL)) ||
                        (s->xdg_toplevel != NULL && !wl_list_empty(&s->children)));
@@ -2253,6 +2311,7 @@ static void start_next_readback(struct server_state *srv) {
             return;
         }
         if (submit_readback(srv, db)) {
+            srv->vk.output.recorded = NULL;
             release_reader(db);
             if (srv->vk.lost)
                 stop_readback(srv);
@@ -2338,6 +2397,27 @@ static int poll_readback(void *data) {
         int active = root == srv->focused_surface || popup_visible(srv, root);
         if (!present_transfer(s, job, cranos_vmmcall) && !apply_readback(s, job->buffer))
             update_surface(s, active, was_mapped, 1, job->latched);
+    }
+    struct venus_output *out = &srv->vk.output;
+    if (out->recorded) {
+        // Completion returns the dedicated image to external ownership
+        // even when the original surface disappeared during submission.
+        struct output_image *t = out->recorded;
+        out->recorded = NULL;
+        t->external = 1;
+        if (s && (!s->parent || !s->sub_sync || job->latched)) {
+            output_forget(out, s);
+            t->owner = s;
+            t->age = ++out->age;
+            t->width = job->buffer->width;
+            t->height = job->buffer->height;
+            t->format = job->buffer->format;
+            if (out->probe) {
+                const uint32_t *samples = srv->vk.staging.ptr;
+                memcpy(t->samples, samples + (size_t)t->width * t->height, sizeof(t->samples));
+            }
+        }
+        output_focus(srv);
     }
     release_reader(job->buffer);
     *job = (struct readback){0};
@@ -2427,6 +2507,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     int was_mapped = s->mapped;
     int updated = 0;
     if (s->has_pending_buffer) {
+        output_forget(&srv->vk.output, s);
         struct wl_resource *buf = s->pending_buffer;
         struct dmabuf_buffer *db = NULL;
         if (buf && wl_resource_instance_of(buf, &wl_buffer_interface, &dmabuf_buffer_impl))
@@ -3741,6 +3822,11 @@ static int init_format_table(struct server_state *srv) {
                             continue;
                         if (!vk_modifier_importable(&srv->vk, vk_fmt, mods[j].drmFormatModifier))
                             continue;
+                        VkFormatFeatureFlags features = mods[j].drmFormatModifierTilingFeatures;
+                        srv->blit_source[k] = !!(features & VK_FORMAT_FEATURE_BLIT_SRC_BIT);
+                        if (vk_fmt == VK_FORMAT_B8G8R8A8_UNORM && !mods[j].drmFormatModifier &&
+                            (features & VK_FORMAT_FEATURE_BLIT_DST_BIT))
+                            srv->blit_target = 1;
                         srv->format_entries[k].format = k_formats[i];
                         srv->format_entries[k].pad = 0;
                         srv->format_entries[k].modifier = mods[j].drmFormatModifier;
@@ -3888,6 +3974,16 @@ int main(int argc, char **argv) {
         return 1;
     }
     srv.drm_rdev = st.st_rdev;
+    const char *size = getenv("CRANOS_WL_OUTPUT");
+    if (size) {
+        struct venus_output *out = &srv.vk.output;
+        if (sscanf(size, "%ux%u", &out->width, &out->height) != 2 ||
+            !out->width || out->width > 4096 || !out->height || out->height > 2160 ||
+            fcntl(OUTPUT_SOCKET, F_SETFD, FD_CLOEXEC))
+            return 1;
+        out->enabled = 1;
+        out->probe = srv.dump_path && getenv("CRANOS_WL_OUTPUT_SAMPLES");
+    }
     if (srv.vk.enabled && vk_init(&srv) != 0) {
         fprintf(stderr, "wl_headless: Vulkan init failed\n");
         return 1;

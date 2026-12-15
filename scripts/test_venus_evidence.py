@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from capture_venus_input import CYAN, MAGENTA, browser_stamp, browser_timing, colour, response, sample, summarize
 from capture_venus_scroll import difference, observe
-from test_venus_guest import check_flip_trace, compositor_fences, verify
+from test_venus_guest import check_flip_trace, check_live_output, compositor_fences, verify
 
 
 CHROME = """GUEST_EXIT=0
@@ -293,6 +293,39 @@ class EvidenceTests(unittest.TestCase):
                         lines[:-2] + [console.replace("0x2", "0x9"), lines[-1]]):
             with self.assertRaises(ValueError):
                 check_flip_trace(invalid)
+
+    def test_live_output_requires_actual_flips(self):
+        rect = "w 1280, h 800, x 0, y 0"
+        console = f"virtio_gpu_cmd_set_scanout id 0, res 0x2, {rect}"
+        lines = [console]
+        for name in "AB":
+            lines.append(f"virtio_gpu_cmd_res_create_blob res 0x{name}, size 4096000")
+        for name in "ABA":
+            lines.append(f"virtio_gpu_cmd_set_scanout_blob id 0, res 0x{name}, {rect}")
+            lines.append(f"virtio_gpu_cmd_res_flush res 0x{name}, {rect}")
+        lines.extend([console, f"virtio_gpu_cmd_res_flush res 0x2, {rect}"])
+        summary = "VENUS_OUTPUT frames=3 width=1280 height=800 restored=1 error=0"
+        for i, colour in enumerate(("00ff00", "dd7722", "3388cc"), 1):
+            summary += f"\nOUTPUT_SAMPLE {i} ffffff ffffff ffffff ffffff {colour}"
+        self.assertEqual(check_live_output(summary, lines, "chrome"), 3)
+        disabled = [console.replace("0x2", "0x0"), *lines[1:-2],
+                    "virtio_gpu_cmd_set_scanout id 0, res 0x0, w 0, h 0, x 0, y 0"]
+        self.assertEqual(check_live_output(summary, disabled, "chrome", idle=True), 3)
+        with self.assertRaises(ValueError):
+            check_live_output(summary, disabled, "chrome")
+        with self.assertRaises(ValueError):
+            check_live_output(summary, disabled[:-1], "chrome", idle=True)
+        wine = summary.replace("ffffff ffffff ffffff ffffff 00ff00", "ff0000 00ff00 0000ff 00ffff 10141c")
+        self.assertEqual(check_live_output(wine, lines, "wine"), 3)
+        with self.assertRaises(ValueError):
+            check_live_output(wine.replace("10141c", "000000"), lines, "wine")
+        for bad in ("", summary.replace("3388cc", "000000"), summary.replace("SAMPLE 1", "SAMPLE 2"),
+                    summary.replace("frames=3", "frames=0"), summary.replace("frames=3", "frames=2"),
+                    summary.replace("restored=1", "restored=0"), summary.replace("error=0", "error=1")):
+            with self.assertRaises(ValueError):
+                check_live_output(bad, lines, "chrome")
+        with self.assertRaises(ValueError):
+            check_live_output(summary, lines[:-1], "chrome")
 
     def test_desktop_is_independent_of_guest(self):
         start = dict(surface=7, instance=1, frames=21, cpu_imports=0, gpu_imports=0,

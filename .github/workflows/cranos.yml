@@ -85,6 +85,9 @@ jobs:
           cc -static -Wall -Wextra -Werror -O2 -DAPP='"share"' -DTEST_FLIPS=1 -DWAYLAND=1 -DQUEUE_COUNTS=0 -DSTAGED=0 scripts/venus_test/init.c -o "$RUNNER_TEMP/init-flips"
           cc -Wall -Wextra -Werror -O2 $(pkg-config --cflags libdrm) scripts/gpu_service/test_display_scanout.c -o "$RUNNER_TEMP/test-display-scanout"
           "$RUNNER_TEMP/test-display-scanout"
+          cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_console.c $(pkg-config --cflags --libs libdrm) -o "$RUNNER_TEMP/test-display-console"
+          "$RUNNER_TEMP/test-display-console"
+          bash -n scripts/gpu_service/init.sh
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_render_device.c -o "$RUNNER_TEMP/test-render-device"
           "$RUNNER_TEMP/test-render-device"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_slots.c -o "$RUNNER_TEMP/test-display-slots"

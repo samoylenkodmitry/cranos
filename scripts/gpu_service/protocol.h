@@ -41,6 +41,9 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_FENCE_READY         = 27,
     /* create_fence_req + nonempty word-aligned Venus stream. Reply as CREATE_FENCE. */
     CRANOS_GPU_OP_SUBMIT_FENCED       = 28,
+    CRANOS_GPU_OP_ALLOC_HOST_SLOT     = 29,
+    CRANOS_GPU_OP_ENCODE_HOST_SLOT    = 30,
+    CRANOS_GPU_OP_FREE_HOST_SLOT      = 31,
 };
 
 enum cranos_gpu_status {
@@ -208,6 +211,36 @@ struct cranos_gpu_nvenc_encode_req {
     uint32_t slot_id;
     uint32_t flags;
     uint64_t frame_index;
+};
+
+/* Only the kernel may assign these CGPU generations. No CLIENT_OPEN or
+ * app-facing renderer. Use NVENC_INIT / READ_CHUNK / SHUTDOWN as usual.
+ * An outstanding slot survives encoder loss until explicit FREE. */
+#define CRANOS_GPU_HOST_CHANNELS 4u
+#define CRANOS_GPU_HOST_BASE (UINT32_MAX - CRANOS_GPU_HOST_CHANNELS + 1u)
+#define CRANOS_GPU_HOST_SLOTS 2u
+
+struct cranos_gpu_host_alloc_req {
+    uint32_t slot_id;
+    uint32_t pitch; /* bytes per row, multiple of four */
+};
+
+struct cranos_gpu_host_alloc_resp {
+    uint64_t slot_generation;
+    struct cranos_gpu_map_blob_resp map; /* followed by write-back service RAM runs */
+};
+
+struct cranos_gpu_host_encode_req {
+    struct cranos_gpu_nvenc_encode_req frame;
+    uint64_t slot_generation;
+};
+
+/* The kernel stops all writes before FREE. Wait for the encode reply
+ * before rewriting the slot. Invalidate every token on service VM loss. */
+struct cranos_gpu_host_free_req {
+    uint32_t slot_id;
+    uint32_t reserved;
+    uint64_t slot_generation;
 };
 
 struct cranos_gpu_nvenc_encode_resp {

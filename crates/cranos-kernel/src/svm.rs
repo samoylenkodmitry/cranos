@@ -274,7 +274,8 @@ static PROBE_RUNS: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT_CODE: AtomicU64 = AtomicU64::new(0);
 static LAST_GUEST_RAX: AtomicU64 = AtomicU64::new(0);
 
-static AP_GPU_BLK_CHANNEL: crate::svm_mmio::ApBlkChannel = crate::svm_mmio::ApBlkChannel::new();
+pub(crate) static AP_GPU_BLK_CHANNEL: crate::svm_mmio::ApBlkChannel =
+    crate::svm_mmio::ApBlkChannel::new();
 static AP_GPU_STOP: AtomicBool = AtomicBool::new(false);
 
 const SERVICE_HALT_POLL_START_US: u64 = 4;
@@ -325,6 +326,9 @@ impl AtomicServiceExitStats {
 static SERVICE_EXIT_STATS: AtomicServiceExitStats = AtomicServiceExitStats::new();
 
 fn service_exit_stats_json() -> String {
+    if let Some(smp_json) = crate::svm_smp::smp_service_exit_stats_json() {
+        return smp_json;
+    }
     format!(
         "{{\"intr\":{},\"hlt\":{},\"halt_poll_hit\":{},\"ipi_skipped\":{},\"io\":{},\"msr\":{},\"npf_pci\":{},\"npf_mmio\":{},\"cpuid\":{}}}",
         SERVICE_EXIT_STATS.load(ServiceExitStat::Intr),
@@ -340,11 +344,32 @@ fn service_exit_stats_json() -> String {
 }
 
 /// Returns `true` when the dedicated AP `gpu_service` micro-VM has a pending
-/// block read, shutdown acknowledgement, or stop transition for BSP to service.
+/// block read, deferred BAR1 update, shutdown acknowledgement, or stop transition for BSP.
 pub fn gpu_service_ap_needs_bsp_tick() -> bool {
+    let ap_done = if crate::svm_smp::is_smp_service_active() {
+        crate::svm_smp::is_smp_service_done()
+    } else {
+        crate::smp::is_dedicated_ap_done()
+    };
     AP_GPU_BLK_CHANNEL.has_pending()
-        || crate::smp::is_dedicated_ap_done()
+        || ap_done
+        || crate::gpu_bridge::has_pending_fb_updates()
         || crate::gpu_bridge::is_service_stopping()
+}
+
+unsafe fn write_mp_tables_to_guest(gbase: u64, mp: &cranos_runtime::mp_table::MpTables) {
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            mp.floating_pointer.as_ptr(),
+            (gbase + cranos_runtime::mp_table::MP_FP_GPA) as *mut u8,
+            mp.floating_pointer.len(),
+        );
+        core::ptr::copy_nonoverlapping(
+            mp.config_table.as_ptr(),
+            (gbase + cranos_runtime::mp_table::MP_CFG_GPA) as *mut u8,
+            mp.config_table.len(),
+        );
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2458,6 +2483,7 @@ impl VmExecState<'_> {
 
     unsafe fn run_dedicated_ap(&mut self, ap_stop: &AtomicBool) {
         unsafe {
+            crate::svm_smp::clear_smp_service_stats_flag();
             SERVICE_EXIT_STATS.reset();
             crate::gpu_bridge::reset_service_ipi_skipped();
             let orig_efer = rdmsr(MSR_EFER);
@@ -2875,6 +2901,7 @@ async unsafe fn run_guest_sliced(
             window,
             surface,
             direct_gpu,
+            gpu_service_ctrl,
             venus_grant,
             npt: dynamic_npt,
             devices: smp_dev,
@@ -3759,8 +3786,6 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         return Err(String::from("truncated Linux bzImage payload"));
     }
     let payload = &bzimage[payload_off..];
-    let command_line = format!("{GPU_SERVICE_LINUX_CMDLINE} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000);
-    let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
@@ -3775,7 +3800,71 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     } else {
         1024
     };
-    let (blk_ro, dedicated_ap) = if let Some(ap_apic_id) = crate::smp::dedicated_ap_apic_id() {
+    let avail_aps = crate::smp::available_dedicated_aps();
+    let target_svc_vcpus = cranos_runtime::mp_table::gpu_service_vcpu_count(avail_aps);
+    let svc_smp_handles: Vec<crate::smp::ApHandle> = if target_svc_vcpus >= 2
+        && crate::svm_smp::try_acquire_smp_slot_for(crate::svm_smp::SmpSlot::GpuService)
+    {
+        let mut handles = Vec::with_capacity(target_svc_vcpus);
+        for _ in 0..target_svc_vcpus {
+            if let Some(h) = crate::smp::alloc_dedicated_ap() {
+                handles.push(h);
+            } else {
+                break;
+            }
+        }
+        if handles.len() >= 2 {
+            crate::kprintln!(
+                "[gpu-service] launching {}-vCPU SMP micro-VM on dedicated APs (vcpu0_apic={}, phys_cores={})",
+                handles.len(),
+                handles[0].apic_id,
+                crate::smp::physical_cores(),
+            );
+            handles
+        } else {
+            for h in handles {
+                crate::smp::cancel_unstarted_ap(h);
+            }
+            crate::svm_smp::release_smp_slot_for(crate::svm_smp::SmpSlot::GpuService);
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let use_smp = svc_smp_handles.len() >= 2;
+    let mp_tables = if use_smp {
+        let leaf1 = ring0::cpuid_read(1, 0);
+        Some(cranos_runtime::mp_table::build_mp_tables(
+            svc_smp_handles.len(),
+            leaf1.0,
+            leaf1.3 | (1 << 9),
+        )?)
+    } else {
+        None
+    };
+    let x2apic_opt = if use_smp { " x2apic_phys" } else { "" };
+    let command_line = format!(
+        "{GPU_SERVICE_LINUX_CMDLINE}{x2apic_opt} tsc_early_khz={}",
+        crate::cpu::tsc_hz() / 1000
+    );
+    let cmd = command_line.as_bytes();
+    let (blk_ro, dedicated_ap, smp_vcpus) = if use_smp {
+        AP_GPU_BLK_CHANNEL.reset();
+        (
+            crate::svm_mmio::BlkBacking::ApProxy {
+                len: blk_ro_file.size(),
+                channel: &AP_GPU_BLK_CHANNEL,
+            },
+            None,
+            Some((
+                crate::svm_smp::SmpVcpuReservation::new_for_slot(
+                    crate::svm_smp::SmpSlot::GpuService,
+                    svc_smp_handles,
+                ),
+                Some(blk_ro_file),
+            )),
+        )
+    } else if let Some(ap_apic_id) = crate::smp::dedicated_ap_apic_id() {
         AP_GPU_BLK_CHANNEL.reset();
         crate::kprintln!(
             "[gpu-service] launching on dedicated AP core (apic_id={ap_apic_id}, phys_cores={})",
@@ -3787,9 +3876,10 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 channel: &AP_GPU_BLK_CHANNEL,
             },
             Some((ap_apic_id, blk_ro_file)),
+            None,
         )
     } else {
-        (crate::svm_mmio::BlkBacking::File(blk_ro_file), None)
+        (crate::svm_mmio::BlkBacking::File(blk_ro_file), None, None)
     };
     let res = unsafe {
         run_guest_sliced(
@@ -3811,7 +3901,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 gpu_service_ctrl: true,
                 direct_gpu: false,
                 dedicated_ap,
-                smp_vcpus: None,
+                smp_vcpus,
                 venus_lease: None,
                 local_venus: None,
             },
@@ -3837,6 +3927,9 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x21C, initrd.len() as u32);
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C0, (gpa >> 32) as u32);
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C4, (initrd.len() as u64 >> 32) as u32);
+                }
+                if let Some(ref mp) = mp_tables {
+                    write_mp_tables_to_guest(gbase, mp);
                 }
                 write_linux_e820(gbase, BOOT_PARAMS_GPA, ram_bytes, true);
                 let clen = cmd.len().min(1023);
@@ -4084,16 +4177,7 @@ async fn workspace_job_ex(
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C4, (initrd.len() as u64 >> 32) as u32);
                 }
                 if let Some(ref mp) = mp_tables {
-                    core::ptr::copy_nonoverlapping(
-                        mp.floating_pointer.as_ptr(),
-                        (gbase + cranos_runtime::mp_table::MP_FP_GPA) as *mut u8,
-                        mp.floating_pointer.len(),
-                    );
-                    core::ptr::copy_nonoverlapping(
-                        mp.config_table.as_ptr(),
-                        (gbase + cranos_runtime::mp_table::MP_CFG_GPA) as *mut u8,
-                        mp.config_table.len(),
-                    );
+                    write_mp_tables_to_guest(gbase, mp);
                 }
                 write_linux_e820(gbase, BOOT_PARAMS_GPA, ram_bytes, direct_gpu);
                 let clen = cmd.len().min(1023);

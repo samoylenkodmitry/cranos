@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::guest_memory::GuestRamLayout;
-use cranos_runtime::mp_table::MAX_VM_VCPUS;
+use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vlapic::{
     APIC_BASE_EN, APIC_BASE_EXTD, HaltPollState, IcrAction, IpiDest, VirtualLapic,
@@ -66,8 +66,21 @@ struct VcpuDmaPages {
     host_vmcb_pa: u64,
 }
 
-static SMP_PAGES_LOCK: SpinMutex<Option<[VcpuDmaPages; MAX_VM_VCPUS]>> = SpinMutex::new(None);
+/// Independent SMP VM slot ownership so the shared GPU-service micro-VM and one
+/// multi-vCPU app guest (e.g. 6-vCPU VR game) can run concurrently on disjoint physical APs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SmpSlot {
+    App,
+    GpuService,
+}
+
+static SMP_APP_PAGES: SpinMutex<Option<[VcpuDmaPages; MAX_VM_VCPUS]>> = SpinMutex::new(None);
+static SMP_SVC_PAGES: SpinMutex<Option<[VcpuDmaPages; GPU_SERVICE_MAX_VCPUS]>> =
+    SpinMutex::new(None);
 static SMP_APP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SMP_SVC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SMP_SVC_DONE: AtomicBool = AtomicBool::new(true);
+static SMP_SVC_STATS_READY: AtomicBool = AtomicBool::new(false);
 static SMP_APP_INSTANCE: AtomicU64 = AtomicU64::new(0);
 pub static SMP_APP_BLK_CHANNEL: ApBlkChannel = ApBlkChannel::new();
 
@@ -130,29 +143,52 @@ impl AtomicExitStats {
 }
 
 static SMP_EXIT_STATS: AtomicExitStats = AtomicExitStats::new();
+static SMP_SVC_EXIT_STATS: AtomicExitStats = AtomicExitStats::new();
 
 pub(crate) fn record_ipi_skipped() {
     SMP_EXIT_STATS.0[ExitStat::IpiSkipped as usize].fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) fn exit_stats_json() -> String {
+fn format_exit_stats_json(stats: &AtomicExitStats, extra_ipi_skipped: u64) -> String {
     format!(
         "{{\"intr\":{},\"vintr\":{},\"hlt\":{},\"io\":{},\"msr\":{},\"x2apic_msr\":{},\"npf_lapic\":{},\"npf_pci\":{},\"npf_mmio\":{},\"vmmcall\":{},\"cpuid\":{},\"xsetbv\":{},\"halt_poll_hit\":{},\"ipi_skipped\":{}}}",
-        SMP_EXIT_STATS.load(ExitStat::Intr),
-        SMP_EXIT_STATS.load(ExitStat::Vintr),
-        SMP_EXIT_STATS.load(ExitStat::Hlt),
-        SMP_EXIT_STATS.load(ExitStat::Io),
-        SMP_EXIT_STATS.load(ExitStat::Msr),
-        SMP_EXIT_STATS.load(ExitStat::X2apicMsr),
-        SMP_EXIT_STATS.load(ExitStat::NpfLapic),
-        SMP_EXIT_STATS.load(ExitStat::NpfPci),
-        SMP_EXIT_STATS.load(ExitStat::NpfMmio),
-        SMP_EXIT_STATS.load(ExitStat::Vmmcall),
-        SMP_EXIT_STATS.load(ExitStat::Cpuid),
-        SMP_EXIT_STATS.load(ExitStat::Xsetbv),
-        SMP_EXIT_STATS.load(ExitStat::HaltPollHit),
-        SMP_EXIT_STATS.load(ExitStat::IpiSkipped),
+        stats.load(ExitStat::Intr),
+        stats.load(ExitStat::Vintr),
+        stats.load(ExitStat::Hlt),
+        stats.load(ExitStat::Io),
+        stats.load(ExitStat::Msr),
+        stats.load(ExitStat::X2apicMsr),
+        stats.load(ExitStat::NpfLapic),
+        stats.load(ExitStat::NpfPci),
+        stats.load(ExitStat::NpfMmio),
+        stats.load(ExitStat::Vmmcall),
+        stats.load(ExitStat::Cpuid),
+        stats.load(ExitStat::Xsetbv),
+        stats.load(ExitStat::HaltPollHit),
+        stats.load(ExitStat::IpiSkipped).saturating_add(extra_ipi_skipped),
     )
+}
+
+pub(crate) fn exit_stats_json() -> String {
+    format_exit_stats_json(&SMP_EXIT_STATS, 0)
+}
+
+pub(crate) fn smp_service_exit_stats_json() -> Option<String> {
+    SMP_SVC_STATS_READY.load(Ordering::Acquire).then(|| {
+        format_exit_stats_json(&SMP_SVC_EXIT_STATS, crate::gpu_bridge::service_ipi_skipped())
+    })
+}
+
+pub(crate) fn clear_smp_service_stats_flag() {
+    SMP_SVC_STATS_READY.store(false, Ordering::Release);
+}
+
+pub(crate) fn is_smp_service_active() -> bool {
+    SMP_SVC_ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn is_smp_service_done() -> bool {
+    SMP_SVC_DONE.load(Ordering::Acquire)
 }
 pub static SMP_APP_VOL_CHANNEL: ApBlkChannel = ApBlkChannel::new();
 static SMP_PROXY_PENDING: AtomicBool = AtomicBool::new(false);
@@ -173,29 +209,58 @@ pub fn smp_app_pending_instance() -> Option<u64> {
     }
 }
 
-/// Acquires the single multi-vCPU AP app slot. A second concurrent app falls back to 1 vCPU.
-pub fn try_acquire_smp_slot() -> bool {
-    SMP_APP_ACTIVE
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+/// Acquires an independent multi-vCPU AP VM slot (`App` or `GpuService`).
+pub(crate) fn try_acquire_smp_slot_for(slot: SmpSlot) -> bool {
+    let flag = match slot {
+        SmpSlot::App => &SMP_APP_ACTIVE,
+        SmpSlot::GpuService => &SMP_SVC_ACTIVE,
+    };
+    flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
 }
 
-pub fn release_smp_slot() {
-    SMP_APP_INSTANCE.store(0, Ordering::Release);
-    SMP_PROXY_PENDING.store(false, Ordering::Release);
-    SMP_APP_ACTIVE.store(false, Ordering::Release);
+pub(crate) fn release_smp_slot_for(slot: SmpSlot) {
+    match slot {
+        SmpSlot::App => {
+            SMP_APP_INSTANCE.store(0, Ordering::Release);
+            SMP_PROXY_PENDING.store(false, Ordering::Release);
+            SMP_APP_ACTIVE.store(false, Ordering::Release);
+        }
+        SmpSlot::GpuService => {
+            SMP_SVC_DONE.store(true, Ordering::Release);
+            SMP_SVC_ACTIVE.store(false, Ordering::Release);
+        }
+    }
 }
 
-/// RAII reservation of unstarted dedicated AP cores and the single SMP app slot.
+/// Acquires the single multi-vCPU AP app slot. A second concurrent app falls back to 1 vCPU.
+pub fn try_acquire_smp_slot() -> bool {
+    try_acquire_smp_slot_for(SmpSlot::App)
+}
+
+pub fn release_smp_slot() {
+    release_smp_slot_for(SmpSlot::App);
+}
+
+/// RAII reservation of unstarted dedicated AP cores and one SMP VM slot.
 /// Cancels every reserved AP and releases the SMP slot if launch fails or is cancelled
 /// before `run_smp_guest` takes ownership.
 pub(crate) struct SmpVcpuReservation {
+    slot: SmpSlot,
     handles: Vec<ApHandle>,
 }
 
 impl SmpVcpuReservation {
     pub fn new(handles: Vec<ApHandle>) -> Self {
-        Self { handles }
+        Self::new_for_slot(SmpSlot::App, handles)
+    }
+
+    pub fn new_for_slot(slot: SmpSlot, handles: Vec<ApHandle>) -> Self {
+        Self { slot, handles }
+    }
+
+    pub fn slot(&self) -> SmpSlot {
+        self.slot
     }
 
     pub fn len(&self) -> usize {
@@ -217,13 +282,15 @@ impl Drop for SmpVcpuReservation {
             for h in self.handles.drain(..) {
                 crate::smp::cancel_unstarted_ap(h);
             }
-            release_smp_slot();
+            release_smp_slot_for(self.slot);
         }
     }
 }
 
-fn ensure_vcpu_dma_pages() -> Result<[VcpuDmaPages; MAX_VM_VCPUS], String> {
-    let mut guard = SMP_PAGES_LOCK.lock();
+fn alloc_vcpu_dma_array<const N: usize>(
+    lock: &SpinMutex<Option<[VcpuDmaPages; N]>>,
+) -> Result<[VcpuDmaPages; N], String> {
+    let mut guard = lock.lock();
     if let Some(pages) = *guard {
         return Ok(pages);
     }
@@ -231,7 +298,7 @@ fn ensure_vcpu_dma_pages() -> Result<[VcpuDmaPages; MAX_VM_VCPUS], String> {
         vmcb_pa: 0,
         hsave_pa: 0,
         host_vmcb_pa: 0,
-    }; MAX_VM_VCPUS];
+    }; N];
     for slot in &mut pages {
         slot.vmcb_pa = mem::alloc_dma_zeroed(4096, 4096)
             .ok_or_else(|| String::from("SMP VMCB page allocation failed"))?;
@@ -242,6 +309,13 @@ fn ensure_vcpu_dma_pages() -> Result<[VcpuDmaPages; MAX_VM_VCPUS], String> {
     }
     *guard = Some(pages);
     Ok(pages)
+}
+
+fn ensure_vcpu_dma_pages(slot: SmpSlot, count: usize) -> Result<Vec<VcpuDmaPages>, String> {
+    match slot {
+        SmpSlot::App => Ok(alloc_vcpu_dma_array(&SMP_APP_PAGES)?[..count].to_vec()),
+        SmpSlot::GpuService => Ok(alloc_vcpu_dma_array(&SMP_SVC_PAGES)?[..count].to_vec()),
+    }
 }
 
 #[repr(align(64))]
@@ -480,6 +554,7 @@ pub(crate) struct SmpDevices<'a> {
 }
 
 struct SmpShared<'a> {
+    slot: SmpSlot,
     gbase: u64,
     ram_size: usize,
     ram_layout: GuestRamLayout,
@@ -491,6 +566,7 @@ struct SmpShared<'a> {
     pub(crate) window: Option<Window>,
     pub(crate) surface: Option<Binding>,
     pub(crate) direct_gpu: bool,
+    pub(crate) gpu_service_ctrl: bool,
     pub(crate) has_gpu_ctrl: bool,
     pub(crate) venus_grant: Option<(cranos_runtime::gpu_service::ClientGrant, bool)>,
     // Drop order matches `svm.rs`: `devices` (`pci_rt`) drops before `npt`.
@@ -500,11 +576,19 @@ struct SmpShared<'a> {
     pub(crate) vcpu0_pit_unmasked: AtomicBool,
     pub(crate) vcpu0_dev_irq_hint: AtomicBool,
     pub(crate) stop: AtomicBool,
+    pub(crate) live_vcpus: AtomicU32,
     notify: [VcpuNotify; MAX_VM_VCPUS],
     proxy: BspVmProxy,
 }
 
 impl<'a> SmpShared<'a> {
+    #[inline]
+    fn exit_stats(&self) -> &'static AtomicExitStats {
+        match self.slot {
+            SmpSlot::App => &SMP_EXIT_STATS,
+            SmpSlot::GpuService => &SMP_SVC_EXIT_STATS,
+        }
+    }
     fn bump_npt_gen(&self, sender_vcpu: u8) {
         self.npt_gen.fetch_add(1, Ordering::Release);
         for i in 0..self.vcpu_count {
@@ -602,9 +686,16 @@ struct DedicatedApGroupGuard<'s, 'a> {
 impl Drop for DedicatedApGroupGuard<'_, '_> {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        SMP_APP_BLK_CHANNEL.abort();
-        SMP_APP_VOL_CHANNEL.abort();
-        self.shared.proxy.abort();
+        match self.shared.slot {
+            SmpSlot::App => {
+                SMP_APP_BLK_CHANNEL.abort();
+                SMP_APP_VOL_CHANNEL.abort();
+                self.shared.proxy.abort();
+            }
+            SmpSlot::GpuService => {
+                crate::svm::AP_GPU_BLK_CHANNEL.abort();
+            }
+        }
         self.shared.wake_all_aps();
         let mut spins = 0u32;
         while !self.handles.iter().all(|&h| crate::smp::is_ap_done(h)) {
@@ -617,8 +708,16 @@ impl Drop for DedicatedApGroupGuard<'_, '_> {
         for &h in &self.handles {
             crate::smp::release_dedicated_ap_handle(h);
         }
-        crate::gpu_bridge::set_smp_client_wake_apic(None);
-        release_smp_slot();
+        match self.shared.slot {
+            SmpSlot::App => {
+                crate::gpu_bridge::set_smp_client_wake_apic(None);
+            }
+            SmpSlot::GpuService => {
+                crate::gpu_bridge::set_service_wake_apic(None);
+                crate::gpu_bridge::set_service_dedicated_ap(false);
+            }
+        }
+        release_smp_slot_for(self.shared.slot);
     }
 }
 
@@ -894,15 +993,25 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
         wrmsr(MSR_VM_HSAVE_PA, runner.pages.hsave_pa);
 
         while !shared.stop.load(Ordering::Acquire) {
+            if vcpu_id == 0
+                && shared.gpu_service_ctrl
+                && crate::gpu_bridge::is_service_stopping()
+            {
+                shared.stop.store(true, Ordering::Release);
+                shared.wake_all_aps();
+                break;
+            }
             let now = core::arch::x86_64::_rdtsc();
             if now.wrapping_sub(slice_start) >= slice_cycles {
                 crate::power::sync_current_core_policy(&mut policy_epoch);
                 if !halted {
                     crate::power::note_guest_activity(
-                        shared.direct_gpu || shared.venus_grant.is_some(),
+                        shared.direct_gpu
+                            || shared.gpu_service_ctrl
+                            || shared.venus_grant.is_some(),
                     );
                 }
-                SMP_EXIT_STATS.flush_from(&mut local_exits);
+                shared.exit_stats().flush_from(&mut local_exits);
                 slice_start = now;
             }
 
@@ -933,7 +1042,8 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
             // Lock `shared.devices` only when a host GPU MSI fired, Venus/gpu_ctrl is active,
             // legacy PIT IRQ 0 is unmasked, or a device MMIO/IO exit raised `vcpu0_dev_irq_hint`.
             if vcpu_id == 0 {
-                let msi_pending = shared.direct_gpu && crate::idt::has_gpu_msi_pending();
+                let msi_pending = (shared.direct_gpu || shared.gpu_service_ctrl)
+                    && crate::idt::has_gpu_msi_pending();
                 let eventinj_free = (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0;
                 let need_dev_poll = msi_pending
                     || (eventinj_free
@@ -1059,8 +1169,12 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                         notify.has_any_irr()
                             || vlapic.timer_due(ts)
                             || (vcpu_id == 0
-                                && (crate::idt::has_gpu_msi_pending()
+                                && (((shared.direct_gpu || shared.gpu_service_ctrl)
+                                    && crate::idt::has_gpu_msi_pending())
                                     || shared.vcpu0_dev_irq_hint.load(Ordering::Acquire)
+                                    || (shared.gpu_service_ctrl
+                                        && (crate::gpu_bridge::is_service_stopping()
+                                            || crate::gpu_bridge::has_service_tx()))
                                     || shared.venus_grant.is_some_and(|(g, nv)| {
                                         crate::gpu_bridge::has_guest_work_for_grant(g, nv)
                                     })))
@@ -1072,9 +1186,13 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     let poll_budget = halt_poll.poll_cycles();
                     if poll_budget > 0 {
                         let is_venus_vcpu0 = vcpu_id == 0 && shared.venus_grant.is_some();
+                        let is_service_vcpu0 = vcpu_id == 0 && shared.gpu_service_ctrl;
                         notify.polling.store(true, Ordering::Release);
                         if is_venus_vcpu0 {
                             crate::gpu_bridge::set_smp_client_polling(true);
+                        }
+                        if is_service_vcpu0 {
+                            crate::gpu_bridge::set_service_polling(true);
                         }
                         let mut hit = false;
                         loop {
@@ -1086,7 +1204,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             if poll_now.wrapping_sub(check_now) >= poll_budget {
                                 break;
                             }
-                            if vcpu_id == 0 && shared.direct_gpu {
+                            if vcpu_id == 0 && (shared.direct_gpu || shared.gpu_service_ctrl) {
                                 asm!("sti; pause; cli", options(nomem, nostack));
                                 if let ApHostTimer::Oneshot {
                                     expired_possible, ..
@@ -1099,11 +1217,14 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             }
                         }
                         // SeqCst barrier ensures any concurrent sender seeing `polling == true`
-                        // has already made its IRR bit or Venus/NVENC completion hint visible
+                        // has already made its IRR bit or Venus/NVENC/service hint visible
                         // before the next `check_wake` or `hlt`.
                         notify.polling.store(false, Ordering::SeqCst);
                         if is_venus_vcpu0 {
                             crate::gpu_bridge::set_smp_client_polling(false);
+                        }
+                        if is_service_vcpu0 {
+                            crate::gpu_bridge::set_service_polling(false);
                         }
                         if hit
                             || shared.stop.load(Ordering::Acquire)
@@ -1434,11 +1555,17 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                 } else {
                                     Ok(false)
                                 };
-                                if shared.direct_gpu && pci.npt_sync_count() != prev_syncs {
-                                    crate::gpu_bridge::update_direct_gpu_bar1(
-                                        pci.primary_bar1_mapping(),
-                                        false,
-                                    );
+                                if pci.npt_sync_count() != prev_syncs {
+                                    if shared.gpu_service_ctrl {
+                                        crate::gpu_bridge::update_service_bar1(
+                                            pci.primary_bar1_mapping(),
+                                        );
+                                    } else if shared.direct_gpu {
+                                        crate::gpu_bridge::update_direct_gpu_bar1(
+                                            pci.primary_bar1_mapping(),
+                                            false,
+                                        );
+                                    }
                                 }
                                 res.unwrap_or(false)
                             } else {
@@ -1577,11 +1704,17 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             } else {
                                 None
                             };
-                            if shared.direct_gpu && pci.npt_sync_count() != prev_syncs {
-                                crate::gpu_bridge::update_direct_gpu_bar1(
-                                    pci.primary_bar1_mapping(),
-                                    false,
-                                );
+                            if pci.npt_sync_count() != prev_syncs {
+                                if shared.gpu_service_ctrl {
+                                    crate::gpu_bridge::update_service_bar1(
+                                        pci.primary_bar1_mapping(),
+                                    );
+                                } else if shared.direct_gpu {
+                                    crate::gpu_bridge::update_direct_gpu_bar1(
+                                        pci.primary_bar1_mapping(),
+                                        false,
+                                    );
+                                }
                             }
                             ilen
                         } else {
@@ -2003,7 +2136,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
             }
         }
 
-        SMP_EXIT_STATS.flush_from(&mut local_exits);
+        shared.exit_stats().flush_from(&mut local_exits);
         if vcpu_id == 0 {
             let mut dev = shared.devices.lock();
             dev.guest_rax = rd_u64(v, SAVE_RAX);
@@ -2014,6 +2147,12 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
         }
         wrmsr(MSR_VM_HSAVE_PA, orig_hsave);
         wrmsr(MSR_EFER, orig_efer);
+        if shared.live_vcpus.fetch_sub(1, Ordering::AcqRel) == 1
+            && shared.slot == SmpSlot::GpuService
+        {
+            SMP_SVC_DONE.store(true, Ordering::Release);
+            crate::smp::wake_bsp();
+        }
     }
 }
 
@@ -2030,6 +2169,7 @@ pub(crate) struct SmpRunArgs<'a> {
     pub window: Option<Window>,
     pub surface: Option<Binding>,
     pub direct_gpu: bool,
+    pub gpu_service_ctrl: bool,
     pub venus_grant: Option<(cranos_runtime::gpu_service::ClientGrant, bool)>,
     pub npt: Option<NptTable>,
     pub devices: SmpDevices<'a>,
@@ -2042,23 +2182,39 @@ pub(crate) struct SmpRunArgs<'a> {
 pub(crate) async fn run_smp_guest<'a>(
     args: SmpRunArgs<'a>,
 ) -> Result<(Option<NptTable>, SmpDevices<'a>), String> {
+    let slot = args.reservation.slot();
     let vcpu_count = args.reservation.len();
-    if !(2..=MAX_VM_VCPUS).contains(&vcpu_count) {
+    let max_vcpus = match slot {
+        SmpSlot::App => MAX_VM_VCPUS,
+        SmpSlot::GpuService => GPU_SERVICE_MAX_VCPUS,
+    };
+    if !(2..=max_vcpus).contains(&vcpu_count) {
         return Err(String::from("invalid SMP vCPU handle count"));
     }
-    let dma_pages = ensure_vcpu_dma_pages()?;
+    let dma_pages = ensure_vcpu_dma_pages(slot, vcpu_count)?;
     let handles = args.reservation.into_handles();
     // Seed the lock-free UTC epoch anchor on BSP so `HC_CLOCK` runs directly on AP cores.
     let _ = crate::power::rtc_utc();
-    if args.direct_gpu || args.venus_grant.is_some() {
+    if args.direct_gpu || args.gpu_service_ctrl || args.venus_grant.is_some() {
         crate::power::pre_spin_for_gpu_workload();
     }
 
-    SMP_EXIT_STATS.reset();
-    SMP_APP_BLK_CHANNEL.reset();
-    SMP_APP_VOL_CHANNEL.reset();
+    match slot {
+        SmpSlot::App => {
+            SMP_EXIT_STATS.reset();
+            SMP_APP_BLK_CHANNEL.reset();
+            SMP_APP_VOL_CHANNEL.reset();
+        }
+        SmpSlot::GpuService => {
+            SMP_SVC_EXIT_STATS.reset();
+            crate::gpu_bridge::reset_service_ipi_skipped();
+            SMP_SVC_STATS_READY.store(true, Ordering::Release);
+            SMP_SVC_DONE.store(false, Ordering::Release);
+        }
+    }
     let has_gpu_ctrl = args.devices.mmio_bus.has_gpu_ctrl();
     let shared = Box::new(SmpShared {
+        slot,
         gbase: args.gbase,
         ram_size: args.ram_size,
         ram_layout: args.ram_layout,
@@ -2070,6 +2226,7 @@ pub(crate) async fn run_smp_guest<'a>(
         window: args.window,
         surface: args.surface,
         direct_gpu: args.direct_gpu,
+        gpu_service_ctrl: args.gpu_service_ctrl,
         has_gpu_ctrl,
         venus_grant: args.venus_grant,
         npt: SpinMutex::new(args.npt),
@@ -2078,17 +2235,26 @@ pub(crate) async fn run_smp_guest<'a>(
         vcpu0_dev_irq_hint: AtomicBool::new(true),
         devices: SpinMutex::new(args.devices),
         stop: AtomicBool::new(false),
+        live_vcpus: AtomicU32::new(vcpu_count as u32),
         notify: [const { VcpuNotify::new() }; MAX_VM_VCPUS],
         proxy: BspVmProxy::new(),
     });
     for (i, h) in handles.iter().enumerate() {
         shared.notify[i].host_apic_id.store(h.apic_id, Ordering::Release);
     }
-    if let Some(id) = args.surface {
-        SMP_APP_INSTANCE.store(id.instance, Ordering::Release);
-    }
-    if args.venus_grant.is_some() {
-        crate::gpu_bridge::set_smp_client_wake_apic(Some(handles[0].apic_id));
+    match slot {
+        SmpSlot::App => {
+            if let Some(id) = args.surface {
+                SMP_APP_INSTANCE.store(id.instance, Ordering::Release);
+            }
+            if args.venus_grant.is_some() {
+                crate::gpu_bridge::set_smp_client_wake_apic(Some(handles[0].apic_id));
+            }
+        }
+        SmpSlot::GpuService => {
+            crate::gpu_bridge::set_service_wake_apic(Some(handles[0].apic_id));
+            crate::gpu_bridge::set_service_dedicated_ap(true);
+        }
     }
 
     let runners = {
@@ -2135,24 +2301,47 @@ pub(crate) async fn run_smp_guest<'a>(
     let mut next_bar1_verify_ns = boot_start_ns.saturating_add(1_500_000_000);
     while !ap_guard.handles.iter().all(|&h| crate::smp::is_ap_done(h)) {
         let batch_deadline = crate::cpu::now_nanos().saturating_add(2_000_000);
-        loop {
-            let mut did_work = false;
-            if let Some(ref mut file) = bsp_blk_file
-                && SMP_APP_BLK_CHANNEL.service_once(file)
-            {
-                did_work = true;
+        match slot {
+            SmpSlot::GpuService => {
+                if let Some(ref mut file) = bsp_blk_file {
+                    while crate::svm::AP_GPU_BLK_CHANNEL.service_once(file) {
+                        if crate::cpu::now_nanos() >= batch_deadline {
+                            break;
+                        }
+                        // Catch immediate sequential block reads during boot without sleeping.
+                        let wait_until = crate::cpu::now_nanos().saturating_add(150_000);
+                        while !crate::svm::AP_GPU_BLK_CHANNEL.has_pending()
+                            && !ap_guard.handles.iter().all(|&h| crate::smp::is_ap_done(h))
+                            && crate::cpu::now_nanos() < wait_until
+                        {
+                            core::hint::spin_loop();
+                        }
+                    }
+                }
+                if crate::gpu_bridge::is_service_stopping() {
+                    shared.stop.store(true, Ordering::Release);
+                    shared.wake_all_aps();
+                }
             }
-            if let Some(ref mut vol) = bsp_vol
-                && SMP_APP_VOL_CHANNEL.service_volume_once(vol)
-            {
-                did_work = true;
-            }
-            if shared.proxy.service_once() {
-                did_work = true;
-            }
-            if !did_work || crate::cpu::now_nanos() >= batch_deadline {
-                break;
-            }
+            SmpSlot::App => loop {
+                let mut did_work = false;
+                if let Some(ref mut file) = bsp_blk_file
+                    && SMP_APP_BLK_CHANNEL.service_once(file)
+                {
+                    did_work = true;
+                }
+                if let Some(ref mut vol) = bsp_vol
+                    && SMP_APP_VOL_CHANNEL.service_volume_once(vol)
+                {
+                    did_work = true;
+                }
+                if shared.proxy.service_once() {
+                    did_work = true;
+                }
+                if !did_work || crate::cpu::now_nanos() >= batch_deadline {
+                    break;
+                }
+            },
         }
         let now_ns = crate::cpu::now_nanos();
         if shared.direct_gpu && !crate::fb::bar1_writes_allowed() && now_ns >= next_bar1_verify_ns {

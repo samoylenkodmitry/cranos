@@ -167,6 +167,8 @@ static bool write_exact_deadline(int fd, const void *buf, size_t len, int64_t de
     return true;
 }
 
+static uint8_t *g_tx_coalesce_buf = NULL;
+
 static bool send_msg_with_fd_deadline(int fd, uint16_t opcode, uint32_t status, uint32_t client_gen,
                                       uint64_t seq, const void *payload, uint32_t payload_len,
                                       int pass_fd, int64_t deadline_ns) {
@@ -183,8 +185,28 @@ static bool send_msg_with_fd_deadline(int fd, uint16_t opcode, uint32_t status, 
     hdr.seq = seq;
 
     if (pass_fd < 0) {
+        if (payload_len == 0) {
+            return write_exact_deadline(fd, &hdr, sizeof(hdr), deadline_ns);
+        }
+        size_t total = sizeof(hdr) + (size_t)payload_len;
+        if (payload_len <= 4096u) {
+            uint8_t stack_buf[sizeof(hdr) + 4096u];
+            memcpy(stack_buf, &hdr, sizeof(hdr));
+            memcpy(stack_buf + sizeof(hdr), payload, payload_len);
+            return write_exact_deadline(fd, stack_buf, total, deadline_ns);
+        }
+        if (!g_tx_coalesce_buf) {
+            g_tx_coalesce_buf = (uint8_t *)malloc(sizeof(hdr) + CRANOS_GPU_MAX_PAYLOAD);
+        }
+        if (g_tx_coalesce_buf) {
+            memcpy(g_tx_coalesce_buf, &hdr, sizeof(hdr));
+            memcpy(g_tx_coalesce_buf + sizeof(hdr), payload, payload_len);
+            return write_exact_deadline(fd, g_tx_coalesce_buf, total, deadline_ns);
+        }
         if (!write_exact_deadline(fd, &hdr, sizeof(hdr), deadline_ns)) return false;
-    } else {
+        return write_exact_deadline(fd, payload, payload_len, deadline_ns);
+    }
+    {
         const uint8_t *hp = (const uint8_t *)&hdr;
         size_t sent = 0;
         bool fd_sent = false;
@@ -1211,15 +1233,66 @@ static void close_events(struct client_slot *slot) {
     slot->events = -1;
 }
 
+struct host_rx_buf {
+    uint8_t buf[65536];
+    size_t pos;
+    size_t len;
+};
+
+static bool host_rx_read_exact(int fd, struct host_rx_buf *rx, void *dst, size_t want) {
+    uint8_t *out = (uint8_t *)dst;
+    size_t got = 0;
+    while (got < want) {
+        if (rx->pos < rx->len) {
+            size_t avail = rx->len - rx->pos;
+            size_t take = (want - got) < avail ? (want - got) : avail;
+            memcpy(out + got, rx->buf + rx->pos, take);
+            rx->pos += take;
+            got += take;
+            continue;
+        }
+        rx->pos = 0;
+        rx->len = 0;
+        if (want - got >= sizeof(rx->buf)) {
+            return read_exact_deadline(fd, out + got, want - got, -1);
+        }
+        ssize_t n = read(fd, rx->buf, sizeof(rx->buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        rx->len = (size_t)n;
+    }
+    return true;
+}
+
+static int recv_host_msg(int fd, struct host_rx_buf *rx, struct cranos_gpu_msg_hdr *hdr,
+                         uint8_t *payload_buf, size_t buf_cap) {
+    if (!host_rx_read_exact(fd, rx, hdr, sizeof(*hdr))) return -1;
+    if (hdr->magic != CRANOS_GPU_MAGIC || hdr->version != CRANOS_GPU_PROTO_VERSION
+        || hdr->reserved != 0) {
+        return -2;
+    }
+    if (hdr->payload_len > CRANOS_GPU_MAX_PAYLOAD || hdr->payload_len > buf_cap) {
+        return -2;
+    }
+    if (hdr->payload_len > 0 && !host_rx_read_exact(fd, rx, payload_buf, hdr->payload_len)) {
+        return -1;
+    }
+    return 0;
+}
+
 // The supervisor owns the wire and assigns each generation from the
 // private pipe. A renderer cannot provide another client's generation.
 // Drain ready fence notifications and any completed async NVENC encode
 // before servicing a ready host request, keeping Venus non-blocking while
 // hardware NVENC runs.
-static bool host_readable(int in_fd, int out_fd, uint8_t *resp_buf) {
+static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint8_t *resp_buf) {
     for (;;) {
+        bool have_buffered = in_rx && in_rx->pos < in_rx->len;
         struct pollfd fds[2 + CRANOS_GPU_MAX_CLIENTS];
-        fds[0] = (struct pollfd){.fd = in_fd, .events = POLLIN};
+        fds[0] = (struct pollfd){.fd = have_buffered ? -1 : in_fd, .events = POLLIN};
         for (unsigned i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++)
             fds[i + 1] = (struct pollfd){.fd = g_clients[i].events, .events = POLLIN};
         int nv_idx = 1 + CRANOS_GPU_MAX_CLIENTS;
@@ -1227,8 +1300,8 @@ static bool host_readable(int in_fd, int out_fd, uint8_t *resp_buf) {
             .fd = (g_nvenc_inflight.active && g_nvenc_fd >= 0) ? g_nvenc_fd : -1,
             .events = POLLIN,
         };
-        int timeout_ms = -1;
-        if (g_nvenc_inflight.active) {
+        int timeout_ms = have_buffered ? 0 : -1;
+        if (!have_buffered && g_nvenc_inflight.active) {
             int64_t rem_ns = g_nvenc_inflight.deadline_ns - monotonic_ns();
             if (rem_ns <= 0) {
                 timeout_ms = 0;
@@ -1258,7 +1331,7 @@ static bool host_readable(int in_fd, int out_fd, uint8_t *resp_buf) {
             && (fds[nv_idx].revents != 0 || monotonic_ns() >= g_nvenc_inflight.deadline_ns)) {
             if (!complete_inflight_nvenc_encode(out_fd, resp_buf)) return false;
         }
-        if (fds[0].revents) return true;
+        if (have_buffered || fds[0].revents) return true;
     }
 }
 
@@ -1543,11 +1616,12 @@ int main(int argc, char **argv) {
 
     uint8_t *req_buf = (uint8_t *)malloc(CRANOS_GPU_MAX_PAYLOAD);
     uint8_t *resp_buf = (uint8_t *)malloc(CRANOS_GPU_MAX_PAYLOAD);
-    if (!req_buf || !resp_buf) return 2;
+    struct host_rx_buf *in_rx = (struct host_rx_buf *)calloc(1, sizeof(*in_rx));
+    if (!req_buf || !resp_buf || !in_rx) return 2;
 
     struct cranos_gpu_msg_hdr hdr;
-    while (host_readable(in_fd, out_fd, resp_buf) &&
-           recv_msg(in_fd, &hdr, req_buf, CRANOS_GPU_MAX_PAYLOAD) == 0) {
+    while (host_readable(in_fd, in_rx, out_fd, resp_buf) &&
+           recv_host_msg(in_fd, in_rx, &hdr, req_buf, CRANOS_GPU_MAX_PAYLOAD) == 0) {
         reap_workers(out_fd);
 
         if (hdr.opcode == CRANOS_GPU_OP_HELLO) {
@@ -2130,5 +2204,8 @@ int main(int argc, char **argv) {
     }
     free(req_buf);
     free(resp_buf);
+    free(in_rx);
+    free(g_tx_coalesce_buf);
+    g_tx_coalesce_buf = NULL;
     return 0;
 }

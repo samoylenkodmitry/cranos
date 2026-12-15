@@ -1164,11 +1164,6 @@ impl VenusBridge {
                     return Ok(());
                 }
                 let cmd_slice = &req_bytes[32..32 + cmd_len];
-                let seq = self.alloc_seq();
-                let Ok(frame) = Frame::submit_cmd(grant.client_generation as u32, seq, hdr.ctx_id, cmd_slice) else {
-                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
-                    return Ok(());
-                };
                 let fence = if (hdr.flags & VIRTIO_GPU_FLAG_FENCE) != 0 && hdr.fence_id != 0 {
                     let ring_idx = if (hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) != 0 {
                         hdr.ring_idx as u32
@@ -1183,6 +1178,40 @@ impl VenusBridge {
                     Some((hdr.ctx_id, ring_idx, svc_fence))
                 } else {
                     None
+                };
+                if cmd_len == 0
+                    && let Some((ctx_id, ring_idx, service_fence_id)) = fence
+                {
+                    let fseq = self.alloc_seq();
+                    let fframe = Frame::create_fence(
+                        grant.client_generation as u32,
+                        fseq,
+                        ctx_id,
+                        0,
+                        ring_idx,
+                        service_fence_id,
+                    )?;
+                    self.enqueue_frame(&fframe)?;
+                    self.clients[client_idx].pending_count += 1;
+                    if !self.waiting_fences.iter().any(|wf| wf.grant == grant) {
+                        self.clients[client_idx].last_fence_poll_ns = None;
+                    }
+                    self.waiting_fences.push(WaitingFenceCompletion {
+                        grant,
+                        ctx_id,
+                        ring_idx,
+                        service_fence_id,
+                        create_fence_seq: fseq,
+                        token,
+                        hdr,
+                        resp_cap,
+                    });
+                    return Ok(());
+                }
+                let seq = self.alloc_seq();
+                let Ok(frame) = Frame::submit_cmd(grant.client_generation as u32, seq, hdr.ctx_id, cmd_slice) else {
+                    self.push_immediate_reply(client_idx, token, hdr, VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_cap);
+                    return Ok(());
                 };
                 self.enqueue_service_op(
                     client_idx,

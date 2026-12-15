@@ -1237,7 +1237,7 @@ fn poll_waiting_fences_paced_throttles_retries_and_resets_after_retirement() {
     pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
     let _ = bridge.pop_guest_completion(c1).unwrap();
 
-    // Submit fenced SUBMIT_3D #1 -> reply OK + empty CREATE_FENCE reply leaves fence waiting.
+    // Submit empty fenced SUBMIT_3D #1 -> fastpath skips no-op OP_SUBMIT_CMD and emits OP_CREATE_FENCE directly.
     let submit_fenced = |bridge: &mut VenusBridge, tok: u16, fid: u64| {
         let mut sub = ctrl_hdr(
             VIRTIO_GPU_CMD_SUBMIT_3D,
@@ -1252,21 +1252,9 @@ fn poll_waiting_fences_paced_throttles_retries_and_resets_after_retirement() {
         let tx = bridge.drain_service_tx(1 << 20);
         let mut dec = FrameDecoder::new();
         dec.push_bytes(&tx).unwrap();
-        let sc = dec.next_frame().unwrap().unwrap();
-        assert_eq!(sc.header.opcode, Opcode::SubmitCmd);
-        bridge
-            .push_service_rx(&reply_frame(
-                Opcode::SubmitCmd,
-                WireStatus::Ok,
-                c1.client_generation as u32,
-                sc.header.seq,
-                Vec::new(),
-            ))
-            .unwrap();
-        let tx2 = bridge.drain_service_tx(1 << 20);
-        dec.push_bytes(&tx2).unwrap();
         let cf = dec.next_frame().unwrap().unwrap();
         assert_eq!(cf.header.opcode, Opcode::CreateFence);
+        assert!(dec.next_frame().unwrap().is_none());
         let svc_fid = u64::from_le_bytes(cf.payload[16..24].try_into().unwrap());
         bridge
             .push_service_rx(&reply_frame(
@@ -1803,4 +1791,125 @@ fn display_cancel_requires_two_drawing_generations_and_preserves_the_survivor() 
         assert_eq!(bridge.client_display_copies(a), Some(2));
         assert_eq!(bridge.display_copies(), if reply_first { 4 } else { 3 });
     }
+}
+
+#[test]
+fn empty_fenced_submit_3d_skips_noop_submit_cmd_while_nonempty_submits_first() {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x0002_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 2).unwrap();
+    let mut revoked = Vec::new();
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+    let c1 = bridge
+        .register_client(ShmWindow::new(0x4_0000_0000, 16 << 20).unwrap(), 16 << 20, 800, 600)
+        .unwrap();
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+
+    // Create Venus context 1.
+    let mut ctx = ctrl_hdr(VIRTIO_GPU_CMD_CTX_CREATE, 0, 0, 1, 0);
+    ctx.extend_from_slice(&5u32.to_le_bytes());
+    ctx.extend_from_slice(&VIRTIO_GPU_CAPSET_VENUS.to_le_bytes());
+    ctx.extend_from_slice(b"venus");
+    ctx.resize(96, 0);
+    bridge.submit_guest_cmd(c1, 1, &ctx, 64).unwrap();
+    pump_mock_service(&mut bridge, None, &mut revoked, |_| 0);
+    assert_eq!(bridge.pop_guest_completion(c1).unwrap().token, 1);
+
+    // Empty fenced SUBMIT_3D (cmd_len == 0) skips OP_SUBMIT_CMD and emits OP_CREATE_FENCE directly.
+    let mut empty_sub = ctrl_hdr(
+        VIRTIO_GPU_CMD_SUBMIT_3D,
+        VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX,
+        42,
+        1,
+        2,
+    );
+    empty_sub.extend_from_slice(&0u32.to_le_bytes());
+    empty_sub.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(c1, 10, &empty_sub, 64).unwrap();
+    let frames = service_frames(&mut bridge);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].header.opcode, Opcode::CreateFence);
+    let svc_fid = u64::from_le_bytes(frames[0].payload[16..24].try_into().unwrap());
+    assert!(bridge.has_waiting_fences());
+
+    // Retiring that fence completes token 10 with VIRTIO_GPU_RESP_OK_NODATA.
+    let mut ev = Vec::new();
+    ev.extend_from_slice(&1u32.to_le_bytes());
+    ev.extend_from_slice(&2u32.to_le_bytes());
+    ev.extend_from_slice(&svc_fid.to_le_bytes());
+    bridge
+        .push_service_rx(&reply_frame(
+            Opcode::CreateFence,
+            WireStatus::Ok,
+            c1.client_generation as u32,
+            frames[0].header.seq,
+            ev,
+        ))
+        .unwrap();
+    let done = bridge.pop_guest_completion(c1).unwrap();
+    assert_eq!(done.token, 10);
+    assert_eq!(u32::from_le_bytes(done.reply[0..4].try_into().unwrap()), VIRTIO_GPU_RESP_OK_NODATA);
+    assert!(!bridge.has_waiting_fences());
+
+    // Error reply on direct OP_CREATE_FENCE completes the guest descriptor cleanly with ERR_UNSPEC.
+    let mut empty_sub_err = ctrl_hdr(
+        VIRTIO_GPU_CMD_SUBMIT_3D,
+        VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX,
+        43,
+        1,
+        2,
+    );
+    empty_sub_err.extend_from_slice(&0u32.to_le_bytes());
+    empty_sub_err.extend_from_slice(&0u32.to_le_bytes());
+    bridge.submit_guest_cmd(c1, 11, &empty_sub_err, 64).unwrap();
+    let err_frames = service_frames(&mut bridge);
+    assert_eq!(err_frames.len(), 1);
+    assert_eq!(err_frames[0].header.opcode, Opcode::CreateFence);
+    bridge
+        .push_service_rx(&reply_frame(
+            Opcode::CreateFence,
+            WireStatus::Renderer,
+            c1.client_generation as u32,
+            err_frames[0].header.seq,
+            Vec::new(),
+        ))
+        .unwrap();
+    let err_done = bridge.pop_guest_completion(c1).unwrap();
+    assert_eq!(err_done.token, 11);
+    assert_eq!(
+        u32::from_le_bytes(err_done.reply[0..4].try_into().unwrap()),
+        VIRTIO_GPU_RESP_ERR_UNSPEC
+    );
+    assert!(!bridge.has_waiting_fences());
+
+    // Non-empty fenced SUBMIT_3D (cmd_len == 4) still emits OP_SUBMIT_CMD first, then OP_CREATE_FENCE.
+    let mut nonempty_sub = ctrl_hdr(
+        VIRTIO_GPU_CMD_SUBMIT_3D,
+        VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX,
+        44,
+        1,
+        2,
+    );
+    nonempty_sub.extend_from_slice(&4u32.to_le_bytes());
+    nonempty_sub.extend_from_slice(&0u32.to_le_bytes());
+    nonempty_sub.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    bridge.submit_guest_cmd(c1, 12, &nonempty_sub, 64).unwrap();
+    let sub_frames = service_frames(&mut bridge);
+    assert_eq!(sub_frames.len(), 1);
+    assert_eq!(sub_frames[0].header.opcode, Opcode::SubmitCmd);
+    bridge
+        .push_service_rx(&reply_frame(
+            Opcode::SubmitCmd,
+            WireStatus::Ok,
+            c1.client_generation as u32,
+            sub_frames[0].header.seq,
+            Vec::new(),
+        ))
+        .unwrap();
+    let fence_frames = service_frames(&mut bridge);
+    assert_eq!(fence_frames.len(), 1);
+    assert_eq!(fence_frames[0].header.opcode, Opcode::CreateFence);
 }

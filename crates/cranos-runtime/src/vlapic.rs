@@ -346,24 +346,33 @@ fn highest_bit(bits: &[u64; 4]) -> Option<u8> {
     None
 }
 
-/// Converts remaining virtual LAPIC timer cycles into host LAPIC one-shot ticks when
-/// the deadline falls within the host's 1 ms periodic cadence, or `None` when the
-/// default 1 ms periodic timer is already early enough.
+/// Converts remaining virtual LAPIC timer cycles into host LAPIC one-shot ticks capped at
+/// `max_horizon_ms` milliseconds.
+///
+/// Using a multi-millisecond horizon (e.g. `16 ms` once legacy PIT IRQ 0 is masked) avoids
+/// interrupting active guest threads at `1 kHz` during `8.33 ms` 120 Hz frames while still
+/// waking on the exact sub-millisecond deadline and keeping long idle sleeps bounded.
 pub fn oneshot_host_lapic_ticks(
     rem_cycles: u64,
     tsc_hz: u64,
     host_ticks_per_ms: u32,
+    max_horizon_ms: u32,
 ) -> Option<u32> {
-    if tsc_hz == 0 || host_ticks_per_ms == 0 {
+    if tsc_hz == 0 || host_ticks_per_ms == 0 || max_horizon_ms == 0 {
         return None;
     }
     let cycles_per_ms = tsc_hz / 1000;
-    if cycles_per_ms == 0 || rem_cycles >= cycles_per_ms {
+    if cycles_per_ms == 0 {
         return None;
+    }
+    let max_ticks = host_ticks_per_ms.saturating_mul(max_horizon_ms).max(1);
+    let max_cycles = cycles_per_ms.saturating_mul(max_horizon_ms as u64);
+    if rem_cycles >= max_cycles {
+        return Some(max_ticks);
     }
     let num = (rem_cycles as u128)
         .saturating_mul(host_ticks_per_ms as u128)
         .saturating_add((cycles_per_ms - 1) as u128);
-    let ticks = (num / (cycles_per_ms as u128)) as u32;
-    Some(ticks.clamp(1, host_ticks_per_ms))
+    let ticks = (num / (cycles_per_ms as u128)).min(max_ticks as u128) as u32;
+    Some(ticks.clamp(1, max_ticks))
 }

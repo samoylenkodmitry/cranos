@@ -68,10 +68,45 @@ pub unsafe extern "C" fn sys_rand(recv_buf: *mut u32, words: usize) {
     }
 }
 
+fn cpu_has_rdrand() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let supported = (core::arch::x86_64::__cpuid(1).ecx & (1u32 << 30)) != 0;
+    CACHED.store(if supported { 2 } else { 1 }, Ordering::Relaxed);
+    supported
+}
+
+fn try_rdrand_u64() -> Option<u64> {
+    if !cpu_has_rdrand() {
+        return None;
+    }
+    for _ in 0..10 {
+        let val: u64;
+        let ok: u8;
+        unsafe {
+            core::arch::asm!(
+                "rdrand {val}",
+                "setc {ok}",
+                val = out(reg) val,
+                ok = out(reg_byte) ok,
+                options(nomem, nostack),
+            );
+        }
+        if ok != 0 {
+            return Some(val);
+        }
+    }
+    None
+}
+
 /// Bare-metal `getrandom 0.4` custom backend activated via `--cfg getrandom_backend="custom"`.
-/// Uses x86_64 hardware `RDTSC` mixed with SplitMix64 (matching `sys_rand`, plus atomic counter
-/// so back-to-back calls within one cycle never repeat).
-#[cfg(feature = "desktop-demo")]
+/// Pulls hardware entropy from x86_64 `RDRAND` when supported by CPUID, mixed with `RDTSC` and an
+/// atomic counter (falling back to SplitMix64 on virtual CPUs without `RDRAND`).
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn __getrandom_v03_custom(
     dest: *mut u8,
@@ -84,14 +119,19 @@ pub unsafe extern "Rust" fn __getrandom_v03_custom(
     }
     let tsc = unsafe { core::arch::x86_64::_rdtsc() };
     let ctr = COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-    let mut z = tsc ^ ctr;
+    let mut z = tsc ^ ctr ^ try_rdrand_u64().unwrap_or(0);
     let mut off = 0usize;
     while off < len {
-        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut x = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        x ^= x >> 31;
-        let bytes = x.to_le_bytes();
+        let word = if let Some(hw) = try_rdrand_u64() {
+            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            hw ^ z.rotate_left(17)
+        } else {
+            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut x = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        };
+        let bytes = word.to_le_bytes();
         let take = (len - off).min(8);
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), dest.add(off), take);

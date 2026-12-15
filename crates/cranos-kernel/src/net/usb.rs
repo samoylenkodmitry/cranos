@@ -2,6 +2,7 @@
 //! driver and one scoped VR guest (`usb0` TAP interface).
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use cranos_runtime::{
     surface::Binding,
     usb_ncm::{NtbParams, UsbNetBridge},
@@ -76,6 +77,26 @@ pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
     } else {
         b.guest_recv(id, page)
     }
+}
+
+#[expect(dead_code)]
+pub fn set_host_active(active: bool) {
+    bridge().set_host_active(active);
+}
+
+#[expect(dead_code)]
+pub fn device_mac() -> [u8; 6] {
+    bridge().device_mac()
+}
+
+#[expect(dead_code)]
+pub fn host_recv() -> Option<Vec<u8>> {
+    bridge().host_recv()
+}
+
+#[expect(dead_code)]
+pub fn host_send(frame: &[u8]) -> bool {
+    bridge().host_send(frame)
 }
 
 pub fn status_json() -> String {

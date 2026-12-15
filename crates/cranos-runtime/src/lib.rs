@@ -40,6 +40,7 @@ pub mod svm_xstate;
 pub mod tasks;
 pub mod touchpad;
 pub mod usb_adb;
+pub mod usb_ipv6;
 pub mod usb_ncm;
 pub mod vlapic;
 pub mod xhci_quirks;

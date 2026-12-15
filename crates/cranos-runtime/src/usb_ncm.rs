@@ -489,6 +489,7 @@ pub struct UsbNetStats {
 #[derive(Default)]
 pub struct UsbNetBridge {
     owner: Option<Binding>,
+    host_active: bool,
     link_up: bool,
     vendor: u16,
     product: u16,
@@ -508,6 +509,7 @@ impl UsbNetBridge {
     pub const fn new() -> Self {
         Self {
             owner: None,
+            host_active: false,
             link_up: false,
             vendor: 0,
             product: 0,
@@ -585,9 +587,58 @@ impl UsbNetBridge {
         self.owner == Some(id) && !self.rx_queue.is_empty()
     }
 
-    /// Enqueues an inbound Ethernet frame decoded from USB CDC-NCM for the active VR guest.
+    /// Enables or disables direct bare-metal host L2 frame delivery when no guest holds a lease.
+    pub fn set_host_active(&mut self, active: bool) {
+        self.host_active = active;
+        if !active && self.owner.is_none() {
+            self.rx_queue.clear();
+            self.tx_queue.clear();
+        }
+    }
+
+    /// Returns the attached USB gadget MAC address (or all zeroes when detached).
+    pub const fn device_mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    /// Pops one inbound USB CDC-NCM Ethernet frame for the bare-metal host when no guest lease is held.
+    pub fn host_recv(&mut self) -> Option<Vec<u8>> {
+        if self.owner.is_some() || !self.host_active {
+            return None;
+        }
+        self.rx_queue.pop_front()
+    }
+
+    /// Enqueues one outbound bare-metal host Ethernet frame toward USB Bulk-OUT when unleased.
+    pub fn host_send(&mut self, frame: &[u8]) -> bool {
+        if self.owner.is_some()
+            || !self.host_active
+            || !self.link_up
+            || frame.len() < MIN_ETH_FRAME
+            || frame.len() > MAX_ETH_FRAME
+        {
+            self.tx_dropped = self.tx_dropped.saturating_add(1);
+            return false;
+        }
+        if self.tx_queue.len() >= MAX_TX_QUEUED_FRAMES {
+            self.tx_dropped = self.tx_dropped.saturating_add(1);
+            self.tx_queue_drops = self.tx_queue_drops.saturating_add(1);
+            return false;
+        }
+        self.tx_queue.push_back(frame.to_vec());
+        if self.tx_queue.len() > self.tx_peak_queued {
+            self.tx_peak_queued = self.tx_queue.len();
+        }
+        self.tx_frames = self.tx_frames.saturating_add(1);
+        true
+    }
+
+    /// Enqueues an inbound Ethernet frame decoded from USB CDC-NCM for the active VR guest or host.
     pub fn push_from_usb(&mut self, frame: &[u8]) {
-        if self.owner.is_none() || frame.len() < MIN_ETH_FRAME || frame.len() > MAX_ETH_FRAME {
+        if (self.owner.is_none() && !self.host_active)
+            || frame.len() < MIN_ETH_FRAME
+            || frame.len() > MAX_ETH_FRAME
+        {
             return;
         }
         if self.rx_queue.len() >= MAX_QUEUED_FRAMES {

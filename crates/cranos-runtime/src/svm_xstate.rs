@@ -44,15 +44,23 @@ pub const fn validate_guest_xsetbv(
     Some(val)
 }
 
-/// Filters guest `CPUID(1).ECX`, hiding `MWAIT`, `x2APIC`, and `TSC_DEADLINE`, setting
-/// `HYPERVISOR`, exposing `XSAVE`/`AVX`/`FMA`/`F16C` only when `xsave_enabled`, and
-/// mirroring `OSXSAVE` (bit 27) directly from the guest's `CR4.OSXSAVE` (bit 18).
-pub const fn filter_cpuid_leaf1_ecx(ecx: u32, guest_cr4: u64, xsave_enabled: bool) -> u32 {
+/// Filters guest `CPUID(1).ECX`, hiding `MWAIT` and `TSC_DEADLINE`, setting `HYPERVISOR`,
+/// exposing `x2APIC` (bit 21) only when `x2apic_enabled`, exposing `XSAVE`/`AVX`/`FMA`/`F16C`
+/// only when `xsave_enabled`, and mirroring `OSXSAVE` (bit 27) directly from guest `CR4.OSXSAVE`.
+pub const fn filter_cpuid_leaf1_ecx(
+    ecx: u32,
+    guest_cr4: u64,
+    xsave_enabled: bool,
+    x2apic_enabled: bool,
+) -> u32 {
     let mut hide = (1u32 << 3) | (1u32 << 21) | (1u32 << 24) | (1u32 << 27);
     if !xsave_enabled {
         hide |= (1u32 << 12) | (1u32 << 26) | (1u32 << 28) | (1u32 << 29);
     }
     let mut out = (ecx & !hide) | (1u32 << 31);
+    if x2apic_enabled {
+        out |= 1u32 << 21;
+    }
     if xsave_enabled && (guest_cr4 & (1u64 << 18)) != 0 {
         out |= 1u32 << 27;
     }

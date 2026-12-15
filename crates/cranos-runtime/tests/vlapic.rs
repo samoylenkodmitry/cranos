@@ -1,5 +1,6 @@
 use cranos_runtime::vlapic::{
-    IcrAction, IpiDest, VLAPIC_BUS_HZ, VirtualLapic, oneshot_host_lapic_ticks,
+    IcrAction, IpiDest, VLAPIC_BUS_HZ, VirtualLapic, cpuid_x2apic_topology_leaf,
+    oneshot_host_lapic_ticks,
 };
 
 #[test]
@@ -138,4 +139,75 @@ fn sub_millisecond_timer_deadline_and_host_oneshot_ticks() {
     assert_eq!(oneshot_host_lapic_ticks(100, 0, host_ticks_per_ms, 16), None);
     assert_eq!(oneshot_host_lapic_ticks(100, tsc_hz, 0, 16), None);
     assert_eq!(oneshot_host_lapic_ticks(100, tsc_hz, host_ticks_per_ms, 0), None);
+}
+
+#[test]
+fn x2apic_msr_interface_handles_id_ldr_eoi_icr_self_ipi_timer_and_topology() {
+    let tsc_hz = 3_000_000_000u64;
+    let mut lapic = VirtualLapic::new(3, tsc_hz);
+    // Disabled before MSR_IA32_APIC_BASE.EXTD is set.
+    assert!(!lapic.is_x2apic());
+    assert_eq!(lapic.x2apic_read_msr(0x802, 0, &[0; 4]), None);
+    assert_eq!(lapic.x2apic_write_msr(0x80B, 0, 0), None);
+
+    lapic.set_x2apic(true);
+    assert_eq!(lapic.x2apic_read_msr(0x802, 0, &[0; 4]), Some(3));
+    assert_eq!(lapic.x2apic_read_msr(0x803, 0, &[0; 4]), Some(0x0005_0014));
+    assert_eq!(lapic.x2apic_read_msr(0x80D, 0, &[0; 4]), Some(1 << 3));
+    assert!(lapic.matches_dest(IpiDest::LogicalX2(1 << 3), 0));
+    assert!(!lapic.matches_dest(IpiDest::LogicalX2(1 << 2), 0));
+    assert!(!lapic.matches_dest(IpiDest::LogicalX2((1 << 16) | (1 << 3)), 0));
+
+    // Enable SVR + arm one-shot timer via x2APIC MSRs (0x80F, 0x83E, 0x832, 0x838).
+    assert_eq!(lapic.x2apic_write_msr(0x80F, 0x01FF, 0), Some(IcrAction::None));
+    assert_eq!(lapic.x2apic_write_msr(0x83E, 0xB, 0), Some(IcrAction::None));
+    assert_eq!(lapic.x2apic_write_msr(0x832, 0xEC, 0), Some(IcrAction::None));
+    let ticks_1ms = (VLAPIC_BUS_HZ / 1000) as u64;
+    assert_eq!(lapic.x2apic_write_msr(0x838, ticks_1ms, 1_000), Some(IcrAction::None));
+    assert_eq!(lapic.next_timer_deadline(), Some(1_000 + 3_000_000));
+    assert_eq!(lapic.poll_timer(1_000 + 3_000_000), Some(0xEC));
+
+    // Single 64-bit ICR write: physical target 5, vector 0xFD.
+    let icr_phys = (5u64 << 32) | 0x0000_40FD;
+    assert_eq!(
+        lapic.x2apic_write_msr(0x830, icr_phys, 0),
+        Some(IcrAction::Fixed {
+            dest: IpiDest::Physical(5),
+            vector: 0xFD,
+        })
+    );
+    // Physical broadcast (0xFFFF_FFFF) and cluster logical destination.
+    let icr_bcast = (0xFFFF_FFFFu64 << 32) | 0x0000_40FC;
+    assert_eq!(
+        lapic.x2apic_write_msr(0x830, icr_bcast, 0),
+        Some(IcrAction::Fixed {
+            dest: IpiDest::Physical(0xFF),
+            vector: 0xFC,
+        })
+    );
+    let icr_logical = (((1u64 << 1) | (1u64 << 3)) << 32) | (1 << 11) | 0x0000_40FB;
+    assert_eq!(
+        lapic.x2apic_write_msr(0x830, icr_logical, 0),
+        Some(IcrAction::Fixed {
+            dest: IpiDest::LogicalX2((1 << 1) | (1 << 3)),
+            vector: 0xFB,
+        })
+    );
+    // SELF_IPI MSR (0x83F) and EOI MSR (0x80B).
+    assert_eq!(
+        lapic.x2apic_write_msr(0x83F, 0xF6, 0),
+        Some(IcrAction::Fixed {
+            dest: IpiDest::SelfOnly,
+            vector: 0xF6,
+        })
+    );
+    lapic.mark_in_service(0xFD);
+    assert_eq!(lapic.highest_isr(), Some(0xFD));
+    assert_eq!(lapic.x2apic_write_msr(0x80B, 0, 0), Some(IcrAction::None));
+    assert_eq!(lapic.highest_isr(), None);
+
+    // CPUID(0xB) Extended Topology reports exact x2APIC ID and core count.
+    assert_eq!(cpuid_x2apic_topology_leaf(0, 3, 6), (0, 1, 1 << 8, 3));
+    assert_eq!(cpuid_x2apic_topology_leaf(1, 3, 6), (3, 6, (2 << 8) | 1, 3));
+    assert_eq!(cpuid_x2apic_topology_leaf(2, 3, 6), (0, 0, 2, 3));
 }

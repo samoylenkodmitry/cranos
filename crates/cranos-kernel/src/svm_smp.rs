@@ -6,6 +6,7 @@
 //! Shared Venus (`render=venus+vcpus=N`) and Exclusive Direct-GPU (`render=direct+vcpus=N`).
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
@@ -16,7 +17,10 @@ use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::guest_memory::GuestRamLayout;
 use cranos_runtime::mp_table::MAX_VM_VCPUS;
 use cranos_runtime::surface::Binding;
-use cranos_runtime::vlapic::{IcrAction, IpiDest, VirtualLapic};
+use cranos_runtime::vlapic::{
+    APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, IpiDest, VirtualLapic, X2APIC_MSR_BASE,
+    X2APIC_MSR_END,
+};
 
 use crate::mem;
 use crate::npt::NptTable;
@@ -31,7 +35,8 @@ use crate::svm::{
     SAVE_CS, SAVE_CSTAR, SAVE_DR6, SAVE_DR7, SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_FS_BASE,
     SAVE_G_PAT, SAVE_GDTR, SAVE_GS, SAVE_GS_BASE, SAVE_IDTR, SAVE_KERNEL_GS_BASE, SAVE_LDTR,
     SAVE_LSTAR, SAVE_RAX, SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SFMASK, SAVE_SS, SAVE_STAR,
-    SAVE_TR, SvmProbePages, Uart16550, V_INTR_MASKING, VMCB_EVENTINJ, VMCB_EXITCODE,
+    SAVE_TR, SvmProbePages, Uart16550, V_INTR_MASKING, VMCB_CLEAN, VMCB_CLEAN_ALL, VMCB_CLEAN_CRX,
+    VMCB_CLEAN_INTERCEPTS, VMCB_CLEAN_NP, VMCB_CLEAN_TPR_IRQ, VMCB_EVENTINJ, VMCB_EXITCODE,
     VMCB_EXITINFO1, VMCB_EXITINFO2, VMCB_GUEST_ASID, VMCB_INT_CTL, VMCB_INT_SHADOW,
     VMCB_INTERCEPT_EXCEPTIONS, VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA,
     VMCB_MSRPM_BASE_PA, VMCB_N_CR3, VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMEXIT_CPUID,
@@ -63,6 +68,82 @@ static SMP_PAGES_LOCK: SpinMutex<Option<[VcpuDmaPages; MAX_VM_VCPUS]>> = SpinMut
 static SMP_APP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SMP_APP_INSTANCE: AtomicU64 = AtomicU64::new(0);
 pub static SMP_APP_BLK_CHANNEL: ApBlkChannel = ApBlkChannel::new();
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum ExitStat {
+    Intr = 0,
+    Vintr = 1,
+    Hlt = 2,
+    Io = 3,
+    Msr = 4,
+    X2apicMsr = 5,
+    NpfLapic = 6,
+    NpfPci = 7,
+    NpfMmio = 8,
+    Vmmcall = 9,
+    Cpuid = 10,
+    Xsetbv = 11,
+}
+
+const EXIT_STAT_COUNT: usize = 12;
+
+#[derive(Default)]
+struct LocalExitCounts([u64; EXIT_STAT_COUNT]);
+
+impl LocalExitCounts {
+    #[inline]
+    fn inc(&mut self, kind: ExitStat) {
+        self.0[kind as usize] += 1;
+    }
+}
+
+struct AtomicExitStats([AtomicU64; EXIT_STAT_COUNT]);
+
+impl AtomicExitStats {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; EXIT_STAT_COUNT])
+    }
+
+    fn reset(&self) {
+        for slot in &self.0 {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn flush_from(&self, local: &mut LocalExitCounts) {
+        for (dst, src) in self.0.iter().zip(local.0.iter_mut()) {
+            if *src != 0 {
+                dst.fetch_add(*src, Ordering::Relaxed);
+                *src = 0;
+            }
+        }
+    }
+
+    fn load(&self, kind: ExitStat) -> u64 {
+        self.0[kind as usize].load(Ordering::Relaxed)
+    }
+}
+
+static SMP_EXIT_STATS: AtomicExitStats = AtomicExitStats::new();
+
+pub(crate) fn exit_stats_json() -> String {
+    format!(
+        "{{\"intr\":{},\"vintr\":{},\"hlt\":{},\"io\":{},\"msr\":{},\"x2apic_msr\":{},\"npf_lapic\":{},\"npf_pci\":{},\"npf_mmio\":{},\"vmmcall\":{},\"cpuid\":{},\"xsetbv\":{}}}",
+        SMP_EXIT_STATS.load(ExitStat::Intr),
+        SMP_EXIT_STATS.load(ExitStat::Vintr),
+        SMP_EXIT_STATS.load(ExitStat::Hlt),
+        SMP_EXIT_STATS.load(ExitStat::Io),
+        SMP_EXIT_STATS.load(ExitStat::Msr),
+        SMP_EXIT_STATS.load(ExitStat::X2apicMsr),
+        SMP_EXIT_STATS.load(ExitStat::NpfLapic),
+        SMP_EXIT_STATS.load(ExitStat::NpfPci),
+        SMP_EXIT_STATS.load(ExitStat::NpfMmio),
+        SMP_EXIT_STATS.load(ExitStat::Vmmcall),
+        SMP_EXIT_STATS.load(ExitStat::Cpuid),
+        SMP_EXIT_STATS.load(ExitStat::Xsetbv),
+    )
+}
 pub static SMP_APP_VOL_CHANNEL: ApBlkChannel = ApBlkChannel::new();
 static SMP_PROXY_PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -171,10 +252,14 @@ impl VcpuNotify {
         }
     }
 
-    fn raise_vector(&self, vec: u8) {
+    fn raise_vector_local(&self, vec: u8) {
         let idx = (vec >> 5) as usize;
         let bit = 1u32 << (vec & 31);
         self.irr[idx].fetch_or(bit, Ordering::Release);
+    }
+
+    fn raise_vector_remote(&self, vec: u8) {
+        self.raise_vector_local(vec);
         crate::smp::wake_ap(self.host_apic_id.load(Ordering::Acquire));
     }
 
@@ -425,13 +510,17 @@ impl<'a> SmpShared<'a> {
             IcrAction::Fixed { dest, vector } => {
                 for target in 0..self.vcpu_count {
                     if self.matches_dest(target, dest, sender) {
-                        self.notify[target as usize].raise_vector(vector);
+                        if target == sender {
+                            self.notify[target as usize].raise_vector_local(vector);
+                        } else {
+                            self.notify[target as usize].raise_vector_remote(vector);
+                        }
                     }
                 }
             }
             IcrAction::Nmi { dest } => {
                 for target in 0..self.vcpu_count {
-                    if self.matches_dest(target, dest, sender) {
+                    if target != sender && self.matches_dest(target, dest, sender) {
                         crate::smp::wake_ap(
                             self.notify[target as usize].host_apic_id.load(Ordering::Acquire),
                         );
@@ -447,6 +536,7 @@ impl<'a> SmpShared<'a> {
             IpiDest::Logical(mask) => {
                 ((self.notify[target as usize].ldr.load(Ordering::Acquire) >> 24) as u8 & mask) != 0
             }
+            IpiDest::LogicalX2(mask) => VirtualLapic::matches_x2apic_logical(target, mask),
             IpiDest::SelfOnly => target == sender,
             IpiDest::AllIncludingSelf => true,
             IpiDest::AllExcludingSelf => target != sender,
@@ -659,6 +749,31 @@ fn sync_ap_host_timer(
     }
 }
 
+#[inline]
+unsafe fn arm_vintr(v: u64, vec: u8, vintr_armed: &mut bool, vmcb_clean: &mut u32) {
+    if !*vintr_armed {
+        unsafe {
+            wr_u32(v, VMCB_INT_CTL, V_IRQ_ARM);
+            wr_u8(v, VMCB_INT_CTL + 4, vec);
+            wr_u32(v, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR);
+        }
+        *vintr_armed = true;
+        *vmcb_clean &= !(VMCB_CLEAN_INTERCEPTS | VMCB_CLEAN_TPR_IRQ);
+    }
+}
+
+#[inline]
+unsafe fn clear_vintr(v: u64, vintr_armed: &mut bool, vmcb_clean: &mut u32) {
+    if *vintr_armed {
+        unsafe {
+            wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
+            wr_u32(v, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
+        }
+        *vintr_armed = false;
+        *vmcb_clean &= !(VMCB_CLEAN_INTERCEPTS | VMCB_CLEAN_TPR_IRQ);
+    }
+}
+
 extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
     let runner = unsafe { &*(ctx as *const VcpuRunner) };
     let shared = unsafe { &*runner.shared };
@@ -712,13 +827,26 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
     let mut guest_fx = XsaveState::reset_default();
     let mut guest_xcr0: u64 = 1;
     let mut vlapic = VirtualLapic::new(vcpu_id, shared.tsc_hz);
-    let mut apic_base: u64 = 0xFEE0_0800 | if vcpu_id == 0 { 0x100 } else { 0 };
+    // Pre-enable x2APIC on guest vCPU 0 (like modern x2APIC firmware handoff) so Linux
+    // `check_x2apic()` activates `x2apic_phys` directly without requiring an IOMMU IR table,
+    // replacing NPF xAPIC MMIO walks with single-instruction MSR EOI/ICR/timer exits.
+    // Secondary vCPUs reset in xAPIC mode on SIPI and switch to x2APIC via `MSR 0x1B` in
+    // Linux `x2apic_setup()`.
+    let mut apic_base: u64 = if vcpu_id == 0 {
+        vlapic.set_x2apic(true);
+        0xFEE0_0000 | APIC_BASE_EN | APIC_BASE_EXTD | 0x100
+    } else {
+        0xFEE0_0000 | APIC_BASE_EN
+    };
     let mut local_npt_gen = shared.npt_gen.load(Ordering::Acquire);
     let mut policy_epoch = 0u64;
     let slice_cycles = (shared.tsc_hz / 250).max(1);
     let mut slice_start = unsafe { core::arch::x86_64::_rdtsc() };
     let mut halted = false;
     let mut vintr_armed = false;
+    let vmcb_clean_supported = crate::svm::probe().vmcb_clean;
+    let mut vmcb_clean: u32 = 0;
+    let mut local_exits = LocalExitCounts::default();
     let host_ticks_per_ms = crate::smp::ap_lapic_ticks_per_ms();
     let mut host_timer = ApHostTimer::Periodic1ms;
     let mut present_buf: Vec<u8> = Vec::new();
@@ -738,20 +866,19 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                         shared.direct_gpu || shared.venus_grant.is_some(),
                     );
                 }
+                SMP_EXIT_STATS.flush_from(&mut local_exits);
                 slice_start = now;
             }
 
             // 1. Virtual LAPIC timer + cross-vCPU IPI IRR delivery.
             if let Some(tvec) = vlapic.poll_timer(now) {
-                notify.raise_vector(tvec);
+                notify.raise_vector_local(tvec);
             }
             let can_accept_irq = (rd_u64(v, SAVE_RFLAGS) & (1 << 9)) != 0
                 && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
                 && (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0;
-            if vintr_armed && can_accept_irq {
-                wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
-                wr_u32(v, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-                vintr_armed = false;
+            if can_accept_irq {
+                clear_vintr(v, &mut vintr_armed, &mut vmcb_clean);
             }
             let irr = notify.snapshot_irr();
             let deliverable = vlapic.select_deliverable(&irr);
@@ -760,16 +887,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     notify.clear_vector(vec);
                     vlapic.mark_in_service(vec);
                     wr_u64(v, VMCB_EVENTINJ, (1u64 << 31) | (vec as u64));
-                    if vintr_armed {
-                        wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
-                        wr_u32(v, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-                        vintr_armed = false;
-                    }
-                } else if !vintr_armed {
-                    wr_u32(v, VMCB_INT_CTL, V_IRQ_ARM);
-                    wr_u8(v, VMCB_INT_CTL + 4, vec);
-                    wr_u32(v, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR);
-                    vintr_armed = true;
+                    clear_vintr(v, &mut vintr_armed, &mut vmcb_clean);
+                } else {
+                    arm_vintr(v, vec, &mut vintr_armed, &mut vmcb_clean);
                 }
             }
 
@@ -812,20 +932,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                 notify.clear_vector(vec);
                                 vlapic.mark_in_service(vec);
                                 wr_u64(v, VMCB_EVENTINJ, (1u64 << 31) | (vec as u64));
-                                if vintr_armed {
-                                    wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
-                                    wr_u32(v, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-                                    vintr_armed = false;
-                                }
-                            } else if !vintr_armed {
-                                wr_u32(v, VMCB_INT_CTL, V_IRQ_ARM);
-                                wr_u8(v, VMCB_INT_CTL + 4, vec);
-                                wr_u32(
-                                    v,
-                                    VMCB_INTERCEPT_MISC1,
-                                    BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR,
-                                );
-                                vintr_armed = true;
+                                clear_vintr(v, &mut vintr_armed, &mut vmcb_clean);
+                            } else {
+                                arm_vintr(v, vec, &mut vintr_armed, &mut vmcb_clean);
                             }
                         }
                     }
@@ -843,6 +952,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                 || {
                                     flushed = true;
                                     wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                    vmcb_clean &= !VMCB_CLEAN_NP;
                                 },
                                 shared.gbase,
                                 shared.ram_size,
@@ -895,15 +1005,8 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                         }
                         let pic_pending =
                             ((d.pic_imr & 1) == 0 && d.pit.due(now)) || dev_pending;
-                        if pic_pending && !vintr_armed {
-                            wr_u32(v, VMCB_INT_CTL, V_IRQ_ARM);
-                            wr_u8(v, VMCB_INT_CTL + 4, d.pic_vec_base);
-                            wr_u32(
-                                v,
-                                VMCB_INTERCEPT_MISC1,
-                                BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR,
-                            );
-                            vintr_armed = true;
+                        if pic_pending {
+                            arm_vintr(v, d.pic_vec_base, &mut vintr_armed, &mut vmcb_clean);
                         }
                     }
                 }
@@ -953,6 +1056,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
             let cur_gen = shared.npt_gen.load(Ordering::Acquire);
             if cur_gen != local_npt_gen {
                 wr_u8(v, VMCB_TLB_CONTROL, 1);
+                vmcb_clean &= !VMCB_CLEAN_NP;
                 local_npt_gen = cur_gen;
             }
 
@@ -965,6 +1069,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                 false,
                 &mut host_timer,
             );
+            wr_u32(v, VMCB_CLEAN, if vmcb_clean_supported { vmcb_clean } else { 0 });
             run_vmrun_with_state(
                 v,
                 runner.pages.host_vmcb_pa,
@@ -975,6 +1080,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                 guest_xcr0,
             );
             wr_u8(v, VMCB_TLB_CONTROL, 0);
+            vmcb_clean = VMCB_CLEAN_ALL;
 
             let exit_code = rd_u64(v, VMCB_EXITCODE);
             let exit_info1 = rd_u64(v, VMCB_EXITINFO1);
@@ -982,6 +1088,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
 
             match exit_code {
                 VMEXIT_INTR | VMEXIT_NMI => {
+                    local_exits.inc(ExitStat::Intr);
                     if let ApHostTimer::Oneshot {
                         expired_possible, ..
                     } = &mut host_timer
@@ -997,32 +1104,38 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     }
                 }
                 VMEXIT_VINTR => {
-                    wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
-                    wr_u32(v, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-                    vintr_armed = false;
+                    local_exits.inc(ExitStat::Vintr);
+                    clear_vintr(v, &mut vintr_armed, &mut vmcb_clean);
                 }
                 VMEXIT_CPUID => {
+                    local_exits.inc(ExitStat::Cpuid);
                     let leaf = rd_u64(v, SAVE_RAX) as u32;
                     let sub = regs.rcx as u32;
                     let (mut a, mut b, mut c, mut d) = match leaf {
                         0x4000_0000 => (0x4000_0000, 0x6E61_7243, 0x694D_534F, 0x566F_7263),
+                        0xB => cranos_runtime::vlapic::cpuid_x2apic_topology_leaf(
+                            sub,
+                            vcpu_id,
+                            shared.vcpu_count,
+                        ),
                         0xD => cranos_runtime::svm_xstate::cpuid_xsave_leaf(
                             sub,
                             guest_xcr0,
                             host_xsave.map_or(0, |x| x.host_sub1_eax),
                             host_xsave.is_some(),
                         ),
-                        0xA | 0xB | 0xC | 0xF | 0x10 | 0x1F | 0x8000_001D | 0x8000_001E
+                        0xA | 0xC | 0xF | 0x10 | 0x1F | 0x8000_001D | 0x8000_001E
                         | 0x8000_001F => (0, 0, 0, 0),
                         _ => crate::ring0::cpuid_read(leaf, sub),
                     };
                     if leaf == 0 {
-                        a = a.min(if host_xsave.is_some() { 0xD } else { 0x9 });
+                        a = a.min(if host_xsave.is_some() { 0xD } else { 0xB });
                     } else if leaf == 1 {
                         c = cranos_runtime::svm_xstate::filter_cpuid_leaf1_ecx(
                             c,
                             rd_u64(v, SAVE_CR4),
                             host_xsave.is_some(),
+                            true,
                         );
                         b = (b & 0x0000_FFFF)
                             | ((vcpu_id as u32) << 24)
@@ -1061,17 +1174,61 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     wr_u64(v, SAVE_RIP, if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 2 });
                 }
                 VMEXIT_XSETBV => {
+                    local_exits.inc(ExitStat::Xsetbv);
                     handle_guest_xsetbv(v, &regs, host_xsave, &mut guest_xcr0);
                 }
                 VMEXIT_MSR => {
                     let msr = regs.rcx as u32;
                     let is_write = (exit_info1 & 1) != 0;
-                    if is_write {
+                    if (X2APIC_MSR_BASE..=X2APIC_MSR_END).contains(&msr) && vlapic.is_x2apic() {
+                        local_exits.inc(ExitStat::X2apicMsr);
+                        if is_write {
+                            let val = (rd_u64(v, SAVE_RAX) & 0xFFFF_FFFF) | (regs.rdx << 32);
+                            let now_tsc = if msr == 0x838 {
+                                core::arch::x86_64::_rdtsc()
+                            } else {
+                                0
+                            };
+                            if let Some(action) = vlapic.x2apic_write_msr(msr, val, now_tsc)
+                                && !matches!(action, IcrAction::None)
+                            {
+                                shared.dispatch_icr(vcpu_id, action);
+                            }
+                        } else {
+                            let now_tsc = if msr == 0x839 {
+                                core::arch::x86_64::_rdtsc()
+                            } else {
+                                0
+                            };
+                            let irr_snap = if (0x820..=0x827).contains(&msr) {
+                                notify.snapshot_irr()
+                            } else {
+                                [0; 4]
+                            };
+                            let val = vlapic
+                                .x2apic_read_msr(msr, now_tsc, &irr_snap)
+                                .unwrap_or(0);
+                            wr_u64(v, SAVE_RAX, val & 0xFFFF_FFFF);
+                            regs.rdx = val >> 32;
+                        }
+                    } else if is_write {
+                        local_exits.inc(ExitStat::Msr);
                         let val = (rd_u64(v, SAVE_RAX) & 0xFFFF_FFFF) | (regs.rdx << 32);
                         match msr {
-                            MSR_EFER => wr_u64(v, SAVE_EFER, val | EFER_SVME),
-                            0x0000_001B => apic_base = val,
-                            0x0000_0277 => wr_u64(v, SAVE_G_PAT, val),
+                            MSR_EFER => {
+                                wr_u64(v, SAVE_EFER, val | EFER_SVME);
+                                vmcb_clean &= !VMCB_CLEAN_CRX;
+                            }
+                            0x0000_001B => {
+                                apic_base = val;
+                                let x2 = (val & (APIC_BASE_EN | APIC_BASE_EXTD))
+                                    == (APIC_BASE_EN | APIC_BASE_EXTD);
+                                vlapic.set_x2apic(x2);
+                            }
+                            0x0000_0277 => {
+                                wr_u64(v, SAVE_G_PAT, val);
+                                vmcb_clean &= !VMCB_CLEAN_NP;
+                            }
                             0xC000_0081 => wr_u64(v, SAVE_STAR, val),
                             0xC000_0082 => wr_u64(v, SAVE_LSTAR, val),
                             0xC000_0083 => wr_u64(v, SAVE_CSTAR, val),
@@ -1082,6 +1239,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             _ => {}
                         }
                     } else {
+                        local_exits.inc(ExitStat::Msr);
                         let val = match msr {
                             MSR_EFER => rd_u64(v, SAVE_EFER) & !EFER_SVME,
                             0x0000_001B => apic_base,
@@ -1111,6 +1269,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     wr_u64(v, SAVE_RIP, if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 2 });
                 }
                 VMEXIT_IOIO => {
+                    local_exits.inc(ExitStat::Io);
                     let is_in = (exit_info1 & 1) != 0;
                     let is_str = (exit_info1 & (1 << 2)) != 0;
                     let port = ((exit_info1 >> 16) & 0xFFFF) as u16;
@@ -1178,6 +1337,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     let out = pci.io_write(port, width, rax as u32, npt, || {
                                         flushed = true;
                                         wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                        vmcb_clean &= !VMCB_CLEAN_NP;
                                     });
                                     if flushed {
                                         shared.bump_npt_gen(vcpu_id);
@@ -1238,6 +1398,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     let rip = rd_u64(v, SAVE_RIP);
                     let mut rax = rd_u64(v, SAVE_RAX);
                     if (LAPIC_BASE..LAPIC_END).contains(&exit_info2) {
+                        local_exits.inc(ExitStat::NpfLapic);
                         // Lock-free per-vCPU virtual xAPIC register access.
                         let mut icr_action = IcrAction::None;
                         let now_tsc = core::arch::x86_64::_rdtsc();
@@ -1310,6 +1471,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                                 .mmio_write(addr, width, val, npt, || {
                                                     flushed = true;
                                                     wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                                    vmcb_clean &= !VMCB_CLEAN_NP;
                                                 })
                                                 .is_err()
                                             {
@@ -1343,6 +1505,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             break;
                         }
                         if let Some(ilen) = pci_handled {
+                            local_exits.inc(ExitStat::NpfPci);
                             dev.mmio_exits = dev.mmio_exits.saturating_add(1);
                             wr_u64(v, SAVE_RAX, rax);
                             wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
@@ -1356,6 +1519,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             &mut rax,
                             &mut regs,
                         ) {
+                            local_exits.inc(ExitStat::NpfMmio);
                             dev.mmio_exits = dev.mmio_exits.saturating_add(1);
                             wr_u64(v, SAVE_RAX, rax);
                             wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
@@ -1368,6 +1532,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                         || {
                                             flushed = true;
                                             wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                            vmcb_clean &= !VMCB_CLEAN_NP;
                                         },
                                         shared.gbase,
                                         shared.ram_size,
@@ -1398,6 +1563,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     }
                 }
                 VMEXIT_VMMCALL => {
+                    local_exits.inc(ExitStat::Vmmcall);
                     let hc = rd_u64(v, SAVE_RAX);
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 3 };
@@ -1717,6 +1883,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     }
                 }
                 VMEXIT_HLT => {
+                    local_exits.inc(ExitStat::Hlt);
                     let nrip = rd_u64(v, VMCB_NEXT_RIP);
                     let next_pc = if nrip != 0 { nrip } else { rd_u64(v, SAVE_RIP) + 1 };
                     wr_u64(v, VMCB_INT_SHADOW, rd_u64(v, VMCB_INT_SHADOW) & !1);
@@ -1748,6 +1915,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
             }
         }
 
+        SMP_EXIT_STATS.flush_from(&mut local_exits);
         if vcpu_id == 0 {
             let mut dev = shared.devices.lock();
             dev.guest_rax = rd_u64(v, SAVE_RAX);
@@ -1798,6 +1966,7 @@ pub(crate) async fn run_smp_guest<'a>(
         crate::power::pre_spin_for_gpu_workload();
     }
 
+    SMP_EXIT_STATS.reset();
     SMP_APP_BLK_CHANNEL.reset();
     SMP_APP_VOL_CHANNEL.reset();
     let has_gpu_ctrl = args.devices.mmio_bus.has_gpu_ctrl();

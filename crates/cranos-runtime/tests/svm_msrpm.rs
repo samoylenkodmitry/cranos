@@ -83,14 +83,23 @@ fn guest_xsetbv_validation_and_cpuid_leaf_d_enforce_832_byte_avx_contract() {
         | (1 << 27)
         | (1 << 28)
         | (1 << 29);
-    let no_osxsave = filter_cpuid_leaf1_ecx(all_ecx, 0, true);
+    let no_osxsave = filter_cpuid_leaf1_ecx(all_ecx, 0, true, false);
     assert_eq!(
         no_osxsave,
         (1 << 12) | (1 << 26) | (1 << 28) | (1 << 29) | (1 << 31)
     );
-    let with_osxsave = filter_cpuid_leaf1_ecx(all_ecx, 1 << 18, true);
+    let with_osxsave = filter_cpuid_leaf1_ecx(all_ecx, 1 << 18, true, false);
     assert_eq!(with_osxsave, no_osxsave | (1 << 27));
-    assert_eq!(filter_cpuid_leaf1_ecx(all_ecx, 1 << 18, false), 1 << 31);
+    assert_eq!(filter_cpuid_leaf1_ecx(all_ecx, 1 << 18, false, false), 1 << 31);
+    // x2APIC bit (21) is explicitly set on SMP guests even if host CPUID.1:ECX[21] was 0.
+    assert_eq!(
+        filter_cpuid_leaf1_ecx(0, 1 << 18, true, true),
+        (1 << 21) | (1 << 27) | (1 << 31)
+    );
+    assert_eq!(
+        filter_cpuid_leaf1_ecx(all_ecx, 1 << 18, true, true),
+        with_osxsave | (1 << 21)
+    );
 
     // CPUID(7, 0).EBX keeps AVX2 when enabled and always strips AVX-512 (and RDT on SMP).
     let all_ebx = (1u32 << 5) | (1 << 12) | (1 << 15) | (1 << 16) | (1 << 31);

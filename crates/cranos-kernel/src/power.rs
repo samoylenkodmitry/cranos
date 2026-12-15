@@ -608,6 +608,10 @@ pub fn profile() -> PowerProfile {
     PowerProfile::from_u8(PROFILE.load(Ordering::Acquire))
 }
 
+pub fn thermal_tier() -> u8 {
+    THERMAL_TIER.load(Ordering::Acquire)
+}
+
 /// Hard thermal safety yield only above genuine emergency limits (CPU >= 97 C or GPU >= 92 C)
 /// so normal quiet operation up to 95 C stays completely unthrottled while preventing shutoffs.
 pub fn thermal_cooldown_ms() -> u64 {

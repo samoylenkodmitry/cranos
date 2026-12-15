@@ -1,6 +1,6 @@
 use cranos_runtime::power_policy::{
-    ACTIVE_HOLD_NS, FanCurve, PowerProfile, WorkloadState, evaluate_workload, is_within_hold,
-    select_fan_curves, select_pstate,
+    ACTIVE_HOLD_NS, FanCurve, PowerProfile, WorkloadState, advance_thermal_tier,
+    evaluate_workload, is_within_hold, select_fan_curves, select_pstate,
 };
 
 #[test]
@@ -78,4 +78,29 @@ fn quiet_and_turbo_profiles_preserve_explicit_user_choice() {
         select_fan_curves(PowerProfile::Turbo, idle),
         (FanCurve::Turbo, FanCurve::Turbo)
     );
+}
+
+#[test]
+fn thermal_tier_keeps_cpb_boost_until_93c_and_preserves_safety_clamps() {
+    // 86..92 C remains tier 0 (CPB boost ON) so warm Zen laptops stay at full single-thread boost.
+    let mut tier = 0;
+    for t in [75u8, 86, 88, 92] {
+        tier = advance_thermal_tier(tier, t);
+        assert_eq!(tier, 0, "expected tier 0 at {t} C");
+    }
+    // 93 C enters tier 1 (P0 without boost), hysteresis holds until <= 89 C.
+    tier = advance_thermal_tier(tier, 93);
+    assert_eq!(tier, 1);
+    assert_eq!(advance_thermal_tier(tier, 90), 1);
+    assert_eq!(advance_thermal_tier(tier, 89), 0);
+
+    // 96 C enters tier 2 (P1), 98 C enters tier 3 (P2), stepping down cleanly with hysteresis.
+    tier = advance_thermal_tier(1, 96);
+    assert_eq!(tier, 2);
+    assert_eq!(advance_thermal_tier(tier, 94), 2);
+    assert_eq!(advance_thermal_tier(tier, 93), 1);
+    tier = advance_thermal_tier(2, 98);
+    assert_eq!(tier, 3);
+    assert_eq!(advance_thermal_tier(tier, 96), 3);
+    assert_eq!(advance_thermal_tier(tier, 95), 2);
 }

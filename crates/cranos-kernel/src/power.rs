@@ -23,7 +23,8 @@ use crate::kprintln;
 use crate::serial::{inb, outb};
 use crate::smp;
 use cranos_runtime::power_policy::{
-    ACTIVE_HOLD_NS, FanCurve, evaluate_workload, is_within_hold, select_fan_curves, select_pstate,
+    ACTIVE_HOLD_NS, FanCurve, advance_thermal_tier, evaluate_workload, is_within_hold,
+    select_fan_curves, select_pstate,
 };
 pub use cranos_runtime::power_policy::PowerProfile;
 
@@ -629,27 +630,47 @@ pub fn thermal_cooldown_ms() -> u64 {
     }
 }
 
+fn pre_spin_fans(include_gpu: bool) {
+    let now = cpu::now_nanos().max(1);
+    LAST_BUSY_NS.store(now, Ordering::Relaxed);
+    if include_gpu {
+        LAST_GPU_BUSY_NS.store(now, Ordering::Relaxed);
+    }
+    let prof = profile();
+    if HAS_CLEVO_EC.load(Ordering::Acquire) && prof != PowerProfile::Quiet {
+        let m_cpu = MANUAL_CPU_FAN.load(Ordering::Acquire);
+        let m_gpu = MANUAL_GPU_FAN.load(Ordering::Acquire);
+        let cpu_floor: u8 = if prof == PowerProfile::Turbo { 215 } else { 185 };
+        let gpu_floor: u8 = if include_gpu {
+            if prof == PowerProfile::Turbo { 210 } else { 175 }
+        } else {
+            45
+        };
+        let cur_cpu = LAST_CPU_DUTY.load(Ordering::Relaxed);
+        let cur_gpu = LAST_GPU_DUTY.load(Ordering::Relaxed);
+        let next_cpu = if m_cpu > 0 { m_cpu } else { cur_cpu.max(cpu_floor) };
+        let next_gpu = if m_gpu > 0 { m_gpu } else { cur_gpu.max(gpu_floor) };
+        if next_cpu != cur_cpu || next_gpu != cur_gpu {
+            LAST_CPU_DUTY.store(next_cpu, Ordering::Release);
+            LAST_GPU_DUTY.store(next_gpu, Ordering::Release);
+            let _ = clevo_write_fan_duties(next_cpu, next_gpu);
+        }
+    }
+    LAST_TICK_NS.store(0, Ordering::Relaxed);
+    tick(!include_gpu);
+}
+
 /// Pre-spins the Clevo CPU fan immediately when an LLM prefill/generation starts in Auto
 /// or Turbo mode so the heatsink clears heat before Tctl reaches the 95-97 C step-down
 /// threshold instead of reacting 3-4 seconds late after P2 throttling already latched.
 pub fn pre_spin_for_workload() {
-    let now = cpu::now_nanos().max(1);
-    LAST_BUSY_NS.store(now, Ordering::Relaxed);
-    let prof = profile();
-    if HAS_CLEVO_EC.load(Ordering::Acquire) && prof != PowerProfile::Quiet {
-        let m_cpu = MANUAL_CPU_FAN.load(Ordering::Acquire);
-        if m_cpu == 0 {
-            let floor: u8 = if prof == PowerProfile::Turbo { 215 } else { 185 };
-            let cur_cpu = LAST_CPU_DUTY.load(Ordering::Relaxed);
-            if cur_cpu < floor {
-                let cur_gpu = LAST_GPU_DUTY.load(Ordering::Relaxed).max(45);
-                LAST_CPU_DUTY.store(floor, Ordering::Release);
-                let _ = clevo_write_fan_duties(floor, cur_gpu);
-            }
-        }
-    }
-    LAST_TICK_NS.store(0, Ordering::Relaxed);
-    tick(true);
+    pre_spin_fans(false);
+}
+
+/// Pre-spins CPU and GPU fans before launching a heavy Direct-GPU or Shared-Venus guest
+/// so the discrete GPU heatsink cools proactively before shaders and VR rendering start.
+pub fn pre_spin_for_gpu_workload() {
+    pre_spin_fans(true);
 }
 
 /// Records non-idle CPU (and optionally GPU/Venus/NVENC) work from a running guest VM so
@@ -737,29 +758,9 @@ pub fn tick(busy: bool) -> bool {
     let target_c = TARGET_TEMP_C.load(Ordering::Acquire);
     let shift_down = 95u8.saturating_sub(target_c);
 
-    // Load-aware P-state thresholds aligned to target_c (default 95 C):
-    //   tier 0 (< 84 C): P0 (3.5 GHz) + CPB boost ON
-    //   tier 1 (84..94 C): P0 (3.5 GHz) + CPB boost OFF (sustained 3.5 GHz!)
-    //   tier 2 (95..96 C): P1 (2.8 GHz) + CPB boost OFF
-    //   tier 3 (>= 97 C): P2 (2.2 GHz) + CPB boost OFF
+    // Load-aware P-state thresholds aligned to target_c (default 95 C) via `advance_thermal_tier`.
     let eff_cpu = cpu_t.saturating_add(shift_down);
-    let mut tier = THERMAL_TIER.load(Ordering::Relaxed);
-    if eff_cpu >= 98 {
-        tier = 3;
-    } else if eff_cpu >= 96 {
-        tier = tier.max(2);
-    } else if eff_cpu >= 86 {
-        tier = tier.max(1);
-    }
-    if tier == 3 && eff_cpu <= 95 {
-        tier = 2;
-    }
-    if tier == 2 && eff_cpu <= 93 {
-        tier = 1;
-    }
-    if tier == 1 && eff_cpu <= 82 {
-        tier = 0;
-    }
+    let tier = advance_thermal_tier(THERMAL_TIER.load(Ordering::Relaxed), eff_cpu);
     THERMAL_TIER.store(tier, Ordering::Relaxed);
 
     let prof = profile();

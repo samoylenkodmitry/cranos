@@ -12,6 +12,7 @@
 //! - Always-on bare-metal HTTP/1.1 + OpenAI-compatible LAN API server on port `8080`
 //!   (`/health`, `/sys`, `/v1/models`, `POST /v1/chat/completions`).
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -25,6 +26,7 @@ use crate::kprintln;
 use crate::mem;
 use crate::nvme;
 use crate::power;
+use crate::sync::SpinMutex;
 
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
@@ -255,7 +257,7 @@ impl NicHw {
         match self.kind {
             NicKind::Rtl8168 => {
                 let desc = unsafe { (self.tx_ring as *mut RtlDesc).add(self.tx_cur) };
-                let deadline = cpu::now_nanos() + 10_000_000;
+                let deadline = cpu::now_nanos() + 1_000_000;
                 while (unsafe { core::ptr::read_volatile(&(*desc).opts1) } & (1u32 << 31)) != 0 {
                     if cpu::now_nanos() >= deadline {
                         return false;
@@ -972,6 +974,57 @@ mod listener;
 use listener::{ApiConn, ApiConnState, ConnKind};
 pub mod usb;
 
+const DEFERRED_HOST_RX_CAP: usize = 64;
+
+/// Fixed-capacity ring buffering non-guest Ethernet frames popped from the NIC by an SMP AP core
+/// during `HC_NET_RECV` so BSP's `net::poll()` processes host ARP/ICMP/HTTP/VNC without drops or
+/// hot-path heap allocations.
+struct DeferredHostRx {
+    frames: Box<[[u8; BUF_SIZE]]>,
+    lens: [u16; DEFERRED_HOST_RX_CAP],
+    head: usize,
+    tail: usize,
+    count: usize,
+}
+
+impl DeferredHostRx {
+    fn new() -> Self {
+        Self {
+            frames: vec![[0u8; BUF_SIZE]; DEFERRED_HOST_RX_CAP].into_boxed_slice(),
+            lens: [0; DEFERRED_HOST_RX_CAP],
+            head: 0,
+            tail: 0,
+            count: 0,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.count >= DEFERRED_HOST_RX_CAP
+    }
+
+    fn push(&mut self, frame: &[u8]) -> bool {
+        if self.count >= DEFERRED_HOST_RX_CAP || frame.len() > BUF_SIZE {
+            return false;
+        }
+        self.frames[self.tail][..frame.len()].copy_from_slice(frame);
+        self.lens[self.tail] = frame.len() as u16;
+        self.tail = (self.tail + 1) % DEFERRED_HOST_RX_CAP;
+        self.count += 1;
+        true
+    }
+
+    fn pop_into(&mut self, out: &mut [u8]) -> Option<usize> {
+        if self.count == 0 {
+            return None;
+        }
+        let len = (self.lens[self.head] as usize).min(out.len());
+        out[..len].copy_from_slice(&self.frames[self.head][..len]);
+        self.head = (self.head + 1) % DEFERRED_HOST_RX_CAP;
+        self.count -= 1;
+        Some(len)
+    }
+}
+
 struct NetStack {
     nic: NicHw,
     ip: [u8; 4],
@@ -996,13 +1049,14 @@ struct NetStack {
     receive: listener::ReceiveStats,
     pending_reboot_at_ns: u64,
     pending_reboot_entry: Option<u16>,
+    deferred_host_rx: DeferredHostRx,
 }
 
 static NET_READY: AtomicBool = AtomicBool::new(false);
 static AIRGAP_MODE: AtomicBool = AtomicBool::new(false);
 static LAST_REMOTE_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_LEFT_S: AtomicU32 = AtomicU32::new(0);
-static mut NET_STATE: Option<NetStack> = None;
+static NET_STATE: SpinMutex<Option<NetStack>> = SpinMutex::new(None);
 
 pub fn is_airgap() -> bool {
     AIRGAP_MODE.load(Ordering::Acquire)
@@ -3120,6 +3174,70 @@ impl NetStack {
         }
     }
 
+    fn is_udp_broadcast(&self, proto: u8, dst_ip: [u8; 4]) -> bool {
+        proto == IP_PROTO_UDP
+            && (dst_ip == [255, 255, 255, 255]
+                || (self.mask != [0; 4]
+                    && dst_ip
+                        == [
+                            self.ip[0] | !self.mask[0],
+                            self.ip[1] | !self.mask[1],
+                            self.ip[2] | !self.mask[2],
+                            self.ip[3] | !self.mask[3],
+                        ]))
+    }
+
+    /// Drains NIC RX frames directly on an SMP AP core, delivering matching guest IPv4 traffic
+    /// straight into `guest::incoming` and queueing host frames for BSP `net::poll()`.
+    fn pump_guest_rx_ap(&mut self, budget: usize) {
+        let mut buf = [0u8; BUF_SIZE];
+        let mut woke_bsp = false;
+        for _ in 0..budget {
+            if self.deferred_host_rx.is_full() {
+                break;
+            }
+            let Some(n) = self.nic.recv_frame(&mut buf) else {
+                break;
+            };
+            let frame = &buf[..n];
+            if frame.len() < 14 {
+                continue;
+            }
+            let eth_type = u16::from_be_bytes([frame[12], frame[13]]);
+            let payload = &frame[14..];
+            if eth_type == ETH_TYPE_IPV4 && payload.len() >= 20 {
+                let ihl = ((payload[0] & 0x0F) as usize) * 4;
+                if ihl >= 20 && ihl <= payload.len() {
+                    let total_len =
+                        (u16::from_be_bytes([payload[2], payload[3]]) as usize).min(payload.len());
+                    if total_len >= ihl {
+                        let mut src_mac = [0u8; 6];
+                        src_mac.copy_from_slice(&frame[6..12]);
+                        let mut src_ip = [0u8; 4];
+                        let mut dst_ip = [0u8; 4];
+                        src_ip.copy_from_slice(&payload[12..16]);
+                        dst_ip.copy_from_slice(&payload[16..20]);
+                        self.arp_insert(src_ip, src_mac);
+
+                        if self.ip != [0; 4] && dst_ip != self.ip {
+                            if self.is_udp_broadcast(payload[9], dst_ip) {
+                                let _ = guest::incoming(self, &payload[..total_len]);
+                            }
+                            continue;
+                        }
+                        if guest::incoming(self, &payload[..total_len]) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if self.deferred_host_rx.push(frame) && !woke_bsp {
+                woke_bsp = true;
+                crate::smp::wake_bsp();
+            }
+        }
+    }
+
     /// Processes background ARP requests, ICMP Echo pings to us, and incoming HTTP API packets.
     fn handle_background_frame(&mut self, frame: &[u8]) {
         if frame.len() < 14 {
@@ -3162,17 +3280,7 @@ impl NetStack {
             self.arp_insert(src_ip, src_mac);
 
             if self.ip != [0; 4] && dst_ip != self.ip {
-                let is_udp_bcast = proto == IP_PROTO_UDP
-                    && (dst_ip == [255, 255, 255, 255]
-                        || (self.mask != [0; 4]
-                            && dst_ip
-                                == [
-                                    self.ip[0] | !self.mask[0],
-                                    self.ip[1] | !self.mask[1],
-                                    self.ip[2] | !self.mask[2],
-                                    self.ip[3] | !self.mask[3],
-                                ]));
-                if is_udp_bcast {
+                if self.is_udp_broadcast(proto, dst_ip) {
                     let _ = guest::incoming(self, &payload[..total_len]);
                 }
                 return;
@@ -3451,6 +3559,7 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         receive: listener::ReceiveStats::default(),
         pending_reboot_at_ns: 0,
         pending_reboot_entry: None,
+        deferred_host_rx: DeferredHostRx::new(),
     };
 
     let (up2, mbps2, full2) = stack.nic.link_status();
@@ -3499,9 +3608,7 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         stack.vnc_port()
     );
 
-    unsafe {
-        *(&raw mut NET_STATE) = Some(stack);
-    }
+    *NET_STATE.lock() = Some(stack);
     NET_READY.store(true, Ordering::Release);
     true
 }
@@ -3526,11 +3633,9 @@ pub fn set_active_model(session: Option<&crate::llm_session::LlmSession>) {
     if !is_ready() {
         return;
     }
-    unsafe {
-        if let Some(st) = (*(&raw mut NET_STATE)).as_mut() {
-            st.active_model_name = session.map(|s| s.model_name().to_owned()).unwrap_or_default();
-            st.inference = session.map(|s| s.inference());
-        }
+    if let Some(st) = NET_STATE.lock().as_mut() {
+        st.active_model_name = session.map(|s| s.model_name().to_owned()).unwrap_or_default();
+        st.inference = session.map(|s| s.inference());
     }
 }
 
@@ -3538,12 +3643,10 @@ pub fn ip_string() -> String {
     if !is_ready() {
         return String::from("offline");
     }
-    unsafe {
-        if let Some(st) = (*(&raw const NET_STATE)).as_ref() {
-            if st.ip != [0; 4] {
-                return format_ip(st.ip);
-            }
-        }
+    if let Some(st) = NET_STATE.lock().as_ref()
+        && st.ip != [0; 4]
+    {
+        return format_ip(st.ip);
     }
     String::from("no-ip")
 }
@@ -3555,29 +3658,27 @@ pub fn summary_line() -> String {
     if !is_ready() {
         return String::from("No supported Ethernet NIC");
     }
-    unsafe {
-        if let Some(st) = (*(&raw const NET_STATE)).as_ref() {
-            let (up, mbps, _) = st.nic.link_status();
-            if up && st.ip != [0; 4] {
-                format!(
-                    "{} {}Mbps | {}:{} KVM/API | :{} VNC",
-                    st.nic.name,
-                    mbps,
-                    format_ip(st.ip),
-                    API_PORT,
-                    st.vnc_port()
-                )
-            } else {
-                format!(
-                    "{} ({}) | MAC {}",
-                    st.nic.name,
-                    if up { "link UP, no DHCP" } else { "link DOWN" },
-                    format_mac(st.nic.mac)
-                )
-            }
+    if let Some(st) = NET_STATE.lock().as_ref() {
+        let (up, mbps, _) = st.nic.link_status();
+        if up && st.ip != [0; 4] {
+            format!(
+                "{} {}Mbps | {}:{} KVM/API | :{} VNC",
+                st.nic.name,
+                mbps,
+                format_ip(st.ip),
+                API_PORT,
+                st.vnc_port()
+            )
         } else {
-            String::from("offline")
+            format!(
+                "{} ({}) | MAC {}",
+                st.nic.name,
+                if up { "link UP, no DHCP" } else { "link DOWN" },
+                format_mac(st.nic.mac)
+            )
         }
+    } else {
+        String::from("offline")
     }
 }
 
@@ -3587,13 +3688,11 @@ pub fn has_pending_tx() -> bool {
     if !is_ready() {
         return false;
     }
-    unsafe {
-        if let Some(st) = (*(&raw const NET_STATE)).as_ref() {
-            if st.pending_reboot_at_ns != 0 {
-                return true;
-            }
-            return st.api_conns.iter().any(ApiConn::has_unsent_or_inflight);
+    if let Some(st) = NET_STATE.lock().as_ref() {
+        if st.pending_reboot_at_ns != 0 {
+            return true;
         }
+        return st.api_conns.iter().any(ApiConn::has_unsent_or_inflight);
     }
     false
 }
@@ -3605,8 +3704,9 @@ pub fn poll() {
     }
     let mut trigger_reboot = false;
     let mut reboot_entry: Option<u16> = None;
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+    {
+        let mut guard = NET_STATE.lock();
+        let Some(st) = guard.as_mut() else {
             return;
         };
         let now = cpu::now_nanos();
@@ -3642,6 +3742,9 @@ pub fn poll() {
             st.send_udp([0xFF; 6], src_ip, [255; 4], 9999, 9999, msg.as_bytes());
         }
         let mut buf = [0u8; BUF_SIZE];
+        while let Some(n) = st.deferred_host_rx.pop_into(&mut buf) {
+            st.handle_background_frame(&buf[..n]);
+        }
         for _ in 0..128 {
             let Some(n) = st.nic.recv_frame(&mut buf) else {
                 break;
@@ -3693,26 +3796,36 @@ pub fn shutdown_for_reboot() {
     if !NET_READY.swap(false, Ordering::AcqRel) {
         return;
     }
-    unsafe {
-        if let Some(st) = (*(&raw const NET_STATE)).as_ref() {
-            match st.nic.kind {
-                NicKind::Rtl8168 => {
-                    w16(st.nic.mmio, 0x3C, 0); // IntrMask = 0
-                    w8(st.nic.mmio, 0x37, 0);  // ChipCmd = 0 (disable RX/TX DMA)
-                }
-                NicKind::E1000 => {
-                    w32(st.nic.mmio, 0x00D8, u32::MAX); // IMC
-                    w32(st.nic.mmio, 0x0100, 0);        // RCTL
-                    w32(st.nic.mmio, 0x0400, 0);        // TCTL
-                }
-            }
-            cpu::busy_wait_us(2_000);
-            crate::nvme::pci_disable_bus_master(
-                st.nic.pci_loc.0,
-                st.nic.pci_loc.1,
-                st.nic.pci_loc.2,
-            );
+    let deadline = cpu::now_nanos().saturating_add(20_000_000);
+    let guard = loop {
+        if let Some(g) = NET_STATE.try_lock() {
+            break Some(g);
         }
+        if cpu::now_nanos() >= deadline {
+            break None;
+        }
+        core::hint::spin_loop();
+    };
+    if let Some(guard) = guard
+        && let Some(st) = guard.as_ref()
+    {
+        match st.nic.kind {
+            NicKind::Rtl8168 => {
+                w16(st.nic.mmio, 0x3C, 0); // IntrMask = 0
+                w8(st.nic.mmio, 0x37, 0);  // ChipCmd = 0 (disable RX/TX DMA)
+            }
+            NicKind::E1000 => {
+                w32(st.nic.mmio, 0x00D8, u32::MAX); // IMC
+                w32(st.nic.mmio, 0x0100, 0);        // RCTL
+                w32(st.nic.mmio, 0x0400, 0);        // TCTL
+            }
+        }
+        cpu::busy_wait_us(2_000);
+        crate::nvme::pci_disable_bus_master(
+            st.nic.pci_loc.0,
+            st.nic.pci_loc.1,
+            st.nic.pci_loc.2,
+        );
     }
 }
 
@@ -3720,15 +3833,13 @@ pub fn take_pending_http_action() -> Option<PendingHttpAction> {
     if !is_ready() {
         return None;
     }
-    unsafe {
-        (*(&raw mut NET_STATE)).as_mut().and_then(|st| {
-            if st.pending_http_actions.is_empty() {
-                None
-            } else {
-                Some(st.pending_http_actions.remove(0))
-            }
-        })
-    }
+    NET_STATE.lock().as_mut().and_then(|st| {
+        if st.pending_http_actions.is_empty() {
+            None
+        } else {
+            Some(st.pending_http_actions.remove(0))
+        }
+    })
 }
 
 pub fn finish_http_response(conn_idx: usize, status: &str, content_type: &str, body: &[u8]) {
@@ -3745,31 +3856,32 @@ pub fn finish_http_response_extra(
     if !is_ready() {
         return;
     }
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
-            return;
-        };
-        if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::WaitingLlm {
-            return;
-        }
-        st.send_api_http_bytes_extra(conn_idx, status, content_type, extra_hdrs, body);
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return;
+    };
+    if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::WaitingLlm {
+        return;
     }
+    st.send_api_http_bytes_extra(conn_idx, status, content_type, extra_hdrs, body);
 }
 
 /// A connection owns its receipt so a recycled TCP slot never receives
 /// an earlier client's response. The builder can outlive a disconnect.
 pub fn await_build(idx: usize, receipt: crate::tools::BuildReceipt) {
-    unsafe {
-        if let Some(conn) = (*(&raw mut NET_STATE)).as_mut().and_then(|st| st.api_conns.get_mut(idx))
-            && conn.state == ApiConnState::WaitingLlm
-        {
-            conn.build = Some(receipt);
-        }
+    if let Some(conn) = NET_STATE
+        .lock()
+        .as_mut()
+        .and_then(|st| st.api_conns.get_mut(idx))
+        && conn.state == ApiConnState::WaitingLlm
+    {
+        conn.build = Some(receipt);
     }
 }
 
 pub fn take_completed_build() -> Option<(usize, crate::tools::ToolOutcome)> {
-    let st = unsafe { (*(&raw mut NET_STATE)).as_mut()? };
+    let mut guard = NET_STATE.lock();
+    let st = guard.as_mut()?;
     for (idx, conn) in st.api_conns.iter_mut().enumerate() {
         if conn.state == ApiConnState::WaitingLlm
             && let Some(outcome) = conn.build.as_ref().and_then(crate::tools::completed_build)
@@ -3785,113 +3897,107 @@ pub fn take_pending_api_prompt() -> Option<(usize, crate::openai::OpenAiChatRequ
     if !is_ready() {
         return None;
     }
-    unsafe {
-        (*(&raw mut NET_STATE))
-            .as_mut()
-            .and_then(|st| st.pending_api_prompt.take())
-    }
+    NET_STATE
+        .lock()
+        .as_mut()
+        .and_then(|st| st.pending_api_prompt.take())
 }
 
 pub fn is_api_conn_alive(conn_idx: usize) -> bool {
     if !is_ready() {
         return false;
     }
-    unsafe {
-        let Some(st) = (*(&raw const NET_STATE)).as_ref() else {
-            return false;
-        };
-        conn_idx < st.api_conns.len()
-            && matches!(
-                st.api_conns[conn_idx].state,
-                ApiConnState::WaitingLlm | ApiConnState::Streaming
-            )
-    }
+    let guard = NET_STATE.lock();
+    let Some(st) = guard.as_ref() else {
+        return false;
+    };
+    conn_idx < st.api_conns.len()
+        && matches!(
+            st.api_conns[conn_idx].state,
+            ApiConnState::WaitingLlm | ApiConnState::Streaming
+        )
 }
 
 pub fn begin_api_sse(conn_idx: usize) -> bool {
     if !is_ready() {
         return false;
     }
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
-            return false;
-        };
-        if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::WaitingLlm {
-            return false;
-        }
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
-        let c = &mut st.api_conns[conn_idx];
-        c.state = ApiConnState::Streaming;
-        c.tx_buf.clear();
-        c.tx_acked = 0;
-        c.tx_sent = 0;
-        c.tx_buf.extend_from_slice(hdr.as_bytes());
-        c.close_after_tx = false;
-        c.rx_buf.clear();
-        st.api_requests_served += 1;
-        st.pump_tx(conn_idx);
-        true
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return false;
+    };
+    if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::WaitingLlm {
+        return false;
     }
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
+    let c = &mut st.api_conns[conn_idx];
+    c.state = ApiConnState::Streaming;
+    c.tx_buf.clear();
+    c.tx_acked = 0;
+    c.tx_sent = 0;
+    c.tx_buf.extend_from_slice(hdr.as_bytes());
+    c.close_after_tx = false;
+    c.rx_buf.clear();
+    st.api_requests_served += 1;
+    st.pump_tx(conn_idx);
+    true
 }
 
 pub fn push_api_sse_chunk(conn_idx: usize, data: &[u8]) -> bool {
     if data.is_empty() || !is_ready() {
         return is_api_conn_alive(conn_idx);
     }
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
-            return false;
-        };
-        if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::Streaming {
-            return false;
-        }
-        let c = &mut st.api_conns[conn_idx];
-        if c.tx_acked >= 4096 && c.tx_acked == c.tx_buf.len() {
-            c.tx_buf.clear();
-            c.tx_acked = 0;
-            c.tx_sent = 0;
-        }
-        let prefix = format!("{:x}\r\n", data.len());
-        c.tx_buf.reserve(prefix.len() + data.len() + 2);
-        c.tx_buf.extend_from_slice(prefix.as_bytes());
-        c.tx_buf.extend_from_slice(data);
-        c.tx_buf.extend_from_slice(b"\r\n");
-        st.pump_tx(conn_idx);
-        true
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return false;
+    };
+    if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::Streaming {
+        return false;
     }
+    let c = &mut st.api_conns[conn_idx];
+    if c.tx_acked >= 4096 && c.tx_acked == c.tx_buf.len() {
+        c.tx_buf.clear();
+        c.tx_acked = 0;
+        c.tx_sent = 0;
+    }
+    let prefix = format!("{:x}\r\n", data.len());
+    c.tx_buf.reserve(prefix.len() + data.len() + 2);
+    c.tx_buf.extend_from_slice(prefix.as_bytes());
+    c.tx_buf.extend_from_slice(data);
+    c.tx_buf.extend_from_slice(b"\r\n");
+    st.pump_tx(conn_idx);
+    true
 }
 
 pub fn finish_api_sse(conn_idx: usize) {
     if !is_ready() {
         return;
     }
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
-            return;
-        };
-        if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::Streaming {
-            return;
-        }
-        let c = &mut st.api_conns[conn_idx];
-        c.tx_buf.extend_from_slice(b"0\r\n\r\n");
-        c.close_after_tx = true;
-        st.pump_tx(conn_idx);
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return;
+    };
+    if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::Streaming {
+        return;
     }
+    let c = &mut st.api_conns[conn_idx];
+    c.tx_buf.extend_from_slice(b"0\r\n\r\n");
+    c.close_after_tx = true;
+    st.pump_tx(conn_idx);
 }
 
 pub fn finish_api_json(conn_idx: usize, body: &str) {
     if !is_ready() {
         return;
     }
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
-            return;
-        };
-        if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::WaitingLlm {
-            return;
-        }
-        st.send_api_http_response(conn_idx, "200 OK", "application/json", body);
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return;
+    };
+    if conn_idx >= st.api_conns.len() || st.api_conns[conn_idx].state != ApiConnState::WaitingLlm {
+        return;
     }
+    st.send_api_http_response(conn_idx, "200 OK", "application/json", body);
 }
 
 pub fn info_report() -> String {
@@ -3901,47 +4007,47 @@ pub fn info_report() -> String {
     if !is_ready() {
         return String::from("no bare-metal Ethernet NIC initialized");
     }
-    unsafe {
-        let Some(st) = (*(&raw const NET_STATE)).as_ref() else {
-            return String::from("offline");
-        };
-        let (up, mbps, full) = st.nic.link_status();
-        let arp_cnt = st.arp.iter().filter(|e| e.valid).count();
-        format!(
-            "NIC: {} ({:02x}:{:02x}.{} {:04x}:{:04x}) MMIO={:#x}\nMAC: {} | Link: {} ({} Mbps {})\nIPv4: {} | Mask: {} | Gateway: {} | DNS: {}\nAPI/KVM: http://{}:{} (/kvm, /triage, /bundle.json, /tool, /script, /capture.pcap, /fs, /disk/raw, /esp/list, /boot/entries, /models; served={})\nVNC Server: vnc://{}:{} (RFB 3.8)\nCounters: TX={} RX={} ARP_cache={}",
-            st.nic.name,
-            st.nic.pci_loc.0,
-            st.nic.pci_loc.1,
-            st.nic.pci_loc.2,
-            st.nic.vendor,
-            st.nic.device,
-            st.nic.mmio,
-            format_mac(st.nic.mac),
-            if up { "UP" } else { "DOWN" },
-            mbps,
-            if full { "FD" } else { "HD" },
-            format_ip(st.ip),
-            format_ip(st.mask),
-            format_ip(st.gw),
-            format_ip(st.dns),
-            format_ip(st.ip),
-            API_PORT,
-            st.api_requests_served,
-            format_ip(st.ip),
-            st.vnc_port(),
-            st.nic.tx_packets,
-            st.nic.rx_packets,
-            arp_cnt
-        )
-    }
+    let guard = NET_STATE.lock();
+    let Some(st) = guard.as_ref() else {
+        return String::from("offline");
+    };
+    let (up, mbps, full) = st.nic.link_status();
+    let arp_cnt = st.arp.iter().filter(|e| e.valid).count();
+    format!(
+        "NIC: {} ({:02x}:{:02x}.{} {:04x}:{:04x}) MMIO={:#x}\nMAC: {} | Link: {} ({} Mbps {})\nIPv4: {} | Mask: {} | Gateway: {} | DNS: {}\nAPI/KVM: http://{}:{} (/kvm, /triage, /bundle.json, /tool, /script, /capture.pcap, /fs, /disk/raw, /esp/list, /boot/entries, /models; served={})\nVNC Server: vnc://{}:{} (RFB 3.8)\nCounters: TX={} RX={} ARP_cache={}",
+        st.nic.name,
+        st.nic.pci_loc.0,
+        st.nic.pci_loc.1,
+        st.nic.pci_loc.2,
+        st.nic.vendor,
+        st.nic.device,
+        st.nic.mmio,
+        format_mac(st.nic.mac),
+        if up { "UP" } else { "DOWN" },
+        mbps,
+        if full { "FD" } else { "HD" },
+        format_ip(st.ip),
+        format_ip(st.mask),
+        format_ip(st.gw),
+        format_ip(st.dns),
+        format_ip(st.ip),
+        API_PORT,
+        st.api_requests_served,
+        format_ip(st.ip),
+        st.vnc_port(),
+        st.nic.tx_packets,
+        st.nic.rx_packets,
+        arp_cnt
+    )
 }
 
 pub fn run_dhcp_refresh() -> Result<String, &'static str> {
     if !is_ready() {
         return Err("no Ethernet NIC ready");
     }
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+    {
+        let mut guard = NET_STATE.lock();
+        let Some(st) = guard.as_mut() else {
             return Err("NIC missing");
         };
         if st.run_dhcp(2_000) {
@@ -3966,8 +4072,9 @@ pub fn dns_resolve(host: &str) -> Result<[u8; 4], &'static str> {
     if !is_ready() {
         return Err("no Ethernet NIC ready");
     }
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+    {
+        let mut guard = NET_STATE.lock();
+        let Some(st) = guard.as_mut() else {
             return Err("NIC missing");
         };
         if st.ip == [0; 4] || st.dns == [0; 4] {
@@ -4059,8 +4166,9 @@ pub fn ping(target: &str, count: usize) -> Result<String, &'static str> {
         return Err("no Ethernet NIC ready");
     }
     let n_pings = count.clamp(1, 8);
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+    {
+        let mut guard = NET_STATE.lock();
+        let Some(st) = guard.as_mut() else {
             return Err("NIC missing");
         };
         if st.ip == [0; 4] {
@@ -4140,8 +4248,9 @@ pub fn arp_scan_lan() -> Result<String, &'static str> {
     if !is_ready() {
         return Err("no Ethernet NIC ready");
     }
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+    {
+        let mut guard = NET_STATE.lock();
+        let Some(st) = guard.as_mut() else {
             return Err("NIC missing");
         };
         if st.ip == [0; 4] {
@@ -4207,8 +4316,9 @@ pub fn tcp_port_scan(target: &str, ports: &[u16]) -> Result<String, &'static str
     }
     let default_ports: &[u16] = &[22, 53, 80, 443, 445, 3000, 3389, 5432, 8080, 8443, 9090];
     let list = if ports.is_empty() { default_ports } else { ports };
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+    {
+        let mut guard = NET_STATE.lock();
+        let Some(st) = guard.as_mut() else {
             return Err("NIC missing");
         };
         if st.ip == [0; 4] {
@@ -4279,8 +4389,9 @@ pub fn sniff_wire(duration_ms: u64) -> Result<String, &'static str> {
         return Err("no Ethernet NIC ready");
     }
     let ms = duration_ms.clamp(100, 3000);
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+    {
+        let mut guard = NET_STATE.lock();
+        let Some(st) = guard.as_mut() else {
             return Err("NIC missing");
         };
         st.nic.set_promisc(true);
@@ -4361,8 +4472,9 @@ pub fn http_get(url_or_host: &str) -> Result<String, &'static str> {
     if !is_ready() {
         return Err("no Ethernet NIC ready");
     }
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+    {
+        let mut guard = NET_STATE.lock();
+        let Some(st) = guard.as_mut() else {
             return Err("NIC missing");
         };
         if st.ip == [0; 4] {
@@ -4486,8 +4598,9 @@ impl NetTcpStream {
         if !is_ready() {
             return Err(String::from("no Ethernet NIC ready"));
         }
-        unsafe {
-            let st = (*(&raw mut NET_STATE))
+        {
+            let mut guard = NET_STATE.lock();
+            let st = guard
                 .as_mut()
                 .ok_or_else(|| String::from("NIC missing"))?;
             if st.ip == [0; 4] {
@@ -4690,8 +4803,9 @@ impl NetTcpStream {
         if self.closed || self.peer_closed {
             return Err(String::from("TCP stream closed"));
         }
-        unsafe {
-            let st = (*(&raw mut NET_STATE))
+        {
+            let mut guard = NET_STATE.lock();
+            let st = guard
                 .as_mut()
                 .ok_or_else(|| String::from("NIC missing"))?;
             let mut off = 0usize;
@@ -4784,8 +4898,9 @@ impl NetTcpStream {
         if self.peer_closed || self.closed {
             return Ok(0);
         }
-        unsafe {
-            let st = (*(&raw mut NET_STATE))
+        {
+            let mut guard = NET_STATE.lock();
+            let st = guard
                 .as_mut()
                 .ok_or_else(|| String::from("NIC missing"))?;
             let dl = cpu::now_nanos() + timeout_ms.clamp(200, 15_000) * 1_000_000;
@@ -4839,20 +4954,18 @@ impl NetTcpStream {
             return;
         }
         self.closed = true;
-        unsafe {
-            if let Some(st) = (*(&raw mut NET_STATE)).as_mut() {
-                st.send_tcp(
-                    self.dst_mac,
-                    self.dst_ip,
-                    self.sport,
-                    self.dport,
-                    self.our_seq,
-                    self.peer_seq,
-                    TCP_ACK | TCP_FIN,
-                    &[],
-                );
-                self.our_seq = self.our_seq.wrapping_add(1);
-            }
+        if let Some(st) = NET_STATE.lock().as_mut() {
+            st.send_tcp(
+                self.dst_mac,
+                self.dst_ip,
+                self.sport,
+                self.dport,
+                self.our_seq,
+                self.peer_seq,
+                TCP_ACK | TCP_FIN,
+                &[],
+            );
+            self.our_seq = self.our_seq.wrapping_add(1);
         }
     }
 }
@@ -4875,8 +4988,9 @@ pub fn send_wol(mac_str: &str) -> Result<String, &'static str> {
     for i in 0..16 {
         magic[6 + i * 6..6 + (i + 1) * 6].copy_from_slice(&target_mac);
     }
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+    {
+        let mut guard = NET_STATE.lock();
+        let Some(st) = guard.as_mut() else {
             return Err("NIC missing");
         };
         let l2_ok = st.send_eth([0xFF; 6], 0x0842, &magic);
@@ -4903,8 +5017,9 @@ pub fn detect_dhcp_servers(duration_ms: u64) -> Result<String, &'static str> {
         return Err("no Ethernet NIC ready");
     }
     let ms = duration_ms.clamp(600, 4000);
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+    {
+        let mut guard = NET_STATE.lock();
+        let Some(st) = guard.as_mut() else {
             return Err("NIC missing");
         };
         let now_lo = cpu::now_nanos() as u32;
@@ -5012,8 +5127,9 @@ pub fn capture_pcap(duration_ms: u64) -> Result<(Vec<u8>, usize), &'static str> 
     }
     let ms = duration_ms.clamp(100, 5000);
     const MAX_PCAP_BYTES: usize = 512 * 1024;
-    unsafe {
-        let Some(st) = (*(&raw mut NET_STATE)).as_mut() else {
+    {
+        let mut guard = NET_STATE.lock();
+        let Some(st) = guard.as_mut() else {
             return Err("NIC missing");
         };
         st.nic.set_promisc(true);

@@ -1,16 +1,16 @@
 //! Networking on the BSP. A lease owns both the return path and its pending
 //! packets. Closing the window drops the lease even in the middle of a transfer.
 use super::{ETH_TYPE_IPV4, NET_STATE, NetStack, cpu, is_airgap, is_ready};
+use crate::sync::{SpinMutex, SpinMutexGuard};
 use cranos_runtime::{
     guest_net::{Link, Ports, Router, VrPeerGrant},
     surface::Binding,
 };
-use std::sync::{Mutex, MutexGuard};
 
 type Routers = [Option<(Binding, Router, Option<VrPeerGrant>)>; cranos_runtime::guest_memory::SLOTS];
-static ACTIVE: Mutex<Routers> = Mutex::new([const { None }; cranos_runtime::guest_memory::SLOTS]);
-fn active() -> MutexGuard<'static, Routers> {
-    ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
+static ACTIVE: SpinMutex<Routers> = SpinMutex::new([const { None }; cranos_runtime::guest_memory::SLOTS]);
+fn active() -> SpinMutexGuard<'static, Routers> {
+    ACTIVE.lock()
 }
 fn link(st: &NetStack) -> Link {
     Link {
@@ -45,8 +45,8 @@ impl Lease {
         if is_airgap() || !is_ready() {
             return Err("Host networking unavailable".into());
         }
-        // Only called during a guest scheduler turn, outside the NIC poll.
-        let st = unsafe { (*(&raw mut NET_STATE)).as_mut() }.ok_or("Network unavailable")?;
+        let mut guard = NET_STATE.lock();
+        let st = guard.as_mut().ok_or("Network unavailable")?;
         if st.ip == [0; 4] || (web && (st.gw == [0; 4] || st.dns == [0; 4])) {
             return Err("Missing network configuration".into());
         }
@@ -141,13 +141,53 @@ pub(super) fn incoming(st: &NetStack, packet: &[u8]) -> bool {
     false
 }
 
-// The only caller is the virtual CPU between VMRUN instructions. A full NIC
-// queue or an unresolved link-layer address drops one packet. Linux retries.
+fn pop_packet(id: Binding, expected_link: Option<Link>, page: &mut [u8]) -> Option<usize> {
+    let mut routers = active();
+    let slot = routers
+        .iter_mut()
+        .find(|s| s.as_ref().is_some_and(|(owner, _, _)| *owner == id))?;
+    let (_, r, _) = slot.as_mut()?;
+    if let Some(cur) = expected_link
+        && r.link != cur
+    {
+        *slot = None;
+        return None;
+    }
+    match r.pop() {
+        Some(packet) => {
+            page.get_mut(..packet.len())?.copy_from_slice(&packet);
+            Some(packet.len())
+        }
+        None => Some(0),
+    }
+}
+
+// Safe to call directly from BSP or dedicated SMP AP cores. Lock order is always
+// `NET_STATE` -> `ACTIVE` so cross-core RX/TX never deadlocks with `net::poll()`.
+// A full NIC queue or an unresolved link-layer address drops one packet; Linux retries.
 pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
     if is_airgap() || !is_ready() {
         return None;
     }
-    let st = unsafe { (*(&raw mut NET_STATE)).as_mut() }?;
+    if !send {
+        // Fast path: pop an already-queued RX packet without contending on `NET_STATE`.
+        let fast = pop_packet(id, None, page)?;
+        if fast > 0 {
+            return Some(fast);
+        }
+        // Queue was empty: opportunistically drain fresh NIC RX frames directly on this core
+        // (`NET_STATE` -> `ACTIVE`) so VR tracking/control packets never wait for BSP UI redraws.
+        if let Some(mut guard) = NET_STATE.try_lock()
+            && let Some(st) = guard.as_mut()
+        {
+            st.pump_guest_rx_ap(32);
+            return pop_packet(id, Some(link(st)), page);
+        }
+        return pop_packet(id, None, page);
+    }
+
+    let mut guard = NET_STATE.lock();
+    let st = guard.as_mut()?;
     let mut routers = active();
     let slot = routers
         .iter_mut()
@@ -156,13 +196,6 @@ pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
     if r.link != link(st) {
         *slot = None;
         return None;
-    }
-    if !send {
-        let Some(packet) = r.pop() else {
-            return Some(0);
-        };
-        page.get_mut(..packet.len())?.copy_from_slice(&packet);
-        return Some(packet.len());
     }
     let Some(dst) = r.outgoing(page, cpu::now_nanos() / 1_000_000_000) else {
         return Some(0);

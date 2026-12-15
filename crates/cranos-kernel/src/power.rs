@@ -962,6 +962,15 @@ fn bcd_to_bin(v: u8) -> u8 {
     (v & 0x0F) + ((v >> 4) * 10)
 }
 
+static RTC_BOOT_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns UTC Unix seconds using the calibrated monotonic TSC offset seeded by [`rtc_utc`].
+/// Lock-free and safe to call directly from dedicated SMP AP cores without CMOS port I/O.
+pub fn unix_secs_fast() -> Option<u64> {
+    let boot_epoch = RTC_BOOT_EPOCH_SECS.load(Ordering::Acquire);
+    (boot_epoch != 0).then(|| boot_epoch.saturating_add(cpu::now_nanos() / 1_000_000_000))
+}
+
 /// Reads the hardware CMOS Real-Time Clock (UTC) directly via I/O ports `0x70`/`0x71`.
 pub fn rtc_utc() -> RtcDateTime {
     for _ in 0..10_000 {
@@ -998,12 +1007,20 @@ pub fn rtc_utc() -> RtcDateTime {
             hour = 0;
         }
     }
-    RtcDateTime {
+    let dt = RtcDateTime {
         year: 2000u16 + year as u16,
         month,
         day,
         hour,
         minute: min,
         second: sec,
+    };
+    let unix_secs = crate::openai::rtc_to_unix_secs(
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second,
+    );
+    let boot_epoch = unix_secs.saturating_sub(cpu::now_nanos() / 1_000_000_000);
+    if boot_epoch != 0 {
+        RTC_BOOT_EPOCH_SECS.store(boot_epoch, Ordering::Release);
     }
+    dt
 }

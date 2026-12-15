@@ -3,13 +3,14 @@
 use crate::desktop::{AppId, DesktopState, TITLE_BAR_H};
 use crate::desktop_apps::{DeBtn, de_txt};
 use crate::input::{InputEvent, KeyCode};
+use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
 use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::OnceLock;
 
 static CATALOG: OnceLock<Vec<linux_app::Entry>> = OnceLock::new();
 
@@ -38,7 +39,7 @@ struct Windows {
     closed: Option<String>,
 }
 
-static WINDOWS: Mutex<Windows> = Mutex::new(Windows {
+static WINDOWS: SpinMutex<Windows> = SpinMutex::new(Windows {
     items: Vec::new(),
     menu: false,
     closed: None,
@@ -72,8 +73,8 @@ struct Window {
     render: Option<(Backend, Stats)>,
 }
 
-fn windows() -> MutexGuard<'static, Windows> {
-    WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
+fn windows() -> SpinMutexGuard<'static, Windows> {
+    WINDOWS.lock()
 }
 
 impl Window {
@@ -239,24 +240,31 @@ pub fn record_render(owner: Binding, backend: Backend, stats: Stats) {
 
 /// This is surface format conversion only. The application owns rendering.
 pub fn import_xrgb(id: Binding, width: u32, height: u32, pixels: &mut [u8]) {
-    let mut slot = windows();
-    let Some(w) = slot.find(id) else { return };
+    let Some(first_gpu) = windows().find(id).map(|w| w.gpu_imports == 0) else {
+        return;
+    };
     let start = cpu::now_nanos();
     let gpu = crate::nvgpu_ui::is_ready()
         && crate::vram_arbiter::can_submit_ui_gpu()
         && crate::nvgpu_exec::with_compute(|st| {
-            st.import_xrgb(pixels, width, height, w.gpu_imports == 0)
+            st.import_xrgb(pixels, width, height, first_gpu)
         }).unwrap_or_else(|err| {
             crate::kprintln!("[surface] {err}, switching to CPU conversion");
             false
         });
-    if gpu {
-        w.gpu_imports += 1;
-    } else {
+    if !gpu {
         cranos_runtime::surface::convert_xrgb(pixels);
-        w.cpu_imports += 1;
     }
-    w.import_us = cpu::now_nanos().saturating_sub(start) / 1000;
+    let elapsed_us = cpu::now_nanos().saturating_sub(start) / 1000;
+    let mut slot = windows();
+    if let Some(w) = slot.find(id) {
+        if gpu {
+            w.gpu_imports += 1;
+        } else {
+            w.cpu_imports += 1;
+        }
+        w.import_us = elapsed_us;
+    }
 }
 
 fn publish_imported(
@@ -488,6 +496,7 @@ pub fn sync(s: &mut UiShared) -> bool {
         w.opening = false;
     }
     w.focus(!menu && focused(d), now);
+    let mut pending_frame = None;
     if !menu && d.is_visible(AppId::Guest) {
         let host = d.windows[AppId::Guest.index()];
         let rect = if d.layout == crate::desktop::LayoutMode::Floating && !host.maximized {
@@ -505,10 +514,18 @@ pub fn sync(s: &mut UiShared) -> bool {
                 w.channel.push(id, RESIZE, size.0, size.1, now);
             }
         }
-        if let Some(frame) = w.channel.take() {
-            if let Ok(image) = ImageBitmap::from_rgba8(frame.width, frame.height, frame.pixels) {
+        pending_frame = w.channel.take();
+    }
+    drop(slot);
+    if let Some(frame) = pending_frame {
+        // Hash and scan the RGBA buffer outside the `WINDOWS` spinlock so AP vCPUs
+        // calling `poll`/`publish_*` never contend with bitmap construction on BSP.
+        let built = ImageBitmap::from_rgba8(frame.width, frame.height, frame.pixels);
+        let mut slot = windows();
+        if let Some(w) = slot.items.last_mut().filter(|w| w.channel.id == id) {
+            if let Ok(image) = built {
                 if let Some((x, y)) = w.origin.take() {
-                    d.set_rect(
+                    s.desktop.set_rect(
                         AppId::Guest,
                         x as f32,
                         y as f32,
@@ -526,7 +543,6 @@ pub fn sync(s: &mut UiShared) -> bool {
             }
         }
     }
-    drop(slot);
     if changed {
         s.notify();
     }
@@ -549,38 +565,108 @@ pub fn presented() {
 }
 
 pub fn status_json() -> String {
-    let slot = windows();
-    let Some(w) = slot.items.last() else {
-        return String::from(r#"{"active":false,"pending":false,"queued":0,"frame_bytes":0}"#);
-    };
-    let sessions: Vec<String> = slot.items.iter().map(|item| format!(
-        r#"{{"surface_id":{},"instance":{},"frames":{},"consumed":{},"focused":{}}}"#,
-        item.channel.id.surface, item.channel.id.instance, item.channel.frames,
-        item.channel.consumed, item.focused,
-    )).collect();
-    let c = &w.channel;
-    let timing = c.frame_timing().map_or_else(|| String::from("null"), |t| {
-        let us = |time: u64| time.saturating_sub(t.queued) / 1000;
-        format!(
-            r#"{{"event":{},"frame":{},"delivered_us":{},"guest_us":{:?},"marked_us":{},"published_us":{},"presented_us":{}}}"#,
-            t.event, t.frame, us(t.delivered), t.stages_us, us(t.marked), us(t.published), us(t.presented),
+    let (
+        id,
+        sessions,
+        menu,
+        saved,
+        focused,
+        size,
+        viewport,
+        frames,
+        rejected,
+        presented,
+        pending,
+        queued,
+        consumed,
+        dropped,
+        gpu_imports,
+        cpu_imports,
+        venus_imports,
+        import_us,
+        render,
+        input_frames,
+        latency_us,
+        max_tick_us,
+        timing,
+    ) = {
+        let slot = windows();
+        let Some(w) = slot.items.last() else {
+            return String::from(r#"{"active":false,"pending":false,"queued":0,"frame_bytes":0}"#);
+        };
+        let sessions: Vec<String> = slot
+            .items
+            .iter()
+            .map(|item| {
+                format!(
+                    r#"{{"surface_id":{},"instance":{},"frames":{},"consumed":{},"focused":{}}}"#,
+                    item.channel.id.surface,
+                    item.channel.id.instance,
+                    item.channel.frames,
+                    item.channel.consumed,
+                    item.focused,
+                )
+            })
+            .collect();
+        let c = &w.channel;
+        let timing = c.frame_timing().map_or_else(
+            || String::from("null"),
+            |t| {
+                let us = |time: u64| time.saturating_sub(t.queued) / 1000;
+                format!(
+                    r#"{{"event":{},"frame":{},"delivered_us":{},"guest_us":{:?},"marked_us":{},"published_us":{},"presented_us":{}}}"#,
+                    t.event,
+                    t.frame,
+                    us(t.delivered),
+                    t.stages_us,
+                    us(t.marked),
+                    us(t.published),
+                    us(t.presented),
+                )
+            },
+        );
+        let render = match w.render {
+            None => String::from("null"),
+            Some((backend, stats)) => {
+                let name = match backend {
+                    Backend::Hardware => "gpu",
+                    Backend::Reference => "cpu",
+                    Backend::Venus => "venus",
+                    Backend::DirectGpu => "direct",
+                };
+                format!(
+                    r#"{{"backend":"{}","clears":{},"readbacks":{},"fences":{},"errors":{}}}"#,
+                    name, stats.clears, stats.readbacks, stats.fences, stats.errors,
+                )
+            }
+        };
+        (
+            c.id,
+            sessions,
+            slot.menu,
+            w.saved,
+            w.focused,
+            w.size,
+            w.viewport,
+            c.frames,
+            c.rejected,
+            w.presented,
+            c.pending(),
+            c.queued(),
+            c.consumed,
+            c.dropped,
+            w.gpu_imports,
+            w.cpu_imports,
+            w.venus_imports,
+            w.import_us,
+            render,
+            w.input_frames,
+            w.latency_us,
+            w.max_tick_us,
+            timing,
         )
-    });
-    let render = match w.render {
-        None => String::from("null"),
-        Some((backend, stats)) => {
-            let name = match backend {
-                Backend::Hardware => "gpu",
-                Backend::Reference => "cpu",
-                Backend::Venus => "venus",
-                Backend::DirectGpu => "direct",
-            };
-            format!(
-                r#"{{"backend":"{}","clears":{},"readbacks":{},"fences":{},"errors":{}}}"#,
-                name, stats.clears, stats.readbacks, stats.fences, stats.errors,
-            )
-        }
     };
+    let web = crate::net::guest::status(id);
     format!(
         concat!(
             r#"{{"active":true,"sessions":[{}],"menu":{},"saved":{},"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
@@ -588,32 +674,32 @@ pub fn status_json() -> String {
             r#""gpu_imports":{},"cpu_imports":{},"venus_imports":{},"import_us":{},"render":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{},"frame_timing":{}}}"#
         ),
         sessions.join(","),
-        slot.menu,
-        w.saved,
-        c.id.instance,
-        c.id.surface,
-        w.focused,
-        w.size.0,
-        w.size.1,
-        w.viewport.0,
-        w.viewport.1,
-        c.frames,
-        c.rejected,
-        w.presented,
-        c.pending(),
-        w.size.0 * w.size.1 * 4,
-        c.queued(),
-        c.consumed,
-        c.dropped,
-        w.gpu_imports,
-        w.cpu_imports,
-        w.venus_imports,
-        w.import_us,
+        menu,
+        saved,
+        id.instance,
+        id.surface,
+        focused,
+        size.0,
+        size.1,
+        viewport.0,
+        viewport.1,
+        frames,
+        rejected,
+        presented,
+        pending,
+        size.0 * size.1 * 4,
+        queued,
+        consumed,
+        dropped,
+        gpu_imports,
+        cpu_imports,
+        venus_imports,
+        import_us,
         render,
-        crate::net::guest::status(c.id),
-        w.input_frames,
-        w.latency_us,
-        w.max_tick_us,
+        web,
+        input_frames,
+        latency_us,
+        max_tick_us,
         timing
     )
 }

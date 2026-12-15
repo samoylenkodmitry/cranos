@@ -1,7 +1,32 @@
 #include <assert.h>
-#include "display_frame.h"
+#include "display_link.h"
+
+static void test_feedback(void) {
+    int p[2];
+    assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, p));
+    struct display_link link = {.fd = p[0], .active = 7, .retired = 3};
+    struct display_ack ack = {.serial = 8, .retired = 7};
+    assert(display_wait(&link, 11, 0) < 0);
+    assert(send(p[1], &ack, sizeof(ack), 0) == sizeof(ack));
+    assert(display_wait(&link, 11, 0) < 0);
+    ack.serial = 11;
+    ack.retired = 3;
+    assert(send(p[1], &ack, sizeof(ack), 0) == sizeof(ack));
+    assert(display_wait(&link, 11, 0) < 0);
+    ack.retired = 7;
+    assert(send(p[1], &ack, 8, 0) == 8);
+    assert(display_wait(&link, 11, 0) < 0);
+    assert(link.active == 7 && link.retired == 3);
+    assert(send(p[1], &ack, sizeof(ack), 0) == sizeof(ack));
+    assert(!display_wait(&link, 11, 0));
+    assert(link.active == 11 && link.retired == 7);
+    close(p[1]);
+    assert(display_finish(&link) < 0);
+    assert(link.active == 11 && link.retired == 7);
+}
 
 int main(void) {
+    test_feedback();
     struct display_slots a = {.generation = 7}, b = {.generation = 8};
     struct display_request r = {.frame = {1, 485, 319, 2048}, .generation = 7};
     assert(reserve_target(&a, &r) < 0); // zero serial

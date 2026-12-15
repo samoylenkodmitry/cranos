@@ -45,7 +45,7 @@ jobs:
           # This job needs only Ubuntu packages. Ignore unrelated runner feeds.
           ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
           sudo apt-get "${ubuntu[@]}" update -qq
-          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends qemu-system-x86 ovmf e2fsprogs xvfb xauth libxtst-dev libxdamage-dev libdrm-dev libvulkan-dev pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
+          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends qemu-system-x86 ovmf e2fsprogs xvfb xauth libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
           cc -Wall -Wextra -Werror scripts/linux_app/x11.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/cranos-x11"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_mirror_test.c -lX11 -lXtst -lXdamage -lutil -o "$RUNNER_TEMP/mirror"
           mirror=(xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/mirror")
@@ -89,6 +89,17 @@ jobs:
           "$RUNNER_TEMP/test-render-device"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_slots.c -o "$RUNNER_TEMP/test-display-slots"
           "$RUNNER_TEMP/test-display-slots"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from scripts.gpu_service.build import ServiceImage
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          image = ServiceImage(tmp)
+          image.build_daemon(tmp)
+          image.build_display_owner(tmp)
+          PY
+          python3 scripts/gpu_service/test_display_client.py "$RUNNER_TEMP/cranos_gpu_service"
+          cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_kms.c $(pkg-config --cflags --libs libdrm) -o "$RUNNER_TEMP/test-display-kms"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_fence_wakeup.c -o "$RUNNER_TEMP/test-fence-wakeup"
           "$RUNNER_TEMP/test-fence-wakeup"
           python3 scripts/gpu_service/test_display_worker.py "$RUNNER_TEMP/display-worker"

@@ -25,6 +25,14 @@ enum cranos_nvenc_opcode {
     CRANOS_NVENC_OP_UNREGISTER_SLOT = 7,
     CRANOS_NVENC_OP_CLOSE_SESSION = 8,
     CRANOS_NVENC_OP_REGISTER_DMABUF_SLOT = 9,
+    /* Local desktop clients pass one shrink-sealed memfd, using register_slot_req.
+     * Do not modify pixels from ENCODE_SHM_SLOT until its reply. Same encode
+     * request and response as ENCODE_SLOT. These slots never accept VRAM ops. */
+    CRANOS_NVENC_OP_REGISTER_SHM_SLOT = 10,
+    CRANOS_NVENC_OP_ENCODE_SHM_SLOT = 11,
+    /* A fresh connection can check that all other clients finished teardown.
+     * CLOSE_SESSION only fences resources on its own connection. */
+    CRANOS_NVENC_OP_DRAIN = 12,
 };
 
 enum cranos_nvenc_status {

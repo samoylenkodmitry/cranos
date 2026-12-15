@@ -6,6 +6,8 @@ Venus clients backed by the real host GPU (no sudo, no reboot), then SIGKILLs Cl
 process to prove Client B continues rendering/creating contexts undisturbed and Client A fails
 closed with CRANOS_GPU_ERR_WORKER_DEAD.
 """
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import pty
@@ -88,6 +90,121 @@ def rpc(sock: socket.socket, opcode: int, client_gen: int, seq: int, payload: by
     return status, body
 
 
+def check_encoder_isolation(exe, directory, env=None):
+    """Drive two worker sockets manually. Neither client can depend on the other replying."""
+    nv_hdr = struct.Struct("<IHHIIQ")
+    nv_magic = 0x434E5645
+    path = str(Path(directory) / "split.sock")
+    with ExitStack() as stack:
+        listener = stack.enter_context(socket.socket(socket.AF_UNIX))
+        listener.bind(path)
+        listener.listen(4)
+        listener.settimeout(3)
+        host, child = socket.socketpair()
+        stack.enter_context(host)
+        host.settimeout(4)
+        with child:
+            proc = subprocess.Popen(
+                [str(exe), "--fd", str(child.fileno()), "--worker-timeout-ms", "3000",
+                 "--nvenc-socket", path], pass_fds=(child.fileno(),), env=env,
+            )
+
+        def request(gen, op, seq, body=b""):
+            host.sendall(struct.pack(HDR_FMT, MAGIC, VERSION, op, 0, len(body), gen, 0, seq) + body)
+
+        def response(gen, op, seq):
+            header = struct.unpack(HDR_FMT, recv_exact(host, HDR_SIZE))
+            assert header == (MAGIC, VERSION, op, OK, header[4], gen, 0, seq), header
+            return recv_exact(host, header[4])
+
+        def worker_request(sock, op):
+            magic, ver, kind, status, count, seq = nv_hdr.unpack(recv_exact(sock, nv_hdr.size))
+            assert (magic, ver, kind, status) == (nv_magic, 1, op, 0)
+            return seq, recv_exact(sock, count)
+
+        def accept():
+            sock = stack.enter_context(listener.accept()[0])
+            sock.settimeout(3)
+            return sock
+
+        def encode(gen, seq, frame):
+            body = struct.pack("<IIQ", 0, 1, frame)
+            request(gen, OP_NVENC_ENCODE_SLOT, seq, body)
+            tag, req = worker_request(encoders[gen], 6)
+            assert req == body
+            data = bytes([gen]) * (1024 * 1024 + 1300)
+            reply = struct.pack("<QIIII", frame, len(data), 111, 3, 0) + data
+            return nv_hdr.pack(nv_magic, 1, 6, 0, len(reply), tag) + reply
+
+        def finish_frame(gen, seq, payload):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                sent = pool.submit(encoders[gen].sendall, payload)
+                reply = response(gen, OP_NVENC_ENCODE_SLOT, seq)
+                sent.result()
+            fidx, size, inline, _, _ = struct.unpack_from("<QIIII", reply)
+            assert fidx == 77 and size > inline and inline == len(reply) - 24
+            assert reply[24:] == bytes([gen]) * inline
+            return struct.pack("<QII", fidx, inline, size - inline)
+
+        encoders = {}
+        try:
+            for gen in (1, 2):
+                assert rpc(host, OP_CLIENT_OPEN, gen, gen)[0] == OK
+                init = struct.pack("<8I", 320, 192, 60, 1, 8_000_000, 10_000_000, 0, 0)
+                request(gen, OP_NVENC_INIT, gen + 2, init)
+                # A supervisor with one global owner rejects the second init.
+                if host in select.select([host, listener], [], [], 3)[0]:
+                    raise AssertionError(("early init reply", struct.unpack(HDR_FMT, recv_exact(host, HDR_SIZE))))
+                peer = encoders[gen] = accept()
+                tag, received = worker_request(peer, 1)
+                assert received == init
+                peer.sendall(nv_hdr.pack(nv_magic, 1, 1, 0, 0, tag))
+                assert response(gen, OP_NVENC_INIT, gen + 2) == b""
+
+            # Send only half of A's header. B must complete before A can continue.
+            a = encode(1, 5, 77)
+            encoders[1].sendall(a[:12])
+            tail_b = finish_frame(2, 6, encode(2, 6, 77))
+            tail_a = finish_frame(1, 5, a[12:])
+            for gen, query in [(1, tail_a), (2, tail_b)]:
+                request(gen, OP_NVENC_READ_CHUNK, 6 + gen, query)
+                assert response(gen, OP_NVENC_READ_CHUNK, 6 + gen) == bytes([gen]) * 1324
+
+            # Interrupt a partial body. A's cached frame and close must not affect B.
+            encoders[1].sendall(encode(1, 9, 78)[:100])
+            request(1, OP_CLIENT_CLOSE, 10)
+            assert response(1, OP_CLIENT_CLOSE, 10) == b""
+            try:
+                assert encoders[1].recv(1) == b""
+            except ConnectionResetError:
+                pass  # The unread body may still have been queued at close.
+            request(2, OP_NVENC_READ_CHUNK, 11, tail_b)
+            assert response(2, OP_NVENC_READ_CHUNK, 11) == bytes([2]) * 1324
+            request(2, OP_NVENC_SHUTDOWN, 12)
+            tag, body = worker_request(encoders[2], 8)
+            assert not body
+            encoders[2].sendall(nv_hdr.pack(nv_magic, 1, 8, 0, 0, tag))
+            assert response(2, OP_NVENC_SHUTDOWN, 12) == b""
+            assert rpc(host, OP_CLIENT_CLOSE, 2, 13) == (OK, b"")
+            request(0, OP_RENDERER_DRAIN, 14)
+            probe = accept()
+            tag, body = worker_request(probe, 12)
+            assert not body
+            probe.sendall(nv_hdr.pack(nv_magic, 1, 12, 0, 0, tag))
+            assert response(0, OP_RENDERER_DRAIN, 14) == b""
+            print("PASS isolated frame 77 caches, partial replies and mid-encode disconnect")
+        finally:
+            host.close()
+            for peer in encoders.values():
+                peer.close()
+            try:
+                assert proc.wait(timeout=6) == 0
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="cranos_gpu_svc_") as td:
         exe = Path(td) / "cranos_gpu_service"
@@ -109,6 +226,8 @@ def main():
             check=True,
         )
 
+        check_encoder_isolation(exe, td)
+
         # 0a. Verify standalone --self-test mode on real GPU
         self_out = subprocess.check_output([str(exe), "--self-test"], text=True).strip()
         assert "CRANOS_GPU_SERVICE_SELFTEST" in self_out and "venus_size=0" not in self_out, self_out
@@ -128,7 +247,7 @@ def main():
                     str(HERE / "cranos_nvenc_worker.c"),
                     "-o",
                     str(nvenc_exe),
-                    "-ldl",
+                    "-pthread", "-ldl",
                 ],
                 check=True,
             )
@@ -488,13 +607,13 @@ def main():
                 st, _ = rpc(s_client, OP_NVENC_INIT, 10, seq, nv_init)
                 seq += 1
                 assert st == OK, f"client 10 NVENC_INIT failed: {st}"
-                # Duplicate init by same owner fails closed; sibling client gets ERR_CAPACITY.
+                # Each live generation can acquire one independent encoder.
                 st, _ = rpc(s_client, OP_NVENC_INIT, 10, seq, nv_init)
                 seq += 1
                 assert st == ERR_DUPLICATE
                 st, _ = rpc(s_client, OP_NVENC_INIT, 20, seq, nv_init)
                 seq += 1
-                assert st == ERR_CAPACITY
+                assert st == OK, f"concurrent client 20 init failed: {st}"
                 st, _ = rpc(s_client, OP_NVENC_ENCODE_SLOT, 20, seq, struct.pack("<IIQ", 0, 1, 0))
                 seq += 1
                 assert st == ERR_INVALID
@@ -519,10 +638,10 @@ def main():
                 assert st == ERR_INVALID, f"expected ERR_INVALID with no cached chunk, got {st}"
                 st, _ = rpc(s_client, OP_NVENC_READ_CHUNK, 20, seq, struct.pack("<QII", 0, 0, 4096))
                 seq += 1
-                assert st == ERR_INVALID, f"expected ERR_INVALID for non-owner chunk read, got {st}"
+                assert st == ERR_INVALID, f"expected ERR_INVALID for sibling with an empty chunk cache, got {st}"
                 fds_post_bind = len(os.listdir(f"/proc/{proc.pid}/fd"))
                 assert fds_post_bind == fds_pre_bind, f"FD leak on failed NVENC bind: {fds_pre_bind}->{fds_post_bind}"
-                print("NVENC PROXY OWNERSHIP: exclusive owner + non-opaque rejection + zero FD leak verified")
+                print("NVENC PROXY OWNERSHIP: independent encoders + non-opaque rejection + zero FD leak verified")
 
             # 4. Simulate fatal worker crash on Client 10 (Chrome): SIGKILL its worker PID
             os.kill(pid_a, signal.SIGKILL)
@@ -544,11 +663,11 @@ def main():
             seq += 1
             assert st == OK
             if nvenc_proc is not None:
-                # Client 10's SIGKILL must have automatically released NVENC so Client 20 can take it!
+                # Client 10's crash must leave client 20's existing encoder alive.
                 nv_init = struct.pack("<IIIIIIII", 2048, 1024, 90, 1, 60_000_000, 80_000_000, 0, 0)
                 st, _ = rpc(s_client, OP_NVENC_INIT, 20, seq, nv_init)
                 seq += 1
-                assert st == OK, f"client 20 NVENC takeover after client 10 crash failed: {st}"
+                assert st == ERR_DUPLICATE, f"client 20 lost its encoder on sibling crash: {st}"
                 st, _ = rpc(s_client, OP_NVENC_UNBIND_SLOT, 20, seq, struct.pack("<II", 0, 0))
                 seq += 1
                 assert st == OK
@@ -785,7 +904,7 @@ def main():
                         body = recv_exact(conn, plen) if plen else b""
                         if op == nv_op_init:
                             conn.sendall(struct.pack(nv_hdr_fmt, nv_magic, 1, op, 0, 0, nseq))
-                        elif op == nv_op_close_session:
+                        elif op in (nv_op_close_session, 12):  # CLOSE_SESSION or DRAIN
                             mock_close_count[0] += 1
                             conn.sendall(struct.pack(nv_hdr_fmt, nv_magic, 1, op, 0, 0, nseq))
                         elif op == nv_op_encode_slot:
@@ -845,7 +964,7 @@ def main():
             assert (fidx, total_b, chunk_b, enc_us, pic_t) == (7, 8, 8, 3123, 3)
             assert body[24:] == b"\x00\x00\x00\x01\x26\x01\xde\xad"
 
-            # Mid-encode OP_NVENC_SHUTDOWN must drop dirty socket and confirm CLOSE_SESSION cleanly.
+            # Mid-encode shutdown must discard the late frame and fence the same connection.
             enc_req2 = struct.pack("<IIQ", 0, 0, 8)
             a_client.sendall(
                 struct.pack(HDR_FMT, MAGIC, VERSION, OP_NVENC_ENCODE_SLOT, 0, len(enc_req2), 10, 0, 104)

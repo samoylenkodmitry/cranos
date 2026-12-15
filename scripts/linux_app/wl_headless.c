@@ -1781,10 +1781,7 @@ static void retry_mirror(struct server_state *srv) {
 
 static int on_input_timer(void *data) {
     struct server_state *srv = data;
-    if (!srv->hypercall)
-        return 0;
-
-    for (;;) {
+    while (srv->hypercall) {
         uint64_t e = cranos_vmmcall(HC_POLL_EVENT, 0, 0, 0);
         if (!e)
             break;
@@ -3928,8 +3925,8 @@ int main(int argc, char **argv) {
     }
 
     struct wl_event_loop *loop = wl_display_get_event_loop(srv.display);
-    if (srv.hypercall) {
-        srv.mirror = mirror_watch();
+    srv.mirror = mirror_watch();
+    if (srv.hypercall || srv.mirror.interval) {
         srv.input_timer = wl_event_loop_add_timer(loop, on_input_timer, &srv);
         if (!srv.input_timer)
             return 1;
@@ -3957,7 +3954,7 @@ int main(int argc, char **argv) {
         close(srv.event_fifo_fd);
     if (srv.input_timer)
         wl_event_source_remove(srv.input_timer);
-    if (srv.mirror.interval)
+    if (srv.mirror.fd >= 0)
         close(srv.mirror.fd);
     if (srv.fence_timer)
         wl_event_source_remove(srv.fence_timer);

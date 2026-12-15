@@ -63,7 +63,7 @@ int main(void) {
                 dirty = 1;
         }
         // Keep damage pending until we actually sample the latest frame.
-        if (dirty && (!started || mirror.fd < 0 || mirror_ready(&mirror, probe_clock()))) {
+        if (dirty && (!started || !mirror.interval || mirror_ready(&mirror, probe_clock()))) {
             if (mirror.streaming)
                 mirror_presented(&mirror, probe_clock());
             dirty = 0;
@@ -106,7 +106,7 @@ int main(void) {
             uint64_t e = call(0xc4a00002, 0, 0, 0);
             if (!e)
                 break;
-            if (mirror.fd >= 0)
+            if (mirror.interval)
                 mirror_input(&mirror, probe_clock());
             probe_event(&probe, e, last);
             unsigned a = (e >> 24) & 0xffffff, b = e & 0xffffff;

@@ -325,9 +325,13 @@ static void check_mirror(struct surface_state *s, struct wl_resource *one,
     expect_release(NULL);
     assert(!busy && srv.frame_count == frames);
 
-    // No further commit. The timer must submit exactly the newest image.
+    // No further commit. Host mode must retry even without hypercall input.
     srv.mirror.next = 0;
-    retry_mirror(&srv);
+    assert(!srv.hypercall);
+    srv.input_timer = wl_event_loop_add_timer(loop, on_input_timer, &srv);
+    assert(srv.input_timer && !on_input_timer(&srv));
+    wl_event_source_remove(srv.input_timer);
+    srv.input_timer = NULL;
     assert(busy && submits == before + 1 && !s->queued);
     expect_release(NULL);
     advance(VK_SUCCESS);

@@ -1,4 +1,4 @@
-use cranos_runtime::gpu_protocol::CLIENT_FLAG_RENDERER_DRAIN;
+use cranos_runtime::gpu_protocol::{CLIENT_FLAG_FENCE_READY, CLIENT_FLAG_RENDERER_DRAIN};
 use cranos_runtime::gpu_protocol::{
     Frame, FrameDecoder, FrameHeader, Opcode, ServiceBackingRegions, WireStatus,
 };
@@ -99,7 +99,8 @@ fn pump_mock_service(
             }
             Opcode::ClientOpen => {
                 let mut p = Vec::new();
-                for v in [1000 + gen_id, 0, 16, CLIENT_FLAG_RENDERER_DRAIN] {
+                let flags = CLIENT_FLAG_RENDERER_DRAIN | (f.header.status_or_flags & CLIENT_FLAG_FENCE_READY);
+                for v in [1000 + gen_id, 0, 16, flags] {
                     p.extend_from_slice(&v.to_le_bytes());
                 }
                 rx.extend_from_slice(&reply_frame(
@@ -1364,6 +1365,41 @@ fn poll_waiting_fences_paced_throttles_retries_and_resets_after_retirement() {
     assert_eq!(bridge.pop_guest_completion(c1).unwrap().token, 3);
     assert!(!bridge.prepare_service_read(start + 5 * interval).unwrap());
     assert_eq!(bridge.service_fence_polls(), 2);
+
+    // A notification may race a pending fallback poll.
+    let fid = submit_fenced(&mut bridge, 4, 12);
+    assert!(bridge.prepare_service_read(start + 6 * interval).unwrap());
+    let outstanding = service_frames(&mut bridge).remove(0);
+    let mut event = vec![];
+    event.extend_from_slice(&1u32.to_le_bytes());
+    event.extend_from_slice(&1u32.to_le_bytes());
+    event.extend_from_slice(&fid.to_le_bytes());
+    let notify = |generation, seq, bytes| {
+        reply_frame(Opcode::FenceReady, WireStatus::Ok, generation, seq, bytes)
+    };
+    for bad in [
+        notify(generation + 1, 0, event.clone()),
+        notify(generation, 1, event.clone()),
+        notify(generation, 0, vec![1]),
+    ] {
+        bridge.push_service_rx(&bad).unwrap();
+        assert!(bridge.pop_guest_completion(c1).is_none());
+    }
+    assert_eq!(bridge.fence_notifications(), 0);
+    let ready = notify(generation, 0, event.clone());
+    bridge.push_service_rx(&ready).unwrap();
+    assert_eq!(bridge.fence_notifications(), 1);
+    assert_eq!(bridge.pop_guest_completion(c1).unwrap().token, 4);
+    let _next = submit_fenced(&mut bridge, 5, 13);
+    assert!(!bridge.prepare_service_read(start + 9 * interval).unwrap());
+    bridge.push_service_rx(&reply_frame(
+        Opcode::PollFences, WireStatus::Ok, generation, outstanding.header.seq, event,
+    )).unwrap();
+    assert!(bridge.pop_guest_completion(c1).is_none());
+    assert!(bridge.prepare_service_read(start + 10 * interval).unwrap());
+    bridge.close_client(c1).unwrap();
+    bridge.push_service_rx(&ready).unwrap();
+    assert_eq!(bridge.fence_notifications(), 1);
 }
 #[test]
 fn mapped_ram_checks_the_live_pin_for_every_translation() {

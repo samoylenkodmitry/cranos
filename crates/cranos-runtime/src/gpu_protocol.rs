@@ -81,6 +81,7 @@ pub enum Opcode {
     NvencReadChunk = 24,
     RendererDrain = 25,
     DisplayCopy = 26,
+    FenceReady = 27,
 }
 
 impl Opcode {
@@ -112,6 +113,7 @@ impl Opcode {
             24 => Some(Self::NvencReadChunk),
             25 => Some(Self::RendererDrain),
             26 => Some(Self::DisplayCopy),
+            27 => Some(Self::FenceReady),
             _ => None,
         }
     }
@@ -299,7 +301,9 @@ impl Frame {
         if client_generation == 0 {
             return Err(String::from("client_generation must be non-zero"));
         }
-        Self::new_request(Opcode::ClientOpen, client_generation, seq, Vec::new())
+        let mut frame = Self::new_request(Opcode::ClientOpen, client_generation, seq, Vec::new())?;
+        frame.header.status_or_flags = CLIENT_FLAG_FENCE_READY;
+        Ok(frame)
     }
 
     pub fn client_close(client_generation: u32, seq: u64) -> Result<Self, String> {
@@ -731,6 +735,8 @@ impl HelloResp {
 
 /// The supervisor can confirm that all renderer workers and pins are gone.
 pub const CLIENT_FLAG_RENDERER_DRAIN: u32 = 1;
+/// The client accepts unsolicited FENCE_READY frames on sequence zero.
+pub const CLIENT_FLAG_FENCE_READY: u32 = 2;
 
 /// Decoded `OP_CLIENT_OPEN` response payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

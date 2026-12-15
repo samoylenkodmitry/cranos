@@ -738,13 +738,27 @@ impl VenusBridge {
     /// Drains up to `max_bytes` of framed request bytes for the GPU-service VM's RX virtqueue.
     pub fn drain_service_tx(&mut self, max_bytes: usize) -> Vec<u8> {
         let take = self.tx_queue.len().min(max_bytes);
-        let mut out = Vec::with_capacity(take);
-        for _ in 0..take {
-            if let Some(b) = self.tx_queue.pop_front() {
-                out.push(b);
-            }
-        }
+        let mut out = alloc::vec![0u8; take];
+        let written = self.drain_service_tx_into(&mut out);
+        out.truncate(written);
         out
+    }
+
+    /// Copies up to `dst.len()` queued request bytes directly into `dst` without allocating.
+    pub fn drain_service_tx_into(&mut self, dst: &mut [u8]) -> usize {
+        let take = self.tx_queue.len().min(dst.len());
+        if take == 0 {
+            return 0;
+        }
+        let (front, back) = self.tx_queue.as_slices();
+        let take1 = front.len().min(take);
+        dst[..take1].copy_from_slice(&front[..take1]);
+        let take2 = take - take1;
+        if take2 > 0 {
+            dst[take1..take].copy_from_slice(&back[..take2]);
+        }
+        self.tx_queue.drain(..take);
+        take
     }
 
     /// Opens a new isolated app-guest client grant and enqueues `OP_CLIENT_OPEN` to the GPU service.
@@ -1721,7 +1735,9 @@ impl VenusBridge {
         });
     }
 
-    fn handle_service_frame(&mut self, frame: Frame) -> Result<(), String> {
+    /// Processes a single already-decoded wire [`Frame`] received from the GPU-service VM
+    /// without re-serializing or re-decoding it.
+    pub fn handle_service_frame(&mut self, frame: Frame) -> Result<(), String> {
         let completed_grant = self.handle_service_frame_inner(frame)?;
         if let Some(grant) = completed_grant {
             self.drain_client_queue(grant)?;

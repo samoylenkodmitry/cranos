@@ -1,0 +1,821 @@
+//! In-kernel bare-metal Host Desktop provider for CranOS's native CranVR host.
+//!
+//! Exposes CranOS's own desktop (`fb.rs` double-buffered completed snapshots), generation-checked
+//! native + live-guest windows (`desktop.rs`, `live_window.rs`), safe input injection (`input.rs`),
+//! catalog launch/close actions, and desktop toast notifications directly in-process to
+//! `cranos-kernel`. No Linux VM or game guest receives host desktop capture or input authority.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use cranos_runtime::host_desktop::{
+    BridgeStatus, CatalogItem, CursorSnapshot, DesktopPixelFormat, DisplayRectPx,
+    HostDesktopPolicy, HostInputAction, TrackedWindow, WindowDescriptor, WindowIdentity,
+    MAX_KEY_TEXT_BYTES, MAX_NOTIFY_BYTES, MAX_SNAPSHOT_BYTES, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+};
+
+use crate::desktop::{ALL_APPS, AppId, TOP_BAR_H};
+use crate::fb::{self, SnapshotRead};
+use crate::input::{self, InputEvent, KeyCode};
+use crate::live_window::{self, LiveSurfaceCapture};
+use crate::sync::SpinMutex;
+use crate::ui::{UiAction, UiShared};
+
+const MAX_PENDING_ACTIONS: usize = 32;
+
+/// Metadata for a captured bare-metal desktop or isolated window snapshot.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapturedFrameMeta {
+    pub content_seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride_bytes: u32,
+    pub pixel_format: DesktopPixelFormat,
+    pub cursor_in_video: bool,
+    pub byte_len: usize,
+}
+
+/// Snapshot of CranOS's bare-metal desktop geometry, cursor, windows, and app catalog.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct DesktopStateView {
+    pub grant_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: DesktopPixelFormat,
+    pub content_seq: u64,
+    pub cursor: CursorSnapshot,
+    pub windows: Vec<TrackedWindow>,
+    pub catalog: Vec<CatalogItem>,
+}
+
+enum PendingBridgeAction {
+    FocusNative { app: AppId, open_gen: u64 },
+    Ui(UiAction),
+    Toast(String),
+}
+
+struct BridgeState {
+    policy: HostDesktopPolicy,
+    catalog: Vec<CatalogItem>,
+    pending: Vec<PendingBridgeAction>,
+    snapshots_served: u64,
+    snapshots_unchanged: u64,
+    denied_calls: u64,
+}
+
+impl BridgeState {
+    const fn new() -> Self {
+        Self {
+            policy: HostDesktopPolicy::new(),
+            catalog: Vec::new(),
+            pending: Vec::new(),
+            snapshots_served: 0,
+            snapshots_unchanged: 0,
+            denied_calls: 0,
+        }
+    }
+
+    fn push_pending(&mut self, action: PendingBridgeAction) {
+        if self.pending.len() < MAX_PENDING_ACTIONS {
+            self.pending.push(action);
+        }
+    }
+}
+
+static BRIDGE: SpinMutex<BridgeState> = SpinMutex::new(BridgeState::new());
+static GRANT_ACTIVE_HINT: AtomicBool = AtomicBool::new(false);
+
+fn emit_input_actions(actions: &[HostInputAction]) {
+    for &action in actions {
+        match action {
+            HostInputAction::MouseAbs { x, y } => {
+                input::push(InputEvent::MouseAbs { x, y });
+            }
+            HostInputAction::MouseButton { button, pressed } => {
+                input::push(InputEvent::MouseButton { button, pressed });
+            }
+            HostInputAction::MouseWheel { delta } => {
+                input::push(InputEvent::MouseWheel { delta });
+            }
+            HostInputAction::Modifiers {
+                shift,
+                ctrl,
+                alt,
+                meta,
+            } => {
+                input::push(InputEvent::ModifiersChanged {
+                    shift,
+                    ctrl,
+                    alt,
+                    meta,
+                });
+            }
+        }
+    }
+}
+
+/// Grants bare-metal host desktop capture and input access under a fresh monotonic grant ID,
+/// enabling double-buffered completed snapshot publication.
+pub fn grant_host_desktop() -> u64 {
+    let (grant_id, releases) = {
+        let mut st = BRIDGE.lock();
+        st.policy.grant()
+    };
+    emit_input_actions(&releases);
+    GRANT_ACTIVE_HINT.store(true, Ordering::Release);
+    fb::set_desktop_snapshot_enabled(true);
+    crate::kprintln!("[desktop-bridge] granted bare-metal desktop session (grant_id={grant_id})");
+    grant_id
+}
+
+/// Revokes host desktop capture and input access immediately, releasing any held mouse buttons
+/// or modifier keys and disabling snapshot publication copies.
+pub fn revoke_host_desktop() {
+    let (was_active, releases) = {
+        let mut st = BRIDGE.lock();
+        let active = st.policy.is_active();
+        let rel = st.policy.revoke();
+        st.pending.clear();
+        (active, rel)
+    };
+    GRANT_ACTIVE_HINT.store(false, Ordering::Release);
+    fb::set_desktop_snapshot_enabled(false);
+    emit_input_actions(&releases);
+    if was_active {
+        crate::kprintln!("[desktop-bridge] revoked bare-metal desktop session");
+    }
+}
+
+/// Diagnostic JSON status for `/vr/desktop/status`.
+pub fn status_json() -> String {
+    let st = BRIDGE.lock();
+    let grant = st.policy.active_grant().unwrap_or(0);
+    let cursor = fb::cursor_snapshot();
+    format!(
+        r#"{{"granted":{},"grant_id":{},"content_seq":{},"cursor_seq":{},"windows":{},"snapshots_served":{},"snapshots_unchanged":{},"denied_calls":{}}}"#,
+        grant != 0,
+        grant,
+        fb::content_seq(),
+        cursor.seq,
+        st.policy.windows().len(),
+        st.snapshots_served,
+        st.snapshots_unchanged,
+        st.denied_calls,
+    )
+}
+
+/// Runs on BSP once per desktop loop iteration:
+/// 1. Drains pending focus/catalog/toast actions requested by bare-metal CranVR.
+/// 2. Syncs generation-checked native + live-guest window descriptors and catalog entries when a
+///    host desktop session grant is active (zero work when inactive).
+pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
+    if !GRANT_ACTIVE_HINT.load(Ordering::Acquire) {
+        return false;
+    }
+    fb::sync_initial_desktop_snapshot_on_bsp();
+
+    let pending: Vec<PendingBridgeAction> = {
+        let mut st = BRIDGE.lock();
+        core::mem::take(&mut st.pending)
+    };
+    let mut changed = false;
+    let now = crate::cpu::now_nanos();
+    for action in pending {
+        match action {
+            PendingBridgeAction::FocusNative { app, open_gen } => {
+                let w = shared.desktop.windows[app.index()];
+                if w.open && w.open_gen == open_gen {
+                    shared.desktop.open_or_focus(app);
+                    changed = true;
+                }
+            }
+            PendingBridgeAction::Ui(ui_action) => {
+                shared.actions.push(ui_action);
+                changed = true;
+            }
+            PendingBridgeAction::Toast(msg) => {
+                shared.desktop.show_toast(msg, now);
+                changed = true;
+            }
+        }
+    }
+
+    let (disp_w, disp_h) = fb::screen_dims();
+    if disp_w == 0 || disp_h == 0 {
+        return changed;
+    }
+    let visible = shared.desktop.visible_rects();
+    let live_surfaces = live_window::list_live_surfaces();
+    let mut descs = Vec::with_capacity(visible.len() + live_surfaces.len());
+
+    let mut emitted_live = Vec::new();
+    for &(app, rect) in visible.iter().rev() {
+        let x = (rect.x.max(0.0) as u32).min(disp_w.saturating_sub(1));
+        let y = ((rect.y + TOP_BAR_H).max(0.0) as u32).min(disp_h.saturating_sub(1));
+        let w = (rect.w.max(0.0) as u32).min(disp_w.saturating_sub(x));
+        let h = (rect.h.max(0.0) as u32).min(disp_h.saturating_sub(y));
+        if w == 0 || h == 0 {
+            continue;
+        }
+        if app == AppId::Guest {
+            if let Some(fg) = live_surfaces.first() {
+                emitted_live.push(fg.binding);
+                descs.push(WindowDescriptor {
+                    identity: WindowIdentity::LiveSurface(fg.binding),
+                    title: fg.title.clone(),
+                    owner: String::from("Linux"),
+                    bounds: DisplayRectPx {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    },
+                    isolated_surface: true,
+                });
+            }
+            continue;
+        }
+        let open_gen = shared.desktop.windows[app.index()].open_gen;
+        if open_gen == 0 {
+            continue;
+        }
+        descs.push(WindowDescriptor {
+            identity: WindowIdentity::Native {
+                app_index: app.index() as u8,
+                open_gen,
+            },
+            title: String::from(app.title()),
+            owner: String::from("CranOS"),
+            bounds: DisplayRectPx {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            isolated_surface: false,
+        });
+    }
+
+    for surf in &live_surfaces {
+        if emitted_live.contains(&surf.binding) {
+            continue;
+        }
+        let bw = surf.size.0.min(disp_w);
+        let bh = surf.size.1.min(disp_h);
+        descs.push(WindowDescriptor {
+            identity: WindowIdentity::LiveSurface(surf.binding),
+            title: surf.title.clone(),
+            owner: String::from("Linux"),
+            bounds: DisplayRectPx {
+                x: 0,
+                y: TOP_BAR_H as u32,
+                width: bw.max(1),
+                height: bh.max(1),
+            },
+            isolated_surface: true,
+        });
+    }
+
+    let mut catalog = Vec::new();
+    for app in ALL_APPS {
+        if app == AppId::Guest {
+            continue;
+        }
+        let running = shared.desktop.windows[app.index()].open;
+        catalog.push(CatalogItem {
+            id: format!("native:{}", app.dock_label().to_ascii_lowercase()),
+            title: String::from(app.title()),
+            detail: String::from(app.summary()),
+            running,
+            kind: "cranos",
+        });
+    }
+    for (idx, entry) in live_window::catalog().iter().enumerate() {
+        let running = live_surfaces.iter().any(|s| s.app_index == Some(idx));
+        catalog.push(CatalogItem {
+            id: format!("linux:{idx}"),
+            title: entry.label.clone(),
+            detail: String::from("Linux guest"),
+            running,
+            kind: "linux",
+        });
+    }
+
+    let mut st = BRIDGE.lock();
+    st.policy.sync_windows(&descs);
+    st.catalog = catalog;
+    if changed {
+        shared.notify();
+    }
+    changed
+}
+
+/// Returns the current desktop state, windows, cursor, and app catalog for an active grant.
+#[allow(dead_code)]
+pub fn state_snapshot(grant_id: u64) -> Result<DesktopStateView, BridgeStatus> {
+    let mut st = BRIDGE.lock();
+    if !st.policy.is_grant_valid(grant_id) {
+        st.denied_calls = st.denied_calls.wrapping_add(1);
+        return Err(BridgeStatus::Denied);
+    }
+    let (width, height, pixel_format) =
+        fb::live_fb_info().map_or((0, 0, DesktopPixelFormat::Bgrx8), |i| {
+            let fmt = if i.is_bgrx {
+                DesktopPixelFormat::Bgrx8
+            } else {
+                DesktopPixelFormat::Rgbx8
+            };
+            (i.width, i.height, fmt)
+        });
+    Ok(DesktopStateView {
+        grant_id,
+        width,
+        height,
+        pixel_format,
+        content_seq: fb::content_seq(),
+        cursor: fb::cursor_snapshot(),
+        windows: st.policy.windows().to_vec(),
+        catalog: st.catalog.clone(),
+    })
+}
+
+/// Focuses a generation-checked native CranOS or live guest window; rejects stale IDs.
+#[allow(dead_code)]
+pub fn focus_window(grant_id: u64, window_id: u32) -> Result<(), BridgeStatus> {
+    let identity = {
+        let mut st = BRIDGE.lock();
+        if !st.policy.is_grant_valid(grant_id) {
+            st.denied_calls = st.denied_calls.wrapping_add(1);
+            return Err(BridgeStatus::Denied);
+        }
+        st.policy
+            .resolve_window(window_id)
+            .map(|w| w.identity)
+            .ok_or(BridgeStatus::StaleWindow)?
+    };
+    match identity {
+        WindowIdentity::LiveSurface(binding) => {
+            if live_window::focus_live_surface(binding) {
+                BRIDGE
+                    .lock()
+                    .push_pending(PendingBridgeAction::Ui(UiAction::WinOpen(AppId::Guest)));
+                Ok(())
+            } else {
+                Err(BridgeStatus::StaleWindow)
+            }
+        }
+        WindowIdentity::Native {
+            app_index,
+            open_gen,
+        } => {
+            let Some(&app) = ALL_APPS.get(app_index as usize) else {
+                return Err(BridgeStatus::StaleWindow);
+            };
+            BRIDGE
+                .lock()
+                .push_pending(PendingBridgeAction::FocusNative { app, open_gen });
+            Ok(())
+        }
+    }
+}
+
+/// Injects normalized VR pointer coordinates, button mask, and vertical scroll into CranOS.
+#[allow(dead_code)]
+pub fn inject_mouse(
+    grant_id: u64,
+    hit: bool,
+    u: f32,
+    v: f32,
+    buttons: u8,
+    scroll_y: f32,
+) -> Result<(), BridgeStatus> {
+    let actions = {
+        let mut st = BRIDGE.lock();
+        let res = st
+            .policy
+            .inject_mouse(grant_id, hit, u, v, buttons, scroll_y);
+        if res == Err(BridgeStatus::Denied) {
+            st.denied_calls = st.denied_calls.wrapping_add(1);
+        }
+        res?
+    };
+    emit_input_actions(&actions);
+    Ok(())
+}
+
+/// Injects Unicode text into the focused CranOS desktop window.
+#[allow(dead_code)]
+pub fn inject_key_text(grant_id: u64, text: &str) -> Result<(), BridgeStatus> {
+    if text.is_empty() || text.len() > MAX_KEY_TEXT_BYTES {
+        return Err(BridgeStatus::Invalid);
+    }
+    {
+        let mut st = BRIDGE.lock();
+        if !st.policy.is_grant_valid(grant_id) {
+            st.denied_calls = st.denied_calls.wrapping_add(1);
+            return Err(BridgeStatus::Denied);
+        }
+    }
+    for ch in text.chars() {
+        if let Some(key) = char_to_keycode(ch) {
+            input::push(InputEvent::KeyDown {
+                key,
+                shift: false,
+                ctrl: false,
+                alt: false,
+            });
+            input::push(InputEvent::KeyUp { key });
+        }
+    }
+    Ok(())
+}
+
+/// Injects a physical CranVR `KeyCode` tap (`0..=72`) with modifier bitmask into CranOS.
+#[allow(dead_code)]
+pub fn inject_key(grant_id: u64, code: u16, modifiers: u8) -> Result<(), BridgeStatus> {
+    let mod_action = {
+        let mut st = BRIDGE.lock();
+        let res = st.policy.set_modifiers(grant_id, modifiers);
+        if res == Err(BridgeStatus::Denied) {
+            st.denied_calls = st.denied_calls.wrapping_add(1);
+        }
+        res?
+    };
+    if let Some(a) = mod_action {
+        emit_input_actions(&[a]);
+    }
+    let shift = modifiers & MOD_SHIFT != 0;
+    let ctrl = modifiers & MOD_CTRL != 0;
+    let alt = modifiers & MOD_ALT != 0;
+    if let Some(key) = map_cranvr_keycode(code, shift) {
+        input::push(InputEvent::KeyDown {
+            key,
+            shift,
+            ctrl,
+            alt,
+        });
+        input::push(InputEvent::KeyUp { key });
+    }
+    if modifiers != 0 {
+        if let Ok(Some(clear)) = BRIDGE.lock().policy.set_modifiers(grant_id, 0) {
+            emit_input_actions(&[clear]);
+        }
+    }
+    Ok(())
+}
+
+/// Releases all held mouse buttons and modifier keys for `grant_id`.
+#[allow(dead_code)]
+pub fn release_inputs(grant_id: u64) -> Result<(), BridgeStatus> {
+    let actions = {
+        let mut st = BRIDGE.lock();
+        let res = st.policy.release_inputs(grant_id);
+        if res == Err(BridgeStatus::Denied) {
+            st.denied_calls = st.denied_calls.wrapping_add(1);
+        }
+        res?
+    };
+    emit_input_actions(&actions);
+    Ok(())
+}
+
+/// Queues a CranOS app, Linux guest, or layout/workspace action from the VR hand menu.
+#[allow(dead_code)]
+pub fn run_catalog_action(
+    grant_id: u64,
+    id: &str,
+    subject: Option<&str>,
+) -> Result<String, BridgeStatus> {
+    let mut st = BRIDGE.lock();
+    if !st.policy.is_grant_valid(grant_id) {
+        st.denied_calls = st.denied_calls.wrapping_add(1);
+        return Err(BridgeStatus::Denied);
+    }
+    match id {
+        "cranos.open" => {
+            let subj = subject.ok_or(BridgeStatus::Invalid)?;
+            if let Some(name) = subj.strip_prefix("native:") {
+                let app = AppId::parse(name).ok_or(BridgeStatus::Invalid)?;
+                st.push_pending(PendingBridgeAction::Ui(UiAction::WinOpen(app)));
+                return Ok(format!("Opened {}", app.title()));
+            }
+            if let Some(idx_str) = subj.strip_prefix("linux:") {
+                let idx = idx_str.parse::<usize>().map_err(|_| BridgeStatus::Invalid)?;
+                let entry = live_window::catalog()
+                    .get(idx)
+                    .ok_or(BridgeStatus::Invalid)?;
+                st.push_pending(PendingBridgeAction::Ui(UiAction::StartGuest(
+                    Some(idx),
+                    false,
+                )));
+                return Ok(format!("Starting {}", entry.label));
+            }
+            Err(BridgeStatus::Invalid)
+        }
+        "cranos.close" => {
+            let subj = subject.ok_or(BridgeStatus::Invalid)?;
+            if let Some(name) = subj.strip_prefix("native:") {
+                let app = AppId::parse(name).ok_or(BridgeStatus::Invalid)?;
+                st.push_pending(PendingBridgeAction::Ui(UiAction::WinClose(app)));
+                return Ok(format!("Closed {}", app.title()));
+            }
+            if let Some(surf_str) = subj.strip_prefix("surface:") {
+                let surface = surf_str.parse::<u64>().map_err(|_| BridgeStatus::Invalid)?;
+                st.push_pending(PendingBridgeAction::Ui(UiAction::CloseGuest(surface)));
+                return Ok(String::from("Closing guest window"));
+            }
+            Err(BridgeStatus::Invalid)
+        }
+        "cranos.layout" => {
+            st.push_pending(PendingBridgeAction::Ui(UiAction::ToggleLayout));
+            Ok(String::from("Toggled desktop layout"))
+        }
+        "cranos.workspace" => {
+            let ws = subject
+                .and_then(|s| s.parse::<u8>().ok())
+                .ok_or(BridgeStatus::Invalid)?;
+            st.push_pending(PendingBridgeAction::Ui(UiAction::SwitchWorkspace(ws.min(1))));
+            Ok(format!("Switched to workspace {}", ws.min(1) + 1))
+        }
+        _ => Err(BridgeStatus::Invalid),
+    }
+}
+
+/// Shows a short toast banner on the CranOS desktop.
+#[allow(dead_code)]
+pub fn notify(grant_id: u64, message: &str) -> Result<(), BridgeStatus> {
+    if message.is_empty() || message.len() > MAX_NOTIFY_BYTES {
+        return Err(BridgeStatus::Invalid);
+    }
+    let mut st = BRIDGE.lock();
+    if !st.policy.is_grant_valid(grant_id) {
+        st.denied_calls = st.denied_calls.wrapping_add(1);
+        return Err(BridgeStatus::Denied);
+    }
+    st.push_pending(PendingBridgeAction::Toast(String::from(message)));
+    Ok(())
+}
+
+/// Streams a completed tear-free CranOS desktop snapshot directly via `write_chunk(offset, bytes)`
+/// with zero heap allocation on the hot path, returning `Err(Unchanged)` when pixels did not move.
+#[allow(dead_code)]
+pub fn capture_display(
+    grant_id: u64,
+    after_content_seq: u64,
+    dst_cap: usize,
+    mut write_chunk: impl FnMut(usize, &[u8]) -> bool,
+) -> Result<CapturedFrameMeta, BridgeStatus> {
+    {
+        let mut st = BRIDGE.lock();
+        if !st.policy.is_grant_valid(grant_id) {
+            st.denied_calls = st.denied_calls.wrapping_add(1);
+            return Err(BridgeStatus::Denied);
+        }
+    }
+    let dst_cap = dst_cap.min(MAX_SNAPSHOT_BYTES);
+    let res = fb::read_published_snapshot(after_content_seq, |seq, w, h, fmt, pixels| {
+        let byte_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(BridgeStatus::Invalid)?;
+        if byte_len == 0 || byte_len > MAX_SNAPSHOT_BYTES {
+            return Err(BridgeStatus::Invalid);
+        }
+        if byte_len > dst_cap {
+            return Err(BridgeStatus::BufferTooSmall);
+        }
+        let raw =
+            unsafe { core::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), byte_len) };
+        if !write_chunk(0, raw) {
+            return Err(BridgeStatus::Invalid);
+        }
+        Ok(CapturedFrameMeta {
+            content_seq: seq,
+            width: w,
+            height: h,
+            stride_bytes: w * 4,
+            pixel_format: fmt,
+            cursor_in_video: false,
+            byte_len,
+        })
+    });
+    match res {
+        SnapshotRead::Unchanged | SnapshotRead::Unavailable => {
+            let mut st = BRIDGE.lock();
+            st.snapshots_unchanged = st.snapshots_unchanged.wrapping_add(1);
+            Err(BridgeStatus::Unchanged)
+        }
+        SnapshotRead::Ready(Ok(meta)) => {
+            let mut st = BRIDGE.lock();
+            st.snapshots_served = st.snapshots_served.wrapping_add(1);
+            Ok(meta)
+        }
+        SnapshotRead::Ready(Err(err)) => Err(err),
+    }
+}
+
+/// Streams an isolated window surface (`LiveSurface` directly from `ImageBitmap`, or unoccluded
+/// native CranOS window row-by-row) with zero occlusion leaks and zero heap allocation.
+#[allow(dead_code)]
+pub fn capture_window(
+    grant_id: u64,
+    window_id: u32,
+    after_content_seq: u64,
+    dst_cap: usize,
+    mut write_chunk: impl FnMut(usize, &[u8]) -> bool,
+) -> Result<CapturedFrameMeta, BridgeStatus> {
+    let (identity, bounds, occluded) = {
+        let mut st = BRIDGE.lock();
+        if !st.policy.is_grant_valid(grant_id) {
+            st.denied_calls = st.denied_calls.wrapping_add(1);
+            return Err(BridgeStatus::Denied);
+        }
+        let w = st
+            .policy
+            .resolve_window(window_id)
+            .ok_or(BridgeStatus::StaleWindow)?;
+        (w.identity, w.bounds, w.occluded)
+    };
+    let dst_cap = dst_cap.min(MAX_SNAPSHOT_BYTES);
+
+    match identity {
+        WindowIdentity::LiveSurface(binding) => {
+            match live_window::capture_live_surface(binding, after_content_seq) {
+                LiveSurfaceCapture::Missing => Err(BridgeStatus::StaleWindow),
+                LiveSurfaceCapture::Unchanged => {
+                    let mut st = BRIDGE.lock();
+                    st.snapshots_unchanged = st.snapshots_unchanged.wrapping_add(1);
+                    Err(BridgeStatus::Unchanged)
+                }
+                LiveSurfaceCapture::Ready {
+                    seq,
+                    width,
+                    height,
+                    bitmap,
+                } => {
+                    let bytes = bitmap.pixels();
+                    let expected = (width as usize)
+                        .saturating_mul(height as usize)
+                        .saturating_mul(4);
+                    if expected == 0 || bytes.len() < expected || expected > MAX_SNAPSHOT_BYTES {
+                        return Err(BridgeStatus::Invalid);
+                    }
+                    if expected > dst_cap {
+                        return Err(BridgeStatus::BufferTooSmall);
+                    }
+                    if !write_chunk(0, &bytes[..expected]) {
+                        return Err(BridgeStatus::Invalid);
+                    }
+                    let mut st = BRIDGE.lock();
+                    st.snapshots_served = st.snapshots_served.wrapping_add(1);
+                    Ok(CapturedFrameMeta {
+                        content_seq: seq,
+                        width,
+                        height,
+                        stride_bytes: width * 4,
+                        pixel_format: DesktopPixelFormat::Rgbx8,
+                        cursor_in_video: false,
+                        byte_len: expected,
+                    })
+                }
+            }
+        }
+        WindowIdentity::Native { .. } => {
+            if occluded {
+                return Err(BridgeStatus::Occluded);
+            }
+            let res = fb::read_published_snapshot(after_content_seq, |seq, w, h, fmt, pixels| {
+                let row_bytes = (bounds.width as usize)
+                    .checked_mul(4)
+                    .ok_or(BridgeStatus::Invalid)?;
+                let byte_len = row_bytes
+                    .checked_mul(bounds.height as usize)
+                    .ok_or(BridgeStatus::Invalid)?;
+                let rx_end = bounds
+                    .x
+                    .checked_add(bounds.width)
+                    .ok_or(BridgeStatus::Invalid)?;
+                let ry_end = bounds
+                    .y
+                    .checked_add(bounds.height)
+                    .ok_or(BridgeStatus::Invalid)?;
+                if byte_len == 0
+                    || byte_len > MAX_SNAPSHOT_BYTES
+                    || rx_end > w
+                    || ry_end > h
+                    || pixels.len() < (w as usize).saturating_mul(h as usize)
+                {
+                    return Err(BridgeStatus::Invalid);
+                }
+                if byte_len > dst_cap {
+                    return Err(BridgeStatus::BufferTooSmall);
+                }
+                for row in 0..bounds.height as usize {
+                    let src_start =
+                        (bounds.y as usize + row) * (w as usize) + (bounds.x as usize);
+                    let row_px = &pixels[src_start..src_start + bounds.width as usize];
+                    let row_raw = unsafe {
+                        core::slice::from_raw_parts(row_px.as_ptr().cast::<u8>(), row_bytes)
+                    };
+                    if !write_chunk(row * row_bytes, row_raw) {
+                        return Err(BridgeStatus::Invalid);
+                    }
+                }
+                Ok(CapturedFrameMeta {
+                    content_seq: seq,
+                    width: bounds.width,
+                    height: bounds.height,
+                    stride_bytes: row_bytes as u32,
+                    pixel_format: fmt,
+                    cursor_in_video: false,
+                    byte_len,
+                })
+            });
+            match res {
+                SnapshotRead::Unchanged | SnapshotRead::Unavailable => {
+                    let mut st = BRIDGE.lock();
+                    st.snapshots_unchanged = st.snapshots_unchanged.wrapping_add(1);
+                    Err(BridgeStatus::Unchanged)
+                }
+                SnapshotRead::Ready(Ok(meta)) => {
+                    let mut st = BRIDGE.lock();
+                    st.snapshots_served = st.snapshots_served.wrapping_add(1);
+                    Ok(meta)
+                }
+                SnapshotRead::Ready(Err(err)) => Err(err),
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn char_to_keycode(ch: char) -> Option<KeyCode> {
+    match ch {
+        '\n' | '\r' => Some(KeyCode::Enter),
+        '\t' => Some(KeyCode::Tab),
+        '\x08' => Some(KeyCode::Backspace),
+        '\x7f' => Some(KeyCode::Delete),
+        c if !c.is_control() => Some(KeyCode::Char(c)),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn map_cranvr_keycode(code: u16, shift: bool) -> Option<KeyCode> {
+    match code {
+        0..=25 => {
+            let base = if shift { b'A' } else { b'a' };
+            Some(KeyCode::Char((base + code as u8) as char))
+        }
+        26..=35 => {
+            const UNSHIFTED: [char; 10] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+            const SHIFTED: [char; 10] = [')', '!', '@', '#', '$', '%', '^', '&', '*', '('];
+            let idx = (code - 26) as usize;
+            Some(KeyCode::Char(if shift {
+                SHIFTED[idx]
+            } else {
+                UNSHIFTED[idx]
+            }))
+        }
+        36 => Some(KeyCode::Enter),
+        37 => Some(KeyCode::Tab),
+        38 => Some(KeyCode::Char(' ')),
+        39 => Some(KeyCode::Backspace),
+        40 => Some(KeyCode::Delete),
+        41 => Some(KeyCode::Escape),
+        42 => Some(KeyCode::Left),
+        43 => Some(KeyCode::Right),
+        44 => Some(KeyCode::Up),
+        45 => Some(KeyCode::Down),
+        46 => Some(KeyCode::Home),
+        47 => Some(KeyCode::End),
+        48 => Some(KeyCode::PageUp),
+        49 => Some(KeyCode::PageDown),
+        50 => Some(KeyCode::Char(if shift { '_' } else { '-' })),
+        51 => Some(KeyCode::Char(if shift { '+' } else { '=' })),
+        52 => Some(KeyCode::Char(if shift { '{' } else { '[' })),
+        53 => Some(KeyCode::Char(if shift { '}' } else { ']' })),
+        54 => Some(KeyCode::Char(if shift { '|' } else { '\\' })),
+        55 => Some(KeyCode::Char(if shift { ':' } else { ';' })),
+        56 => Some(KeyCode::Char(if shift { '"' } else { '\'' })),
+        57 => Some(KeyCode::Char(if shift { '~' } else { '`' })),
+        58 => Some(KeyCode::Char(if shift { '<' } else { ',' })),
+        59 => Some(KeyCode::Char(if shift { '>' } else { '.' })),
+        60 => Some(KeyCode::Char(if shift { '?' } else { '/' })),
+        61 => Some(KeyCode::F1),
+        62 => Some(KeyCode::F2),
+        63 => Some(KeyCode::F3),
+        64 => Some(KeyCode::F4),
+        65 => Some(KeyCode::F5),
+        66 => Some(KeyCode::F6),
+        67 => Some(KeyCode::F7),
+        68 => Some(KeyCode::F8),
+        69 => Some(KeyCode::F9),
+        70 => Some(KeyCode::F10),
+        _ => None,
+    }
+}

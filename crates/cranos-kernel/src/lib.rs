@@ -18,6 +18,7 @@ mod crash_log;
 mod demo_host;
 mod desktop;
 mod desktop_apps;
+mod desktop_bridge;
 mod desktop_md;
 mod elf_loader;
 mod elf_store;
@@ -4136,6 +4137,9 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         }
 
         if live_window::sync(&mut shared.borrow_mut()) {
+            force_render = true;
+        }
+        if desktop_bridge::sync_on_bsp(&mut shared.borrow_mut()) {
             force_render = true;
         }
         let apps_changed = interactive::poll() | native::poll();

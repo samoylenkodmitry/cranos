@@ -14,6 +14,9 @@ use cranos_runtime::bar1_console::{
     Bar1AccessState, Bar1ConsoleLifecycle, ConsoleGeometry, PANEL_SAMPLE_COUNT, PanelSnapshot,
     TU106_ZERO_FB_SHIFT_BYTES, bar1_pixel_word_offset, clip_bar1_row_words,
 };
+use cranos_runtime::host_desktop::{CursorSnapshot, DesktopPixelFormat};
+
+use crate::sync::SpinMutex;
 
 static UI_AVX2_CACHE: AtomicU8 = AtomicU8::new(0);
 static UI_LAST_US: AtomicU64 = AtomicU64::new(0);
@@ -23,6 +26,125 @@ static UI_CPU_BLITS: AtomicU64 = AtomicU64::new(0);
 static UI_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
 static BAR1_WRITES_ALLOWED: AtomicBool = AtomicBool::new(true);
 static BAR1_VRAM_SHIFT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic sequence incremented ONLY when completed desktop pixels change (never on cursor moves).
+static DESKTOP_CONTENT_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Monotonic sequence incremented on cursor position/visibility updates.
+static DESKTOP_CURSOR_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Packed cursor state: bit 63 = drawn, bits 32..63 = x, bits 0..32 = y.
+static DESKTOP_CURSOR_PACKED: AtomicU64 = AtomicU64::new(0);
+/// True while an explicit host desktop capture grant is active; skips snapshot copies when false.
+static SNAPSHOT_PUBLISH_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Latest completed snapshot `content_seq` published in `PUBLISHED_SNAPSHOT`.
+static PUBLISHED_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct PublishedSnapshot {
+    content_seq: u64,
+    width: u32,
+    height: u32,
+    is_bgrx: bool,
+    pixels: Vec<u32>,
+}
+
+static PUBLISHED_SNAPSHOT: SpinMutex<PublishedSnapshot> = SpinMutex::new(PublishedSnapshot {
+    content_seq: 0,
+    width: 0,
+    height: 0,
+    is_bgrx: true,
+    pixels: Vec::new(),
+});
+
+#[inline]
+fn record_cursor_state(x: u32, y: u32, on: bool, moved: bool) {
+    let packed = ((on as u64) << 63) | (((x & 0x7FFF_FFFF) as u64) << 32) | (y as u64);
+    DESKTOP_CURSOR_PACKED.store(packed, Ordering::Release);
+    if moved {
+        DESKTOP_CURSOR_SEQ.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+pub fn content_seq() -> u64 {
+    DESKTOP_CONTENT_SEQ.load(Ordering::Acquire)
+}
+
+pub fn cursor_snapshot() -> CursorSnapshot {
+    let seq = DESKTOP_CURSOR_SEQ.load(Ordering::Acquire);
+    let packed = DESKTOP_CURSOR_PACKED.load(Ordering::Acquire);
+    CursorSnapshot {
+        on: (packed >> 63) != 0,
+        x: ((packed >> 32) & 0x7FFF_FFFF) as u32,
+        y: (packed & 0xFFFF_FFFF) as u32,
+        seq,
+    }
+}
+
+/// Enables or disables double-buffered completed desktop snapshot publication for the trusted
+/// Host Desktop Bridge. When disabled, zero snapshot copies or allocations occur.
+pub fn set_desktop_snapshot_enabled(enabled: bool) {
+    SNAPSHOT_PUBLISH_ENABLED.store(enabled, Ordering::Release);
+    if !enabled {
+        PUBLISHED_SNAPSHOT_SEQ.store(0, Ordering::Release);
+        let mut snap = PUBLISHED_SNAPSHOT.lock();
+        snap.content_seq = 0;
+        snap.width = 0;
+        snap.height = 0;
+        snap.pixels = Vec::new();
+    }
+}
+
+/// Publishes the current `fb.shadow` on BSP if snapshot publication is enabled and no frame
+/// has been published yet since enabling.
+pub fn sync_initial_desktop_snapshot_on_bsp() {
+    if !SNAPSHOT_PUBLISH_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    if PUBLISHED_SNAPSHOT_SEQ.load(Ordering::Acquire) >= DESKTOP_CONTENT_SEQ.load(Ordering::Acquire) {
+        return;
+    }
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &mut *ptr };
+    fb.publish_shadow_snapshot(DESKTOP_CONTENT_SEQ.load(Ordering::Acquire));
+}
+
+pub enum SnapshotRead<T> {
+    Unchanged,
+    Unavailable,
+    Ready(T),
+}
+
+/// Reads the latest tear-free completed desktop snapshot if its `content_seq` exceeds
+/// `after_content_seq`. Safe to call from AP cores running `gpu-service`.
+pub fn read_published_snapshot<T>(
+    after_content_seq: u64,
+    f: impl FnOnce(u64, u32, u32, DesktopPixelFormat, &[u32]) -> T,
+) -> SnapshotRead<T> {
+    if !SNAPSHOT_PUBLISH_ENABLED.load(Ordering::Acquire) {
+        return SnapshotRead::Unavailable;
+    }
+    let latest = PUBLISHED_SNAPSHOT_SEQ.load(Ordering::Acquire);
+    if latest == 0 {
+        return SnapshotRead::Unavailable;
+    }
+    if latest <= after_content_seq {
+        return SnapshotRead::Unchanged;
+    }
+    let snap = PUBLISHED_SNAPSHOT.lock();
+    if snap.content_seq == 0 || snap.width == 0 || snap.height == 0 {
+        return SnapshotRead::Unavailable;
+    }
+    if snap.content_seq <= after_content_seq {
+        return SnapshotRead::Unchanged;
+    }
+    let fmt = if snap.is_bgrx {
+        DesktopPixelFormat::Bgrx8
+    } else {
+        DesktopPixelFormat::Rgbx8
+    };
+    SnapshotRead::Ready(f(snap.content_seq, snap.width, snap.height, fmt, &snap.pixels))
+}
 
 #[inline]
 fn bar1_vram_shift_bytes() -> u64 {
@@ -618,7 +740,7 @@ pub(crate) fn write_shadow_pixels(src: &[u32]) {
     let fb = unsafe { &mut *ptr };
     let n = fb.shadow.len().min(src.len());
     fb.shadow[..n].copy_from_slice(&src[..n]);
-    fb.frame_seq = fb.frame_seq.wrapping_add(1);
+    fb.mark_content_completed();
 }
 
 #[inline]
@@ -1073,7 +1195,7 @@ pub fn canvas_present() {
                 }
                 if fb.shadow.len() == w * h {
                     fb.shadow.copy_from_slice(&bb[..w * h]);
-                    fb.frame_seq = fb.frame_seq.wrapping_add(1);
+                    fb.mark_content_completed();
                 }
             }
         }
@@ -1664,6 +1786,7 @@ const CURSOR_MASK: [[u8; CURSOR_W]; CURSOR_H] = [
 pub struct Framebuffer {
     ptr: *mut u32,
     shadow: Vec<u32>,
+    publish_staging: Vec<u32>,
     frame_seq: u64,
     pub width: u32,
     pub height: u32,
@@ -1681,6 +1804,7 @@ impl Framebuffer {
         Self {
             ptr: info.phys_addr as *mut u32,
             shadow: alloc::vec![0u32; px_count],
+            publish_staging: Vec::new(),
             frame_seq: 1,
             width: info.width,
             height: info.height,
@@ -1691,6 +1815,38 @@ impl Framebuffer {
             cursor_y: info.height / 2,
             saved_under: [0; CURSOR_W * CURSOR_H],
         }
+    }
+
+    fn mark_content_completed(&mut self) {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        let seq = DESKTOP_CONTENT_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if SNAPSHOT_PUBLISH_ENABLED.load(Ordering::Acquire) {
+            self.publish_shadow_snapshot(seq);
+        } else if !self.publish_staging.is_empty() {
+            self.publish_staging = Vec::new();
+        }
+    }
+
+    fn publish_shadow_snapshot(&mut self, seq: u64) {
+        let px_count = (self.width as usize).saturating_mul(self.height as usize);
+        if px_count == 0 || self.shadow.len() != px_count {
+            return;
+        }
+        // Copy off-lock into BSP-owned staging buffer, then swap into `PUBLISHED_SNAPSHOT` under a
+        // brief lock so AP readers never observe a half-copied desktop frame.
+        if self.publish_staging.len() != px_count {
+            self.publish_staging.resize(px_count, 0);
+        }
+        self.publish_staging.copy_from_slice(&self.shadow);
+        {
+            let mut snap = PUBLISHED_SNAPSHOT.lock();
+            core::mem::swap(&mut snap.pixels, &mut self.publish_staging);
+            snap.width = self.width;
+            snap.height = self.height;
+            snap.is_bgrx = self.format == PixelFormat::Bgrx8;
+            snap.content_seq = seq;
+        }
+        PUBLISHED_SNAPSHOT_SEQ.store(seq, Ordering::Release);
     }
 
     #[inline]
@@ -1804,12 +1960,14 @@ impl Framebuffer {
             self.cursor_x = clamped_x;
             self.cursor_y = clamped_y;
             self.cursor_drawn = false;
+            record_cursor_state(clamped_x, clamped_y, true, moved);
             if moved {
                 self.frame_seq = self.frame_seq.wrapping_add(1);
             }
             return;
         }
         if self.cursor_drawn && self.cursor_x == clamped_x && self.cursor_y == clamped_y {
+            record_cursor_state(clamped_x, clamped_y, true, false);
             return;
         }
         self.hide_cursor();
@@ -1849,6 +2007,7 @@ impl Framebuffer {
         }
         unsafe { core::arch::x86_64::_mm_sfence() };
         self.cursor_drawn = true;
+        record_cursor_state(self.cursor_x, self.cursor_y, true, true);
         self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
@@ -2062,7 +2221,7 @@ impl Framebuffer {
             return;
         }
         if !bar1_writes_allowed() {
-            self.frame_seq = self.frame_seq.wrapping_add(1);
+            self.mark_content_completed();
             return;
         }
         let copy_w = w.min(self.width - x) as usize;
@@ -2106,7 +2265,7 @@ impl Framebuffer {
         } else {
             UI_CPU_BLITS.fetch_add(1, Ordering::Relaxed);
         }
-        self.frame_seq = self.frame_seq.wrapping_add(1);
+        self.mark_content_completed();
     }
 }
 

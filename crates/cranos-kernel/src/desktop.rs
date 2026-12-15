@@ -308,6 +308,7 @@ pub struct WinRect {
 #[derive(Clone, Copy, Debug)]
 pub struct WindowState {
     pub open: bool,
+    pub open_gen: u64,
     pub minimized: bool,
     pub maximized: bool,
     pub workspace: u8,
@@ -334,6 +335,7 @@ pub struct DesktopState {
     pub clock_text: String,
     pub gpu: crate::gpu_status::GpuStatus,
     pub layout_rev: u64,
+    next_open_gen: u64,
     last_title_click_ns: u64,
     last_title_click_app: Option<AppId>,
 }
@@ -379,6 +381,7 @@ impl DesktopState {
             };
             WindowState {
                 open,
+                open_gen: if open { 1 } else { 0 },
                 minimized: false,
                 maximized: false,
                 workspace: 0,
@@ -406,6 +409,7 @@ impl DesktopState {
             clock_text: String::from("--:-- UTC"),
             gpu: crate::gpu_bridge::desktop_status(),
             layout_rev: 0,
+            next_open_gen: 1,
             last_title_click_ns: 0,
             last_title_click_app: None,
         }
@@ -498,13 +502,21 @@ impl DesktopState {
 
     pub fn open_or_focus(&mut self, id: AppId) {
         let cur_ws = self.active_ws;
-        let w = &mut self.windows[id.index()];
-        if !w.open {
+        let was_open = self.windows[id.index()].open;
+        if !was_open {
+            self.next_open_gen = self.next_open_gen.wrapping_add(1).max(1);
+            let open_gen = self.next_open_gen;
+            let w = &mut self.windows[id.index()];
             w.workspace = cur_ws;
-        } else if w.workspace != cur_ws {
-            self.active_ws = w.workspace;
-            self.layout = self.ws_layouts[self.active_ws as usize];
+            w.open_gen = open_gen;
+        } else {
+            let win_ws = self.windows[id.index()].workspace;
+            if win_ws != cur_ws {
+                self.active_ws = win_ws;
+                self.layout = self.ws_layouts[self.active_ws as usize];
+            }
         }
+        let w = &mut self.windows[id.index()];
         w.open = true;
         w.minimized = false;
         self.z_order.retain(|&x| x != id);
@@ -527,6 +539,7 @@ impl DesktopState {
     pub fn close(&mut self, id: AppId) {
         let w = &mut self.windows[id.index()];
         w.open = false;
+        w.open_gen = 0;
         w.minimized = false;
         w.maximized = false;
         self.z_order.retain(|&x| x != id);
@@ -612,11 +625,16 @@ impl DesktopState {
         let ws_h = self.workspace_h();
         self.layout = LayoutMode::Floating;
         self.ws_layouts[self.active_ws as usize] = LayoutMode::Floating;
-        let w = &mut self.windows[id.index()];
-        if !w.open {
+        let was_open = self.windows[id.index()].open;
+        if !was_open {
+            self.next_open_gen = self.next_open_gen.wrapping_add(1).max(1);
+            let open_gen = self.next_open_gen;
+            let w = &mut self.windows[id.index()];
             w.open = true;
+            w.open_gen = open_gen;
             w.workspace = self.active_ws;
         }
+        let w = &mut self.windows[id.index()];
         w.minimized = false;
         if !w.maximized {
             w.saved_rect = w.rect;

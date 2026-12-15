@@ -1,0 +1,198 @@
+use cranos_runtime::host_desktop::{
+    BridgeStatus, DisplayRectPx, HostDesktopPolicy, HostInputAction, WindowDescriptor,
+    WindowIdentity, BTN_LEFT, BTN_RIGHT, MOD_CTRL, MOD_SHIFT, copy_packed_rect,
+};
+use cranos_runtime::surface::Binding;
+
+#[test]
+fn grant_revocation_rejects_stale_grant_and_releases_held_buttons_and_modifiers() {
+    let mut policy = HostDesktopPolicy::new();
+    assert!(!policy.is_active());
+    assert_eq!(
+        policy.inject_mouse(1, true, 0.5, 0.5, BTN_LEFT, 0.0),
+        Err(BridgeStatus::Denied)
+    );
+
+    let (g1, initial_releases) = policy.grant();
+    assert!(g1 > 0);
+    assert!(initial_releases.is_empty());
+
+    let actions = policy
+        .inject_mouse(g1, true, 0.5, 0.25, BTN_LEFT | BTN_RIGHT, 1.0)
+        .expect("mouse inject");
+    assert_eq!(
+        actions,
+        vec![
+            HostInputAction::MouseAbs { x: 16384, y: 8192 },
+            HostInputAction::MouseButton { button: 0, pressed: true },
+            HostInputAction::MouseButton { button: 1, pressed: true },
+            HostInputAction::MouseWheel { delta: 3 },
+        ]
+    );
+
+    let mod_ev = policy
+        .set_modifiers(g1, MOD_CTRL | MOD_SHIFT)
+        .expect("set modifiers");
+    assert_eq!(
+        mod_ev,
+        Some(HostInputAction::Modifiers {
+            shift: true,
+            ctrl: true,
+            alt: false,
+            meta: false,
+        })
+    );
+
+    // Revoking immediately releases both held mouse buttons and modifiers.
+    let releases = policy.revoke();
+    assert_eq!(
+        releases,
+        vec![
+            HostInputAction::MouseButton { button: 0, pressed: false },
+            HostInputAction::MouseButton { button: 1, pressed: false },
+            HostInputAction::Modifiers {
+                shift: false,
+                ctrl: false,
+                alt: false,
+                meta: false,
+            },
+        ]
+    );
+    assert!(!policy.is_grant_valid(g1));
+    assert_eq!(
+        policy.inject_mouse(g1, true, 0.1, 0.1, 0, 0.0),
+        Err(BridgeStatus::Denied)
+    );
+
+    // A replacement grant receives a new monotonic ID; stale grant stays denied.
+    let (g2, _) = policy.grant();
+    assert!(g2 > g1);
+    assert!(!policy.is_grant_valid(g1));
+    assert!(policy.is_grant_valid(g2));
+
+    // Ray exit (`hit = false`) releases held buttons without requiring full revoke.
+    let _ = policy.inject_mouse(g2, true, 0.2, 0.2, BTN_LEFT, 0.0).unwrap();
+    let exit_actions = policy.inject_mouse(g2, false, 0.0, 0.0, 0, 0.0).unwrap();
+    assert_eq!(
+        exit_actions,
+        vec![HostInputAction::MouseButton { button: 0, pressed: false }]
+    );
+}
+
+#[test]
+fn generation_checked_windows_separate_guest_bindings_detect_occlusion_and_retire_closed_ids() {
+    let mut policy = HostDesktopPolicy::new();
+    let b_chrome = Binding { instance: 10, surface: 101 };
+    let b_steam = Binding { instance: 11, surface: 102 };
+
+    // Front-to-back order: Chat (top) overlaps Chrome and Files; Steam does not overlap.
+    let descs = vec![
+        WindowDescriptor {
+            identity: WindowIdentity::Native { app_index: 0, open_gen: 1 },
+            title: "AI Chat".into(),
+            owner: "CranOS".into(),
+            bounds: DisplayRectPx { x: 100, y: 100, width: 500, height: 400 },
+            isolated_surface: false,
+        },
+        WindowDescriptor {
+            identity: WindowIdentity::LiveSurface(b_chrome),
+            title: "Chromium".into(),
+            owner: "Linux".into(),
+            bounds: DisplayRectPx { x: 200, y: 200, width: 600, height: 400 },
+            isolated_surface: true,
+        },
+        WindowDescriptor {
+            identity: WindowIdentity::LiveSurface(b_steam),
+            title: "Steam".into(),
+            owner: "Linux".into(),
+            bounds: DisplayRectPx { x: 900, y: 100, width: 500, height: 400 },
+            isolated_surface: true,
+        },
+        WindowDescriptor {
+            identity: WindowIdentity::Native { app_index: 2, open_gen: 1 },
+            title: "Files".into(),
+            owner: "CranOS".into(),
+            bounds: DisplayRectPx { x: 150, y: 150, width: 400, height: 300 },
+            isolated_surface: false,
+        },
+    ];
+    policy.sync_windows(&descs);
+    assert_eq!(policy.windows().len(), 4);
+
+    let id_chat = policy.windows()[0].window_id;
+    let id_chrome = policy.windows()[1].window_id;
+    let id_steam = policy.windows()[2].window_id;
+    let id_files = policy.windows()[3].window_id;
+    assert_ne!(id_chrome, id_steam);
+    assert!(!policy.windows()[0].occluded);
+    assert!(policy.windows()[1].occluded);
+    assert!(!policy.windows()[2].occluded);
+    assert!(policy.windows()[3].occluded);
+
+    // Close Chrome and reopen Chat with a new open_gen -> old IDs are retired!
+    let descs2 = vec![
+        WindowDescriptor {
+            identity: WindowIdentity::Native { app_index: 0, open_gen: 2 },
+            title: "AI Chat".into(),
+            owner: "CranOS".into(),
+            bounds: DisplayRectPx { x: 100, y: 100, width: 500, height: 400 },
+            isolated_surface: false,
+        },
+        WindowDescriptor {
+            identity: WindowIdentity::LiveSurface(b_steam),
+            title: "Steam".into(),
+            owner: "Linux".into(),
+            bounds: DisplayRectPx { x: 900, y: 100, width: 500, height: 400 },
+            isolated_surface: true,
+        },
+    ];
+    policy.sync_windows(&descs2);
+    assert!(policy.resolve_window(id_chrome).is_none());
+    assert!(policy.resolve_window(id_chat).is_none());
+    assert!(policy.resolve_window(id_files).is_none());
+    assert_eq!(
+        policy.resolve_window(id_steam).unwrap().identity,
+        WindowIdentity::LiveSurface(b_steam)
+    );
+    assert_ne!(policy.windows()[0].window_id, id_chat);
+}
+
+#[test]
+fn packed_rect_crop_preserves_pixels_and_checks_bounds() {
+    let mut src = vec![0u32; 8 * 4];
+    src[1 * 8 + 2] = 0x1122_3344;
+    src[2 * 8 + 5] = 0x5566_7788;
+    let mut dst = vec![0u8; 4 * 2 * 4];
+    let n = copy_packed_rect(
+        &src,
+        8,
+        4,
+        DisplayRectPx { x: 2, y: 1, width: 4, height: 2 },
+        &mut dst,
+    )
+    .expect("crop rect");
+    assert_eq!(n, 32);
+    assert_eq!(&dst[0..4], &0x1122_3344u32.to_le_bytes());
+    assert_eq!(&dst[28..32], &0x5566_7788u32.to_le_bytes());
+    assert_eq!(
+        copy_packed_rect(
+            &src,
+            8,
+            4,
+            DisplayRectPx { x: 6, y: 1, width: 4, height: 2 },
+            &mut dst,
+        ),
+        Err(BridgeStatus::Invalid)
+    );
+    let mut tiny = [0u8; 8];
+    assert_eq!(
+        copy_packed_rect(
+            &src,
+            8,
+            4,
+            DisplayRectPx { x: 2, y: 1, width: 4, height: 2 },
+            &mut tiny,
+        ),
+        Err(BridgeStatus::BufferTooSmall)
+    );
+}

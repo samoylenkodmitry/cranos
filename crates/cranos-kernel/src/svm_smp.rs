@@ -198,52 +198,24 @@ impl VcpuNotify {
     }
 }
 
-enum WindowPresentMode {
-    Rgba,
-    GpuXrgb,
-    CpuXrgb { start_ns: u64 },
-}
-
-/// Host hypercall request proxied synchronously from an AP vCPU to BSP so BSP-only
-/// drivers (`net`, `xhci`, `live_window`, `rtc`) never run concurrently on AP cores.
+/// Host hypercall request proxied synchronously from an AP vCPU to BSP for drivers
+/// that remain BSP-only (`xhci` USB CDC-NCM, `nvgpu_exec` UI GPU XRGB import, CMOS fallback).
+/// Network (`HC_NET_*`), window (`HC_WINDOW_*` / `HC_VENUS_PRESENT`), and calibrated
+/// `HC_CLOCK` execute directly on the calling AP core without waiting for BSP UI redraws.
 enum ProxyRequest {
     None,
     Clock,
-    NetTransfer {
-        id: Binding,
-        buf: *mut u8,
-        len: usize,
-        send: bool,
-    },
     UsbNetTransfer {
         id: Binding,
         buf: *mut u8,
         len: usize,
         send: bool,
     },
-    WindowPresent {
+    WindowGpuXrgbPresent {
         id: Binding,
         w: u32,
         h: u32,
         buf: *mut Vec<u8>,
-        mode: WindowPresentMode,
-    },
-    WindowVenusPresent {
-        id: Binding,
-        w: u32,
-        h: u32,
-        buf: *mut Vec<u8>,
-        start_ns: u64,
-    },
-    WindowPoll {
-        id: Binding,
-    },
-    WindowMark {
-        id: Binding,
-        args: [u64; 3],
-    },
-    WindowRejected {
-        id: Binding,
     },
 }
 
@@ -253,7 +225,6 @@ struct BspVmProxy {
     caller_apic_id: AtomicU32,
     req: UnsafeCell<ProxyRequest>,
     reply_u64: UnsafeCell<u64>,
-    reply_flag: UnsafeCell<bool>,
 }
 
 unsafe impl Sync for BspVmProxy {}
@@ -267,7 +238,6 @@ impl BspVmProxy {
             caller_apic_id: AtomicU32::new(0),
             req: UnsafeCell::new(ProxyRequest::None),
             reply_u64: UnsafeCell::new(0),
-            reply_flag: UnsafeCell::new(false),
         }
     }
 
@@ -276,8 +246,8 @@ impl BspVmProxy {
         SMP_PROXY_PENDING.store(false, Ordering::Release);
     }
 
-    /// Executes `req` synchronously on BSP and returns `Some((val, flag))` or `None` if aborted.
-    fn call(&self, caller_apic_id: u32, req: ProxyRequest, stop: &AtomicBool) -> Option<(u64, bool)> {
+    /// Executes `req` synchronously on BSP and returns `Some(val)` or `None` if aborted.
+    fn call(&self, caller_apic_id: u32, req: ProxyRequest, stop: &AtomicBool) -> Option<u64> {
         let _guard = self.caller_lock.lock();
         if stop.load(Ordering::Acquire) || self.mailbox.is_aborted() {
             return None;
@@ -285,7 +255,6 @@ impl BspVmProxy {
         unsafe {
             *self.req.get() = req;
             *self.reply_u64.get() = 0;
-            *self.reply_flag.get() = false;
         }
         self.caller_apic_id.store(caller_apic_id, Ordering::Release);
         if !self.mailbox.submit() {
@@ -300,9 +269,7 @@ impl BspVmProxy {
                 if !ok {
                     return None;
                 }
-                let val = unsafe { *self.reply_u64.get() };
-                let flag = unsafe { *self.reply_flag.get() };
-                return Some((val, flag));
+                return Some(unsafe { *self.reply_u64.get() });
             }
             core::hint::spin_loop();
         }
@@ -316,7 +283,6 @@ impl BspVmProxy {
         }
         let req = unsafe { core::mem::replace(&mut *self.req.get(), ProxyRequest::None) };
         let mut out_val = u64::MAX;
-        let mut out_flag = true;
         match req {
             ProxyRequest::None => {}
             ProxyRequest::Clock => {
@@ -324,12 +290,6 @@ impl BspVmProxy {
                 out_val = crate::openai::rtc_to_unix_secs(
                     rtc.year, rtc.month, rtc.day, rtc.hour, rtc.minute, rtc.second,
                 );
-            }
-            ProxyRequest::NetTransfer { id, buf, len, send } => {
-                let page = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-                if let Some(n) = crate::net::guest::transfer(id, page, send) {
-                    out_val = n as u64;
-                }
             }
             ProxyRequest::UsbNetTransfer { id, buf, len, send } => {
                 let page = unsafe { core::slice::from_raw_parts_mut(buf, len) };
@@ -344,55 +304,15 @@ impl BspVmProxy {
                     out_val = n;
                 }
             }
-            ProxyRequest::WindowPresent { id, w, h, buf, mode } => {
+            ProxyRequest::WindowGpuXrgbPresent { id, w, h, buf } => {
                 let pixels = unsafe { &mut *buf };
-                match mode {
-                    WindowPresentMode::Rgba => {
-                        crate::live_window::publish(id, w, h, pixels);
-                    }
-                    WindowPresentMode::GpuXrgb => {
-                        crate::live_window::import_xrgb(id, w, h, pixels);
-                        crate::live_window::publish(id, w, h, pixels);
-                    }
-                    WindowPresentMode::CpuXrgb { start_ns } => {
-                        crate::live_window::publish_cpu_xrgb(id, w, h, pixels, start_ns);
-                    }
-                }
-                out_val = 0;
-            }
-            ProxyRequest::WindowVenusPresent {
-                id,
-                w,
-                h,
-                buf,
-                start_ns,
-            } => {
-                let pixels = unsafe { &mut *buf };
-                out_flag = crate::live_window::publish_venus(id, w, h, pixels, start_ns);
-                out_val = if out_flag { 0 } else { u64::MAX };
-            }
-            ProxyRequest::WindowPoll { id } => match crate::live_window::poll(id) {
-                Some(ev) => {
-                    out_val = ev;
-                    out_flag = true;
-                }
-                None => {
-                    out_val = 0;
-                    out_flag = false;
-                }
-            },
-            ProxyRequest::WindowMark { id, args } => {
-                out_flag = crate::live_window::mark(id, args);
-                out_val = if out_flag { 0 } else { u64::MAX };
-            }
-            ProxyRequest::WindowRejected { id } => {
-                crate::live_window::rejected(id);
+                crate::live_window::import_xrgb(id, w, h, pixels);
+                crate::live_window::publish(id, w, h, pixels);
                 out_val = 0;
             }
         }
         unsafe {
             *self.reply_u64.get() = out_val;
-            *self.reply_flag.get() = out_flag;
         }
         SMP_PROXY_PENDING.store(false, Ordering::Release);
         let _ = self.mailbox.complete(true);
@@ -789,30 +709,11 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
             }
 
             // 2. vCPU 0 services Venus completions, direct-GPU MSIs, and legacy PIC/PIT IRQs.
-            if vcpu_id == 0 && (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0 {
+            // Drain physical GPU MSI-X unconditionally (even when `vCPU 0` already has a timer
+            // vector in `VMCB_EVENTINJ`) so GPU completions targeting `vCPU 1..N` are dispatched
+            // via IPI immediately instead of waiting for `vCPU 0`'s next `#VMEXIT`.
+            if vcpu_id == 0 {
                 let mut dev = shared.devices.lock();
-                if dev.mmio_bus.has_gpu_ctrl() {
-                    let _ = dev.mmio_bus.pump_gpu_ctrl(shared.gbase, shared.ram_size);
-                }
-                if dev.mmio_bus.venus_grant().is_some() {
-                    let mut npt_guard = shared.npt.lock();
-                    if let Some(npt) = npt_guard.as_mut() {
-                        let mut flushed = false;
-                        let _ = dev.mmio_bus.pump_venus_completions(
-                            npt,
-                            || {
-                                flushed = true;
-                                wr_u8(v, VMCB_TLB_CONTROL, 1);
-                            },
-                            shared.gbase,
-                            shared.ram_size,
-                        );
-                        if flushed {
-                            shared.bump_npt_gen(vcpu_id);
-                        }
-                    }
-                }
-                // Route physical GPU MSI / MSI-X to the exact target vCPU LAPIC programmed by Linux.
                 if let Some(pci) = dev.pci_rt.as_mut() {
                     let mut any_msi = false;
                     pci.drain_pending_guest_irqs(|msi_vec, dest_id, logical| {
@@ -833,10 +734,16 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     if any_msi {
                         let irr2 = notify.snapshot_irr();
                         if let Some(vec) = vlapic.select_deliverable(&irr2) {
-                            if can_accept_irq {
+                            let eventinj_free = (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0;
+                            if eventinj_free && can_accept_irq {
                                 notify.clear_vector(vec);
                                 vlapic.mark_in_service(vec);
                                 wr_u64(v, VMCB_EVENTINJ, (1u64 << 31) | (vec as u64));
+                                if vintr_armed {
+                                    wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
+                                    wr_u32(v, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
+                                    vintr_armed = false;
+                                }
                             } else if !vintr_armed {
                                 wr_u32(v, VMCB_INT_CTL, V_IRQ_ARM);
                                 wr_u8(v, VMCB_INT_CTL + 4, vec);
@@ -850,8 +757,29 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                         }
                     }
                 }
-                // Deliver legacy PIT IRQ 0 and PIC device IRQs when EVENTINJ is still empty.
                 if (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0 {
+                    if dev.mmio_bus.has_gpu_ctrl() {
+                        let _ = dev.mmio_bus.pump_gpu_ctrl(shared.gbase, shared.ram_size);
+                    }
+                    if dev.mmio_bus.venus_grant().is_some() {
+                        let mut npt_guard = shared.npt.lock();
+                        if let Some(npt) = npt_guard.as_mut() {
+                            let mut flushed = false;
+                            let _ = dev.mmio_bus.pump_venus_completions(
+                                npt,
+                                || {
+                                    flushed = true;
+                                    wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                },
+                                shared.gbase,
+                                shared.ram_size,
+                            );
+                            if flushed {
+                                shared.bump_npt_gen(vcpu_id);
+                            }
+                        }
+                    }
+                    // Deliver legacy PIT IRQ 0 and PIC device IRQs when EVENTINJ is still empty.
                     let d = &mut *dev;
                     let pic_ok = d.pic_icw_step == 0 && d.pic_vec_base >= 0x20;
                     if can_accept_irq {
@@ -1384,10 +1312,12 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             break;
                         }
                         HC_CLOCK => {
-                            let val = shared
-                                .proxy
-                                .call(runner.host_apic_id, ProxyRequest::Clock, &shared.stop)
-                                .map_or(u64::MAX, |(v, _)| v);
+                            let val = crate::power::unix_secs_fast().unwrap_or_else(|| {
+                                shared
+                                    .proxy
+                                    .call(runner.host_apic_id, ProxyRequest::Clock, &shared.stop)
+                                    .unwrap_or(u64::MAX)
+                            });
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
@@ -1408,17 +1338,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     regs.rbx,
                                 )?;
                                 let host = shared.ram_layout.host_addr(shared.gbase, gpa, len)?;
-                                let (val, _) = shared.proxy.call(
-                                    runner.host_apic_id,
-                                    ProxyRequest::NetTransfer {
-                                        id,
-                                        buf: host as *mut u8,
-                                        len,
-                                        send: hc == HC_NET_SEND,
-                                    },
-                                    &shared.stop,
-                                )?;
-                                (val != u64::MAX).then_some(val)
+                                let page = core::slice::from_raw_parts_mut(host as *mut u8, len);
+                                crate::net::guest::transfer(id, page, hc == HC_NET_SEND)
+                                    .map(|n| n as u64)
                             })();
                             wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
                             wr_u64(v, SAVE_RIP, next_pc);
@@ -1440,7 +1362,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     regs.rbx,
                                 )?;
                                 let host = shared.ram_layout.host_addr(shared.gbase, gpa, len)?;
-                                let (val, _) = shared.proxy.call(
+                                let val = shared.proxy.call(
                                     runner.host_apic_id,
                                     ProxyRequest::UsbNetTransfer {
                                         id,
@@ -1457,18 +1379,11 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                         }
                         HC_WINDOW_POLL_EVENT => {
                             let ev = if let Some(id) = shared.surface {
-                                let Some((ev, open)) = shared.proxy.call(
-                                    runner.host_apic_id,
-                                    ProxyRequest::WindowPoll { id },
-                                    &shared.stop,
-                                ) else {
-                                    break;
-                                };
-                                if !open {
+                                let Some(ev) = crate::live_window::poll(id) else {
                                     shared.stop.store(true, Ordering::Release);
                                     shared.wake_all_aps();
                                     break;
-                                }
+                                };
                                 ev
                             } else {
                                 let mut dev = shared.devices.lock();
@@ -1485,17 +1400,11 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                         }
                         HC_WINDOW_MARK => {
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
-                                shared
-                                    .proxy
-                                    .call(
-                                        runner.host_apic_id,
-                                        ProxyRequest::WindowMark {
-                                            id,
-                                            args: [regs.rbx, regs.rcx, regs.rdx],
-                                        },
-                                        &shared.stop,
-                                    )
-                                    .map_or(u64::MAX, |(v, _)| v)
+                                if crate::live_window::mark(id, [regs.rbx, regs.rcx, regs.rdx]) {
+                                    0
+                                } else {
+                                    u64::MAX
+                                }
                             } else {
                                 u64::MAX
                             };
@@ -1552,18 +1461,15 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                             px[3] = 255;
                                         }
                                     }
-                                    if let Some((_, ok)) = shared.proxy.call(
-                                        runner.host_apic_id,
-                                        ProxyRequest::WindowVenusPresent {
-                                            id,
-                                            w,
-                                            h,
-                                            buf: &mut present_buf as *mut Vec<u8>,
-                                            start_ns: start,
-                                        },
-                                        &shared.stop,
-                                    ) {
-                                        accepted = ok;
+                                    accepted = crate::live_window::publish_venus(
+                                        id,
+                                        w,
+                                        h,
+                                        &mut present_buf,
+                                        start,
+                                    );
+                                    if accepted {
+                                        crate::smp::wake_bsp();
                                     }
                                 }
                             }
@@ -1653,30 +1559,36 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             }
                             if ok_copy {
                                 if let Some(id) = shared.surface {
-                                    let mode = if hc != HC_WINDOW_XRGB_GVA {
-                                        WindowPresentMode::Rgba
+                                    if hc != HC_WINDOW_XRGB_GVA {
+                                        if crate::live_window::publish(id, w, h, &mut present_buf) {
+                                            crate::smp::wake_bsp();
+                                        }
                                     } else if crate::nvgpu_ui::is_ready()
                                         && crate::vram_arbiter::can_submit_ui_gpu()
                                     {
-                                        WindowPresentMode::GpuXrgb
+                                        let _ = shared.proxy.call(
+                                            runner.host_apic_id,
+                                            ProxyRequest::WindowGpuXrgbPresent {
+                                                id,
+                                                w,
+                                                h,
+                                                buf: &mut present_buf as *mut Vec<u8>,
+                                            },
+                                            &shared.stop,
+                                        );
                                     } else {
                                         let import_start = crate::cpu::now_nanos();
                                         cranos_runtime::surface::convert_xrgb(&mut present_buf);
-                                        WindowPresentMode::CpuXrgb {
-                                            start_ns: import_start,
-                                        }
-                                    };
-                                    let _ = shared.proxy.call(
-                                        runner.host_apic_id,
-                                        ProxyRequest::WindowPresent {
+                                        if crate::live_window::publish_cpu_xrgb(
                                             id,
                                             w,
                                             h,
-                                            buf: &mut present_buf as *mut Vec<u8>,
-                                            mode,
-                                        },
-                                        &shared.stop,
-                                    );
+                                            &mut present_buf,
+                                            import_start,
+                                        ) {
+                                            crate::smp::wake_bsp();
+                                        }
+                                    }
                                 }
                                 let mut dev = shared.devices.lock();
                                 dev.window_w = w;
@@ -1691,11 +1603,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                 wr_u64(v, SAVE_RAX, 0);
                             } else {
                                 if let Some(id) = shared.surface {
-                                    let _ = shared.proxy.call(
-                                        runner.host_apic_id,
-                                        ProxyRequest::WindowRejected { id },
-                                        &shared.stop,
-                                    );
+                                    crate::live_window::rejected(id);
                                 }
                                 let mut dev = shared.devices.lock();
                                 dev.window_rejected = dev.window_rejected.saturating_add(1);
@@ -1786,6 +1694,8 @@ pub(crate) async fn run_smp_guest<'a>(
     }
     let dma_pages = ensure_vcpu_dma_pages()?;
     let handles = args.reservation.into_handles();
+    // Seed the lock-free UTC epoch anchor on BSP so `HC_CLOCK` runs directly on AP cores.
+    let _ = crate::power::rtc_utc();
 
     SMP_APP_BLK_CHANNEL.reset();
     SMP_APP_VOL_CHANNEL.reset();

@@ -43,6 +43,7 @@
 #include "cranos_pfnmap_uapi.h"
 #include "nvenc_protocol.h"
 #include "protocol.h"
+#include "venus_display.h"
 
 _Static_assert(sizeof(struct cranos_pfnmap_run) == sizeof(struct cranos_gpu_pfn_run),
                "pfnmap run ABI size mismatch");
@@ -466,6 +467,7 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
     uint8_t *resp_buf = (uint8_t *)malloc(CRANOS_GPU_MAX_PAYLOAD);
     if (!req_buf || !resp_buf) _exit(2);
 
+    struct renderer_display display = {.generation = client_gen};
     struct cranos_gpu_msg_hdr hdr;
     while (recv_msg(sock_fd, &hdr, req_buf, CRANOS_GPU_MAX_PAYLOAD) == 0) {
         if (hdr.opcode == CRANOS_GPU_OP_CLIENT_CLOSE) {
@@ -592,6 +594,7 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
                 send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, client_gen, hdr.seq, NULL, 0);
                 break;
             }
+            tag_display_blob(req.res_handle, hdr.seq);
             uint32_t map_info = 0;
             if (virgl_renderer_resource_get_map_info(req.res_handle, &map_info) != 0) {
                 map_info = 0;
@@ -708,6 +711,22 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
             break;
         }
 
+        case CRANOS_GPU_OP_DISPLAY_COPY: {
+            uint32_t status = CRANOS_GPU_ERR_INVALID;
+            struct cranos_gpu_display_copy_req req;
+            if (hdr.payload_len == sizeof(req)) {
+                memcpy(&req, req_buf, sizeof(req));
+                struct display_frame frame;
+                int output[2];
+                status = copy_display_blob(&display, hdr.client_generation, hdr.seq, &req, output, &frame);
+                // No scanout consumer yet. The completed target stays in this
+                // client's pool. No external reader can delay its next use.
+                if (status == CRANOS_GPU_OK) close(output[1]);
+            }
+            send_msg(sock_fd, hdr.opcode, status, client_gen, hdr.seq, NULL, 0);
+            break;
+        }
+
         case CRANOS_GPU_OP_EXPORT_BLOB_INFO: {
             if (hdr.payload_len != sizeof(struct cranos_gpu_resource_req)) {
                 send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID, client_gen, hdr.seq, NULL, 0);
@@ -773,6 +792,7 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
         }
     }
 
+    release_display(display.targets);
     virgl_renderer_cleanup(NULL);
     free(req_buf);
     free(resp_buf);

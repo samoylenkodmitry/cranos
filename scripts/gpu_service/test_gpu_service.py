@@ -48,6 +48,7 @@ OP_NVENC_UNBIND_SLOT = 22
 OP_NVENC_SHUTDOWN = 23
 OP_NVENC_READ_CHUNK = 24
 OP_RENDERER_DRAIN = 25
+OP_DISPLAY_COPY = 26
 CLIENT_FLAG_RENDERER_DRAIN = 1
 
 OK = 0
@@ -103,7 +104,7 @@ def main():
                 str(HERE / "cranos_gpu_service.c"),
                 "-o",
                 str(exe),
-                *libs,
+                *libs, "-lvulkan",
             ],
             check=True,
         )
@@ -441,6 +442,16 @@ def main():
             st, _ = rpc(s_client, OP_CREATE_BLOB, 10, seq, reusable_req)
             seq += 1
             assert st == OK, f"reused handle 11 CREATE_BLOB failed: {st}"
+            creation = seq - 1
+            # The old allocation must fail before export. The current shmem
+            # allocation reaches export but cannot serve as a DMA-BUF image.
+            for gen, tag, expected in [(10, creation - 2, ERR_INVALID),
+                                       (20, creation, ERR_INVALID),
+                                       (10, creation, ERR_UNSUPPORTED)]:
+                copy = struct.pack("<IIIIQ", 11, 16, 16, 64, tag)
+                st, _ = rpc(s_client, OP_DISPLAY_COPY, gen, seq, copy)
+                seq += 1
+                assert st == expected, (gen, tag, st)
             st, _ = rpc(s_client, OP_UNREF_RESOURCE, 10, seq, struct.pack("<I", 11))
             seq += 1
             assert st == OK

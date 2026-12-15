@@ -135,12 +135,52 @@ The worker has no display control API. It leaves the firmware display alone.
 The normal service startup leaves the worker dormant. The KVM test runs the
 three processes inside a disposable Linux guest. Only that test build accepts
 the Mesa Venus driver reporting a render device number of 0:0. The packaged
-worker requires the actual device number of renderD128. CranOS still needs a route
-from an authorized Venus resource to this worker and a display target under
-host control. The current desktop path still uses the CPU snapshot from #92.
+worker requires the actual device number of renderD128. The desktop still
+uses the CPU snapshot from #92.
 The worker waits for completion before it replies. A future display
 consumer must wait for the page flip that retires the previous target
 before it can release that target.
+
+## Copying a Venus image in its renderer
+
+The bridge accepts a full origin-aligned `SET_SCANOUT_BLOB` for virtual
+output zero. The guest selects a shareable HOST3D blob with one linear
+BGRA8 or BGRX8 plane at offset zero. A zero resource ID removes the
+binding. The producer must release the dedicated image to the external
+queue family and publish its write fence before `RESOURCE_FLUSH`.
+The bridge checks the damage rectangle. Each flush copies the whole image.
+
+The bridge records the creation sequence of the current resource within
+the guest grant. An unref removes the binding. A flush holds subsequent
+state changes until the renderer replies. The client worker checks its
+generation and the creation sequence stored on the live virgl resource.
+The worker exports the DMA-BUF and obtains its reservation fence. The
+common Vulkan transfer code waits for the producer and checks the fence
+status. It copies the image into a private target and waits for completion.
+The control channel carries no pixel data or file descriptors. The kernel
+counts successful replies in `display_copies`. Each worker keeps two targets.
+The worker currently has no external reader.
+
+The headless device still advertises zero scanouts. The normal desktop
+uses a staging buffer. A dedicated image producer in the guest and a
+display consumer with page flip retirement still need integration. A
+successful copy does not prove physical display handback.
+
+The following Linux tests require a Vulkan render device with DMA-BUF
+support and a Venus build of virglrenderer.
+
+~~~sh
+python3 scripts/gpu_service/test_gpu_service.py
+python3 scripts/gpu_service/test_venus_display.py
+~~~
+
+The first test exercises the supervisor with live clients. The second
+test imports producer images into two isolated virgl renderers. It cancels
+one group while both hold a target. It verifies every pixel from the
+survivor and a new renderer after cancellation. The test uses the same
+resource export and transfer code as the service. The runtime bridge
+test supplies simulated service replies. A CranOS test must still verify
+the full path from a guest allocation through a physical display flip.
 
 ## Checks and limits
 
@@ -381,6 +421,33 @@ propagation and polling. Timer lateness counts only the interval after
 both the last timer deadline and the latest possible GPU end, up to the
 start of that poll. Earlier polls and time inside the driver do not count
 toward this lower bound. The GPU end marker precedes the fence signal.
+
+The `FENCE_POLLS` line describes that same transfer. First measures time
+from submit return to the first GPU marker. The observer clips overlap
+with submission to zero. Call measures total time inside fence checks.
+Final measures the last check alone. Timer measures accumulated lateness
+across all checks after submission. Negative gives a lower bound on how
+long a check still returned `VK_NOT_READY` after the GPU end marker. It
+uses the start of the last unsuccessful call and subtracts calibration
+uncertainty. These intervals overlap. A negative result after the marker
+can include GPU work outside the measured commands or delayed signal
+delivery. The trace alone cannot separate those causes.
+
+The CranOS service port checks for due fence polls on the dedicated CPU
+before it reads the next request. This path can make progress during a
+long desktop pass. The desktop and the service share one outstanding poll
+and one millisecond retry spacing per client. A new waiting batch can poll
+immediately. The `service_fence_polls` counter records polls issued by the
+service CPU. It does not count replies or measure elapsed time.
+
+The optional `--trace-fences` switch on the staged Chrome KVM run requires
+QEMU with timestamped VirtIO GPU log events. The test pairs submit requests
+with replies by fence ID. It reports the request count and latency range
+for the compositor context across the entire run. It rejects missing
+replies. The virtual device response interval includes renderer work.
+The guest wheel sample covers only the longest fence during scrolling.
+The two statistics cover different intervals. The temporary directory
+holds the raw trace until the test exits.
 
 ## Concurrent guest input
 

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from capture_venus_input import CYAN, MAGENTA, browser_stamp, browser_timing, colour, response, sample, summarize
 from capture_venus_scroll import difference, observe
-from test_venus_guest import verify
+from test_venus_guest import compositor_fences, verify
 
 
 CHROME = """GUEST_EXIT=0
@@ -32,10 +32,29 @@ TIMINGS = "WHEEL first_submit_us=1025 sample_us=1241000 late=0\n" + "".join(
     "wheel_count=3 wheel_max_us=17999 wheel_timeout=0 wheel_error=0\n"
     for name in ("buffer", "readback", "canvas", "submit", "fence"))
 TIMINGS += ("GPU_WHEEL calibrated=3 fence_ns=17999042 work_ns=64000 post_ns=17620000 "
-            "error_ns=4700 late_ns=16610000\n")
+            "error_ns=4700 late_ns=16610000\n"
+            "FENCE_POLLS first_ns=315042 count=2 call_ns=22000 final_ns=11000 negative_ns=0 timer_ns=16610000\n")
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_qemu_fences_match_context_id_and_reply_even_across_minute_rollover(self):
+        lines = [
+            "2026-01-01T00:00:58.000000Z virtio_gpu_cmd_ctx_create ctx 0x2, name wl_headless",
+            "2026-01-01T00:00:58.001000Z virtio_gpu_cmd_ctx_create ctx 0x4, name chrome",
+            "2026-01-01T00:00:59.990000Z virtio_gpu_cmd_ctx_submit ctx 0x2, size 24",
+            "2026-01-01T00:00:59.991000Z virtio_gpu_fence_ctrl fence 0xa, type 0x207",
+            "2026-01-01T00:00:59.992000Z virtio_gpu_cmd_ctx_submit ctx 0x4, size 24",
+            "2026-01-01T00:00:59.993000Z virtio_gpu_fence_ctrl fence 0xb, type 0x207",
+            "2026-01-01T00:00:59.994000Z virtio_gpu_fence_resp fence 0xb",
+            "2026-01-01T00:01:00.001208Z virtio_gpu_fence_resp fence 0xa",
+        ]
+        self.assertEqual(compositor_fences(lines), [10208])
+        for bad in (lines[:-1], lines[1:], lines[:4] + lines[2:], lines + lines[-1:],
+                    lines[:-1] + [lines[-1].replace("00:01:", "00:00:")],
+                    lines[:2] + lines[3:], [line.replace("wl_headless", "chrome") for line in lines]):
+            with self.assertRaises(ValueError):
+                compositor_fences(bad)
+
     def test_core_requires_device_and_canvas(self):
         def check(log):
             verify("chrome", log, "RTX", wayland=True, require_core=True)
@@ -63,6 +82,10 @@ class EvidenceTests(unittest.TestCase):
                     staged.replace("17999", "25100"), staged.replace("GPU_WHEEL", "unknown"),
                     staged.replace("calibrated=3", "calibrated=2"),
                     staged.replace("work_ns=64000", "work_ns=0"),
+                    staged.replace("FENCE_POLLS", "unknown"), staged.replace("first_ns=315042", "first_ns=1"),
+                    staged.replace("count=2 ", "count=0 "), staged.replace("call_ns=22000", "call_ns=1"),
+                    staged.replace("timer_ns=16610000", "timer_ns=17999042"),
+                    staged.replace("negative_ns=0", "negative_ns=17620001"),
                     staged.replace("17999042", "15899301"),
                     staged.replace("17620000", "1700000"),
                     staged.replace("17620000", "18000000")):

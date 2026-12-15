@@ -181,7 +181,7 @@ class ServiceImage(NvidiaImage):
                 str(HERE / "cranos_gpu_service.c"),
                 "-o",
                 str(daemon),
-                *libs,
+                *libs, "-lvulkan",
             ],
             check=True,
         )

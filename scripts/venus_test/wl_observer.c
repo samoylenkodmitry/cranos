@@ -500,6 +500,10 @@ static int read_timings(struct report *report, uint64_t wheel_ns, uint64_t first
            f->calibrated, (unsigned long long)f->max_ns, (unsigned long long)g->work_ns,
            (unsigned long long)g->post_ns, (unsigned long long)g->uncertainty_ns,
            (unsigned long long)g->late_ns);
+    printf("FENCE_POLLS first_ns=%llu count=%llu call_ns=%llu final_ns=%llu negative_ns=%llu timer_ns=%llu\n",
+           (unsigned long long)g->first_ns, (unsigned long long)g->polls,
+           (unsigned long long)g->call_ns, (unsigned long long)g->final_ns,
+           (unsigned long long)g->negative_ns, (unsigned long long)g->timer_ns);
     return (valid && f->calibrated == f->count && g->work_ns) || report->late;
 }
 
@@ -537,6 +541,11 @@ static int show_counts(struct sample start, struct sample idle, struct sample en
             (unsigned long long)(g->post_ns / 1000),
             (unsigned long long)((g->uncertainty_ns + 999) / 1000),
             (unsigned long long)(g->late_ns / 1000));
+    fprintf(page, "<div>First %llu us &middot; %llu checks in %llu us &middot; Final %llu us "
+                  "&middot; Not ready &ge; %llu us &middot; Timers late %llu us</div>",
+            (unsigned long long)(g->first_ns / 1000), (unsigned long long)g->polls,
+            (unsigned long long)(g->call_ns / 1000), (unsigned long long)(g->final_ns / 1000),
+            (unsigned long long)(g->negative_ns / 1000), (unsigned long long)(g->timer_ns / 1000));
     if (fclose(page))
         return 1;
     sleep(3);

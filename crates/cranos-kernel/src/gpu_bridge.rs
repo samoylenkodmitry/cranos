@@ -628,6 +628,29 @@ pub fn is_service_ready() -> bool {
     )
 }
 
+/// The dedicated GPU VM reads this port on VM exits, including timer wakes
+/// from HLT. It can issue a due poll itself while the desktop is drawing.
+/// No wake IPI is needed here. This CPU is about to consume the request.
+pub fn service_port_ready() -> bool {
+    let mut guard = lock_state();
+    let ServiceState::Active(svc) = &mut *guard else {
+        return false;
+    };
+    if !svc.service_tx_buf.is_empty() || svc.nvenc.has_service_tx() {
+        return true;
+    }
+    let Some(bridge) = svc.bridge.as_mut() else {
+        return false;
+    };
+    if svc.service_vm_alive && !svc.stopping && is_service_dedicated_ap()
+        && bridge.has_waiting_fences()
+    {
+        return bridge.prepare_service_read(crate::cpu::now_nanos())
+            .unwrap_or_else(|_| bridge.has_service_tx());
+    }
+    bridge.has_service_tx()
+}
+
 /// Returns `true` when framed request bytes are queued for the GPU-service VM (`0xD000_5000`).
 pub fn has_service_tx() -> bool {
     matches!(
@@ -1083,6 +1106,8 @@ pub fn status_json() -> String {
                 ),
                 None => String::from("null"),
             };
+            let service_polls = svc.bridge.as_ref().map_or(0, VenusBridge::service_fence_polls);
+            let display_copies = svc.bridge.as_ref().map_or(0, VenusBridge::display_copies);
             let (ready, clients, spans, unmaps, waiting_fences, inflight, queued, tx_bytes, ready_completions) =
                 match svc.bridge.as_ref() {
                     Some(b) => (
@@ -1099,7 +1124,7 @@ pub fn status_json() -> String {
                     None => (false, 0, 0, 0, false, 0, 0, svc.service_tx_buf.len(), 0),
                 };
             format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"service_fence_polls":{service_polls},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
                 svc.service_vm_alive,
                 svc.stopping,
                 ready,

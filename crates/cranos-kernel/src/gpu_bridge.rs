@@ -148,6 +148,8 @@ static SMP_CLIENT_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
 static SMP_CLIENT_POLLING: AtomicBool = AtomicBool::new(false);
 static SERVICE_READY_HINT: AtomicBool = AtomicBool::new(false);
 static SERVICE_TX_HINT: AtomicBool = AtomicBool::new(false);
+static SERVICE_HC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SERVICE_HC_WAKE_ARMED: AtomicBool = AtomicBool::new(false);
 static SERVICE_WAITING_FENCES_HINT: AtomicBool = AtomicBool::new(false);
 static SERVICE_STOPPING_HINT: AtomicBool = AtomicBool::new(false);
 static SERVICE_GEN_HINT: AtomicU64 = AtomicU64::new(0);
@@ -200,6 +202,8 @@ fn sync_atomic_hints(state: &ServiceState) {
             SERVICE_READY_HINT.store(false, Ordering::Release);
             SERVICE_WAITING_FENCES_HINT.store(false, Ordering::Release);
             PENDING_FB_UPDATES_HINT.store(false, Ordering::Release);
+            SERVICE_HC_ACTIVE.store(false, Ordering::Release);
+            SERVICE_HC_WAKE_ARMED.store(false, Ordering::SeqCst);
             SERVICE_TX_HINT.store(false, Ordering::SeqCst);
             SERVICE_STOPPING_HINT.store(false, Ordering::SeqCst);
         }
@@ -442,6 +446,12 @@ pub fn service_ipi_skipped() -> u64 {
 #[inline]
 fn notify_service_tx_ready() {
     if is_service_dedicated_ap() {
+        if SERVICE_HC_ACTIVE.load(Ordering::Acquire)
+            && !SERVICE_HC_WAKE_ARMED.load(Ordering::SeqCst)
+        {
+            SERVICE_IPI_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if SERVICE_POLLING.load(Ordering::SeqCst) {
             SERVICE_IPI_SKIPPED.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -452,6 +462,54 @@ fn notify_service_tx_ready() {
                 crate::smp::wake_dedicated_ap();
             }
         }
+    }
+}
+
+/// Switches the active GPU-service VM onto the direct `VMMCALL` control data plane.
+#[inline]
+pub fn enable_service_hypercall() {
+    SERVICE_HC_ACTIVE.store(true, Ordering::Release);
+}
+
+/// Returns `true` while the active GPU-service VM transfers frames via direct `VMMCALL`.
+#[inline]
+pub fn is_service_hypercall_active() -> bool {
+    SERVICE_HC_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Arms the one-shot `/dev/hvc0` wakeup ping before `cranos_gpu_service` sleeps in `poll()`.
+/// Returns `true` if armed cleanly, or `false` if host->service bytes are already ready.
+pub fn arm_service_hypercall_wake() -> bool {
+    if service_port_ready() {
+        return false;
+    }
+    SERVICE_HC_WAKE_ARMED.store(true, Ordering::SeqCst);
+    if service_port_ready() {
+        SERVICE_HC_WAKE_ARMED.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+/// Returns `true` when `cranos_gpu_service` armed an idle wake and host->service work is ready.
+#[inline]
+pub fn has_service_hypercall_wake() -> bool {
+    SERVICE_HC_WAKE_ARMED.load(Ordering::SeqCst) && service_port_ready()
+}
+
+/// Clears the armed `/dev/hvc0` wakeup ping once the wake byte is queued into RX queue 0.
+#[inline]
+pub fn clear_service_hypercall_wake() {
+    SERVICE_HC_WAKE_ARMED.store(false, Ordering::Release);
+}
+
+/// Returns `true` when `gpu_service` vCPU 0 should wake from `HLT` for host->service TX.
+#[inline]
+pub fn service_vcpu0_needs_wake() -> bool {
+    if SERVICE_HC_ACTIVE.load(Ordering::Acquire) {
+        SERVICE_HC_WAKE_ARMED.load(Ordering::SeqCst) && SERVICE_TX_HINT.load(Ordering::SeqCst)
+    } else {
+        SERVICE_TX_HINT.load(Ordering::SeqCst)
     }
 }
 
@@ -852,7 +910,7 @@ pub fn is_service_ready() -> bool {
 /// from HLT. It can issue a due poll itself while the desktop is drawing.
 /// No wake IPI is needed here. This CPU is about to consume the request.
 pub fn service_port_ready() -> bool {
-    if SERVICE_TX_HINT.load(Ordering::Acquire) {
+    if SERVICE_TX_HINT.load(Ordering::SeqCst) {
         return true;
     }
     if !SERVICE_WAITING_FENCES_HINT.load(Ordering::Acquire) {
@@ -1062,16 +1120,7 @@ pub fn poll_waiting_fences() {
     }
 }
 
-/// Drains up to `dst.len()` bytes of framed requests destined for the GPU-service VM
-/// (`0xD000_5000` RX) directly into `dst` without heap allocation, returning bytes written.
-pub fn drain_service_tx_into(dst: &mut [u8]) -> usize {
-    if dst.is_empty() {
-        return 0;
-    }
-    let mut guard = lock_state();
-    let ServiceState::Active(svc) = &mut *guard else {
-        return 0;
-    };
+fn drain_service_tx_locked(svc: &mut ActiveService, dst: &mut [u8]) -> usize {
     let mut copied = 0usize;
     while copied < dst.len() {
         if svc.service_tx_buf.is_empty() && !svc.venus_tx_mid_frame {
@@ -1107,10 +1156,66 @@ pub fn drain_service_tx_into(dst: &mut [u8]) -> usize {
     copied
 }
 
+/// Drains up to `dst.len()` bytes of framed requests destined for the GPU-service VM
+/// (`0xD000_5000` RX) directly into `dst` without heap allocation, returning bytes written.
+pub fn drain_service_tx_into(dst: &mut [u8]) -> usize {
+    if dst.is_empty() {
+        return 0;
+    }
+    let mut guard = lock_state();
+    let ServiceState::Active(svc) = &mut *guard else {
+        return 0;
+    };
+    drain_service_tx_locked(svc, dst)
+}
+
+/// Drains queued host->service frames into validated guest host-RAM segments `(host_addr, len)`
+/// under a single lock acquisition for the direct `HC_GPU_SVC_RECV` hypercall path.
+///
+/// # Safety
+/// Every `(host, len)` entry must point to writable guest RAM owned by the stopped calling vCPU.
+pub unsafe fn drain_service_tx_into_raw(segs: &[(usize, usize)]) -> usize {
+    if segs.is_empty() || !is_service_ready() || !service_port_ready() {
+        return 0;
+    }
+    let mut guard = lock_state();
+    let ServiceState::Active(svc) = &mut *guard else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for &(host, len) in segs {
+        if len == 0 {
+            continue;
+        }
+        let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
+        let n = drain_service_tx_locked(svc, dst);
+        total += n;
+        if n < len {
+            break;
+        }
+    }
+    if total > 0 {
+        SERVICE_HC_WAKE_ARMED.store(false, Ordering::Release);
+    }
+    total
+}
+
 /// Feeds incoming reply bytes from the GPU-service VM (`0xD000_5000` TX) into [`VenusBridge`]
 /// and [`NvencBridge`], routing each decoded frame by its disjoint opcode/sequence namespace.
 pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
     if bytes.is_empty() {
+        return Ok(());
+    }
+    unsafe { push_service_rx_raw(&[(bytes.as_ptr() as usize, bytes.len())]) }
+}
+
+/// Feeds one or more validated guest-memory reply segments under a single lock acquisition
+/// for both `virtio-console` TX and the direct `HC_GPU_SVC_SEND` hypercall path.
+///
+/// # Safety
+/// Every `(host, len)` entry must point to readable memory valid for the duration of the call.
+pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String> {
+    if segs.is_empty() {
         return Ok(());
     }
     let mut guard = lock_state();
@@ -1122,7 +1227,12 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
         .as_ref()
         .map_or(0, VenusBridge::ready_completion_count);
     let before_nvenc_tx = svc.nvenc.total_guest_tx_bytes();
-    svc.service_rx_decoder.push_bytes(bytes)?;
+    for &(host, len) in segs {
+        if len > 0 {
+            let bytes = unsafe { core::slice::from_raw_parts(host as *const u8, len) };
+            svc.service_rx_decoder.push_bytes(bytes)?;
+        }
+    }
     let mut first_err: Option<String> = None;
     let mut verify_bar1_after_unlock: Option<Option<(Range<u64>, u64)>> = None;
     while let Some(frame) = svc.service_rx_decoder.next_frame()? {

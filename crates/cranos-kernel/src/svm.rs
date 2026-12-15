@@ -45,6 +45,8 @@ pub(crate) const HC_USB_NET_SEND: u64 = 0xC4A0_000A;
 pub(crate) const HC_USB_NET_RECV: u64 = 0xC4A0_000B;
 pub(crate) const HC_CANCEL_ON_UNMAP: u64 = 0xC4A0_000C;
 pub(crate) const HC_CANCEL_ON_DISPLAY: u64 = 0xC4A0_000E;
+pub(crate) const HC_GPU_SVC_SEND: u64 = 0xC4A0_000F;
+pub(crate) const HC_GPU_SVC_RECV: u64 = 0xC4A0_0010;
 pub(crate) const MAX_VM_WINDOW_W: u32 = 1920;
 pub(crate) const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -127,7 +129,7 @@ const MAX_GUEST_TSC_CYCLES: u64 = 120_000_000_000;
 const VIRTIO_BLK_PIC_IRQ: u8 = 5;
 const VIRTIO_BLK_RW_PIC_IRQ: u8 = 6;
 const WORKSPACE_MAGIC: &[u8; 8] = b"CRWS0001";
-const WORKSPACE_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
+const WORKSPACE_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
 
 static BUILDS: Mutex<cranos_runtime::builder::Builds> =
     Mutex::new(cranos_runtime::builder::Builds::new());
@@ -147,6 +149,99 @@ pub fn publish_build(id: u64, files: Vec<(String, Vec<u8>)>, kernel: Option<Stri
 pub fn build_output(id: Option<u64>, name: Option<&str>, kernel: bool) -> Result<(String, Vec<u8>), String> {
     let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
     builds.select(id, name, kernel).cloned().map_err(String::from)
+}
+
+pub(crate) unsafe fn handle_gpu_svc_send(
+    gbase: u64,
+    ram_size: usize,
+    ram_layout: GuestRamLayout,
+    cr3: u64,
+    gva: u64,
+    len: usize,
+) -> Option<u64> {
+    const MAX_MSG: usize =
+        cranos_runtime::gpu_protocol::HEADER_BYTES + cranos_runtime::gpu_protocol::MAX_PAYLOAD;
+    if len == 0 || len > MAX_MSG || gva.checked_add(len as u64)? >= (1u64 << 47) {
+        return None;
+    }
+    let mut segs = [(0usize, 0usize); 260];
+    let mut count = 0usize;
+    let mut off = 0usize;
+    while off < len {
+        let va = gva + off as u64;
+        let page_rem = 4096usize - ((va as usize) & 4095);
+        let take = (len - off).min(page_rem);
+        let gpa = unsafe { crate::svm_mmio::user_read_gpa(gbase, ram_size, cr3, va)? };
+        let host = ram_layout.host_addr(gbase, gpa, take)? as usize;
+        if count > 0 && segs[count - 1].0 + segs[count - 1].1 == host {
+            segs[count - 1].1 += take;
+        } else {
+            if count >= segs.len() {
+                return None;
+            }
+            segs[count] = (host, take);
+            count += 1;
+        }
+        off += take;
+    }
+    crate::gpu_bridge::enable_service_hypercall();
+    let was_ready = crate::gpu_bridge::is_service_ready();
+    if let Err(err) = unsafe { crate::gpu_bridge::push_service_rx_raw(&segs[..count]) } {
+        crate::kprintln!("[gpu-service] hypercall rx decode error: {err}");
+    } else if !was_ready && crate::gpu_bridge::is_service_ready() {
+        crate::kprintln!("[gpu-service] OP_HELLO ready on direct hypercall");
+    }
+    while let Some(err) = crate::gpu_bridge::take_last_error() {
+        crate::kprintln!("[venus-bridge] {err}");
+    }
+    Some(len as u64)
+}
+
+pub(crate) unsafe fn handle_gpu_svc_recv(
+    gbase: u64,
+    ram_size: usize,
+    ram_layout: GuestRamLayout,
+    cr3: u64,
+    gva: u64,
+    cap: usize,
+    flags: u64,
+) -> Option<u64> {
+    crate::gpu_bridge::enable_service_hypercall();
+    if flags == 1 && cap == 0 {
+        return Some(if crate::gpu_bridge::arm_service_hypercall_wake() { 0 } else { 1 });
+    }
+    if flags != 0 {
+        return None;
+    }
+    if cap == 0 {
+        return Some(0);
+    }
+    let cap = cap.min(65_536);
+    if gva.checked_add(cap as u64)? >= (1u64 << 47) {
+        return None;
+    }
+    let mut segs = [(0usize, 0usize); 17];
+    let mut count = 0usize;
+    let mut off = 0usize;
+    while off < cap {
+        let va = gva + off as u64;
+        let page_rem = 4096usize - ((va as usize) & 4095);
+        let take = (cap - off).min(page_rem);
+        let gpa = unsafe { crate::svm_mmio::user_write_gpa(gbase, ram_size, cr3, va)? };
+        let host = ram_layout.host_addr(gbase, gpa, take)? as usize;
+        if count > 0 && segs[count - 1].0 + segs[count - 1].1 == host {
+            segs[count - 1].1 += take;
+        } else {
+            if count >= segs.len() {
+                return None;
+            }
+            segs[count] = (host, take);
+            count += 1;
+        }
+        off += take;
+    }
+    let copied = unsafe { crate::gpu_bridge::drain_service_tx_into_raw(&segs[..count]) };
+    Some(copied as u64)
 }
 
 pub(crate) fn pending_device_irq(bus: &crate::svm_mmio::MmioBus<'_>, pic_imr: u8, next: &mut usize) -> Option<u8> {
@@ -175,8 +270,8 @@ pub struct VmExecOutput {
     pub serial_out: Vec<u8>,
     pub out_files: Vec<(String, Vec<u8>)>,
 }
-const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
-const GPU_SERVICE_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=conf1 reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
+const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
+const GPU_SERVICE_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=conf1 io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
 
 /// Guest general-purpose registers not stored automatically inside the AMD VMCB.
 #[repr(C)]
@@ -2102,6 +2197,51 @@ impl VmExecState<'_> {
                         };
                         unsafe {
                             wr_u64(v, SAVE_RAX, ev);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
+                    HC_GPU_SVC_SEND => {
+                        let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
+                        let val = if self.gpu_service_ctrl {
+                            unsafe {
+                                handle_gpu_svc_send(
+                                    gbase,
+                                    ram_size,
+                                    self.ram_layout,
+                                    cr3,
+                                    self.regs.rbx,
+                                    self.regs.rcx as usize,
+                                )
+                            }
+                            .unwrap_or(u64::MAX)
+                        } else {
+                            u64::MAX
+                        };
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
+                    HC_GPU_SVC_RECV => {
+                        let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
+                        let val = if self.gpu_service_ctrl {
+                            unsafe {
+                                handle_gpu_svc_recv(
+                                    gbase,
+                                    ram_size,
+                                    self.ram_layout,
+                                    cr3,
+                                    self.regs.rbx,
+                                    self.regs.rcx as usize,
+                                    self.regs.rdx,
+                                )
+                            }
+                            .unwrap_or(u64::MAX)
+                        } else {
+                            u64::MAX
+                        };
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                     }
@@ -4114,7 +4254,7 @@ async fn workspace_job_ex(
     let base_cmd = if direct_gpu {
         GPU_SERVICE_LINUX_CMDLINE
     } else if use_smp {
-        "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=off reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
+        "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
     } else {
         WORKSPACE_LINUX_CMDLINE
     };

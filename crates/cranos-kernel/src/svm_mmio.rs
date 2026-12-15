@@ -653,6 +653,45 @@ impl<'a> MmioBus<'a> {
         if matches!(role, GpuCtrlRole::Service) && !crate::gpu_bridge::is_service_ready() {
             return false;
         }
+        if matches!(role, GpuCtrlRole::Service) && crate::gpu_bridge::is_service_hypercall_active() {
+            if !crate::gpu_bridge::has_service_hypercall_wake() {
+                return false;
+            }
+            let Some(head) = (unsafe { dev.queues[0].pop_avail(gbase, ram_bytes) }) else {
+                return false;
+            };
+            let mut idx = head;
+            let mut wrote = false;
+            for _ in 0..MAX_QUEUE_SIZE {
+                let Some((addr, len, flags, next)) =
+                    (unsafe { dev.queues[0].read_desc(gbase, ram_bytes, idx) })
+                else {
+                    break;
+                };
+                if (flags & VRING_DESC_F_WRITE) != 0
+                    && len > 0
+                    && let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, 1)
+                {
+                    unsafe { core::ptr::write_volatile(host as *mut u8, 0) };
+                    wrote = true;
+                    break;
+                }
+                if (flags & VRING_DESC_F_NEXT) == 0 {
+                    break;
+                }
+                idx = next;
+            }
+            if !wrote {
+                dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
+                return false;
+            }
+            if unsafe { dev.queues[0].push_used(gbase, ram_bytes, head, 1) } {
+                dev.irq_status |= 1;
+                crate::gpu_bridge::clear_service_hypercall_wake();
+                return true;
+            }
+            return false;
+        }
         let mut progressed = false;
         let mut budget = MAX_QUEUE_SIZE;
         while budget > 0 {
@@ -1220,6 +1259,14 @@ pub unsafe fn user_read_gpa(gbase: u64, ram_bytes: usize, cr3: u64, gva: u64) ->
         return None;
     }
     unsafe { translate(gbase, ram_bytes, cr3, gva, 5) }
+}
+
+/// Translates a writable user virtual address (`Present | Writable | User`) to its guest GPA.
+pub unsafe fn user_write_gpa(gbase: u64, ram_bytes: usize, cr3: u64, gva: u64) -> Option<u64> {
+    if gva >= 1 << 47 {
+        return None;
+    }
+    unsafe { translate(gbase, ram_bytes, cr3, gva, 7) }
 }
 
 // Guest packet buffers must occupy one resident, writable user page. A

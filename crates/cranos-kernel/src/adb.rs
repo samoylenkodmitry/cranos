@@ -42,7 +42,8 @@ struct AttachedId {
 }
 
 struct AdbState {
-    key: Option<AdbKeyMaterial>,
+    keys: Vec<AdbKeyMaterial>,
+    active_key_idx: usize,
     key_searched: bool,
     connected_to: Option<AttachedId>,
     banner: String,
@@ -54,7 +55,8 @@ struct AdbState {
 impl AdbState {
     const fn new() -> Self {
         Self {
-            key: None,
+            keys: Vec::new(),
+            active_key_idx: 0,
             key_searched: false,
             connected_to: None,
             banner: String::new(),
@@ -118,56 +120,72 @@ fn try_load_ext4_key(path: &str) -> Option<AdbKeyMaterial> {
     parse_key_pair(&pem, pub_bytes.as_deref(), String::from(path)).ok()
 }
 
+fn push_unique_key(keys: &mut Vec<AdbKeyMaterial>, mat: AdbKeyMaterial) {
+    if !keys.iter().any(|k| k.pubkey_wire == mat.pubkey_wire) {
+        keys.push(mat);
+    }
+}
+
 fn ensure_key_loaded(st: &mut AdbState) {
-    if st.key.is_some() || st.key_searched {
+    if !st.keys.is_empty() || st.key_searched {
         return;
     }
     st.key_searched = true;
 
-    // 1. Check persistent ESP key first (`/EFI/cranos/adbkey` or `/ADBKEY`).
+    // 1. Explicit persistent ESP keys (`/EFI/cranos/adbkey`, `/ADBKEY`).
     for esp_path in ["/EFI/cranos/adbkey", "/ADBKEY"] {
         if let Ok(pem) = crate::fat32::read_file(esp_path, MAX_KEY_BYTES) {
             let pub_path = format!("{esp_path}.pub");
             let pub_bytes = crate::fat32::read_file(&pub_path, MAX_KEY_BYTES).ok();
             if let Ok(mat) = parse_key_pair(&pem, pub_bytes.as_deref(), format!("esp:{esp_path}")) {
-                st.key = Some(mat);
-                return;
+                push_unique_key(&mut st.keys, mat);
             }
         }
     }
 
-    // 2. Check read-only host ext4 volumes (`/cranos/adbkey`, `/root/.android/adbkey`, `/home/*/.android/adbkey`).
-    let mut candidates = vec![
-        String::from("/cranos/adbkey"),
-        String::from("/root/.android/adbkey"),
-        String::from("/home/s/.android/adbkey"),
-    ];
-    for vol_idx in 0..crate::ext4::volume_count() {
+    // 2. Host ext4 volumes: explicit `/cranos/adbkey`, then user homes (`/home/*/.android/adbkey`),
+    //    and `/root/.android/adbkey` last so user-authorized workstation keys are always tried first.
+    let mut candidates = vec![String::from("/cranos/adbkey")];
+    let vols = crate::ext4::volume_count();
+    for vol_idx in 0..vols {
+        candidates.push(format!("vol{vol_idx}:/cranos/adbkey"));
+    }
+    for vol_idx in 0..vols {
         let home_dir = format!("vol{vol_idx}:/home");
         if let Ok(entries) = crate::ext4::list_dir(&home_dir) {
             for e in entries {
                 if e.is_dir && e.name != "." && e.name != ".." {
-                    let p = format!("vol{vol_idx}:/home/{}/.android/adbkey", e.name);
-                    candidates.push(p);
+                    candidates.push(format!("vol{vol_idx}:/home/{}/.android/adbkey", e.name));
                 }
             }
         }
-        candidates.push(format!("vol{vol_idx}:/cranos/adbkey"));
+    }
+    candidates.push(String::from("/root/.android/adbkey"));
+    for vol_idx in 0..vols {
+        candidates.push(format!("vol{vol_idx}:/root/.android/adbkey"));
     }
     for cand in candidates {
         if let Some(mat) = try_load_ext4_key(&cand) {
-            st.key = Some(mat);
-            return;
+            push_unique_key(&mut st.keys, mat);
         }
+    }
+    if !st.keys.is_empty() {
+        crate::kprintln!(
+            "[adb] Loaded {} RSA key(s); primary={}",
+            st.keys.len(),
+            st.keys[0].source
+        );
     }
 }
 
-/// Installs an RSA private key (PEM) into memory for ADB authentication.
+/// Installs an RSA private key (PEM) as the highest-priority key in memory for ADB authentication.
 pub fn set_key_pem(priv_pem: &[u8], pub_bytes: Option<&[u8]>) -> Result<String, String> {
     let mat = parse_key_pair(priv_pem, pub_bytes, String::from("api:memory"))?;
     let src = mat.source.clone();
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    st.key = Some(mat);
+    st.keys.retain(|k| k.pubkey_wire != mat.pubkey_wire);
+    st.keys.insert(0, mat);
+    st.active_key_idx = 0;
     st.key_searched = true;
     st.connected_to = None;
     Ok(src)
@@ -252,6 +270,9 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
     st.next_local_id = 1;
     st.last_error.clear();
 
+    // Flush any stale Bulk IN packets left by an earlier timed-out handshake or session.
+    crate::xhci::adb_drain_rx(25);
+
     send_pkt(
         A_CNXN,
         ADB_VERSION,
@@ -261,8 +282,9 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
         3_000,
     )?;
 
-    let mut sent_sig = false;
+    let mut sig_idx = 0usize;
     let mut sent_pub = false;
+    let mut tokens_seen = 0u32;
     let deadline = crate::cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
     loop {
         let now = crate::cpu::now_nanos();
@@ -270,37 +292,73 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
             let msg = if sent_pub {
                 String::from("awaiting USB debugging authorization tap on device")
             } else {
-                String::from("ADB CNXN handshake timed out")
+                format!("ADB CNXN handshake timed out (tokens={tokens_seen} sigs={sig_idx})")
             };
             st.last_error = msg.clone();
             return Err(msg);
         }
         let rem_ms = ((deadline - now) / 1_000_000).max(1);
-        let (hdr, data) = recv_pkt(ADB_MAX_DATA, rem_ms)?;
+        let (hdr, data) = match recv_pkt(ADB_MAX_DATA, rem_ms) {
+            Ok(v) => v,
+            Err(err) => {
+                let msg = if sent_pub && err.contains("timed out") {
+                    let src = st.keys.first().map_or("", |k| k.source.as_str());
+                    format!(
+                        "awaiting USB debugging authorization tap on device (key={src}, tried {sig_idx} sig(s))"
+                    )
+                } else {
+                    format!("{err} (tokens={tokens_seen} sigs={sig_idx} sent_pub={sent_pub})")
+                };
+                crate::kprintln!("[adb] CNXN failed: {}", msg);
+                st.last_error = msg.clone();
+                return Err(msg);
+            }
+        };
         match hdr.command {
             A_CNXN => {
                 st.max_data = hdr.arg1.clamp(4096, ADB_MAX_DATA);
                 st.banner = String::from_utf8_lossy(&data)
                     .trim_matches('\0')
                     .into();
+                if sig_idx > 0 && sig_idx <= st.keys.len() {
+                    st.active_key_idx = sig_idx - 1;
+                } else {
+                    st.active_key_idx = 0;
+                }
                 st.connected_to = Some(cur_id);
                 st.last_error.clear();
+                let used = st.keys.get(st.active_key_idx).map_or("none", |k| k.source.as_str());
+                crate::kprintln!(
+                    "[adb] Connected (key={} max_data={}): {}",
+                    used,
+                    st.max_data,
+                    st.banner
+                );
                 return Ok(info.out_mps);
             }
             A_AUTH if hdr.arg0 == ADB_AUTH_TOKEN => {
-                let Some(key) = st.key.as_ref() else {
+                tokens_seen = tokens_seen.saturating_add(1);
+                if st.keys.is_empty() {
                     let msg = String::from(
                         "no ADB RSA key found (/EFI/cranos/adbkey or host ~/.android/adbkey)",
                     );
                     st.last_error = msg.clone();
                     return Err(msg);
-                };
-                if !sent_sig {
+                }
+                if sig_idx < st.keys.len() {
+                    let key = &st.keys[sig_idx];
                     let di = build_auth_digest_info(&data).map_err(String::from)?;
                     let sig = key
                         .private
                         .sign(Pkcs1v15Sign::new_unprefixed(), &di)
                         .map_err(|_| String::from("ADB RSA signature failed"))?;
+                    crate::kprintln!(
+                        "[adb] AUTH token #{} -> signing with key[{}/{}] ({})",
+                        tokens_seen,
+                        sig_idx + 1,
+                        st.keys.len(),
+                        key.source
+                    );
                     send_pkt(
                         A_AUTH,
                         ADB_AUTH_SIGNATURE,
@@ -309,8 +367,14 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
                         info.out_mps,
                         3_000,
                     )?;
-                    sent_sig = true;
+                    sig_idx += 1;
                 } else if !sent_pub {
+                    let key = &st.keys[0];
+                    crate::kprintln!(
+                        "[adb] All {} key sig(s) rejected; sending RSAPUBLICKEY ({})",
+                        st.keys.len(),
+                        key.source
+                    );
                     send_pkt(
                         A_AUTH,
                         ADB_AUTH_RSAPUBLICKEY,
@@ -395,7 +459,10 @@ pub fn shell(cmd: &str, timeout_ms: u64) -> Result<String, String> {
         let rem_ms = ((deadline - now) / 1_000_000).max(1);
         let (hdr, data) = match recv_pkt(st.max_data, rem_ms) {
             Ok(v) => v,
-            Err(_) if !out.is_empty() => break,
+            Err(_) if !out.is_empty() => {
+                let _ = send_pkt(A_CLSE, local_id, remote_id, &[], out_mps, 1_000);
+                break;
+            }
             Err(e) => {
                 st.connected_to = None;
                 return Err(e);
@@ -552,9 +619,13 @@ pub fn status_json() -> String {
         ),
     };
     let connected = st.connected_to.is_some() && attached;
-    let key_src = st.key.as_ref().map_or("", |k| k.source.as_str());
+    let key_src = st
+        .keys
+        .get(st.active_key_idx)
+        .or_else(|| st.keys.first())
+        .map_or("", |k| k.source.as_str());
     format!(
-        r#"{{"attached":{},"connected":{},"pci":"{}","vendor":"{}","product":"{}","serial":"{}","port":{},"in_mps":{},"out_mps":{},"composite_ncm":{},"max_data":{},"banner":"{}","key_source":"{}","last_error":"{}"}}"#,
+        r#"{{"attached":{},"connected":{},"pci":"{}","vendor":"{}","product":"{}","serial":"{}","port":{},"in_mps":{},"out_mps":{},"composite_ncm":{},"max_data":{},"banner":"{}","keys_loaded":{},"key_source":"{}","last_error":"{}"}}"#,
         attached,
         connected,
         pci,
@@ -567,6 +638,7 @@ pub fn status_json() -> String {
         composite_ncm,
         st.max_data,
         crate::tools::json_escape(&st.banner),
+        st.keys.len(),
         crate::tools::json_escape(key_src),
         crate::tools::json_escape(&st.last_error),
     )

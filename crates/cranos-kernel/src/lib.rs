@@ -3,6 +3,7 @@
 extern crate alloc;
 
 mod acpi;
+mod adb;
 mod ahci;
 mod block;
 mod boot_slots;

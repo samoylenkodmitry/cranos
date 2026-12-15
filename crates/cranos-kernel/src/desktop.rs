@@ -1257,11 +1257,22 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         return (
             2,
             String::from(
-                "Commands: help | clear | sys | smart | zims | uibench | rtxdemo | ls <path> | cat <path> | ping <host> | asm <x86_64> | <CranScript code>",
+                "Commands: help | clear | sys | smart | zims | adb <cmd> | uibench | rtxdemo | ls <path> | cat <path> | ping <host> | asm <x86_64> | <CranScript code>",
             ),
             false,
             false,
         );
+    }
+    if trimmed.eq_ignore_ascii_case("adb")
+        || trimmed
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("adb "))
+    {
+        let args = trimmed.get(3..).unwrap_or("").trim();
+        return match crate::adb::exec_cli(args) {
+            Ok(out) => (2, out, false, false),
+            Err(err) => (3, alloc::format!("adb error: {err}"), false, false),
+        };
     }
     if trimmed.eq_ignore_ascii_case("sys") {
         let p = crate::power::snapshot();

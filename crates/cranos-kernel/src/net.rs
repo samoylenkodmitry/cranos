@@ -2487,6 +2487,139 @@ impl NetStack {
         } else if method == "GET" && path_base == "/usb/net/status" {
             let body = format!("{}\n", crate::net::usb::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/adb/status" {
+            let body = format!("{}\n", crate::adb::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/adb/connect" {
+            let timeout_ms = query_param(path, "timeout_ms")
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| crate::tools::extract_json_u64(body_part, "timeout_ms"))
+                .unwrap_or(15_000)
+                .clamp(500, 60_000);
+            match crate::adb::connect(timeout_ms) {
+                Ok(banner) => {
+                    let body = format!(
+                        "{{\"ok\":true,\"banner\":\"{}\"}}\n",
+                        json_escape(&banner)
+                    );
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "502 Bad Gateway", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/adb/shell" {
+            let trimmed = body_part.trim();
+            let cmd = query_param(path, "cmd")
+                .or_else(|| crate::tools::extract_json_str(trimmed, "cmd"))
+                .unwrap_or_else(|| String::from(trimmed));
+            let timeout_ms = query_param(path, "timeout_ms")
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| crate::tools::extract_json_u64(trimmed, "timeout_ms"))
+                .unwrap_or(15_000)
+                .clamp(500, 120_000);
+            if cmd.trim().is_empty() {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"missing cmd\"}\n",
+                );
+            } else {
+                match crate::adb::shell(cmd.trim(), timeout_ms) {
+                    Ok(output) => {
+                        let body = format!(
+                            "{{\"ok\":true,\"output\":\"{}\"}}\n",
+                            json_escape(&output)
+                        );
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                    }
+                    Err(err) => {
+                        let body =
+                            format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                        self.send_api_http_response(
+                            conn_idx,
+                            "502 Bad Gateway",
+                            "application/json",
+                            &body,
+                        );
+                    }
+                }
+            }
+        } else if method == "POST" && path_base == "/adb/push" {
+            let trimmed = body_part.trim();
+            let src = query_param(path, "src")
+                .or_else(|| crate::tools::extract_json_str(trimmed, "src"))
+                .unwrap_or_default();
+            let dst = query_param(path, "dst")
+                .or_else(|| crate::tools::extract_json_str(trimmed, "dst"))
+                .unwrap_or_default();
+            if src.trim().is_empty() || dst.trim().is_empty() {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"missing src or dst\"}\n",
+                );
+            } else {
+                match crate::adb::push_host_file(src.trim(), dst.trim()) {
+                    Ok(bytes) => {
+                        let body = format!("{{\"ok\":true,\"bytes\":{bytes}}}\n");
+                        self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                    }
+                    Err(err) => {
+                        let body =
+                            format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                        self.send_api_http_response(
+                            conn_idx,
+                            "502 Bad Gateway",
+                            "application/json",
+                            &body,
+                        );
+                    }
+                }
+            }
+        } else if method == "POST" && path_base == "/adb/cmd" {
+            let trimmed = body_part.trim();
+            let args = query_param(path, "args")
+                .or_else(|| crate::tools::extract_json_str(trimmed, "args"))
+                .unwrap_or_else(|| String::from(trimmed));
+            match crate::adb::exec_cli(&args) {
+                Ok(output) => {
+                    let body = format!(
+                        "{{\"ok\":true,\"output\":\"{}\"}}\n",
+                        json_escape(&output)
+                    );
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "502 Bad Gateway", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/adb/key" {
+            let trimmed = body_part.trim();
+            let (priv_pem, pub_opt) = if trimmed.starts_with('{') {
+                let k = crate::tools::extract_json_str(trimmed, "key").unwrap_or_default();
+                let p = crate::tools::extract_json_str(trimmed, "pub");
+                (k, p)
+            } else {
+                (String::from(trimmed), None)
+            };
+            match crate::adb::set_key_pem(
+                priv_pem.as_bytes(),
+                pub_opt.as_ref().map(|s| s.as_bytes()),
+            ) {
+                Ok(src) => {
+                    let body = format!("{{\"ok\":true,\"source\":\"{}\"}}\n", json_escape(&src));
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/remote/status" {
             let body = crate::remote_window::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -3176,7 +3309,7 @@ impl NetStack {
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }

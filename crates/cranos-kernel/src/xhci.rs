@@ -184,6 +184,7 @@ const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
 const TRB_TYPE_CONFIGURE_EP: u32 = 12;
 const TRB_TYPE_EVALUATE_CONTEXT: u32 = 13;
 const TRB_TYPE_RESET_EP: u32 = 14;
+const TRB_TYPE_STOP_EP: u32 = 15;
 const TRB_TYPE_SET_TR_DEQ: u32 = 16;
 const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
 const TRB_TYPE_CMD_COMPLETION: u32 = 33;
@@ -375,9 +376,51 @@ pub struct UsbDeviceInfo {
 }
 
 const MSC_BOUNCE_BYTES: usize = 65_536;
+const ADB_BOUNCE_BYTES: usize = 65_536;
 const NCM_RX_SLOTS: usize = 8;
 const NCM_TX_SLOTS: usize = 8;
 const NCM_SLOT_BYTES: usize = cranos_runtime::usb_ncm::DEFAULT_NTB_SIZE;
+
+#[derive(Clone, Copy)]
+struct UsbDeviceMeta {
+    vendor: u16,
+    product: u16,
+    serial_str_idx: u8,
+}
+
+/// Metadata for an attached USB Android Debug Bridge (ADB) interface.
+#[derive(Clone, Debug)]
+pub struct AdbDeviceInfo {
+    pub controller_pci: (u8, u8, u8),
+    pub port: u8,
+    pub route: u32,
+    pub vendor: u16,
+    pub product: u16,
+    pub serial: String,
+    pub in_mps: u16,
+    pub out_mps: u16,
+    pub composite_ncm: bool,
+}
+
+struct AdbDevice {
+    port: u8,
+    route: u32,
+    slot_id: u8,
+    vendor: u16,
+    product: u16,
+    serial: String,
+    in_ep: u8,
+    in_dci: u8,
+    in_mps: u16,
+    out_ep: u8,
+    out_dci: u8,
+    out_mps: u16,
+    ep0_ring: Option<TrbRing>,
+    in_ring: TrbRing,
+    out_ring: TrbRing,
+    dma_phys: u64,
+    composite_ncm: bool,
+}
 
 struct NcmDevice {
     port: u8,
@@ -466,6 +509,7 @@ struct XhciController {
     hid_devices: Vec<HidDevice>,
     msc_devices: Vec<Option<UsbDisk>>,
     ncm_device: Option<NcmDevice>,
+    adb_device: Option<AdbDevice>,
     usb_devices: Vec<UsbDeviceInfo>,
     port_bound_slot: [u8; MAX_PORTS_TRACKED],
     port_child_slots: Vec<(u8, u8)>,
@@ -1516,6 +1560,53 @@ impl XhciController {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn read_usb_string_utf16(
+        &mut self,
+        slot_id: u8,
+        ep0_ring: &mut TrbRing,
+        desc_buf: u64,
+        str_idx: u8,
+    ) -> String {
+        if str_idx == 0 {
+            return String::new();
+        }
+        let Some(got) = self.control_transfer_len(
+            slot_id,
+            ep0_ring,
+            make_setup(0x80, 6, 0x0300 | (str_idx as u16), 0x0409, 128),
+            Some((desc_buf, 128, true)),
+        ) else {
+            return String::new();
+        };
+        if got < 2 {
+            return String::new();
+        }
+        let raw = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, got) };
+        cranos_runtime::usb_adb::parse_usb_string_utf16le(raw).unwrap_or_default()
+    }
+
+    unsafe fn write_bulk_ep_ctx(
+        &self,
+        in_ctx: u64,
+        dci: u8,
+        is_in: bool,
+        mps: u16,
+        burst: u8,
+        ring_phys: u64,
+    ) {
+        let ep_type = if is_in { 6u32 } else { 2u32 };
+        let ep_c = self.ctx_ptr(in_ctx, dci as usize + 1);
+        unsafe {
+            ep_c.add(1).write_volatile(
+                (3 << 1) | (ep_type << 3) | ((burst as u32) << 8) | ((mps as u32) << 16),
+            );
+            let deq = ring_phys | 1;
+            ep_c.add(2).write_volatile(deq as u32);
+            ep_c.add(3).write_volatile((deq >> 32) as u32);
+            ep_c.add(4).write_volatile(4096);
+        }
+    }
+
     fn bind_ncm(
         &mut self,
         route: UsbRoute,
@@ -1525,10 +1616,11 @@ impl XhciController {
         in_ctx: u64,
         desc_buf: u64,
         mut ep0_ring: TrbRing,
-        vendor: u16,
-        product: u16,
+        meta: UsbDeviceMeta,
         ncm: cranos_runtime::usb_ncm::NcmConfig,
+        adb_opt: Option<cranos_runtime::usb_adb::AdbConfig>,
     ) -> ProbeOutcome {
+        let (vendor, product) = (meta.vendor, meta.product);
         let in_dci = (ncm.bulk_in_ep & 0x0F) * 2 + 1;
         let out_dci = (ncm.bulk_out_ep & 0x0F) * 2;
         if !(2..32).contains(&in_dci) || !(2..32).contains(&out_dci) {
@@ -1637,6 +1729,28 @@ impl XhciController {
             return ProbeOutcome::Retryable;
         };
 
+        let composite_adb = adb_opt.and_then(|adb| {
+            let adb_in_dci = (adb.bulk_in_ep & 0x0F) * 2 + 1;
+            let adb_out_dci = (adb.bulk_out_ep & 0x0F) * 2;
+            if !(2..32).contains(&adb_in_dci)
+                || !(2..32).contains(&adb_out_dci)
+                || adb_in_dci == in_dci
+                || adb_out_dci == out_dci
+            {
+                return None;
+            }
+            let adb_in_ring = TrbRing::new()?;
+            let adb_out_ring = TrbRing::new()?;
+            let adb_dma = mem::alloc_dma_zeroed(ADB_BOUNCE_BYTES, 65_536)?;
+            Some((adb, adb_in_dci, adb_out_dci, adb_in_ring, adb_out_ring, adb_dma))
+        });
+
+        let serial = if composite_adb.is_some() {
+            self.read_usb_string_utf16(slot_id, &mut ep0_ring, desc_buf, meta.serial_str_idx)
+        } else {
+            String::new()
+        };
+
         unsafe {
             core::ptr::write_bytes(in_ctx as *mut u8, 0, 33 * self.ctx_size);
             core::ptr::copy_nonoverlapping(
@@ -1644,8 +1758,12 @@ impl XhciController {
                 (in_ctx + self.ctx_size as u64) as *mut u8,
                 self.ctx_size,
             );
-            let add_flags = 1u32 | (1u32 << in_dci) | (1u32 << out_dci);
-            let max_entries = in_dci.max(out_dci) as u32;
+            let mut add_flags = 1u32 | (1u32 << in_dci) | (1u32 << out_dci);
+            let mut max_entries = in_dci.max(out_dci) as u32;
+            if let Some((_, adb_in_dci, adb_out_dci, _, _, _)) = composite_adb.as_ref() {
+                add_flags |= (1u32 << *adb_in_dci) | (1u32 << *adb_out_dci);
+                max_entries = max_entries.max((*adb_in_dci).max(*adb_out_dci) as u32);
+            }
             self.ctx_ptr(in_ctx, 0).add(1).write_volatile(add_flags);
             let slot_c = self.ctx_ptr(in_ctx, 1);
             let cur_d0 = slot_c.add(0).read_volatile();
@@ -1653,29 +1771,13 @@ impl XhciController {
             slot_c
                 .add(0)
                 .write_volatile((cur_d0 & !(0x1F << 27)) | (new_entries << 27));
-            for (dci, ep_type, mps, burst, ring_phys) in [
-                (
-                    in_dci,
-                    6u32,
-                    ncm.bulk_in_mps as u32,
-                    ncm.bulk_in_burst as u32,
-                    in_ring.phys,
-                ),
-                (
-                    out_dci,
-                    2u32,
-                    ncm.bulk_out_mps as u32,
-                    ncm.bulk_out_burst as u32,
-                    out_ring.phys,
-                ),
-            ] {
-                let ep_c = self.ctx_ptr(in_ctx, dci as usize + 1);
-                ep_c.add(1)
-                    .write_volatile((3 << 1) | (ep_type << 3) | (burst << 8) | (mps << 16));
-                let deq = ring_phys | 1;
-                ep_c.add(2).write_volatile(deq as u32);
-                ep_c.add(3).write_volatile((deq >> 32) as u32);
-                ep_c.add(4).write_volatile(4096);
+            self.write_bulk_ep_ctx(in_ctx, in_dci, true, ncm.bulk_in_mps, ncm.bulk_in_burst, in_ring.phys);
+            self.write_bulk_ep_ctx(in_ctx, out_dci, false, ncm.bulk_out_mps, ncm.bulk_out_burst, out_ring.phys);
+            if let Some((adb, adb_in_dci, adb_out_dci, adb_in_ring, adb_out_ring, _)) =
+                composite_adb.as_ref()
+            {
+                self.write_bulk_ep_ctx(in_ctx, *adb_in_dci, true, adb.bulk_in_mps, adb.bulk_in_burst, adb_in_ring.phys);
+                self.write_bulk_ep_ctx(in_ctx, *adb_out_dci, false, adb.bulk_out_mps, adb.bulk_out_burst, adb_out_ring.phys);
             }
         }
         if self
@@ -1750,8 +1852,302 @@ impl XhciController {
             in_halted: false,
             out_halted: false,
         });
+        if let Some((adb, adb_in_dci, adb_out_dci, adb_in_ring, adb_out_ring, adb_dma)) =
+            composite_adb
+        {
+            kprintln!(
+                "[xhci] Bound composite USB ADB {:04x}:{:04x} on port={} (slot={} in_ep={:#x}/{} out_ep={:#x}/{} serial='{}')",
+                vendor,
+                product,
+                format_port(route.root_port, route.route_string),
+                slot_id,
+                adb.bulk_in_ep,
+                adb.bulk_in_mps,
+                adb.bulk_out_ep,
+                adb.bulk_out_mps,
+                serial,
+            );
+            self.adb_device = Some(AdbDevice {
+                port: route.root_port,
+                route: route.route_string,
+                slot_id,
+                vendor,
+                product,
+                serial,
+                in_ep: adb.bulk_in_ep,
+                in_dci: adb_in_dci,
+                in_mps: adb.bulk_in_mps,
+                out_ep: adb.bulk_out_ep,
+                out_dci: adb_out_dci,
+                out_mps: adb.bulk_out_mps,
+                ep0_ring: None,
+                in_ring: adb_in_ring,
+                out_ring: adb_out_ring,
+                dma_phys: adb_dma,
+                composite_ncm: true,
+            });
+        }
         self.record_bound_slot(route, slot_id);
         ProbeOutcome::Bound(slot_id)
+    }
+
+    fn bind_adb(
+        &mut self,
+        route: UsbRoute,
+        speed: u32,
+        slot_id: u8,
+        dev_ctx: u64,
+        in_ctx: u64,
+        desc_buf: u64,
+        mut ep0_ring: TrbRing,
+        meta: UsbDeviceMeta,
+        adb: cranos_runtime::usb_adb::AdbConfig,
+    ) -> ProbeOutcome {
+        let in_dci = (adb.bulk_in_ep & 0x0F) * 2 + 1;
+        let out_dci = (adb.bulk_out_ep & 0x0F) * 2;
+        if !(2..32).contains(&in_dci) || !(2..32).contains(&out_dci) {
+            self.disable_slot(slot_id);
+            return ProbeOutcome::NonHid;
+        }
+        let (Some(in_ring), Some(out_ring), Some(dma_phys)) = (
+            TrbRing::new(),
+            TrbRing::new(),
+            mem::alloc_dma_zeroed(ADB_BOUNCE_BYTES, 65_536),
+        ) else {
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
+        };
+
+        let serial =
+            self.read_usb_string_utf16(slot_id, &mut ep0_ring, desc_buf, meta.serial_str_idx);
+
+        unsafe {
+            core::ptr::write_bytes(in_ctx as *mut u8, 0, 33 * self.ctx_size);
+            core::ptr::copy_nonoverlapping(
+                dev_ctx as *const u8,
+                (in_ctx + self.ctx_size as u64) as *mut u8,
+                self.ctx_size,
+            );
+            let add_flags = 1u32 | (1u32 << in_dci) | (1u32 << out_dci);
+            let max_entries = in_dci.max(out_dci) as u32;
+            self.ctx_ptr(in_ctx, 0).add(1).write_volatile(add_flags);
+            let slot_c = self.ctx_ptr(in_ctx, 1);
+            let cur_d0 = slot_c.add(0).read_volatile();
+            let new_entries = ((cur_d0 >> 27) & 0x1F).max(max_entries);
+            slot_c
+                .add(0)
+                .write_volatile((cur_d0 & !(0x1F << 27)) | (new_entries << 27));
+            self.write_bulk_ep_ctx(in_ctx, in_dci, true, adb.bulk_in_mps, adb.bulk_in_burst, in_ring.phys);
+            self.write_bulk_ep_ctx(in_ctx, out_dci, false, adb.bulk_out_mps, adb.bulk_out_burst, out_ring.phys);
+        }
+        if self
+            .send_command(
+                in_ctx,
+                (TRB_TYPE_CONFIGURE_EP << 10) | ((slot_id as u32) << 24),
+            )
+            .is_none()
+        {
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
+        }
+
+        kprintln!(
+            "[xhci] Bound USB ADB {:04x}:{:04x} on {:02x}:{:02x}.{} port={} (slot={} speed={} in_ep={:#x}/{} out_ep={:#x}/{} serial='{}')",
+            meta.vendor,
+            meta.product,
+            self.pci_loc.0,
+            self.pci_loc.1,
+            self.pci_loc.2,
+            format_port(route.root_port, route.route_string),
+            slot_id,
+            speed,
+            adb.bulk_in_ep,
+            adb.bulk_in_mps,
+            adb.bulk_out_ep,
+            adb.bulk_out_mps,
+            serial,
+        );
+
+        self.adb_device = Some(AdbDevice {
+            port: route.root_port,
+            route: route.route_string,
+            slot_id,
+            vendor: meta.vendor,
+            product: meta.product,
+            serial,
+            in_ep: adb.bulk_in_ep,
+            in_dci,
+            in_mps: adb.bulk_in_mps,
+            out_ep: adb.bulk_out_ep,
+            out_dci,
+            out_mps: adb.bulk_out_mps,
+            ep0_ring: Some(ep0_ring),
+            in_ring,
+            out_ring,
+            dma_phys,
+            composite_ncm: false,
+        });
+        self.record_bound_slot(route, slot_id);
+        ProbeOutcome::Bound(slot_id)
+    }
+
+    fn stop_and_reset_adb_ring(&mut self, slot_id: u8, dci: u8, ring: &TrbRing) {
+        let ep_ctrl = ((dci as u32) << 16) | ((slot_id as u32) << 24);
+        let _ = self.send_command(0, (TRB_TYPE_STOP_EP << 10) | ep_ctrl);
+        // Drain any stopped transfer event emitted by STOP_EP.
+        let dl = cpu::now_nanos().saturating_add(5_000_000);
+        while cpu::now_nanos() < dl {
+            let Some(ev) = self.pop_event() else {
+                break;
+            };
+            let ty = (ev.control >> 10) & 0x3F;
+            if ty == TRB_TYPE_TRANSFER_EVENT {
+                let ev_slot = ((ev.control >> 24) & 0xFF) as u8;
+                let ev_dci = ((ev.control >> 16) & 0x1F) as u8;
+                if ev_slot == slot_id && ev_dci == dci {
+                    continue;
+                }
+                self.dispatch_transfer_event(ev);
+            } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
+                self.stash_hotplug_event(ev);
+            }
+        }
+        let deq = (ring.phys + (ring.enq as u64) * 16) | u64::from(ring.cycle);
+        let _ = self.send_command(deq, (TRB_TYPE_SET_TR_DEQ << 10) | ep_ctrl);
+    }
+
+    fn clear_adb_ep_halt(&mut self, adb: &mut AdbDevice, is_in: bool) {
+        let (dci, ep_addr) = if is_in {
+            (adb.in_dci, adb.in_ep)
+        } else {
+            (adb.out_dci, adb.out_ep)
+        };
+        let ring = if is_in {
+            &mut adb.in_ring
+        } else {
+            &mut adb.out_ring
+        };
+        if let Some(ref mut ep0) = adb.ep0_ring {
+            self.clear_ep_halt(adb.slot_id, ep0, dci, ep_addr, ring);
+        } else if let Some(mut ncm) = self.ncm_device.take() {
+            if ncm.slot_id == adb.slot_id {
+                self.clear_ep_halt(adb.slot_id, &mut ncm.ep0_ring, dci, ep_addr, ring);
+            }
+            self.ncm_device = Some(ncm);
+        } else {
+            let ep_ctrl = ((dci as u32) << 16) | ((adb.slot_id as u32) << 24);
+            let _ = self.send_command(0, (TRB_TYPE_RESET_EP << 10) | ep_ctrl);
+            let deq = (ring.phys + (ring.enq as u64) * 16) | u64::from(ring.cycle);
+            let _ = self.send_command(deq, (TRB_TYPE_SET_TR_DEQ << 10) | ep_ctrl);
+        }
+    }
+
+    fn adb_bulk_in_once(
+        &mut self,
+        adb: &mut AdbDevice,
+        dst: &mut [u8],
+        timeout_ms: u64,
+    ) -> Result<usize, String> {
+        let req_len = dst.len().min(16_384);
+        if req_len == 0 {
+            return Ok(0);
+        }
+        let trb_addr = adb.in_ring.push(
+            adb.dma_phys,
+            req_len as u32,
+            (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2), // IOC | ISP
+        );
+        self.ring_doorbell(adb.slot_id, adb.in_dci as u32);
+        let deadline = cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
+        while cpu::now_nanos() < deadline {
+            if let Some(ev) = self.pop_event() {
+                let ty = (ev.control >> 10) & 0x3F;
+                if ty == TRB_TYPE_TRANSFER_EVENT {
+                    let ev_slot = ((ev.control >> 24) & 0xFF) as u8;
+                    let ev_dci = ((ev.control >> 16) & 0x1F) as u8;
+                    if ev_slot == adb.slot_id && ev_dci == adb.in_dci {
+                        let cc = (ev.status >> 24) & 0xFF;
+                        let residual = (ev.status & 0x00FF_FFFF) as usize;
+                        if cc == 1 || cc == 13 {
+                            let got = req_len.saturating_sub(residual).min(dst.len());
+                            if got > 0 {
+                                let src = unsafe {
+                                    core::slice::from_raw_parts(adb.dma_phys as *const u8, got)
+                                };
+                                dst[..got].copy_from_slice(src);
+                            }
+                            return Ok(got);
+                        }
+                        if cc == 6 {
+                            self.clear_adb_ep_halt(adb, true);
+                        } else if matches!(cc, 3 | 4) {
+                            self.stop_and_reset_adb_ring(adb.slot_id, adb.in_dci, &adb.in_ring);
+                        }
+                        return Err(alloc::format!(
+                            "USB ADB IN error cc={cc} (trb={trb_addr:#x})"
+                        ));
+                    }
+                    self.dispatch_transfer_event(ev);
+                } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
+                    self.stash_hotplug_event(ev);
+                }
+            } else {
+                self.pump_ncm_tx();
+                core::hint::spin_loop();
+            }
+        }
+        self.stop_and_reset_adb_ring(adb.slot_id, adb.in_dci, &adb.in_ring);
+        Err(String::from("USB ADB IN timed out"))
+    }
+
+    fn adb_bulk_out_chunk(
+        &mut self,
+        adb: &mut AdbDevice,
+        chunk: &[u8],
+        timeout_ms: u64,
+    ) -> Result<(), String> {
+        let len = chunk.len();
+        if len > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(chunk.as_ptr(), adb.dma_phys as *mut u8, len);
+            }
+        }
+        let _ = adb.out_ring.push(
+            adb.dma_phys,
+            len as u32,
+            (TRB_TYPE_NORMAL << 10) | (1 << 5), // IOC
+        );
+        self.ring_doorbell(adb.slot_id, adb.out_dci as u32);
+        let deadline = cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
+        while cpu::now_nanos() < deadline {
+            if let Some(ev) = self.pop_event() {
+                let ty = (ev.control >> 10) & 0x3F;
+                if ty == TRB_TYPE_TRANSFER_EVENT {
+                    let ev_slot = ((ev.control >> 24) & 0xFF) as u8;
+                    let ev_dci = ((ev.control >> 16) & 0x1F) as u8;
+                    if ev_slot == adb.slot_id && ev_dci == adb.out_dci {
+                        let cc = (ev.status >> 24) & 0xFF;
+                        if cc == 1 || cc == 13 {
+                            return Ok(());
+                        }
+                        if cc == 6 {
+                            self.clear_adb_ep_halt(adb, false);
+                        } else if matches!(cc, 3 | 4) {
+                            self.stop_and_reset_adb_ring(adb.slot_id, adb.out_dci, &adb.out_ring);
+                        }
+                        return Err(alloc::format!("USB ADB OUT error cc={cc}"));
+                    }
+                    self.dispatch_transfer_event(ev);
+                } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
+                    self.stash_hotplug_event(ev);
+                }
+            } else {
+                self.pump_ncm_tx();
+                core::hint::spin_loop();
+            }
+        }
+        self.stop_and_reset_adb_ring(adb.slot_id, adb.out_dci, &adb.out_ring);
+        Err(String::from("USB ADB OUT timed out"))
     }
 
     fn record_bound_slot(&mut self, route: UsbRoute, slot_id: u8) {
@@ -1797,6 +2193,15 @@ impl XhciController {
             crate::net::usb::detach_device();
             kprintln!(
                 "[xhci] Unplugged USB CDC-NCM device on port {}",
+                format_port(port, route)
+            );
+        }
+        if self.adb_device.as_ref().is_some_and(|d| d.port == port) {
+            let route = self.adb_device.as_ref().map_or(0, |d| d.route);
+            self.adb_device = None;
+            crate::adb::on_usb_detached();
+            kprintln!(
+                "[xhci] Unplugged USB ADB device on port {}",
                 format_port(port, route)
             );
         }
@@ -2279,6 +2684,7 @@ impl XhciController {
             interfaces: Vec::new(),
             endpoints: Vec::new(),
         };
+        let mut serial_str_idx = 0u8;
         if self.control_transfer(
             slot_id,
             &mut ep0_ring,
@@ -2293,6 +2699,9 @@ impl XhciController {
                 usb_info.dev_proto = dd[6];
                 usb_info.vendor = u16::from_le_bytes([dd[8], dd[9]]);
                 usb_info.product = u16::from_le_bytes([dd[10], dd[11]]);
+                if dd[0] >= 17 {
+                    serial_str_idx = dd[16];
+                }
             }
         }
 
@@ -2470,12 +2879,23 @@ impl XhciController {
         } else {
             None
         };
+        let found_adb = if self.adb_device.is_none() {
+            cranos_runtime::usb_adb::parse_adb_config(cfg)
+        } else {
+            None
+        };
         let probe_hub = is_hub
             && found.is_empty()
             && found_msc.is_none()
             && found_ncm.is_none()
+            && found_adb.is_none()
             && route.depth < MAX_HUB_DEPTH;
-        if found.is_empty() && found_msc.is_none() && found_ncm.is_none() && !probe_hub {
+        if found.is_empty()
+            && found_msc.is_none()
+            && found_ncm.is_none()
+            && found_adb.is_none()
+            && !probe_hub
+        {
             if is_hub {
                 kprintln!(
                     "[xhci] Skipping USB hub beyond max depth {} on port {}",
@@ -2519,6 +2939,11 @@ impl XhciController {
             return self.bind_msc(route, speed, slot_id, dev_ctx, in_ctx, ep0_ring, msc);
         }
 
+        let dev_meta = UsbDeviceMeta {
+            vendor: dev_vendor,
+            product: dev_product,
+            serial_str_idx,
+        };
         if found.is_empty()
             && let Some(ncm) = found_ncm
         {
@@ -2530,9 +2955,17 @@ impl XhciController {
                 in_ctx,
                 desc_buf,
                 ep0_ring,
-                dev_vendor,
-                dev_product,
+                dev_meta,
                 ncm,
+                found_adb,
+            );
+        }
+
+        if found.is_empty()
+            && let Some(adb) = found_adb
+        {
+            return self.bind_adb(
+                route, speed, slot_id, dev_ctx, in_ctx, desc_buf, ep0_ring, dev_meta, adb,
             );
         }
 
@@ -2739,6 +3172,7 @@ impl XhciController {
                 if self.port_bound_slot[idx] != 0
                     || self.hid_devices.iter().any(|d| d.port == port)
                     || self.ncm_device.as_ref().is_some_and(|d| d.port == port)
+                    || self.adb_device.as_ref().is_some_and(|d| d.port == port)
                 {
                     self.detach_port(port);
                 }
@@ -2755,6 +3189,7 @@ impl XhciController {
                 if self.port_bound_slot[idx] != 0
                     || self.hid_devices.iter().any(|d| d.port == port)
                     || self.ncm_device.as_ref().is_some_and(|d| d.port == port)
+                    || self.adb_device.as_ref().is_some_and(|d| d.port == port)
                 {
                     self.detach_port(port);
                 }
@@ -2908,6 +3343,7 @@ fn init_one(pci: PciXhci, has_intel_ehci: bool, pml4_phys: u64) -> Option<XhciCo
         hid_devices: Vec::new(),
         msc_devices: Vec::new(),
         ncm_device: None,
+        adb_device: None,
         usb_devices: Vec::new(),
         port_bound_slot: [0; MAX_PORTS_TRACKED],
         port_child_slots: Vec::new(),
@@ -3350,6 +3786,64 @@ pub fn raw_control_transfer(
     };
     ctrl.disable_slot(slot_id);
     out
+}
+
+/// Returns metadata for the currently attached USB ADB interface, if any.
+pub fn adb_info() -> Option<AdbDeviceInfo> {
+    unsafe {
+        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+            if let Some(ref adb) = ctrl.adb_device {
+                return Some(AdbDeviceInfo {
+                    controller_pci: ctrl.pci_loc,
+                    port: adb.port,
+                    route: adb.route,
+                    vendor: adb.vendor,
+                    product: adb.product,
+                    serial: adb.serial.clone(),
+                    in_mps: adb.in_mps,
+                    out_mps: adb.out_mps,
+                    composite_ncm: adb.composite_ncm,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn with_usb_adb<R>(
+    f: impl FnOnce(&mut XhciController, &mut AdbDevice) -> Result<R, String>,
+) -> Result<R, String> {
+    unsafe {
+        for ctrl in &mut *(&raw mut XHCI_CONTROLLERS) {
+            if let Some(mut adb) = ctrl.adb_device.take() {
+                let res = f(ctrl, &mut adb);
+                ctrl.adb_device = Some(adb);
+                return res;
+            }
+        }
+    }
+    Err(String::from("no USB ADB device attached"))
+}
+
+/// Reads up to `dst.len()` bytes from the attached USB ADB Bulk IN endpoint.
+pub fn adb_read(dst: &mut [u8], timeout_ms: u64) -> Result<usize, String> {
+    with_usb_adb(|ctrl, adb| ctrl.adb_bulk_in_once(adb, dst, timeout_ms))
+}
+
+/// Writes `data` (and an optional USB zero-length packet) to the attached USB ADB Bulk OUT endpoint.
+pub fn adb_write(data: &[u8], send_zlp: bool, timeout_ms: u64) -> Result<(), String> {
+    with_usb_adb(|ctrl, adb| {
+        let mut off = 0usize;
+        while off < data.len() {
+            let end = (off + 16_384).min(data.len());
+            ctrl.adb_bulk_out_chunk(adb, &data[off..end], timeout_ms)?;
+            off = end;
+        }
+        if send_zlp {
+            ctrl.adb_bulk_out_chunk(adb, &[], timeout_ms)?;
+        }
+        Ok(())
+    })
 }
 
 /// Returns live Interrupt IN ring diagnostics for every bound USB HID endpoint.

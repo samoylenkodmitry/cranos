@@ -125,6 +125,96 @@ pub fn has_apps() -> bool {
     windows().items.last().is_some_and(|w| w.app.is_some())
 }
 
+/// Metadata for one live Linux or remote window surface, keyed by its monotonic [`Binding`].
+#[derive(Clone, Debug)]
+pub struct LiveSurfaceInfo {
+    pub binding: Binding,
+    pub title: String,
+    pub app_index: Option<usize>,
+    pub size: (u32, u32),
+}
+
+/// Result of reading one isolated live window surface by its generation-checked [`Binding`].
+pub enum LiveSurfaceCapture {
+    Missing,
+    Unchanged,
+    Ready {
+        seq: u64,
+        width: u32,
+        height: u32,
+        bitmap: ImageBitmap,
+    },
+}
+
+/// Lists all active live guest surfaces in front-to-back order (foreground first) with their
+/// individual `Binding` identities so distinct apps are never conflated under `AppId::Guest`.
+pub fn list_live_surfaces() -> Vec<LiveSurfaceInfo> {
+    let slot = windows();
+    slot.items
+        .iter()
+        .rev()
+        .map(|w| {
+            let title = if w.channel.id.instance == 0 {
+                String::from("Remote display")
+            } else {
+                w.app
+                    .and_then(|i| catalog().get(i))
+                    .map_or_else(|| String::from("Linux"), |a| a.label.clone())
+            };
+            LiveSurfaceInfo {
+                binding: w.channel.id,
+                title,
+                app_index: w.app,
+                size: w.size,
+            }
+        })
+        .collect()
+}
+
+/// Brings the live surface identified by `binding` to the foreground of the guest viewport.
+/// Returns `false` if the surface was closed or its binding is stale.
+pub fn focus_live_surface(binding: Binding) -> bool {
+    let mut slot = windows();
+    let Some(i) = slot.items.iter().position(|w| w.channel.id == binding) else {
+        return false;
+    };
+    let last = slot.items.len() - 1;
+    if i != last {
+        slot.blur();
+        let mut next = slot.items.remove(i);
+        next.opening = true;
+        slot.items.push(next);
+    } else if let Some(w) = slot.items.last_mut() {
+        w.opening = true;
+    }
+    slot.menu = false;
+    true
+}
+
+/// Returns an `Arc`-cloned isolated RGBA8 `ImageBitmap` for `binding` if its frame sequence
+/// exceeds `after_seq`, preventing overlapping windows from leaking pixels into lifted VR panels.
+pub fn capture_live_surface(binding: Binding, after_seq: u64) -> LiveSurfaceCapture {
+    let slot = windows();
+    let Some(w) = slot.items.iter().find(|w| w.channel.id == binding) else {
+        return LiveSurfaceCapture::Missing;
+    };
+    if w.seq == 0 || w.size.0 == 0 || w.size.1 == 0 {
+        return LiveSurfaceCapture::Unchanged;
+    }
+    if w.seq <= after_seq {
+        return LiveSurfaceCapture::Unchanged;
+    }
+    let Some(bitmap) = w.front.clone() else {
+        return LiveSurfaceCapture::Unchanged;
+    };
+    LiveSurfaceCapture::Ready {
+        seq: w.seq,
+        width: w.size.0,
+        height: w.size.1,
+        bitmap,
+    }
+}
+
 pub struct Lease(pub Binding, Option<String>);
 
 impl Lease {

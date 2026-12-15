@@ -3270,6 +3270,16 @@ impl NetStack {
                     String::new()
                 },
             });
+        } else if method == "GET" && path_base == "/vr/desktop/status" {
+            let body = format!("{}\n", crate::desktop_bridge::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vr/desktop/grant" {
+            let grant_id = crate::desktop_bridge::grant_host_desktop();
+            let body = format!("{{\"ok\":true,\"grant_id\":{grant_id}}}\n");
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vr/desktop/revoke" {
+            crate::desktop_bridge::revoke_host_desktop();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", "{\"ok\":true}\n");
         } else if method == "GET" && path_base == "/v1/models" {
             let m = if self.active_model_name.is_empty() {
                 "none"

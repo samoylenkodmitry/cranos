@@ -1,0 +1,428 @@
+//! Bare-metal CranOS Host Desktop session policy, generation-checked window identity,
+//! occlusion rules, and safe input-release tracking.
+//!
+//! Used directly in-kernel by CranOS's bare-metal CranVR host — no Linux VM or game guest
+//! receives host desktop capture or input authority.
+//!
+//! Key invariants enforced here:
+//! - Every session grant carries a monotonic non-zero ID; revoking a grant or starting a
+//!   replacement immediately emits release actions for all held mouse buttons and modifier keys.
+//! - Content updates (`content_seq`) are tracked independently from pointer cursor moves
+//!   (`cursor_seq`), and both `Bgrx8` and `Rgbx8` pixel layouts are explicitly tagged.
+//! - Windows are identified by generation-checked IDs covering both native CranOS windows
+//!   (`(app_index, open_gen)`) and isolated Linux/remote guest surfaces (`Binding`), never
+//!   conflating distinct guest apps under a shared `AppId::Guest`.
+//! - Native window cropping is rejected while occluded by any higher-z window so overlapping
+//!   windows cannot leak pixels into a lifted panel; live guest surfaces supply their own
+//!   isolated pixels directly.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::surface::Binding;
+
+/// Maximum snapshot pixel payload size (`32 MiB`, covering up to 4K 32-bit frames).
+pub const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum Unicode text bytes accepted in one `inject_key_text` call.
+pub const MAX_KEY_TEXT_BYTES: usize = 256;
+/// Maximum desktop toast notification length in bytes.
+pub const MAX_NOTIFY_BYTES: usize = 256;
+
+/// Explicit 32-bit pixel format for CranOS desktop and isolated window snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DesktopPixelFormat {
+    Bgrx8 = 0,
+    Rgbx8 = 1,
+}
+
+/// Outcome returned by bare-metal desktop/window capture and input operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum BridgeStatus {
+    Ok = 0,
+    Unchanged = 1,
+    Denied = 2,
+    StaleWindow = 3,
+    Occluded = 4,
+    BufferTooSmall = 5,
+    Invalid = 6,
+}
+
+/// Display-space integer rectangle (`x, y, width, height`) in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayRectPx {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DisplayRectPx {
+    pub const fn right(self) -> u32 {
+        self.x.saturating_add(self.width)
+    }
+
+    pub const fn bottom(self) -> u32 {
+        self.y.saturating_add(self.height)
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && other.width > 0
+            && other.height > 0
+            && self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+}
+
+/// Stable backing identity of one visible CranOS window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowIdentity {
+    /// Built-in CranOS desktop window keyed by `(app_index, open_gen)`.
+    Native { app_index: u8, open_gen: u64 },
+    /// Isolated Linux or remote guest window keyed by its monotonic `Binding`.
+    LiveSurface(Binding),
+}
+
+/// Descriptor of one currently visible CranOS window published to the desktop policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowDescriptor {
+    pub identity: WindowIdentity,
+    pub title: String,
+    pub owner: String,
+    pub bounds: DisplayRectPx,
+    pub isolated_surface: bool,
+}
+
+/// Published window entry with its generation-checked `window_id` and occlusion status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackedWindow {
+    pub window_id: u32,
+    pub identity: WindowIdentity,
+    pub title: String,
+    pub owner: String,
+    pub bounds: DisplayRectPx,
+    pub isolated_surface: bool,
+    pub occluded: bool,
+}
+
+/// Modifier bitmask tracked by [`HostDesktopPolicy`].
+pub const MOD_SHIFT: u8 = 1 << 0;
+pub const MOD_CTRL: u8 = 1 << 1;
+pub const MOD_ALT: u8 = 1 << 2;
+pub const MOD_META: u8 = 1 << 3;
+
+/// Mouse button bitmask (bit 0 = left, 1 = right, 2 = middle).
+pub const BTN_LEFT: u8 = 1 << 0;
+pub const BTN_RIGHT: u8 = 1 << 1;
+pub const BTN_MIDDLE: u8 = 1 << 2;
+pub const BTN_MASK: u8 = BTN_LEFT | BTN_RIGHT | BTN_MIDDLE;
+
+/// Concrete host input actions emitted by [`HostDesktopPolicy`] for the kernel input queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostInputAction {
+    MouseAbs { x: u16, y: u16 },
+    MouseButton { button: u8, pressed: bool },
+    MouseWheel { delta: i8 },
+    Modifiers { shift: bool, ctrl: bool, alt: bool, meta: bool },
+}
+
+/// Cursor snapshot read independently of `content_seq`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorSnapshot {
+    pub x: u32,
+    pub y: u32,
+    pub on: bool,
+    pub seq: u64,
+}
+
+/// One launchable/toggleable entry exposed in CranOS's VR hand-menu catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogItem {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    pub running: bool,
+    pub kind: &'static str,
+}
+
+/// Capability state, generation-checked window table, and held-input safety guard for CranOS's
+/// bare-metal CranVR desktop session.
+pub struct HostDesktopPolicy {
+    next_grant_id: u64,
+    active_grant_id: Option<u64>,
+    held_buttons: u8,
+    held_modifiers: u8,
+    next_window_id: u32,
+    windows: Vec<TrackedWindow>,
+}
+
+impl Default for HostDesktopPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostDesktopPolicy {
+    pub const fn new() -> Self {
+        Self {
+            next_grant_id: 0,
+            active_grant_id: None,
+            held_buttons: 0,
+            held_modifiers: 0,
+            next_window_id: 0,
+            windows: Vec::new(),
+        }
+    }
+
+    pub const fn active_grant(&self) -> Option<u64> {
+        self.active_grant_id
+    }
+
+    /// Grants host desktop session access under a fresh monotonic grant ID.
+    /// Any previously held buttons or modifiers from an earlier session are released first.
+    pub fn grant(&mut self) -> (u64, Vec<HostInputAction>) {
+        let releases = self.release_all_inputs();
+        self.next_grant_id = self.next_grant_id.wrapping_add(1).max(1);
+        let id = self.next_grant_id;
+        self.active_grant_id = Some(id);
+        (id, releases)
+    }
+
+    /// Revokes the active grant and returns input release actions for all held buttons and
+    /// modifier keys.
+    pub fn revoke(&mut self) -> Vec<HostInputAction> {
+        self.active_grant_id = None;
+        self.release_all_inputs()
+    }
+
+    /// Revokes only if `grant_id` matches the active grant.
+    pub fn revoke_matching(&mut self, grant_id: u64) -> (bool, Vec<HostInputAction>) {
+        if self.active_grant_id == Some(grant_id) {
+            (true, self.revoke())
+        } else {
+            (false, Vec::new())
+        }
+    }
+
+    pub fn is_grant_valid(&self, grant_id: u64) -> bool {
+        grant_id != 0 && self.active_grant_id == Some(grant_id)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active_grant_id.is_some()
+    }
+
+    /// Updates the visible window table from front-to-back descriptors (`front_to_back[0]` is
+    /// topmost). Preserves existing `window_id` for matching [`WindowIdentity`], allocates fresh
+    /// monotonic IDs for newly opened windows, and retires closed windows so stale IDs fail.
+    pub fn sync_windows(&mut self, front_to_back: &[WindowDescriptor]) {
+        let mut next = Vec::with_capacity(front_to_back.len());
+        for (idx, desc) in front_to_back.iter().enumerate() {
+            let existing_id = self
+                .windows
+                .iter()
+                .find(|w| w.identity == desc.identity)
+                .map(|w| w.window_id);
+            let window_id = existing_id.unwrap_or_else(|| self.alloc_window_id());
+            let occluded = front_to_back[..idx]
+                .iter()
+                .any(|above| above.bounds.intersects(desc.bounds));
+            next.push(TrackedWindow {
+                window_id,
+                identity: desc.identity,
+                title: desc.title.clone(),
+                owner: desc.owner.clone(),
+                bounds: desc.bounds,
+                isolated_surface: desc.isolated_surface,
+                occluded,
+            });
+        }
+        self.windows = next;
+    }
+
+    fn alloc_window_id(&mut self) -> u32 {
+        loop {
+            self.next_window_id = self.next_window_id.wrapping_add(1);
+            if self.next_window_id != 0
+                && !self.windows.iter().any(|w| w.window_id == self.next_window_id)
+            {
+                return self.next_window_id;
+            }
+        }
+    }
+
+    pub fn windows(&self) -> &[TrackedWindow] {
+        &self.windows
+    }
+
+    pub fn resolve_window(&self, window_id: u32) -> Option<&TrackedWindow> {
+        if window_id == 0 {
+            return None;
+        }
+        self.windows.iter().find(|w| w.window_id == window_id)
+    }
+
+    /// Translates one normalized VR pointer update into safe host input actions.
+    /// Rejects calls without an active grant. When `hit` is `false`, releases all held buttons.
+    pub fn inject_mouse(
+        &mut self,
+        grant_id: u64,
+        hit: bool,
+        u: f32,
+        v: f32,
+        buttons: u8,
+        scroll_y: f32,
+    ) -> Result<Vec<HostInputAction>, BridgeStatus> {
+        if !self.is_grant_valid(grant_id) {
+            return Err(BridgeStatus::Denied);
+        }
+        let mut actions = Vec::new();
+        if !hit {
+            actions.extend(self.release_mouse_buttons());
+            return Ok(actions);
+        }
+        if !u.is_finite() || !v.is_finite() {
+            return Err(BridgeStatus::Invalid);
+        }
+        let x = (u.clamp(0.0, 1.0) * 32767.0 + 0.5) as u16;
+        let y = (v.clamp(0.0, 1.0) * 32767.0 + 0.5) as u16;
+        actions.push(HostInputAction::MouseAbs { x, y });
+
+        let masked = buttons & BTN_MASK;
+        let changed = self.held_buttons ^ masked;
+        for bit in 0..3u8 {
+            let flag = 1u8 << bit;
+            if changed & flag != 0 {
+                actions.push(HostInputAction::MouseButton {
+                    button: bit,
+                    pressed: masked & flag != 0,
+                });
+            }
+        }
+        self.held_buttons = masked;
+
+        if scroll_y.is_finite() && scroll_y != 0.0 {
+            let notched = (scroll_y * 3.0).clamp(-16.0, 16.0);
+            let delta = if notched > 0.0 {
+                (notched + 0.5).max(1.0) as i8
+            } else {
+                (notched - 0.5).min(-1.0) as i8
+            };
+            if delta != 0 {
+                actions.push(HostInputAction::MouseWheel { delta });
+            }
+        }
+        Ok(actions)
+    }
+
+    pub fn set_modifiers(
+        &mut self,
+        grant_id: u64,
+        modifiers: u8,
+    ) -> Result<Option<HostInputAction>, BridgeStatus> {
+        if !self.is_grant_valid(grant_id) {
+            return Err(BridgeStatus::Denied);
+        }
+        let masked = modifiers & (MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_META);
+        if masked == self.held_modifiers {
+            return Ok(None);
+        }
+        self.held_modifiers = masked;
+        Ok(Some(HostInputAction::Modifiers {
+            shift: masked & MOD_SHIFT != 0,
+            ctrl: masked & MOD_CTRL != 0,
+            alt: masked & MOD_ALT != 0,
+            meta: masked & MOD_META != 0,
+        }))
+    }
+
+    pub fn release_inputs(&mut self, grant_id: u64) -> Result<Vec<HostInputAction>, BridgeStatus> {
+        if !self.is_grant_valid(grant_id) {
+            return Err(BridgeStatus::Denied);
+        }
+        Ok(self.release_all_inputs())
+    }
+
+    fn release_mouse_buttons(&mut self) -> Vec<HostInputAction> {
+        let mut actions = Vec::new();
+        let held = self.held_buttons;
+        if held != 0 {
+            for bit in 0..3u8 {
+                if held & (1u8 << bit) != 0 {
+                    actions.push(HostInputAction::MouseButton {
+                        button: bit,
+                        pressed: false,
+                    });
+                }
+            }
+            self.held_buttons = 0;
+        }
+        actions
+    }
+
+    fn release_all_inputs(&mut self) -> Vec<HostInputAction> {
+        let mut actions = self.release_mouse_buttons();
+        if self.held_modifiers != 0 {
+            self.held_modifiers = 0;
+            actions.push(HostInputAction::Modifiers {
+                shift: false,
+                ctrl: false,
+                alt: false,
+                meta: false,
+            });
+        }
+        actions
+    }
+}
+
+/// Validates and copies a cropped rectangle from a tightly packed 32-bit display snapshot into
+/// `dst`, enforcing strict bounds and integer overflow checks.
+pub fn copy_packed_rect(
+    src: &[u32],
+    src_w: u32,
+    src_h: u32,
+    rect: DisplayRectPx,
+    dst: &mut [u8],
+) -> Result<usize, BridgeStatus> {
+    if rect.width == 0 || rect.height == 0 {
+        return Err(BridgeStatus::Invalid);
+    }
+    let src_px = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .ok_or(BridgeStatus::Invalid)?;
+    if src.len() < src_px {
+        return Err(BridgeStatus::Invalid);
+    }
+    let rx_end = rect.x.checked_add(rect.width).ok_or(BridgeStatus::Invalid)?;
+    let ry_end = rect.y.checked_add(rect.height).ok_or(BridgeStatus::Invalid)?;
+    if rx_end > src_w || ry_end > src_h {
+        return Err(BridgeStatus::Invalid);
+    }
+    let row_bytes = (rect.width as usize)
+        .checked_mul(4)
+        .ok_or(BridgeStatus::Invalid)?;
+    let total_bytes = row_bytes
+        .checked_mul(rect.height as usize)
+        .ok_or(BridgeStatus::Invalid)?;
+    if total_bytes > MAX_SNAPSHOT_BYTES {
+        return Err(BridgeStatus::Invalid);
+    }
+    if dst.len() < total_bytes {
+        return Err(BridgeStatus::BufferTooSmall);
+    }
+    for row in 0..rect.height as usize {
+        let src_start = (rect.y as usize + row) * (src_w as usize) + (rect.x as usize);
+        let src_row = &src[src_start..src_start + rect.width as usize];
+        let dst_start = row * row_bytes;
+        for (col, &px) in src_row.iter().enumerate() {
+            let off = dst_start + col * 4;
+            dst[off..off + 4].copy_from_slice(&px.to_le_bytes());
+        }
+    }
+    Ok(total_bytes)
+}

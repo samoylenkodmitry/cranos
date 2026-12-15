@@ -44,7 +44,8 @@ def build(root, args):
             "closechrome" if args.close_first == "chrome" else "closepeer")
     subprocess.run([*cc, "-static", f'-DAPP="{program}"', f"-DSTAGED={int(args.staged)}",
                     f'-DCLOSE_FIRST="{args.close_first or "chrome"}"',
-                    f"-DWAYLAND={int(args.wayland)}", f"-DQUEUE_COUNTS={int(args.queue_counts)}",
+                    f"-DTEST_FLIPS={int(args.test_flips)}", f"-DWAYLAND={int(args.wayland)}",
+                    f"-DQUEUE_COUNTS={int(args.queue_counts)}",
                     SOURCES / "init.c",
                     "-o", root / "init"], check=True)
     if args.queue_counts and not args.staged:
@@ -73,13 +74,19 @@ def build(root, args):
                             "-ld3d11", "-ld3dcompiler", "-ldxguid", "-o", exe], check=True)
         exe.chmod(0o755)
     if args.app == "share":
-        subprocess.run([*cc, SOURCES / "share.c", "-lvulkan", "-o", root / "share"], check=True)
+        extra = []
+        if args.test_flips:
+            extra = ["-DCRANOS_TEST_FLIPS", *subprocess.check_output(
+                ["pkg-config", "--cflags", "--libs", "libdrm"], text=True).split()]
+        subprocess.run([*cc, SOURCES / "share.c", "-lvulkan", *extra, "-o", root / "share"], check=True)
         subprocess.run([*cc, "-DCRANOS_TEST_VENUS",
                         SOURCES.parent / "gpu_service/cranos_display_worker.c",
                         "-lvulkan", "-o", root / "display-worker"], check=True)
         command = "set -e\n/share dma-buf\n/share opaque-fd\n/share display /display-worker\n"
         command += ("/share display /display-worker 17 &\nfirst=$!\n"
                     "/share display /display-worker 23\nwait $first\n")
+        if args.test_flips:
+            command += "/share flip /display-worker 31\n/share cancel /display-worker 32\n"
         if args.require_opaque:
             command += "/share semaphore\n/share optimal\n"
         (root / "share.sh").write_text(command)
@@ -141,6 +148,52 @@ def valid_counts(idle, submits, buffers):
     return 0 < submits <= buffers and buffers > idle
 
 
+def check_flip_trace(lines):
+    """Correlate guest page flips with VirtIO resources on output zero."""
+    sizes = {}
+    runs, frames = [], []
+    baseline = pending = None
+    extent = "w 1280, h 800, x 0, y 0"
+    for line in lines:
+        _, mark, command = line.strip().partition("virtio_gpu_cmd_")
+        if not mark:
+            continue
+        if command.startswith("res_create_blob "):
+            resource, size = command.removeprefix("res_create_blob res ").split(", size ")
+            sizes[resource] = int(size)
+        elif command.startswith("res_flush "):
+            resource, rect = command.removeprefix("res_flush res ").split(", ", 1)
+            if resource == pending:
+                if rect != extent:
+                    raise ValueError("partial scanout flush")
+                pending = None
+        elif command.startswith("set_scanout"):
+            if pending is not None:
+                raise ValueError("scanout replaced before its flush")
+            kind, resource, rect = command.split(", ", 2)
+            resource = resource.removeprefix("res ")
+            if kind == "set_scanout_blob id 0":
+                if not baseline or rect != extent or sizes.get(resource, 0) < 1280 * 800 * 4:
+                    raise ValueError("missing baseline or incomplete display blob")
+                pending = resource
+                frames.append(resource)
+            elif kind == "set_scanout id 0":
+                if frames:
+                    if resource != baseline or rect != extent:
+                        raise ValueError("different framebuffer after handback")
+                    runs.append(frames)
+                    frames = []
+                    pending = resource
+                baseline = None if resource == "0x0" else resource
+            else:
+                raise ValueError("unexpected output")
+    if pending or frames or [len(run) for run in runs] != [6, 2]:
+        raise ValueError("incomplete scanout or handback")
+    for run in runs:
+        if len(set(run)) != 2 or run != run[:2] * (len(run) // 2):
+            raise ValueError("display targets did not alternate")
+
+
 def valid_timings(log):
     wheel = re.findall(r"^WHEEL first_submit_us=(\d+) sample_us=(\d+) late=0\s*$", log, re.M)
     if len(wheel) != 1 or not 0 < int(wheel[0][0]) <= int(wheel[0][1]):
@@ -176,7 +229,7 @@ def valid_timings(log):
 
 
 def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, require_core=False,
-           staged=False, require_opaque=False, probe=None):
+           staged=False, require_opaque=False, probe=None, test_flips=False):
     required = ["GUEST_EXIT=0"]
     if not wayland:
         required.append("PASS_DRI3")
@@ -225,6 +278,11 @@ def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, r
         required.append("PASS_DISPLAY_TRANSFER frames=3 pixels=1465435")
         required += [f"PASS_DISPLAY_RING client={client} frames=6 pixels=2430225 reused=2"
                      for client in (17, 23)]
+        if test_flips:
+            flips = [line for line in log.splitlines() if line.startswith("PASS_VENUS_FLIP")]
+            if flips != ["PASS_VENUS_FLIP frames=6 events=7 retired=6 cancel=0 restored=1",
+                         "PASS_VENUS_FLIP frames=2 events=3 retired=2 cancel=1 restored=1"]:
+                raise SystemExit("missing page flip or display handback")
         if require_opaque:
             required += ["PASS_OPAQUE_SEMAPHORE cycles=6", "PASS_SHARED_IMAGE_SYNC_FD optimal"]
         renderer = r"^pid=\d+ device=.*Venus"
@@ -263,6 +321,8 @@ def main():
     parser.add_argument("--kernel", required=True)
     parser.add_argument("--release", required=True)
     parser.add_argument("--rendernode", default="/dev/dri/renderD128")
+    parser.add_argument("--test-flips", action="store_true",
+                        help="check DRM page flips in the disposable VirtIO display guest")
     parser.add_argument("--trace-fences", action="store_true",
                         help="measure QEMU compositor fence requests and replies for staged Chrome")
     parser.add_argument("--gpu", required=True, help="expected hardware name in the application renderer")
@@ -286,6 +346,8 @@ def main():
     parser.add_argument("--probe", choices=("auto", "scalar"),
                         help="require four input traces with automatic or scalar readback")
     args = parser.parse_args()
+    if args.test_flips and not (args.app == "share" and args.wayland):
+        parser.error("--test-flips requires --app share --wayland")
     if args.trace_fences and not (args.staged and args.app == "chrome" and args.wayland):
         parser.error("--trace-fences requires --staged --app chrome --wayland")
     if args.probe and args.app != "busy":
@@ -338,11 +400,15 @@ def main():
                "-drive", f"if=none,id=app,file={image},format=raw,readonly=on",
                "-device", "virtio-blk-pci,drive=app",
                "-append", "console=ttyS0 loglevel=4 panic=-1"]
-        if args.trace_fences:
-            trace = Path(temp) / "fences.log"
+        if args.trace_fences or args.test_flips:
+            trace = Path(temp) / "gpu.log"
             events = Path(temp) / "events"
-            events.write_text("virtio_gpu_cmd_ctx_create\nvirtio_gpu_cmd_ctx_submit\n"
-                              "virtio_gpu_fence_ctrl\nvirtio_gpu_fence_resp\n")
+            if args.test_flips:
+                events.write_text("virtio_gpu_cmd_res_create_blob\nvirtio_gpu_cmd_set_scanout_blob\n"
+                                  "virtio_gpu_cmd_set_scanout\nvirtio_gpu_cmd_res_flush\n")
+            else:
+                events.write_text("virtio_gpu_cmd_ctx_create\nvirtio_gpu_cmd_ctx_submit\n"
+                                  "virtio_gpu_fence_ctrl\nvirtio_gpu_fence_resp\n")
             cmd += ["-msg", "timestamp=on", "-D", str(trace), "-trace", f"events={events}"]
         try:
             result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
@@ -354,12 +420,16 @@ def main():
         result.check_returncode()
         verify(args.app, result.stdout, args.gpu, wayland=args.wayland, close_first=args.close_first,
                queue_counts=args.queue_counts, require_core=args.require_core, staged=args.staged,
-               require_opaque=args.require_opaque, probe=args.probe)
+               require_opaque=args.require_opaque, probe=args.probe, test_flips=args.test_flips)
         if args.trace_fences:
             with trace.open(errors="replace") as lines:
                 samples = compositor_fences(lines)
             print(f"QEMU_FENCES count={len(samples)} min_us={min(samples)} "
                   f"median_us={median(samples):g} max_us={max(samples)}")
+        if args.test_flips:
+            with trace.open(errors="replace") as lines:
+                check_flip_trace(lines)
+            print("PASS_VIRTIO_SCANOUT blob_flips=8 handbacks=2")
         print(f"PASS {args.app} Linux KVM comparison ({server})")
 
 

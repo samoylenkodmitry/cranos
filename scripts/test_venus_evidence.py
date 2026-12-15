@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from capture_venus_input import CYAN, MAGENTA, browser_stamp, browser_timing, colour, response, sample, summarize
 from capture_venus_scroll import difference, observe
-from test_venus_guest import compositor_fences, verify
+from test_venus_guest import check_flip_trace, compositor_fences, verify
 
 
 CHROME = """GUEST_EXIT=0
@@ -266,6 +266,33 @@ class EvidenceTests(unittest.TestCase):
                        "client=17", "client=23", "reused=2"):
             with self.assertRaises(SystemExit):
                 verify("share", log.replace(marker, "missing"), "RTX", wayland=True, require_opaque=True)
+
+        flips = ("PASS_VENUS_FLIP frames=6 events=7 retired=6 cancel=0 restored=1\n"
+                 "PASS_VENUS_FLIP frames=2 events=3 retired=2 cancel=1 restored=1\n")
+        verify("share", log + flips, "RTX", wayland=True, test_flips=True)
+        for marker in ("events=7", "retired=6", "cancel=1", "restored=1", "events=3"):
+            with self.assertRaises(SystemExit):
+                verify("share", log + flips.replace(marker, "missing"), "RTX", wayland=True,
+                       test_flips=True)
+
+    def test_display_trace_requires_flushed_targets_and_console(self):
+        rect = "w 1280, h 800, x 0, y 0"
+        console = f"virtio_gpu_cmd_set_scanout id 0, res 0x2, {rect}"
+        lines = [console]
+        for run in ("ABABAB", "CD"):
+            for name in run[:2]:
+                lines.append(f"virtio_gpu_cmd_res_create_blob res 0x{name}, size 4096000")
+            for name in run:
+                lines.append(f"virtio_gpu_cmd_set_scanout_blob id 0, res 0x{name}, {rect}")
+                lines.append(f"virtio_gpu_cmd_res_flush res 0x{name}, {rect}")
+            lines.extend([console, f"virtio_gpu_cmd_res_flush res 0x2, {rect}"])
+        check_flip_trace(lines)
+        for invalid in (lines[:-1], lines[1:], lines[:4] + lines[5:],
+                        [line.replace("0xB", "0xA") for line in lines],
+                        [line.replace("4096000", "512") for line in lines],
+                        lines[:-2] + [console.replace("0x2", "0x9"), lines[-1]]):
+            with self.assertRaises(ValueError):
+                check_flip_trace(invalid)
 
     def test_desktop_is_independent_of_guest(self):
         start = dict(surface=7, instance=1, frames=21, cpu_imports=0, gpu_imports=0,

@@ -39,6 +39,7 @@ static const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
 static int optimal;
 static int display_fd = -1;
 static int host_test;
+static int scanout, cancel;
 static unsigned client;
 static uint64_t released;
 #define RING_FRAMES 6
@@ -197,6 +198,10 @@ static void transfer(int socket, int *fds, int producer, struct display_frame *f
     }
 }
 
+#ifdef CRANOS_TEST_FLIPS
+#include "scanout_test.h"
+#endif
+
 static void receive_release(int socket, uint64_t expected) {
     CHECK(recv(socket, &released, sizeof(released), MSG_TRUNC) == sizeof(released));
     CHECK(released == expected);
@@ -207,7 +212,7 @@ static int same_allocation(struct stat a, struct stat b) {
 }
 
 static void run(int socket, int producer) {
-    if (sequence) {
+    if (sequence && !scanout) {
         width = sequence >= (client ? 4u : 3u) ? 485 : 1024;
         height = sequence >= (client ? 4u : 3u) ? 319 : 640;
     }
@@ -491,13 +496,32 @@ static void semaphore_test(int socket, int producer) {
 int main(int argc, char **argv) {
     int display = (argc == 3 || argc == 4) &&
                   (!strcmp(argv[1], "display") || !strcmp(argv[1], "host-display"));
+#ifdef CRANOS_TEST_FLIPS
+    if (argc == 2 && !strcmp(argv[1], "display-owner")) {
+        setbuf(stdout, NULL);
+        width = 1280;
+        height = 800;
+        client = 31;
+        scanout_test(198, 0);
+        client = 32;
+        scanout_test(198, 1);
+        return 0;
+    }
+    cancel = argc == 4 && !strcmp(argv[1], "cancel");
+    scanout = cancel || (argc == 4 && !strcmp(argv[1], "flip"));
+    if (scanout) {
+        display = 1;
+        width = 1280;
+        height = 800;
+    }
+#endif
     CHECK(argc == 2 || display);
     if (argc == 4) {
         client = strtoul(argv[3], NULL, 10);
         CHECK(client);
         alarm(45);
     }
-    unsigned frames = client ? RING_FRAMES : 3;
+    unsigned frames = cancel ? 2 : client ? RING_FRAMES : 3;
     host_test = display && !strcmp(argv[1], "host-display");
     int semaphore = !strcmp(argv[1], "semaphore");
     if (display || semaphore || !strcmp(argv[1], "dma-buf"))
@@ -511,21 +535,24 @@ int main(int argc, char **argv) {
         handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
     }
     setbuf(stdout, NULL);
-    int sockets[2];
-    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets) == 0);
-    pid_t child = fork();
-    CHECK(child >= 0);
-    if (!child) {
-        close(sockets[0]);
-        if (display) {
-            for (sequence = 1; sequence <= frames; sequence++)
-                run(sockets[1], 0);
-        } else {
-            (semaphore ? semaphore_test : run)(sockets[1], 0);
+    int sockets[2] = {198, -1};
+    pid_t child = -1;
+    if (!scanout) {
+        CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets) == 0);
+        child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            close(sockets[0]);
+            if (display) {
+                for (sequence = 1; sequence <= frames; sequence++)
+                    run(sockets[1], 0);
+            } else {
+                (semaphore ? semaphore_test : run)(sockets[1], 0);
+            }
+            return 0;
         }
-        return 0;
+        close(sockets[1]);
     }
-    close(sockets[1]);
     if (display) {
         int pair[2];
         CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
@@ -546,7 +573,10 @@ int main(int argc, char **argv) {
         display_fd = pair[0];
         for (sequence = 1; sequence <= frames; sequence++)
             run(sockets[0], 1);
-        if (client) {
+        if (cancel) {
+            CHECK(!shutdown(sockets[0], SHUT_WR));
+            receive_release(sockets[0], frames - 1);
+        } else if (client) {
             receive_release(sockets[0], frames - 1);
             receive_release(sockets[0], frames);
         }
@@ -556,6 +586,7 @@ int main(int argc, char **argv) {
     } else {
         (semaphore ? semaphore_test : run)(sockets[0], 1);
     }
+    if (scanout) return 0;
     int status;
     CHECK(waitpid(child, &status, 0) == child);
     CHECK(status == 0);

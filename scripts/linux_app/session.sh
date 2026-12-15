@@ -26,12 +26,22 @@ if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wts-override ]]; then
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};wtsapi32=n,b"
 fi
 
-if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
-    export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json
-    export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
-    export MESA_LOADER_DRIVER_OVERRIDE=zink
-    export GALLIUM_DRIVER=zink
-    export LIBGL_ALWAYS_SOFTWARE=0
+if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri/renderD128 ]]; then
+    if [[ ${CRANOS_VENUS:-0} == 1 ]]; then
+        export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json
+        export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json
+        export MESA_LOADER_DRIVER_OVERRIDE=zink
+        export GALLIUM_DRIVER=zink
+        export LIBGL_ALWAYS_SOFTWARE=0
+        gbm_backend=venus
+    else
+        export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
+        export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json
+        export LIBGL_ALWAYS_SOFTWARE=0
+        export __GLX_VENDOR_LIBRARY_NAME=nvidia
+        export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
+        gbm_backend=nvidia-drm
+    fi
     if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-dxvk ]]; then
         export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};d3d11,dxgi,d3d10core,d3d9=n,b"
     fi
@@ -42,7 +52,7 @@ if [[ ${CRANOS_VENUS:-0} == 1 && -c /dev/dri/renderD128 ]]; then
             wl_socket=cranos-group-0
         fi
         export WAYLAND_DISPLAY=$wl_socket
-        export GBM_BACKEND=venus
+        export GBM_BACKEND=$gbm_backend
         export GBM_BACKENDS_PATH=/usr/lib/gbm
         unset DISPLAY
         wl_args=(--width 1024 --height 640 --drm /dev/dri/renderD128 --socket "$wl_socket")

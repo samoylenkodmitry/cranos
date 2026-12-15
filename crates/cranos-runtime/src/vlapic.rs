@@ -1,0 +1,330 @@
+//! Pure per-vCPU virtual xAPIC Local APIC (`0xFEE0_0000..0xFEE0_1000`) state machine
+//! for multi-vCPU AMD `SVM` Linux micro-VMs.
+//!
+//! Handles ID, Version, TPR, EOI, LDR, DFR, SVR, 256-bit ISR/IRR priority resolution,
+//! ICR (`INIT`, `SIPI`, `Fixed` IPIs with all four destination shorthands), and a
+//! TSC-backed Local APIC timer (one-shot & periodic modes) so each Linux vCPU runs
+//! independent high-resolution timers and SMP reschedule/TLB-shootdown IPIs.
+
+/// Target specification decoded from an APIC `ICR_LO`/`ICR_HI` write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpiDest {
+    /// Physical APIC ID (`ICR_HI >> 24`).
+    Physical(u8),
+    /// Logical destination mask (`ICR_HI >> 24`, flat model).
+    Logical(u8),
+    SelfOnly,
+    AllIncludingSelf,
+    AllExcludingSelf,
+}
+
+/// Side effect produced by writing the virtual LAPIC `ICR_LO` (`0x300`) register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IcrAction {
+    None,
+    Init { dest: IpiDest },
+    Sipi { dest: IpiDest, vector: u8 },
+    Fixed { dest: IpiDest, vector: u8 },
+    Nmi { dest: IpiDest },
+}
+
+/// Virtual LAPIC timer base bus frequency (`100 MHz` divided by `DCR`), converted
+/// into host TSC ticks using the host's calibrated `tsc_hz`.
+pub const VLAPIC_BUS_HZ: u64 = 100_000_000;
+
+/// Per-vCPU virtual Local APIC registers and timer state.
+#[derive(Clone, Debug)]
+pub struct VirtualLapic {
+    apic_id: u8,
+    tpr: u32,
+    ldr: u32,
+    dfr: u32,
+    svr: u32,
+    icr_lo: u32,
+    icr_hi: u32,
+    lvt: [u32; 6],
+    timer_init: u32,
+    timer_dcr: u32,
+    timer_deadline_tsc: Option<u64>,
+    timer_period_tsc: u64,
+    tsc_hz: u64,
+    isr: [u64; 4],
+}
+
+impl VirtualLapic {
+    pub fn new(apic_id: u8, tsc_hz: u64) -> Self {
+        Self {
+            apic_id,
+            tpr: 0,
+            ldr: 0,
+            dfr: 0xFFFF_FFFF,
+            svr: 0x0000_00FF,
+            icr_lo: 0,
+            icr_hi: 0,
+            lvt: [0x0001_0000; 6], // All LVT entries masked on reset
+            timer_init: 0,
+            timer_dcr: 0,
+            timer_deadline_tsc: None,
+            timer_period_tsc: 0,
+            tsc_hz: tsc_hz.max(1),
+            isr: [0; 4],
+        }
+    }
+
+    pub const fn apic_id(&self) -> u8 {
+        self.apic_id
+    }
+
+    pub const fn software_enabled(&self) -> bool {
+        (self.svr & (1 << 8)) != 0
+    }
+
+    pub const fn ldr(&self) -> u32 {
+        self.ldr
+    }
+
+    /// Returns `true` if this vCPU matches `dest` from sender `sender_apic_id`.
+    pub fn matches_dest(&self, dest: IpiDest, sender_apic_id: u8) -> bool {
+        match dest {
+            IpiDest::Physical(id) => id == 0xFF || id == self.apic_id,
+            IpiDest::Logical(mask) => ((self.ldr >> 24) as u8 & mask) != 0,
+            IpiDest::SelfOnly => self.apic_id == sender_apic_id,
+            IpiDest::AllIncludingSelf => true,
+            IpiDest::AllExcludingSelf => self.apic_id != sender_apic_id,
+        }
+    }
+
+    /// Decodes the APIC timer divide configuration register (`0x3E0`) into `1..=128`.
+    pub fn timer_divisor(&self) -> u64 {
+        let bits = ((self.timer_dcr & 0x8) >> 1) | (self.timer_dcr & 0x3);
+        match bits {
+            0b000 => 2,
+            0b001 => 4,
+            0b010 => 8,
+            0b011 => 16,
+            0b100 => 32,
+            0b101 => 64,
+            0b110 => 128,
+            _ => 1, // 0b111
+        }
+    }
+
+    fn ticks_to_tsc(&self, ticks: u64) -> u64 {
+        let div = self.timer_divisor();
+        let num = (ticks as u128).saturating_mul(div as u128).saturating_mul(self.tsc_hz as u128);
+        let cycles = num / (VLAPIC_BUS_HZ as u128);
+        (cycles as u64).max(1)
+    }
+
+    fn tsc_to_ticks(&self, cycles: u64) -> u32 {
+        let denom = (self.timer_divisor() as u128).saturating_mul(self.tsc_hz as u128);
+        if denom == 0 {
+            return 0;
+        }
+        let ticks = ((cycles as u128).saturating_mul(VLAPIC_BUS_HZ as u128)) / denom;
+        ticks.min(u32::MAX as u128) as u32
+    }
+
+    fn current_timer_count(&self, now_tsc: u64) -> u32 {
+        let Some(deadline) = self.timer_deadline_tsc else {
+            return 0;
+        };
+        let left = deadline.wrapping_sub(now_tsc) as i64;
+        if left > 0 {
+            self.tsc_to_ticks(left as u64)
+        } else if self.timer_is_periodic() && self.timer_period_tsc > 0 {
+            let overdue = now_tsc.wrapping_sub(deadline);
+            let rem = self.timer_period_tsc - (overdue % self.timer_period_tsc);
+            self.tsc_to_ticks(rem)
+        } else {
+            0
+        }
+    }
+
+    const fn timer_is_periodic(&self) -> bool {
+        ((self.lvt[0] >> 17) & 0x3) == 1
+    }
+
+    const fn timer_masked(&self) -> bool {
+        (self.lvt[0] & (1 << 16)) != 0
+    }
+
+    const fn timer_vector(&self) -> u8 {
+        (self.lvt[0] & 0xFF) as u8
+    }
+
+    /// Checks whether the virtual LAPIC timer deadline has expired at `now_tsc`.
+    /// Advances periodic deadlines and returns `Some(vector)` when an unmasked timer
+    /// interrupt should be latched into this vCPU's IRR.
+    pub fn poll_timer(&mut self, now_tsc: u64) -> Option<u8> {
+        let deadline = self.timer_deadline_tsc?;
+        if (now_tsc.wrapping_sub(deadline) as i64) < 0 {
+            return None;
+        }
+        if self.timer_is_periodic() && self.timer_period_tsc > 0 {
+            let overdue = now_tsc.wrapping_sub(deadline);
+            let rem = self.timer_period_tsc - (overdue % self.timer_period_tsc);
+            self.timer_deadline_tsc = Some(now_tsc.wrapping_add(rem));
+        } else {
+            self.timer_deadline_tsc = None;
+        }
+        if !self.software_enabled() || self.timer_masked() {
+            return None;
+        }
+        let vec = self.timer_vector();
+        (vec >= 0x10).then_some(vec)
+    }
+
+    /// Returns `true` when the virtual LAPIC timer is currently due at `now_tsc`.
+    pub fn timer_due(&self, now_tsc: u64) -> bool {
+        self.timer_deadline_tsc
+            .is_some_and(|d| (now_tsc.wrapping_sub(d) as i64) >= 0)
+    }
+
+    /// Reads a 32-bit virtual LAPIC MMIO register (`offset = gpa - 0xFEE0_0000`).
+    pub fn read32(&self, offset: u32, now_tsc: u64, irr: &[u64; 4]) -> u32 {
+        match offset {
+            0x020 => (self.apic_id as u32) << 24,
+            0x030 => 0x0005_0014, // Version 0x14, Max LVT = 5 (6 entries)
+            0x080 => self.tpr,
+            0x0A0 => (self.highest_isr().unwrap_or(0) & 0xF0) as u32,
+            0x0D0 => self.ldr,
+            0x0E0 => self.dfr,
+            0x0F0 => self.svr,
+            0x100..=0x170 if (offset & 0xF) == 0 => {
+                let idx = ((offset - 0x100) >> 4) as usize;
+                ((self.isr[idx / 2] >> ((idx % 2) * 32)) & 0xFFFF_FFFF) as u32
+            }
+            0x200..=0x270 if (offset & 0xF) == 0 => {
+                let idx = ((offset - 0x200) >> 4) as usize;
+                ((irr[idx / 2] >> ((idx % 2) * 32)) & 0xFFFF_FFFF) as u32
+            }
+            0x300 => self.icr_lo & !(1 << 12), // Delivery status always Idle
+            0x310 => self.icr_hi,
+            0x320..=0x370 if (offset & 0xF) == 0 => self.lvt[((offset - 0x320) >> 4) as usize],
+            0x380 => self.timer_init,
+            0x390 => self.current_timer_count(now_tsc),
+            0x3E0 => self.timer_dcr,
+            _ => 0,
+        }
+    }
+
+    /// Writes a 32-bit virtual LAPIC MMIO register (`offset = gpa - 0xFEE0_0000`) and
+    /// returns any IPI/INIT/SIPI action triggered by writing `ICR_LO` (`0x300`).
+    pub fn write32(&mut self, offset: u32, val: u32, now_tsc: u64) -> IcrAction {
+        match offset {
+            0x080 => self.tpr = val & 0xFF,
+            0x0B0 => self.eoi(),
+            0x0D0 => self.ldr = val & 0xFF00_0000,
+            0x0E0 => self.dfr = val | 0x0FFF_FFFF,
+            0x0F0 => self.svr = val,
+            0x310 => self.icr_hi = val,
+            0x300 => {
+                self.icr_lo = val & !(1 << 12);
+                return self.decode_icr(val);
+            }
+            0x320..=0x370 if (offset & 0xF) == 0 => {
+                self.lvt[((offset - 0x320) >> 4) as usize] = val;
+            }
+            0x380 => {
+                self.timer_init = val;
+                if val == 0 {
+                    self.timer_deadline_tsc = None;
+                    self.timer_period_tsc = 0;
+                } else {
+                    let period = self.ticks_to_tsc(val as u64);
+                    self.timer_period_tsc = period;
+                    self.timer_deadline_tsc = Some(now_tsc.wrapping_add(period));
+                }
+            }
+            0x3E0 => self.timer_dcr = val,
+            _ => {}
+        }
+        IcrAction::None
+    }
+
+    fn decode_icr(&self, icr_lo: u32) -> IcrAction {
+        let vector = (icr_lo & 0xFF) as u8;
+        let delivery_mode = (icr_lo >> 8) & 0x7;
+        let logical_dest = (icr_lo & (1 << 11)) != 0;
+        let level_assert = (icr_lo & (1 << 14)) != 0;
+        let trigger_level = (icr_lo & (1 << 15)) != 0;
+        let shorthand = (icr_lo >> 18) & 0x3;
+        let dest_field = (self.icr_hi >> 24) as u8;
+
+        let dest = match shorthand {
+            1 => IpiDest::SelfOnly,
+            2 => IpiDest::AllIncludingSelf,
+            3 => IpiDest::AllExcludingSelf,
+            _ if logical_dest => IpiDest::Logical(dest_field),
+            _ => IpiDest::Physical(dest_field),
+        };
+
+        match delivery_mode {
+            0 if vector >= 0x10 => IcrAction::Fixed { dest, vector },
+            4 => IcrAction::Nmi { dest },
+            5 => {
+                // Ignore INIT level-deassert synchronization writes (level=0, trigger=1).
+                if trigger_level && !level_assert {
+                    IcrAction::None
+                } else {
+                    IcrAction::Init { dest }
+                }
+            }
+            6 => IcrAction::Sipi { dest, vector },
+            _ => IcrAction::None,
+        }
+    }
+
+    /// Returns the highest-priority vector currently in service (`ISR`), if any.
+    pub fn highest_isr(&self) -> Option<u8> {
+        highest_bit(&self.isr)
+    }
+
+    /// Returns the highest-priority deliverable vector in `irr` whose priority class
+    /// exceeds both `TPR` and the highest vector currently in `ISR`.
+    pub fn select_deliverable(&self, irr: &[u64; 4]) -> Option<u8> {
+        if !self.software_enabled() {
+            return None;
+        }
+        let vec = highest_bit(irr)?;
+        if vec < 0x10 {
+            return None;
+        }
+        let prio = vec >> 4;
+        let tpr_prio = ((self.tpr & 0xFF) as u8) >> 4;
+        let isr_prio = self.highest_isr().map_or(0, |v| v >> 4);
+        if prio > tpr_prio && prio > isr_prio {
+            Some(vec)
+        } else {
+            None
+        }
+    }
+
+    /// Records `vector` as in-service in `ISR` right as it is injected into `VMCB_EVENTINJ`.
+    pub fn mark_in_service(&mut self, vector: u8) {
+        let word = (vector >> 6) as usize;
+        let bit = vector & 63;
+        self.isr[word] |= 1u64 << bit;
+    }
+
+    /// Clears the highest-priority in-service vector on an `EOI` (`0x0B0`) write.
+    pub fn eoi(&mut self) {
+        if let Some(vec) = self.highest_isr() {
+            let word = (vec >> 6) as usize;
+            let bit = vec & 63;
+            self.isr[word] &= !(1u64 << bit);
+        }
+    }
+}
+
+fn highest_bit(bits: &[u64; 4]) -> Option<u8> {
+    for word_idx in (0..4).rev() {
+        let w = bits[word_idx];
+        if w != 0 {
+            let bit = 63 - w.leading_zeros();
+            return Some(((word_idx as u32) * 64 + bit) as u8);
+        }
+    }
+    None
+}

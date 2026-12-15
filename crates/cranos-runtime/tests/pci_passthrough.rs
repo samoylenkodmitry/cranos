@@ -442,3 +442,45 @@ fn msix_trap_range_overflow_excludes_bar_instead_of_dropping_trap() {
     assert_eq!(maps.len(), 1);
     assert_eq!(maps[0].msix_trap_range, Some(0xF300_0000..0xF300_1000));
 }
+
+#[test]
+fn split_ram_above_3gib_allows_pci_hole_bars_and_blocks_low_and_high_ram_overlap() {
+    let mut bus = PciPassthroughBus::new(rtx2070_gpu_and_audio_specs(), true).unwrap();
+    let mut hw = RecordingBackend::default();
+    let gpu = PciAddress::new(0, 1, 0).unwrap();
+    let guest_ram_6gib = 6u64 << 30;
+
+    bus.config_write(gpu, 0x04, AccessWidth::Word, PCI_CMD_MEM_SPACE as u32, &mut hw);
+
+    // Default RTX 2070 BARs sit inside the 3..4 GiB PCI hole (0xE000_0000..0xF400_0000),
+    // which is unmapped between low RAM (0..3 GiB) and high RAM (4..7 GiB).
+    let maps = bus.active_mmio_mappings(guest_ram_6gib);
+    assert!(
+        maps.iter().any(|m| m.guest_addr == gpu && m.bar_index == Some(0) && m.guest_base == 0xF300_0000),
+        "6 GiB split-RAM guest must map BAR0 inside the 3..4 GiB PCI hole"
+    );
+    assert!(
+        maps.iter().any(|m| m.guest_addr == gpu && m.bar_index == Some(1) && m.guest_base == 0xE000_0000),
+        "6 GiB split-RAM guest must map 256 MiB BAR1 inside the 3..4 GiB PCI hole"
+    );
+
+    // Relocating BAR0 into low RAM (< 3 GiB) must be rejected.
+    bus.config_write(gpu, 0x10, AccessWidth::Dword, 0x8000_0000, &mut hw);
+    let maps = bus.active_mmio_mappings(guest_ram_6gib);
+    assert!(!maps.iter().any(|m| m.guest_addr == gpu && m.bar_index == Some(0)));
+
+    // Relocating 64-bit BAR1 into high RAM (4..7 GiB) must also be rejected.
+    bus.config_write(gpu, 0x14, AccessWidth::Dword, 0x0000_0000, &mut hw);
+    bus.config_write(gpu, 0x18, AccessWidth::Dword, 0x0000_0001, &mut hw);
+    let maps = bus.active_mmio_mappings(guest_ram_6gib);
+    assert!(!maps.iter().any(|m| m.guest_addr == gpu && m.bar_index == Some(1)));
+
+    // Relocating 64-bit BAR1 above high RAM (>= 7 GiB) succeeds.
+    bus.config_write(gpu, 0x14, AccessWidth::Dword, 0x0000_0000, &mut hw);
+    bus.config_write(gpu, 0x18, AccessWidth::Dword, 0x0000_0002, &mut hw);
+    let maps = bus.active_mmio_mappings(guest_ram_6gib);
+    assert!(
+        maps.iter().any(|m| m.guest_addr == gpu && m.bar_index == Some(1) && m.guest_base == 0x2_0000_0000),
+        "BAR above 7 GiB high RAM must be accepted"
+    );
+}

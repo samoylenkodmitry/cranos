@@ -91,3 +91,26 @@ fn dedicated_ap_gate_enforces_epoch_handback_before_parallel_run_or_reuse() {
     assert!(gate.acknowledge_handback());
     assert!(!gate.is_reserved());
 }
+
+#[test]
+fn dedicated_ap_gate_cancel_unstarted_only_reverts_running_claim() {
+    let gate = DedicatedApGate::new();
+    // Cancelling while POOLED is a no-op returning false.
+    assert!(!gate.cancel_unstarted());
+
+    // Claiming and cancelling before AP launch returns the slot cleanly to POOLED.
+    assert!(gate.try_claim());
+    assert!(gate.is_reserved());
+    assert!(gate.cancel_unstarted());
+    assert!(!gate.is_reserved());
+    assert!(gate.try_claim());
+
+    // Once AP has marked DONE, cancel_unstarted must refuse to bypass RELEASING handback.
+    assert!(gate.mark_ap_done());
+    assert!(!gate.cancel_unstarted());
+    assert!(gate.is_reserved());
+    assert!(gate.begin_release());
+    assert!(!gate.cancel_unstarted());
+    assert!(gate.acknowledge_handback());
+    assert!(!gate.is_reserved());
+}

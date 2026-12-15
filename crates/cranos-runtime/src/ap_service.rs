@@ -166,6 +166,19 @@ impl DedicatedApGate {
             .is_ok()
     }
 
+    /// Reverts a freshly claimed slot (`RUNNING -> POOLED`) on BSP only when the AP
+    /// was never dispatched a function pointer (`fn_ptr == 0`).
+    pub fn cancel_unstarted(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::RUNNING,
+                Self::POOLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
     /// Called on AP after exiting `VMRUN`, restoring `EFER`/`HSAVE`, and stopping its timer.
     pub fn mark_ap_done(&self) -> bool {
         self.state

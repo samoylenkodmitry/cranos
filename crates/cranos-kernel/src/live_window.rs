@@ -547,6 +547,7 @@ pub fn status_json() -> String {
                 Backend::Hardware => "gpu",
                 Backend::Reference => "cpu",
                 Backend::Venus => "venus",
+                Backend::DirectGpu => "direct",
             };
             format!(
                 r#"{{"backend":"{}","clears":{},"readbacks":{},"fences":{},"errors":{}}}"#,

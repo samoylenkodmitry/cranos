@@ -17,7 +17,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use cranos_runtime::bar1_console::{ConsoleGeometry, grantable_bar1_excluding_console};
 use cranos_runtime::gpu_protocol::{FrameDecoder, Opcode, ServiceBackingRegions};
@@ -138,6 +138,87 @@ enum ServiceState {
 static GPU_SERVICE: SpinMutex<ServiceState> = SpinMutex::new(ServiceState::Idle);
 static LAST_RENDERER_DRAIN: SpinMutex<&'static str> = SpinMutex::new("none");
 static SERVICE_DEDICATED_AP: AtomicBool = AtomicBool::new(false);
+static SMP_CLIENT_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
+static DIRECT_GPU_OWNER: SpinMutex<Option<Binding>> = SpinMutex::new(None);
+static PENDING_DIRECT_BAR1: SpinMutex<Option<Option<(Range<u64>, u64)>>> = SpinMutex::new(None);
+
+/// RAII lease granting one app VM exclusive bare-metal ownership of the physical RTX GPU.
+/// Mutually exclusive with the shared Venus `gpu_service` micro-VM.
+pub struct DirectGpuLease {
+    binding: Binding,
+}
+
+impl Drop for DirectGpuLease {
+    fn drop(&mut self) {
+        let mut owner = DIRECT_GPU_OWNER.lock();
+        if *owner == Some(self.binding) {
+            *owner = None;
+        }
+        *PENDING_DIRECT_BAR1.lock() = None;
+    }
+}
+
+/// Acquires exclusive ownership of the physical GPU for a `render=direct` guest app.
+pub fn acquire_direct_gpu(binding: Binding) -> Result<DirectGpuLease, String> {
+    let svc_guard = lock_state();
+    if matches!(&*svc_guard, ServiceState::Active(svc) if svc.service_vm_alive) {
+        return Err(String::from(
+            "physical GPU is in use by shared Venus apps; close them first",
+        ));
+    }
+    let mut owner = DIRECT_GPU_OWNER.lock();
+    if owner.is_some() {
+        return Err(String::from(
+            "physical GPU is already owned exclusively by another direct-GPU app",
+        ));
+    }
+    *owner = Some(binding);
+    Ok(DirectGpuLease { binding })
+}
+
+/// Registers or clears the physical APIC ID of an SMP Venus guest's vCPU 0 so `gpu_service`
+/// wakes it directly via IPI when Venus or NVENC completions arrive.
+pub fn set_smp_client_wake_apic(apic_id: Option<u32>) {
+    SMP_CLIENT_WAKE_APIC.store(apic_id.unwrap_or(u32::MAX), Ordering::Release);
+}
+
+#[inline]
+fn notify_smp_client_reply_ready() {
+    let apic = SMP_CLIENT_WAKE_APIC.load(Ordering::Acquire);
+    if apic != u32::MAX {
+        crate::smp::wake_ap(apic);
+    }
+}
+
+/// Returns `true` when `grant` has pending Venus completions or opt-in NVENC reply bytes.
+pub fn has_guest_work_for_grant(grant: ClientGrant, nvenc: bool) -> bool {
+    let guard = lock_state();
+    let ServiceState::Active(svc) = &*guard else {
+        return false;
+    };
+    let venus_ready = svc
+        .bridge
+        .as_ref()
+        .is_some_and(|b| b.has_guest_ready_completions(grant));
+    let nvenc_ready = nvenc && svc.nvenc.has_guest_tx(grant);
+    venus_ready || nvenc_ready
+}
+
+/// Returns `true` while an app VM owns the physical GPU in exclusive `render=direct` mode.
+pub fn is_direct_gpu_active() -> bool {
+    DIRECT_GPU_OWNER.lock().is_some()
+}
+
+/// Records a BAR1 remap from an exclusive `render=direct` guest; executes on BSP or defers.
+pub fn update_direct_gpu_bar1(raw_bar1: Option<(Range<u64>, u64)>, on_bsp: bool) {
+    if on_bsp {
+        crate::fb::on_service_bar1_changed(raw_bar1.clone());
+        crate::fb::try_verify_service_bar1_console(raw_bar1);
+    } else {
+        *PENDING_DIRECT_BAR1.lock() = Some(raw_bar1);
+        crate::smp::wake_bsp();
+    }
+}
 
 fn lock_state() -> SpinMutexGuard<'static, ServiceState> {
     GPU_SERVICE.lock()
@@ -158,7 +239,7 @@ fn notify_service_tx_ready() {
     }
 }
 
-/// Drains deferred host BAR1/console updates produced by the GPU-service VM on BSP.
+/// Drains deferred host BAR1/console updates produced by the GPU-service or direct-GPU VM on BSP.
 pub fn drain_pending_fb_updates() {
     let (changed, verify) = {
         let mut guard = lock_state();
@@ -174,6 +255,10 @@ pub fn drain_pending_fb_updates() {
         crate::fb::on_service_bar1_changed(raw_bar1);
     }
     if let Some(raw_bar1) = verify {
+        crate::fb::try_verify_service_bar1_console(raw_bar1);
+    }
+    if let Some(raw_bar1) = PENDING_DIRECT_BAR1.lock().take() {
+        crate::fb::on_service_bar1_changed(raw_bar1.clone());
         crate::fb::try_verify_service_bar1_console(raw_bar1);
     }
 }
@@ -305,6 +390,11 @@ pub async fn acquire_venus_client(
     // Reserve a client refcount and launch the GPU-service micro-VM if idle.
     let need_spawn = {
         let mut guard = lock_state();
+        if DIRECT_GPU_OWNER.lock().is_some() {
+            return Err(String::from(
+                "physical GPU is owned exclusively by a direct-GPU app; close it first",
+            ));
+        }
         match &mut *guard {
             ServiceState::Idle => {
                 *guard = ServiceState::Active(Box::new(ActiveService::new()));
@@ -776,7 +866,8 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
         .as_ref()
         .map_or(0, VenusBridge::ready_completion_count);
     let after_nvenc_tx = svc.nvenc.total_guest_tx_bytes();
-    if after_ready > before_ready || after_nvenc_tx > before_nvenc_tx {
+    let woke_guest = after_ready > before_ready || after_nvenc_tx > before_nvenc_tx;
+    if woke_guest {
         svc.guest_reply_epoch = svc.guest_reply_epoch.wrapping_add(1);
     }
     let run_on_bsp = !is_service_dedicated_ap();
@@ -792,6 +883,9 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
         }
     } else {
         drop(guard);
+    }
+    if woke_guest {
+        notify_smp_client_reply_ready();
     }
     if let Some(err) = first_err {
         Err(err)
@@ -965,10 +1059,11 @@ fn opt_u32_json(v: Option<u32>) -> String {
 pub fn status_json() -> String {
     let bar1 = crate::fb::bar1_console_diag();
     let dedicated_ap = is_service_dedicated_ap();
+    let direct_gpu = is_direct_gpu_active();
     let guard = lock_state();
     let drain = *LAST_RENDERER_DRAIN.lock();
     let bar1_fields = format!(
-        r#","dedicated_ap":{dedicated_ap},"last_renderer_drain":"{drain}","bar1_writes_allowed":{},"bar1_shift_bytes":{},"bar1_top_shadow":{},"bar1_top_pixel":{},"bar1_mid_shadow":{},"bar1_mid_pixel":{}"#,
+        r#","dedicated_ap":{dedicated_ap},"direct_gpu":{direct_gpu},"last_renderer_drain":"{drain}","bar1_writes_allowed":{},"bar1_shift_bytes":{},"bar1_top_shadow":{},"bar1_top_pixel":{},"bar1_mid_shadow":{},"bar1_mid_pixel":{}"#,
         bar1.writes_allowed,
         bar1.shift_bytes,
         opt_u32_json(bar1.top_shadow),

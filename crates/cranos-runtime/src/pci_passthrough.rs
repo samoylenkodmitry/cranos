@@ -1102,7 +1102,7 @@ impl PciPassthroughBus {
     /// or if its guest physical range collides with guest RAM, reserved CranOS apertures, or
     /// another active BAR.
     pub fn active_mmio_mappings(&self, guest_ram_bytes: u64) -> Vec<BarMapping> {
-        let ram_range = 0..guest_ram_bytes;
+        let ram_layout = crate::guest_memory::GuestRamLayout::new(guest_ram_bytes as usize);
         let mut mappings: Vec<BarMapping> = Vec::new();
         let mut claimed: Vec<Range<u64>> = Vec::new();
 
@@ -1118,7 +1118,7 @@ impl PciPassthroughBus {
                     continue;
                 };
                 let span = bar.guest_base..end;
-                if ranges_overlap(&span, &ram_range)
+                if ram_layout.overlaps_guest_ram(&span)
                     || ranges_overlap(&span, &RESERVED_VIRTIO_MMIO)
                     || ranges_overlap(&span, &RESERVED_X86_APIC_ROM)
                     || claimed.iter().any(|c| ranges_overlap(&span, c))
@@ -1150,7 +1150,7 @@ impl PciPassthroughBus {
                 && let Some(end) = (rom.guest_base as u64).checked_add(rom.size)
             {
                 let span = (rom.guest_base as u64)..end;
-                if !ranges_overlap(&span, &ram_range)
+                if !ram_layout.overlaps_guest_ram(&span)
                     && !ranges_overlap(&span, &RESERVED_VIRTIO_MMIO)
                     && !ranges_overlap(&span, &RESERVED_X86_APIC_ROM)
                     && !claimed.iter().any(|c| ranges_overlap(&span, c))

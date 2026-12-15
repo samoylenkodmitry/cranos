@@ -360,6 +360,8 @@ struct RouteKey {
 struct SlotBinding {
     key: RouteKey,
     guest_vector: u8,
+    guest_dest: u8,
+    guest_logical: bool,
 }
 
 /// RAII claim on `ACTIVE_GPU_INSTANCE` acquired BEFORE any physical PCI BAR probing.
@@ -797,6 +799,39 @@ impl GpuPassthroughRuntime {
         None
     }
 
+    /// Drains any fired host (or synthetic probe) GPU MSI/MSI-X vectors and invokes `emit`
+    /// with `(guest_vector, guest_dest, guest_logical)` so SMP guests can route each interrupt
+    /// to the exact target vCPU LAPIC programmed by the guest OS.
+    pub fn drain_pending_guest_irqs(&mut self, mut emit: impl FnMut(u8, u8, bool)) {
+        if self.silenced {
+            return;
+        }
+        let fired = if self.backend.as_bare_metal() {
+            if ACTIVE_GPU_INSTANCE.load(Ordering::Acquire) == self.instance_id {
+                idt::take_gpu_msi_pending()
+            } else {
+                0
+            }
+        } else {
+            core::mem::take(&mut self.synthetic_pending_slots)
+        };
+        if fired == 0 {
+            return;
+        }
+        for slot in 0..GPU_MSI_VECTOR_COUNT {
+            if (fired & (1u32 << slot)) != 0
+                && let Some(binding) = self.slot_bindings[slot]
+                && binding.guest_vector >= 0x20
+            {
+                emit(
+                    binding.guest_vector,
+                    binding.guest_dest,
+                    binding.guest_logical,
+                );
+            }
+        }
+    }
+
     /// Marks guest vector `vec` as injected into `VMCB_EVENTINJ`.
     pub fn ack_delivered_guest_vector(&mut self, vec: u8) {
         let word = (vec >> 6) as usize;
@@ -972,7 +1007,7 @@ impl GpuPassthroughRuntime {
 
     fn sync_physical_interrupts(&mut self) {
         // 1. Collect all currently enabled, unmasked guest MSI / MSI-X routes.
-        let mut desired: Vec<(RouteKey, u8)> = Vec::new();
+        let mut desired: Vec<(RouteKey, u8, u8, bool)> = Vec::new();
         for f in &self.funcs {
             if f.msi.is_some()
                 && let Some(route) = self.bus.msi_route(f.guest_addr)
@@ -986,6 +1021,8 @@ impl GpuPassthroughRuntime {
                         entry_idx: None,
                     },
                     route.vector,
+                    route.dest_apic_id,
+                    (route.address & 4) != 0,
                 ));
             }
             if let Some(msix) = f.msix {
@@ -1001,6 +1038,8 @@ impl GpuPassthroughRuntime {
                                 entry_idx: Some(entry),
                             },
                             route.vector,
+                            route.dest_apic_id,
+                            (route.address & 4) != 0,
                         ));
                     }
                 }
@@ -1019,16 +1058,22 @@ impl GpuPassthroughRuntime {
             let Some(existing) = self.slot_bindings[slot] else {
                 continue;
             };
-            match desired.iter().find(|(k, _)| *k == existing.key) {
-                Some(&(_, new_vec)) if new_vec == existing.guest_vector => {
+            match desired.iter().find(|(k, _, _, _)| *k == existing.key) {
+                Some(&(_, new_vec, new_dest, new_log))
+                    if new_vec == existing.guest_vector
+                        && new_dest == existing.guest_dest
+                        && new_log == existing.guest_logical =>
+                {
                     // Unchanged route keeps its exact slot and any legitimate pending bit.
                 }
-                Some(&(_, new_vec)) => {
-                    // Guest changed vector on same route: drain stale pending latch while masked.
+                Some(&(_, new_vec, new_dest, new_log)) => {
+                    // Guest changed vector/dest on same route: drain stale pending latch while masked.
                     self.clear_slot_pending(slot);
                     self.slot_bindings[slot] = Some(SlotBinding {
                         key: existing.key,
                         guest_vector: new_vec,
+                        guest_dest: new_dest,
+                        guest_logical: new_log,
                     });
                 }
                 None => {
@@ -1040,7 +1085,7 @@ impl GpuPassthroughRuntime {
         }
 
         // 4. Assign free slots to newly enabled routes without disturbing already-bound slots.
-        for &(key, guest_vector) in &desired {
+        for &(key, guest_vector, guest_dest, guest_logical) in &desired {
             if self
                 .slot_bindings
                 .iter()
@@ -1050,7 +1095,12 @@ impl GpuPassthroughRuntime {
             }
             if let Some(free_slot) = self.slot_bindings.iter().position(|b| b.is_none()) {
                 self.clear_slot_pending(free_slot);
-                self.slot_bindings[free_slot] = Some(SlotBinding { key, guest_vector });
+                self.slot_bindings[free_slot] = Some(SlotBinding {
+                    key,
+                    guest_vector,
+                    guest_dest,
+                    guest_logical,
+                });
             }
         }
 

@@ -234,8 +234,10 @@ pub fn poll_guest() -> bool {
     crate::gpu_bridge::poll_waiting_fences();
     let dedicated_ap = crate::gpu_bridge::is_service_dedicated_ap();
     let mut serviced_ap_bsp = false;
-    if dedicated_ap {
+    if dedicated_ap || crate::gpu_bridge::is_direct_gpu_active() {
         crate::gpu_bridge::drain_pending_fb_updates();
+    }
+    if dedicated_ap {
         if crate::svm::gpu_service_ap_needs_bsp_tick() {
             let mut gpu = gpu_service_slot();
             if gpu.busy() {
@@ -244,6 +246,16 @@ pub fn poll_guest() -> bool {
             }
         } else if !crate::gpu_bridge::is_service_ready() {
             serviced_ap_bsp = true;
+        }
+    }
+    if let Some(smp_id) = crate::svm_smp::smp_app_pending_instance() {
+        let mut jobs = guests();
+        for slot in jobs.apps.iter_mut() {
+            if slot.running_id() == Some(smp_id) {
+                slot.tick(cpu::now_nanos);
+                serviced_ap_bsp = true;
+                break;
+            }
         }
     }
     let slot_ids = {

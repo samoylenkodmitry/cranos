@@ -87,6 +87,70 @@ chmod 700 /tmp/home /tmp/run
 export XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home LANG=C.UTF-8 DISPLAY=:0
 export XDG_CONFIG_HOME=/tmp/home/config XDG_CACHE_HOME=/tmp/home/cache
 ip link set lo up
+if [[ ${CRANOS_DIRECT_GPU:-0} == 1 ]]; then
+    mod_dir=/mnt/modules
+    [[ -d $mod_dir ]] || mod_dir=/mnt
+    if [[ -f $mod_dir/wmi.ko && -f $mod_dir/video.ko ]] \
+        && insmod "$mod_dir/wmi.ko" 2>/dev/null \
+        && insmod "$mod_dir/video.ko" 2>/dev/null; then
+        :
+    elif [[ -f $mod_dir/acpi_video_headless.ko ]]; then
+        insmod "$mod_dir/acpi_video_headless.ko"
+    fi
+    for mod in cec drm_display_helper ttm drm_ttm_helper nvidia nvidia-modeset nvidia-uvm nvidia-drm; do
+        if [[ -f $mod_dir/$mod.ko ]]; then
+            if [[ $mod == nvidia ]]; then
+                insmod "$mod_dir/$mod.ko" NVreg_DynamicPowerManagement=0 NVreg_EnableMSI=1 NVreg_GpuInitOnProbe=1
+            elif [[ $mod == nvidia-drm ]]; then
+                insmod "$mod_dir/$mod.ko" modeset=1 fbdev=0
+            else
+                insmod "$mod_dir/$mod.ko"
+            fi
+        fi
+    done
+    [[ -c /dev/nvidiactl ]] || mknod -m 666 /dev/nvidiactl c 195 255
+    [[ -c /dev/nvidia0 ]] || mknod -m 666 /dev/nvidia0 c 195 0
+    [[ -c /dev/nvidia-modeset ]] || mknod -m 666 /dev/nvidia-modeset c 195 254
+    if [[ ! -c /dev/nvidia-uvm ]]; then
+        uvm_major=
+        while read -r major name; do
+            if [[ $name == nvidia-uvm ]]; then
+                uvm_major=$major
+                break
+            fi
+        done < /proc/devices
+        [[ -n $uvm_major ]] && mknod -m 666 /dev/nvidia-uvm c "$uvm_major" 0
+    fi
+    mkdir -p /dev/dri
+    [[ -c /dev/dri/renderD128 ]] || mknod -m 666 /dev/dri/renderD128 c 226 128
+    for dev in /dev/nvidiactl /dev/nvidia0 /dev/nvidia-modeset /dev/nvidia-uvm /dev/dri/renderD128; do
+        [[ -c $dev ]] && chmod 666 "$dev"
+    done
+    nvenc_worker=
+    if [[ -x /usr/bin/cranos_nvenc_worker ]]; then
+        nvenc_worker=/usr/bin/cranos_nvenc_worker
+    elif [[ -x /mnt/cranos_nvenc_worker ]]; then
+        nvenc_worker=/mnt/cranos_nvenc_worker
+    fi
+    if [[ -n $nvenc_worker && -n ${CRANOS_VR_PORT:-} ]]; then
+        nvenc_sock="${CRANOS_NVENC_SOCKET:-/tmp/cranos-nvenc.sock}"
+        rm -f "$nvenc_sock"
+        VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
+            VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json \
+            __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json \
+            "$nvenc_worker" --socket "$nvenc_sock" >/tmp/nvenc-worker.log 2>&1 &
+        nvenc_worker_pid=$!
+        for ((i=0;i<60;i++)); do
+            [[ -S $nvenc_sock ]] && break
+            kill -0 "$nvenc_worker_pid" 2>/dev/null || break
+            sleep .05
+        done
+        if [[ -S $nvenc_sock ]]; then
+            chmod 666 "$nvenc_sock"
+            export CRANOS_NVENC_SOCKET="$nvenc_sock"
+        fi
+    fi
+fi
 if [[ ${CRANOS_NVENC:-0} == 1 ]]; then
     nvenc_dev=
     dev_hvc=()

@@ -71,7 +71,7 @@ if [[ " ${members[*]} " == *" wine "* || " ${members[*]} " == *" steam "* ]]; th
     chown 1000:1000 /tmp/home/prefix
     export WINEPREFIX=/tmp/home/prefix WINEDEBUG=fixme-all WINEDLLOVERRIDES="mscoree,mshtml="
 fi
-if [[ -f /mnt/etc/cran-vr-audio && ( -n ${CRANOS_VR_PORT:-} || ${CRANOS_VR_AUDIO:-0} == 1 ) ]]; then
+if [[ -f /mnt/etc/cran-vr-audio && ( -n ${CRANOS_VR_PORT:-} || ${CRANOS_VR_BUS:-0} == 1 || ${CRANOS_VR_AUDIO:-0} == 1 ) ]]; then
     for mod in soundcore snd snd-timer snd-pcm; do
         insmod "/mnt/$mod.ko"
     done
@@ -155,7 +155,9 @@ if [[ ${CRANOS_DIRECT_GPU:-0} == 1 ]]; then
         export CRANOS_NVENC_SOCKET="$nvenc_sock"
     fi
 fi
-if [[ ${CRANOS_NVENC:-0} == 1 ]]; then
+if [[ ${CRANOS_NVENC:-0} == 1 || ${CRANOS_VR_BUS:-0} == 1 ]]; then
+    [[ ${CRANOS_NVENC:-0} == 1 ]] || exit 76
+    bus_matches=()
     nvenc_dev=
     dev_hvc=()
     for dev in /dev/hvc*; do
@@ -171,9 +173,64 @@ if [[ ${CRANOS_NVENC:-0} == 1 ]]; then
         phys=$(cd "$hvc/device" && pwd -P)
         if [[ $phys == *d0005000* ]]; then
             addr_matches+=("$dev")
+        elif [[ $phys == *d0006000* ]]; then
+            bus_matches+=("$dev")
         fi
     done
-    if [[ ${#addr_matches[@]} -eq 1 ]]; then
+    # Linux 6.18 registers parentless HVC ttys. In this guest the two
+    # virtio consoles are the only HVC adapters. The driver numbers its
+    # terminals from one and the tty layer numbers the same pair from zero.
+    # Follow the platform resource to the port before reading its terminal.
+    resolve_console_ports() {
+        local path name base _ device addr key value node
+        local gpu_mmio= bus_mmio=
+        while read -r base _ device; do
+            [[ $device =~ ^virtio-mmio\.[0-9]+$ ]] || continue
+            case ${base%%-*} in
+                d0005000) gpu_mmio=$device ;;
+                d0006000) bus_mmio=$device ;;
+            esac
+        done </proc/iomem
+        [[ -n $gpu_mmio && -n $bus_mmio && $gpu_mmio != "$bus_mmio" ]] || return 1
+        for path in /sys/class/virtio-ports/vport*p0; do
+            [[ -d $path ]] || continue
+            name=${path##*/}
+            addr=$(cd "$path" && pwd -P)
+            case $addr in
+                */"$gpu_mmio"/virtio*|*/"$bus_mmio"/virtio*) ;;
+                *) return 1 ;;
+            esac
+            node=
+            while read -r key value; do
+                if [[ $key == console_vtermno: && $value =~ ^[12]$ ]]; then
+                    node=/dev/hvc$((value - 1))
+                fi
+            done <"/sys/kernel/debug/virtio-ports/$name"
+            [[ -n $node && ( $node == "${dev_hvc[0]}" || $node == "${dev_hvc[1]}" ) ]] || return 1
+            if [[ $addr == */"$gpu_mmio"/virtio* ]]; then
+                addr_matches+=("$node")
+            else
+                bus_matches+=("$node")
+            fi
+        done
+    }
+    if [[ ${CRANOS_VR_BUS:-0} == 1 ]]; then
+        [[ -z ${CRANOS_VR_PORT:-} ]] || exit 76
+        if [[ ${#addr_matches[@]} == 0 && ${#bus_matches[@]} == 0 && ${#dev_hvc[@]} == 2 ]]; then
+            mount -n -t debugfs -o ro,nodev,nosuid,noexec debugfs /sys/kernel/debug || exit 76
+            resolved=1
+            resolve_console_ports || resolved=0
+            umount -n /sys/kernel/debug || exit 76
+            [[ $resolved == 1 ]] || exit 76
+        fi
+        [[ ${#addr_matches[@]} == 1 && ${#bus_matches[@]} == 1 ]] || exit 76
+        nvenc_dev=${addr_matches[0]}
+        bus_dev=${bus_matches[0]}
+        [[ $bus_dev != "$nvenc_dev" ]] || exit 76
+        chown 1000:1000 "$bus_dev"
+        chmod 600 "$bus_dev"
+        export CRANOS_VR_BUS_DEVICE="$bus_dev"
+    elif [[ ${#addr_matches[@]} -eq 1 ]]; then
         nvenc_dev=${addr_matches[0]}
     elif [[ ${#addr_matches[@]} -eq 0 && ${#dev_hvc[@]} -eq 1 ]]; then
         nvenc_dev=${dev_hvc[0]}

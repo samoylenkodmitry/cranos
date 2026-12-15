@@ -96,7 +96,7 @@ class Image:
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "x11.c",
                         "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         self.binary(bridge, "x11")
-        for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount", "rm",
+        for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):
             self.binary("/usr/bin/" + program)
         self.put("/usr/bin/bash", "usr/bin/sh")
@@ -484,7 +484,9 @@ def catalog_for(args):
             spec += f"+vcpus={args.vcpus}"
         for mode in renderers or (None,):
             options = f"+render={mode}" if mode else ""
-            if vr and args.vr_peer:
+            if vr and args.vr_bus and mode == "venus":
+                options += "+nvenc+vrbus"
+            elif vr and args.vr_peer:
                 if mode == "venus":
                     options += "+nvenc"
                 options += "+vr=" + args.vr_peer
@@ -508,7 +510,8 @@ def catalog_for(args):
             vr=not args.steam)
     if args.steam:
         label = "Steam (CEF sandbox off)" if args.steam_no_cef_sandbox else "Steam for Windows"
-        add("steam+web+ports=27015-27050", label, renderers=modes, vr=True, ram=3072)
+        spec = "steam+web+ports=27015-27050" if args.web else "steam"
+        add(spec, label, renderers=modes, vr=True, ram=3072)
     if args.share:
         grant = "+web" if args.share_web else ""
         if args.share_steam_ports:
@@ -517,7 +520,8 @@ def catalog_for(args):
         if "steam" in args.share and args.steam_no_cef_sandbox:
             label = "Shared CEF off"
         group_mib = 3072 if "steam" in args.share else 2048
-        add(f"shared{grant}", f"{label} {','.join(args.share)}", renderers=modes, ram=group_mib)
+        add(f"shared{grant}", f"{label} {','.join(args.share)}", renderers=modes,
+            vr=args.vr_bus and "steam" in args.share, ram=group_mib)
     if len(rows) > 5:
         raise ValueError("Linux catalog exceeds five entries. Omit optional apps or checks")
     return bind_homes("".join(rows), args.home)
@@ -566,7 +570,7 @@ def parse_args(argv=None):
     parser.add_argument("--nvenc-probe", action="store_true",
                         help="include a Milestone 7 Vulkan -> NVENC side-channel probe in LINUX.CFG (requires --venus)")
     parser.add_argument("--cranvr-nvenc-host", type=Path,
-                        help="optional prebuilt Linux x86_64 cranvr-nvenc-host binary to include for VR streaming (requires --web or --vr-net)")
+                        help="optional prebuilt Linux x86_64 cranvr-nvenc-host binary to include for VR streaming (requires --web, --vr-net or --vr-bus)")
     parser.add_argument("--cranvr-vk-layer", type=Path,
                         help="optional directory containing cranvr_vk_layer.c (or libcranvr_vk_layer.so) and cranvr_vk_layer.json (requires --venus or --direct-gpu)")
     parser.add_argument("--steamvr-driver", type=Path,
@@ -575,6 +579,8 @@ def parse_args(argv=None):
                         help="optional prebuilt Win64 wtsapi32.dll override for unlocked SteamVR console sessions (requires --wine or --steam)")
     parser.add_argument("--vr-net", metavar="KERNEL_RELEASE",
                         help="include /mnt/net and tun.ko for scoped offline VR LAN grants without enabling +web")
+    parser.add_argument("--vr-bus", action="store_true",
+                        help="connect Steam to the CranOS headset session over two Venus guest consoles")
     parser.add_argument("--vr-peer", metavar="IP[:TCP_PORT[:UDP_FIRST-UDP_LAST]]",
                         help="grant one VR peer to --venus or --direct-gpu (requires --cranvr-nvenc-host)")
     parser.add_argument("--dxvk", type=Path,
@@ -597,6 +603,13 @@ def parse_args(argv=None):
     for flag, path in (("--wineserver", args.wineserver), ("--nvenc-worker", args.nvenc_worker)):
         if path and not (path.is_file() and os.access(path, os.X_OK)):
             parser.error(f"{flag} needs an executable file: {path}")
+    if args.vr_bus:
+        if args.vr_peer:
+            parser.error("--vr-bus excludes --vr-peer")
+        if not args.venus:
+            parser.error("--vr-bus needs --venus")
+        if not args.steam or not args.cranvr_nvenc_host:
+            parser.error("--vr-bus needs --steam and --cranvr-nvenc-host")
     if args.vr_peer:
         if not (args.venus or args.direct_gpu):
             parser.error("--vr-peer needs --venus or --direct-gpu")
@@ -620,7 +633,7 @@ def parse_args(argv=None):
         parser.error("--nvenc-probe needs --venus")
     if args.cranvr_nvenc_host and not args.cranvr_nvenc_host.is_file():
         parser.error(f"missing --cranvr-nvenc-host binary: {args.cranvr_nvenc_host}")
-    if args.cranvr_nvenc_host and not (args.web or args.vr_net):
+    if args.cranvr_nvenc_host and not (args.web or args.vr_net or args.vr_bus):
         parser.error("--cranvr-nvenc-host needs --web or --vr-net with the guest kernel release")
     if args.cranvr_vk_layer and not (args.venus or args.direct_gpu):
         parser.error("--cranvr-vk-layer needs --venus or --direct-gpu")
@@ -644,7 +657,7 @@ def parse_args(argv=None):
         parser.error("--lavapipe needs --wine or --steam")
     if args.wine_font and not (args.wine or args.steam):
         parser.error("--wine-font needs --wine or --steam")
-    if args.steam and not args.web:
+    if args.steam and not args.web and not (args.vr_bus and args.wine):
         parser.error("--steam needs --web with the guest kernel release")
     if args.wine and args.web and args.wine != args.web:
         parser.error("--wine and --web need the same kernel release")

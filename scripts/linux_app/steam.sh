@@ -105,7 +105,19 @@ if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} ]]; then
 elif [[ ${CRANOS_DIRECT_GPU:-0} == 1 && -n ${CRANOS_NVENC_SOCKET:-} && -S ${CRANOS_NVENC_SOCKET:-} ]]; then
     vr_backend_args=(--nvenc-socket "$CRANOS_NVENC_SOCKET")
 fi
-if [[ ${#vr_backend_args[@]} -gt 0 && -n ${CRANOS_VR_PORT:-} && -x /usr/bin/cranvr-nvenc-host ]]; then
+vr_transport=()
+if [[ ${CRANOS_VR_BUS:-0} == 1 || -n ${CRANOS_VR_BUS_DEVICE:-} ]]; then
+    if [[ ! -c ${CRANOS_VR_BUS_DEVICE:-} || ! -c ${CRANOS_NVENC_DEVICE:-} ||
+          $CRANOS_NVENC_DEVICE -ef $CRANOS_VR_BUS_DEVICE || ! -x /usr/bin/cranvr-nvenc-host ||
+          -n ${CRANOS_VR_PORT:-} ]]; then
+        echo "steam.sh: invalid CranOS VR bus or encoder device" >&2
+        exit 78
+    fi
+    vr_transport=(--cranos-vr-bus "$CRANOS_VR_BUS_DEVICE")
+elif [[ ${#vr_backend_args[@]} -gt 0 && -n ${CRANOS_VR_PORT:-} && -x /usr/bin/cranvr-nvenc-host ]]; then
+    vr_transport=(--port "$CRANOS_VR_PORT")
+fi
+if [[ ${#vr_transport[@]} -gt 0 ]]; then
     slot_sock="${CRANVR_SLOT_SOCKET:-/tmp/cranvr-slots.sock}"
     ctrl_file="${CRANVR_CONTROL_FILE:-/tmp/cranvr-control.txt}"
     ready_polls="${CRANVR_READY_POLLS:-50}"
@@ -123,7 +135,7 @@ if [[ ${#vr_backend_args[@]} -gt 0 && -n ${CRANOS_VR_PORT:-} && -x /usr/bin/cran
         "${vr_backend_args[@]}"
         --slot-socket "$slot_sock"
         --control-file "$ctrl_file"
-        --port "$CRANOS_VR_PORT"
+        "${vr_transport[@]}"
         --fps "${CRANVR_FPS:-90}"
         --eye-width "${CRANVR_EYE_WIDTH:-1024}"
         --mbps "${CRANVR_MBPS:-80}"

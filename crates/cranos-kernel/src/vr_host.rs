@@ -872,9 +872,10 @@ impl VrHostState {
         };
         let transport = sess.transport;
         let is_cable = transport.is_cable() || caps.cable;
+        let target_eye_width = cranos_runtime::vr_bus::unfoveated_eye_width(caps.eye_size);
         let wishes = HostWishes {
-            eye_width: 0,
-            eye_width_unfoveated: 0,
+            eye_width: target_eye_width,
+            eye_width_unfoveated: target_eye_width,
             refresh_hz: 120.0,
             bitrate_bps: if is_cable { 120_000_000 } else { 80_000_000 },
             codecs: vec![Codec::Hevc, Codec::H264],
@@ -892,6 +893,18 @@ impl VrHostState {
                 return;
             }
         };
+        if !cranos_runtime::vr_bus::is_valid_nvenc_eye_size(stream.eye_size) {
+            sess.core.reject(
+                RejectReason::Other(format!(
+                    "unsupported eye size {}x{} (NVENC requires even 64..=2048 x 64..=4096)",
+                    stream.eye_size[0], stream.eye_size[1]
+                )),
+                &mut out_tcp,
+            );
+            self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+            self.teardown_session("negotiated eye size outside NVENC bounds", now_ns, outbox);
+            return;
+        }
         stream.audio = Some(AudioFormat::HOST_CAPTURE);
         let (mode, shard_len) = if caps.tcp_only {
             (SessionMediaMode::Tcp, HYBRID_TCP_SHARD_LEN)

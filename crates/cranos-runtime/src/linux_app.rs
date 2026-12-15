@@ -227,7 +227,10 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         }
         if entries.iter().any(|e| {
             e.label == label
-                || (e.image == image && e.program == program && e.render == render)
+                || (e.image == image
+                    && e.program == program
+                    && e.render == render
+                    && e.vrbus == vrbus)
         }) {
             return Err("duplicate Linux entry");
         }
@@ -492,5 +495,26 @@ mod tests {
         assert!(script.contains("CRANOS_VR_BUS=1"));
         assert!(!script.contains("CRANOS_WEB=1"));
         assert!(!script.contains("CRANOS_VR_PORT="));
+    }
+
+    #[test]
+    fn vrbus_and_legacy_vr_coexist_on_one_image_with_shared_home_mutex() {
+        let home = "abcdef1234567890abcdef1234567890";
+        let cfg = format!(
+            "vrbs steam+web+ram=6144+vcpus=6+render=venus+nvenc+home={home}+vr=192.168.1.42:9950 Beat Saber Legacy\n\
+             vrbs steam+web+ram=6144+vcpus=6+render=venus+nvenc+home={home}+vrbus Beat Saber Bare-Metal\n"
+        );
+        let entries = parse(cfg.as_bytes()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(!entries[0].vrbus && entries[0].vr_grant.is_some());
+        assert!(entries[1].vrbus && entries[1].vr_grant.is_none());
+        assert!(saved_home_conflict(&entries, 0, 1));
+        assert!(
+            parse(
+                b"vrbs steam+render=venus+nvenc+vrbus First\n\
+                  vrbs steam+render=venus+nvenc+vrbus Second\n"
+            )
+            .is_err()
+        );
     }
 }

@@ -272,6 +272,8 @@ def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, r
                 not re.search(r"^PASS_RENDERER_SANDBOX count=[1-9][0-9]*\s*$", log, re.M) or
                 not re.search(r"^PASS_BUSY keys=4 buffers=[1-9][0-9]*\s*$", log, re.M)):
             raise SystemExit("missing busy guest key transitions or hardware submissions")
+        if not probe and not re.search(r"^PASS_BUSY_RESIZE 896x645 samples=16\s*$", log, re.M):
+            raise SystemExit("missing stable resized WebGPU frames")
         if probe:
             rows = re.findall(r"^INPUT_STAGES (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)\s*$", log, re.M)
             if [int(r[0]) for r in rows] != [1, 3, 5, 7]:

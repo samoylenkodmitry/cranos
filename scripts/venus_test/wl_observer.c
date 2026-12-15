@@ -108,6 +108,7 @@ static void click(uint32_t x, uint32_t y) {
 }
 
 struct ppm_frame {
+    ino_t inode;
     int width;
     int height;
     unsigned char *rgb;
@@ -118,8 +119,9 @@ static int load_frame(const char *path, struct ppm_frame *out) {
     FILE *f = fopen(path, "rb");
     if (!f)
         return 0;
+    struct stat st;
     int w = 0, h = 0, maxv = 0;
-    if (fscanf(f, "P6 %d %d %d", &w, &h, &maxv) != 3 || w <= 0 || h <= 0 || maxv != 255) {
+    if (fstat(fileno(f), &st) || fscanf(f, "P6 %d %d %d", &w, &h, &maxv) != 3 || w <= 0 || h <= 0 || maxv != 255) {
         fclose(f);
         return 0;
     }
@@ -135,6 +137,7 @@ static int load_frame(const char *path, struct ppm_frame *out) {
         return 0;
     }
     fclose(f);
+    out->inode = st.st_ino;
     out->width = w;
     out->height = h;
     out->rgb = rgb;
@@ -277,6 +280,44 @@ static int wait_pixel(const char *path, unsigned long expected) {
         usleep(100000);
     }
     printf("Expected %06lx, got %06lx\n", expected, pixel(path, 520, 360));
+    return 0;
+}
+
+// The default 1024x640 viewport can hide a blank buffer in the rotation.
+// Every dump replaces the previous file atomically. Count distinct frames
+// after the first cyan image at the new size, before sending any keys.
+static int check_busy_resize(const char *path) {
+    send_ev(5, 896, 645);
+    uint64_t deadline = monotonic_ns() + 10000000000ULL;
+    ino_t previous = 0;
+    unsigned samples = 0;
+    while (monotonic_ns() < deadline) {
+        usleep(10000);
+        struct stat st;
+        if (stat(path, &st) || st.st_ino == previous)
+            continue;
+        struct ppm_frame frame;
+        if (!load_frame(path, &frame))
+            return 0;
+        unsigned long color = frame_pixel(&frame, 520, 360);
+        free(frame.rgb);
+        if (frame.inode == previous)
+            continue;
+        previous = frame.inode;
+        if (frame.width != 896 || frame.height != 645)
+            continue;
+        if (!samples && color != 0x00ffff)
+            continue;
+        if (color != 0x00ffff) {
+            printf("Busy resize sample %u expected cyan, got %06lx\n", samples + 1, color);
+            return 0;
+        }
+        if (++samples == 16) {
+            printf("PASS_BUSY_RESIZE 896x645 samples=%u\n", samples);
+            return 1;
+        }
+    }
+    printf("Busy resize timed out after %u samples\n", samples);
     return 0;
 }
 
@@ -593,6 +634,9 @@ int main(int argc, char **argv) {
             return 1;
         sleep(1);
         if (!sample_client("/tmp/output", &last) || last.buffers <= first.buffers)
+            return 1;
+        // The input timing probes keep their original viewport and event IDs.
+        if (!getenv("CRANOS_INPUT_PROBE") && !check_busy_resize(dump_path))
             return 1;
         for (int i = 0; i < 4; ++i) {
             key_tap(KEY_X, 0);

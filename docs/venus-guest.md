@@ -363,6 +363,20 @@ compare=(python3 scripts/test_venus_guest.py core.img --kernel /boot/vmlinuz-lin
 "${compare[@]}" --staged --app busy
 ```
 
+The animated test resizes the guest to 896 by 645 after the first WebGPU
+frame. The observer waits for cyan at the new size and then checks 16
+distinct frame dumps for the same color before testing the four key presses.
+Input timing probes keep their original size and event order.
+
+The Chrome launcher requests double buffering with Venus on Wayland.
+A rotating third buffer sometimes read back as black at the smaller size
+even when the optional display mirror was off. The default 1024 by 640
+test missed the fault. The launcher change avoids that buffer. The cause
+of the empty image remains open. Older images keep their installed launcher
+when staged without a driver update. A new Chrome image built with
+`scripts/linux_app/build.py` includes the new launcher. The saved home
+volume remains separate.
+
 The independent sharing probe exports two binary semaphores before their first
 signal. The receiver tests temporary import, invalid descriptor rejection
 and reuse over six cycles. The optimal image test checks every pixel after

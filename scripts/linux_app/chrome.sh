@@ -26,6 +26,11 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
     # Keep Skia on GL. The patched Venus ICD can share optimal Vulkan
     # images with ANGLE. Stock images need the OpenGL ES adapter.
     gpu_flags=(--use-gl=angle --use-angle=vulkan)
+    # Chrome can cycle through a blank third buffer on Venus at some
+    # Wayland window sizes. Keep both compositor buffers GPU-backed.
+    if [[ ${CRANOS_VENUS:-0} == 1 && $platform == wayland ]]; then
+        gpu_flags+=(--double-buffer-compositing)
+    fi
     if [[ ${CRANOS_VENUS:-0} == 1 && $platform == wayland && -f /mnt/etc/cran-venus-core ]]; then
         gpu_flags+=(--enable-features=ForceEnableWebGpuInterop)
     elif [[ ${CRANOS_VENUS:-0} == 1 ]]; then

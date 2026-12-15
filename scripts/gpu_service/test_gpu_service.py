@@ -746,6 +746,124 @@ def main():
             tty_proc.wait(timeout=5)
             assert tty_proc.returncode == 0, f"PTY daemon exited with {tty_proc.returncode}"
 
+        # 10. Verify OP_NVENC_ENCODE_SLOT runs asynchronously inside host_readable() so Venus
+        #     commands for both owning and sibling clients never stall behind a slow encode,
+        #     and mid-encode OP_NVENC_SHUTDOWN tears down cleanly without framing desync.
+        nv_magic = 0x434E5645
+        nv_hdr_fmt = "<IHHIIQ"
+        nv_hdr_size = struct.calcsize(nv_hdr_fmt)
+        nv_op_init = 1
+        nv_op_encode_slot = 6
+        nv_op_close_session = 8
+        mock_sock_path = Path(td) / "mock_nvenc.sock"
+        mock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        mock_srv.bind(str(mock_sock_path))
+        mock_srv.listen(4)
+        mock_srv.settimeout(0.2)
+        mock_stop = threading.Event()
+        mock_close_count = [0]
+
+        def run_mock_nvenc():
+            while not mock_stop.is_set():
+                try:
+                    conn, _ = mock_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(2.0)
+                    while not mock_stop.is_set():
+                        try:
+                            rh = recv_exact(conn, nv_hdr_size)
+                        except (RuntimeError, OSError):
+                            break
+                        magic, ver, op, _st, plen, nseq = struct.unpack(nv_hdr_fmt, rh)
+                        assert magic == nv_magic and ver == 1
+                        body = recv_exact(conn, plen) if plen else b""
+                        if op == nv_op_init:
+                            conn.sendall(struct.pack(nv_hdr_fmt, nv_magic, 1, op, 0, 0, nseq))
+                        elif op == nv_op_close_session:
+                            mock_close_count[0] += 1
+                            conn.sendall(struct.pack(nv_hdr_fmt, nv_magic, 1, op, 0, 0, nseq))
+                        elif op == nv_op_encode_slot:
+                            _slot_id, _flags, fidx = struct.unpack("<IIQ", body)
+                            time.sleep(0.25 if fidx == 7 else 0.12)
+                            bs = b"\x00\x00\x00\x01\x26\x01\xde\xad"
+                            payload = struct.pack("<QIIII", fidx, len(bs), 3123, 3, 0) + bs
+                            try:
+                                conn.sendall(
+                                    struct.pack(nv_hdr_fmt, nv_magic, 1, op, 0, len(payload), nseq)
+                                    + payload
+                                )
+                            except OSError:
+                                break
+
+        mock_thread = threading.Thread(target=run_mock_nvenc, daemon=True)
+        mock_thread.start()
+        a_client, a_daemon = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        os.set_inheritable(a_daemon.fileno(), True)
+        a_proc = subprocess.Popen(
+            [str(exe), "--fd", str(a_daemon.fileno()), "--nvenc-socket", str(mock_sock_path)],
+            pass_fds=(a_daemon.fileno(),),
+        )
+        a_daemon.close()
+        try:
+            a_client.settimeout(5.0)
+            st, _ = rpc(a_client, OP_CLIENT_OPEN, 10, 1)
+            assert st == OK
+            st, _ = rpc(a_client, OP_CLIENT_OPEN, 20, 2)
+            assert st == OK
+            nv_init = struct.pack("<IIIIIIII", 1920, 1080, 120, 1, 80_000_000, 100_000_000, 0, 0)
+            st, _ = rpc(a_client, OP_NVENC_INIT, 10, 3, nv_init)
+            assert st == OK
+
+            # Submit slow 250 ms encode without waiting for its reply yet.
+            enc_req = struct.pack("<IIQ", 0, 1, 7)
+            a_client.sendall(
+                struct.pack(HDR_FMT, MAGIC, VERSION, OP_NVENC_ENCODE_SLOT, 0, len(enc_req), 10, 0, 100)
+                + enc_req
+            )
+            t0 = time.monotonic()
+            st_sib, _ = rpc(a_client, OP_PING_WORKER, 20, 101)
+            st_own, _ = rpc(a_client, OP_GET_CAPSET, 10, 102, struct.pack("<II", CAPSET_VENUS, 0))
+            st_dup, _ = rpc(a_client, OP_NVENC_ENCODE_SLOT, 10, 103, struct.pack("<IIQ", 0, 0, 8))
+            overlap_s = time.monotonic() - t0
+            assert st_sib == OK and st_own == OK and st_dup == ERR_INVALID
+            assert overlap_s < 0.12, f"Venus RPCs stalled behind in-flight NVENC encode ({overlap_s:.3f}s)"
+
+            # Now receive the delayed async ENCODE_SLOT reply (seq=100).
+            rhdr = recv_exact(a_client, HDR_SIZE)
+            magic, ver, rop, st_enc, plen, rgen, _, rseq = struct.unpack(HDR_FMT, rhdr)
+            body = recv_exact(a_client, plen) if plen else b""
+            assert (magic, ver, rop, st_enc, rgen, rseq) == (
+                MAGIC, VERSION, OP_NVENC_ENCODE_SLOT, OK, 10, 100
+            )
+            fidx, total_b, chunk_b, enc_us, pic_t = struct.unpack("<QIIII", body[:24])
+            assert (fidx, total_b, chunk_b, enc_us, pic_t) == (7, 8, 8, 3123, 3)
+            assert body[24:] == b"\x00\x00\x00\x01\x26\x01\xde\xad"
+
+            # Mid-encode OP_NVENC_SHUTDOWN must drop dirty socket and confirm CLOSE_SESSION cleanly.
+            enc_req2 = struct.pack("<IIQ", 0, 0, 8)
+            a_client.sendall(
+                struct.pack(HDR_FMT, MAGIC, VERSION, OP_NVENC_ENCODE_SLOT, 0, len(enc_req2), 10, 0, 104)
+                + enc_req2
+            )
+            st_sd, _ = rpc(a_client, OP_NVENC_SHUTDOWN, 10, 105)
+            assert st_sd == OK and mock_close_count[0] >= 1
+
+            assert rpc(a_client, OP_CLIENT_CLOSE, 10, 106)[0] == OK
+            assert rpc(a_client, OP_CLIENT_CLOSE, 20, 107)[0] == OK
+            assert rpc(a_client, OP_RENDERER_DRAIN, 0, 108) == (OK, b"")
+            print(f"ASYNC NVENC PIPELINE: sibling+owner Venus RPCs completed in {overlap_s * 1000:.1f}ms during 250ms encode; mid-encode shutdown confirmed")
+        finally:
+            a_client.close()
+            a_proc.wait(timeout=10)
+            assert a_proc.returncode == 0, f"async nvenc daemon exited with {a_proc.returncode}"
+            mock_stop.set()
+            mock_srv.close()
+            mock_thread.join(timeout=2)
+
     print("PASS cranos_gpu_service multi-client Venus isolation and crash recovery")
 
 

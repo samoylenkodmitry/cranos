@@ -137,9 +137,35 @@ three processes inside a disposable Linux guest. Only that test build accepts
 the Mesa Venus driver reporting a render device number of 0:0. The packaged
 worker requires the actual device number of renderD128. The desktop still
 uses the CPU snapshot from #92.
-The worker waits for completion before it replies. A future display
-consumer must wait for the page flip that retires the previous target
-before it can release that target.
+The worker waits for completion before it replies. Its fence covers the
+copy. The display reader must separately release the previous target.
+
+### Guest page flips and display handback
+
+The optional `--app share --wayland --test-flips` comparison also needs
+libdrm development headers on the build host and libdrm in the image.
+QEMU must support the VirtIO GPU blob creation, scanout and flush trace
+events. The guest init starts a separate display owner on its sole
+VirtIO GPU. The producer receives a socket. The display owner retains
+the guest primary device descriptor. The test never opens a host KMS
+device. The worker exports two alternating linear 1280 by 800 targets.
+
+The display owner waits for a successful sync file before importing
+each target. It requests an event for every page flip. It checks the
+active framebuffer on the CRTC after the event. It then removes the
+previous framebuffer and acknowledges that frame to the producer.
+A missing event or an ambiguous result blocks reuse of both targets.
+The test checks invalid strides, wrong fence types and stale serials.
+The normal run submits six frames. A second producer closes its write
+side after two frames. The owner restores the original framebuffer by
+a final flip in both cases. The test also restores an initially disabled
+output after removal of its temporary console.
+
+The trace check requires a full `RESOURCE_FLUSH` for each
+`SET_SCANOUT_BLOB`. It verifies two alternating resources per run
+and the return to the same console. The test checks virtual output
+ownership. It does not exercise a physical connector or verify the
+pixels on a monitor.
 
 ## Copying a Venus image in its renderer
 
@@ -162,9 +188,9 @@ counts successful replies in `display_copies`. Each worker keeps two targets.
 The worker currently has no external reader.
 
 The headless device still advertises zero scanouts. The normal desktop
-uses a staging buffer. A dedicated image producer in the guest and a
-display consumer with page flip retirement still need integration. A
-successful copy does not prove physical display handback.
+uses a staging buffer. The CranOS guest still needs an advertised
+output and a producer in its desktop compositor. The service needs a
+physical display owner with a recovery path to the firmware console.
 
 The following Linux tests require a Vulkan render device with DMA-BUF
 support and a Venus build of virglrenderer.
@@ -289,6 +315,7 @@ python3 scripts/venus_test/stage_scroll.py desktop.img core.img --venus-core-dri
 compare=(python3 scripts/test_venus_guest.py core.img --kernel /boot/vmlinuz-linux-lts
          --release "$RELEASE" --gpu 'RTX 2070' --wayland)
 "${compare[@]}" --app share --require-opaque
+"${compare[@]}" --app share --test-flips
 "${compare[@]}" --staged --app chrome --require-core
 "${compare[@]}" --staged --app busy
 ```

@@ -7,6 +7,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -63,9 +64,34 @@ int main(void) {
     int pair = !strcmp(APP, "shared-wine");
     if (share)
         check(mount("/share.sh", "/mnt/apps/venuscheck.sh", NULL, MS_BIND, NULL), "sharing probe");
+#if TEST_FLIPS
+    // The producer only gets a socket. The test display owner retains
+    // the only primary fd, even while the application launcher runs.
+    int flips[2];
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, flips), "flip socket");
+    pid_t owner = fork();
+    check(owner, "display owner");
+    if (!owner) {
+        close(flips[0]);
+        int card = open("/dev/dri/card0", O_RDWR);
+        check(card, "test KMS node");
+        check(dup2(card, 197), "test KMS descriptor");
+        check(dup2(flips[1], 198), "test display socket");
+        close(card);
+        close(flips[1]);
+        execl("/share", "/share", "display-owner", NULL);
+        perror("display owner");
+        _exit(1);
+    }
+    close(flips[1]);
+#endif
     pid_t child = fork();
     check(child, "fork");
     if (!child) {
+#if TEST_FLIPS
+        check(dup2(flips[0], 198), "test producer socket");
+        close(flips[0]);
+#endif
         char *env[] = {
             "PATH=/testbin:/usr/bin:/bin", "CRANOS_VENUS=1",      "HOME=/tmp",         "TEST_APP=" APP,
             "DXVK_LOG_PATH=none",          "DXVK_LOG_LEVEL=info", "CRANOS_TEST_D3D=1",
@@ -92,7 +118,15 @@ int main(void) {
         _exit(1);
     }
     int status;
+#if TEST_FLIPS
+    close(flips[0]);
+#endif
     check(waitpid(child, &status, 0), "wait");
+#if TEST_FLIPS
+    int display_status;
+    check(waitpid(owner, &display_status, 0), "display exit");
+    if (display_status) status = display_status;
+#endif
     // session.sh prints the tail. The DXVK adapter name is near the start.
     // The share probe also needs early pass markers beyond the session tail.
     int log = (share || pair || !strcmp(APP, "wine") || (STAGED && strcmp(APP, "chrometest"))) ? open("/tmp/output", O_RDONLY) : -1;

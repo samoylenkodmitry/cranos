@@ -28,22 +28,23 @@ use crate::pci_passthrough::GpuPassthroughRuntime;
 use crate::smp::ApHandle;
 use crate::svm::{
     EFER_LMA, EFER_LME, EFER_NXE, EFER_SVME, GuestRegs, HC_CANCEL_ON_DISPLAY, HC_CANCEL_ON_UNMAP,
-    HC_CLOCK, HC_NET_RECV, HC_NET_SEND, HC_SHUTDOWN, HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_WINDOW_MARK,
-    HC_WINDOW_POLL_EVENT, HC_WINDOW_PRESENT, HC_WINDOW_PRESENT_GVA, HC_WINDOW_XRGB_GVA,
-    INTERCEPT_XSETBV, LAST_WINDOW_H, LAST_WINDOW_PRESENTS, LAST_WINDOW_W, MAX_VM_WINDOW_H,
-    MAX_VM_WINDOW_W, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3, SAVE_CR4,
-    SAVE_CS, SAVE_CSTAR, SAVE_DR6, SAVE_DR7, SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_FS_BASE,
-    SAVE_G_PAT, SAVE_GDTR, SAVE_GS, SAVE_GS_BASE, SAVE_IDTR, SAVE_KERNEL_GS_BASE, SAVE_LDTR,
-    SAVE_LSTAR, SAVE_RAX, SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SFMASK, SAVE_SS, SAVE_STAR,
-    SAVE_TR, SvmProbePages, Uart16550, V_INTR_MASKING, VMCB_CLEAN, VMCB_CLEAN_ALL, VMCB_CLEAN_CRX,
-    VMCB_CLEAN_INTERCEPTS, VMCB_CLEAN_NP, VMCB_CLEAN_TPR_IRQ, VMCB_EVENTINJ, VMCB_EXITCODE,
-    VMCB_EXITINFO1, VMCB_EXITINFO2, VMCB_GUEST_ASID, VMCB_INT_CTL, VMCB_INT_SHADOW,
-    VMCB_INTERCEPT_EXCEPTIONS, VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA,
-    VMCB_MSRPM_BASE_PA, VMCB_N_CR3, VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMEXIT_CPUID,
-    VMEXIT_HLT, VMEXIT_INTR, VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_PAUSE,
-    VMEXIT_VMMCALL, VMEXIT_XSETBV, Window, XsaveState, handle_guest_xsetbv, pending_device_irq,
-    probe_host_xsave_avx, rd_u64, rdmsr, run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg,
-    wrmsr,
+    HC_CLOCK, HC_GPU_SVC_RECV, HC_GPU_SVC_SEND, HC_NET_RECV, HC_NET_SEND, HC_SHUTDOWN,
+    HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_WINDOW_MARK, HC_WINDOW_POLL_EVENT,
+    HC_WINDOW_PRESENT, HC_WINDOW_PRESENT_GVA, HC_WINDOW_XRGB_GVA, INTERCEPT_XSETBV, LAST_WINDOW_H,
+    LAST_WINDOW_PRESENTS, LAST_WINDOW_W, MAX_VM_WINDOW_H, MAX_VM_WINDOW_W, MSR_EFER,
+    MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3, SAVE_CR4, SAVE_CS, SAVE_CSTAR,
+    SAVE_DR6, SAVE_DR7, SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_FS_BASE, SAVE_G_PAT, SAVE_GDTR,
+    SAVE_GS, SAVE_GS_BASE, SAVE_IDTR, SAVE_KERNEL_GS_BASE, SAVE_LDTR, SAVE_LSTAR, SAVE_RAX,
+    SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SFMASK, SAVE_SS, SAVE_STAR, SAVE_TR, SvmProbePages,
+    Uart16550, V_INTR_MASKING, VMCB_CLEAN, VMCB_CLEAN_ALL, VMCB_CLEAN_CRX, VMCB_CLEAN_INTERCEPTS,
+    VMCB_CLEAN_NP, VMCB_CLEAN_TPR_IRQ, VMCB_EVENTINJ, VMCB_EXITCODE, VMCB_EXITINFO1,
+    VMCB_EXITINFO2, VMCB_GUEST_ASID, VMCB_INT_CTL, VMCB_INT_SHADOW, VMCB_INTERCEPT_EXCEPTIONS,
+    VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA, VMCB_MSRPM_BASE_PA, VMCB_N_CR3,
+    VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMEXIT_CPUID, VMEXIT_HLT, VMEXIT_INTR,
+    VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_PAUSE, VMEXIT_VMMCALL, VMEXIT_XSETBV,
+    Window, XsaveState, handle_gpu_svc_recv, handle_gpu_svc_send, handle_guest_xsetbv,
+    pending_device_irq, probe_host_xsave_avx, rd_u64, rdmsr, run_vmrun_with_state, wr_u8, wr_u32,
+    wr_u64, write_seg, wrmsr,
 };
 use crate::svm_mmio::{ApBlkChannel, MmioBus, MmioOp};
 use crate::sync::SpinMutex;
@@ -1045,9 +1046,13 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                 let msi_pending = (shared.direct_gpu || shared.gpu_service_ctrl)
                     && crate::idt::has_gpu_msi_pending();
                 let eventinj_free = (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0;
+                let gpu_ctrl_needs_poll = shared.has_gpu_ctrl
+                    && (!shared.gpu_service_ctrl
+                        || !crate::gpu_bridge::is_service_hypercall_active()
+                        || crate::gpu_bridge::has_service_hypercall_wake());
                 let need_dev_poll = msi_pending
                     || (eventinj_free
-                        && (shared.has_gpu_ctrl
+                        && (gpu_ctrl_needs_poll
                             || shared.venus_grant.is_some()
                             || shared.vcpu0_pit_unmasked.load(Ordering::Acquire)
                             || shared.vcpu0_dev_irq_hint.swap(false, Ordering::AcqRel)));
@@ -1174,7 +1179,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     || shared.vcpu0_dev_irq_hint.load(Ordering::Acquire)
                                     || (shared.gpu_service_ctrl
                                         && (crate::gpu_bridge::is_service_stopping()
-                                            || crate::gpu_bridge::has_service_tx()))
+                                            || crate::gpu_bridge::service_vcpu0_needs_wake()))
                                     || shared.venus_grant.is_some_and(|(g, nv)| {
                                         crate::gpu_bridge::has_guest_work_for_grant(g, nv)
                                     })))
@@ -1511,18 +1516,19 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     } else {
                         let rax = rd_u64(v, SAVE_RAX);
                         let byte = (rax & 0xFF) as u8;
-                        // Fast lock-free path for high-frequency 8259A PIC EOI / slave writes and
-                        // status reads (21k+/s on shared-GPU virtio IRQs) so vCPUs never contend on
-                        // `shared.devices.lock()` for no-op PIC port accesses.
-                        if is_in && (port == 0x20 || port == 0xA0 || port == 0xA1) {
+                        // Fast lock-free path for high-frequency 8259A PIC EOI / slave writes,
+                        // status reads, and port 0x80 io_delay probes so vCPUs never contend on
+                        // `shared.devices.lock()` for no-op port accesses.
+                        if is_in && (port == 0x20 || port == 0xA0 || port == 0xA1 || port == 0x80) {
                             let mask = width.mask() as u64;
                             wr_u64(v, SAVE_RAX, rax & !mask);
                         } else if !is_in
                             && ((port == 0x20 && (byte & 0x10) == 0)
                                 || port == 0xA0
-                                || port == 0xA1)
+                                || port == 0xA1
+                                || port == 0x80)
                         {
-                            // Non-ICW 8259A EOI / slave PIC port write: no emulated state change.
+                            // Non-ICW 8259A EOI / slave PIC / port 0x80 io_delay: no state change.
                         } else {
                             let mut dev = shared.devices.lock();
                             dev.io_exits = dev.io_exits.saturating_add(1);
@@ -1931,6 +1937,43 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                         && crate::gpu_bridge::arm_cancel_probe(id, hc == HC_CANCEL_ON_DISPLAY)
                             );
                             wr_u64(v, SAVE_RAX, if accepted { 0 } else { u64::MAX });
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_GPU_SVC_SEND => {
+                            let cr3 = rd_u64(v, SAVE_CR3);
+                            let val = if shared.gpu_service_ctrl {
+                                handle_gpu_svc_send(
+                                    shared.gbase,
+                                    shared.ram_size,
+                                    shared.ram_layout,
+                                    cr3,
+                                    regs.rbx,
+                                    regs.rcx as usize,
+                                )
+                                .unwrap_or(u64::MAX)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_GPU_SVC_RECV => {
+                            let cr3 = rd_u64(v, SAVE_CR3);
+                            let val = if shared.gpu_service_ctrl {
+                                handle_gpu_svc_recv(
+                                    shared.gbase,
+                                    shared.ram_size,
+                                    shared.ram_layout,
+                                    cr3,
+                                    regs.rbx,
+                                    regs.rcx as usize,
+                                    regs.rdx,
+                                )
+                                .unwrap_or(u64::MAX)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_VENUS_PRESENT => {

@@ -37,6 +37,9 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 // libvirglrenderer 1.0 exports per-context polling behind this guard.
 #ifndef VIRGL_RENDERER_UNSTABLE_APIS
@@ -174,6 +177,91 @@ static bool write_exact_deadline(int fd, const void *buf, size_t len, int64_t de
 
 static uint8_t *g_tx_coalesce_buf = NULL;
 
+#define CRANOS_HC_GPU_SVC_SEND  0xC4A0000FULL
+#define CRANOS_HC_GPU_SVC_RECV  0xC4A00010ULL
+#define CRANOS_HC_RECV_ARM_WAKE 1ULL
+
+static int g_host_in_fd = -1;
+static int g_host_out_fd = -1;
+static bool g_use_hypercall = false;
+static int64_t g_last_host_rx_ns = 0;
+
+#if defined(__x86_64__)
+static inline uint64_t cranos_vmmcall3(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3) {
+    __asm__ volatile("vmmcall" : "+a"(op) : "b"(a1), "c"(a2), "d"(a3) : "memory");
+    return op;
+}
+
+static bool probe_cranos_hypercall(void) {
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(0x40000000u, &eax, &ebx, &ecx, &edx)) return false;
+    if (ebx != 0x6E617243u || ecx != 0x694D534Fu || edx != 0x566F7263u) return false;
+    return cranos_vmmcall3(CRANOS_HC_GPU_SVC_RECV, 0, 0, 0) == 0;
+}
+
+static bool hc_gpu_svc_send(const void *buf, size_t len) {
+    const volatile uint8_t *p = (const volatile uint8_t *)buf;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        uint64_t rc = cranos_vmmcall3(
+            CRANOS_HC_GPU_SVC_SEND, (uint64_t)(uintptr_t)buf, (uint64_t)len, 0);
+        if (rc == (uint64_t)len) return true;
+        uint8_t sink = 0;
+        for (size_t off = 0; off < len; off += 4096u) {
+            sink ^= p[off];
+        }
+        if (len > 0) sink ^= p[len - 1u];
+        (void)sink;
+    }
+    return false;
+}
+
+static uint64_t hc_gpu_svc_recv(void *buf, size_t cap, uint64_t flags) {
+    if (cap == 0) {
+        return cranos_vmmcall3(CRANOS_HC_GPU_SVC_RECV, 0, 0, flags);
+    }
+    volatile uint8_t *p = (volatile uint8_t *)buf;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        uint64_t rc = cranos_vmmcall3(
+            CRANOS_HC_GPU_SVC_RECV, (uint64_t)(uintptr_t)buf, (uint64_t)cap, flags);
+        if (rc != UINT64_MAX) return rc;
+        for (size_t off = 0; off < cap; off += 4096u) {
+            p[off] = 0;
+        }
+        p[cap - 1u] = 0;
+    }
+    return UINT64_MAX;
+}
+
+static inline void hc_cpu_pause(void) {
+    __asm__ volatile("pause" ::: "memory");
+}
+#else
+static bool probe_cranos_hypercall(void) { return false; }
+static bool hc_gpu_svc_send(const void *buf, size_t len) { (void)buf; (void)len; return false; }
+static uint64_t hc_gpu_svc_recv(void *buf, size_t cap, uint64_t flags) {
+    (void)buf; (void)cap; (void)flags; return UINT64_MAX;
+}
+static inline void hc_cpu_pause(void) {}
+#endif
+
+static void drain_wake_bytes(int fd) {
+    uint8_t junk[64];
+    for (;;) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 0);
+        if (pr <= 0 || (pfd.revents & POLLIN) == 0) break;
+        ssize_t n = read(fd, junk, sizeof(junk));
+        if (n <= 0) break;
+    }
+}
+
+static bool host_send_buf(int fd, const void *buf, size_t total, int64_t deadline_ns) {
+    if (g_use_hypercall && fd == g_host_out_fd) {
+        if (hc_gpu_svc_send(buf, total)) return true;
+    }
+    return write_exact_deadline(fd, buf, total, deadline_ns);
+}
+
 static bool send_msg_with_fd_deadline(int fd, uint16_t opcode, uint32_t status, uint32_t client_gen,
                                       uint64_t seq, const void *payload, uint32_t payload_len,
                                       int pass_fd, int64_t deadline_ns) {
@@ -191,14 +279,14 @@ static bool send_msg_with_fd_deadline(int fd, uint16_t opcode, uint32_t status, 
 
     if (pass_fd < 0) {
         if (payload_len == 0) {
-            return write_exact_deadline(fd, &hdr, sizeof(hdr), deadline_ns);
+            return host_send_buf(fd, &hdr, sizeof(hdr), deadline_ns);
         }
         size_t total = sizeof(hdr) + (size_t)payload_len;
         if (payload_len <= 4096u) {
             uint8_t stack_buf[sizeof(hdr) + 4096u];
             memcpy(stack_buf, &hdr, sizeof(hdr));
             memcpy(stack_buf + sizeof(hdr), payload, payload_len);
-            return write_exact_deadline(fd, stack_buf, total, deadline_ns);
+            return host_send_buf(fd, stack_buf, total, deadline_ns);
         }
         if (!g_tx_coalesce_buf) {
             g_tx_coalesce_buf = (uint8_t *)malloc(sizeof(hdr) + CRANOS_GPU_MAX_PAYLOAD);
@@ -206,7 +294,7 @@ static bool send_msg_with_fd_deadline(int fd, uint16_t opcode, uint32_t status, 
         if (g_tx_coalesce_buf) {
             memcpy(g_tx_coalesce_buf, &hdr, sizeof(hdr));
             memcpy(g_tx_coalesce_buf + sizeof(hdr), payload, payload_len);
-            return write_exact_deadline(fd, g_tx_coalesce_buf, total, deadline_ns);
+            return host_send_buf(fd, g_tx_coalesce_buf, total, deadline_ns);
         }
         if (!write_exact_deadline(fd, &hdr, sizeof(hdr), deadline_ns)) return false;
         return write_exact_deadline(fd, payload, payload_len, deadline_ns);
@@ -1283,6 +1371,20 @@ static bool host_rx_read_exact(int fd, struct host_rx_buf *rx, void *dst, size_t
         }
         rx->pos = 0;
         rx->len = 0;
+        if (g_use_hypercall && fd == g_host_in_fd) {
+            uint64_t hc_n = hc_gpu_svc_recv(rx->buf, sizeof(rx->buf), 0);
+            if (hc_n != UINT64_MAX && hc_n > 0) {
+                rx->len = (size_t)hc_n;
+                g_last_host_rx_ns = monotonic_ns();
+                continue;
+            }
+            if (hc_gpu_svc_recv(NULL, 0, CRANOS_HC_RECV_ARM_WAKE) == 1u) {
+                continue;
+            }
+            if (!poll_until(fd, POLLIN, -1)) return false;
+            drain_wake_bytes(fd);
+            continue;
+        }
         if (want - got >= sizeof(rx->buf)) {
             return read_exact_deadline(fd, out + got, want - got, -1);
         }
@@ -1318,11 +1420,45 @@ static int recv_host_msg(int fd, struct host_rx_buf *rx, struct cranos_gpu_msg_h
 // Drain ready fence notifications and any completed async NVENC encode
 // before servicing a ready host request, keeping Venus non-blocking while
 // hardware NVENC runs.
+static bool drain_aux_events(int out_fd, uint8_t *resp_buf, struct pollfd *fds, int nv_idx) {
+    for (unsigned i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
+        if (!fds[i + 1].revents) continue;
+        struct client_slot *slot = &g_clients[i];
+        struct cranos_gpu_fence_event batch[MAX_FENCE_QUEUE];
+        ssize_t n = read(slot->events, batch, sizeof(batch));
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0 || n % sizeof(batch[0])) {
+            close_events(slot);
+            continue;
+        }
+        if (!send_msg(out_fd, CRANOS_GPU_OP_FENCE_READY, CRANOS_GPU_OK,
+                      slot->generation, 0, batch, (uint32_t)n))
+            return false;
+    }
+    if (g_nvenc_inflight.active
+        && (fds[nv_idx].revents != 0 || monotonic_ns() >= g_nvenc_inflight.deadline_ns)) {
+        if (!complete_inflight_nvenc_encode(out_fd, resp_buf)) return false;
+    }
+    return true;
+}
+
 static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint8_t *resp_buf) {
     for (;;) {
         bool have_buffered = in_rx && in_rx->pos < in_rx->len;
+        if (!have_buffered && g_use_hypercall && in_fd == g_host_in_fd && in_rx) {
+            uint64_t hc_n = hc_gpu_svc_recv(in_rx->buf, sizeof(in_rx->buf), 0);
+            if (hc_n != UINT64_MAX && hc_n > 0) {
+                in_rx->pos = 0;
+                in_rx->len = (size_t)hc_n;
+                g_last_host_rx_ns = monotonic_ns();
+                have_buffered = true;
+            }
+        }
         struct pollfd fds[2 + CRANOS_GPU_MAX_CLIENTS];
-        fds[0] = (struct pollfd){.fd = have_buffered ? -1 : in_fd, .events = POLLIN};
+        fds[0] = (struct pollfd){
+            .fd = (have_buffered || (g_use_hypercall && in_fd == g_host_in_fd)) ? -1 : in_fd,
+            .events = POLLIN,
+        };
         for (unsigned i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++)
             fds[i + 1] = (struct pollfd){.fd = g_clients[i].events, .events = POLLIN};
         int nv_idx = 1 + CRANOS_GPU_MAX_CLIENTS;
@@ -1330,8 +1466,45 @@ static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint
             .fd = (g_nvenc_inflight.active && g_nvenc_fd >= 0) ? g_nvenc_fd : -1,
             .events = POLLIN,
         };
-        int timeout_ms = have_buffered ? 0 : -1;
-        if (!have_buffered && g_nvenc_inflight.active) {
+        if (have_buffered) {
+            int rc = poll(fds, 2 + CRANOS_GPU_MAX_CLIENTS, 0);
+            if (rc > 0 && !drain_aux_events(out_fd, resp_buf, fds, nv_idx)) return false;
+            return true;
+        }
+        if (g_use_hypercall && in_fd == g_host_in_fd && in_rx) {
+            int rc = poll(fds, 2 + CRANOS_GPU_MAX_CLIENTS, 0);
+            if (rc > 0) {
+                if (!drain_aux_events(out_fd, resp_buf, fds, nv_idx)) return false;
+                continue;
+            }
+            /* Adaptive short spin while actively servicing frames avoids PIC IRQ 3 + HLT
+             * wakeups between back-to-back Venus/NVENC RPCs. */
+            int64_t now = monotonic_ns();
+            if (g_last_host_rx_ns > 0 && now - g_last_host_rx_ns < 2000000LL) {
+                int64_t spin_until = now + 40000LL;
+                while (monotonic_ns() < spin_until) {
+                    uint64_t hc_n = hc_gpu_svc_recv(in_rx->buf, sizeof(in_rx->buf), 0);
+                    if (hc_n != UINT64_MAX && hc_n > 0) {
+                        in_rx->pos = 0;
+                        in_rx->len = (size_t)hc_n;
+                        g_last_host_rx_ns = monotonic_ns();
+                        return true;
+                    }
+                    int prc = poll(fds, 2 + CRANOS_GPU_MAX_CLIENTS, 0);
+                    if (prc > 0) {
+                        if (!drain_aux_events(out_fd, resp_buf, fds, nv_idx)) return false;
+                        break;
+                    }
+                    hc_cpu_pause();
+                }
+            }
+            if (hc_gpu_svc_recv(NULL, 0, CRANOS_HC_RECV_ARM_WAKE) == 1u) {
+                continue;
+            }
+            fds[0].fd = in_fd;
+        }
+        int timeout_ms = -1;
+        if (g_nvenc_inflight.active) {
             int64_t rem_ns = g_nvenc_inflight.deadline_ns - monotonic_ns();
             if (rem_ns <= 0) {
                 timeout_ms = 0;
@@ -1343,25 +1516,14 @@ static bool host_readable(int in_fd, struct host_rx_buf *in_rx, int out_fd, uint
         int rc = poll(fds, 2 + CRANOS_GPU_MAX_CLIENTS, timeout_ms);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0) return false;
-        for (unsigned i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
-            if (!fds[i + 1].revents) continue;
-            struct client_slot *slot = &g_clients[i];
-            struct cranos_gpu_fence_event batch[MAX_FENCE_QUEUE];
-            ssize_t n = read(slot->events, batch, sizeof(batch));
-            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-            if (n <= 0 || n % sizeof(batch[0])) {
-                close_events(slot);
+        if (!drain_aux_events(out_fd, resp_buf, fds, nv_idx)) return false;
+        if (fds[0].revents) {
+            if (g_use_hypercall && in_fd == g_host_in_fd) {
+                drain_wake_bytes(in_fd);
                 continue;
             }
-            if (!send_msg(out_fd, CRANOS_GPU_OP_FENCE_READY, CRANOS_GPU_OK,
-                          slot->generation, 0, batch, (uint32_t)n))
-                return false;
+            return true;
         }
-        if (g_nvenc_inflight.active
-            && (fds[nv_idx].revents != 0 || monotonic_ns() >= g_nvenc_inflight.deadline_ns)) {
-            if (!complete_inflight_nvenc_encode(out_fd, resp_buf)) return false;
-        }
-        if (have_buffered || fds[0].revents) return true;
     }
 }
 
@@ -1648,6 +1810,12 @@ int main(int argc, char **argv) {
         }
         in_fd = fd;
         out_fd = fd;
+        g_host_in_fd = fd;
+        g_host_out_fd = fd;
+        if (probe_cranos_hypercall()) {
+            g_use_hypercall = true;
+            fprintf(stderr, "cranos_gpu_service: using direct VMMCALL transport on %s\n", device_path);
+        }
         struct cranos_gpu_hello_resp hello;
         probe_service_caps(&hello, false);
         if (!send_msg(out_fd, CRANOS_GPU_OP_HELLO, CRANOS_GPU_OK, 0, 0, &hello, sizeof(hello))) {
@@ -1661,6 +1829,9 @@ int main(int argc, char **argv) {
     uint8_t *resp_buf = (uint8_t *)malloc(CRANOS_GPU_MAX_PAYLOAD);
     struct host_rx_buf *in_rx = (struct host_rx_buf *)calloc(1, sizeof(*in_rx));
     if (!req_buf || !resp_buf || !in_rx) return 2;
+    if (g_use_hypercall) {
+        memset(in_rx->buf, 0, sizeof(in_rx->buf));
+    }
 
     struct cranos_gpu_msg_hdr hdr;
     while (host_readable(in_fd, in_rx, out_fd, resp_buf) &&
@@ -1752,6 +1923,9 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (pid == 0) {
+                g_use_hypercall = false;
+                g_host_in_fd = -1;
+                g_host_out_fd = -1;
                 if (pipefd[0] >= 0) close(pipefd[0]);
                 close(sv[0]);
                 if (in_fd != STDIN_FILENO && in_fd != sv[1]) close(in_fd);

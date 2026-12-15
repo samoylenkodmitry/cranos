@@ -575,7 +575,7 @@ static bool display_drained(void) {
     return true;
 }
 
-static void run_client_worker(int sock_fd, uint32_t client_gen, int notify) {
+static void run_client_worker(int sock_fd, uint32_t client_gen, int notify, uint32_t offered) {
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     signal(SIGPIPE, SIG_IGN);
 
@@ -585,7 +585,11 @@ static void run_client_worker(int sock_fd, uint32_t client_gen, int notify) {
     memset(&init_resp, 0, sizeof(init_resp));
     init_resp.worker_pid = (uint32_t)getpid();
     init_resp.flags = CRANOS_GPU_CLIENT_FLAG_RENDERER_DRAIN;
-    if (notify >= 0) init_resp.flags |= CRANOS_GPU_CLIENT_FLAG_FENCE_READY;
+    init_resp.flags |= offered & CRANOS_GPU_CLIENT_FLAG_SUBMIT_FENCED;
+    if (notify >= 0) {
+        init_resp.flags |= CRANOS_GPU_CLIENT_FLAG_FENCE_READY;
+        init_resp.flags |= offered & CRANOS_GPU_CLIENT_FLAG_EVENT_FIRST;
+    }
     init_resp.venus_capset_max_ver = max_ver;
     init_resp.venus_capset_max_size = max_size;
     if (rc != 0 || max_size == 0) {
@@ -822,13 +826,28 @@ static void run_client_worker(int sock_fd, uint32_t client_gen, int notify) {
             break;
         }
 
+        case CRANOS_GPU_OP_SUBMIT_FENCED:
         case CRANOS_GPU_OP_CREATE_FENCE: {
-            if (hdr.payload_len != sizeof(struct cranos_gpu_create_fence_req)) {
+            bool submit = hdr.opcode == CRANOS_GPU_OP_SUBMIT_FENCED;
+            struct cranos_gpu_create_fence_req req;
+            _Static_assert(sizeof(req) == 24, "fence wire prefix");
+            if (hdr.payload_len < sizeof(req)) {
                 send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID, client_gen, hdr.seq, NULL, 0);
                 break;
             }
-            struct cranos_gpu_create_fence_req req;
             memcpy(&req, req_buf, sizeof(req));
+            uint32_t bytes = hdr.payload_len - sizeof(req);
+            if (submit ? (!(init_resp.flags & CRANOS_GPU_CLIENT_FLAG_SUBMIT_FENCED) ||
+                          !bytes || bytes % 4 || !req.ctx_id || !req.fence_id ||
+                          req.flags || req.reserved || hdr.status_or_flags) : bytes != 0) {
+                send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_INVALID, client_gen, hdr.seq, NULL, 0);
+                break;
+            }
+            if (submit && virgl_renderer_submit_cmd(req_buf + sizeof(req), (int)req.ctx_id,
+                                                    (int)(bytes / 4)) != 0) {
+                send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, client_gen, hdr.seq, NULL, 0);
+                break;
+            }
             int frc = virgl_renderer_context_create_fence(req.ctx_id, req.flags, req.ring_idx, req.fence_id);
             if (frc != 0) {
                 send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, client_gen, hdr.seq, NULL, 0);
@@ -1656,7 +1675,7 @@ static int run_self_test(void) {
     if (pid < 0) { close(sv[0]); close(sv[1]); return 2; }
     if (pid == 0) {
         close(sv[0]);
-        run_client_worker(sv[1], 1u, -1);
+        run_client_worker(sv[1], 1u, -1, 0);
     }
     close(sv[1]);
     int64_t deadline = deadline_after_ms(g_worker_init_timeout_ms);
@@ -1917,7 +1936,7 @@ int main(int argc, char **argv) {
                     close(scanout.fd);
                     scanout.fd = -1;
                 }
-                run_client_worker(sv[1], gen, pipefd[1]);
+                run_client_worker(sv[1], gen, pipefd[1], hdr.status_or_flags);
             }
             if (scanout.fd >= 0 && scanout.generation == gen) {
                 close(scanout.fd);

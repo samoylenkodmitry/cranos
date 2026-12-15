@@ -1,11 +1,13 @@
 // Two independent Vulkan devices in separate processes. Pass only exported Linux FDs.
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "../gpu_service/render_device.h"
 #include "../gpu_service/display_frame.h"
@@ -50,7 +52,7 @@ static uint32_t pattern(unsigned i) {
 }
 static VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-static void setup(void) {
+static void select_device(void) {
     VkApplicationInfo info = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                               .apiVersion = VK_API_VERSION_1_2};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -75,6 +77,10 @@ static void setup(void) {
         if (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)
             break;
     CHECK(family < count);
+}
+
+static void setup(void) {
+    select_device();
     VkPhysicalDeviceExternalFenceInfo fi = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO, .handleType = SYNC};
     VkExternalFenceProperties fp = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES};
@@ -493,7 +499,152 @@ static void semaphore_test(int socket, int producer) {
     vkDestroyInstance(instance, NULL);
 }
 
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    CHECK(!clock_gettime(CLOCK_MONOTONIC, &ts));
+    return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static int compare_ns(const void *x, const void *y) {
+    uint64_t a = *(const uint64_t *)x, b = *(const uint64_t *)y;
+    return (a > b) - (a < b);
+}
+
+enum { WARM = 20, N = 200 };
+
+struct timeline_waiter {
+    pthread_barrier_t barrier;
+    VkSemaphore semaphore;
+    uint64_t entered, finished;
+    unsigned timeouts;
+};
+
+static void *wait_ahead(void *arg) {
+    struct timeline_waiter *w = arg;
+    uint64_t target = WARM + N + 1;
+    VkSemaphoreWaitInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1, .pSemaphores = &w->semaphore, .pValues = &target};
+    for (int i = 0; i < N; ++i, ++target) {
+        pthread_barrier_wait(&w->barrier);
+        w->entered = now_ns();
+        VkResult result = vkWaitSemaphores(dev, &info, 10000000);
+        if (result == VK_TIMEOUT) {
+            ++w->timeouts;
+            VK(vkWaitSemaphores(dev, &info, 2000000000ULL));
+        } else {
+            CHECK(result == VK_SUCCESS);
+        }
+        w->finished = now_ns();
+        pthread_barrier_wait(&w->barrier);
+    }
+    return NULL;
+}
+
+// A local timeline needs no exported semaphore FD. Keep one signal in
+// flight and wait for exactly that value, without any rendering workload.
+static void timeline_test(void) {
+    select_device();
+    float priority = 1;
+    VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
+    VkPhysicalDeviceTimelineSemaphoreFeatures features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+        .timelineSemaphore = VK_TRUE};
+    VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &features,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi};
+    VK(vkCreateDevice(phys, &di, NULL, &dev));
+    vkGetDeviceQueue(dev, family, 0, &queue);
+    VkSemaphoreTypeCreateInfo type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    VkSemaphoreCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
+    VkSemaphore sem;
+    VK(vkCreateSemaphore(dev, &ci, NULL, &sem));
+    uint64_t value = 1;
+    VkTimelineSemaphoreSubmitInfo signal = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &value};
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &signal,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &sem};
+    VkSemaphoreWaitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1, .pSemaphores = &sem, .pValues = &value};
+    CHECK(vkWaitSemaphores(dev, &wait, 0) == VK_TIMEOUT);
+    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    VK(vkCreateFence(dev, &fi, NULL, &fence));
+    CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 0) == VK_TIMEOUT);
+    VkSubmitInfo empty = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    uint64_t submit_ns[N], wait_ns[N], total_ns[N], fence_ns[N], fence_wait_ns[N];
+    for (int i = -WARM; i < N; ++i, ++value) {
+        VK(vkResetFences(dev, 1, &fence));
+        uint64_t f_begin = now_ns();
+        VK(vkQueueSubmit(queue, 1, &empty, fence));
+        uint64_t f_sent = now_ns();
+        VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ULL));
+        uint64_t f_end = now_ns();
+        uint64_t begin = now_ns();
+        VK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+        uint64_t sent = now_ns();
+        VK(vkWaitSemaphores(dev, &wait, 2000000000ULL));
+        uint64_t end = now_ns();
+        if (i < 0) continue;
+        fence_ns[i] = f_end - f_begin;
+        fence_wait_ns[i] = f_end - f_sent;
+        submit_ns[i] = sent - begin;
+        wait_ns[i] = end - sent;
+        total_ns[i] = end - begin;
+    }
+    uint64_t counter;
+    VK(vkGetSemaphoreCounterValue(dev, sem, &counter));
+    CHECK(counter == N + WARM && vkWaitSemaphores(dev, &wait, 0) == VK_TIMEOUT);
+    // A separate waiter can already be asleep when another thread submits.
+    // Exclude the deliberate head start from submit-to-wakeup measurements.
+    struct timeline_waiter waiter = {.semaphore = sem};
+    pthread_t thread;
+    CHECK(!pthread_barrier_init(&waiter.barrier, NULL, 2));
+    CHECK(!pthread_create(&thread, NULL, wait_ahead, &waiter));
+    uint64_t wake_ns[N];
+    unsigned early = 0;
+    for (int i = 0; i < N; ++i, ++value) {
+        pthread_barrier_wait(&waiter.barrier);
+        usleep(500);
+        uint64_t begin = now_ns();
+        VK(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+        pthread_barrier_wait(&waiter.barrier);
+        CHECK(waiter.finished >= begin);
+        if (waiter.entered < begin) ++early;
+        wake_ns[i] = waiter.finished - begin;
+    }
+    CHECK(!pthread_join(thread, NULL));
+    CHECK(!pthread_barrier_destroy(&waiter.barrier));
+    VK(vkGetSemaphoreCounterValue(dev, sem, &counter));
+    CHECK(counter == N * 2 + WARM);
+    VK(vkQueueWaitIdle(queue));
+    vkDestroyFence(dev, fence, NULL);
+    vkDestroySemaphore(dev, sem, NULL);
+    vkDestroyDevice(dev, NULL);
+    vkDestroyInstance(instance, NULL);
+    qsort(submit_ns, N, sizeof(uint64_t), compare_ns);
+    qsort(wait_ns, N, sizeof(uint64_t), compare_ns);
+    qsort(total_ns, N, sizeof(uint64_t), compare_ns);
+    qsort(fence_ns, N, sizeof(uint64_t), compare_ns);
+    qsort(fence_wait_ns, N, sizeof(uint64_t), compare_ns);
+    qsort(wake_ns, N, sizeof(uint64_t), compare_ns);
+    printf("PASS_WAIT_AHEAD n=%d early=%u timeouts=%u total_ns=%llu p95_ns=%llu\n",
+           N, early, waiter.timeouts, (unsigned long long)wake_ns[N/2-1],
+           (unsigned long long)wake_ns[N*95/100-1]);
+    printf("PASS_FENCE n=%d wait_ns=%llu total_ns=%llu p95_ns=%llu\n", N,
+           (unsigned long long)fence_wait_ns[N/2-1], (unsigned long long)fence_ns[N/2-1],
+           (unsigned long long)fence_ns[N*95/100-1]);
+    printf("PASS_TIMELINE n=%d submit_ns=%llu wait_ns=%llu total_ns=%llu p95_ns=%llu\n",
+           N, (unsigned long long)submit_ns[N/2-1], (unsigned long long)wait_ns[N/2-1],
+           (unsigned long long)total_ns[N/2-1], (unsigned long long)total_ns[N*95/100-1]);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && (!strcmp(argv[1], "timeline") || !strcmp(argv[1], "host-timeline"))) {
+        host_test = !strcmp(argv[1], "host-timeline");
+        timeline_test();
+        return 0;
+    }
     int display = (argc == 3 || argc == 4) &&
                   (!strcmp(argv[1], "display") || !strcmp(argv[1], "host-display"));
 #ifdef CRANOS_TEST_FLIPS

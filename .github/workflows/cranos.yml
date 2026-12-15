@@ -45,7 +45,7 @@ jobs:
           # This job needs only Ubuntu packages. Ignore unrelated runner feeds.
           ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
           sudo apt-get "${ubuntu[@]}" update -qq
-          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends qemu-system-x86 ovmf e2fsprogs xvfb xauth libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
+          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends qemu-system-x86 ovmf e2fsprogs xvfb xauth libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
           cc -Wall -Wextra -Werror scripts/linux_app/x11.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/cranos-x11"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_mirror_test.c -lX11 -lXtst -lXdamage -lutil -o "$RUNNER_TEMP/mirror"
           mirror=(xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/mirror")
@@ -80,8 +80,8 @@ jobs:
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"
           "$RUNNER_TEMP/venus-queue-test"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/cranos_display_worker.c -lvulkan -o "$RUNNER_TEMP/display-worker"
-          cc -Wall -Wextra -Werror -O2 scripts/venus_test/share.c -lvulkan -o "$RUNNER_TEMP/share"
-          cc -Wall -Wextra -Werror -O2 -DCRANOS_TEST_FLIPS scripts/venus_test/share.c -lvulkan $(pkg-config --cflags --libs libdrm) -o "$RUNNER_TEMP/share-flips"
+          cc -Wall -Wextra -Werror -O2 scripts/venus_test/share.c -pthread -lvulkan -o "$RUNNER_TEMP/share"
+          cc -Wall -Wextra -Werror -O2 -DCRANOS_TEST_FLIPS scripts/venus_test/share.c -pthread -lvulkan $(pkg-config --cflags --libs libdrm) -o "$RUNNER_TEMP/share-flips"
           cc -static -Wall -Wextra -Werror -O2 -DAPP='"share"' -DTEST_FLIPS=1 -DWAYLAND=1 -DQUEUE_COUNTS=0 -DSTAGED=0 scripts/venus_test/init.c -o "$RUNNER_TEMP/init-flips"
           cc -Wall -Wextra -Werror -O2 $(pkg-config --cflags libdrm) scripts/gpu_service/test_display_scanout.c -o "$RUNNER_TEMP/test-display-scanout"
           "$RUNNER_TEMP/test-display-scanout"
@@ -101,6 +101,7 @@ jobs:
           image.build_daemon(tmp)
           image.build_display_owner(tmp)
           PY
+          python3 scripts/gpu_service/test_fenced_submit.py "$RUNNER_TEMP/cranos_gpu_service" --count 32
           python3 scripts/gpu_service/test_display_client.py "$RUNNER_TEMP/cranos_gpu_service"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_kms.c $(pkg-config --cflags --libs libdrm) -o "$RUNNER_TEMP/test-display-kms"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_fence_wakeup.c -o "$RUNNER_TEMP/test-fence-wakeup"

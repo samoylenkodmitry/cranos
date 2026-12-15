@@ -261,6 +261,21 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             colour(frame(CYAN)[:-1])
 
+    def test_timeline_requires_verified_samples_and_device(self):
+        log = ("GUEST_EXIT=0\npid=1 device=Venus RTX\n"
+               "PASS_WAIT_AHEAD n=200 early=200 timeouts=0 total_ns=42 p95_ns=66\n"
+               "PASS_FENCE n=200 wait_ns=11 total_ns=12 p95_ns=14\n"
+               "PASS_TIMELINE n=200 submit_ns=14 wait_ns=30 total_ns=48 p95_ns=122\n")
+        verify("timeline", log, "RTX", wayland=True)
+        verify("timeline", log + log, "RTX", wayland=True)
+        with self.assertRaises(SystemExit):
+            verify("timeline", log + log.replace("wait_ns=30", "wait_ns=12"), "RTX", wayland=True)
+        for old, new in [("n=200", "n=20"), ("Venus", "host"), ("p95_ns=122", "p95_ns=1"),
+                         ("wait_ns=30", "wait_ns=0"), ("EXIT=0", "EXIT=1"),
+                         ("PASS_FENCE", "missing"), ("early=200", "early=0"), ("timeouts=0", "timeouts=201")]:
+            with self.assertRaises(SystemExit):
+                verify("timeline", log.replace(old, new), "RTX", wayland=True)
+
     def test_opaque_needs_alias_reuse_and_optimal_pixels(self):
         log = ("GUEST_EXIT=0\npid=1 device=Venus RTX\nPASS_SHARED_IMAGE_SYNC_FD dma-buf\n"
                "PASS_SHARED_IMAGE_SYNC_FD opaque-fd\nPASS_SHARED_IMAGE_SYNC_FD optimal\n"

@@ -36,7 +36,7 @@ def build(root, args):
         (root / link).symlink_to(target)
     install_modules(root, args.release)
     cc = ["cc", "-Wall", "-Wextra", "-Werror", "-O2"]
-    program = args.app
+    program = "share" if args.app == "timeline" else args.app
     if args.app == "busy":
         program = {None: "gpubusy", "scalar": "gpuref", "auto": "gpuprobe"}[args.probe]
     elif args.staged:
@@ -81,12 +81,15 @@ def build(root, args):
             subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", SOURCES / "quad.c",
                             "-ld3d11", "-ld3dcompiler", "-ldxguid", "-o", exe], check=True)
         exe.chmod(0o755)
-    if args.app == "share":
+    if args.app in ("share", "timeline"):
         extra = []
         if args.test_flips:
             extra = ["-DCRANOS_TEST_FLIPS", *subprocess.check_output(
                 ["pkg-config", "--cflags", "--libs", "libdrm"], text=True).split()]
-        subprocess.run([*cc, SOURCES / "share.c", "-lvulkan", *extra, "-o", root / "share"], check=True)
+        subprocess.run([*cc, SOURCES / "share.c", "-lvulkan", "-pthread", *extra, "-o", root / "share"], check=True)
+    if args.app == "timeline":
+        (root / "share.sh").write_text("/share timeline\n")
+    elif args.app == "share":
         subprocess.run([*cc, "-DCRANOS_TEST_VENUS",
                         SOURCES.parent / "gpu_service/cranos_display_worker.c",
                         "-lvulkan", "-o", root / "display-worker"], check=True)
@@ -309,6 +312,26 @@ def verify(app, log, gpu, wayland=False, close_first=None, queue_counts=False, r
     elif app == "wine":
         required += ["DXVK: 3.2.1", "PASS_DXGI_PRESENT", "PASS_QUAD_PIXELS"]
         renderer = r"^info:\s+Found device: .*Venus"
+    elif app == "timeline":
+        # init replays the session tail. Require one distinct set of results.
+        times = set(re.findall(r"^PASS_TIMELINE n=200 submit_ns=(\d+) wait_ns=(\d+) "
+                               r"total_ns=(\d+) p95_ns=(\d+)\s*$", log, re.M))
+        if len(times) != 1:
+            raise SystemExit("missing timeline samples")
+        submit, wait, total, p95 = map(int, times.pop())
+        if not (0 < submit <= total <= p95 and 0 < wait <= total):
+            raise SystemExit("invalid timeline measurements")
+        fences = set(re.findall(r"^PASS_FENCE n=200 wait_ns=(\d+) total_ns=(\d+) p95_ns=(\d+)\s*$",
+                                log, re.M))
+        ahead = set(re.findall(r"^PASS_WAIT_AHEAD n=200 early=(\d+) timeouts=(\d+) "
+                               r"total_ns=(\d+) p95_ns=(\d+)\s*$", log, re.M))
+        if len(fences) != 1 or len(ahead) != 1:
+            raise SystemExit("missing or inconsistent wait measurements")
+        wait, total, p95 = map(int, fences.pop())
+        early, timeouts, wake, tail = map(int, ahead.pop())
+        if not (0 < wait <= total <= p95 and 0 < early <= 200 and timeouts <= 200 and 0 < wake <= tail):
+            raise SystemExit("invalid wait measurements")
+        renderer = r"^pid=\d+ device=.*Venus"
     elif app == "share":
         required += ["PASS_SHARED_IMAGE_SYNC_FD dma-buf", "PASS_SHARED_IMAGE_SYNC_FD opaque-fd"]
         required.append("PASS_DISPLAY_TRANSFER frames=3 pixels=1465435")
@@ -367,7 +390,7 @@ def main():
                         help="measure QEMU compositor fence requests and replies for staged Chrome")
     parser.add_argument("--gpu", required=True, help="expected hardware name in the application renderer")
     parser.add_argument("--app", default="venuscheck",
-                        choices=("venuscheck", "share", "busy", "chrome", "wine", "shared", "shared-wine"))
+                        choices=("venuscheck", "share", "timeline", "busy", "chrome", "wine", "shared", "shared-wine"))
     parser.add_argument("--close-first", choices=("chrome", "calc", "wine"),
                         help="first program to close during the shared window test (default chrome)")
     parser.add_argument("--quad", type=Path, help="precompiled quad.c executable for Wine")

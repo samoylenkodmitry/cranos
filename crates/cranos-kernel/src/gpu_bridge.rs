@@ -805,7 +805,8 @@ pub fn attach_service_backing(
         service_ram_bytes,
         gpu_bar1: grantable_service_bar1(gpu_bar1.clone(), console_geom),
     };
-    let bridge = VenusBridge::new(regions, MAX_VENUS_CLIENTS)?;
+    let mut bridge = VenusBridge::new(regions, MAX_VENUS_CLIENTS)?;
+    bridge.set_fence_clock(crate::cpu::now_nanos);
     let mut guard = lock_state();
     match &mut *guard {
         ServiceState::Active(svc) => {
@@ -1516,6 +1517,19 @@ pub fn status_json() -> String {
                     id.instance, id.surface, grant.client_generation, copies
                 ))
             }).collect::<Vec<_>>().join(",");
+            let fence_clients = svc.client_bindings.iter().filter_map(|&(_, grant)| {
+                let f = svc.bridge.as_ref()?.fence_stats(grant)?;
+                Some(format!(
+                    concat!(
+                        r#"{{"generation":{},"fused":{},"split":{},"empty":{},"polls":{},"notifications":{},"#,
+                        r#""acks":{},"ack_ns":{},"retired":{},"retire_ns":{},"max_retire_ns":{},"#,
+                        r#""dequeued":{},"dequeue_ns":{},"max_dequeue_ns":{}}}"#
+                    ),
+                    grant.client_generation, f.fused, f.split, f.empty, f.polls, f.notifications,
+                    f.acknowledgements, f.ack_ns, f.retired, f.retire_ns, f.max_retire_ns,
+                    f.dequeued, f.dequeue_ns, f.max_dequeue_ns
+                ))
+            }).collect::<Vec<_>>().join(",");
             let notifications = svc.bridge.as_ref().map_or(0, VenusBridge::fence_notifications);
             let service_polls = svc.bridge.as_ref().map_or(0, VenusBridge::service_fence_polls);
             let display_copies = svc.bridge.as_ref().map_or(0, VenusBridge::display_copies);
@@ -1535,7 +1549,7 @@ pub fn status_json() -> String {
                     None => (false, 0, 0, 0, false, 0, 0, svc.service_tx_buf.len(), 0),
                 };
             format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"display_clients":[{display_clients}],"last_display_cancel":{display_cancel},"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"display_clients":[{display_clients}],"last_display_cancel":{display_cancel},"fence_clients":[{fence_clients}],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
                 svc.service_vm_alive,
                 svc.stopping,
                 ready,

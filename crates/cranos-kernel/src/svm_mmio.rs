@@ -679,21 +679,15 @@ impl<'a> MmioBus<'a> {
                 if (flags & VRING_DESC_F_WRITE) != 0 && len > 0 {
                     let cap = (len as usize).min(64 * 1024);
                     if let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, cap) {
-                        let chunk = match role {
-                            GpuCtrlRole::Service => crate::gpu_bridge::drain_service_tx(cap),
+                        let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, cap) };
+                        let n = match role {
+                            GpuCtrlRole::Service => crate::gpu_bridge::drain_service_tx_into(dst),
                             GpuCtrlRole::GuestNvenc(grant) => {
-                                crate::gpu_bridge::drain_guest_nvenc_tx(grant, cap)
+                                crate::gpu_bridge::drain_guest_nvenc_tx_into(grant, dst)
                             }
                         };
-                        if !chunk.is_empty() {
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    chunk.as_ptr(),
-                                    host as *mut u8,
-                                    chunk.len(),
-                                );
-                            }
-                            written = written.saturating_add(chunk.len() as u32);
+                        if n > 0 {
+                            written = written.saturating_add(n as u32);
                             got_any = true;
                         }
                     }

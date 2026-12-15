@@ -1321,3 +1321,48 @@ fn nvenc_bridge_completed_frames_tracks_delivered_frames_and_renews_headless_vr_
     assert!(b.is_client_tainted(g));
     assert_eq!(b.completed_frames(g), 0);
 }
+
+#[test]
+fn drain_guest_tx_into_handles_partial_and_wrapped_buffers() {
+    let mut b = NvencBridge::new(true);
+    let g = grant(42);
+    b.register_client(g).unwrap();
+    let lookup = |_: ClientGrant, _: u32| None;
+
+    // Empty destination and unknown grant return 0 without draining.
+    assert_eq!(b.drain_guest_tx_into(grant(99), &mut [0u8; 16]), 0);
+    assert_eq!(b.drain_guest_tx_into(g, &mut []), 0);
+
+    // Queue multiple HELLO replies with partial drains between pushes to exercise VecDeque wraparound.
+    let frame_len = GUEST_NVENC_HDR_BYTES + 16;
+    b.push_guest_rx(g, &build_guest_req(GUEST_OP_HELLO, 1, &[]), lookup)
+        .unwrap();
+    let mut first_part = [0u8; 10];
+    assert_eq!(b.drain_guest_tx_into(g, &mut first_part), 10);
+    assert!(b.has_guest_tx(g));
+
+    b.push_guest_rx(g, &build_guest_req(GUEST_OP_HELLO, 2, &[]), lookup)
+        .unwrap();
+    let mut mid_part = [0u8; 45];
+    assert_eq!(b.drain_guest_tx_into(g, &mut mid_part), 45);
+    assert!(b.has_guest_tx(g));
+
+    b.push_guest_rx(g, &build_guest_req(GUEST_OP_HELLO, 3, &[]), lookup)
+        .unwrap();
+
+    let mut rest = [0u8; 128];
+    let n = b.drain_guest_tx_into(g, &mut rest);
+    assert!(!b.has_guest_tx(g));
+    assert_eq!(b.drain_guest_tx_into(g, &mut rest), 0);
+
+    let mut full = Vec::new();
+    full.extend_from_slice(&first_part);
+    full.extend_from_slice(&mid_part);
+    full.extend_from_slice(&rest[..n]);
+    assert_eq!(full.len(), frame_len * 3);
+
+    for (i, expected_seq) in [1u64, 2, 3].into_iter().enumerate() {
+        let (op, st, seq, body) = parse_guest_reply(&full[i * frame_len..(i + 1) * frame_len]);
+        assert_eq!((op, st, seq, body.len()), (GUEST_OP_HELLO, GUEST_STATUS_OK, expected_seq, 16));
+    }
+}

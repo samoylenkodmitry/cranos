@@ -16,8 +16,8 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::ops::{Deref, DerefMut, Range};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::bar1_console::{ConsoleGeometry, grantable_bar1_excluding_console};
 use cranos_runtime::gpu_protocol::{FrameDecoder, Opcode, ServiceBackingRegions};
@@ -48,6 +48,8 @@ struct ActiveService {
     pending_bar1_changed: Option<Option<(Range<u64>, u64)>>,
     pending_bar1_verify: Option<Option<(Range<u64>, u64)>>,
     client_bindings: Vec<(Binding, ClientGrant)>,
+    client_slots: [Option<ClientGrant>; MAX_VENUS_CLIENTS],
+    client_slots_overflow: bool,
     last_unmap_cancel: Option<(Binding, RevocationId)>,
     service_rx_decoder: FrameDecoder,
     service_tx_buf: VecDeque<u8>,
@@ -69,6 +71,8 @@ impl ActiveService {
             pending_bar1_changed: None,
             pending_bar1_verify: None,
             client_bindings: Vec::new(),
+            client_slots: [None; MAX_VENUS_CLIENTS],
+            client_slots_overflow: false,
             last_unmap_cancel: None,
             service_rx_decoder: FrameDecoder::new(),
             service_tx_buf: VecDeque::new(),
@@ -138,9 +142,138 @@ enum ServiceState {
 static GPU_SERVICE: SpinMutex<ServiceState> = SpinMutex::new(ServiceState::Idle);
 static LAST_RENDERER_DRAIN: SpinMutex<&'static str> = SpinMutex::new("none");
 static SERVICE_DEDICATED_AP: AtomicBool = AtomicBool::new(false);
+static SERVICE_POLLING: AtomicBool = AtomicBool::new(false);
+static SERVICE_IPI_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static SMP_CLIENT_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
+static SMP_CLIENT_POLLING: AtomicBool = AtomicBool::new(false);
+static SERVICE_READY_HINT: AtomicBool = AtomicBool::new(false);
+static SERVICE_TX_HINT: AtomicBool = AtomicBool::new(false);
+static SERVICE_WAITING_FENCES_HINT: AtomicBool = AtomicBool::new(false);
+static SERVICE_STOPPING_HINT: AtomicBool = AtomicBool::new(false);
+static SERVICE_GEN_HINT: AtomicU64 = AtomicU64::new(0);
+static GUEST_VENUS_READY_GENS: [AtomicU64; MAX_VENUS_CLIENTS] =
+    [const { AtomicU64::new(0) }; MAX_VENUS_CLIENTS];
+static GUEST_NVENC_READY_GENS: [AtomicU64; MAX_VENUS_CLIENTS] =
+    [const { AtomicU64::new(0) }; MAX_VENUS_CLIENTS];
+static GUEST_HINTS_OVERFLOW: AtomicBool = AtomicBool::new(false);
+static FENCE_POLL_QUIET_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
 static DIRECT_GPU_OWNER: SpinMutex<Option<Binding>> = SpinMutex::new(None);
 static PENDING_DIRECT_BAR1: SpinMutex<Option<Option<(Range<u64>, u64)>>> = SpinMutex::new(None);
+
+/// Write guard over [`GPU_SERVICE`] that unconditionally refreshes all lock-free atomic hints
+/// under the spinlock before releasing it, preventing hint drift by construction.
+struct ServiceWriteGuard(SpinMutexGuard<'static, ServiceState>);
+
+impl Deref for ServiceWriteGuard {
+    type Target = ServiceState;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ServiceWriteGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ServiceWriteGuard {
+    #[inline]
+    fn drop(&mut self) {
+        sync_atomic_hints(&self.0);
+    }
+}
+
+fn sync_atomic_hints(state: &ServiceState) {
+    match state {
+        ServiceState::Idle => {
+            for i in 0..MAX_VENUS_CLIENTS {
+                GUEST_VENUS_READY_GENS[i].store(0, Ordering::SeqCst);
+                GUEST_NVENC_READY_GENS[i].store(0, Ordering::SeqCst);
+            }
+            SERVICE_GEN_HINT.store(0, Ordering::Release);
+            GUEST_HINTS_OVERFLOW.store(false, Ordering::Release);
+            FENCE_POLL_QUIET_UNTIL_NS.store(0, Ordering::Release);
+            SERVICE_READY_HINT.store(false, Ordering::Release);
+            SERVICE_WAITING_FENCES_HINT.store(false, Ordering::Release);
+            SERVICE_TX_HINT.store(false, Ordering::SeqCst);
+            SERVICE_STOPPING_HINT.store(false, Ordering::SeqCst);
+        }
+        ServiceState::Active(svc) => {
+            let ready = svc.service_vm_alive
+                && svc
+                    .bridge
+                    .as_ref()
+                    .is_some_and(VenusBridge::is_service_ready);
+            let has_tx = !svc.service_tx_buf.is_empty()
+                || svc.nvenc.has_service_tx()
+                || svc.bridge.as_ref().is_some_and(VenusBridge::has_service_tx);
+            let waiting_fences = svc.service_vm_alive
+                && !svc.stopping
+                && svc
+                    .bridge
+                    .as_ref()
+                    .is_some_and(VenusBridge::has_waiting_fences);
+            let sgen = svc
+                .client_slots
+                .iter()
+                .flatten()
+                .next()
+                .map_or(0, |g| g.service_generation);
+            if sgen != 0 {
+                SERVICE_GEN_HINT.store(sgen, Ordering::Release);
+            }
+            for i in 0..MAX_VENUS_CLIENTS {
+                let (vgen, ngen) = match svc.client_slots[i] {
+                    Some(g) => (
+                        if svc
+                            .bridge
+                            .as_ref()
+                            .is_some_and(|b| b.has_guest_ready_completions(g))
+                        {
+                            g.client_generation
+                        } else {
+                            0
+                        },
+                        if svc.nvenc.has_guest_tx(g) {
+                            g.client_generation
+                        } else {
+                            0
+                        },
+                    ),
+                    None => (0, 0),
+                };
+                GUEST_VENUS_READY_GENS[i].store(vgen, Ordering::SeqCst);
+                GUEST_NVENC_READY_GENS[i].store(ngen, Ordering::SeqCst);
+            }
+            if sgen == 0 {
+                SERVICE_GEN_HINT.store(0, Ordering::Release);
+            }
+            GUEST_HINTS_OVERFLOW.store(svc.client_slots_overflow, Ordering::Release);
+            SERVICE_READY_HINT.store(ready, Ordering::Release);
+            SERVICE_WAITING_FENCES_HINT.store(waiting_fences, Ordering::Release);
+            SERVICE_TX_HINT.store(has_tx, Ordering::SeqCst);
+            SERVICE_STOPPING_HINT.store(svc.stopping, Ordering::SeqCst);
+        }
+    }
+}
+
+#[inline]
+fn guest_slot_ready(table: &[AtomicU64; MAX_VENUS_CLIENTS], grant: ClientGrant) -> bool {
+    let want = grant.client_generation;
+    if want == 0 {
+        return false;
+    }
+    for slot in table {
+        if slot.load(Ordering::SeqCst) == want {
+            return SERVICE_GEN_HINT.load(Ordering::Acquire) == grant.service_generation;
+        }
+    }
+    false
+}
 
 /// RAII lease granting one app VM exclusive bare-metal ownership of the physical RTX GPU.
 /// Mutually exclusive with the shared Venus `gpu_service` micro-VM.
@@ -160,7 +293,7 @@ impl Drop for DirectGpuLease {
 
 /// Acquires exclusive ownership of the physical GPU for a `render=direct` guest app.
 pub fn acquire_direct_gpu(binding: Binding) -> Result<DirectGpuLease, String> {
-    let svc_guard = lock_state();
+    let svc_guard = lock_state_ro();
     if matches!(&*svc_guard, ServiceState::Active(svc) if svc.service_vm_alive) {
         return Err(String::from(
             "physical GPU is in use by shared Venus apps; close them first",
@@ -179,20 +312,45 @@ pub fn acquire_direct_gpu(binding: Binding) -> Result<DirectGpuLease, String> {
 /// Registers or clears the physical APIC ID of an SMP Venus guest's vCPU 0 so `gpu_service`
 /// wakes it directly via IPI when Venus or NVENC completions arrive.
 pub fn set_smp_client_wake_apic(apic_id: Option<u32>) {
+    if apic_id.is_none() {
+        SMP_CLIENT_POLLING.store(false, Ordering::Release);
+    }
     SMP_CLIENT_WAKE_APIC.store(apic_id.unwrap_or(u32::MAX), Ordering::Release);
+}
+
+/// Announces whether the active SMP Venus guest's vCPU 0 is currently halt-polling lock-free hints.
+#[inline]
+pub fn set_smp_client_polling(polling: bool) {
+    SMP_CLIENT_POLLING.store(
+        polling,
+        if polling {
+            Ordering::Release
+        } else {
+            Ordering::SeqCst
+        },
+    );
 }
 
 #[inline]
 fn notify_smp_client_reply_ready() {
     let apic = SMP_CLIENT_WAKE_APIC.load(Ordering::Acquire);
     if apic != u32::MAX {
-        crate::smp::wake_ap(apic);
+        if SMP_CLIENT_POLLING.load(Ordering::SeqCst) {
+            crate::svm_smp::record_ipi_skipped();
+        } else {
+            crate::smp::wake_ap(apic);
+        }
     }
 }
 
 /// Returns `true` when `grant` has pending Venus completions or opt-in NVENC reply bytes.
+#[inline]
 pub fn has_guest_work_for_grant(grant: ClientGrant, nvenc: bool) -> bool {
-    let guard = lock_state();
+    if !GUEST_HINTS_OVERFLOW.load(Ordering::Acquire) {
+        return guest_slot_ready(&GUEST_VENUS_READY_GENS, grant)
+            || (nvenc && guest_slot_ready(&GUEST_NVENC_READY_GENS, grant));
+    }
+    let guard = lock_state_ro();
     let ServiceState::Active(svc) = &*guard else {
         return false;
     };
@@ -220,11 +378,20 @@ pub fn update_direct_gpu_bar1(raw_bar1: Option<(Range<u64>, u64)>, on_bsp: bool)
     }
 }
 
-fn lock_state() -> SpinMutexGuard<'static, ServiceState> {
+#[inline]
+fn lock_state() -> ServiceWriteGuard {
+    ServiceWriteGuard(GPU_SERVICE.lock())
+}
+
+#[inline]
+fn lock_state_ro() -> SpinMutexGuard<'static, ServiceState> {
     GPU_SERVICE.lock()
 }
 
 pub fn set_service_dedicated_ap(active: bool) {
+    if !active {
+        SERVICE_POLLING.store(false, Ordering::Release);
+    }
     SERVICE_DEDICATED_AP.store(active, Ordering::Release);
 }
 
@@ -232,10 +399,35 @@ pub fn is_service_dedicated_ap() -> bool {
     SERVICE_DEDICATED_AP.load(Ordering::Acquire)
 }
 
+/// Announces whether the dedicated GPU-service AP is currently halt-polling lock-free hints.
+#[inline]
+pub fn set_service_polling(polling: bool) {
+    SERVICE_POLLING.store(
+        polling,
+        if polling {
+            Ordering::Release
+        } else {
+            Ordering::SeqCst
+        },
+    );
+}
+
+pub fn reset_service_ipi_skipped() {
+    SERVICE_IPI_SKIPPED.store(0, Ordering::Relaxed);
+}
+
+pub fn service_ipi_skipped() -> u64 {
+    SERVICE_IPI_SKIPPED.load(Ordering::Relaxed)
+}
+
 #[inline]
 fn notify_service_tx_ready() {
     if is_service_dedicated_ap() {
-        crate::smp::wake_dedicated_ap();
+        if SERVICE_POLLING.load(Ordering::SeqCst) {
+            SERVICE_IPI_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            crate::smp::wake_dedicated_ap();
+        }
     }
 }
 
@@ -377,7 +569,7 @@ pub async fn acquire_venus_client(
 
     // Wait cooperatively if a prior GPU-service instance is finishing its FLR teardown.
     loop {
-        let need_wait = match &*lock_state() {
+        let need_wait = match &*lock_state_ro() {
             ServiceState::Active(svc) => svc.stopping && svc.service_vm_alive,
             ServiceState::Idle => false,
         };
@@ -427,7 +619,7 @@ pub async fn acquire_venus_client(
     // Wait cooperatively for the GPU-service VM to finish OP_HELLO.
     loop {
         let ready = {
-            let guard = lock_state();
+            let guard = lock_state_ro();
             match &*guard {
                 ServiceState::Active(svc) => {
                     if let Some(err) = &svc.failed {
@@ -468,6 +660,11 @@ pub async fn acquire_venus_client(
                 }
                 svc.client_bindings.retain(|&(b, _)| b != binding);
                 svc.client_bindings.push((binding, grant));
+                if let Some(slot) = svc.client_slots.iter_mut().find(|s| s.is_none()) {
+                    *slot = Some(grant);
+                } else {
+                    svc.client_slots_overflow = true;
+                }
                 grant
             }
             ServiceState::Idle => return Err(String::from("GPU-service micro-VM unavailable")),
@@ -479,7 +676,7 @@ pub async fn acquire_venus_client(
     // Wait cooperatively for isolated client worker fork + Venus renderer init.
     loop {
         let ready = {
-            let guard = lock_state();
+            let guard = lock_state_ro();
             match &*guard {
                 ServiceState::Active(svc) => {
                     if let Some(err) = &svc.failed {
@@ -600,7 +797,7 @@ pub fn notify_service_vm_exited(error: Option<String>) {
 pub fn desktop_status() -> crate::gpu_status::GpuStatus {
     use crate::gpu_status::GpuStatus;
 
-    let guard = lock_state();
+    let guard = lock_state_ro();
     if crate::iommu::is_quarantined() {
         return GpuStatus::Quarantined;
     }
@@ -620,18 +817,26 @@ pub fn desktop_status() -> crate::gpu_status::GpuStatus {
 }
 
 /// Returns `true` once the GPU-service VM completed its `OP_HELLO` handshake.
+#[inline]
 pub fn is_service_ready() -> bool {
-    matches!(
-        &*lock_state(),
-        ServiceState::Active(svc)
-            if svc.service_vm_alive && svc.bridge.as_ref().is_some_and(VenusBridge::is_service_ready)
-    )
+    SERVICE_READY_HINT.load(Ordering::Acquire)
 }
 
 /// The dedicated GPU VM reads this port on VM exits, including timer wakes
 /// from HLT. It can issue a due poll itself while the desktop is drawing.
 /// No wake IPI is needed here. This CPU is about to consume the request.
 pub fn service_port_ready() -> bool {
+    if SERVICE_TX_HINT.load(Ordering::Acquire) {
+        return true;
+    }
+    if !SERVICE_WAITING_FENCES_HINT.load(Ordering::Acquire) {
+        return false;
+    }
+    let now_ns = crate::cpu::now_nanos();
+    let quiet_until = FENCE_POLL_QUIET_UNTIL_NS.load(Ordering::Acquire);
+    if quiet_until != 0 && now_ns < quiet_until {
+        return false;
+    }
     let mut guard = lock_state();
     let ServiceState::Active(svc) = &mut *guard else {
         return false;
@@ -645,27 +850,27 @@ pub fn service_port_ready() -> bool {
     if svc.service_vm_alive && !svc.stopping && is_service_dedicated_ap()
         && bridge.has_waiting_fences()
     {
-        return bridge.prepare_service_read(crate::cpu::now_nanos())
+        let ready = bridge
+            .prepare_service_read(now_ns)
             .unwrap_or_else(|_| bridge.has_service_tx());
+        if !ready {
+            FENCE_POLL_QUIET_UNTIL_NS.store(now_ns.saturating_add(250_000), Ordering::Release);
+        }
+        return ready;
     }
     bridge.has_service_tx()
 }
 
 /// Returns `true` when framed request bytes are queued for the GPU-service VM (`0xD000_5000`).
+#[inline]
 pub fn has_service_tx() -> bool {
-    matches!(
-        &*lock_state(),
-        ServiceState::Active(svc)
-            if !svc.service_tx_buf.is_empty()
-                || svc.nvenc.has_service_tx()
-                || svc.bridge.as_ref().is_some_and(VenusBridge::has_service_tx)
-    )
+    SERVICE_TX_HINT.load(Ordering::SeqCst)
 }
 
 /// Returns `true` when the GPU-service VM has queued RPC requests or teardown work waiting.
 pub fn has_urgent_service_work() -> bool {
     matches!(
-        &*lock_state(),
+        &*lock_state_ro(),
         ServiceState::Active(svc)
             if svc.service_vm_alive
                 && (svc.stopping
@@ -677,7 +882,7 @@ pub fn has_urgent_service_work() -> bool {
 
 /// Monotonic counter bumped whenever an app guest enqueues new GPU/NVENC service work.
 pub fn service_tx_epoch() -> u64 {
-    match &*lock_state() {
+    match &*lock_state_ro() {
         ServiceState::Active(svc) => svc.service_tx_epoch,
         ServiceState::Idle => 0,
     }
@@ -685,7 +890,7 @@ pub fn service_tx_epoch() -> u64 {
 
 /// Monotonic counter bumped whenever the GPU-service VM delivers a ready Venus or NVENC reply.
 pub fn guest_reply_epoch() -> u64 {
-    match &*lock_state() {
+    match &*lock_state_ro() {
         ServiceState::Active(svc) => svc.guest_reply_epoch,
         ServiceState::Idle => 0,
     }
@@ -694,7 +899,7 @@ pub fn guest_reply_epoch() -> u64 {
 /// Returns `true` when the app guest bound to `binding` must not idle-sleep because it has
 /// ready Venus completions, queued NVENC reply bytes, or an active hardware NVENC session.
 pub fn guest_needs_wakeup(binding: Binding) -> bool {
-    let guard = lock_state();
+    let guard = lock_state_ro();
     let ServiceState::Active(svc) = &*guard else {
         return false;
     };
@@ -710,7 +915,7 @@ pub fn guest_needs_wakeup(binding: Binding) -> bool {
 
 /// Returns `(has_active_session, completed_frames)` for an opt-in NVENC app guest.
 pub fn nvenc_budget_state(grant: ClientGrant) -> (bool, u64) {
-    let guard = lock_state();
+    let guard = lock_state_ro();
     let ServiceState::Active(svc) = &*guard else {
         return (false, 0);
     };
@@ -746,7 +951,7 @@ pub fn record_unmap_cancel(hit: (Binding, RevocationId)) {
 
 /// Returns `true` when the app guest running `instance` has a completed Venus or NVENC reply ready.
 pub fn guest_has_ready_reply_for_instance(instance: u64) -> bool {
-    let guard = lock_state();
+    let guard = lock_state_ro();
     let ServiceState::Active(svc) = &*guard else {
         return false;
     };
@@ -763,7 +968,11 @@ pub fn guest_has_ready_reply_for_instance(instance: u64) -> bool {
 
 /// Stop VMRUN only after the negotiated renderer drain or its deadline.
 /// The stopping flag already excludes new leases during this interval.
+#[inline]
 pub fn is_service_stopping() -> bool {
+    if !SERVICE_STOPPING_HINT.load(Ordering::SeqCst) {
+        return false;
+    }
     let mut guard = lock_state();
     let ServiceState::Active(svc) = &mut *guard else { return false };
     svc.stopping && !svc.bridge.as_mut().is_some_and(|bridge| {
@@ -778,7 +987,7 @@ pub fn is_service_stopping() -> bool {
 /// the GPU-service VM must alternate turns with app guests whenever clients are attached. When
 /// idle, its `VMEXIT_HLT` handler yields back immediately.
 pub fn service_needs_poll() -> bool {
-    match &*lock_state() {
+    match &*lock_state_ro() {
         ServiceState::Active(svc) if svc.service_vm_alive => {
             svc.stopping
                 || !svc.service_tx_buf.is_empty()
@@ -809,27 +1018,37 @@ pub fn poll_waiting_fences() {
     }
 }
 
-/// Drains up to `max_bytes` of framed requests destined for the GPU-service VM (`0xD000_5000` RX).
-pub fn drain_service_tx(max_bytes: usize) -> Vec<u8> {
-    if max_bytes == 0 {
-        return Vec::new();
+/// Drains up to `dst.len()` bytes of framed requests destined for the GPU-service VM
+/// (`0xD000_5000` RX) directly into `dst` without heap allocation, returning bytes written.
+pub fn drain_service_tx_into(dst: &mut [u8]) -> usize {
+    if dst.is_empty() {
+        return 0;
     }
     let mut guard = lock_state();
     let ServiceState::Active(svc) = &mut *guard else {
-        return Vec::new();
+        return 0;
     };
-    let mut out = Vec::new();
-    while out.len() < max_bytes {
+    let mut copied = 0usize;
+    while copied < dst.len() {
         if svc.service_tx_buf.is_empty() {
             refill_service_tx_buf(svc);
             if svc.service_tx_buf.is_empty() {
                 break;
             }
         }
-        let take = svc.service_tx_buf.len().min(max_bytes - out.len());
-        out.extend(svc.service_tx_buf.drain(..take));
+        let rem = dst.len() - copied;
+        let (front, back) = svc.service_tx_buf.as_slices();
+        let take1 = front.len().min(rem);
+        dst[copied..copied + take1].copy_from_slice(&front[..take1]);
+        copied += take1;
+        let take2 = back.len().min(rem - take1);
+        if take2 > 0 {
+            dst[copied..copied + take2].copy_from_slice(&back[..take2]);
+            copied += take2;
+        }
+        svc.service_tx_buf.drain(..take1 + take2);
     }
-    out
+    copied
 }
 
 /// Feeds incoming reply bytes from the GPU-service VM (`0xD000_5000` TX) into [`VenusBridge`]
@@ -907,6 +1126,7 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
     } else {
         drop(guard);
     }
+    FENCE_POLL_QUIET_UNTIL_NS.store(0, Ordering::Release);
     if woke_guest {
         notify_smp_client_reply_ready();
     }
@@ -918,18 +1138,26 @@ pub fn push_service_rx(bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Returns `true` when reply bytes are queued for opt-in VR guest `grant`'s `0xD000_5000` RX ring.
+#[inline]
 pub fn has_guest_nvenc_tx(grant: ClientGrant) -> bool {
+    if !GUEST_HINTS_OVERFLOW.load(Ordering::Acquire) {
+        return guest_slot_ready(&GUEST_NVENC_READY_GENS, grant);
+    }
     matches!(
-        &*lock_state(),
+        &*lock_state_ro(),
         ServiceState::Active(svc) if svc.nvenc.has_guest_tx(grant)
     )
 }
 
-/// Drains up to `max_bytes` of `"CNVG"` reply bytes into opt-in VR guest `grant`.
-pub fn drain_guest_nvenc_tx(grant: ClientGrant, max_bytes: usize) -> Vec<u8> {
+/// Drains up to `dst.len()` bytes of `"CNVG"` reply bytes directly into opt-in VR guest `grant`
+/// without heap allocation, returning bytes written.
+pub fn drain_guest_nvenc_tx_into(grant: ClientGrant, dst: &mut [u8]) -> usize {
+    if dst.is_empty() {
+        return 0;
+    }
     match &mut *lock_state() {
-        ServiceState::Active(svc) => svc.nvenc.drain_guest_tx(grant, max_bytes),
-        ServiceState::Idle => Vec::new(),
+        ServiceState::Active(svc) => svc.nvenc.drain_guest_tx_into(grant, dst),
+        ServiceState::Idle => 0,
     }
 }
 
@@ -959,6 +1187,7 @@ pub fn push_guest_nvenc_rx(grant: ClientGrant, bytes: &[u8]) -> Result<(), Strin
         }
     };
     if wake {
+        FENCE_POLL_QUIET_UNTIL_NS.store(0, Ordering::Release);
         notify_service_tx_ready();
     }
     res
@@ -973,7 +1202,7 @@ pub fn copy_frame(
     output: &mut [u8],
     translate: impl FnMut(u64) -> Option<(u64, u64)>,
 ) -> bool {
-    let guard = lock_state();
+    let guard = lock_state_ro();
     let ServiceState::Active(svc) = &*guard else { return false };
     if !svc.service_vm_alive || svc.stopping {
         return false;
@@ -1026,6 +1255,7 @@ pub fn submit_guest_cmd(
         }
     };
     if wake {
+        FENCE_POLL_QUIET_UNTIL_NS.store(0, Ordering::Release);
         notify_service_tx_ready();
     }
     res
@@ -1148,6 +1378,11 @@ fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
     let actions = match &mut *lock_state() {
         ServiceState::Active(svc) => {
             svc.client_bindings.retain(|&(_, g)| g != grant);
+            for slot in &mut svc.client_slots {
+                if *slot == Some(grant) {
+                    *slot = None;
+                }
+            }
             svc.nvenc.close_client(grant);
             let actions = svc
                 .bridge

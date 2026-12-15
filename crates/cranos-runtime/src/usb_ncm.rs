@@ -10,8 +10,13 @@ pub const MIN_ETH_FRAME: usize = 14;
 pub const MAX_ETH_FRAME: usize = 1518;
 /// Default USB CDC-NCM NTB buffer capacity (16 KiB — divides 64 KiB cleanly for xHCI TRBs).
 pub const DEFAULT_NTB_SIZE: usize = 16 * 1024;
-/// Maximum frames buffered in either direction before tail-dropping oldest/new frames.
+/// Maximum inbound (RX) frames buffered from the headset before tail-dropping.
+/// Kept tight so tracking/input packets from the headset stay low-latency.
 pub const MAX_QUEUED_FRAMES: usize = 128;
+/// Maximum outbound (TX) frames buffered toward USB Bulk-OUT before tail-dropping.
+/// Sized for 80+ Mbps 120 Hz VR HEVC IDR keyframe bursts (~512 x 1.5 KiB <= 768 KiB)
+/// without dropping packets during brief concurrent Venus desktop blits.
+pub const MAX_TX_QUEUED_FRAMES: usize = 512;
 
 const NTH16_SIG: [u8; 4] = *b"NCMH";
 const NDP16_NO_CRC_SIG: [u8; 4] = *b"NCM0";
@@ -474,6 +479,8 @@ pub struct UsbNetStats {
     pub tx_frames: u64,
     pub rx_dropped: u64,
     pub tx_dropped: u64,
+    pub tx_queue_drops: u64,
+    pub tx_peak_queued: usize,
     pub rx_errors: u64,
 }
 
@@ -492,6 +499,8 @@ pub struct UsbNetBridge {
     tx_frames: u64,
     rx_dropped: u64,
     tx_dropped: u64,
+    tx_queue_drops: u64,
+    tx_peak_queued: usize,
     rx_errors: u64,
 }
 
@@ -509,6 +518,8 @@ impl UsbNetBridge {
             tx_frames: 0,
             rx_dropped: 0,
             tx_dropped: 0,
+            tx_queue_drops: 0,
+            tx_peak_queued: 0,
             rx_errors: 0,
         }
     }
@@ -541,6 +552,7 @@ impl UsbNetBridge {
         self.owner = Some(owner);
         self.rx_queue.clear();
         self.tx_queue.clear();
+        self.tx_peak_queued = 0;
         true
     }
 
@@ -618,11 +630,15 @@ impl UsbNetBridge {
             self.tx_dropped = self.tx_dropped.saturating_add(1);
             return Some(0);
         }
-        if self.tx_queue.len() >= MAX_QUEUED_FRAMES {
+        if self.tx_queue.len() >= MAX_TX_QUEUED_FRAMES {
             self.tx_dropped = self.tx_dropped.saturating_add(1);
+            self.tx_queue_drops = self.tx_queue_drops.saturating_add(1);
             return Some(0);
         }
         self.tx_queue.push_back(frame.to_vec());
+        if self.tx_queue.len() > self.tx_peak_queued {
+            self.tx_peak_queued = self.tx_queue.len();
+        }
         self.tx_frames = self.tx_frames.saturating_add(1);
         Some(frame.len())
     }
@@ -733,6 +749,8 @@ impl UsbNetBridge {
             tx_frames: self.tx_frames,
             rx_dropped: self.rx_dropped,
             tx_dropped: self.tx_dropped,
+            tx_queue_drops: self.tx_queue_drops,
+            tx_peak_queued: self.tx_peak_queued,
             rx_errors: self.rx_errors,
         }
     }

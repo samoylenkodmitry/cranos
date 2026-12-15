@@ -1,7 +1,7 @@
 use cranos_runtime::surface::Binding;
 use cranos_runtime::usb_ncm::{
     decode_ntb16, encode_ntb16, parse_mac_utf16le, parse_ncm_config, NcmError, NtbParams,
-    UsbNetBridge, DEFAULT_NTB_SIZE,
+    UsbNetBridge, DEFAULT_NTB_SIZE, MAX_QUEUED_FRAMES, MAX_TX_QUEUED_FRAMES,
 };
 
 /// Realistic composite USB 3.0 configuration descriptor modeled after Meta Quest 3 (`2833:5018`):
@@ -224,4 +224,66 @@ fn bridge_batches_multiple_frames_into_ntb16_within_budget() {
     assert_eq!(decoded, vec![f3]);
     assert!(!bridge.has_tx_pending());
     assert!(bridge.encode_next_ntb16(3, &params, 512, &mut ntb).is_none());
+}
+
+#[test]
+fn bridge_absorbs_idr_burst_in_order_and_bounds_tx_rx_separately() {
+    let mut bridge = UsbNetBridge::new();
+    let vr_guest = Binding {
+        instance: 9,
+        surface: 2,
+    };
+    let other_guest = Binding {
+        instance: 10,
+        surface: 3,
+    };
+    assert!(bridge.open_lease(vr_guest));
+    bridge.attach_device(0x2833, 0x5018, [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+
+    // RX stays capped at MAX_QUEUED_FRAMES (128) independently of TX burst capacity.
+    for seq in 0..(MAX_QUEUED_FRAMES + 2) {
+        let mut rx = vec![0xA0u8; 64];
+        rx[0..2].copy_from_slice(&(seq as u16).to_le_bytes());
+        bridge.push_from_usb(&rx);
+    }
+    assert_eq!(bridge.stats().rx_frames, MAX_QUEUED_FRAMES as u64);
+    assert_eq!(bridge.stats().rx_dropped, 2);
+
+    // TX absorbs a 256-frame IDR burst in strict FIFO order without dropping, then
+    // bounds overflow cleanly at MAX_TX_QUEUED_FRAMES while separating queue drops
+    // from invalid-size drops.
+    assert_eq!(bridge.guest_send(vr_guest, &[0u8; 4]), Some(0));
+    assert_eq!(bridge.stats().tx_dropped, 1);
+    assert_eq!(bridge.stats().tx_queue_drops, 0);
+
+    for seq in 0..MAX_TX_QUEUED_FRAMES {
+        let mut frame = vec![0x5Au8; 64];
+        frame[0..2].copy_from_slice(&(seq as u16).to_le_bytes());
+        assert_eq!(bridge.guest_send(vr_guest, &frame), Some(frame.len()));
+    }
+    assert_eq!(bridge.stats().tx_frames, MAX_TX_QUEUED_FRAMES as u64);
+    assert_eq!(bridge.stats().tx_peak_queued, MAX_TX_QUEUED_FRAMES);
+    assert_eq!(bridge.stats().tx_queue_drops, 0);
+
+    // Overflow increments both tx_dropped and tx_queue_drops.
+    assert_eq!(bridge.guest_send(vr_guest, &[0x5Au8; 64]), Some(0));
+    assert_eq!(bridge.stats().tx_dropped, 2);
+    assert_eq!(bridge.stats().tx_queue_drops, 1);
+
+    // Verify FIFO order across the first 256 burst packets.
+    for seq in 0..256usize {
+        let popped = bridge.pop_for_usb().expect("queued burst frame");
+        assert_eq!(u16::from_le_bytes([popped[0], popped[1]]), seq as u16);
+    }
+
+    // Disconnect drains queued frames; owner handoff starts clean and rejects old owner.
+    bridge.detach_device();
+    assert!(!bridge.has_tx_pending());
+    bridge.release_lease(vr_guest);
+    assert_eq!(bridge.guest_send(vr_guest, &[0x5Au8; 64]), None);
+    assert!(bridge.open_lease(other_guest));
+    bridge.attach_device(0x2833, 0x5018, [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    assert!(!bridge.guest_readable(other_guest));
+    assert!(!bridge.has_tx_pending());
+    assert_eq!(bridge.stats().tx_peak_queued, 0);
 }

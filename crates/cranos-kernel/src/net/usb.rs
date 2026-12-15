@@ -81,7 +81,7 @@ pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
 pub fn status_json() -> String {
     let s = bridge().stats();
     format!(
-        r#"{{"link_up":{},"vendor":"{:04x}","product":"{:04x}","mac":"{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}","leased":{},"rx_frames":{},"tx_frames":{},"rx_dropped":{},"tx_dropped":{},"rx_errors":{}}}"#,
+        r#"{{"link_up":{},"vendor":"{:04x}","product":"{:04x}","mac":"{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}","leased":{},"rx_frames":{},"tx_frames":{},"rx_dropped":{},"tx_dropped":{},"tx_queue_drops":{},"tx_peak_queued":{},"rx_errors":{}}}"#,
         s.link_up,
         s.vendor,
         s.product,
@@ -96,6 +96,8 @@ pub fn status_json() -> String {
         s.tx_frames,
         s.rx_dropped,
         s.tx_dropped,
+        s.tx_queue_drops,
+        s.tx_peak_queued,
         s.rx_errors,
     )
 }

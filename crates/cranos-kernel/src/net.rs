@@ -13,6 +13,7 @@
 //!   (`/health`, `/sys`, `/v1/models`, `POST /v1/chat/completions`).
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -37,10 +38,37 @@ const RTL_RX_BUF_STRIDE: usize = 16384;
 const RTL_RX_BUF_LIMIT: u32 = 0x3FFF; // Exact Linux r8169 R8169_RX_BUF_SIZE (SZ_16K - 1)
 const API_PORT: u16 = 8080;
 const VNC_PORT: u16 = 5900;
+pub const CRANVR_PORT: u16 = 9950;
+pub const CRANVR_MEDIA_PORT: u16 = 9951;
 const TCP_MSS: usize = 1460;
 const TCP_MAX_INFLIGHT: usize = 256 * 1024;
 const TCP_RTO_NS: u64 = 150_000_000;
-const MAX_TCP_CONNS: usize = 6;
+const MAX_TCP_CONNS: usize = 8;
+const MAX_VR_EVENTS: usize = 1024;
+const VR_TCP_MAX_TX_BUF: usize = 4 * 1024 * 1024;
+
+/// Inbound IPv4 UDP/TCP events delivered to CranOS's bare-metal CranVR host (`vr_host.rs`).
+pub enum VrNetEvent {
+    Udp {
+        src_ip: [u8; 4],
+        src_mac: [u8; 6],
+        src_port: u16,
+        dst_port: u16,
+        payload: Vec<u8>,
+    },
+    TcpAccepted {
+        conn_id: u32,
+        peer_ip: [u8; 4],
+        peer_mac: [u8; 6],
+    },
+    TcpData {
+        conn_id: u32,
+        data: Vec<u8>,
+    },
+    TcpClosed {
+        conn_id: u32,
+    },
+}
 
 const ETH_TYPE_IPV4: u16 = 0x0800;
 const ETH_TYPE_ARP: u16 = 0x0806;
@@ -967,6 +995,13 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    VrPairApprove {
+        conn_idx: usize,
+        code: Option<u32>,
+    },
+    VrPairDeny {
+        conn_idx: usize,
+    },
 }
 
 pub mod guest;
@@ -1050,6 +1085,8 @@ struct NetStack {
     pending_reboot_at_ns: u64,
     pending_reboot_entry: Option<u16>,
     deferred_host_rx: DeferredHostRx,
+    next_vr_conn_id: u32,
+    vr_events: VecDeque<VrNetEvent>,
 }
 
 static NET_READY: AtomicBool = AtomicBool::new(false);
@@ -1471,6 +1508,76 @@ impl NetStack {
     // the TCP listener and its advertised port independently of HTTP.
     fn vnc_port(&self) -> u16 {
         if self.vnc_disabled { 0 } else { VNC_PORT }
+    }
+
+    fn push_vr_event(&mut self, ev: VrNetEvent) {
+        if self.vr_events.len() < MAX_VR_EVENTS {
+            self.vr_events.push_back(ev);
+        }
+    }
+
+    fn on_vr_accept(&mut self, idx: usize) {
+        let id = self.next_vr_conn_id;
+        self.next_vr_conn_id = self.next_vr_conn_id.wrapping_add(1).max(1);
+        let c = &mut self.api_conns[idx];
+        c.vr_conn_id = id;
+        let ev = VrNetEvent::TcpAccepted {
+            conn_id: id,
+            peer_ip: c.peer_ip,
+            peer_mac: c.peer_mac,
+        };
+        self.push_vr_event(ev);
+    }
+
+    fn on_vr_rx(&mut self, idx: usize) {
+        let c = &mut self.api_conns[idx];
+        if c.vr_conn_id == 0 || c.rx_buf.is_empty() {
+            return;
+        }
+        let conn_id = c.vr_conn_id;
+        let data = core::mem::take(&mut c.rx_buf);
+        self.push_vr_event(VrNetEvent::TcpData { conn_id, data });
+    }
+
+    fn on_vr_close(&mut self, idx: usize) {
+        let c = &mut self.api_conns[idx];
+        if c.kind == ConnKind::CranVr && c.vr_conn_id != 0 {
+            let conn_id = core::mem::replace(&mut c.vr_conn_id, 0);
+            self.push_vr_event(VrNetEvent::TcpClosed { conn_id });
+        }
+    }
+
+    fn push_vr_udp_if_matching(
+        &mut self,
+        src_mac: [u8; 6],
+        src_ip: [u8; 4],
+        udp: &[u8],
+        broadcast_only_discovery: bool,
+    ) {
+        if udp.len() < 8 {
+            return;
+        }
+        let src_port = u16::from_be_bytes([udp[0], udp[1]]);
+        let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
+        let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+        if udp_len < 8 || udp_len > udp.len() {
+            return;
+        }
+        let want = if broadcast_only_discovery {
+            dst_port == CRANVR_PORT
+        } else {
+            dst_port == CRANVR_PORT || dst_port == CRANVR_MEDIA_PORT
+        };
+        if !want {
+            return;
+        }
+        self.push_vr_event(VrNetEvent::Udp {
+            src_ip,
+            src_mac,
+            src_port,
+            dst_port,
+            payload: udp[8..udp_len].to_vec(),
+        });
     }
 
     fn check_bearer_auth(&self, req_headers: &str, path: &str) -> bool {
@@ -3270,6 +3377,43 @@ impl NetStack {
                     String::new()
                 },
             });
+        } else if method == "GET" && path_base == "/vr/status" {
+            let body = format!("{}\n", crate::vr_host::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/vr/captures" {
+            let body = format!("{}\n", crate::vr_captures::list_captures_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET"
+            && let Some(cap_name) = path_base.strip_prefix("/vr/captures/")
+        {
+            let decoded = url_decode(cap_name);
+            if let Some((content_type, bytes)) = crate::vr_captures::read_capture(&decoded) {
+                self.send_api_http_bytes(conn_idx, "200 OK", content_type, &bytes);
+            } else {
+                self.send_api_http_response(
+                    conn_idx,
+                    "404 Not Found",
+                    "application/json",
+                    "{\"error\":\"capture not found\"}\n",
+                );
+            }
+        } else if method == "POST" && path_base == "/vr/pair/approve" {
+            let code = query_param(path, "code")
+                .and_then(|s| s.replace(' ', "").parse::<u32>().ok())
+                .or_else(|| {
+                    crate::tools::extract_json_u64(body_part, "code").map(|v| v as u32)
+                })
+                .or_else(|| {
+                    crate::tools::extract_json_str(body_part, "code")
+                        .and_then(|s| s.replace(' ', "").parse::<u32>().ok())
+                });
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions
+                .push(PendingHttpAction::VrPairApprove { conn_idx, code });
+        } else if method == "POST" && path_base == "/vr/pair/deny" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions
+                .push(PendingHttpAction::VrPairDeny { conn_idx });
         } else if method == "GET" && path_base == "/vr/desktop/status" {
             let body = format!("{}\n", crate::desktop_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -3372,6 +3516,16 @@ impl NetStack {
                         if self.ip != [0; 4] && dst_ip != self.ip {
                             if self.is_udp_broadcast(payload[9], dst_ip) {
                                 let _ = guest::incoming(self, &payload[..total_len]);
+                                let l4 = &payload[ihl..total_len];
+                                let is_vr_disc = l4.len() >= 8
+                                    && u16::from_be_bytes([l4[2], l4[3]]) == CRANVR_PORT;
+                                if is_vr_disc
+                                    && self.deferred_host_rx.push(frame)
+                                    && !woke_bsp
+                                {
+                                    woke_bsp = true;
+                                    crate::smp::wake_bsp();
+                                }
                             }
                             continue;
                         }
@@ -3432,6 +3586,7 @@ impl NetStack {
             if self.ip != [0; 4] && dst_ip != self.ip {
                 if self.is_udp_broadcast(proto, dst_ip) {
                     let _ = guest::incoming(self, &payload[..total_len]);
+                    self.push_vr_udp_if_matching(src_mac, src_ip, &payload[ihl..total_len], true);
                 }
                 return;
             }
@@ -3450,6 +3605,8 @@ impl NetStack {
                 self.send_ipv4_raw(src_mac, self.ip, src_ip, IP_PROTO_ICMP, &reply);
             } else if proto == IP_PROTO_TCP {
                 self.handle_api_tcp(src_mac, src_ip, l4);
+            } else if proto == IP_PROTO_UDP {
+                self.push_vr_udp_if_matching(src_mac, src_ip, l4, false);
             }
         }
     }
@@ -3710,6 +3867,8 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         pending_reboot_at_ns: 0,
         pending_reboot_entry: None,
         deferred_host_rx: DeferredHostRx::new(),
+        next_vr_conn_id: 1,
+        vr_events: VecDeque::new(),
     };
 
     let (up2, mbps2, full2) = stack.nic.link_status();
@@ -3912,11 +4071,13 @@ pub fn poll() {
                 ApiConnState::Established => match st.api_conns[i].kind {
                     ConnKind::Http => idle > 20_000_000_000,
                     ConnKind::Vnc => idle > 600_000_000_000,
+                    ConnKind::CranVr => idle > 60_000_000_000,
                 },
                 ApiConnState::WaitingLlm | ApiConnState::Streaming => false,
                 ApiConnState::Free => false,
             };
             if expired {
+                st.on_vr_close(i);
                 st.api_conns[i].reset();
             } else if matches!(state, ApiConnState::Established | ApiConnState::Streaming) {
                 st.pump_tx(i);
@@ -3976,6 +4137,112 @@ pub fn shutdown_for_reboot() {
             st.nic.pci_loc.1,
             st.nic.pci_loc.2,
         );
+    }
+}
+
+pub fn drain_vr_events(out: &mut Vec<VrNetEvent>) {
+    if !is_ready() {
+        return;
+    }
+    if let Some(st) = NET_STATE.lock().as_mut() {
+        out.extend(st.vr_events.drain(..));
+    }
+}
+
+pub fn vr_tcp_send(conn_id: u32, data: &[u8]) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    if !is_ready() {
+        return false;
+    }
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return false;
+    };
+    let Some(idx) = st.api_conns.iter().position(|c| {
+        c.kind == ConnKind::CranVr
+            && c.state == ApiConnState::Established
+            && c.vr_conn_id == conn_id
+            && !c.close_after_tx
+    }) else {
+        return false;
+    };
+    if st.api_conns[idx].tx_buf.len().saturating_add(data.len()) > VR_TCP_MAX_TX_BUF {
+        return false;
+    }
+    st.api_conns[idx].tx_buf.extend_from_slice(data);
+    st.pump_tx(idx);
+    true
+}
+
+pub fn vr_tcp_close(conn_id: u32) {
+    if !is_ready() {
+        return;
+    }
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return;
+    };
+    if let Some(idx) = st.api_conns.iter().position(|c| {
+        c.kind == ConnKind::CranVr
+            && c.state == ApiConnState::Established
+            && c.vr_conn_id == conn_id
+    }) {
+        st.api_conns[idx].close_after_tx = true;
+        st.pump_tx(idx);
+    }
+}
+
+pub fn vr_udp_send(
+    dst_ip: [u8; 4],
+    dst_mac: Option<[u8; 6]>,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> bool {
+    if !is_ready() {
+        return false;
+    }
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return false;
+    };
+    if st.ip == [0; 4] {
+        return false;
+    }
+    let mac = dst_mac.or_else(|| st.arp_lookup(st.next_hop(dst_ip)));
+    let Some(mac) = mac else {
+        return false;
+    };
+    let src_ip = st.ip;
+    st.send_udp(mac, src_ip, dst_ip, src_port, dst_port, payload)
+}
+
+pub fn vr_udp_send_batch(
+    dst_ip: [u8; 4],
+    dst_mac: Option<[u8; 6]>,
+    src_port: u16,
+    dst_port: u16,
+    payloads: &[Vec<u8>],
+) {
+    if payloads.is_empty() || !is_ready() {
+        return;
+    }
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return;
+    };
+    if st.ip == [0; 4] {
+        return;
+    }
+    let mac = dst_mac.or_else(|| st.arp_lookup(st.next_hop(dst_ip)));
+    let Some(mac) = mac else {
+        return;
+    };
+    let src_ip = st.ip;
+    for payload in payloads {
+        let _ = st.send_udp(mac, src_ip, dst_ip, src_port, dst_port, payload);
     }
 }
 

@@ -2,8 +2,8 @@
 //! the NIC and dispatch callbacks while running this state machine unchanged.
 
 use super::{
-    API_PORT, LAST_REMOTE_ACTIVITY_NS, NetStack, TCP_ACK, TCP_FIN, TCP_MSS, TCP_RST, TCP_SYN,
-    VNC_PORT, cpu,
+    API_PORT, CRANVR_PORT, LAST_REMOTE_ACTIVITY_NS, NetStack, TCP_ACK, TCP_FIN, TCP_MSS, TCP_RST,
+    TCP_SYN, VNC_PORT, cpu,
 };
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -12,6 +12,7 @@ use core::sync::atomic::Ordering;
 pub(super) enum ConnKind {
     Http,
     Vnc,
+    CranVr,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,7 @@ pub(super) struct ApiConn {
     pub(super) last_ns: u64,
     pub(super) last_tx_ns: u64,
     pub(super) vnc: Option<crate::kvm::VncSession>,
+    pub(super) vr_conn_id: u32,
 }
 
 impl ApiConn {
@@ -70,6 +72,7 @@ impl ApiConn {
             last_ns: 0,
             last_tx_ns: 0,
             vnc: None,
+            vr_conn_id: 0,
         }
     }
 
@@ -82,6 +85,7 @@ impl ApiConn {
         self.tx_sent = 0;
         self.close_after_tx = false;
         self.vnc = None;
+        self.vr_conn_id = 0;
     }
 
     fn request_complete(&self) -> bool {
@@ -175,6 +179,9 @@ impl NetStack {
                 }
                 self.pump_tx(idx);
             }
+            ConnKind::CranVr => {
+                self.on_vr_rx(idx);
+            }
         }
     }
 
@@ -184,7 +191,10 @@ impl NetStack {
         }
         let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
         let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-        if dst_port != API_PORT && (dst_port == 0 || dst_port != self.vnc_port()) {
+        if dst_port != API_PORT
+            && dst_port != CRANVR_PORT
+            && (dst_port == 0 || dst_port != self.vnc_port())
+        {
             return;
         }
         let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
@@ -280,6 +290,8 @@ impl NetStack {
             let peer_seq = seq.wrapping_add(1);
             let kind = if dst_port == VNC_PORT {
                 ConnKind::Vnc
+            } else if dst_port == CRANVR_PORT {
+                ConnKind::CranVr
             } else {
                 ConnKind::Http
             };
@@ -308,6 +320,7 @@ impl NetStack {
                 } else {
                     None
                 },
+                vr_conn_id: 0,
             };
             self.reply_syn(idx);
             return;
@@ -317,6 +330,7 @@ impl NetStack {
             return;
         };
         if (flags & TCP_RST) != 0 {
+            self.on_vr_close(idx);
             self.api_conns[idx].reset();
             return;
         }
@@ -327,13 +341,19 @@ impl NetStack {
         if self.api_conns[idx].state == ApiConnState::SynRecvd && (flags & TCP_ACK) != 0 {
             if ack_num == self.api_conns[idx].our_una {
                 self.api_conns[idx].state = ApiConnState::Established;
-                if self.api_conns[idx].kind == ConnKind::Vnc {
-                    let c = &mut self.api_conns[idx];
-                    if let Some(mut vnc) = c.vnc.take() {
-                        vnc.on_accept(&mut c.tx_buf);
-                        c.vnc = Some(vnc);
+                match self.api_conns[idx].kind {
+                    ConnKind::Vnc => {
+                        let c = &mut self.api_conns[idx];
+                        if let Some(mut vnc) = c.vnc.take() {
+                            vnc.on_accept(&mut c.tx_buf);
+                            c.vnc = Some(vnc);
+                        }
+                        self.pump_tx(idx);
                     }
-                    self.pump_tx(idx);
+                    ConnKind::CranVr => {
+                        self.on_vr_accept(idx);
+                    }
+                    ConnKind::Http => {}
                 }
             }
         } else if (flags & TCP_ACK) != 0 {
@@ -355,6 +375,7 @@ impl NetStack {
                             &[],
                         );
                     }
+                    self.on_vr_close(idx);
                     self.api_conns[idx].reset();
                     return;
                 }
@@ -389,16 +410,17 @@ impl NetStack {
             } else if (skip as i32) < 0 {
                 self.receive.gaps += 1;
             }
-            let max_rx = if c.kind == ConnKind::Vnc {
-                131_072
-            } else {
-                528_384
+            let max_rx = match c.kind {
+                ConnKind::Vnc => 131_072,
+                ConnKind::CranVr => 2 * 1024 * 1024,
+                ConnKind::Http => 528_384,
             };
             if c.rx_buf.len() + fresh.len() > max_rx {
                 // No more room for this message. Do not acknowledge discarded bytes.
                 let our_seq = c.our_nxt();
                 let peer_seq = c.peer_seq;
-                c.reset();
+                self.on_vr_close(idx);
+                self.api_conns[idx].reset();
                 self.send_tcp(
                     src_mac,
                     src_ip,
@@ -441,6 +463,7 @@ impl NetStack {
                     TCP_ACK,
                     &[],
                 );
+                self.on_vr_close(idx);
                 self.api_conns[idx].reset();
             } else if !matches!(
                 self.api_conns[idx].state,
@@ -458,6 +481,7 @@ impl NetStack {
                     TCP_ACK | TCP_FIN,
                     &[],
                 );
+                self.on_vr_close(idx);
                 self.api_conns[idx].reset();
             } else {
                 let our_seq = self.api_conns[idx].our_nxt();
@@ -471,6 +495,7 @@ impl NetStack {
                     TCP_ACK,
                     &[],
                 );
+                self.on_vr_close(idx);
                 self.api_conns[idx].close_after_tx = true;
             }
             return;

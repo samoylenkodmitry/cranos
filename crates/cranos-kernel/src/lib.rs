@@ -88,6 +88,9 @@ mod remote_window;
 #[cfg(feature = "wgpu-custom")]
 mod render_bench;
 mod virtio_gpu;
+mod vr_captures;
+mod vr_host;
+mod vr_runtime;
 mod vram_arbiter;
 mod web;
 #[cfg(feature = "wgpu-custom")]
@@ -348,6 +351,7 @@ fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
         i2c_hid::poll();
         input::poll_serial();
         net::poll();
+        vr_host::poll();
         let mut exit = false;
         while let Some(ev) = input::pop() {
             match ev {
@@ -1745,6 +1749,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         i2c_hid::poll();
         input::poll_serial();
         net::poll();
+        vr_host::poll();
 
         if defer_zims && shared.borrow().desktop.is_visible(desktop::AppId::Kiwix) {
             defer_zims = false;
@@ -2433,6 +2438,62 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                     }
                     let body = desktop::format_desktop_state_json(&shared.borrow().desktop);
                     net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                }
+                net::PendingHttpAction::VrPairApprove { conn_idx, code } => {
+                    match vr_host::approve_pending_pairing(code) {
+                        Ok(msg) => {
+                            let body = format!(
+                                "{{\"ok\":true,\"message\":\"{}\"}}\n",
+                                tools::json_escape(&msg)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                        Err(err) => {
+                            let body = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&err)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "400 Bad Request",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                net::PendingHttpAction::VrPairDeny { conn_idx } => {
+                    match vr_host::deny_pending_pairing() {
+                        Ok(msg) => {
+                            let body = format!(
+                                "{{\"ok\":true,\"message\":\"{}\"}}\n",
+                                tools::json_escape(&msg)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                        Err(err) => {
+                            let body = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&err)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "400 Bad Request",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -4226,7 +4287,11 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                     smp::idle_wait_tick();
                 }
             }
-        } else if !guest_busy && !net::has_pending_tx() && !nvme::background::ready_before_idle() {
+        } else if !guest_busy
+            && !net::has_pending_tx()
+            && !vr_host::is_busy()
+            && !nvme::background::ready_before_idle()
+        {
             smp::idle_wait_tick();
         }
     }

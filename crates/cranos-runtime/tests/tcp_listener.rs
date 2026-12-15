@@ -11,6 +11,7 @@ use listener::{ApiConn, ApiConnState};
 static LAST_REMOTE_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
 const API_PORT: u16 = 8080;
 const VNC_PORT: u16 = 5900;
+const CRANVR_PORT: u16 = 9950;
 const TCP_MSS: usize = 1460;
 const TCP_SYN: u8 = 2;
 const TCP_ACK: u8 = 16;
@@ -56,6 +57,9 @@ struct NetStack {
     port: u16,
     requests: Vec<Vec<u8>>,
     replies: Vec<Reply>,
+    vr_accepted: u32,
+    vr_rx: Vec<Vec<u8>>,
+    vr_closed: u32,
 }
 
 impl NetStack {
@@ -66,11 +70,32 @@ impl NetStack {
             port,
             requests: vec![],
             replies: vec![],
+            vr_accepted: 0,
+            vr_rx: vec![],
+            vr_closed: 0,
         }
     }
     fn pump_tx(&mut self, _: usize) {}
     fn vnc_port(&self) -> u16 {
         VNC_PORT
+    }
+    fn on_vr_accept(&mut self, idx: usize) {
+        self.vr_accepted += 1;
+        self.api_conns[idx].vr_conn_id = self.vr_accepted;
+    }
+    fn on_vr_rx(&mut self, idx: usize) {
+        let data = std::mem::take(&mut self.api_conns[idx].rx_buf);
+        if !data.is_empty() {
+            self.vr_rx.push(data);
+        }
+    }
+    fn on_vr_close(&mut self, idx: usize) {
+        if self.api_conns[idx].kind == listener::ConnKind::CranVr
+            && self.api_conns[idx].vr_conn_id != 0
+        {
+            self.api_conns[idx].vr_conn_id = 0;
+            self.vr_closed += 1;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -240,4 +265,21 @@ fn receive_limit_never_acknowledges_dropped_bytes() {
     let reset = n.replies.last().unwrap();
     assert_eq!(reset.ack, 31);
     assert_eq!(reset.flags, TCP_RST | TCP_ACK);
+}
+
+#[test]
+fn cranvr_listener_accepts_streams_bytes_and_notifies_close() {
+    let mut n = NetStack::new(CRANVR_PORT);
+    let ack = n.open(700);
+    assert_eq!(n.vr_accepted, 0);
+    n.packet(TCP_ACK, 701, ack, b"CRNV\x1a\x00");
+    assert_eq!(n.vr_accepted, 1);
+    assert_eq!(n.vr_rx, vec![b"CRNV\x1a\x00".to_vec()]);
+    assert!(n.api_conns[0].rx_buf.is_empty());
+    // Delayed SYN must not drop the live CranVR session.
+    n.packet(TCP_SYN, 700, 0, &[]);
+    assert_eq!(n.vr_closed, 0);
+    n.packet(TCP_ACK | TCP_FIN, 707, ack, &[]);
+    assert_eq!(n.vr_closed, 1);
+    assert!(n.api_conns[0].state == ApiConnState::Free);
 }

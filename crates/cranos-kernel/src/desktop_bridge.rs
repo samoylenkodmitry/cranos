@@ -11,9 +11,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::host_desktop::{
-    BridgeStatus, CatalogItem, CursorSnapshot, DesktopPixelFormat, DisplayRectPx,
-    HostDesktopPolicy, HostInputAction, TrackedWindow, WindowDescriptor, WindowIdentity,
-    MAX_KEY_TEXT_BYTES, MAX_NOTIFY_BYTES, MAX_SNAPSHOT_BYTES, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+    BridgeStatus, CatalogItem, DesktopPixelFormat, DisplayRectPx, HostDesktopPolicy,
+    HostInputAction, TrackedWindow, WindowDescriptor, WindowIdentity, MAX_KEY_TEXT_BYTES,
+    MAX_NOTIFY_BYTES, MAX_SNAPSHOT_BYTES, MOD_ALT, MOD_CTRL, MOD_SHIFT,
 };
 
 use crate::desktop::{ALL_APPS, AppId, TOP_BAR_H};
@@ -26,7 +26,6 @@ use crate::ui::{UiAction, UiShared};
 const MAX_PENDING_ACTIONS: usize = 32;
 
 /// Metadata for a captured bare-metal desktop or isolated window snapshot.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CapturedFrameMeta {
     pub content_seq: u64,
@@ -38,16 +37,11 @@ pub struct CapturedFrameMeta {
     pub byte_len: usize,
 }
 
-/// Snapshot of CranOS's bare-metal desktop geometry, cursor, windows, and app catalog.
-#[allow(dead_code)]
+/// Snapshot of CranOS's bare-metal desktop geometry, windows, and app catalog.
 #[derive(Clone, Debug)]
 pub struct DesktopStateView {
-    pub grant_id: u64,
     pub width: u32,
     pub height: u32,
-    pub pixel_format: DesktopPixelFormat,
-    pub content_seq: u64,
-    pub cursor: CursorSnapshot,
     pub windows: Vec<TrackedWindow>,
     pub catalog: Vec<CatalogItem>,
 }
@@ -88,6 +82,7 @@ impl BridgeState {
 
 static BRIDGE: SpinMutex<BridgeState> = SpinMutex::new(BridgeState::new());
 static GRANT_ACTIVE_HINT: AtomicBool = AtomicBool::new(false);
+static PENDING_TOAST_HINT: AtomicBool = AtomicBool::new(false);
 
 fn emit_input_actions(actions: &[HostInputAction]) {
     for &action in actions {
@@ -173,10 +168,14 @@ pub fn status_json() -> String {
 /// 2. Syncs generation-checked native + live-guest window descriptors and catalog entries when a
 ///    host desktop session grant is active (zero work when inactive).
 pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
-    if !GRANT_ACTIVE_HINT.load(Ordering::Acquire) {
+    let grant_active = GRANT_ACTIVE_HINT.load(Ordering::Acquire);
+    let has_toast = PENDING_TOAST_HINT.swap(false, Ordering::AcqRel);
+    if !grant_active && !has_toast {
         return false;
     }
-    fb::sync_initial_desktop_snapshot_on_bsp();
+    if grant_active {
+        fb::sync_initial_desktop_snapshot_on_bsp();
+    }
 
     let pending: Vec<PendingBridgeAction> = {
         let mut st = BRIDGE.lock();
@@ -202,6 +201,12 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
                 changed = true;
             }
         }
+    }
+    if !grant_active {
+        if changed {
+            shared.notify();
+        }
+        return changed;
     }
 
     let (disp_w, disp_h) = fb::screen_dims();
@@ -315,36 +320,22 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
 }
 
 /// Returns the current desktop state, windows, cursor, and app catalog for an active grant.
-#[allow(dead_code)]
 pub fn state_snapshot(grant_id: u64) -> Result<DesktopStateView, BridgeStatus> {
     let mut st = BRIDGE.lock();
     if !st.policy.is_grant_valid(grant_id) {
         st.denied_calls = st.denied_calls.wrapping_add(1);
         return Err(BridgeStatus::Denied);
     }
-    let (width, height, pixel_format) =
-        fb::live_fb_info().map_or((0, 0, DesktopPixelFormat::Bgrx8), |i| {
-            let fmt = if i.is_bgrx {
-                DesktopPixelFormat::Bgrx8
-            } else {
-                DesktopPixelFormat::Rgbx8
-            };
-            (i.width, i.height, fmt)
-        });
+    let (width, height) = fb::screen_dims();
     Ok(DesktopStateView {
-        grant_id,
         width,
         height,
-        pixel_format,
-        content_seq: fb::content_seq(),
-        cursor: fb::cursor_snapshot(),
         windows: st.policy.windows().to_vec(),
         catalog: st.catalog.clone(),
     })
 }
 
 /// Focuses a generation-checked native CranOS or live guest window; rejects stale IDs.
-#[allow(dead_code)]
 pub fn focus_window(grant_id: u64, window_id: u32) -> Result<(), BridgeStatus> {
     let identity = {
         let mut st = BRIDGE.lock();
@@ -384,7 +375,6 @@ pub fn focus_window(grant_id: u64, window_id: u32) -> Result<(), BridgeStatus> {
 }
 
 /// Injects normalized VR pointer coordinates, button mask, and vertical scroll into CranOS.
-#[allow(dead_code)]
 pub fn inject_mouse(
     grant_id: u64,
     hit: bool,
@@ -408,7 +398,6 @@ pub fn inject_mouse(
 }
 
 /// Injects Unicode text into the focused CranOS desktop window.
-#[allow(dead_code)]
 pub fn inject_key_text(grant_id: u64, text: &str) -> Result<(), BridgeStatus> {
     if text.is_empty() || text.len() > MAX_KEY_TEXT_BYTES {
         return Err(BridgeStatus::Invalid);
@@ -435,7 +424,6 @@ pub fn inject_key_text(grant_id: u64, text: &str) -> Result<(), BridgeStatus> {
 }
 
 /// Injects a physical CranVR `KeyCode` tap (`0..=72`) with modifier bitmask into CranOS.
-#[allow(dead_code)]
 pub fn inject_key(grant_id: u64, code: u16, modifiers: u8) -> Result<(), BridgeStatus> {
     let mod_action = {
         let mut st = BRIDGE.lock();
@@ -469,7 +457,6 @@ pub fn inject_key(grant_id: u64, code: u16, modifiers: u8) -> Result<(), BridgeS
 }
 
 /// Releases all held mouse buttons and modifier keys for `grant_id`.
-#[allow(dead_code)]
 pub fn release_inputs(grant_id: u64) -> Result<(), BridgeStatus> {
     let actions = {
         let mut st = BRIDGE.lock();
@@ -484,7 +471,6 @@ pub fn release_inputs(grant_id: u64) -> Result<(), BridgeStatus> {
 }
 
 /// Queues a CranOS app, Linux guest, or layout/workspace action from the VR hand menu.
-#[allow(dead_code)]
 pub fn run_catalog_action(
     grant_id: u64,
     id: &str,
@@ -545,8 +531,21 @@ pub fn run_catalog_action(
     }
 }
 
+/// Shows a short toast banner on the CranOS desktop (usable before a session grant exists,
+/// such as displaying a 6-digit CranVR pairing approval code).
+pub fn show_host_toast(message: &str) {
+    if message.is_empty() {
+        return;
+    }
+    let truncated: String = message.chars().take(MAX_NOTIFY_BYTES).collect();
+    BRIDGE
+        .lock()
+        .push_pending(PendingBridgeAction::Toast(truncated));
+    PENDING_TOAST_HINT.store(true, Ordering::Release);
+}
+
 /// Shows a short toast banner on the CranOS desktop.
-#[allow(dead_code)]
+#[expect(dead_code)]
 pub fn notify(grant_id: u64, message: &str) -> Result<(), BridgeStatus> {
     if message.is_empty() || message.len() > MAX_NOTIFY_BYTES {
         return Err(BridgeStatus::Invalid);
@@ -562,7 +561,6 @@ pub fn notify(grant_id: u64, message: &str) -> Result<(), BridgeStatus> {
 
 /// Streams a completed tear-free CranOS desktop snapshot directly via `write_chunk(offset, bytes)`
 /// with zero heap allocation on the hot path, returning `Err(Unchanged)` when pixels did not move.
-#[allow(dead_code)]
 pub fn capture_display(
     grant_id: u64,
     after_content_seq: u64,
@@ -620,7 +618,6 @@ pub fn capture_display(
 
 /// Streams an isolated window surface (`LiveSurface` directly from `ImageBitmap`, or unoccluded
 /// native CranOS window row-by-row) with zero occlusion leaks and zero heap allocation.
-#[allow(dead_code)]
 pub fn capture_window(
     grant_id: u64,
     window_id: u32,
@@ -752,7 +749,6 @@ pub fn capture_window(
     }
 }
 
-#[allow(dead_code)]
 fn char_to_keycode(ch: char) -> Option<KeyCode> {
     match ch {
         '\n' | '\r' => Some(KeyCode::Enter),
@@ -764,7 +760,6 @@ fn char_to_keycode(ch: char) -> Option<KeyCode> {
     }
 }
 
-#[allow(dead_code)]
 fn map_cranvr_keycode(code: u16, shift: bool) -> Option<KeyCode> {
     match code {
         0..=25 => {

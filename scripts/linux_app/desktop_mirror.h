@@ -22,7 +22,8 @@ struct desktop_mirror {
 
 static inline int vr_session(void) {
     const char *port = getenv("CRANOS_VR_PORT");
-    return port && *port;
+    const char *bus = getenv("CRANOS_VR_BUS_DEVICE");
+    return (port && *port) || (bus && *bus);
 }
 
 static inline struct desktop_mirror mirror_watch(void) {

@@ -65,6 +65,7 @@ jobs:
           "${mirror[@]}"
           CRANOS_VR_PORT=9950 CRANOS_VR_MIRROR_FPS=0 "${mirror[@]}"
           CRANOS_VR_PORT=9950 "${mirror[@]}"
+          CRANOS_VR_BUS_DEVICE=/dev/hvc1 "${mirror[@]}"
           CRANOS_VR_PORT=9950 CRANOS_NVENC_SOCKET="$RUNNER_TEMP/encoder socket" "${mirror[@]}"
           CRANOS_VR_PORT=9950 CRANOS_NVENC_SOCKET="$RUNNER_TEMP/encoder socket" CRANOS_VR_MIRROR_FPS=0 "${mirror[@]}"
           CRANOS_VR_PORT=9950 xvfb-run -a -s "-screen 0 320x200x24 -extension DAMAGE" "$RUNNER_TEMP/mirror"

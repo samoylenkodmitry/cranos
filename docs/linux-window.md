@@ -164,11 +164,30 @@ python3 scripts/test_live_guest.py HOST --capture NEW_DIRECTORY --chat
 The test measures the interval from host input routing to the end of the first focused compositor presentation with a corresponding guest frame. The reported p95 covers 20 arrow keys. It excludes network transit and physical scanout. The `max_tick_us` statistic measures the largest interval between desktop passes during the session. That interval includes time spent in HTTP handlers and inference.
 
 
+## SteamVR through the CranOS host
+
+The image builder accepts `--vr-bus` with `--steam`, `--venus` and a compatible
+`--cranvr-nvenc-host` executable. The SteamVR installation also needs the Vulkan
+layer and the driver. The builder adds `+render=venus+nvenc+vrbus` to the Steam
+entry and to a shared Venus entry that includes Steam. The `--web` option
+grants Steam its own network access for sign-in and downloads. A build without
+guest networking takes the guest kernel release from `--wine`. The headset
+uses the host connection in both cases. The `--vr-peer` option selects the
+separate guest server and excludes `--vr-bus`.
+
+The guest launcher resolves the encoder at `0xd0005000` and the VR bus at
+`0xd0006000` before it grants access to the application user. Linux 6.18 can
+expose parentless HVC terminals. The launcher then matches platform resources
+in `/proc/iomem` to virtio ports. It reads the console numbers from a temporary
+read-only debugfs mount. This fallback requires exactly two live terminals.
+The launcher exits with status 76 on missing or ambiguous device assignments.
+The client waits for the host to accept the game before opening the encoder.
+
 ## Graphics checks
 
 The launcher advertises native XRGB support through `CRANOS_XRGB=1`. Older images still send RGBA. A new image keeps the RGBA path when an older host launches it. The X11 bridge uses XDamage notifications and periodically checks for missing updates.
 
-The X11 bridge and native Wayland compositor limit desktop updates to two per second during a VR stream. A guest with `CRANOS_VR_PORT` tracks the encoder session. The listening server alone leaves the display at its usual rate.
+The X11 bridge and native Wayland compositor limit desktop updates to two per second during a VR stream. A guest with `CRANOS_VR_BUS_DEVICE` or `CRANOS_VR_PORT` tracks the encoder session. The listening server alone leaves the display at its usual rate.
 
 The native Wayland compositor selects each new VR window when its first content becomes visible. A launcher can repaint in the background without covering the companion window. Left Alt+Tab cycles through visible windows. The compositor restores another window when the active one closes. A client can draw the entire window in a child surface. A synchronized child waits for its parent commit. This selection policy applies before the encoder connects and when pacing is disabled. The X11 bridge captures the window order inside the X server.
 

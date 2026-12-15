@@ -148,7 +148,8 @@ int main(void) {
         assert(!setenv("CRANOS_NVENC_DEVICE", tty, 1));
     }
     assert(!setenv("CRANOS_XRGB", "1", 1));
-    paced = getenv("CRANOS_VR_PORT") && !getenv("CRANOS_VR_MIRROR_FPS");
+    paced = (getenv("CRANOS_VR_PORT") || getenv("CRANOS_VR_BUS_DEVICE")) &&
+        !getenv("CRANOS_VR_MIRROR_FPS");
     struct desktop_mirror watch = mirror_watch();
     if (paced && !path) {
         assert(watch.fd >= 0);

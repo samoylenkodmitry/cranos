@@ -30,15 +30,19 @@ def run_net_block(root: Path, env_prefix: str) -> subprocess.CompletedProcess[st
     )
 
 
-def run_nvenc_block(root: Path) -> subprocess.CompletedProcess[str]:
-    script = re.sub(r"/(dev|sys)/(?=hvc|class/tty|\$)", f"{root}/\\1/", NVENC_BLOCK)
+def run_nvenc_block(root: Path, *, bus=False) -> subprocess.CompletedProcess[str]:
+    script = re.sub(r"/(dev|sys)/(?=hvc|class/tty|class/virtio-ports|\$)", f"{root}/\\1/", NVENC_BLOCK)
+    script = script.replace("/proc/iomem", str(root / "iomem")).replace(
+        "/sys/kernel/debug", str(root / "debug"))
     prelude = (
         "set -euo pipefail; "
+        "mount() { :; }; umount() { :; }; "
+        f"CRANOS_VR_BUS={int(bus)}; "
         "chown() { :; }; chmod() { :; }; "
         "CRANOS_NVENC=1; "
     )
     return subprocess.run(
-        ["bash", "-c", prelude + script + '\nprintf "%s\\n" "${CRANOS_NVENC_DEVICE:-}"'],
+        ["bash", "-c", prelude + script + '\nprintf "%s\\n" "${CRANOS_NVENC_DEVICE:-}" "${CRANOS_VR_BUS_DEVICE:-}"'],
         text=True,
         capture_output=True,
         start_new_session=True,
@@ -92,8 +96,29 @@ class ImageCatalogTests(unittest.TestCase):
                     self.assertEqual("export CRANOS_NVENC=1" in script, mode == "venus")
                 self.assertFalse(any("+vr=" in r or "+home=" in r for r in rows if r not in steam))
 
+    def test_vr_bus_grant_is_independent_of_steam_web_access(self):
+        sys.path.insert(0, str(HERE))
+        try:
+            from build import parse_args
+        finally:
+            sys.path.pop(0)
+        for online in (False, True):
+            _, catalog = parse_args([
+                "--out", "unused", "--steam", ".", "--venus", ".", "--vr-bus",
+                "--cranvr-nvenc-host", sys.executable, "--share", "chrome,steam",
+                "--web" if online else "--wine", "test",
+            ])
+            for row in catalog.splitlines():
+                spec = row.split()[1]
+                self.assertEqual("+nvenc+vrbus" in spec, spec.startswith(("steam+", "shared+")))
+                self.assertEqual("+web" in spec, online and spec.startswith(("steam+", "chrome+")))
+                self.assertNotIn("+vr=", spec)
+
     def test_invalid_image_options_fail_before_staging(self):
         for flags, message in (
+            (["--vr-bus"], "--vr-bus needs --venus"),
+            (["--vr-bus", "--venus", "."], "--vr-bus needs --steam"),
+            (["--vr-bus", "--vr-peer", "192.168.1.42"], "excludes --vr-peer"),
             (["--direct-gpu"], "guest kernel release"),
             (["--direct-gpu", "one", "--wine", "two"], "same kernel release"),
             (["--direct-gpu", "one", "--lavapipe", "."], "--lavapipe"),
@@ -366,6 +391,49 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             (root / "sys/class/tty").mkdir(parents=True)
             res = run_nvenc_block(root)
             self.assertEqual(res.returncode, 76, (res.stdout, res.stderr))
+
+    def test_vr_bus_matches_console_roles_and_never_selects_a_single_live_tty(self):
+        for addresses, ok in (
+            (["d0006000", "other", "d0005000"], True),
+            (["d0006000", "d0006000", "d0005000"], False),
+            (["d0005000"], False),
+            (["d0006000"], False),
+            ([None, None], False),
+        ):
+            with self.subTest(addresses=addresses), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                self._make_hvc_tree(root, dict(enumerate((True, a) for a in addresses)))
+                res = run_nvenc_block(root, bus=True)
+                self.assertEqual(res.returncode, 0 if ok else 76, res.stderr)
+                if ok:
+                    self.assertEqual(res.stdout.split(), [str(root / "dev/hvc2"), str(root / "dev/hvc0")])
+                self.assertEqual(run_net_block(root, "CRANOS_VR_BUS=1").returncode, 0)
+
+    def test_parentless_ttys_resolve_from_platform_resources_in_either_order(self):
+        for terminals in ((1, 2), (2, 1), (1, 1), (3, 2)):
+            with self.subTest(terminals=terminals), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                self._make_hvc_tree(root, {i: (i < 2, None) for i in range(8)})
+                (root / "iomem").write_text(
+                    "  d0005000-d0005fff : virtio-mmio.4\n"
+                    "    d0005000-d0005fff : virtio-mmio.4 virtio-mmio.4\n"
+                    "  d0006000-d0006fff : virtio-mmio.5\n")
+                ports = root / "sys/class/virtio-ports"
+                debug = root / "debug/virtio-ports"
+                ports.mkdir()
+                debug.mkdir(parents=True)
+                for index, terminal in enumerate(terminals):
+                    name = f"vport{index}p0"
+                    device = root / f"virtio-mmio.{index+4}/virtio{index}/virtio-ports/{name}"
+                    device.mkdir(parents=True)
+                    (ports / name).symlink_to(device)
+                    (debug / name).write_text(f"is_console: yes\nconsole_vtermno: {terminal}\n")
+                res = run_nvenc_block(root, bus=True)
+                if set(terminals) == {1, 2}:
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(res.stdout.split(), [str(root / f"dev/hvc{n-1}") for n in terminals])
+                else:
+                    self.assertEqual(res.returncode, 76, res.stderr)
 
     def test_vr_network_guard_requires_executable_net_helper(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -656,6 +724,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             long_config = "dxgi.syncInterval=2;" * 12
             for extra, debug, config in (
                 ({}, "", profile),
+                ({"CRANOS_VR_BUS_DEVICE": "/dev/zero"}, "", profile),
                 ({"DXVK_CONFIG": existing}, "", existing + ";" + profile),
                 ({"DXVK_DEBUG": "capture"}, "capture", profile),
                 ({"DXVK_CONFIG": long_config}, "markers", long_config),
@@ -673,7 +742,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                         "WINEPREFIX": str(prefix),
                         "CRANOS_VENUS": "1",
                         "CRANOS_NVENC_DEVICE": "/dev/null",
-                        "CRANOS_VR_PORT": "9950",
+                        **({} if "CRANOS_VR_BUS_DEVICE" in extra else {"CRANOS_VR_PORT": "9950"}),
                         "CRANVR_SLOT_SOCKET": str(sock_file),
                         "CRANVR_CONTROL_FILE": str(ctrl_file),
                         "CRANVR_EYE_HEIGHT": "1094",
@@ -682,11 +751,12 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
                 lines = log_file.read_text(encoding="utf-8").splitlines()
+                transport = "--cranos-vr-bus /dev/zero" if "CRANOS_VR_BUS_DEVICE" in extra else "--port 9950"
                 self.assertTrue(
                     any(
                         f"HOST:--cranos-nvenc-device /dev/null --drm-node /dev/dri/renderD128 "
                         f"--slot-socket {sock_file} --control-file {ctrl_file} "
-                        f"--port 9950 --fps 90 --eye-width 1024 --mbps 80 --eye-height 1094" in line
+                        f"{transport} --fps 90 --eye-width 1024 --mbps 80 --eye-height 1094" in line
                         for line in lines
                     ),
                     lines,

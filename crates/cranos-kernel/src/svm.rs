@@ -1374,8 +1374,15 @@ impl VmExecState<'_> {
                     _ => ring0::cpuid_read(leaf, sub),
                 };
                 if leaf == 1 {
-                    // Hide MWAIT, x2APIC, XSAVE, OSXSAVE, AVX, F16C; expose HYPERVISOR.
-                    let hide = (1 << 3) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
+                    // Hide MWAIT, FMA, x2APIC, TSC-Deadline, XSAVE, OSXSAVE, AVX, F16C; expose HYPERVISOR.
+                    let hide = (1 << 3)
+                        | (1 << 12)
+                        | (1 << 21)
+                        | (1 << 24)
+                        | (1 << 26)
+                        | (1 << 27)
+                        | (1 << 28)
+                        | (1 << 29);
                     c = (c & !hide) | (1 << 31);
                 } else if leaf == 7 && sub == 0 {
                     // Hide AVX2 and AVX-512 feature bits matching cleared XSAVE/AVX above.

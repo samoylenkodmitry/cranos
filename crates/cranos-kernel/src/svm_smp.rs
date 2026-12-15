@@ -912,9 +912,17 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     if leaf == 0 {
                         a = a.min(0x9);
                     } else if leaf == 1 {
-                        // Hide MWAIT, x2APIC, XSAVE, OSXSAVE, AVX, F16C; expose HYPERVISOR, APIC, HTT.
-                        let hide =
-                            (1 << 3) | (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
+                        // Hide MWAIT, FMA, x2APIC, TSC-Deadline, XSAVE, OSXSAVE, AVX, F16C;
+                        // expose HYPERVISOR, APIC, HTT. VirtualLapic implements classic LAPIC
+                        // timer (0x380/0x390), not MSR_IA32_TSC_DEADLINE (0x6E0).
+                        let hide = (1 << 3)
+                            | (1 << 12)
+                            | (1 << 21)
+                            | (1 << 24)
+                            | (1 << 26)
+                            | (1 << 27)
+                            | (1 << 28)
+                            | (1 << 29);
                         c = (c & !hide) | (1 << 31);
                         b = (b & 0x0000_FFFF)
                             | ((vcpu_id as u32) << 24)

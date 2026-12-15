@@ -288,7 +288,7 @@ static int wait_pixel(const char *path, unsigned long expected) {
 // after the first cyan image at the new size, before sending any keys.
 static int check_busy_resize(const char *path) {
     send_ev(5, 896, 645);
-    uint64_t deadline = monotonic_ns() + 10000000000ULL;
+    uint64_t deadline = monotonic_ns() + 25000000000ULL;
     ino_t previous = 0;
     unsigned samples = 0;
     while (monotonic_ns() < deadline) {
@@ -312,7 +312,7 @@ static int check_busy_resize(const char *path) {
             printf("Busy resize sample %u expected cyan, got %06lx\n", samples + 1, color);
             return 0;
         }
-        if (++samples == 16) {
+        if (++samples == 120) {
             printf("PASS_BUSY_RESIZE 896x645 samples=%u\n", samples);
             return 1;
         }

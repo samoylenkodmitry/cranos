@@ -374,6 +374,99 @@ static void check_mirror(struct surface_state *s, struct wl_resource *one,
     puts("PASS mirror pacing, superseded buffer release, unmap, final frame and input");
 }
 
+static struct surface_state *window(void) {
+    struct surface_state *s = surface();
+    s->xdg_toplevel = wl_resource_create(client, &xdg_toplevel_interface, 1, 0);
+    assert(s->xdg_toplevel);
+    wl_resource_set_implementation(s->xdg_toplevel, &toplevel_impl, s, xdg_toplevel_destroy_handler);
+    return s;
+}
+
+static void cycle_window(void) {
+    const uint64_t alt = (3ULL << 48) | ((uint64_t)KEY_LEFTALT << 24);
+    const uint64_t tab = (3ULL << 48) | ((uint64_t)KEY_TAB << 24);
+    dispatch_input_event(&srv, alt | 1);
+    dispatch_input_event(&srv, tab | 1);
+    dispatch_input_event(&srv, tab);
+    dispatch_input_event(&srv, alt);
+}
+
+static void check_vr_windows(struct wl_resource *buf) {
+    assert(!setenv("CRANOS_VR_PORT", "", 1));
+    configure_desktop(&srv);
+    assert(!srv.switch_windows);
+    assert(!setenv("CRANOS_VR_PORT", "9950", 1));
+    assert(!setenv("CRANOS_VR_MIRROR_FPS", "0", 1));
+    configure_desktop(&srv);
+    assert(srv.switch_windows && !srv.mirror.interval);
+    srv.seat_focused = 1;
+    srv.canvas = calloc((size_t)srv.width * srv.height, sizeof(*srv.canvas));
+    assert(srv.canvas);
+    struct surface_state *launcher = window(), *game = window(), *child = surface();
+    subcompositor_get_subsurface(client, NULL, 0, child->resource, game->resource);
+
+    pixels[0] = 0xffffffff;
+    commit(launcher, buf);
+    advance(VK_SUCCESS);
+    expect_release(buf);
+    assert(srv.focused_surface == launcher && srv.canvas[0] == 0xffffffff);
+    assert(!next_window(&srv, launcher));
+
+    // No second frame. The parent commits before the paced GPU readback.
+    srv.mirror = (struct desktop_mirror){.fd = -1, .streaming = 1,
+        .interval = 500000000, .next = UINT64_MAX};
+    commit(child, buf);
+    surface_commit(client, game->resource);
+    assert(!busy && srv.focused_surface == launcher);
+    srv.mirror.next = 0;
+    retry_mirror(&srv);
+    pixels[0] = 0xff334477;
+    advance(VK_SUCCESS);
+    expect_release(buf);
+    assert(srv.focused_surface == game && srv.pointer_surface == game);
+    assert(srv.canvas[0] == 0xff334477);
+
+    // A background repaint stays available for the user's next switch.
+    pixels[0] = 0xff887711;
+    srv.mirror.next = 0;
+    commit(launcher, buf);
+    advance(VK_SUCCESS);
+    expect_release(buf);
+    assert(srv.focused_surface == game && srv.canvas[0] == 0xff334477);
+    cycle_window();
+    assert(srv.focused_surface == launcher && srv.canvas[0] == 0xff887711);
+    cycle_window();
+    assert(srv.focused_surface == game && srv.canvas[0] == 0xff334477);
+
+    // The GPU completes before the parent commit this time.
+    commit(child, NULL);
+    assert(srv.focused_surface == game && srv.canvas[0] == 0xff334477);
+    surface_commit(client, game->resource);
+    assert(srv.focused_surface == launcher && !next_window(&srv, launcher));
+    assert(srv.canvas[0] == 0xff887711);
+    pixels[0] = 0xff337744;
+    commit(child, buf);
+    advance(VK_SUCCESS);
+    expect_release(buf);
+    assert(srv.focused_surface == launcher && !next_window(&srv, launcher));
+    surface_commit(client, game->resource);
+    assert(srv.focused_surface == game);
+    assert(srv.canvas[0] == 0xff337744);
+    wl_resource_destroy(game->xdg_toplevel);
+    assert(srv.focused_surface == launcher && srv.pointer_surface == launcher);
+    assert(srv.canvas[0] == 0xff887711);
+    // A directly drawn toplevel needs no parent commit. Closing it
+    // must also restore the last image from the background client.
+    struct surface_state *other = window();
+    commit(other, buf);
+    advance(VK_SUCCESS);
+    expect_release(buf);
+    assert(srv.focused_surface == other && srv.canvas[0] == 0xff337744);
+    commit(other, NULL);
+    assert(srv.focused_surface == launcher && srv.canvas[0] == 0xff887711);
+    puts("PASS VR launcher, paced child, background repaint, Alt+Tab and close");
+}
+
 static void check_output_retirement(void) {
     int pair[2];
     assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
@@ -517,8 +610,11 @@ int main(void) {
     assert(b->pixels[0] == 0xffff0000);
     expect_release(third);
 
+    check_vr_windows(second);
     wl_event_source_remove(srv.fence_timer);
+    srv.shutting_down = 1;
     wl_client_destroy(client);
+    free(srv.canvas);
     close(wire);
     wl_display_destroy(srv.display);
     puts("PASS asynchronous producer and GPU fences, release order, cancellation and retry");

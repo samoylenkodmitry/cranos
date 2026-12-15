@@ -364,8 +364,10 @@ compare=(python3 scripts/test_venus_guest.py core.img --kernel /boot/vmlinuz-lin
 ```
 
 The animated test resizes the guest to 896 by 645 after the first WebGPU
-frame. The observer waits for cyan at the new size and then checks 16
+frame. The observer waits for cyan at the new size and then checks 120
 distinct frame dumps for the same color before testing the four key presses.
+A Linux KVM run with the old launcher first showed black at sample 24.
+The previous 16 samples missed that failure.
 Input timing probes keep their original size and event order.
 
 The Chrome launcher requests double buffering with Venus on Wayland.

@@ -38,6 +38,7 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_NVENC_READ_CHUNK    = 24,
     CRANOS_GPU_OP_RENDERER_DRAIN      = 25,
     CRANOS_GPU_OP_DISPLAY_COPY        = 26,
+    CRANOS_GPU_OP_FENCE_READY         = 27,
 };
 
 enum cranos_gpu_status {
@@ -70,6 +71,9 @@ struct cranos_gpu_hello_resp {
 };
 
 #define CRANOS_GPU_CLIENT_FLAG_RENDERER_DRAIN 1u
+/* CLIENT_OPEN request and response. Allow FENCE_READY with seq zero.
+ * Ordinary POLL_FENCES requests and responses remain independent. */
+#define CRANOS_GPU_CLIENT_FLAG_FENCE_READY 2u
 
 struct cranos_gpu_client_open_resp {
     uint32_t worker_pid;

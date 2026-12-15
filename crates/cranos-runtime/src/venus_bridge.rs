@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::gpu_protocol::{
-    CLIENT_FLAG_RENDERER_DRAIN, ClientOpenResp, CreateBlobReq, FenceEvent, FenceSubmissionLedger, Frame, FrameDecoder, GrantedBlobPageTable,
+    CLIENT_FLAG_FENCE_READY, CLIENT_FLAG_RENDERER_DRAIN, ClientOpenResp, CreateBlobReq, FenceEvent, FenceSubmissionLedger, Frame, FrameDecoder, GrantedBlobPageTable,
     HelloResp, MapBlobResp, Opcode, ServiceBackingRegions, WireStatus,
 };
 use crate::gpu_service::{
@@ -348,6 +348,7 @@ struct ClientState {
     scanout_h: u32,
     opened: bool,
     dead: bool,
+    fence_ready: bool,
     poll_fences_inflight: bool,
     last_fence_poll_ns: Option<u64>,
     contexts: Vec<u32>,
@@ -384,6 +385,7 @@ pub struct VenusBridge {
     next_resource_incarnation: u64,
     display_copies: u64,
     service_fence_polls: u64,
+    fence_notifications: u64,
     next_revocation_id: u64,
     backing_regions: ServiceBackingRegions,
     hello: Option<HelloResp>,
@@ -415,6 +417,7 @@ impl VenusBridge {
             next_resource_incarnation: 1,
             display_copies: 0,
             service_fence_polls: 0,
+            fence_notifications: 0,
             next_revocation_id: 1,
             backing_regions,
             hello: None,
@@ -583,6 +586,11 @@ impl VenusBridge {
         let n = self.poll_waiting_fences_paced(now_ns, FENCE_POLL_INTERVAL_NS)?;
         self.service_fence_polls = self.service_fence_polls.saturating_add(n as u64);
         Ok(self.has_service_tx())
+    }
+
+    /// Valid unsolicited batches from the owning renderer.
+    pub fn fence_notifications(&self) -> u64 {
+        self.fence_notifications
     }
 
     /// Number of polls scheduled by the service CPU without a desktop pass.
@@ -757,6 +765,7 @@ impl VenusBridge {
             scanout_h: scanout_h.max(64),
             opened: false,
             dead: false,
+            fence_ready: false,
             poll_fences_inflight: false,
             last_fence_poll_ns: None,
             contexts: Vec::new(),
@@ -1640,10 +1649,11 @@ impl VenusBridge {
                 {
                     if status == WireStatus::Ok {
                         c.opened = true;
-                        if ClientOpenResp::decode(&frame.payload)
-                            .is_ok_and(|r| r.flags & CLIENT_FLAG_RENDERER_DRAIN != 0)
-                        {
-                            self.renderer_drain = RendererDrain::Available;
+                        if let Ok(resp) = ClientOpenResp::decode(&frame.payload) {
+                            c.fence_ready = resp.flags & CLIENT_FLAG_FENCE_READY != 0;
+                            if resp.flags & CLIENT_FLAG_RENDERER_DRAIN != 0 {
+                                self.renderer_drain = RendererDrain::Available;
+                            }
                         }
                     } else {
                         c.dead = true;
@@ -1666,6 +1676,27 @@ impl VenusBridge {
             }
             Opcode::ClientClose | Opcode::UnmapBlob | Opcode::ConfirmRevocation => {
                 return Ok(None);
+            }
+            Opcode::FenceReady => {
+                // A notification never answers a pending poll. The matching
+                // POLL_FENCES reply may still carry other completions.
+                if frame.header.seq != 0 || status != WireStatus::Ok || frame.payload.is_empty() {
+                    return Ok(None);
+                }
+                let Some(grant) = self.clients.iter().find(|c| {
+                    c.grant.client_generation == u64::from(frame.header.client_generation)
+                        && c.opened && c.fence_ready && !c.dead
+                }).map(|c| c.grant) else {
+                    return Ok(None);
+                };
+                let Ok(events) = FenceEvent::decode_list(&frame.payload) else {
+                    return Ok(None);
+                };
+                self.fence_notifications = self.fence_notifications.saturating_add(1);
+                for event in events {
+                    self.retire_fence_event(grant, event);
+                }
+                return Ok(Some(grant));
             }
             Opcode::CreateFence | Opcode::PollFences => {
                 let client_idx = self

@@ -449,6 +449,40 @@ The guest wheel sample covers only the longest fence during scrolling.
 The two statistics cover different intervals. The temporary directory
 holds the raw trace until the test exits.
 
+## Renderer fence notifications
+
+The host requests `FENCE_READY` during `CLIENT_OPEN`. The supervisor
+confirms support in the open reply. Older peers continue to use explicit
+polls. Each participating worker enables virglrenderer thread sync and
+watches its own context descriptors alongside its command socket. The
+renderer owns the descriptors. The worker removes each watch before
+context destruction.
+
+A readable descriptor triggers a context poll in the worker. The worker
+writes complete batches to its own nonblocking pipe. The supervisor
+derives the generation from that pipe and forwards at most one batch
+per client before handling a ready host request. The bridge accepts
+notifications on sequence zero for a live negotiated generation. A
+notification never acknowledges a pending poll. The fence ledger
+suppresses duplicate completions. The kernel counts accepted batches
+in `fence_notifications`.
+
+The first explicit poll still runs immediately. The service retains the
+one millisecond retry when a descriptor is missing or a wake fails.
+A full pipe leaves the batch in the worker for a subsequent poll.
+The host test exercises the packaged service on Linux with two live
+Venus contexts.
+
+~~~sh
+python3 scripts/gpu_service/test_fence_wakeup.py ./cranos_gpu_service
+~~~
+
+The test measures first delivery of ring zero CPU fences. It keeps the
+same initial poll in both modes and drains its reply even if an event
+arrives first. The test also pauses a sibling worker for one delivery
+and disables renderer threading in a separate run. GPU queue latency
+needs a physical run with the matching service image and EFI.
+
 ## Concurrent guest input
 
 Use a disposable catalog with the same staged image and no home or network.

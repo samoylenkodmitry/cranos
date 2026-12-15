@@ -84,6 +84,8 @@ jobs:
           "$RUNNER_TEMP/test-render-device"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_slots.c -o "$RUNNER_TEMP/test-display-slots"
           "$RUNNER_TEMP/test-display-slots"
+          cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_fence_wakeup.c -o "$RUNNER_TEMP/test-fence-wakeup"
+          "$RUNNER_TEMP/test-fence-wakeup"
           python3 scripts/gpu_service/test_display_worker.py "$RUNNER_TEMP/display-worker"
           python3 scripts/test_venus_evidence.py
           python3 scripts/test_guest_volume.py

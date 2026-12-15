@@ -1106,6 +1106,7 @@ pub fn status_json() -> String {
                 ),
                 None => String::from("null"),
             };
+            let notifications = svc.bridge.as_ref().map_or(0, VenusBridge::fence_notifications);
             let service_polls = svc.bridge.as_ref().map_or(0, VenusBridge::service_fence_polls);
             let display_copies = svc.bridge.as_ref().map_or(0, VenusBridge::display_copies);
             let (ready, clients, spans, unmaps, waiting_fences, inflight, queued, tx_bytes, ready_completions) =
@@ -1124,7 +1125,7 @@ pub fn status_json() -> String {
                     None => (false, 0, 0, 0, false, 0, 0, svc.service_tx_buf.len(), 0),
                 };
             format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"service_fence_polls":{service_polls},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
                 svc.service_vm_alive,
                 svc.stopping,
                 ready,

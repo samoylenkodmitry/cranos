@@ -86,6 +86,8 @@ static void cb_write_context_fence(void *cookie, uint32_t ctx_id, uint32_t ring_
     }
 }
 
+#include "fence_wakeup.h"
+
 static int64_t monotonic_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
@@ -421,7 +423,7 @@ static bool try_reap_pid(pid_t pid, int64_t deadline_ns) {
     return false;
 }
 
-static int init_venus_renderer(uint32_t *out_ver, uint32_t *out_size) {
+static int init_venus_renderer(uint32_t *out_ver, uint32_t *out_size, bool threaded) {
     static struct virgl_renderer_callbacks cb;
     memset(&cb, 0, sizeof(cb));
     cb.version = 3;
@@ -430,6 +432,7 @@ static int init_venus_renderer(uint32_t *out_ver, uint32_t *out_size) {
 
     int flags = VIRGL_RENDERER_VENUS | VIRGL_RENDERER_NO_VIRGL
               | VIRGL_RENDERER_USE_EXTERNAL_BLOB | VIRGL_RENDERER_RENDER_SERVER;
+    if (threaded) flags |= VIRGL_RENDERER_THREAD_SYNC;
     int rc = virgl_renderer_init(NULL, flags, &cb);
     if (rc != 0) return rc;
 
@@ -440,16 +443,17 @@ static int init_venus_renderer(uint32_t *out_ver, uint32_t *out_size) {
     return 0;
 }
 
-static void run_client_worker(int sock_fd, uint32_t client_gen) {
+static void run_client_worker(int sock_fd, uint32_t client_gen, int notify) {
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     signal(SIGPIPE, SIG_IGN);
 
     uint32_t max_ver = 0, max_size = 0;
-    int rc = init_venus_renderer(&max_ver, &max_size);
+    int rc = init_venus_renderer(&max_ver, &max_size, notify >= 0);
     struct cranos_gpu_client_open_resp init_resp;
     memset(&init_resp, 0, sizeof(init_resp));
     init_resp.worker_pid = (uint32_t)getpid();
     init_resp.flags = CRANOS_GPU_CLIENT_FLAG_RENDERER_DRAIN;
+    if (notify >= 0) init_resp.flags |= CRANOS_GPU_CLIENT_FLAG_FENCE_READY;
     init_resp.venus_capset_max_ver = max_ver;
     init_resp.venus_capset_max_size = max_size;
     if (rc != 0 || max_size == 0) {
@@ -469,7 +473,9 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
 
     struct renderer_display display = {.generation = client_gen};
     struct cranos_gpu_msg_hdr hdr;
-    while (recv_msg(sock_fd, &hdr, req_buf, CRANOS_GPU_MAX_PAYLOAD) == 0) {
+    struct fence_watches watches = {0};
+    while (worker_readable(&watches, sock_fd, notify) &&
+           recv_msg(sock_fd, &hdr, req_buf, CRANOS_GPU_MAX_PAYLOAD) == 0) {
         if (hdr.opcode == CRANOS_GPU_OP_CLIENT_CLOSE) {
             send_msg(sock_fd, hdr.opcode, CRANOS_GPU_OK, client_gen, hdr.seq, NULL, 0);
             break;
@@ -524,6 +530,7 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
             }
             struct cranos_gpu_ctx_destroy_req req;
             memcpy(&req, req_buf, sizeof(req));
+            forget_context(&watches, req.ctx_id);
             virgl_renderer_context_destroy(req.ctx_id);
             send_msg(sock_fd, hdr.opcode, CRANOS_GPU_OK, client_gen, hdr.seq, NULL, 0);
             break;
@@ -695,8 +702,10 @@ static void run_client_worker(int sock_fd, uint32_t client_gen) {
                 send_msg(sock_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, client_gen, hdr.seq, NULL, 0);
                 break;
             }
-            virgl_renderer_context_poll(req.ctx_id);
-            virgl_renderer_poll();
+            if (notify < 0 || !watch_context(&watches, req.ctx_id)) {
+                virgl_renderer_context_poll(req.ctx_id);
+                virgl_renderer_poll();
+            }
             uint32_t out_bytes = g_fences.count * (uint32_t)sizeof(struct cranos_gpu_fence_event);
             send_msg(sock_fd, hdr.opcode, CRANOS_GPU_OK, client_gen, hdr.seq, g_fences.items, out_bytes);
             g_fences.count = 0;
@@ -808,6 +817,7 @@ struct client_slot {
     uint32_t generation;
     pid_t pid;
     int sock_fd;
+    int events;
 };
 
 struct pinned_blob {
@@ -1094,6 +1104,40 @@ static struct pinned_blob *alloc_pin_slot(void) {
     return NULL;
 }
 
+static void close_events(struct client_slot *slot) {
+    if (slot->events >= 0) close(slot->events);
+    slot->events = -1;
+}
+
+// The supervisor owns the wire and assigns each generation from the
+// private pipe. A renderer cannot provide another client's generation.
+// Drain at most one batch per slot before servicing a ready host request.
+static bool host_readable(int in_fd, int out_fd) {
+    for (;;) {
+        struct pollfd fds[1 + CRANOS_GPU_MAX_CLIENTS] = {{.fd = in_fd, .events = POLLIN}};
+        for (unsigned i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++)
+            fds[i + 1] = (struct pollfd){.fd = g_clients[i].events, .events = POLLIN};
+        int rc = poll(fds, 1 + CRANOS_GPU_MAX_CLIENTS, -1);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc < 0) return false;
+        for (unsigned i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
+            if (!fds[i + 1].revents) continue;
+            struct client_slot *slot = &g_clients[i];
+            struct cranos_gpu_fence_event batch[MAX_FENCE_QUEUE];
+            ssize_t n = read(slot->events, batch, sizeof(batch));
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (n <= 0 || n % sizeof(batch[0])) {
+                close_events(slot);
+                continue;
+            }
+            if (!send_msg(out_fd, CRANOS_GPU_OP_FENCE_READY, CRANOS_GPU_OK,
+                          slot->generation, 0, batch, (uint32_t)n))
+                return false;
+        }
+        if (fds[0].revents) return true;
+    }
+}
+
 static void reap_workers(void) {
     int st = 0;
     pid_t dead_pid;
@@ -1103,6 +1147,7 @@ static void reap_workers(void) {
                 if (g_nvenc_owner_gen == g_clients[i].generation) {
                     nvenc_release_session();
                 }
+                close_events(&g_clients[i]);
                 g_clients[i].dead = true;
                 g_clients[i].pid = -1;
                 if (g_clients[i].sock_fd >= 0) {
@@ -1111,6 +1156,7 @@ static void reap_workers(void) {
                 }
                 if (g_clients[i].quarantined && g_clients[i].closed_by_host) {
                     memset(&g_clients[i], 0, sizeof(g_clients[i]));
+                    g_clients[i].events = -1;
                     g_clients[i].sock_fd = -1;
                 } else {
                     g_clients[i].quarantined = false;
@@ -1122,6 +1168,7 @@ static void reap_workers(void) {
 }
 
 static void kill_worker_slot(struct client_slot *slot) {
+    close_events(slot);
     if (g_nvenc_owner_gen == slot->generation) {
         nvenc_release_session();
     }
@@ -1156,6 +1203,7 @@ static void close_client_slot(struct client_slot *slot) {
     if (g_nvenc_owner_gen == slot->generation) {
         nvenc_release_session();
     }
+    close_events(slot);
     slot->closed_by_host = true;
     int64_t close_deadline = deadline_after_ms(WORKER_CLOSE_TIMEOUT_MS);
     if (slot->sock_fd >= 0) {
@@ -1174,7 +1222,7 @@ static void close_client_slot(struct client_slot *slot) {
         }
     }
     memset(slot, 0, sizeof(*slot));
-    slot->sock_fd = -1;
+    slot->sock_fd = slot->events = -1;
     release_ready_pins();
 }
 
@@ -1202,7 +1250,7 @@ static void probe_service_caps(struct cranos_gpu_hello_resp *resp, bool self_tes
             for (;;) pause();
         }
         uint32_t info[2] = {0, 0};
-        if (init_venus_renderer(&info[0], &info[1]) == 0) {
+        if (init_venus_renderer(&info[0], &info[1], false) == 0) {
             virgl_renderer_cleanup(NULL);
         }
         (void)write_exact_deadline(sv[1], info, sizeof(info), -1);
@@ -1236,7 +1284,7 @@ static int run_self_test(void) {
     if (pid < 0) { close(sv[0]); close(sv[1]); return 2; }
     if (pid == 0) {
         close(sv[0]);
-        run_client_worker(sv[1], 1u);
+        run_client_worker(sv[1], 1u, -1);
     }
     close(sv[1]);
     int64_t deadline = deadline_after_ms(g_worker_init_timeout_ms);
@@ -1310,7 +1358,7 @@ int main(int argc, char **argv) {
 
     signal(SIGPIPE, SIG_IGN);
     for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
-        g_clients[i].sock_fd = -1;
+        g_clients[i].sock_fd = g_clients[i].events = -1;
     }
     for (uint32_t i = 0; i < MAX_PINNED_BLOBS; i++) {
         g_pins[i].fd = -1;
@@ -1367,7 +1415,8 @@ int main(int argc, char **argv) {
     if (!req_buf || !resp_buf) return 2;
 
     struct cranos_gpu_msg_hdr hdr;
-    while (recv_msg(in_fd, &hdr, req_buf, CRANOS_GPU_MAX_PAYLOAD) == 0) {
+    while (host_readable(in_fd, out_fd) &&
+           recv_msg(in_fd, &hdr, req_buf, CRANOS_GPU_MAX_PAYLOAD) == 0) {
         reap_workers();
 
         if (hdr.opcode == CRANOS_GPU_OP_HELLO) {
@@ -1441,26 +1490,35 @@ int main(int argc, char **argv) {
                 send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, gen, hdr.seq, NULL, 0);
                 continue;
             }
+            int pipefd[2] = {-1, -1};
+            if (hdr.status_or_flags & CRANOS_GPU_CLIENT_FLAG_FENCE_READY) {
+                if (pipe2(pipefd, O_NONBLOCK | O_CLOEXEC) < 0)
+                    pipefd[0] = pipefd[1] = -1;
+            }
             pid_t pid = fork();
             if (pid < 0) {
+                if (pipefd[0] >= 0) { close(pipefd[0]); close(pipefd[1]); }
                 close(sv[0]);
                 close(sv[1]);
                 send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, gen, hdr.seq, NULL, 0);
                 continue;
             }
             if (pid == 0) {
+                if (pipefd[0] >= 0) close(pipefd[0]);
                 close(sv[0]);
                 if (in_fd != STDIN_FILENO && in_fd != sv[1]) close(in_fd);
                 if (out_fd != STDOUT_FILENO && out_fd != in_fd && out_fd != sv[1]) close(out_fd);
                 for (uint32_t i = 0; i < CRANOS_GPU_MAX_CLIENTS; i++) {
+                    if (g_clients[i].events >= 0) close(g_clients[i].events);
                     if (g_clients[i].sock_fd >= 0) close(g_clients[i].sock_fd);
                 }
                 for (uint32_t i = 0; i < MAX_PINNED_BLOBS; i++) {
                     if (g_pins[i].fd >= 0) close(g_pins[i].fd);
                 }
                 if (g_nvenc_fd >= 0) close(g_nvenc_fd);
-                run_client_worker(sv[1], gen);
+                run_client_worker(sv[1], gen, pipefd[1]);
             }
+            if (pipefd[1] >= 0) close(pipefd[1]);
             close(sv[1]);
 
             int64_t init_deadline = deadline_after_ms(g_worker_init_timeout_ms);
@@ -1476,6 +1534,7 @@ int main(int argc, char **argv) {
                 && init_hdr.status_or_flags == CRANOS_GPU_OK
                 && init_hdr.payload_len == sizeof(struct cranos_gpu_client_open_resp);
             if (!ok_open) {
+                if (pipefd[0] >= 0) close(pipefd[0]);
                 close(sv[0]);
                 g_highest_generation = gen;
                 if (!try_reap_pid(pid, monotonic_ns())) {
@@ -1498,6 +1557,7 @@ int main(int argc, char **argv) {
             free_slot->generation = gen;
             free_slot->pid = pid;
             free_slot->sock_fd = sv[0];
+            free_slot->events = pipefd[0];
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, gen, hdr.seq, resp_buf, init_hdr.payload_len);
             continue;
         }

@@ -62,6 +62,8 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, ESP, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run a full non-destructive bare-metal triage sweep (NVMe SMART + Error Logs, CPU MCA, PCIe links/AER, SMBIOS DIMMs, ACPI, GPU, Network, UEFI Boot Entries).","name":"triage","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"List all USB devices detected across active xHCI root ports with VID:PID, class/subclass/protocol, interface descriptors, and endpoints resolved dynamically from usb.ids.","name":"usb_list","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Inspect bare-metal USB ADB connection status (attached Android/Quest headset VID:PID, serial, composite NCM state, RSA key source, and session banner).","name":"adb_status","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Run a native bare-metal USB ADB command on the attached Android/Quest device: pass cmd for `adb shell <cmd>`, or args for full CLI (`devices`, `logcat -t 80`, `push <src> <dst>`, `install <apk>`, `launch <pkg>`, `reboot`).","name":"adb_shell","parameters":{"properties":{"args":{"type":"string"},"cmd":{"type":"string"},"timeout_ms":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run cmd in a disposable Linux VM. action=run waits, start detaches, window opens an interactive guest (omit cmd for Linux sketch pad). status/cancel require build_id. inputs: newline-separated relative /ram paths (default all). Returns build_id and /work/out files with SHA256. Declare kernel_output only for an explicit kernel build.","name":"vm_exec","parameters":{"properties":{"action":{"type":"string","enum":["run","start","window","status","cancel"]},"build_id":{"type":"integer"},"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"inputs":{"type":"string"},"kernel":{"type":"string"},"kernel_output":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Fetch an http:// or https:// URL over bare-metal TLS 1.3 (Mozilla root CA verified) and extract clean Markdown text.","name":"web_fetch","parameters":{"properties":{"max_chars":{"type":"integer"},"url":{"type":"string"}},"required":["url"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Search the live web over bare-metal TLS 1.3. engine: auto (default), ddg, wikipedia, github, or searxng.","name":"web_search","parameters":{"properties":{"engine":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
@@ -103,8 +105,8 @@ const CORE_TOOL_NAMES: &[&str] = &[
 
 fn tool_category(name: &str) -> &'static str {
     match name {
-        "acpi_tables" | "exec_x86" | "gpu_info" | "hw_diag" | "hw_lookup" | "nvme_smart"
-        | "pci_list" | "triage" | "usb_list" => "hw",
+        "acpi_tables" | "adb_shell" | "adb_status" | "exec_x86" | "gpu_info" | "hw_diag"
+        | "hw_lookup" | "nvme_smart" | "pci_list" | "triage" | "usb_list" => "hw",
         "grep_files" | "index_files" | "list_files" | "read_file" | "search_index"
         | "write_file" => "storage",
         "net_diag" => "net",
@@ -1667,6 +1669,38 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 format!("[tool usb_list -> {} USB device(s)]", devs.len()),
                 out,
             )
+        }
+        "adb_status" => {
+            let status = crate::adb::status_json();
+            ToolOutcome::plain(resolved, String::from("[tool adb_status -> ok]"), status)
+        }
+        "adb_shell" => {
+            let timeout_ms = extract_json_u64(json_payload, "timeout_ms")
+                .unwrap_or(15_000)
+                .clamp(500, 120_000);
+            let res = if let Some(args) = extract_json_str(json_payload, "args")
+                .filter(|s| !s.trim().is_empty())
+            {
+                crate::adb::exec_cli(args.trim())
+            } else if let Some(cmd) = extract_json_str(json_payload, "cmd")
+                .filter(|s| !s.trim().is_empty())
+            {
+                crate::adb::shell(cmd.trim(), timeout_ms)
+            } else {
+                Err(String::from("provide `cmd` or `args`"))
+            };
+            match res {
+                Ok(out) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool adb_shell -> {} bytes]", out.len()),
+                    out,
+                ),
+                Err(err) => ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool adb_shell -> error]"),
+                    format!("ADB error: {err}"),
+                ),
+            }
         }
         "acpi_tables" => {
             if let Some(sig) = extract_json_str(json_payload, "sig").filter(|s| s.trim().len() == 4) {

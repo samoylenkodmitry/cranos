@@ -872,9 +872,10 @@ impl VrHostState {
         };
         let transport = sess.transport;
         let is_cable = transport.is_cable() || caps.cable;
+        let target_eye_width = cranos_runtime::vr_bus::unfoveated_eye_width(caps.eye_size);
         let wishes = HostWishes {
-            eye_width: 0,
-            eye_width_unfoveated: 0,
+            eye_width: target_eye_width,
+            eye_width_unfoveated: target_eye_width,
             refresh_hz: 120.0,
             bitrate_bps: if is_cable { 120_000_000 } else { 80_000_000 },
             codecs: vec![Codec::Hevc, Codec::H264],

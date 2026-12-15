@@ -8,9 +8,46 @@ use alloc::{collections::VecDeque, string::String, vec::Vec};
 pub const HEADER_BYTES: usize = 12;
 pub const MAX_PAYLOAD: usize = 16 * 1024;
 pub const MAX_AUDIO_BYTES: usize = 1200;
+/// Default unfoveated per-eye width (matches Mac CranVR Quest 3 default and stays below
+/// the 4096 px hardware stereo width ceiling of Turing NVENC and Quest 3 HEVC decoding).
+pub const DEFAULT_UNFOVEATED_EYE_WIDTH: u32 = 1680;
+/// Maximum side-by-side stereo width accepted by Turing NVENC (`cranos_nvenc_worker`).
+pub const MAX_NVENC_STEREO_WIDTH: u32 = 4096;
+/// Maximum per-eye width for a side-by-side stereo NVENC stream.
+pub const MAX_NVENC_EYE_WIDTH: u32 = MAX_NVENC_STEREO_WIDTH / 2;
+/// Maximum per-eye height accepted by Turing NVENC (`cranos_nvenc_worker`).
+pub const MAX_NVENC_EYE_HEIGHT: u32 = 4096;
 const MAX_MESSAGES: usize = 32;
 const MAX_CLIENTS: usize = 8;
 const VERSION: u16 = 1;
+
+/// Computes an even per-eye width for unfoveated stereo NVENC streams without upscaling
+/// smaller headsets or exceeding the 4096 px stereo width/height hardware ceiling.
+pub const fn unfoveated_eye_width(native_eye: [u32; 2]) -> u32 {
+    let native_w = if native_eye[0] < 64 {
+        64
+    } else {
+        native_eye[0]
+    };
+    let native_h = if native_eye[1] < 64 {
+        64
+    } else {
+        native_eye[1]
+    };
+    let mut w = if native_w < DEFAULT_UNFOVEATED_EYE_WIDTH {
+        native_w
+    } else {
+        DEFAULT_UNFOVEATED_EYE_WIDTH
+    };
+    if w > MAX_NVENC_EYE_WIDTH {
+        w = MAX_NVENC_EYE_WIDTH;
+    }
+    if (w as u64) * (native_h as u64) > (MAX_NVENC_EYE_HEIGHT as u64) * (native_w as u64) {
+        w = (((MAX_NVENC_EYE_HEIGHT as u64) * (native_w as u64)) / (native_h as u64)) as u32;
+    }
+    let even = w & !1;
+    if even < 64 { 64 } else { even }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BusError {

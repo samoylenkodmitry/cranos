@@ -275,3 +275,30 @@ fn audio_is_bounded_and_control_overflow_cancels_the_attachment() {
     assert_eq!(b.pop_event(A), Some(GuestEvent::GameDetach));
     assert!(!b.is_attached(A));
 }
+
+#[test]
+fn unfoveated_eye_width_stays_within_nvenc_and_quest3_ceiling() {
+    use cranos_runtime::vr_bus::{
+        DEFAULT_UNFOVEATED_EYE_WIDTH, MAX_NVENC_EYE_HEIGHT, MAX_NVENC_STEREO_WIDTH,
+        unfoveated_eye_width,
+    };
+
+    // Meta Quest 3 native [2064, 2208] would produce 4128 px stereo width (> 4096 px NVENC max).
+    let q3 = unfoveated_eye_width([2064, 2208]);
+    assert_eq!(q3, DEFAULT_UNFOVEATED_EYE_WIDTH);
+    assert!(q3 * 2 <= MAX_NVENC_STEREO_WIDTH);
+    assert_eq!(q3 % 2, 0);
+
+    // Smaller headsets are not upscaled and remain even-aligned.
+    assert_eq!(unfoveated_eye_width([1024, 1024]), 1024);
+    assert_eq!(unfoveated_eye_width([1201, 1201]), 1200);
+
+    // Ultra-tall native eye aspect stays inside the 4096 px NVENC height ceiling.
+    let tall = unfoveated_eye_width([2000, 8000]);
+    assert_eq!(tall, 1024);
+    assert!(u64::from(tall) * 8000 / 2000 <= u64::from(MAX_NVENC_EYE_HEIGHT));
+
+    // Degenerate zero/tiny extents clamp cleanly to the 64 px floor.
+    assert_eq!(unfoveated_eye_width([0, 0]), 64);
+    assert_eq!(unfoveated_eye_width([16, 16]), 64);
+}

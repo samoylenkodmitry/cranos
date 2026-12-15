@@ -6,12 +6,16 @@ release, NVIDIA Vulkan/NVENC shared libraries, libvirglrenderer + virgl_render_s
 per-client isolated `cranos_gpu_service` Venus supervisor daemon.
 """
 import argparse
+import hashlib
+import io
 from pathlib import Path
 import platform
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
+from urllib.request import urlopen
 
 HERE = Path(__file__).resolve().parent
 
@@ -55,6 +59,45 @@ NVIDIA_LIB_PREFIXES = (
 )
 
 
+# Pin the library and its render server together. The upstream queue fix
+# postdates 1.3.0. Remove the backport when updating to a release with !1742.
+VIRGL_TAG = "virglrenderer-1.3.0"
+VIRGL_SOURCE = f"virglrenderer-{VIRGL_TAG}"
+VIRGL_URL = f"https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/{VIRGL_TAG}/{VIRGL_SOURCE}.tar.gz"
+VIRGL_SHA256 = "56170f8caa1bb642a2624b649e3bcca095ec2834814e5c308efc8a85a709e4ce"
+QUEUE_SHA256 = "287d392c5058e57ff7a0cefbba1a54eb5c4b35e985d10d868dbd9b713d72f1df"
+
+
+def prepare_virgl(build_dir: Path, archive: Path | None) -> Path:
+    if archive is None:
+        with urlopen(VIRGL_URL, timeout=60) as response:
+            data = response.read(4 << 20)
+    else:
+        data = archive.read_bytes()
+    if hashlib.sha256(data).hexdigest() != VIRGL_SHA256:
+        raise ValueError(f"Unexpected SHA-256 for {VIRGL_TAG}")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        tar.extractall(build_dir, filter="data")
+    src = build_dir / VIRGL_SOURCE
+    subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", HERE / "virgl-queue-fences.patch"],
+                   cwd=src, check=True)
+    if hashlib.sha256((src / "src/venus/vkr_queue.c").read_bytes()).hexdigest() != QUEUE_SHA256:
+        raise ValueError("Unexpected virglrenderer queue implementation after patch")
+    return src
+
+
+def build_virgl(build_dir: Path, archive: Path | None) -> Path:
+    src = prepare_virgl(build_dir, archive)
+    build = build_dir / "virgl-build"
+    dest = build_dir / "virgl-install"
+    subprocess.run(["meson", "setup", build, src, "--prefix=/usr", "--libdir=lib",
+                    "--libexecdir=lib", "--buildtype=release", "--wrap-mode=nodownload",
+                    "-Dvenus=true", "-Drender-server-worker=process", "-Dplatforms=egl",
+                    "-Dtests=false", "-Dunstable-apis=true"], check=True)
+    subprocess.run(["meson", "install", "-C", build, "--destdir", dest.resolve()], check=True)
+    return dest / "usr"
+
+
 class NvidiaImage:
     def __init__(self, root: Path):
         self.root = root
@@ -73,13 +116,16 @@ class NvidiaImage:
         if not link.exists() and not link.is_symlink():
             link.symlink_to(target_name)
 
-    def binary(self, src: Path, dst: str | None = None):
+    def binary(self, src: Path, dst: str | None = None, *, lib_dir: Path | None = None):
         src = Path(src)
         self.put(src, dst)
+        env = {"PATH": "/usr/bin", "LC_ALL": "C"}
+        if lib_dir:
+            env["LD_LIBRARY_PATH"] = str(lib_dir.resolve())
         report = subprocess.check_output(
             ["ldd", str(src)],
             text=True,
-            env={"PATH": "/usr/bin", "LC_ALL": "C"},
+            env=env,
         )
         if "not found" in report:
             raise RuntimeError(report)
@@ -166,10 +212,14 @@ class NvidiaImage:
 
 
 class ServiceImage(NvidiaImage):
-    def build_daemon(self, build_dir: Path) -> Path:
+    def build_daemon(self, build_dir: Path, prefix: Path | None = None) -> Path:
         daemon = build_dir / "cranos_gpu_service"
-        cflags = subprocess.check_output(["pkg-config", "--cflags", "virglrenderer"], text=True).split()
-        libs = subprocess.check_output(["pkg-config", "--libs", "virglrenderer"], text=True).split()
+        if prefix:
+            cflags = ["-I", str(prefix / "include")]
+            libs = ["-L", str(prefix / "lib"), "-lvirglrenderer"]
+        else:
+            cflags = subprocess.check_output(["pkg-config", "--cflags", "virglrenderer"], text=True).split()
+            libs = subprocess.check_output(["pkg-config", "--libs", "virglrenderer"], text=True).split()
         subprocess.run(
             [
                 "cc",
@@ -194,7 +244,28 @@ class ServiceImage(NvidiaImage):
                         HERE / "cranos_display_owner.c", *drm, "-o", exe], check=True)
         return exe
 
-    def populate(self, build_dir: Path, release: str):
+    def install_renderer(self, build_dir: Path, *, archive: Path | None = None,
+                         system: bool = False):
+        prefix = None if system else build_virgl(build_dir, archive)
+        lib = prefix / "lib" if prefix else Path("/usr/lib")
+        # Stage the matching pair before collecting any host dependencies.
+        self.binary(lib / "libvirglrenderer.so.1", "usr/lib/libvirglrenderer.so.1")
+        if prefix:
+            self.put(build_dir / VIRGL_SOURCE / "COPYING", "usr/share/licenses/virglrenderer/COPYING")
+            self.binary(lib / "virgl_render_server", "usr/lib/virgl_render_server", lib_dir=lib)
+        else:
+            servers = [Path("/usr/lib/virgl_render_server"), Path("/usr/libexec/virgl_render_server")]
+            if not any(path.is_file() for path in servers):
+                raise FileNotFoundError("the GPU service requires virgl_render_server")
+            for path in servers:
+                if path.is_file():
+                    self.binary(path)
+        daemon = self.build_daemon(build_dir, prefix)
+        self.binary(daemon, "usr/bin/cranos_gpu_service", lib_dir=lib)
+
+    def populate(self, build_dir: Path, release: str, *, archive: Path | None = None,
+                 system: bool = False):
+        self.install_renderer(build_dir, archive=archive, system=system)
         # Minimal base shell utilities + init script.
         for prog in ("bash", "awk", "cat", "grep", "insmod", "ln", "ls", "mkdir", "mknod", "mount", "rmmod", "sleep"):
             self.binary(Path("/usr/bin") / prog)
@@ -211,18 +282,6 @@ class ServiceImage(NvidiaImage):
         self.module(release, "virtio_mmio")
         self.driver(build_dir, release)
         self.build_kernel_module(build_dir, release, "cranos_pfnmap", ("cranos_pfnmap_uapi.h",))
-        self.binary(Path("/usr/lib/libvirglrenderer.so.1"))
-        # The first capability query can race a failed server exec.
-        # Preserve the executable at its distribution-specific path.
-        servers = [Path("/usr/lib/virgl_render_server"), Path("/usr/libexec/virgl_render_server")]
-        if not any(path.is_file() for path in servers):
-            raise FileNotFoundError("the GPU service requires virgl_render_server")
-        for path in servers:
-            if path.is_file():
-                self.binary(path)
-
-        daemon = self.build_daemon(build_dir)
-        self.binary(daemon, "usr/bin/cranos_gpu_service")
         self.binary(self.build_display_owner(build_dir), "usr/bin/cranos_display_owner")
         display = build_dir / "cranos_display_worker"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror",
@@ -238,6 +297,10 @@ def main():
     parser.add_argument("--out", required=True, type=Path, help="new output ext4 image path (must not exist)")
     parser.add_argument("--check-console", action="store_true",
                         help="check the render device's KMS return target at startup without a modeset")
+    renderer = parser.add_mutually_exclusive_group()
+    renderer.add_argument("--virgl-archive", type=Path, help=f"local copy of {VIRGL_URL}")
+    renderer.add_argument("--system-virgl", action="store_true",
+                          help="use the host renderer and server without the pinned queue fix")
     args = parser.parse_args()
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         parser.error("build on the x86-64 Linux host with NVIDIA packages installed")
@@ -249,7 +312,7 @@ def main():
         tree = tmp / "tree"
         tree.mkdir()
         img = ServiceImage(tree)
-        img.populate(tmp, args.kernel_release)
+        img.populate(tmp, args.kernel_release, archive=args.virgl_archive, system=args.system_virgl)
         if args.check_console:
             (tree / "etc/cranos-check-console").touch()
 

@@ -1,0 +1,14 @@
+Backport of https://gitlab.freedesktop.org/virgl/virglrenderer/-/commit/9dd172116e7939ebb570b2b2f32633c968ca35e3
+The renderer waits locally on queue fences. Guest exports use separate fences.
+Copyright 2020 Google LLC
+SPDX-License-Identifier: MIT
+
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -31,4 +30,0 @@
+-      const VkExportFenceCreateInfo export_info = {
+-         .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
+-         .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+-      };
+@@ -37 +32,0 @@
+-         .pNext = dev->physical_device->KHR_external_fence_fd ? &export_info : NULL,

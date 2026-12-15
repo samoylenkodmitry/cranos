@@ -9,6 +9,7 @@
 #include <linux/if.h>
 #include <linux/if_tun.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,11 +28,33 @@ enum { MTU = 1500, ETH_MAX = 1518 };
 #define USB_SEND_OP 0xc4a0000au
 #define USB_RECV_OP 0xc4a0000bu
 
+#ifndef CRANOS_NET_CALL
 static uint64_t call(uint64_t op, void *data, size_t len) {
     __asm__ volatile("vmmcall" : "+a"(op) : "b"(data), "c"(len) : "memory");
     return op;
 }
+#define CRANOS_NET_CALL call
+#endif
 
+// Under multi-vCPU SMP guests, concurrent kernel page migration or compaction
+// can transiently clear PTE.PRESENT on the packet page during VMMCALL, causing
+// packet_page() to return UINT64_MAX. Re-touching the page faults it back in
+// across up to 4 bounded attempts; a genuinely revoked lease still returns
+// UINT64_MAX and exits cleanly.
+static uint64_t call_packet(uint64_t op, unsigned char *packet, size_t len) {
+    for (int attempt = 0; attempt < 4; attempt++) {
+        uint64_t r = CRANOS_NET_CALL(op, packet, len);
+        if (r != UINT64_MAX)
+            return r;
+        volatile unsigned char *p = packet;
+        unsigned char b = *p;
+        *p = b;
+        sched_yield();
+    }
+    return UINT64_MAX;
+}
+
+#ifndef CRANOS_NET_NO_MAIN
 static void fail(const char *what) {
     perror(what);
     exit(1);
@@ -47,6 +70,7 @@ static int open_tun_tap(const char *name, short flags) {
         fail(name);
     return fd;
 }
+#endif
 
 static int pump_iface(int fd, unsigned char *packet, size_t max_len,
                       uint64_t send_op, uint64_t recv_op, int *busy) {
@@ -56,12 +80,12 @@ static int pump_iface(int fd, unsigned char *packet, size_t max_len,
             break;
         if (n <= 0)
             return 3;
-        if (call(send_op, packet, (size_t)n) == UINT64_MAX)
+        if (call_packet(send_op, packet, (size_t)n) == UINT64_MAX)
             return 3;
         *busy = 1;
     }
     for (int i = 0; i < 64; i++) {
-        uint64_t n = call(recv_op, packet, max_len);
+        uint64_t n = call_packet(recv_op, packet, max_len);
         if (n == 0)
             break;
         if (n == UINT64_MAX || n > max_len)
@@ -76,8 +100,9 @@ static int pump_iface(int fd, unsigned char *packet, size_t max_len,
     return 0;
 }
 
+#ifndef CRANOS_NET_NO_MAIN
 int main(void) {
-    uint64_t clock = call(CLOCK_OP, NULL, 0);
+    uint64_t clock = CRANOS_NET_CALL(CLOCK_OP, NULL, 0);
     if (clock == UINT64_MAX)
         return 2;
     struct timespec now = {.tv_sec = (time_t)clock};
@@ -92,9 +117,12 @@ int main(void) {
     if (packet == MAP_FAILED)
         fail("packet");
     *(volatile unsigned char *)packet = 0;
+    // Best-effort pin and disable THP collapse before dropping root privileges.
+    (void)madvise(packet, 4096, MADV_NOHUGEPAGE);
+    (void)mlock(packet, 4096);
 
-    int usb_ok = call(USB_RECV_OP, packet, ETH_MAX) != UINT64_MAX;
-    int lan_ok = call(RECV_OP, packet, MTU) != UINT64_MAX;
+    int usb_ok = CRANOS_NET_CALL(USB_RECV_OP, packet, ETH_MAX) != UINT64_MAX;
+    int lan_ok = CRANOS_NET_CALL(RECV_OP, packet, MTU) != UINT64_MAX;
     if (!lan_ok && !usb_ok)
         return 2;
 
@@ -158,3 +186,4 @@ int main(void) {
         }
     }
 }
+#endif

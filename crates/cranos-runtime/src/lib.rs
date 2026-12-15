@@ -14,6 +14,7 @@ pub mod host_desktop;
 pub mod host_nvenc;
 pub mod nvenc_bridge;
 pub mod venus_bridge;
+pub mod vr_bus;
 pub mod guest;
 pub mod guest_memory;
 pub mod guest_net;

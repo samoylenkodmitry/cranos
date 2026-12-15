@@ -17,7 +17,7 @@
 //! 4. **Bounded chunk reassembly**: large hardware-encoded keyframes (`> 256 KiB`, up to
 //!    [`MAX_NVENC_BITSTREAM`]) are fetched sequentially via `OP_NVENC_READ_CHUNK` with strict
 //!    `(opcode, seq, client_generation)` matching, positive-progress checks, and exact-length
-//!    verification before returning one complete Annex-B frame to the guest.
+//!    verification before delivering each complete Annex B frame to its selected recipient.
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -38,8 +38,8 @@ pub const GUEST_NVENC_VERSION: u16 = 1;
 pub const GUEST_NVENC_HDR_BYTES: usize = 24;
 /// Maximum encoded bitstream size accepted from `cranos_nvenc_worker` (`4 MiB`).
 pub const MAX_NVENC_BITSTREAM: usize = 4 * 1024 * 1024;
-/// Maximum permitted request payload from a guest (`64` bytes covers all v1 opcodes).
-pub const MAX_GUEST_REQ_PAYLOAD: usize = 64;
+/// Maximum permitted request payload from a guest.
+pub const MAX_GUEST_REQ_PAYLOAD: usize = 128;
 /// Maximum buffered unread guest bytes before failing closed.
 pub const MAX_GUEST_RX_BUFFER: usize = 4096;
 /// Maximum buffered guest reply bytes (header + encode metadata + 4 MiB bitstream).
@@ -64,7 +64,15 @@ pub const GUEST_STATUS_STALE_SLOT: u32 = 4;
 pub const GUEST_STATUS_CAPACITY: u32 = 5;
 pub const GUEST_STATUS_ENCODE_ERROR: u32 = 6;
 
-/// Valid encode flag mask (`FORCE_IDR` only).
+/// Appends tracking and target timestamps (u64 nanoseconds) to ENCODE_SLOT,
+/// then optionally two xyzw/xyz poses (little endian f32). Only the original
+/// 24 bytes of response metadata return to the guest.
+pub const GUEST_OP_ENCODE_TO_VR_BUS: u16 = 7;
+/// Required on op 7 only. The bridge strips this bit before GPU submission.
+pub const NVENC_FLAG_SUBMIT_VR_BUS: u32 = 1 << 1;
+const MAX_VR_FRAMES: usize = 2;
+
+/// The only flag forwarded to the GPU worker.
 pub const NVENC_FLAG_FORCE_IDR: u32 = 1 << 0;
 
 /// Maximum NVENC dimensions accepted from an untrusted guest (8K stereo cap).
@@ -97,7 +105,69 @@ struct ActiveSession {
     epoch: u64,
     width: u32,
     height: u32,
-    sent_first_frame: bool,
+    last_encode_op: Option<u16>,
+}
+
+/// Completed host-bound frame. The host extracts decoder configuration
+/// from Annex B when a new keyframe arrives.
+#[derive(Debug)]
+pub struct CompletedVrEyeFrame {
+    pub frame_index: u64,
+    pub pose_seq: u64,
+    pub target_display_ns: u64,
+    pub eye_poses: Option<[[f32; 7]; 2]>,
+    pub encode_us: u32,
+    pub picture_type: u32,
+    pub bitstream: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EncodeTarget {
+    Guest,
+    Vr {
+        pose_seq: u64,
+        target_display_ns: u64,
+        eye_poses: Option<[[f32; 7]; 2]>,
+    },
+}
+
+impl EncodeTarget {
+    fn opcode(self) -> u16 {
+        match self {
+            Self::Guest => GUEST_OP_ENCODE_SLOT,
+            Self::Vr { .. } => GUEST_OP_ENCODE_TO_VR_BUS,
+        }
+    }
+
+    fn parse(op: u16, p: &[u8]) -> Option<Self> {
+        if op == GUEST_OP_ENCODE_SLOT {
+            return (p.len() == 24 && read_u32(p, 4) & NVENC_FLAG_SUBMIT_VR_BUS == 0)
+                .then_some(Self::Guest);
+        }
+        if !matches!(p.len(), 40 | 96) || read_u32(p, 4) & NVENC_FLAG_SUBMIT_VR_BUS == 0 {
+            return None;
+        }
+        let eye_poses = if p.len() == 96 {
+            let mut eyes = [[0.; 7]; 2];
+            for (i, eye) in eyes.iter_mut().enumerate() {
+                for (j, v) in eye.iter_mut().enumerate() {
+                    *v = f32::from_bits(read_u32(p, 40 + 28 * i + 4 * j));
+                }
+                let norm = eye[..4].iter().map(|v| v * v).sum::<f32>();
+                if !(0.9..=1.1).contains(&norm) || !eye[4..].iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+            }
+            Some(eyes)
+        } else {
+            None
+        };
+        Some(Self::Vr {
+            pose_seq: read_u64(p, 24),
+            target_display_ns: read_u64(p, 32),
+            eye_poses,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +198,7 @@ enum PendingServiceOp {
         invalidated: bool,
     },
     Encode {
+        target: EncodeTarget,
         guest_seq: u64,
         service_seq: u64,
         slot_id: u32,
@@ -136,6 +207,7 @@ enum PendingServiceOp {
         invalidated: bool,
     },
     EncodeChunks {
+        target: EncodeTarget,
         guest_seq: u64,
         service_seq: u64,
         slot_id: u32,
@@ -191,9 +263,12 @@ impl PendingServiceOp {
                 Some((GUEST_OP_INIT, *guest_seq))
             }
             Self::Bind { guest_seq, .. } => Some((GUEST_OP_BIND_RESOURCE, *guest_seq)),
-            Self::Encode { guest_seq, .. } | Self::EncodeChunks { guest_seq, .. } => {
-                Some((GUEST_OP_ENCODE_SLOT, *guest_seq))
+            Self::Encode {
+                guest_seq, target, ..
             }
+            | Self::EncodeChunks {
+                guest_seq, target, ..
+            } => Some((target.opcode(), *guest_seq)),
             Self::Unbind { guest_seq, .. } => Some((GUEST_OP_UNBIND_SLOT, *guest_seq)),
             Self::Shutdown { guest_seq, .. } => Some((GUEST_OP_SHUTDOWN, *guest_seq)),
             Self::InternalUnbind { .. } | Self::InternalShutdown { .. } => None,
@@ -209,6 +284,8 @@ struct GuestNvencClient {
     unconfirmed_teardown: bool,
     session: Option<ActiveSession>,
     completed_frames: u64,
+    vr_enabled: bool,
+    vr_frames: VecDeque<CompletedVrEyeFrame>,
     slots: [Option<BoundSlot>; MAX_NVENC_SLOTS as usize],
     pending: Option<PendingServiceOp>,
     deferred_unbinds: VecDeque<u32>,
@@ -224,6 +301,8 @@ impl GuestNvencClient {
             unconfirmed_teardown: false,
             session: None,
             completed_frames: 0,
+            vr_enabled: false,
+            vr_frames: VecDeque::new(),
             slots: [None; MAX_NVENC_SLOTS as usize],
             pending: None,
             deferred_unbinds: VecDeque::new(),
@@ -237,6 +316,7 @@ impl GuestNvencClient {
 
     fn clear_session(&mut self) {
         self.session = None;
+        self.vr_frames.clear();
         self.slots = [None; MAX_NVENC_SLOTS as usize];
         self.deferred_unbinds.clear();
     }
@@ -323,6 +403,50 @@ impl NvencBridge {
         Ok(())
     }
 
+    /// Only the host authorizes delivery after it accepts GameAttach.
+    /// Revocation also cancels an in-flight frame across a rapid reattach.
+    pub fn set_vr_bus_enabled(&mut self, grant: ClientGrant, enabled: bool) -> Result<(), String> {
+        let c = self
+            .clients
+            .iter_mut()
+            .find(|c| c.grant == grant)
+            .ok_or_else(|| String::from("unknown NVENC client grant"))?;
+        if enabled && (c.tainted || self.service_dead) {
+            return Err(String::from("inactive NVENC client"));
+        }
+        if c.vr_enabled != enabled {
+            c.vr_enabled = enabled;
+            c.vr_frames.clear();
+            if let Some(session) = c.session.as_mut() {
+                session.last_encode_op = None;
+            }
+            if let Some(
+                PendingServiceOp::Encode {
+                    target: EncodeTarget::Vr { .. },
+                    invalidated,
+                    ..
+                }
+                | PendingServiceOp::EncodeChunks {
+                    target: EncodeTarget::Vr { .. },
+                    invalidated,
+                    ..
+                },
+            ) = c.pending.as_mut()
+            {
+                *invalidated = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pop_vr_eye_frame(&mut self, grant: ClientGrant) -> Option<CompletedVrEyeFrame> {
+        self.clients
+            .iter_mut()
+            .find(|c| c.grant == grant && c.vr_enabled && !c.tainted)?
+            .vr_frames
+            .pop_front()
+    }
+
     /// Removes `grant`, discarding any partial buffers and emitting `OP_NVENC_SHUTDOWN` if needed.
     pub fn close_client(&mut self, grant: ClientGrant) {
         let Some(pos) = self.clients.iter().position(|c| c.grant == grant) else {
@@ -351,6 +475,7 @@ impl NvencBridge {
             {
                 client.enqueue_guest_reply(guest_op, GUEST_STATUS_UNAVAILABLE, guest_seq, &[]);
             }
+            client.vr_enabled = false;
             client.clear_session();
         }
     }
@@ -480,6 +605,10 @@ impl NvencBridge {
             let client = &mut self.clients[idx];
             for (slot_id, entry) in client.slots.iter_mut().enumerate() {
                 if entry.is_some_and(|b| b.res_handle == res_handle) {
+                    client.vr_frames.clear();
+                    if let Some(session) = client.session.as_mut() {
+                        session.last_encode_op = None;
+                    }
                     *entry = None;
                     unbind_slots.push(slot_id as u32);
                 }
@@ -715,7 +844,7 @@ impl NvencBridge {
                         epoch,
                         width: req.width,
                         height: req.height,
-                        sent_first_frame: false,
+                        last_encode_op: None,
                     });
                     self.clients[idx].enqueue_guest_reply(
                         GUEST_OP_INIT,
@@ -793,6 +922,7 @@ impl NvencBridge {
             }
             PendingServiceOp::Encode {
                 guest_seq,
+                target,
                 slot_id,
                 res_handle,
                 frame_index,
@@ -804,7 +934,7 @@ impl NvencBridge {
                         self.clients[idx].drop_session_unconfirmed();
                     }
                     self.clients[idx].enqueue_guest_reply(
-                        GUEST_OP_ENCODE_SLOT,
+                        target.opcode(),
                         map_wire_error(status),
                         guest_seq,
                         &[],
@@ -813,33 +943,32 @@ impl NvencBridge {
                     match NvencEncodeResp::decode(&frame.payload) {
                         Ok(resp)
                             if resp.frame_index == frame_index
+                                && resp.total_bitstream_bytes > 0
                                 && (resp.total_bitstream_bytes as usize) <= MAX_NVENC_BITSTREAM =>
                         {
                             let total = resp.total_bitstream_bytes as usize;
                             if resp.chunk.len() == total {
                                 if invalidated {
                                     self.clients[idx].enqueue_guest_reply(
-                                        GUEST_OP_ENCODE_SLOT,
+                                        target.opcode(),
                                         GUEST_STATUS_STALE_SLOT,
                                         guest_seq,
                                         &[],
                                     );
                                 } else {
-                                    if let Some(sess) = self.clients[idx].session.as_mut() {
-                                        sess.sent_first_frame = true;
-                                    }
                                     self.reply_encoded_frame(
                                         idx,
                                         guest_seq,
                                         frame_index,
                                         resp.encode_us,
                                         resp.picture_type,
-                                        &resp.chunk,
+                                        resp.chunk,
+                                        target,
                                     );
                                 }
                             } else if invalidated {
                                 self.clients[idx].enqueue_guest_reply(
-                                    GUEST_OP_ENCODE_SLOT,
+                                    target.opcode(),
                                     GUEST_STATUS_STALE_SLOT,
                                     guest_seq,
                                     &[],
@@ -857,7 +986,7 @@ impl NvencBridge {
                                     resp.encode_us,
                                     resp.picture_type,
                                     assembled,
-                                    false,
+                                    target,
                                 );
                                 return Ok(());
                             }
@@ -865,7 +994,7 @@ impl NvencBridge {
                         _ => {
                             self.clients[idx].drop_session_unconfirmed();
                             self.clients[idx].enqueue_guest_reply(
-                                GUEST_OP_ENCODE_SLOT,
+                                target.opcode(),
                                 GUEST_STATUS_ENCODE_ERROR,
                                 guest_seq,
                                 &[],
@@ -876,6 +1005,7 @@ impl NvencBridge {
             }
             PendingServiceOp::EncodeChunks {
                 guest_seq,
+                target,
                 slot_id,
                 res_handle,
                 frame_index,
@@ -892,7 +1022,7 @@ impl NvencBridge {
                         self.clients[idx].drop_session_unconfirmed();
                     }
                     self.clients[idx].enqueue_guest_reply(
-                        GUEST_OP_ENCODE_SLOT,
+                        target.opcode(),
                         map_wire_error(status),
                         guest_seq,
                         &[],
@@ -903,14 +1033,14 @@ impl NvencBridge {
                 {
                     self.clients[idx].drop_session_unconfirmed();
                     self.clients[idx].enqueue_guest_reply(
-                        GUEST_OP_ENCODE_SLOT,
+                        target.opcode(),
                         GUEST_STATUS_ENCODE_ERROR,
                         guest_seq,
                         &[],
                     );
                 } else if invalidated {
                     self.clients[idx].enqueue_guest_reply(
-                        GUEST_OP_ENCODE_SLOT,
+                        target.opcode(),
                         GUEST_STATUS_STALE_SLOT,
                         guest_seq,
                         &[],
@@ -928,12 +1058,9 @@ impl NvencBridge {
                             encode_us,
                             picture_type,
                             assembled,
-                            false,
+                            target,
                         );
                         return Ok(());
-                    }
-                    if let Some(sess) = self.clients[idx].session.as_mut() {
-                        sess.sent_first_frame = true;
                     }
                     self.reply_encoded_frame(
                         idx,
@@ -941,7 +1068,8 @@ impl NvencBridge {
                         frame_index,
                         encode_us,
                         picture_type,
-                        &assembled,
+                        assembled,
+                        target,
                     );
                 }
             }
@@ -1221,8 +1349,8 @@ impl NvencBridge {
                     }
                 }
             }
-            GUEST_OP_ENCODE_SLOT => {
-                if payload.len() != 24 {
+            GUEST_OP_ENCODE_SLOT | GUEST_OP_ENCODE_TO_VR_BUS => {
+                let Some(target) = EncodeTarget::parse(opcode, payload) else {
                     self.clients[idx].enqueue_guest_reply(
                         opcode,
                         GUEST_STATUS_INVALID,
@@ -1230,6 +1358,24 @@ impl NvencBridge {
                         &[],
                     );
                     return;
+                };
+                if matches!(target, EncodeTarget::Vr { .. }) {
+                    let client = &mut self.clients[idx];
+                    if !client.vr_enabled {
+                        client.enqueue_guest_reply(
+                            opcode,
+                            GUEST_STATUS_UNAVAILABLE,
+                            guest_seq,
+                            &[],
+                        );
+                        return;
+                    }
+                    // One in-flight request per grant. Reserve a slot before encoding
+                    // so backpressure never drops a completed reference frame.
+                    if client.vr_frames.len() >= MAX_VR_FRAMES {
+                        client.enqueue_guest_reply(opcode, GUEST_STATUS_BUSY, guest_seq, &[]);
+                        return;
+                    }
                 }
                 if !self.is_nvenc_available() {
                     self.clients[idx].enqueue_guest_reply(
@@ -1250,7 +1396,7 @@ impl NvencBridge {
                     return;
                 };
                 let slot_id = read_u32(payload, 0);
-                let flags = read_u32(payload, 4);
+                let flags = read_u32(payload, 4) & !NVENC_FLAG_SUBMIT_VR_BUS;
                 let slot_generation = read_u64(payload, 8);
                 let frame_index = read_u64(payload, 16);
                 if slot_id >= MAX_NVENC_SLOTS || (flags & !NVENC_FLAG_FORCE_IDR) != 0 {
@@ -1306,8 +1452,8 @@ impl NvencBridge {
                     );
                     return;
                 };
-                // Enforce a fresh IDR on the first frame after init/reconnect.
-                let effective_flags = if !session.sent_first_frame {
+                // Enforce a fresh IDR on the first frame and whenever the destination changes.
+                let effective_flags = if session.last_encode_op != Some(opcode) {
                     flags | NVENC_FLAG_FORCE_IDR
                 } else {
                     flags
@@ -1317,6 +1463,7 @@ impl NvencBridge {
                     Ok(frame) => {
                         self.clients[idx].pending = Some(PendingServiceOp::Encode {
                             guest_seq,
+                            target,
                             service_seq: sseq,
                             slot_id,
                             res_handle: bound.res_handle,
@@ -1506,12 +1653,12 @@ impl NvencBridge {
         encode_us: u32,
         picture_type: u32,
         assembled: Vec<u8>,
-        invalidated: bool,
+        target: EncodeTarget,
     ) {
         let Some(cgen) = self.clients[idx].client_gen_u32() else {
             self.clients[idx].clear_session();
             self.clients[idx].enqueue_guest_reply(
-                GUEST_OP_ENCODE_SLOT,
+                target.opcode(),
                 GUEST_STATUS_ENCODE_ERROR,
                 guest_seq,
                 &[],
@@ -1535,14 +1682,15 @@ impl NvencBridge {
                     encode_us,
                     picture_type,
                     assembled,
-                    invalidated,
+                    invalidated: false,
+                    target,
                 });
                 self.service_tx_frames.push_back(frame);
             }
             Err(_) => {
                 self.clients[idx].clear_session();
                 self.clients[idx].enqueue_guest_reply(
-                    GUEST_OP_ENCODE_SLOT,
+                    target.opcode(),
                     GUEST_STATUS_ENCODE_ERROR,
                     guest_seq,
                     &[],
@@ -1560,6 +1708,7 @@ impl NvencBridge {
         self.clients[idx].enqueue_guest_reply(GUEST_OP_HELLO, GUEST_STATUS_OK, guest_seq, &body);
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn reply_encoded_frame(
         &mut self,
         idx: usize,
@@ -1567,9 +1716,15 @@ impl NvencBridge {
         frame_index: u64,
         encode_us: u32,
         picture_type: u32,
-        bitstream: &[u8],
+        bitstream: Vec<u8>,
+        target: EncodeTarget,
     ) {
-        let payload_len = 24 + bitstream.len();
+        let payload_len = 24
+            + if matches!(target, EncodeTarget::Guest) {
+                bitstream.len()
+            } else {
+                0
+            };
         let total = GUEST_NVENC_HDR_BYTES + payload_len;
         if self.clients[idx].tx_buf.len().saturating_add(total) > MAX_GUEST_TX_BUFFER {
             self.clients[idx].tainted = true;
@@ -1578,7 +1733,7 @@ impl NvencBridge {
         let mut hdr = [0u8; GUEST_NVENC_HDR_BYTES];
         hdr[0..4].copy_from_slice(&GUEST_NVENC_MAGIC.to_le_bytes());
         hdr[4..6].copy_from_slice(&GUEST_NVENC_VERSION.to_le_bytes());
-        hdr[6..8].copy_from_slice(&GUEST_OP_ENCODE_SLOT.to_le_bytes());
+        hdr[6..8].copy_from_slice(&target.opcode().to_le_bytes());
         hdr[8..12].copy_from_slice(&GUEST_STATUS_OK.to_le_bytes());
         hdr[12..16].copy_from_slice(&(payload_len as u32).to_le_bytes());
         hdr[16..24].copy_from_slice(&guest_seq.to_le_bytes());
@@ -1592,9 +1747,26 @@ impl NvencBridge {
 
         self.clients[idx].tx_buf.extend(hdr);
         self.clients[idx].tx_buf.extend(meta);
-        self.clients[idx].tx_buf.extend(bitstream);
-        self.clients[idx].completed_frames =
-            self.clients[idx].completed_frames.saturating_add(1);
+        if let Some(session) = self.clients[idx].session.as_mut() {
+            session.last_encode_op = Some(target.opcode());
+        }
+        match target {
+            EncodeTarget::Guest => self.clients[idx].tx_buf.extend(bitstream),
+            EncodeTarget::Vr {
+                pose_seq,
+                target_display_ns,
+                eye_poses,
+            } => self.clients[idx].vr_frames.push_back(CompletedVrEyeFrame {
+                frame_index,
+                pose_seq,
+                target_display_ns,
+                eye_poses,
+                encode_us,
+                picture_type,
+                bitstream,
+            }),
+        }
+        self.clients[idx].completed_frames = self.clients[idx].completed_frames.saturating_add(1);
     }
 
     fn flush_deferred_unbinds(&mut self, idx: usize) {

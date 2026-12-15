@@ -1366,3 +1366,201 @@ fn drain_guest_tx_into_handles_partial_and_wrapped_buffers() {
         assert_eq!((op, st, seq, body.len()), (GUEST_OP_HELLO, GUEST_STATUS_OK, expected_seq, 16));
     }
 }
+
+mod vr_delivery {
+    use super::*;
+    use cranos_runtime::nvenc_bridge::{
+        GUEST_OP_ENCODE_TO_VR_BUS as VR, NVENC_FLAG_SUBMIT_VR_BUS as SUBMIT,
+    };
+    const EYES: [[f32; 7]; 2] = [
+        [0., 0., 0., 1., -0.03, 1.7, 0.],
+        [0., 0., 0., 1., 0.03, 1.7, 0.],
+    ];
+
+    fn lookup(g: ClientGrant, r: u32) -> Option<LiveResourceInfo> {
+        (g == grant(7) && r == 55).then_some(LiveResourceInfo {
+            incarnation: 1,
+            size: 16 << 20,
+        })
+    }
+    fn setup() -> (NvencBridge, Vec<u8>) {
+        let mut b = NvencBridge::new(true);
+        let g = grant(7);
+        b.register_client(g).unwrap();
+        b.register_client(grant(8)).unwrap();
+        let mut reply = vec![];
+        for (op, data) in [
+            (GUEST_OP_INIT, init_payload(2048, 1094)),
+            (GUEST_OP_BIND_RESOURCE, bind_payload(55, 0, 0, 12 << 20, 0)),
+        ] {
+            b.push_guest_rx(g, &build_guest_req(op, op as u64, &data), lookup)
+                .unwrap();
+            let service = b.pop_service_tx_frame().unwrap();
+            b.handle_service_frame(service_reply(&service, WireStatus::Ok, vec![]), lookup)
+                .unwrap();
+            let (_, st, _, body) = parse_guest_reply(&b.drain_guest_tx(g, 256));
+            assert_eq!(st, GUEST_STATUS_OK);
+            reply = body;
+        }
+        let mut p = encode_payload(0, SUBMIT, u64::from_le_bytes(reply.try_into().unwrap()), 91);
+        p.extend(12345678u64.to_le_bytes());
+        p.extend(87654321u64.to_le_bytes());
+        (b, p)
+    }
+    fn submit(b: &mut NvencBridge, p: &[u8]) {
+        b.push_guest_rx(grant(7), &build_guest_req(VR, 43, p), lookup)
+            .unwrap();
+    }
+    fn reply(b: &mut NvencBridge, expected: u32) -> Vec<u8> {
+        let (op, st, seq, body) = parse_guest_reply(&b.drain_guest_tx(grant(7), usize::MAX));
+        assert_eq!((op, st, seq), (VR, expected, 43));
+        body
+    }
+    fn start(b: &mut NvencBridge, total: u32, chunk: &[u8]) -> u32 {
+        let enc = b.pop_service_tx_frame().unwrap();
+        assert_eq!(enc.header.opcode, Opcode::NvencEncodeSlot);
+        let flags = u32::from_le_bytes(enc.payload[4..8].try_into().unwrap());
+        let mut bytes = 91u64.to_le_bytes().to_vec();
+        for v in [total, chunk.len() as u32, 853, 3] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(chunk);
+        b.handle_service_frame(service_reply(&enc, WireStatus::Ok, bytes), lookup)
+            .unwrap();
+        flags
+    }
+    fn finish(b: &mut NvencBridge, bytes: Vec<u8>) {
+        let req = b.pop_service_tx_frame().unwrap();
+        assert_eq!(req.header.opcode, Opcode::NvencReadChunk);
+        b.handle_service_frame(service_reply(&req, WireStatus::Ok, bytes), lookup)
+            .unwrap();
+    }
+
+    #[test]
+    fn multichunk_frame_reaches_only_the_host_with_exact_rendered_poses() {
+        let (mut b, mut p) = setup();
+        let g = grant(7);
+        b.set_vr_bus_enabled(g, true).unwrap();
+        for f in EYES.into_iter().flatten() {
+            p.extend(f.to_le_bytes());
+        }
+        submit(&mut b, &p);
+        let total = MAX_PAYLOAD + 31;
+        assert_eq!(
+            start(&mut b, total as u32, &vec![7; MAX_PAYLOAD - 24]),
+            NVENC_FLAG_FORCE_IDR
+        );
+        assert!(b.pop_vr_eye_frame(g).is_none());
+        assert!(!b.has_guest_tx(g));
+        finish(&mut b, vec![8; 55]);
+        let ack = reply(&mut b, GUEST_STATUS_OK);
+        assert_eq!(ack.len(), 24);
+        assert_eq!(ack[..8], 91u64.to_le_bytes());
+        assert_eq!(ack[8..12], (total as u32).to_le_bytes());
+        assert!(b.pop_vr_eye_frame(grant(8)).is_none());
+        assert!(
+            b.pop_vr_eye_frame(ClientGrant {
+                service_generation: 2,
+                ..g
+            })
+            .is_none()
+        );
+        let frame = b.pop_vr_eye_frame(g).unwrap();
+        assert_eq!(
+            (frame.frame_index, frame.pose_seq, frame.target_display_ns),
+            (91, 12345678, 87654321)
+        );
+        assert_eq!(frame.eye_poses, Some(EYES));
+        assert_eq!((frame.encode_us, frame.picture_type), (853, 3));
+        assert_eq!(
+            frame.bitstream,
+            [vec![7; MAX_PAYLOAD - 24], vec![8; 55]].concat()
+        );
+        assert_eq!(b.completed_frames(g), 1);
+        assert!(b.pop_vr_eye_frame(g).is_none());
+    }
+    #[test]
+    fn grant_and_payload_checks_precede_gpu_submission() {
+        let (mut b, p) = setup();
+        let g = grant(7);
+        assert!(
+            b.set_vr_bus_enabled(
+                ClientGrant {
+                    service_generation: 2,
+                    ..g
+                },
+                true
+            )
+            .is_err()
+        );
+        b.set_vr_bus_enabled(grant(8), true).unwrap();
+        submit(&mut b, &p);
+        reply(&mut b, GUEST_STATUS_UNAVAILABLE);
+        b.set_vr_bus_enabled(g, true).unwrap();
+        let mut noflag = p.clone();
+        noflag[4] = 0;
+        let mut nan = p.clone();
+        for f in EYES.into_iter().flatten() {
+            nan.extend(f.to_le_bytes());
+        }
+        nan[92..].copy_from_slice(&f32::NAN.to_le_bytes());
+        for invalid in [&p[..24], &p[..39], &noflag, &nan, &nan[..95]] {
+            submit(&mut b, invalid);
+            reply(&mut b, GUEST_STATUS_INVALID);
+        }
+        b.push_guest_rx(
+            g,
+            &build_guest_req(GUEST_OP_ENCODE_SLOT, 54, &p[..24]),
+            lookup,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_guest_reply(&b.drain_guest_tx(g, 256)).1,
+            GUEST_STATUS_INVALID
+        );
+        assert!(b.pop_service_tx_frame().is_none());
+    }
+    #[test]
+    fn revocation_cancels_inflight_chunks_and_discards_completed_frames() {
+        let (mut b, p) = setup();
+        let g = grant(7);
+        b.set_vr_bus_enabled(g, true).unwrap();
+        submit(&mut b, &p);
+        start(&mut b, 1, &[6]);
+        reply(&mut b, GUEST_STATUS_OK);
+        submit(&mut b, &p);
+        assert_eq!(start(&mut b, 2, &[1]), 0);
+        b.set_vr_bus_enabled(g, false).unwrap();
+        b.set_vr_bus_enabled(g, true).unwrap();
+        finish(&mut b, vec![2]);
+        reply(&mut b, GUEST_STATUS_STALE_SLOT);
+        assert!(b.pop_vr_eye_frame(g).is_none());
+        submit(&mut b, &p);
+        assert_eq!(start(&mut b, 2, &[2]), NVENC_FLAG_FORCE_IDR);
+        finish(&mut b, vec![]);
+        reply(&mut b, GUEST_STATUS_ENCODE_ERROR);
+        assert!(b.pop_vr_eye_frame(g).is_none());
+    }
+    #[test]
+    fn full_queue_refuses_submission_until_drained_and_service_death_clears_it() {
+        let (mut b, p) = setup();
+        let g = grant(7);
+        b.set_vr_bus_enabled(g, true).unwrap();
+        for n in 0..2 {
+            submit(&mut b, &p);
+            start(&mut b, 1, &[n]);
+            assert_eq!(reply(&mut b, GUEST_STATUS_OK).len(), 24);
+        }
+        submit(&mut b, &p);
+        reply(&mut b, GUEST_STATUS_BUSY);
+        assert!(b.pop_service_tx_frame().is_none());
+        let first = b.pop_vr_eye_frame(g).unwrap();
+        assert_eq!(first.bitstream, vec![0]);
+        assert_eq!(first.eye_poses, None);
+        submit(&mut b, &p);
+        assert!(b.pop_service_tx_frame().is_some());
+        b.mark_service_dead();
+        reply(&mut b, GUEST_STATUS_UNAVAILABLE);
+        assert!(b.pop_vr_eye_frame(g).is_none());
+    }
+}

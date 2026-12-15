@@ -11,6 +11,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -40,8 +44,6 @@ typedef CUresult (*fn_cuInit)(unsigned int);
 typedef CUresult (*fn_cuDeviceGet)(CUdevice *, int);
 typedef struct { char bytes[16]; } cranos_cu_uuid;
 typedef CUresult (*fn_cuDeviceGetUuid)(cranos_cu_uuid *, CUdevice);
-typedef CUresult (*fn_cuCtxCreate_v2)(CUcontext *, unsigned int, CUdevice);
-typedef CUresult (*fn_cuCtxDestroy_v2)(CUcontext);
 typedef CUresult (*fn_cuCtxPushCurrent_v2)(CUcontext);
 typedef CUresult (*fn_cuCtxPopCurrent_v2)(CUcontext *);
 typedef CUresult (*fn_cuImportExternalMemory)(CUexternalMemory *, const CUDA_EXTERNAL_MEMORY_HANDLE_DESC *);
@@ -59,8 +61,10 @@ struct cuda_api {
     fn_cuInit init;
     fn_cuDeviceGet device_get;
     fn_cuDeviceGetUuid device_get_uuid;
-    fn_cuCtxCreate_v2 ctx_create;
-    fn_cuCtxDestroy_v2 ctx_destroy;
+    tcuDevicePrimaryCtxRetain *retain;
+    tcuDevicePrimaryCtxRelease *release;
+    tcuMemAllocPitch_v2 *alloc_pitch;
+    tcuMemcpy2D_v2 *copy_2d;
     fn_cuCtxPushCurrent_v2 ctx_push;
     fn_cuCtxPopCurrent_v2 ctx_pop;
     fn_cuImportExternalMemory import_ext_mem;
@@ -77,6 +81,8 @@ struct cached_slot {
     bool in_use;
     bool tiled;
     bool is_dmabuf;
+    void *shm;
+    uint32_t src_pitch;
     uint32_t pitch;
     uint64_t offset;
     uint64_t mem_size;
@@ -143,6 +149,7 @@ struct vk_dmabuf_ctx {
 struct nvenc_session {
     struct cuda_api api;
     CUcontext cu_ctx;
+    CUdevice device;
     bool has_cu_uuid;
     cranos_cu_uuid cu_uuid;
     void *encoder;
@@ -186,8 +193,11 @@ static bool load_cuda_nvenc(struct cuda_api *api) {
     if (!api->device_get_uuid) {
         api->device_get_uuid = (fn_cuDeviceGetUuid)dlsym(api->lib_cuda, "cuDeviceGetUuid_v2");
     }
-    api->ctx_create = (fn_cuCtxCreate_v2)dlsym(api->lib_cuda, "cuCtxCreate_v2");
-    api->ctx_destroy = (fn_cuCtxDestroy_v2)dlsym(api->lib_cuda, "cuCtxDestroy_v2");
+    api->retain = (tcuDevicePrimaryCtxRetain *)dlsym(api->lib_cuda, "cuDevicePrimaryCtxRetain");
+    api->release = (tcuDevicePrimaryCtxRelease *)dlsym(api->lib_cuda, "cuDevicePrimaryCtxRelease_v2");
+    api->alloc_pitch = (tcuMemAllocPitch_v2 *)dlsym(api->lib_cuda, "cuMemAllocPitch_v2");
+    /* The per-thread stream keeps desktop uploads off the legacy default stream. */
+    api->copy_2d = (tcuMemcpy2D_v2 *)dlsym(api->lib_cuda, "cuMemcpy2D_v2_ptds");
     api->ctx_push = (fn_cuCtxPushCurrent_v2)dlsym(api->lib_cuda, "cuCtxPushCurrent_v2");
     api->ctx_pop = (fn_cuCtxPopCurrent_v2)dlsym(api->lib_cuda, "cuCtxPopCurrent_v2");
     api->import_ext_mem = (fn_cuImportExternalMemory)dlsym(api->lib_cuda, "cuImportExternalMemory");
@@ -204,7 +214,7 @@ static bool load_cuda_nvenc(struct cuda_api *api) {
     fn_NvEncodeAPICreateInstance create_inst =
         (fn_NvEncodeAPICreateInstance)dlsym(api->lib_nvenc, "NvEncodeAPICreateInstance");
 
-    if (!api->init || !api->device_get || !api->ctx_create || !api->ctx_destroy
+    if (!api->init || !api->device_get || !api->retain || !api->release
         || !api->ctx_push || !api->ctx_pop || !api->import_ext_mem || !api->map_ext_buf
         || !api->map_ext_mip || !api->mip_get_level || !api->mip_destroy
         || !api->mem_free || !api->destroy_ext_mem || !create_inst) {
@@ -295,6 +305,7 @@ static void nvenc_release_surface(struct nvenc_session *s, struct cached_slot *s
     if (slot->dev_ptr) {
         s->api.mem_free(slot->dev_ptr);
     }
+    if (slot->shm) munmap(slot->shm, slot->mem_size);
     if (slot->ext_mem) {
         s->api.destroy_ext_mem(slot->ext_mem);
     }
@@ -321,7 +332,9 @@ static void nvenc_close(struct nvenc_session *s) {
         s->encoder = NULL;
     }
     if (s->cu_ctx) {
-        s->api.ctx_destroy(s->cu_ctx);
+        CUcontext previous;
+        s->api.ctx_pop(&previous);
+        s->api.release(s->device);
         s->cu_ctx = NULL;
     }
     s->has_cu_uuid = false;
@@ -332,6 +345,7 @@ static int nvenc_init_session(struct nvenc_session *s, const struct cranos_nvenc
     if (req->width < 64 || req->width > 4096 || req->height < 64 || req->height > 4096
         || (req->width & 1u) != 0 || (req->height & 1u) != 0
         || req->fps_num == 0 || req->fps_den == 0
+        || req->codec > CRANOS_NVENC_CODEC_H264 || req->format > CRANOS_NVENC_FMT_RGBA8
         || req->bitrate_bps < 500000u || req->bitrate_bps > 500000000u) {
         return CRANOS_NVENC_ERR_INVALID;
     }
@@ -342,7 +356,16 @@ static int nvenc_init_session(struct nvenc_session *s, const struct cranos_nvenc
     if (s->api.device_get(&dev, 0) != CUDA_SUCCESS) return CRANOS_NVENC_ERR_CUDA;
     s->has_cu_uuid = (s->api.device_get_uuid != NULL
                       && s->api.device_get_uuid(&s->cu_uuid, dev) == CUDA_SUCCESS);
-    if (s->api.ctx_create(&s->cu_ctx, 0, dev) != CUDA_SUCCESS) return CRANOS_NVENC_ERR_CUDA;
+    /* Each socket owns a reference and a current context on its own thread.
+     * Releasing a desktop session must not reset a concurrent eye encoder. */
+    CUcontext ctx;
+    if (s->api.retain(&ctx, dev) != CUDA_SUCCESS) return CRANOS_NVENC_ERR_CUDA;
+    if (s->api.ctx_push(ctx) != CUDA_SUCCESS) {
+        s->api.release(dev);
+        return CRANOS_NVENC_ERR_CUDA;
+    }
+    s->cu_ctx = ctx;
+    s->device = dev;
 
     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open_params;
     memset(&open_params, 0, sizeof(open_params));
@@ -1255,6 +1278,53 @@ static int nvenc_copy_dmabuf_to_staging(struct nvenc_session *s, const struct ca
     return CRANOS_NVENC_OK;
 }
 
+/* The source may include row padding and a subrectangle offset. Allocate
+ * only visible pixels on the device and reuse that allocation for every frame.
+ * Validate seals before fstat so another thread cannot shrink the file under us. */
+static int register_shm_slot(struct nvenc_session *s, int fd,
+                             const struct cranos_nvenc_register_slot_req *req) {
+    if (!s->initialized) return CRANOS_NVENC_ERR_NOT_INIT;
+    if (!s->api.alloc_pitch || !s->api.copy_2d) return CRANOS_NVENC_ERR_CUDA;
+    struct stat st;
+    int seals = fcntl(fd, F_GET_SEALS);
+    uint64_t span = (uint64_t)req->pitch * s->height;
+    if (req->slot_id >= CRANOS_NVENC_MAX_SLOTS || req->pitch < s->width * 4u
+        || req->mem_size > 128u * 1024u * 1024u
+        || span > req->mem_size || req->offset > req->mem_size - span
+        || seals < 0 || !(seals & F_SEAL_SHRINK)
+        || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)req->mem_size)
+        return CRANOS_NVENC_ERR_INVALID;
+
+    void *src = mmap(NULL, req->mem_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (src == MAP_FAILED) return CRANOS_NVENC_ERR_INVALID;
+    struct cached_slot tmp = {
+        .in_use = true, .shm = src, .mem_size = req->mem_size,
+        .offset = req->offset, .src_pitch = req->pitch,
+    };
+    size_t pitch;
+    if (s->api.alloc_pitch(&tmp.dev_ptr, &pitch, s->width * 4u, s->height, 4) != CUDA_SUCCESS
+        || pitch > UINT32_MAX) {
+        nvenc_release_surface(s, &tmp);
+        return CRANOS_NVENC_ERR_CUDA;
+    }
+    tmp.pitch = (uint32_t)pitch;
+    NV_ENC_REGISTER_RESOURCE reg = {
+        .version = NV_ENC_REGISTER_RESOURCE_VER,
+        .resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+        .resourceToRegister = (void *)(uintptr_t)tmp.dev_ptr,
+        .width = s->width, .height = s->height, .pitch = tmp.pitch,
+        .bufferFormat = s->buffer_fmt, .bufferUsage = NV_ENC_INPUT_IMAGE,
+    };
+    if (s->api.nvenc.nvEncRegisterResource(s->encoder, &reg) != NV_ENC_SUCCESS) {
+        nvenc_release_surface(s, &tmp);
+        return CRANOS_NVENC_ERR_ENCODE;
+    }
+    tmp.reg_ptr = reg.registeredResource;
+    nvenc_unregister_slot(s, req->slot_id);
+    s->slots[req->slot_id] = tmp;
+    return CRANOS_NVENC_OK;
+}
+
 static int nvenc_register_slot(
     struct nvenc_session *s,
     int ext_fd,
@@ -1294,6 +1364,16 @@ static int nvenc_encode_slot(
     }
     int64_t t0 = monotonic_us();
     const struct cached_slot *slot = &s->slots[req->slot_id];
+    if (slot->shm) {
+        CUDA_MEMCPY2D copy = {
+            .srcMemoryType = CU_MEMORYTYPE_HOST,
+            .srcHost = (const uint8_t *)slot->shm + slot->offset,
+            .srcPitch = slot->src_pitch,
+            .dstMemoryType = CU_MEMORYTYPE_DEVICE, .dstDevice = slot->dev_ptr,
+            .dstPitch = slot->pitch, .WidthInBytes = s->width * 4u, .Height = s->height,
+        };
+        if (s->api.copy_2d(&copy) != CUDA_SUCCESS) return CRANOS_NVENC_ERR_CUDA;
+    }
     if (slot->is_dmabuf) {
         int crc = nvenc_copy_dmabuf_to_staging(s, slot);
         if (crc != CRANOS_NVENC_OK) return crc;
@@ -1857,7 +1937,13 @@ static int run_self_test(void) {
     return test_ok ? 0 : 9;
 }
 
-static volatile sig_atomic_t g_stop = 0;
+/* The accept loop reserves a place before starting each thread. A handler
+ * holds its place through nvenc_close(), including on EOF or cancellation. */
+#define MAX_CONNECTIONS 16
+static pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t clients_changed = PTHREAD_COND_INITIALIZER;
+static unsigned clients;
+static atomic_bool g_stop;
 static int g_stop_pipe[2] = { -1, -1 };
 
 static void on_stop_signal(int sig) {
@@ -1991,6 +2077,25 @@ static bool send_reply(int sock, uint16_t op, uint32_t status, uint64_t seq,
     return true;
 }
 
+/* Only the final service drain waits for other connections. A dedicated
+ * connection may not acknowledge it while a sibling still has work. */
+static bool drain_clients(void) {
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_nsec += 250000000L;
+    if (limit.tv_nsec >= 1000000000L) {
+        limit.tv_sec++;
+        limit.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&clients_lock);
+    while (clients > 1 && !g_stop) {
+        if (pthread_cond_timedwait(&clients_changed, &clients_lock, &limit)) break;
+    }
+    bool drained = clients == 1 && !g_stop;
+    pthread_mutex_unlock(&clients_lock);
+    return drained;
+}
+
 static int serve_client(int fd, bool *out_shutdown) {
     *out_shutdown = false;
     struct nvenc_session sess;
@@ -2041,8 +2146,15 @@ static int serve_client(int fd, bool *out_shutdown) {
             send_reply(fd, hdr.opcode, CRANOS_NVENC_ERR_INVALID, hdr.seq, NULL, 0, NULL, 0);
             continue;
         }
-        if (hdr.opcode == CRANOS_NVENC_OP_SHUTDOWN) {
+        if (hdr.opcode == CRANOS_NVENC_OP_DRAIN) {
             if (rx_fd >= 0) close(rx_fd);
+            bool ok = rx_fd < 0 && !hdr.payload_len && !sess.initialized && drain_clients();
+            send_reply(fd, hdr.opcode, ok ? CRANOS_NVENC_OK : CRANOS_NVENC_ERR_INVALID,
+                       hdr.seq, NULL, 0, NULL, 0);
+            break;
+        } else if (hdr.opcode == CRANOS_NVENC_OP_SHUTDOWN) {
+            if (rx_fd >= 0) close(rx_fd);
+            nvenc_close(&sess);
             send_reply(fd, hdr.opcode, CRANOS_NVENC_OK, hdr.seq, NULL, 0, NULL, 0);
             *out_shutdown = true;
             break;
@@ -2083,6 +2195,7 @@ static int serve_client(int fd, bool *out_shutdown) {
                 send_reply(fd, hdr.opcode, (uint32_t)rc, hdr.seq, NULL, 0, NULL, 0);
             }
         } else if (hdr.opcode == CRANOS_NVENC_OP_REGISTER_SLOT
+                   || hdr.opcode == CRANOS_NVENC_OP_REGISTER_SHM_SLOT
                    || hdr.opcode == CRANOS_NVENC_OP_REGISTER_DMABUF_SLOT) {
             if (hdr.payload_len != sizeof(struct cranos_nvenc_register_slot_req) || rx_fd < 0) {
                 if (rx_fd >= 0) close(rx_fd);
@@ -2091,19 +2204,31 @@ static int serve_client(int fd, bool *out_shutdown) {
             }
             struct cranos_nvenc_register_slot_req rreq;
             memcpy(&rreq, req_buf, sizeof(rreq));
-            int rc = nvenc_register_slot(&sess, rx_fd, &rreq,
+            int rc;
+            if (hdr.opcode == CRANOS_NVENC_OP_REGISTER_SHM_SLOT) {
+                rc = register_shm_slot(&sess, rx_fd, &rreq);
+                close(rx_fd);
+            } else {
+                rc = nvenc_register_slot(&sess, rx_fd, &rreq,
                                          hdr.opcode == CRANOS_NVENC_OP_REGISTER_DMABUF_SLOT);
+            }
             send_reply(fd, hdr.opcode, (uint32_t)rc, hdr.seq, NULL, 0, NULL, 0);
-        } else if (hdr.opcode == CRANOS_NVENC_OP_ENCODE_SLOT) {
+        } else if (hdr.opcode == CRANOS_NVENC_OP_ENCODE_SLOT
+                   || hdr.opcode == CRANOS_NVENC_OP_ENCODE_SHM_SLOT) {
             if (rx_fd >= 0) close(rx_fd);
-            if (hdr.payload_len != sizeof(struct cranos_nvenc_encode_slot_req)) {
+            if (rx_fd >= 0 || hdr.payload_len != sizeof(struct cranos_nvenc_encode_slot_req)) {
                 send_reply(fd, hdr.opcode, CRANOS_NVENC_ERR_INVALID, hdr.seq, NULL, 0, NULL, 0);
                 continue;
             }
             struct cranos_nvenc_encode_slot_req sreq;
             memcpy(&sreq, req_buf, sizeof(sreq));
             struct cranos_nvenc_encode_resp eresp;
-            int rc = nvenc_encode_slot(&sess, &sreq, bs, CRANOS_NVENC_MAX_BITSTREAM, &eresp);
+            bool shm = hdr.opcode == CRANOS_NVENC_OP_ENCODE_SHM_SLOT;
+            int rc = CRANOS_NVENC_ERR_INVALID;
+            if (sreq.slot_id < CRANOS_NVENC_MAX_SLOTS
+                && (sess.slots[sreq.slot_id].shm != NULL) == shm) {
+                rc = nvenc_encode_slot(&sess, &sreq, bs, CRANOS_NVENC_MAX_BITSTREAM, &eresp);
+            }
             if (rc == CRANOS_NVENC_OK) {
                 send_reply(fd, hdr.opcode, CRANOS_NVENC_OK, hdr.seq,
                            &eresp, sizeof(eresp), bs, eresp.bitstream_bytes);
@@ -2142,6 +2267,39 @@ static int serve_client(int fd, bool *out_shutdown) {
     unload_cuda_nvenc(&sess.api);
     free(bs);
     return 0;
+}
+
+static void *client_thread(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    bool shutdown_req = false;
+    serve_client(fd, &shutdown_req);
+    close(fd);
+    pthread_mutex_lock(&clients_lock);
+    /* Legacy single-client SHUTDOWN stops a standalone daemon. A desktop
+     * client may never tear down somebody else's active encoder. */
+    if (--clients == 0 && shutdown_req) on_stop_signal(0);
+    pthread_cond_broadcast(&clients_changed);
+    pthread_mutex_unlock(&clients_lock);
+    return NULL;
+}
+
+static bool start_client(int fd) {
+    pthread_mutex_lock(&clients_lock);
+    bool start = clients < MAX_CONNECTIONS && !g_stop;
+    if (start) clients++;
+    pthread_mutex_unlock(&clients_lock);
+    if (!start) return false;
+
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, client_thread, (void *)(intptr_t)fd) == 0) {
+        pthread_detach(thread);
+        return true;
+    }
+    pthread_mutex_lock(&clients_lock);
+    clients--;
+    pthread_cond_broadcast(&clients_changed);
+    pthread_mutex_unlock(&clients_lock);
+    return false;
 }
 
 int main(int argc, char **argv) {
@@ -2184,12 +2342,13 @@ int main(int argc, char **argv) {
                 rc = 3;
                 break;
             }
-            bool shutdown_req = false;
-            rc = serve_client(cli, &shutdown_req);
-            close(cli);
-            if (rc != 0 || shutdown_req) break;
+            if (!start_client(cli)) close(cli);
         }
         close(srv);
+        on_stop_signal(0);
+        pthread_mutex_lock(&clients_lock);
+        while (clients) pthread_cond_wait(&clients_changed, &clients_lock);
+        pthread_mutex_unlock(&clients_lock);
         close(g_stop_pipe[0]);
         close(g_stop_pipe[1]);
         g_stop_pipe[0] = -1;

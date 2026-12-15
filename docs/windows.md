@@ -55,7 +55,7 @@ python3 scripts/linux_app/build.py --out dist/linux/gpu-apps \
 cargo +nightly run -q -p cranos-runtime --example linux_catalog < dist/linux/gpu-apps/LINUX.CFG
 ```
 
-The last command checks the catalog with the CranOS parser and prints the startup scripts. The direct entry uses a local encoder socket. The Venus entry requests the GPU service encoder through `+nvenc`. The VR peer grant applies only to Steam in this example. The Wine configuration tool keeps one entry. The catalog accepts five entries. The builder checks that limit before copying any packages.
+The last command checks the catalog with the CranOS parser and prints the startup scripts. The direct entry uses a local encoder socket. The Venus entry requests the GPU service encoder through `+nvenc`. The VR peer grant applies only to Steam in this example. The Wine configuration tool keeps one entry. The catalog accepts eight entries. The builder checks that limit before copying any packages.
 
 The `--direct-gpu` option takes its kernel release from `--web`, `--wine` or `--vr-net`. A local browser image can use `--direct-gpu "$KERNEL_RELEASE"` without a network grant. The `--vcpus` option accepts 1 through 8. The `--ram` option sets the memory limit for each entry in even MiB from 256 through 8192. Both options preserve the existing defaults when omitted.
 

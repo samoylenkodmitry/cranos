@@ -1825,7 +1825,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     move || {
                                         let controls = Rc::clone(&controls);
                                         let select = Rc::clone(&controls);
-                                        crate::live_window::GuestView(rev.get(), move |entry, temporary| {
+                                        crate::live_window::GuestView(rev.get(), sc, move |entry, temporary| {
                                             controls.borrow_mut().actions.push(UiAction::StartGuest(entry, temporary));
                                         }, move |from, to| {
                                             select.borrow_mut().actions.push(UiAction::SelectGuest(from, to));

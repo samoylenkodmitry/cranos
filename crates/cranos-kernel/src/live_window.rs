@@ -810,6 +810,7 @@ pub fn subtitle() -> String {
 #[composable(no_skip)]
 pub fn GuestView(
     revision: u64,
+    scroll: ScrollState,
     start: impl Fn(Option<usize>, bool) + Clone + 'static,
     resume: impl Fn(u64, u64) + Clone + 'static,
 ) {
@@ -850,7 +851,10 @@ pub fn GuestView(
     let ink = Color::from_rgb_u8(219, 236, 253);
     let busy = view.is_some();
     Column(
-        Modifier::empty().padding(24.0),
+        Modifier::empty()
+            .fill_max_size()
+            .vertical_scroll(scroll, false)
+            .padding(24.0),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(12.)),
         move || {
             let entries = catalog();

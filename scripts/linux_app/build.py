@@ -16,6 +16,8 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+MAX_CATALOG_ENTRIES = 8
+MAX_CATALOG_BYTES = 4096
 
 
 def build_compositor(build):
@@ -522,9 +524,12 @@ def catalog_for(args):
         group_mib = 3072 if "steam" in args.share else 2048
         add(f"shared{grant}", f"{label} {','.join(args.share)}", renderers=modes,
             vr=args.vr_bus and "steam" in args.share, ram=group_mib)
-    if len(rows) > 5:
-        raise ValueError("Linux catalog exceeds five entries. Omit optional apps or checks")
-    return bind_homes("".join(rows), args.home)
+    if len(rows) > MAX_CATALOG_ENTRIES:
+        raise ValueError("Linux catalog exceeds eight entries. Omit optional apps or checks")
+    text = bind_homes("".join(rows), args.home)
+    if len(text.encode("utf-8")) > MAX_CATALOG_BYTES:
+        raise ValueError(f"Linux catalog exceeds {MAX_CATALOG_BYTES} bytes. Omit optional apps or checks")
+    return text
 
 
 def parse_args(argv=None):

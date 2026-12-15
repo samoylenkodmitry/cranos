@@ -64,7 +64,15 @@ pub(crate) const VMCB_EXITINFO2: usize = 0x080;
 pub(crate) const VMCB_NP_ENABLE: usize = 0x090;
 pub(crate) const VMCB_EVENTINJ: usize = 0x0A8;
 pub(crate) const VMCB_N_CR3: usize = 0x0B0;
+pub(crate) const VMCB_CLEAN: usize = 0x0C0;
 pub(crate) const VMCB_NEXT_RIP: usize = 0x0C8;
+
+// AMD APM Vol 2, Table 15-8 VMCB Clean Bit masks.
+pub(crate) const VMCB_CLEAN_INTERCEPTS: u32 = 1 << 0;
+pub(crate) const VMCB_CLEAN_TPR_IRQ: u32 = 1 << 3;
+pub(crate) const VMCB_CLEAN_NP: u32 = 1 << 4;
+pub(crate) const VMCB_CLEAN_CRX: u32 = 1 << 5;
+pub(crate) const VMCB_CLEAN_ALL: u32 = 0x0FFF;
 
 // VMCB State Save Area base and offsets (AMD APM Vol 2, Table B-2).
 const SAVE: usize = 0x400;
@@ -288,6 +296,7 @@ pub struct SvmCaps {
     pub npt: bool,
     pub lbr_virt: bool,
     pub nrips: bool,
+    pub vmcb_clean: bool,
     pub flush_by_asid: bool,
     pub decode_assists: bool,
 }
@@ -343,6 +352,7 @@ pub fn probe() -> SvmCaps {
         npt: false,
         lbr_virt: false,
         nrips: false,
+        vmcb_clean: false,
         flush_by_asid: false,
         decode_assists: false,
     };
@@ -355,6 +365,7 @@ pub fn probe() -> SvmCaps {
             caps.npt = (edx & (1 << 0)) != 0;
             caps.lbr_virt = (edx & (1 << 1)) != 0;
             caps.nrips = (edx & (1 << 3)) != 0;
+            caps.vmcb_clean = (edx & (1 << 5)) != 0;
             caps.flush_by_asid = (edx & (1 << 6)) != 0;
             caps.decode_assists = (edx & (1 << 7)) != 0;
         }
@@ -752,139 +763,144 @@ pub(crate) unsafe fn execute_vmrun_regs(
     }
 }
 
-/// Executes one AMD `SVM` `VMRUN` entry/exit cycle preserving full `x87 | SSE | AVX` state
-/// (`XSAVE64`/`XRSTOR64` with mask `0x7`) and isolated guest `XCR0`.
-#[inline(never)]
-pub(crate) unsafe fn execute_vmrun_regs_xsave(
-    vmcb_pa: u64,
-    host_vmcb_pa: u64,
-    regs: *mut GuestRegs,
-    host_xs: *mut XsaveState,
-    guest_xs: *mut XsaveState,
-    host_xcr0: u64,
-    guest_xcr0: u64,
-) {
-    let xcr0 = Xcr0Pair {
-        host: host_xcr0,
-        guest: guest_xcr0,
+macro_rules! define_vmrun_xsave_fn {
+    ($name:ident, $save_insn:literal) => {
+        #[inline(never)]
+        pub(crate) unsafe fn $name(
+            vmcb_pa: u64,
+            host_vmcb_pa: u64,
+            regs: *mut GuestRegs,
+            host_xs: *mut XsaveState,
+            guest_xs: *mut XsaveState,
+            host_xcr0: u64,
+            guest_xcr0: u64,
+        ) {
+            let xcr0 = Xcr0Pair {
+                host: host_xcr0,
+                guest: guest_xcr0,
+            };
+            let xcr0_ptr = &xcr0 as *const Xcr0Pair;
+            unsafe {
+                asm!(
+                    "push rbx",
+                    "push rbp",
+                    "push r12",
+                    "push r13",
+                    "push r14",
+                    "push r15",
+                    "pushfq",
+                    "cli",
+                    "clgi",
+                    "test dword ptr [rax + {int_ctl}], {mask}",
+                    "jz 2f",
+                    "sti",
+                    "2:",
+                    "mov r9, rax",
+                    "mov eax, 7",
+                    "xor edx, edx",
+                    concat!($save_insn, " [r10]"),
+                    "mov eax, 7",
+                    "xor edx, edx",
+                    "xrstor64 [r11]",
+                    "mov rax, [rsi + 8]",
+                    "cmp rax, [rsi + 0]",
+                    "je 3f",
+                    "mov rdx, rax",
+                    "shr rdx, 32",
+                    "xor ecx, ecx",
+                    "xsetbv",
+                    "3:",
+                    "mov rax, r8",
+                    "vmsave rax",
+                    "mov rax, r9",
+                    "vmload rax",
+                    "push rsi",
+                    "push r10",
+                    "push r11",
+                    "push r8",
+                    "push rdi",
+                    "mov rbx, [rdi + 0]",
+                    "mov rcx, [rdi + 8]",
+                    "mov rdx, [rdi + 16]",
+                    "mov rsi, [rdi + 24]",
+                    "mov rbp, [rdi + 40]",
+                    "mov r8,  [rdi + 48]",
+                    "mov r9,  [rdi + 56]",
+                    "mov r10, [rdi + 64]",
+                    "mov r11, [rdi + 72]",
+                    "mov r12, [rdi + 80]",
+                    "mov r13, [rdi + 88]",
+                    "mov r14, [rdi + 96]",
+                    "mov r15, [rdi + 104]",
+                    "mov rdi, [rdi + 32]",
+                    "vmrun rax",
+                    "cli",
+                    "xchg rdi, [rsp]",
+                    "mov [rdi + 0],   rbx",
+                    "mov [rdi + 8],   rcx",
+                    "mov [rdi + 16],  rdx",
+                    "mov [rdi + 24],  rsi",
+                    "mov [rdi + 40],  rbp",
+                    "mov [rdi + 48],  r8",
+                    "mov [rdi + 56],  r9",
+                    "mov [rdi + 64],  r10",
+                    "mov [rdi + 72],  r11",
+                    "mov [rdi + 80],  r12",
+                    "mov [rdi + 88],  r13",
+                    "mov [rdi + 96],  r14",
+                    "mov [rdi + 104], r15",
+                    "pop rcx",
+                    "mov [rdi + 32],  rcx",
+                    "vmsave rax",
+                    "pop rax",
+                    "vmload rax",
+                    "pop r11",
+                    "pop r10",
+                    "pop rsi",
+                    "mov rax, [rsi + 0]",
+                    "cmp rax, [rsi + 8]",
+                    "je 4f",
+                    "mov rdx, rax",
+                    "shr rdx, 32",
+                    "xor ecx, ecx",
+                    "xsetbv",
+                    "4:",
+                    "mov eax, 7",
+                    "xor edx, edx",
+                    concat!($save_insn, " [r11]"),
+                    "mov eax, 7",
+                    "xor edx, edx",
+                    "xrstor64 [r10]",
+                    "stgi",
+                    "popfq",
+                    "pop r15",
+                    "pop r14",
+                    "pop r13",
+                    "pop r12",
+                    "pop rbp",
+                    "pop rbx",
+                    int_ctl = const VMCB_INT_CTL,
+                    mask = const V_INTR_MASKING,
+                    inout("rax") vmcb_pa => _,
+                    inout("r8") host_vmcb_pa => _,
+                    inout("rdi") regs => _,
+                    inout("r10") host_xs => _,
+                    inout("r11") guest_xs => _,
+                    inout("rsi") xcr0_ptr => _,
+                    out("rcx") _,
+                    out("rdx") _,
+                    out("r9") _,
+                    options(preserves_flags)
+                );
+            }
+        }
     };
-    let xcr0_ptr = &xcr0 as *const Xcr0Pair;
-    unsafe {
-        asm!(
-            "push rbx",
-            "push rbp",
-            "push r12",
-            "push r13",
-            "push r14",
-            "push r15",
-            "pushfq",
-            "cli",
-            "clgi",
-            "test dword ptr [rax + {int_ctl}], {mask}",
-            "jz 2f",
-            "sti",
-            "2:",
-            "mov r9, rax",
-            "mov eax, 7",
-            "xor edx, edx",
-            "xsave64 [r10]",
-            "mov eax, 7",
-            "xor edx, edx",
-            "xrstor64 [r11]",
-            "mov rax, [rsi + 8]",
-            "cmp rax, [rsi + 0]",
-            "je 3f",
-            "mov rdx, rax",
-            "shr rdx, 32",
-            "xor ecx, ecx",
-            "xsetbv",
-            "3:",
-            "mov rax, r8",
-            "vmsave rax",
-            "mov rax, r9",
-            "vmload rax",
-            "push rsi",
-            "push r10",
-            "push r11",
-            "push r8",
-            "push rdi",
-            "mov rbx, [rdi + 0]",
-            "mov rcx, [rdi + 8]",
-            "mov rdx, [rdi + 16]",
-            "mov rsi, [rdi + 24]",
-            "mov rbp, [rdi + 40]",
-            "mov r8,  [rdi + 48]",
-            "mov r9,  [rdi + 56]",
-            "mov r10, [rdi + 64]",
-            "mov r11, [rdi + 72]",
-            "mov r12, [rdi + 80]",
-            "mov r13, [rdi + 88]",
-            "mov r14, [rdi + 96]",
-            "mov r15, [rdi + 104]",
-            "mov rdi, [rdi + 32]",
-            "vmrun rax",
-            "cli",
-            "xchg rdi, [rsp]",
-            "mov [rdi + 0],   rbx",
-            "mov [rdi + 8],   rcx",
-            "mov [rdi + 16],  rdx",
-            "mov [rdi + 24],  rsi",
-            "mov [rdi + 40],  rbp",
-            "mov [rdi + 48],  r8",
-            "mov [rdi + 56],  r9",
-            "mov [rdi + 64],  r10",
-            "mov [rdi + 72],  r11",
-            "mov [rdi + 80],  r12",
-            "mov [rdi + 88],  r13",
-            "mov [rdi + 96],  r14",
-            "mov [rdi + 104], r15",
-            "pop rcx",
-            "mov [rdi + 32],  rcx",
-            "vmsave rax",
-            "pop rax",
-            "vmload rax",
-            "pop r11",
-            "pop r10",
-            "pop rsi",
-            "mov rax, [rsi + 0]",
-            "cmp rax, [rsi + 8]",
-            "je 4f",
-            "mov rdx, rax",
-            "shr rdx, 32",
-            "xor ecx, ecx",
-            "xsetbv",
-            "4:",
-            "mov eax, 7",
-            "xor edx, edx",
-            "xsave64 [r11]",
-            "mov eax, 7",
-            "xor edx, edx",
-            "xrstor64 [r10]",
-            "stgi",
-            "popfq",
-            "pop r15",
-            "pop r14",
-            "pop r13",
-            "pop r12",
-            "pop rbp",
-            "pop rbx",
-            int_ctl = const VMCB_INT_CTL,
-            mask = const V_INTR_MASKING,
-            inout("rax") vmcb_pa => _,
-            inout("r8") host_vmcb_pa => _,
-            inout("rdi") regs => _,
-            inout("r10") host_xs => _,
-            inout("r11") guest_xs => _,
-            inout("rsi") xcr0_ptr => _,
-            out("rcx") _,
-            out("rdx") _,
-            out("r9") _,
-            options(preserves_flags)
-        );
-    }
 }
 
-/// Dispatches `execute_vmrun_regs_xsave` when host XSAVE+AVX is available, else `FXSAVE64`.
+define_vmrun_xsave_fn!(execute_vmrun_regs_xsave, "xsave64");
+define_vmrun_xsave_fn!(execute_vmrun_regs_xsaveopt, "xsaveopt64");
+
+/// Dispatches `XSAVEOPT64`/`XSAVE64` when host XSAVE+AVX is available, else `FXSAVE64`.
 #[inline]
 pub(crate) unsafe fn run_vmrun_with_state(
     vmcb_pa: u64,
@@ -897,15 +913,27 @@ pub(crate) unsafe fn run_vmrun_with_state(
 ) {
     unsafe {
         if let Some(caps) = host_xsave {
-            execute_vmrun_regs_xsave(
-                vmcb_pa,
-                host_vmcb_pa,
-                regs,
-                host_xs,
-                guest_xs,
-                caps.host_xcr0,
-                guest_xcr0,
-            );
+            if (caps.host_sub1_eax & 1) != 0 {
+                execute_vmrun_regs_xsaveopt(
+                    vmcb_pa,
+                    host_vmcb_pa,
+                    regs,
+                    host_xs,
+                    guest_xs,
+                    caps.host_xcr0,
+                    guest_xcr0,
+                );
+            } else {
+                execute_vmrun_regs_xsave(
+                    vmcb_pa,
+                    host_vmcb_pa,
+                    regs,
+                    host_xs,
+                    guest_xs,
+                    caps.host_xcr0,
+                    guest_xcr0,
+                );
+            }
         } else {
             execute_vmrun_regs(vmcb_pa, host_vmcb_pa, regs, host_xs, guest_xs);
         }
@@ -1649,6 +1677,7 @@ impl VmExecState<'_> {
                         c,
                         cr4,
                         self.host_xsave.is_some(),
+                        false,
                     );
                 } else if leaf == 7 && sub == 0 {
                     b = cranos_runtime::svm_xstate::filter_cpuid_leaf7_ebx(
@@ -4971,8 +5000,9 @@ pub fn run_venus_probe() -> Result<String, String> {
 pub fn status_json() -> String {
     let c = probe();
     let vendor = core::str::from_utf8(&c.vendor).unwrap_or("unknown");
+    let smp_exits = crate::svm_smp::exit_stats_json();
     format!(
-        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{}}}\n",
+        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{}}}\n",
         vendor,
         c.is_amd,
         c.svm_supported,
@@ -4983,6 +5013,7 @@ pub fn status_json() -> String {
         c.npt,
         c.lbr_virt,
         c.nrips,
+        c.vmcb_clean,
         c.flush_by_asid,
         c.decode_assists,
         c.svm_supported && !c.svmdis && c.npt && c.nasid >= 2,
@@ -4992,6 +5023,7 @@ pub fn status_json() -> String {
         LAST_GUEST_RAX.load(Ordering::Relaxed),
         LAST_WINDOW_W.load(Ordering::Relaxed),
         LAST_WINDOW_H.load(Ordering::Relaxed),
-        LAST_WINDOW_PRESENTS.load(Ordering::Relaxed)
+        LAST_WINDOW_PRESENTS.load(Ordering::Relaxed),
+        smp_exits
     )
 }

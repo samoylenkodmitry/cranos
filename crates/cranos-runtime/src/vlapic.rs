@@ -1,18 +1,29 @@
-//! Pure per-vCPU virtual xAPIC Local APIC (`0xFEE0_0000..0xFEE0_1000`) state machine
-//! for multi-vCPU AMD `SVM` Linux micro-VMs.
+//! Pure per-vCPU virtual Local APIC (`xAPIC` MMIO `0xFEE0_0000..0xFEE0_1000` and
+//! `x2APIC` MSRs `0x800..=0x83F`) state machine for multi-vCPU AMD `SVM` Linux micro-VMs.
 //!
 //! Handles ID, Version, TPR, EOI, LDR, DFR, SVR, 256-bit ISR/IRR priority resolution,
-//! ICR (`INIT`, `SIPI`, `Fixed` IPIs with all four destination shorthands), and a
-//! TSC-backed Local APIC timer (one-shot & periodic modes) so each Linux vCPU runs
-//! independent high-resolution timers and SMP reschedule/TLB-shootdown IPIs.
+//! ICR (`INIT`, `SIPI`, `Fixed`, `SELF_IPI` with physical, flat/cluster logical, and
+//! shorthand destinations), and a TSC-backed Local APIC timer (one-shot & periodic modes)
+//! so each Linux vCPU runs independent high-resolution timers and low-exit SMP IPIs.
 
-/// Target specification decoded from an APIC `ICR_LO`/`ICR_HI` write.
+/// First x2APIC MSR index (`IA32_X2APIC_APICID` is `0x802`).
+pub const X2APIC_MSR_BASE: u32 = 0x800;
+/// Last x2APIC MSR index (`IA32_X2APIC_SELF_IPI`).
+pub const X2APIC_MSR_END: u32 = 0x83F;
+/// `IA32_APIC_BASE` bit 10: x2APIC mode enable (`EXTD`).
+pub const APIC_BASE_EXTD: u64 = 1 << 10;
+/// `IA32_APIC_BASE` bit 11: global APIC enable (`EN`).
+pub const APIC_BASE_EN: u64 = 1 << 11;
+
+/// Target specification decoded from an APIC `ICR` write (`xAPIC` or `x2APIC`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IpiDest {
-    /// Physical APIC ID (`ICR_HI >> 24`).
+    /// Physical APIC ID (`0xFF` = broadcast).
     Physical(u8),
-    /// Logical destination mask (`ICR_HI >> 24`, flat model).
+    /// Logical destination mask (`xAPIC` flat model: `ICR_HI >> 24`).
     Logical(u8),
+    /// Logical destination mask (`x2APIC` cluster model: `[31:16]` cluster, `[15:0]` bitmask).
+    LogicalX2(u32),
     SelfOnly,
     AllIncludingSelf,
     AllExcludingSelf,
@@ -36,6 +47,7 @@ pub const VLAPIC_BUS_HZ: u64 = 100_000_000;
 #[derive(Clone, Debug)]
 pub struct VirtualLapic {
     apic_id: u8,
+    x2apic: bool,
     tpr: u32,
     ldr: u32,
     dfr: u32,
@@ -55,6 +67,7 @@ impl VirtualLapic {
     pub fn new(apic_id: u8, tsc_hz: u64) -> Self {
         Self {
             apic_id,
+            x2apic: false,
             tpr: 0,
             ldr: 0,
             dfr: 0xFFFF_FFFF,
@@ -75,6 +88,26 @@ impl VirtualLapic {
         self.apic_id
     }
 
+    pub const fn is_x2apic(&self) -> bool {
+        self.x2apic
+    }
+
+    pub fn set_x2apic(&mut self, enabled: bool) {
+        self.x2apic = enabled;
+    }
+
+    /// Architectural x2APIC cluster Logical Destination Register for `apic_id`.
+    pub const fn x2apic_ldr(apic_id: u8) -> u32 {
+        (((apic_id as u32) >> 4) << 16) | (1u32 << (apic_id & 0xF))
+    }
+
+    /// Returns `true` if `target_apic_id` belongs to the x2APIC cluster logical `dest`.
+    pub const fn matches_x2apic_logical(target_apic_id: u8, dest: u32) -> bool {
+        let cluster = (target_apic_id as u32) >> 4;
+        let bit = 1u32 << (target_apic_id & 0xF);
+        (dest >> 16) == cluster && (dest & bit) != 0
+    }
+
     pub const fn software_enabled(&self) -> bool {
         (self.svr & (1 << 8)) != 0
     }
@@ -88,6 +121,7 @@ impl VirtualLapic {
         match dest {
             IpiDest::Physical(id) => id == 0xFF || id == self.apic_id,
             IpiDest::Logical(mask) => ((self.ldr >> 24) as u8 & mask) != 0,
+            IpiDest::LogicalX2(mask) => Self::matches_x2apic_logical(self.apic_id, mask),
             IpiDest::SelfOnly => self.apic_id == sender_apic_id,
             IpiDest::AllIncludingSelf => true,
             IpiDest::AllExcludingSelf => self.apic_id != sender_apic_id,
@@ -260,12 +294,74 @@ impl VirtualLapic {
         IcrAction::None
     }
 
+    /// Reads an x2APIC MSR (`0x800..=0x83F`) when x2APIC mode is active.
+    pub fn x2apic_read_msr(&self, msr: u32, now_tsc: u64, irr: &[u64; 4]) -> Option<u64> {
+        if !self.x2apic {
+            return None;
+        }
+        match msr {
+            0x802 => Some(self.apic_id as u64),
+            0x803 => Some(0x0005_0014),
+            0x808 => Some(self.tpr as u64),
+            0x80A => Some((self.highest_isr().unwrap_or(0) & 0xF0) as u64),
+            0x80D => Some(Self::x2apic_ldr(self.apic_id) as u64),
+            0x80F => Some(self.svr as u64),
+            0x810..=0x817 | 0x820..=0x827 | 0x832..=0x837 | 0x838 | 0x839 | 0x83E => {
+                Some(self.read32((msr - X2APIC_MSR_BASE) << 4, now_tsc, irr) as u64)
+            }
+            0x818..=0x81F | 0x828 => Some(0),
+            0x830 => Some(((self.icr_hi as u64) << 32) | ((self.icr_lo & !(1 << 12)) as u64)),
+            _ => None,
+        }
+    }
+
+    /// Writes an x2APIC MSR (`0x800..=0x83F`) when x2APIC mode is active, returning
+    /// any resulting IPI/INIT/SIPI/SELF_IPI action.
+    pub fn x2apic_write_msr(&mut self, msr: u32, val: u64, now_tsc: u64) -> Option<IcrAction> {
+        if !self.x2apic {
+            return None;
+        }
+        match msr {
+            0x80B => {
+                self.eoi();
+                Some(IcrAction::None)
+            }
+            0x808 => {
+                self.tpr = (val as u32) & 0xFF;
+                Some(IcrAction::None)
+            }
+            0x80F => {
+                self.svr = val as u32;
+                Some(IcrAction::None)
+            }
+            0x828 => Some(IcrAction::None),
+            0x830 => {
+                let icr_lo = (val as u32) & !(1 << 12);
+                let icr_hi = (val >> 32) as u32;
+                self.icr_lo = icr_lo;
+                self.icr_hi = icr_hi;
+                Some(self.decode_x2apic_icr(icr_lo, icr_hi))
+            }
+            0x832..=0x837 | 0x838 | 0x83E => {
+                Some(self.write32((msr - X2APIC_MSR_BASE) << 4, val as u32, now_tsc))
+            }
+            0x83F => {
+                let vector = (val & 0xFF) as u8;
+                Some(if vector >= 0x10 {
+                    IcrAction::Fixed {
+                        dest: IpiDest::SelfOnly,
+                        vector,
+                    }
+                } else {
+                    IcrAction::None
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn decode_icr(&self, icr_lo: u32) -> IcrAction {
-        let vector = (icr_lo & 0xFF) as u8;
-        let delivery_mode = (icr_lo >> 8) & 0x7;
         let logical_dest = (icr_lo & (1 << 11)) != 0;
-        let level_assert = (icr_lo & (1 << 14)) != 0;
-        let trigger_level = (icr_lo & (1 << 15)) != 0;
         let shorthand = (icr_lo >> 18) & 0x3;
         let dest_field = (self.icr_hi >> 24) as u8;
 
@@ -276,6 +372,30 @@ impl VirtualLapic {
             _ if logical_dest => IpiDest::Logical(dest_field),
             _ => IpiDest::Physical(dest_field),
         };
+        Self::decode_icr_common(icr_lo, dest)
+    }
+
+    fn decode_x2apic_icr(&self, icr_lo: u32, dest_field: u32) -> IcrAction {
+        let logical_dest = (icr_lo & (1 << 11)) != 0;
+        let shorthand = (icr_lo >> 18) & 0x3;
+
+        let dest = match shorthand {
+            1 => IpiDest::SelfOnly,
+            2 => IpiDest::AllIncludingSelf,
+            3 => IpiDest::AllExcludingSelf,
+            _ if logical_dest => IpiDest::LogicalX2(dest_field),
+            _ if dest_field == u32::MAX => IpiDest::Physical(0xFF),
+            _ if dest_field < 0xFF => IpiDest::Physical(dest_field as u8),
+            _ => return IcrAction::None,
+        };
+        Self::decode_icr_common(icr_lo, dest)
+    }
+
+    fn decode_icr_common(icr_lo: u32, dest: IpiDest) -> IcrAction {
+        let vector = (icr_lo & 0xFF) as u8;
+        let delivery_mode = (icr_lo >> 8) & 0x7;
+        let level_assert = (icr_lo & (1 << 14)) != 0;
+        let trigger_level = (icr_lo & (1 << 15)) != 0;
 
         match delivery_mode {
             0 if vector >= 0x10 => IcrAction::Fixed { dest, vector },
@@ -375,4 +495,22 @@ pub fn oneshot_host_lapic_ticks(
         .saturating_add((cycles_per_ms - 1) as u128);
     let ticks = (num / (cycles_per_ms as u128)).min(max_ticks as u128) as u32;
     Some(ticks.clamp(1, max_ticks))
+}
+
+/// Synthesizes `CPUID(0xB, subleaf)` Extended Topology Enumeration for virtual x2APIC guests.
+///
+/// Subleaf 0 reports 1 thread per core (SMT level), subleaf 1 reports `vcpu_count` cores
+/// in the package, and `EDX` always carries the calling vCPU's 32-bit x2APIC ID.
+pub const fn cpuid_x2apic_topology_leaf(
+    subleaf: u32,
+    vcpu_id: u8,
+    vcpu_count: u8,
+) -> (u32, u32, u32, u32) {
+    let id = vcpu_id as u32;
+    let count = if vcpu_count == 0 { 1 } else { vcpu_count as u32 };
+    match subleaf {
+        0 => (0, 1, 1 << 8, id),
+        1 => (3, count, (2 << 8) | 1, id),
+        _ => (0, 0, subleaf, id),
+    }
 }

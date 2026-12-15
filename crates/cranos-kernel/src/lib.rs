@@ -65,6 +65,7 @@ mod ps2;
 mod ring0;
 mod svm;
 mod svm_mmio;
+mod svm_smp;
 mod sandbox;
 mod search_index;
 mod serial;

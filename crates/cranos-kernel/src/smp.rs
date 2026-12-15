@@ -50,12 +50,32 @@ static BSP_APIC_ID: AtomicU32 = AtomicU32::new(0);
 static USE_MWAIT_IDLE: AtomicBool = AtomicBool::new(false);
 static PRIMARY_APIC_IDS: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
 
-static DEDICATED_GATE: cranos_runtime::ap_service::DedicatedApGate =
-    cranos_runtime::ap_service::DedicatedApGate::new();
-static DEDICATED_SLOT: AtomicUsize = AtomicUsize::new(0);
-static DEDICATED_APIC_ID: AtomicU32 = AtomicU32::new(0);
-static DEDICATED_FN: AtomicUsize = AtomicUsize::new(0);
-static DEDICATED_CTX: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+struct DedicatedSlot {
+    gate: cranos_runtime::ap_service::DedicatedApGate,
+    fn_ptr: AtomicUsize,
+    ctx_ptr: AtomicPtr<()>,
+}
+
+impl DedicatedSlot {
+    const fn new() -> Self {
+        Self {
+            gate: cranos_runtime::ap_service::DedicatedApGate::new(),
+            fn_ptr: AtomicUsize::new(0),
+            ctx_ptr: AtomicPtr::new(core::ptr::null_mut()),
+        }
+    }
+}
+
+/// Handle to one reserved physical AP core running outside `parallel_run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApHandle {
+    pub slot: usize,
+    pub apic_id: u32,
+}
+
+static DEDICATED_SLOTS: [DedicatedSlot; MAX_WORKERS] = [const { DedicatedSlot::new() }; MAX_WORKERS];
+static GPU_SERVICE_SLOT: AtomicUsize = AtomicUsize::new(0);
+static GPU_SERVICE_APIC_ID: AtomicU32 = AtomicU32::new(0);
 
 // Fixed physical addresses in conventional low memory (< 1 MiB) for real-mode SIPI startup.
 const TRAMPOLINE_PHYS: u64 = 0x8000; // SIPI vector 0x08
@@ -295,10 +315,11 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
             continue;
         }
         last_epoch = cur;
-        if DEDICATED_GATE.is_active() && DEDICATED_SLOT.load(Ordering::Acquire) == primary_slot {
-            let f_raw = DEDICATED_FN.swap(0, Ordering::AcqRel);
+        if primary_slot < MAX_WORKERS && DEDICATED_SLOTS[primary_slot].gate.is_reserved() {
+            let slot = &DEDICATED_SLOTS[primary_slot];
+            let f_raw = slot.fn_ptr.swap(0, Ordering::AcqRel);
             if f_raw != 0 {
-                let ctx = DEDICATED_CTX.load(Ordering::Acquire);
+                let ctx = slot.ctx_ptr.load(Ordering::Acquire);
                 let lapic = current_lapic();
                 if let Some(ref l) = lapic {
                     l.enable();
@@ -312,14 +333,14 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 if let Some(ref l) = lapic {
                     l.stop_timer(crate::idt::AP_SVM_WAKE_VECTOR as u32);
                 }
-                let _ = DEDICATED_GATE.mark_ap_done();
-                while !DEDICATED_GATE.is_releasing() {
+                let _ = slot.gate.mark_ap_done();
+                while !slot.gate.is_releasing() {
                     core::hint::spin_loop();
                 }
                 // Snapshot DISPATCH.epoch BEFORE acknowledging handback so BSP cannot
                 // include this AP in a new `parallel_run` or dedicated launch first.
                 last_epoch = DISPATCH.epoch.load(Ordering::Acquire);
-                let _ = DEDICATED_GATE.acknowledge_handback();
+                let _ = slot.gate.acknowledge_handback();
                 idle_spins = 80_000;
             }
             continue;
@@ -648,79 +669,169 @@ pub fn physical_cores() -> usize {
     PHYSICAL_CORES.load(Ordering::Acquire).max(1)
 }
 
-/// Returns the Local APIC ID of the highest physical AP core available for dedicated VM execution,
-/// or `None` on single-core systems or when the APIC ID cannot fit in 8-bit xAPIC MSI routing.
-pub fn dedicated_ap_apic_id() -> Option<u32> {
-    let phys = physical_cores();
+/// Returns how many physical AP cores (`1..phys`) are currently free for dedicated VM execution
+/// with xAPIC-routable APIC IDs (`< 0xFF`) and an initialized LAPIC preemption timer.
+pub fn available_dedicated_aps() -> usize {
+    let phys = physical_cores().min(MAX_WORKERS);
+    if phys < 2 || !lapic_timer_ready() || LAPIC_TICKS_PER_MS.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let mut count = 0usize;
+    for slot in 1..phys {
+        let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+        if apic_id < 0xFF && !DEDICATED_SLOTS[slot].gate.is_reserved() {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Reserves one physical AP core top-down (`phys - 1` down to `1`) for dedicated VM execution.
+/// Must be called on BSP. Every returned handle must either be cancelled via
+/// [`cancel_unstarted_ap`] or started via [`start_dedicated_aps`] and later released via
+/// [`release_dedicated_ap_handle`].
+pub fn alloc_dedicated_ap() -> Option<ApHandle> {
+    let phys = physical_cores().min(MAX_WORKERS);
     if phys < 2 || !lapic_timer_ready() || LAPIC_TICKS_PER_MS.load(Ordering::Acquire) == 0 {
         return None;
     }
-    let slot = phys - 1;
-    if slot >= MAX_WORKERS {
-        return None;
+    for slot in (1..phys).rev() {
+        let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+        if apic_id < 0xFF && DEDICATED_SLOTS[slot].gate.try_claim() {
+            DEDICATED_SLOTS[slot].fn_ptr.store(0, Ordering::Release);
+            DEDICATED_SLOTS[slot]
+                .ctx_ptr
+                .store(core::ptr::null_mut(), Ordering::Release);
+            return Some(ApHandle { slot, apic_id });
+        }
     }
-    let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
-    (apic_id < 0xFF).then_some(apic_id)
+    None
 }
 
-/// Dispatches `f(ctx)` onto the reserved highest physical AP core with its own 1000 Hz
-/// preemption timer on `idt::AP_SVM_WAKE_VECTOR`. Only one dedicated AP task may run at a time.
-pub unsafe fn spawn_dedicated_ap(f: extern "C" fn(*mut ()), ctx: *mut ()) -> Option<u32> {
-    let apic_id = dedicated_ap_apic_id()?;
-    let slot = physical_cores() - 1;
-    if !DEDICATED_GATE.try_claim() {
-        return None;
+/// Cancels a freshly allocated AP handle that was never passed to [`start_dedicated_aps`].
+pub fn cancel_unstarted_ap(handle: ApHandle) {
+    if handle.slot > 0 && handle.slot < MAX_WORKERS {
+        let _ = DEDICATED_SLOTS[handle.slot].gate.cancel_unstarted();
     }
-    DEDICATED_APIC_ID.store(apic_id, Ordering::Release);
-    DEDICATED_CTX.store(ctx, Ordering::Release);
-    DEDICATED_FN.store(f as usize, Ordering::Release);
-    DEDICATED_SLOT.store(slot, Ordering::Release);
-    // Wake the reserved AP from MWAIT without dispatching WorkFn on other APs.
+}
+
+/// Dispatches one or more dedicated AP functions in lockstep on previously allocated AP handles.
+/// Each AP runs with its own 1000 Hz preemption timer on `idt::AP_SVM_WAKE_VECTOR`.
+pub unsafe fn start_dedicated_aps(tasks: &[(ApHandle, extern "C" fn(*mut ()), *mut ())]) {
+    if tasks.is_empty() {
+        return;
+    }
+    for &(handle, f, ctx) in tasks {
+        if handle.slot > 0 && handle.slot < MAX_WORKERS {
+            let slot = &DEDICATED_SLOTS[handle.slot];
+            slot.ctx_ptr.store(ctx, Ordering::Release);
+            slot.fn_ptr.store(f as usize, Ordering::Release);
+        }
+    }
+    // Wake reserved APs from MWAIT without dispatching WorkFn on pooled APs.
     DISPATCH.active_workers.store(0, Ordering::Relaxed);
     DISPATCH.epoch.fetch_add(1, Ordering::Release);
-    Some(apic_id)
 }
 
-/// Returns `true` once the dedicated AP has exited `f(ctx)`, stopped its timer, and acknowledged.
-pub fn is_dedicated_ap_done() -> bool {
-    DEDICATED_GATE.is_done()
+/// Returns `true` once the AP owned by `handle` has exited its function and stopped its timer.
+pub fn is_ap_done(handle: ApHandle) -> bool {
+    handle.slot == 0
+        || handle.slot >= MAX_WORKERS
+        || DEDICATED_SLOTS[handle.slot].gate.is_done()
 }
 
-/// Releases the reserved dedicated AP slot back to `parallel_run` only after the AP has
-/// exited `f(ctx)`, observed release, snapshotted `DISPATCH.epoch`, and acknowledged handback.
-pub fn release_dedicated_ap() {
-    while !DEDICATED_GATE.is_done() {
+/// Releases one dedicated AP handle back to `parallel_run` only after the AP has exited,
+/// observed release, snapshotted `DISPATCH.epoch`, and acknowledged handback.
+pub fn release_dedicated_ap_handle(handle: ApHandle) {
+    if handle.slot == 0 || handle.slot >= MAX_WORKERS {
+        return;
+    }
+    let gate = &DEDICATED_SLOTS[handle.slot].gate;
+    while !gate.is_done() {
         core::hint::spin_loop();
     }
-    if DEDICATED_GATE.begin_release() {
-        while DEDICATED_GATE.is_reserved() {
+    if gate.begin_release() {
+        while gate.is_reserved() {
             core::hint::spin_loop();
         }
     }
-    DEDICATED_SLOT.store(0, Ordering::Release);
 }
 
-/// Sends a fixed edge-triggered IPI (`AP_SVM_WAKE_VECTOR`) from BSP to the active dedicated AP
-/// so it wakes from `HLT` or exits `VMRUN` within microseconds to pump new RPC work or stop.
-pub fn wake_dedicated_ap() {
-    if !DEDICATED_GATE.is_active() {
-        return;
-    }
+/// Sends a fixed edge-triggered IPI (`AP_SVM_WAKE_VECTOR`) to `apic_id` from BSP or any AP core.
+#[inline]
+pub fn wake_ap(apic_id: u32) {
     if let Some(lapic) = current_lapic() {
-        let dest = DEDICATED_APIC_ID.load(Ordering::Acquire);
         let icr_lo = (crate::idt::AP_SVM_WAKE_VECTOR as u32) | 0x4000;
-        lapic.send_ipi(dest, icr_lo);
+        lapic.send_ipi(apic_id, icr_lo);
+    }
+}
+
+/// Sends a fixed edge-triggered IPI (`AP_SVM_WAKE_VECTOR`) to Core 0 (BSP) so BSP wakes
+/// immediately out of `idle_wait_tick()` (`HLT`) when an AP enqueues host proxy work.
+#[inline]
+pub fn wake_bsp() {
+    wake_ap(bsp_apic_id());
+}
+
+/// Returns the Local APIC ID of the highest free physical AP core available for dedicated GPU
+/// service execution, or `None` on single-core systems or when no AP fits 8-bit xAPIC MSI routing.
+pub fn dedicated_ap_apic_id() -> Option<u32> {
+    let phys = physical_cores().min(MAX_WORKERS);
+    if phys < 2 || !lapic_timer_ready() || LAPIC_TICKS_PER_MS.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    for slot in (1..phys).rev() {
+        let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+        if apic_id < 0xFF && !DEDICATED_SLOTS[slot].gate.is_reserved() {
+            return Some(apic_id);
+        }
+    }
+    None
+}
+
+/// Dispatches `f(ctx)` onto a reserved physical AP core for the single GPU-service micro-VM.
+pub unsafe fn spawn_dedicated_ap(f: extern "C" fn(*mut ()), ctx: *mut ()) -> Option<u32> {
+    if GPU_SERVICE_SLOT.load(Ordering::Acquire) != 0 {
+        return None;
+    }
+    let handle = alloc_dedicated_ap()?;
+    GPU_SERVICE_APIC_ID.store(handle.apic_id, Ordering::Release);
+    GPU_SERVICE_SLOT.store(handle.slot, Ordering::Release);
+    unsafe { start_dedicated_aps(&[(handle, f, ctx)]) };
+    Some(handle.apic_id)
+}
+
+/// Returns `true` once the GPU-service dedicated AP has exited `f(ctx)` and stopped its timer.
+pub fn is_dedicated_ap_done() -> bool {
+    let slot = GPU_SERVICE_SLOT.load(Ordering::Acquire);
+    slot == 0 || is_ap_done(ApHandle { slot, apic_id: 0 })
+}
+
+/// Releases the GPU-service dedicated AP slot back to `parallel_run`.
+pub fn release_dedicated_ap() {
+    let slot = GPU_SERVICE_SLOT.swap(0, Ordering::AcqRel);
+    if slot != 0 {
+        release_dedicated_ap_handle(ApHandle { slot, apic_id: 0 });
+    }
+}
+
+/// Sends a fixed edge-triggered IPI (`AP_SVM_WAKE_VECTOR`) from BSP to the active GPU-service AP.
+pub fn wake_dedicated_ap() {
+    let slot = GPU_SERVICE_SLOT.load(Ordering::Acquire);
+    if slot != 0 && slot < MAX_WORKERS && DEDICATED_SLOTS[slot].gate.is_active() {
+        wake_ap(GPU_SERVICE_APIC_ID.load(Ordering::Acquire));
     }
 }
 
 /// Runs `f(worker_id, num_workers)` across `num_workers` bare-metal cores
 /// simultaneously using our lock-free atomic spin barrier.
-/// Worker 0 runs on the calling core (BSP); workers 1..num_workers run on APs.
+/// Worker 0 runs on the calling core (BSP); workers 1..num_workers run on contiguous pooled APs.
 pub fn parallel_run<F: Fn(usize, usize) + Sync>(max_workers: usize, f: &F) {
-    let reserved = usize::from(DEDICATED_GATE.is_reserved());
-    let workers = max_workers
-        .min(physical_cores().saturating_sub(reserved))
-        .max(1);
+    let phys = physical_cores().min(MAX_WORKERS);
+    let first_reserved = (1..phys)
+        .find(|&s| DEDICATED_SLOTS[s].gate.is_reserved())
+        .unwrap_or(phys);
+    let workers = max_workers.min(first_reserved).max(1);
     if workers == 1 {
         f(0, 1);
         return;

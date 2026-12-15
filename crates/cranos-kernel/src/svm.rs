@@ -18,91 +18,96 @@ use std::sync::Mutex;
 
 use crate::mem;
 use crate::ring0;
-use cranos_runtime::guest::{Budget, Window};
+pub(crate) use cranos_runtime::guest::Window;
+use cranos_runtime::guest::Budget;
 use cranos_runtime::guest_memory::{GuestRamLayout, Lease, SLOTS};
 
-const MSR_EFER: u32 = 0xC000_0080;
+pub(crate) const MSR_EFER: u32 = 0xC000_0080;
 const MSR_VM_CR: u32 = 0xC001_0114;
-const MSR_VM_HSAVE_PA: u32 = 0xC001_0117;
-const EFER_LME: u64 = 1 << 8;
-const EFER_LMA: u64 = 1 << 10;
-const EFER_NXE: u64 = 1 << 11;
-const EFER_SVME: u64 = 1 << 12;
+pub(crate) const MSR_VM_HSAVE_PA: u32 = 0xC001_0117;
+pub(crate) const EFER_LME: u64 = 1 << 8;
+pub(crate) const EFER_LMA: u64 = 1 << 10;
+pub(crate) const EFER_NXE: u64 = 1 << 11;
+pub(crate) const EFER_SVME: u64 = 1 << 12;
 const VM_CR_SVMDIS: u64 = 1 << 4;
 const MAX_INITRD_BYTES: usize = 64 * 1024 * 1024;
-const HC_WINDOW_PRESENT: u64 = 0xC4A0_0001;
-const HC_WINDOW_POLL_EVENT: u64 = 0xC4A0_0002;
-const HC_SHUTDOWN: u64 = 0xC4A0_0003;
-const HC_WINDOW_PRESENT_GVA: u64 = 0xC4A0_0004;
-const HC_CLOCK: u64 = 0xC4A0_0005;
-const HC_NET_SEND: u64 = 0xC4A0_0006;
-const HC_NET_RECV: u64 = 0xC4A0_0007;
-const HC_WINDOW_XRGB_GVA: u64 = 0xC4A0_0008;
-const HC_VENUS_PRESENT: u64 = 0xC4A0_000D;
-const HC_WINDOW_MARK: u64 = 0xC4A0_0009;
-const HC_USB_NET_SEND: u64 = 0xC4A0_000A;
-const HC_USB_NET_RECV: u64 = 0xC4A0_000B;
-const HC_CANCEL_ON_UNMAP: u64 = 0xC4A0_000C;
-const MAX_VM_WINDOW_W: u32 = 1920;
-const MAX_VM_WINDOW_H: u32 = 1080;
+pub(crate) const HC_WINDOW_PRESENT: u64 = 0xC4A0_0001;
+pub(crate) const HC_WINDOW_POLL_EVENT: u64 = 0xC4A0_0002;
+pub(crate) const HC_SHUTDOWN: u64 = 0xC4A0_0003;
+pub(crate) const HC_WINDOW_PRESENT_GVA: u64 = 0xC4A0_0004;
+pub(crate) const HC_CLOCK: u64 = 0xC4A0_0005;
+pub(crate) const HC_NET_SEND: u64 = 0xC4A0_0006;
+pub(crate) const HC_NET_RECV: u64 = 0xC4A0_0007;
+pub(crate) const HC_WINDOW_XRGB_GVA: u64 = 0xC4A0_0008;
+pub(crate) const HC_VENUS_PRESENT: u64 = 0xC4A0_000D;
+pub(crate) const HC_WINDOW_MARK: u64 = 0xC4A0_0009;
+pub(crate) const HC_USB_NET_SEND: u64 = 0xC4A0_000A;
+pub(crate) const HC_USB_NET_RECV: u64 = 0xC4A0_000B;
+pub(crate) const HC_CANCEL_ON_UNMAP: u64 = 0xC4A0_000C;
+pub(crate) const MAX_VM_WINDOW_W: u32 = 1920;
+pub(crate) const MAX_VM_WINDOW_H: u32 = 1080;
 
 // VMCB Control Area offsets (AMD APM Vol 2, Table B-1).
-const VMCB_INTERCEPT_EXCEPTIONS: usize = 0x008;
-const VMCB_INTERCEPT_MISC1: usize = 0x00C;
-const VMCB_INTERCEPT_MISC2: usize = 0x010;
-const VMCB_IOPM_BASE_PA: usize = 0x040;
-const VMCB_MSRPM_BASE_PA: usize = 0x048;
-const VMCB_GUEST_ASID: usize = 0x058;
-const VMCB_TLB_CONTROL: usize = 0x05C;
-const VMCB_INT_CTL: usize = 0x060;
-const V_INTR_MASKING: u32 = 1 << 24;
-const VMCB_INT_SHADOW: usize = 0x068;
-const VMCB_EXITCODE: usize = 0x070;
-const VMCB_EXITINFO1: usize = 0x078;
-const VMCB_EXITINFO2: usize = 0x080;
-const VMCB_NP_ENABLE: usize = 0x090;
-const VMCB_EVENTINJ: usize = 0x0A8;
-const VMCB_N_CR3: usize = 0x0B0;
-const VMCB_NEXT_RIP: usize = 0x0C8;
+pub(crate) const VMCB_INTERCEPT_EXCEPTIONS: usize = 0x008;
+pub(crate) const VMCB_INTERCEPT_MISC1: usize = 0x00C;
+pub(crate) const VMCB_INTERCEPT_MISC2: usize = 0x010;
+pub(crate) const VMCB_IOPM_BASE_PA: usize = 0x040;
+pub(crate) const VMCB_MSRPM_BASE_PA: usize = 0x048;
+pub(crate) const VMCB_GUEST_ASID: usize = 0x058;
+pub(crate) const VMCB_TLB_CONTROL: usize = 0x05C;
+pub(crate) const VMCB_INT_CTL: usize = 0x060;
+pub(crate) const V_INTR_MASKING: u32 = 1 << 24;
+pub(crate) const VMCB_INT_SHADOW: usize = 0x068;
+pub(crate) const VMCB_EXITCODE: usize = 0x070;
+pub(crate) const VMCB_EXITINFO1: usize = 0x078;
+pub(crate) const VMCB_EXITINFO2: usize = 0x080;
+pub(crate) const VMCB_NP_ENABLE: usize = 0x090;
+pub(crate) const VMCB_EVENTINJ: usize = 0x0A8;
+pub(crate) const VMCB_N_CR3: usize = 0x0B0;
+pub(crate) const VMCB_NEXT_RIP: usize = 0x0C8;
 
 // VMCB State Save Area base and offsets (AMD APM Vol 2, Table B-2).
 const SAVE: usize = 0x400;
-const SAVE_ES: usize = SAVE + 0x000;
-const SAVE_CS: usize = SAVE + 0x010;
-const SAVE_SS: usize = SAVE + 0x020;
-const SAVE_DS: usize = SAVE + 0x030;
-const SAVE_FS_BASE: usize = SAVE + 0x048;
-const SAVE_GS_BASE: usize = SAVE + 0x058;
-const SAVE_GDTR: usize = SAVE + 0x060;
-const SAVE_IDTR: usize = SAVE + 0x080;
-const SAVE_CPL: usize = SAVE + 0x0CB;
-const SAVE_EFER: usize = SAVE + 0x0D0;
-const SAVE_CR4: usize = SAVE + 0x148;
-const SAVE_CR3: usize = SAVE + 0x150;
-const SAVE_CR0: usize = SAVE + 0x158;
-const SAVE_DR7: usize = SAVE + 0x160;
-const SAVE_DR6: usize = SAVE + 0x168;
-const SAVE_RFLAGS: usize = SAVE + 0x170;
-const SAVE_RIP: usize = SAVE + 0x178;
-const SAVE_RSP: usize = SAVE + 0x1D8;
-const SAVE_RAX: usize = SAVE + 0x1F8;
-const SAVE_STAR: usize = SAVE + 0x200;
-const SAVE_LSTAR: usize = SAVE + 0x208;
-const SAVE_CSTAR: usize = SAVE + 0x210;
-const SAVE_SFMASK: usize = SAVE + 0x218;
-const SAVE_KERNEL_GS_BASE: usize = SAVE + 0x220;
-const SAVE_CR2: usize = SAVE + 0x240;
-const SAVE_G_PAT: usize = SAVE + 0x268;
+pub(crate) const SAVE_ES: usize = SAVE + 0x000;
+pub(crate) const SAVE_CS: usize = SAVE + 0x010;
+pub(crate) const SAVE_SS: usize = SAVE + 0x020;
+pub(crate) const SAVE_DS: usize = SAVE + 0x030;
+pub(crate) const SAVE_FS: usize = SAVE + 0x040;
+pub(crate) const SAVE_FS_BASE: usize = SAVE + 0x048;
+pub(crate) const SAVE_GS: usize = SAVE + 0x050;
+pub(crate) const SAVE_GS_BASE: usize = SAVE + 0x058;
+pub(crate) const SAVE_GDTR: usize = SAVE + 0x060;
+pub(crate) const SAVE_LDTR: usize = SAVE + 0x070;
+pub(crate) const SAVE_IDTR: usize = SAVE + 0x080;
+pub(crate) const SAVE_TR: usize = SAVE + 0x090;
+pub(crate) const SAVE_CPL: usize = SAVE + 0x0CB;
+pub(crate) const SAVE_EFER: usize = SAVE + 0x0D0;
+pub(crate) const SAVE_CR4: usize = SAVE + 0x148;
+pub(crate) const SAVE_CR3: usize = SAVE + 0x150;
+pub(crate) const SAVE_CR0: usize = SAVE + 0x158;
+pub(crate) const SAVE_DR7: usize = SAVE + 0x160;
+pub(crate) const SAVE_DR6: usize = SAVE + 0x168;
+pub(crate) const SAVE_RFLAGS: usize = SAVE + 0x170;
+pub(crate) const SAVE_RIP: usize = SAVE + 0x178;
+pub(crate) const SAVE_RSP: usize = SAVE + 0x1D8;
+pub(crate) const SAVE_RAX: usize = SAVE + 0x1F8;
+pub(crate) const SAVE_STAR: usize = SAVE + 0x200;
+pub(crate) const SAVE_LSTAR: usize = SAVE + 0x208;
+pub(crate) const SAVE_CSTAR: usize = SAVE + 0x210;
+pub(crate) const SAVE_SFMASK: usize = SAVE + 0x218;
+pub(crate) const SAVE_KERNEL_GS_BASE: usize = SAVE + 0x220;
+pub(crate) const SAVE_CR2: usize = SAVE + 0x240;
+pub(crate) const SAVE_G_PAT: usize = SAVE + 0x268;
 
-const VMEXIT_INTR: u64 = 0x60;
-const VMEXIT_NMI: u64 = 0x61;
-const VMEXIT_CPUID: u64 = 0x72;
-const VMEXIT_PAUSE: u64 = 0x77;
-const VMEXIT_HLT: u64 = 0x78;
-const VMEXIT_IOIO: u64 = 0x7B;
-const VMEXIT_MSR: u64 = 0x7C;
-const VMEXIT_VMMCALL: u64 = 0x81;
-const VMEXIT_NPF: u64 = 0x400;
+pub(crate) const VMEXIT_INTR: u64 = 0x60;
+pub(crate) const VMEXIT_NMI: u64 = 0x61;
+pub(crate) const VMEXIT_CPUID: u64 = 0x72;
+pub(crate) const VMEXIT_PAUSE: u64 = 0x77;
+pub(crate) const VMEXIT_HLT: u64 = 0x78;
+pub(crate) const VMEXIT_IOIO: u64 = 0x7B;
+pub(crate) const VMEXIT_MSR: u64 = 0x7C;
+pub(crate) const VMEXIT_VMMCALL: u64 = 0x81;
+pub(crate) const VMEXIT_NPF: u64 = 0x400;
 const SHARED_FB_GPA: u64 = 0x0010_0000;
 const MAX_SERIAL_BYTES: usize = 64 * 1024;
 const MAX_NPT_PD_PAGES: usize = 4; // Up to 4 GiB via 2 MiB NPT huge pages
@@ -133,7 +138,7 @@ pub fn build_output(id: Option<u64>, name: Option<&str>, kernel: bool) -> Result
     builds.select(id, name, kernel).cloned().map_err(String::from)
 }
 
-fn pending_device_irq(bus: &crate::svm_mmio::MmioBus<'_>, pic_imr: u8, next: &mut usize) -> Option<u8> {
+pub(crate) fn pending_device_irq(bus: &crate::svm_mmio::MmioBus<'_>, pic_imr: u8, next: &mut usize) -> Option<u8> {
     let lines = [
         (VIRTIO_BLK_PIC_IRQ, bus.blk_irq_pending()),
         (VIRTIO_BLK_RW_PIC_IRQ, bus.blk_rw_irq_pending()),
@@ -250,9 +255,9 @@ pub struct GuestRunResult {
     pub arena_bytes_during: usize,
 }
 
-static LAST_WINDOW_W: AtomicU64 = AtomicU64::new(0);
-static LAST_WINDOW_H: AtomicU64 = AtomicU64::new(0);
-static LAST_WINDOW_PRESENTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LAST_WINDOW_W: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LAST_WINDOW_H: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LAST_WINDOW_PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 static PROBE_RUNS: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT_CODE: AtomicU64 = AtomicU64::new(0);
@@ -286,7 +291,7 @@ pub struct SvmCaps {
 }
 
 #[inline]
-unsafe fn rdmsr(msr: u32) -> u64 {
+pub(crate) unsafe fn rdmsr(msr: u32) -> u64 {
     let lo: u32;
     let hi: u32;
     unsafe {
@@ -296,7 +301,7 @@ unsafe fn rdmsr(msr: u32) -> u64 {
 }
 
 #[inline]
-unsafe fn wrmsr(msr: u32, val: u64) {
+pub(crate) unsafe fn wrmsr(msr: u32, val: u64) {
     unsafe {
         asm!(
             "wrmsr",
@@ -360,19 +365,19 @@ pub fn probe() -> SvmCaps {
 }
 
 #[inline]
-unsafe fn wr_u8(base: u64, off: usize, v: u8) {
+pub(crate) unsafe fn wr_u8(base: u64, off: usize, v: u8) {
     unsafe { write_volatile((base as *mut u8).add(off), v) };
 }
 #[inline]
-unsafe fn wr_u16(base: u64, off: usize, v: u16) {
+pub(crate) unsafe fn wr_u16(base: u64, off: usize, v: u16) {
     unsafe { write_volatile((base as *mut u8).add(off) as *mut u16, v) };
 }
 #[inline]
-unsafe fn wr_u32(base: u64, off: usize, v: u32) {
+pub(crate) unsafe fn wr_u32(base: u64, off: usize, v: u32) {
     unsafe { write_volatile((base as *mut u8).add(off) as *mut u32, v) };
 }
 #[inline]
-unsafe fn wr_u64(base: u64, off: usize, v: u64) {
+pub(crate) unsafe fn wr_u64(base: u64, off: usize, v: u64) {
     unsafe { write_volatile((base as *mut u8).add(off) as *mut u64, v) };
 }
 struct DisplayBar1OuterGuard {
@@ -523,11 +528,11 @@ unsafe fn configure_gpu_service_screen_info(
 }
 
 #[inline]
-unsafe fn rd_u64(base: u64, off: usize) -> u64 {
+pub(crate) unsafe fn rd_u64(base: u64, off: usize) -> u64 {
     unsafe { core::ptr::read_volatile((base as *const u8).add(off) as *const u64) }
 }
 
-unsafe fn write_seg(vmcb: u64, off: usize, selector: u16, attrib: u16, limit: u32, base: u64) {
+pub(crate) unsafe fn write_seg(vmcb: u64, off: usize, selector: u16, attrib: u16, limit: u32, base: u64) {
     unsafe {
         wr_u16(vmcb, off, selector);
         wr_u16(vmcb, off + 2, attrib);
@@ -537,10 +542,10 @@ unsafe fn write_seg(vmcb: u64, off: usize, selector: u16, attrib: u16, limit: u3
 }
 
 #[repr(C, align(64))]
-struct FxState([u8; 512]);
+pub(crate) struct FxState([u8; 512]);
 
 impl FxState {
-    fn reset_default() -> Self {
+    pub(crate) fn reset_default() -> Self {
         let mut s = Self([0u8; 512]);
         s.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
         s.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
@@ -551,7 +556,7 @@ impl FxState {
 /// Executes one AMD `SVM` `VMRUN` entry/exit cycle, preserving host and guest GPRs, x87/SSE
 /// (`FXSAVE64`/`FXRSTOR64`), and `VMLOAD`/`VMSAVE` hidden segment bases.
 #[inline(never)]
-unsafe fn execute_vmrun_regs(
+pub(crate) unsafe fn execute_vmrun_regs(
     vmcb_pa: u64,
     host_vmcb_pa: u64,
     regs: *mut GuestRegs,
@@ -650,12 +655,12 @@ unsafe fn execute_vmrun_regs(
 }
 
 /// Reusable physical control structures (`HSAVE`, `VMCB`, host save `VMCB`, `IOPM`, `MSRPM`, `NPT`).
-struct SvmProbePages {
-    hsave_pa: u64,
-    vmcb_pa: u64,
-    host_vmcb_pa: u64,
-    iopm_pa: u64,
-    msrpm_pa: u64,
+pub(crate) struct SvmProbePages {
+    pub(crate) hsave_pa: u64,
+    pub(crate) vmcb_pa: u64,
+    pub(crate) host_vmcb_pa: u64,
+    pub(crate) iopm_pa: u64,
+    pub(crate) msrpm_pa: u64,
     npt_pml4_pa: u64,
     npt_pdpt_pa: u64,
     npt_pd_pas: [u64; MAX_NPT_PD_PAGES],
@@ -849,7 +854,7 @@ pub fn run_vmrun_probe() -> Result<String, String> {
 }
 
 #[derive(Default)]
-struct Uart16550 {
+pub(crate) struct Uart16550 {
     ier: u8,
     lcr: u8,
     mcr: u8,
@@ -858,7 +863,7 @@ struct Uart16550 {
 }
 
 impl Uart16550 {
-    fn read_port(&mut self, port: u16) -> u64 {
+    pub(crate) fn read_port(&mut self, port: u16) -> u64 {
         let dlab = (self.lcr & 0x80) != 0;
         match port {
             0x3F8 => 0,
@@ -880,7 +885,7 @@ impl Uart16550 {
         }
     }
 
-    fn write_port(&mut self, port: u16, val: u8, out: &mut Vec<u8>) {
+    pub(crate) fn write_port(&mut self, port: u16, val: u8, out: &mut Vec<u8>) {
         let dlab = (self.lcr & 0x80) != 0;
         match port {
             0x3F8 if !dlab => {
@@ -919,7 +924,9 @@ struct GuestLaunch<'a> {
     gpu_iommu: Option<&'a crate::iommu::IommuInfo>,
     pci_passthrough: Option<PciPassthroughMode<'a>>,
     gpu_service_ctrl: bool,
+    direct_gpu: bool,
     dedicated_ap: Option<(u32, crate::ext4::OpenFile)>,
+    smp_vcpus: Option<(Vec<crate::smp::ApHandle>, Option<crate::ext4::OpenFile>)>,
     venus_lease: Option<crate::gpu_bridge::VenusClientLease>,
     local_venus: Option<(
         cranos_runtime::gpu_service::ClientGrant,
@@ -984,6 +991,7 @@ struct VmExecState<'a> {
     window: Option<Window>,
     surface: Option<cranos_runtime::surface::Binding>,
     gpu_service_ctrl: bool,
+    direct_gpu: bool,
     venus_grant: Option<(cranos_runtime::gpu_service::ClientGrant, bool)>,
     cooperative: bool,
     timed: bool,
@@ -1314,6 +1322,11 @@ impl VmExecState<'_> {
                                     if self.gpu_service_ctrl && pci.npt_sync_count() != prev_syncs {
                                         crate::gpu_bridge::update_service_bar1(
                                             pci.primary_bar1_mapping(),
+                                        );
+                                    } else if self.direct_gpu && pci.npt_sync_count() != prev_syncs {
+                                        crate::gpu_bridge::update_direct_gpu_bar1(
+                                            pci.primary_bar1_mapping(),
+                                            !dedicated_ap,
                                         );
                                     }
                                     handled
@@ -1804,6 +1817,11 @@ impl VmExecState<'_> {
                     };
                     if self.gpu_service_ctrl && pci.npt_sync_count() != prev_syncs {
                         crate::gpu_bridge::update_service_bar1(pci.primary_bar1_mapping());
+                    } else if self.direct_gpu && pci.npt_sync_count() != prev_syncs {
+                        crate::gpu_bridge::update_direct_gpu_bar1(
+                            pci.primary_bar1_mapping(),
+                            !dedicated_ap,
+                        );
                     }
                     if pci_err {
                         return StepOutcome::Exit;
@@ -2037,7 +2055,9 @@ async unsafe fn run_guest_sliced(
         gpu_iommu,
         pci_passthrough,
         gpu_service_ctrl,
+        direct_gpu,
         dedicated_ap,
+        smp_vcpus,
         mut venus_lease,
         local_venus,
     } = launch;
@@ -2171,6 +2191,7 @@ async unsafe fn run_guest_sliced(
     if let Some(Window::Application(owner, render, volume)) = window {
         if let Some(backend) = render
             && backend != cranos_runtime::render::Backend::Venus
+            && backend != cranos_runtime::render::Backend::DirectGpu
         {
             mmio_bus.enable_render(owner, backend);
         }
@@ -2180,9 +2201,13 @@ async unsafe fn run_guest_sliced(
     }
     if let (Some((ap_apic_id, _)), Some(pci)) = (dedicated_ap.as_ref(), pci_rt.as_mut()) {
         pci.set_msi_target_apic_id(*ap_apic_id);
+    } else if let (Some((handles, _)), Some(pci)) = (smp_vcpus.as_ref(), pci_rt.as_mut())
+        && let Some(first) = handles.first()
+    {
+        pci.set_msi_target_apic_id(first.apic_id);
     }
 
-    unsafe {
+    let npt_root_pa = unsafe {
         core::ptr::write_bytes(pages.hsave_pa as *mut u8, 0, 4096);
         core::ptr::write_bytes(pages.vmcb_pa as *mut u8, 0, 4096);
         core::ptr::write_bytes(pages.host_vmcb_pa as *mut u8, 0, 4096);
@@ -2222,7 +2247,7 @@ async unsafe fn run_guest_sliced(
 
         core::ptr::copy_nonoverlapping(image.as_ptr(), (gbase + load_gpa) as *mut u8, image.len());
         setup_hook(gbase, ram.size_bytes);
-        if gpu_service_ctrl
+        if (gpu_service_ctrl || direct_gpu)
             && exact_bar1_overlap
                 == Some(cranos_runtime::bar1_console::Bar1ConsoleOverlap::BaseAligned)
             && let Some(ref outer) = display_outer_guard
@@ -2283,214 +2308,373 @@ async unsafe fn run_guest_sliced(
         wr_u64(v, SAVE_RSP, initial_rsp);
         wr_u64(v, SAVE_RAX, 0);
         wr_u64(v, SAVE_G_PAT, 0x0007_0406_0007_0406);
-    }
+        npt_root_pa
+    };
 
     let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
-    let mut state = Box::new(VmExecState {
-        display_inner_guard,
-        pci_rt,
-        dynamic_npt,
+    let (
+        mut display_inner_guard,
+        mut pci_rt,
+        mut dynamic_npt,
         mmio_bus,
-        local_venus_pump,
-        pages,
-        gbase,
-        ram_size: ram.size_bytes,
-        ram_layout,
-        window,
-        surface,
-        gpu_service_ctrl,
-        venus_grant,
-        cooperative,
-        timed: cooperative && linux_gdt,
-        input_events,
-        regs: GuestRegs {
-            rsi: initial_rsi,
-            ..Default::default()
-        },
-        host_fx: FxState::reset_default(),
-        guest_fx: FxState::reset_default(),
-        serial_out: Vec::new(),
-        uart: Uart16550::default(),
-        apic_base: 0xFEE0_0900,
-        pit: cranos_runtime::pit::Timer::new(crate::cpu::tsc_hz()),
-        halted: false,
-        last_tick: now_tsc,
-        pic_icw_step: 0,
-        pic_has_icw4: false,
-        pic_vec_base: 0,
-        pic_imr: 0xFF,
-        next_device_irq: 0,
-        slice_cycles: (crate::cpu::tsc_hz() / 250).max(1),
-        tick_cycles: (crate::cpu::tsc_hz() / 1000).max(1),
-        slice_start: now_tsc,
-        yield_reason: YieldReason::None,
-        budget: Budget::new(window, MAX_GUEST_TSC_CYCLES, max_exits),
-        policy_epoch: 0,
-        total_exits: 0,
-        io_exits: 0,
-        msr_exits: 0,
-        cpuid_exits: 0,
-        pause_exits: 0,
-        intr_exits: 0,
-        mmio_exits: 0,
-        shutdown: None,
-        window_presents: 0,
-        last_nvenc_frames: 0,
-        window_rejected: 0,
-        window_w: 0,
-        window_h: 0,
-        window_rgba: Vec::new(),
-        window_staging: Vec::new(),
-        event_cursor: 0,
-        exit_code: 0,
-        exit_info1: 0,
-        exit_info2: 0,
-    });
-
-    if let Some((_ap_apic_id, mut bsp_blk_file)) = dedicated_ap {
-        AP_GPU_STOP.store(false, Ordering::Release);
-        crate::gpu_bridge::set_service_dedicated_ap(true);
-        let state_ptr = (&mut *state as *mut VmExecState<'_>) as *mut ();
-        if unsafe { crate::smp::spawn_dedicated_ap(ap_svm_entry, state_ptr) }.is_none() {
-            crate::gpu_bridge::set_service_dedicated_ap(false);
-            return Err(String::from("failed to spawn dedicated AP for GPU-service VM"));
-        }
-        // `ap_guard` is declared AFTER `state` so even if this future is cancelled at
-        // `.await`, `DedicatedApGuard::drop` stops and joins the AP before `state`,
-        // `pci_rt`, `dynamic_npt`, `iommu_guard`, or `ram` can drop.
-        let ap_guard = DedicatedApGuard;
-        while !crate::smp::is_dedicated_ap_done() {
-            let batch_deadline = crate::cpu::now_nanos().saturating_add(2_000_000);
-            while AP_GPU_BLK_CHANNEL.service_once(&mut bsp_blk_file) {
-                if crate::cpu::now_nanos() >= batch_deadline {
-                    break;
-                }
-                // Catch immediate sequential block reads during boot without sleeping.
-                let wait_until = crate::cpu::now_nanos().saturating_add(150_000);
-                while !AP_GPU_BLK_CHANNEL.has_pending()
-                    && !crate::smp::is_dedicated_ap_done()
-                    && crate::cpu::now_nanos() < wait_until
-                {
-                    core::hint::spin_loop();
-                }
-            }
-            crate::gpu_bridge::drain_pending_fb_updates();
-            if crate::gpu_bridge::is_service_stopping() {
-                crate::smp::wake_dedicated_ap();
-            }
-            cranos_runtime::checkpoint().await;
-        }
-        drop(ap_guard);
-        crate::gpu_bridge::drain_pending_fb_updates();
+        shutdown,
+        exit_code,
+        exit_info1,
+        exit_info2,
+        guest_rax,
+        guest_rip,
+        guest_cr2,
+        guest_cr3,
+        guest_cr4,
+        total_exits,
+        io_exits,
+        msr_exits,
+        cpuid_exits,
+        pause_exits,
+        intr_exits,
+        mmio_exits,
+        window_presents,
+        window_rejected,
+        window_w,
+        window_h,
+        window_rgba,
+        guest_r8,
+        guest_r9,
+        guest_r10,
+        guest_r11,
+        guest_r12,
+        serial_out,
+    ) = if let Some((smp_handles, bsp_blk_ro)) = smp_vcpus {
+        let smp_dev = crate::svm_smp::SmpDevices {
+            pci_rt,
+            mmio_bus,
+            uart: Uart16550::default(),
+            serial_out: Vec::new(),
+            pit: cranos_runtime::pit::Timer::new(crate::cpu::tsc_hz()),
+            last_tick: now_tsc,
+            pic_icw_step: 0,
+            pic_has_icw4: false,
+            pic_vec_base: 0,
+            pic_imr: 0xFF,
+            next_device_irq: 0,
+            shutdown: None,
+            window_presents: 0,
+            window_rejected: 0,
+            window_w: 0,
+            window_h: 0,
+            window_rgba: Vec::new(),
+            input_events,
+            event_cursor: 0,
+            total_exits: 0,
+            io_exits: 0,
+            msr_exits: 0,
+            cpuid_exits: 0,
+            intr_exits: 0,
+            mmio_exits: 0,
+            exit_code: 0,
+            exit_info1: 0,
+            exit_info2: 0,
+            guest_rax: 0,
+            guest_rip: 0,
+            guest_cr2: 0,
+            guest_cr3: 0,
+            guest_cr4: 0,
+        };
+        let (npt_out, dev) = crate::svm_smp::run_smp_guest(crate::svm_smp::SmpRunArgs {
+            handles: smp_handles,
+            pages,
+            gbase,
+            ram_size: ram.size_bytes,
+            ram_layout,
+            npt_root_pa,
+            entry_gpa,
+            initial_rsi,
+            initial_rsp,
+            window,
+            surface,
+            direct_gpu,
+            venus_grant,
+            npt: dynamic_npt,
+            devices: smp_dev,
+            bsp_blk_ro,
+        })
+        .await?;
+        (
+            display_inner_guard,
+            dev.pci_rt,
+            npt_out,
+            dev.mmio_bus,
+            dev.shutdown,
+            dev.exit_code,
+            dev.exit_info1,
+            dev.exit_info2,
+            dev.guest_rax,
+            dev.guest_rip,
+            dev.guest_cr2,
+            dev.guest_cr3,
+            dev.guest_cr4,
+            dev.total_exits,
+            dev.io_exits,
+            dev.msr_exits,
+            dev.cpuid_exits,
+            0,
+            dev.intr_exits,
+            dev.mmio_exits,
+            dev.window_presents,
+            dev.window_rejected,
+            dev.window_w,
+            dev.window_h,
+            dev.window_rgba,
+            0,
+            0,
+            0,
+            0,
+            0,
+            dev.serial_out,
+        )
     } else {
-        unsafe {
-            let v = state.pages.vmcb_pa;
-            let orig_efer = rdmsr(MSR_EFER);
-            let orig_hsave = rdmsr(MSR_VM_HSAVE_PA);
-            wrmsr(MSR_EFER, orig_efer | EFER_SVME);
-            wrmsr(MSR_VM_HSAVE_PA, state.pages.hsave_pa);
-            loop {
-                match state.run_one_exit(false, None) {
-                    StepOutcome::Continue => continue,
-                    StepOutcome::Exit => break,
-                    StepOutcome::Yield => {
-                        let elapsed =
-                            core::arch::x86_64::_rdtsc().wrapping_sub(state.slice_start);
-                        let idle_poll = state.yield_reason == YieldReason::Idle;
-                        if !idle_poll {
-                            crate::power::note_guest_activity(state.gpu_service_ctrl);
-                        }
-                        if state.gpu_service_ctrl
-                            && crate::gpu_bridge::is_service_ready()
-                            && !crate::gpu_bridge::is_service_stopping()
-                        {
-                            state.budget.renew_service(elapsed);
-                        } else {
-                            let (nvenc_active, nvenc_frames) = state
-                                .venus_grant
-                                .filter(|&(_, nvenc)| nvenc)
-                                .map_or((false, 0), |(grant, _)| {
-                                    crate::gpu_bridge::nvenc_budget_state(grant)
-                                });
-                            let nvenc_progressed =
-                                nvenc_active && nvenc_frames > state.last_nvenc_frames;
-                            if nvenc_progressed {
-                                state.last_nvenc_frames = nvenc_frames;
-                            }
-                            let has_output = state.window_presents != 0 || nvenc_active;
-                            state
-                                .budget
-                                .suspend(elapsed, idle_poll || nvenc_progressed, has_output);
-                        }
-                        state.yield_reason = YieldReason::None;
-                        // VMEXIT has already restored host FP state. Never suspend
-                        // with the guest HSAVE page or SVME installed. Dropping the
-                        // suspended future releases its arena via DisposableGuestRam.
-                        wrmsr(MSR_VM_HSAVE_PA, orig_hsave);
-                        wrmsr(MSR_EFER, orig_efer);
-                        cranos_runtime::checkpoint().await;
-                        if state.gpu_service_ctrl && crate::gpu_bridge::is_service_stopping() {
-                            wrmsr(MSR_EFER, orig_efer | EFER_SVME);
-                            wrmsr(MSR_VM_HSAVE_PA, state.pages.hsave_pa);
-                            break;
-                        }
-                        wrmsr(MSR_EFER, orig_efer | EFER_SVME);
-                        wrmsr(MSR_VM_HSAVE_PA, state.pages.hsave_pa);
-                        // Other guests use the same ASID while this future sleeps.
-                        // Flush before resuming with this guest's NPT root.
-                        wr_u8(v, VMCB_TLB_CONTROL, 1);
-                        let resumed = core::arch::x86_64::_rdtsc();
-                        if state.mmio_bus.has_gpu_ctrl() {
-                            let _ = state.mmio_bus.pump_gpu_ctrl(gbase, ram.size_bytes);
-                        }
-                        if let Some(npt) = state.dynamic_npt.as_mut()
-                            && state.mmio_bus.venus_grant().is_some()
-                        {
-                            let _ = state.mmio_bus.pump_venus_completions(
-                                npt,
-                                || wr_u8(v, VMCB_TLB_CONTROL, 1),
-                                gbase,
-                                ram.size_bytes,
-                            );
-                        }
-                        // Real 8259A PIC priority 0: deliver any overdue PIT timer tick before
-                        // device IRQs so continuous GPU/control/audio traffic never starves hrtimers.
-                        let _ = state.deliver_due_pit();
-                        // Offer one coalesced timer tick on wake while respecting guest PIC,
-                        // interrupt shadow, and any already pending device event.
-                        if (idle_poll && resumed.wrapping_sub(state.last_tick) >= state.tick_cycles
-                            || state.mmio_bus.gpu_ctrl_irq_pending()
-                            || state.mmio_bus.render_irq_pending())
-                            && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
-                        {
-                            if let Some(irq) = pending_device_irq(
-                                &state.mmio_bus,
-                                state.pic_imr,
-                                &mut state.next_device_irq,
-                            )
-                            .or_else(|| (!state.pit.configured()).then_some(0))
-                            {
-                                let _ = state.inject_pic_irq(irq);
-                            }
-                        }
-                        state.slice_start = resumed;
+        let mut state = Box::new(VmExecState {
+            display_inner_guard,
+            pci_rt,
+            dynamic_npt,
+            mmio_bus,
+            local_venus_pump,
+            pages,
+            gbase,
+            ram_size: ram.size_bytes,
+            ram_layout,
+            window,
+            surface,
+            gpu_service_ctrl,
+            direct_gpu,
+            venus_grant,
+            cooperative,
+            timed: cooperative && linux_gdt,
+            input_events,
+            regs: GuestRegs {
+                rsi: initial_rsi,
+                ..Default::default()
+            },
+            host_fx: FxState::reset_default(),
+            guest_fx: FxState::reset_default(),
+            serial_out: Vec::new(),
+            uart: Uart16550::default(),
+            apic_base: 0xFEE0_0900,
+            pit: cranos_runtime::pit::Timer::new(crate::cpu::tsc_hz()),
+            halted: false,
+            last_tick: now_tsc,
+            pic_icw_step: 0,
+            pic_has_icw4: false,
+            pic_vec_base: 0,
+            pic_imr: 0xFF,
+            next_device_irq: 0,
+            slice_cycles: (crate::cpu::tsc_hz() / 250).max(1),
+            tick_cycles: (crate::cpu::tsc_hz() / 1000).max(1),
+            slice_start: now_tsc,
+            yield_reason: YieldReason::None,
+            budget: Budget::new(window, MAX_GUEST_TSC_CYCLES, max_exits),
+            policy_epoch: 0,
+            total_exits: 0,
+            io_exits: 0,
+            msr_exits: 0,
+            cpuid_exits: 0,
+            pause_exits: 0,
+            intr_exits: 0,
+            mmio_exits: 0,
+            shutdown: None,
+            window_presents: 0,
+            last_nvenc_frames: 0,
+            window_rejected: 0,
+            window_w: 0,
+            window_h: 0,
+            window_rgba: Vec::new(),
+            window_staging: Vec::new(),
+            event_cursor: 0,
+            exit_code: 0,
+            exit_info1: 0,
+            exit_info2: 0,
+        });
+
+        if let Some((_ap_apic_id, mut bsp_blk_file)) = dedicated_ap {
+            AP_GPU_STOP.store(false, Ordering::Release);
+            crate::gpu_bridge::set_service_dedicated_ap(true);
+            let state_ptr = (&mut *state as *mut VmExecState<'_>) as *mut ();
+            if unsafe { crate::smp::spawn_dedicated_ap(ap_svm_entry, state_ptr) }.is_none() {
+                crate::gpu_bridge::set_service_dedicated_ap(false);
+                return Err(String::from("failed to spawn dedicated AP for GPU-service VM"));
+            }
+            // `ap_guard` is declared AFTER `state` so even if this future is cancelled at
+            // `.await`, `DedicatedApGuard::drop` stops and joins the AP before `state`,
+            // `pci_rt`, `dynamic_npt`, `iommu_guard`, or `ram` can drop.
+            let ap_guard = DedicatedApGuard;
+            while !crate::smp::is_dedicated_ap_done() {
+                let batch_deadline = crate::cpu::now_nanos().saturating_add(2_000_000);
+                while AP_GPU_BLK_CHANNEL.service_once(&mut bsp_blk_file) {
+                    if crate::cpu::now_nanos() >= batch_deadline {
+                        break;
+                    }
+                    // Catch immediate sequential block reads during boot without sleeping.
+                    let wait_until = crate::cpu::now_nanos().saturating_add(150_000);
+                    while !AP_GPU_BLK_CHANNEL.has_pending()
+                        && !crate::smp::is_dedicated_ap_done()
+                        && crate::cpu::now_nanos() < wait_until
+                    {
+                        core::hint::spin_loop();
                     }
                 }
+                crate::gpu_bridge::drain_pending_fb_updates();
+                if crate::gpu_bridge::is_service_stopping() {
+                    crate::smp::wake_dedicated_ap();
+                }
+                cranos_runtime::checkpoint().await;
             }
-            wrmsr(MSR_VM_HSAVE_PA, orig_hsave);
-            wrmsr(MSR_EFER, orig_efer);
+            drop(ap_guard);
+            crate::gpu_bridge::drain_pending_fb_updates();
+        } else {
+            unsafe {
+                let v = state.pages.vmcb_pa;
+                let orig_efer = rdmsr(MSR_EFER);
+                let orig_hsave = rdmsr(MSR_VM_HSAVE_PA);
+                wrmsr(MSR_EFER, orig_efer | EFER_SVME);
+                wrmsr(MSR_VM_HSAVE_PA, state.pages.hsave_pa);
+                loop {
+                    match state.run_one_exit(false, None) {
+                        StepOutcome::Continue => continue,
+                        StepOutcome::Exit => break,
+                        StepOutcome::Yield => {
+                            let elapsed =
+                                core::arch::x86_64::_rdtsc().wrapping_sub(state.slice_start);
+                            let idle_poll = state.yield_reason == YieldReason::Idle;
+                            if !idle_poll {
+                                crate::power::note_guest_activity(state.gpu_service_ctrl);
+                            }
+                            if state.gpu_service_ctrl
+                                && crate::gpu_bridge::is_service_ready()
+                                && !crate::gpu_bridge::is_service_stopping()
+                            {
+                                state.budget.renew_service(elapsed);
+                            } else {
+                                let (nvenc_active, nvenc_frames) = state
+                                    .venus_grant
+                                    .filter(|&(_, nvenc)| nvenc)
+                                    .map_or((false, 0), |(grant, _)| {
+                                        crate::gpu_bridge::nvenc_budget_state(grant)
+                                    });
+                                let nvenc_progressed =
+                                    nvenc_active && nvenc_frames > state.last_nvenc_frames;
+                                if nvenc_progressed {
+                                    state.last_nvenc_frames = nvenc_frames;
+                                }
+                                let has_output = state.window_presents != 0 || nvenc_active;
+                                state
+                                    .budget
+                                    .suspend(elapsed, idle_poll || nvenc_progressed, has_output);
+                            }
+                            state.yield_reason = YieldReason::None;
+                            // VMEXIT has already restored host FP state. Never suspend
+                            // with the guest HSAVE page or SVME installed. Dropping the
+                            // suspended future releases its arena via DisposableGuestRam.
+                            wrmsr(MSR_VM_HSAVE_PA, orig_hsave);
+                            wrmsr(MSR_EFER, orig_efer);
+                            cranos_runtime::checkpoint().await;
+                            if state.gpu_service_ctrl && crate::gpu_bridge::is_service_stopping() {
+                                wrmsr(MSR_EFER, orig_efer | EFER_SVME);
+                                wrmsr(MSR_VM_HSAVE_PA, state.pages.hsave_pa);
+                                break;
+                            }
+                            wrmsr(MSR_EFER, orig_efer | EFER_SVME);
+                            wrmsr(MSR_VM_HSAVE_PA, state.pages.hsave_pa);
+                            // Other guests use the same ASID while this future sleeps.
+                            // Flush before resuming with this guest's NPT root.
+                            wr_u8(v, VMCB_TLB_CONTROL, 1);
+                            let resumed = core::arch::x86_64::_rdtsc();
+                            if state.mmio_bus.has_gpu_ctrl() {
+                                let _ = state.mmio_bus.pump_gpu_ctrl(gbase, ram.size_bytes);
+                            }
+                            if let Some(npt) = state.dynamic_npt.as_mut()
+                                && state.mmio_bus.venus_grant().is_some()
+                            {
+                                let _ = state.mmio_bus.pump_venus_completions(
+                                    npt,
+                                    || wr_u8(v, VMCB_TLB_CONTROL, 1),
+                                    gbase,
+                                    ram.size_bytes,
+                                );
+                            }
+                            // Real 8259A PIC priority 0: deliver any overdue PIT timer tick before
+                            // device IRQs so continuous GPU/control/audio traffic never starves hrtimers.
+                            let _ = state.deliver_due_pit();
+                            // Offer one coalesced timer tick on wake while respecting guest PIC,
+                            // interrupt shadow, and any already pending device event.
+                            if (idle_poll && resumed.wrapping_sub(state.last_tick) >= state.tick_cycles
+                                || state.mmio_bus.gpu_ctrl_irq_pending()
+                                || state.mmio_bus.render_irq_pending())
+                                && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
+                            {
+                                if let Some(irq) = pending_device_irq(
+                                    &state.mmio_bus,
+                                    state.pic_imr,
+                                    &mut state.next_device_irq,
+                                )
+                                .or_else(|| (!state.pit.configured()).then_some(0))
+                                {
+                                    let _ = state.inject_pic_irq(irq);
+                                }
+                            }
+                            state.slice_start = resumed;
+                        }
+                    }
+                }
+                wrmsr(MSR_VM_HSAVE_PA, orig_hsave);
+                wrmsr(MSR_EFER, orig_efer);
+            }
         }
-    }
 
-    let guest_rax = unsafe { rd_u64(pages.vmcb_pa, SAVE_RAX) };
-    let guest_rip = unsafe { rd_u64(pages.vmcb_pa, SAVE_RIP) };
-    let guest_cr2 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR2) };
-    let guest_cr3 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR3) };
-    let guest_cr4 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR4) };
+        let guest_rax = unsafe { rd_u64(pages.vmcb_pa, SAVE_RAX) };
+        let guest_rip = unsafe { rd_u64(pages.vmcb_pa, SAVE_RIP) };
+        let guest_cr2 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR2) };
+        let guest_cr3 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR3) };
+        let guest_cr4 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR4) };
+        let st = *state;
+        (
+            st.display_inner_guard,
+            st.pci_rt,
+            st.dynamic_npt,
+            st.mmio_bus,
+            st.shutdown,
+            st.exit_code,
+            st.exit_info1,
+            st.exit_info2,
+            guest_rax,
+            guest_rip,
+            guest_cr2,
+            guest_cr3,
+            guest_cr4,
+            st.total_exits,
+            st.io_exits,
+            st.msr_exits,
+            st.cpuid_exits,
+            st.pause_exits,
+            st.intr_exits,
+            st.mmio_exits,
+            st.window_presents,
+            st.window_rejected,
+            st.window_w,
+            st.window_h,
+            st.window_rgba,
+            st.regs.r8,
+            st.regs.r9,
+            st.regs.r10,
+            st.regs.r11,
+            st.regs.r12,
+            st.serial_out,
+        )
+    };
+
     // Re-suspend host BAR1 writes before PCI teardown and FLR.
-    drop(state.display_inner_guard.take());
+    drop(display_inner_guard.take());
     let (pci_npt_syncs, pci_msix_traps, pci_msix_vector0) = if let (Some(pci), Some(npt)) =
-        (state.pci_rt.as_mut(), state.dynamic_npt.as_mut())
+        (pci_rt.as_mut(), dynamic_npt.as_mut())
     {
         let stats = (
             pci.npt_sync_count(),
@@ -2504,11 +2688,11 @@ async unsafe fn run_guest_sliced(
     } else {
         (0, 0, None)
     };
-    if let (Some(lease), Some(npt)) = (venus_lease.as_mut(), state.dynamic_npt.as_mut()) {
+    if let (Some(lease), Some(npt)) = (venus_lease.as_mut(), dynamic_npt.as_mut()) {
         lease.detach_with_npt(npt, || unsafe { wr_u8(pages.vmcb_pa, VMCB_TLB_CONTROL, 1) });
     }
-    drop(state.pci_rt.take());
-    drop(state.dynamic_npt.take());
+    drop(pci_rt.take());
+    drop(dynamic_npt.take());
     let iommu_summary = iommu_guard.map(|guard| {
         let summary = guard
             .release_with_reset(cranos_runtime::iommu_domain::TeardownReset::FlrSupportedFuncs)
@@ -2541,53 +2725,53 @@ async unsafe fn run_guest_sliced(
     if mem::vm_arena_reserved(lease) {
         return Err("guest RAM lease still reserved".into());
     }
-    if state.mmio_bus.volume_failed() {
+    if mmio_bus.volume_failed() {
         return Err("Linux home write failed".into());
     }
     let (virtio_blk_reads, virtio_blk_writes_rejected, virtio_notifies) =
-        state.mmio_bus.virtio_counters();
+        mmio_bus.virtio_counters();
 
     PROBE_RUNS.fetch_add(1, Ordering::Relaxed);
-    LAST_EXIT_CODE.store(state.exit_code, Ordering::Relaxed);
+    LAST_EXIT_CODE.store(exit_code, Ordering::Relaxed);
     LAST_GUEST_RAX.store(guest_rax, Ordering::Relaxed);
 
     Ok(GuestRunResult {
-        shutdown: state.shutdown,
-        exit_code: state.exit_code,
-        exit_info1: state.exit_info1,
-        exit_info2: state.exit_info2,
+        shutdown,
+        exit_code,
+        exit_info1,
+        exit_info2,
         guest_rax,
         guest_rip,
         guest_cr2,
         guest_cr3,
         guest_cr4,
-        total_exits: state.total_exits,
-        io_exits: state.io_exits,
-        msr_exits: state.msr_exits,
-        cpuid_exits: state.cpuid_exits,
-        pause_exits: state.pause_exits,
-        intr_exits: state.intr_exits,
-        mmio_exits: state.mmio_exits,
+        total_exits,
+        io_exits,
+        msr_exits,
+        cpuid_exits,
+        pause_exits,
+        intr_exits,
+        mmio_exits,
         pci_npt_syncs,
         pci_msix_traps,
         pci_msix_vector0,
         iommu_summary,
-        virtio_status: state.mmio_bus.virtio_status(),
-        virtio_console_out: state.mmio_bus.console_out().to_vec(),
+        virtio_status: mmio_bus.virtio_status(),
+        virtio_console_out: mmio_bus.console_out().to_vec(),
         virtio_blk_reads,
         virtio_blk_writes_rejected,
         virtio_notifies,
-        window_presents: state.window_presents,
-        window_rejected: state.window_rejected,
-        window_w: state.window_w,
-        window_h: state.window_h,
-        window_rgba: state.window_rgba,
-        guest_r8: state.regs.r8,
-        guest_r9: state.regs.r9,
-        guest_r10: state.regs.r10,
-        guest_r11: state.regs.r11,
-        guest_r12: state.regs.r12,
-        serial_out: state.serial_out,
+        window_presents,
+        window_rejected,
+        window_w,
+        window_h,
+        window_rgba,
+        guest_r8,
+        guest_r9,
+        guest_r10,
+        guest_r11,
+        guest_r12,
+        serial_out,
         shared_px,
         arena_bytes_during,
     })
@@ -2622,7 +2806,9 @@ pub fn run_guest_64(
                 gpu_iommu: None,
                 pci_passthrough: None,
                 gpu_service_ctrl: false,
+                direct_gpu: false,
                 dedicated_ap: None,
+                smp_vcpus: None,
                 venus_lease: None,
                 local_venus: None,
             },
@@ -2758,7 +2944,9 @@ pub fn boot_linux_bzimage_from_ext4(
                     .as_deref()
                     .map(PciPassthroughMode::BareMetal),
                 gpu_service_ctrl: false,
+                direct_gpu: false,
                 dedicated_ap: None,
+                smp_vcpus: None,
                 venus_lease: None,
                 local_venus: None,
             },
@@ -2945,23 +3133,48 @@ pub async fn run_installed(
     } else {
         None
     };
+    let direct_gpu_lease = if target.render == Some(cranos_runtime::render::Backend::DirectGpu) {
+        Some(crate::gpu_bridge::acquire_direct_gpu(id)?)
+    } else {
+        None
+    };
+    let direct_gpu_hw = if direct_gpu_lease.is_some() {
+        if crate::iommu::is_quarantined() {
+            return Err(String::from("AMD-Vi GPU domain is quarantined until reboot"));
+        }
+        let info = crate::iommu::probe_ivrs()?;
+        crate::nvgpu_qwen4::unload_active();
+        let _ = crate::nvgpu::unload_gsp()?;
+        crate::vram_arbiter::reset_gop_scratch();
+        #[cfg(feature = "wgpu-custom")]
+        crate::wgpu_custom::reset_gr_fault();
+        let funcs = cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(&info.gpu_funcs)?;
+        Some((info, funcs))
+    } else {
+        None
+    };
     let venus_lease = if target.render == Some(cranos_runtime::render::Backend::Venus) {
         Some(crate::gpu_bridge::acquire_venus_client(id, 1120, 700, target.nvenc).await?)
     } else {
         None
     };
-    let is_venus = venus_lease.is_some();
-    workspace_job_ex(
+    let is_gpu_heavy = venus_lease.is_some() || direct_gpu_lease.is_some();
+    let requested_vcpus = if target.home.is_some() { 1 } else { target.vcpus as u8 };
+    let res = workspace_job_ex(
         "vol0:/boot/vmlinuz-linux-lts",
         "/EFI/cranos/CRANOSBL.CPO",
         Some(&target.disk()),
         target.memory_mib,
         8,
-        if is_venus { 20_000_000 } else { 6_000_000 },
+        if is_gpu_heavy { 20_000_000 } else { 6_000_000 },
         &[(".cmd.sh", target.script().as_bytes())],
         Some(Window::Application(id, target.render, target.home)),
         venus_lease,
-    ).await.and_then(|result| {
+        direct_gpu_hw,
+        requested_vcpus,
+    ).await;
+    drop(direct_gpu_lease);
+    res.and_then(|result| {
         let status = result.out_files.iter().find(|(path, _)| path == ".vm_status.txt");
         let ok_status = status.is_some_and(|(_, bytes)| bytes.trim_ascii() == b"0");
         if !ok_status {
@@ -3098,7 +3311,9 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 gpu_iommu: Some(&info),
                 pci_passthrough: Some(PciPassthroughMode::BareMetal(&passthrough_funcs)),
                 gpu_service_ctrl: true,
+                direct_gpu: false,
                 dedicated_ap,
+                smp_vcpus: None,
                 venus_lease: None,
                 local_venus: None,
             },
@@ -3170,6 +3385,8 @@ pub async fn workspace_job(
         files,
         window,
         None,
+        None,
+        1,
     )
     .await
 }
@@ -3185,6 +3402,8 @@ async fn workspace_job_ex(
     files: &[(&str, &[u8])],
     window: Option<Window>,
     venus_lease: Option<crate::gpu_bridge::VenusClientLease>,
+    direct_gpu_hw: Option<(crate::iommu::IommuInfo, Vec<crate::iommu::PciFuncInfo>)>,
+    requested_vcpus: u8,
 ) -> Result<VmExecOutput, String> {
     let _caps = require_svm_caps()?;
     async fn read_vm_file(path: &str, max: usize) -> Result<Vec<u8>, String> {
@@ -3204,12 +3423,11 @@ async fn workspace_job_ex(
     }
     let bzimage = read_vm_file(kernel_path, MAX_BZIMAGE_BYTES).await?;
     let initrd = read_vm_file(initrd_path, MAX_INITRD_BYTES).await?;
-    let blk_ro = match blk_ro_path {
+    let mut opened_blk_ro = match blk_ro_path {
         Some(p) if !p.is_empty() => {
-            let f = crate::ext4::OpenFile::open(p).map_err(|e| format!("ext4 open {p}: {e}"))?;
-            crate::svm_mmio::BlkBacking::File(f)
+            Some(crate::ext4::OpenFile::open(p).map_err(|e| format!("ext4 open {p}: {e}"))?)
         }
-        _ => crate::svm_mmio::BlkBacking::Slice(&[]),
+        _ => None,
     };
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage"));
@@ -3229,9 +3447,79 @@ async fn workspace_job_ex(
     pack_crws_disk(files, &mut ws_disk)?;
     cranos_runtime::checkpoint().await;
 
-    // Match the TSC rate exposed by SVM. The guest PIT now honors
-    // one-shot deadlines instead of firing at every idle exit.
-    let command_line = format!("{WORKSPACE_LINUX_CMDLINE} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000);
+    // Reserve dedicated physical AP cores when `vcpus >= 2` is requested and available.
+    let direct_gpu = direct_gpu_hw.is_some();
+    let smp_handles: Vec<crate::smp::ApHandle> = if requested_vcpus >= 2
+        && crate::svm_smp::try_acquire_smp_slot()
+    {
+        let avail = crate::smp::available_dedicated_aps();
+        let target_n = cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, avail);
+        let mut handles = Vec::new();
+        if target_n >= 2 {
+            for _ in 0..target_n {
+                if let Some(h) = crate::smp::alloc_dedicated_ap() {
+                    handles.push(h);
+                } else {
+                    break;
+                }
+            }
+        }
+        if handles.len() >= 2 {
+            crate::kprintln!(
+                "[guest-smp] launching {}-vCPU Linux guest on dedicated APs (direct_gpu={}, vcpu0_apic={})",
+                handles.len(),
+                direct_gpu,
+                handles[0].apic_id,
+            );
+            handles
+        } else {
+            for h in handles {
+                crate::smp::cancel_unstarted_ap(h);
+            }
+            crate::svm_smp::release_smp_slot();
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let use_smp = smp_handles.len() >= 2;
+    let (blk_ro, smp_vcpus) = if use_smp {
+        let blk = match opened_blk_ro.as_ref() {
+            Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
+                len: f.size(),
+                channel: &crate::svm_smp::SMP_APP_BLK_CHANNEL,
+            },
+            None => crate::svm_mmio::BlkBacking::Slice(&[]),
+        };
+        (blk, Some((smp_handles, opened_blk_ro.take())))
+    } else {
+        let blk = match opened_blk_ro.take() {
+            Some(f) => crate::svm_mmio::BlkBacking::File(f),
+            None => crate::svm_mmio::BlkBacking::Slice(&[]),
+        };
+        (blk, None)
+    };
+    let smp_vcpu_count = smp_vcpus.as_ref().map_or(1usize, |(h, _)| h.len());
+    let mp_tables = if smp_vcpu_count >= 2 {
+        let leaf1 = ring0::cpuid_read(1, 0);
+        Some(cranos_runtime::mp_table::build_mp_tables(
+            smp_vcpu_count,
+            leaf1.0,
+            leaf1.3 | (1 << 9),
+        )?)
+    } else {
+        None
+    };
+
+    // Match the TSC rate exposed by SVM. Keep Local APIC enabled when booting SMP or Direct-GPU.
+    let base_cmd = if direct_gpu {
+        GPU_SERVICE_LINUX_CMDLINE
+    } else if use_smp {
+        "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=off reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
+    } else {
+        WORKSPACE_LINUX_CMDLINE
+    };
+    let command_line = format!("{base_cmd} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000);
     let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
@@ -3253,10 +3541,14 @@ async fn workspace_job_ex(
                 blk_rw: crate::svm_mmio::BlkBacking::RamRw(&mut ws_disk),
                 console_rx: &[],
                 max_exits,
-                gpu_iommu: None,
-                pci_passthrough: None,
+                gpu_iommu: direct_gpu_hw.as_ref().map(|(info, _)| info),
+                pci_passthrough: direct_gpu_hw
+                    .as_ref()
+                    .map(|(_, funcs)| PciPassthroughMode::BareMetal(funcs.as_slice())),
                 gpu_service_ctrl: false,
+                direct_gpu,
                 dedicated_ap: None,
+                smp_vcpus,
                 venus_lease,
                 local_venus: None,
             },
@@ -3281,7 +3573,19 @@ async fn workspace_job_ex(
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C0, (gpa >> 32) as u32);
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C4, (initrd.len() as u64 >> 32) as u32);
                 }
-                write_linux_e820(gbase, BOOT_PARAMS_GPA, ram_bytes, false);
+                if let Some(ref mp) = mp_tables {
+                    core::ptr::copy_nonoverlapping(
+                        mp.floating_pointer.as_ptr(),
+                        (gbase + cranos_runtime::mp_table::MP_FP_GPA) as *mut u8,
+                        mp.floating_pointer.len(),
+                    );
+                    core::ptr::copy_nonoverlapping(
+                        mp.config_table.as_ptr(),
+                        (gbase + cranos_runtime::mp_table::MP_CFG_GPA) as *mut u8,
+                        mp.config_table.len(),
+                    );
+                }
+                write_linux_e820(gbase, BOOT_PARAMS_GPA, ram_bytes, direct_gpu);
                 let clen = cmd.len().min(1023);
                 core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
                 wr_u8(gbase + CMDLINE_GPA, clen, 0);
@@ -3385,7 +3689,9 @@ pub fn run_window_probe() -> Result<String, String> {
                 gpu_iommu: None,
                 pci_passthrough: None,
                 gpu_service_ctrl: false,
+                direct_gpu: false,
                 dedicated_ap: None,
+                smp_vcpus: None,
                 venus_lease: None,
                 local_venus: None,
             },
@@ -3545,7 +3851,9 @@ pub fn run_virtio_probe() -> Result<String, String> {
                 gpu_iommu: None,
                 pci_passthrough: None,
                 gpu_service_ctrl: false,
+                direct_gpu: false,
                 dedicated_ap: None,
+                smp_vcpus: None,
                 venus_lease: None,
                 local_venus: None,
             },
@@ -3822,7 +4130,9 @@ pub fn run_pci_passthrough_probe() -> Result<String, String> {
                 gpu_iommu: None,
                 pci_passthrough: Some(PciPassthroughMode::Synthetic(alloc::vec![spec])),
                 gpu_service_ctrl: false,
+                direct_gpu: false,
                 dedicated_ap: None,
+                smp_vcpus: None,
                 venus_lease: None,
                 local_venus: None,
             },
@@ -4229,7 +4539,9 @@ pub fn run_venus_probe() -> Result<String, String> {
                 gpu_iommu: None,
                 pci_passthrough: None,
                 gpu_service_ctrl: false,
+                direct_gpu: false,
                 dedicated_ap: None,
+                smp_vcpus: None,
                 venus_lease: None,
                 local_venus: Some((grant, shm, &mut bridge, &mut pump_cb)),
             },

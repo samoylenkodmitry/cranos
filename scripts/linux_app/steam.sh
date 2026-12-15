@@ -99,7 +99,13 @@ register_steamvr_driver() {
     unblock_steamvr_driver "$steam_dir/config/steamvr.vrsettings"
 }
 
-if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_VR_PORT:-} && -x /usr/bin/cranvr-nvenc-host ]]; then
+vr_backend_args=()
+if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} ]]; then
+    vr_backend_args=(--cranos-nvenc-device "$CRANOS_NVENC_DEVICE" --drm-node /dev/dri/renderD128)
+elif [[ ${CRANOS_DIRECT_GPU:-0} == 1 && -n ${CRANOS_NVENC_SOCKET:-} && -S ${CRANOS_NVENC_SOCKET:-} ]]; then
+    vr_backend_args=(--nvenc-socket "$CRANOS_NVENC_SOCKET")
+fi
+if [[ ${#vr_backend_args[@]} -gt 0 && -n ${CRANOS_VR_PORT:-} && -x /usr/bin/cranvr-nvenc-host ]]; then
     slot_sock="${CRANVR_SLOT_SOCKET:-/tmp/cranvr-slots.sock}"
     ctrl_file="${CRANVR_CONTROL_FILE:-/tmp/cranvr-control.txt}"
     ready_polls="${CRANVR_READY_POLLS:-50}"
@@ -114,8 +120,7 @@ if [[ -n ${CRANOS_NVENC_DEVICE:-} && -c ${CRANOS_NVENC_DEVICE:-} && -n ${CRANOS_
         rm -f "$ctrl_file"
     fi
     vr_host_args=(
-        --cranos-nvenc-device "$CRANOS_NVENC_DEVICE"
-        --drm-node /dev/dri/renderD128
+        "${vr_backend_args[@]}"
         --slot-socket "$slot_sock"
         --control-file "$ctrl_file"
         --port "$CRANOS_VR_PORT"

@@ -43,7 +43,7 @@ impl Entry {
             Some(Backend::Venus) => {
                 "export CRANOS_VENUS=1\nexport CRANOS_WAYLAND=1\nbash /render.sh || exit 1\n"
             }
-            Some(Backend::DirectGpu) => "export CRANOS_DIRECT_GPU=1\n",
+            Some(Backend::DirectGpu) => "export CRANOS_DIRECT_GPU=1\nexport CRANOS_WAYLAND=1\n",
             Some(_) => "bash /render.sh || exit 1\n",
             None => "",
         };

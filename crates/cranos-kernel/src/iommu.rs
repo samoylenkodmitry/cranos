@@ -363,27 +363,47 @@ unsafe fn write_dte(dev_table_pa: u64, devid: u16, words: [u64; 4]) {
 
 unsafe fn build_io_pt_2mib(rings: &IommuRings, guest_hpa: u64, size_bytes: usize) {
     let rw_present = (1u64 << 0) | DTE_FLAG_IR | DTE_FLAG_IW;
+    let layout = cranos_runtime::guest_memory::GuestRamLayout::new(size_bytes);
     unsafe {
         core::ptr::write_bytes(rings.io_pml4_pa as *mut u8, 0, 4096);
         core::ptr::write_bytes(rings.io_pdpt_pa as *mut u8, 0, 4096);
+        for &pd_pa in &rings.io_pd_pas {
+            core::ptr::write_bytes(pd_pa as *mut u8, 0, 4096);
+        }
         write_volatile(
             rings.io_pml4_pa as *mut u64,
             rw_present | (3u64 << 9) | (rings.io_pdpt_pa & ADDR_MASK_4K),
         );
-        let chunks = (size_bytes >> 21).min(MAX_IOPT_PD_PAGES * 512);
-        let pds = chunks.div_ceil(512);
-        for (pd_i, &pd_pa) in rings.io_pd_pas.iter().take(pds).enumerate() {
-            core::ptr::write_bytes(pd_pa as *mut u8, 0, 4096);
-            write_volatile(
-                (rings.io_pdpt_pa as *mut u64).add(pd_i),
-                rw_present | (2u64 << 9) | (pd_pa & ADDR_MASK_4K),
-            );
-        }
-        for i in 0..chunks {
-            let pd_pa = rings.io_pd_pas[i / 512];
-            let slot = i % 512;
-            let hpa = guest_hpa + (i as u64) * (2 << 20);
+        let mut pd_enabled = [false; MAX_IOPT_PD_PAGES];
+        let mut map_2m = |gpa: u64, hpa: u64| {
+            let chunk = (gpa >> 21) as usize;
+            let pd_i = chunk / 512;
+            let slot = chunk % 512;
+            if pd_i >= MAX_IOPT_PD_PAGES {
+                return;
+            }
+            let pd_pa = rings.io_pd_pas[pd_i];
+            if !pd_enabled[pd_i] {
+                write_volatile(
+                    (rings.io_pdpt_pa as *mut u64).add(pd_i),
+                    rw_present | (2u64 << 9) | (pd_pa & ADDR_MASK_4K),
+                );
+                pd_enabled[pd_i] = true;
+            }
             write_volatile((pd_pa as *mut u64).add(slot), leaf_2m_pde(hpa));
+        };
+        let low_chunks = (layout.low_bytes() >> 21) as usize;
+        for i in 0..low_chunks {
+            let off = (i as u64) << 21;
+            map_2m(off, guest_hpa + off);
+        }
+        let high_chunks = (layout.high_bytes() >> 21) as usize;
+        for i in 0..high_chunks {
+            let off = (i as u64) << 21;
+            map_2m(
+                cranos_runtime::guest_memory::HIGH_RAM_GPA_BASE + off,
+                guest_hpa + layout.low_bytes() + off,
+            );
         }
     }
 }
@@ -575,6 +595,16 @@ impl GpuIsolationGuard {
                 "AMD-Vi domain quarantined after previous DMA drain/detach failure; reboot required",
             ));
         }
+        let layout = cranos_runtime::guest_memory::GuestRamLayout::new(guest_bytes);
+        let max_gpa = layout
+            .high_gpa_range()
+            .map_or(layout.low_bytes(), |r| r.end);
+        let max_iopt_bytes = (MAX_IOPT_PD_PAGES as u64) << 30;
+        if max_gpa > max_iopt_bytes {
+            return Err(format!(
+                "AMD-Vi guest RAM GPA end ({max_gpa:#x}) exceeds IO page table capacity ({max_iopt_bytes:#x})"
+            ));
+        }
         if IOMMU_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -757,7 +787,7 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
     crate::wgpu_custom::reset_gr_fault();
     let unload_ms = cpu::now_nanos().saturating_sub(t_unload) / 1_000_000;
 
-    let bytes = mem_mib.clamp(4, MAX_IOPT_PD_PAGES * 1024) << 20;
+    let bytes = mem_mib.clamp(4, (MAX_IOPT_PD_PAGES - 1) * 1024) << 20;
     let reset = if do_flr {
         TeardownReset::FlrSupportedFuncs
     } else {

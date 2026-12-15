@@ -505,6 +505,74 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                     lines,
                 )
 
+    def test_steam_sh_launches_cranvr_nvenc_host_with_direct_gpu_socket(self) -> None:
+        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            prefix = root / "prefix"
+            (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
+            log_file = root / "calls.log"
+            sock_file = root / "slots.sock"
+            ctrl_file = root / "control.txt"
+            nvenc_sock = root / "cranos-nvenc.sock"
+
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(nvenc_sock))
+            srv.listen(1)
+            try:
+                fake_host = bin_dir / "cranvr-nvenc-host"
+                fake_host.write_text(
+                    f"#!/bin/bash\n"
+                    f"printf 'HOST:%s\\n' \"$*\" >> '{log_file}'\n"
+                    f"exec '{sys.executable}' -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
+                    encoding="utf-8",
+                )
+                fake_host.chmod(0o755)
+                fake_wine = bin_dir / "wine"
+                fake_wine.write_text(
+                    f"#!/bin/bash\nprintf 'WINE:direct=%s\\n' \"${{CRANOS_DIRECT_GPU:-}}\" >> '{log_file}'\n",
+                    encoding="utf-8",
+                )
+                fake_wine.chmod(0o755)
+                fake_ws = bin_dir / "wineserver"
+                fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+                fake_ws.chmod(0o755)
+
+                patched = steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host))
+                script = root / "steam.sh"
+                script.write_text(patched, encoding="utf-8")
+                res = subprocess.run(
+                    ["bash", str(script)],
+                    text=True,
+                    capture_output=True,
+                    env={
+                        "PATH": self._packaged_path(bin_dir),
+                        "WINEPREFIX": str(prefix),
+                        "CRANOS_DIRECT_GPU": "1",
+                        "CRANOS_NVENC_SOCKET": str(nvenc_sock),
+                        "CRANOS_VR_PORT": "9950",
+                        "CRANVR_FPS": "120",
+                        "CRANVR_SLOT_SOCKET": str(sock_file),
+                        "CRANVR_CONTROL_FILE": str(ctrl_file),
+                    },
+                    timeout=8,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                lines = log_file.read_text(encoding="utf-8").splitlines()
+                self.assertTrue(
+                    any(
+                        f"HOST:--nvenc-socket {nvenc_sock} --slot-socket {sock_file} "
+                        f"--control-file {ctrl_file} --port 9950 --fps 120" in line
+                        for line in lines
+                    ),
+                    lines,
+                )
+                self.assertIn("WINE:direct=1", lines)
+            finally:
+                srv.close()
+
     def test_steam_sh_registers_steamvr_driver_and_unblocks_safe_mode(self) -> None:
         steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as td:
@@ -816,7 +884,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
         session_sh = (HERE / "session.sh").read_text(encoding="utf-8")
         snippet = session_sh[
             session_sh.index("if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wts-override") : session_sh.index(
-                "if [[ ${CRANOS_VENUS:-0}"
+                "if [[ ( ${CRANOS_VENUS:-0}"
             )
         ]
         with tempfile.TemporaryDirectory() as td:

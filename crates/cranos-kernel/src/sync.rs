@@ -42,6 +42,10 @@ impl<T> SpinMutex<T> {
         }
         SpinMutexGuard { mutex: self }
     }
+
+    pub fn into_inner(self) -> T {
+        self.data.into_inner()
+    }
 }
 
 impl<T> Deref for SpinMutexGuard<'_, T> {

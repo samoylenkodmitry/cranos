@@ -276,6 +276,68 @@ static LAST_GUEST_RAX: AtomicU64 = AtomicU64::new(0);
 static AP_GPU_BLK_CHANNEL: crate::svm_mmio::ApBlkChannel = crate::svm_mmio::ApBlkChannel::new();
 static AP_GPU_STOP: AtomicBool = AtomicBool::new(false);
 
+const SERVICE_HALT_POLL_START_US: u64 = 4;
+const SERVICE_HALT_POLL_MAX_US: u64 = 30;
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum ServiceExitStat {
+    Intr = 0,
+    Hlt = 1,
+    HaltPollHit = 2,
+    Io = 3,
+    Msr = 4,
+    NpfPci = 5,
+    NpfMmio = 6,
+    Cpuid = 7,
+}
+
+const SERVICE_EXIT_STAT_COUNT: usize = 8;
+
+struct AtomicServiceExitStats([AtomicU64; SERVICE_EXIT_STAT_COUNT]);
+
+impl AtomicServiceExitStats {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; SERVICE_EXIT_STAT_COUNT])
+    }
+
+    fn reset(&self) {
+        for slot in &self.0 {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn flush_from(&self, local: &mut [u64; SERVICE_EXIT_STAT_COUNT]) {
+        for (dst, src) in self.0.iter().zip(local.iter_mut()) {
+            if *src != 0 {
+                dst.fetch_add(*src, Ordering::Relaxed);
+                *src = 0;
+            }
+        }
+    }
+
+    fn load(&self, kind: ServiceExitStat) -> u64 {
+        self.0[kind as usize].load(Ordering::Relaxed)
+    }
+}
+
+static SERVICE_EXIT_STATS: AtomicServiceExitStats = AtomicServiceExitStats::new();
+
+fn service_exit_stats_json() -> String {
+    format!(
+        "{{\"intr\":{},\"hlt\":{},\"halt_poll_hit\":{},\"ipi_skipped\":{},\"io\":{},\"msr\":{},\"npf_pci\":{},\"npf_mmio\":{},\"cpuid\":{}}}",
+        SERVICE_EXIT_STATS.load(ServiceExitStat::Intr),
+        SERVICE_EXIT_STATS.load(ServiceExitStat::Hlt),
+        SERVICE_EXIT_STATS.load(ServiceExitStat::HaltPollHit),
+        crate::gpu_bridge::service_ipi_skipped(),
+        SERVICE_EXIT_STATS.load(ServiceExitStat::Io),
+        SERVICE_EXIT_STATS.load(ServiceExitStat::Msr),
+        SERVICE_EXIT_STATS.load(ServiceExitStat::NpfPci),
+        SERVICE_EXIT_STATS.load(ServiceExitStat::NpfMmio),
+        SERVICE_EXIT_STATS.load(ServiceExitStat::Cpuid),
+    )
+}
+
 /// Returns `true` when the dedicated AP `gpu_service` micro-VM has a pending
 /// block read, shutdown acknowledgement, or stop transition for BSP to service.
 pub fn gpu_service_ap_needs_bsp_tick() -> bool {
@@ -1304,6 +1366,11 @@ struct VmExecState<'a> {
     yield_reason: YieldReason,
     budget: Budget,
     policy_epoch: u64,
+    vmcb_clean_supported: bool,
+    vmcb_clean: u32,
+    halt_poll: cranos_runtime::vlapic::HaltPollState,
+    service_exits: [u64; SERVICE_EXIT_STAT_COUNT],
+    service_exit_batch: u32,
     total_exits: u32,
     io_exits: u32,
     msr_exits: u32,
@@ -1326,6 +1393,24 @@ struct VmExecState<'a> {
 }
 
 impl VmExecState<'_> {
+    #[inline]
+    fn record_service_exit(&mut self, dedicated_ap: bool, kind: ServiceExitStat) {
+        if !dedicated_ap {
+            return;
+        }
+        self.service_exits[kind as usize] += 1;
+        self.service_exit_batch += 1;
+        if self.service_exit_batch >= 64 {
+            self.flush_service_exits();
+        }
+    }
+
+    #[inline]
+    fn flush_service_exits(&mut self) {
+        SERVICE_EXIT_STATS.flush_from(&mut self.service_exits);
+        self.service_exit_batch = 0;
+    }
+
     unsafe fn inject_pic_irq(&mut self, irq: u8) -> bool {
         let vmcb = self.pages.vmcb_pa;
         let can_deliver = self.pic_icw_step == 0
@@ -1440,10 +1525,14 @@ impl VmExecState<'_> {
         let venus_progressed = if let Some(npt) = self.dynamic_npt.as_mut()
             && self.mmio_bus.venus_grant().is_some()
         {
+            let vmcb_clean = &mut self.vmcb_clean;
             unsafe {
                 self.mmio_bus.pump_venus_completions(
                     npt,
-                    || wr_u8(v, VMCB_TLB_CONTROL, 1),
+                    || {
+                        wr_u8(v, VMCB_TLB_CONTROL, 1);
+                        *vmcb_clean &= !VMCB_CLEAN_NP;
+                    },
                     gbase,
                     ram_size,
                 )
@@ -1485,15 +1574,51 @@ impl VmExecState<'_> {
                     {
                         return StepOutcome::Exit;
                     }
+                    let check_wake = |ts: u64| -> bool {
+                        ap_stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                            || crate::gpu_bridge::is_service_stopping()
+                            || crate::gpu_bridge::has_service_tx()
+                            || crate::idt::has_gpu_msi_pending()
+                            || self.pit.due(ts)
+                    };
                     let check_now = unsafe { core::arch::x86_64::_rdtsc() };
-                    if !crate::gpu_bridge::has_service_tx()
-                        && !crate::idt::has_gpu_msi_pending()
-                        && !self.pit.due(check_now)
-                    {
-                        // Race-free idle wait: STI interrupt shadow guarantees any IPI (0x42),
-                        // physical GPU MSI (0x50..0x5F), or 1 kHz AP timer latched in IRR wakes HLT.
-                        unsafe { asm!("sti; hlt; cli", options(nomem, nostack)) };
+                    if check_wake(check_now) {
+                        return StepOutcome::Continue;
                     }
+                    let poll_budget = self.halt_poll.poll_cycles();
+                    if poll_budget > 0 {
+                        crate::gpu_bridge::set_service_polling(true);
+                        let mut hit = false;
+                        loop {
+                            let poll_now = unsafe { core::arch::x86_64::_rdtsc() };
+                            if check_wake(poll_now) {
+                                hit = true;
+                                break;
+                            }
+                            if poll_now.wrapping_sub(check_now) >= poll_budget {
+                                break;
+                            }
+                            // Open an interrupt window during halt-poll so physical RTX MSIs
+                            // (0x50..0x5F) latch into `has_gpu_msi_pending()` immediately.
+                            unsafe { asm!("sti; pause; cli", options(nomem, nostack)) };
+                        }
+                        // Dekker SeqCst barrier paired with `notify_service_tx_ready`'s
+                        // `SERVICE_POLLING.load(SeqCst)` and `SERVICE_TX_HINT.store(..., SeqCst)`.
+                        crate::gpu_bridge::set_service_polling(false);
+                        if hit || check_wake(unsafe { core::arch::x86_64::_rdtsc() }) {
+                            self.halt_poll.record_hit();
+                            self.record_service_exit(true, ServiceExitStat::HaltPollHit);
+                            return StepOutcome::Continue;
+                        }
+                        self.halt_poll.record_miss();
+                    }
+                    self.flush_service_exits();
+                    let block_start = unsafe { core::arch::x86_64::_rdtsc() };
+                    // Race-free idle wait: STI interrupt shadow guarantees any IPI (0x42),
+                    // physical GPU MSI (0x50..0x5F), or 1 kHz AP timer latched in IRR wakes HLT.
+                    unsafe { asm!("sti; hlt; cli", options(nomem, nostack)) };
+                    let block_cycles = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(block_start);
+                    self.halt_poll.record_block(block_cycles);
                     return StepOutcome::Continue;
                 }
                 self.yield_reason = YieldReason::Idle;
@@ -1503,6 +1628,17 @@ impl VmExecState<'_> {
         }
 
         unsafe {
+            // Only enable VMCB clean bits on a dedicated AP (1 pinned VMCB per physical CPU);
+            // cooperative BSP VMs multiplex multiple VMCBs on one core and must keep clean=0.
+            wr_u32(
+                v,
+                VMCB_CLEAN,
+                if dedicated_ap && self.vmcb_clean_supported {
+                    self.vmcb_clean
+                } else {
+                    0
+                },
+            );
             run_vmrun_with_state(
                 v,
                 self.pages.host_vmcb_pa,
@@ -1513,6 +1649,9 @@ impl VmExecState<'_> {
                 self.guest_xcr0,
             );
             wr_u8(v, VMCB_TLB_CONTROL, 0);
+            if dedicated_ap {
+                self.vmcb_clean = VMCB_CLEAN_ALL;
+            }
         }
         self.budget.exited();
         self.total_exits = self.total_exits.saturating_add(1);
@@ -1523,6 +1662,7 @@ impl VmExecState<'_> {
         match self.exit_code {
             VMEXIT_INTR | VMEXIT_NMI => {
                 self.intr_exits = self.intr_exits.saturating_add(1);
+                self.record_service_exit(dedicated_ap, ServiceExitStat::Intr);
                 // Open a brief interrupt window on the host so physical LAPIC timer / IPI /
                 // GPU MSI vectors are serviced and EOI'd instead of latching inside the guest.
                 let host_if: u64;
@@ -1549,6 +1689,7 @@ impl VmExecState<'_> {
             }
             VMEXIT_IOIO => {
                 self.io_exits = self.io_exits.saturating_add(1);
+                self.record_service_exit(dedicated_ap, ServiceExitStat::Io);
                 let is_in = (self.exit_info1 & 1) != 0;
                 let is_str = (self.exit_info1 & (1 << 2)) != 0;
                 let port = ((self.exit_info1 >> 16) & 0xFFFF) as u16;
@@ -1604,9 +1745,11 @@ impl VmExecState<'_> {
                         let pci_handled = if let (Some(pci), Some(npt)) =
                             (self.pci_rt.as_mut(), self.dynamic_npt.as_mut())
                         {
+                            let vmcb_clean = &mut self.vmcb_clean;
                             let prev_syncs = pci.npt_sync_count();
                             match pci.io_write(port, access_width, rax as u32, npt, || unsafe {
                                 wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                *vmcb_clean &= !VMCB_CLEAN_NP;
                             }) {
                                 Ok(handled) => {
                                     if self.gpu_service_ctrl && pci.npt_sync_count() != prev_syncs {
@@ -1656,6 +1799,7 @@ impl VmExecState<'_> {
             }
             VMEXIT_CPUID => {
                 self.cpuid_exits = self.cpuid_exits.saturating_add(1);
+                self.record_service_exit(dedicated_ap, ServiceExitStat::Cpuid);
                 let leaf = unsafe { rd_u64(v, SAVE_RAX) } as u32;
                 let sub = self.regs.rcx as u32;
                 let (mut a, mut b, mut c, mut d) = match leaf {
@@ -1708,15 +1852,22 @@ impl VmExecState<'_> {
             },
             VMEXIT_MSR => {
                 self.msr_exits = self.msr_exits.saturating_add(1);
+                self.record_service_exit(dedicated_ap, ServiceExitStat::Msr);
                 let msr = self.regs.rcx as u32;
                 let is_write = (self.exit_info1 & 1) != 0;
                 if is_write {
                     let val = (unsafe { rd_u64(v, SAVE_RAX) } & 0xFFFF_FFFF) | (self.regs.rdx << 32);
                     unsafe {
                         match msr {
-                            MSR_EFER => wr_u64(v, SAVE_EFER, val | EFER_SVME),
+                            MSR_EFER => {
+                                wr_u64(v, SAVE_EFER, val | EFER_SVME);
+                                self.vmcb_clean &= !VMCB_CLEAN_CRX;
+                            }
                             0x0000_001B => self.apic_base = val,
-                            0x0000_0277 => wr_u64(v, SAVE_G_PAT, val),
+                            0x0000_0277 => {
+                                wr_u64(v, SAVE_G_PAT, val);
+                                self.vmcb_clean &= !VMCB_CLEAN_NP;
+                            }
                             0xC000_0081 => wr_u64(v, SAVE_STAR, val),
                             0xC000_0082 => wr_u64(v, SAVE_LSTAR, val),
                             0xC000_0083 => wr_u64(v, SAVE_CSTAR, val),
@@ -2085,6 +2236,7 @@ impl VmExecState<'_> {
                     (self.pci_rt.as_mut(), self.dynamic_npt.as_mut())
                     && pci.handles_mmio(self.exit_info2)
                 {
+                    let vmcb_clean = &mut self.vmcb_clean;
                     let mut pci_err = false;
                     let prev_syncs = pci.npt_sync_count();
                     let ilen = unsafe {
@@ -2107,6 +2259,7 @@ impl VmExecState<'_> {
                                     if pci
                                         .mmio_write(addr, width, val, npt, || {
                                             wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                            *vmcb_clean &= !VMCB_CLEAN_NP;
                                         })
                                         .is_err()
                                     {
@@ -2135,6 +2288,7 @@ impl VmExecState<'_> {
                 };
                 if let Some(ilen) = pci_handled {
                     self.mmio_exits = self.mmio_exits.saturating_add(1);
+                    self.record_service_exit(dedicated_ap, ServiceExitStat::NpfPci);
                     unsafe {
                         wr_u64(v, SAVE_RAX, rax);
                         wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
@@ -2171,6 +2325,7 @@ impl VmExecState<'_> {
                         )
                     } {
                         self.mmio_exits = self.mmio_exits.saturating_add(1);
+                        self.record_service_exit(dedicated_ap, ServiceExitStat::NpfMmio);
                         unsafe {
                             wr_u64(v, SAVE_RAX, rax);
                             wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
@@ -2183,10 +2338,14 @@ impl VmExecState<'_> {
                         if let Some(npt) = self.dynamic_npt.as_mut()
                             && self.mmio_bus.venus_grant().is_some()
                         {
+                            let vmcb_clean = &mut self.vmcb_clean;
                             let _ = unsafe {
                                 self.mmio_bus.pump_venus_completions(
                                     npt,
-                                    || wr_u8(v, VMCB_TLB_CONTROL, 1),
+                                    || {
+                                        wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                        *vmcb_clean &= !VMCB_CLEAN_NP;
+                                    },
                                     gbase,
                                     ram_size,
                                 )
@@ -2223,6 +2382,7 @@ impl VmExecState<'_> {
                 }
             }
             VMEXIT_HLT => {
+                self.record_service_exit(dedicated_ap, ServiceExitStat::Hlt);
                 let nrip = unsafe { rd_u64(v, VMCB_NEXT_RIP) };
                 let next_pc = if nrip != 0 {
                     nrip
@@ -2296,6 +2456,8 @@ impl VmExecState<'_> {
 
     unsafe fn run_dedicated_ap(&mut self, ap_stop: &AtomicBool) {
         unsafe {
+            SERVICE_EXIT_STATS.reset();
+            crate::gpu_bridge::reset_service_ipi_skipped();
             let orig_efer = rdmsr(MSR_EFER);
             let orig_hsave = rdmsr(MSR_VM_HSAVE_PA);
             wrmsr(MSR_EFER, orig_efer | EFER_SVME);
@@ -2303,6 +2465,7 @@ impl VmExecState<'_> {
             crate::power::sync_current_core_policy(&mut self.policy_epoch);
             self.slice_start = core::arch::x86_64::_rdtsc();
             while matches!(self.run_one_exit(true, Some(ap_stop)), StepOutcome::Continue) {}
+            self.flush_service_exits();
             wrmsr(MSR_VM_HSAVE_PA, orig_hsave);
             wrmsr(MSR_EFER, orig_efer);
         }
@@ -2794,6 +2957,15 @@ async unsafe fn run_guest_sliced(
             yield_reason: YieldReason::None,
             budget: Budget::new(window, MAX_GUEST_TSC_CYCLES, max_exits),
             policy_epoch: 0,
+            vmcb_clean_supported: probe().vmcb_clean,
+            vmcb_clean: 0,
+            halt_poll: cranos_runtime::vlapic::HaltPollState::new(
+                crate::cpu::tsc_hz(),
+                SERVICE_HALT_POLL_START_US,
+                SERVICE_HALT_POLL_MAX_US,
+            ),
+            service_exits: [0; SERVICE_EXIT_STAT_COUNT],
+            service_exit_batch: 0,
             total_exits: 0,
             io_exits: 0,
             msr_exits: 0,
@@ -5010,8 +5182,9 @@ pub fn status_json() -> String {
     let c = probe();
     let vendor = core::str::from_utf8(&c.vendor).unwrap_or("unknown");
     let smp_exits = crate::svm_smp::exit_stats_json();
+    let service_exits = service_exit_stats_json();
     format!(
-        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{}}}\n",
+        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{}}}\n",
         vendor,
         c.is_amd,
         c.svm_supported,
@@ -5033,6 +5206,7 @@ pub fn status_json() -> String {
         LAST_WINDOW_W.load(Ordering::Relaxed),
         LAST_WINDOW_H.load(Ordering::Relaxed),
         LAST_WINDOW_PRESENTS.load(Ordering::Relaxed),
-        smp_exits
+        smp_exits,
+        service_exits
     )
 }

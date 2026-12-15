@@ -131,6 +131,10 @@ impl AtomicExitStats {
 
 static SMP_EXIT_STATS: AtomicExitStats = AtomicExitStats::new();
 
+pub(crate) fn record_ipi_skipped() {
+    SMP_EXIT_STATS.0[ExitStat::IpiSkipped as usize].fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn exit_stats_json() -> String {
     format!(
         "{{\"intr\":{},\"vintr\":{},\"hlt\":{},\"io\":{},\"msr\":{},\"x2apic_msr\":{},\"npf_lapic\":{},\"npf_pci\":{},\"npf_mmio\":{},\"vmmcall\":{},\"cpuid\":{},\"xsetbv\":{},\"halt_poll_hit\":{},\"ipi_skipped\":{}}}",
@@ -1067,7 +1071,11 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     }
                     let poll_budget = halt_poll.poll_cycles();
                     if poll_budget > 0 {
+                        let is_venus_vcpu0 = vcpu_id == 0 && shared.venus_grant.is_some();
                         notify.polling.store(true, Ordering::Release);
+                        if is_venus_vcpu0 {
+                            crate::gpu_bridge::set_smp_client_polling(true);
+                        }
                         let mut hit = false;
                         loop {
                             let poll_now = core::arch::x86_64::_rdtsc();
@@ -1091,8 +1099,12 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             }
                         }
                         // SeqCst barrier ensures any concurrent sender seeing `polling == true`
-                        // has already made its IRR bit visible before the next `snapshot_irr` or `hlt`.
+                        // has already made its IRR bit or Venus/NVENC completion hint visible
+                        // before the next `check_wake` or `hlt`.
                         notify.polling.store(false, Ordering::SeqCst);
+                        if is_venus_vcpu0 {
+                            crate::gpu_bridge::set_smp_client_polling(false);
+                        }
                         if hit
                             || shared.stop.load(Ordering::Acquire)
                             || check_wake(core::arch::x86_64::_rdtsc())

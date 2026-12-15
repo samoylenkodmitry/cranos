@@ -411,13 +411,37 @@ impl NvencBridge {
             .map_or(0, |c| c.completed_frames)
     }
 
+    /// Drains up to `dst.len()` bytes of `"CNVG"` reply bytes directly into `dst` without
+    /// heap allocation, returning the number of bytes written.
+    pub fn drain_guest_tx_into(&mut self, grant: ClientGrant, dst: &mut [u8]) -> usize {
+        if dst.is_empty() {
+            return 0;
+        }
+        let Some(client) = self.clients.iter_mut().find(|c| c.grant == grant) else {
+            return 0;
+        };
+        let (front, back) = client.tx_buf.as_slices();
+        let take1 = front.len().min(dst.len());
+        dst[..take1].copy_from_slice(&front[..take1]);
+        let take2 = back.len().min(dst.len() - take1);
+        if take2 > 0 {
+            dst[take1..take1 + take2].copy_from_slice(&back[..take2]);
+        }
+        let total = take1 + take2;
+        client.tx_buf.drain(..total);
+        total
+    }
+
     /// Drains up to `max_bytes` of `"CNVG"` reply bytes into `grant`'s `virtio-console` RX ring.
     pub fn drain_guest_tx(&mut self, grant: ClientGrant, max_bytes: usize) -> Vec<u8> {
-        let Some(client) = self.clients.iter_mut().find(|c| c.grant == grant) else {
+        let Some(client) = self.clients.iter().find(|c| c.grant == grant) else {
             return Vec::new();
         };
         let n = client.tx_buf.len().min(max_bytes);
-        client.tx_buf.drain(..n).collect()
+        let mut out = alloc::vec![0u8; n];
+        let written = self.drain_guest_tx_into(grant, &mut out);
+        out.truncate(written);
+        out
     }
 
     /// Returns `true` when a client's stream was tainted by a protocol violation and closed.

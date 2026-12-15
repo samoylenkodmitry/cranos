@@ -1,7 +1,8 @@
 use cranos_runtime::svm_msrpm::{MSRPM_BYTES, init_guest_msrpm, is_intercepted};
 use cranos_runtime::svm_xstate::{
     GUEST_XCR0_SUPPORTED, XSAVE_SIZE_AVX, XSAVE_SIZE_SSE, YMM_HI_OFFSET, YMM_HI_SIZE,
-    cpuid_xsave_leaf, filter_cpuid_leaf1_ecx, filter_cpuid_leaf7_ebx, validate_guest_xsetbv,
+    cpuid_xsave_leaf, filter_cpuid_ext8_ebx, filter_cpuid_leaf1_ecx, filter_cpuid_leaf7_ebx,
+    filter_cpuid_leaf7_edx, validate_guest_xsetbv,
 };
 
 #[test]
@@ -109,4 +110,10 @@ fn guest_xsetbv_validation_and_cpuid_leaf_d_enforce_832_byte_avx_contract() {
         (1 << 5) | (1 << 12) | (1 << 15)
     );
     assert_eq!(filter_cpuid_leaf7_ebx(all_ebx, false, true), 0);
+
+    // Unemulated speculation-control MSR feature bits are stripped from CPUID(7,0).EDX and 8000_0008.EBX.
+    let spec7_edx = (1u32 << 10) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29) | (1 << 30) | (1 << 31);
+    assert_eq!(filter_cpuid_leaf7_edx(spec7_edx | (1 << 4)), 1 << 4);
+    let ext8_ebx = (1u32 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 24) | (1 << 25) | (1 << 28) | (1 << 30);
+    assert_eq!(filter_cpuid_ext8_ebx(ext8_ebx | (1 << 0) | (1 << 9)), (1 << 0) | (1 << 9));
 }

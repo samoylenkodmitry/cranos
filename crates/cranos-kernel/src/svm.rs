@@ -1658,7 +1658,7 @@ impl VmExecState<'_> {
                 self.cpuid_exits = self.cpuid_exits.saturating_add(1);
                 let leaf = unsafe { rd_u64(v, SAVE_RAX) } as u32;
                 let sub = self.regs.rcx as u32;
-                let (mut a, mut b, mut c, d) = match leaf {
+                let (mut a, mut b, mut c, mut d) = match leaf {
                     0x4000_0000 => (0x4000_0000, 0x6E61_7243, 0x694D_534F, 0x566F_7263),
                     0xD => cranos_runtime::svm_xstate::cpuid_xsave_leaf(
                         sub,
@@ -1685,8 +1685,11 @@ impl VmExecState<'_> {
                         self.host_xsave.is_some(),
                         false,
                     );
+                    d = cranos_runtime::svm_xstate::filter_cpuid_leaf7_edx(d);
                 } else if leaf == 0x8000_0001 {
                     c &= !(1 << 2); // Hide nested SVM
+                } else if leaf == 0x8000_0008 {
+                    b = cranos_runtime::svm_xstate::filter_cpuid_ext8_ebx(b);
                 }
                 unsafe { wr_u64(v, SAVE_RAX, a as u64) };
                 self.regs.rbx = b as u64;
@@ -3839,6 +3842,8 @@ async fn workspace_job_ex(
     };
 
     // Match the TSC rate exposed by SVM. Keep Local APIC enabled when booting SMP or Direct-GPU.
+    // Force `x2apic_phys` on SMP guests so Linux routes both IPIs and PCI MSIs using direct
+    // physical APIC IDs (`DM = 0`) without requiring an emulated IOMMU IRQ-remapping table.
     let base_cmd = if direct_gpu {
         GPU_SERVICE_LINUX_CMDLINE
     } else if use_smp {
@@ -3846,7 +3851,11 @@ async fn workspace_job_ex(
     } else {
         WORKSPACE_LINUX_CMDLINE
     };
-    let command_line = format!("{base_cmd} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000);
+    let x2apic_opt = if use_smp { " x2apic_phys" } else { "" };
+    let command_line = format!(
+        "{base_cmd}{x2apic_opt} tsc_early_khz={}",
+        crate::cpu::tsc_hz() / 1000
+    );
     let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;

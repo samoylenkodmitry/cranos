@@ -27,8 +27,8 @@ use crate::npt::NptTable;
 use crate::pci_passthrough::GpuPassthroughRuntime;
 use crate::smp::ApHandle;
 use crate::svm::{
-    EFER_LMA, EFER_LME, EFER_NXE, EFER_SVME, GuestRegs, HC_CANCEL_ON_UNMAP, HC_CLOCK, HC_NET_RECV,
-    HC_NET_SEND, HC_SHUTDOWN, HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_WINDOW_MARK,
+    EFER_LMA, EFER_LME, EFER_NXE, EFER_SVME, GuestRegs, HC_CANCEL_ON_DISPLAY, HC_CANCEL_ON_UNMAP,
+    HC_CLOCK, HC_NET_RECV, HC_NET_SEND, HC_SHUTDOWN, HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_WINDOW_MARK,
     HC_WINDOW_POLL_EVENT, HC_WINDOW_PRESENT, HC_WINDOW_PRESENT_GVA, HC_WINDOW_XRGB_GVA,
     INTERCEPT_XSETBV, LAST_WINDOW_H, LAST_WINDOW_PRESENTS, LAST_WINDOW_W, MAX_VM_WINDOW_H,
     MAX_VM_WINDOW_W, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3, SAVE_CR4,
@@ -1751,12 +1751,12 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
-                        HC_CANCEL_ON_UNMAP => {
+                        HC_CANCEL_ON_UNMAP | HC_CANCEL_ON_DISPLAY => {
                             let accepted = matches!(
                                 shared.window,
                                 Some(Window::Application(id, _, None))
                                     if shared.venus_grant.is_some()
-                                        && crate::gpu_bridge::arm_unmap_probe(id)
+                                        && crate::gpu_bridge::arm_cancel_probe(id, hc == HC_CANCEL_ON_DISPLAY)
                             );
                             wr_u64(v, SAVE_RAX, if accepted { 0 } else { u64::MAX });
                             wr_u64(v, SAVE_RIP, next_pc);

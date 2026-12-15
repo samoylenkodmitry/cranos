@@ -19,10 +19,13 @@ case "$1" in
         export TEST_APP=busy
         app=chrome
         ;;
-    chrometest|gpuunmap)
+    chrometest|gpuunmap|gpucancel)
         if [[ $1 == gpuunmap ]]; then
             [[ ${CRANOS_WAYLAND_HYPERCALL:-1} == 1 ]]
             /mnt/queues/observer --cancel-on-unmap
+        elif [[ $1 == gpucancel ]]; then
+            [[ ${CRANOS_WAYLAND_HYPERCALL:-1} == 1 && -x /mnt/venus-output ]]
+            /mnt/queues/observer --cancel-on-display
         fi
         export TEST_APP=chrome CRANOS_TEST_QUEUES=1 CRANOS_WL_GPU_TIMING=1
         app=chrome

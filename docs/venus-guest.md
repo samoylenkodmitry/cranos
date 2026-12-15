@@ -758,3 +758,32 @@ and its input works. Check for zero pending unmaps and a return to the
 baseline span count. Close the first guest and check that all spans
 retire and the host recovers its display. Linux KVM can run the ordinary
 rendering workloads. The cancellation call requires the CranOS host.
+
+## Cancellation during a display copy
+
+The desktop build needs the `venus-output` feature. Both entries use one
+disposable staged image with the output owner. Each entry starts a separate
+guest without a home volume or network access.
+
+```text
+core gpubusy+render=venus Display survivor
+core gpucancel+render=venus Cancel on display copy
+```
+
+Start the animated guest first. Record its instance and generation under
+`display_clients` in `/gpu/service/status`. Wait for its `copies` count to
+advance. Record the previous `last_display_cancel` before starting the
+second guest. Its observer calls `0xc4a0000e` on CranOS to arm cancellation
+for its own instance. Both guests must complete at least one display copy.
+
+The scheduler checks the next display FLUSH after the guest poll returns.
+A new `last_display_cancel` identifies the cancelled guest and the service
+sequence number. A true `renderer_pending` means the bridge still awaited
+the service reply at that check. A false value means the bridge held a
+successful reply before delivery to the guest. Neither result establishes
+the exact time of GPU execution or physical flip retirement.
+
+Check that only the original generation remains. Record two more samples
+of its copy count and check that it increases. Check input and advancing
+frames on that guest. Verify zero pending unmaps. Close the last guest
+and verify confirmed renderer drain and restoration of the console.

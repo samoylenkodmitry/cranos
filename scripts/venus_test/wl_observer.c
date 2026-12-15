@@ -557,9 +557,10 @@ static int show_counts(struct sample start, struct sample idle, struct sample en
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && !strcmp(argv[1], "--cancel-on-unmap")) {
+    if (argc == 2 && (!strcmp(argv[1], "--cancel-on-unmap") ||
+                      !strcmp(argv[1], "--cancel-on-display"))) {
 #if defined(__x86_64__)
-        uint64_t op = 0xc4a0000c;
+        uint64_t op = !strcmp(argv[1], "--cancel-on-display") ? 0xc4a0000e : 0xc4a0000c;
         __asm__ volatile("vmmcall" : "+a"(op) : : "memory");
         return op != 0;
 #else

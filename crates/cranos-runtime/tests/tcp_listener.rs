@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[allow(dead_code)]
 #[path = "../../cranos-kernel/src/net/listener.rs"]
 mod listener;
-use listener::{ApiConn, ApiConnState};
+use cranos_runtime::net_iface::IfaceId;
+use listener::{ApiConn, ApiConnState, TcpTuple};
 
 static LAST_REMOTE_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
 const API_PORT: u16 = 8080;
@@ -45,6 +46,8 @@ mod kvm {
 
 #[derive(Debug, PartialEq)]
 struct Reply {
+    iface: IfaceId,
+    local_ip: [u8; 4],
     seq: u32,
     ack: u32,
     flags: u8,
@@ -53,7 +56,7 @@ struct Reply {
 
 struct NetStack {
     receive: listener::ReceiveStats,
-    api_conns: [ApiConn; 1],
+    api_conns: [ApiConn; 2],
     port: u16,
     requests: Vec<Vec<u8>>,
     replies: Vec<Reply>,
@@ -65,7 +68,7 @@ struct NetStack {
 impl NetStack {
     fn new(port: u16) -> Self {
         Self {
-            api_conns: [ApiConn::new()],
+            api_conns: [ApiConn::new(), ApiConn::new()],
             receive: listener::ReceiveStats::default(),
             port,
             requests: vec![],
@@ -98,13 +101,9 @@ impl NetStack {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn send_tcp_opts(
+    fn send_tcp_opts_on(
         &mut self,
-        _: [u8; 6],
-        _: [u8; 4],
-        _: u16,
-        _: u16,
+        tuple: TcpTuple,
         seq: u32,
         ack: u32,
         flags: u8,
@@ -112,32 +111,31 @@ impl NetStack {
         _: &[u8],
     ) {
         self.replies.push(Reply {
+            iface: tuple.iface,
+            local_ip: tuple.local_ip,
             seq,
             ack,
             flags,
             options: opts.to_vec(),
         });
     }
-    #[allow(clippy::too_many_arguments)]
-    fn send_tcp(
-        &mut self,
-        mac: [u8; 6],
-        ip: [u8; 4],
-        local: u16,
-        peer: u16,
-        seq: u32,
-        ack: u32,
-        flags: u8,
-        data: &[u8],
-    ) {
-        self.send_tcp_opts(mac, ip, local, peer, seq, ack, flags, &[], data);
+    fn send_tcp_on(&mut self, tuple: TcpTuple, seq: u32, ack: u32, flags: u8, data: &[u8]) {
+        self.send_tcp_opts_on(tuple, seq, ack, flags, &[], data);
     }
     fn handle_api_http_request(&mut self, idx: usize) {
         self.requests
             .push(std::mem::take(&mut self.api_conns[idx].rx_buf));
         self.api_conns[idx].close_after_tx = true;
     }
-    fn packet(&mut self, flags: u8, seq: u32, ack: u32, data: &[u8]) {
+    fn packet_on(
+        &mut self,
+        iface: IfaceId,
+        local_ip: [u8; 4],
+        flags: u8,
+        seq: u32,
+        ack: u32,
+        data: &[u8],
+    ) {
         let mut h = vec![0; 20];
         h[..2].copy_from_slice(&50001u16.to_be_bytes());
         h[2..4].copy_from_slice(&self.port.to_be_bytes());
@@ -146,14 +144,22 @@ impl NetStack {
         h[12] = 80;
         h[13] = flags;
         h.extend_from_slice(data);
-        self.handle_api_tcp([1; 6], [192, 0, 2, 1], &h);
+        self.handle_api_tcp(iface, local_ip, [1; 6], [192, 0, 2, 1], &h);
     }
-    fn open(&mut self, seq: u32) -> u32 {
-        self.packet(TCP_SYN, seq, 0, &[]);
+    fn packet(&mut self, flags: u8, seq: u32, ack: u32, data: &[u8]) {
+        self.packet_on(IfaceId(1), [192, 0, 2, 10], flags, seq, ack, data);
+    }
+    fn open_on(&mut self, iface: IfaceId, local_ip: [u8; 4], seq: u32) -> u32 {
+        self.packet_on(iface, local_ip, TCP_SYN, seq, 0, &[]);
         let reply = self.replies.last().unwrap();
+        assert_eq!(reply.iface, iface);
+        assert_eq!(reply.local_ip, local_ip);
         assert_eq!(reply.flags, TCP_SYN | TCP_ACK);
         assert_eq!(reply.ack, seq.wrapping_add(1));
         reply.seq.wrapping_add(1)
+    }
+    fn open(&mut self, seq: u32) -> u32 {
+        self.open_on(IfaceId(1), [192, 0, 2, 10], seq)
     }
 }
 
@@ -232,7 +238,7 @@ fn duplicate_open_preserves_original_window_negotiation() {
     syn[12] = 6 << 4;
     syn[13] = TCP_SYN;
     syn[20..].copy_from_slice(&[3, 3, 0, 1]);
-    n.handle_api_tcp([1; 6], [192, 0, 2, 1], &syn);
+    n.handle_api_tcp(IfaceId(1), [192, 0, 2, 10], [1; 6], [192, 0, 2, 1], &syn);
     // Zero is a valid shift. The retry omits the window scale option.
     n.open(0);
     assert_eq!(n.replies[0], n.replies[1]);
@@ -282,4 +288,22 @@ fn cranvr_listener_accepts_streams_bytes_and_notifies_close() {
     n.packet(TCP_ACK | TCP_FIN, 707, ack, &[]);
     assert_eq!(n.vr_closed, 1);
     assert!(n.api_conns[0].state == ApiConnState::Free);
+}
+
+#[test]
+fn listener_isolates_same_peer_port_across_distinct_interfaces() {
+    let mut n = NetStack::new(API_PORT);
+    let eth_ip = [192, 0, 2, 10];
+    let wifi_ip = [192, 0, 2, 20];
+    let ack1 = n.open_on(IfaceId(1), eth_ip, 100);
+    let ack2 = n.open_on(IfaceId(2), wifi_ip, 200);
+    // Resetting interface 1 must not disturb interface 2 even with the same peer IP and port.
+    n.packet_on(IfaceId(1), eth_ip, TCP_RST, 101, ack1, &[]);
+    assert!(n.api_conns[0].state == ApiConnState::Free);
+    assert!(n.api_conns[1].state == ApiConnState::SynRecvd);
+    n.packet_on(IfaceId(2), wifi_ip, TCP_ACK, 201, ack2, POST);
+    assert_eq!(n.requests, [POST]);
+    let last = n.replies.last().unwrap();
+    assert_eq!(last.iface, IfaceId(2));
+    assert_eq!(last.local_ip, wifi_ip);
 }

@@ -1761,7 +1761,7 @@ fn kernel_main(
                 "[selftest] CranScript + list_files(/cranos)={} verified (hda={} net={} esp={} ntfs={})",
                 list_ok,
                 startup.audio,
-                startup.network,
+                startup.network || net::is_ready(),
                 esp_vols,
                 ntfs_vols
             );

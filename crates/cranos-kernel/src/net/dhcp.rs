@@ -27,9 +27,14 @@ pub struct Client {
 }
 
 impl Client {
+    #[cfg(test)]
     pub fn start(now: u64, interval: u64) -> Self {
+        Self::start_for(now, interval, 0)
+    }
+
+    pub fn start_for(now: u64, interval: u64, iface_salt: u32) -> Self {
         Self {
-            xid: 0x4352_414Eu32 ^ now as u32,
+            xid: 0x4352_414Eu32 ^ (now as u32) ^ iface_salt.wrapping_mul(0x9E37_79B9),
             deadline: now.saturating_add(interval),
             interval,
             retry: true,

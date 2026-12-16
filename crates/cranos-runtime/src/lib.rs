@@ -30,6 +30,7 @@ pub mod linux_app;
 #[cfg(target_os = "zkvm")]
 mod math;
 pub mod mp_table;
+pub mod net_iface;
 pub mod npt_plan;
 pub mod pci_passthrough;
 pub mod pit;

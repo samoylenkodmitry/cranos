@@ -46,7 +46,6 @@ pub struct UiVramSlice {
 }
 
 static LLM_MODEL_LOADED: AtomicBool = AtomicBool::new(false);
-static LLM_GPU_ATTACHED: AtomicBool = AtomicBool::new(false);
 static LLM_COMPUTE_BUSY: AtomicBool = AtomicBool::new(false);
 static OPT_IN_UI_POOL_MIB: AtomicU32 = AtomicU32::new(0);
 static GOP_BUMP_OFF: AtomicU64 = AtomicU64::new(0);
@@ -54,25 +53,18 @@ static ARENA_UI_USED_BYTES: AtomicU64 = AtomicU64::new(0);
 static YIELDS_DURING_LLM: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_llm_loaded(loaded: bool) {
-    set_llm_loaded_with_backend(loaded, loaded);
-}
-
-pub fn set_llm_loaded_with_backend(loaded: bool, gpu_attached: bool) {
     LLM_MODEL_LOADED.store(loaded, Ordering::Release);
-    LLM_GPU_ATTACHED.store(loaded && gpu_attached, Ordering::Release);
     if !loaded {
         ARENA_UI_USED_BYTES.store(0, Ordering::Release);
     }
 }
 
-pub fn llm_backend_str() -> &'static str {
+pub fn live_backend(inference: Option<crate::llm_session::InferenceInfo>) -> (&'static str, bool) {
     if !LLM_MODEL_LOADED.load(Ordering::Acquire) {
-        "none"
-    } else if LLM_GPU_ATTACHED.load(Ordering::Acquire) {
-        "gpu"
-    } else {
-        "cpu"
+        return ("none", false);
     }
+    let backend = inference.map_or("cpu", |info| info.current().0);
+    (backend, matches!(backend, "gpu" | "hybrid"))
 }
 
 #[allow(dead_code)]
@@ -211,7 +203,7 @@ fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<Ui
     })
 }
 
-pub fn status_json() -> String {
+pub fn status_json(inference: Option<crate::llm_session::InferenceInfo>) -> String {
     let (gop_va, gop_bytes) = nvgpu_ui::gop_scratch_region().unwrap_or((0, 0));
     let gop_used = GOP_BUMP_OFF.load(Ordering::Acquire);
     let arena_used = ARENA_UI_USED_BYTES.load(Ordering::Acquire);
@@ -220,12 +212,13 @@ pub fn status_json() -> String {
     } else {
         0
     };
+    let (backend, gpu_attached) = live_backend(inference);
     format!(
         "{{\"mode\":\"{}\",\"llm_loaded\":{},\"gpu_attached\":{},\"backend\":\"{}\",\"llm_compute_busy\":{},\"gop_scratch_va\":\"{:#x}\",\"gop_scratch_kib\":{},\"gop_scratch_used_kib\":{},\"opt_in_ui_pool_mib\":{},\"arena_ui_used_kib\":{},\"arena_free_mib\":{},\"yields_during_llm\":{}}}\n",
         mode().as_str(),
         LLM_MODEL_LOADED.load(Ordering::Acquire),
-        LLM_GPU_ATTACHED.load(Ordering::Acquire),
-        llm_backend_str(),
+        gpu_attached,
+        backend,
         LLM_COMPUTE_BUSY.load(Ordering::Acquire),
         gop_va,
         gop_bytes >> 10,

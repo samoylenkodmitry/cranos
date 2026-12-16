@@ -1754,9 +1754,10 @@ impl NetStack {
             let ventoy_info = crate::iso9660::ventoy_status();
             let fan_cpu_pct = pwr.fan_duty.map_or(0, |d| (d as u32 * 100) / 255);
             let fan_gpu_pct = pwr.gpu_fan_duty.map_or(0, |d| (d as u32 * 100) / 255);
-            let milestones_json = milestones_json();
+            let milestones_json = milestones_json(self.pending_api_prompt.is_some());
+            let loading = MODEL_LOADING_ACTIVE.load(Ordering::Acquire);
             let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"inference\":{},\"milestones\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}}}}\n",
+                "{{\"status\":\"ok\",\"os\":\"CranOS v0.22\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}}}}\n",
                 self.nic.name,
                 up,
                 mbps,
@@ -1775,6 +1776,7 @@ impl NetStack {
                 sh,
                 self.vnc_port(),
                 json_escape(&self.active_model_name),
+                loading,
                 inference_json(self.inference),
                 milestones_json,
                 crate::nvgpu::is_ready(),
@@ -2898,7 +2900,7 @@ impl NetStack {
             let body = crate::nvgpu_ui::vsync_status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/gpu/vram_arbiter" {
-            let body = crate::vram_arbiter::status_json();
+            let body = crate::vram_arbiter::status_json(self.inference);
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/demo/open" {
             let tab = query_param(path, "tab")
@@ -2925,7 +2927,7 @@ impl NetStack {
             {
                 let _ = crate::vram_arbiter::set_opt_in_ui_pool_mib(mib);
             }
-            let body = crate::vram_arbiter::status_json();
+            let body = crate::vram_arbiter::status_json(self.inference);
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/gpu/glass_blur" {
             let q_u32 = |k: &str, def: u32| {
@@ -3477,7 +3479,8 @@ impl NetStack {
             );
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/v1/chat/completions" {
-            if self.active_model_name.is_empty() || self.pending_api_prompt.is_some() {
+            let loading = MODEL_LOADING_ACTIVE.load(Ordering::Acquire);
+            if (self.active_model_name.is_empty() && !loading) || self.pending_api_prompt.is_some() {
                 self.send_api_http_response(
                     conn_idx,
                     "503 Service Unavailable",
@@ -3968,9 +3971,14 @@ pub fn is_ready() -> bool {
 }
 
 static MODEL_LOADING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static QUEUED_PROMPT_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn set_model_loading(active: bool) {
     MODEL_LOADING_ACTIVE.store(active, Ordering::Release);
+}
+
+pub fn set_queued_prompt_pending(pending: bool) {
+    QUEUED_PROMPT_PENDING.store(pending, Ordering::Release);
 }
 
 static BOOT_MILESTONES: std::sync::Mutex<cranos_runtime::boot_profile::BootMilestones> =
@@ -4015,19 +4023,21 @@ fn opt_u64_json(v: Option<u64>) -> String {
     v.map_or_else(|| String::from("null"), |n| format!("{n}"))
 }
 
-fn milestones_json() -> String {
+fn milestones_json(queued_api_prompt: bool) -> String {
     let m = BOOT_MILESTONES.lock().unwrap_or_else(|e| e.into_inner());
     let reason = m.recovery_reason.as_deref().map_or_else(
         || String::from("null"),
         |r| format!("\"{}\"", json_escape(r)),
     );
     format!(
-        "{{\"desktop_interactive_ms\":{},\"model_ready_ms\":{},\"tools_ready_ms\":{},\"first_token_ms\":{},\"load_cancelled\":{},\"recovery_reason\":{}}}",
+        "{{\"desktop_interactive_ms\":{},\"model_ready_ms\":{},\"tools_ready_ms\":{},\"first_token_ms\":{},\"load_cancelled\":{},\"queued_prompt\":{},\"queued_api_prompt\":{},\"recovery_reason\":{}}}",
         opt_u64_json(m.desktop_interactive_ms),
         opt_u64_json(m.model_ready_ms),
         opt_u64_json(m.tools_ready_ms),
         opt_u64_json(m.first_token_ms),
         m.load_cancelled,
+        QUEUED_PROMPT_PENDING.load(Ordering::Acquire),
+        queued_api_prompt,
         reason,
     )
 }
@@ -4108,6 +4118,21 @@ pub fn has_pending_tx() -> bool {
             return true;
         }
         return st.api_conns.iter().any(ApiConn::has_unsent_or_inflight);
+    }
+    false
+}
+
+/// Returns `true` when any HTTP API connection is actively mid-handshake, reading a request,
+/// or flushing a response (excluding connections parked in `WaitingLlm`).
+pub fn has_active_api_io() -> bool {
+    if !is_ready() {
+        return false;
+    }
+    if let Some(st) = NET_STATE.lock().as_ref() {
+        return st.api_conns.iter().any(|c| {
+            matches!(c.state, ApiConnState::SynRecvd | ApiConnState::Established)
+                || c.has_unsent_or_inflight()
+        });
     }
     false
 }
@@ -4422,6 +4447,20 @@ pub fn take_pending_api_prompt() -> Option<(usize, crate::openai::OpenAiChatRequ
         .lock()
         .as_mut()
         .and_then(|st| st.pending_api_prompt.take())
+}
+
+pub fn cancel_pending_api_prompt(reason: &str) -> bool {
+    let Some((conn_idx, _)) = take_pending_api_prompt() else {
+        return false;
+    };
+    let body = format!("{{\"error\":\"{}\"}}\n", json_escape(reason));
+    finish_http_response(
+        conn_idx,
+        "503 Service Unavailable",
+        "application/json",
+        body.as_bytes(),
+    );
+    true
 }
 
 pub fn is_api_conn_alive(conn_idx: usize) -> bool {

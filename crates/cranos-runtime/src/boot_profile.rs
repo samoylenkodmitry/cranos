@@ -225,9 +225,10 @@ pub fn resolve_boot_config(
     paths: impl Iterator<Item = impl AsRef<str>>,
 ) -> Result<BootModelPlan, &'static str> {
     if preloaded {
-        let profile = config
-            .and_then(|bytes| parse_model_cfg(bytes).ok())
-            .map_or_else(BootProfile::new, |(_, profile)| profile);
+        let profile = match config {
+            Some(bytes) => parse_model_cfg(bytes)?.1,
+            None => BootProfile::new(),
+        };
         return Ok(BootModelPlan::Preloaded(profile));
     }
     let Some(bytes) = config else {

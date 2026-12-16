@@ -154,7 +154,7 @@ pub struct InferenceInfo {
 }
 
 impl InferenceInfo {
-    pub(crate) fn gpu_attached(self) -> bool {
+    fn gpu_attached(self) -> bool {
         self.cpu_reason.is_none()
     }
 
@@ -285,7 +285,7 @@ impl LlmSession {
             supports_tools: model.tokenizer.supports_any_tools(),
             cpu_reason,
         };
-        let gpu_active = inference.gpu_attached();
+        let gpu_active = cpu_reason.is_none();
         cranos_runtime::boot_profile::enforce_fallback_policy(profile, gpu_active, cpu_reason)?;
 
         // In hybrid GPU+CPU MoE offload (qwen4exp), CPU runs at ~45% duty cycle on cold routed

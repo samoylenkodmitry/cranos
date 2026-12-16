@@ -65,6 +65,34 @@ open_chat=off\n";
         }))
     );
 
+    // Preloaded keeps preload identity priority when valid MODEL.CFG names another path + strict policy.
+    let preload_strict = b"vol0:/cranos/other.gguf\nbackend=gpu\nfallback=fail\n";
+    assert_eq!(
+        resolve_boot_config(true, Some(preload_strict), [a].into_iter()),
+        Ok(BootModelPlan::Preloaded(BootProfile {
+            backend: PreferredBackend::Gpu,
+            fallback: FallbackPolicy::Fail,
+            thinking: None,
+            tools: None,
+            open_chat: true,
+        }))
+    );
+
+    // Malformed policy in MODEL.CFG must surface even when preloaded instead of silently dropping strict policy.
+    for bad_preload in [
+        &b"backend=gpu\nfallback=fail\nbogus=1\n"[..],
+        &b"backend=vulkan\nfallback=fail\n"[..],
+        &b"backend=gpu\nfallback=retry\n"[..],
+        &b"\xff\xfe"[..],
+        &b"# comment only\n"[..],
+    ] {
+        assert!(
+            resolve_boot_config(true, Some(bad_preload), [a].into_iter()).is_err(),
+            "expected preloaded boot to surface malformed policy {:?}",
+            String::from_utf8_lossy(bad_preload)
+        );
+    }
+
     // Corrupt, unknown, duplicate, missing-model, or ambiguous configs are rejected.
     for bad in [
         &b""[..],

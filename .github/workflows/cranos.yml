@@ -99,7 +99,8 @@ jobs:
           "$RUNNER_TEMP/wl-late-test"
           bash -n scripts/venus_test/queue_launch.sh
           cc -Wall -Wextra -Werror scripts/venus_test/wl_observer.c -o "$RUNNER_TEMP/cranos-wl-observer"
-          python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_linux_homes.py scripts/test_venus_guest.py scripts/venus_test/stage_scroll.py
+          python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_linux_homes.py scripts/test_venus_guest.py scripts/venus_test/stage_scroll.py scripts/build_native_rustc.py scripts/test_build_native_rustc.py scripts/test_native_linker_boot.py scripts/test_native_compiler_boot.py
+          python3 scripts/test_build_native_rustc.py
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"
           "$RUNNER_TEMP/venus-queue-test"
@@ -175,6 +176,7 @@ jobs:
             pin=$(python3 scripts/pack_toolchain.py "$volume")
             python3 scripts/check_toolchain.py "$volume" "$pin" "$worker"
             python3 scripts/test_toolchain_boot.py --efi dist/cranos.efi --volume "$volume" --pin "$pin" --worker "$worker"
+            python3 scripts/test_native_linker_boot.py --efi dist/cranos.efi --linker dist/cranos-ld.elf
             python3 scripts/test_audio_boot.py --efi dist/cranos.efi --app dist/music.elf \
               --capture "$RUNNER_TEMP/audio"
           else

@@ -1,7 +1,7 @@
 //! Immutable, page-aligned toolchain volumes. The caller pins the digest of the
 //! whole manifest, which fixes every file name, byte count and digest in order.
 //! The same reader serves the host extractor and the CranOS NVMe driver.
-use crate::worker::{WORKER_ABI_VERSION, Workspace};
+use crate::worker::{WORKER_ABI_VERSION, WORKER_IMAGE_LIMIT, Workspace};
 use alloc::{format, string::String, vec, vec::Vec};
 use core::future::Future;
 use sha2::{Digest, Sha256};
@@ -213,31 +213,68 @@ impl Catalog {
     pub async fn grant(
         &self,
         source: &mut impl Source,
-        mut workspace: Workspace,
+        workspace: Workspace,
         paths: &[String],
     ) -> Result<Workspace> {
+        self.grant_with_executable(source, workspace, paths, None)
+            .await
+            .map(|(ws, _)| ws)
+    }
+
+    /// Grants selected inputs into `workspace`, while optionally loading one
+    /// explicitly-selected executable (`bin/rustc` or `bin/ld`) directly into a
+    /// caller-owned buffer bounded by `WORKER_IMAGE_LIMIT` so large tools do not
+    /// consume workspace quota or stay pinned after ELF loading.
+    pub async fn grant_with_executable(
+        &self,
+        source: &mut impl Source,
+        mut workspace: Workspace,
+        paths: &[String],
+        executable: Option<&str>,
+    ) -> Result<(Workspace, Option<Vec<u8>>)> {
         if paths.is_empty() || paths.len() > self.files.len() {
             return Err("invalid toolchain selection");
         }
         let mut remaining = workspace.remaining_bytes();
         let mut selected = alloc::collections::BTreeSet::new();
+        let mut exec_entry: Option<&Entry> = None;
         for name in paths {
             let file = self.find(name).ok_or("unknown toolchain input")?;
-            if !selected.insert(name) || workspace.get(name).is_some() {
+            if !selected.insert(name.as_str()) {
+                return Err("duplicate toolchain input");
+            }
+            if executable == Some(name.as_str()) {
+                if file.size > WORKER_IMAGE_LIMIT {
+                    return Err("toolchain executable exceeds worker image limit");
+                }
+                exec_entry = Some(file);
+                continue;
+            }
+            if workspace.get(name).is_some() {
                 return Err("duplicate toolchain input");
             }
             remaining = remaining
                 .checked_sub(file.size)
                 .ok_or("toolchain inputs exceed workspace quota")?;
         }
+        if executable.is_some() && exec_entry.is_none() {
+            return Err("missing toolchain executable grant");
+        }
+        let exec_bytes = match exec_entry {
+            Some(file) => Some(file.load(source, WORKER_IMAGE_LIMIT).await?),
+            None => None,
+        };
         for name in selected {
+            if executable == Some(name) {
+                continue;
+            }
             let file = self.find(name).unwrap();
             let data = file.load(source, workspace.remaining_bytes()).await?;
             workspace
                 .insert_input(name, data)
                 .map_err(|_| "toolchain input grant failed")?;
         }
-        Ok(workspace)
+        Ok((workspace, exec_bytes))
     }
 
     /// Skip unrelated disks. A caller must reject duplicate matches.

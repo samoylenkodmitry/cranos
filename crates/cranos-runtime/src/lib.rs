@@ -8,6 +8,7 @@ pub mod block_volume;
 pub mod boot_profile;
 pub mod builder;
 pub mod elf;
+pub mod elf_link;
 pub mod files;
 pub mod gpu_protocol;
 pub mod gpu_service;

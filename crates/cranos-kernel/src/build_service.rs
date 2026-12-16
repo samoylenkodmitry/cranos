@@ -10,12 +10,17 @@ use alloc::vec::Vec;
 use std::sync::Mutex;
 
 use cranos_runtime::builder::{
-    BackendStatus, BuildBackend, BuildExecution, Builds, format_backends_report,
+    BackendStatus, BuildBackend, BuildExecution, Builds, NativeBuildSpec, NativeLayout,
+    format_backends_report,
 };
 use cranos_runtime::guest::Window;
 
 use crate::mem;
+use crate::process;
 use crate::svm::{self, VmExecOutput};
+use crate::toolchain;
+use crate::worker::{self, HeadlessProcess, WorkerConfig};
+use cranos_runtime::worker::Workspace;
 
 pub const DEFAULT_LINUX_KERNEL: &str = "vol0:/boot/vmlinuz-linux-lts";
 pub const DEFAULT_LINUX_INITRD: &str = "/EFI/cranos/CRANOSBL.CPO";
@@ -54,15 +59,28 @@ pub struct WorkspaceRequest<'a> {
     pub files: &'a [(&'a str, &'a [u8])],
     pub surface: Option<Window>,
     pub linux: LinuxGuestConfig<'a>,
+    pub native: NativeBuildSpec,
 }
 
 impl<'a> WorkspaceRequest<'a> {
+    #[cfg(feature = "wgpu-custom")]
     pub fn with_defaults(backend: BuildBackend, files: &'a [(&'a str, &'a [u8])]) -> Self {
         Self {
             backend,
             files,
             surface: None,
             linux: LinuxGuestConfig::default(),
+            native: NativeBuildSpec::default(),
+        }
+    }
+
+    pub fn sandbox_app(backend: BuildBackend, files: &'a [(&'a str, &'a [u8])]) -> Self {
+        Self {
+            backend,
+            files,
+            surface: None,
+            linux: LinuxGuestConfig::default(),
+            native: NativeBuildSpec::sandbox(),
         }
     }
 }
@@ -80,7 +98,13 @@ pub fn backend_status(backend: BuildBackend) -> BackendStatus {
                 BackendStatus::Unsupported
             }
         }
-        BuildBackend::NativeProcess => BackendStatus::NotInstalled,
+        BuildBackend::NativeProcess => {
+            if toolchain::native_compiler_ready() {
+                BackendStatus::Available
+            } else {
+                BackendStatus::NotInstalled
+            }
+        }
     }
 }
 
@@ -211,6 +235,204 @@ fn native_unavailable_error() -> String {
     )
 }
 
+async fn run_native_workspace(
+    files: &[(&str, &[u8])],
+    spec: NativeBuildSpec,
+) -> Result<BuildExecution, String> {
+    let Some((pin, commit)) = toolchain::active_pin() else {
+        return Err(native_unavailable_error());
+    };
+    let is_sandbox = spec.layout == NativeLayout::Sandbox;
+    let exec_after = spec.exec && !is_sandbox;
+    let entry_path = if is_sandbox {
+        files
+            .iter()
+            .find(|(p, _)| *p == "app.rs")
+            .map(|(p, _)| *p)
+            .ok_or_else(|| String::from("native sandbox build requires app.rs in workspace"))?
+    } else {
+        ["src/main.rs", "src/app.rs", "main.rs", "app.rs"]
+            .into_iter()
+            .find(|cand| files.iter().any(|(p, _)| p == cand))
+            .ok_or_else(|| {
+                String::from(
+                    "native build requires src/main.rs, src/app.rs, main.rs, or app.rs in workspace",
+                )
+            })?
+    };
+
+    let mut ws = Workspace::default();
+    for (path, data) in files {
+        if NativeBuildSpec::is_reserved_input_path(path) {
+            return Err(format!(
+                "native workspace rejects reserved input path '{path}'"
+            ));
+        }
+        ws.insert_input(path, data.to_vec())
+            .map_err(|e| format!("native workspace input '{path}' failed (errno={e})"))?;
+    }
+
+    // Step 1: compile Rust source natively via verified bin/rustc (loaded outside workspace quota).
+    let (ws, rustc_elf, sysroot) =
+        toolchain::load_native_step(pin, &commit, "bin/rustc", ws, true, is_sandbox)
+            .await
+            .map_err(|e| format!("native toolchain load failed: {e}"))?;
+    let mut rustc_args = alloc::vec![
+        String::from("/bin/rustc"),
+        String::from("--edition=2024"),
+        String::from(if is_sandbox {
+            "--crate-type=rlib"
+        } else {
+            "--crate-type=staticlib"
+        }),
+        String::from("--crate-name=app"),
+        String::from("--target=/x86_64-unknown-cranos.json"),
+        String::from("-Z"),
+        String::from("unstable-options"),
+        String::from("-C"),
+        String::from("panic=abort"),
+        String::from("-C"),
+        String::from("opt-level=2"),
+        String::from("--sysroot=/"),
+        String::from("-L"),
+        String::from("all=/lib/rustlib/x86_64-unknown-cranos/lib"),
+    ];
+    if !is_sandbox {
+        rustc_args.push(String::from("--extern"));
+        rustc_args.push(String::from("cranos_hosted"));
+    }
+    let compiled_artifact = if is_sandbox {
+        "tmp/libapp.rlib"
+    } else {
+        "tmp/libapp.a"
+    };
+    rustc_args.push(String::from("-o"));
+    rustc_args.push(format!("/{compiled_artifact}"));
+    rustc_args.push(format!("/{entry_path}"));
+
+    let rustc_cfg = WorkerConfig {
+        args: rustc_args,
+        env: alloc::vec![(String::from("RUSTC_BOOTSTRAP"), String::from("1"))],
+        stdin: Vec::new(),
+        memory_limit: 768 << 20,
+        time_budget_ns: 120_000_000_000,
+        depth: 0,
+    };
+    let rustc_proc = HeadlessProcess::load(&rustc_elf, rustc_cfg)?;
+    drop(rustc_elf);
+    let (comp, ws) = worker::run_loaded_worker(rustc_proc, ws).await?;
+    let comp_err = String::from_utf8_lossy(&comp.stderr).into_owned();
+    let comp_out = String::from_utf8_lossy(&comp.stdout).into_owned();
+    if comp.fault_vector.is_some() || comp.exit_code != 0 {
+        let detail = if comp_err.trim().is_empty() {
+            format!(
+                "native rustc failed exit={} fault={:?}",
+                comp.exit_code, comp.fault_vector
+            )
+        } else {
+            comp_err.trim().into()
+        };
+        let exit_code = if comp.fault_vector.is_some() && comp.exit_code == 0 {
+            1
+        } else {
+            comp.exit_code
+        };
+        return Err(format!(
+            "exit_status={exit_code} backend=native rustc_slices={} rustc_peak_mib={} worker_allocated_after={} arena_bytes_after={}\n{detail}",
+            comp.slices,
+            comp.peak_bytes >> 20,
+            process::allocated(),
+            mem::vm_arena_used_bytes()
+        ));
+    }
+
+    // Step 2: link natively via verified bin/ld on the same scoped workspace.
+    let (ws, ld_elf, _) =
+        toolchain::load_native_step(pin, &commit, "bin/ld", ws, false, is_sandbox)
+            .await
+            .map_err(|e| format!("native linker load failed: {e}"))?;
+    let mut ld_args = alloc::vec![
+        String::from("cranos-ld"),
+        String::from("--layout"),
+        String::from(spec.layout.as_str()),
+        String::from("--entry"),
+        String::from("_start"),
+    ];
+    if exec_after {
+        ld_args.push(String::from("--exec"));
+    }
+    ld_args.push(String::from("-o"));
+    ld_args.push(String::from("out/app.elf"));
+    ld_args.push(String::from(compiled_artifact));
+    ld_args.push(sysroot.core_rlib);
+    ld_args.push(sysroot.builtins_rlib);
+
+    let ld_cfg = WorkerConfig {
+        args: ld_args,
+        env: Vec::new(),
+        stdin: Vec::new(),
+        memory_limit: 512 << 20,
+        time_budget_ns: 60_000_000_000,
+        depth: 0,
+    };
+    let ld_proc = HeadlessProcess::load(&ld_elf, ld_cfg)?;
+    drop(ld_elf);
+    let (linked, ws) = worker::run_loaded_worker(ld_proc, ws).await?;
+    let ld_out = String::from_utf8_lossy(&linked.stdout).into_owned();
+    let ld_err = String::from_utf8_lossy(&linked.stderr).into_owned();
+    let mut combined_log = String::new();
+    for chunk in [&comp_out, &comp_err, &ld_out, &ld_err] {
+        if !chunk.trim().is_empty() {
+            if !combined_log.is_empty() {
+                combined_log.push('\n');
+            }
+            combined_log.push_str(chunk.trim_end());
+        }
+    }
+    let arena_after = mem::vm_arena_used_bytes();
+    let metrics = format!(
+        "backend=native layout={} rustc_slices={} rustc_peak_mib={} ld_slices={} ld_peak_mib={} worker_allocated_after={} arena_bytes_after={}",
+        spec.layout.as_str(),
+        comp.slices,
+        comp.peak_bytes >> 20,
+        linked.slices,
+        linked.peak_bytes >> 20,
+        process::allocated(),
+        arena_after
+    );
+    if linked.fault_vector.is_some() || linked.exit_code != 0 {
+        let exit_code = if linked.fault_vector.is_some() && linked.exit_code == 0 {
+            1
+        } else {
+            linked.exit_code
+        };
+        return Err(format!(
+            "exit_status={exit_code} {metrics}\nnative linker failed (fault={:?}): {}",
+            linked.fault_vector,
+            combined_log.trim()
+        ));
+    }
+
+    let mut out_files: Vec<(String, Vec<u8>)> = Vec::new();
+    for (path, data) in ws.into_files() {
+        if let Some(rel) = path.strip_prefix("out/")
+            && !rel.is_empty()
+            && !rel.contains('/')
+        {
+            out_files.push((String::from(rel), data));
+        }
+    }
+    out_files.push((String::from(".vm_status.txt"), b"0".to_vec()));
+    out_files.push((String::from(".vm_log.txt"), combined_log.as_bytes().to_vec()));
+    Ok(BuildExecution {
+        backend: BuildBackend::NativeProcess,
+        fallback_log: combined_log,
+        metrics,
+        arena_bytes_after: arena_after,
+        out_files,
+    })
+}
+
 pub async fn run_workspace(req: WorkspaceRequest<'_>) -> Result<BuildExecution, String> {
     req.backend
         .validate_mode(req.surface.is_some())
@@ -228,7 +450,7 @@ pub async fn run_workspace(req: WorkspaceRequest<'_>) -> Result<BuildExecution, 
         )
         .await
         .map(from_linux_vm),
-        BuildBackend::NativeProcess => Err(native_unavailable_error()),
+        BuildBackend::NativeProcess => run_native_workspace(req.files, req.native).await,
     }
 }
 

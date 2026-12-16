@@ -230,3 +230,39 @@ fn grants_check_combined_quota_before_io_and_never_expose_unselected_files() {
     assert_eq!(fds.write(&mut ws, stale, &[3]), Err(EACCES));
     assert_eq!(ws.get("file"), Some([2].as_slice()));
 }
+
+#[test]
+fn grant_with_executable_enforces_explicit_selection_and_excludes_exec_from_workspace() {
+    let mut entries = inputs();
+    entries.push(("bin/rustc".into(), vec![0x7f; 64]));
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let (mut disk, pin) = image(entries, WORKER_ABI_VERSION);
+    let catalog = run(Catalog::open(&mut disk, pin)).unwrap().unwrap();
+    let core = library("core");
+    let before = disk.reads;
+
+    // Missing executable grant fails before reading any payload.
+    assert_eq!(
+        run(catalog.grant_with_executable(
+            &mut disk,
+            Workspace::default(),
+            &[core.clone()],
+            Some("bin/rustc"),
+        ))
+        .unwrap_err(),
+        "missing toolchain executable grant"
+    );
+    assert_eq!(disk.reads, before);
+
+    // Selected executable loads outside workspace (does not consume workspace quota).
+    let (ws, exec) = run(catalog.grant_with_executable(
+        &mut disk,
+        Workspace::new(4, CHUNK + 7),
+        &["bin/rustc".into(), core.clone()],
+        Some("bin/rustc"),
+    ))
+    .unwrap();
+    assert_eq!(exec.as_deref(), Some([0x7f; 64].as_slice()));
+    assert!(ws.get("bin/rustc").is_none());
+    assert_eq!(ws.get(&core).map(<[u8]>::len), Some(CHUNK + 7));
+}

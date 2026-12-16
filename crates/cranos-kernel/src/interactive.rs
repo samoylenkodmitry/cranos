@@ -418,9 +418,14 @@ pub async fn install(
     candidate: Candidate,
 ) -> Result<String, String> {
     let source = candidate.program.rust();
-    let files = [(".cmd.sh", BUILD), ("app.rs", source.as_bytes())];
-    let result = build_service::run_workspace(build_service::WorkspaceRequest::with_defaults(
-        backend, &files,
+    let linux_files = [(".cmd.sh", BUILD), ("app.rs", source.as_bytes())];
+    let native_files = [("app.rs", source.as_bytes())];
+    let files: &[(&str, &[u8])] = match backend {
+        cranos_runtime::builder::BuildBackend::LinuxGuest => &linux_files,
+        cranos_runtime::builder::BuildBackend::NativeProcess => &native_files,
+    };
+    let result = build_service::run_workspace(build_service::WorkspaceRequest::sandbox_app(
+        backend, files,
     ))
     .await?;
     // The SVM runner has verified this guest's lease. Other applications

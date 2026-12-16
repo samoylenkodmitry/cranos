@@ -56,6 +56,17 @@ pub const SYS_MMAP: u64 = 14;
 pub const SYS_MUNMAP: u64 = 15;
 pub const SYS_SET_TLS: u64 = 16;
 pub const SYS_SPAWN_WAIT: u64 = 17;
+// 18 reserved for Stage 4 SYS_DRV_OP.
+pub const SYS_FSTAT: u64 = 19;
+pub const SYS_METADATA: u64 = 20;
+pub const SYS_MKDIR: u64 = 21;
+pub const SYS_RMDIR: u64 = 22;
+pub const SYS_RENAME: u64 = 23;
+pub const SYS_GETCWD: u64 = 24;
+pub const SYS_CHDIR: u64 = 25;
+pub const SYS_ENVIRON: u64 = 26;
+pub const SYS_RANDOM: u64 = 27;
+pub const SYS_READDIR: u64 = 28;
 
 /// Open flags (`SYS_OPEN` `rdx`).
 pub const O_RDONLY: u64 = 0;
@@ -63,6 +74,7 @@ pub const O_WRONLY: u64 = 1;
 pub const O_RDWR: u64 = 2;
 pub const O_ACCMODE: u64 = 3;
 pub const O_CREAT: u64 = 0x40;
+pub const O_EXCL: u64 = 0x80;
 pub const O_TRUNC: u64 = 0x200;
 pub const O_APPEND: u64 = 0x400;
 
@@ -87,12 +99,46 @@ pub const ENOMEM: i64 = -12;
 pub const EACCES: i64 = -13;
 pub const EFAULT: i64 = -14;
 pub const EEXIST: i64 = -17;
+pub const ENOTDIR: i64 = -20;
+pub const EISDIR: i64 = -21;
 pub const EINVAL: i64 = -22;
 pub const EMFILE: i64 = -24;
 pub const ENOSPC: i64 = -28;
 pub const ENAMETOOLONG: i64 = -36;
 pub const ENOSYS: i64 = -38;
+pub const ENOTEMPTY: i64 = -39;
 pub const ELOOP: i64 = -40;
+
+/// Metadata flags returned by `SYS_FSTAT` and `SYS_METADATA`.
+pub const STAT_FLAG_DIR: u32 = 1 << 0;
+pub const STAT_FLAG_READONLY: u32 = 1 << 1;
+
+/// Fixed 16-byte metadata reply written by `SYS_FSTAT` / `SYS_METADATA`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatInfo {
+    pub size: u64,
+    pub flags: u32,
+}
+
+impl StatInfo {
+    pub const WIRE_LEN: usize = 16;
+
+    pub fn encode(self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..8].copy_from_slice(&self.size.to_le_bytes());
+        out[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < Self::WIRE_LEN {
+            return None;
+        }
+        let size = u64::from_le_bytes(raw[0..8].try_into().ok()?);
+        let flags = u32::from_le_bytes(raw[8..12].try_into().ok()?);
+        Some(Self { size, flags })
+    }
+}
 
 /// Fixed 16-byte header written at the start of `SYS_SPAWN_WAIT`'s output buffer.
 pub const SPAWN_REPLY_HEADER: usize = 16;
@@ -190,6 +236,40 @@ pub fn is_valid_rel_path(path: &str) -> bool {
         && !path.split('/').any(|seg| matches!(seg, "" | "." | ".."))
 }
 
+/// Normalizes a path relative to `cwd` (or workspace root when starting with `/`), rejecting
+/// traversal above workspace root, control characters, and lengths above 240 bytes.
+/// Returns `""` for the workspace root directory.
+pub fn resolve_scoped_path(cwd: &str, raw: &str) -> Result<String, i64> {
+    if raw.len() > 240 {
+        return Err(ENAMETOOLONG);
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(EINVAL);
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if !raw.starts_with('/') && !cwd.is_empty() {
+        for seg in cwd.split('/').filter(|s| !s.is_empty()) {
+            parts.push(seg);
+        }
+    }
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(EINVAL);
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let normalized = parts.join("/");
+    if normalized.len() > 240 {
+        return Err(ENAMETOOLONG);
+    }
+    Ok(normalized)
+}
+
 fn paths_collide(a: &str, b: &str) -> bool {
     a == b
         || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
@@ -201,6 +281,7 @@ fn paths_collide(a: &str, b: &str) -> bool {
 pub struct Workspace {
     files: BTreeMap<String, Vec<u8>>,
     inputs: BTreeSet<String>,
+    dirs: BTreeSet<String>,
     total_bytes: usize,
     max_files: usize,
     max_bytes: usize,
@@ -217,6 +298,7 @@ impl Workspace {
         Self {
             files: BTreeMap::new(),
             inputs: BTreeSet::new(),
+            dirs: BTreeSet::new(),
             total_bytes: 0,
             max_files,
             max_bytes,
@@ -229,6 +311,10 @@ impl Workspace {
 
     pub fn remaining_bytes(&self) -> usize {
         self.max_bytes - self.total_bytes
+    }
+
+    pub fn remaining_files(&self) -> usize {
+        self.max_files - self.files.len()
     }
 
     /// Immutable inputs count against the same quota as writable files. They
@@ -267,6 +353,9 @@ impl Workspace {
         if self.inputs.contains(path) {
             return Err(EACCES);
         }
+        if self.is_dir(path) {
+            return Err(EEXIST);
+        }
         let existing_len = if let Some(prev) = self.files.get(path) {
             prev.len()
         } else {
@@ -298,11 +387,185 @@ impl Workspace {
         if self.inputs.contains(path) {
             return Err(EACCES);
         }
+        if self.is_dir(path) {
+            return Err(EISDIR);
+        }
         let Some(removed) = self.files.remove(path) else {
             return Err(ENOENT);
         };
         self.total_bytes = self.total_bytes.saturating_sub(removed.len());
         Ok(())
+    }
+
+    pub fn is_dir(&self, path: &str) -> bool {
+        if path.is_empty() {
+            return true;
+        }
+        if self.dirs.contains(path) {
+            return true;
+        }
+        self.files
+            .keys()
+            .chain(self.dirs.iter())
+            .any(|k| k.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')))
+    }
+
+    pub fn metadata(&self, path: &str) -> Result<StatInfo, i64> {
+        if path.is_empty() {
+            return Ok(StatInfo {
+                size: 0,
+                flags: STAT_FLAG_DIR,
+            });
+        }
+        if !is_valid_rel_path(path) {
+            return Err(EINVAL);
+        }
+        if let Some(data) = self.files.get(path) {
+            let flags = if self.inputs.contains(path) {
+                STAT_FLAG_READONLY
+            } else {
+                0
+            };
+            return Ok(StatInfo {
+                size: data.len() as u64,
+                flags,
+            });
+        }
+        if self.is_dir(path) {
+            return Ok(StatInfo {
+                size: 0,
+                flags: STAT_FLAG_DIR,
+            });
+        }
+        Err(ENOENT)
+    }
+
+    pub fn mkdir(&mut self, path: &str) -> Result<(), i64> {
+        if !is_valid_rel_path(path) {
+            return Err(if path.len() > 240 { ENAMETOOLONG } else { EINVAL });
+        }
+        if self.files.contains_key(path) || self.is_dir(path) {
+            return Err(EEXIST);
+        }
+        // Reject if any prefix is an existing regular file.
+        let mut prefix = path;
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            if self.files.contains_key(parent) {
+                return Err(ENOTDIR);
+            }
+            prefix = parent;
+        }
+        if self.dirs.len() >= self.max_files {
+            return Err(ENOSPC);
+        }
+        self.dirs.insert(path.to_string());
+        Ok(())
+    }
+
+    pub fn rmdir(&mut self, path: &str) -> Result<(), i64> {
+        if !is_valid_rel_path(path) {
+            return Err(EINVAL);
+        }
+        if self.files.contains_key(path) {
+            return Err(ENOTDIR);
+        }
+        if !self.is_dir(path) {
+            return Err(ENOENT);
+        }
+        let has_children = self
+            .files
+            .keys()
+            .chain(self.dirs.iter())
+            .any(|k| k.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')));
+        if has_children {
+            return Err(ENOTEMPTY);
+        }
+        self.dirs.remove(path);
+        Ok(())
+    }
+
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i64> {
+        if !is_valid_rel_path(from) || !is_valid_rel_path(to) {
+            return Err(EINVAL);
+        }
+        if self.inputs.contains(from) || self.inputs.contains(to) {
+            return Err(EACCES);
+        }
+        if from == to {
+            return if self.files.contains_key(from) || self.is_dir(from) {
+                Ok(())
+            } else {
+                Err(ENOENT)
+            };
+        }
+        if self.is_dir(to) {
+            return Err(EISDIR);
+        }
+        if !self.files.contains_key(from) {
+            return Err(ENOENT);
+        }
+        if to.strip_prefix(from).is_some_and(|r| r.starts_with('/')) {
+            return Err(ENOTDIR);
+        }
+        if !self.files.contains_key(to)
+            && self.files.keys().any(|k| k != from && paths_collide(k, to))
+        {
+            return Err(EEXIST);
+        }
+        let data = self.files.remove(from).expect("checked present");
+        let existing_to_len = self.files.get(to).map_or(0, Vec::len);
+        self.total_bytes = self.total_bytes.saturating_sub(existing_to_len);
+        self.files.insert(to.to_string(), data);
+        Ok(())
+    }
+
+    /// Formats immediate children of `dir` (`""` for root) as `F<name>\0` or `D<name>\0`.
+    pub fn readdir(&self, dir: &str) -> Result<Vec<u8>, i64> {
+        if !dir.is_empty() && !is_valid_rel_path(dir) {
+            return Err(EINVAL);
+        }
+        if !dir.is_empty() && self.files.contains_key(dir) {
+            return Err(ENOTDIR);
+        }
+        if !self.is_dir(dir) {
+            return Err(ENOENT);
+        }
+        let mut entries: BTreeMap<&str, bool> = BTreeMap::new();
+        for key in self.files.keys() {
+            let rest = if dir.is_empty() {
+                Some(key.as_str())
+            } else {
+                key.strip_prefix(dir).and_then(|r| r.strip_prefix('/'))
+            };
+            if let Some(rest) = rest {
+                match rest.split_once('/') {
+                    Some((child_dir, _)) => {
+                        entries.insert(child_dir, true);
+                    }
+                    None => {
+                        entries.entry(rest).or_insert(false);
+                    }
+                }
+            }
+        }
+        for d in &self.dirs {
+            let rest = if dir.is_empty() {
+                Some(d.as_str())
+            } else {
+                d.strip_prefix(dir).and_then(|r| r.strip_prefix('/'))
+            };
+            if let Some(rest) = rest {
+                let child = rest.split_once('/').map_or(rest, |(c, _)| c);
+                entries.insert(child, true);
+            }
+        }
+        let mut out = Vec::new();
+        for (name, is_dir) in entries {
+            out.push(if is_dir { b'D' } else { b'F' });
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+        }
+        Ok(out)
     }
 
     /// Formats a deterministic sorted newline-separated list of files matching `prefix`.
@@ -388,7 +651,7 @@ impl FdTable {
         if !is_valid_rel_path(path) {
             return Err(if path.len() > 240 { ENAMETOOLONG } else { EINVAL });
         }
-        let known_mask = O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND;
+        let known_mask = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND;
         if flags & !known_mask != 0 {
             return Err(EINVAL);
         }
@@ -400,10 +663,15 @@ impl FdTable {
             _ => return Err(EINVAL),
         };
         let create = flags & O_CREAT != 0;
+        let excl = flags & O_EXCL != 0;
         let trunc = flags & O_TRUNC != 0;
         let append = flags & O_APPEND != 0;
-        if ((create || trunc || append) && !writable) || (writable && ws.inputs.contains(path)) {
+        if ((create || excl || trunc || append) && !writable) || (writable && ws.inputs.contains(path))
+        {
             return Err(EACCES);
+        }
+        if ws.is_dir(path) {
+            return Err(EISDIR);
         }
         let Some(slot_idx) = self.slots.iter().position(Option::is_none) else {
             return Err(EMFILE);
@@ -413,6 +681,8 @@ impl FdTable {
                 return Err(ENOENT);
             }
             ws.insert(path, Vec::new())?;
+        } else if create && excl {
+            return Err(EEXIST);
         } else if trunc {
             ws.truncate(path)?;
         }
@@ -496,6 +766,15 @@ impl FdTable {
         }
         entry.cursor = usize::try_from(next).map_err(|_| EINVAL)?;
         Ok(next as u64)
+    }
+
+    pub fn fstat(&self, ws: &Workspace, fd: u64) -> Result<StatInfo, i64> {
+        if fd < FD_FIRST_FILE {
+            return Err(EBADF);
+        }
+        let idx = (fd - FD_FIRST_FILE) as usize;
+        let entry = self.slots.get(idx).and_then(Option::as_ref).ok_or(EBADF)?;
+        ws.metadata(&entry.path)
     }
 
     pub fn open_count(&self) -> usize {

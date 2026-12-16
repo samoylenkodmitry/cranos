@@ -1,15 +1,18 @@
 use cranos_runtime::elf;
 use cranos_runtime::worker::{
-    EACCES, EBADF, EEXIST, EINVAL, EMFILE, ENOENT, ENOSPC, FdTable, MAX_OPEN_FDS, MAX_STDIO_BYTES,
-    O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
-    WORKER_IMAGE_START, WORKER_PAGE, WORKER_STACK_LEN, Workspace, append_bounded_stdio,
-    decode_spawn_reply, decode_spawn_request, encode_spawn_reply, encode_spawn_request,
-    is_valid_rel_path, is_valid_tls_base, worker_image, worker_image_min_bytes,
+    EACCES, EBADF, EEXIST, EINVAL, EISDIR, EMFILE, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, FdTable,
+    MAX_OPEN_FDS, MAX_STDIO_BYTES, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    SEEK_CUR, SEEK_END, SEEK_SET, STAT_FLAG_DIR, StatInfo, WORKER_IMAGE_START, WORKER_PAGE,
+    WORKER_STACK_LEN, Workspace, append_bounded_stdio, decode_spawn_reply, decode_spawn_request,
+    encode_spawn_reply, encode_spawn_request, is_valid_rel_path, is_valid_tls_base,
+    resolve_scoped_path, worker_image, worker_image_min_bytes,
 };
 
 #[test]
 fn workspace_enforces_path_safety_collisions_quotas_and_fd_lifecycle() {
     let mut ws = Workspace::new(4, 16);
+    assert_eq!(ws.remaining_files(), 4);
+    assert_eq!(ws.remaining_bytes(), 16);
     assert!(is_valid_rel_path("src/main.rs"));
     for bad in ["", "/abs", "../escape", "a//b", "a/./b", "bad\nname"] {
         assert!(!is_valid_rel_path(bad), "expected invalid path: {bad}");
@@ -17,6 +20,8 @@ fn workspace_enforces_path_safety_collisions_quotas_and_fd_lifecycle() {
     }
 
     ws.insert("src/main.rs", b"fn main".to_vec()).unwrap();
+    assert_eq!(ws.remaining_files(), 3);
+    assert_eq!(ws.remaining_bytes(), 9);
     // Directory/file collision in either direction is rejected.
     assert_eq!(ws.insert("src", b"x".to_vec()), Err(EEXIST));
     assert_eq!(ws.insert("src/main.rs/child", b"x".to_vec()), Err(EEXIST));
@@ -66,6 +71,7 @@ fn workspace_enforces_path_safety_collisions_quotas_and_fd_lifecycle() {
 
     assert_eq!(ws.remove("out/data.bin"), Ok(()));
     assert_eq!(ws.remove("out/data.bin"), Err(ENOENT));
+    assert_eq!(ws.remaining_files(), 3);
     assert_eq!(fds.open_count(), 0);
 }
 
@@ -188,4 +194,68 @@ fn worker_image_min_bytes_accounts_segments_stack_trampoline_and_tables() {
         }],
     };
     assert_eq!(worker_image_min_bytes(&overflow), None);
+}
+
+#[test]
+fn scoped_paths_dirs_metadata_rename_readdir_and_o_excl_work() {
+    assert_eq!(resolve_scoped_path("", "/").unwrap(), "");
+    assert_eq!(resolve_scoped_path("", ".").unwrap(), "");
+    assert_eq!(resolve_scoped_path("src", "./main.rs").unwrap(), "src/main.rs");
+    assert_eq!(resolve_scoped_path("src/sub", "../main.rs").unwrap(), "src/main.rs");
+    assert_eq!(resolve_scoped_path("src", "/out/a.o").unwrap(), "out/a.o");
+    assert_eq!(resolve_scoped_path("src", "../../escape"), Err(EINVAL));
+    assert_eq!(resolve_scoped_path("", "../escape"), Err(EINVAL));
+
+    let mut ws = Workspace::new(16, 4096);
+    ws.mkdir("tmp").unwrap();
+    assert_eq!(ws.mkdir("tmp"), Err(EEXIST));
+    assert_eq!(ws.metadata("").unwrap().flags, STAT_FLAG_DIR);
+    assert_eq!(ws.metadata("tmp").unwrap().flags, STAT_FLAG_DIR);
+
+    let mut fds = FdTable::default();
+    let fd = fds
+        .open(&mut ws, "tmp/a.tmp", O_RDWR | O_CREAT | O_EXCL)
+        .unwrap();
+    assert_eq!(
+        fds.open(&mut ws, "tmp/a.tmp", O_RDWR | O_CREAT | O_EXCL),
+        Err(EEXIST)
+    );
+    fds.write(&mut ws, fd, b"objbytes").unwrap();
+    let st = fds.fstat(&ws, fd).unwrap();
+    assert_eq!(st, StatInfo { size: 8, flags: 0 });
+    assert_eq!(StatInfo::decode(&st.encode()), Some(st));
+    fds.close(fd).unwrap();
+
+    assert_eq!(ws.rmdir("tmp"), Err(ENOTEMPTY));
+    ws.rename("tmp/a.tmp", "out/app.o").unwrap();
+    assert_eq!(ws.get("tmp/a.tmp"), None);
+    assert_eq!(ws.get("out/app.o"), Some(&b"objbytes"[..]));
+    assert_eq!(ws.remove("out"), Err(EISDIR));
+    assert_eq!(ws.mkdir("out/app.o/sub"), Err(ENOTDIR));
+
+    let root_dir = ws.readdir("").unwrap();
+    assert_eq!(root_dir, b"Dout\0Dtmp\0");
+    let out_dir = ws.readdir("out").unwrap();
+    assert_eq!(out_dir, b"Fapp.o\0");
+    ws.rmdir("tmp").unwrap();
+    assert_eq!(ws.metadata("tmp"), Err(ENOENT));
+
+    // Implicit parent directory from mkdir("nested/leaf") must reject file creation at "nested",
+    // and renaming a file under itself must fail with ENOTDIR.
+    ws.mkdir("nested/leaf").unwrap();
+    assert_eq!(ws.insert("nested", b"nope".to_vec()), Err(EEXIST));
+    assert_eq!(ws.rename("out/app.o", "out/app.o/child"), Err(ENOTDIR));
+
+    // Read-only toolchain inputs report STAT_FLAG_READONLY and reject rename/overwrite.
+    ws.insert_input("ro/core.rlib", b"ro".to_vec()).unwrap();
+    let ro_meta = ws.metadata("ro/core.rlib").unwrap();
+    assert_eq!(
+        ro_meta,
+        StatInfo {
+            size: 2,
+            flags: cranos_runtime::worker::STAT_FLAG_READONLY
+        }
+    );
+    assert_eq!(ws.rename("ro/core.rlib", "out/core.rlib"), Err(EACCES));
+    assert_eq!(ws.rename("out/app.o", "ro/core.rlib"), Err(EACCES));
 }

@@ -1011,6 +1011,7 @@ pub enum PendingHttpAction {
     },
 }
 
+mod dhcp;
 pub mod guest;
 mod listener;
 use listener::{ApiConn, ApiConnState, ConnKind};
@@ -1077,7 +1078,11 @@ struct NetStack {
     has_static: bool,
     auth_token: String,
     vnc_disabled: bool,
-    last_dhcp_ns: u64,
+    alternatives: Vec<NicHw>,
+    link_deadline: u64,
+    next_probe: u64,
+    fallback: Option<dhcp::Lease>,
+    acquiring: Option<dhcp::Client>,
     last_beacon_ns: u64,
     arp: [ArpEntry; 64],
     ip_id: u16,
@@ -3588,6 +3593,9 @@ impl NetStack {
 
     /// Processes background ARP requests, ICMP Echo pings to us, and incoming HTTP API packets.
     fn handle_background_frame(&mut self, frame: &[u8]) {
+        if self.acquiring.is_some() && self.receive_address(frame) {
+            return;
+        }
         if frame.len() < 14 {
             return;
         }
@@ -3655,96 +3663,102 @@ impl NetStack {
         }
     }
 
-    fn run_dhcp(&mut self, timeout_ms: u64) -> bool {
-        let xid = 0x4352_414Eu32 ^ (cpu::now_nanos() as u32);
-        let build_dhcp = |msg_type: u8, req_ip: Option<[u8; 4]>, srv_ip: Option<[u8; 4]>, mac: [u8; 6]| -> Vec<u8> {
-            let mut p = vec![0u8; 300];
-            p[0] = 1; // BOOTREQUEST
-            p[1] = 1; // Ethernet
-            p[2] = 6; // MAC len
-            p[4..8].copy_from_slice(&xid.to_be_bytes());
-            p[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // Broadcast flag
-            p[28..34].copy_from_slice(&mac);
-            p[236..240].copy_from_slice(&[99, 130, 83, 99]); // DHCP magic cookie
-            let mut o = 240usize;
-            p[o] = 53; p[o + 1] = 1; p[o + 2] = msg_type; o += 3;
-            if let Some(ip) = req_ip {
-                p[o] = 50; p[o + 1] = 4; p[o + 2..o + 6].copy_from_slice(&ip); o += 6;
-            }
-            if let Some(sip) = srv_ip {
-                p[o] = 54; p[o + 1] = 4; p[o + 2..o + 6].copy_from_slice(&sip); o += 6;
-            }
-            // Parameter Request List: Subnet(1), Router(3), DNS(6)
-            p[o] = 55; p[o + 1] = 3; p[o + 2] = 1; p[o + 3] = 3; p[o + 4] = 6; o += 5;
-            p[o] = 255; // End
-            p.truncate(o + 1);
-            p
-        };
-
-        let mut offered_ip = None;
-        let mut server_ip = None;
-        let mut mask = [255, 255, 255, 0];
-        let mut gw = [0u8; 4];
-        let mut dns = [0u8; 4];
-        let mut buf = [0u8; BUF_SIZE];
-
-        // Phase 1: DISCOVER -> OFFER
-        let disc = build_dhcp(1, None, None, self.nic.mac);
-        for _ in 0..2 {
-            self.send_udp([0xFF; 6], [0; 4], [255; 4], 68, 67, &disc);
-            let deadline = cpu::now_nanos() + (timeout_ms / 2).max(400) * 1_000_000;
-            while cpu::now_nanos() < deadline {
-                if let Some(n) = self.nic.recv_frame(&mut buf) {
-                    if let Some((mt, yiaddr, si, sm, ro, dn)) = parse_dhcp_reply(&buf[..n], xid)
-                        && mt == 2
-                    {
-                        offered_ip = Some(yiaddr);
-                        server_ip = Some(si);
-                        mask = sm;
-                        gw = ro;
-                        dns = dn;
-                        break;
-                    }
-                }
-                core::hint::spin_loop();
-            }
-            if offered_ip.is_some() {
-                break;
-            }
+    fn set_address(&mut self, lease: dhcp::Lease, from_dhcp: bool) {
+        self.ip = lease.ip;
+        self.mask = lease.mask;
+        self.gw = lease.gw;
+        self.dns = if lease.dns != [0; 4] { lease.dns } else { lease.gw };
+        self.dhcp_ok = from_dhcp;
+        self.has_static = !from_dhcp;
+        if self.nic.link_status().0 {
+            self.send_arp(1, [0; 6], self.ip, [0xFF; 6]);
         }
-        let (Some(yiaddr), Some(si)) = (offered_ip, server_ip) else {
-            return false;
-        };
+        kprintln!(
+            "[net] {} IP={} Mask={} GW={} DNS={}",
+            if from_dhcp { "DHCP lease" } else { "Static IPv4 fallback active" },
+            format_ip(self.ip), format_ip(self.mask), format_ip(self.gw), format_ip(self.dns)
+        );
+    }
 
-        // Phase 2: REQUEST -> ACK
-        let req = build_dhcp(3, Some(yiaddr), Some(si), self.nic.mac);
-        self.send_udp([0xFF; 6], [0; 4], [255; 4], 68, 67, &req);
-        let deadline2 = cpu::now_nanos() + (timeout_ms / 2).max(400) * 1_000_000;
-        while cpu::now_nanos() < deadline2 {
-            if let Some(n) = self.nic.recv_frame(&mut buf) {
-                if let Some((mt, ack_ip, _, sm, ro, dn)) = parse_dhcp_reply(&buf[..n], xid)
-                    && mt == 5
+    fn address_action(&mut self, action: dhcp::Action) {
+        use dhcp::Action;
+        match action {
+            Action::Bind(lease) => {
+                self.acquiring = None;
+                self.set_address(lease, true);
+            }
+            Action::Timeout => {
+                self.acquiring = None;
+                self.next_probe = cpu::now_nanos().saturating_add(2_000_000_000);
+                if self.ip == [0; 4]
+                    && let Some(lease) = self.fallback
+                    && self.nic.link_status().0
                 {
-                    self.ip = ack_ip;
-                    self.mask = sm;
-                    self.gw = ro;
-                    self.dns = if dn != [0; 4] { dn } else { ro };
-                    self.dhcp_ok = true;
-                    // Announce ourselves on LAN with gratuitous ARP
-                    self.send_arp(1, [0; 6], self.ip, [0xFF; 6]);
-                    return true;
+                    self.set_address(lease, false);
                 }
             }
-            core::hint::spin_loop();
+            Action::Discover | Action::Request { .. } => {
+                let Some(client) = &self.acquiring else { return };
+                let request = match action {
+                    Action::Request { ip, server } => Some((ip, server)),
+                    _ => None,
+                };
+                let packet = client.packet(self.nic.mac, request);
+                self.send_udp([0xFF; 6], [0; 4], [255; 4], 68, 67, &packet);
+            }
         }
-        // Fallback to offered lease if ACK missed
-        self.ip = yiaddr;
-        self.mask = mask;
-        self.gw = gw;
-        self.dns = if dns != [0; 4] { dns } else { gw };
-        self.dhcp_ok = true;
+    }
+
+    fn receive_address(&mut self, frame: &[u8]) -> bool {
+        let Some(client) = &mut self.acquiring else { return false };
+        let Some((kind, ip, server, mask, gw, dns)) = parse_dhcp_reply(frame, client.xid)
+        else { return false };
+        let lease = dhcp::Lease { ip, mask, gw, dns };
+        if let Some(action) = client.receive(cpu::now_nanos(), kind, server, lease) {
+            self.address_action(action);
+        }
         true
     }
+
+    fn begin_address(&mut self, now: u64, interval: u64) {
+        self.acquiring = Some(dhcp::Client::start(now, interval));
+        self.address_action(dhcp::Action::Discover);
+    }
+
+    // One transition per poll. The normal RX path handles replies between
+    // deadlines, so no timer holds the desktop or the network lock.
+    fn poll_address(&mut self, now: u64) {
+        if let Some(client) = &mut self.acquiring {
+            if let Some(action) = client.tick(now) {
+                self.address_action(action);
+            }
+            return;
+        }
+        if self.dhcp_ok || self.has_static || now < self.next_probe {
+            return;
+        }
+        let starting = self.link_deadline != 0;
+        if !self.nic.link_status().0 {
+            if let Some(i) = self.alternatives.iter().position(|nic| nic.link_status().0) {
+                core::mem::swap(&mut self.nic, &mut self.alternatives[i]);
+            } else {
+                // A timeout reduces polling frequency. Keep checking all
+                // controllers until one can actually use the address.
+                if now >= self.link_deadline {
+                    self.link_deadline = 0;
+                }
+                self.next_probe = now.saturating_add(if self.link_deadline != 0 {
+                    10_000_000
+                } else {
+                    2_000_000_000
+                });
+                return;
+            }
+        }
+        self.link_deadline = 0;
+        self.begin_address(now, if starting { 1_000_000_000 } else { 450_000_000 });
+    }
+
 }
 
 fn parse_dhcp_reply(
@@ -3759,12 +3773,12 @@ fn parse_dhcp_reply(
     }
     let ip = &frame[14..];
     let ihl = ((ip[0] & 0x0F) as usize) * 4;
-    if ip[9] != IP_PROTO_UDP || ip.len() < ihl + 8 + 244 {
+    if ihl < 20 || ip[9] != IP_PROTO_UDP || ip.len() < ihl + 8 + 244 {
         return None;
     }
     let udp = &ip[ihl..];
     let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
-    if dst_port != 68 {
+    if dst_port != 68 || udp[..2] != 67u16.to_be_bytes() {
         return None;
     }
     let dhcp = &udp[8..];
@@ -3866,18 +3880,9 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         return false;
     }
 
-    // If no candidate is immediately UP (e.g. PHY just woke up), poll all candidates up to 4.2s for 1000BASE-T autoneg.
-    let mut chosen_idx = candidates.iter().position(|n| n.link_status().0);
-    if chosen_idx.is_none() {
-        let dl = cpu::now_nanos() + 4_200_000_000;
-        while cpu::now_nanos() < dl {
-            if let Some(i) = candidates.iter().position(|n| n.link_status().0) {
-                chosen_idx = Some(i);
-                break;
-            }
-            cpu::busy_wait_us(10_000);
-        }
-    }
+    // Prefer an already connected NIC. Keep the other DMA rings owned until
+    // shutdown while the desktop polls for a late link.
+    let chosen_idx = candidates.iter().position(|n| n.link_status().0);
     let nic = candidates.swap_remove(chosen_idx.unwrap_or(0));
 
     let (_up, mbps, full) = nic.link_status();
@@ -3896,7 +3901,16 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         has_static: false,
         auth_token,
         vnc_disabled: boot_info.vnc_disabled != 0,
-        last_dhcp_ns: cpu::now_nanos(),
+        alternatives: candidates,
+        link_deadline: cpu::now_nanos().saturating_add(4_200_000_000),
+        next_probe: 0,
+        acquiring: None,
+        fallback: (boot_info.has_static_net != 0 && boot_info.static_ip != [0; 4]).then_some(dhcp::Lease {
+            ip: boot_info.static_ip,
+            mask: if boot_info.static_mask != [0; 4] { boot_info.static_mask } else { [255, 255, 255, 0] },
+            gw: boot_info.static_gw,
+            dns: boot_info.static_dns,
+        }),
         last_beacon_ns: 0,
         arp: [ArpEntry { ip: [0; 4], mac: [0; 6], valid: false }; 64],
         ip_id: 1,
@@ -3916,34 +3930,7 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
     };
 
     let (up2, mbps2, full2) = stack.nic.link_status();
-    let dhcp_ok = if up2 { stack.run_dhcp(2_000) } else { false };
-    if !dhcp_ok && boot_info.has_static_net != 0 && boot_info.static_ip != [0; 4] {
-        stack.ip = boot_info.static_ip;
-        stack.mask = if boot_info.static_mask != [0; 4] {
-            boot_info.static_mask
-        } else {
-            [255, 255, 255, 0]
-        };
-        stack.gw = boot_info.static_gw;
-        stack.dns = if boot_info.static_dns != [0; 4] {
-            boot_info.static_dns
-        } else {
-            boot_info.static_gw
-        };
-        stack.has_static = true;
-        if up2 {
-            let my_ip = stack.ip;
-            stack.send_arp(1, [0; 6], my_ip, [0xFF; 6]);
-        }
-        kprintln!(
-            "[net] Static IPv4 fallback active: IP={} Mask={} GW={} DNS={}",
-            format_ip(stack.ip),
-            format_ip(stack.mask),
-            format_ip(stack.gw),
-            format_ip(stack.dns)
-        );
-    }
-    stack.last_dhcp_ns = cpu::now_nanos();
+    stack.poll_address(cpu::now_nanos());
     kprintln!(
         "[net] Ready {} {:02x}:{:02x}.{} MAC={} link={} ({}Mbps {}) IP={} GW={} auth={} API=:{}(http) VNC=:{}(rfb)",
         name,
@@ -4173,20 +4160,7 @@ pub fn poll() {
             return;
         };
         let now = cpu::now_nanos();
-        if !st.dhcp_ok && !st.has_static {
-            if now.saturating_sub(st.last_dhcp_ns) >= 2_000_000_000 && st.nic.link_status().0 {
-                st.last_dhcp_ns = now;
-                if st.run_dhcp(900) {
-                    kprintln!(
-                        "[net] Background DHCP acquired IP={} GW={} API=:{}(http) VNC=:{}(rfb)",
-                        format_ip(st.ip),
-                        format_ip(st.gw),
-                        API_PORT,
-                        st.vnc_port()
-                    );
-                }
-            }
-        }
+        st.poll_address(now);
         // Broadcast lightweight UDP LAN discovery beacon (:9999) during first 30s so headless KVM clients find our IP immediately
         if (st.dhcp_ok || st.has_static) && now < 30_000_000_000 && now.saturating_sub(st.last_beacon_ns) >= 3_000_000_000 {
             st.last_beacon_ns = now;
@@ -4274,23 +4248,25 @@ pub fn shutdown_for_reboot() {
     if let Some(guard) = guard
         && let Some(st) = guard.as_ref()
     {
-        match st.nic.kind {
-            NicKind::Rtl8168 => {
-                w16(st.nic.mmio, 0x3C, 0); // IntrMask = 0
-                w8(st.nic.mmio, 0x37, 0);  // ChipCmd = 0 (disable RX/TX DMA)
+        for nic in core::iter::once(&st.nic).chain(st.alternatives.iter()) {
+            match nic.kind {
+                NicKind::Rtl8168 => {
+                    w16(nic.mmio, 0x3C, 0); // IntrMask = 0
+                    w8(nic.mmio, 0x37, 0);  // ChipCmd = 0 (disable RX/TX DMA)
+                }
+                NicKind::E1000 => {
+                    w32(nic.mmio, 0x00D8, u32::MAX); // IMC
+                    w32(nic.mmio, 0x0100, 0);        // RCTL
+                    w32(nic.mmio, 0x0400, 0);        // TCTL
+                }
             }
-            NicKind::E1000 => {
-                w32(st.nic.mmio, 0x00D8, u32::MAX); // IMC
-                w32(st.nic.mmio, 0x0100, 0);        // RCTL
-                w32(st.nic.mmio, 0x0400, 0);        // TCTL
-            }
+            cpu::busy_wait_us(2_000);
+            crate::nvme::pci_disable_bus_master(
+                nic.pci_loc.0,
+                nic.pci_loc.1,
+                nic.pci_loc.2,
+            );
         }
-        cpu::busy_wait_us(2_000);
-        crate::nvme::pci_disable_bus_master(
-            st.nic.pci_loc.0,
-            st.nic.pci_loc.1,
-            st.nic.pci_loc.2,
-        );
     }
 }
 
@@ -4633,17 +4609,14 @@ pub fn run_dhcp_refresh() -> Result<String, &'static str> {
         let Some(st) = guard.as_mut() else {
             return Err("NIC missing");
         };
-        if st.run_dhcp(2_000) {
-            Ok(format!(
-                "DHCP lease acquired: IP={} Mask={} GW={} DNS={}",
-                format_ip(st.ip),
-                format_ip(st.mask),
-                format_ip(st.gw),
-                format_ip(st.dns)
-            ))
-        } else {
-            Err("DHCP timeout (check Ethernet cable or router)")
+        if st.acquiring.is_some() {
+            return Ok(String::from("DHCP already in progress"));
         }
+        if !st.nic.link_status().0 {
+            return Err("no Ethernet link");
+        }
+        st.begin_address(cpu::now_nanos(), 1_000_000_000);
+        Ok(String::from("DHCP renewal started. Check network status for the address."))
     }
 }
 

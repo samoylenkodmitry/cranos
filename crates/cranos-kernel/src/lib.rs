@@ -1727,13 +1727,6 @@ fn kernel_main(
         let grep_ok = ext4::grep_dir("/home/s", "utf8-test", 4)
             .map(|r| r.contains("utf8-test"))
             .unwrap_or(false);
-        let ping_ok = if net_ok {
-            net::ping("10.0.2.2", 2)
-                .map(|r| r.contains("replies") && !r.contains("0/2"))
-                .unwrap_or(false)
-        } else {
-            false
-        };
         if smart_s.contains("SMART:")
             && smart_s.contains("Linux Data")
             && err_s.contains("Error Information Log")
@@ -1742,12 +1735,11 @@ fn kernel_main(
             && smbios_s.contains("SMBIOS")
             && acpi_s.contains("checksum errors")
             && grep_ok
-            && ping_ok
         {
-            kprintln!("[selftest] Rescue+Forensics+Net verified (SMART+ErrLog+MCA+PCIe+SMBIOS+ACPI+grep+ICMP)");
+            kprintln!("[selftest] Rescue+Forensics verified (SMART+ErrLog+MCA+PCIe+SMBIOS+ACPI+grep)");
         } else {
             kprintln!(
-                "[selftest] Rescue+Net detail: smart={} gpt={} err={} mca={} pcie={} smbios={} acpi={} grep={} ping={}",
+                "[selftest] Rescue detail: smart={} gpt={} err={} mca={} pcie={} smbios={} acpi={} grep={}",
                 smart_s.contains("SMART:"),
                 smart_s.contains("Linux Data"),
                 err_s.contains("Error Information Log"),
@@ -1755,8 +1747,7 @@ fn kernel_main(
                 pcie_s.contains("PCIe Link Health"),
                 smbios_s.contains("SMBIOS"),
                 acpi_s.contains("checksum errors"),
-                grep_ok,
-                ping_ok
+                grep_ok
             );
         }
     }

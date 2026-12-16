@@ -46,6 +46,8 @@ jobs:
           rustc +nightly --edition 2024 -C panic=abort -C opt-level=2 -C relocation-model=static \
             -C linker=ld -C link-arg=-static scripts/linux_sketch.rs -o "$RUNNER_TEMP/sketch"
       - run: |
+          rustc +nightly --edition 2024 --test crates/cranos-kernel/src/net/dhcp.rs -o "$RUNNER_TEMP/dhcp"
+          "$RUNNER_TEMP/dhcp"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/build_job.rs -o "$RUNNER_TEMP/build_job"
           "$RUNNER_TEMP/build_job"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/gpu_status.rs -o "$RUNNER_TEMP/gpu_status"
@@ -142,6 +144,7 @@ jobs:
       - name: Check native input, scheduling, frame delivery and process audio with KVM
         run: |
           if test -r /dev/kvm && test -w /dev/kvm; then
+            python3 scripts/test_network_boot.py --efi dist/cranos.efi
             python3 scripts/test_launch_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
               --clock dist/cadence.elf --capture "$RUNNER_TEMP/launch"
             python3 scripts/test_io_boot.py --efi dist/cranos.efi --app dist/cadence.elf \

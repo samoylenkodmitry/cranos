@@ -21,8 +21,8 @@ use std::sync::{Mutex, MutexGuard};
 use cranos_runtime::gpu_protocol::NvencInitReq;
 use cranos_runtime::gpu_service::HOST_NVENC_CHANNELS;
 use cranos_runtime::host_desktop::{
-    BridgeStatus, CatalogItem, DesktopPixelFormat, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT,
-    TrackedWindow,
+    BridgeStatus, CatalogItem, CatalogKind, ContainerPersistence, DesktopPixelFormat, MOD_ALT,
+    MOD_CTRL, MOD_META, MOD_SHIFT, TrackedWindow,
 };
 use cranos_runtime::host_nvenc::HostNvencEvent;
 use cranos_runtime::usb_ipv6::{UsbIpv6Event, UsbIpv6Stack};
@@ -3641,6 +3641,44 @@ fn build_menu_json(
     catalog: &[CatalogItem],
 ) -> String {
     let mut app_items = Vec::new();
+    let rt = vr_runtime::summary();
+    let container_items: Vec<(&CatalogItem, ContainerPersistence, Option<cranos_runtime::host_desktop::RunningContainer>)> = catalog
+        .iter()
+        .filter_map(|c| match c.kind {
+            CatalogKind::Container {
+                persistence,
+                running,
+            } => Some((c, persistence, running)),
+            CatalogKind::Native { .. } => None,
+        })
+        .collect();
+
+    if rt.game_runs {
+        let active_name = rt
+            .game_name
+            .clone()
+            .unwrap_or_else(|| String::from("VR Application"));
+        if let Some((owner_item, owner_binding)) =
+            CatalogItem::active_vr_stop_target(catalog, rt.game_owner)
+        {
+            app_items.push(Item::Heading {
+                text: String::from("Active VR Session"),
+            });
+            app_items.push(Item::Buttons(Buttons {
+                title: active_name,
+                detail: String::from(
+                    "Stop the VR container to return to CranOS Virtual Desktop",
+                ),
+                hint: String::new(),
+                buttons: vec![
+                    Button::run(format!("Stop {}", owner_item.title), "cranos.close")
+                        .of(CatalogItem::format_binding_subject(owner_binding))
+                        .styled(Style::Danger),
+                ],
+            }));
+        }
+    }
+
     app_items.push(Item::Heading {
         text: String::from("CranOS Desktop"),
     });
@@ -3655,44 +3693,84 @@ fn build_menu_json(
         ],
     }));
 
-    let linux_items: Vec<&CatalogItem> = catalog.iter().filter(|c| c.kind == "linux").collect();
-    if !linux_items.is_empty() {
+    if !container_items.is_empty() {
         app_items.push(Item::Heading {
             text: String::from("Container Apps & Games"),
         });
-        for item in linux_items {
+        for (item, persistence, running) in container_items {
+            let btns = match (running, persistence) {
+                (Some(live), ContainerPersistence::SavedAvailable) => {
+                    let target = CatalogItem::format_binding_subject(live.binding);
+                    vec![
+                        Button::run("Focus", "cranos.focus")
+                            .of(target.clone())
+                            .styled(Style::Normal),
+                        Button::run("Launch (Saved)", "cranos.open")
+                            .of(item.id.clone())
+                            .styled(Style::Primary),
+                        Button::run("Stop", "cranos.close")
+                            .of(target)
+                            .styled(Style::Danger),
+                    ]
+                }
+                (Some(live), _) => {
+                    let target = CatalogItem::format_binding_subject(live.binding);
+                    vec![
+                        Button::run("Focus", "cranos.focus")
+                            .of(target.clone())
+                            .styled(Style::Normal),
+                        Button::run("Stop", "cranos.close")
+                            .of(target)
+                            .styled(Style::Danger),
+                    ]
+                }
+                (None, ContainerPersistence::SavedAvailable) => vec![
+                    Button::run("Launch (Saved)", "cranos.open")
+                        .of(item.id.clone())
+                        .styled(Style::Primary),
+                    Button::run("Temporary", "cranos.open_temp")
+                        .of(item.id.clone())
+                        .styled(Style::Normal),
+                ],
+                (None, ContainerPersistence::SavedInUse | ContainerPersistence::TemporaryOnly) => {
+                    vec![
+                        Button::run("Launch (Temporary)", "cranos.open_temp")
+                            .of(item.id.clone())
+                            .styled(Style::Primary),
+                    ]
+                }
+            };
             app_items.push(Item::Buttons(Buttons {
                 title: item.title.clone(),
                 detail: item.detail.clone(),
                 hint: String::new(),
-                buttons: vec![
-                    Button::run(
-                        if item.running { "Running" } else { "Launch" },
-                        "cranos.open",
-                    )
-                    .of(item.id.clone())
-                    .styled(Style::Primary),
-                ],
+                buttons: btns,
             }));
         }
     }
 
-    let native_items: Vec<&CatalogItem> = catalog.iter().filter(|c| c.kind == "cranos").collect();
+    let native_items: Vec<(&CatalogItem, bool)> = catalog
+        .iter()
+        .filter_map(|c| match c.kind {
+            CatalogKind::Native { running } => Some((c, running)),
+            CatalogKind::Container { .. } => None,
+        })
+        .collect();
     if !native_items.is_empty() {
         app_items.push(Item::Heading {
             text: String::from("Native CranOS Apps"),
         });
-        for item in native_items {
+        for (item, running) in native_items {
             let mut btns = vec![
-                Button::run(if item.running { "Focus" } else { "Open" }, "cranos.open")
+                Button::run(if running { "Focus" } else { "Open" }, "cranos.open")
                     .of(item.id.clone())
-                    .styled(if item.running {
+                    .styled(if running {
                         Style::Normal
                     } else {
                         Style::Primary
                     }),
             ];
-            if item.running {
+            if running {
                 btns.push(
                     Button::run("Close", "cranos.close")
                         .of(item.id.clone())

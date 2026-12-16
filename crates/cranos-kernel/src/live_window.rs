@@ -131,6 +131,7 @@ pub struct LiveSurfaceInfo {
     pub binding: Binding,
     pub title: String,
     pub app_index: Option<usize>,
+    pub saved: bool,
     pub size: (u32, u32),
 }
 
@@ -165,6 +166,7 @@ pub fn list_live_surfaces() -> Vec<LiveSurfaceInfo> {
                 binding: w.channel.id,
                 title,
                 app_index: w.app,
+                saved: w.saved,
                 size: w.size,
             }
         })
@@ -312,14 +314,36 @@ pub fn surface() -> u64 {
 }
 
 pub fn close(surface: u64) {
-    let active = windows().items.last().map(|w| (w.channel.id, w.app.is_some()));
-    if let Some((id, app)) = active && id.surface == surface {
+    let target = windows()
+        .items
+        .iter()
+        .find(|w| w.channel.id.surface == surface)
+        .map(|w| (w.channel.id, w.app.is_some()));
+    if let Some((id, app)) = target {
         if id.instance == 0 {
             crate::remote_window::close_active(true);
         } else {
             crate::tools::close_guest(id.instance, app);
         }
     }
+}
+
+/// Closes a live guest surface only if its generation-checked [`Binding`] is still active.
+pub fn close_binding(binding: Binding) -> bool {
+    let target = windows()
+        .items
+        .iter()
+        .find(|w| w.channel.id == binding)
+        .map(|w| w.app.is_some());
+    let Some(app) = target else {
+        return false;
+    };
+    if binding.instance == 0 {
+        crate::remote_window::close_active(true);
+    } else {
+        crate::tools::close_guest(binding.instance, app);
+    }
+    true
 }
 
 pub fn record_render(owner: Binding, backend: Backend, stats: Stats) {

@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use cranos_runtime::audio::{Loopback, PACKET_BYTES};
+use cranos_runtime::surface::Binding;
 use cranos_runtime::vr_bus::{Codec as BusCodec, SessionState as BusSessionState};
 use cranvr_proto::media::FrameMeta;
 use cranvr_proto::message::{
@@ -63,6 +64,7 @@ pub struct VrRuntimeSummary {
     pub host_audio_skipped_frames: u64,
     pub game_audio_queue_overflows: u64,
     pub game_name: Option<String>,
+    pub game_owner: Option<Binding>,
     pub focus: Focus,
     pub tracking_samples: u64,
     pub eye_frames_submitted: u64,
@@ -120,6 +122,7 @@ struct VrRuntimeState {
     game_runs_dirty: bool,
     eye_queue_overflows: u64,
     game_name: Option<String>,
+    game_owner: Option<Binding>,
     game_screen: Option<GameScreen>,
     game_screen_dirty: bool,
     tracking_wish: Features,
@@ -163,6 +166,7 @@ impl VrRuntimeState {
             game_runs_dirty: false,
             eye_queue_overflows: 0,
             game_name: None,
+            game_owner: None,
             game_screen: None,
             game_screen_dirty: false,
             tracking_wish: Features::NONE,
@@ -268,6 +272,10 @@ pub fn on_session_connected(caps: ClientCaps, stream: StreamParams) {
     st.base_stream_params = Some(stream.clone());
     st.active_stream_params = Some(stream);
     st.eye_stream_update_dirty = false;
+    st.latest_tracking = None;
+    st.latest_input_hold = None;
+    st.latest_recenter = None;
+    st.floor_y = None;
     st.focus = Focus::Focused;
     st.tracking_offer = Features::NONE;
     st.mic_pcm.clear();
@@ -445,6 +453,7 @@ pub fn summary() -> VrRuntimeSummary {
         host_audio_skipped_frames: st.host_audio.skipped_frames,
         game_audio_queue_overflows: st.game_audio_queue_overflows,
         game_name: st.game_name.clone(),
+        game_owner: st.game_owner,
         focus: st.focus,
         tracking_samples: st.tracking_samples,
         eye_frames_submitted: st.eye_frames_submitted,
@@ -495,7 +504,14 @@ pub fn stop_host_pcm() {
 
 /// Records an attached VR application (native or container over `0xD000_6000`) and updates the
 /// Quest eye stream parameters if the app renders at a custom eye resolution, fps, or codec.
-pub fn on_game_attached(name: String, eye_w: u32, eye_h: u32, fps: u32, codec: Codec) {
+pub fn on_game_attached(
+    name: String,
+    eye_w: u32,
+    eye_h: u32,
+    fps: u32,
+    codec: Codec,
+    owner: Option<Binding>,
+) {
     let mut st = state();
     if !st.game_runs {
         st.game_runs = true;
@@ -503,6 +519,7 @@ pub fn on_game_attached(name: String, eye_w: u32, eye_h: u32, fps: u32, codec: C
         VR_GAME_RUNS.store(true, Ordering::Release);
     }
     st.game_name = Some(name);
+    st.game_owner = owner;
     st.last_eye_config = None;
     st.pending_eye_config = None;
     st.keyframe_requested_eye = true;
@@ -527,6 +544,7 @@ pub fn on_game_detached() {
         VR_GAME_RUNS.store(false, Ordering::Release);
     }
     st.game_name = None;
+    st.game_owner = None;
     st.last_eye_config = None;
     st.pending_eye_config = None;
     st.pending_eye_frames.clear();

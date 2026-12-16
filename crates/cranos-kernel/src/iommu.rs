@@ -21,9 +21,9 @@ pub use cranos_runtime::iommu_domain::{
 };
 use cranos_runtime::iommu_domain::{
     ADDR_MASK_4K, DTE_FLAG_IR, DTE_FLAG_IW, GUEST_GPU_DOMID, IommuEventLog, IommuHardware,
-    IsolationSession, PAGE_SIZE_4K, PCI_CMD_INTX_DISABLE, branch_iopt_entry, isolated_v1_dte,
-    leaf_2m_pde, leaf_4k_pte, parse_dmar, passthrough_dte, quiesce_pci_command,
-    validate_driver_dma_span, validate_driver_pci_target,
+    IsolationSession, PAGE_SIZE_4K, PCI_CMD_INTX_DISABLE, branch_iopt_entry, is_io_page_fault_for,
+    isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar, passthrough_dte, quiesce_pci_command,
+    validate_driver_pci_target,
 };
 
 use crate::acpi;
@@ -719,9 +719,11 @@ impl IommuHardware for BareMetalIommu {
                 (mmio_rd64(self.mmio_base, MMIO_EVT_TAIL_OFFSET) & 0x7FF0) as u32,
             )
         };
-        let count = evt_tail.wrapping_sub(evt_head).min(RING_BYTES as u32) / 16;
+        let ring_mask = (RING_BYTES as u32) - 1;
+        let count = (evt_tail.wrapping_sub(evt_head) & ring_mask) / 16;
         let first = if count > 0 {
-            let p = (self.rings.evt_buf_pa + evt_head as u64) as *const u32;
+            let off = evt_head & ring_mask;
+            let p = (self.rings.evt_buf_pa + off as u64) as *const u32;
             Some(unsafe {
                 [
                     read_volatile(p),
@@ -734,6 +736,33 @@ impl IommuHardware for BareMetalIommu {
             None
         };
         IommuEventLog { count, first }
+    }
+
+    fn has_io_page_fault_for(&self, expected_devid: u16) -> bool {
+        let (evt_head, evt_tail) = unsafe {
+            (
+                (mmio_rd64(self.mmio_base, MMIO_EVT_HEAD_OFFSET) & 0x7FF0) as u32,
+                (mmio_rd64(self.mmio_base, MMIO_EVT_TAIL_OFFSET) & 0x7FF0) as u32,
+            )
+        };
+        let ring_mask = (RING_BYTES as u32) - 1;
+        let count = (evt_tail.wrapping_sub(evt_head) & ring_mask) / 16;
+        for i in 0..count {
+            let off = evt_head.wrapping_add(i * 16) & ring_mask;
+            let p = (self.rings.evt_buf_pa + off as u64) as *const u32;
+            let evt = unsafe {
+                [
+                    read_volatile(p),
+                    read_volatile(p.add(1)),
+                    read_volatile(p.add(2)),
+                    read_volatile(p.add(3)),
+                ]
+            };
+            if is_io_page_fault_for(evt, expected_devid) {
+                return true;
+            }
+        }
+        false
     }
 
     fn clear_io_page_tables(&mut self) {
@@ -837,23 +866,18 @@ impl GpuIsolationGuard {
 }
 
 impl DriverPciIsolationGuard {
-    /// Isolates an unclaimed, non-boot-critical PCI function into AMD-Vi domain [`DRIVER_PCI_DOMID`]
-    /// translating `[DRIVER_DMA_IOVA_BASE, DRIVER_DMA_IOVA_BASE + dma_bytes)` ->
-    /// `[dma_hpa, dma_hpa + dma_bytes)` with 4 KiB page granularity.
-    pub fn attach_with_quarantine(
+    /// Acquires `IOMMU_BUSY` before exposing the dedicated probe scratch pages (`mapped_pa`,
+    /// `canary_pa`) and attaches `target` into `DRIVER_PCI_DOMID` with `PCI_COMMAND` still silenced.
+    fn attach_probe_scratch(
         info: &IommuInfo,
         target: PciDeviceTarget,
-        dma_hpa: u64,
-        dma_bytes: usize,
-        on_quarantine: impl FnOnce(u64, usize, QuarantineReason) + Send + 'static,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, u64, u64), String> {
         if is_quarantined() {
             return Err(String::from(
                 "AMD-Vi domain quarantined after previous DMA drain/detach failure; reboot required",
             ));
         }
         validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
-        validate_driver_dma_span(dma_hpa, dma_bytes)?;
         if IOMMU_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -867,6 +891,15 @@ impl DriverPciIsolationGuard {
                 return Err(e);
             }
         };
+        let mapped_pa = rings.driver_probe_mapped_pa;
+        let canary_pa = rings.driver_probe_canary_pa;
+        if canary_pa >= DRIVER_DMA_IOVA_BASE && canary_pa < DRIVER_DMA_IOVA_BASE + PAGE_SIZE_4K as u64
+        {
+            IOMMU_BUSY.store(false, Ordering::Release);
+            return Err(String::from(
+                "canary DMA page overlaps mapped driver IOVA window",
+            ));
+        }
         let hw = BareMetalIommu {
             mmio_base: info.mmio_base,
             rings,
@@ -877,12 +910,12 @@ impl DriverPciIsolationGuard {
             saved_cmd: 0,
             saved_evt: 0,
             saved_ctrl: 0,
-            on_quarantine: Some(Box::new(on_quarantine)),
+            on_quarantine: None,
         };
         let func_info = target.to_func_info();
-        let session = IsolationSession::attach_driver(hw, func_info, dma_hpa, dma_bytes)?;
+        let session = IsolationSession::attach_driver(hw, func_info, mapped_pa, PAGE_SIZE_4K)?;
         ACTIVE_DRIVER_BDF.store(0x8000_0000 | u32::from(func_info.devid()), Ordering::Release);
-        Ok(Self { session })
+        Ok((Self { session }, mapped_pa, canary_pa))
     }
 
     pub fn enable_bus_master(&mut self) {
@@ -897,8 +930,16 @@ impl DriverPciIsolationGuard {
         self.session.read_event_log()
     }
 
+    pub fn has_io_page_fault_for(&self, expected_devid: u16) -> bool {
+        self.session.has_io_page_fault_for(expected_devid)
+    }
+
     pub fn release_with_reset(self, reset: TeardownReset) -> TeardownOutcome {
         self.session.release_with_reset(reset)
+    }
+
+    pub fn quarantine_unverified_drain(self) -> TeardownOutcome {
+        self.session.quarantine_unverified_drain()
     }
 }
 
@@ -1184,40 +1225,41 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
     let bar0 = read_pci_bar0_mmio(target.bus, target.dev, target.func)?;
     ring0::map_mmio_uc(bar0, 0x10_0000)
         .map_err(|e| format!("map edu BAR0 {bar0:#x}: {e}"))?;
-    let rings = get_or_alloc_rings()?;
-    let mapped_pa = rings.driver_probe_mapped_pa;
-    let canary_pa = rings.driver_probe_canary_pa;
-    if canary_pa >= DRIVER_DMA_IOVA_BASE && canary_pa < DRIVER_DMA_IOVA_BASE + PAGE_SIZE_4K as u64
-    {
-        return Err(String::from("canary DMA page overlaps mapped driver IOVA window"));
-    }
+
+    // Acquire IOMMU_BUSY and attach domain BEFORE touching either global scratch page.
+    let (mut guard, mapped_pa, canary_pa) =
+        DriverPciIsolationGuard::attach_probe_scratch(&info, target)?;
 
     let mut expected = [0u8; 256];
     for (i, b) in expected.iter_mut().enumerate() {
         *b = (i as u8).wrapping_mul(37).wrapping_add(0x11);
     }
+    // Bus Master is still disabled here while IOMMU_BUSY protects scratch initialization.
     unsafe {
         core::ptr::write_bytes(mapped_pa as *mut u8, 0, PAGE_SIZE_4K);
         core::ptr::copy_nonoverlapping(expected.as_ptr(), mapped_pa as *mut u8, expected.len());
         core::ptr::write_bytes(canary_pa as *mut u8, 0xA5, PAGE_SIZE_4K);
     }
     fence(Ordering::SeqCst);
-
-    let mut guard = DriverPciIsolationGuard::attach_with_quarantine(
-        &info,
-        target,
-        mapped_pa,
-        PAGE_SIZE_4K,
-        |_, _, _| {},
-    )?;
     guard.enable_bus_master();
 
     let edu_id = unsafe { mmio_rd32(bar0, EDU_REG_ID) };
     unsafe { mmio_wr32(bar0, EDU_REG_LIVENESS, 0x1234_5678) };
     let liveness_ok = unsafe { mmio_rd32(bar0, EDU_REG_LIVENESS) } == !0x1234_5678u32;
 
-    // 1. Positive DMA through 4 KiB AMD-Vi IOVA translation: mapped IOVA -> edu -> mapped IOVA+256.
     let iova = guard.iova_base();
+    let expected_devid = target.to_func_info().devid();
+    let mut dma_from_dev_ok = false;
+    let mut mapped_dma_ok = false;
+    let mut evts_after_mapped = 0u32;
+    let mut oob_dma_idle = false;
+    let mut canary_intact = false;
+    let mut oob_fault_for_target = false;
+    let mut evts_after_oob = 0u32;
+
+    // 1. Positive DMA through 4 KiB AMD-Vi IOVA translation: mapped IOVA -> edu -> mapped IOVA+256.
+    //    Stop immediately and quarantine pages on any timeout; never queue another transaction
+    //    or inspect DMA memory after an unverified drain.
     unsafe {
         mmio_wr64(bar0, EDU_REG_DMA_SRC, iova);
         mmio_wr64(bar0, EDU_REG_DMA_DST, EDU_DMA_BUF_OFFSET);
@@ -1226,39 +1268,53 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         mmio_wr64(bar0, EDU_REG_DMA_CMD, EDU_DMA_CMD_START);
     }
     let dma_to_dev_ok = wait_edu_dma_idle(bar0, 500);
-    unsafe {
-        mmio_wr64(bar0, EDU_REG_DMA_SRC, EDU_DMA_BUF_OFFSET);
-        mmio_wr64(bar0, EDU_REG_DMA_DST, iova + 256);
-        mmio_wr64(bar0, EDU_REG_DMA_CNT, expected.len() as u64);
-        fence(Ordering::SeqCst);
-        mmio_wr64(bar0, EDU_REG_DMA_CMD, EDU_DMA_CMD_START | EDU_DMA_CMD_FROM_DEV);
+    if dma_to_dev_ok {
+        unsafe {
+            mmio_wr64(bar0, EDU_REG_DMA_SRC, EDU_DMA_BUF_OFFSET);
+            mmio_wr64(bar0, EDU_REG_DMA_DST, iova + 256);
+            mmio_wr64(bar0, EDU_REG_DMA_CNT, expected.len() as u64);
+            fence(Ordering::SeqCst);
+            mmio_wr64(bar0, EDU_REG_DMA_CMD, EDU_DMA_CMD_START | EDU_DMA_CMD_FROM_DEV);
+        }
+        dma_from_dev_ok = wait_edu_dma_idle(bar0, 500);
     }
-    let dma_from_dev_ok = wait_edu_dma_idle(bar0, 500);
-    fence(Ordering::SeqCst);
-    let rx_slice = unsafe { core::slice::from_raw_parts((mapped_pa + 256) as *const u8, expected.len()) };
-    let mapped_dma_ok = dma_to_dev_ok && dma_from_dev_ok && rx_slice == expected;
-    let evts_after_mapped = guard.read_event_log();
-
-    // 2. Negative DMA isolation test: attempt Bus-Master write to UNMAPPED host physical canary page.
-    unsafe {
-        mmio_wr64(bar0, EDU_REG_DMA_SRC, EDU_DMA_BUF_OFFSET);
-        mmio_wr64(bar0, EDU_REG_DMA_DST, canary_pa);
-        mmio_wr64(bar0, EDU_REG_DMA_CNT, 64);
+    if dma_to_dev_ok && dma_from_dev_ok {
         fence(Ordering::SeqCst);
-        mmio_wr64(bar0, EDU_REG_DMA_CMD, EDU_DMA_CMD_START | EDU_DMA_CMD_FROM_DEV);
-    }
-    let oob_dma_idle = wait_edu_dma_idle(bar0, 500);
-    fence(Ordering::SeqCst);
-    let canary_slice = unsafe { core::slice::from_raw_parts(canary_pa as *const u8, 64) };
-    let canary_intact = canary_slice.iter().all(|&b| b == 0xA5);
-    let evts_after_oob = guard.read_event_log();
+        let rx_slice =
+            unsafe { core::slice::from_raw_parts((mapped_pa + 256) as *const u8, expected.len()) };
+        mapped_dma_ok = rx_slice == expected;
+        evts_after_mapped = guard.read_event_log().count;
 
-    let outcome = guard.release_with_reset(TeardownReset::QuiesceOnly);
+        // 2. Negative DMA isolation test: attempt Bus-Master write to UNMAPPED host canary page.
+        unsafe {
+            mmio_wr64(bar0, EDU_REG_DMA_SRC, EDU_DMA_BUF_OFFSET);
+            mmio_wr64(bar0, EDU_REG_DMA_DST, canary_pa);
+            mmio_wr64(bar0, EDU_REG_DMA_CNT, 64);
+            fence(Ordering::SeqCst);
+            mmio_wr64(bar0, EDU_REG_DMA_CMD, EDU_DMA_CMD_START | EDU_DMA_CMD_FROM_DEV);
+        }
+        oob_dma_idle = wait_edu_dma_idle(bar0, 500);
+        if oob_dma_idle {
+            fence(Ordering::SeqCst);
+            let canary_slice = unsafe { core::slice::from_raw_parts(canary_pa as *const u8, 64) };
+            canary_intact = canary_slice.iter().all(|&b| b == 0xA5);
+            evts_after_oob = guard.read_event_log().count;
+            oob_fault_for_target = guard.has_io_page_fault_for(expected_devid);
+        }
+    }
+
+    let dma_timed_out = !dma_to_dev_ok || !dma_from_dev_ok || !oob_dma_idle;
+    let outcome = if dma_timed_out {
+        guard.quarantine_unverified_drain()
+    } else {
+        guard.release_with_reset(TeardownReset::QuiesceOnly)
+    };
     let summary = outcome.summary;
-    let oob_fault_logged = evts_after_oob.count >= 1 && summary.evt_count >= 1;
-    let ok = liveness_ok
+    let oob_fault_logged = oob_fault_for_target && evts_after_oob >= 1 && summary.evt_count >= 1;
+    let ok = !dma_timed_out
+        && liveness_ok
         && mapped_dma_ok
-        && evts_after_mapped.count == 0
+        && evts_after_mapped == 0
         && oob_dma_idle
         && canary_intact
         && oob_fault_logged
@@ -1274,7 +1330,7 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         None => String::from("null"),
     };
     Ok(format!(
-        "{{\"ok\":{},\"bdf\":\"{:02x}:{:02x}.{}\",\"id\":\"{:04x}:{:04x}\",\"bar0\":\"{:#x}\",\"edu_id\":\"{:#010x}\",\"liveness_ok\":{},\"domid\":{},\"iova_base\":\"{:#x}\",\"mapped_pa\":\"{:#x}\",\"canary_pa\":\"{:#x}\",\"mapped_dma_ok\":{},\"evts_after_mapped\":{},\"oob_dma_idle\":{},\"canary_intact\":{},\"oob_fault_logged\":{},\"evt_count\":{},\"first_evt\":{},\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"cmd_restored\":{},\"ram_reusable\":{},\"quarantined\":{}}}\n",
+        "{{\"ok\":{},\"bdf\":\"{:02x}:{:02x}.{}\",\"id\":\"{:04x}:{:04x}\",\"bar0\":\"{:#x}\",\"edu_id\":\"{:#010x}\",\"liveness_ok\":{},\"domid\":{},\"iova_base\":\"{:#x}\",\"mapped_pa\":\"{:#x}\",\"canary_pa\":\"{:#x}\",\"dma_to_dev_ok\":{},\"dma_from_dev_ok\":{},\"mapped_dma_ok\":{},\"evts_after_mapped\":{},\"oob_dma_idle\":{},\"canary_intact\":{},\"oob_fault_logged\":{},\"evt_count\":{},\"first_evt\":{},\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"cmd_restored\":{},\"ram_reusable\":{},\"quarantined\":{}}}\n",
         ok,
         target.bus,
         target.dev,
@@ -1288,8 +1344,10 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         DRIVER_DMA_IOVA_BASE,
         mapped_pa,
         canary_pa,
+        dma_to_dev_ok,
+        dma_from_dev_ok,
         mapped_dma_ok,
-        evts_after_mapped.count,
+        evts_after_mapped,
         oob_dma_idle,
         canary_intact,
         oob_fault_logged,

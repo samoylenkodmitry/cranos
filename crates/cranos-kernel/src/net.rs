@@ -3322,7 +3322,14 @@ impl NetStack {
                     }
                 };
             match target_res.and_then(crate::iommu::driver_domain_roundtrip_probe) {
-                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Ok(body) => {
+                    let status = if body.contains("\"ok\":true") {
+                        "200 OK"
+                    } else {
+                        "500 Internal Server Error"
+                    };
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                }
                 Err(err) => {
                     let status = if err.contains("AMD-Vi unavailable") {
                         "501 Not Implemented"

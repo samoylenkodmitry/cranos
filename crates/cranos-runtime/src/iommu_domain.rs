@@ -235,6 +235,16 @@ pub const fn leaf_2m_pde(hpa: u64) -> u64 {
     flags | aligned_hpa
 }
 
+/// AMD-Vi event log code for `IO_PAGE_FAULT` (`Event[63:60]` = `w1[31:28]`).
+pub const AMDVI_EVT_IO_PAGE_FAULT: u8 = 0x02;
+
+/// Returns whether a 16-byte AMD-Vi event log entry is an `IO_PAGE_FAULT` raised by `expected_devid`.
+pub const fn is_io_page_fault_for(evt: [u32; 4], expected_devid: u16) -> bool {
+    let code = ((evt[1] >> 28) & 0x0F) as u8;
+    let devid = (evt[0] & 0xFFFF) as u16;
+    code == AMDVI_EVT_IO_PAGE_FAULT && devid == expected_devid
+}
+
 /// Validates alignment and capacity for a 4 KiB-granular isolated driver DMA buffer.
 /// Returns the number of 4 KiB pages to map starting at [`DRIVER_DMA_IOVA_BASE`].
 pub fn validate_driver_dma_span(dma_hpa: u64, dma_bytes: usize) -> Result<usize, String> {
@@ -248,14 +258,22 @@ pub fn validate_driver_dma_span(dma_hpa: u64, dma_bytes: usize) -> Result<usize,
             "driver DMA span {dma_bytes:#x} B exceeds per-driver IO page-table limit {MAX_DRIVER_IOPT_BYTES:#x} B"
         ));
     }
-    if dma_hpa.checked_add(dma_bytes as u64).is_none()
-        || DRIVER_DMA_IOVA_BASE.checked_add(dma_bytes as u64).is_none()
-    {
+    let Some(end_hpa) = dma_hpa.checked_add(dma_bytes as u64) else {
         return Err(format!(
             "driver DMA span {dma_hpa:#x} + {dma_bytes:#x} overflows 64-bit address"
         ));
+    };
+    let max_hpa_end = ADDR_MASK_4K + (PAGE_SIZE_4K as u64);
+    if end_hpa > max_hpa_end {
+        return Err(format!(
+            "driver DMA physical end {end_hpa:#x} exceeds AMD-Vi 52-bit descriptor mask ({max_hpa_end:#x})"
+        ));
     }
-    let end_iova = DRIVER_DMA_IOVA_BASE + (dma_bytes as u64);
+    let Some(end_iova) = DRIVER_DMA_IOVA_BASE.checked_add(dma_bytes as u64) else {
+        return Err(format!(
+            "driver DMA IOVA {DRIVER_DMA_IOVA_BASE:#x} + {dma_bytes:#x} overflows 64-bit address"
+        ));
+    };
     let max_iova = (MAX_DRIVER_IOPT_PT_PAGES as u64) * 512 * (PAGE_SIZE_4K as u64);
     if end_iova > max_iova {
         return Err(format!(
@@ -660,6 +678,12 @@ pub trait IommuHardware {
     fn write_passthrough_dtes(&mut self, devids: &[u16]);
     /// Reads AMD-Vi event log counts and first event entry, if any.
     fn read_event_log(&self) -> IommuEventLog;
+    /// Returns whether the live AMD-Vi event ring contains an `IO_PAGE_FAULT` for `expected_devid`.
+    fn has_io_page_fault_for(&self, expected_devid: u16) -> bool {
+        self.read_event_log()
+            .first
+            .is_some_and(|evt| is_io_page_fault_for(evt, expected_devid))
+    }
     /// Zeroes all IO page-table pages so stale guest HPA entries cannot linger.
     fn clear_io_page_tables(&mut self);
     /// Restores the pre-attach AMD-Vi MMIO control, table, and ring registers.
@@ -829,6 +853,11 @@ impl<H: IommuHardware> IsolationSession<H> {
         self.hw.read_event_log()
     }
 
+    /// Returns whether the live AMD-Vi event ring contains an `IO_PAGE_FAULT` for `expected_devid`.
+    pub fn has_io_page_fault_for(&self, expected_devid: u16) -> bool {
+        self.hw.has_io_page_fault_for(expected_devid)
+    }
+
     fn finish_quarantined(
         &mut self,
         quiesce_ok: bool,
@@ -963,6 +992,18 @@ impl<H: IommuHardware> IsolationSession<H> {
     /// Quiesces DMA, runs the requested reset policy, restores AMD-Vi, and returns telemetry.
     pub fn release_with_reset(mut self, reset: TeardownReset) -> TeardownOutcome {
         self.teardown(reset)
+    }
+
+    /// Permanently quarantines the isolation domain and mapped DMA pages when a caller observes
+    /// an unverified DMA timeout (keeping AMD-Vi active, `PCI_COMMAND` silenced, and RAM pinned).
+    pub fn quarantine_unverified_drain(mut self) -> TeardownOutcome {
+        self.finish_quarantined(
+            false,
+            0,
+            false,
+            Vec::new(),
+            QuarantineReason::TeardownQuiesceFailed,
+        )
     }
 
     /// Releases the isolation domain using full multi-function FLR teardown.

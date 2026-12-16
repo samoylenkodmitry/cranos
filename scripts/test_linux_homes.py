@@ -2,15 +2,18 @@
 """Boot fresh CranOS instances against disposable Linux homes. No network or user profiles."""
 import argparse
 import mmap
+import os
 from pathlib import Path
 import secrets
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
+import zlib
 
 from cranos_ctl import CranosClient
-from make_guest_volume import create
+from make_guest_volume import HEADER, MIB, create, create_gpt
 from make_usb_image import build_image
 from test_ext4_boot import build_gpt_ext4_disk
 from test_linux_app import picker, region
@@ -181,7 +184,7 @@ def check(client, capture, phase, volume, delay):
         browser(False)
         # Leave Chrome open. The enclosing QEMU instance stops abruptly.
         return
-    if phase in ("missing", "duplicate", "failed-write"):
+    if phase in ("missing", "duplicate", "failed-write", "corrupt-backup"):
         start(0, reject=True)
         print("PASS", phase, "rejected the saved launch and released the guest", flush=True)
         return
@@ -202,25 +205,53 @@ def main():
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--wine", action="store_true", help="exercise a Wine image instead of Chrome and XCalc")
+    parser.add_argument("--gpt", action="store_true", help="store both Chrome and XCalc as GPT partitions on one NVMe disk")
     parser.add_argument("--power-cuts", action="store_true", help="repeat with five post-write shutdown delays")
     args = parser.parse_args()
     if args.wine and args.power_cuts:
         parser.error("--power-cuts needs the browser fixture")
+    if args.wine and args.gpt:
+        parser.error("--gpt needs the browser fixture")
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
-        primary = tmp / "primary.img"
-        calc = tmp / "calc.img"
         catalog = tmp / "LINUX.CFG"
-        volume_id = create(primary, 512)
-        if args.wine:
-            catalog.write_text(f"desktop wine+home={volume_id} Wine\n")
-        else:
+        gpt_meta = None
+        if args.gpt:
+            primary = tmp / "gpt-homes.img"
+            vols = create_gpt(primary, [512, 256], neighbor_mib=4, sector_size=512)
+            volume_id, chrome_off, chrome_len = vols[0]
+            calc_id, calc_off, calc_len = vols[1]
             catalog.write_text(f"desktop chrome+home={volume_id} Chrome\n"
-                               f"desktop calc+home={create(calc, 256)} Calculator\n")
-        # Give the namespace unused space after the designated payload.
-        with primary.open("r+b") as f:
-            f.truncate(640 << 20)
+                               f"desktop calc+home={calc_id} Calculator\n")
+            total_sz = primary.stat().st_size
+            with primary.open("rb") as f:
+                def snap(off, ln):
+                    f.seek(off)
+                    return f.read(ln)
+                gpt_meta = {
+                    "pri_gpt": (0, 34 * 512, snap(0, 34 * 512)),
+                    "bak_gpt": (total_sz - 33 * 512, 33 * 512, snap(total_sz - 33 * 512, 33 * 512)),
+                    "neighbor": (MIB, 4 * MIB, snap(MIB, 4 * MIB)),
+                    "chrome_hdr": (chrome_off, HEADER, snap(chrome_off, HEADER)),
+                    "calc_hdr": (calc_off, HEADER, snap(calc_off, HEADER)),
+                    "chrome_slack": (chrome_off + HEADER + 512 * MIB, chrome_len - HEADER - 512 * MIB,
+                                     snap(chrome_off + HEADER + 512 * MIB, chrome_len - HEADER - 512 * MIB)),
+                    "calc_slack": (calc_off + HEADER + 256 * MIB, calc_len - HEADER - 256 * MIB,
+                                   snap(calc_off + HEADER + 256 * MIB, calc_len - HEADER - 256 * MIB)),
+                }
+        else:
+            primary = tmp / "primary.img"
+            calc = tmp / "calc.img"
+            volume_id = create(primary, 512)
+            if args.wine:
+                catalog.write_text(f"desktop wine+home={volume_id} Wine\n")
+            else:
+                catalog.write_text(f"desktop chrome+home={volume_id} Chrome\n"
+                                   f"desktop calc+home={create(calc, 256)} Calculator\n")
+            # Give the namespace unused space after the designated payload.
+            with primary.open("r+b") as f:
+                f.truncate(640 << 20)
         disk = tmp / "data.img"
         apps = fixture(tmp, args.bundle / "desktop.img", args.wine)
         build_gpt_ext4_disk(str(apps), str(disk), str(tmp / "root"), kernel=str(args.kernel))
@@ -237,6 +268,47 @@ def main():
         if args.wine:
             run("wine-first", [primary])
             run("wine-restart", [primary])
+            return
+        if args.gpt:
+            if args.power_cuts:
+                clean = tmp / "clean-gpt.img"
+                shutil.copyfile(primary, clean)
+                for delay in (.15, .75, 1.5, 3, 6):
+                    print("Testing GPT post-write shutdown delay", delay, flush=True)
+                    run("first", [primary], delay)
+                    run("replay", [primary])
+                    shutil.copyfile(clean, primary)
+            run("first", [primary])
+            run("restart", [primary])
+            with primary.open("rb") as f:
+                for label, (off, ln, expected) in gpt_meta.items():
+                    f.seek(off)
+                    assert f.read(ln) == expected, f"GPT protected region mutated: {label}"
+            print("PASS GPT primary/backup tables, neighbor partition, CRANVOL1 headers, and slack tails unchanged", flush=True)
+            corrupt = tmp / "corrupt-backup.img"
+            shutil.copyfile(primary, corrupt)
+            # Flip backup disk_guid and recompute backup header CRC32 so UEFI OVMF
+            # does not auto-repair it from the primary header before CranOS boots;
+            # CranOS must still reject the primary/backup disagreement.
+            with corrupt.open("r+b") as f:
+                f.seek(-512, os.SEEK_END)
+                bak = bytearray(f.read(512))
+                bak[56] ^= 0xFF
+                bak[16:20] = b"\x00\x00\x00\x00"
+                struct.pack_into("<I", bak, 16, zlib.crc32(bak[:92]) & 0xFFFF_FFFF)
+                f.seek(-512, os.SEEK_END)
+                f.write(bak)
+            run("corrupt-backup", [corrupt])
+            raw_dup = tmp / "raw-dup.img"
+            with raw_dup.open("wb") as f:
+                f.truncate(HEADER + (512 * MIB))
+                f.write(struct.pack("<8s16sQ", b"CRANVOL1", bytes.fromhex(volume_id), 512 * MIB))
+            run("duplicate", [primary, raw_dup])
+            fault_copy = tmp / "fault-gpt.img"
+            shutil.copyfile(primary, fault_copy)
+            faults = tmp / "write-errors"
+            faults.write_text('[inject-error]\nevent = "write_aio"\nerrno = "5"\n')
+            run("failed-write", [f"blkdebug:{faults}:{fault_copy}"])
             return
         if args.power_cuts:
             clean = tmp / "clean.img"

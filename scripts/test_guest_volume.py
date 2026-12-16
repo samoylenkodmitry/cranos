@@ -1,11 +1,13 @@
 """Host checks for opt-in Linux storage. Never open an existing file for writing."""
 import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 
-from make_guest_volume import create
+from make_guest_volume import create, create_gpt
 from linux_app.build import Image, bind_homes
 
 
@@ -69,6 +71,67 @@ class Volume(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     create(path, mib)
             self.assertFalse(path.exists())
+
+    def test_gpt_disk_roundtrips_through_runtime_and_rejects_corrupt_backup(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        has_mkfs = shutil.which("mkfs.ext4") is not None
+        for sector_size in (512, 4096):
+            with self.subTest(sector_size=sector_size), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / f"gpt_{sector_size}.img"
+                vols = create_gpt(
+                    path,
+                    [64, 128],
+                    neighbor_mib=2,
+                    sector_size=sector_size,
+                    format_fs=has_mkfs,
+                )
+                self.assertEqual(len(vols), 2)
+                self.assertEqual(path.stat().st_mode & 0o077, 0)
+                with self.assertRaises(FileExistsError):
+                    create_gpt(path, [64], sector_size=sector_size, format_fs=False)
+
+                res = subprocess.run(
+                    [
+                        "cargo", "+nightly", "run", "-q", "-p", "cranos-runtime",
+                        "--example", "gpt_volume_check", "--", str(path), str(sector_size),
+                    ],
+                    cwd=repo_root,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                lines = res.stdout.strip().splitlines()
+                self.assertEqual(len(lines), 2, lines)
+                for idx, (vol_id, byte_start, _) in enumerate(vols):
+                    expected_cap = (64 if idx == 0 else 128) << 20
+                    self.assertEqual(lines[idx], f"{idx + 2} {vol_id} {byte_start} {expected_cap}")
+                    if has_mkfs:
+                        with path.open("rb") as f:
+                            f.seek(byte_start + 4096 + 1024 + 56)
+                            self.assertEqual(f.read(2), b"\x53\xef")
+
+                # Flip one byte in the backup GPT header -> runtime parser must reject.
+                with path.open("r+b") as f:
+                    f.seek(-sector_size + 56, os.SEEK_END)
+                    orig = f.read(1)
+                    f.seek(-sector_size + 56, os.SEEK_END)
+                    f.write(bytes([orig[0] ^ 0xFF]))
+                bad = subprocess.run(
+                    [
+                        "cargo", "+nightly", "run", "-q", "-p", "cranos-runtime",
+                        "--example", "gpt_volume_check", "--", str(path), str(sector_size),
+                    ],
+                    cwd=repo_root,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertNotEqual(bad.returncode, 0)
+
+        with tempfile.TemporaryDirectory() as folder:
+            too_many = Path(folder) / "too-many.img"
+            with self.assertRaises(ValueError):
+                create_gpt(too_many, [64] * 128, neighbor_mib=1, format_fs=False)
+            self.assertFalse(too_many.exists())
 
 
 if __name__ == "__main__":

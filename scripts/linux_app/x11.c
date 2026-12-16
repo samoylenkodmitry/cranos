@@ -104,8 +104,13 @@ int main(void) {
         XFlush(d);
         for (;;) {
             uint64_t e = call(0xc4a00002, 0, 0, 0);
-            if (!e)
+            if (!e) {
+                // The host can pause the whole vCPU on an empty poll.
+                // Sleep inside Linux too so another guest thread can run
+                // before the next poll, even on a single vCPU.
+                usleep(1000);
                 break;
+            }
             if (mirror.interval)
                 mirror_input(&mirror, probe_clock());
             probe_event(&probe, e, last);

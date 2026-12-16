@@ -59,6 +59,18 @@ python3 scripts/test_linux_homes.py --wine --efi dist/cranos.efi \
 ```
 
 
+## Single-vCPU X11 startup
+
+The X11 bridge drains input before it waits for one millisecond inside
+Linux. An empty input poll can suspend the entire virtual CPU in CranOS.
+The guest wait lets Linux schedule its other threads after the CPU resumes.
+The Wayland bridge already polls from a timer.
+
+Run the browser test above without moving the pointer. Input keeps the
+virtual CPU active and can hide delays during profile creation. The X11
+bridge ships inside the application image. Rebuild the bundle in a new
+directory to include a bridge change. Keep the saved home volume intact.
+
 ## Guest clock test
 
 The [Linux timer driver](https://github.com/torvalds/linux/blob/master/drivers/clocksource/i8253.c) programs a periodic counter or a one-shot deadline. The CranOS timer handles the binary channel zero modes used by that driver. The implementation leaves the channel two calibration path unchanged.

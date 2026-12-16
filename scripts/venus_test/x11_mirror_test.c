@@ -5,12 +5,25 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <pty.h>
+#include <unistd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "../linux_app/frame_probe.h"
 
 static unsigned tick, elapsed, reads, frames;
 static uint64_t call(uint64_t, uintptr_t, uint64_t, uint64_t);
+
+// Each empty input poll must give the guest scheduler a turn. Queued
+// events, including the wheel event below, must drain without pauses.
+static int waiting_for_yield;
+static int mirror_sleep(useconds_t usec) {
+    if (usec > 1000)
+        return usleep(usec); // Initial display connection and capture.
+    assert(usec && waiting_for_yield);
+    waiting_for_yield = 0;
+    return 0;
+}
+#define usleep mirror_sleep
 #define CRANOS_X11_TEST
 #define probe_clock() ((tick + elapsed) * 10000000ULL)
 #define XGetImage(...) (++reads, XGetImage(__VA_ARGS__))
@@ -18,6 +31,7 @@ static uint64_t call(uint64_t, uintptr_t, uint64_t, uint64_t);
 #define main run_x11
 #include "../linux_app/x11.c"
 #undef main
+#undef usleep
 
 static Display *writer;
 static Window root, companion;
@@ -63,6 +77,7 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
         return 0;
     }
     assert(op == 0xc4a00002);
+    assert(!waiting_for_yield);
     if (tick == 104 && !wheel) {
         wheel = 1;
         return (4ULL << 48) | (5ULL << 24) | 1;
@@ -127,6 +142,7 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
         puts("PASS desktop, wheel, reconnect, raised window and close");
         exit(0);
     }
+    waiting_for_yield = 1;
     ++tick;
     if (tick <= 157)
         paint(tick + 1);

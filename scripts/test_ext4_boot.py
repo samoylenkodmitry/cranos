@@ -418,7 +418,7 @@ def main() -> None:
     stage_root = os.path.join(os.path.dirname(model_path), ".cranos-ext4-stage")
     sata_stage = os.path.join(work_dir, ".cranos-sata-stage")
 
-    subprocess.check_call(["python3", os.path.join(root, "scripts", "make_usb_image.py"), efi_bin, esp_img])
+    subprocess.check_call(["python3", os.path.join(root, "scripts", "make_usb_image.py"), efi_bin, esp_img, "--self-test"])
     build_gpt_ext4_disk(model_path, ext4_disk, stage_root)
     build_sata_kiwix_disk(sata_disk, sata_stage)
 
@@ -440,7 +440,7 @@ def main() -> None:
         "-audiodev", "none,id=snd0",
         "-device", "intel-hda",
         "-device", "hda-duplex,audiodev=snd0",
-        "-netdev", "user,id=net0,hostfwd=tcp::18080-:8080,hostfwd=tcp::15900-:5900",
+        "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:18080-:8080,hostfwd=tcp:127.0.0.1:15900-:5900",
         "-device", "e1000,netdev=net0",
         "-vga", "std", "-display", "none", "-serial", "stdio", "-no-reboot",
     ]
@@ -448,6 +448,7 @@ def main() -> None:
     output = []
     sent_key = False
     saw_loaded = False
+    network_ready = False
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -476,13 +477,16 @@ def main() -> None:
                         proc.stdin.flush()
                     if "[MODEL_LOADED]" in line:
                         saw_loaded = True
-                        break
-                if saw_loaded:
+                    if line.startswith("[net] ") and "IP=10.0.2.15" in line:
+                        network_ready = True
+                # A small model can finish loading before the DHCP reply.
+                if saw_loaded and network_ready:
                     break
             elif proc.poll() is not None:
                 break
 
         full = "\n".join(output)
+        assert saw_loaded and network_ready, (saw_loaded, network_ready, full[-1200:])
         # Live TCP/IP HTTP + KVM + VNC RFB 3.8 verification against CranOS!
         http_health = urllib.request.urlopen("http://127.0.0.1:18080/health", timeout=4).read().decode("utf-8", errors="replace")
         http_sys = urllib.request.urlopen("http://127.0.0.1:18080/sys", timeout=4).read().decode("utf-8", errors="replace")

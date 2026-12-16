@@ -15,8 +15,8 @@ causes the new kernel to omit `loader` and `entry`. Other milestones then use
 kernel entry as their origin. Such a boot cannot establish the 50 ms target.
 
 The bootstrap CPU records raw TSC values before calibration. The kernel
-converts deltas to microseconds once the desktop has processed its first
-loop. The `clock` field identifies the source of `hz`. The base frequency
+converts deltas to microseconds after the first desktop pass and device probes.
+The `clock` field identifies the source of `hz`. The base frequency
 gives an estimate. The fixed fallback frequency cannot support a performance
 claim. QEMU instruction counting provides a virtual clock.
 
@@ -29,6 +29,7 @@ claim. QEMU instruction counting provides a virtual clock.
 | `BOOT_US cpu` through `ui_tests` | Cumulative completion times from the same origin. Subtract adjacent fields to isolate each phase. |
 | `BOOT_US pci` | End of shared PCI discovery. Subtract `i2c` to isolate the inventory scan. The `usb` and `nvme` intervals now measure driver setup on that inventory. |
 | `BOOT_US pci_buses` | Number of buses probed. A full scan visits 256 buses. |
+| `BOOT_US esp` | End of the Ring 0 setup and the NVMe FAT scan. The kernel checks the diagnostic marker here. |
 | `BOOT_US frame` | First full desktop framebuffer update |
 | `BOOT_US ready` | End of startup work after the first frame, including configured model loading |
 | `BOOT_US dispatch` | Start of the first regular desktop input dispatch |
@@ -55,6 +56,41 @@ The script prints the median and nearest-rank p95. KVM and software
 emulation belong in separate reports. Physical cold starts and warm
 restarts each need a separate set of samples. The desktop must also work
 when a configured service is unavailable.
+
+## Desktop startup
+
+A manual boot mounts the NVMe ESP and restores application manifests before
+the first paint. The desktop then runs a regular input and presentation pass
+before each secondary probe. SATA discovery precedes filesystem mounts
+because the block layer assigns SATA indices before USB. Model discovery
+follows the mounts. Audio setup precedes Ethernet. The desktop publishes
+the completed inventory before serving remote clients. The `archives`
+timestamp includes the archive scan.
+
+The `dispatch` timestamp can precede `ready`. Each probe still occupies
+the bootstrap CPU until it returns. A slow disk can delay the next input
+pass. The KVM network test queues F9 during startup. It requires the
+System and Triage window and its actual framebuffer update before SATA
+initialization completes.
+
+A configured or firmware-supplied model needs its dependencies before
+loading. Those boots run the same probes synchronously. A standalone
+application, an air gap request or a diagnostic image also takes that path.
+
+### Diagnostic image
+
+```sh
+python3 scripts/make_usb_image.py dist/cranos.efi dist/diagnostic.img --self-test
+```
+
+The kernel reads `/EFI/cranos/SELFTEST` from the first NVMe ESP. It requires
+exactly the digit 1 followed by a newline. The marker remains in the image
+on subsequent boots. The ordinary image keeps the protected mappings and
+checks that the application exchange rejects a second owner and discards
+a faulted invocation. The diagnostic image also runs the hardware isolation
+suite with its intentional timeout. The QEMU tests enable the extra desktop
+and rescue checks on that image. The ext4 fixture supplies the rescue
+volumes and an audio controller.
 
 ## Network readiness
 

@@ -329,6 +329,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             assert f"arena={expected_mib}/" in summary, summary
 
         check_model("CranOS-Probe" if model_disk or preloaded else "")
+        assert "[selftest] cranpose_window_host ok=true" in text
         assert "[sandbox] Ring-3 W^X hardware isolation verified" in text
         assert "[sandbox] exchange verified owner=exclusive fault=discarded pages=clean" in text
         if model_disk or preloaded:
@@ -663,7 +664,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
         image = tmp / "esp.img"
-        build_image(str(ROOT / "dist/cranos.efi"), str(image), None,
+        build_image(str(ROOT / "dist/cranos.efi"), str(image), None, self_test=True,
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         probe(tmp, image, False, console_token="")
         probe(tmp, image, True)
@@ -674,11 +675,11 @@ if __name__ == "__main__":
         disk = tmp / "models.img"
         build_gpt_ext4_disk(str(gguf), str(disk), str(tmp / "tree"))
         configured = tmp / "configured.img"
-        build_image(str(ROOT / "dist/cranos.efi"), str(configured), None,
+        build_image(str(ROOT / "dist/cranos.efi"), str(configured), None, self_test=True,
                     boot_model="vol0:/cranos/probe.gguf")
         gguf.write_bytes(fixture_gguf())
         preloaded = tmp / "preload.img"
-        build_image(str(ROOT / "dist/cranos.efi"), str(preloaded), str(gguf))
+        build_image(str(ROOT / "dist/cranos.efi"), str(preloaded), str(gguf), self_test=True)
         errors = []
         for kind, esp, options in [("ext4", configured, {"model_disk": disk, "nvme_monitor": tmp / "models.qmp"}),
                                    ("firmware", preloaded, {"preloaded": True})]:
@@ -690,6 +691,6 @@ if __name__ == "__main__":
         if errors:
             raise ExceptionGroup("Inference boot checks", errors)
         gguf.write_bytes(fixture_gguf(tool=True))
-        build_image(str(ROOT / "dist/cranos.efi"), str(preloaded), str(gguf))
+        build_image(str(ROOT / "dist/cranos.efi"), str(preloaded), str(gguf), self_test=True)
         probe(tmp, preloaded, preloaded=True, tool=True)
         print("PASS manual boot, live task, recovery, pin, ext4 and firmware first tokens")

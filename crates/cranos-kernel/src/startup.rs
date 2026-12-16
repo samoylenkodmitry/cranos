@@ -1,0 +1,109 @@
+//! Secondary devices run on the bootstrap CPU, with a regular desktop pass
+//! between probes. A configured boot can drain the same sequence before use.
+
+use crate::{
+    ahci, boot_trace::Trace, desktop, exfat, ext4, hda, iso9660, kprintln, net, ntfs, ui::UiShared,
+    xhci,
+};
+use cranos_boot_info::BootInfo;
+
+#[derive(Default)]
+enum Probe {
+    #[default]
+    Sata,
+    Volumes,
+    Models,
+    Audio,
+    Network,
+    Done,
+}
+
+#[derive(Default)]
+pub struct Startup {
+    next: Probe,
+    pub ext4: usize,
+    pub ntfs: usize,
+    pub models: Vec<ext4::DiscoveredModel>,
+    pub audio: bool,
+    pub network: bool,
+}
+
+impl Startup {
+    pub fn pending(&self) -> bool {
+        !matches!(self.next, Probe::Done)
+    }
+
+    pub fn step(&mut self, info: &BootInfo, trace: &mut Trace) {
+        self.next = match self.next {
+            Probe::Sata => {
+                // The block layer numbers SATA before USB. Discover every
+                // controller before a filesystem retains a disk index.
+                ahci::init(info.pml4_phys_addr);
+                trace.mark("sata");
+                Probe::Volumes
+            }
+            Probe::Volumes => {
+                self.ntfs = ntfs::init();
+                self.ext4 = ext4::init();
+                let exfat = exfat::init();
+                let iso = iso9660::init(info);
+                kprintln!(
+                    "[storage] usb_disks={} exfat={} iso={} ventoy={}",
+                    xhci::disk_count(),
+                    exfat,
+                    iso,
+                    iso9660::ventoy_status()
+                );
+                trace.mark("volumes");
+                Probe::Models
+            }
+            Probe::Models => {
+                self.models = ext4::discover_models();
+                trace.mark("discovery");
+                Probe::Audio
+            }
+            Probe::Audio => {
+                self.audio = hda::init(info.pml4_phys_addr);
+                trace.mark("audio");
+                Probe::Network
+            }
+            Probe::Network => {
+                // No remote clients see a partially mounted catalog.
+                self.network = net::init(info.pml4_phys_addr, info);
+                trace.mark("network");
+                Probe::Done
+            }
+            Probe::Done => return,
+        };
+    }
+
+    pub fn storage_summary(&self, nvme: usize, esp: usize) -> String {
+        if self.pending() {
+            return format!("{nvme} NVMe / {esp} ESP / scanning volumes");
+        }
+        format!(
+            "{nvme} NVMe / {} ext4 / {} NTFS / {esp} ESP",
+            self.ext4, self.ntfs
+        )
+    }
+
+    pub fn audio_summary(&self) -> String {
+        if self.pending() {
+            String::from("Checking audio")
+        } else if self.audio {
+            format!("Intel HDA ({})", hda::summary_line())
+        } else {
+            String::from("No HDA audio")
+        }
+    }
+
+    pub fn load_root(s: &mut UiShared) {
+        if s.files.current_path == "vol0:/"
+            && s.files.search_query.is_empty()
+            && let Ok(entries) = desktop::list_any_dir("vol0:/")
+        {
+            s.files.entries = entries;
+            s.files.status = format!("{} item(s)", s.files.entries.len());
+        }
+    }
+}

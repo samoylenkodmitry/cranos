@@ -11,12 +11,15 @@ use std::collections::BTreeMap;
 struct Memory {
     objects: BTreeMap<Id, Vec<u8>>,
     reads: usize,
+    cached: bool,
 }
 
 impl Objects for Memory {
     async fn read(&mut self, id: Id, limit: usize) -> Result<Vec<u8>, &'static str> {
         self.reads += 1;
-        checkpoint().await;
+        if !self.cached {
+            checkpoint().await;
+        }
         let data = self.objects.get(&id).ok_or("not found")?;
         if data.len() > limit {
             return Err("too large");
@@ -158,4 +161,55 @@ fn selection_errors_precede_io_and_cancellation_drops_partial_grants() {
             .file_count(),
         2
     );
+}
+
+#[test]
+fn cached_grants_allow_cancellation_before_and_during_io() {
+    let mut store = Memory {
+        cached: true,
+        ..Memory::default()
+    };
+    store.put(b"x");
+    let key = format!("{:x}", Sha256::digest(b"x"));
+    let rows: String = (0..100)
+        .map(|i| format!("{key} 644 1 src/{i:02}\n"))
+        .collect();
+    let index = store.index(&rows).unwrap();
+    let names: Vec<_> = index.files().iter().map(|f| f.path()).collect();
+    for stop in [1, 2] {
+        let mut polls = 0;
+        store.reads = 0;
+        let result = drive(
+            index.grant(&mut store, Workspace::default(), &names),
+            || {
+                polls += 1;
+                if polls == stop {
+                    Err(Err("cancel"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result.err(), Some("cancel"));
+        if stop == 1 {
+            assert_eq!(store.reads, 0);
+        } else {
+            assert!((1..names.len()).contains(&store.reads));
+        }
+    }
+    let ws = run(index.grant(&mut store, Workspace::default(), &names)).unwrap();
+    assert_eq!(ws.file_count(), names.len());
+
+    // Two cached objects can cross the hashing budget even in a short list.
+    let data = vec![0; 96 * 1024];
+    store.put(&data);
+    let row = format!("{:x} 644 {}", Sha256::digest(&data), data.len());
+    let index = store.index(&format!("{row} a\n{row} b\n")).unwrap();
+    store.reads = 0;
+    let result = drive(
+        index.grant(&mut store, Workspace::default(), &["a", "b"]),
+        || Err(Err("cancel")),
+    );
+    assert_eq!(result.err(), Some("cancel"));
+    assert_eq!(store.reads, 1);
 }

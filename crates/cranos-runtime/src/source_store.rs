@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 
 pub const INDEX_LIMIT: usize = 16 << 20;
 const MAX_FILES: usize = 65_536;
+const BATCH_FILES: usize = 64;
+const HASH_CHUNK: usize = 128 * 1024;
 type Result<T> = core::result::Result<T, &'static str>;
 
 /// The backend must reject oversized objects before allocating their data.
@@ -24,7 +26,7 @@ async fn checked(store: &mut impl Objects, id: Id, limit: usize) -> Result<Vec<u
         return Err("oversized source object");
     }
     let mut hash = Sha256::new();
-    for (i, chunk) in bytes.chunks(128 * 1024).enumerate() {
+    for (i, chunk) in bytes.chunks(HASH_CHUNK).enumerate() {
         if i > 0 {
             crate::checkpoint().await;
         }
@@ -90,7 +92,7 @@ impl Index {
             total: 0,
         };
         for (i, row) in text.split_terminator('\n').enumerate() {
-            if i > 0 && i % 64 == 0 {
+            if i > 0 && i % BATCH_FILES == 0 {
                 crate::checkpoint().await;
             }
             let mut fields = row.splitn(4, ' ');
@@ -165,7 +167,10 @@ impl Index {
         }
         let mut selected = BTreeSet::new();
         let mut remaining = workspace.remaining_bytes();
-        for &path in paths {
+        for (i, &path) in paths.iter().enumerate() {
+            if i > 0 && i % BATCH_FILES == 0 {
+                crate::checkpoint().await;
+            }
             let file = self.find(path).ok_or("unknown source path")?;
             if !selected.insert(path) || workspace.get(path).is_some() {
                 return Err("duplicate source selection");
@@ -174,9 +179,17 @@ impl Index {
                 .checked_sub(file.size)
                 .ok_or("source inputs exceed quota")?;
         }
-        for path in selected {
+        // Cached reads can complete without yielding, including empty files.
+        // Bound both the work on paths and the bytes hashed between polls.
+        let mut bytes_since_yield = 0;
+        for (i, path) in selected.into_iter().enumerate() {
             let file = self.find(path).unwrap();
+            if i > 0 && (i % BATCH_FILES == 0 || file.size > HASH_CHUNK - bytes_since_yield) {
+                crate::checkpoint().await;
+                bytes_since_yield = 0;
+            }
             let bytes = file.load(store, workspace.remaining_bytes()).await?;
+            bytes_since_yield += bytes.len().min(HASH_CHUNK);
             workspace
                 .insert_input(path, bytes)
                 .map_err(|_| "source grant failed")?;

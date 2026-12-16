@@ -19,10 +19,10 @@ use cranos_runtime::worker::{
     ENOSPC, ENOSYS, FD_STDERR, FD_STDIN, FD_STDOUT, FdTable, MAX_SPAWN_DEPTH, MAX_STDIO_BYTES,
     SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_EXIT, SYS_GETENV,
     SYS_LIST, SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_READ, SYS_REMOVE, SYS_SEEK, SYS_SET_TLS,
-    SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION, WORKER_MMAP_BASE, WORKER_MMAP_END,
-    WORKER_PAGE, WORKER_STACK_BASE, WORKER_STACK_LEN, WORKER_STACK_TOP, Workspace,
-    append_bounded_stdio, decode_spawn_request, encode_spawn_reply, is_valid_rel_path,
-    is_valid_tls_base, worker_image,
+    SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION, WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE,
+    WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_BASE, WORKER_STACK_LEN, WORKER_STACK_TOP,
+    Workspace, append_bounded_stdio, decode_spawn_request, encode_spawn_reply, is_valid_rel_path,
+    is_valid_tls_base, worker_image, worker_image_min_bytes,
 };
 
 use crate::idt::{self, SliceStop};
@@ -124,6 +124,14 @@ impl HeadlessProcess {
             return Err("worker spawn depth limit exceeded".into());
         }
         let image = worker_image(elf)?;
+        let required = worker_image_min_bytes(&image)
+            .ok_or_else(|| String::from("worker initial image size overflow"))?;
+        if required > cfg.memory_limit {
+            return Err(format!(
+                "worker initial image ({required} bytes) exceeds memory limit ({} bytes)",
+                cfg.memory_limit
+            ));
+        }
         let mut space = Space::new()?;
         let exit = space.map(EXIT_TRAMPOLINE_VA, PAGE, 0)?;
         space.region_bytes_mut(exit)[..4].copy_from_slice(&[0xcd, 0x80, 0x0f, 0x0b]);
@@ -572,6 +580,7 @@ fn worker_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<Worker
 
 /// Polls the active headless worker slot for one bounded CPU slice between desktop frames.
 pub fn poll_worker() -> bool {
+    crate::nvme::background::poll();
     let mut slot = worker_slot();
     if !slot.busy() {
         return false;
@@ -583,12 +592,32 @@ pub fn poll_worker() -> bool {
 pub fn stats_json() -> String {
     let slot = worker_slot();
     format!(
-        "{{\"busy\":{},\"running_id\":{},\"allocated_bytes\":{}}}\n",
+        "{{\"busy\":{},\"running_id\":{},\"allocated_bytes\":{},\"page_allocs\":{}}}\n",
         slot.busy(),
         slot.running_id()
             .map_or_else(|| String::from("null"), |id| format!("{id}")),
-        process::allocated()
+        process::allocated(),
+        process::page_alloc_count()
     )
+}
+
+async fn read_worker_elf(elf_name: &str) -> Result<Vec<u8>, String> {
+    use crate::fat32;
+    for _ in 0..3 {
+        let revision = fat32::revision();
+        let result = async {
+            let mut dir = fat32::Snapshot::open("/esp/EFI/cranos").await?;
+            dir.file(elf_name, WORKER_IMAGE_LIMIT).await
+        }
+        .await;
+        if revision != fat32::revision() {
+            continue;
+        }
+        return result.map_err(|e| format!("cannot read /esp/EFI/cranos/{elf_name}: {e}"));
+    }
+    Err(format!(
+        "cannot read /esp/EFI/cranos/{elf_name}: FAT revision changed during load"
+    ))
 }
 
 pub fn start_json(body: &str) -> Result<String, String> {
@@ -638,7 +667,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
     let memory_limit = parsed
         .get("memory_limit")
         .and_then(serde_json::Value::as_u64)
-        .map_or(DEFAULT_MEMORY_LIMIT, |n| (n as usize).clamp(16 << 20, DEFAULT_MEMORY_LIMIT));
+        .map_or(DEFAULT_MEMORY_LIMIT, |n| (n as usize).clamp(1 << 20, DEFAULT_MEMORY_LIMIT));
     let time_budget_ns = parsed
         .get("time_budget_ms")
         .and_then(serde_json::Value::as_u64)
@@ -648,38 +677,41 @@ pub fn start_json(body: &str) -> Result<String, String> {
     if slot.busy() {
         return Err(String::from("worker slot busy"));
     }
-    let esp_path = format!("/esp/EFI/cranos/{elf_name}");
-    let elf = crate::fat32::read_file(&esp_path, cranos_runtime::worker::WORKER_IMAGE_LIMIT)
-        .map_err(|e| format!("cannot read {esp_path}: {e}"))?;
-    let mut workspace = Workspace::default();
-    if seed_self {
-        workspace
-            .insert("bin/worker.elf", elf.clone())
-            .map_err(|e| format!("seed bin/worker.elf failed: {e}"))?;
-    }
-    if input_bytes > 0 {
-        let mut buf = vec![0u8; input_bytes];
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = (i.wrapping_mul(31).wrapping_add(7) & 0xff) as u8;
-        }
-        workspace
-            .insert("input.bin", buf)
-            .map_err(|e| format!("seed input.bin failed: {e}"))?;
-    }
-    let cfg = WorkerConfig {
-        args,
-        env,
-        stdin: Vec::new(),
-        memory_limit,
-        time_budget_ns,
-        depth: 0,
-    };
-    let proc = HeadlessProcess::load(&elf, cfg)?;
+    let elf_name = String::from(elf_name);
     let id = NEXT_WORKER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let receipt = slot
         .start(|| {
             (id, async move {
-                match run_loaded_worker(proc, workspace).await {
+                let run_result: Result<(WorkerOutcome, Workspace), String> = async {
+                    let elf = read_worker_elf(&elf_name).await?;
+                    let mut workspace = Workspace::default();
+                    if seed_self {
+                        workspace
+                            .insert("bin/worker.elf", elf.clone())
+                            .map_err(|e| format!("seed bin/worker.elf failed: {e}"))?;
+                    }
+                    if input_bytes > 0 {
+                        let mut buf = vec![0u8; input_bytes];
+                        for (i, b) in buf.iter_mut().enumerate() {
+                            *b = (i.wrapping_mul(31).wrapping_add(7) & 0xff) as u8;
+                        }
+                        workspace
+                            .insert("input.bin", buf)
+                            .map_err(|e| format!("seed input.bin failed: {e}"))?;
+                    }
+                    let cfg = WorkerConfig {
+                        args,
+                        env,
+                        stdin: Vec::new(),
+                        memory_limit,
+                        time_budget_ns,
+                        depth: 0,
+                    };
+                    let proc = HeadlessProcess::load(&elf, cfg)?;
+                    run_loaded_worker(proc, workspace).await
+                }
+                .await;
+                match run_result {
                     Ok((outcome, ws)) => {
                         let child_preview = ws
                             .get("out/child.txt")

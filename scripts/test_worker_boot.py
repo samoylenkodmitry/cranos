@@ -24,21 +24,53 @@ def get_json(client: CranosClient, route: str):
     return json.loads(body)
 
 
-def wait_worker(client: CranosClient, job_id: int, timeout_s: float = 30.0):
+def wait_worker(client: CranosClient, job_id: int, timeout_s: float = 30.0, expect_ok: bool = True):
     deadline = time.monotonic() + timeout_s
     while True:
         st = get_json(client, f"/worker/status?id={job_id}")
-        assert st.get("ok"), st
         if not st.get("running"):
+            if expect_ok:
+                assert st.get("ok"), st
             return st
+        assert st.get("ok"), st
         assert time.monotonic() < deadline, f"worker {job_id} timed out: {st}"
         time.sleep(0.01)
+
+
+def wait_allocated(client: CranosClient, job_id: int, timeout_s: float = 10.0):
+    deadline = time.monotonic() + timeout_s
+    while True:
+        st = get_json(client, f"/worker/status?id={job_id}")
+        assert st.get("ok") and st.get("running"), st
+        if st.get("allocated_bytes", 0) > 0:
+            return st
+        assert time.monotonic() < deadline, f"worker {job_id} never mapped pages: {st}"
+        time.sleep(0.002)
 
 
 def exercise(port: int, cancel_rounds: int, check_timing: bool):
     client = CranosClient("127.0.0.1", port)
     base = get_json(client, "/worker/stats")
     assert not base["busy"] and base["allocated_bytes"] == 0, base
+
+    # 0. Over-budget load must fail during preflight BEFORE allocating any process pages.
+    allocs_before = get_json(client, "/worker/stats")["page_allocs"]
+    over = post_json(
+        client,
+        "/worker/start",
+        {
+            "elf": "WORKER.ELF",
+            "args": ["worker", "spin"],
+            "memory_limit": 4 * 1024 * 1024,
+        },
+    )
+    over_res = wait_worker(client, over["id"], expect_ok=False)
+    assert not over_res.get("ok"), over_res
+    assert "exceeds memory limit" in over_res.get("error", ""), over_res
+    assert over_res["allocated_bytes"] == 0, over_res
+    allocs_after = get_json(client, "/worker/stats")["page_allocs"]
+    assert allocs_after == allocs_before, (allocs_before, allocs_after)
+    print("PASS over-budget preflight rejected with 0 page allocations", flush=True)
 
     # 1. Full hosted selftest: std args/env via pal.rs, FS_BASE TLS, >16 MiB mmap/munmap,
     #    2 MiB scoped workspace file I/O + traversal rejection, isolated child spawn (#UD/#PF/depth).
@@ -74,6 +106,7 @@ def exercise(port: int, cancel_rounds: int, check_timing: bool):
         {"elf": "WORKER.ELF", "args": ["worker", "spin"], "time_budget_ms": 30000},
     )
     spin_id = spin["id"]
+    wait_allocated(client, spin_id)
     latencies_ms = []
     for _ in range(20):
         t0 = time.monotonic()
@@ -106,12 +139,8 @@ def exercise(port: int, cancel_rounds: int, check_timing: bool):
             "/worker/start",
             {"elf": "WORKER.ELF", "args": ["worker", "spin"], "time_budget_ms": 30000},
         )
-        assert s["allocated_bytes"] > 0, (i, s)
         if i % 10 == 0:
-            deadline = time.monotonic() + 5.0
-            while get_json(client, f"/worker/status?id={s['id']}").get("polls", 0) == 0:
-                assert time.monotonic() < deadline
-                time.sleep(0.002)
+            wait_allocated(client, s["id"])
         t0 = time.monotonic()
         c = post_json(client, "/worker/cancel", {"id": s["id"]})
         dt = (time.monotonic() - t0) * 1000.0

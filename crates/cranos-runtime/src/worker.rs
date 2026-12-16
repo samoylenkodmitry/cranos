@@ -5,7 +5,7 @@
 //! workspace with zero ambient host filesystem access.
 
 use alloc::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
     vec::Vec,
 };
@@ -133,6 +133,48 @@ pub fn worker_image(bytes: &[u8]) -> Result<elf::Image, String> {
         return Err(String::from("worker entry must point into executable file bytes"));
     }
     Ok(image)
+}
+
+/// Computes the exact checked minimum physical bytes required to load `image` (base page tables,
+/// distinct 2 MiB leaf page tables + PDs, exit trampoline, all ELF segments, and worker stack)
+/// before allocating any pages.
+pub fn worker_image_min_bytes(image: &elf::Image) -> Option<usize> {
+    let mut pds = BTreeSet::new();
+    let mut pts = BTreeSet::new();
+    pds.insert(0u64);
+    let mut region_bytes = 0usize;
+
+    let mut account_range = |va: u64, len: usize| -> Option<()> {
+        let aligned = len.checked_next_multiple_of(WORKER_PAGE)?;
+        if aligned == 0 {
+            return None;
+        }
+        let end = va.checked_add(aligned as u64)?;
+        let rel_start = va.checked_sub(BASE)?;
+        let rel_end = end.checked_sub(BASE)?.checked_sub(1)?;
+        let first_pd = rel_start >> 30;
+        let last_pd = rel_end >> 30;
+        for pd in first_pd..=last_pd {
+            pds.insert(pd);
+        }
+        let first_pt = rel_start >> 21;
+        let last_pt = rel_end >> 21;
+        for pt in first_pt..=last_pt {
+            pts.insert(pt);
+        }
+        region_bytes = region_bytes.checked_add(aligned)?;
+        Some(())
+    };
+
+    account_range(BASE + WORKER_PAGE as u64, WORKER_PAGE)?;
+    for seg in &image.segments {
+        account_range(seg.start, seg.len)?;
+    }
+    account_range(WORKER_STACK_BASE, WORKER_STACK_LEN)?;
+
+    let table_pages = pds.len().checked_add(pts.len())?.checked_add(2)?;
+    let table_bytes = table_pages.checked_mul(WORKER_PAGE)?;
+    region_bytes.checked_add(table_bytes)
 }
 
 /// Validates a canonical user-space address allowed for TLS (`FS_BASE`).

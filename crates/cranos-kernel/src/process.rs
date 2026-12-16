@@ -7,12 +7,17 @@ use core::arch::asm;
 use cranos_runtime::process::{self as abi, BASE, FRAME_CAP};
 use cranos_runtime::{audio, files, service};
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+static PAGE_ALLOCS: AtomicU64 = AtomicU64::new(0);
 
 pub fn allocated() -> usize {
     ALLOCATED.load(Ordering::Relaxed)
+}
+
+pub fn page_alloc_count() -> u64 {
+    PAGE_ALLOCS.load(Ordering::Relaxed)
 }
 
 pub(crate) const PAGE: usize = 4096;
@@ -41,6 +46,7 @@ impl Pages {
             return Err("insufficient process memory".into());
         }
         ALLOCATED.fetch_add(len, Ordering::Relaxed);
+        PAGE_ALLOCS.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             address: ptr as usize,
             len,

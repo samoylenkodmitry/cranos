@@ -1,8 +1,10 @@
+use cranos_runtime::elf;
 use cranos_runtime::worker::{
     EACCES, EBADF, EEXIST, EINVAL, EMFILE, ENOENT, ENOSPC, FdTable, MAX_OPEN_FDS, MAX_STDIO_BYTES,
     O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
-    Workspace, append_bounded_stdio, decode_spawn_reply, decode_spawn_request, encode_spawn_reply,
-    encode_spawn_request, is_valid_rel_path, is_valid_tls_base, worker_image,
+    WORKER_IMAGE_START, WORKER_PAGE, WORKER_STACK_LEN, Workspace, append_bounded_stdio,
+    decode_spawn_reply, decode_spawn_request, encode_spawn_reply, encode_spawn_request,
+    is_valid_rel_path, is_valid_tls_base, worker_image, worker_image_min_bytes,
 };
 
 #[test]
@@ -137,4 +139,53 @@ fn tls_bounds_stdio_cap_and_worker_image_validation() {
 
     // Invalid ELF fails worker_image validation cleanly.
     assert!(worker_image(b"not-an-elf").is_err());
+}
+
+#[test]
+fn worker_image_min_bytes_accounts_segments_stack_trampoline_and_tables() {
+    let img = elf::Image {
+        entry: WORKER_IMAGE_START,
+        dynamic: false,
+        segments: vec![
+            elf::Segment {
+                index: 0,
+                file: 0x1000,
+                start: WORKER_IMAGE_START,
+                file_len: 12_000,
+                len: 12_000,
+                executable: true,
+                writable: false,
+            },
+            elf::Segment {
+                index: 1,
+                file: 0x4000,
+                start: WORKER_IMAGE_START + (4 << 20),
+                file_len: 4096,
+                len: 3 << 20,
+                executable: false,
+                writable: true,
+            },
+        ],
+    };
+    let required = worker_image_min_bytes(&img).expect("exact preflight bytes");
+    // Regions: trampoline (4 KiB) + code (12 KiB) + data (3 MiB) + stack (8 MiB).
+    let expected_regions = WORKER_PAGE + 12_288 + (3 << 20) + WORKER_STACK_LEN;
+    // Page tables: PML4 + PDPT + PD0 (3) + PTs: trampoline (1) + code (1) + data (2) + stack (4) = 11.
+    assert_eq!(required, expected_regions + 11 * WORKER_PAGE);
+
+    // Overflowing segment length is rejected before mapping.
+    let overflow = elf::Image {
+        entry: WORKER_IMAGE_START,
+        dynamic: false,
+        segments: vec![elf::Segment {
+            index: 0,
+            file: 0,
+            start: WORKER_IMAGE_START,
+            file_len: 0,
+            len: usize::MAX,
+            executable: true,
+            writable: false,
+        }],
+    };
+    assert_eq!(worker_image_min_bytes(&overflow), None);
 }

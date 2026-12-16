@@ -2,25 +2,24 @@
 //!
 //! Enumerates all PCIe devices (also exposed to the `pci_list` LLM tool), initializes
 //! every NVMe controller in polling mode with Admin + I/O queues, and streams blocks
-//! via zero-copy PRP-list DMA directly into physical memory at full SSD speed.
+//! through controller-owned DMA buffers.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::sync::atomic::{Ordering, fence};
 
 use crate::cpu;
 use crate::kprintln;
 use crate::mem;
 pub(crate) mod background;
+mod io;
+mod queue;
+use queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
 
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
-
-const Q_DEPTH: usize = 32;
-const BOUNCE_BYTES: usize = 128 * 1024; // 128 KiB aligned DMA bounce buffer
 
 #[derive(Clone, Debug)]
 pub struct PciDeviceInfo {
@@ -65,117 +64,6 @@ pub struct NvmeDiskInfo {
     pub pci_loc: (u8, u8, u8),
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NvmeCmd {
-    cdw0: u32,
-    nsid: u32,
-    rsvd: [u32; 2],
-    mptr: u64,
-    prp1: u64,
-    prp2: u64,
-    cdw10: u32,
-    cdw11: u32,
-    cdw12: u32,
-    cdw13: u32,
-    cdw14: u32,
-    cdw15: u32,
-}
-
-impl NvmeCmd {
-    const ZERO: Self = Self {
-        cdw0: 0,
-        nsid: 0,
-        rsvd: [0; 2],
-        mptr: 0,
-        prp1: 0,
-        prp2: 0,
-        cdw10: 0,
-        cdw11: 0,
-        cdw12: 0,
-        cdw13: 0,
-        cdw14: 0,
-        cdw15: 0,
-    };
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NvmeCqe {
-    dw0: u32,
-    dw1: u32,
-    dw2: u32,
-    dw3: u32,
-}
-
-struct NvmeQueue {
-    sq_phys: u64,
-    cq_phys: u64,
-    sq_tail: usize,
-    cq_head: usize,
-    cq_phase: bool,
-    next_cid: u16,
-    sq_db: u64,
-    cq_db: u64,
-}
-
-impl NvmeQueue {
-    fn submit(&mut self, mut cmd: NvmeCmd) -> u16 {
-        let cid = self.next_cid;
-        self.next_cid = self.next_cid.wrapping_add(1);
-        cmd.cdw0 = (cmd.cdw0 & 0xFFFF) | ((cid as u32) << 16);
-
-        unsafe {
-            let sq_slot = (self.sq_phys as *mut NvmeCmd).add(self.sq_tail);
-            sq_slot.write_volatile(cmd);
-        }
-        self.sq_tail = (self.sq_tail + 1) % Q_DEPTH;
-        fence(Ordering::SeqCst);
-        unsafe {
-            (self.sq_db as *mut u32).write_volatile(self.sq_tail as u32);
-        }
-
-        cid
-    }
-
-    fn completion(&mut self, cid: u16) -> Option<Result<u32, &'static str>> {
-        let cqe = unsafe { ((self.cq_phys as *const NvmeCqe).add(self.cq_head)).read_volatile() };
-        if ((cqe.dw3 >> 16) & 1 != 0) != self.cq_phase {
-            return None;
-        }
-        self.cq_head += 1;
-        if self.cq_head == Q_DEPTH {
-            self.cq_head = 0;
-            self.cq_phase = !self.cq_phase;
-        }
-        fence(Ordering::SeqCst);
-        unsafe {
-            (self.cq_db as *mut u32).write_volatile(self.cq_head as u32);
-        }
-        Some(if cqe.dw3 as u16 != cid {
-            Err("unexpected NVMe completion")
-        } else if (cqe.dw3 >> 17) != 0 {
-            Err("NVMe command failed")
-        } else {
-            Ok(cqe.dw0)
-        })
-    }
-
-    fn submit_and_wait(&mut self, cmd: NvmeCmd, timeout_ms: u64) -> Result<u32, &'static str> {
-        let cid = self.submit(cmd);
-        let deadline = cpu::now_nanos() + timeout_ms * 1_000_000;
-        loop {
-            if let Some(result) = self.completion(cid) {
-                return result;
-            }
-            if cpu::now_nanos() >= deadline {
-                return Err("NVMe command timeout");
-            }
-            core::hint::spin_loop();
-        }
-    }
-}
-
 struct NvmeController {
     pci_loc: (u8, u8, u8),
     bar0: u64,
@@ -189,203 +77,6 @@ struct NvmeController {
     background: background::Slot,
     prp_list_phys: u64,
     bounce_phys: u64,
-}
-
-impl NvmeController {
-    /// Reads `sector_count` sectors starting at `lba` directly into 4 KiB-aligned `dst_phys`.
-    fn read_sectors_aligned_phys(
-        &mut self,
-        nsid: u32,
-        sector_size: usize,
-        mut lba: u64,
-        mut remaining_sectors: usize,
-        mut dst_phys: u64,
-    ) -> Result<(), &'static str> {
-        let max_sectors = (self.max_xfer_bytes / sector_size).max(1).min(512 * 1024 / sector_size);
-        while remaining_sectors > 0 {
-            let chunk_sectors = remaining_sectors.min(max_sectors);
-            let chunk_bytes = chunk_sectors * sector_size;
-            let n_pages = (chunk_bytes + 4095) / 4096;
-
-            let prp1 = dst_phys;
-            let prp2 = if n_pages <= 1 {
-                0
-            } else if n_pages == 2 {
-                dst_phys + 4096
-            } else {
-                // Fill PRP List with pages 1..n_pages
-                let list_ptr = self.prp_list_phys as *mut u64;
-                for i in 0..(n_pages - 1) {
-                    unsafe {
-                        list_ptr.add(i).write_volatile(dst_phys + ((i + 1) as u64) * 4096);
-                    }
-                }
-                fence(Ordering::SeqCst);
-                self.prp_list_phys
-            };
-
-            let mut cmd = NvmeCmd::ZERO;
-            cmd.cdw0 = 0x02; // NVM Read
-            cmd.nsid = nsid;
-            cmd.prp1 = prp1;
-            cmd.prp2 = prp2;
-            cmd.cdw10 = lba as u32;
-            cmd.cdw11 = (lba >> 32) as u32;
-            cmd.cdw12 = (chunk_sectors - 1) as u32;
-
-            self.io_q.submit_and_wait(cmd, 5_000)?;
-
-            lba += chunk_sectors as u64;
-            remaining_sectors -= chunk_sectors;
-            dst_phys += chunk_bytes as u64;
-        }
-        Ok(())
-    }
-
-    /// Writes `sector_count` sectors starting at `lba` from 4 KiB-aligned identity-mapped `src_phys`.
-    fn write_sectors_aligned_phys(
-        &mut self,
-        nsid: u32,
-        sector_size: usize,
-        mut lba: u64,
-        mut remaining_sectors: usize,
-        mut src_phys: u64,
-    ) -> Result<(), &'static str> {
-        let max_sectors = (self.max_xfer_bytes / sector_size).max(1).min(512 * 1024 / sector_size);
-        while remaining_sectors > 0 {
-            let chunk_sectors = remaining_sectors.min(max_sectors);
-            let chunk_bytes = chunk_sectors * sector_size;
-            let n_pages = (chunk_bytes + 4095) / 4096;
-
-            let prp1 = src_phys;
-            let prp2 = if n_pages <= 1 {
-                0
-            } else if n_pages == 2 {
-                src_phys + 4096
-            } else {
-                let list_ptr = self.prp_list_phys as *mut u64;
-                for i in 0..(n_pages - 1) {
-                    unsafe {
-                        list_ptr.add(i).write_volatile(src_phys + ((i + 1) as u64) * 4096);
-                    }
-                }
-                fence(Ordering::SeqCst);
-                self.prp_list_phys
-            };
-
-            let mut cmd = NvmeCmd::ZERO;
-            cmd.cdw0 = 0x01; // NVM Write
-            cmd.nsid = nsid;
-            cmd.prp1 = prp1;
-            cmd.prp2 = prp2;
-            cmd.cdw10 = lba as u32;
-            cmd.cdw11 = (lba >> 32) as u32;
-            cmd.cdw12 = (chunk_sectors - 1) as u32;
-
-            fence(Ordering::SeqCst);
-            self.io_q.submit_and_wait(cmd, 5_000)?;
-
-            lba += chunk_sectors as u64;
-            remaining_sectors -= chunk_sectors;
-            src_phys += chunk_bytes as u64;
-        }
-        Ok(())
-    }
-
-    fn flush_ns(&mut self, nsid: u32) -> Result<(), &'static str> {
-        let mut cmd = NvmeCmd::ZERO;
-        cmd.cdw0 = 0x00; // NVM Flush
-        cmd.nsid = nsid;
-        self.io_q.submit_and_wait(cmd, 3_000).map(|_| ())
-    }
-
-    fn write_bytes_bounce(
-        &mut self,
-        nsid: u32,
-        sector_size: usize,
-        mut byte_off: u64,
-        mut src: &[u8],
-    ) -> Result<(), &'static str> {
-        let ss = sector_size as u64;
-        let max_bounce_sectors = (BOUNCE_BYTES / sector_size).min(self.max_xfer_bytes / sector_size).max(1);
-        while !src.is_empty() {
-            let lba = byte_off / ss;
-            let in_sec = (byte_off % ss) as usize;
-            let need_sectors = ((in_sec + src.len() + sector_size - 1) / sector_size)
-                .min(max_bounce_sectors)
-                .max(1);
-            let total_span = need_sectors * sector_size;
-            let take = src.len().min(total_span - in_sec);
-            // Read-modify-write whenever the write doesn't cover whole sectors cleanly
-            if in_sec != 0 || take != total_span {
-                self.read_sectors_aligned_phys(nsid, sector_size, lba, need_sectors, self.bounce_phys)?;
-            }
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    (self.bounce_phys as *mut u8).add(in_sec),
-                    take,
-                );
-            }
-            self.write_sectors_aligned_phys(nsid, sector_size, lba, need_sectors, self.bounce_phys)?;
-            byte_off += take as u64;
-            src = &src[take..];
-        }
-        self.flush_ns(nsid)
-    }
-
-    fn read_bytes_phys(
-        &mut self,
-        nsid: u32,
-        sector_size: usize,
-        mut byte_off: u64,
-        mut dst_phys: u64,
-        mut remaining: usize,
-    ) -> Result<(), &'static str> {
-        let ss = sector_size as u64;
-        // Only lower-half identity-mapped physical addresses (< 512 GiB) may be handed
-        // directly to PCIe NVMe PRP registers; higher-half kernel stack pointers MUST
-        // transfer through the identity-mapped DMA bounce buffer.
-        let is_identity_phys = dst_phys < (512u64 << 30);
-        while remaining > 0 {
-            let lba = byte_off / ss;
-            let in_sec = (byte_off % ss) as usize;
-
-            // Fast zero-copy DMA path when disk offset, destination, and chunk size align!
-            if is_identity_phys && in_sec == 0 && (dst_phys & 0xFFF) == 0 && remaining >= 4096 {
-                let max_bytes = self.max_xfer_bytes.min(remaining) & !0xFFF;
-                let take_sectors = max_bytes / sector_size;
-                if take_sectors > 0 {
-                    let take_bytes = take_sectors * sector_size;
-                    self.read_sectors_aligned_phys(nsid, sector_size, lba, take_sectors, dst_phys)?;
-                    byte_off += take_bytes as u64;
-                    dst_phys += take_bytes as u64;
-                    remaining -= take_bytes;
-                    continue;
-                }
-            }
-
-            // Buffered bounce path for unaligned metadata/tail reads.
-            let max_bounce_sectors = (BOUNCE_BYTES / sector_size).min(self.max_xfer_bytes / sector_size).max(1);
-            let need_sectors = ((in_sec + remaining + sector_size - 1) / sector_size)
-                .min(max_bounce_sectors)
-                .max(1);
-            self.read_sectors_aligned_phys(nsid, sector_size, lba, need_sectors, self.bounce_phys)?;
-            let avail = need_sectors * sector_size - in_sec;
-            let take = remaining.min(avail);
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    (self.bounce_phys as *const u8).add(in_sec),
-                    dst_phys as *mut u8,
-                    take,
-                );
-            }
-            byte_off += take as u64;
-            dst_phys += take as u64;
-            remaining -= take;
-        }
-        Ok(())
-    }
 }
 
 struct NvmeNamespace {
@@ -595,7 +286,6 @@ fn init_one_nvme(
     let iocq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
     let id_buf = mem::alloc_dma_zeroed(4096, 4096)?;
     let prp_list_phys = mem::alloc_dma_zeroed(4096, 4096)?;
-    let bounce_phys = mem::alloc_dma_zeroed(BOUNCE_BYTES, 4096)?;
 
     // 3. Configure AQA, ASQ, ACQ and enable controller (CC.EN = 1, MPS=0, IOSQES=6, IOCQES=4)
     let aqa = (((Q_DEPTH - 1) as u32) << 16) | ((Q_DEPTH - 1) as u32);
@@ -632,16 +322,7 @@ fn init_one_nvme(
         cpu::busy_wait_us(500);
     }
 
-    let mut admin_q = NvmeQueue {
-        sq_phys: asq_phys,
-        cq_phys: acq_phys,
-        sq_tail: 0,
-        cq_head: 0,
-        cq_phase: true,
-        next_cid: 1,
-        sq_db: bar + 0x1000,
-        cq_db: bar + 0x1000 + db_stride,
-    };
+    let mut admin_q = NvmeQueue::new(asq_phys, acq_phys, bar + 0x1000, bar + 0x1000 + db_stride);
 
     // 4. Identify Controller (opc=0x06, CNS=1)
     let mut id_ctrl = NvmeCmd::ZERO;
@@ -664,6 +345,13 @@ fn init_one_nvme(
         (4096usize << (mdts.min(8) as usize)).min(512 * 1024)
     } else {
         256 * 1024
+    };
+    // Keep the old maximum read size when possible. A smaller allocation
+    // still supports every sector size on machines with fragmented memory.
+    let (max_xfer_bytes, bounce_phys) = match mem::alloc_dma_zeroed(max_xfer_bytes, 4096) {
+        Some(buffer) => (max_xfer_bytes, buffer),
+        None if max_xfer_bytes > 128 * 1024 => (128 * 1024, mem::alloc_dma_zeroed(128 * 1024, 4096)?),
+        None => return None,
     };
     let nn = u32::from_le_bytes([id_bytes[516], id_bytes[517], id_bytes[518], id_bytes[519]])
         .clamp(1, 8);
@@ -699,6 +387,7 @@ fn init_one_nvme(
     // 6. Identify active Namespaces (1..=nn)
     let mut namespaces = Vec::new();
     for nsid in 1..=nn {
+        admin_q.prepare().ok()?;
         unsafe { core::ptr::write_bytes(id_buf as *mut u8, 0, 4096) };
         let mut id_ns = NvmeCmd::ZERO;
         id_ns.cdw0 = 0x06;
@@ -747,16 +436,12 @@ fn init_one_nvme(
         return None;
     }
 
-    let io_q = NvmeQueue {
-        sq_phys: iosq_phys,
-        cq_phys: iocq_phys,
-        sq_tail: 0,
-        cq_head: 0,
-        cq_phase: true,
-        next_cid: 1,
-        sq_db: bar + 0x1000 + 2 * db_stride,
-        cq_db: bar + 0x1000 + 3 * db_stride,
-    };
+    let io_q = NvmeQueue::new(
+        iosq_phys,
+        iocq_phys,
+        bar + 0x1000 + 2 * db_stride,
+        bar + 0x1000 + 3 * db_stride,
+    );
 
     Some((
         NvmeController {
@@ -863,7 +548,6 @@ pub fn write_bytes(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), 
             return Err("NVMe write past end of disk");
         }
         let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
-        c.prepare_sync()?;
         c.write_bytes_bounce(d.nsid, d.sector_size, byte_offset, src)
     }
 }
@@ -933,7 +617,6 @@ pub fn read_bytes_phys(
             return Err("NVMe read past end of disk");
         }
         let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
-        c.prepare_sync()?;
         c.read_bytes_phys(d.nsid, d.sector_size, byte_offset, dst_phys, len)
     }
 }
@@ -999,6 +682,9 @@ pub fn smart_and_gpt_report() -> String {
         }
         out.push_str(&format!("NVMe SMART & Storage Audit ({} ctrl / {} ns):\n", ctrls.len(), disks.len()));
         for (ci, c) in ctrls.iter_mut().enumerate() {
+            if c.admin_q.prepare().is_err() {
+                continue;
+            }
             core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 512);
             let mut cmd = NvmeCmd::ZERO;
             cmd.cdw0 = 0x02; // Admin Get Log Page
@@ -1096,6 +782,9 @@ pub fn smart_alerts() -> Vec<String> {
     unsafe {
         let ctrls = &mut *(&raw mut NVME_CTRLS);
         for (ci, c) in ctrls.iter_mut().enumerate() {
+            if c.admin_q.prepare().is_err() {
+                continue;
+            }
             core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 512);
             let mut cmd = NvmeCmd::ZERO;
             cmd.cdw0 = 0x02;
@@ -1151,6 +840,9 @@ pub fn error_log_report(ctrl_filter: Option<usize>) -> String {
                 continue;
             }
             // Read up to 16 entries * 64 bytes = 1024 bytes (256 dwords -> NUMDL = 255)
+            if c.admin_q.prepare().is_err() {
+                continue;
+            }
             core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 1024);
             let mut cmd = NvmeCmd::ZERO;
             cmd.cdw0 = 0x02; // Get Log Page
@@ -1226,6 +918,9 @@ pub fn self_test_log_report(ctrl_filter: Option<usize>) -> String {
                 continue;
             }
             // Device Self-Test Log is 564 bytes (141 dwords -> NUMDL = 140)
+            if c.admin_q.prepare().is_err() {
+                continue;
+            }
             core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, 564);
             let mut cmd = NvmeCmd::ZERO;
             cmd.cdw0 = 0x02;

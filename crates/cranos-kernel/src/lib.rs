@@ -1084,6 +1084,59 @@ fn finish_tool_http(conn_idx: usize, outcome: &tools::ToolOutcome) {
     net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
 }
 
+fn apply_tool_completions(
+    shared: &Rc<std::cell::RefCell<UiShared>>,
+    need_full_repaint: &mut bool,
+    hold_static_canvas: &mut bool,
+    force_render: &mut bool,
+) {
+    let events = tools::drain_completions();
+    if events.is_empty() {
+        return;
+    }
+    let mut s = shared.borrow_mut();
+    for ev in events {
+        for eff in ev.effects {
+            match eff {
+                cranos_runtime::tool_completion::ToolUiEffect::PowerChanged => {
+                    s.power_label = String::from(power::profile().label());
+                    s.thermal_pill = power::format_header_pill();
+                    s.notify();
+                }
+                cranos_runtime::tool_completion::ToolUiEffect::LoopCdChanged { label } => {
+                    s.loopcd_label = label;
+                    s.notify();
+                }
+                cranos_runtime::tool_completion::ToolUiEffect::AccentRgbChanged([r, g, b]) => {
+                    s.accent_rgb = (r, g, b);
+                    s.notify();
+                    *force_render = true;
+                }
+                cranos_runtime::tool_completion::ToolUiEffect::MaxTokensChanged(mt) => {
+                    s.max_gen_tokens = mt;
+                }
+                cranos_runtime::tool_completion::ToolUiEffect::OpenDemo { tab, gpu } => {
+                    #[cfg(feature = "desktop-demo")]
+                    s.actions.push(UiAction::OpenDemo { tab, gpu });
+                    #[cfg(not(feature = "desktop-demo"))]
+                    let _ = (tab, gpu);
+                }
+                cranos_runtime::tool_completion::ToolUiEffect::OpenComposeApp => {
+                    s.actions.push(UiAction::WinOpen(desktop::AppId::ComposeApp));
+                    s.notify();
+                    *force_render = true;
+                }
+                cranos_runtime::tool_completion::ToolUiEffect::CanvasDirty { interactive } => {
+                    *need_full_repaint = true;
+                    *hold_static_canvas = !interactive;
+                    s.notify();
+                    *force_render = true;
+                }
+            }
+        }
+    }
+}
+
 fn start_prompt(
     shared: &Rc<std::cell::RefCell<UiShared>>,
     session: &mut Option<LlmSession>,
@@ -1763,7 +1816,8 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
         let guest_busy = tools::poll_guest();
-        while let Some((conn_idx, outcome)) = net::take_completed_build() {
+        while let Some((conn_idx, inv, outcome)) = net::take_completed_build() {
+            let _ = tools::commit_outcome(inv, &outcome);
             finish_tool_http(conn_idx, &outcome);
         }
 
@@ -1840,40 +1894,23 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         prefill_cores,
                         decode_cores,
                     };
+                    let Ok(invocation) = tools::try_begin_invocation() else {
+                        let body = b"{\"ok\":false,\"error\":\"pending tool completion queue full; retry shortly\"}\n";
+                        net::finish_http_response(
+                            conn_idx,
+                            "503 Service Unavailable",
+                            "application/json",
+                            body,
+                        );
+                        continue;
+                    };
                     let mut outcome = tools::execute_tool(&name, &payload, &ctx);
-                    if let Some(ticket) = outcome.wait_for_build.take() {
+                    if let Some(mut ticket) = outcome.wait_for_build.take() {
+                        ticket.attach_invocation(invocation);
                         net::await_build(conn_idx, ticket);
                         continue;
                     }
-                    {
-                        let mut s = shared.borrow_mut();
-                        if outcome.power_changed {
-                            s.power_label = String::from(power::profile().label());
-                            s.thermal_pill = power::format_header_pill();
-                            s.notify();
-                        }
-                        if let Some(lcd) = outcome.loopcd_changed {
-                            s.loopcd_label = lcd.label();
-                            s.notify();
-                        }
-                        if let Some(rgb) = outcome.accent_rgb_changed {
-                            s.accent_rgb = rgb;
-                            s.notify();
-                        }
-                        if let Some(mt) = outcome.max_tokens_changed {
-                            s.max_gen_tokens = mt;
-                        }
-                        #[cfg(feature = "desktop-demo")]
-                        if let Some((tab, gpu)) = outcome.open_demo.take() {
-                            s.actions.push(UiAction::OpenDemo { tab, gpu });
-                        }
-                        #[cfg(not(feature = "desktop-demo"))]
-                        let _ = outcome.open_demo;
-                        if outcome.open_compose_app {
-                            s.actions.push(UiAction::WinOpen(desktop::AppId::ComposeApp));
-                            s.notify();
-                        }
-                    }
+                    let _ = tools::commit_outcome(invocation, &outcome);
                     finish_tool_http(conn_idx, &outcome);
                 }
                 net::PendingHttpAction::Script { conn_idx, code, arg } => {
@@ -3011,10 +3048,16 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
             }
         }
 
-        // 2. Drain UI actions queued by Cranpose button clicks or keyboard shortcuts
-        let pending_actions: Vec<UiAction> = core::mem::take(&mut shared.borrow_mut().actions);
+        // 2. Apply committed HTTP/async tool effects, then drain UI actions.
         let mut need_full_repaint = false;
         let mut hold_static_canvas = false;
+        apply_tool_completions(
+            &shared,
+            &mut need_full_repaint,
+            &mut hold_static_canvas,
+            &mut input_triggered_render,
+        );
+        let pending_actions: Vec<UiAction> = core::mem::take(&mut shared.borrow_mut().actions);
         for action in pending_actions {
             input_triggered_render = true;
             match action {
@@ -3980,38 +4023,6 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
             let mut s = shared.borrow_mut();
             s.phase = sess.phase();
             s.perf = sess.metrics;
-            if step.power_changed {
-                s.power_label = String::from(power::profile().label());
-                s.thermal_pill = power::format_header_pill();
-            }
-            if let Some(lcd) = step.loopcd_changed {
-                s.loopcd_label = lcd.label();
-            }
-            if let Some(rgb) = step.accent_rgb_changed {
-                s.accent_rgb = rgb;
-                s.notify();
-                force_render = true;
-            }
-            if let Some(mt) = step.max_tokens_changed {
-                s.max_gen_tokens = mt;
-            }
-            #[cfg(feature = "desktop-demo")]
-            if let Some((tab, gpu)) = step.open_demo {
-                s.actions.push(UiAction::OpenDemo { tab, gpu });
-            }
-            #[cfg(not(feature = "desktop-demo"))]
-            let _ = step.open_demo;
-            if step.open_compose_app {
-                s.actions.push(UiAction::WinOpen(desktop::AppId::ComposeApp));
-                s.notify();
-                force_render = true;
-            }
-            if step.canvas_dirty {
-                need_full_repaint = true;
-                hold_static_canvas = !step.interactive_canvas;
-                s.notify();
-                force_render = true;
-            }
             if let Some(text) = step.piece {
                 kprint!("{}", text);
                 if let Some(last) = s.messages.last_mut()
@@ -4197,6 +4208,13 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                 }
             }
         }
+
+        apply_tool_completions(
+            &shared,
+            &mut need_full_repaint,
+            &mut hold_static_canvas,
+            &mut force_render,
+        );
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

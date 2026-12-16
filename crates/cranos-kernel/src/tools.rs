@@ -9,6 +9,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use cranos_llm::LoopCdMode;
+use cranos_runtime::tool_completion::{
+    ContinuationAction, HubError, InvocationTicket, ToolCompletionEvent, ToolCompletionHub,
+    ToolUiEffect, plan_continuation,
+};
 
 use crate::acpi;
 use crate::cpu;
@@ -60,6 +64,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Test and persist Ring-3 W^X ELF64 binaries compiled by vm_exec. action: list, run_last(a0..a3), install_last(name,a0,a1,expect_rax), run(name,a0,a1), remove(name). Specify build_id and artifact for multiple outputs.","name":"sandbox_elf","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"action":{"type":"string"},"artifact":{"type":"string"},"build_id":{"type":"integer"},"expect_rax":{"type":"integer"},"name":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Query the RAM-resident NVMe search index built by index_files. mode: bm25 (default ranked words) or substr (trigram exact substring).","name":"search_index","parameters":{"properties":{"limit":{"type":"integer"},"mode":{"type":"string"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, ESP, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Read a character slice from a stored oversized tool result by handle id (id, optional offset, optional limit<=8192) without rerunning the tool.","name":"tool_result","parameters":{"properties":{"id":{"type":"integer"},"limit":{"type":"integer"},"offset":{"type":"integer"}},"required":["id"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Run a full non-destructive bare-metal triage sweep (NVMe SMART + Error Logs, CPU MCA, PCIe links/AER, SMBIOS DIMMs, ACPI, GPU, Network, UEFI Boot Entries).","name":"triage","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"List all USB devices detected across active xHCI root ports with VID:PID, class/subclass/protocol, interface descriptors, and endpoints resolved dynamically from usb.ids.","name":"usb_list","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect bare-metal USB ADB connection status (attached Android/Quest headset VID:PID, serial, composite NCM state, RSA key source, and session banner).","name":"adb_status","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
@@ -99,6 +104,7 @@ const CORE_TOOL_NAMES: &[&str] = &[
     "register_tool",
     "run_script",
     "sandbox_elf",
+    "tool_result",
     "vm_exec",
     "write_file",
 ];
@@ -113,7 +119,7 @@ fn tool_category(name: &str) -> &'static str {
         "web_fetch" | "web_search" => "web",
         "zim_list" | "zim_read" | "zim_search" => "zim",
         "calc" | "exec_sandbox" | "find_tools" | "get_time" | "os_tune" | "register_tool"
-        | "run_script" | "sandbox_elf" | "sys_info" => "system",
+        | "run_script" | "sandbox_elf" | "sys_info" | "tool_result" => "system",
         "application" | "compose_app" | "rust_app" | "task" | "open_demo" => "ui",
         "run_linux_vm" | "vm_exec" => "vm",
         "audio_play" => "audio",
@@ -180,9 +186,32 @@ pub struct ToolContext<'a> {
     pub decode_cores: usize,
 }
 
+pub struct PendingInvocation(Option<InvocationTicket>);
+
+impl PendingInvocation {
+    fn take(&mut self) -> Option<InvocationTicket> {
+        self.0.take()
+    }
+}
+
+impl Drop for PendingInvocation {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.0.take() {
+            let _ = completion_hub().cancel_invocation(ticket);
+        }
+    }
+}
+
 pub struct BuildReceipt {
     pub inner: crate::build_job::Receipt<(String, String)>,
     tool: &'static str,
+    invocation: Option<PendingInvocation>,
+}
+
+impl BuildReceipt {
+    pub fn attach_invocation(&mut self, inv: PendingInvocation) {
+        self.invocation = Some(inv);
+    }
 }
 type BuildSlot = crate::build_job::Slot<(String, String)>;
 // Two interactive application slots leave space for a compiler and GPU service.
@@ -341,9 +370,96 @@ fn cancelled(id: u64) -> (String, String) {
      format!("error: build_id={id} cancelled arena_bytes_after={}", mem::vm_arena_used_bytes()))
 }
 
-pub fn completed_build(receipt: &BuildReceipt) -> Option<ToolOutcome> {
+static TOOL_COMPLETION_HUB: std::sync::Mutex<ToolCompletionHub> =
+    std::sync::Mutex::new(ToolCompletionHub::new());
+
+fn completion_hub() -> std::sync::MutexGuard<'static, ToolCompletionHub> {
+    TOOL_COMPLETION_HUB.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Reserves an invocation ticket before executing a tool so its completion effects cannot be
+/// silently evicted or replayed.
+pub fn try_begin_invocation() -> Result<PendingInvocation, HubError> {
+    completion_hub()
+        .try_begin_invocation()
+        .map(|ticket| PendingInvocation(Some(ticket)))
+}
+
+/// Commits an executed tool outcome's authoritative UI/desktop effects once under `inv`.
+pub fn commit_outcome(mut inv: PendingInvocation, outcome: &ToolOutcome) -> Result<(), HubError> {
+    let Some(ticket) = inv.take() else {
+        return Err(HubError::UnknownInvocation);
+    };
+    let mut effects = Vec::new();
+    if outcome.power_changed {
+        effects.push(ToolUiEffect::PowerChanged);
+    }
+    if let Some(lcd) = outcome.loopcd_changed {
+        effects.push(ToolUiEffect::LoopCdChanged { label: lcd.label() });
+    }
+    if let Some((r, g, b)) = outcome.accent_rgb_changed {
+        effects.push(ToolUiEffect::AccentRgbChanged([r, g, b]));
+    }
+    if let Some(mt) = outcome.max_tokens_changed {
+        effects.push(ToolUiEffect::MaxTokensChanged(mt));
+    }
+    if let Some((tab, gpu)) = outcome.open_demo.clone() {
+        effects.push(ToolUiEffect::OpenDemo { tab, gpu });
+    }
+    if outcome.open_compose_app {
+        effects.push(ToolUiEffect::OpenComposeApp);
+    }
+    if outcome.canvas_dirty {
+        effects.push(ToolUiEffect::CanvasDirty {
+            interactive: outcome.interactive_canvas,
+        });
+    }
+    completion_hub().commit(ticket, &outcome.resolved_name, effects)
+}
+
+/// Plans model-context continuation for a committed tool outcome, storing oversized outputs in
+/// the bounded result-handle ring so the model can inspect slices via `tool_result`.
+pub fn plan_model_continuation<F>(
+    max_seq_len: usize,
+    kv_len: usize,
+    full_delta_len: usize,
+    outcome: &ToolOutcome,
+    encode_receipt_len: F,
+) -> ContinuationAction
+where
+    F: FnOnce(&str) -> usize,
+{
+    let mut hub = completion_hub();
+    plan_continuation(
+        max_seq_len,
+        kv_len,
+        full_delta_len,
+        hub.results_mut(),
+        &outcome.resolved_name,
+        &outcome.result_text,
+        encode_receipt_len,
+    )
+}
+
+/// Drains committed once-only tool completion events for the desktop event loop.
+pub fn drain_completions() -> Vec<ToolCompletionEvent> {
+    completion_hub().drain_events()
+}
+
+pub fn is_build_complete(receipt: &BuildReceipt) -> bool {
+    receipt.inner.result().is_some()
+}
+
+pub fn take_completed_build(mut receipt: BuildReceipt) -> Option<(PendingInvocation, ToolOutcome)> {
     let (display, body) = receipt.inner.result()?;
-    Some(ToolOutcome::plain(receipt.tool.into(), display.clone(), body.clone()))
+    let outcome = ToolOutcome::plain(receipt.tool.into(), display.clone(), body.clone());
+    let inv = receipt.invocation.take()?;
+    Some((inv, outcome))
+}
+
+fn completed_build(tool: &'static str, inner: &crate::build_job::Receipt<(String, String)>) -> Option<ToolOutcome> {
+    let (display, body) = inner.result()?;
+    Some(ToolOutcome::plain(tool.into(), display.clone(), body.clone()))
 }
 
 pub struct ToolOutcome {
@@ -2384,6 +2500,46 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 )
             }
         }
+        "tool_result" => {
+            let Some(id) = extract_json_u64(json_payload, "id") else {
+                return ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool tool_result -> missing id]"),
+                    String::from("error: required integer parameter 'id' missing"),
+                );
+            };
+            let offset = extract_json_usize(json_payload, "offset").unwrap_or(0);
+            let limit = extract_json_usize(json_payload, "limit").unwrap_or(1_200);
+            match completion_hub().results().read_slice(id, offset, limit) {
+                Ok(slice) => ToolOutcome::plain(
+                    resolved,
+                    format!(
+                        "[tool tool_result(#{}, {}..{}/{})]",
+                        slice.id,
+                        slice.offset,
+                        slice.offset + slice.returned_chars,
+                        slice.total_chars
+                    ),
+                    format!(
+                        "id={} tool={} offset={} returned={} total={} original={} truncated={} has_more={}\n{}",
+                        slice.id,
+                        slice.tool_name,
+                        slice.offset,
+                        slice.returned_chars,
+                        slice.total_chars,
+                        slice.original_chars,
+                        slice.truncated,
+                        slice.has_more,
+                        slice.text
+                    ),
+                ),
+                Err(err) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool tool_result(#{id}) -> {err}]"),
+                    format!("error: {err}"),
+                ),
+            }
+        }
         "run_linux_vm" => {
             let preset = extract_json_str(json_payload, "preset")
                 .unwrap_or_else(|| String::from("wayland"));
@@ -2504,7 +2660,11 @@ fn rust_app(json: &str) -> ToolOutcome {
     };
     crate::kprintln!("[tool] rust_app({}) -> queued build_id={}", json, receipt.id);
     let mut out = ToolOutcome::plain("rust_app".into(), format!("[rust_app {} compiling]", receipt.id), String::new());
-    out.wait_for_build = Some(BuildReceipt { tool: "rust_app", inner: receipt });
+    out.wait_for_build = Some(BuildReceipt {
+        tool: "rust_app",
+        inner: receipt,
+        invocation: None,
+    });
     out
 }
 
@@ -2555,7 +2715,7 @@ fn submit_build(json: &str) -> ToolOutcome {
             let Some(ticket) = slot.lookup(id) else {
                 return error("unknown or expired build_id");
             };
-            completed_build(&BuildReceipt { tool: "vm_exec", inner: ticket.clone() }).unwrap_or_else(|| ToolOutcome::plain(
+            completed_build("vm_exec", ticket).unwrap_or_else(|| ToolOutcome::plain(
                 "vm_exec".into(), format!("[vm_exec {id} running]"),
                 format!("build_id={id} running polls={} longest_us={}", slot.polls, slot.longest_ns / 1000),
             ))
@@ -2600,7 +2760,11 @@ fn submit_build(json: &str) -> ToolOutcome {
                 accepted.result_text.push_str(&format!(" surface_id={}", crate::live_window::surface()));
             }
             if action == "run" {
-                accepted.wait_for_build = Some(BuildReceipt { tool: "vm_exec", inner: receipt });
+                accepted.wait_for_build = Some(BuildReceipt {
+                    tool: "vm_exec",
+                    inner: receipt,
+                    invocation: None,
+                });
             }
             accepted
         }

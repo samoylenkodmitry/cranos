@@ -164,11 +164,18 @@ python3 scripts/test_live_guest.py HOST --capture NEW_DIRECTORY --chat
 The test measures the interval from host input routing to the end of the first focused compositor presentation with a corresponding guest frame. The reported p95 covers 20 arrow keys. It excludes network transit and physical scanout. The `max_tick_us` statistic measures the largest interval between desktop passes during the session. That interval includes time spent in HTTP handlers and inference.
 
 
-## SteamVR through the CranOS host
+## Steam VR through the CranOS host
 
 The image builder accepts `--vr-bus` with `--steam`, `--venus` and a compatible
-`--cranvr-nvenc-host` executable. The SteamVR installation also needs the Vulkan
-layer and the driver. The builder adds `+render=venus+nvenc+vrbus` to the Steam
+`--cranvr-nvenc-host` executable. The VR guest also needs the Vulkan layer
+(`--cranvr-vk-layer`) and at least one OpenVR runtime: `--openxr-direct`
+(BasaltVR OpenXR with `CRANVR_DXVK_SLOTS=1` and OpenComposite, running games
+directly without SteamVR) or `--steamvr-driver` (Valve SteamVR with
+`driver_cranvr.dll`). When both runtimes are installed, the builder emits two
+Steam entries sharing the same `--home` volume (`+openvr=opencomposite` and
+`+openvr=steamvr`) and `steam.sh` selects the requested runtime via
+`CRANVR_OPENVR=auto|opencomposite|steamvr` (defaulting `auto` to Direct OpenXR
+when present). The builder adds `+render=venus+nvenc+vrbus` to the Steam
 entry and to a shared Venus entry that includes Steam. The `--web` option
 grants Steam its own network access for sign-in and downloads. A build without
 guest networking takes the guest kernel release from `--wine`. The headset

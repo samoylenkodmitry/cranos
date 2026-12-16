@@ -223,6 +223,21 @@ class Image:
         dst = self.root / "prefix/drive_c/cranvr/steamvr"
         shutil.copytree(src, dst, dirs_exist_ok=True)
 
+    def install_openxr_direct(self, runtime_dir):
+        """Install BasaltVR OpenXR (C:\\cranvr\\basalt) and OpenComposite (C:\\cranvr\\opencomposite)."""
+        src = Path(runtime_dir)
+        basalt_dll = src / "basalt_openxr.dll"
+        basalt_json = src / "basalt_openxr.json"
+        oc_dll = src / "vrclient_x64.dll"
+        for req in (basalt_dll, basalt_json, oc_dll):
+            if not req.is_file():
+                raise ValueError(f"missing {req.name} under {src}")
+        self.put(basalt_dll, "prefix/drive_c/cranvr/basalt/basalt_openxr.dll")
+        self.put(basalt_json, "prefix/drive_c/cranvr/basalt/basalt_openxr.json")
+        self.put(oc_dll, "prefix/drive_c/cranvr/opencomposite/bin/vrclient_x64.dll")
+        # OpenVR checks version.txt next to vrclient_x64.dll to validate the runtime directory.
+        self.write("prefix/drive_c/cranvr/opencomposite/bin/version.txt", "")
+
     def install_wts_override(self, dll_path):
         """Install clean-room Win64 wtsapi32.dll override so SteamVR sees an unlocked console session."""
         src = Path(dll_path)
@@ -479,19 +494,24 @@ def catalog_for(args):
     if args.venus:
         modes.append("venus")
 
-    def add(spec, label, *, renderers=(), vr=False, ram=None):
+    def add(spec, label, *, renderers=(), vr=False, openvr=None, ram=None):
         if args.ram or ram:
             spec += f"+ram={args.ram or ram}"
         if args.vcpus:
             spec += f"+vcpus={args.vcpus}"
         for mode in renderers or (None,):
             options = f"+render={mode}" if mode else ""
+            has_vr = False
             if vr and args.vr_bus and mode == "venus":
                 options += "+nvenc+vrbus"
+                has_vr = True
             elif vr and args.vr_peer:
                 if mode == "venus":
                     options += "+nvenc"
                 options += "+vr=" + args.vr_peer
+                has_vr = True
+            if openvr and has_vr:
+                options += "+openvr=" + openvr
             suffix = f" ({mode.title()})" if len(renderers) > 1 else ""
             if len(label + suffix) > 36:
                 raise ValueError("Linux catalog label exceeds 36 characters")
@@ -511,9 +531,21 @@ def catalog_for(args):
         add("wine", "Wine configuration", renderers=modes[-1:] if args.steam else modes,
             vr=not args.steam)
     if args.steam:
-        label = "Steam (CEF sandbox off)" if args.steam_no_cef_sandbox else "Steam for Windows"
         spec = "steam+web+ports=27015-27050" if args.web else "steam"
-        add(spec, label, renderers=modes, vr=True, ram=3072)
+        if args.openxr_direct and args.steamvr_driver and (args.vr_bus or args.vr_peer):
+            vr_modes = [m for m in modes if (args.vr_bus and m == "venus") or args.vr_peer]
+            non_vr_modes = [m for m in modes if m not in vr_modes]
+            if non_vr_modes:
+                label = "Steam (CEF sandbox off)" if args.steam_no_cef_sandbox else "Steam for Windows"
+                add(spec, label, renderers=non_vr_modes, vr=False, ram=3072)
+            if vr_modes:
+                oxr_label = "Steam (CEF off, OpenXR)" if args.steam_no_cef_sandbox else "Steam VR (OpenXR)"
+                svr_label = "Steam (CEF off, SteamVR)" if args.steam_no_cef_sandbox else "Steam VR (SteamVR)"
+                add(spec, oxr_label, renderers=vr_modes, vr=True, openvr="opencomposite", ram=3072)
+                add(spec, svr_label, renderers=vr_modes, vr=True, openvr="steamvr", ram=3072)
+        else:
+            label = "Steam (CEF sandbox off)" if args.steam_no_cef_sandbox else "Steam for Windows"
+            add(spec, label, renderers=modes, vr=True, ram=3072)
     if args.share:
         grant = "+web" if args.share_web else ""
         if args.share_steam_ports:
@@ -580,6 +612,8 @@ def parse_args(argv=None):
                         help="optional directory containing cranvr_vk_layer.c (or libcranvr_vk_layer.so) and cranvr_vk_layer.json (requires --venus or --direct-gpu)")
     parser.add_argument("--steamvr-driver", type=Path,
                         help="optional built cranvr SteamVR driver directory (driver.vrdrivermanifest + bin/win64/driver_cranvr.dll; requires --wine or --steam)")
+    parser.add_argument("--openxr-direct", type=Path,
+                        help="optional directory containing basalt_openxr.dll, basalt_openxr.json, and OpenComposite vrclient_x64.dll (requires --wine or --steam)")
     parser.add_argument("--wine-wts-dll", type=Path,
                         help="optional prebuilt Win64 wtsapi32.dll override for unlocked SteamVR console sessions (requires --wine or --steam)")
     parser.add_argument("--vr-net", metavar="KERNEL_RELEASE",
@@ -644,6 +678,8 @@ def parse_args(argv=None):
         parser.error("--cranvr-vk-layer needs --venus or --direct-gpu")
     if args.steamvr_driver and not (args.wine or args.steam):
         parser.error("--steamvr-driver needs --wine or --steam")
+    if args.openxr_direct and not (args.wine or args.steam):
+        parser.error("--openxr-direct needs --wine or --steam")
     if args.wine_wts_dll and not (args.wine or args.steam):
         parser.error("--wine-wts-dll needs --wine or --steam")
     if args.wine_wts_dll and not args.wine_wts_dll.is_file():
@@ -739,6 +775,8 @@ def main():
                 image.install_dxvk(args.dxvk)
             if args.steamvr_driver:
                 image.install_steamvr_driver(args.steamvr_driver)
+            if args.openxr_direct:
+                image.install_openxr_direct(args.openxr_direct)
             wts_dll = args.wine_wts_dll
             if not wts_dll and args.steamvr_driver:
                 bundled_wts = args.steamvr_driver / "bin/win64/wtsapi32.dll"

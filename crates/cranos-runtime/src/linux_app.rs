@@ -8,6 +8,15 @@ use alloc::{format, string::String, vec::Vec};
 pub const MAX_BYTES: usize = 4096;
 pub const MAX_ENTRIES: usize = 8;
 
+/// OpenVR runtime layer selected inside a VR guest (`CRANVR_OPENVR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenVrRuntime {
+    /// Direct OpenXR via OpenComposite + BasaltVR DXVK stereo slots (no SteamVR).
+    OpenComposite,
+    /// Valve SteamVR compositor (`vrserver.exe` + `driver_cranvr.dll`).
+    SteamVr,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     image: String,
@@ -18,6 +27,7 @@ pub struct Entry {
     pub render: Option<Backend>,
     pub nvenc: bool,
     pub vrbus: bool,
+    pub openvr: Option<OpenVrRuntime>,
     pub extra: Option<Ports>,
     pub vr_grant: Option<VrPeerGrant>,
     pub memory_mib: usize,
@@ -70,8 +80,13 @@ impl Entry {
             },
             None => String::new(),
         };
+        let openvr = match self.openvr {
+            Some(OpenVrRuntime::OpenComposite) => "export CRANVR_OPENVR=opencomposite\n",
+            Some(OpenVrRuntime::SteamVr) => "export CRANVR_OPENVR=steamvr\n",
+            None => "",
+        };
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{home}{render}{nvenc}{vrbus}{vr}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{home}{render}{nvenc}{vrbus}{vr}{openvr}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
@@ -126,6 +141,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let mut render = None;
         let mut nvenc = false;
         let mut vrbus = false;
+        let mut openvr = None;
         for parameter in parameters {
             let decimal = |value: &str| {
                 if !value.bytes().all(|c| c.is_ascii_digit()) {
@@ -180,6 +196,12 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 Some(("render", "cpu")) if render.is_none() => render = Some(Backend::Reference),
                 Some(("render", "venus")) if render.is_none() => render = Some(Backend::Venus),
                 Some(("render", "direct")) if render.is_none() => render = Some(Backend::DirectGpu),
+                Some(("openvr", "opencomposite")) if openvr.is_none() => {
+                    openvr = Some(OpenVrRuntime::OpenComposite);
+                }
+                Some(("openvr", "steamvr")) if openvr.is_none() => {
+                    openvr = Some(OpenVrRuntime::SteamVr);
+                }
                 Some(("ram", value)) if memory.is_none() => {
                     let mib = decimal(value)? as usize;
                     // Low RAM sits below 0xD000_0000 (up to 3 GiB); extra RAM maps above 4 GiB.
@@ -213,6 +235,9 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         if vr_grant.is_some() && !nvenc && render != Some(Backend::DirectGpu) {
             return Err("VR peer grant requires nvenc or render=direct");
         }
+        if openvr.is_some() && !vrbus && vr_grant.is_none() {
+            return Err("openvr requires vrbus or a VR peer grant");
+        }
         let label = label.trim();
         if !identifier(image)
             || !identifier(program)
@@ -230,7 +255,8 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 || (e.image == image
                     && e.program == program
                     && e.render == render
-                    && e.vrbus == vrbus)
+                    && e.vrbus == vrbus
+                    && e.openvr == openvr)
         }) {
             return Err("duplicate Linux entry");
         }
@@ -243,6 +269,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             render,
             nvenc,
             vrbus,
+            openvr,
             extra,
             vr_grant,
             memory_mib: memory.unwrap_or(1344),
@@ -526,5 +553,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn openvr_variants_share_home_with_mutex_and_export_runtime() {
+        let home = "abcdef1234567890abcdef1234567890";
+        let cfg = format!(
+            "vrsteam steam+web+ram=6144+vcpus=6+render=venus+nvenc+vrbus+openvr=opencomposite+home={home} Steam VR (OpenXR)\n\
+             vrsteam steam+web+ram=6144+vcpus=6+render=venus+nvenc+vrbus+openvr=steamvr+home={home} Steam VR (SteamVR)\n"
+        );
+        let entries = parse(cfg.as_bytes()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].openvr, Some(OpenVrRuntime::OpenComposite));
+        assert_eq!(entries[1].openvr, Some(OpenVrRuntime::SteamVr));
+        assert!(entries[0].script().contains("export CRANVR_OPENVR=opencomposite\n"));
+        assert!(entries[1].script().contains("export CRANVR_OPENVR=steamvr\n"));
+        assert!(saved_home_conflict(&entries, 0, 1));
+        for bad in [
+            "vrsteam steam+openvr=steamvr NoVr",
+            "vrsteam steam+render=venus+nvenc+openvr=steamvr NoTransport",
+            "vrsteam steam+render=venus+nvenc+vrbus+openvr=bogus Bad",
+            "vrsteam steam+render=venus+nvenc+vrbus+openvr=opencomposite+openvr=steamvr Dup",
+            "vrsteam steam+render=venus+nvenc+vrbus+openvr=steamvr A\nvrsteam steam+render=venus+nvenc+vrbus+openvr=steamvr B\n",
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 }

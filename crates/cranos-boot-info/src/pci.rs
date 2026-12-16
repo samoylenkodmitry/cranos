@@ -5,7 +5,8 @@ pub const ROOTS_V1: u64 = u64::from_le_bytes(*b"CRANPCI1");
 
 pub fn decode(tag: u64, packed: u64) -> Option<[u8; 8]> {
     let buses = packed.to_le_bytes();
-    (tag == ROOTS_V1 && buses[0] == 0 && buses.windows(2).all(|w| w[0] <= w[1])).then_some(buses)
+    (tag == ROOTS_V1 && buses[0] == 0 && buses.windows(2).all(|w| w[0] == 0 || w[0] < w[1]))
+        .then_some(buses)
 }
 
 /// Gather non-overlapping bus ranges from EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL.
@@ -74,6 +75,7 @@ mod tests {
         assert_eq!(decode(0, data), None);
         assert_eq!(decode(tag, 1), None);
         assert_eq!(decode(tag, 0x100), None);
+        assert_eq!(decode(tag, 0x8080_0000_0000_0000), None);
     }
 
     #[test]

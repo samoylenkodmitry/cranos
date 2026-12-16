@@ -11,6 +11,7 @@ use cranpose::{Stroke, WindowConfig, WindowModifierExt, prelude::*, rememberWind
 use std::sync::{Mutex, MutexGuard};
 
 static TASKS: Mutex<Registry> = Mutex::new(Registry::new());
+static WINDOW_STATES: Mutex<Vec<(u64, WindowState)>> = Mutex::new(Vec::new());
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static VIEW_REV: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -143,6 +144,37 @@ fn entry(task: &Task) -> Entry {
 
 pub fn entries() -> Vec<Entry> {
     registry().tasks().iter().map(entry).collect()
+}
+
+pub fn window_state(handle: u64) -> Option<WindowState> {
+    let surface = registry()
+        .tasks()
+        .iter()
+        .find(|task| task.status().handle == handle)
+        .and_then(|task| task.surface())?;
+    WINDOW_STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(s, _)| s == surface)
+        .map(|&(_, state)| state)
+}
+
+pub fn owns_window_state(state: WindowState) -> bool {
+    WINDOW_STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(_, s)| s == state)
+}
+
+fn bind_window(surface: u64, state: WindowState) {
+    let mut map = WINDOW_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.iter_mut().find(|(s, _)| *s == surface) {
+        entry.1 = state;
+    } else {
+        map.push((surface, state));
+    }
 }
 
 pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> {
@@ -283,10 +315,15 @@ pub fn TaskWindows(revision: u64) {
             ))
         })
         .collect();
+    {
+        let mut map = WINDOW_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|(s, _)| views.iter().any(|(id, ..)| id == s));
+    }
     for (id, name, program, latest, peak, series) in views {
         cranpose::key(0x5441_534b_0000_0000u64 ^ id, move || {
             let pos = 70.0 + (id % 8) as f32 * 28.0;
             let state = rememberWindowStateAt(pos, pos, 430.0, 256.0);
+            bind_window(id, state);
             let cfg = WindowConfig::borderless_for_state(name.clone(), state)
                 .with_shadow(true)
                 .with_resizable(false)

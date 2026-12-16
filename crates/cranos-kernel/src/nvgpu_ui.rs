@@ -18,15 +18,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use crate::cpu;
 use crate::fb;
-use crate::input::{self, InputEvent};
 use crate::kprintln;
-use crate::net;
 use crate::nvgpu::{self, GOP_VRAM_RESERVE};
 use crate::nvgpu_exec::{self, ComputeState};
 use crate::nvgpu_ui_kernels;
-use crate::power;
-use crate::ps2;
-use crate::xhci;
 
 /// Dirty rectangles below 32 KiB stay on CPU AVX2 WC to avoid doorbell + fence overhead.
 pub const GPU_DMA_MIN_BYTES: usize = 32 * 1024;
@@ -632,57 +627,6 @@ pub fn render_aurora_frame(frame_idx: u32, sync_shadow: bool) -> Result<u64, Str
         Ok(())
     })?;
     Ok(cpu::now_nanos().saturating_sub(t0) / 1000)
-}
-
-/// Interactive full-screen live `sm_75` aurora shader demo in GOP GDDR6 (exit on key or click).
-pub fn run_aurora_demo() -> String {
-    if !is_ready() {
-        return String::from("RTX 2070 UI not attached. Run Init GPU in Models & GPU first.");
-    }
-    let Some(ui) = (unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }) else {
-        return String::from("RTX 2070 UI state unavailable.");
-    };
-    // Drain stale input events before starting the loop.
-    ps2::poll();
-    xhci::poll();
-    input::poll_serial();
-    while input::pop().is_some() {}
-
-    let t_start = cpu::now_nanos();
-    let mut frames = 0u32;
-    loop {
-        if let Err(e) = nvgpu_exec::with_compute(|st| launch_aurora(st, ui, frames)) {
-            return format!("rtxdemo error after {} frames: {}", frames, e);
-        }
-        frames = frames.wrapping_add(1);
-        // Poll input every 8 frames so GPU shader frames run at full speed.
-        if (frames & 7) == 0 {
-            ps2::poll();
-            xhci::poll();
-            input::poll_serial();
-            net::poll();
-            let mut stop = false;
-            while let Some(ev) = input::pop() {
-                if matches!(
-                    ev,
-                    InputEvent::KeyDown { .. } | InputEvent::MouseButton { pressed: true, .. }
-                ) {
-                    stop = true;
-                }
-            }
-            if stop {
-                break;
-            }
-            power::tick(true);
-        }
-    }
-    let elapsed_ns = cpu::now_nanos().saturating_sub(t_start).max(1);
-    let fps = ((frames as u128) * 1_000_000_000 / (elapsed_ns as u128)) as u64;
-    let ms = elapsed_ns / 1_000_000;
-    format!(
-        "RTX 2070 sm_75 ui_aurora_1080p: {} frames ({}x{}) in {} ms ({} FPS)",
-        frames, ui.width, ui.height, ms, fps
-    )
 }
 
 /// Paired live full-screen UI present & shader benchmark (`POST /gpu/ui_bench`).

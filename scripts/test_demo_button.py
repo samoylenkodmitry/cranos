@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the dock button and Escape on a disposable 1920x1080 desktop."""
+"""Exercise the explicit desktop-demo entry point (/demo/open) and Escape on a disposable 1920x1080 desktop."""
 import argparse
 import os
 from pathlib import Path
@@ -30,7 +30,7 @@ def main():
     def changed(bmp):
         return sum(a != b for a, b in zip(sample(before), sample(bmp)))
 
-    desktop.click((1380, 1042))
+    desktop.post("/demo/open", {})
     try:
         time.sleep(1)
         during = desktop.screen("during")

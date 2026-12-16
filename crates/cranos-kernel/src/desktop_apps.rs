@@ -1598,11 +1598,6 @@ pub fn TerminalView(
                         ("Help", "help"),
                         ("Sys Info", "sys"),
                         ("Disks & SMART", "smart"),
-                        ("Kiwix List", "zims"),
-                        ("RTX Shader", "rtxdemo"),
-                        ("UI Bench", "uibench"),
-                        ("Sandbox x86", "asm mov rax, 40; add rax, 2; ret"),
-                        ("Audio Chord", "audio_chord(440, 220); return \"played\";"),
                         ("Clear", "clear"),
                     ] {
                         let sp = Rc::clone(&s_pre);

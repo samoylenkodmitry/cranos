@@ -65,6 +65,7 @@ struct App {
     life: Lifecycle,
     fault: bool,
     saved: Option<Journal>,
+    window: Option<WindowState>,
 }
 
 struct Esp;
@@ -138,6 +139,7 @@ pub fn restore() {
                     life: Lifecycle::register(),
                     fault: false,
                     saved: Some(journal),
+                    window: None,
                 });
             }
             Err(e) => crate::kprintln!("[rust_app] skipped slot {}: {}", slot, e),
@@ -193,6 +195,7 @@ impl App {
                     journal.checkpoint(&mut Esp, self.current.build, saved)?;
                 }
                 self.session = frozen;
+                self.window = None;
                 self.life.stop();
                 dirty();
             }
@@ -264,6 +267,7 @@ impl App {
 
     fn hide(&mut self) -> Result<(), String> {
         self.checkpoint()?;
+        self.window = None;
         self.life.detach();
         dirty();
         Ok(())
@@ -485,6 +489,7 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
             life: Lifecycle::register(),
             fault: false,
             saved: None,
+            window: None,
         });
         list.last_mut().unwrap()
     };
@@ -610,6 +615,29 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> 
     Some(app.control(cmd).map(|()| app.entry()))
 }
 
+pub fn window_state(handle: u64) -> Option<WindowState> {
+    apps()
+        .iter()
+        .find(|a| a.life.status().handle == handle && a.life.status().surface.is_some())
+        .and_then(|a| a.window)
+}
+
+pub fn owns_window_state(state: WindowState) -> bool {
+    apps()
+        .iter()
+        .any(|a| a.life.status().surface.is_some() && a.window == Some(state))
+}
+
+fn bind_window(surface: u64, window: WindowState) {
+    if let Some(app) = apps()
+        .iter_mut()
+        .find(|a| a.life.status().surface == Some(surface))
+        && app.window != Some(window)
+    {
+        app.window = Some(window);
+    }
+}
+
 #[composable(no_skip)]
 pub fn Launcher(accent: Color, revision: u64) {
     let _ = revision;
@@ -657,6 +685,7 @@ pub fn Windows(revision: u64) {
                 228.0
             };
             let window = rememberWindowStateAt(pos, pos, 516.0, height);
+            bind_window(surface, window);
             let cfg = WindowConfig::borderless_for_state(format!("Rust / {name}"), window)
                 .with_shadow(true)
                 .with_resizable(false)

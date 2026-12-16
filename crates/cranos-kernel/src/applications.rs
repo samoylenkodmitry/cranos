@@ -52,6 +52,18 @@ pub fn open(handle: u64) -> Result<(), String> {
     dispatch(handle, Command::Open).map(|_| ())
 }
 
+pub fn window_state(handle: u64) -> Option<cranpose::WindowState> {
+    crate::interactive::window_state(handle)
+        .or_else(|| crate::native::window_state(handle))
+        .or_else(|| crate::tasks::window_state(handle))
+}
+
+pub fn owns_window_state(state: cranpose::WindowState) -> bool {
+    crate::interactive::owns_window_state(state)
+        || crate::native::owns_window_state(state)
+        || crate::tasks::owns_window_state(state)
+}
+
 pub fn tool(json: &str) -> Result<String, String> {
     use crate::tools::{extract_json_str, extract_json_u64};
     let number = |key| {

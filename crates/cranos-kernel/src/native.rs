@@ -7,6 +7,7 @@ use crate::{
     fat32,
     process::Process,
 };
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 use cranos_runtime::{
     lifecycle::{Command, Lifecycle},
@@ -40,6 +41,8 @@ struct View {
     clock: FrameClock,
     opened_ns: u64,
     open_to_frame_ns: Option<u64>,
+    window: Option<WindowState>,
+    focus_gen: u64,
     sampled: Option<(WindowState, u64)>,
     composited: Option<u64>,
     front: Option<ImageBitmap>,
@@ -195,6 +198,8 @@ impl App {
                             cpu::now_nanos()
                         },
                         open_to_frame_ns: None,
+                        window: None,
+                        focus_gen: 1,
                         sampled: None,
                         composited: None,
                         front: None,
@@ -202,6 +207,11 @@ impl App {
                         height: 0,
                         requested: None,
                     });
+                } else if cmd == Command::Open
+                    && let Some(view) = self.view.as_mut()
+                {
+                    view.focus_gen = view.focus_gen.wrapping_add(1);
+                    dirty();
                 }
                 self.redraw |= starting || opening;
             }
@@ -310,6 +320,31 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> 
     let mut list = apps();
     let app = list.iter_mut().find(|a| a.life.status().handle == handle)?;
     Some(app.control(cmd))
+}
+
+pub fn window_state(handle: u64) -> Option<WindowState> {
+    apps()
+        .iter()
+        .find(|a| a.life.status().handle == handle)
+        .and_then(|a| a.view.as_ref())
+        .and_then(|v| v.window)
+}
+
+pub fn owns_window_state(state: WindowState) -> bool {
+    apps()
+        .iter()
+        .any(|a| a.view.as_ref().is_some_and(|v| v.window == Some(state)))
+}
+
+fn bind_window(id: Binding, window: WindowState) {
+    if let Some(v) = apps()
+        .iter_mut()
+        .filter_map(|a| a.view.as_mut())
+        .find(|v| v.channel.id == id)
+        && v.window != Some(window)
+    {
+        v.window = Some(window);
+    }
 }
 
 // Give the compositor a turn between user slices, including on startup.
@@ -446,6 +481,7 @@ pub fn Windows(revision: u64) {
                 app.life.status().handle,
                 app.name.clone(),
                 v.channel.id,
+                v.focus_gen,
                 width as f32,
                 height as f32,
                 v.front.clone()?,
@@ -453,10 +489,11 @@ pub fn Windows(revision: u64) {
             ))
         })
         .collect();
-    for (index, adaptive, has_files, handle, name, id, w, h, image, seq) in windows {
+    for (index, adaptive, has_files, handle, name, id, focus_gen, w, h, image, seq) in windows {
         cranpose::key(0x5052_4f43_0000_0000u64 ^ id.surface, move || {
             let pos = 100.0 + index as f32 * 50.;
             let state = rememberWindowStateAt(pos, pos, w, h + 46.);
+            bind_window(id, state);
             let hide = move || {
                 let _ = dispatch(
                     handle,
@@ -467,6 +504,11 @@ pub fn Windows(revision: u64) {
                 );
             };
             let focus = remember(FocusRequester::new).with(Clone::clone);
+            let last_focus = remember(|| Cell::new(0u64));
+            if adaptive && last_focus.with(Cell::get) != focus_gen {
+                last_focus.with(|c| c.set(focus_gen));
+                let _ = focus.request_focus();
+            }
             let cfg = WindowConfig::borderless_for_state(name.clone(), state)
                 .with_shadow(true)
                 .with_resizable(adaptive)

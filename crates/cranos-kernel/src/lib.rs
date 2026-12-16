@@ -1883,10 +1883,7 @@ fn kernel_main(
                 && screen_y < logical_h - desktop::DOCK_AREA_H
             {
                 let mut s = s_press.borrow_mut();
-                if s.desktop.launcher_open
-                    || s.desktop.power_menu_open
-                    || s.desktop.context_menu.is_some()
-                {
+                if s.desktop.has_popover() {
                     s.desktop.close_popovers();
                     s.notify();
                 }
@@ -2519,7 +2516,10 @@ fn kernel_main(
                                     }
                                     let mut s = shared.borrow_mut();
                                     s.desktop.open_or_focus(id);
-                                    let _ = ui.raise_window_by_title(id.title());
+                                    let _ = ui.raise_window_matching(|t, st| {
+                                        t == id.title()
+                                            && !st.is_some_and(applications::owns_window_state)
+                                    });
                                     if let (Some(x), Some(y), Some(w), Some(h)) = (
                                         tools::extract_json_u64(&payload, "x"),
                                         tools::extract_json_u64(&payload, "y"),
@@ -2611,15 +2611,6 @@ fn kernel_main(
                                     s.notify();
                                 }
                             }
-                            "theme" => {
-                                if let Some(th) = tools::extract_json_str(&payload, "name")
-                                    .and_then(|n| desktop::WallpaperTheme::parse(&n))
-                                {
-                                    let mut s = shared.borrow_mut();
-                                    s.desktop.theme = th;
-                                    s.notify();
-                                }
-                            }
                             "context_menu" => {
                                 let x = tools::extract_json_u64(&payload, "x").unwrap_or(180) as f32;
                                 let y = tools::extract_json_u64(&payload, "y").unwrap_or(140) as f32;
@@ -2631,6 +2622,7 @@ fn kernel_main(
                                 let mut s = shared.borrow_mut();
                                 s.desktop.launcher_open = !s.desktop.launcher_open;
                                 s.desktop.power_menu_open = false;
+                                s.desktop.dock_overflow_open = false;
                                 s.desktop.context_menu = None;
                                 s.notify();
                             }
@@ -2638,6 +2630,7 @@ fn kernel_main(
                                 let mut s = shared.borrow_mut();
                                 s.desktop.power_menu_open = !s.desktop.power_menu_open;
                                 s.desktop.launcher_open = false;
+                                s.desktop.dock_overflow_open = false;
                                 s.desktop.context_menu = None;
                                 s.notify();
                             }
@@ -3087,7 +3080,7 @@ fn kernel_main(
                         KeyCode::PageDown => {
                             shared.borrow_mut().scroll_by(260.0);
                         }
-                        KeyCode::Escape if shared.borrow().desktop.launcher_open || shared.borrow().desktop.power_menu_open => {
+                        KeyCode::Escape if shared.borrow().desktop.has_popover() => {
                             let mut s = shared.borrow_mut();
                             s.desktop.close_popovers();
                             s.notify();
@@ -3473,15 +3466,6 @@ fn kernel_main(
                     s.gpu_status = String::from("CPU mode");
                     s.notify();
                 }
-                UiAction::RtxAuroraDemo => {
-                    let msg = nvgpu_ui::run_aurora_demo();
-                    need_full_repaint = true;
-                    let mut s = shared.borrow_mut();
-                    s.desktop.power_menu_open = false;
-                    s.desktop.show_toast(msg.clone(), cpu::now_nanos());
-                    s.terminal.push(2, msg);
-                    s.notify();
-                }
                 UiAction::RescanModels => {
                     let refreshed = ext4::discover_models();
                     let mut s = shared.borrow_mut();
@@ -3626,6 +3610,22 @@ fn kernel_main(
                         start_prompt(&shared, &mut session, prompt, true, false, max_tok);
                     }
                 }
+                UiAction::OpenApplication(handle) => {
+                    let result = applications::open(handle);
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.close_popovers();
+                        if let Err(message) = &result {
+                            s.desktop.show_toast(message.clone(), cpu::now_nanos());
+                        }
+                        s.notify();
+                    }
+                    if result.is_ok()
+                        && let Some(state) = applications::window_state(handle)
+                    {
+                        let _ = ui.raise_window_by_state(state);
+                    }
+                }
                 UiAction::WinOpen(id) => {
                     if id == desktop::AppId::Triage && shared.borrow().triage_report.is_empty() {
                         shared.borrow_mut().triage_report = forensics::triage_report();
@@ -3635,20 +3635,32 @@ fn kernel_main(
                         s.desktop.open_or_focus(id);
                         s.notify();
                     }
-                    let _ = ui.raise_window_by_title(id.title());
+                    let _ = ui.raise_window_matching(|t, st| {
+                        t == id.title() && !st.is_some_and(applications::owns_window_state)
+                    });
                 }
                 UiAction::WinDockClick(id) => {
                     if id == desktop::AppId::Triage && shared.borrow().triage_report.is_empty() {
                         shared.borrow_mut().triage_report = forensics::triage_report();
                     }
+                    let top_builtin = ui.top_normal_window().is_some_and(|(t, st)| {
+                        t == id.title() && !st.is_some_and(applications::owns_window_state)
+                    });
                     let now_focused = {
                         let mut s = shared.borrow_mut();
-                        s.desktop.dock_click(id);
+                        if s.desktop.is_focused(id) && top_builtin {
+                            s.desktop.minimize(id);
+                            s.desktop.close_popovers();
+                        } else {
+                            s.desktop.open_or_focus(id);
+                        }
                         s.notify();
                         s.desktop.is_focused(id)
                     };
                     if now_focused {
-                        let _ = ui.raise_window_by_title(id.title());
+                        let _ = ui.raise_window_matching(|t, st| {
+                            t == id.title() && !st.is_some_and(applications::owns_window_state)
+                        });
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
@@ -3688,46 +3700,18 @@ fn kernel_main(
                         s.desktop.toggle_maximize(id);
                         s.notify();
                     }
-                    let _ = ui.raise_window_by_title(id.title());
+                    let _ = ui.raise_window_matching(|t, st| {
+                        t == id.title() && !st.is_some_and(applications::owns_window_state)
+                    });
                 }
                 UiAction::WinMinimizeAll => {
                     let mut s = shared.borrow_mut();
                     s.desktop.minimize_all();
                     s.notify();
                 }
-                UiAction::WinSnap(id, zone) => {
-                    {
-                        let mut s = shared.borrow_mut();
-                        s.desktop.snap_window(id, zone);
-                        s.desktop.show_toast(
-                            format!("Snapped {} ({})", id.dock_label(), zone.label()),
-                            cpu::now_nanos(),
-                        );
-                        s.notify();
-                    }
-                    let _ = ui.raise_window_by_title(id.title());
-                }
                 UiAction::SwitchWorkspace(ws) => {
                     let mut s = shared.borrow_mut();
                     s.desktop.switch_workspace(ws);
-                    s.notify();
-                }
-                UiAction::MoveWinWorkspace(id, ws) => {
-                    let mut s = shared.borrow_mut();
-                    s.desktop.move_to_workspace(id, ws);
-                    s.desktop.show_toast(
-                        format!("Moved {} to Workspace {}", id.dock_label(), ws + 1),
-                        cpu::now_nanos(),
-                    );
-                    s.notify();
-                }
-                UiAction::SetTheme(th) => {
-                    let mut s = shared.borrow_mut();
-                    s.desktop.theme = th;
-                    s.desktop.show_toast(
-                        format!("Theme: {}", th.label()),
-                        cpu::now_nanos(),
-                    );
                     s.notify();
                 }
                 UiAction::ToggleLayout => {

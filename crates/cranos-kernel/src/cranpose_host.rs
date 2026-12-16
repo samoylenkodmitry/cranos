@@ -553,6 +553,38 @@ impl WindowRouter {
         self.raise_window(shell, id)
     }
 
+    pub fn raise_window_matching<R: Renderer<Error: core::fmt::Debug>>(
+        &mut self,
+        shell: &mut AppShell<R>,
+        mut pred: impl FnMut(&str, Option<cranpose::WindowState>) -> bool,
+    ) -> bool {
+        let Some(id) = self
+            .windows
+            .iter()
+            .find(|w| pred(&w.title, w.window.state()))
+            .map(|w| w.id)
+        else {
+            return false;
+        };
+        self.raise_window(shell, id)
+    }
+
+    pub fn raise_window_by_state<R: Renderer<Error: core::fmt::Debug>>(
+        &mut self,
+        shell: &mut AppShell<R>,
+        state: cranpose::WindowState,
+    ) -> bool {
+        self.raise_window_matching(shell, |_, s| s == Some(state))
+    }
+
+    pub fn top_normal_window(&self) -> Option<(&str, Option<cranpose::WindowState>)> {
+        self.windows
+            .iter()
+            .rev()
+            .find(|w| w.visible && w.level == WindowLevel::Normal)
+            .map(|w| (w.title.as_str(), w.window.state()))
+    }
+
     fn leave_root<R: Renderer<Error: core::fmt::Debug>>(
         &mut self,
         shell: &mut AppShell<R>,
@@ -1413,6 +1445,21 @@ impl CranposeHost {
 
     pub fn raise_window_by_title(&mut self, title: &str) -> bool {
         self.router.raise_window_by_title(&mut self.shell, title)
+    }
+
+    pub fn raise_window_matching(
+        &mut self,
+        pred: impl FnMut(&str, Option<cranpose::WindowState>) -> bool,
+    ) -> bool {
+        self.router.raise_window_matching(&mut self.shell, pred)
+    }
+
+    pub fn raise_window_by_state(&mut self, state: cranpose::WindowState) -> bool {
+        self.router.raise_window_by_state(&mut self.shell, state)
+    }
+
+    pub fn top_normal_window(&self) -> Option<(&str, Option<cranpose::WindowState>)> {
+        self.router.top_normal_window()
     }
 
     pub fn active_window_is(&self, title: &str) -> bool {

@@ -92,7 +92,7 @@ https://github.com/user-attachments/assets/ff6946e1-d90a-491f-a782-d7b3f6d4dc53
 
 ## User-Facing Features
 
-- **Mouse-first desktop environment**: Runs on UEFI GOP (`1920x1080`) with floating and master-stack tiled modes, 2 virtual workspaces, titlebar drag with live edge-snap previews (Left, Right, Quarters, Maximize), corner resize, double-click maximize, right-click desktop menu, 4 wallpaper themes (`Midnight`, `Emerald`, `Nebula`, `Slate`), auto-fading toast notifications, top telemetry panel (`tok/s`, `GB/s`, `CTX`, thermals, fan duty, CMOS RTC UTC clock), App Launcher, Quick Settings popover, and bottom dock.
+- **Mouse-first desktop environment**: Runs on UEFI GOP (`1920x1080` and narrow displays) with floating and master-stack tiled modes, 2 virtual workspaces, titlebar drag with live edge-snap previews (Left, Right, Quarters, Maximize), corner resize, double-click maximize, right-click desktop menu, auto-fading toast notifications, top telemetry panel (`tok/s`, `GB/s`, `CTX`, thermals, fan duty, CMOS RTC UTC clock), layered App Launcher (Native Applications, Linux Containers, System, Tools), Quick Settings popover, and a 4-anchor dynamic bottom dock with overflow menu.
 - **8 built-in windowed apps**:
   - `AI Chat` (streaming local chat, rich Markdown, native tool calling, thinking toggle)
   - `Kiwix Library` (offline `.zim` encyclopedia/Q&A reader with Back history)

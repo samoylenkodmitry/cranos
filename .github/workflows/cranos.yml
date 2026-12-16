@@ -138,6 +138,8 @@ jobs:
           python3 scripts/test_pci_boot.py --efi dist/cranos.efi
           python3 scripts/test_process_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"
+          python3 scripts/test_shell_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
+            --capture "$RUNNER_TEMP/shell"
       - name: Exercise private files with disposable NVMe storage
         run: |
           python3 scripts/test_storage_boot.py --efi dist/cranos.efi --app dist/private.elf \

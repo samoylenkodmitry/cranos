@@ -17,12 +17,14 @@ use cranos_runtime::process::BASE;
 use cranos_runtime::worker::{
     DEFAULT_MEMORY_LIMIT, EACCES, EBADF, EFAULT, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM,
     ENOSPC, ENOSYS, FD_STDERR, FD_STDIN, FD_STDOUT, FdTable, MAX_SPAWN_DEPTH, MAX_STDIO_BYTES,
-    SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_EXIT, SYS_GETENV,
-    SYS_LIST, SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_READ, SYS_REMOVE, SYS_SEEK, SYS_SET_TLS,
-    SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION, WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE,
-    WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_BASE, WORKER_STACK_LEN, WORKER_STACK_TOP,
-    Workspace, append_bounded_stdio, decode_spawn_request, encode_spawn_reply, is_valid_rel_path,
-    is_valid_tls_base, worker_image, worker_image_min_bytes,
+    SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV, SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_ENVIRON,
+    SYS_EXIT, SYS_FSTAT, SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR, SYS_MMAP,
+    SYS_MUNMAP, SYS_OPEN, SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME, SYS_RMDIR,
+    SYS_SEEK, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, StatInfo, WORKER_ABI_VERSION,
+    WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE, WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_BASE,
+    WORKER_STACK_LEN, WORKER_STACK_TOP, Workspace, append_bounded_stdio, decode_spawn_request,
+    encode_spawn_reply, is_valid_rel_path, is_valid_tls_base, resolve_scoped_path, worker_image,
+    worker_image_min_bytes,
 };
 
 use crate::idt::{self, SliceStop};
@@ -98,6 +100,7 @@ pub struct HeadlessProcess {
     space: Space,
     context: idt::UserContext,
     fds: FdTable,
+    cwd: String,
     args: Vec<String>,
     env: Vec<(String, String)>,
     stdin: Vec<u8>,
@@ -163,6 +166,7 @@ impl HeadlessProcess {
             space,
             context,
             fds: FdTable::default(),
+            cwd: String::new(),
             args: cfg.args,
             env: cfg.env,
             stdin: cfg.stdin,
@@ -207,6 +211,11 @@ impl HeadlessProcess {
         let raw = self.space.read_user(ptr, len).ok_or(EFAULT)?;
         let text = core::str::from_utf8(&raw).map_err(|_| EINVAL)?;
         Ok(text.to_string())
+    }
+
+    fn read_scoped_path(&self, ptr: u64, len: u64) -> Result<String, i64> {
+        let raw = self.read_path(ptr, len)?;
+        resolve_scoped_path(&self.cwd, &raw)
     }
 
     /// Runs one bounded slice of the worker (or its active child). Fast syscalls batch inside the
@@ -367,7 +376,7 @@ impl HeadlessProcess {
                     }
                 }
             }
-            SYS_OPEN => match self.read_path(a0, a1) {
+            SYS_OPEN => match self.read_scoped_path(a0, a1) {
                 Ok(path) => match self.fds.open(workspace, &path, a2) {
                     Ok(fd) => fd as i64,
                     Err(e) => e,
@@ -382,7 +391,7 @@ impl HeadlessProcess {
                 Ok(pos) => pos as i64,
                 Err(e) => e,
             },
-            SYS_STAT => match self.read_path(a0, a1) {
+            SYS_STAT => match self.read_scoped_path(a0, a1) {
                 Ok(path) if is_valid_rel_path(&path) => match workspace.get(&path) {
                     Some(data) => data.len() as i64,
                     None => ENOENT,
@@ -390,14 +399,14 @@ impl HeadlessProcess {
                 Ok(_) => EINVAL,
                 Err(e) => e,
             },
-            SYS_REMOVE => match self.read_path(a0, a1) {
+            SYS_REMOVE => match self.read_scoped_path(a0, a1) {
                 Ok(path) => match workspace.remove(&path) {
                     Ok(()) => 0,
                     Err(e) => e,
                 },
                 Err(e) => e,
             },
-            SYS_LIST => match self.read_path(a0, a1) {
+            SYS_LIST => match self.read_scoped_path(a0, a1) {
                 Ok(prefix) => match workspace.list_matching(&prefix) {
                     Ok(list) => write_sized_reply(&mut self.space, &list, a2, a3),
                     Err(e) => e,
@@ -450,6 +459,119 @@ impl HeadlessProcess {
                     return None;
                 }
             }
+            SYS_FSTAT => match self.fds.fstat(workspace, a0) {
+                Ok(info) => {
+                    if self.space.write_user(a1, &info.encode()) {
+                        0
+                    } else {
+                        EFAULT
+                    }
+                }
+                Err(e) => e,
+            },
+            SYS_METADATA => match self.read_scoped_path(a0, a1) {
+                Ok(path) => match workspace.metadata(&path) {
+                    Ok(info) => {
+                        if self.space.write_user(a2, &info.encode()) {
+                            0
+                        } else {
+                            EFAULT
+                        }
+                    }
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            },
+            SYS_MKDIR => match self.read_scoped_path(a0, a1) {
+                Ok(path) => match workspace.mkdir(&path) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            },
+            SYS_RMDIR => match self.read_scoped_path(a0, a1) {
+                Ok(path) => match workspace.rmdir(&path) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            },
+            SYS_RENAME => match (self.read_scoped_path(a0, a1), self.read_scoped_path(a2, a3)) {
+                (Ok(from), Ok(to)) => match workspace.rename(&from, &to) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                },
+                (Err(e), _) | (_, Err(e)) => e,
+            },
+            SYS_GETCWD => {
+                let cwd_wire = if self.cwd.is_empty() {
+                    String::from("/")
+                } else {
+                    format!("/{}", self.cwd)
+                };
+                write_sized_reply(&mut self.space, cwd_wire.as_bytes(), a0, a1)
+            }
+            SYS_CHDIR => match self.read_scoped_path(a0, a1) {
+                Ok(path) => {
+                    if workspace.is_dir(&path) {
+                        self.cwd = path;
+                        0
+                    } else if workspace.get(&path).is_some() {
+                        cranos_runtime::worker::ENOTDIR
+                    } else {
+                        ENOENT
+                    }
+                }
+                Err(e) => e,
+            },
+            SYS_ENVIRON => {
+                let mut buf = Vec::new();
+                for (k, v) in &self.env {
+                    buf.extend_from_slice(k.as_bytes());
+                    buf.push(b'=');
+                    buf.extend_from_slice(v.as_bytes());
+                    buf.push(0);
+                }
+                write_sized_reply(&mut self.space, &buf, a0, a1)
+            }
+            SYS_RANDOM => {
+                let len = match usize::try_from(a1) {
+                    Ok(n) => n.min(64 * 1024),
+                    Err(_) => {
+                        self.context.set_syscall_return(EINVAL);
+                        return None;
+                    }
+                };
+                let mut buf = vec![0u8; len];
+                let has_rdrand = (core::arch::x86_64::__cpuid(1).ecx & (1 << 30)) != 0;
+                let mut seed = cpu::now_nanos()
+                    ^ (self.syscalls.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ (unsafe { core::arch::x86_64::_rdtsc() }.rotate_left(17));
+                for chunk in buf.chunks_mut(8) {
+                    let mut word = 0u64;
+                    let ok = has_rdrand && unsafe { rdrand64_try(&mut word) };
+                    if !ok {
+                        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                        let mut z = seed;
+                        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                        word = z ^ (z >> 31);
+                    }
+                    chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
+                }
+                if self.space.write_user(a0, &buf) {
+                    len as i64
+                } else {
+                    EFAULT
+                }
+            }
+            SYS_READDIR => match self.read_scoped_path(a0, a1) {
+                Ok(dir) => match workspace.readdir(&dir) {
+                    Ok(entries) => write_sized_reply(&mut self.space, &entries, a2, a3),
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            },
             _ => ENOSYS,
         };
         self.context.set_syscall_return(reply);
@@ -671,11 +793,38 @@ pub fn start_json(body: &str) -> Result<String, String> {
     let memory_limit = parsed
         .get("memory_limit")
         .and_then(serde_json::Value::as_u64)
-        .map_or(DEFAULT_MEMORY_LIMIT, |n| (n as usize).clamp(1 << 20, DEFAULT_MEMORY_LIMIT));
+        .map_or(DEFAULT_MEMORY_LIMIT, |n| {
+            (n as usize).clamp(1 << 20, 768 << 20)
+        });
     let time_budget_ns = parsed
         .get("time_budget_ms")
         .and_then(serde_json::Value::as_u64)
-        .map_or(DEFAULT_TIME_BUDGET_NS, |ms| ms.clamp(50, 60_000) * 1_000_000);
+        .map_or(DEFAULT_TIME_BUDGET_NS, |ms| {
+            ms.clamp(50, 120_000) * 1_000_000
+        });
+    let mut inline_files: Vec<(String, Vec<u8>)> = Vec::new();
+    if let Some(arr) = parsed
+        .get("inline_files")
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in arr {
+            let pair = item
+                .as_array()
+                .ok_or_else(|| String::from("inline_files entries must be [path, utf8_text]"))?;
+            let ws_path = pair
+                .first()
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| String::from("invalid inline_files path"))?;
+            let content = pair
+                .get(1)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| String::from("invalid inline_files content"))?;
+            if !is_valid_rel_path(ws_path) {
+                return Err(String::from("invalid inline_files workspace path"));
+            }
+            inline_files.push((String::from(ws_path), content.as_bytes().to_vec()));
+        }
+    }
 
     let mut slot = worker_slot();
     if slot.busy() {
@@ -704,6 +853,11 @@ pub fn start_json(body: &str) -> Result<String, String> {
                         workspace
                             .insert("bin/worker.elf", seed)
                             .map_err(|e| format!("seed bin/worker.elf failed: {e}"))?;
+                    }
+                    for (ws_path, data) in inline_files {
+                        workspace
+                            .insert(&ws_path, data)
+                            .map_err(|e| format!("seed inline {ws_path} failed: {e}"))?;
                     }
                     if input_bytes > 0 {
                         let mut buf = vec![0u8; input_bytes];
@@ -845,4 +999,9 @@ pub fn status_json(id: u64) -> String {
         child_json,
         process::allocated()
     )
+}
+
+#[target_feature(enable = "rdrnd")]
+unsafe fn rdrand64_try(word: &mut u64) -> bool {
+    (0..8).any(|_| unsafe { core::arch::x86_64::_rdrand64_step(word) } == 1)
 }

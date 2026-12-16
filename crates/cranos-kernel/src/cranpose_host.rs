@@ -542,17 +542,6 @@ impl WindowRouter {
         changed
     }
 
-    pub fn raise_window_by_title<R: Renderer<Error: core::fmt::Debug>>(
-        &mut self,
-        shell: &mut AppShell<R>,
-        title: &str,
-    ) -> bool {
-        let Some(id) = self.windows.iter().find(|w| w.title == title).map(|w| w.id) else {
-            return false;
-        };
-        self.raise_window(shell, id)
-    }
-
     pub fn raise_window_matching<R: Renderer<Error: core::fmt::Debug>>(
         &mut self,
         shell: &mut AppShell<R>,
@@ -1441,10 +1430,6 @@ impl CranposeHost {
 
     pub fn key_event(&mut self, key: KeyCode, event_type: KeyEventType) -> bool {
         self.router.key_event(&mut self.shell, key, event_type)
-    }
-
-    pub fn raise_window_by_title(&mut self, title: &str) -> bool {
-        self.router.raise_window_by_title(&mut self.shell, title)
     }
 
     pub fn raise_window_matching(

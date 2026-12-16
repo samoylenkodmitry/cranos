@@ -971,6 +971,14 @@ fn show_chat(s: &mut UiShared) {
     s.notify();
 }
 
+fn is_builtin_window(id: desktop::AppId, title: &str, state: Option<cranpose::WindowState>) -> bool {
+    title == id.title() && !state.is_some_and(applications::owns_window_state)
+}
+
+fn raise_builtin_window(ui: &mut CranposeHost, id: desktop::AppId) -> bool {
+    ui.raise_window_matching(|title, state| is_builtin_window(id, title, state))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_discovered_model(
     idx: usize,
@@ -2516,10 +2524,7 @@ fn kernel_main(
                                     }
                                     let mut s = shared.borrow_mut();
                                     s.desktop.open_or_focus(id);
-                                    let _ = ui.raise_window_matching(|t, st| {
-                                        t == id.title()
-                                            && !st.is_some_and(applications::owns_window_state)
-                                    });
+                                    let _ = raise_builtin_window(&mut ui, id);
                                     if let (Some(x), Some(y), Some(w), Some(h)) = (
                                         tools::extract_json_u64(&payload, "x"),
                                         tools::extract_json_u64(&payload, "y"),
@@ -3339,6 +3344,7 @@ fn kernel_main(
                 UiAction::SendPrompt(text) => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) {
                         shared.borrow_mut().desktop.open_or_focus(desktop::AppId::Chat);
+                        let _ = raise_builtin_window(&mut ui, desktop::AppId::Chat);
                         let max_tok = shared.borrow().max_gen_tokens;
                         start_prompt(&shared, &mut session, text, false, false, max_tok);
                     }
@@ -3435,7 +3441,7 @@ fn kernel_main(
                         s.scroll_app_to_top(desktop::AppId::Models);
                         s.notify();
                     }
-                    let _ = ui.raise_window_by_title(desktop::AppId::Models.title());
+                    let _ = raise_builtin_window(&mut ui, desktop::AppId::Models);
                 }
                 UiAction::CloseModelChooser => {
                     let mut s = shared.borrow_mut();
@@ -3566,16 +3572,21 @@ fn kernel_main(
                     s.phase = SessionPhase::Idle;
                     s.desktop.open_or_focus(desktop::AppId::Models);
                     s.notify();
+                    drop(s);
+                    let _ = raise_builtin_window(&mut ui, desktop::AppId::Models);
                 }
                 UiAction::ToggleTriage => {
                     let opening = !shared.borrow().desktop.is_visible(desktop::AppId::Triage);
                     if opening {
                         let rep = forensics::triage_report();
-                        let mut s = shared.borrow_mut();
-                        s.triage_report = rep;
-                        s.desktop.open_or_focus(desktop::AppId::Triage);
-                        s.scroll_app_to_top(desktop::AppId::Triage);
-                        s.notify();
+                        {
+                            let mut s = shared.borrow_mut();
+                            s.triage_report = rep;
+                            s.desktop.open_or_focus(desktop::AppId::Triage);
+                            s.scroll_app_to_top(desktop::AppId::Triage);
+                            s.notify();
+                        }
+                        let _ = raise_builtin_window(&mut ui, desktop::AppId::Triage);
                     } else {
                         let mut s = shared.borrow_mut();
                         s.desktop.close(desktop::AppId::Triage);
@@ -3601,6 +3612,7 @@ fn kernel_main(
                                 s.triage_report.clone()
                             }
                         };
+                        let _ = raise_builtin_window(&mut ui, desktop::AppId::Chat);
                         let excerpt: String = report.chars().take(2400).collect();
                         let prompt = format!(
                             "Diagnose this live bare-metal hardware triage report. Highlight any critical hardware faults, explain the likely root causes, and list concrete rescue steps:\n\n{}",
@@ -3635,17 +3647,15 @@ fn kernel_main(
                         s.desktop.open_or_focus(id);
                         s.notify();
                     }
-                    let _ = ui.raise_window_matching(|t, st| {
-                        t == id.title() && !st.is_some_and(applications::owns_window_state)
-                    });
+                    let _ = raise_builtin_window(&mut ui, id);
                 }
                 UiAction::WinDockClick(id) => {
                     if id == desktop::AppId::Triage && shared.borrow().triage_report.is_empty() {
                         shared.borrow_mut().triage_report = forensics::triage_report();
                     }
-                    let top_builtin = ui.top_normal_window().is_some_and(|(t, st)| {
-                        t == id.title() && !st.is_some_and(applications::owns_window_state)
-                    });
+                    let top_builtin = ui
+                        .top_normal_window()
+                        .is_some_and(|(title, state)| is_builtin_window(id, title, state));
                     let now_focused = {
                         let mut s = shared.borrow_mut();
                         if s.desktop.is_focused(id) && top_builtin {
@@ -3658,9 +3668,7 @@ fn kernel_main(
                         s.desktop.is_focused(id)
                     };
                     if now_focused {
-                        let _ = ui.raise_window_matching(|t, st| {
-                            t == id.title() && !st.is_some_and(applications::owns_window_state)
-                        });
+                        let _ = raise_builtin_window(&mut ui, id);
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
@@ -3700,9 +3708,7 @@ fn kernel_main(
                         s.desktop.toggle_maximize(id);
                         s.notify();
                     }
-                    let _ = ui.raise_window_matching(|t, st| {
-                        t == id.title() && !st.is_some_and(applications::owns_window_state)
-                    });
+                    let _ = raise_builtin_window(&mut ui, id);
                 }
                 UiAction::WinMinimizeAll => {
                     let mut s = shared.borrow_mut();
@@ -3912,16 +3918,21 @@ fn kernel_main(
                     s.editor.ram_files = cranscript::ram_list();
                     s.desktop.open_or_focus(desktop::AppId::Editor);
                     s.notify();
+                    drop(s);
+                    let _ = raise_builtin_window(&mut ui, desktop::AppId::Editor);
                 }
                 UiAction::EditorOpen(path) => {
                     if let Some(src) = cranscript::ram_read(&path) {
                         let is_asm = path.ends_with(".asm") || path.ends_with(".s");
-                        let mut s = shared.borrow_mut();
-                        s.editor.load_source(&path, &src, is_asm);
-                        s.editor.dirty = false;
-                        s.editor.ram_files = cranscript::ram_list();
-                        s.desktop.open_or_focus(desktop::AppId::Editor);
-                        s.notify();
+                        {
+                            let mut s = shared.borrow_mut();
+                            s.editor.load_source(&path, &src, is_asm);
+                            s.editor.dirty = false;
+                            s.editor.ram_files = cranscript::ram_list();
+                            s.desktop.open_or_focus(desktop::AppId::Editor);
+                            s.notify();
+                        }
+                        let _ = raise_builtin_window(&mut ui, desktop::AppId::Editor);
                     }
                 }
                 UiAction::EditorSave => {
@@ -4054,31 +4065,38 @@ fn kernel_main(
                             )
                         };
                         shared.borrow_mut().desktop.open_or_focus(desktop::AppId::Chat);
+                        let _ = raise_builtin_window(&mut ui, desktop::AppId::Chat);
                         start_prompt(&shared, &mut session, prompt, false, false, max_tok);
                     }
                 }
                 UiAction::OpenSnippetInEditor { name, code, is_asm } => {
-                    let mut s = shared.borrow_mut();
-                    s.editor.load_source(&name, &code, is_asm);
-                    s.editor.ram_files = cranscript::ram_list();
-                    s.desktop.open_or_focus(desktop::AppId::Editor);
-                    s.desktop.show_toast(
-                        format!("Opened {} in Code Studio", name),
-                        cpu::now_nanos(),
-                    );
-                    s.notify();
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.editor.load_source(&name, &code, is_asm);
+                        s.editor.ram_files = cranscript::ram_list();
+                        s.desktop.open_or_focus(desktop::AppId::Editor);
+                        s.desktop.show_toast(
+                            format!("Opened {} in Code Studio", name),
+                            cpu::now_nanos(),
+                        );
+                        s.notify();
+                    }
+                    let _ = raise_builtin_window(&mut ui, desktop::AppId::Editor);
                 }
                 UiAction::RunCodeSnippet { code, is_asm } => {
-                    let mut s = shared.borrow_mut();
-                    s.editor.load_source(
-                        if is_asm { "snippet.asm" } else { "snippet.cs" },
-                        &code,
-                        is_asm,
-                    );
-                    s.editor.ram_files = cranscript::ram_list();
-                    s.desktop.open_or_focus(desktop::AppId::Editor);
-                    s.actions.push(UiAction::EditorRun);
-                    s.notify();
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.editor.load_source(
+                            if is_asm { "snippet.asm" } else { "snippet.cs" },
+                            &code,
+                            is_asm,
+                        );
+                        s.editor.ram_files = cranscript::ram_list();
+                        s.desktop.open_or_focus(desktop::AppId::Editor);
+                        s.actions.push(UiAction::EditorRun);
+                        s.notify();
+                    }
+                    let _ = raise_builtin_window(&mut ui, desktop::AppId::Editor);
                 }
                 UiAction::WebGo => {
                     let (q, eng) = {
@@ -4159,6 +4177,7 @@ fn kernel_main(
                 UiAction::AskAiAbout { title, excerpt } => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) && session.is_some() {
                         shared.borrow_mut().desktop.open_or_focus(desktop::AppId::Chat);
+                        let _ = raise_builtin_window(&mut ui, desktop::AppId::Chat);
                         let prompt = format!(
                             "Summarize the key points from `{}`:\n\n{}",
                             title, excerpt

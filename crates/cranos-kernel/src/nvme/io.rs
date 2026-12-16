@@ -1,5 +1,5 @@
 //! Synchronous and cooperative transfers share one bounded DMA region.
-use super::{BOUNCE_BYTES, NvmeCmd, NvmeController};
+use super::{NvmeCmd, NvmeController};
 
 impl NvmeController {
     // The queue must be available before we touch the PRP list. No caller
@@ -13,7 +13,7 @@ impl NvmeController {
         write: bool,
     ) -> Result<NvmeCmd, &'static str> {
         let bytes = count.checked_mul(sector).ok_or("invalid NVMe transfer")?;
-        if bytes == 0 || bytes > BOUNCE_BYTES.min(self.max_xfer_bytes) {
+        if bytes == 0 || bytes > self.max_xfer_bytes {
             return Err("invalid NVMe transfer");
         }
         let mut cmd = NvmeCmd::ZERO;
@@ -55,7 +55,7 @@ impl NvmeController {
             return Err("invalid NVMe sector size or transfer limit");
         }
         let ss = sector_size as u64;
-        let max_bounce_sectors = self.max_xfer_bytes.min(BOUNCE_BYTES) / sector_size;
+        let max_bounce_sectors = self.max_xfer_bytes / sector_size;
         while !src.is_empty() {
             let lba = byte_off / ss;
             let in_sec = (byte_off % ss) as usize;
@@ -97,7 +97,7 @@ impl NvmeController {
             return Err("invalid NVMe sector size or transfer limit");
         }
         let ss = sector_size as u64;
-        let max_bounce_sectors = self.max_xfer_bytes.min(BOUNCE_BYTES) / sector_size;
+        let max_bounce_sectors = self.max_xfer_bytes / sector_size;
         // A caller may free its destination as soon as a read times out.
         // DMA must stay inside the controller-owned buffer even for aligned
         // requests. Copy into the destination only after a matching completion.

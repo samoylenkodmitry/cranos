@@ -39,7 +39,7 @@ The [driver](../crates/cranos-kernel/src/nvme/background.rs) uses its own DMA bu
 
 The [command queue](../crates/cranos-kernel/src/nvme/queue.rs) holds the DMA buffer after a read timeout. A new request checks for a successful completion with the original command ID. The driver discards the late result before it starts the new request. An absent completion blocks reuse. An unexpected ID or a failed late completion retires the queue until reset. A timed-out write or flush also requires reset because its commit status remains unknown. The driver never retries that write.
 
-The [synchronous path](../crates/cranos-kernel/src/nvme/io.rs) uses the same controller-owned DMA region as the cooperative path. This includes aligned reads for Linux home volumes. The driver copies the data into the caller's memory after a successful completion. Large aligned reads incur an extra copy and use chunks of at most 128 KiB. Live device removal and controller reset still need separate tests.
+The [synchronous path](../crates/cranos-kernel/src/nvme/io.rs) uses the same controller-owned DMA region as the cooperative path. This includes aligned reads for Linux home volumes. The driver copies the data into the caller's memory after a successful completion. Large aligned reads incur an extra copy. The controller reserves up to 512 KiB for each synchronous transfer. The cooperative path retains its 128 KiB limit. Live device removal and controller reset still need separate tests.
 
 The [host tests](../crates/cranos-runtime/tests/nvme_queue.rs) simulate queue memory and time. Run them with `cargo +nightly test -p cranos-runtime --test nvme_queue`.
 

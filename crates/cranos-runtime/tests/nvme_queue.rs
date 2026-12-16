@@ -190,6 +190,20 @@ fn cancelled_background_read_protects_dma_across_both_paths() {
     }
     assert_eq!(data, [0x67; 4096]);
     assert_eq!((rings.tail, rings.head), (3, 3));
+    {
+        let mut request = std::pin::pin!(background::transfer(0, 0, &mut data, false));
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        rings.cq[3][3] = 0x30004;
+        assert!(background::poll());
+        assert_eq!(
+            request.as_mut().poll(&mut cx),
+            Poll::Ready(Err("NVMe command failed"))
+        );
+    }
+    assert_eq!((rings.tail, rings.head), (4, 4));
+    unsafe {
+        (&mut *(&raw mut NVME_CTRLS))[0].prepare_sync().unwrap();
+    }
     unsafe {
         NVME_CTRLS = Vec::new();
         NVME_DISKS = Vec::new();

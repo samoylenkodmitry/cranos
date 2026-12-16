@@ -1,7 +1,7 @@
 //! Cooperative I/O on the desktop core. One outstanding command owns the
 //! controller's queue, PRP list and bounce buffer. Only the controller sees
 //! the DMA address. No reference to the submitter survives a poll.
-use super::{BOUNCE_BYTES, NVME_CTRLS, NVME_DISKS, NvmeCmd, NvmeController, cpu};
+use super::{NVME_CTRLS, NVME_DISKS, NvmeCmd, NvmeController, cpu};
 use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
@@ -102,10 +102,9 @@ impl NvmeController {
                     .timeout(command.cid, matches!(command.op, Operation::Read(_)));
                 Err("NVMe command timeout")
             }
-            Some(Err(error)) => {
-                self.io_q.retire();
-                Err(error)
-            }
+            // A matching error status completes the DMA. The queue itself
+            // retires on a mismatched command ID.
+            Some(Err(error)) => Err(error),
             Some(Ok(_)) => match command.op {
                 Operation::Read(len) => {
                     let bytes =
@@ -194,7 +193,7 @@ pub(crate) async fn transfer(
         {
             return Err("invalid NVMe page range");
         }
-        let chunk = ctrl.max_xfer_bytes.min(BOUNCE_BYTES) / PAGE * PAGE;
+        let chunk = ctrl.max_xfer_bytes.min(128 * 1024) / PAGE * PAGE;
         if chunk == 0 {
             return Err("invalid NVMe transfer limit");
         }

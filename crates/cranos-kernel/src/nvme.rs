@@ -21,8 +21,6 @@ use queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
 
-const BOUNCE_BYTES: usize = 128 * 1024; // 128 KiB aligned DMA bounce buffer
-
 #[derive(Clone, Debug)]
 pub struct PciDeviceInfo {
     pub bus: u8,
@@ -288,7 +286,6 @@ fn init_one_nvme(
     let iocq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
     let id_buf = mem::alloc_dma_zeroed(4096, 4096)?;
     let prp_list_phys = mem::alloc_dma_zeroed(4096, 4096)?;
-    let bounce_phys = mem::alloc_dma_zeroed(BOUNCE_BYTES, 4096)?;
 
     // 3. Configure AQA, ASQ, ACQ and enable controller (CC.EN = 1, MPS=0, IOSQES=6, IOCQES=4)
     let aqa = (((Q_DEPTH - 1) as u32) << 16) | ((Q_DEPTH - 1) as u32);
@@ -348,6 +345,13 @@ fn init_one_nvme(
         (4096usize << (mdts.min(8) as usize)).min(512 * 1024)
     } else {
         256 * 1024
+    };
+    // Keep the old maximum read size when possible. A smaller allocation
+    // still supports every sector size on machines with fragmented memory.
+    let (max_xfer_bytes, bounce_phys) = match mem::alloc_dma_zeroed(max_xfer_bytes, 4096) {
+        Some(buffer) => (max_xfer_bytes, buffer),
+        None if max_xfer_bytes > 128 * 1024 => (128 * 1024, mem::alloc_dma_zeroed(128 * 1024, 4096)?),
+        None => return None,
     };
     let nn = u32::from_le_bytes([id_bytes[516], id_bytes[517], id_bytes[518], id_bytes[519]])
         .clamp(1, 8);

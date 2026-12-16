@@ -3659,7 +3659,10 @@ impl NetStack {
             Action::Timeout => {
                 self.acquiring = None;
                 self.next_probe = cpu::now_nanos().saturating_add(2_000_000_000);
-                if self.ip == [0; 4] && let Some(lease) = self.fallback {
+                if self.ip == [0; 4]
+                    && let Some(lease) = self.fallback
+                    && self.nic.link_status().0
+                {
                     self.set_address(lease, false);
                 }
             }
@@ -3705,15 +3708,19 @@ impl NetStack {
         }
         let starting = self.link_deadline != 0;
         if !self.nic.link_status().0 {
-            if starting && let Some(i) = self.alternatives.iter().position(|nic| nic.link_status().0) {
+            if let Some(i) = self.alternatives.iter().position(|nic| nic.link_status().0) {
                 core::mem::swap(&mut self.nic, &mut self.alternatives[i]);
             } else {
-                if starting && now >= self.link_deadline {
+                // A timeout reduces polling frequency. Keep checking all
+                // controllers until one can actually use the address.
+                if now >= self.link_deadline {
                     self.link_deadline = 0;
-                    self.address_action(dhcp::Action::Timeout);
-                } else {
-                    self.next_probe = now.saturating_add(if starting { 10_000_000 } else { 2_000_000_000 });
                 }
+                self.next_probe = now.saturating_add(if self.link_deadline != 0 {
+                    10_000_000
+                } else {
+                    2_000_000_000
+                });
                 return;
             }
         }

@@ -134,7 +134,7 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, memory_mib=4096, volumes=(), virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None, no_vnc=False, nvme_monitor=None, netdev=None, before_start=None):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, memory_mib=4096, volumes=(), virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None, no_vnc=False, nvme_monitor=None, netdev=None, before_start=None, extra_nics=()):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -168,6 +168,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         "-drive", f"if=pflash,format=raw,file={variables}",
         "-drive", f"id=esp,if=none,format=raw,file={image}{esp_limit}",
         "-device", "nvme,drive=esp,serial=TASKTEST",
+        *extra_nics,
         "-netdev", netdev or f"user,id=n,restrict={'off' if allow_web else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080{extra}",
         "-device", "e1000,netdev=n,id=ethernet", "-vga", "std", "-display", "none",
         "-serial", f"file:{log}", "-monitor", "none", "-no-reboot",

@@ -141,7 +141,7 @@ impl NativeBuildSpec {
                 "native_process: --exec is only supported with standalone layout",
             )),
             _ => Err(format!(
-                "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', or 'build --sandbox')",
+                "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', or 'build --frozen SHA256 [--exec]')",
                 raw.trim()
             )),
         }

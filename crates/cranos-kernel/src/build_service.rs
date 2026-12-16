@@ -261,7 +261,7 @@ async fn run_native_workspace(
             hex(source),
             hex(plan.snapshot),
             hex(pin),
-            plan.units.len()
+            plan.invocations(false).len()
         );
         (ws, plan, info)
     } else {
@@ -304,13 +304,7 @@ async fn run_native_workspace(
     let mut rustc_slices = 0u64;
     let mut rustc_peak = 0usize;
     let mut compiler_log = String::new();
-    let compiled_artifact = if is_sandbox {
-        "tmp/libapp.rlib"
-    } else {
-        "tmp/libapp.a"
-    };
-    for i in 0..plan.units.len() {
-        let (rustc_args, output) = plan.invocation(i, is_sandbox);
+    for (i, (rustc_args, output)) in plan.invocations(is_sandbox).enumerate() {
         let rustc_cfg = WorkerConfig {
             args: rustc_args,
             env: alloc::vec![(String::from("RUSTC_BOOTSTRAP"), String::from("1"))],
@@ -352,10 +346,11 @@ async fn run_native_workspace(
             .seal_output(&output)
             .map_err(|_| format!("native compiler did not produce {output}"))?;
         for chunk in [comp_out, comp_err] {
-            if !chunk.trim().is_empty()
-                && compiler_log.len() < cranos_runtime::worker::MAX_STDIO_BYTES
-            {
-                compiler_log.push_str(chunk.trim_end());
+            let text = chunk.trim_end();
+            let remaining = cranos_runtime::worker::MAX_STDIO_BYTES - compiler_log.len();
+            if !text.is_empty() && remaining > 1 {
+                let end = text.floor_char_boundary(remaining - 1);
+                compiler_log.push_str(&text[..end]);
                 compiler_log.push('\n');
             }
         }
@@ -379,7 +374,7 @@ async fn run_native_workspace(
     }
     ld_args.push(String::from("-o"));
     ld_args.push(String::from("out/app.elf"));
-    ld_args.push(String::from(compiled_artifact));
+    ld_args.push(String::from(Plan::output(is_sandbox)));
     ld_args.push(sysroot.core_rlib);
     ld_args.push(sysroot.builtins_rlib);
 

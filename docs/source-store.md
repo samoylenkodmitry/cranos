@@ -1,6 +1,6 @@
 # Pinned source snapshots
 
-A source store shares file contents across revisions. The publisher exports one Git commit and an explicit Cargo lockfile. It ignores the developer's working files. The snapshot contains the workspace under `cranos/`, the vendored packages under `vendor/` and a copy of the standard library lockfile under `rust-src.lock`. The file `snapshot.json` identifies the Git commit and rustc revision.
+A source store shares file contents across revisions. The publisher exports one Git commit with its tracked Cargo.lock. It ignores the developer's working files. The snapshot contains the workspace under `cranos/`, the vendored packages under `vendor/` and a copy of the standard library lockfile under `rust-src.lock`. The file `snapshot.json` identifies the Git commit and rustc revision.
 
 The publisher uses the installed rust-src manifest as a second input to Cargo. A workspace and its standard library can require different versions of a crate. A workspace-only export of revision `6458bf9` missed the `cfg-if` version required by the standard library. Both versions can coexist in the versioned vendor directory.
 
@@ -41,4 +41,41 @@ Each regular file occupies `objects/<lowercase SHA-256>`. The index is another o
 
 The runtime reader checks each payload again before use. A worker can receive a selection of read-only files through `Index::grant`. A selection must fit the existing workspace quota. Cancellation discards the partial workspace. The host checkout uses the same reader for the complete tree.
 
-The [build volume](build-volume.md) holds compiled target libraries separately. This source store supplies build inputs. The native compiler still needs a storage backend and build isolation before it can consume an arbitrary workspace on CranOS. The [roadmap](https://github.com/samoylenkodmitry/cranos/issues/173) tracks those gates.
+The [build volume](build-volume.md) holds compiled target libraries separately. This source store supplies build inputs. The native compiler consumes selected source files through a frozen build volume. Arbitrary workspaces still require build isolation. The [roadmap](https://github.com/samoylenkodmitry/cranos/issues/173) tracks those gates.
+
+## Native compilation from a frozen graph
+
+The publisher restores the selected snapshot under a new temporary directory. Cargo resolves one binary or example with an empty cache and the frozen lockfile. Its unit graph supplies the active features and the dependency names for the hosted target. The exporter converts Cargo paths to snapshot-relative paths. It sorts edges by their imported name and emits the dependencies before each consumer.
+
+The host performs dependency resolution. Each compiler invocation runs in its own CranOS worker. The final worker links a static executable. The kernel reports the source snapshot and the exact compiler manifest in the build result. The source volume pin covers the plan and every selected input. The snapshot ID in the plan records the publisher's provenance. The reader verifies the selected bytes against the volume pin. It does not reconstruct the publisher's full Cargo graph.
+
+The following example uses a [compiler volume](build-volume.md) that contains both bin/rustc and bin/ld. The caller supplies its manifest digest in COMPILER_PIN.
+
+```sh
+set -eu
+channel=nightly-2026-10-03
+store=$(mktemp -d)
+pin=$(python3 -B scripts/pack_source_store.py "$store" --toolchain "$channel")
+cargo +"$channel" build --locked -p cranos-runtime --example unpack_source_store
+frozen=$(python3 -B scripts/freeze_build.py "$store/source.img" \
+    --toolchain "$channel" --extractor target/debug/examples/unpack_source_store \
+    --store "$store" --snapshot "$pin" --compiler "$COMPILER_PIN" \
+    --package cranos-boot-info --example sha256)
+python3 -B scripts/test_frozen_boot.py --efi dist/cranos.efi \
+    --compiler "$COMPILER_IMAGE" --compiler-pin "$COMPILER_PIN" \
+    --source "$store/source.img" --pin "$frozen"
+```
+
+A running system needs the source and compiler images as separate NVMe namespaces. The caller verifies the compiler volume through `/build/toolchain/verify`. The `vm_exec` tool accepts `backend=native_process` and `cmd="build --frozen SHA256"`. The caller substitutes the source volume pin for SHA256. The optional `--exec` suffix runs the executable. Frozen builds import no RAM files. A request that adds RAM inputs fails. Each successful compiler step seals its output read-only and drops scratch files. Cancellation discards the workspace. Pinned artifacts survive a later failure.
+
+### Current scope
+
+The root uses the hosted worker ABI and the supplied cranos_hosted library. Dependencies use ordinary target libraries. The example computes a SHA-256 digest with cranos-boot-info and the vendored hex crate. Its desktop build reads stdin. The native test runs with empty stdin. The test checks its output against Python hashlib and compares three clean ELF hashes. QEMU permits loopback control through a restricted virtual NIC. The test attaches no Linux builder disk.
+
+The publisher rejects build scripts and procedural macros. The first format covers Rust sources under each package's src directory plus the entry point. A main.rs outside src also brings its sibling modules. The reader grants these files to the whole build. Cargo package environment variables and custom compiler flags have no representation in this version. The worker uses the platform's fixed compiler settings. The plan supports up to 32 units with 32 feature and dependency arguments per unit. The publisher limits the projection to 960 input files and 16 MiB. The combined workspace also needs space for the sysroot and intermediate artifacts.
+
+### Source volume format
+
+The first 4096-byte page holds `CRANSRC1`, a little-endian u32 index length and the index SHA-256. The remaining header bytes are zero. The next pages contain a source index of at most 128 KiB in the format above. Each distinct object starts on a page boundary in order of first appearance. The reader derives offsets from the verified index. The final page ends at the namespace boundary.
+
+The `plan` object starts with `v1 COMPILER_PIN SNAPSHOT_PIN`. Each subsequent row contains a crate name, edition and source path. Optional fields use `+feature` or `alias=earlier_unit_number` with zero-based indices. Every dependency must contribute to the last unit. The kernel constructs the compiler arguments from these typed fields.

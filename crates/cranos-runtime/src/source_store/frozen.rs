@@ -49,7 +49,7 @@ impl Volume {
         };
         let index = Index::parse(&bytes).await?;
         if index.total_bytes() > MAX_BYTES
-            || index.find(LOCK).is_none()
+            || index.find(LOCK).is_none_or(|f| f.size == 0)
             || index.find(PLAN).is_none_or(|f| f.size > 32768)
         {
             return Err("invalid frozen source selection");
@@ -113,15 +113,15 @@ impl Volume {
 
 pub struct Plan {
     pub snapshot: Id,
-    pub units: Vec<Unit>,
+    units: Vec<Unit>,
 }
 
-pub struct Unit {
-    pub name: String,
-    pub edition: String,
-    pub path: String,
-    pub features: Vec<String>,
-    pub deps: Vec<(String, usize)>,
+struct Unit {
+    name: String,
+    edition: String,
+    path: String,
+    features: Vec<String>,
+    deps: Vec<(String, usize)>,
 }
 
 fn ident(s: &str) -> bool {
@@ -213,12 +213,9 @@ impl Plan {
         Ok(Self { snapshot, units })
     }
 
-    pub fn archive(&self, i: usize) -> String {
+    fn archive(&self, i: usize) -> String {
         format!("tmp/lib{}-{i}.rlib", self.units[i].name)
     }
-}
-
-impl Plan {
     /// The ordinary single-file compiler also uses the same invocation builder.
     pub fn single(path: &str) -> Self {
         Self {
@@ -233,15 +230,28 @@ impl Plan {
         }
     }
 
-    pub fn invocation(&self, i: usize, sandbox: bool) -> (Vec<String>, String) {
+    pub fn invocations(
+        &self,
+        sandbox: bool,
+    ) -> impl ExactSizeIterator<Item = (Vec<String>, String)> {
+        (0..self.units.len()).map(move |i| self.invocation(i, sandbox))
+    }
+
+    pub fn output(sandbox: bool) -> &'static str {
+        if sandbox {
+            "tmp/libapp.rlib"
+        } else {
+            "tmp/libapp.a"
+        }
+    }
+
+    fn invocation(&self, i: usize, sandbox: bool) -> (Vec<String>, String) {
         let root = i + 1 == self.units.len();
         let unit = &self.units[i];
         let output = if !root {
             self.archive(i)
-        } else if sandbox {
-            "tmp/libapp.rlib".into()
         } else {
-            "tmp/libapp.a".into()
+            Self::output(sandbox).into()
         };
         let mut args = vec![
             "/bin/rustc".into(),

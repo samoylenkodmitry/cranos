@@ -305,7 +305,7 @@ pub(crate) async fn read_index(
         || header[44..].iter().any(|&byte| byte != 0)
         || PAGE + align(len)? > source.size()
     {
-        return Err("invalid volume header");
+        return Err("invalid build volume header");
     }
     let mut index = vec![0; align(len)?];
     source.read(PAGE, &mut index).await?;

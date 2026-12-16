@@ -34,7 +34,7 @@ def project(root, dest, snapshot, toolchain, graph, metadata):
     """Normalize paths and edge indices. Never forward Cargo command lines to a worker."""
     if graph["version"] != 1 or len(graph["roots"]) != 1 or not 1 <= len(graph["units"]) <= 32:
         raise ValueError("expected one root and up to 32 units")
-    packages = {p["id"]: Path(p["manifest_path"]) for p in metadata["packages"]}
+    packages = {p["id"]: Path(p["manifest_path"]).resolve() for p in metadata["packages"]}
     lines = [f"v1 {check_pin(toolchain)} {check_pin(snapshot)}"]
     selected = {root / "cranos/Cargo.lock", root / "cranos/Cargo.toml"}
     active = set()
@@ -56,11 +56,12 @@ def project(root, dest, snapshot, toolchain, graph, metadata):
             raise ValueError(f"unsupported host step or crate type: {target['name']} {target['kind']}")
         active.add(i)
         manifest = packages[unit["pkg_id"]]
-        entry = Path(target["src_path"])
+        entry = Path(target["src_path"]).resolve()
         rel = entry.relative_to(root).as_posix()
         if (not entry.is_relative_to(manifest.parent) or not entry.is_file()
                 or not rel.endswith(".rs") or any(c.isspace() for c in rel)):
             raise ValueError("unsupported crate entry")
+        manifest.relative_to(root)
         selected.update([manifest, entry])
         # Include modules and embedded data only from this source directory.
         src = manifest.parent / "src"

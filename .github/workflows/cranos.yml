@@ -18,10 +18,17 @@ jobs:
         run: |
           set -euo pipefail
           store="$RUNNER_TEMP/source-store"
-          if [ ! -f Cargo.lock ]; then cargo +nightly generate-lockfile; fi
-          pin=$(python3 -B scripts/pack_source_store.py "$store" --lockfile Cargo.lock)
+          python3 -B scripts/test_freeze_build.py
+          pin=$(python3 -B scripts/pack_source_store.py "$store")
           cargo +nightly run --locked -p cranos-runtime --example unpack_source_store -- \
             "$store" "$pin" "$store/tree"
+          # Exercise the real Cargo unit graph with a fixture compiler identity.
+          frozen=$(python3 -B scripts/freeze_build.py "$store/source.img" \
+            --extractor target/debug/examples/unpack_source_store --store "$store" \
+            --snapshot "$pin" --compiler "$(printf '%064d' 1)" \
+            --package cranos-boot-info --example sha256)
+          CRANOS_TEST_VOLUME="$store/source.img" CRANOS_TEST_PIN="$frozen" \
+            cargo +nightly test --locked -p cranos-runtime --test frozen -- --ignored
           cd "$store/tree/cranos"
           export CARGO_HOME="$(mktemp -d)" CARGO_NET_OFFLINE=true
           cargo +nightly metadata --all-features --frozen --format-version 1 >/dev/null
@@ -49,7 +56,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-unknown-uefi
       - run: python3 scripts/audit_sass.py
-      - run: cargo +nightly test -p cranos-runtime -p cranos-window -p cranos-boot-info
+      - run: cargo +nightly test --locked -p cranos-runtime -p cranos-window -p cranos-boot-info
       - run: python3 scripts/test_source_store.py
       - name: Link generated button code at the sandbox address
         run: |

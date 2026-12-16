@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 import re
 import shutil
+import struct
 import tempfile
 import time
 
@@ -24,7 +25,7 @@ def run(tmp, args):
     build_image(str(args.efi), str(esp), None, net_cfg=NETWORK)
     command = "build --frozen " + args.pin
 
-    def boot(port):
+    def activate(port):
         client = CranosClient("127.0.0.1", port)
         scan = post_json(client, ROOT + "/verify", {"sha256": args.compiler_pin})
         status = wait_scan(client, scan["id"])
@@ -33,6 +34,10 @@ def run(tmp, args):
         def build(cmd=command, action="run", **extra):
             return call_tool(client, "vm_exec", action=action, backend="native_process", cmd=cmd, **extra)
 
+        return client, build
+
+    def boot(port):
+        client, build = activate(port)
         missing = build("build --frozen " + "0" * 64)
         assert "pinned frozen source volume not found" in missing, missing
         call_tool(client, "write_file", path="/ram/src/main.rs", content="compile_error!(\"ambient\");")
@@ -66,6 +71,30 @@ def run(tmp, args):
         print("PASS frozen build repeatability, input isolation, cancellation and pin retention", flush=True)
 
     probe(tmp, esp, volumes=(compiler, source), virtual_clock=True, memory_mib=4096, exercise=boot)
+
+    def rejection(volumes, expected):
+        def check(port):
+            client, build = activate(port)
+            failure = build(command + " --exec")
+            assert failure.startswith("error:") and expected in failure, failure
+            assert "CRANOS_LD_EXEC" not in failure
+            assert get_json(client, "/worker/stats")["allocated_bytes"] == 0
+            print("PASS rejected " + expected, flush=True)
+
+        probe(tmp, esp, volumes=(compiler, *volumes), virtual_clock=True, memory_mib=4096, exercise=check)
+
+    duplicate = tmp / "duplicate.img"
+    shutil.copyfile(source, duplicate)
+    rejection((source, duplicate), "ambiguous frozen source volume")
+    # Damage one byte of the first payload. The index and its pin remain intact.
+    with source.open("r+b") as image:
+        size, = struct.unpack_from("<I", image.read(12), 8)
+        offset = 4096 + ((size + 4095) // 4096) * 4096
+        image.seek(offset)
+        byte = image.read(1)[0]
+        image.seek(offset)
+        image.write(bytes([byte ^ 1]))
+    rejection((source,), "invalid source object")
 
 
 if __name__ == "__main__":

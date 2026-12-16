@@ -16,6 +16,7 @@ pub mod nvenc_bridge;
 pub mod venus_bridge;
 pub mod video_meter;
 pub mod vr_bus;
+pub mod vr_presentation;
 pub mod guest;
 pub mod guest_memory;
 pub mod guest_net;

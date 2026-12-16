@@ -2495,6 +2495,31 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         }
                     }
                 }
+                net::PendingHttpAction::VrSetStream { conn_idx, payload } => {
+                    match vr_host::update_stream_config(&payload) {
+                        Ok(json_body) => {
+                            let body = format!("{json_body}\n");
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                        Err(err) => {
+                            let body = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&err)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "400 Bad Request",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                    }
+                }
             }
         }
 

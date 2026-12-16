@@ -1002,6 +1002,10 @@ pub enum PendingHttpAction {
     VrPairDeny {
         conn_idx: usize,
     },
+    VrSetStream {
+        conn_idx: usize,
+        payload: String,
+    },
 }
 
 pub mod guest;
@@ -3380,6 +3384,15 @@ impl NetStack {
         } else if method == "GET" && path_base == "/vr/status" {
             let body = format!("{}\n", crate::vr_host::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/vr/stream" {
+            let body = format!("{}\n", crate::vr_host::stream_config_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vr/stream" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::VrSetStream {
+                conn_idx,
+                payload: String::from(body_part),
+            });
         } else if method == "GET" && path_base == "/vr/captures" {
             let body = format!("{}\n", crate::vr_captures::list_captures_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

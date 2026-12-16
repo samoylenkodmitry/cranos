@@ -25,8 +25,13 @@ use cranos_runtime::host_desktop::{
     TrackedWindow,
 };
 use cranos_runtime::host_nvenc::HostNvencEvent;
-use cranos_runtime::video_meter::VideoMeter;
 use cranos_runtime::usb_ipv6::{UsbIpv6Event, UsbIpv6Stack};
+use cranos_runtime::video_meter::VideoMeter;
+use cranos_runtime::vr_bus::Codec as BusCodec;
+use cranos_runtime::vr_presentation::{
+    BITRATE_PRESETS_MBPS, FrameTimingStats, GameHorizon, GamePredictor, MotionPose,
+    REFRESH_PRESETS, SCALE_PRESETS, StreamPreferences,
+};
 use cranvr_common::menu::{
     Button, Buttons, Choice, ChoiceShape, Item, Opt, Page, Request, Style, Toggle, Tone,
 };
@@ -46,7 +51,7 @@ use cranvr_proto::message::{
     negotiate, window_stream,
 };
 use cranvr_proto::session::{HostSessionCore, HostSessionEvent, SessionMediaMode};
-use cranvr_proto::wire::{Codec, Pose, Rect};
+use cranvr_proto::wire::{Codec, Motion, Pose, Rect};
 
 use crate::desktop_bridge::{self, DesktopStateView};
 use crate::gpu_bridge::{self, HostVrServiceLease};
@@ -265,6 +270,9 @@ struct ActiveSession {
     client_capture_rx: BareMetalClientCaptureReceiver,
     displays: VideoMeter,
     eyes: VideoMeter,
+    timing: FrameTimingStats,
+    game_horizon: GameHorizon,
+    game_predictor: GamePredictor,
     discovery_replies_session: u64,
 }
 
@@ -304,6 +312,9 @@ impl ActiveSession {
             client_capture_rx: BareMetalClientCaptureReceiver::default(),
             displays: VideoMeter::default(),
             eyes: VideoMeter::default(),
+            timing: FrameTimingStats::new(),
+            game_horizon: GameHorizon::new(),
+            game_predictor: GamePredictor::new(),
             discovery_replies_session: 0,
         }
     }
@@ -373,7 +384,8 @@ struct VrHostState {
     scale_scratch: Vec<u8>,
     nal_scratch: Vec<u8>,
 
-    // Diagnostic counters.
+    // Diagnostic counters & persisted headset presentation preferences.
+    stream_prefs: StreamPreferences,
     discovery_replies: u64,
     sessions_accepted: u64,
 }
@@ -404,6 +416,7 @@ impl VrHostState {
             capture_scratch: Vec::new(),
             scale_scratch: Vec::new(),
             nal_scratch: Vec::new(),
+            stream_prefs: StreamPreferences::new(),
             discovery_replies: 0,
             sessions_accepted: 0,
         }
@@ -885,19 +898,8 @@ impl VrHostState {
         };
         let transport = sess.transport;
         let is_cable = transport.is_cable() || caps.cable;
-        let target_eye_width = cranos_runtime::vr_bus::unfoveated_eye_width(caps.eye_size);
-        let wishes = HostWishes {
-            eye_width: target_eye_width,
-            eye_width_unfoveated: target_eye_width,
-            refresh_hz: 120.0,
-            bitrate_bps: if is_cable { 120_000_000 } else { 80_000_000 },
-            codecs: vec![Codec::Hevc, Codec::H264],
-            foveation: None,
-            full_range: true,
-            slices: 1,
-        };
         let mut out_tcp = Vec::new();
-        let mut stream = match negotiate(&wishes, &caps) {
+        let stream = match negotiate_stream(self.stream_prefs, &caps, is_cable) {
             Ok(s) => s,
             Err(reason) => {
                 sess.core.reject(reason, &mut out_tcp);
@@ -906,19 +908,6 @@ impl VrHostState {
                 return;
             }
         };
-        if !cranos_runtime::vr_bus::is_valid_nvenc_eye_size(stream.eye_size) {
-            sess.core.reject(
-                RejectReason::Other(format!(
-                    "unsupported eye size {}x{} (NVENC requires even 64..=2048 x 64..=4096)",
-                    stream.eye_size[0], stream.eye_size[1]
-                )),
-                &mut out_tcp,
-            );
-            self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
-            self.teardown_session("negotiated eye size outside NVENC bounds", now_ns, outbox);
-            return;
-        }
-        stream.audio = Some(AudioFormat::HOST_CAPTURE);
         let (mode, shard_len) = if caps.tcp_only {
             (SessionMediaMode::Tcp, HYBRID_TCP_SHARD_LEN)
         } else if transport.is_cable() {
@@ -972,8 +961,18 @@ impl VrHostState {
         if sess.desktop_grant_id.is_none() {
             sess.desktop_grant_id = Some(desktop_bridge::grant_host_desktop());
         }
-        if let (Some(caps), Some(stream)) = (sess.caps.clone(), sess.stream.clone()) {
-            vr_runtime::on_session_connected(caps, stream);
+        let mut reconciled_stream_update: Option<StreamParams> = None;
+        if let Some(caps) = sess.caps.clone() {
+            let is_cable = transport.is_cable() || caps.cable;
+            if let Ok(desired) = negotiate_stream(self.stream_prefs, &caps, is_cable)
+                && sess.stream.as_ref() != Some(&desired)
+            {
+                sess.stream = Some(desired.clone());
+                reconciled_stream_update = Some(desired);
+            }
+            if let Some(stream) = sess.stream.clone() {
+                vr_runtime::on_session_connected(caps, stream);
+            }
         }
         let (disp_w, disp_h) = fb::screen_dims();
         let display_list = DisplayList {
@@ -988,6 +987,11 @@ impl VrHostState {
         };
         let (game_runs, game_screen, tracking_wish, mic_wanted) = vr_runtime::initial_sync();
         let mut out_tcp = Vec::new();
+        if let Some(updated) = reconciled_stream_update {
+            let _ = sess
+                .core
+                .send_control(&HostMsg::StreamUpdate(updated), &mut out_tcp);
+        }
         let _ = sess
             .core
             .send_control(&HostMsg::Displays(display_list), &mut out_tcp);
@@ -1023,7 +1027,7 @@ impl VrHostState {
             .and_then(|g| desktop_bridge::state_snapshot(g).ok())
             .map(|s| s.catalog)
             .unwrap_or_default();
-        let menu_json = build_menu_json(sess, &catalog);
+        let menu_json = build_menu_json(sess, self.stream_prefs, &catalog);
         sess.last_menu_json = menu_json.clone();
         let _ = sess
             .core
@@ -1128,6 +1132,11 @@ impl VrHostState {
             ClientMsg::TrackingOffer(f) => vr_runtime::push_tracking_offer(f),
             ClientMsg::Focus(focus) => {
                 vr_runtime::push_focus(focus);
+                if focus != Focus::Focused
+                    && let Some(sess) = self.session.as_mut()
+                {
+                    sess.game_predictor.reset();
+                }
                 if focus == Focus::Hidden
                     && let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id)
                 {
@@ -1216,7 +1225,53 @@ impl VrHostState {
                     sess.parity.on_report(&report);
                 }
             }
-            ClientDatagram::Tracking(t) => vr_runtime::push_tracking(t),
+            ClientDatagram::Tracking(mut t) => {
+                if let Some(sess) = self.session.as_mut() {
+                    sess.game_horizon
+                        .note_tracking_sample(t.sample_time, t.display_time);
+                    if self.stream_prefs.predict_poses && vr_runtime::is_game_running() {
+                        let horizon_s = sess.game_horizon.median_seconds().unwrap_or(0.0);
+                        if horizon_s > 0.0 {
+                            t.head = pose_to_motion(GamePredictor::predict_head(
+                                &motion_to_pose(&t.head),
+                                horizon_s,
+                            ));
+                        }
+                        predict_hand(
+                            &mut sess.game_predictor,
+                            0,
+                            t.display_time,
+                            horizon_s,
+                            &mut t.left_grip,
+                            &mut t.left_aim,
+                        );
+                        predict_hand(
+                            &mut sess.game_predictor,
+                            1,
+                            t.display_time,
+                            horizon_s,
+                            &mut t.right_grip,
+                            &mut t.right_aim,
+                        );
+                    }
+                }
+                vr_runtime::push_tracking(t);
+            }
+            ClientDatagram::FrameTiming(ft) => {
+                if ft.stream == 0
+                    && vr_runtime::is_game_running()
+                    && let Some(sess) = self.session.as_mut()
+                {
+                    sess.timing.record(
+                        ft.received,
+                        ft.decode_end,
+                        ft.display_time,
+                        ft.tracking_sample,
+                    );
+                    sess.game_horizon
+                        .on_frame_shown(ft.tracking_sample, ft.display_time);
+                }
+            }
             ClientDatagram::InputHold(ih) => vr_runtime::push_input_hold(ih),
             ClientDatagram::Microphone(mic) => vr_runtime::push_microphone(mic),
             ClientDatagram::DisplayMouse { stream, mouse } => {
@@ -1275,7 +1330,6 @@ impl VrHostState {
                 }
             }
             ClientDatagram::Hello { .. }
-            | ClientDatagram::FrameTiming(_)
             | ClientDatagram::Pong(_)
             | ClientDatagram::Hands(_)
             | ClientDatagram::Body(_)
@@ -1605,7 +1659,20 @@ impl VrHostState {
                 }
             },
             Request::Set { id, value, .. } => {
-                if let Some(sess) = self.session.as_mut() {
+                if id.starts_with("stream.") {
+                    let prev = self.stream_prefs;
+                    match self.stream_prefs.apply_setting(&id, &value) {
+                        Ok(true) => match self.apply_stream_prefs() {
+                            Ok(msg) => notice = Some(msg),
+                            Err(err) => {
+                                self.stream_prefs = prev;
+                                notice = Some(err);
+                            }
+                        },
+                        Ok(false) => {}
+                        Err(err) => notice = Some(String::from(err)),
+                    }
+                } else if let Some(sess) = self.session.as_mut() {
                     match id.as_str() {
                         "capture_source" => {
                             if let Some(src) = CaptureSource::from_key(&value) {
@@ -1637,11 +1704,69 @@ impl VrHostState {
                 .and_then(|g| desktop_bridge::state_snapshot(g).ok())
                 .map(|s| s.catalog)
                 .unwrap_or_default();
-            let menu = build_menu_json(sess, &catalog);
+            let menu = build_menu_json(sess, self.stream_prefs, &catalog);
             sess.last_menu_json = menu.clone();
             let _ = sess.core.send_control(&HostMsg::Menu(menu), &mut out_tcp);
+            let status = build_menu_status_json(sess);
+            let _ = sess
+                .core
+                .send_control(&HostMsg::MenuStatus(status), &mut out_tcp);
             let transport = sess.transport;
             self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        }
+    }
+
+    fn apply_stream_prefs(&mut self) -> Result<String, String> {
+        let Some(sess) = self.session.as_mut() else {
+            return Ok(String::from(
+                "Stream settings saved (apply on next headset connect).",
+            ));
+        };
+        if !sess.core.is_running() {
+            return Ok(String::from(
+                "Stream settings saved (apply once headset session is running).",
+            ));
+        }
+        let Some(caps) = sess.caps.clone() else {
+            return Ok(String::from("Stream settings saved."));
+        };
+        let is_cable = sess.transport.is_cable() || caps.cable;
+        let new_stream = negotiate_stream(self.stream_prefs, &caps, is_cable)
+            .map_err(|r| format!("Stream settings rejected: {r:?}"))?;
+        let prev_refresh = sess.stream.as_ref().map(|s| s.refresh_hz);
+        let prev_eye = sess.stream.as_ref().map(|s| s.eye_size);
+        if prev_refresh.is_some_and(|r| (r - new_stream.refresh_hz).abs() > 0.5) {
+            sess.game_horizon.reset_samples();
+        }
+        if !self.stream_prefs.predict_poses {
+            sess.game_predictor.reset();
+        }
+        let game_runs = vr_runtime::update_base_stream(new_stream.clone());
+        if !game_runs {
+            sess.stream = Some(new_stream.clone());
+        } else if let Some(active) = sess.stream.as_mut() {
+            active.bitrate_bps = new_stream.bitrate_bps;
+        }
+        let mbps = new_stream.bitrate_bps / 1_000_000;
+        let codec = wire_codec_name(new_stream.codec).to_uppercase();
+        if game_runs && prev_eye.is_some_and(|e| e != new_stream.eye_size) {
+            Ok(format!(
+                "Stream updated ({} Hz, {} Mbps {}; {}x{} per eye applies on next VR app launch).",
+                new_stream.refresh_hz as u32,
+                mbps,
+                codec,
+                new_stream.eye_size[0],
+                new_stream.eye_size[1]
+            ))
+        } else {
+            Ok(format!(
+                "Stream updated: {}x{} per eye @ {} Hz, {} Mbps {}.",
+                new_stream.eye_size[0],
+                new_stream.eye_size[1],
+                new_stream.refresh_hz as u32,
+                mbps,
+                codec
+            ))
         }
     }
 
@@ -2717,6 +2842,9 @@ impl VrHostState {
             }
             if let Some(runs) = outbound.game_runs {
                 sess.eyes.restart(now_ns);
+                sess.timing.reset();
+                sess.game_horizon.clear();
+                sess.game_predictor.reset();
                 let _ = sess
                     .core
                     .send_control(&HostMsg::GameRuns(runs), &mut out_tcp);
@@ -2748,6 +2876,10 @@ impl VrHostState {
                 );
             }
             for eye in outbound.eye_frames {
+                if eye.meta.tracking_sample != 0 {
+                    sess.game_horizon
+                        .note_eye_frame_sent(eye.meta.tracking_sample);
+                }
                 if let Some(rec) = sess.active_recording.as_mut()
                     && rec.target == RecordingTarget::Stream(0)
                 {
@@ -2847,7 +2979,7 @@ impl VrHostState {
                 if let Some(grant) = sess.desktop_grant_id
                     && let Ok(state) = desktop_bridge::state_snapshot(grant)
                 {
-                    let menu = build_menu_json(sess, &state.catalog);
+                    let menu = build_menu_json(sess, self.stream_prefs, &state.catalog);
                     if menu != sess.last_menu_json {
                         sess.last_menu_json = menu.clone();
                         let _ = sess.core.send_control(&HostMsg::Menu(menu), &mut out_tcp);
@@ -3213,6 +3345,8 @@ pub fn status_json() -> String {
                 "display_packetization_errors": s.displays.failures,
                 "fps": video.fps,
                 "mbps": video.mbps,
+                "stream": s.stream.as_ref().map(stream_params_json),
+                "timing": timing_json(s),
                 "capture_source": s.capture_source.key(),
                 "sync_headset_captures": s.sync_headset_captures,
             })
@@ -3230,6 +3364,7 @@ pub fn status_json() -> String {
             "gpu_lease_error": st.lease_error,
             "nvenc_active_channels": active_channels,
             "captures_stored": vr_captures::capture_count(),
+            "stream_prefs": stream_prefs_json(st.stream_prefs),
             "pending_approval": pending,
             "session": session,
             "vr_runtime": {
@@ -3257,6 +3392,130 @@ pub fn status_json() -> String {
         })
         .to_string()
     })
+}
+
+/// Returns current VR stream preferences and active negotiated stream parameters for
+/// `GET /vr/stream`. Safe to call while holding `NET_STATE` (acquires only `VR_HOST`).
+pub fn stream_config_json() -> String {
+    with_host(|st| {
+        serde_json::json!({
+            "stream_prefs": stream_prefs_json(st.stream_prefs),
+            "active_stream": st.session.as_ref().and_then(|s| s.stream.as_ref()).map(stream_params_json),
+            "timing": st.session.as_ref().map(timing_json),
+        })
+        .to_string()
+    })
+}
+
+/// Updates VR stream presentation preferences from `POST /vr/stream` JSON payload, applying them
+/// immediately to any connected Quest 3 session and refreshing the headset hand menu.
+///
+/// Must be invoked from `PendingHttpAction` on BSP (outside `NET_STATE`).
+pub fn update_stream_config(payload: &str) -> Result<String, String> {
+    let val = serde_json::from_str::<serde_json::Value>(payload)
+        .map_err(|_| String::from("Expected JSON object body."))?;
+    let Some(obj) = val.as_object() else {
+        return Err(String::from("Expected JSON object body."));
+    };
+    if obj.is_empty() {
+        return Err(String::from(
+            "Expected at least one stream setting (scale_pct, fps, bitrate_mbps, codec, predict_poses).",
+        ));
+    }
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "scale_pct" | "fps" | "bitrate_mbps" | "codec" | "predict_poses"
+        ) {
+            return Err(format!("Unknown stream setting: {key}"));
+        }
+    }
+    let now_ns = cpu::now_nanos();
+    let mut outbox = Vec::new();
+    let res = with_host(|st| {
+        let mut next = st.stream_prefs;
+        if let Some(v) = obj.get("scale_pct") {
+            let s = v
+                .as_u64()
+                .map(|n| format!("{n}"))
+                .or_else(|| v.as_str().map(String::from))
+                .ok_or_else(|| String::from("invalid scale_pct"))?;
+            next.apply_setting("stream.scale", &s).map_err(String::from)?;
+        }
+        if let Some(v) = obj.get("fps") {
+            let s = v
+                .as_u64()
+                .map(|n| format!("{n}"))
+                .or_else(|| v.as_str().map(String::from))
+                .ok_or_else(|| String::from("invalid fps"))?;
+            next.apply_setting("stream.fps", &s).map_err(String::from)?;
+        }
+        if let Some(v) = obj.get("bitrate_mbps") {
+            let s = if v.is_null() {
+                String::from("auto")
+            } else if let Some(n) = v.as_u64() {
+                format!("{n}")
+            } else if let Some(raw) = v.as_str() {
+                String::from(raw)
+            } else {
+                return Err(String::from("invalid bitrate_mbps"));
+            };
+            next.apply_setting("stream.mbps", &s).map_err(String::from)?;
+        }
+        if let Some(v) = obj.get("codec") {
+            let s = v.as_str().ok_or_else(|| String::from("invalid codec"))?;
+            next.apply_setting("stream.codec", s).map_err(String::from)?;
+        }
+        if let Some(v) = obj.get("predict_poses") {
+            let s = if let Some(b) = v.as_bool() {
+                if b { "on" } else { "off" }
+            } else if let Some(raw) = v.as_str() {
+                raw
+            } else {
+                return Err(String::from("invalid predict_poses"));
+            };
+            next.apply_setting("stream.predict", s).map_err(String::from)?;
+        }
+        let prev = st.stream_prefs;
+        st.stream_prefs = next;
+        let msg = match st.apply_stream_prefs() {
+            Ok(msg) => msg,
+            Err(err) => {
+                st.stream_prefs = prev;
+                return Err(err);
+            }
+        };
+        if let Some(sess) = st.session.as_mut()
+            && sess.core.is_running()
+        {
+            sess.menu_notice = Some(msg.clone());
+            let catalog = sess
+                .desktop_grant_id
+                .and_then(|g| desktop_bridge::state_snapshot(g).ok())
+                .map(|s| s.catalog)
+                .unwrap_or_default();
+            let menu = build_menu_json(sess, st.stream_prefs, &catalog);
+            sess.last_menu_json = menu.clone();
+            let status = build_menu_status_json(sess);
+            let mut out_tcp = Vec::new();
+            let _ = sess.core.send_control(&HostMsg::Menu(menu), &mut out_tcp);
+            let _ = sess
+                .core
+                .send_control(&HostMsg::MenuStatus(status), &mut out_tcp);
+            let transport = sess.transport;
+            st.emit_tcp_to_peer(transport, out_tcp, now_ns, &mut outbox);
+        }
+        st.flush_usb_tx();
+        Ok(serde_json::json!({
+            "ok": true,
+            "message": msg,
+            "stream_prefs": stream_prefs_json(st.stream_prefs),
+            "active_stream": st.session.as_ref().and_then(|s| s.stream.as_ref()).map(stream_params_json),
+        })
+        .to_string())
+    });
+    flush_ipv4_outbox(outbox);
+    res
 }
 
 // ============================================================================
@@ -3368,7 +3627,7 @@ fn build_menu_status_json(sess: &ActiveSession) -> String {
         "refresh": refresh,
         "fps": video.fps,
         "game_fps": if rt.game_runs { sess.eyes.input_fps } else { 0.0 },
-        "latency_ms": Option::<f32>::None,
+        "latency_ms": if rt.game_runs { sess.timing.mean_pose_to_display_ms() } else { None },
         "mbps": Some(video.mbps),
         "mbps_set": mbps_set,
         "game": rt.game_name,
@@ -3376,7 +3635,11 @@ fn build_menu_status_json(sess: &ActiveSession) -> String {
     .to_string()
 }
 
-fn build_menu_json(sess: &ActiveSession, catalog: &[CatalogItem]) -> String {
+fn build_menu_json(
+    sess: &ActiveSession,
+    prefs: StreamPreferences,
+    catalog: &[CatalogItem],
+) -> String {
     let mut app_items = Vec::new();
     app_items.push(Item::Heading {
         text: String::from("CranOS Desktop"),
@@ -3453,6 +3716,154 @@ fn build_menu_json(sess: &ActiveSession, catalog: &[CatalogItem]) -> String {
         items: app_items,
     };
 
+    let fps_options: Vec<Opt> = {
+        let supported: Vec<Opt> = REFRESH_PRESETS
+            .iter()
+            .copied()
+            .filter(|&hz| {
+                sess.caps.as_ref().is_none_or(|c| {
+                    c.refresh_rates.is_empty()
+                        || c.refresh_rates
+                            .iter()
+                            .any(|&r| (r - hz as f32).abs() < 1.0)
+                })
+            })
+            .map(|hz| Opt::new(format!("{hz}"), format!("{hz} Hz")))
+            .collect();
+        if supported.is_empty() {
+            REFRESH_PRESETS
+                .iter()
+                .map(|hz| Opt::new(format!("{hz}"), format!("{hz} Hz")))
+                .collect()
+        } else {
+            supported
+        }
+    };
+    let scale_options: Vec<Opt> = SCALE_PRESETS
+        .iter()
+        .map(|pct| Opt::new(format!("{pct}"), format!("{pct}%")))
+        .collect();
+    let mut mbps_options = Vec::with_capacity(1 + BITRATE_PRESETS_MBPS.len());
+    mbps_options.push(Opt::new("auto", "Auto"));
+    for mbps in BITRATE_PRESETS_MBPS {
+        mbps_options.push(Opt::new(format!("{mbps}"), format!("{mbps} Mbps")));
+    }
+    let codec_options: Vec<Opt> = {
+        let mut opts = Vec::new();
+        if sess
+            .caps
+            .as_ref()
+            .is_none_or(|c| c.codecs.is_empty() || c.codecs.contains(&Codec::Hevc))
+        {
+            opts.push(Opt::new("hevc", "HEVC"));
+        }
+        if sess
+            .caps
+            .as_ref()
+            .is_none_or(|c| c.codecs.is_empty() || c.codecs.contains(&Codec::H264))
+        {
+            opts.push(Opt::new("h264", "H.264"));
+        }
+        if opts.is_empty() {
+            opts.push(Opt::new("hevc", "HEVC"));
+        }
+        opts
+    };
+    let scale_hint = sess
+        .caps
+        .as_ref()
+        .and_then(|c| {
+            let is_cable = sess.transport.is_cable() || c.cable;
+            negotiate_stream(prefs, c, is_cable).ok().map(|s| {
+                format!(
+                    "Target {}x{} per eye unfoveated. Lower scale gives higher GPU headroom for locked 120 FPS.",
+                    s.eye_size[0], s.eye_size[1]
+                )
+            })
+        })
+        .unwrap_or_else(|| {
+            String::from("Unfoveated eye render scale. Lower scale increases GPU headroom.")
+        });
+    let fps_value = {
+        let wanted = format!("{}", prefs.refresh_hz);
+        if fps_options.iter().any(|o| o.value == wanted) {
+            wanted
+        } else {
+            sess.stream
+                .as_ref()
+                .map(|s| format!("{}", s.refresh_hz as u32))
+                .filter(|v| fps_options.iter().any(|o| o.value == *v))
+                .unwrap_or_else(|| fps_options[0].value.clone())
+        }
+    };
+    let stream_page = Page {
+        id: String::from("stream"),
+        title: String::from("Stream"),
+        short: String::from("Stream"),
+        listed: true,
+        items: vec![
+            Item::Heading {
+                text: String::from("VR Presentation"),
+            },
+            Item::Choice(Choice {
+                id: String::from("stream.fps"),
+                subject: None,
+                label: String::from("Refresh rate"),
+                hint: String::from("Target headset display refresh rate."),
+                value: fps_value,
+                options: fps_options,
+                restarts: false,
+                shape: ChoiceShape::Arc,
+            }),
+            Item::Choice(Choice {
+                id: String::from("stream.scale"),
+                subject: None,
+                label: String::from("Render scale"),
+                hint: scale_hint,
+                value: format!("{}", prefs.scale_pct),
+                options: scale_options,
+                restarts: false,
+                shape: ChoiceShape::Cubes,
+            }),
+            Item::Choice(Choice {
+                id: String::from("stream.mbps"),
+                subject: None,
+                label: String::from("Bitrate"),
+                hint: String::from("Auto uses 120 Mbps on USB cable and 80 Mbps on Wi-Fi."),
+                value: match prefs.bitrate_mbps {
+                    Some(v) => format!("{v}"),
+                    None => String::from("auto"),
+                },
+                options: mbps_options,
+                restarts: false,
+                shape: ChoiceShape::Gems,
+            }),
+            Item::Choice(Choice {
+                id: String::from("stream.codec"),
+                subject: None,
+                label: String::from("Codec"),
+                hint: String::from("Hardware RTX NVENC codec for stereo eye frames."),
+                value: String::from(match prefs.preferred_codec {
+                    BusCodec::Hevc => "hevc",
+                    BusCodec::H264 => "h264",
+                }),
+                options: codec_options,
+                restarts: false,
+                shape: ChoiceShape::Keys,
+            }),
+            Item::Toggle(Toggle {
+                id: String::from("stream.predict"),
+                subject: None,
+                label: String::from("Low-latency pose prediction"),
+                hint: String::from(
+                    "Predicts head and controller poses across measured display latency with braking damping.",
+                ),
+                on: prefs.predict_poses,
+                restarts: false,
+            }),
+        ],
+    };
+
     let record_page = Page {
         id: String::from("record"),
         title: String::from("Record"),
@@ -3518,10 +3929,130 @@ fn build_menu_json(sess: &ActiveSession, catalog: &[CatalogItem]) -> String {
     };
 
     serde_json::json!({
-        "pages": [cranos_page, record_page],
+        "pages": [cranos_page, stream_page, record_page],
         "notice": sess.menu_notice.as_deref(),
     })
     .to_string()
+}
+
+fn negotiate_stream(
+    prefs: StreamPreferences,
+    caps: &ClientCaps,
+    is_cable: bool,
+) -> Result<StreamParams, RejectReason> {
+    let target_eye_width = prefs.target_eye_width(caps.eye_size);
+    let [c0, c1] = prefs.codec_priority();
+    let wishes = HostWishes {
+        eye_width: target_eye_width,
+        eye_width_unfoveated: target_eye_width,
+        refresh_hz: prefs.refresh_hz as f32,
+        bitrate_bps: prefs.effective_bitrate_bps(is_cable),
+        codecs: vec![bus_codec_to_wire(c0), bus_codec_to_wire(c1)],
+        foveation: None,
+        full_range: true,
+        slices: 1,
+    };
+    let mut stream = negotiate(&wishes, caps)?;
+    if !cranos_runtime::vr_bus::is_valid_nvenc_eye_size(stream.eye_size) {
+        return Err(RejectReason::Other(format!(
+            "unsupported eye size {}x{} (NVENC requires even 64..=2048 x 64..=4096)",
+            stream.eye_size[0], stream.eye_size[1]
+        )));
+    }
+    // `cranos-gpu-service` NVENC encodes upright BGRA eye surfaces; never claim flipped Y.
+    stream.flip_y = false;
+    stream.audio = Some(AudioFormat::HOST_CAPTURE);
+    Ok(stream)
+}
+
+fn stream_params_json(p: &StreamParams) -> serde_json::Value {
+    serde_json::json!({
+        "eye_size": p.eye_size,
+        "refresh_hz": p.refresh_hz,
+        "bitrate_mbps": p.bitrate_bps / 1_000_000,
+        "codec": wire_codec_name(p.codec),
+        "flip_y": p.flip_y,
+    })
+}
+
+fn timing_json(s: &ActiveSession) -> serde_json::Value {
+    serde_json::json!({
+        "samples": s.timing.samples(),
+        "horizon_ms": s.game_horizon.median_seconds().map(|h| h * 1000.0),
+        "decode_ms_mean": s.timing.mean_decode_ms(),
+        "pose_to_decode_ms_mean": s.timing.mean_pose_to_decode_ms(),
+        "pose_to_display_ms_mean": s.timing.mean_pose_to_display_ms(),
+        "pose_to_display_ms_min": s.timing.min_pose_to_display_ms(),
+        "pose_to_display_ms_max": s.timing.max_pose_to_display_ms(),
+    })
+}
+
+fn predict_hand(
+    predictor: &mut GamePredictor,
+    hand: usize,
+    display_time: u64,
+    horizon_s: f32,
+    grip_slot: &mut Option<Motion>,
+    aim_slot: &mut Option<Motion>,
+) {
+    if let Some(grip) = *grip_slot {
+        let grip_p = motion_to_pose(&grip);
+        let aim_p = aim_slot.as_ref().map(motion_to_pose);
+        let (gp, ap) =
+            predictor.predict_controller(hand, display_time, &grip_p, aim_p.as_ref(), horizon_s);
+        *grip_slot = Some(pose_to_motion(gp));
+        *aim_slot = ap.map(pose_to_motion);
+    } else {
+        predictor.reset_hand(hand);
+    }
+}
+
+fn stream_prefs_json(prefs: StreamPreferences) -> serde_json::Value {
+    serde_json::json!({
+        "scale_pct": prefs.scale_pct,
+        "fps": prefs.refresh_hz,
+        "bitrate_mbps": prefs.bitrate_mbps,
+        "codec": match prefs.preferred_codec {
+            BusCodec::Hevc => "hevc",
+            BusCodec::H264 => "h264",
+        },
+        "predict_poses": prefs.predict_poses,
+    })
+}
+
+fn bus_codec_to_wire(c: BusCodec) -> Codec {
+    match c {
+        BusCodec::Hevc => Codec::Hevc,
+        BusCodec::H264 => Codec::H264,
+    }
+}
+
+fn wire_codec_name(c: Codec) -> &'static str {
+    match c {
+        Codec::Hevc => "hevc",
+        Codec::H264 => "h264",
+        _ => "hevc",
+    }
+}
+
+fn motion_to_pose(m: &Motion) -> MotionPose {
+    MotionPose {
+        orientation: m.pose.orientation,
+        position: m.pose.position,
+        linear_velocity: m.linear_velocity,
+        angular_velocity: m.angular_velocity,
+    }
+}
+
+fn pose_to_motion(m: MotionPose) -> Motion {
+    Motion {
+        pose: Pose {
+            orientation: m.orientation,
+            position: m.position,
+        },
+        linear_velocity: m.linear_velocity,
+        angular_velocity: m.angular_velocity,
+    }
 }
 
 fn modifiers_to_u8(m: KeyModifiers) -> u8 {

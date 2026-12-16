@@ -12,14 +12,17 @@ mod sys;
 use core::arch::asm;
 
 use cranos_runtime::driver_sdk::{
-    DRV_OP_DMA_REQUEST, DRV_OP_HID_POLL, DRV_OP_INFO, DRV_OP_IRQ_POLL, DRV_OP_REG_READ,
-    DRV_OP_REG_WRITE, DRV_OP_USB_BULK_IN, DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL, DRV_OP_USB_DESC,
-    GRANT_INFO_WIRE_LEN, GRANT_KIND_SIM, GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle,
-    GrantInfoEntry, HID_REPORT_WIRE_LEN, HidReport, MAX_DRIVER_GRANTS, SIM_CMD_XOR_MASK,
-    SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_CTRL, SIM_REG_DATA0, SIM_REG_STATUS, SIM_REG_VENDOR,
-    SIM_STATUS_IRQ_PENDING, SIM_STATUS_READY, SIM_VENDOR_ID, USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN,
-    USB_EP_DESC_WIRE_LEN, USB_FLAG_ALLOW_BULK, USB_FLAG_ALLOW_CONTROL, USB_IFACE_DESC_HDR_LEN,
-    USB_MAX_IFACE_EPS, UsbBulkReqHeader, UsbControlReqHeader, UsbInterfaceDesc,
+    DRV_OP_DMA_REQUEST, DRV_OP_HID_POLL, DRV_OP_INFO, DRV_OP_IRQ_POLL, DRV_OP_PCI_MMIO_READ,
+    DRV_OP_REG_READ, DRV_OP_REG_WRITE, DRV_OP_USB_BULK_IN, DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL,
+    DRV_OP_USB_DESC, GRANT_INFO_WIRE_LEN, GRANT_KIND_PCI_DMA, GRANT_KIND_PCI_MMIO, GRANT_KIND_SIM,
+    GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle, GrantInfoEntry, HID_REPORT_WIRE_LEN,
+    HidReport, MAX_DRIVER_GRANTS, PCI_DMA_BUF_HDR_LEN, PCI_DMA_INFO_WIRE_LEN,
+    PCI_MMIO_FLAG_ALLOW_WRITE, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader, PciDmaInfo, PciMmioReq,
+    SIM_CMD_XOR_MASK, SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_CTRL, SIM_REG_DATA0, SIM_REG_STATUS,
+    SIM_REG_VENDOR, SIM_STATUS_IRQ_PENDING, SIM_STATUS_READY, SIM_VENDOR_ID, USB_BULK_HDR_LEN,
+    USB_CONTROL_HDR_LEN, USB_EP_DESC_WIRE_LEN, USB_FLAG_ALLOW_BULK, USB_FLAG_ALLOW_CONTROL,
+    USB_IFACE_DESC_HDR_LEN, USB_MAX_IFACE_EPS, UsbBulkReqHeader, UsbControlReqHeader,
+    UsbInterfaceDesc,
 };
 
 fn read_arg(index: usize) -> Option<String> {
@@ -620,6 +623,279 @@ fn run_usb_autostart(usb: GrantInfoEntry) -> i32 {
     0
 }
 
+fn pci_mmio_read(handle: u64, offset: u32, width: u8) -> Result<u64, i64> {
+    let mut wire = PciMmioReq {
+        offset,
+        width,
+        value: 0,
+    }
+    .encode();
+    let ret = sys::drv_pci_mmio_read(handle, &mut wire);
+    if ret != 0 {
+        return Err(ret);
+    }
+    PciMmioReq::decode(&wire).map(|r| r.value).ok_or(sys::EINVAL)
+}
+
+fn pci_mmio_write(handle: u64, offset: u32, width: u8, value: u64) -> i64 {
+    let wire = PciMmioReq {
+        offset,
+        width,
+        value,
+    }
+    .encode();
+    sys::drv_pci_mmio_write(handle, &wire)
+}
+
+fn pci_dma_info(handle: u64) -> Result<PciDmaInfo, i64> {
+    let mut wire = [0u8; PCI_DMA_INFO_WIRE_LEN];
+    let ret = sys::drv_pci_dma_info(handle, &mut wire);
+    if ret != PCI_DMA_INFO_WIRE_LEN as i64 {
+        return Err(if ret < 0 { ret } else { sys::EINVAL });
+    }
+    PciDmaInfo::decode(&wire).ok_or(sys::EINVAL)
+}
+
+fn pci_dma_write(handle: u64, offset: u32, payload: &[u8]) -> i64 {
+    let hdr = PciDmaBufHeader {
+        offset,
+        len: payload.len() as u32,
+    };
+    let mut buf = vec![0u8; PCI_DMA_BUF_HDR_LEN + payload.len()];
+    buf[..PCI_DMA_BUF_HDR_LEN].copy_from_slice(&hdr.encode());
+    buf[PCI_DMA_BUF_HDR_LEN..].copy_from_slice(payload);
+    sys::drv_pci_dma_write(handle, &buf)
+}
+
+fn pci_dma_read(handle: u64, offset: u32, out: &mut [u8]) -> i64 {
+    let hdr = PciDmaBufHeader {
+        offset,
+        len: out.len() as u32,
+    };
+    let mut buf = vec![0u8; PCI_DMA_BUF_HDR_LEN + out.len()];
+    buf[..PCI_DMA_BUF_HDR_LEN].copy_from_slice(&hdr.encode());
+    let ret = sys::drv_pci_dma_read(handle, &mut buf);
+    if ret > 0 {
+        let n = (ret as usize).min(out.len());
+        out[..n].copy_from_slice(&buf[PCI_DMA_BUF_HDR_LEN..PCI_DMA_BUF_HDR_LEN + n]);
+    }
+    ret
+}
+
+fn wait_edu_idle(mmio_h: u64) -> bool {
+    let start = sys::clock_nanos();
+    while sys::clock_nanos().saturating_sub(start) < 500_000_000 {
+        match pci_mmio_read(mmio_h, 0x98, 8) {
+            Ok(cmd) if (cmd & 1) == 0 => return true,
+            Ok(_) => core::hint::spin_loop(),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn run_pci_edu(attempt_oob: bool) -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let Some(mmio) = grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO) else {
+        eprintln!("no PciMmio grant");
+        return 90;
+    };
+    let Some(dma) = grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA) else {
+        eprintln!("no PciDma grant");
+        return 91;
+    };
+    let mmio_h = mmio.handle.0;
+    let dma_h = dma.handle.0;
+    let info = match pci_dma_info(dma_h) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("drv_pci_dma_info failed: {e}");
+            return 92;
+        }
+    };
+    if info.iova_base != 0x10000 || info.mapped_bytes < 4096 || info.bdf_devid != mmio.param0 {
+        eprintln!("unexpected PciDmaInfo: {info:?}");
+        return 93;
+    }
+
+    // Negative capability & bounds isolation checks from Ring-3.
+    if pci_mmio_read(0, 0, 4) != Err(sys::EACCES)
+        || pci_mmio_read(dma_h, 0, 4) != Err(sys::EACCES)
+        || pci_mmio_read(mmio_h, 0x84, 8) != Err(sys::EACCES)
+        || pci_mmio_read(mmio_h, 0x00, 3) != Err(sys::EACCES)
+        || pci_mmio_read(mmio_h, mmio.param2 as u32, 4) != Err(sys::EACCES)
+        || pci_dma_info(mmio_h) != Err(sys::EACCES)
+        || pci_dma_info(0) != Err(sys::EACCES)
+        || pci_dma_write(dma_h, (info.mapped_bytes - 16) as u32, &[0u8; 32]) != sys::EACCES
+        || sys::drv_op(
+            mmio_h,
+            DRV_OP_PCI_MMIO_READ,
+            0xFFFF_FFFF_8000_0000,
+            PCI_MMIO_REQ_WIRE_LEN as u64,
+        ) != sys::EFAULT
+    {
+        eprintln!("PCI negative bounds/capability guard failed");
+        return 94;
+    }
+
+    let Ok(edu_id) = pci_mmio_read(mmio_h, 0x00, 4) else {
+        eprintln!("edu ID read failed");
+        return 95;
+    };
+    if pci_mmio_write(mmio_h, 0x04, 4, 0xCAFE_BABE) != 0 {
+        eprintln!("edu liveness write failed");
+        return 96;
+    }
+    if pci_mmio_read(mmio_h, 0x04, 4) != Ok((!0xCAFE_BABEu32) as u64) {
+        eprintln!("edu liveness inversion mismatch");
+        return 97;
+    }
+
+    // Positive Bus-Master DMA roundtrip via 4 KiB AMD-Vi IOVA translation (zero HPAs in Ring-3).
+    let mut payload = [0u8; 256];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(29).wrapping_add(0x43);
+    }
+    if pci_dma_write(dma_h, 0, &payload) != payload.len() as i64 {
+        eprintln!("pci_dma_write failed");
+        return 98;
+    }
+    if pci_mmio_write(mmio_h, 0x80, 8, info.iova_base) != 0
+        || pci_mmio_write(mmio_h, 0x88, 8, 0x4_0000) != 0
+        || pci_mmio_write(mmio_h, 0x90, 8, payload.len() as u64) != 0
+        || pci_mmio_write(mmio_h, 0x98, 8, 1) != 0
+        || !wait_edu_idle(mmio_h)
+    {
+        eprintln!("edu DMA host->dev failed");
+        return 99;
+    }
+    if pci_mmio_write(mmio_h, 0x80, 8, 0x4_0000) != 0
+        || pci_mmio_write(mmio_h, 0x88, 8, info.iova_base + 256) != 0
+        || pci_mmio_write(mmio_h, 0x90, 8, payload.len() as u64) != 0
+        || pci_mmio_write(mmio_h, 0x98, 8, 3) != 0
+        || !wait_edu_idle(mmio_h)
+    {
+        eprintln!("edu DMA dev->host failed");
+        return 100;
+    }
+    let mut rx = [0u8; 256];
+    if pci_dma_read(dma_h, 256, &mut rx) != rx.len() as i64 || rx != payload {
+        eprintln!("edu DMA roundtrip payload mismatch");
+        return 101;
+    }
+
+    if attempt_oob {
+        // Attempt Bus-Master DMA right past the 4 KiB mapped IOVA page boundary (`iova + mapped_bytes`).
+        // AMD-Vi hardware MUST block this with IO_PAGE_FAULT and cause trial admission to fail.
+        let unmapped_iova = info.iova_base + info.mapped_bytes;
+        if pci_mmio_write(mmio_h, 0x80, 8, 0x4_0000) != 0
+            || pci_mmio_write(mmio_h, 0x88, 8, unmapped_iova) != 0
+            || pci_mmio_write(mmio_h, 0x90, 8, 64) != 0
+            || pci_mmio_write(mmio_h, 0x98, 8, 3) != 0
+            || !wait_edu_idle(mmio_h)
+        {
+            eprintln!("edu OOB DMA trigger did not complete");
+            return 102;
+        }
+        println!(
+            "DRV_PCI_EDU_OOB_ATTEMPTED bdf_devid={:#06x} unmapped_iova={unmapped_iova:#x}",
+            info.bdf_devid
+        );
+        return 0;
+    }
+
+    println!(
+        "DRV_PCI_EDU_OK bdf_devid={:#06x} edu_id={edu_id:#010x} iova={:#x} bytes={}",
+        info.bdf_devid,
+        info.iova_base,
+        payload.len()
+    );
+    0
+}
+
+fn run_pci_edu_ro() -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let Some(mmio) = grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO) else {
+        eprintln!("no PciMmio grant");
+        return 103;
+    };
+    if (mmio.flags & PCI_MMIO_FLAG_ALLOW_WRITE) != 0 {
+        eprintln!("expected read-only PciMmio grant");
+        return 104;
+    }
+    let h = mmio.handle.0;
+    let Ok(edu_id) = pci_mmio_read(h, 0x00, 4) else {
+        eprintln!("read-only edu ID read failed");
+        return 105;
+    };
+    if edu_id == 0 || edu_id == 0xFFFF_FFFF {
+        eprintln!("unexpected edu_id: {edu_id:#x}");
+        return 106;
+    }
+    if pci_mmio_write(h, 0x04, 4, 0x1234) != sys::EACCES || pci_dma_info(h) != Err(sys::EACCES) {
+        eprintln!("read-only PciMmio leaked write or DMA authority");
+        return 107;
+    }
+    println!(
+        "DRV_PCI_RO_OK bdf_devid={:#06x} edu_id={edu_id:#010x}",
+        mmio.param0
+    );
+    0
+}
+
+fn run_pci_edu_spin() -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let Some(mmio) = grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO) else {
+        return 108;
+    };
+    let Some(dma) = grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA) else {
+        return 109;
+    };
+    if pci_dma_info(dma.handle.0).is_err() {
+        return 110;
+    }
+    loop {
+        let _ = pci_mmio_read(mmio.handle.0, 0x00, 4);
+    }
+}
+
+fn run_pci_edu_dma_spin() -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let Some(mmio) = grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO) else {
+        return 111;
+    };
+    let Some(dma) = grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA) else {
+        return 112;
+    };
+    let Ok(info) = pci_dma_info(dma.handle.0) else {
+        return 113;
+    };
+    let payload = [0x5Au8; 256];
+    if pci_dma_write(dma.handle.0, 0, &payload) != payload.len() as i64 {
+        return 114;
+    }
+    let mmio_h = mmio.handle.0;
+    loop {
+        let _ = pci_mmio_write(mmio_h, 0x80, 8, info.iova_base);
+        let _ = pci_mmio_write(mmio_h, 0x88, 8, 0x4_0000);
+        let _ = pci_mmio_write(mmio_h, 0x90, 8, payload.len() as u64);
+        let _ = pci_mmio_write(mmio_h, 0x98, 8, 1);
+        let _ = wait_edu_idle(mmio_h);
+    }
+}
+
 fn run_autostart() -> i32 {
     let grants = match load_grants() {
         Ok(g) => g,
@@ -637,6 +913,11 @@ fn run_autostart() -> i32 {
         .copied()
     {
         return run_usb_autostart(usb);
+    }
+    if grants.iter().any(|g| g.kind == GRANT_KIND_PCI_MMIO)
+        && grants.iter().any(|g| g.kind == GRANT_KIND_PCI_DMA)
+    {
+        return run_pci_edu(false);
     }
     eprintln!("no supported grant for autostart");
     50
@@ -668,6 +949,11 @@ unsafe extern "C" fn _start(version: u64) -> ! {
         "usb_control_only" => run_usb_control_only(),
         "usb_serial" => run_usb_serial(),
         "usb_poll_spin" => run_usb_poll_spin(),
+        "pci_edu" => run_pci_edu(false),
+        "pci_edu_ro" => run_pci_edu_ro(),
+        "pci_edu_oob" => run_pci_edu(true),
+        "pci_edu_spin" => run_pci_edu_spin(),
+        "pci_edu_dma_spin" => run_pci_edu_dma_spin(),
         "fault_crash" => {
             let _ = load_grants();
             unsafe {

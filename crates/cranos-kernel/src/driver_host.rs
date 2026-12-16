@@ -7,6 +7,8 @@
 //! timeout, or cancellation. PCI DMA capabilities fail closed unless an active per-driver hardware
 //! IOMMU isolation domain exists.
 
+use alloc::alloc::{Layout, alloc_zeroed, dealloc};
+use alloc::sync::Arc;
 use alloc::{
     collections::{BTreeMap, VecDeque},
     format,
@@ -14,24 +16,33 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ptr::{null_mut, read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use cranos_boot_info::digest::sha256;
 use cranos_runtime::driver_sdk::{
     DRIVER_ABI_VERSION, DRV_OP_DMA_REQUEST, DRV_OP_HID_POLL, DRV_OP_INFO, DRV_OP_IRQ_POLL,
-    DRV_OP_REG_READ, DRV_OP_REG_WRITE, DRV_OP_USB_BULK_IN, DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL,
-    DRV_OP_USB_DESC, DRV_OP_USB_RESET_EP, DeviceMatch, DriverCapability, DriverManifest,
-    DriverRegistry, DriverStoreIo, GrantHandle, GrantTable, HID_REPORT_WIRE_LEN, HidQueue,
-    HidReport, MAX_RECEIPT_DETAIL_BYTES, SIM_REG_COUNT, SimDevice, SimFaultMode, USB_BULK_HDR_LEN,
-    USB_CONTROL_HDR_LEN, USB_MAX_BULK_LEN, USB_MAX_CONTROL_LEN, USB_MAX_SYSCALL_TIMEOUT_MS,
-    UsbBulkReqHeader, UsbControlReqHeader, driver_elf_filename, persist_registry_to,
-    restore_registry_from, truncate_utf8_bytes,
+    DRV_OP_PCI_DMA_INFO, DRV_OP_PCI_DMA_READ, DRV_OP_PCI_DMA_WRITE, DRV_OP_PCI_MMIO_READ,
+    DRV_OP_PCI_MMIO_WRITE, DRV_OP_REG_READ, DRV_OP_REG_WRITE, DRV_OP_USB_BULK_IN,
+    DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL, DRV_OP_USB_DESC, DRV_OP_USB_RESET_EP, DeviceMatch,
+    DriverCapability, DriverManifest, DriverRegistry, DriverStoreIo, GrantHandle, GrantTable,
+    HID_REPORT_WIRE_LEN, HidQueue, HidReport, MAX_PCI_DMA_COPY_LEN, MAX_RECEIPT_DETAIL_BYTES,
+    PCI_DMA_BUF_HDR_LEN, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader, PciDmaInfo, PciGrantSpec,
+    PciMmioReq, SIM_REG_COUNT, SimDevice, SimFaultMode, USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN,
+    USB_MAX_BULK_LEN, USB_MAX_CONTROL_LEN, USB_MAX_SYSCALL_TIMEOUT_MS, UsbBulkReqHeader,
+    UsbControlReqHeader, driver_elf_filename, persist_registry_to, restore_registry_from,
+    truncate_utf8_bytes,
+};
+use cranos_runtime::iommu_domain::{
+    DRIVER_DMA_IOVA_BASE, DriverTeardownAction, PciDeviceTarget, RamDisposition, TeardownReset,
+    classify_driver_drain_evidence, driver_teardown_action,
 };
 use cranos_runtime::worker::{
     DEFAULT_MEMORY_LIMIT, EACCES, EFAULT, EINVAL, ENOENT, ENOSPC, WORKER_IMAGE_LIMIT, Workspace,
 };
 
 use crate::process::{self, Space};
+use crate::ring0;
 use crate::sync::SpinMutex;
 use crate::worker::{DriverRunOutcome, HeadlessProcess, WorkerConfig};
 use crate::{build_service, cpu, fat32, iommu, kprintln, xhci};
@@ -257,6 +268,12 @@ struct DriverJobReport {
     cpu_ns: u64,
     syscalls: u64,
     peak_bytes: usize,
+    iommu_had_domain: bool,
+    iommu_evt_count: u32,
+    iommu_io_page_fault: bool,
+    iommu_quarantined: bool,
+    iommu_ram_reusable: bool,
+    iommu_cmd_restored: bool,
 }
 
 impl DriverJobReport {
@@ -304,8 +321,384 @@ impl DriverJobReport {
             cpu_ns: out.worker.cpu_ns,
             syscalls: out.worker.syscalls,
             peak_bytes: out.worker.peak_bytes,
+            iommu_had_domain: out.pci_teardown.had_iommu,
+            iommu_evt_count: out.pci_teardown.evt_count,
+            iommu_io_page_fault: out.pci_teardown.io_page_fault,
+            iommu_quarantined: out.pci_teardown.quarantined,
+            iommu_ram_reusable: out.pci_teardown.ram_reusable,
+            iommu_cmd_restored: out.pci_teardown.cmd_restored,
             ..Self::default()
         }
+    }
+}
+
+/// Hardware PCI/IOMMU teardown telemetry captured when a Ring-3 driver exits or faults.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PciTeardownTelemetry {
+    pub had_iommu: bool,
+    pub evt_count: u32,
+    pub io_page_fault: bool,
+    pub quarantined: bool,
+    pub ram_reusable: bool,
+    pub cmd_restored: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MappedPciBar {
+    bar_index: u8,
+    phys_base: u64,
+    effective_len: usize,
+    allow_write: bool,
+}
+
+struct DriverDmaBuffer {
+    ptr: *mut u8,
+    layout: Layout,
+    bytes: usize,
+    quarantined: Arc<AtomicBool>,
+}
+
+unsafe impl Send for DriverDmaBuffer {}
+
+impl DriverDmaBuffer {
+    fn alloc_zeroed_pages(bytes: usize) -> Result<Self, String> {
+        let layout = Layout::from_size_align(bytes, 4096)
+            .map_err(|_| format!("invalid driver DMA buffer layout ({bytes} B)"))?;
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err(format!("failed to allocate {bytes} B 4 KiB-aligned driver DMA buffer"));
+        }
+        Ok(Self {
+            ptr,
+            layout,
+            bytes,
+            quarantined: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn phys_addr(&self) -> u64 {
+        self.ptr as u64
+    }
+
+    fn quarantine_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.quarantined)
+    }
+
+    fn is_quarantined(&self) -> bool {
+        self.quarantined.load(Ordering::Acquire)
+    }
+
+    fn release_reusable(mut self) {
+        if !self.ptr.is_null() && !self.is_quarantined() {
+            unsafe { dealloc(self.ptr, self.layout) };
+            self.ptr = null_mut();
+        }
+    }
+
+    fn quarantine_forever(mut self) {
+        // Deliberately do NOT deallocate: physical pages stay pinned so a faulting/undrained
+        // PCI device can never corrupt reused kernel memory.
+        self.quarantined.store(true, Ordering::Release);
+        self.ptr = null_mut();
+    }
+}
+
+impl Drop for DriverDmaBuffer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && !self.is_quarantined() {
+            unsafe { dealloc(self.ptr, self.layout) };
+            self.ptr = null_mut();
+        }
+    }
+}
+
+/// Kernel-owned live PCI MMIO and AMD-Vi 4 KiB isolation binding tied to one Ring-3 driver process.
+///
+/// Holds an exclusive [`iommu::PciFunctionLease`] acquired BEFORE any BAR sizing, `PCI_COMMAND`
+/// write, or AMD-Vi attach, and unconditionally silences `PCI_COMMAND`, revokes the AMD-Vi domain
+/// (with FLR when supported), and reclaims (or permanently quarantines) the DMA buffer on normal
+/// exit, Ring-3 fault, timeout, or async cancellation drop.
+pub struct PciDriverBinding {
+    pci_lease: iommu::PciFunctionLease,
+    target: PciDeviceTarget,
+    pcie_cap_present: bool,
+    bars: Vec<MappedPciBar>,
+    dma_buf: Option<DriverDmaBuffer>,
+    iommu_guard: Option<iommu::DriverPciIsolationGuard>,
+    mmio_writes: u64,
+    torn_down: bool,
+}
+
+impl PciDriverBinding {
+    fn attach(
+        manifest: &DriverManifest,
+        spec: Option<PciGrantSpec>,
+    ) -> Result<Option<Self>, String> {
+        let Some(spec) = spec else {
+            return Ok(None);
+        };
+        let DeviceMatch::Pci {
+            vendor_id,
+            device_id,
+        } = manifest.device
+        else {
+            return Err(String::from("PCI capability requires DeviceMatch::Pci"));
+        };
+        let target = iommu::probe_unclaimed_pci_device(
+            spec.bus, spec.dev, spec.func, vendor_id, device_id,
+        )?;
+        // Reserve exclusive BDF ownership BEFORE touching PCI_COMMAND, BARs, or AMD-Vi.
+        let mut pci_lease = iommu::PciFunctionLease::acquire(target)?;
+        let mut bars = Vec::with_capacity(spec.mmio_bars.len());
+        for (bar_index, max_bytes, allow_write) in spec.mmio_bars {
+            let probed = iommu::probe_unclaimed_pci_bar_mmio(&pci_lease, bar_index)?;
+            let bar_size = usize::try_from(probed.size).unwrap_or(usize::MAX);
+            let effective_len = bar_size.min(max_bytes);
+            if effective_len < 4 {
+                return Err(format!(
+                    "PCI {:02x}:{:02x}.{} BAR{bar_index} effective length {effective_len} too small",
+                    target.bus, target.dev, target.func
+                ));
+            }
+            ring0::map_mmio_uc(probed.phys_base, effective_len as u64).map_err(|e| {
+                format!(
+                    "map PCI {:02x}:{:02x}.{} BAR{bar_index} @{:#x}: {e}",
+                    target.bus, target.dev, target.func, probed.phys_base
+                )
+            })?;
+            bars.push(MappedPciBar {
+                bar_index,
+                phys_base: probed.phys_base,
+                effective_len,
+                allow_write,
+            });
+        }
+        let (dma_buf, iommu_guard) = if let Some(dma_bytes) = spec.dma_bytes {
+            let buf = DriverDmaBuffer::alloc_zeroed_pages(dma_bytes)?;
+            let q_flag = buf.quarantine_flag();
+            let mut guard = match iommu::DriverPciIsolationGuard::attach_for_driver_with_quarantine(
+                &pci_lease,
+                buf.phys_addr(),
+                dma_bytes,
+                move |_, _, _| {
+                    // Marks `buf` quarantined BEFORE `Err` unwinds on `AttachRollbackFailed` so
+                    // `Drop for DriverDmaBuffer` never deallocates quarantined physical pages.
+                    q_flag.store(true, Ordering::Release);
+                },
+            ) {
+                Ok(g) => g,
+                Err(err) => {
+                    if buf.is_quarantined() || iommu::is_quarantined() {
+                        pci_lease.quarantine_forever();
+                    }
+                    return Err(err);
+                }
+            };
+            guard.enable_bus_master_no_intx();
+            (Some(buf), Some(guard))
+        } else {
+            iommu::set_pci_driver_mmio_only(&pci_lease, true);
+            (None, None)
+        };
+        let pcie_cap_present = iommu::pci_has_pcie_cap(&pci_lease);
+        Ok(Some(Self {
+            pci_lease,
+            target,
+            pcie_cap_present,
+            bars,
+            dma_buf,
+            iommu_guard,
+            mmio_writes: 0,
+            torn_down: false,
+        }))
+    }
+
+    pub fn active_iommu_bdf(&self) -> Option<(u8, u8, u8)> {
+        if self.torn_down || self.iommu_guard.is_none() || self.dma_buf.is_none() {
+            return None;
+        }
+        let bdf = (self.target.bus, self.target.dev, self.target.func);
+        (iommu::active_driver_domain_bdf() == Some(bdf)).then_some(bdf)
+    }
+
+    fn find_bar(&self, bus: u8, dev: u8, func: u8, bar_index: u8) -> Option<MappedPciBar> {
+        if self.torn_down || (self.target.bus, self.target.dev, self.target.func) != (bus, dev, func)
+        {
+            return None;
+        }
+        self.bars.iter().copied().find(|b| b.bar_index == bar_index)
+    }
+
+    fn mmio_read(&self, bus: u8, dev: u8, func: u8, bar_index: u8, req: PciMmioReq) -> Result<u64, i64> {
+        let Some(bar) = self.find_bar(bus, dev, func, bar_index) else {
+            return Err(EACCES);
+        };
+        if !req.valid_bounds(bar.effective_len) {
+            return Err(EACCES);
+        }
+        let addr = bar.phys_base.checked_add(u64::from(req.offset)).ok_or(EACCES)?;
+        let val = unsafe {
+            match req.width {
+                1 => u64::from(read_volatile(addr as *const u8)),
+                2 => u64::from(read_volatile(addr as *const u16)),
+                4 => u64::from(read_volatile(addr as *const u32)),
+                8 => read_volatile(addr as *const u64),
+                _ => return Err(EACCES),
+            }
+        };
+        Ok(val)
+    }
+
+    fn mmio_write(
+        &mut self,
+        bus: u8,
+        dev: u8,
+        func: u8,
+        bar_index: u8,
+        req: PciMmioReq,
+    ) -> Result<(), i64> {
+        let Some(bar) = self.find_bar(bus, dev, func, bar_index) else {
+            return Err(EACCES);
+        };
+        if !bar.allow_write || !req.valid_bounds(bar.effective_len) {
+            return Err(EACCES);
+        }
+        let addr = bar.phys_base.checked_add(u64::from(req.offset)).ok_or(EACCES)?;
+        self.mmio_writes = self.mmio_writes.saturating_add(1);
+        fence(Ordering::SeqCst);
+        unsafe {
+            match req.width {
+                1 => write_volatile(addr as *mut u8, req.value as u8),
+                2 => write_volatile(addr as *mut u16, req.value as u16),
+                4 => write_volatile(addr as *mut u32, req.value as u32),
+                8 => write_volatile(addr as *mut u64, req.value),
+                _ => return Err(EACCES),
+            }
+        }
+        Ok(())
+    }
+
+    fn dma_info(&self, bus: u8, dev: u8, func: u8) -> Result<PciDmaInfo, i64> {
+        if self.active_iommu_bdf() != Some((bus, dev, func)) {
+            return Err(EACCES);
+        }
+        let Some(buf) = self.dma_buf.as_ref() else {
+            return Err(EACCES);
+        };
+        Ok(PciDmaInfo {
+            iova_base: DRIVER_DMA_IOVA_BASE,
+            mapped_bytes: buf.bytes as u64,
+            bdf_devid: self.target.to_func_info().devid(),
+            flags: 1,
+        })
+    }
+
+    fn dma_write(&mut self, bus: u8, dev: u8, func: u8, offset: usize, data: &[u8]) -> Result<usize, i64> {
+        if self.active_iommu_bdf() != Some((bus, dev, func)) {
+            return Err(EACCES);
+        }
+        let Some(buf) = self.dma_buf.as_mut() else {
+            return Err(EACCES);
+        };
+        let end = offset.checked_add(data.len()).ok_or(EACCES)?;
+        if end > buf.bytes {
+            return Err(EACCES);
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr.add(offset), data.len());
+        }
+        fence(Ordering::SeqCst);
+        Ok(data.len())
+    }
+
+    fn dma_read(&self, bus: u8, dev: u8, func: u8, offset: usize, out: &mut [u8]) -> Result<usize, i64> {
+        if self.active_iommu_bdf() != Some((bus, dev, func)) {
+            return Err(EACCES);
+        }
+        let Some(buf) = self.dma_buf.as_ref() else {
+            return Err(EACCES);
+        };
+        let end = offset.checked_add(out.len()).ok_or(EACCES)?;
+        if end > buf.bytes {
+            return Err(EACCES);
+        }
+        fence(Ordering::SeqCst);
+        unsafe {
+            core::ptr::copy_nonoverlapping(buf.ptr.add(offset), out.as_mut_ptr(), out.len());
+        }
+        Ok(out.len())
+    }
+
+    pub fn teardown(&mut self, abnormal_termination: bool) -> PciTeardownTelemetry {
+        if self.torn_down {
+            return PciTeardownTelemetry::default();
+        }
+        self.torn_down = true;
+        if let Some(guard) = self.iommu_guard.take() {
+            let io_page_fault = guard.has_io_page_fault_for(self.target.to_func_info().devid());
+            let kernel_verified_legacy_idle =
+                if !self.pcie_cap_present && self.mmio_writes > 0 && !abnormal_termination {
+                    let bar0 = self
+                        .bars
+                        .iter()
+                        .find(|b| b.bar_index == 0)
+                        .map(|b| (b.phys_base, b.effective_len));
+                    iommu::verify_legacy_pci_dma_idle(&self.pci_lease, bar0, 50)
+                } else {
+                    false
+                };
+            let evidence = classify_driver_drain_evidence(
+                self.pcie_cap_present,
+                self.mmio_writes,
+                abnormal_termination,
+                kernel_verified_legacy_idle,
+            );
+            let outcome = match driver_teardown_action(evidence) {
+                DriverTeardownAction::QuarantineUnverifiedDrain => {
+                    guard.quarantine_unverified_drain()
+                }
+                DriverTeardownAction::QuiesceAndRelease => {
+                    let reset = if self.target.flr_supported {
+                        TeardownReset::FlrSupportedFuncs
+                    } else {
+                        TeardownReset::QuiesceOnly
+                    };
+                    guard.release_with_reset(reset)
+                }
+            };
+            let reusable = outcome.summary.ram_disposition == RamDisposition::Reusable;
+            if let Some(buf) = self.dma_buf.take() {
+                if reusable {
+                    buf.release_reusable();
+                } else {
+                    buf.quarantine_forever();
+                }
+            }
+            let quarantined = !reusable || iommu::is_quarantined();
+            if quarantined {
+                self.pci_lease.quarantine_forever();
+            }
+            PciTeardownTelemetry {
+                had_iommu: true,
+                evt_count: outcome.summary.evt_count,
+                io_page_fault,
+                quarantined,
+                ram_reusable: reusable,
+                cmd_restored: outcome.summary.cmd_restored,
+            }
+        } else {
+            iommu::set_pci_driver_mmio_only(&self.pci_lease, false);
+            if let Some(buf) = self.dma_buf.take() {
+                buf.release_reusable();
+            }
+            PciTeardownTelemetry::default()
+        }
+    }
+}
+
+impl Drop for PciDriverBinding {
+    fn drop(&mut self) {
+        let _ = self.teardown(true);
     }
 }
 
@@ -333,6 +726,7 @@ async fn run_driver_once(
         iommu_ok,
         xhci::resolve_unique_generic_usb,
     )?;
+    let pci_spec = grants.pci_grant_spec();
     let _usb_quiesce = UsbInterfaceQuiesceGuard(grants.pinned_usb_interfaces());
     let cfg = WorkerConfig {
         args,
@@ -342,7 +736,9 @@ async fn run_driver_once(
         time_budget_ns,
         depth: 0,
     };
-    let proc = HeadlessProcess::load_with_grants(elf, cfg, grants)?;
+    let mut proc = HeadlessProcess::load_with_grants(elf, cfg, grants)?;
+    let pci_binding = PciDriverBinding::attach(manifest, pci_spec)?;
+    proc.attach_pci_binding(pci_binding);
     crate::worker::run_loaded_driver(proc, Workspace::default()).await
 }
 
@@ -358,6 +754,11 @@ fn driver_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<Driver
 /// Returns whether ACPI AMD-Vi or Intel VT-d IOMMU hardware is present and not quarantined.
 pub fn iommu_hw_present() -> bool {
     iommu::hw_present()
+}
+
+/// Returns whether this host can attach a live 4 KiB per-driver hardware IOMMU isolation domain.
+pub fn iommu_pci_isolatable() -> bool {
+    iommu::amd_vi_isolatable()
 }
 
 /// Returns whether a dedicated per-driver hardware IOMMU DMA isolation domain is currently active.
@@ -422,6 +823,7 @@ fn persist_staged_registry(
 /// Handles `INT 0x81` `SYS_DRV_OP` for an isolated Ring-3 driver process.
 pub fn handle_syscall(
     grants: &mut GrantTable,
+    pci_binding: Option<&mut PciDriverBinding>,
     space: &mut Space,
     handle_raw: u64,
     op: u64,
@@ -492,9 +894,9 @@ pub fn handle_syscall(
                 grants.record_unauthorized();
                 return EACCES;
             };
-            match grants.authorize_dma(GrantHandle(handle_raw), bytes, iommu_driver_domain_active())
-            {
-                Ok(()) => 0,
+            let active_bdf = pci_binding.as_deref().and_then(PciDriverBinding::active_iommu_bdf);
+            match grants.authorize_dma_for_bdf(GrantHandle(handle_raw), bytes, active_bdf) {
+                Ok(_) => 0,
                 Err(e) => e,
             }
         }
@@ -751,6 +1153,220 @@ pub fn handle_syscall(
                 Err(e) => e,
             }
         }
+        DRV_OP_PCI_MMIO_READ => {
+            if arg1 != PCI_MMIO_REQ_WIRE_LEN as u64 {
+                return EINVAL;
+            }
+            let Some(raw) = space.read_user(arg0, PCI_MMIO_REQ_WIRE_LEN) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            let Some(mut req) = PciMmioReq::decode(&raw) else {
+                return EINVAL;
+            };
+            let (bus, dev, func, bar_index) =
+                match grants.check_pci_mmio_read(GrantHandle(handle_raw), req) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+            let Some(pci) = pci_binding else {
+                grants.record_unauthorized();
+                return EACCES;
+            };
+            let val = match pci.mmio_read(bus, dev, func, bar_index, req) {
+                Ok(v) => v,
+                Err(e) => {
+                    if e == EACCES {
+                        grants.record_unauthorized();
+                    }
+                    return e;
+                }
+            };
+            req.value = val;
+            if !space.write_user(arg0, &req.encode()) {
+                grants.record_unauthorized();
+                return EFAULT;
+            }
+            grants.record_granted();
+            0
+        }
+        DRV_OP_PCI_MMIO_WRITE => {
+            if arg1 != PCI_MMIO_REQ_WIRE_LEN as u64 {
+                return EINVAL;
+            }
+            let Some(raw) = space.read_user(arg0, PCI_MMIO_REQ_WIRE_LEN) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            let Some(req) = PciMmioReq::decode(&raw) else {
+                return EINVAL;
+            };
+            let (bus, dev, func, bar_index) =
+                match grants.check_pci_mmio_write(GrantHandle(handle_raw), req) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+            let Some(pci) = pci_binding else {
+                grants.record_unauthorized();
+                return EACCES;
+            };
+            match pci.mmio_write(bus, dev, func, bar_index, req) {
+                Ok(()) => {
+                    grants.record_granted();
+                    0
+                }
+                Err(e) => {
+                    if e == EACCES {
+                        grants.record_unauthorized();
+                    }
+                    e
+                }
+            }
+        }
+        DRV_OP_PCI_DMA_INFO => {
+            let active_bdf = pci_binding.as_deref().and_then(PciDriverBinding::active_iommu_bdf);
+            let (bus, dev, func, _) =
+                match grants.check_pci_dma_info(GrantHandle(handle_raw), active_bdf) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+            let Some(pci) = pci_binding else {
+                grants.record_unauthorized();
+                return EACCES;
+            };
+            let info = match pci.dma_info(bus, dev, func) {
+                Ok(v) => v,
+                Err(e) => {
+                    if e == EACCES {
+                        grants.record_unauthorized();
+                    }
+                    return e;
+                }
+            };
+            let encoded = info.encode();
+            let reply = crate::worker::write_sized_reply(space, &encoded, arg0, arg1);
+            if reply >= 0 {
+                grants.record_granted();
+            } else if reply == EFAULT {
+                grants.record_unauthorized();
+            }
+            reply
+        }
+        DRV_OP_PCI_DMA_WRITE => {
+            let Ok(req_len) = usize::try_from(arg1) else {
+                return EINVAL;
+            };
+            if req_len <= PCI_DMA_BUF_HDR_LEN
+                || req_len > PCI_DMA_BUF_HDR_LEN + MAX_PCI_DMA_COPY_LEN
+            {
+                return EINVAL;
+            }
+            let Some(hdr_raw) = space.read_user(arg0, PCI_DMA_BUF_HDR_LEN) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            let Some(hdr) = PciDmaBufHeader::decode(&hdr_raw) else {
+                return EINVAL;
+            };
+            let payload_len = req_len - PCI_DMA_BUF_HDR_LEN;
+            if usize::try_from(hdr.len) != Ok(payload_len) {
+                return EINVAL;
+            }
+            let active_bdf = pci_binding.as_deref().and_then(PciDriverBinding::active_iommu_bdf);
+            let (bus, dev, func) = match grants.check_pci_dma_copy(
+                GrantHandle(handle_raw),
+                hdr.offset as usize,
+                payload_len,
+                active_bdf,
+            ) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Some(data_va) = arg0.checked_add(PCI_DMA_BUF_HDR_LEN as u64) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            let Some(payload) = space.read_user(data_va, payload_len) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            let Some(pci) = pci_binding else {
+                grants.record_unauthorized();
+                return EACCES;
+            };
+            match pci.dma_write(bus, dev, func, hdr.offset as usize, &payload) {
+                Ok(n) => {
+                    grants.record_granted();
+                    n as i64
+                }
+                Err(e) => {
+                    if e == EACCES {
+                        grants.record_unauthorized();
+                    }
+                    e
+                }
+            }
+        }
+        DRV_OP_PCI_DMA_READ => {
+            let Ok(req_len) = usize::try_from(arg1) else {
+                return EINVAL;
+            };
+            if req_len <= PCI_DMA_BUF_HDR_LEN
+                || req_len > PCI_DMA_BUF_HDR_LEN + MAX_PCI_DMA_COPY_LEN
+            {
+                return EINVAL;
+            }
+            let Some(hdr_raw) = space.read_user(arg0, PCI_DMA_BUF_HDR_LEN) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            let Some(hdr) = PciDmaBufHeader::decode(&hdr_raw) else {
+                return EINVAL;
+            };
+            let payload_len = req_len - PCI_DMA_BUF_HDR_LEN;
+            if usize::try_from(hdr.len) != Ok(payload_len) {
+                return EINVAL;
+            }
+            let active_bdf = pci_binding.as_deref().and_then(PciDriverBinding::active_iommu_bdf);
+            let (bus, dev, func) = match grants.check_pci_dma_copy(
+                GrantHandle(handle_raw),
+                hdr.offset as usize,
+                payload_len,
+                active_bdf,
+            ) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Some(data_va) = arg0.checked_add(PCI_DMA_BUF_HDR_LEN as u64) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            if !space.user_writable(data_va, payload_len) {
+                grants.record_unauthorized();
+                return EFAULT;
+            }
+            let Some(pci) = pci_binding else {
+                grants.record_unauthorized();
+                return EACCES;
+            };
+            let mut buf = vec![0u8; payload_len];
+            match pci.dma_read(bus, dev, func, hdr.offset as usize, &mut buf) {
+                Ok(n) => {
+                    if !space.write_user(data_va, &buf[..n]) {
+                        grants.record_unauthorized();
+                        return EFAULT;
+                    }
+                    grants.record_granted();
+                    n as i64
+                }
+                Err(e) => {
+                    if e == EACCES {
+                        grants.record_unauthorized();
+                    }
+                    e
+                }
+            }
+        }
         _ => {
             grants.record_unauthorized();
             EACCES
@@ -822,7 +1438,7 @@ pub fn poll() -> bool {
     let _ = slot.start(|| {
         (id, async move {
             let manifest = current_manifest;
-            let iommu_ok = iommu_driver_domain_active();
+            let iommu_ok = iommu_pci_isolatable();
             let elf_hex = hex_encode(&manifest.elf_sha256);
             let run_res: Result<DriverRunOutcome, String> = async {
                 manifest
@@ -853,7 +1469,10 @@ pub fn poll() -> bool {
                     let ok = out.worker.exit_code == 0
                         && out.worker.fault_vector.is_none()
                         && out.active_grants_after == 0
-                        && out.leaked_bytes == 0;
+                        && out.leaked_bytes == 0
+                        && out.pci_teardown.evt_count == 0
+                        && !out.pci_teardown.quarantined
+                        && (!out.pci_teardown.had_iommu || out.pci_teardown.ram_reusable);
                     let stdout_raw: String =
                         String::from_utf8_lossy(&out.worker.stdout).trim().into();
                     let stdout_brief =
@@ -1091,6 +1710,14 @@ fn parse_capability(val: &serde_json::Value) -> Result<DriverCapability, String>
             max_dma_bytes: opt_usize(val, "max_dma_bytes", 4096)?,
             iommu_required: opt_bool(val, "iommu_required", true)?,
         }),
+        "pci_mmio" => Ok(DriverCapability::PciMmio {
+            bus: opt_u8(val, "bus", 0)?,
+            dev: opt_u8(val, "dev", 0)?,
+            func: opt_u8(val, "func", 0)?,
+            bar_index: opt_u8(val, "bar_index", 0)?,
+            max_bytes: opt_usize(val, "max_bytes", 4096)?,
+            allow_write: opt_bool(val, "allow_write", false)?,
+        }),
         "irq_notify" => Ok(DriverCapability::IrqNotify {
             device_id: opt_u32(val, "device_id", 1)?,
         }),
@@ -1186,7 +1813,7 @@ pub fn trial_json(body: &str) -> Result<String, String> {
         capabilities,
         dma_budget_bytes,
     };
-    let iommu_ok = iommu_driver_domain_active();
+    let iommu_ok = iommu_pci_isolatable();
     manifest
         .validate(iommu_ok)
         .map_err(|e| format!("manifest policy rejected: {e:?}"))?;
@@ -1237,22 +1864,26 @@ async fn run_single_trial(
     args: Vec<String>,
     time_budget_ns: u64,
 ) -> DriverJobReport {
-    let iommu_ok = iommu_driver_domain_active();
+    let iommu_ok = iommu_pci_isolatable();
     match run_driver_once(&manifest, &elf, args, time_budget_ns, iommu_ok).await {
         Ok(out) => {
             let passed = out.worker.exit_code == 0
                 && out.worker.fault_vector.is_none()
                 && out.active_grants_after == 0
-                && out.leaked_bytes == 0;
+                && out.leaked_bytes == 0
+                && out.pci_teardown.evt_count == 0
+                && !out.pci_teardown.quarantined
+                && (!out.pci_teardown.had_iommu || out.pci_teardown.ram_reusable);
             let stdout = String::from_utf8_lossy(&out.worker.stdout).into_owned();
             let detail = format!(
-                "exit={} fault={:?} ops={} denied={} revoked={} leaked={}",
+                "exit={} fault={:?} ops={} denied={} revoked={} leaked={} iommu_evts={}",
                 out.worker.exit_code,
                 out.worker.fault_vector,
                 out.granted_ops,
                 out.unauthorized_attempts,
                 out.total_revoked,
-                out.leaked_bytes
+                out.leaked_bytes,
+                out.pci_teardown.evt_count
             );
             HOST.lock().record_trial_outcome(
                 &manifest,
@@ -1476,7 +2107,7 @@ pub fn install_json(body: &str) -> Result<String, String> {
         .map(hex_decode_32)
         .transpose()?;
 
-    let iommu_ok = iommu_driver_domain_active();
+    let iommu_ok = iommu_pci_isolatable();
     let (pending, mut staged_registry) = {
         let host = HOST.lock();
         let Some(pending) = host.pending_trials.get(name).cloned() else {
@@ -1670,7 +2301,7 @@ pub fn job_status_json(id: u64) -> String {
         .fault_vector
         .map_or_else(|| String::from("null"), |v| format!("{v}"));
     format!(
-        "{{\"ok\":{},\"id\":{},\"running\":false,\"cancelled\":{},\"passed\":{},\"name\":\"{}\",\"revision\":{},\"elf_sha256\":\"{}\",\"exit_code\":{},\"fault_vector\":{},\"fault_rip\":{},\"granted_ops\":{},\"unauthorized_attempts\":{},\"total_revoked\":{},\"active_grants_after\":{},\"leaked_bytes\":{},\"fault_rounds_completed\":{},\"crash_recoveries\":{},\"sim_resets\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"error\":{},\"cpu_ns\":{},\"syscalls\":{},\"peak_bytes\":{},\"allocated_bytes\":{}}}\n",
+        "{{\"ok\":{},\"id\":{},\"running\":false,\"cancelled\":{},\"passed\":{},\"name\":\"{}\",\"revision\":{},\"elf_sha256\":\"{}\",\"exit_code\":{},\"fault_vector\":{},\"fault_rip\":{},\"granted_ops\":{},\"unauthorized_attempts\":{},\"total_revoked\":{},\"active_grants_after\":{},\"leaked_bytes\":{},\"fault_rounds_completed\":{},\"crash_recoveries\":{},\"sim_resets\":{},\"iommu_had_domain\":{},\"iommu_evt_count\":{},\"iommu_io_page_fault\":{},\"iommu_quarantined\":{},\"iommu_ram_reusable\":{},\"iommu_cmd_restored\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"error\":{},\"cpu_ns\":{},\"syscalls\":{},\"peak_bytes\":{},\"allocated_bytes\":{}}}\n",
         report.error.is_none(),
         id,
         report.cancelled,
@@ -1689,6 +2320,12 @@ pub fn job_status_json(id: u64) -> String {
         report.fault_rounds_completed,
         report.crash_recoveries,
         report.sim_resets,
+        report.iommu_had_domain,
+        report.iommu_evt_count,
+        report.iommu_io_page_fault,
+        report.iommu_quarantined,
+        report.iommu_ram_reusable,
+        report.iommu_cmd_restored,
         esc(&report.stdout),
         esc(&report.stderr),
         err_json,
@@ -1859,9 +2496,10 @@ pub fn status_json() -> String {
     drop(host);
 
     format!(
-        "{{\"ok\":true,\"abi_version\":{},\"iommu_hw_present\":{},\"iommu_driver_domain_active\":{},\"busy\":{},\"running_id\":{},\"autostart_pending\":{},\"allocated_bytes\":{},\"store_generation\":{},\"active_bank\":{},\"hid_queue_len\":{},\"hid_queue_dropped\":{},\"sim_devices\":[{}],\"usb_hid_devices\":[{}],\"usb_interface_devices\":[{}],\"installed\":[{}],\"boot_restored\":[{}],\"receipts_count\":{}}}\n",
+        "{{\"ok\":true,\"abi_version\":{},\"iommu_hw_present\":{},\"iommu_pci_isolatable\":{},\"iommu_driver_domain_active\":{},\"busy\":{},\"running_id\":{},\"autostart_pending\":{},\"allocated_bytes\":{},\"store_generation\":{},\"active_bank\":{},\"hid_queue_len\":{},\"hid_queue_dropped\":{},\"sim_devices\":[{}],\"usb_hid_devices\":[{}],\"usb_interface_devices\":[{}],\"installed\":[{}],\"boot_restored\":[{}],\"receipts_count\":{}}}\n",
         DRIVER_ABI_VERSION,
         iommu_hw_present(),
+        iommu_pci_isolatable(),
         iommu_driver_domain_active(),
         busy,
         running_id,

@@ -2,15 +2,16 @@ use std::collections::BTreeMap;
 
 use cranos_runtime::driver_sdk::{
     DRIVER_ABI_VERSION, DRIVER_STORE_BANKS, DeviceMatch, DriverCapability, DriverManifest,
-    DriverPolicyError, DriverRegistry, DriverStoreIo, GRANT_INFO_WIRE_LEN, GRANT_KIND_SIM,
-    GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle, GrantInfoEntry, GrantTable,
-    HID_REPORT_WIRE_LEN, HidQueue, HidReport, MAX_DRIVER_DMA_BYTES, MAX_DRIVER_RECEIPTS,
-    MAX_RECEIPT_DETAIL_BYTES, SIM_CMD_XOR_MASK, SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_COUNT,
-    SIM_REG_CTRL, SIM_REG_DATA0, SIM_REG_STATUS, SIM_REG_VENDOR, SIM_STATUS_IRQ_PENDING,
-    SIM_STATUS_READY, SIM_VENDOR_ID, SimDevice, SimFaultMode, USB_FLAG_ALLOW_BULK,
-    USB_FLAG_ALLOW_CONTROL, USB_MAX_CONTROL_LEN, UsbBulkReqHeader, UsbControlReqHeader,
-    UsbEndpointDesc, UsbInterfaceDesc, driver_elf_filename, persist_registry_to,
-    restore_registry_from, truncate_utf8_bytes, validate_usb_control_setup,
+    DriverPolicyError, DriverRegistry, DriverStoreIo, GRANT_INFO_WIRE_LEN, GRANT_KIND_PCI_DMA,
+    GRANT_KIND_PCI_MMIO, GRANT_KIND_SIM, GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle,
+    GrantInfoEntry, GrantTable, HID_REPORT_WIRE_LEN, HidQueue, HidReport, MAX_DRIVER_DMA_BYTES,
+    MAX_DRIVER_MMIO_BYTES, MAX_DRIVER_RECEIPTS, MAX_PCI_DMA_COPY_LEN, MAX_RECEIPT_DETAIL_BYTES,
+    PCI_MMIO_FLAG_ALLOW_WRITE, PciDmaBufHeader, PciDmaInfo, PciMmioReq, SIM_CMD_XOR_MASK,
+    SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_COUNT, SIM_REG_CTRL, SIM_REG_DATA0, SIM_REG_STATUS,
+    SIM_REG_VENDOR, SIM_STATUS_IRQ_PENDING, SIM_STATUS_READY, SIM_VENDOR_ID, SimDevice,
+    SimFaultMode, USB_FLAG_ALLOW_BULK, USB_FLAG_ALLOW_CONTROL, USB_MAX_CONTROL_LEN,
+    UsbBulkReqHeader, UsbControlReqHeader, UsbEndpointDesc, UsbInterfaceDesc, driver_elf_filename,
+    persist_registry_to, restore_registry_from, truncate_utf8_bytes, validate_usb_control_setup,
 };
 use cranos_runtime::worker::{EACCES, EINVAL, ENOENT};
 
@@ -891,5 +892,282 @@ fn usb_interface_manifest_grants_control_validator_and_store_roundtrip() {
     assert_eq!(
         restored.registry.installed("ftdi-serial"),
         Some(&valid_manifest)
+    );
+}
+
+#[test]
+fn pci_mmio_and_dma_grants_enforce_exact_bdf_alignment_bounds_and_persistence() {
+    let edu_manifest = DriverManifest {
+        name: String::from("pci-edu-drv"),
+        abi_version: DRIVER_ABI_VERSION,
+        revision: 1,
+        rollback_revision: None,
+        source_sha256: Some([0x55; 32]),
+        elf_sha256: [0x66; 32],
+        device: DeviceMatch::Pci {
+            vendor_id: 0x1234,
+            device_id: 0x11E8,
+        },
+        capabilities: vec![
+            DriverCapability::PciMmio {
+                bus: 0,
+                dev: 4,
+                func: 0,
+                bar_index: 0,
+                max_bytes: 0x10_0000,
+                allow_write: true,
+            },
+            DriverCapability::PciDma {
+                bus: 0,
+                dev: 4,
+                func: 0,
+                max_dma_bytes: 4096,
+                iommu_required: true,
+            },
+        ],
+        dma_budget_bytes: 4096,
+    };
+    assert_eq!(
+        edu_manifest.validate(false),
+        Err(DriverPolicyError::IommuRequiredForDma)
+    );
+    assert_eq!(edu_manifest.validate(true), Ok(()));
+
+    // Read-only PciMmio without DMA is valid even without IOMMU hardware.
+    let ro_manifest = DriverManifest {
+        name: String::from("pci-edu-ro"),
+        capabilities: vec![DriverCapability::PciMmio {
+            bus: 0,
+            dev: 4,
+            func: 0,
+            bar_index: 0,
+            max_bytes: 256,
+            allow_write: false,
+        }],
+        dma_budget_bytes: 0,
+        ..edu_manifest.clone()
+    };
+    assert_eq!(ro_manifest.validate(false), Ok(()));
+
+    // Cross-BDF PCI capabilities, duplicate BARs, unaligned DMA/MMIO sizes, and bad BAR index fail.
+    let mut cross_bdf = edu_manifest.clone();
+    cross_bdf.capabilities[1] = DriverCapability::PciDma {
+        bus: 0,
+        dev: 5,
+        func: 0,
+        max_dma_bytes: 4096,
+        iommu_required: true,
+    };
+    assert_eq!(
+        cross_bdf.validate(true),
+        Err(DriverPolicyError::CapabilityDeviceMismatch)
+    );
+
+    let mut dup_bar = ro_manifest.clone();
+    dup_bar.capabilities.push(DriverCapability::PciMmio {
+        bus: 0,
+        dev: 4,
+        func: 0,
+        bar_index: 0,
+        max_bytes: 512,
+        allow_write: true,
+    });
+    assert_eq!(
+        dup_bar.validate(false),
+        Err(DriverPolicyError::DuplicateCapability)
+    );
+
+    let mut bad_mmio_len = ro_manifest.clone();
+    bad_mmio_len.capabilities[0] = DriverCapability::PciMmio {
+        bus: 0,
+        dev: 4,
+        func: 0,
+        bar_index: 0,
+        max_bytes: MAX_DRIVER_MMIO_BYTES + 4,
+        allow_write: false,
+    };
+    assert_eq!(
+        bad_mmio_len.validate(false),
+        Err(DriverPolicyError::InvalidRegisterBounds)
+    );
+
+    let mut bad_dma_align = edu_manifest.clone();
+    bad_dma_align.capabilities[1] = DriverCapability::PciDma {
+        bus: 0,
+        dev: 4,
+        func: 0,
+        max_dma_bytes: 2048,
+        iommu_required: true,
+    };
+    assert_eq!(
+        bad_dma_align.validate(true),
+        Err(DriverPolicyError::DmaBudgetExceeded)
+    );
+
+    // Grant table encodes PciMmio + PciDma, enforces alignment/bounds/RO and exact active BDF.
+    let mut table = GrantTable::from_manifest(&edu_manifest, true).unwrap();
+    let spec = table.pci_grant_spec().expect("pci grant spec");
+    assert_eq!((spec.bus, spec.dev, spec.func), (0, 4, 0));
+    assert_eq!(spec.mmio_bars, vec![(0, 0x10_0000, true)]);
+    assert_eq!(spec.dma_bytes, Some(4096));
+
+    let raw = table.encode_active_grants();
+    let entries: Vec<GrantInfoEntry> = raw
+        .chunks_exact(GRANT_INFO_WIRE_LEN)
+        .map(|c| GrantInfoEntry::decode(c).unwrap())
+        .collect();
+    let mmio_h = entries
+        .iter()
+        .find(|e| e.kind == GRANT_KIND_PCI_MMIO)
+        .unwrap();
+    let dma_h = entries
+        .iter()
+        .find(|e| e.kind == GRANT_KIND_PCI_DMA)
+        .unwrap();
+    assert_eq!(mmio_h.flags, PCI_MMIO_FLAG_ALLOW_WRITE);
+    assert_eq!(mmio_h.param0, 0x0020);
+    assert_eq!(mmio_h.param1, 0);
+    assert_eq!(mmio_h.param2, 0x10_0000);
+
+    // Valid aligned MMIO passes; unaligned, invalid width, OOB, and wrong handle fail.
+    let ok_req = PciMmioReq {
+        offset: 0x80,
+        width: 8,
+        value: 0x10000,
+    };
+    assert_eq!(table.check_pci_mmio_read(mmio_h.handle, ok_req), Ok((0, 4, 0, 0)));
+    assert_eq!(table.check_pci_mmio_write(mmio_h.handle, ok_req), Ok((0, 4, 0, 0)));
+    assert_eq!(
+        table.check_pci_mmio_read(
+            mmio_h.handle,
+            PciMmioReq {
+                offset: 0x84,
+                width: 8,
+                value: 0
+            }
+        ),
+        Err(EACCES)
+    );
+    assert_eq!(
+        table.check_pci_mmio_read(
+            mmio_h.handle,
+            PciMmioReq {
+                offset: 0x00,
+                width: 3,
+                value: 0
+            }
+        ),
+        Err(EACCES)
+    );
+    assert_eq!(
+        table.check_pci_mmio_read(
+            mmio_h.handle,
+            PciMmioReq {
+                offset: 0x10_0000,
+                width: 4,
+                value: 0
+            }
+        ),
+        Err(EACCES)
+    );
+    assert_eq!(table.check_pci_mmio_read(dma_h.handle, ok_req), Err(EACCES));
+
+    // DMA grants MUST match the exact active isolated BDF (00:04.0), never None or a sibling BDF!
+    assert_eq!(table.check_pci_dma_info(dma_h.handle, None), Err(EACCES));
+    assert_eq!(
+        table.check_pci_dma_info(dma_h.handle, Some((0, 5, 0))),
+        Err(EACCES)
+    );
+    assert_eq!(
+        table.check_pci_dma_info(dma_h.handle, Some((0, 4, 0))),
+        Ok((0, 4, 0, 4096))
+    );
+    assert_eq!(
+        table.check_pci_dma_copy(dma_h.handle, 0, 256, Some((0, 4, 0))),
+        Ok((0, 4, 0))
+    );
+    assert_eq!(
+        table.check_pci_dma_copy(dma_h.handle, 0, 256, Some((0, 5, 0))),
+        Err(EACCES)
+    );
+    assert_eq!(
+        table.check_pci_dma_copy(dma_h.handle, 4000, 256, Some((0, 4, 0))),
+        Err(EACCES)
+    );
+    assert_eq!(
+        table.check_pci_dma_copy(dma_h.handle, 0, MAX_PCI_DMA_COPY_LEN + 1, Some((0, 4, 0))),
+        Err(EACCES)
+    );
+    assert_eq!(
+        table.authorize_dma_for_bdf(dma_h.handle, 4096, Some((0, 5, 0))),
+        Err(EACCES)
+    );
+    assert_eq!(
+        table.authorize_dma_for_bdf(dma_h.handle, 4096, Some((0, 4, 0))),
+        Ok((0, 4, 0))
+    );
+
+    // Read-only PciMmio denies writes.
+    let mut ro_table = GrantTable::from_manifest(&ro_manifest, false).unwrap();
+    let ro_h = GrantInfoEntry::decode(&ro_table.encode_active_grants())
+        .unwrap()
+        .handle;
+    assert_eq!(
+        ro_table.check_pci_mmio_read(
+            ro_h,
+            PciMmioReq {
+                offset: 0,
+                width: 4,
+                value: 0
+            }
+        ),
+        Ok((0, 4, 0, 0))
+    );
+    assert_eq!(
+        ro_table.check_pci_mmio_write(
+            ro_h,
+            PciMmioReq {
+                offset: 4,
+                width: 4,
+                value: 1
+            }
+        ),
+        Err(EACCES)
+    );
+
+    // Wire roundtrips reject non-zero reserved bytes.
+    let mut mmio_wire = ok_req.encode();
+    assert_eq!(PciMmioReq::decode(&mmio_wire), Some(ok_req));
+    mmio_wire[5] = 1;
+    assert_eq!(PciMmioReq::decode(&mmio_wire), None);
+
+    let dma_info = PciDmaInfo {
+        iova_base: 0x10000,
+        mapped_bytes: 4096,
+        bdf_devid: 0x0020,
+        flags: 1,
+    };
+    let mut info_wire = dma_info.encode();
+    assert_eq!(PciDmaInfo::decode(&info_wire), Some(dma_info));
+    info_wire[20] = 7;
+    assert_eq!(PciDmaInfo::decode(&info_wire), None);
+
+    let buf_hdr = PciDmaBufHeader {
+        offset: 256,
+        len: 128,
+    };
+    assert_eq!(PciDmaBufHeader::decode(&buf_hdr.encode()), Some(buf_hdr));
+
+    // Persistence roundtrip preserves PciMmio + PciDma manifests cleanly.
+    let mut io = FakeDriverStoreIo::new();
+    let mut reg = DriverRegistry::new();
+    reg.record_trial(&edu_manifest, true, true, None, String::from("ok"))
+        .unwrap();
+    reg.install(edu_manifest.clone(), true).unwrap();
+    assert_eq!(persist_registry_to(&mut io, None, &mut reg).unwrap(), 0);
+    let restored = restore_registry_from(&io);
+    assert_eq!(
+        restored.registry.installed("pci-edu-drv"),
+        Some(&edu_manifest)
     );
 }

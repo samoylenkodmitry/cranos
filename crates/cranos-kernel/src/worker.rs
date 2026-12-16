@@ -118,6 +118,7 @@ pub struct HeadlessProcess {
     peak_bytes: usize,
     child: Option<PendingChild>,
     driver_grants: Option<GrantTable>,
+    pci_binding: Option<crate::driver_host::PciDriverBinding>,
 }
 
 impl Drop for HeadlessProcess {
@@ -125,11 +126,16 @@ impl Drop for HeadlessProcess {
         if let Some(grants) = self.driver_grants.as_mut() {
             grants.revoke_all();
         }
+        if let Some(mut pci) = self.pci_binding.take() {
+            // Drop without `finish_driver` occurs on async cancellation or early unwind.
+            let _ = pci.teardown(true);
+        }
     }
 }
 
-/// Aggregated outcome of an isolated Ring-3 driver execution, including final grant-table telemetry
-/// and driver-owned page teardown verification sampled after mandatory grant revocation.
+/// Aggregated outcome of an isolated Ring-3 driver execution, including final grant-table telemetry,
+/// hardware IOMMU/PCI teardown status, and driver-owned page teardown verification sampled after
+/// mandatory grant revocation.
 #[derive(Clone, Debug)]
 pub struct DriverRunOutcome {
     pub worker: WorkerOutcome,
@@ -138,6 +144,7 @@ pub struct DriverRunOutcome {
     pub total_revoked: u64,
     pub active_grants_after: usize,
     pub leaked_bytes: usize,
+    pub pci_teardown: crate::driver_host::PciTeardownTelemetry,
 }
 
 impl HeadlessProcess {
@@ -205,6 +212,7 @@ impl HeadlessProcess {
             peak_bytes,
             child: None,
             driver_grants: None,
+            pci_binding: None,
         })
     }
 
@@ -219,6 +227,10 @@ impl HeadlessProcess {
         let mut proc = Self::load(elf, cfg)?;
         proc.driver_grants = Some(grants);
         Ok(proc)
+    }
+
+    pub fn attach_pci_binding(&mut self, binding: Option<crate::driver_host::PciDriverBinding>) {
+        self.pci_binding = binding;
     }
 
     pub fn revoke_all_grants(&mut self) -> usize {
@@ -253,6 +265,12 @@ impl HeadlessProcess {
         fault_rip: u64,
     ) -> DriverRunOutcome {
         let _ = self.revoke_all_grants();
+        let abnormal_termination = fault_vector.is_some() || exit_code != 0;
+        let pci_teardown = self
+            .pci_binding
+            .take()
+            .map(|mut pci| pci.teardown(abnormal_termination))
+            .unwrap_or_default();
         let (granted_ops, unauthorized_attempts, total_revoked, active_grants_after) = self
             .driver_grants
             .as_ref()
@@ -276,6 +294,7 @@ impl HeadlessProcess {
             total_revoked,
             active_grants_after,
             leaked_bytes,
+            pci_teardown,
         }
     }
 
@@ -539,7 +558,15 @@ impl HeadlessProcess {
                 }
             }
             SYS_DRV_OP => match self.driver_grants.as_mut() {
-                Some(grants) => crate::driver_host::handle_syscall(grants, &mut self.space, a0, a1, a2, a3),
+                Some(grants) => crate::driver_host::handle_syscall(
+                    grants,
+                    self.pci_binding.as_mut(),
+                    &mut self.space,
+                    a0,
+                    a1,
+                    a2,
+                    a3,
+                ),
                 None => EACCES,
             },
             SYS_FSTAT => match self.fds.fstat(workspace, a0) {

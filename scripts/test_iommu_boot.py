@@ -1,24 +1,39 @@
 #!/usr/bin/env python3
-"""Verify bare-metal AMD-Vi 4 KiB per-driver DMA isolation and Intel VT-d DMAR discovery under QEMU/KVM.
+"""Verify bare-metal AMD-Vi 4 KiB per-driver DMA isolation, Ring-3 PCI MMIO/DMA drivers, and
+Intel VT-d DMAR discovery under QEMU/KVM.
 
 Boot 1 (`-device amd-iommu,intremap=off -device edu`):
-- Proves ACPI IVRS + AMD-Vi MMIO discovery and `GET /drivers` `iommu_hw_present=true`.
-- Proves boot-critical/host PCI devices (NVMe, host bridge, IOMMU) are rejected before domain attach.
-- Proves real PCI Bus-Master DMA on QEMU `edu` (`1234:11e8`) succeeds through 4 KiB AMD-Vi IOVA
-  translation (`DRIVER_PCI_DOMID=2`, `IOVA=0x10000`) with zero faults.
-- Proves unauthorized Bus-Master DMA from `edu` to an unmapped host physical canary page is
-  hardware-blocked (canary intact) and raises a real AMD-Vi `IO_PAGE_FAULT` event (`evt_count >= 1`).
-- Proves clean teardown leaves the offending device silenced (`cmd_restored=false`), does not
-  quarantine AMD-Vi, and supports repeatable re-attachment.
+- Proves ACPI IVRS + AMD-Vi MMIO discovery and `GET /drivers` `iommu_hw_present=true`,
+  `iommu_pci_isolatable=true`.
+- Proves boot-critical/host PCI devices (NVMe, host bridge, IOMMU, active NIC) are rejected.
+- Proves kernel 4 KiB AMD-Vi probe (`POST /vm/iommu/driver_probe`) passes positive mapped DMA and
+  hardware-blocks out-of-bounds canary DMA with `IO_PAGE_FAULT` across 2 consecutive cycles.
+- When `--driver` (`DRVPROBE.ELF`) is provided:
+  - Proves pure Ring-3 read-only `PciMmio` (`allow_write=false`, no DMA) works and blocks writes/DMA.
+  - Proves pure Ring-3 `PciMmio` + `PciDma` executes 256-byte Bus-Master DMA through 4 KiB AMD-Vi
+    IOVA (`0x10000`) with zero HPAs exposed, `iommu_evt_count=0`, `leaked_bytes=0`, and clean detach.
+  - Proves hostile Ring-3 Bus-Master DMA past the 4 KiB page boundary (`0x11000`) triggers hardware
+    `IO_PAGE_FAULT`, fails trial admission (`passed=false`), silences the device, and blocks install.
+  - Proves Ring-3 trials targeting host-claimed or mismatched PCI devices fail before entering Ring-3.
+  - Proves mid-execution cancel of an active Ring-3 PCI driver tears down `DriverPciIsolationGuard`
+    and reclaims pages within 100 ms (`active_driver_bdf=None`, `busy=False`, `allocated_bytes=0`).
+  - Installs the verified Ring-3 PCI driver onto persistent ESP storage.
 
-Boot 2 (`-device intel-iommu,intremap=off`):
-- Proves ACPI DMAR parsing and live Intel VT-d DRHD MMIO capability/status register discovery.
+Boot 2 (cold reboot of Boot 1's ESP image when `--driver` is provided):
+- Proves the persisted Ring-3 PCI `edu` driver runs automatically at boot without LLM and cleanly
+  releases AMD-Vi (`boot_restored` ok, `DRV_PCI_EDU_OK`, `active_driver_bdf=None`).
+
+Boot 3 (`-device intel-iommu,intremap=off`):
+- Proves ACPI DMAR parsing and live Intel VT-d DRHD MMIO register discovery.
+- Proves `iommu_pci_isolatable=false` and `PciDma` trials fail closed (`IommuRequiredForDma`) while
+  Intel VT-d domain attachment is not yet implemented.
 """
 import argparse
 import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
@@ -43,13 +58,79 @@ def get_json(client: CranosClient, route: str):
     return json.loads(body)
 
 
-def post_json(client: CranosClient, route: str, expected: int = 200):
-    code, body = client.post_json(route, {}, timeout=60)
+def post_json(client: CranosClient, route: str, payload=None, expected: int = 200):
+    code, body = client.post_json(route, {} if payload is None else payload, timeout=60)
     assert code == expected, (route, code, body)
     return json.loads(body)
 
 
-def exercise_amd_vi_driver_isolation(port: int):
+def wait_driver_job(client: CranosClient, job_id: int, timeout_s: float = 30.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        res = get_json(client, f"/drivers/status?id={job_id}")
+        if not res.get("running", False):
+            return res
+        time.sleep(0.05)
+    raise AssertionError(f"driver job {job_id} did not finish within {timeout_s}s")
+
+
+def parse_bdf(bdf: str) -> tuple[int, int, int]:
+    bus_s, rest = bdf.split(":")
+    dev_s, func_s = rest.split(".")
+    return int(bus_s, 16), int(dev_s, 16), int(func_s, 16)
+
+
+def pci_edu_manifest(name: str, bus: int, dev: int, func: int, *, args: list[str], ro: bool = False):
+    if ro:
+        return {
+            "name": name,
+            "revision": 1,
+            "elf": "DRVPROBE.ELF",
+            "device": {"kind": "pci", "vendor_id": 0x1234, "device_id": 0x11E8},
+            "capabilities": [
+                {
+                    "kind": "pci_mmio",
+                    "bus": bus,
+                    "dev": dev,
+                    "func": func,
+                    "bar_index": 0,
+                    "max_bytes": 0x10_0000,
+                    "allow_write": False,
+                }
+            ],
+            "dma_budget_bytes": 0,
+            "args": args,
+        }
+    return {
+        "name": name,
+        "revision": 1,
+        "elf": "DRVPROBE.ELF",
+        "device": {"kind": "pci", "vendor_id": 0x1234, "device_id": 0x11E8},
+        "capabilities": [
+            {
+                "kind": "pci_mmio",
+                "bus": bus,
+                "dev": dev,
+                "func": func,
+                "bar_index": 0,
+                "max_bytes": 0x10_0000,
+                "allow_write": True,
+            },
+            {
+                "kind": "pci_dma",
+                "bus": bus,
+                "dev": dev,
+                "func": func,
+                "max_dma_bytes": 4096,
+                "iommu_required": True,
+            },
+        ],
+        "dma_budget_bytes": 4096,
+        "args": args,
+    }
+
+
+def exercise_amd_vi_driver_isolation(port: int, has_driver: bool):
     client = CranosClient("127.0.0.1", port)
     status = get_json(client, "/vm/iommu")
     assert status["ok"] and status["backend"] == "amd-vi", status
@@ -57,7 +138,8 @@ def exercise_amd_vi_driver_isolation(port: int):
     assert status["ivrs_len"] >= 72, status
 
     drv = get_json(client, "/drivers")
-    assert drv["ok"] and drv["iommu_hw_present"] and not drv["iommu_driver_domain_active"], drv
+    assert drv["ok"] and drv["iommu_hw_present"] and drv["iommu_pci_isolatable"], drv
+    assert not drv["iommu_driver_domain_active"], drv
 
     # Boot-critical / host infrastructure PCI devices and malformed queries must be rejected fail-closed.
     for label, bdf_query, expect_msg in [
@@ -71,8 +153,8 @@ def exercise_amd_vi_driver_isolation(port: int):
         rej = post_json(client, f"/vm/iommu/driver_probe?{bdf_query}", expected=422)
         assert not rej["ok"] and expect_msg in rej.get("error", ""), (label, rej)
 
-    # Live hardware 4 KiB AMD-Vi isolation proof on QEMU `edu` (1234:11e8), repeated twice to prove
-    # clean domain release and zero state corruption.
+    # Live hardware 4 KiB AMD-Vi isolation proof on QEMU `edu` (1234:11e8), repeated twice.
+    edu_bdf = None
     for run in (1, 2):
         res = post_json(client, "/vm/iommu/driver_probe", expected=200)
         assert res["ok"], (run, res)
@@ -82,13 +164,13 @@ def exercise_amd_vi_driver_isolation(port: int):
         assert res["mapped_dma_ok"] and res["evts_after_mapped"] == 0, (run, res)
         assert res["oob_dma_idle"] and res["canary_intact"], (run, res)
         assert res["oob_fault_logged"] and res["evt_count"] >= 1 and res["first_evt"] is not None, (run, res)
-        bus_s, rest = res["bdf"].split(":")
-        dev_s, func_s = rest.split(".")
-        expected_devid = (int(bus_s, 16) << 8) | (int(dev_s, 16) << 3) | int(func_s, 16)
+        bus, dev, func = parse_bdf(res["bdf"])
+        expected_devid = (bus << 8) | (dev << 3) | func
         assert (int(res["first_evt"][0], 16) & 0xFFFF) == expected_devid, (run, expected_devid, res)
         assert ((int(res["first_evt"][1], 16) >> 28) & 0xF) == 0x2, (run, res)
         assert res["attach_wait_ok"] and res["detach_wait_ok"] and res["quiesce_ok"], (run, res)
         assert not res["cmd_restored"] and res["ram_reusable"] and not res["quarantined"], (run, res)
+        edu_bdf = (bus, dev, func)
         print(
             f"PASS AMD-Vi 4 KiB driver DMA isolation run #{run}: bdf={res['bdf']} domid={res['domid']} "
             f"mapped_ok={res['mapped_dma_ok']} canary_intact={res['canary_intact']} "
@@ -100,8 +182,238 @@ def exercise_amd_vi_driver_isolation(port: int):
     assert after["ok"] and not after["busy"] and not after["quarantined"], after
     assert after["active_driver_bdf"] is None, after
 
+    if not has_driver:
+        return
 
-def exercise_intel_vtd_discovery(port: int):
+    assert edu_bdf is not None
+    bus, dev, func = edu_bdf
+    bdf_str = f"{bus:02x}:{dev:02x}.{func}"
+
+    # 1. Pure Ring-3 read-only PciMmio (no DMA) reads edu ID and denies write/DMA with EACCES.
+    ro_start = post_json(
+        client,
+        "/drivers/trial",
+        pci_edu_manifest("pci-edu-ro", bus, dev, func, args=["drvprobe", "pci_edu_ro"], ro=True),
+    )
+    ro_res = wait_driver_job(client, ro_start["id"])
+    assert ro_res["ok"] and ro_res["passed"] and ro_res["exit_code"] == 0, ro_res
+    assert "DRV_PCI_RO_OK" in ro_res["stdout"] and not ro_res["iommu_had_domain"], ro_res
+    assert ro_res["active_grants_after"] == 0 and ro_res["leaked_bytes"] == 0, ro_res
+    print(f"PASS Ring-3 read-only PCI MMIO driver: {ro_res['stdout'].strip()}", flush=True)
+
+    # 2. Pure Ring-3 PciMmio + PciDma runs real 256-byte Bus-Master DMA via 4 KiB AMD-Vi IOVA.
+    ok_start = post_json(
+        client,
+        "/drivers/trial",
+        pci_edu_manifest("pci-edu-drv", bus, dev, func, args=["drvprobe", "pci_edu"]),
+    )
+    ok_res = wait_driver_job(client, ok_start["id"])
+    assert ok_res["ok"] and ok_res["passed"] and ok_res["exit_code"] == 0, ok_res
+    assert "DRV_PCI_EDU_OK" in ok_res["stdout"], ok_res
+    assert ok_res["iommu_had_domain"] and ok_res["iommu_evt_count"] == 0, ok_res
+    assert not ok_res["iommu_io_page_fault"] and not ok_res["iommu_quarantined"], ok_res
+    assert not ok_res["iommu_cmd_restored"], ok_res
+    assert ok_res["iommu_ram_reusable"] and ok_res["active_grants_after"] == 0, ok_res
+    assert ok_res["leaked_bytes"] == 0 and ok_res["allocated_bytes"] == 0, ok_res
+    print(f"PASS Ring-3 PCI MMIO+DMA driver (4 KiB AMD-Vi): {ok_res['stdout'].strip()}", flush=True)
+
+    # 3. Hostile Ring-3 DMA past 4 KiB IOVA boundary (0x11000) raises hardware IO_PAGE_FAULT,
+    #    fails trial admission even with exit_code=0, silences device, and blocks install.
+    oob_start = post_json(
+        client,
+        "/drivers/trial",
+        pci_edu_manifest("pci-edu-oob", bus, dev, func, args=["drvprobe", "pci_edu_oob"]),
+    )
+    oob_res = wait_driver_job(client, oob_start["id"])
+    assert oob_res["ok"] and oob_res["exit_code"] == 0 and not oob_res["passed"], oob_res
+    assert "DRV_PCI_EDU_OOB_ATTEMPTED" in oob_res["stdout"], oob_res
+    assert oob_res["iommu_had_domain"] and oob_res["iommu_io_page_fault"], oob_res
+    assert oob_res["iommu_evt_count"] >= 1 and not oob_res["iommu_cmd_restored"], oob_res
+    assert oob_res["iommu_ram_reusable"] and not oob_res["iommu_quarantined"], oob_res
+    assert oob_res["active_grants_after"] == 0 and oob_res["leaked_bytes"] == 0, oob_res
+    install_rej = post_json(client, "/drivers/install", {"name": "pci-edu-oob"}, expected=422)
+    assert not install_rej["ok"], install_rej
+    print(
+        f"PASS Ring-3 4 KiB boundary OOB DMA caught by AMD-Vi: evts={oob_res['iommu_evt_count']} "
+        f"cmd_restored={oob_res['iommu_cmd_restored']} install_denied=True",
+        flush=True,
+    )
+
+    # 4a. Ring-3 PCI trial targeting the real host-claimed NIC (exact VID:DID 8086:100e) must fail
+    #     with kernel-ownership rejection before entering Ring-3.
+    nic_start = post_json(
+        client,
+        "/drivers/trial",
+        {
+            "name": "pci-nic-hijack",
+            "revision": 1,
+            "elf": "DRVPROBE.ELF",
+            "device": {"kind": "pci", "vendor_id": 0x8086, "device_id": 0x100E},
+            "capabilities": [
+                {
+                    "kind": "pci_mmio",
+                    "bus": 0,
+                    "dev": 5,
+                    "func": 0,
+                    "bar_index": 0,
+                    "max_bytes": 4096,
+                    "allow_write": False,
+                },
+                {
+                    "kind": "pci_dma",
+                    "bus": 0,
+                    "dev": 5,
+                    "func": 0,
+                    "max_dma_bytes": 4096,
+                    "iommu_required": True,
+                },
+            ],
+            "dma_budget_bytes": 4096,
+            "args": ["drvprobe", "pci_edu"],
+        },
+    )
+    nic_res = wait_driver_job(client, nic_start["id"])
+    assert not nic_res["passed"] and not nic_res["ok"] and nic_res["granted_ops"] == 0, nic_res
+    assert "already owned by a kernel driver" in nic_res.get("error", ""), nic_res
+    assert not get_json(client, "/vm/iommu")["busy"], "host-device rejection leaked IOMMU lock"
+    print(f"PASS Ring-3 host-claimed PCI NIC (8086:100e) rejected before launch: {nic_res['error']}", flush=True)
+
+    # 4b. Ring-3 PCI trial with wrong VID:DID on edu must fail before BAR/IOMMU attach.
+    mismatch_manifest = pci_edu_manifest("pci-vid-mismatch", bus, dev, func, args=["drvprobe", "pci_edu"])
+    mismatch_manifest["device"]["device_id"] = 0x11E9
+    mismatch_start = post_json(client, "/drivers/trial", mismatch_manifest)
+    mismatch_res = wait_driver_job(client, mismatch_start["id"])
+    assert not mismatch_res["passed"] and not mismatch_res["ok"] and mismatch_res["granted_ops"] == 0, mismatch_res
+    assert "expected 1234:11e9" in mismatch_res.get("error", ""), mismatch_res
+    assert not get_json(client, "/vm/iommu")["busy"], "VID:DID mismatch leaked IOMMU lock"
+    print(f"PASS Ring-3 PCI VID:DID mismatch rejected before launch: {mismatch_res['error']}", flush=True)
+
+    # 5. Mid-execution cancel tears down live DriverPciIsolationGuard + DMA RAM within 100 ms.
+    spin_start = post_json(
+        client,
+        "/drivers/trial",
+        pci_edu_manifest("pci-edu-spin", bus, dev, func, args=["drvprobe", "pci_edu_spin"]),
+    )
+    observed_active = False
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        st = get_json(client, "/vm/iommu")
+        if st.get("busy") and st.get("active_driver_bdf") == bdf_str:
+            observed_active = True
+            break
+        time.sleep(0.02)
+    assert observed_active, get_json(client, "/vm/iommu")
+    # Concurrent diagnostic probe against the actively leased BDF MUST fail closed before touching HW.
+    conflict = post_json(
+        client,
+        f"/vm/iommu/driver_probe?bus={bus}&dev={dev}&func={func}",
+        expected=422,
+    )
+    assert not conflict["ok"] and "already reserved" in conflict.get("error", ""), conflict
+    t0 = time.monotonic()
+    cancel_res = post_json(client, "/drivers/cancel", {"id": spin_start["id"]})
+    cancel_ms = (time.monotonic() - t0) * 1000.0
+    assert cancel_res["ok"] and cancel_res["cancelled"] and cancel_res["allocated_bytes"] == 0, cancel_res
+    assert cancel_ms < 100.0, f"PCI driver cancel took {cancel_ms:.2f} ms (limit 100 ms)"
+    st_after = get_json(client, "/vm/iommu")
+    assert st_after["ok"] and not st_after["busy"] and not st_after["quarantined"], st_after
+    assert st_after["active_driver_bdf"] is None, st_after
+    print(
+        f"PASS Ring-3 PCI driver cancel + RAII AMD-Vi teardown ({cancel_ms:.2f} ms, active_bdf=None)",
+        flush=True,
+    )
+
+    # 6. Install the passing Ring-3 PCI edu driver (`pci-edu-drv`) for cold-reboot autostart proof.
+    inst = post_json(client, "/drivers/install", {"name": "pci-edu-drv", "revision": 1})
+    assert inst["ok"], inst
+    drv_after = get_json(client, "/drivers")
+    assert any(d["name"] == "pci-edu-drv" and d["revision"] == 1 for d in drv_after["installed"]), drv_after
+    print("PASS Ring-3 PCI driver installed onto persistent two-bank ESP store", flush=True)
+
+
+def exercise_amd_vi_cold_reboot_autostart(port: int):
+    client = CranosClient("127.0.0.1", port)
+    deadline = time.monotonic() + 20.0
+    restored = None
+    while time.monotonic() < deadline:
+        drv = get_json(client, "/drivers")
+        for item in drv.get("boot_restored", []):
+            if item["name"] == "pci-edu-drv":
+                restored = item
+                break
+        if restored is not None and not drv.get("busy", False):
+            break
+        time.sleep(0.1)
+    assert restored is not None, get_json(client, "/drivers")
+    assert restored["ok"] and restored["exit_code"] == 0 and restored["fault_vector"] is None, restored
+    assert restored["active_grants_after"] == 0 and "DRV_PCI_EDU_OK" in restored["detail"], restored
+    st = get_json(client, "/vm/iommu")
+    assert st["ok"] and not st["busy"] and not st["quarantined"] and st["active_driver_bdf"] is None, st
+    print(
+        f"PASS Boot 2 cold-reboot autostart of persisted Ring-3 PCI driver without LLM: "
+        f"{restored['detail']}",
+        flush=True,
+    )
+
+    # End-of-boot active-DMA cancel proof: cancelling a Ring-3 driver AFTER it issues MMIO DMA
+    # writes on a legacy non-PCIe device (no hardware Transactions Pending) MUST quarantine AMD-Vi
+    # and the PCI function until reboot, rejecting all subsequent MMIO/DMA/probe attempts.
+    edu_bdf = None
+    pci_list = get_json(client, "/vm/iommu")
+    assert not pci_list["quarantined"] and not pci_list["busy"], pci_list
+    probe_res = post_json(client, "/vm/iommu/driver_probe", expected=200)
+    assert probe_res["ok"], probe_res
+    bus, dev, func = parse_bdf(probe_res["bdf"])
+    edu_bdf = f"{bus:02x}:{dev:02x}.{func}"
+    dma_spin = post_json(
+        client,
+        "/drivers/trial",
+        pci_edu_manifest("pci-edu-dma-spin", bus, dev, func, args=["drvprobe", "pci_edu_dma_spin"]),
+    )
+    active = False
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        st_live = get_json(client, "/vm/iommu")
+        if st_live.get("busy") and st_live.get("active_driver_bdf") == edu_bdf:
+            active = True
+            break
+        time.sleep(0.02)
+    assert active, get_json(client, "/vm/iommu")
+    # Give Ring-3 at least one slice to program MMIO DMA writes before cancelling mid-transfer.
+    time.sleep(0.08)
+    cancel_q = post_json(client, "/drivers/cancel", {"id": dma_spin["id"]})
+    assert cancel_q["ok"] and cancel_q["cancelled"] and cancel_q["allocated_bytes"] == 0, cancel_q
+    st_q = get_json(client, "/vm/iommu")
+    assert st_q["quarantined"] and st_q["busy"] and st_q["active_driver_bdf"] is None, st_q
+    # Subsequent diagnostic probe, PCI DMA trial, and even read-only PCI MMIO trial MUST fail closed.
+    probe_rej = post_json(
+        client,
+        f"/vm/iommu/driver_probe?bus={bus}&dev={dev}&func={func}",
+        expected=422,
+    )
+    assert not probe_rej["ok"] and "quarantined" in probe_rej.get("error", ""), probe_rej
+    dma_rej = post_json(
+        client,
+        "/drivers/trial",
+        pci_edu_manifest("pci-after-quarantine", bus, dev, func, args=["drvprobe", "pci_edu"]),
+        expected=422,
+    )
+    assert not dma_rej["ok"] and "IommuRequiredForDma" in dma_rej.get("error", ""), dma_rej
+    ro_after = post_json(
+        client,
+        "/drivers/trial",
+        pci_edu_manifest("pci-ro-after-q", bus, dev, func, args=["drvprobe", "pci_edu_ro"], ro=True),
+    )
+    ro_after_res = wait_driver_job(client, ro_after["id"])
+    assert not ro_after_res["ok"] and not ro_after_res["passed"], ro_after_res
+    assert "quarantined" in (ro_after_res.get("error") or ""), ro_after_res
+    print(
+        "PASS Boot 2 active-DMA cancellation quarantined legacy non-PCIe domain & blocked reuse",
+        flush=True,
+    )
+
+
+def exercise_intel_vtd_discovery(port: int, has_driver: bool):
     client = CranosClient("127.0.0.1", port)
     status = get_json(client, "/vm/iommu")
     assert status["ok"] and status["backend"] == "intel-vtd", status
@@ -113,11 +425,20 @@ def exercise_intel_vtd_discovery(port: int):
     assert (u0["include_pci_all"] or len(u0["scopes"]) > 0) and u0["ndoms"] >= 16 and u0["mgaw"] >= 39 and u0["qi_sup"], u0
 
     drv = get_json(client, "/drivers")
-    assert drv["ok"] and drv["iommu_hw_present"] and not drv["iommu_driver_domain_active"], drv
+    assert drv["ok"] and drv["iommu_hw_present"] and not drv["iommu_pci_isolatable"], drv
+    assert not drv["iommu_driver_domain_active"], drv
+    if has_driver:
+        rej = post_json(
+            client,
+            "/drivers/trial",
+            pci_edu_manifest("pci-vtd-denied", 0, 4, 0, args=["drvprobe", "pci_edu"]),
+            expected=422,
+        )
+        assert not rej["ok"] and "IommuRequiredForDma" in rej.get("error", ""), rej
     print(
-        f"PASS Intel VT-d DMAR discovery: dmar={vtd['dmar_len']}B haw={vtd['host_addr_width']} "
-        f"units={len(vtd['units'])} base={u0['register_base']} ver={u0['ver']} "
-        f"ndoms={u0['ndoms']} mgaw={u0['mgaw']} qi={u0['qi_sup']}",
+        f"PASS Intel VT-d DMAR discovery (DMA isolation fail-closed): dmar={vtd['dmar_len']}B "
+        f"haw={vtd['host_addr_width']} units={len(vtd['units'])} base={u0['register_base']} "
+        f"ver={u0['ver']} ndoms={u0['ndoms']} mgaw={u0['mgaw']} qi={u0['qi_sup']}",
         flush=True,
     )
 
@@ -125,25 +446,45 @@ def exercise_intel_vtd_discovery(port: int):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", required=True, type=Path)
+    parser.add_argument("--driver", type=Path, default=None)
     args = parser.parse_args()
+    extra_esp = [("DRVPROBE.ELF", str(args.driver))] if args.driver is not None else None
+    has_driver = args.driver is not None
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         image = tmp / "iommu.img"
-        build_image(str(args.efi), str(image), None, net_cfg=NETWORK)
+        build_image(
+            str(args.efi),
+            str(image),
+            None,
+            extra_esp_files=extra_esp,
+            net_cfg=NETWORK,
+        )
 
+        amd_devices = (
+            "-device",
+            amd_iommu_device_arg(),
+            "-device",
+            "edu,dma_mask=0xffffffffffffffff",
+        )
         amd_dir = tmp / "amd"
         amd_dir.mkdir()
         probe(
             amd_dir,
             image,
-            extra_devices=(
-                "-device",
-                amd_iommu_device_arg(),
-                "-device",
-                "edu,dma_mask=0xffffffffffffffff",
-            ),
-            exercise=exercise_amd_vi_driver_isolation,
+            extra_devices=amd_devices,
+            exercise=lambda port: exercise_amd_vi_driver_isolation(port, has_driver),
         )
+
+        if has_driver:
+            amd_reboot_dir = tmp / "amd_reboot"
+            amd_reboot_dir.mkdir()
+            probe(
+                amd_reboot_dir,
+                image,
+                extra_devices=amd_devices,
+                exercise=exercise_amd_vi_cold_reboot_autostart,
+            )
 
         intel_dir = tmp / "intel"
         intel_dir.mkdir()
@@ -151,5 +492,5 @@ if __name__ == "__main__":
             intel_dir,
             image,
             extra_devices=("-device", "intel-iommu,intremap=off"),
-            exercise=exercise_intel_vtd_discovery,
+            exercise=lambda port: exercise_intel_vtd_discovery(port, has_driver),
         )

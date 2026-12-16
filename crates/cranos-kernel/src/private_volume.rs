@@ -1,6 +1,7 @@
 //! Bind a trusted installation to one dedicated namespace. Only owned
 //! request data can outlive an entry. A stop drops the private reply.
 use crate::nvme;
+use alloc::sync::Arc;
 use core::pin::Pin;
 use cranos_runtime::files::{
     self, AsyncVolume, Config, DENIED, IO, Namespace, PAGE, Result, SIZE, UNAVAILABLE,
@@ -42,19 +43,19 @@ async fn mount(volume: &[u8; 16]) -> Result<Disk> {
 
 #[derive(Clone)]
 pub struct PrivateFiles {
-    volume: [u8; 16],
-    namespace: Namespace,
+    pub current: Arc<Namespace>,
+    backup: Option<Namespace>,
 }
 
 pub type Request = Pin<Box<dyn Future<Output = Result<(u64, Vec<u8>)>> + Send>>;
 
 impl PrivateFiles {
-    pub fn open(file: &str, bytes: &[u8], raw: &[u8]) -> Result<Self> {
+    pub fn open(file: &str, bytes: &[u8], raw: &[u8], backup: &[u8]) -> Result<Self> {
         let config = Config::parse(core::str::from_utf8(raw).map_err(|_| DENIED)?).ok_or(DENIED)?;
         let namespace = config.open(file, bytes).ok_or(DENIED)?;
         Ok(Self {
-            volume: config.volume,
-            namespace,
+            backup: namespace.backup(backup),
+            current: Arc::new(namespace),
         })
     }
 
@@ -62,9 +63,9 @@ impl PrivateFiles {
         let files = self.clone();
         let mut message = buf[..files::FRAME].to_vec();
         Box::pin(async move {
-            let mut disk = mount(&files.volume).await?;
+            let mut disk = mount(&files.current.volume_id()).await?;
             let n = files
-                .namespace
+                .current
                 .access_async(&mut disk, op, len, &mut message)
                 .await?;
             let result = if op == files::READ {
@@ -74,5 +75,39 @@ impl PrivateFiles {
             };
             Ok((result, message))
         })
+    }
+}
+
+pub fn read_selected(read: files::SelectedRead) -> Request {
+    Box::pin(async move {
+        let mut disk = mount(&read.volume_id()).await?;
+        read.read(&mut disk).await
+    })
+}
+
+impl PrivateFiles {
+    pub fn has_backup(&self) -> bool {
+        self.backup.is_some()
+    }
+
+    fn source(&self, backup: bool) -> Result<&Namespace> {
+        if backup {
+            self.backup.as_ref().ok_or(UNAVAILABLE)
+        } else {
+            Ok(&self.current)
+        }
+    }
+
+    pub async fn list(&self, backup: bool) -> Result<Vec<String>> {
+        let ns = self.source(backup)?;
+        ns.names(&mut mount(&ns.volume_id()).await?).await
+    }
+
+    pub async fn copy(&self, restore: bool, key: &str) -> Result<usize> {
+        let from = self.source(restore)?;
+        let to = self.source(!restore)?;
+        let mut src = mount(&from.volume_id()).await?;
+        let mut dst = mount(&to.volume_id()).await?;
+        from.copy_new(&mut src, key, to, &mut dst).await
     }
 }

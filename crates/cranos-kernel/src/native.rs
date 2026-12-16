@@ -18,6 +18,8 @@ use cranpose::{WindowConfig, WindowModifierExt, prelude::*, rememberWindowStateA
 use cranpose_ui::{FocusRequester, ImageBitmap, KeyEvent};
 use std::sync::{Mutex, MutexGuard};
 
+mod documents;
+
 static APPS: Mutex<Vec<App>> = Mutex::new(Vec::new());
 static CURSOR: Mutex<cranos_runtime::scheduler::Cursor> =
     Mutex::new(cranos_runtime::scheduler::Cursor::new());
@@ -55,7 +57,9 @@ struct App {
     load_polls: u64,
     process: Option<Process>,
     view: Option<View>,
+    panel: Option<documents::Panel>,
     redraw: bool,
+    selection_changed: bool,
     target: Option<Binding>,
     discarded: u64,
 }
@@ -71,6 +75,7 @@ impl App {
         }
     }
     fn close(&mut self) {
+        self.panel = None;
         self.view = None;
         self.life.detach();
         dirty();
@@ -84,6 +89,7 @@ impl App {
         self.target = None;
         self.discarded = 0;
         self.redraw = false;
+        self.selection_changed = false;
         let after = crate::process::allocated();
         crate::kprintln!(
             "[process] {} stopped released={} live={}",
@@ -97,6 +103,7 @@ impl App {
             || self.process.as_ref().is_some_and(|p| {
                 p.busy()
                     || self.redraw
+                    || self.selection_changed
                     || self
                         .view
                         .as_ref()
@@ -121,6 +128,8 @@ impl App {
         if !process.busy() {
             let event = if core::mem::take(&mut self.redraw) {
                 0
+            } else if core::mem::take(&mut self.selection_changed) {
+                cranos_runtime::files::SELECTION_CHANGED
             } else {
                 let v = self.view.as_mut().ok_or("input without a window")?;
                 if v.channel.queued() > 0 {
@@ -229,7 +238,9 @@ pub fn restore() {
             load_polls: 0,
             process: None,
             view: None,
+            panel: None,
             redraw: false,
+            selection_changed: false,
             target: None,
             discarded: 0,
         });
@@ -292,6 +303,7 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> 
 pub fn poll() -> bool {
     crate::nvme::background::poll();
     let mut list = apps();
+    documents::poll(&mut list);
     let next = CURSOR
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -414,6 +426,7 @@ pub fn Windows(revision: u64) {
             Some((
                 n,
                 app.process.as_ref()?.adaptive,
+                app.process.as_ref()?.services.files.is_ok(),
                 app.life.status().handle,
                 app.name.clone(),
                 v.channel.id,
@@ -424,7 +437,7 @@ pub fn Windows(revision: u64) {
             ))
         })
         .collect();
-    for (index, adaptive, handle, name, id, w, h, image, seq) in windows {
+    for (index, adaptive, has_files, handle, name, id, w, h, image, seq) in windows {
         cranpose::key(0x5052_4f43_0000_0000u64 ^ id.surface, move || {
             let pos = 100.0 + index as f32 * 50.;
             let state = rememberWindowStateAt(pos, pos, w, h + 46.);
@@ -473,6 +486,14 @@ pub fn Windows(revision: u64) {
                                 Modifier::empty().weight(1.).window_drag_area(|| {}, || {}),
                                 de_txt(ink, 17.),
                             );
+                            if has_files {
+                                DeBtn(
+                                    "Files".into(),
+                                    Color::from_rgb_u8(36, 84, 124),
+                                    ink,
+                                    move || documents::open(id),
+                                );
+                            }
                             DeBtn("Hide".into(), bg, ink, hide);
                             DeBtn("Stop".into(), bg, ink, move || {
                                 let _ = dispatch(handle, Command::Stop { run: id.instance });
@@ -530,4 +551,5 @@ pub fn Windows(revision: u64) {
             );
         });
     }
+    documents::Picker(revision);
 }

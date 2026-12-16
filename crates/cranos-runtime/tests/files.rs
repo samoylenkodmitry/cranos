@@ -284,3 +284,152 @@ fn a_read_delivers_no_bytes_before_the_last_completion() {
         );
     }
 }
+
+fn finish<T>(task: impl Future<Output = T>) -> T {
+    let mut task = core::pin::pin!(task);
+    for _ in 0..32 {
+        if let core::task::Poll::Ready(result) = task.as_mut().poll(
+            &mut core::task::Context::from_waker(core::task::Waker::noop()),
+        ) {
+            return result;
+        }
+    }
+    panic!("transfer stalled");
+}
+
+#[test]
+fn selection_is_read_only_and_expires_during_io() {
+    use std::sync::Arc;
+    for stop_owner in [false, true] {
+        let source = Arc::new(open(0, "A.ELF", b"a"));
+        let mut disk = Slow(Disk::new());
+        put(&source, &mut disk.0, "doc", "日本語".as_bytes()).unwrap();
+        put(&source, &mut disk.0, "other", b"private").unwrap();
+        assert!(Selection::new(&source, "../other").is_err());
+        let grant = Selection::new(&source, "doc").unwrap();
+        assert!(!grant.from_owner(&Arc::new(open(0, "A.ELF", b"a"))));
+        let req = grant.request().unwrap();
+        let (status, bytes) = finish(req.read(&mut disk)).unwrap();
+        assert_eq!(status, OK | 9);
+        assert_eq!(&bytes[..3], b"doc");
+        assert_eq!(&bytes[KEY..KEY + 9], "日本語".as_bytes());
+        assert!(bytes[KEY + 9..].iter().all(|&x| x == 0));
+        {
+            let mut task = core::pin::pin!(req.read(&mut disk));
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            for _ in 0..3 {
+                assert!(task.as_mut().poll(&mut cx).is_pending());
+            }
+            if stop_owner {
+                drop(source);
+            } else {
+                drop(grant);
+            }
+            assert_eq!(
+                task.as_mut().poll(&mut cx),
+                core::task::Poll::Ready(Err(DENIED))
+            );
+        }
+        assert_eq!(finish(req.read(&mut disk)), Err(DENIED));
+        assert_eq!(disk.0.writes, 2);
+    }
+}
+
+fn volume(id: u8) -> Slow {
+    let mut d = Disk::new();
+    d.data[..PAGE].copy_from_slice(&header(&[id; 16]));
+    Slow(d)
+}
+
+#[test]
+fn independent_backup_round_trip_fails_closed_and_preserves_neighbors() {
+    let source = open(0, "A.ELF", b"a");
+    for id in [UUID, "", "00000000000000000000000000000000", "junk"] {
+        assert!(source.backup(id.as_bytes()).is_none());
+    }
+    let backup = source.backup("02".repeat(16).as_bytes()).unwrap();
+    let target = source.backup("03".repeat(16).as_bytes()).unwrap();
+    let mut src = volume(1);
+    let mut dst = volume(2);
+    let mut fresh = volume(3);
+    let doc = vec![0x1d; MAX_FILE];
+    put(&source, &mut src.0, "doc", &doc).unwrap();
+    put(&source, &mut src.0, "secret", b"private").unwrap();
+    let unmodified = src.0.data.clone();
+    assert_eq!(
+        finish(source.copy_new(&mut src, "doc", &source, &mut dst)),
+        Err(DENIED)
+    );
+    assert_eq!(
+        finish(source.copy_new(&mut src, "doc", &backup, &mut fresh)),
+        Err(UNAVAILABLE)
+    );
+    let other = open(1, "B.ELF", b"b")
+        .backup("02".repeat(16).as_bytes())
+        .unwrap();
+    assert_eq!(
+        finish(source.copy_new(&mut src, "doc", &other, &mut dst)),
+        Err(DENIED)
+    );
+    assert_eq!(dst.0.writes, 0);
+    assert_eq!(
+        finish(source.copy_new(&mut src, "doc", &backup, &mut dst)),
+        Ok(MAX_FILE)
+    );
+    assert_eq!(finish(backup.names(&mut dst)).unwrap(), ["doc"]);
+    assert_eq!(src.0.data, unmodified);
+    let original = dst.0.data.clone();
+    put(&target, &mut fresh.0, "kept", b"existing").unwrap();
+    fresh.0.drop_writes = true;
+    assert_eq!(
+        finish(backup.copy_new(&mut dst, "doc", &target, &mut fresh)),
+        Err(IO)
+    );
+    fresh.0.drop_writes = false;
+    assert_eq!(
+        finish(backup.copy_new(&mut dst, "doc", &target, &mut fresh)),
+        Ok(MAX_FILE)
+    );
+    assert_eq!(read(&target, &mut fresh.0, "doc").unwrap(), doc);
+    assert_eq!(read(&target, &mut fresh.0, "kept").unwrap(), b"existing");
+    let writes = fresh.0.writes;
+    assert_eq!(
+        finish(backup.copy_new(&mut dst, "doc", &target, &mut fresh)),
+        Ok(MAX_FILE)
+    );
+    assert_eq!(fresh.0.writes, writes);
+    put(&target, &mut fresh.0, "doc", b"newer").unwrap();
+    assert_eq!(
+        finish(backup.copy_new(&mut dst, "doc", &target, &mut fresh)),
+        Err(EXISTS)
+    );
+    assert_eq!(read(&target, &mut fresh.0, "doc").unwrap(), b"newer");
+    assert_eq!(dst.0.data, original);
+    dst.0.data[PAGE + BANK + 60] ^= 1;
+    assert_eq!(
+        finish(backup.copy_new(&mut dst, "doc", &target, &mut fresh)),
+        Err(IO)
+    );
+}
+
+#[test]
+fn dropping_a_restore_unblocks_the_installations_own_writer() {
+    let current = open(0, "A.ELF", b"a");
+    let backup = current.backup("02".repeat(16).as_bytes()).unwrap();
+    let mut archive = volume(2);
+    let mut target = volume(1);
+    let mut concurrent = volume(1);
+    put(&backup, &mut archive.0, "state", b"saved").unwrap();
+    {
+        let mut transfer =
+            core::pin::pin!(backup.copy_new(&mut archive, "state", &current, &mut target));
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        assert!(transfer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            put(&current.clone(), &mut concurrent.0, "doc", b"x"),
+            Err(BUSY)
+        );
+    }
+    assert_eq!(target.0.writes, 0);
+    put(&current, &mut target.0, "doc", b"x").unwrap();
+}

@@ -1,7 +1,7 @@
 //! One service set per process. All entry points run after the return to
 //! supervisor mappings. A request never contains an address or a run ID.
 use crate::{hda, private_volume::PrivateFiles};
-use cranos_runtime::{audio, service};
+use cranos_runtime::{audio, files, service};
 
 fn reply(result: Result<(), hda::OutputError>) -> service::Result<u64> {
     use hda::OutputError;
@@ -15,17 +15,25 @@ fn reply(result: Result<(), hda::OutputError>) -> service::Result<u64> {
 }
 
 pub struct Services {
-    files: service::Result<PrivateFiles>,
+    pub(crate) files: service::Result<PrivateFiles>,
+    pub(crate) selected: Option<files::Selection>,
     audio: Option<hda::Output>,
 }
 
 impl Services {
-    pub fn open(file: &str, bytes: &[u8], data_policy: &[u8], audio_policy: &[u8]) -> Self {
+    pub fn open(
+        file: &str,
+        bytes: &[u8],
+        data_policy: &[u8],
+        audio_policy: &[u8],
+        backup: &[u8],
+    ) -> Self {
         let audio = core::str::from_utf8(audio_policy)
             .is_ok_and(|text| audio::permitted(text, file, bytes))
             .then(hda::Output::new);
         Self {
-            files: PrivateFiles::open(file, bytes, data_policy),
+            files: PrivateFiles::open(file, bytes, data_policy, backup),
+            selected: None,
             audio,
         }
     }
@@ -35,6 +43,13 @@ impl Services {
         len: usize,
         buf: &[u8],
     ) -> service::Result<crate::private_volume::Request> {
+        if op == files::READ_SELECTED {
+            if len != 0 {
+                return Err(service::INVALID);
+            }
+            let read = self.selected.as_ref().ok_or(service::DENIED)?.request()?;
+            return Ok(crate::private_volume::read_selected(read));
+        }
         self.files
             .as_ref()
             .map(|files| files.request(op, len, buf))

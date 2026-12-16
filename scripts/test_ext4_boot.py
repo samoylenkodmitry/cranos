@@ -830,8 +830,8 @@ def main() -> None:
         sn_obj = json.loads(body_sn)
         ed_win = next(w for w in sn_obj["windows"] if w["app"] == "code")
         assert st_sn == 200 and ed_win["ws"] == 2 and ed_win["x"] == 12, f"Code Studio snap failed: {ed_win}"
-        st_th, body_th = post_json("/desktop", {"action": "theme", "name": "nebula"})
-        assert st_th == 200 and json.loads(body_th)["theme"] == "nebula", f"theme switch failed: {body_th}"
+        assert "theme" not in sn_obj, f"retired wallpaper theme field still exposed: {sn_obj}"
+        assert "code" in sn_obj.get("dock_apps", []), f"open editor missing from dynamic dock: {sn_obj}"
         # Right-click empty right half of WS 2 to showcase context menu in optional BMP capture
         if bmp_dir:
             post_json("/desktop", {"action": "context_menu", "x": 1060, "y": 220})
@@ -839,11 +839,12 @@ def main() -> None:
             open(os.path.join(bmp_dir, "qemu_v018_ws2.bmp"), "wb").write(
                 urllib.request.urlopen("http://127.0.0.1:18080/screen.bmp?scale=1", timeout=15).read()
             )
-        post_json("/desktop", {"action": "theme", "name": "midnight"})
-        post_json("/desktop", {"action": "close", "app": "editor"})
+        st_cl, body_cl = post_json("/desktop", {"action": "close", "app": "editor"})
+        cl_obj = json.loads(body_cl)
+        assert st_cl == 200 and cl_obj.get("dock_apps") == ["launcher", "files", "chat", "models"], f"idle dock must hold 4 daily anchors: {cl_obj}"
         post_json("/desktop", {"action": "workspace", "id": 1})
         post_json("/desktop", {"action": "open", "app": "chat"})
-        print("[v0.18-verify] Workspaces, Code Studio (Ring-3 + /ram), edge snap, theme, and right-click context menu verified", flush=True)
+        print("[v0.18-verify] Workspaces, Code Studio (Ring-3 + /ram), edge snap, 4-anchor daily dock, and right-click context menu verified", flush=True)
 
         # CranOS v0.22: verify UI present telemetry, POST /gpu/ui_bench (AVX2 WC path), and df_q4 flag in /gpu/config
         de_st = json.loads(urllib.request.urlopen("http://127.0.0.1:18080/desktop", timeout=10).read())

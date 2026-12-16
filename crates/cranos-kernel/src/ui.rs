@@ -16,10 +16,13 @@ use cranpose::{WindowConfig, WindowFocus, WindowLevel, WindowModifierExt, key, p
 use cranpose_foundation::PointerButton;
 
 use crate::desktop::{
-    ALL_APPS, ALL_THEMES, APP_COUNT, AppId, DOCK_AREA_H, DesktopState, EditorUiState, FilesUiState,
-    InputTarget, KiwixUiState, LayoutMode, SnapZone, TOP_BAR_H, TerminalUiState, WallpaperTheme,
-    WebUiState,
+    ALL_APPS, APP_COUNT, AppId, DAILY_DOCK_APPS, DOCK_AREA_H, DesktopState, EditorUiState,
+    FilesUiState, InputTarget, KiwixUiState, LayoutMode, SYSTEM_APPS, TOOL_APPS,
+    TOP_BAR_H, TerminalUiState, WebUiState,
 };
+
+const DESKTOP_BG_RGB: (u8, u8, u8) = (6, 10, 18);
+const DESKTOP_GLOW_RGBS: [(u8, u8, u8); 3] = [(14, 116, 144), (16, 128, 92), (99, 102, 241)];
 use crate::desktop_apps::{
     DeBtn, DeChip, DeInput, DePill, EditorView, FilesView, KiwixView, TerminalView, WebView,
     WindowFrame, de_txt, fmt_size_compact,
@@ -95,7 +98,6 @@ pub enum UiAction {
         tab: Option<String>,
         gpu: bool,
     },
-    RtxAuroraDemo,
     ToggleTriage,
     RefreshTriage,
     DiagnoseTriageWithLlm,
@@ -108,11 +110,9 @@ pub enum UiAction {
     WinMinimize(AppId),
     WinMaximize(AppId),
     WinMinimizeAll,
-    WinSnap(AppId, SnapZone),
     SwitchWorkspace(u8),
-    MoveWinWorkspace(AppId, u8),
-    SetTheme(WallpaperTheme),
     ToggleLayout,
+    OpenApplication(u64),
     KiwixSearch,
     KiwixRescan,
     KiwixHistoryBack,
@@ -809,21 +809,17 @@ fn ModelsWindowView(
                                             sr.borrow_mut().actions.push(UiAction::RescanModels);
                                         },
                                     );
-                                    #[cfg(feature = "desktop-demo")]
-                                    {
-                                        let sdm = Rc::clone(&sg3);
-                                        DeBtn(
-                                            String::from("Demo"),
-                                            Color::from_rgb_u8(20, 56, 72),
-                                            Color::from_rgb_u8(56, 217, 169),
-                                            move || {
-                                                sdm.borrow_mut().actions.push(UiAction::OpenDemo {
-                                                    tab: None,
-                                                    gpu: false,
-                                                });
-                                            },
-                                        );
-                                    }
+                                    let sdg = Rc::clone(&sg3);
+                                    DeBtn(
+                                        String::from("Diagnostics"),
+                                        Color::from_rgb_u8(24, 34, 52),
+                                        text_primary,
+                                        move || {
+                                            sdg.borrow_mut()
+                                                .actions
+                                                .push(UiAction::WinOpen(AppId::Triage));
+                                        },
+                                    );
                                 },
                             );
                         },
@@ -1189,6 +1185,107 @@ fn TriageWindowView(
     );
 }
 
+fn truncate_label(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return String::from(name);
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = name.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn native_dock_labels(
+    items: &[crate::applications::Entry],
+    max_chars: usize,
+) -> Vec<(String, String, bool)> {
+    let bases: Vec<String> = items
+        .iter()
+        .map(|item| truncate_label(&item.name, max_chars))
+        .collect();
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let collides = items
+                .iter()
+                .enumerate()
+                .any(|(j, other)| i != j && (other.name == item.name || bases[j] == bases[i]));
+            if collides {
+                let tag = item.status.run.unwrap_or(item.status.handle);
+                let suffix = format!("#{tag}");
+                let keep = max_chars.saturating_sub(suffix.len()).max(2);
+                let prefix: String = item.name.chars().take(keep).collect();
+                (suffix.clone(), format!("{prefix}{suffix}"), true)
+            } else {
+                let badge = if item.kind == "Monitor" {
+                    String::from("MON")
+                } else {
+                    String::from("APP")
+                };
+                (badge, bases[i].clone(), false)
+            }
+        })
+        .collect()
+}
+
+struct DockLayout {
+    btn_w: f32,
+    gap: f32,
+    vis_dynamic_apps: usize,
+    vis_running_native: usize,
+    max_chars: usize,
+}
+
+fn compute_dock_layout(screen_w: f32, dyn_apps: usize, run_native: usize) -> DockLayout {
+    let anchors = 1 + DAILY_DOCK_APPS.len();
+    let total_dyn = dyn_apps + run_native;
+    let total_btns = anchors + total_dyn;
+    let inner_w = (screen_w - 24.0).max(320.0) - 24.0;
+    let need = |n: usize, bw: f32, gap: f32, div: bool| -> f32 {
+        n as f32 * bw
+            + (n.saturating_sub(1)) as f32 * gap
+            + if div { 1.0 + gap } else { 0.0 }
+    };
+    if need(total_btns, 76.0, 8.0, total_dyn > 0) <= inner_w {
+        return DockLayout {
+            btn_w: 76.0,
+            gap: 8.0,
+            vis_dynamic_apps: dyn_apps,
+            vis_running_native: run_native,
+            max_chars: 9,
+        };
+    }
+    let gap = 6.0;
+    let min_bw = 70.0;
+    let avail = (inner_w - if total_dyn > 0 { 1.0 + gap } else { 0.0 }).max(280.0);
+    let max_btns = (((avail + gap) / (min_bw + gap)) as usize).max(anchors + 1);
+    if total_btns <= max_btns {
+        let bw = ((avail - (total_btns.saturating_sub(1)) as f32 * gap) / total_btns as f32)
+            .clamp(min_bw, 76.0);
+        return DockLayout {
+            btn_w: bw,
+            gap,
+            vis_dynamic_apps: dyn_apps,
+            vis_running_native: run_native,
+            max_chars: if bw < 72.0 { 8 } else { 9 },
+        };
+    }
+    // Reserve 1 slot for the "+N" overflow button so total dock width never exceeds screen_w.
+    let vis_slots = max_btns.saturating_sub(anchors + 1);
+    let vis_dynamic_apps = dyn_apps.min(vis_slots);
+    let vis_running_native = run_native.min(vis_slots.saturating_sub(vis_dynamic_apps));
+    let shown = anchors + vis_dynamic_apps + vis_running_native + 1;
+    let bw = ((avail - (shown.saturating_sub(1)) as f32 * gap) / shown as f32).clamp(min_bw, 76.0);
+    DockLayout {
+        btn_w: bw,
+        gap,
+        vis_dynamic_apps,
+        vis_running_native,
+        max_chars: if bw < 72.0 { 8 } else { 9 },
+    }
+}
+
 #[composable]
 pub fn CranosApp(handle: UiHandle) {
     let shared = handle.0;
@@ -1262,10 +1359,10 @@ pub fn CranosApp(handle: UiHandle) {
         focused_app,
         active_ws,
         ws_counts,
-        theme,
         layout_mode,
         launcher_open,
         power_menu_open,
+        dock_overflow_open,
         context_menu,
         snap_preview,
         toast_text,
@@ -1317,10 +1414,10 @@ pub fn CranosApp(handle: UiHandle) {
             s.desktop.focused(),
             s.desktop.active_ws,
             wsc,
-            s.desktop.theme,
             s.desktop.layout,
             s.desktop.launcher_open,
             s.desktop.power_menu_open,
+            s.desktop.dock_overflow_open,
             s.desktop.context_menu,
             s.desktop.snap_preview,
             s.desktop.toast_text.clone(),
@@ -1338,7 +1435,7 @@ pub fn CranosApp(handle: UiHandle) {
         )
     };
 
-    let (bgr, bgg, bgb) = theme.bg_rgb();
+    let (bgr, bgg, bgb) = DESKTOP_BG_RGB;
     let bg_wallpaper = Color::from_rgb_u8(bgr, bgg, bgb);
     let bg_bar = Color::from_rgb_u8(10, 15, 28).with_alpha(0.95);
     let text_primary = Color::from_rgb_u8(238, 244, 252);
@@ -1398,6 +1495,53 @@ pub fn CranosApp(handle: UiHandle) {
         fmt_size_compact(kiwix_total_bytes)
     };
 
+    let mut dynamic_apps: Vec<AppId> = ALL_APPS
+        .into_iter()
+        .filter(|id| !DAILY_DOCK_APPS.contains(id) && win_flags[id.index()].0)
+        .collect();
+    if let Some(foc) = focused_app
+        && let Some(pos) = dynamic_apps.iter().position(|&id| id == foc)
+        && pos > 0
+    {
+        dynamic_apps.remove(pos);
+        dynamic_apps.insert(0, foc);
+    }
+    let running_native: Vec<_> = crate::applications::entries()
+        .into_iter()
+        .filter(|item| item.status.run.is_some())
+        .collect();
+    let dock_layout = compute_dock_layout(ws_w, dynamic_apps.len(), running_native.len());
+    let native_labels = native_dock_labels(&running_native, dock_layout.max_chars);
+    let overflow_apps: Vec<AppId> = dynamic_apps[dock_layout.vis_dynamic_apps..].to_vec();
+    let overflow_native: Vec<(u64, String, Option<u64>, bool)> = running_native
+        [dock_layout.vis_running_native..]
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let collides = native_labels[dock_layout.vis_running_native + i].2;
+            (
+                item.status.handle,
+                item.name.clone(),
+                item.status.run,
+                collides,
+            )
+        })
+        .collect();
+    let overflow_count = overflow_apps.len() + overflow_native.len();
+    let vis_dynamic_apps: Vec<AppId> = dynamic_apps[..dock_layout.vis_dynamic_apps].to_vec();
+    let vis_running_native: Vec<(u64, String, String)> = running_native
+        [..dock_layout.vis_running_native]
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            (
+                item.status.handle,
+                native_labels[i].0.clone(),
+                native_labels[i].1.clone(),
+            )
+        })
+        .collect();
+
     Column(
         Modifier::empty().fill_max_size().background(bg_wallpaper),
         ColumnSpec::default(),
@@ -1452,6 +1596,8 @@ pub fn CranosApp(handle: UiHandle) {
                                     let mut sh = s_app.borrow_mut();
                                     sh.desktop.launcher_open = !sh.desktop.launcher_open;
                                     sh.desktop.power_menu_open = false;
+                                    sh.desktop.dock_overflow_open = false;
+                                    sh.desktop.context_menu = None;
                                     sh.notify();
                                 },
                                 move || {
@@ -1585,6 +1731,8 @@ pub fn CranosApp(handle: UiHandle) {
                                         let mut sh = s_pw.borrow_mut();
                                         sh.desktop.power_menu_open = !sh.desktop.power_menu_open;
                                         sh.desktop.launcher_open = false;
+                                        sh.desktop.dock_overflow_open = false;
+                                        sh.desktop.context_menu = None;
                                         sh.notify();
                                     },
                                     move || {
@@ -1608,6 +1756,8 @@ pub fn CranosApp(handle: UiHandle) {
                                     let mut sh = s_clk.borrow_mut();
                                     sh.desktop.power_menu_open = !sh.desktop.power_menu_open;
                                     sh.desktop.launcher_open = false;
+                                    sh.desktop.dock_overflow_open = false;
+                                    sh.desktop.context_menu = None;
                                     sh.notify();
                                 },
                                 move || {
@@ -1649,7 +1799,9 @@ pub fn CranosApp(handle: UiHandle) {
             let wb_ws = web_state.clone();
             let tm_ws = term_state.clone();
             let toast_ws = toast_text.clone();
-            let glows = theme.glow_rgbs();
+            let ov_apps_ws = overflow_apps.clone();
+            let ov_native_ws = overflow_native.clone();
+            let glows = DESKTOP_GLOW_RGBS;
 
             let s_bg = Rc::clone(&s_ws);
             Box(
@@ -2082,9 +2234,12 @@ pub fn CranosApp(handle: UiHandle) {
                     // Floating App Launcher Popover (top-left, AlwaysOnTop window surface)
                     if launcher_open {
                         let s_menu = Rc::clone(&s_ws);
-                        let saved: Vec<_> = crate::applications::entries().into_iter().filter(|item| item.pinned).collect();
+                        let saved: Vec<_> = crate::applications::entries()
+                            .into_iter()
+                            .filter(|item| item.pinned)
+                            .collect();
+                        let container_count = crate::live_window::catalog().len();
                         let menu_scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
-                        // Leave room for the layout controls beneath all ten built-in apps.
                         let height = (620.0 + 40.0 * saved.len() as f32).min(ws_h - 16.0);
                         let launcher_cfg = WindowConfig::borderless("__launcher", 326.0, height)
                             .with_position(12.0, TOP_BAR_H + 8.0)
@@ -2118,38 +2273,59 @@ pub fn CranosApp(handle: UiHandle) {
                                     let title = item.name.clone();
                                     let kind = item.kind;
                                     Button(
-                                        Modifier::empty().fill_max_width()
+                                        Modifier::empty()
+                                            .fill_max_width()
                                             .background(Color::from_rgb_u8(23, 52, 63))
                                             .rounded_corners(8.0)
                                             .padding_symmetric(12.0, 8.0),
                                         ButtonSpec::default(),
                                         move || {
-                                            let result = crate::applications::open(target);
-                                            let mut ui = shared.borrow_mut();
-                                            ui.desktop.close_popovers();
-                                            if let Err(message) = result {
-                                                ui.desktop.show_toast(message, crate::cpu::now_nanos());
-                                            }
-                                            ui.notify();
+                                            shared
+                                                .borrow_mut()
+                                                .actions
+                                                .push(UiAction::OpenApplication(target));
                                         },
                                         move || {
                                             let title = title.clone();
                                             Row(
                                                 Modifier::empty().fill_max_width(),
-                                                RowSpec::default().horizontal_arrangement(LinearArrangement::SpaceBetween),
+                                                RowSpec::default().horizontal_arrangement(
+                                                    LinearArrangement::SpaceBetween,
+                                                ),
                                                 move || {
-                                                    Text(title.clone(), Modifier::empty(), de_txt(text_primary, 13.0));
-                                                    Text(kind, Modifier::empty(), de_txt(accent_cyan, 11.5));
+                                                    Text(
+                                                        title.clone(),
+                                                        Modifier::empty(),
+                                                        de_txt(text_primary, 13.0),
+                                                    );
+                                                    Text(
+                                                        kind,
+                                                        Modifier::empty(),
+                                                        de_txt(accent_cyan, 11.5),
+                                                    );
                                                 },
                                             );
                                         },
                                     );
                                 }
-                                for id in ALL_APPS {
+
+                                // Layer 2: Containerized Linux applications (routes through trusted GuestView launcher)
+                                Text(
+                                    "CONTAINERS",
+                                    Modifier::empty().padding_symmetric(4.0, 3.0),
+                                    de_txt(text_muted, 10.0),
+                                );
+                                {
+                                    let id = AppId::Guest;
                                     let (r, g, b) = id.accent_rgb();
                                     let ac = Color::from_rgb_u8(r, g, b);
                                     let is_open = win_flags[id.index()].0;
                                     let sm = Rc::clone(&s_menu);
+                                    let sub = if container_count > 0 {
+                                        format!("{container_count} installed — Saved / Temporary sessions")
+                                    } else {
+                                        String::from("Isolated Linux application launcher")
+                                    };
                                     Button(
                                         Modifier::empty()
                                             .fill_max_width()
@@ -2161,18 +2337,29 @@ pub fn CranosApp(handle: UiHandle) {
                                             sm.borrow_mut().actions.push(UiAction::WinOpen(id));
                                         },
                                         move || {
+                                            let sub = sub.clone();
                                             Row(
                                                 Modifier::empty().fill_max_width(),
                                                 RowSpec::default()
-                                                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                                    .horizontal_arrangement(
+                                                        LinearArrangement::SpaceBetween,
+                                                    )
+                                                    .vertical_alignment(
+                                                        VerticalAlignment::CenterVertically,
+                                                    ),
                                                 move || {
+                                                    let sub = sub.clone();
                                                     Row(
                                                         Modifier::empty(),
                                                         RowSpec::default()
-                                                            .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
-                                                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                                                            .horizontal_arrangement(
+                                                                LinearArrangement::spaced_by(10.0),
+                                                            )
+                                                            .vertical_alignment(
+                                                                VerticalAlignment::CenterVertically,
+                                                            ),
                                                         move || {
+                                                            let sub = sub.clone();
                                                             Box(
                                                                 Modifier::empty()
                                                                     .size_points(28.0, 26.0)
@@ -2181,19 +2368,36 @@ pub fn CranosApp(handle: UiHandle) {
                                                                     .border(
                                                                         1.0,
                                                                         ac.with_alpha(0.65),
-                                                                        RoundedCornerShape::uniform(6.0),
+                                                                        RoundedCornerShape::uniform(
+                                                                            6.0,
+                                                                        ),
                                                                     ),
-                                                                BoxSpec::default().content_alignment(Alignment::CENTER),
+                                                                BoxSpec::default()
+                                                                    .content_alignment(
+                                                                        Alignment::CENTER,
+                                                                    ),
                                                                 move || {
-                                                                    Text(id.badge(), Modifier::empty(), de_txt(ac, 10.5));
+                                                                    Text(
+                                                                        id.badge(),
+                                                                        Modifier::empty(),
+                                                                        de_txt(ac, 10.5),
+                                                                    );
                                                                 },
                                                             );
                                                             Column(
                                                                 Modifier::empty(),
                                                                 ColumnSpec::default(),
                                                                 move || {
-                                                                    Text(id.title(), Modifier::empty(), de_txt(text_primary, 12.5));
-                                                                    Text(id.summary(), Modifier::empty(), de_txt(text_muted, 10.5));
+                                                                    Text(
+                                                                        "Linux Containers",
+                                                                        Modifier::empty(),
+                                                                        de_txt(text_primary, 12.5),
+                                                                    );
+                                                                    Text(
+                                                                        sub.clone(),
+                                                                        Modifier::empty(),
+                                                                        de_txt(text_muted, 10.5),
+                                                                    );
                                                                 },
                                                             );
                                                         },
@@ -2213,6 +2417,163 @@ pub fn CranosApp(handle: UiHandle) {
                                         },
                                     );
                                 }
+
+                                // Layer 3: Core system & secondary tools
+                                for (section, list) in [
+                                    ("SYSTEM", SYSTEM_APPS.as_slice()),
+                                    ("TOOLS", TOOL_APPS.as_slice()),
+                                ] {
+                                    Text(
+                                        section,
+                                        Modifier::empty().padding_symmetric(4.0, 3.0),
+                                        de_txt(text_muted, 10.0),
+                                    );
+                                    for &id in list {
+                                        let (r, g, b) = id.accent_rgb();
+                                        let ac = Color::from_rgb_u8(r, g, b);
+                                        let is_open = win_flags[id.index()].0;
+                                        let sm = Rc::clone(&s_menu);
+                                        Button(
+                                            Modifier::empty()
+                                                .fill_max_width()
+                                                .background(Color::from_rgb_u8(19, 28, 46))
+                                                .rounded_corners(8.0)
+                                                .padding_symmetric(10.0, 7.0),
+                                            ButtonSpec::default(),
+                                            move || {
+                                                sm.borrow_mut().actions.push(UiAction::WinOpen(id));
+                                            },
+                                            move || {
+                                                Row(
+                                                    Modifier::empty().fill_max_width(),
+                                                    RowSpec::default()
+                                                        .horizontal_arrangement(
+                                                            LinearArrangement::SpaceBetween,
+                                                        )
+                                                        .vertical_alignment(
+                                                            VerticalAlignment::CenterVertically,
+                                                        ),
+                                                    move || {
+                                                        Row(
+                                                            Modifier::empty(),
+                                                            RowSpec::default()
+                                                                .horizontal_arrangement(
+                                                                    LinearArrangement::spaced_by(
+                                                                        10.0,
+                                                                    ),
+                                                                )
+                                                                .vertical_alignment(
+                                                                    VerticalAlignment::CenterVertically,
+                                                                ),
+                                                            move || {
+                                                                Box(
+                                                                    Modifier::empty()
+                                                                        .size_points(28.0, 26.0)
+                                                                        .background(
+                                                                            ac.with_alpha(0.22),
+                                                                        )
+                                                                        .rounded_corners(6.0)
+                                                                        .border(
+                                                                            1.0,
+                                                                            ac.with_alpha(0.65),
+                                                                            RoundedCornerShape::uniform(
+                                                                                6.0,
+                                                                            ),
+                                                                        ),
+                                                                    BoxSpec::default()
+                                                                        .content_alignment(
+                                                                            Alignment::CENTER,
+                                                                        ),
+                                                                    move || {
+                                                                        Text(
+                                                                            id.badge(),
+                                                                            Modifier::empty(),
+                                                                            de_txt(ac, 10.5),
+                                                                        );
+                                                                    },
+                                                                );
+                                                                Column(
+                                                                    Modifier::empty(),
+                                                                    ColumnSpec::default(),
+                                                                    move || {
+                                                                        Text(
+                                                                            id.title(),
+                                                                            Modifier::empty(),
+                                                                            de_txt(
+                                                                                text_primary,
+                                                                                12.5,
+                                                                            ),
+                                                                        );
+                                                                        Text(
+                                                                            id.summary(),
+                                                                            Modifier::empty(),
+                                                                            de_txt(
+                                                                                text_muted,
+                                                                                10.5,
+                                                                            ),
+                                                                        );
+                                                                    },
+                                                                );
+                                                            },
+                                                        );
+                                                        if is_open {
+                                                            Box(
+                                                                Modifier::empty()
+                                                                    .size_points(7.0, 7.0)
+                                                                    .background(ac)
+                                                                    .rounded_corners(4.0),
+                                                                BoxSpec::default(),
+                                                                || {},
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    }
+                                }
+
+                                #[cfg(feature = "desktop-demo")]
+                                {
+                                    let sdm = Rc::clone(&s_menu);
+                                    let ac = Color::from_rgb_u8(56, 217, 169);
+                                    Button(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(Color::from_rgb_u8(16, 28, 42))
+                                            .rounded_corners(8.0)
+                                            .padding_symmetric(10.0, 7.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            sdm.borrow_mut().actions.push(UiAction::OpenDemo {
+                                                tab: None,
+                                                gpu: false,
+                                            });
+                                        },
+                                        move || {
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::default()
+                                                    .horizontal_arrangement(
+                                                        LinearArrangement::SpaceBetween,
+                                                    ),
+                                                move || {
+                                                    Text(
+                                                        "Cranpose Demo (dev)",
+                                                        Modifier::empty(),
+                                                        de_txt(ac, 12.5),
+                                                    );
+                                                    Text(
+                                                        "Esc exits",
+                                                        Modifier::empty(),
+                                                        de_txt(text_muted, 10.5),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+
                                 Box(
                                     Modifier::empty()
                                         .fill_max_width()
@@ -2260,7 +2621,7 @@ pub fn CranosApp(handle: UiHandle) {
                         let s_pm = Rc::clone(&s_ws);
                         let pwr_cur = pwr_ws.clone();
                         let net_s = sys_ws.net_summary.clone();
-                        let pm_cfg = WindowConfig::borderless("__quick_settings", 306.0, 410.0)
+                        let pm_cfg = WindowConfig::borderless("__quick_settings", 306.0, 264.0)
                             .with_position((ws_w - 318.0).max(12.0), TOP_BAR_H + 8.0)
                             .with_transparent(true)
                             .with_shadow(false)
@@ -2281,7 +2642,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 .vertical_arrangement(LinearArrangement::spaced_by(10.0)),
                             move || {
                                 Text(
-                                    "QUICK SETTINGS",
+                                    "SYSTEM",
                                     Modifier::empty(),
                                     de_txt(text_muted, 10.5),
                                 );
@@ -2307,148 +2668,56 @@ pub fn CranosApp(handle: UiHandle) {
                                         }
                                     },
                                 );
-                                let s_t = Rc::clone(&s_pm);
-                                Row(
-                                    Modifier::empty().fill_max_width(),
-                                    RowSpec::default()
-                                        .horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
-                                    move || {
-                                        let s1 = Rc::clone(&s_t);
-                                        let s2 = Rc::clone(&s_t);
-                                        let s3 = Rc::clone(&s_t);
-                                        DeChip(String::from("Think"), thinking, accent_cyan, move || {
-                                            s1.borrow_mut().actions.push(UiAction::ToggleThinking);
-                                        });
-                                        DeChip(String::from("Tools"), tools_enabled, accent_green, move || {
-                                            s2.borrow_mut().actions.push(UiAction::ToggleTools);
-                                        });
-                                        DeChip(
-                                            if ring0_unlocked {
-                                                String::from("R0: ON")
-                                            } else {
-                                                String::from("R0: Lock")
-                                            },
-                                            ring0_unlocked,
-                                            accent_rose,
-                                            move || {
-                                                s3.borrow_mut().actions.push(UiAction::ToggleRing0);
-                                            },
-                                        );
-                                    },
-                                );
                                 Text(net_s.clone(), Modifier::empty(), de_txt(text_muted, 11.0));
                                 let ps_qs = crate::fb::ui_present_stats();
-                                let s_rtx = Rc::clone(&s_pm);
-                                Row(
-                                    Modifier::empty().fill_max_width(),
-                                    RowSpec::default()
-                                        .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
-                                        .vertical_alignment(VerticalAlignment::CenterVertically),
-                                    move || {
-                                        Text(
-                                            format!(
-                                                "UI: {} ({}us avg, {} GPU)",
-                                                ps_qs.mode, ps_qs.avg_us, ps_qs.gpu_blits
-                                            ),
-                                            Modifier::empty().weight(1.0),
-                                            de_txt(
-                                                if crate::nvgpu_ui::is_ready() {
-                                                    accent_cyan
-                                                } else {
-                                                    text_muted
-                                                },
-                                                10.5,
-                                            ),
-                                        );
-                                        if crate::nvgpu_ui::is_ready() {
-                                            let sr_d = Rc::clone(&s_rtx);
-                                            DeChip(
-                                                String::from("RTX Shader"),
-                                                false,
-                                                accent_cyan,
-                                                move || {
-                                                    sr_d.borrow_mut()
-                                                        .actions
-                                                        .push(UiAction::RtxAuroraDemo);
-                                                },
-                                            );
-                                        }
-                                    },
-                                );
                                 Text(
-                                    "WALLPAPER THEME",
+                                    format!(
+                                        "{}  |  UI: {} ({}us avg)",
+                                        gpu.label(),
+                                        ps_qs.mode,
+                                        ps_qs.avg_us
+                                    ),
                                     Modifier::empty(),
-                                    de_txt(text_muted, 10.0),
+                                    de_txt(
+                                        if crate::nvgpu_ui::is_ready() {
+                                            accent_cyan
+                                        } else {
+                                            text_muted
+                                        },
+                                        10.5,
+                                    ),
                                 );
-                                let s_th = Rc::clone(&s_pm);
+                                let s_mod = Rc::clone(&s_pm);
+                                let s_tri = Rc::clone(&s_pm);
                                 Row(
                                     Modifier::empty().fill_max_width(),
                                     RowSpec::default()
-                                        .horizontal_arrangement(LinearArrangement::spaced_by(5.0)),
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
                                     move || {
-                                        for th in ALL_THEMES {
-                                            let sthi = Rc::clone(&s_th);
-                                            let g0 = th.glow_rgbs()[0];
-                                            DeChip(
-                                                String::from(th.label()),
-                                                theme == th,
-                                                Color::from_rgb_u8(g0.0, g0.1, g0.2),
-                                                move || {
-                                                    sthi.borrow_mut()
-                                                        .actions
-                                                        .push(UiAction::SetTheme(th));
-                                                },
-                                            );
-                                        }
+                                        let sm = Rc::clone(&s_mod);
+                                        let st = Rc::clone(&s_tri);
+                                        DeBtn(
+                                            String::from("Models & GPU"),
+                                            Color::from_rgb_u8(24, 36, 56),
+                                            text_primary,
+                                            move || {
+                                                sm.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::WinOpen(AppId::Models));
+                                            },
+                                        );
+                                        DeBtn(
+                                            String::from("System & Triage"),
+                                            Color::from_rgb_u8(24, 36, 56),
+                                            text_primary,
+                                            move || {
+                                                st.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::WinOpen(AppId::Triage));
+                                            },
+                                        );
                                     },
                                 );
-                                if let Some(fid) = focused_app {
-                                    let s_mv = Rc::clone(&s_pm);
-                                    let target_ws = 1 - active_ws;
-                                    Row(
-                                        Modifier::empty().fill_max_width(),
-                                        RowSpec::default().horizontal_arrangement(
-                                            LinearArrangement::spaced_by(5.0),
-                                        ),
-                                        move || {
-                                            let s1 = Rc::clone(&s_mv);
-                                            let s2 = Rc::clone(&s_mv);
-                                            let s3 = Rc::clone(&s_mv);
-                                            DeChip(
-                                                String::from("Snap L"),
-                                                false,
-                                                accent_cyan,
-                                                move || {
-                                                    s1.borrow_mut().actions.push(UiAction::WinSnap(
-                                                        fid,
-                                                        SnapZone::Left,
-                                                    ));
-                                                },
-                                            );
-                                            DeChip(
-                                                String::from("Snap R"),
-                                                false,
-                                                accent_cyan,
-                                                move || {
-                                                    s2.borrow_mut().actions.push(UiAction::WinSnap(
-                                                        fid,
-                                                        SnapZone::Right,
-                                                    ));
-                                                },
-                                            );
-                                            DeChip(
-                                                format!("Move WS {}", target_ws + 1),
-                                                false,
-                                                accent_green,
-                                                move || {
-                                                    s3.borrow_mut().actions.push(
-                                                        UiAction::MoveWinWorkspace(fid, target_ws),
-                                                    );
-                                                },
-                                            );
-                                        },
-                                    );
-                                }
                                 Box(
                                     Modifier::empty()
                                         .fill_max_width()
@@ -2473,7 +2742,7 @@ pub fn CranosApp(handle: UiHandle) {
                     // Right-click desktop wallpaper context menu (AlwaysOnTop window surface)
                     if let Some((cx, cy)) = context_menu {
                         let s_ctx = Rc::clone(&s_ws);
-                        let ctx_cfg = WindowConfig::borderless("__context_menu", 228.0, 324.0)
+                        let ctx_cfg = WindowConfig::borderless("__context_menu", 228.0, 256.0)
                             .with_position(cx, TOP_BAR_H + cy)
                             .with_transparent(true)
                             .with_shadow(false)
@@ -2498,13 +2767,38 @@ pub fn CranosApp(handle: UiHandle) {
                                     Modifier::empty().padding_symmetric(6.0, 2.0),
                                     de_txt(text_muted, 10.0),
                                 );
+                                let s_open_l = Rc::clone(&s_ctx);
+                                Button(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(Color::from_rgb_u8(19, 28, 46))
+                                        .rounded_corners(6.0)
+                                        .padding_symmetric(9.0, 5.0),
+                                    ButtonSpec::default(),
+                                    move || {
+                                        let mut sh = s_open_l.borrow_mut();
+                                        sh.desktop.context_menu = None;
+                                        sh.desktop.launcher_open = true;
+                                        sh.desktop.power_menu_open = false;
+                                        sh.notify();
+                                    },
+                                    move || {
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default(),
+                                            move || {
+                                                Text(
+                                                    "Applications",
+                                                    Modifier::empty(),
+                                                    de_txt(text_primary, 11.5),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
                                 for (lbl, act) in [
-                                    ("Open AI Chat", UiAction::WinOpen(AppId::Chat)),
-                                    ("Open Kiwix Library", UiAction::WinOpen(AppId::Kiwix)),
-                                    ("Open Code Studio", UiAction::WinOpen(AppId::Editor)),
-                                    ("Open Files & Search", UiAction::WinOpen(AppId::Files)),
-                                    ("Open Terminal", UiAction::WinOpen(AppId::Terminal)),
-                                    ("Open Cranpose Apps", UiAction::WinOpen(AppId::ComposeApp)),
+                                    ("Models & GPU", UiAction::WinOpen(AppId::Models)),
+                                    ("System & Triage", UiAction::WinOpen(AppId::Triage)),
                                     (
                                         if layout_mode == LayoutMode::Tiled {
                                             "Switch to Floating"
@@ -2561,6 +2855,146 @@ pub fn CranosApp(handle: UiHandle) {
                         );
                     }
 
+                    // Floating Dock Overflow Popover (above bottom dock, AlwaysOnTop)
+                    if dock_overflow_open && overflow_count > 0 {
+                        let s_ov = Rc::clone(&s_ws);
+                        let ov_apps = ov_apps_ws.clone();
+                        let ov_native = ov_native_ws.clone();
+                        let ov_scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
+                        let pop_h = (52.0 + 38.0 * overflow_count as f32).min(ws_h - 24.0);
+                        let pop_x = (ws_w - 296.0).max(12.0);
+                        let pop_y = (TOP_BAR_H + ws_h - pop_h - 8.0).max(TOP_BAR_H + 8.0);
+                        let ov_cfg = WindowConfig::borderless("__dock_overflow", 284.0, pop_h)
+                            .with_position(pop_x, pop_y)
+                            .with_transparent(true)
+                            .with_shadow(false)
+                            .with_level(WindowLevel::AlwaysOnTop);
+                        Column(
+                            Modifier::empty()
+                                .window(ov_cfg)
+                                .width(284.0)
+                                .background(Color::from_rgb_u8(13, 20, 35).with_alpha(0.98))
+                                .rounded_corners(12.0)
+                                .border(
+                                    1.0,
+                                    accent_cyan.with_alpha(0.55),
+                                    RoundedCornerShape::uniform(12.0),
+                                )
+                                .vertical_scroll(ov_scroll, false)
+                                .padding(10.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(5.0)),
+                            move || {
+                                Text(
+                                    format!("MORE RUNNING ({overflow_count})"),
+                                    Modifier::empty().padding_symmetric(4.0, 2.0),
+                                    de_txt(text_muted, 10.0),
+                                );
+                                for &id in &ov_apps {
+                                    let (r, g, b) = id.accent_rgb();
+                                    let ac = Color::from_rgb_u8(r, g, b);
+                                    let (_, is_min, _, win_ws) = win_flags[id.index()];
+                                    let sov = Rc::clone(&s_ov);
+                                    let status = if is_min {
+                                        String::from("Minimized")
+                                    } else if win_ws != active_ws {
+                                        format!("WS {}", win_ws + 1)
+                                    } else {
+                                        String::from("Open")
+                                    };
+                                    Button(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(Color::from_rgb_u8(19, 28, 46))
+                                            .rounded_corners(8.0)
+                                            .padding_symmetric(10.0, 7.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            sov.borrow_mut().actions.push(UiAction::WinDockClick(id));
+                                        },
+                                        move || {
+                                            let status = status.clone();
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::default()
+                                                    .horizontal_arrangement(
+                                                        LinearArrangement::SpaceBetween,
+                                                    )
+                                                    .vertical_alignment(
+                                                        VerticalAlignment::CenterVertically,
+                                                    ),
+                                                move || {
+                                                    Text(
+                                                        if id == AppId::Guest {
+                                                            "Linux Containers"
+                                                        } else {
+                                                            id.title()
+                                                        },
+                                                        Modifier::empty(),
+                                                        de_txt(text_primary, 12.0),
+                                                    );
+                                                    Text(
+                                                        status.clone(),
+                                                        Modifier::empty(),
+                                                        de_txt(ac, 10.5),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+                                for (target, name, run, collides) in &ov_native {
+                                    let sov = Rc::clone(&s_ov);
+                                    let target = *target;
+                                    let title = if *collides {
+                                        format!("{} #{}", name, run.unwrap_or(target))
+                                    } else {
+                                        name.clone()
+                                    };
+                                    let ac = Color::from_rgb_u8(96, 165, 250);
+                                    Button(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(Color::from_rgb_u8(20, 30, 50))
+                                            .rounded_corners(8.0)
+                                            .padding_symmetric(10.0, 7.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            sov.borrow_mut()
+                                                .actions
+                                                .push(UiAction::OpenApplication(target));
+                                        },
+                                        move || {
+                                            let title = title.clone();
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::default()
+                                                    .horizontal_arrangement(
+                                                        LinearArrangement::SpaceBetween,
+                                                    )
+                                                    .vertical_alignment(
+                                                        VerticalAlignment::CenterVertically,
+                                                    ),
+                                                move || {
+                                                    Text(
+                                                        title.clone(),
+                                                        Modifier::empty(),
+                                                        de_txt(text_primary, 12.0),
+                                                    );
+                                                    Text(
+                                                        "App",
+                                                        Modifier::empty(),
+                                                        de_txt(ac, 10.5),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+                            },
+                        );
+                    }
+
                     // Auto-fading non-intrusive toast pill (top-right Overlay window surface)
                     if !toast_ws.is_empty() && !power_menu_open {
                         let tw = toast_ws.clone();
@@ -2593,6 +3027,10 @@ pub fn CranosApp(handle: UiHandle) {
 
             // ===== 3. FLOATING GLASS BOTTOM DOCK (66 px) =====
             let s_dock = Rc::clone(&shared);
+            let dock_dyn = vis_dynamic_apps.clone();
+            let dock_native = vis_running_native.clone();
+            let dock_btn_w = dock_layout.btn_w;
+            let dock_gap = dock_layout.gap;
             Box(
                 Modifier::empty()
                     .fill_max_width()
@@ -2601,6 +3039,8 @@ pub fn CranosApp(handle: UiHandle) {
                 BoxSpec::default().content_alignment(Alignment::CENTER),
                 move || {
                     let sd = Rc::clone(&s_dock);
+                    let dock_dyn = dock_dyn.clone();
+                    let dock_native = dock_native.clone();
                     Row(
                         Modifier::empty()
                             .background(Color::from_rgb_u8(13, 20, 36).with_alpha(0.94))
@@ -2612,94 +3052,203 @@ pub fn CranosApp(handle: UiHandle) {
                             )
                             .padding_symmetric(12.0, 6.0),
                         RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                            .horizontal_arrangement(LinearArrangement::spaced_by(dock_gap))
                             .vertical_alignment(VerticalAlignment::CenterVertically),
                         move || {
-                            for id in ALL_APPS {
-                                let (r, g, b) = id.accent_rgb();
-                                let ac = Color::from_rgb_u8(r, g, b);
-                                let (is_open, is_min, _, win_ws) = win_flags[id.index()];
-                                let in_cur_ws = win_ws == active_ws;
-                                let is_foc = focused_app == Some(id);
-                                let sdi = Rc::clone(&sd);
-                                Button(
-                                    Modifier::empty()
-                                        .width(76.0)
-                                        .background(if is_foc {
-                                            ac.with_alpha(0.22)
-                                        } else if is_open && in_cur_ws {
-                                            Color::from_rgb_u8(20, 30, 50)
+                            // Anchor 1: Unified Applications Launcher
+                            let s_al = Rc::clone(&sd);
+                            Button(
+                                Modifier::empty()
+                                    .width(dock_btn_w)
+                                    .background(if launcher_open {
+                                        accent_cyan.with_alpha(0.22)
+                                    } else {
+                                        Color::from_rgb_u8(16, 23, 39)
+                                    })
+                                    .rounded_corners(10.0)
+                                    .border(
+                                        1.0,
+                                        if launcher_open {
+                                            accent_cyan.with_alpha(0.85)
                                         } else {
-                                            Color::from_rgb_u8(16, 23, 39)
-                                        })
-                                        .rounded_corners(10.0)
-                                        .border(
-                                            1.0,
-                                            if is_foc {
-                                                ac.with_alpha(0.85)
-                                            } else if is_open && in_cur_ws {
-                                                ac.with_alpha(0.36)
-                                            } else if is_open {
-                                                ac.with_alpha(0.18)
-                                            } else {
-                                                Color::from_rgb_u8(32, 44, 68)
-                                            },
-                                            RoundedCornerShape::uniform(10.0),
-                                        )
-                                        .padding_symmetric(6.0, 4.0),
-                                    ButtonSpec::default(),
-                                    move || {
-                                        sdi.borrow_mut().actions.push(UiAction::WinDockClick(id));
-                                    },
-                                    move || {
-                                        Column(
-                                            Modifier::empty().fill_max_width(),
-                                            ColumnSpec::default()
-                                                .horizontal_alignment(HorizontalAlignment::CenterHorizontally)
-                                                .vertical_arrangement(LinearArrangement::spaced_by(2.0)),
-                                            move || {
-                                                Text(
-                                                    id.badge(),
-                                                    Modifier::empty(),
-                                                    de_txt(ac, 12.5),
-                                                );
-                                                Text(
-                                                    id.dock_label(),
-                                                    Modifier::empty(),
-                                                    de_txt(
-                                                        if is_foc { text_primary } else { text_muted },
-                                                        10.5,
-                                                    ),
-                                                );
-                                                Box(
-                                                    Modifier::empty()
-                                                        .size_points(if is_foc { 18.0 } else { 6.0 }, 3.0)
-                                                        .background(if is_foc {
-                                                            ac
-                                                        } else if is_open && !is_min {
-                                                            ac.with_alpha(0.65)
-                                                        } else if is_min {
-                                                            accent_amber.with_alpha(0.75)
-                                                        } else {
-                                                            Color::from_rgb_u8(0, 0, 0).with_alpha(0.0)
-                                                        })
-                                                        .rounded_corners(2.0),
-                                                    BoxSpec::default(),
-                                                    || {},
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
-                            }
-                            #[cfg(feature = "desktop-demo")]
+                                            Color::from_rgb_u8(32, 44, 68)
+                                        },
+                                        RoundedCornerShape::uniform(10.0),
+                                    )
+                                    .padding_symmetric(6.0, 4.0),
+                                ButtonSpec::default(),
+                                move || {
+                                    let mut sh = s_al.borrow_mut();
+                                    sh.desktop.launcher_open = !sh.desktop.launcher_open;
+                                    sh.desktop.power_menu_open = false;
+                                    sh.desktop.dock_overflow_open = false;
+                                    sh.desktop.context_menu = None;
+                                    sh.notify();
+                                },
+                                move || {
+                                    Column(
+                                        Modifier::empty().fill_max_width(),
+                                        ColumnSpec::default()
+                                            .horizontal_alignment(
+                                                HorizontalAlignment::CenterHorizontally,
+                                            )
+                                            .vertical_arrangement(LinearArrangement::spaced_by(2.0)),
+                                        move || {
+                                            Text("AP", Modifier::empty(), de_txt(accent_cyan, 12.5));
+                                            Text(
+                                                "Apps",
+                                                Modifier::empty(),
+                                                de_txt(
+                                                    if launcher_open {
+                                                        text_primary
+                                                    } else {
+                                                        text_muted
+                                                    },
+                                                    10.5,
+                                                ),
+                                            );
+                                            Box(
+                                                Modifier::empty()
+                                                    .size_points(
+                                                        if launcher_open { 18.0 } else { 6.0 },
+                                                        3.0,
+                                                    )
+                                                    .background(if launcher_open {
+                                                        accent_cyan
+                                                    } else {
+                                                        Color::from_rgb_u8(0, 0, 0).with_alpha(0.0)
+                                                    })
+                                                    .rounded_corners(2.0),
+                                                BoxSpec::default(),
+                                                || {},
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+
+                            // Anchors 2-4: Pinned daily apps (Files, AI Chat, Models) + visible dynamic apps
+                            let has_dynamic = !dock_dyn.is_empty()
+                                || !dock_native.is_empty()
+                                || overflow_count > 0;
+                            for (section_idx, list) in [
+                                DAILY_DOCK_APPS.as_slice(),
+                                dock_dyn.as_slice(),
+                            ]
+                            .into_iter()
+                            .enumerate()
                             {
-                                let sdm = Rc::clone(&sd);
-                                let ac = Color::from_rgb_u8(56, 217, 169);
+                                if section_idx == 1 && has_dynamic {
+                                    Box(
+                                        Modifier::empty()
+                                            .size_points(1.0, 34.0)
+                                            .background(Color::from_rgb_u8(44, 60, 90)),
+                                        BoxSpec::default(),
+                                        || {},
+                                    );
+                                }
+                                for &id in list {
+                                    let (r, g, b) = id.accent_rgb();
+                                    let ac = Color::from_rgb_u8(r, g, b);
+                                    let (is_open, is_min, _, win_ws) = win_flags[id.index()];
+                                    let in_cur_ws = win_ws == active_ws;
+                                    let is_foc = focused_app == Some(id);
+                                    let sdi = Rc::clone(&sd);
+                                    Button(
+                                        Modifier::empty()
+                                            .width(dock_btn_w)
+                                            .background(if is_foc {
+                                                ac.with_alpha(0.22)
+                                            } else if is_open && in_cur_ws {
+                                                Color::from_rgb_u8(20, 30, 50)
+                                            } else {
+                                                Color::from_rgb_u8(16, 23, 39)
+                                            })
+                                            .rounded_corners(10.0)
+                                            .border(
+                                                1.0,
+                                                if is_foc {
+                                                    ac.with_alpha(0.85)
+                                                } else if is_open && in_cur_ws {
+                                                    ac.with_alpha(0.36)
+                                                } else if is_open {
+                                                    ac.with_alpha(0.18)
+                                                } else {
+                                                    Color::from_rgb_u8(32, 44, 68)
+                                                },
+                                                RoundedCornerShape::uniform(10.0),
+                                            )
+                                            .padding_symmetric(6.0, 4.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            sdi.borrow_mut().actions.push(UiAction::WinDockClick(id));
+                                        },
+                                        move || {
+                                            Column(
+                                                Modifier::empty().fill_max_width(),
+                                                ColumnSpec::default()
+                                                    .horizontal_alignment(
+                                                        HorizontalAlignment::CenterHorizontally,
+                                                    )
+                                                    .vertical_arrangement(
+                                                        LinearArrangement::spaced_by(2.0),
+                                                    ),
+                                                move || {
+                                                    Text(
+                                                        id.badge(),
+                                                        Modifier::empty(),
+                                                        de_txt(ac, 12.5),
+                                                    );
+                                                    Text(
+                                                        id.shell_label(),
+                                                        Modifier::empty(),
+                                                        de_txt(
+                                                            if is_foc {
+                                                                text_primary
+                                                            } else {
+                                                                text_muted
+                                                            },
+                                                            10.5,
+                                                        ),
+                                                    );
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .size_points(
+                                                                if is_foc { 18.0 } else { 6.0 },
+                                                                3.0,
+                                                            )
+                                                            .background(if is_foc {
+                                                                ac
+                                                            } else if is_open && !is_min {
+                                                                ac.with_alpha(0.65)
+                                                            } else if is_min {
+                                                                accent_amber.with_alpha(0.75)
+                                                            } else {
+                                                                Color::from_rgb_u8(0, 0, 0)
+                                                                    .with_alpha(0.0)
+                                                            })
+                                                            .rounded_corners(2.0),
+                                                        BoxSpec::default(),
+                                                        || {},
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+                            }
+
+                            // Running isolated native processes (same stable application handle)
+                            for (target, badge, label) in &dock_native {
+                                let sdn = Rc::clone(&sd);
+                                let target = *target;
+                                let badge = badge.clone();
+                                let label = label.clone();
+                                let ac = Color::from_rgb_u8(96, 165, 250);
                                 Button(
                                     Modifier::empty()
-                                        .width(76.0)
-                                        .background(Color::from_rgb_u8(16, 28, 42))
+                                        .width(dock_btn_w)
+                                        .background(Color::from_rgb_u8(20, 30, 50))
                                         .rounded_corners(10.0)
                                         .border(
                                             1.0,
@@ -2709,32 +3258,124 @@ pub fn CranosApp(handle: UiHandle) {
                                         .padding_symmetric(6.0, 4.0),
                                     ButtonSpec::default(),
                                     move || {
-                                        sdm.borrow_mut().actions.push(UiAction::OpenDemo {
-                                            tab: None,
-                                            gpu: false,
-                                        });
+                                        sdn.borrow_mut()
+                                            .actions
+                                            .push(UiAction::OpenApplication(target));
                                     },
                                     move || {
+                                        let badge = badge.clone();
+                                        let label = label.clone();
                                         Column(
                                             Modifier::empty().fill_max_width(),
                                             ColumnSpec::default()
                                                 .horizontal_alignment(
                                                     HorizontalAlignment::CenterHorizontally,
                                                 )
-                                                .vertical_arrangement(LinearArrangement::spaced_by(
-                                                    2.0,
-                                                )),
+                                                .vertical_arrangement(
+                                                    LinearArrangement::spaced_by(2.0),
+                                                ),
                                             move || {
-                                                Text("DM", Modifier::empty(), de_txt(ac, 12.5));
                                                 Text(
-                                                    "Demo",
+                                                    badge.clone(),
                                                     Modifier::empty(),
-                                                    de_txt(text_primary, 10.5),
+                                                    de_txt(ac, 11.5),
+                                                );
+                                                Text(
+                                                    label.clone(),
+                                                    Modifier::empty(),
+                                                    de_txt(text_primary, 10.0),
                                                 );
                                                 Box(
                                                     Modifier::empty()
                                                         .size_points(6.0, 3.0)
-                                                        .background(ac.with_alpha(0.65))
+                                                        .background(ac.with_alpha(0.75))
+                                                        .rounded_corners(2.0),
+                                                    BoxSpec::default(),
+                                                    || {},
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+
+                            // Overflow button on narrow displays when more windows are open
+                            if overflow_count > 0 {
+                                let s_more = Rc::clone(&sd);
+                                let badge = format!("+{overflow_count}");
+                                Button(
+                                    Modifier::empty()
+                                        .width(dock_btn_w)
+                                        .background(if dock_overflow_open {
+                                            accent_cyan.with_alpha(0.22)
+                                        } else {
+                                            Color::from_rgb_u8(20, 30, 50)
+                                        })
+                                        .rounded_corners(10.0)
+                                        .border(
+                                            1.0,
+                                            if dock_overflow_open {
+                                                accent_cyan.with_alpha(0.85)
+                                            } else {
+                                                accent_cyan.with_alpha(0.40)
+                                            },
+                                            RoundedCornerShape::uniform(10.0),
+                                        )
+                                        .padding_symmetric(6.0, 4.0),
+                                    ButtonSpec::default(),
+                                    move || {
+                                        let mut sh = s_more.borrow_mut();
+                                        sh.desktop.dock_overflow_open =
+                                            !sh.desktop.dock_overflow_open;
+                                        sh.desktop.launcher_open = false;
+                                        sh.desktop.power_menu_open = false;
+                                        sh.desktop.context_menu = None;
+                                        sh.notify();
+                                    },
+                                    move || {
+                                        let badge = badge.clone();
+                                        Column(
+                                            Modifier::empty().fill_max_width(),
+                                            ColumnSpec::default()
+                                                .horizontal_alignment(
+                                                    HorizontalAlignment::CenterHorizontally,
+                                                )
+                                                .vertical_arrangement(
+                                                    LinearArrangement::spaced_by(2.0),
+                                                ),
+                                            move || {
+                                                Text(
+                                                    badge.clone(),
+                                                    Modifier::empty(),
+                                                    de_txt(accent_cyan, 12.0),
+                                                );
+                                                Text(
+                                                    "More",
+                                                    Modifier::empty(),
+                                                    de_txt(
+                                                        if dock_overflow_open {
+                                                            text_primary
+                                                        } else {
+                                                            text_muted
+                                                        },
+                                                        10.5,
+                                                    ),
+                                                );
+                                                Box(
+                                                    Modifier::empty()
+                                                        .size_points(
+                                                            if dock_overflow_open {
+                                                                18.0
+                                                            } else {
+                                                                6.0
+                                                            },
+                                                            3.0,
+                                                        )
+                                                        .background(if dock_overflow_open {
+                                                            accent_cyan
+                                                        } else {
+                                                            accent_cyan.with_alpha(0.55)
+                                                        })
                                                         .rounded_corners(2.0),
                                                     BoxSpec::default(),
                                                     || {},

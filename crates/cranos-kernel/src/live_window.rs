@@ -464,7 +464,7 @@ pub fn sleeping(instance: u64, app: bool) -> bool {
 }
 
 fn focused(d: &DesktopState) -> bool {
-    d.is_focused(AppId::Guest) && !d.launcher_open && !d.power_menu_open && d.context_menu.is_none()
+    d.is_focused(AppId::Guest) && !d.has_popover()
 }
 
 pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {

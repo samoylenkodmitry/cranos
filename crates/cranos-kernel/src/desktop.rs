@@ -51,6 +51,21 @@ pub const ALL_APPS: [AppId; APP_COUNT] = [
     AppId::Guest,
 ];
 
+/// Pinned daily built-in anchors alongside the leading Apps launcher button (4 total).
+pub const DAILY_DOCK_APPS: [AppId; 3] = [AppId::Files, AppId::Chat, AppId::Models];
+
+/// Core system surfaces presented in the launcher's System section.
+pub const SYSTEM_APPS: [AppId; 4] = [AppId::Files, AppId::Chat, AppId::Models, AppId::Triage];
+
+/// Secondary built-in developer & utility tools presented in the launcher's Tools section.
+pub const TOOL_APPS: [AppId; 5] = [
+    AppId::Terminal,
+    AppId::Editor,
+    AppId::Kiwix,
+    AppId::Web,
+    AppId::ComposeApp,
+];
+
 impl AppId {
     pub const fn index(self) -> usize {
         self as usize
@@ -83,6 +98,22 @@ impl AppId {
             Self::Terminal => "Term",
             Self::ComposeApp => "Apps",
             Self::Guest => "Guest",
+        }
+    }
+
+    /// Clean user-facing label shown in the daily dock.
+    pub const fn shell_label(self) -> &'static str {
+        match self {
+            Self::Chat => "AI Chat",
+            Self::Kiwix => "Kiwix",
+            Self::Files => "Files",
+            Self::Editor => "Code",
+            Self::Web => "Web",
+            Self::Models => "Models",
+            Self::Triage => "System",
+            Self::Terminal => "Terminal",
+            Self::ComposeApp => "Scripts",
+            Self::Guest => "Containers",
         }
     }
 
@@ -139,7 +170,7 @@ impl AppId {
             "editor" | "code" | "ide" | "studio" => Some(Self::Editor),
             "web" | "browser" => Some(Self::Web),
             "models" | "model" | "gpu" => Some(Self::Models),
-            "triage" | "system" | "sys" | "hw" => Some(Self::Triage),
+            "triage" | "system" | "sys" | "hw" | "diagnostics" => Some(Self::Triage),
             "terminal" | "term" | "console" | "script" => Some(Self::Terminal),
             "guest" | "linux" => Some(Self::Guest),
             "apps" | "compose" | "composeapp" | "compose_app" => Some(Self::ComposeApp),
@@ -223,69 +254,6 @@ impl SnapZone {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum WallpaperTheme {
-    Midnight,
-    Emerald,
-    Nebula,
-    Slate,
-}
-
-pub const ALL_THEMES: [WallpaperTheme; 4] = [
-    WallpaperTheme::Midnight,
-    WallpaperTheme::Emerald,
-    WallpaperTheme::Nebula,
-    WallpaperTheme::Slate,
-];
-
-impl WallpaperTheme {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "midnight" | "ocean" | "blue" => Some(Self::Midnight),
-            "emerald" | "forest" | "green" => Some(Self::Emerald),
-            "nebula" | "violet" | "purple" => Some(Self::Nebula),
-            "slate" | "mono" | "carbon" => Some(Self::Slate),
-            _ => None,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Midnight => "Midnight",
-            Self::Emerald => "Emerald",
-            Self::Nebula => "Nebula",
-            Self::Slate => "Slate",
-        }
-    }
-
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::Midnight => "midnight",
-            Self::Emerald => "emerald",
-            Self::Nebula => "nebula",
-            Self::Slate => "slate",
-        }
-    }
-
-    pub const fn bg_rgb(self) -> (u8, u8, u8) {
-        match self {
-            Self::Midnight => (6, 10, 18),
-            Self::Emerald => (5, 13, 14),
-            Self::Nebula => (10, 8, 20),
-            Self::Slate => (10, 12, 16),
-        }
-    }
-
-    pub const fn glow_rgbs(self) -> [(u8, u8, u8); 3] {
-        match self {
-            Self::Midnight => [(14, 116, 144), (16, 128, 92), (99, 102, 241)],
-            Self::Emerald => [(16, 148, 106), (20, 130, 140), (74, 222, 128)],
-            Self::Nebula => [(139, 92, 246), (219, 39, 119), (56, 189, 248)],
-            Self::Slate => [(71, 85, 105), (51, 65, 85), (100, 116, 139)],
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InputTarget {
     None,
     ChatDraft,
@@ -324,9 +292,9 @@ pub struct DesktopState {
     pub active_ws: u8,
     pub ws_layouts: [LayoutMode; 2],
     pub layout: LayoutMode,
-    pub theme: WallpaperTheme,
     pub launcher_open: bool,
     pub power_menu_open: bool,
+    pub dock_overflow_open: bool,
     pub context_menu: Option<(f32, f32)>,
     pub snap_preview: Option<SnapZone>,
     pub toast_text: String,
@@ -398,9 +366,9 @@ impl DesktopState {
             active_ws: 0,
             ws_layouts: [LayoutMode::Floating, LayoutMode::Floating],
             layout: LayoutMode::Floating,
-            theme: WallpaperTheme::Midnight,
             launcher_open: false,
             power_menu_open: false,
+            dock_overflow_open: false,
             context_menu: None,
             snap_preview: None,
             toast_text: String::new(),
@@ -433,6 +401,14 @@ impl DesktopState {
             .iter()
             .filter(|w| w.open && w.workspace == ws)
             .count()
+    }
+
+    /// Returns the built-in windows currently shown dynamically in the dock beyond the pinned anchors.
+    pub fn dynamic_dock_apps(&self) -> Vec<AppId> {
+        ALL_APPS
+            .into_iter()
+            .filter(|id| !DAILY_DOCK_APPS.contains(id) && self.windows[id.index()].open)
+            .collect()
     }
 
     pub fn switch_workspace(&mut self, ws: u8) {
@@ -486,15 +462,24 @@ impl DesktopState {
         self.focused() == Some(id)
     }
 
+    pub fn has_popover(&self) -> bool {
+        self.launcher_open
+            || self.power_menu_open
+            || self.dock_overflow_open
+            || self.context_menu.is_some()
+    }
+
     pub fn close_popovers(&mut self) {
         self.launcher_open = false;
         self.power_menu_open = false;
+        self.dock_overflow_open = false;
         self.context_menu = None;
     }
 
     pub fn open_context_menu(&mut self, sx: f32, sy: f32) {
         self.launcher_open = false;
         self.power_menu_open = false;
+        self.dock_overflow_open = false;
         let wx = sx.clamp(8.0, (self.workspace_w() - 246.0).max(8.0));
         let wy = (sy - TOP_BAR_H).clamp(8.0, (self.workspace_h() - 320.0).max(8.0));
         self.context_menu = Some((wx, wy));
@@ -526,14 +511,6 @@ impl DesktopState {
             self.layout_rev = self.layout_rev.wrapping_add(1);
         }
         self.close_popovers();
-    }
-
-    pub fn dock_click(&mut self, id: AppId) {
-        if self.is_focused(id) {
-            self.minimize(id);
-        } else {
-            self.open_or_focus(id);
-        }
     }
 
     pub fn close(&mut self, id: AppId) {
@@ -745,7 +722,7 @@ impl DesktopState {
     }
 
     pub fn focus_and_dismiss_popovers(&mut self, id: AppId) -> bool {
-        let had_popover = self.launcher_open || self.power_menu_open || self.context_menu.is_some();
+        let had_popover = self.has_popover();
         if had_popover {
             self.close_popovers();
         }
@@ -1228,16 +1205,19 @@ pub fn format_desktop_state_json(d: &DesktopState) -> String {
         None => String::from("null"),
     };
     let mut out = alloc::format!(
-        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"theme\":\"{}\",\"focused\":\"{}\",\"launcher\":{},\"power_menu\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"windows\":[",
+        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"launcher\":{},\"power_menu\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
         lay,
         d.active_ws + 1,
-        d.theme.key(),
         foc,
         d.launcher_open,
         d.power_menu_open,
         ctx_json,
         d.gpu.label()
     );
+    for id in DAILY_DOCK_APPS.iter().copied().chain(d.dynamic_dock_apps()) {
+        out.push_str(&alloc::format!(",\"{}\"", id.dock_label().to_ascii_lowercase()));
+    }
+    out.push_str("],\"windows\":[");
     for (i, id) in ALL_APPS.iter().enumerate() {
         let w = d.windows[id.index()];
         if i > 0 {
@@ -1275,7 +1255,7 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         return (
             2,
             String::from(
-                "Commands: help | clear | sys | smart | zims | adb <cmd> | uibench | rtxdemo | ls <path> | cat <path> | ping <host> | asm <x86_64> | <CranScript code>",
+                "Commands: help | clear | sys | smart | zims | adb <cmd> | ls <path> | cat <path> | ping <host> | asm <x86_64> | <CranScript code>",
             ),
             false,
             false,
@@ -1320,11 +1300,6 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         s.push('\n');
         s.push_str(&crate::ahci::smart_report());
         return (0, s, false, false);
-    }
-    if trimmed.eq_ignore_ascii_case("rtxdemo") {
-        let ok = crate::nvgpu_ui::is_ready();
-        let msg = crate::nvgpu_ui::run_aurora_demo();
-        return (if ok { 2 } else { 3 }, msg, ok, ok);
     }
     if trimmed.eq_ignore_ascii_case("uibench") {
         return match crate::nvgpu_ui::run_ui_bench() {

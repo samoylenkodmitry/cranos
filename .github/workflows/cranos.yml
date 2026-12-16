@@ -36,7 +36,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/field/out"
           cargo +nightly run -p cranos-runtime --example field > "$RUNNER_TEMP/field/app.rs"
           cd "$RUNNER_TEMP/buttons"
-          echo 'SECTIONS { . = 0x8000001010; .text : { *(.text*) *(.rodata*) } }' > app.ld
+          cp "$GITHUB_WORKSPACE/scripts/sandbox.ld" app.ld
           export RUSTUP_TOOLCHAIN=nightly APP_LINKER_SCRIPT=app.ld
           APP_SYSROOT=$(rustc --print sysroot) bash "$GITHUB_WORKSPACE/scripts/build_rust_app.sh"
           cd "$RUNNER_TEMP/field"

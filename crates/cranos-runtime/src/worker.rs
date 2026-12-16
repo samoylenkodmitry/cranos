@@ -200,6 +200,7 @@ fn paths_collide(a: &str, b: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct Workspace {
     files: BTreeMap<String, Vec<u8>>,
+    inputs: BTreeSet<String>,
     total_bytes: usize,
     max_files: usize,
     max_bytes: usize,
@@ -215,6 +216,7 @@ impl Workspace {
     pub fn new(max_files: usize, max_bytes: usize) -> Self {
         Self {
             files: BTreeMap::new(),
+            inputs: BTreeSet::new(),
             total_bytes: 0,
             max_files,
             max_bytes,
@@ -223,6 +225,21 @@ impl Workspace {
 
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
+    }
+
+    pub fn remaining_bytes(&self) -> usize {
+        self.max_bytes - self.total_bytes
+    }
+
+    /// Immutable inputs count against the same quota as writable files. They
+    /// cannot replace a path that might already have a writable descriptor.
+    pub fn insert_input(&mut self, path: &str, data: Vec<u8>) -> Result<(), i64> {
+        if self.files.contains_key(path) {
+            return Err(EEXIST);
+        }
+        self.insert(path, data)?;
+        self.inputs.insert(path.to_string());
+        Ok(())
     }
 
     pub fn file_count(&self) -> usize {
@@ -246,6 +263,9 @@ impl Workspace {
     pub fn insert(&mut self, path: &str, data: Vec<u8>) -> Result<(), i64> {
         if !is_valid_rel_path(path) {
             return Err(if path.len() > 240 { ENAMETOOLONG } else { EINVAL });
+        }
+        if self.inputs.contains(path) {
+            return Err(EACCES);
         }
         let existing_len = if let Some(prev) = self.files.get(path) {
             prev.len()
@@ -274,6 +294,9 @@ impl Workspace {
     pub fn remove(&mut self, path: &str) -> Result<(), i64> {
         if !is_valid_rel_path(path) {
             return Err(EINVAL);
+        }
+        if self.inputs.contains(path) {
+            return Err(EACCES);
         }
         let Some(removed) = self.files.remove(path) else {
             return Err(ENOENT);
@@ -304,6 +327,9 @@ impl Workspace {
     }
 
     fn write_at(&mut self, path: &str, offset: usize, data: &[u8]) -> Result<usize, i64> {
+        if self.inputs.contains(path) {
+            return Err(EACCES);
+        }
         let Some(existing) = self.files.get_mut(path) else {
             return Err(ENOENT);
         };
@@ -322,6 +348,9 @@ impl Workspace {
     }
 
     fn truncate(&mut self, path: &str) -> Result<(), i64> {
+        if self.inputs.contains(path) {
+            return Err(EACCES);
+        }
         let Some(existing) = self.files.get_mut(path) else {
             return Err(ENOENT);
         };
@@ -373,7 +402,7 @@ impl FdTable {
         let create = flags & O_CREAT != 0;
         let trunc = flags & O_TRUNC != 0;
         let append = flags & O_APPEND != 0;
-        if (create || trunc || append) && !writable {
+        if ((create || trunc || append) && !writable) || (writable && ws.inputs.contains(path)) {
             return Err(EACCES);
         }
         let Some(slot_idx) = self.slots.iter().position(Option::is_none) else {

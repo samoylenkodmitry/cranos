@@ -89,6 +89,7 @@ mod guest_volume;
 mod services;
 mod process;
 mod worker;
+mod toolchain;
 mod tools;
 mod ui;
 mod remote_window;
@@ -2081,6 +2082,7 @@ fn kernel_main(
 
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
+        toolchain::poll();
         let guest_busy = tools::poll_guest() | worker::poll_worker();
         while let Some((conn_idx, inv, outcome)) = net::take_completed_build() {
             let _ = tools::commit_outcome(inv, &outcome);

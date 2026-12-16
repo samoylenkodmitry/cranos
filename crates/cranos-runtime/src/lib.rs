@@ -45,6 +45,7 @@ pub mod system_config;
 pub mod tasks;
 pub mod tcp;
 pub mod tool_completion;
+pub mod toolchain;
 pub mod touchpad;
 pub mod usb_adb;
 pub mod usb_ipv6;

@@ -25,6 +25,33 @@ The boot test attaches disposable NVMe images to QEMU. The test uses a restricte
 
 The packer accepts optional native executables via `--compiler` and `--linker`. It adds each `--object name.o` as `link/name.o`. The loader checks each executable against the worker ELF contract before launch. The boot test accepts `--link-and-run link/name.o --expect "expected child output"` for a volume with a native `cranos-ld` and a standalone object. A package can carry files before the corresponding programs work on CranOS. The [native compilation gate](https://github.com/samoylenkodmitry/cranos/issues/173) requires compilation and execution under CranOS with networking disabled.
 
+## Native builds without networking
+
+Ctrl+Alt+T opens Terminal. COM1 accepts Ctrl+T for the same shortcut. Terminal uses the existing toolchain scanner and build queue. A local build needs no model or network connection. The compiler volume must include the native compiler and linker.
+
+The following commands use a trusted manifest pin from the packer. The scan returns an ID. The example assumes ID 1. The caller can stop a running scan with `toolchain cancel 1`.
+
+```text
+toolchain verify <manifest-sha256> [rustc-commit]
+toolchain status 1
+```
+
+The scanner reports `verified` after it checks the manifest and all files. The backend report must include `native_process(available)`. Terminal accepts the JSON arguments for [rust_app](rust-apps.md#tool-interface) and vm_exec on one line with an explicit action. The build runs between desktop updates. Terminal shows its ID and prints the result when the build finishes. The app and workspace commands use the same build IDs. The caller can cancel an active build with `vm_exec {"action":"cancel","build_id":1}` using its actual ID.
+
+```text
+vm_exec {"action":"backends"}
+rust_app {"action":"build","name":"Counter","backend":"native_process","source":"Add: count+=7;"}
+rust_app {"action":"press","name":"Counter","button":"Add"}
+rust_app {"action":"save","name":"Counter"}
+```
+
+The following KVM test uses a disposable ESP with the air gap enabled. QEMU omits all network adapters and disables nested virtualization. The test checks the stored count after a failed upgrade. A second boot uses only the ESP. The saved program must open and double the count from 7 to 14 with the same code digest.
+
+```sh
+python3 scripts/test_native_offline_boot.py --efi dist/cranos.efi \
+    --volume "$compiler_volume" --pin "$compiler_pin"
+```
+
 ## Request contract
 
 A client sends `POST /build/toolchain/verify` with a JSON object. The required `sha256` field holds the manifest pin. An optional `commit` field pins the rustc revision. The response contains an integer `id`. The client polls `GET /build/toolchain/status?id=N` or sends `POST /build/toolchain/cancel?id=N`. A scan ends in `verified`, `failed` or `cancelled`. A second start fails while a scan runs. A stale ID cannot cancel a later scan.

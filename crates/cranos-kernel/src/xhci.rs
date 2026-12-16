@@ -6,10 +6,11 @@ use cranos_runtime::driver_sdk::{
 };
 use cranos_runtime::hid_mouse::MouseReport;
 use cranos_runtime::usb_generic::{
-    GENERIC_USB_CMD_TIMEOUT_MS, GENERIC_USB_DMA_BYTES, GENERIC_USB_MAX_CONFIG_BYTES,
-    GENERIC_USB_MAX_POLL_EVENTS, GenericDmaPool, GenericUsbEpState, GenericUsbTransport,
-    MAX_GENERIC_USB_DEVICES, ParsedGenericUsb, XferEvent, parse_generic_usb_config,
-    resolve_unique_usb_instance, run_bulk_in, run_bulk_out, run_quiesce_ep, run_reset_ep,
+    Ep0TransferOutcome, GENERIC_USB_CMD_TIMEOUT_MS, GENERIC_USB_DMA_BYTES,
+    GENERIC_USB_MAX_CONFIG_BYTES, GENERIC_USB_MAX_POLL_EVENTS, GenericDmaPool, GenericEp0State,
+    GenericUsbEpState, GenericUsbTransport, MAX_GENERIC_USB_DEVICES, ParsedGenericUsb, XferEvent,
+    parse_generic_usb_config, resolve_unique_usb_instance, run_bulk_in, run_bulk_out,
+    run_ep0_control, run_quiesce_ep, run_reset_ep,
 };
 use cranos_runtime::worker::{EACCES, EIO, EINVAL, ENOENT};
 use cranos_runtime::xhci_quirks::{should_route_intel_xhci_ports, XhciPciId, PCI_VENDOR_INTEL};
@@ -580,6 +581,7 @@ struct GenericUsbDevice {
     total_alt0_ifaces: u8,
     ep0_ring: TrbRing,
     ep0_dma_phys: u64,
+    ep0_state: GenericEp0State,
     interfaces: Vec<GenericUsbIface>,
 }
 
@@ -638,6 +640,7 @@ struct XhciGenericIo<'a> {
     ctrl: &'a mut XhciController,
     slot_id: u8,
     ep0_ring: &'a mut TrbRing,
+    ep0_state: &'a mut GenericEp0State,
     interfaces: &'a mut [GenericUsbIface],
     target_ring: &'a mut TrbRing,
     target_dma_phys: u64,
@@ -747,19 +750,27 @@ impl GenericUsbTransport for XhciGenericIo<'_> {
     fn clear_feature_halt(&mut self, timeout_ms: u64) -> bool {
         let slot_id = self.slot_id;
         let interfaces = &mut *self.interfaces;
+        let target_ep_addr = self.target_ep_addr;
         let mut extra = |ev: Trb| complete_generic_in_on_ifaces(slot_id, interfaces, ev);
-        self.ctrl
-            .control_transfer_len_timeout(
-                slot_id,
-                self.ep0_ring,
-                make_setup(0x02, 1, 0, self.target_ep_addr as u16, 0),
-                None,
-                timeout_ms,
-                timeout_ms,
-                Some(GENERIC_USB_MAX_POLL_EVENTS),
-                &mut extra,
-            )
-            .is_some()
+        let mut ctx = (&mut *self.ctrl, &mut *self.ep0_ring, &mut extra);
+        run_ep0_control(
+            self.ep0_state,
+            &mut ctx,
+            |(ctrl, ep0_ring, ex)| ctrl.reset_ep0_halt_with(slot_id, ep0_ring, timeout_ms, *ex),
+            |(ctrl, ep0_ring, ex)| {
+                ctrl.control_transfer_len_timeout_status(
+                    slot_id,
+                    ep0_ring,
+                    make_setup(0x02, 1, 0, target_ep_addr as u16, 0),
+                    None,
+                    timeout_ms,
+                    timeout_ms,
+                    Some(GENERIC_USB_MAX_POLL_EVENTS),
+                    *ex,
+                )
+            },
+        )
+        .is_ok()
     }
 }
 
@@ -1368,6 +1379,33 @@ impl XhciController {
         max_events: Option<usize>,
         extra_transfer: &mut impl FnMut(Trb) -> bool,
     ) -> Option<usize> {
+        match self.control_transfer_len_timeout_status(
+            slot_id,
+            ep0_ring,
+            setup_packet,
+            data_buf,
+            timeout_ms,
+            cmd_timeout_ms,
+            max_events,
+            extra_transfer,
+        ) {
+            Ep0TransferOutcome::Completed(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn control_transfer_len_timeout_status(
+        &mut self,
+        slot_id: u8,
+        ep0_ring: &mut TrbRing,
+        setup_packet: u64,
+        data_buf: Option<(u64, u16, bool)>,
+        timeout_ms: u64,
+        cmd_timeout_ms: u64,
+        max_events: Option<usize>,
+        extra_transfer: &mut impl FnMut(Trb) -> bool,
+    ) -> Ep0TransferOutcome {
         let trt = match data_buf {
             None => 0u32,
             Some((_, _, true)) => 3u32,
@@ -1413,42 +1451,46 @@ impl XhciController {
                                 data_got = d_len.saturating_sub(residual);
                                 continue;
                             }
-                            if cc == 6 {
-                                self.reset_ep0_halt_with(
-                                    slot_id,
-                                    ep0_ring,
-                                    cmd_timeout_ms,
-                                    extra_transfer,
-                                );
-                            }
-                            return None;
+                            let recovered = self.reset_ep0_halt_with(
+                                slot_id,
+                                ep0_ring,
+                                cmd_timeout_ms,
+                                extra_transfer,
+                            );
+                            return if cc == 6 {
+                                Ep0TransferOutcome::Stall { recovered }
+                            } else {
+                                Ep0TransferOutcome::Error { recovered }
+                            };
                         }
                         if ev.param == status_trb {
                             if cc == 1 || cc == 13 {
-                                return Some(data_got);
+                                return Ep0TransferOutcome::Completed(data_got);
                             }
-                            if cc == 6 {
-                                self.reset_ep0_halt_with(
-                                    slot_id,
-                                    ep0_ring,
-                                    cmd_timeout_ms,
-                                    extra_transfer,
-                                );
-                            }
-                            return None;
+                            let recovered = self.reset_ep0_halt_with(
+                                slot_id,
+                                ep0_ring,
+                                cmd_timeout_ms,
+                                extra_transfer,
+                            );
+                            return if cc == 6 {
+                                Ep0TransferOutcome::Stall { recovered }
+                            } else {
+                                Ep0TransferOutcome::Error { recovered }
+                            };
                         }
-                        if ev.param == setup_trb {
-                            if cc == 6 {
-                                self.reset_ep0_halt_with(
-                                    slot_id,
-                                    ep0_ring,
-                                    cmd_timeout_ms,
-                                    extra_transfer,
-                                );
-                            }
-                            if cc != 1 && cc != 13 {
-                                return None;
-                            }
+                        if ev.param == setup_trb && cc != 1 && cc != 13 {
+                            let recovered = self.reset_ep0_halt_with(
+                                slot_id,
+                                ep0_ring,
+                                cmd_timeout_ms,
+                                extra_transfer,
+                            );
+                            return if cc == 6 {
+                                Ep0TransferOutcome::Stall { recovered }
+                            } else {
+                                Ep0TransferOutcome::Error { recovered }
+                            };
                         }
                         continue;
                     }
@@ -1462,14 +1504,14 @@ impl XhciController {
                 core::hint::spin_loop();
             }
         }
-        let _ = self.stop_and_reset_ep_ring_with(
+        let recovered = self.stop_and_reset_ep_ring_with(
             slot_id,
             1,
             ep0_ring,
             cmd_timeout_ms,
             extra_transfer,
         );
-        None
+        Ep0TransferOutcome::Timeout { recovered }
     }
 
     fn control_transfer(
@@ -1489,21 +1531,8 @@ impl XhciController {
         ep0_ring: &mut TrbRing,
         cmd_timeout_ms: u64,
         extra_transfer: &mut impl FnMut(Trb) -> bool,
-    ) {
-        let ep_ctrl = (1u32 << 16) | ((slot_id as u32) << 24);
-        let _ = self.send_command_cc_timeout_with(
-            0,
-            (TRB_TYPE_RESET_EP << 10) | ep_ctrl,
-            cmd_timeout_ms,
-            extra_transfer,
-        );
-        let deq = (ep0_ring.phys + (ep0_ring.enq as u64) * 16) | u64::from(ep0_ring.cycle);
-        let _ = self.send_command_cc_timeout_with(
-            deq,
-            (TRB_TYPE_SET_TR_DEQ << 10) | ep_ctrl,
-            cmd_timeout_ms,
-            extra_transfer,
-        );
+    ) -> bool {
+        self.reset_halted_ep_ring_with(slot_id, 1, ep0_ring, cmd_timeout_ms, extra_transfer)
     }
 
     fn clear_ep_halt(
@@ -4043,6 +4072,7 @@ impl XhciController {
             total_alt0_ifaces: parsed.total_interfaces,
             ep0_ring,
             ep0_dma_phys,
+            ep0_state: GenericEp0State::default(),
             interfaces,
         };
         if let Some(empty) = self.generic_usb_devices.iter_mut().find(|s| s.is_none()) {
@@ -4080,24 +4110,8 @@ impl XhciController {
             if data_in.len() < validated.w_length {
                 return Err(EINVAL);
             }
-            if validated.w_length > 0 {
-                unsafe {
-                    core::ptr::write_bytes(dev.ep0_dma_phys as *mut u8, 0, validated.w_length);
-                }
-            }
-        } else {
-            if data_out.len() != validated.w_length {
-                return Err(EINVAL);
-            }
-            if validated.w_length > 0 {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        data_out.as_ptr(),
-                        dev.ep0_dma_phys as *mut u8,
-                        validated.w_length,
-                    );
-                }
-            }
+        } else if data_out.len() != validated.w_length {
+            return Err(EINVAL);
         }
         let data_arg = if validated.w_length > 0 {
             Some((dev.ep0_dma_phys, validated.w_length as u16, validated.dir_in))
@@ -4105,25 +4119,50 @@ impl XhciController {
             None
         };
         let slot_id = dev.slot_id;
+        let ep0_dma_phys = dev.ep0_dma_phys;
         let ep0_ring = &mut dev.ep0_ring;
+        let ep0_state = &mut dev.ep0_state;
         let interfaces = &mut dev.interfaces;
         let mut extra = |ev: Trb| complete_generic_in_on_ifaces(slot_id, interfaces, ev);
-        let Some(got) = self.control_transfer_len_timeout(
-            slot_id,
-            ep0_ring,
-            validated.setup_u64,
-            data_arg,
-            timeout_ms,
-            GENERIC_USB_CMD_TIMEOUT_MS,
-            Some(GENERIC_USB_MAX_POLL_EVENTS),
-            &mut extra,
-        ) else {
-            return Err(EIO);
-        };
+        let mut ctx = (self, ep0_ring, &mut extra);
+        let got = run_ep0_control(
+            ep0_state,
+            &mut ctx,
+            |(ctrl, ring, ex)| {
+                ctrl.reset_ep0_halt_with(slot_id, ring, GENERIC_USB_CMD_TIMEOUT_MS, *ex)
+            },
+            |(ctrl, ring, ex)| {
+                if validated.w_length > 0 {
+                    if validated.dir_in {
+                        unsafe {
+                            core::ptr::write_bytes(ep0_dma_phys as *mut u8, 0, validated.w_length);
+                        }
+                    } else {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                data_out.as_ptr(),
+                                ep0_dma_phys as *mut u8,
+                                validated.w_length,
+                            );
+                        }
+                    }
+                }
+                ctrl.control_transfer_len_timeout_status(
+                    slot_id,
+                    ring,
+                    validated.setup_u64,
+                    data_arg,
+                    timeout_ms,
+                    GENERIC_USB_CMD_TIMEOUT_MS,
+                    Some(GENERIC_USB_MAX_POLL_EVENTS),
+                    *ex,
+                )
+            },
+        )?;
         if validated.dir_in {
             let n = got.min(validated.w_length).min(data_in.len());
             if n > 0 {
-                let src = unsafe { core::slice::from_raw_parts(dev.ep0_dma_phys as *const u8, n) };
+                let src = unsafe { core::slice::from_raw_parts(ep0_dma_phys as *const u8, n) };
                 data_in[..n].copy_from_slice(src);
             }
             Ok(n)
@@ -4158,6 +4197,7 @@ impl XhciController {
                 ctrl: self,
                 slot_id,
                 ep0_ring: &mut dev.ep0_ring,
+                ep0_state: &mut dev.ep0_state,
                 interfaces: &mut dev.interfaces,
                 target_ring: &mut ep.ring,
                 target_dma_phys: ep.dma_phys,
@@ -4222,6 +4262,7 @@ impl XhciController {
                     ctrl: self,
                     slot_id: dev.slot_id,
                     ep0_ring: &mut dev.ep0_ring,
+                    ep0_state: &mut dev.ep0_state,
                     interfaces: &mut dev.interfaces,
                     target_ring: &mut ep.ring,
                     target_dma_phys: ep.dma_phys,

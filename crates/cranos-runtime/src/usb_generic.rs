@@ -620,3 +620,51 @@ pub fn run_quiesce_ep(ep: &mut GenericUsbEpState, io: &mut impl GenericUsbTransp
         ep.unusable = true;
     }
 }
+
+/// Outcome of one mediated EP0 control transfer, preserving whether EP0 ring recovery succeeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ep0TransferOutcome {
+    Completed(usize),
+    Stall { recovered: bool },
+    Timeout { recovered: bool },
+    Error { recovered: bool },
+}
+
+/// Hardware-independent EP0 usability state for a mediated generic USB device.
+///
+/// Whenever EP0 timeout stop/dequeue or stall reset/dequeue recovery cannot be confirmed by the
+/// xHCI controller, `unusable` stays `true` so subsequent control transfers refuse to touch
+/// `ep0_dma_phys` or push new TRBs until verified recovery succeeds or the device detaches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GenericEp0State {
+    pub unusable: bool,
+}
+
+/// Executes a mediated EP0 control transfer guarded by [`GenericEp0State`].
+///
+/// `execute` (which populates `ep0_dma_phys` and pushes Setup/Data/Status TRBs) is ONLY invoked
+/// when EP0 is usable or after `recover(ctx)` confirms hardware EP0 stop/reset + `SET_TR_DEQ`.
+pub fn run_ep0_control<C>(
+    ep0: &mut GenericEp0State,
+    ctx: &mut C,
+    recover: impl FnOnce(&mut C) -> bool,
+    execute: impl FnOnce(&mut C) -> Ep0TransferOutcome,
+) -> Result<usize, i64> {
+    if ep0.unusable {
+        if !recover(ctx) {
+            return Err(EIO);
+        }
+        ep0.unusable = false;
+    }
+    match execute(ctx) {
+        Ep0TransferOutcome::Completed(n) => Ok(n),
+        Ep0TransferOutcome::Stall { recovered }
+        | Ep0TransferOutcome::Timeout { recovered }
+        | Ep0TransferOutcome::Error { recovered } => {
+            if !recovered {
+                ep0.unusable = true;
+            }
+            Err(EIO)
+        }
+    }
+}

@@ -4,9 +4,10 @@ use cranos_runtime::driver_sdk::{
     DRIVER_ABI_VERSION, DeviceMatch, DriverCapability, DriverManifest, GrantTable,
 };
 use cranos_runtime::usb_generic::{
-    GENERIC_USB_CMD_TIMEOUT_MS, GENERIC_USB_MAX_POLL_EVENTS, GenericDmaPool, GenericUsbEpState,
-    GenericUsbTransport, XferEvent, parse_generic_usb_config, resolve_unique_usb_instance,
-    run_bulk_in, run_bulk_out, run_quiesce_ep, run_reset_ep,
+    Ep0TransferOutcome, GENERIC_USB_CMD_TIMEOUT_MS, GENERIC_USB_MAX_POLL_EVENTS, GenericDmaPool,
+    GenericEp0State, GenericUsbEpState, GenericUsbTransport, XferEvent, parse_generic_usb_config,
+    resolve_unique_usb_instance, run_bulk_in, run_bulk_out, run_ep0_control, run_quiesce_ep,
+    run_reset_ep,
 };
 use cranos_runtime::worker::{EAGAIN, EIO};
 
@@ -511,4 +512,82 @@ fn late_completion_after_quiesce_and_mismatched_out_trb_are_rejected() {
     }));
     let sent = run_bulk_out(3, &mut ep_out, b"HELLO", 5, &mut io).expect("matched current OUT TRB");
     assert_eq!(sent, 5);
+}
+
+#[test]
+fn ep0_stays_unusable_after_failed_timeout_or_stall_recovery_until_verified_reset() {
+    // All failure modes (timeout/stop, timeout/dequeue, stall/reset, stall/dequeue) return
+    // `recovered: false` and MUST block a second request from touching ep0_dma or queuing TRBs
+    // until verified EP0 recovery succeeds.
+    for failure in [
+        Ep0TransferOutcome::Timeout { recovered: false },
+        Ep0TransferOutcome::Stall { recovered: false },
+        Ep0TransferOutcome::Error { recovered: false },
+    ] {
+        let mut ep0 = GenericEp0State::default();
+        let mut dma_writes = 0usize;
+        let first = run_ep0_control(
+            &mut ep0,
+            &mut dma_writes,
+            |_| true,
+            |writes| {
+                *writes += 1;
+                failure
+            },
+        );
+        assert_eq!(first, Err(EIO));
+        assert!(ep0.unusable, "failed recovery must mark EP0 unusable");
+        assert_eq!(dma_writes, 1);
+
+        // Second request while hardware recovery still fails: must NOT touch DMA or push TRBs.
+        let second = run_ep0_control(
+            &mut ep0,
+            &mut dma_writes,
+            |_| false,
+            |writes| {
+                *writes += 1;
+                Ep0TransferOutcome::Completed(8)
+            },
+        );
+        assert_eq!(second, Err(EIO));
+        assert!(ep0.unusable);
+        assert_eq!(dma_writes, 1, "unusable EP0 must not overwrite DMA buffer or push TRBs");
+
+        // Once verified EP0 recovery succeeds, the next request executes normally.
+        let third = run_ep0_control(
+            &mut ep0,
+            &mut dma_writes,
+            |_| true,
+            |writes| {
+                *writes += 1;
+                Ep0TransferOutcome::Completed(8)
+            },
+        );
+        assert_eq!(third, Ok(8));
+        assert!(!ep0.unusable);
+        assert_eq!(dma_writes, 2);
+    }
+
+    // Confirmed recovery (`recovered: true`) keeps EP0 usable for the next request.
+    for recovered_fail in [
+        Ep0TransferOutcome::Timeout { recovered: true },
+        Ep0TransferOutcome::Stall { recovered: true },
+    ] {
+        let mut ep0 = GenericEp0State::default();
+        let mut ctx = ();
+        assert_eq!(
+            run_ep0_control(&mut ep0, &mut ctx, |_| false, |_| recovered_fail),
+            Err(EIO)
+        );
+        assert!(!ep0.unusable);
+        assert_eq!(
+            run_ep0_control(
+                &mut ep0,
+                &mut ctx,
+                |_| false,
+                |_| Ep0TransferOutcome::Completed(4)
+            ),
+            Ok(4)
+        );
+    }
 }

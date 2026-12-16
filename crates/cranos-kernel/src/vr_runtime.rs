@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use cranos_runtime::audio::{Loopback, PACKET_BYTES};
 use cranos_runtime::vr_bus::{Codec as BusCodec, SessionState as BusSessionState};
 use cranvr_proto::media::FrameMeta;
 use cranvr_proto::message::{
@@ -26,14 +27,7 @@ const MAX_PENDING_HAPTICS: usize = 16;
 const MAX_PENDING_AUDIO: usize = 32;
 const MAX_MIC_PACKETS: usize = 16;
 
-/// 1.0 second of interleaved 48 kHz 16-bit stereo PCM (`48_000 * 4` bytes).
-const MAX_HOST_PCM_RING_BYTES: usize = 192_000;
-/// Stereo S16Le frame size (left i16 + right i16).
-const HOST_PCM_FRAME_BYTES: usize = 4;
-/// 48 kHz sample rate matching `AudioFormat::HOST_CAPTURE`.
-const HOST_AUDIO_SAMPLE_RATE: u64 = 48_000;
-/// Maximum host audio datagrams paced out per `vr_host::poll()` call.
-const MAX_HOST_AUDIO_PKTS_PER_POLL: usize = 4;
+const _: () = assert!(PACKET_BYTES <= MAX_AUDIO_BYTES);
 /// Suppresses host HDA beep loopback while a VR game actively streams its own audio.
 const GAME_AUDIO_SUPPRESS_HOST_NS: u64 = 500_000_000;
 
@@ -65,6 +59,8 @@ pub struct VrOutboundBatch {
 pub struct VrRuntimeSummary {
     pub game_runs: bool,
     pub eye_queue_overflows: u64,
+    pub host_audio_skipped_frames: u64,
+    pub game_audio_queue_overflows: u64,
     pub game_name: Option<String>,
     pub focus: Focus,
     pub tracking_samples: u64,
@@ -116,8 +112,8 @@ struct VrRuntimeState {
 
     audio_seq: u32,
     last_game_audio_ns: u64,
-    host_pcm_ring: VecDeque<u8>,
-    host_audio_next_ns: u64,
+    host_audio: Loopback,
+    game_audio_queue_overflows: u64,
 
     game_runs: bool,
     game_runs_dirty: bool,
@@ -160,8 +156,8 @@ impl VrRuntimeState {
             pending_audio: VecDeque::new(),
             audio_seq: 0,
             last_game_audio_ns: 0,
-            host_pcm_ring: VecDeque::new(),
-            host_audio_next_ns: 0,
+            host_audio: Loopback::new(),
+            game_audio_queue_overflows: 0,
             game_runs: false,
             game_runs_dirty: false,
             eye_queue_overflows: 0,
@@ -245,8 +241,7 @@ pub fn on_session_connected(caps: ClientCaps, stream: StreamParams) {
     st.focus = Focus::Focused;
     st.tracking_offer = Features::NONE;
     st.mic_pcm.clear();
-    st.host_pcm_ring.clear();
-    st.host_audio_next_ns = 0;
+    st.host_audio.stop();
     st.last_eye_config = None;
     st.pending_eye_config = None;
     st.keyframe_requested_eye = true;
@@ -273,8 +268,7 @@ pub fn on_session_disconnected() {
     st.latest_recenter = None;
     st.floor_y = None;
     st.mic_pcm.clear();
-    st.host_pcm_ring.clear();
-    st.host_audio_next_ns = 0;
+    st.host_audio.stop();
     st.last_eye_config = None;
     st.pending_eye_config = None;
     st.pending_eye_frames.clear();
@@ -368,37 +362,17 @@ pub fn take_outbound(now_ns: u64) -> VrOutboundBatch {
     let mut st = state();
     let mut audio: Vec<Audio> = st.pending_audio.drain(..).collect();
 
-    // Pace buffered bare-metal CranOS HDA audio at real-time 48 kHz stereo S16Le.
-    if st.connected && !st.host_pcm_ring.is_empty() {
-        if st.host_audio_next_ns == 0 || now_ns > st.host_audio_next_ns + 100_000_000 {
-            st.host_audio_next_ns = now_ns;
-        }
-        let mut emitted = 0usize;
-        while emitted < MAX_HOST_AUDIO_PKTS_PER_POLL
-            && now_ns >= st.host_audio_next_ns
-            && st.host_pcm_ring.len() >= HOST_PCM_FRAME_BYTES
-        {
-            let avail = st.host_pcm_ring.len().min(MAX_AUDIO_BYTES);
-            let take = avail & !(HOST_PCM_FRAME_BYTES - 1);
-            if take == 0 {
-                break;
-            }
-            let pcm: Vec<u8> = st.host_pcm_ring.drain(..take).collect();
-            let frames = (take / HOST_PCM_FRAME_BYTES) as u64;
-            let dur_ns = frames.saturating_mul(1_000_000_000) / HOST_AUDIO_SAMPLE_RATE;
-            st.audio_seq = st.audio_seq.wrapping_add(1);
+    if st.connected {
+        let mut sequence = st.audio_seq;
+        st.host_audio.poll(now_ns, |host_time, pcm| {
+            sequence = sequence.wrapping_add(1);
             audio.push(Audio {
-                sequence: st.audio_seq,
-                host_time: now_ns,
-                pcm,
+                sequence,
+                host_time,
+                pcm: pcm.to_vec(),
             });
-            st.host_audio_next_ns = st.host_audio_next_ns.saturating_add(dur_ns.max(1));
-            emitted += 1;
-        }
-        if st.host_pcm_ring.len() < HOST_PCM_FRAME_BYTES {
-            st.host_pcm_ring.clear();
-            st.host_audio_next_ns = 0;
-        }
+        });
+        st.audio_seq = sequence;
     }
 
     let mut batch = VrOutboundBatch {
@@ -438,6 +412,8 @@ pub fn summary() -> VrRuntimeSummary {
     VrRuntimeSummary {
         game_runs: st.game_runs,
         eye_queue_overflows: st.eye_queue_overflows,
+        host_audio_skipped_frames: st.host_audio.skipped_frames,
+        game_audio_queue_overflows: st.game_audio_queue_overflows,
         game_name: st.game_name.clone(),
         focus: st.focus,
         tracking_samples: st.tracking_samples,
@@ -465,44 +441,26 @@ pub fn initial_sync() -> (bool, Option<GameScreen>, Features, bool) {
 // Application-Facing Universal VR Bus Entrypoints
 // ============================================================================
 
-/// Queues interleaved 48 kHz stereo S16Le PCM generated by CranOS native HDA playback for
-/// real-time streaming to Meta Quest 3 headphones and active MP4 recordings.
+/// Mirror a new HDA playback only after the device has started.
 pub fn push_host_pcm_s16le(pcm: &[u8], now_ns: u64) {
-    if !VR_CONNECTED.load(Ordering::Acquire) {
-        return;
-    }
-    let aligned = pcm.len() & !(HOST_PCM_FRAME_BYTES - 1);
-    if aligned == 0 {
+    if !is_connected() {
         return;
     }
     let mut st = state();
-    if !st.connected {
-        return;
-    }
-    if st.last_game_audio_ns != 0
-        && now_ns.saturating_sub(st.last_game_audio_ns) < GAME_AUDIO_SUPPRESS_HOST_NS
+    if !st.connected
+        || (st.last_game_audio_ns != 0
+            && now_ns.saturating_sub(st.last_game_audio_ns) < GAME_AUDIO_SUPPRESS_HOST_NS)
     {
         return;
     }
-    let slice = if aligned > MAX_HOST_PCM_RING_BYTES {
-        &pcm[aligned - MAX_HOST_PCM_RING_BYTES..aligned]
-    } else {
-        &pcm[..aligned]
-    };
-    let overflow = st
-        .host_pcm_ring
-        .len()
-        .saturating_add(slice.len())
-        .saturating_sub(MAX_HOST_PCM_RING_BYTES);
-    if overflow > 0 {
-        let drop_bytes = (overflow + HOST_PCM_FRAME_BYTES - 1) & !(HOST_PCM_FRAME_BYTES - 1);
-        let to_drop = drop_bytes.min(st.host_pcm_ring.len());
-        st.host_pcm_ring.drain(..to_drop);
+    st.host_audio.start(pcm, now_ns);
+}
+
+/// HDA cancellation must leave the game's independent audio queue intact.
+pub fn stop_host_pcm() {
+    if is_connected() {
+        state().host_audio.stop();
     }
-    if st.host_pcm_ring.is_empty() {
-        st.host_audio_next_ns = now_ns;
-    }
-    st.host_pcm_ring.extend(slice.iter().copied());
 }
 
 /// Records an attached VR application (native or container over `0xD000_6000`) and updates the
@@ -620,9 +578,10 @@ pub fn submit_game_audio_pcm(pcm: Vec<u8>, now_ns: u64) {
         return;
     }
     st.last_game_audio_ns = now_ns;
-    st.host_pcm_ring.clear();
+    st.host_audio.stop();
     if st.pending_audio.len() >= MAX_PENDING_AUDIO {
         st.pending_audio.pop_front();
+        st.game_audio_queue_overflows = st.game_audio_queue_overflows.saturating_add(1);
     }
     st.audio_seq = st.audio_seq.wrapping_add(1);
     let sequence = st.audio_seq;

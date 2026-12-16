@@ -3232,6 +3232,8 @@ pub fn status_json() -> String {
                 "tracking_samples": rt.tracking_samples,
                 "eye_frames_submitted": rt.eye_frames_submitted,
                 "mic_packets_received": rt.mic_packets_received,
+                "host_audio_skipped_frames": rt.host_audio_skipped_frames,
+                "game_audio_queue_overflows": rt.game_audio_queue_overflows,
             }
         })
         .to_string()

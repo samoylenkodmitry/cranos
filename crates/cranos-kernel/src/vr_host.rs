@@ -961,8 +961,18 @@ impl VrHostState {
         if sess.desktop_grant_id.is_none() {
             sess.desktop_grant_id = Some(desktop_bridge::grant_host_desktop());
         }
-        if let (Some(caps), Some(stream)) = (sess.caps.clone(), sess.stream.clone()) {
-            vr_runtime::on_session_connected(caps, stream);
+        let mut reconciled_stream_update: Option<StreamParams> = None;
+        if let Some(caps) = sess.caps.clone() {
+            let is_cable = transport.is_cable() || caps.cable;
+            if let Ok(desired) = negotiate_stream(self.stream_prefs, &caps, is_cable)
+                && sess.stream.as_ref() != Some(&desired)
+            {
+                sess.stream = Some(desired.clone());
+                reconciled_stream_update = Some(desired);
+            }
+            if let Some(stream) = sess.stream.clone() {
+                vr_runtime::on_session_connected(caps, stream);
+            }
         }
         let (disp_w, disp_h) = fb::screen_dims();
         let display_list = DisplayList {
@@ -977,6 +987,11 @@ impl VrHostState {
         };
         let (game_runs, game_screen, tracking_wish, mic_wanted) = vr_runtime::initial_sync();
         let mut out_tcp = Vec::new();
+        if let Some(updated) = reconciled_stream_update {
+            let _ = sess
+                .core
+                .send_control(&HostMsg::StreamUpdate(updated), &mut out_tcp);
+        }
         let _ = sess
             .core
             .send_control(&HostMsg::Displays(display_list), &mut out_tcp);
@@ -3402,6 +3417,19 @@ pub fn update_stream_config(payload: &str) -> Result<String, String> {
     let Some(obj) = val.as_object() else {
         return Err(String::from("Expected JSON object body."));
     };
+    if obj.is_empty() {
+        return Err(String::from(
+            "Expected at least one stream setting (scale_pct, fps, bitrate_mbps, codec, predict_poses).",
+        ));
+    }
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "scale_pct" | "fps" | "bitrate_mbps" | "codec" | "predict_poses"
+        ) {
+            return Err(format!("Unknown stream setting: {key}"));
+        }
+    }
     let now_ns = cpu::now_nanos();
     let mut outbox = Vec::new();
     let res = with_host(|st| {

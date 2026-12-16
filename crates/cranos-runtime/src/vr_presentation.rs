@@ -68,14 +68,14 @@ impl Default for StreamPreferences {
 
 impl StreamPreferences {
     /// Returns default CranOS VR presentation preferences (`100%`, `120 Hz`, auto bitrate, HEVC,
-    /// pose prediction enabled).
+    /// pose prediction opt-in until verified A/B on headset).
     pub const fn new() -> Self {
         Self {
             scale_pct: 100,
             refresh_hz: 120,
             bitrate_mbps: None,
             preferred_codec: Codec::Hevc,
-            predict_poses: true,
+            predict_poses: false,
         }
     }
 
@@ -212,6 +212,9 @@ impl FrameTimingStats {
     }
 
     /// Records one headset `FrameTiming` sample in nanoseconds on the headset's clock.
+    ///
+    /// Enforces monotonic headset-clock ordering (`tracking_sample <= received <= decode_end <=
+    /// display_time`) and rejects missing timestamps or >500 ms outliers.
     pub fn record(
         &mut self,
         received_ns: u64,
@@ -219,17 +222,20 @@ impl FrameTimingStats {
         display_time_ns: u64,
         tracking_sample_ns: u64,
     ) {
-        if tracking_sample_ns == 0 || display_time_ns < tracking_sample_ns {
+        if tracking_sample_ns == 0
+            || received_ns < tracking_sample_ns
+            || decode_end_ns < received_ns
+            || display_time_ns < decode_end_ns
+        {
             return;
         }
         let pose_to_display_ns = display_time_ns - tracking_sample_ns;
         if pose_to_display_ns > MAX_TIMING_POSE_TO_DISPLAY_NS {
             return;
         }
-        let decode_us = (decode_end_ns.saturating_sub(received_ns) / 1000)
-            .min(u64::from(u32::MAX)) as u32;
-        let pose_to_decode_us = (decode_end_ns.saturating_sub(tracking_sample_ns) / 1000)
-            .min(u64::from(u32::MAX)) as u32;
+        let decode_us = ((decode_end_ns - received_ns) / 1000).min(u64::from(u32::MAX)) as u32;
+        let pose_to_decode_us =
+            ((decode_end_ns - tracking_sample_ns) / 1000).min(u64::from(u32::MAX)) as u32;
         let pose_to_display_us = (pose_to_display_ns / 1000).min(u64::from(u32::MAX)) as u32;
 
         let idx = self.write_idx;

@@ -37,10 +37,11 @@ fn stream_preferences_scale_stays_even_and_applies_settings() {
     assert_eq!(prefs.apply_setting("stream.codec", "h264"), Ok(true));
     assert_eq!(prefs.codec_priority(), [Codec::H264, Codec::Hevc]);
 
-    assert_eq!(prefs.apply_setting("stream.predict", "off"), Ok(true));
     assert!(!prefs.predict_poses);
     assert_eq!(prefs.apply_setting("stream.predict", "on"), Ok(true));
     assert!(prefs.predict_poses);
+    assert_eq!(prefs.apply_setting("stream.predict", "off"), Ok(true));
+    assert!(!prefs.predict_poses);
 }
 
 #[test]
@@ -49,15 +50,19 @@ fn frame_timing_stats_tracks_rolling_means_and_rejects_outliers() {
     assert_eq!(stats.samples(), 0);
     assert!(stats.mean_pose_to_display_ms().is_none());
 
-    // Invalid / outlier samples are ignored.
+    // Invalid, missing-received, reversed, and outlier samples are all ignored.
     stats.record(10 * MS, 16 * MS, 40 * MS, 0);
+    stats.record(0, 16 * MS, 40 * MS, 1 * MS);
+    stats.record(20 * MS, 16 * MS, 40 * MS, 1 * MS);
+    stats.record(10 * MS, 45 * MS, 40 * MS, 1 * MS);
     stats.record(10 * MS, 16 * MS, 900 * MS, 1 * MS);
     stats.record(10 * MS, 16 * MS, 5 * MS, 20 * MS);
     assert_eq!(stats.samples(), 0);
 
     // Valid samples: pose->display 44 ms and 48 ms, decode 6 ms and 8 ms.
-    stats.record(18 * MS, 24 * MS, 44 * MS, 0 + 1);
-    stats.record(18 * MS + 1, 26 * MS + 1, 48 * MS + 1, 1);
+    let base = 100 * MS;
+    stats.record(base + 18 * MS, base + 24 * MS, base + 44 * MS, base);
+    stats.record(base + 18 * MS, base + 26 * MS, base + 48 * MS, base);
     assert_eq!(stats.samples(), 2);
     assert!((stats.mean_decode_ms().unwrap() - 7.0).abs() < 0.05);
     assert!((stats.mean_pose_to_display_ms().unwrap() - 46.0).abs() < 0.05);
@@ -173,9 +178,10 @@ fn rolling_timing_and_horizon_windows_evict_stale_spikes_on_wrap() {
     let mut stats = FrameTimingStats::new();
     // Initial 120 ms spike followed by 32 steady 42 ms samples -> rolling mean must reflect 42 ms
     // while session max preserves the 120 ms peak.
-    stats.record(20 * MS, 26 * MS, 120 * MS, 1);
+    let base0 = 100 * MS;
+    stats.record(base0 + 20 * MS, base0 + 26 * MS, base0 + 120 * MS, base0);
     for i in 0..32u64 {
-        let base = (i + 1) * 10 * MS;
+        let base = base0 + (i + 1) * 10 * MS;
         stats.record(base + 18 * MS, base + 22 * MS, base + 42 * MS, base);
     }
     assert_eq!(stats.samples(), 33);

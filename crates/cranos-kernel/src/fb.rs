@@ -1,8 +1,14 @@
+mod blend;
+
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::arch::x86_64::{
     __m256i, _mm_sfence, _mm256_loadu_si256, _mm256_setr_epi8, _mm256_shuffle_epi8,
     _mm256_storeu_si256, _mm256_stream_si256,
+};
+use self::blend::{
+    blend_solid_row_avx2, blend_solid_row_scalar, composite_rgba_row_transparent_avx2,
+    composite_rgba_row_transparent_scalar, pack_rgba_px, unpack_rgb_px,
 };
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -741,24 +747,6 @@ pub(crate) fn write_shadow_pixels(src: &[u32]) {
     let n = fb.shadow.len().min(src.len());
     fb.shadow[..n].copy_from_slice(&src[..n]);
     fb.mark_content_completed();
-}
-
-#[inline]
-fn pack_rgba_px(src: &[u8], bgrx: bool) -> u32 {
-    if bgrx {
-        (src[2] as u32) | ((src[1] as u32) << 8) | ((src[0] as u32) << 16)
-    } else {
-        (src[0] as u32) | ((src[1] as u32) << 8) | ((src[2] as u32) << 16)
-    }
-}
-
-#[inline]
-fn unpack_rgb_px(px: u32, bgrx: bool) -> (u8, u8, u8) {
-    if bgrx {
-        (((px >> 16) & 0xFF) as u8, ((px >> 8) & 0xFF) as u8, (px & 0xFF) as u8)
-    } else {
-        ((px & 0xFF) as u8, ((px >> 8) & 0xFF) as u8, ((px >> 16) & 0xFF) as u8)
-    }
 }
 
 #[inline]
@@ -2046,24 +2034,25 @@ impl Framebuffer {
             }
             return;
         }
-        let sa = a as u32;
-        let inv = 255 - sa;
-        let sr = r as u32 * sa;
-        let sg = g as u32 * sa;
-        let sb = b as u32 * sa;
         let bgrx = self.format == PixelFormat::Bgrx8;
+        let avx2 = has_avx2();
+        let copy_w = x1 - x0;
         for row in y0..y1 {
-            let line = &mut self.shadow[row * fb_w + x0..row * fb_w + x1];
-            for dst in line.iter_mut() {
-                let (dr, dg, db) = unpack_rgb_px(*dst, bgrx);
-                let or = ((sr + dr as u32 * inv + 127) / 255) as u8;
-                let og = ((sg + dg as u32 * inv + 127) / 255) as u8;
-                let ob = ((sb + db as u32 * inv + 127) / 255) as u8;
-                *dst = if bgrx {
-                    (ob as u32) | ((og as u32) << 8) | ((or as u32) << 16)
-                } else {
-                    (or as u32) | ((og as u32) << 8) | ((ob as u32) << 16)
-                };
+            let start = row * fb_w + x0;
+            if avx2 {
+                unsafe {
+                    blend_solid_row_avx2(
+                        self.shadow.as_mut_ptr().add(start),
+                        copy_w,
+                        r,
+                        g,
+                        b,
+                        a,
+                        bgrx,
+                    );
+                }
+            } else {
+                blend_solid_row_scalar(&mut self.shadow[start..row * fb_w + x1], r, g, b, a, bgrx);
             }
         }
     }
@@ -2182,31 +2171,21 @@ impl Framebuffer {
                         self.shadow[sh_off + col] = pack_rgba_px(&src_row[col * 4..], bgrx);
                     }
                 }
-            } else {
-                let src_row = &rgba[src_off..src_off + copy_w * 4];
-                let dst_row = &mut self.shadow[sh_off..sh_off + copy_w];
-                for col in 0..copy_w {
-                    let p = &src_row[col * 4..col * 4 + 4];
-                    let a = p[3];
-                    if a == 0 {
-                        continue;
-                    }
-                    if a == 255 {
-                        dst_row[col] = pack_rgba_px(p, bgrx);
-                        continue;
-                    }
-                    let sa = a as u32;
-                    let inv = 255 - sa;
-                    let (dr, dg, db) = unpack_rgb_px(dst_row[col], bgrx);
-                    let or = ((p[0] as u32 * sa + dr as u32 * inv + 127) / 255) as u8;
-                    let og = ((p[1] as u32 * sa + dg as u32 * inv + 127) / 255) as u8;
-                    let ob = ((p[2] as u32 * sa + db as u32 * inv + 127) / 255) as u8;
-                    dst_row[col] = if bgrx {
-                        (ob as u32) | ((og as u32) << 8) | ((or as u32) << 16)
-                    } else {
-                        (or as u32) | ((og as u32) << 8) | ((ob as u32) << 16)
-                    };
+            } else if avx2 {
+                unsafe {
+                    composite_rgba_row_transparent_avx2(
+                        rgba.as_ptr().add(src_off),
+                        self.shadow.as_mut_ptr().add(sh_off),
+                        copy_w,
+                        bgrx,
+                    );
                 }
+            } else {
+                composite_rgba_row_transparent_scalar(
+                    &rgba[src_off..src_off + copy_w * 4],
+                    &mut self.shadow[sh_off..sh_off + copy_w],
+                    bgrx,
+                );
             }
         }
     }

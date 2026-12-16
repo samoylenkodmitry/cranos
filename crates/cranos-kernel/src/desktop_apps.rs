@@ -191,7 +191,7 @@ pub fn WindowFrame(
     } else {
         Color::from_rgb_u8(14, 21, 35)
     };
-    let body_bg = Color::from_rgb_u8(11, 17, 29).with_alpha(0.97);
+    let body_bg = Color::from_rgb_u8(11, 17, 29);
 
     let win_state = rememberWindowStateAt(rect.x, TOP_BAR_H + rect.y, rect.w, rect.h);
     let layout_rev = shared.borrow().desktop.layout_rev;

@@ -1632,8 +1632,17 @@ impl CranposeHost {
             let ow = libm::roundf(ow_f * scale) as i32;
             let oh = libm::roundf(oh_f * scale) as i32;
             if win.shadow {
-                fill_clipped(hw_fb, ox, oy + 4, ow + 6, oh + 6, d, 0, 0, 0, 44);
-                fill_clipped(hw_fb, ox + 4, oy + 8, ow, oh, d, 0, 0, 0, 88);
+                if !win.transparent {
+                    // Opaque windows overwrite their entire outer rect below, so only
+                    // paint the protruding right and bottom drop-shadow strips.
+                    fill_clipped(hw_fb, ox + ow, oy + 4, 6, oh + 6, d, 0, 0, 0, 44);
+                    fill_clipped(hw_fb, ox, oy + oh, ow, 10, d, 0, 0, 0, 44);
+                    fill_clipped(hw_fb, ox + ow, oy + 8, 4, oh, d, 0, 0, 0, 88);
+                    fill_clipped(hw_fb, ox + 4, oy + oh, ow - 4, 8, d, 0, 0, 0, 88);
+                } else {
+                    fill_clipped(hw_fb, ox, oy + 4, ow + 6, oh + 6, d, 0, 0, 0, 44);
+                    fill_clipped(hw_fb, ox + 4, oy + 8, ow, oh, d, 0, 0, 0, 88);
+                }
             }
             if win.decorations {
                 let focused = active_root == RootId::Window(win.id);

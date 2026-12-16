@@ -86,8 +86,10 @@ def fixture_gguf(tool=False):
         tensor("blk.0." + name, [width, width], [0.] * (width * width))
     header = (struct.pack("<4sIQQ", b"GGUF", 3, len(info), len(metadata))
               + b"".join(metadata) + b"".join(info))
-    # Discovery ignores files smaller than one MiB.
-    return (header + bytes(-len(header) % 32) + data).ljust(1 << 20, b"\0")
+    # Discovery ignores files smaller than one MiB. Use non-zero trailing padding
+    # past the declared tensors so mkfs.ext4 -d allocates real disk blocks instead
+    # of punching a sparse hole that bypasses QMP NVMe read throttling.
+    return (header + bytes(-len(header) % 32) + data).ljust(1 << 20, b"\x5a")
 
 
 def check_tool_turns(request, log):
@@ -408,7 +410,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                             before_done = done_count()
                             request("/desktop", {"action": "close", "app": "chat"})
                             assert request("/desktop")["focused"] != "Chat"
-                            set_throttle(64 * 1024)
+                            set_throttle(48 * 1024)
                             t0, box0 = start_load_thread()
                             wait_health(lambda h: h["loading"], "loading=true (headless negative leg)")
                             request("/input", {"type": "text", "text": "not_a_prompt\n"})
@@ -427,17 +429,17 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                             request("/tool", {"name": "os_tune", "args": {"max_tokens": 64}})
                             request("/desktop", {"action": "open", "app": "chat"})
                             assert request("/desktop")["focused"] == "Chat"
-                            set_throttle(64 * 1024)
+                            set_throttle(48 * 1024)
                             t1, box1 = start_load_thread()
                             wait_health(lambda h: h["loading"], "loading=true (enqueue leg)")
                             request("/input", {"type": "text", "text": "queued\n"})
                             wait_health(lambda h: h["milestones"]["queued_prompt"], "queued_prompt=true")
                             request("/input", {"type": "text", "text": "second_rejected\n"})
+                            wait_for(lambda text: "Rejected extra queued prompt" in text, timeout=15)
                             set_throttle(0)
                             t1.join(timeout=20)
                             assert not t1.is_alive() and "ok" in box1, box1
                             wait_for(lambda text: text.count("[llm] Done:") == before_done + 1, timeout=25)
-                            wait_for(lambda text: "Rejected extra queued prompt" in text, timeout=10)
                             time.sleep(0.4)
                             log_text = log.read_text(errors="replace")
                             assert log_text.count("[chat] User: queued") == 1, "queued prompt dispatched more than once"
@@ -449,7 +451,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
 
                             # 3) Second throttled load with focused Chat + API prompt -> cancelled mid-stream -> no replay.
                             request("/desktop", {"action": "open", "app": "chat"})
-                            set_throttle(64 * 1024)
+                            set_throttle(48 * 1024)
                             t2, box2 = start_load_thread()
                             wait_health(lambda h: h["loading"], "loading=true (cancel leg)")
                             request("/input", {"type": "text", "text": "cancelled\n"})

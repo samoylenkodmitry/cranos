@@ -10,6 +10,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -85,8 +86,10 @@ def fixture_gguf(tool=False):
         tensor("blk.0." + name, [width, width], [0.] * (width * width))
     header = (struct.pack("<4sIQQ", b"GGUF", 3, len(info), len(metadata))
               + b"".join(metadata) + b"".join(info))
-    # Discovery ignores files smaller than one MiB.
-    return (header + bytes(-len(header) % 32) + data).ljust(1 << 20, b"\0")
+    # Discovery ignores files smaller than one MiB. Use non-zero trailing padding
+    # past the declared tensors so mkfs.ext4 -d allocates real disk blocks instead
+    # of punching a sparse hole that bypasses QMP NVMe read throttling.
+    return (header + bytes(-len(header) % 32) + data).ljust(1 << 20, b"\x5a")
 
 
 def check_tool_turns(request, log):
@@ -271,23 +274,30 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             return exercise(port)
         assert ready and ready.group(1) == ("true" if model_disk or preloaded else "false"), text[-1200:]
         assert ("[MODEL_RECOVERY] Configured model unavailable" in text) == second
+        if second:
+            assert request("/health")["milestones"]["recovery_reason"] == "Configured model unavailable"
         if tool:
             assert request("/health")["inference"]["supports_tools"]
             check_tool_turns(request, log)
             return
 
-        def check_model(name):
+        def check_model(name, expected_backend="cpu", expected_reason="gpu_compute_unavailable"):
             health = request("/health")
             models = request("/models")
+            arbiter = request("/gpu/vram_arbiter")
             assert health["status"] == "ok"
             assert models["active"] == health["model"] == name
             expected = {
-                "backend": "cpu",
+                "backend": expected_backend,
                 "supports_tools": False,
-                "fallback_reason": "gpu_compute_unavailable",
+                "fallback_reason": expected_reason,
             } if name else None
-            assert models["inference"] == health["inference"] == expected
-            assert request("/gpu/vram_arbiter")["llm_loaded"] == bool(name)
+            assert models["inference"] == health["inference"] == expected, (models, health)
+            assert arbiter["llm_loaded"] == bool(name), arbiter
+            assert arbiter["backend"] == (expected_backend if name else "none"), arbiter
+            ms = health["milestones"]
+            assert isinstance(ms["desktop_interactive_ms"], int), ms
+            assert (isinstance(ms["model_ready_ms"], int) and ms["model_ready_ms"] >= ms["desktop_interactive_ms"]) == bool(name), ms
             summary = request("/tool", {"name": "sys_info", "args": {}})["result"]
             # UEFI owns preloaded weights. Only streamed weights use the arena.
             expected_mib = (1 if preloaded else 2) if name else 0
@@ -305,15 +315,195 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             })
             assert answer["choices"][0]["message"]["content"] == "READY", answer
             wait_for(lambda t: "[FIRST_TOKEN]" in t)
+            assert isinstance(request("/health")["milestones"]["first_token_ms"], int)
             original = task("run", SOURCE)
             request("/models/unload", {})
             check_model("")
             if model_disk:
-                loaded = request("/models/load?index=0", {})
-                check_model("CranOS-Probe")
+                # Strict fallback=fail on GPU-only profile must refuse silent CPU fallback.
+                try:
+                    request("/models/load?index=0&backend=gpu&fallback=fail", {})
+                except HTTPError as err:
+                    assert err.code == 500
+                else:
+                    raise AssertionError("Expected backend=gpu&fallback=fail to reject CPU fallback")
+                check_model("")
+                assert request("/health")["milestones"]["recovery_reason"] == "gpu_compute_unavailable"
+                # Invalid backend selector must return 400.
+                try:
+                    request("/models/load?index=0&backend=bogus", {})
+                except HTTPError as err:
+                    assert err.code == 400
+                else:
+                    raise AssertionError("Expected backend=bogus to return 400")
+                # Headless HTTP load keeps Chat separate (does not force Chat focus).
+                request("/desktop", {"action": "close", "app": "chat"})
+                loaded = request("/models/load?index=0&backend=cpu", {})
+                check_model("CranOS-Probe", expected_backend="cpu", expected_reason="configured_cpu_backend")
                 assert loaded["inference"] == request("/models")["inference"]
+                assert request("/desktop")["focused"] != "Chat"
+                # Idle cancel reports idle cleanly without poisoning future loads.
+                cancel_res = request("/models/cancel", {})
+                assert cancel_res["ok"] and not cancel_res["loading"] and not cancel_res["cancel_requested"], cancel_res
                 request("/models/unload", {})
                 check_model("")
+                if nvme_monitor is not None:
+                    with socket.socket(socket.AF_UNIX) as qmp_sock:
+                        qmp_sock.settimeout(12)
+                        qmp_sock.connect(str(nvme_monitor))
+                        with qmp_sock.makefile("rb") as qmp_stream:
+                            assert "QMP" in json.loads(qmp_stream.readline())
+
+                            def qmp_call(command, **arguments):
+                                qmp_sock.sendall(
+                                    json.dumps({"execute": command, "arguments": arguments}).encode() + b"\n"
+                                )
+                                while True:
+                                    reply = json.loads(qmp_stream.readline())
+                                    if "event" not in reply:
+                                        assert "return" in reply, (command, reply)
+                                        return reply["return"]
+
+                            qmp_call("qmp_capabilities")
+
+                            def set_throttle(bps):
+                                qmp_call(
+                                    "block_set_io_throttle",
+                                    device="models",
+                                    bps=bps,
+                                    bps_rd=0,
+                                    bps_wr=0,
+                                    iops=0,
+                                    iops_rd=0,
+                                    iops_wr=0,
+                                )
+
+                            def done_count():
+                                return log.read_text(errors="replace").count("[llm] Done:")
+
+                            def start_load_thread():
+                                box = {}
+
+                                def worker():
+                                    try:
+                                        box["ok"] = request("/models/load?index=0&backend=cpu", {})
+                                    except HTTPError as err:
+                                        box["err"] = (err.code, err.read().decode(errors="replace"))
+                                    except Exception as exc:
+                                        box["exc"] = exc
+
+                                t = threading.Thread(target=worker, daemon=True)
+                                t.start()
+                                return t, box
+
+                            def wait_health(pred, label):
+                                end = time.monotonic() + 20
+                                last = None
+                                while time.monotonic() < end:
+                                    last = request("/health")
+                                    if pred(last):
+                                        return last
+                                    time.sleep(0.05)
+                                raise AssertionError(f"Timed out waiting for {label}: {last}")
+
+                            # 1) Negative headless test: unfocused Chat must NOT capture unrelated input as a prompt.
+                            before_done = done_count()
+                            request("/desktop", {"action": "close", "app": "chat"})
+                            assert request("/desktop")["focused"] != "Chat"
+                            set_throttle(48 * 1024)
+                            t0, box0 = start_load_thread()
+                            wait_health(lambda h: h["loading"], "loading=true (headless negative leg)")
+                            request("/input", {"type": "text", "text": "not_a_prompt\n"})
+                            h_neg = request("/health")
+                            assert not h_neg["milestones"]["queued_prompt"], h_neg
+                            set_throttle(0)
+                            t0.join(timeout=20)
+                            assert not t0.is_alive() and "ok" in box0, box0
+                            time.sleep(0.3)
+                            assert done_count() == before_done, "headless load turned unfocused input into a prompt"
+                            assert request("/desktop")["focused"] != "Chat"
+                            request("/models/unload", {})
+                            check_model("")
+
+                            # 2) Positive focused Chat test: in-flight enqueue + reject second enqueue -> single delivery.
+                            request("/tool", {"name": "os_tune", "args": {"max_tokens": 64}})
+                            request("/desktop", {"action": "open", "app": "chat"})
+                            assert request("/desktop")["focused"] == "Chat"
+                            set_throttle(48 * 1024)
+                            t1, box1 = start_load_thread()
+                            wait_health(lambda h: h["loading"], "loading=true (enqueue leg)")
+                            request("/input", {"type": "text", "text": "queued\n"})
+                            wait_health(lambda h: h["milestones"]["queued_prompt"], "queued_prompt=true")
+                            request("/input", {"type": "text", "text": "second_rejected\n"})
+                            wait_for(lambda text: "Rejected extra queued prompt" in text, timeout=15)
+                            set_throttle(0)
+                            t1.join(timeout=20)
+                            assert not t1.is_alive() and "ok" in box1, box1
+                            wait_for(lambda text: text.count("[llm] Done:") == before_done + 1, timeout=25)
+                            time.sleep(0.4)
+                            log_text = log.read_text(errors="replace")
+                            assert log_text.count("[chat] User: queued") == 1, "queued prompt dispatched more than once"
+                            assert done_count() == before_done + 1, "queued prompt delivered more than once"
+                            check_model("CranOS-Probe", expected_backend="cpu", expected_reason="configured_cpu_backend")
+                            assert not request("/health")["milestones"]["queued_prompt"]
+                            request("/models/unload", {})
+                            check_model("")
+
+                            # 3) Second throttled load with focused Chat + API prompt -> cancelled mid-stream -> no replay.
+                            request("/desktop", {"action": "open", "app": "chat"})
+                            set_throttle(48 * 1024)
+                            t2, box2 = start_load_thread()
+                            wait_health(lambda h: h["loading"], "loading=true (cancel leg)")
+                            request("/input", {"type": "text", "text": "cancelled\n"})
+                            wait_health(lambda h: h["milestones"]["queued_prompt"], "queued_prompt=true (cancel leg)")
+                            api_box = {}
+
+                            def api_worker():
+                                try:
+                                    api_box["ok"] = request("/v1/chat/completions", {
+                                        "messages": [{"role": "user", "content": "api_cancelled"}],
+                                        "temperature": 0.0,
+                                        "enable_thinking": False,
+                                        "max_tokens": 1,
+                                    })
+                                except HTTPError as err:
+                                    api_box["err"] = (err.code, err.read().decode(errors="replace"))
+                                except Exception as exc:
+                                    api_box["exc"] = exc
+
+                            t_api = threading.Thread(target=api_worker, daemon=True)
+                            t_api.start()
+                            wait_health(lambda h: h["milestones"]["queued_api_prompt"], "queued_api_prompt=true")
+                            live_cancel = request("/models/cancel", {})
+                            assert live_cancel["ok"] and live_cancel["loading"] and live_cancel["cancel_requested"], live_cancel
+                            t2.join(timeout=20)
+                            t_api.join(timeout=20)
+                            set_throttle(0)
+                            assert not t2.is_alive() and "err" in box2, box2
+                            assert box2["err"][0] == 500 and "Model load cancelled" in box2["err"][1], box2
+                            assert not t_api.is_alive() and "err" in api_box, api_box
+                            assert api_box["err"][0] == 503 and "Model load cancelled" in api_box["err"][1], api_box
+                            cancelled_health = request("/health")
+                            assert not cancelled_health["loading"] and cancelled_health["model"] == "", cancelled_health
+                            assert cancelled_health["milestones"]["load_cancelled"], cancelled_health
+                            assert cancelled_health["milestones"]["recovery_reason"] == "Model load cancelled", cancelled_health
+                            assert not cancelled_health["milestones"]["queued_prompt"], cancelled_health
+                            assert not cancelled_health["milestones"]["queued_api_prompt"], cancelled_health
+                            check_model("")
+
+                            # 4) Unthrottled fresh load after cancel must complete fast (no per-chunk spin) and not replay.
+                            t_fast = time.monotonic()
+                            reloaded = request("/models/load?index=0&backend=cpu", {})
+                            fast_elapsed = time.monotonic() - t_fast
+                            assert reloaded["ok"] and fast_elapsed < 3.0, (reloaded, fast_elapsed)
+                            reloaded_health = request("/health")
+                            assert not reloaded_health["milestones"]["load_cancelled"], reloaded_health
+                            assert reloaded_health["milestones"]["recovery_reason"] is None, reloaded_health
+                            time.sleep(0.5)
+                            assert done_count() == before_done + 1, "cancelled prompt replayed after reload"
+                            request("/models/unload", {})
+                            check_model("")
+                            print(f"PASS headless focus guard, queued prompt single delivery, mid-stream cancel, unthrottled load {fast_elapsed:.2f}s", flush=True)
             assert re.search(r"instance=(\d+)", original).group() in task("open")
             window(True)
             task("remove")
@@ -464,7 +654,7 @@ if __name__ == "__main__":
         preloaded = tmp / "preload.img"
         build_image(str(ROOT / "dist/cranos.efi"), str(preloaded), str(gguf))
         errors = []
-        for kind, esp, options in [("ext4", configured, {"model_disk": disk}),
+        for kind, esp, options in [("ext4", configured, {"model_disk": disk, "nvme_monitor": tmp / "models.qmp"}),
                                    ("firmware", preloaded, {"preloaded": True})]:
             try:
                 probe(tmp, esp, **options)

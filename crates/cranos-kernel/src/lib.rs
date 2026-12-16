@@ -910,28 +910,40 @@ fn close_demo_session(
 }
 
 /// Every session publishes the same model, capability and resource state.
-fn activate_session(s: &mut UiShared, sess: &LlmSession, idx: Option<usize>) {
+fn activate_session(
+    s: &mut UiShared,
+    sess: &LlmSession,
+    idx: Option<usize>,
+    profile: cranos_runtime::boot_profile::BootProfile,
+) {
     apply_session_summary(&mut s.sys, Some(sess));
     net::set_active_model(Some(sess));
     vram_arbiter::set_llm_loaded(true);
     s.active_model_idx = idx;
     s.loading_progress = None;
     s.load_error = None;
-    s.tools_enabled = sess.supports_tools();
+    if let Some(thinking) = profile.thinking {
+        s.thinking = thinking;
+    }
+    s.tools_enabled = match profile.tools {
+        Some(want) => want && sess.supports_tools(),
+        None => sess.supports_tools(),
+    };
     s.loopcd_label = "OFF";
     s.messages.clear();
-    s.draft.clear();
     s.perf = PerfMetrics::default();
     s.phase = SessionPhase::Idle;
     s.scroll_to_top();
     s.pin_to_bottom = true;
     s.thermal_pill = power::format_header_pill();
     let (backend, reason) = sess.inference().current();
+    let ready_ms = cpu::now_nanos() / 1_000_000;
+    net::record_model_ready(ready_ms, s.tools_enabled);
     kprintln!("[MODEL_READY] boot_ms={} model='{}' backend={} tools={} fallback_reason={}",
-        cpu::now_nanos() / 1_000_000, sess.model_name(), backend, s.tools_enabled,
+        ready_ms, sess.model_name(), backend, s.tools_enabled,
         reason.unwrap_or("none"));
     if s.tools_enabled {
-        kprintln!("[TOOLS_READY] boot_ms={}", cpu::now_nanos() / 1_000_000);
+        kprintln!("[TOOLS_READY] boot_ms={}", ready_ms);
     }
     s.notify();
 }
@@ -946,6 +958,7 @@ fn show_chat(s: &mut UiShared) {
 fn load_discovered_model(
     idx: usize,
     max_seq_len: usize,
+    profile: cranos_runtime::boot_profile::BootProfile,
     shared: &Rc<std::cell::RefCell<UiShared>>,
     session: &mut Option<LlmSession>,
     ui: &mut CranposeHost,
@@ -961,6 +974,7 @@ fn load_discovered_model(
         *session = None;
         mem::release_model_arena();
         net::set_active_model(None);
+        net::record_model_unloaded();
         vram_arbiter::set_llm_loaded(false);
         let mut s = shared.borrow_mut();
         apply_session_summary(&mut s.sys, None);
@@ -979,8 +993,12 @@ fn load_discovered_model(
     let arena_phys = match mem::acquire_model_arena(model.size_bytes as usize) {
         Ok(p) => p,
         Err(err) => {
+            net::cancel_pending_api_prompt(err);
+            net::set_queued_prompt_pending(false);
+            net::record_boot_recovery(err, false);
             kprintln!("[llm] Model arena error for {}: {}", model.path, err);
             let mut s = shared.borrow_mut();
+            s.queued_prompt.cancel();
             s.load_error = Some(String::from(err));
             s.loading_progress = None;
             s.notify();
@@ -990,6 +1008,8 @@ fn load_discovered_model(
 
     {
         let mut s = shared.borrow_mut();
+        s.queued_prompt.cancel();
+        net::set_queued_prompt_pending(false);
         s.load_error = None;
         s.loading_progress = Some(ModelLoadProgress {
             title: title.clone(),
@@ -1012,13 +1032,113 @@ fn load_discovered_model(
 
     power::tick(true);
     let t_start = cpu::now_nanos();
+    let mut last_pump_ns = 0u64;
     let mut last_ui_ns = t_start;
     input::clear_live_cancel();
+    net::set_model_loading(true);
     let load_res = ext4::load_model_to_phys(&model, arena_phys, &mut |done, total| {
-        fb::pump_live_mid_inference();
-        input::poll_serial();
-        if input::take_live_cancel() {
-            return Err("Model load cancelled");
+        let now = cpu::now_nanos();
+        if now.saturating_sub(last_pump_ns) >= 4_000_000 || done == total {
+            last_pump_ns = now;
+            fb::pump_live_mid_inference();
+            for _ in 0..4 {
+                if !net::poll_nonblocking_progress() {
+                    break;
+                }
+            }
+            input::poll_serial();
+            if input::take_live_cancel() {
+                return Err("Model load cancelled");
+            }
+            let chat_focused = {
+                let s = shared.borrow();
+                s.desktop.is_visible(desktop::AppId::Chat)
+                    && s.desktop.is_focused(desktop::AppId::Chat)
+                    && s.desktop.active_input == desktop::InputTarget::ChatDraft
+            };
+            if chat_focused {
+                for _ in 0..64 {
+                    let Some(ev) = input::pop_if(|e| {
+                        matches!(
+                            e,
+                            InputEvent::KeyDown {
+                                key: KeyCode::Escape | KeyCode::Enter | KeyCode::Backspace,
+                                ctrl: false,
+                                alt: false,
+                                ..
+                            } | InputEvent::KeyDown {
+                                key: KeyCode::Char(_),
+                                ctrl: false,
+                                alt: false,
+                                ..
+                            } | InputEvent::KeyUp {
+                                key: KeyCode::Escape
+                                    | KeyCode::Enter
+                                    | KeyCode::Backspace
+                                    | KeyCode::Char(_),
+                            }
+                        )
+                    }) else {
+                        break;
+                    };
+                    match ev {
+                        InputEvent::KeyDown { key: KeyCode::Escape, .. } => {
+                            return Err("Model load cancelled");
+                        }
+                        InputEvent::KeyDown { key: KeyCode::Enter, ctrl: false, alt: false, .. } => {
+                            let mut s = shared.borrow_mut();
+                            let draft = core::mem::take(&mut s.draft);
+                            let trimmed = draft.trim();
+                            if !trimmed.is_empty() {
+                                match s.queued_prompt.enqueue(trimmed) {
+                                    Ok(()) => {
+                                        net::set_queued_prompt_pending(true);
+                                        kprintln!(
+                                            "[llm] Queued prompt during model load ({} bytes)",
+                                            trimmed.len()
+                                        );
+                                        s.messages.push(ChatMessage {
+                                            is_user: true,
+                                            text: String::from(trimmed),
+                                            meta: String::new(),
+                                        });
+                                        s.messages.push(ChatMessage {
+                                            is_user: false,
+                                            text: String::from(
+                                                "Prompt queued while model is loading (press Esc to cancel load).",
+                                            ),
+                                            meta: String::from("queued"),
+                                        });
+                                        s.request_scroll_to_bottom(true);
+                                        s.notify();
+                                    }
+                                    Err(reason) => {
+                                        // Preserve the user's unsent draft when one prompt is already queued.
+                                        s.draft = draft;
+                                        kprintln!("[llm] Rejected extra queued prompt: {}", reason);
+                                    }
+                                }
+                            }
+                        }
+                        InputEvent::KeyDown { key: KeyCode::Backspace, .. } => {
+                            let mut s = shared.borrow_mut();
+                            if s.draft.pop().is_some() {
+                                s.notify();
+                            }
+                        }
+                        InputEvent::KeyDown { key: KeyCode::Char(c), ctrl: false, alt: false, .. }
+                            if !c.is_control() =>
+                        {
+                            let mut s = shared.borrow_mut();
+                            if s.draft.len() < 4096 {
+                                s.draft.push(c);
+                                s.notify();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
         let now = cpu::now_nanos();
         if now.saturating_sub(last_ui_ns) >= 50_000_000 || done == total {
@@ -1039,11 +1159,17 @@ fn load_discovered_model(
         }
         Ok(())
     });
+    net::set_model_loading(false);
 
     if let Err(err) = load_res {
         mem::release_model_arena();
+        let cancelled = err == "Model load cancelled";
+        net::cancel_pending_api_prompt(err);
+        net::set_queued_prompt_pending(false);
+        net::record_boot_recovery(err, cancelled);
         kprintln!("[llm] Model stream stopped for {}: {}", model.path, err);
         let mut s = shared.borrow_mut();
+        s.queued_prompt.cancel();
         s.load_error = Some(String::from(err));
         s.loading_progress = None;
         s.notify();
@@ -1061,7 +1187,9 @@ fn load_discovered_model(
     }
     render_cranpose_frame(ui, hw_fb, show_cursor);
 
-    match unsafe { LlmSession::load_from_phys(arena_phys, model.size_bytes, max_seq_len) } {
+    match unsafe {
+        LlmSession::load_from_phys_with_profile(arena_phys, model.size_bytes, max_seq_len, profile)
+    } {
         Ok(sess) => {
             kprintln!(
                 "[MODEL_LOADED] name='{}' size_mib={} load_ms={} parse_ms={}",
@@ -1070,18 +1198,39 @@ fn load_discovered_model(
                 load_ms,
                 sess.parse_ms
             );
-            {
+            let queued = {
                 let mut s = shared.borrow_mut();
-                activate_session(&mut s, &sess, Some(idx));
-                show_chat(&mut s);
-            }
+                activate_session(&mut s, &sess, Some(idx), profile);
+                if profile.open_chat {
+                    show_chat(&mut s);
+                }
+                let prompt = s.queued_prompt.take_ready();
+                net::set_queued_prompt_pending(false);
+                prompt
+            };
             *session = Some(sess);
+            if let Some(prompt) = queued {
+                let (max_tok, preserved_draft) = {
+                    let mut s = shared.borrow_mut();
+                    (s.max_gen_tokens, core::mem::take(&mut s.draft))
+                };
+                start_prompt(shared, session, prompt, false, false, max_tok);
+                if !preserved_draft.is_empty() {
+                    let mut s = shared.borrow_mut();
+                    s.draft = preserved_draft;
+                    s.notify();
+                }
+            }
         }
         Err(err) => {
             mem::release_model_arena();
-            kprintln!("[llm] GGUF parse failed for {}: {}", model.path, err);
+            net::cancel_pending_api_prompt(err);
+            net::set_queued_prompt_pending(false);
+            net::record_boot_recovery(err, false);
+            kprintln!("[llm] GGUF activation failed for {}: {}", model.path, err);
             let mut s = shared.borrow_mut();
-            s.load_error = Some(format!("GGUF parse failed: {}", err));
+            s.queued_prompt.cancel();
+            s.load_error = Some(format!("GGUF activation failed: {}", err));
             s.loading_progress = None;
             s.notify();
         }
@@ -1176,13 +1325,26 @@ fn start_prompt(
             meta: String::new(),
         });
         if session.is_none() {
-            s.messages.push(ChatMessage {
-                is_user: false,
-                text: String::from(
-                    "No model is currently loaded. Click Models (F7) to pick a GGUF file from SSD.",
-                ),
-                meta: String::from("offline"),
-            });
+            if s.loading_progress.is_some() {
+                if s.queued_prompt.enqueue(&prompt_trimmed).is_ok() {
+                    net::set_queued_prompt_pending(true);
+                }
+                s.messages.push(ChatMessage {
+                    is_user: false,
+                    text: String::from(
+                        "Prompt queued while model is loading (press Esc to cancel load).",
+                    ),
+                    meta: String::from("queued"),
+                });
+            } else {
+                s.messages.push(ChatMessage {
+                    is_user: false,
+                    text: String::from(
+                        "No model is currently loaded. Click Models (F7) to pick a GGUF file from SSD.",
+                    ),
+                    meta: String::from("offline"),
+                });
+            }
             s.request_scroll_to_bottom(true);
             s.notify();
             return;
@@ -1527,13 +1689,13 @@ fn kernel_main(
     trace.mark("network");
     let discovered_models = ext4::discover_models();
     let model_cfg = fat32::read_file("/esp/EFI/cranos/MODEL.CFG", 1025).ok();
-    let selection = cranos_runtime::boot_model(
+    let selection = cranos_runtime::boot_profile::resolve_boot_config(
         boot_info.model_phys_addr != 0 && boot_info.model_size != 0,
         model_cfg.as_deref(),
         discovered_models.iter().map(|m| m.display_path()),
     );
     // Keep optional archive scanning out of the configured cold-start path.
-    let mut defer_zims = !matches!(selection, Ok(cranos_runtime::BootModel::Manual));
+    let mut defer_zims = !matches!(selection, Ok(cranos_runtime::boot_profile::BootModelPlan::Manual));
     let discovered_zims = if defer_zims { Vec::new() } else { zim::discover(false) };
     trace.mark("discovery");
     if ext4_vols > 0 {
@@ -1751,36 +1913,46 @@ fn kernel_main(
     if power::snapshot().is_hypervisor {
         kprintln!("[cranpose-host] desktop {}", ui.debug_summary());
     }
-    kprintln!("[DESKTOP_FRAME] boot_ms={}", cpu::now_nanos() / 1_000_000);
+    let desktop_ms = cpu::now_nanos() / 1_000_000;
+    net::record_desktop_interactive(desktop_ms);
+    kprintln!("[DESKTOP_FRAME] boot_ms={}", desktop_ms);
     if !power::snapshot().is_hypervisor && nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
         init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
     }
-    use cranos_runtime::BootModel;
+    use cranos_runtime::boot_profile::BootModelPlan;
     let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
     let boot_error = match selection {
-        Ok(BootModel::Manual) => None,
-        Ok(BootModel::Preloaded) => {
+        Ok(BootModelPlan::Manual) => None,
+        Ok(BootModelPlan::Preloaded(profile)) => {
             kprintln!("[llm] Parsing preloaded GGUF '{}'", boot_info.model_name_str());
             match unsafe {
-                LlmSession::load_from_phys(boot_info.model_phys_addr, boot_info.model_size, load_ctx)
+                LlmSession::load_from_phys_with_profile(
+                    boot_info.model_phys_addr,
+                    boot_info.model_size,
+                    load_ctx,
+                    profile,
+                )
             } {
                 Ok(sess) => {
                     let mut s = shared.borrow_mut();
-                    activate_session(&mut s, &sess, None);
-                    show_chat(&mut s);
+                    activate_session(&mut s, &sess, None, profile);
+                    if profile.open_chat {
+                        show_chat(&mut s);
+                    }
                     session = Some(sess);
                     None
                 }
                 Err(err) => Some(format!("Preloaded GGUF failed: {}", err)),
             }
         }
-        Ok(BootModel::Discovered(idx)) => {
-            load_discovered_model(idx, load_ctx, &shared, &mut session, &mut ui, &mut hw_fb, cursor_moved);
+        Ok(BootModelPlan::Discovered { index, profile }) => {
+            load_discovered_model(index, load_ctx, profile, &shared, &mut session, &mut ui, &mut hw_fb, cursor_moved);
             shared.borrow().load_error.clone()
         }
         Err(err) => Some(String::from(err)),
     };
     if let Some(err) = boot_error {
+        net::record_boot_recovery(&err, err == "Model load cancelled");
         kprintln!("[MODEL_RECOVERY] {}", err);
         let mut s = shared.borrow_mut();
         s.load_error = Some(err);
@@ -1992,7 +2164,35 @@ fn kernel_main(
                     let body = sandbox::format_result_json(&res);
                     net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
                 }
-                net::PendingHttpAction::LoadModel { conn_idx, selector } => {
+                net::PendingHttpAction::LoadModel {
+                    conn_idx,
+                    selector,
+                    backend,
+                    fallback,
+                    open_chat,
+                } => {
+                    let mut profile = cranos_runtime::boot_profile::BootProfile::headless();
+                    profile.open_chat = open_chat;
+                    if let Some(b) = backend.as_deref() {
+                        match cranos_runtime::boot_profile::PreferredBackend::parse(b) {
+                            Ok(parsed) => profile.backend = parsed,
+                            Err(err) => {
+                                let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", tools::json_escape(err));
+                                net::finish_http_response(conn_idx, "400 Bad Request", "application/json", body.as_bytes());
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(f) = fallback.as_deref() {
+                        match cranos_runtime::boot_profile::FallbackPolicy::parse(f) {
+                            Ok(parsed) => profile.fallback = parsed,
+                            Err(err) => {
+                                let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", tools::json_escape(err));
+                                net::finish_http_response(conn_idx, "400 Bad Request", "application/json", body.as_bytes());
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(sess) = session.as_mut()
                         && sess.is_busy()
                     {
@@ -2021,6 +2221,7 @@ fn kernel_main(
                         load_discovered_model(
                             idx,
                             load_ctx,
+                            profile,
                             &shared,
                             &mut session,
                             &mut ui,
@@ -2151,6 +2352,7 @@ fn kernel_main(
                         mem::release_model_arena();
                         vram_arbiter::set_llm_loaded(false);
                         net::set_active_model(None);
+                        net::record_model_unloaded();
                         kprintln!("[llm] Remote HTTP unloaded active model and released Model Arena");
                     }
                     {
@@ -3250,6 +3452,7 @@ fn kernel_main(
                         mem::release_model_arena();
                         vram_arbiter::set_llm_loaded(false);
                         net::set_active_model(None);
+                        net::record_model_unloaded();
                     }
                     let _ = nvgpu::unload_gsp();
                     let mut s = shared.borrow_mut();
@@ -3342,6 +3545,7 @@ fn kernel_main(
                     load_discovered_model(
                         idx,
                         load_ctx,
+                        cranos_runtime::boot_profile::BootProfile::new(),
                         &shared,
                         &mut session,
                         &mut ui,
@@ -3355,6 +3559,7 @@ fn kernel_main(
                         mem::release_model_arena();
                         vram_arbiter::set_llm_loaded(false);
                         net::set_active_model(None);
+                        net::record_model_unloaded();
                         kprintln!("[llm] Unloaded active model and released Model Arena");
                     }
                     let mut s = shared.borrow_mut();

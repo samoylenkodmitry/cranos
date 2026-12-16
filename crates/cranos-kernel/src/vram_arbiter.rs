@@ -59,6 +59,14 @@ pub fn set_llm_loaded(loaded: bool) {
     }
 }
 
+pub fn live_backend(inference: Option<crate::llm_session::InferenceInfo>) -> (&'static str, bool) {
+    if !LLM_MODEL_LOADED.load(Ordering::Acquire) {
+        return ("none", false);
+    }
+    let backend = inference.map_or("cpu", |info| info.current().0);
+    (backend, matches!(backend, "gpu" | "hybrid"))
+}
+
 #[allow(dead_code)]
 pub fn set_llm_compute_busy(busy: bool) {
     LLM_COMPUTE_BUSY.store(busy, Ordering::Release);
@@ -195,7 +203,7 @@ fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<Ui
     })
 }
 
-pub fn status_json() -> String {
+pub fn status_json(inference: Option<crate::llm_session::InferenceInfo>) -> String {
     let (gop_va, gop_bytes) = nvgpu_ui::gop_scratch_region().unwrap_or((0, 0));
     let gop_used = GOP_BUMP_OFF.load(Ordering::Acquire);
     let arena_used = ARENA_UI_USED_BYTES.load(Ordering::Acquire);
@@ -204,10 +212,13 @@ pub fn status_json() -> String {
     } else {
         0
     };
+    let (backend, gpu_attached) = live_backend(inference);
     format!(
-        "{{\"mode\":\"{}\",\"llm_loaded\":{},\"llm_compute_busy\":{},\"gop_scratch_va\":\"{:#x}\",\"gop_scratch_kib\":{},\"gop_scratch_used_kib\":{},\"opt_in_ui_pool_mib\":{},\"arena_ui_used_kib\":{},\"arena_free_mib\":{},\"yields_during_llm\":{}}}\n",
+        "{{\"mode\":\"{}\",\"llm_loaded\":{},\"gpu_attached\":{},\"backend\":\"{}\",\"llm_compute_busy\":{},\"gop_scratch_va\":\"{:#x}\",\"gop_scratch_kib\":{},\"gop_scratch_used_kib\":{},\"opt_in_ui_pool_mib\":{},\"arena_ui_used_kib\":{},\"arena_free_mib\":{},\"yields_during_llm\":{}}}\n",
         mode().as_str(),
         LLM_MODEL_LOADED.load(Ordering::Acquire),
+        gpu_attached,
+        backend,
         LLM_COMPUTE_BUSY.load(Ordering::Acquire),
         gop_va,
         gop_bytes >> 10,

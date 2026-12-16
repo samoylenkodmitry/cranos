@@ -15,8 +15,8 @@ use core::arch::asm;
 
 use cranos_runtime::process::BASE;
 use cranos_runtime::worker::{
-    DEFAULT_MEMORY_LIMIT, EACCES, EBADF, EFAULT, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM,
-    ENOSPC, ENOSYS, FD_STDERR, FD_STDIN, FD_STDOUT, FdTable, MAX_SPAWN_DEPTH, MAX_STDIO_BYTES,
+    DEFAULT_MEMORY_LIMIT, EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ELOOP, ENAMETOOLONG, ENOENT,
+    ENOMEM, ENOSPC, ENOSYS, FD_STDERR, FD_STDIN, FD_STDOUT, FdTable, MAX_SPAWN_DEPTH, MAX_STDIO_BYTES,
     SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV, SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_ENVIRON,
     SYS_EXIT, SYS_FSTAT, SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR, SYS_MMAP,
     SYS_MUNMAP, SYS_OPEN, SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME, SYS_RMDIR,
@@ -542,27 +542,27 @@ impl HeadlessProcess {
                         return None;
                     }
                 };
-                let mut buf = vec![0u8; len];
                 let has_rdrand = (core::arch::x86_64::__cpuid(1).ecx & (1 << 30)) != 0;
-                let mut seed = cpu::now_nanos()
-                    ^ (self.syscalls.wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                    ^ (unsafe { core::arch::x86_64::_rdtsc() }.rotate_left(17));
-                for chunk in buf.chunks_mut(8) {
-                    let mut word = 0u64;
-                    let ok = has_rdrand && unsafe { rdrand64_try(&mut word) };
-                    if !ok {
-                        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                        let mut z = seed;
-                        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                        word = z ^ (z >> 31);
-                    }
-                    chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
-                }
-                if self.space.write_user(a0, &buf) {
-                    len as i64
+                if !has_rdrand {
+                    ENOSYS
                 } else {
-                    EFAULT
+                    let mut buf = vec![0u8; len];
+                    let mut failed = false;
+                    for chunk in buf.chunks_mut(8) {
+                        let mut word = 0u64;
+                        if !unsafe { rdrand64_try(&mut word) } {
+                            failed = true;
+                            break;
+                        }
+                        chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
+                    }
+                    if failed {
+                        EAGAIN
+                    } else if self.space.write_user(a0, &buf) {
+                        len as i64
+                    } else {
+                        EFAULT
+                    }
                 }
             }
             SYS_READDIR => match self.read_scoped_path(a0, a1) {
@@ -1005,5 +1005,5 @@ pub fn status_json(id: u64) -> String {
 
 #[target_feature(enable = "rdrand")]
 unsafe fn rdrand64_try(word: &mut u64) -> bool {
-    (0..8).any(|_| core::arch::x86_64::_rdrand64_step(word) == 1)
+    (0..16).any(|_| core::arch::x86_64::_rdrand64_step(word) == 1)
 }

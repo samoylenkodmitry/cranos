@@ -546,10 +546,7 @@ pub fn fill_bytes(bytes: &mut [u8]) {
             abi::syscall4(abi::SYS_RANDOM, bytes[off..].as_mut_ptr() as u64, take as u64, 0, 0)
         };
         if ret <= 0 {
-            for b in &mut bytes[off..] {
-                *b = 0x5A;
-            }
-            break;
+            panic!("cranos SYS_RANDOM failed (rc={ret})");
         }
         off += ret as usize;
     }
@@ -964,6 +961,50 @@ pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
 """
 
 
+def _git_output(rust_dir: Path, *git_args: str) -> bytes:
+    proc = subprocess.run(
+        ["git", *git_args],
+        cwd=rust_dir,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git {' '.join(git_args)} failed in {rust_dir}: {err}")
+    return proc.stdout
+
+
+def _git_show_head(rust_dir: Path, rel: str) -> str:
+    return _git_output(rust_dir, "show", f"HEAD:{rel}").decode("utf-8")
+
+
+def _parse_porcelain_z(raw: bytes) -> list[str]:
+    paths: list[str] = []
+    entries = raw.split(b"\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if not entry:
+            continue
+        if len(entry) < 4 or entry[2:3] != b" ":
+            raise RuntimeError(f"unexpected git status entry: {entry!r}")
+        xy = entry[:2].decode("ascii", errors="replace")
+        path = entry[3:].decode("utf-8", errors="surrogateescape")
+        paths.append(path)
+        if "R" in xy or "C" in xy:
+            if i < len(entries) and entries[i]:
+                paths.append(entries[i].decode("utf-8", errors="surrogateescape"))
+                i += 1
+    return paths
+
+
+def _replace_once_str(rel: str, text: str, old: str, new: str) -> str:
+    if old not in text:
+        raise RuntimeError(f"Expected pattern not found in HEAD:{rel}:\n{old}")
+    return text.replace(old, new, 1)
+
+
 def write_if_changed(path: Path, text: str):
     if path.exists() and path.read_text() == text:
         return
@@ -971,169 +1012,191 @@ def write_if_changed(path: Path, text: str):
     path.write_text(text)
 
 
-def replace_once(path: Path, old: str, new: str):
-    text = path.read_text()
-    if new in text:
-        return
-    if old not in text:
-        raise RuntimeError(f"Expected pattern not found in {path}:\n{old}")
-    path.write_text(text.replace(old, new, 1))
+def plan_patches(rust_dir: Path) -> dict[str, str]:
+    """Compute the exact post-patch file contents from HEAD without writing to disk."""
+    planned: dict[str, str] = {
+        "library/std/src/sys/pal/cranos/mod.rs": PAL_CRANOS_MOD,
+        "library/std/src/sys/pal/cranos/abi.rs": PAL_CRANOS_ABI,
+        "library/std/src/sys/alloc/cranos.rs": ALLOC_CRANOS,
+        "library/std/src/sys/io/error/cranos.rs": IO_ERROR_CRANOS,
+        "library/std/src/sys/stdio/cranos.rs": STDIO_CRANOS,
+        "library/std/src/sys/args/cranos.rs": ARGS_CRANOS,
+        "library/std/src/sys/env/cranos.rs": ENV_CRANOS,
+        "library/std/src/sys/time/cranos.rs": TIME_CRANOS,
+        "library/std/src/sys/random/cranos.rs": RANDOM_CRANOS,
+        "library/std/src/sys/paths/cranos.rs": PATHS_CRANOS,
+        "library/std/src/sys/fs/cranos.rs": FS_CRANOS,
+    }
 
+    def patch_tracked(rel: str, transform):
+        orig = _git_show_head(rust_dir, rel)
+        planned[rel] = transform(orig)
 
-def patch_rust_tree(rust_dir: Path, reset: bool = False):
-    if reset:
-        subprocess.run(["git", "checkout", "--", "."], cwd=rust_dir, check=True)
-        subprocess.run(["git", "clean", "-fd", "library", "compiler"], cwd=rust_dir, check=True)
-
-    sys_dir = rust_dir / "library" / "std" / "src" / "sys"
-    write_if_changed(sys_dir / "pal" / "cranos" / "mod.rs", PAL_CRANOS_MOD)
-    write_if_changed(sys_dir / "pal" / "cranos" / "abi.rs", PAL_CRANOS_ABI)
-    write_if_changed(sys_dir / "alloc" / "cranos.rs", ALLOC_CRANOS)
-    write_if_changed(sys_dir / "io" / "error" / "cranos.rs", IO_ERROR_CRANOS)
-    write_if_changed(sys_dir / "stdio" / "cranos.rs", STDIO_CRANOS)
-    write_if_changed(sys_dir / "args" / "cranos.rs", ARGS_CRANOS)
-    write_if_changed(sys_dir / "env" / "cranos.rs", ENV_CRANOS)
-    write_if_changed(sys_dir / "time" / "cranos.rs", TIME_CRANOS)
-    write_if_changed(sys_dir / "random" / "cranos.rs", RANDOM_CRANOS)
-    write_if_changed(sys_dir / "paths" / "cranos.rs", PATHS_CRANOS)
-    write_if_changed(sys_dir / "fs" / "cranos.rs", FS_CRANOS)
+    def sub(rel: str, *pairs: tuple[str, str]):
+        def apply(text: str) -> str:
+            for old, new in pairs:
+                text = _replace_once_str(rel, text, old, new)
+            return text
+        patch_tracked(rel, apply)
 
     # Wire target_os = "cranos" into std::sys dispatchers.
-    replace_once(
-        sys_dir / "pal" / "mod.rs",
-        '    target_os = "uefi" => {',
-        '    target_os = "cranos" => {\n        mod cranos;\n        pub use self::cranos::*;\n    }\n    target_os = "uefi" => {',
+    sub(
+        "library/std/src/sys/pal/mod.rs",
+        (
+            '    target_os = "uefi" => {',
+            '    target_os = "cranos" => {\n        mod cranos;\n        pub use self::cranos::*;\n    }\n    target_os = "uefi" => {',
+        ),
     )
-    replace_once(
-        sys_dir / "alloc" / "mod.rs",
-        '    target_os = "zkvm" => {',
-        '    target_os = "cranos" => {\n        mod cranos;\n        use cranos as imp;\n    }\n    target_os = "zkvm" => {',
+    sub(
+        "library/std/src/sys/alloc/mod.rs",
+        (
+            '    target_os = "zkvm" => {',
+            '    target_os = "cranos" => {\n        mod cranos;\n        use cranos as imp;\n    }\n    target_os = "zkvm" => {',
+        ),
     )
-    replace_once(
-        sys_dir / "io" / "error" / "mod.rs",
-        '    target_os = "xous" => {',
-        '    target_os = "cranos" => {\n        mod cranos;\n        pub use cranos::*;\n    }\n    target_os = "xous" => {',
+    sub(
+        "library/std/src/sys/io/error/mod.rs",
+        (
+            '    target_os = "xous" => {',
+            '    target_os = "cranos" => {\n        mod cranos;\n        pub use cranos::*;\n    }\n    target_os = "xous" => {',
+        ),
     )
-    replace_once(
-        sys_dir / "stdio" / "mod.rs",
-        '    target_os = "zkvm" => {',
-        '    target_os = "cranos" => {\n        mod cranos;\n        pub use cranos::*;\n    }\n    target_os = "zkvm" => {',
+    sub(
+        "library/std/src/sys/stdio/mod.rs",
+        (
+            '    target_os = "zkvm" => {',
+            '    target_os = "cranos" => {\n        mod cranos;\n        pub use cranos::*;\n    }\n    target_os = "zkvm" => {',
+        ),
     )
-    replace_once(
-        sys_dir / "args" / "mod.rs",
-        '    target_os = "xous",',
-        '    target_os = "cranos",\n    target_os = "xous",',
+    sub(
+        "library/std/src/sys/args/mod.rs",
+        (
+            '    target_os = "xous",',
+            '    target_os = "cranos",\n    target_os = "xous",',
+        ),
+        (
+            '    target_os = "uefi" => {',
+            '    target_os = "cranos" => {\n        mod cranos;\n        pub use cranos::*;\n    }\n    target_os = "uefi" => {',
+        ),
     )
-    replace_once(
-        sys_dir / "args" / "mod.rs",
-        '    target_os = "uefi" => {',
-        '    target_os = "cranos" => {\n        mod cranos;\n        pub use cranos::*;\n    }\n    target_os = "uefi" => {',
+    sub(
+        "library/std/src/sys/env/mod.rs",
+        (
+            '    target_os = "xous",',
+            '    target_os = "cranos",\n    target_os = "xous",',
+        ),
+        (
+            '    target_os = "uefi" => {',
+            '    target_os = "cranos" => {\n        mod cranos;\n        pub use cranos::*;\n    }\n    target_os = "uefi" => {',
+        ),
     )
-    replace_once(
-        sys_dir / "env" / "mod.rs",
-        '    target_os = "xous",',
-        '    target_os = "cranos",\n    target_os = "xous",',
+    sub(
+        "library/std/src/sys/time/mod.rs",
+        (
+            '    target_os = "xous" => {',
+            '    target_os = "cranos" => {\n        mod cranos;\n        use cranos as imp;\n    }\n    target_os = "xous" => {',
+        ),
     )
-    replace_once(
-        sys_dir / "env" / "mod.rs",
-        '    target_os = "uefi" => {',
-        '    target_os = "cranos" => {\n        mod cranos;\n        pub use cranos::*;\n    }\n    target_os = "uefi" => {',
+    sub(
+        "library/std/src/sys/random/mod.rs",
+        (
+            '    target_os = "zkvm" => {',
+            '    target_os = "cranos" => {\n        mod cranos;\n        pub use cranos::fill_bytes;\n    }\n    target_os = "zkvm" => {',
+        ),
     )
-    replace_once(
-        sys_dir / "time" / "mod.rs",
-        '    target_os = "xous" => {',
-        '    target_os = "cranos" => {\n        mod cranos;\n        use cranos as imp;\n    }\n    target_os = "xous" => {',
+    sub(
+        "library/std/src/sys/paths/mod.rs",
+        (
+            '    target_os = "uefi" => {',
+            '    target_os = "cranos" => {\n        mod cranos;\n        #[expect(dead_code)]\n        mod unsupported;\n        use cranos as imp;\n    }\n    target_os = "uefi" => {',
+        ),
     )
-    replace_once(
-        sys_dir / "random" / "mod.rs",
-        '    target_os = "zkvm" => {',
-        '    target_os = "cranos" => {\n        mod cranos;\n        pub use cranos::fill_bytes;\n    }\n    target_os = "zkvm" => {',
+    sub(
+        "library/std/src/sys/fs/mod.rs",
+        (
+            '    target_os = "uefi" => {',
+            '    target_os = "cranos" => {\n        mod cranos;\n        use cranos as imp;\n    }\n    target_os = "uefi" => {',
+        ),
     )
-    replace_once(
-        sys_dir / "paths" / "mod.rs",
-        '    target_os = "uefi" => {',
-        '    target_os = "cranos" => {\n        mod cranos;\n        #[expect(dead_code)]\n        mod unsupported;\n        use cranos as imp;\n    }\n    target_os = "uefi" => {',
+    patch_tracked(
+        "library/std/src/sys/thread_local/mod.rs",
+        lambda t: t.replace(
+            'target_os = "zkvm",',
+            'target_os = "cranos",\n        target_os = "zkvm",',
+        ),
     )
-    replace_once(
-        sys_dir / "fs" / "mod.rs",
-        '    target_os = "uefi" => {',
-        '    target_os = "cranos" => {\n        mod cranos;\n        use cranos as imp;\n    }\n    target_os = "uefi" => {',
+    sub(
+        "library/std/src/sys/exit.rs",
+        (
+            '        target_os = "motor" => moto_rt::process::exit(code),',
+            '        target_os = "cranos" => crate::sys::pal::abi::exit(code),\n        target_os = "motor" => moto_rt::process::exit(code),',
+        ),
     )
-    tl = sys_dir / "thread_local" / "mod.rs"
-    tl_text = tl.read_text()
-    if 'target_os = "cranos"' not in tl_text:
-        tl.write_text(
-            tl_text.replace(
-                'target_os = "zkvm",',
-                'target_os = "cranos",\n        target_os = "zkvm",',
-            )
-        )
-    replace_once(
-        sys_dir / "exit.rs",
-        '        target_os = "motor" => moto_rt::process::exit(code),',
-        '        target_os = "cranos" => crate::sys::pal::abi::exit(code),\n        target_os = "motor" => moto_rt::process::exit(code),',
+    sub(
+        "library/std/src/sys/process/unsupported.rs",
+        (
+            'pub fn getpid() -> u32 {\n    panic!("no pids on this platform")\n}',
+            'pub fn getpid() -> u32 {\n    #[cfg(target_os = "cranos")]\n    {\n        return 1;\n    }\n    #[cfg(not(target_os = "cranos"))]\n    panic!("no pids on this platform")\n}',
+        ),
     )
-    replace_once(
-        sys_dir / "process" / "unsupported.rs",
-        'pub fn getpid() -> u32 {\n    panic!("no pids on this platform")\n}',
-        'pub fn getpid() -> u32 {\n    #[cfg(target_os = "cranos")]\n    {\n        return 1;\n    }\n    #[cfg(not(target_os = "cranos"))]\n    panic!("no pids on this platform")\n}',
+    sub(
+        "library/std/src/sys/thread/unsupported.rs",
+        (
+            'pub fn sleep(_dur: Duration) {\n    panic!("can\'t sleep");\n}',
+            'pub fn sleep(_dur: Duration) {\n    #[cfg(not(target_os = "cranos"))]\n    panic!("can\'t sleep");\n}',
+        ),
     )
-    replace_once(
-        sys_dir / "thread" / "unsupported.rs",
-        'pub fn sleep(_dur: Duration) {\n    panic!("can\'t sleep");\n}',
-        'pub fn sleep(_dur: Duration) {\n    #[cfg(not(target_os = "cranos"))]\n    panic!("can\'t sleep");\n}',
+    sub(
+        "library/std/src/sys/env_consts.rs",
+        (
+            '#[cfg(target_os = "zkvm")]',
+            '#[cfg(target_os = "cranos")]\npub mod os {\n    pub const FAMILY: &str = "";\n    pub const OS: &str = "cranos";\n    pub const DLL_PREFIX: &str = "lib";\n    pub const DLL_SUFFIX: &str = ".so";\n    pub const DLL_EXTENSION: &str = "so";\n    pub const EXE_SUFFIX: &str = ".elf";\n    pub const EXE_EXTENSION: &str = "elf";\n}\n\n#[cfg(target_os = "zkvm")]',
+        ),
     )
-    replace_once(
-        sys_dir / "env_consts.rs",
-        '#[cfg(target_os = "zkvm")]',
-        '#[cfg(target_os = "cranos")]\npub mod os {\n    pub const FAMILY: &str = "";\n    pub const OS: &str = "cranos";\n    pub const DLL_PREFIX: &str = "lib";\n    pub const DLL_SUFFIX: &str = ".so";\n    pub const DLL_EXTENSION: &str = "so";\n    pub const EXE_SUFFIX: &str = ".elf";\n    pub const EXE_EXTENSION: &str = "elf";\n}\n\n#[cfg(target_os = "zkvm")]',
+    sub(
+        "library/std/build.rs",
+        (
+            '    if target_os == "linux"',
+            '    if target_os == "cranos"\n        || target_os == "linux"',
+        ),
     )
 
-    replace_once(
-        rust_dir / "library" / "std" / "build.rs",
-        '    if target_os == "linux"',
-        '    if target_os == "cranos"\n        || target_os == "linux"',
+    # Guard compiler crates for static cranos host build (no ctrlc, no memmap2, no dlopen).
+    sub(
+        "compiler/rustc_data_structures/Cargo.toml",
+        (
+            '[target.\'cfg(not(target_arch = "wasm32"))\'.dependencies]',
+            '[target.\'cfg(not(any(target_arch = "wasm32", target_os = "cranos")))\'.dependencies]',
+        ),
     )
-
-    # Also guard compiler crates for static cranos host build (no ctrlc, no memmap2, no dlopen).
-    replace_once(
-        rust_dir / "compiler" / "rustc_data_structures" / "Cargo.toml",
-        '[target.\'cfg(not(target_arch = "wasm32"))\'.dependencies]',
-        '[target.\'cfg(not(any(target_arch = "wasm32", target_os = "cranos")))\'.dependencies]',
+    patch_tracked(
+        "compiler/rustc_data_structures/src/memmap.rs",
+        lambda t: t.replace(
+            'any(miri, target_arch = "wasm32")',
+            'any(miri, target_arch = "wasm32", target_os = "cranos")',
+        ),
     )
-    mm = rust_dir / "compiler" / "rustc_data_structures" / "src" / "memmap.rs"
-    mm_text = mm.read_text()
-    if 'target_os = "cranos"' not in mm_text:
-        mm.write_text(
-            mm_text.replace(
-                'any(miri, target_arch = "wasm32")',
-                'any(miri, target_arch = "wasm32", target_os = "cranos")',
-            )
-        )
-    replace_once(
-        rust_dir / "compiler" / "rustc_driver_impl" / "Cargo.toml",
-        '[target.\'cfg(not(target_family = "wasm"))\'.dependencies]',
-        '[target.\'cfg(not(any(target_family = "wasm", target_os = "cranos")))\'.dependencies]',
+    sub(
+        "compiler/rustc_driver_impl/Cargo.toml",
+        (
+            '[target.\'cfg(not(target_family = "wasm"))\'.dependencies]',
+            '[target.\'cfg(not(any(target_family = "wasm", target_os = "cranos")))\'.dependencies]',
+        ),
     )
-    drv = rust_dir / "compiler" / "rustc_driver_impl" / "src" / "lib.rs"
-    drv_text = drv.read_text()
-    drv_new = (
-        drv_text
-        .replace(
+    patch_tracked(
+        "compiler/rustc_driver_impl/src/lib.rs",
+        lambda t: t.replace(
             '#[cfg(not(target_family = "wasm"))]',
             '#[cfg(not(any(target_family = "wasm", target_os = "cranos")))]',
-        )
-        .replace(
+        ).replace(
             '#[cfg(all(not(miri), not(target_family = "wasm")))]',
             '#[cfg(all(not(miri), not(target_family = "wasm"), not(target_os = "cranos")))]',
-        )
+        ),
     )
-    write_if_changed(drv, drv_new)
-    util_rs = rust_dir / "compiler" / "rustc_interface" / "src" / "util.rs"
-    if 'target_os = "cranos"' not in util_rs.read_text():
-        replace_once(
-            util_rs,
-            "    // The \"thread pool\" is a single spawned thread in the non-parallel",
+    sub(
+        "compiler/rustc_interface/src/util.rs",
+        (
+            '    // The "thread pool" is a single spawned thread in the non-parallel',
             '    #[cfg(target_os = "cranos")]\n'
             '    #[allow(unreachable_code)]\n'
             '    {\n'
@@ -1147,124 +1210,107 @@ def patch_rust_tree(rust_dir: Path, reset: bool = False):
             '    }\n'
             '    #[allow(unreachable_code)]\n'
             '    // The "thread pool" is a single spawned thread in the non-parallel',
+        ),
+    )
+    sub(
+        "compiler/rustc_session/src/filesearch.rs",
+        (
+            '#[cfg(target_os = "wasi")]\npub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {\n    Err("dll_path is not supported on WASI".to_string())\n}',
+            '#[cfg(target_os = "cranos")]\npub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {\n    Ok(PathBuf::from("/lib/librustc_driver.so"))\n}\n\n#[cfg(target_os = "wasi")]\npub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {\n    Err("dll_path is not supported on WASI".to_string())\n}',
+        ),
+    )
+    patch_tracked(
+        "compiler/rustc_data_structures/src/marker.rs",
+        lambda t: t.replace(
+            '    target_os = "wasi",',
+            '    target_os = "cranos",\n    target_os = "wasi",',
+        ),
+    )
+    patch_tracked(
+        "compiler/rustc_metadata/Cargo.toml",
+        lambda t: _replace_once_str(
+            "compiler/rustc_metadata/Cargo.toml", t, 'libloading = "0.9.0"', ""
         )
-    fs_rs = rust_dir / "compiler" / "rustc_session" / "src" / "filesearch.rs"
-    fs_orig = subprocess.check_output(
-        ["git", "show", "HEAD:compiler/rustc_session/src/filesearch.rs"],
-        cwd=rust_dir,
-        text=True,
+        + '\n[target.\'cfg(not(target_os = "cranos"))\'.dependencies]\nlibloading = "0.9.0"\n',
     )
-    fs_new = fs_orig.replace(
-        '#[cfg(target_os = "wasi")]\npub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {\n    Err("dll_path is not supported on WASI".to_string())\n}',
-        '#[cfg(target_os = "cranos")]\npub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {\n    Ok(PathBuf::from("/lib/librustc_driver.so"))\n}\n\n#[cfg(target_os = "wasi")]\npub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {\n    Err("dll_path is not supported on WASI".to_string())\n}',
+    patch_tracked(
+        "compiler/rustc_metadata/src/host_dylib.rs",
+        lambda hd_orig: (
+            '#[cfg(target_os = "cranos")]\n'
+            'mod imp {\n'
+            '    use std::path::Path;\n'
+            '    use rustc_proc_macro::bridge::client::Client as ProcMacroClient;\n'
+            '    use rustc_session::StableCrateId;\n'
+            '    use crate::locator::CrateError;\n\n'
+            '    pub enum DylibError {\n'
+            '        DlOpen(String, String),\n'
+            '        DlSym(String, String),\n'
+            '    }\n\n'
+            '    impl From<DylibError> for CrateError {\n'
+            '        fn from(err: DylibError) -> CrateError {\n'
+            '            match err {\n'
+            '                DylibError::DlOpen(path, err) => CrateError::DlOpen(path, err),\n'
+            '                DylibError::DlSym(path, err) => CrateError::DlSym(path, err),\n'
+            '            }\n'
+            '        }\n'
+            '    }\n\n'
+            '    pub unsafe fn load_symbol_from_dylib<T: Copy>(\n'
+            '        path: &Path,\n'
+            '        _sym_name: &str,\n'
+            '    ) -> Result<T, DylibError> {\n'
+            '        Err(DylibError::DlOpen(\n'
+            '            path.display().to_string(),\n'
+            '            String::from("dynamic dylib loading unsupported on CranOS Stage 2"),\n'
+            '        ))\n'
+            '    }\n\n'
+            '    pub(crate) fn dlsym_proc_macros(\n'
+            '        path: &Path,\n'
+            '        _stable_crate_id: StableCrateId,\n'
+            '    ) -> Result<&\'static [ProcMacroClient], DylibError> {\n'
+            '        Err(DylibError::DlOpen(\n'
+            '            path.display().to_string(),\n'
+            '            String::from("dynamic proc-macro loading unsupported on CranOS Stage 2"),\n'
+            '        ))\n'
+            '    }\n'
+            '}\n'
+            '#[cfg(not(target_os = "cranos"))]\n'
+            'mod imp {\n' + hd_orig + '\n}\n'
+            'pub use imp::{DylibError, load_symbol_from_dylib};\n'
+            'pub(crate) use imp::dlsym_proc_macros;\n'
+        ),
     )
-    assert 'target_os = "cranos"' in fs_new, "filesearch.rs dll_path pattern missing"
-    write_if_changed(fs_rs, fs_new)
-    marker = rust_dir / "compiler" / "rustc_data_structures" / "src" / "marker.rs"
-    marker_text = marker.read_text()
-    if 'target_os = "cranos"' not in marker_text:
-        marker.write_text(
-            marker_text.replace(
-                '    target_os = "wasi",',
-                '    target_os = "cranos",\n    target_os = "wasi",',
-            )
-        )
-    meta_toml = rust_dir / "compiler" / "rustc_metadata" / "Cargo.toml"
-    meta_text = meta_toml.read_text()
-    if 'cfg(not(target_os = "cranos"))' not in meta_text:
-        replace_once(meta_toml, 'libloading = "0.9.0"', '')
-        with meta_toml.open("a") as f:
-            f.write('\n[target.\'cfg(not(target_os = "cranos"))\'.dependencies]\nlibloading = "0.9.0"\n')
-    hd = rust_dir / "compiler" / "rustc_metadata" / "src" / "host_dylib.rs"
-    hd_orig = subprocess.check_output(
-        ["git", "show", "HEAD:compiler/rustc_metadata/src/host_dylib.rs"],
-        cwd=rust_dir,
-        text=True,
+    clif_deps = "\n".join(
+        f'{c} = {{ path = "../{c}" }}'
+        for c in [
+            "rustc_abi",
+            "rustc_ast",
+            "rustc_attr_ir",
+            "rustc_codegen_ssa",
+            "rustc_const_eval",
+            "rustc_data_structures",
+            "rustc_errors",
+            "rustc_hir",
+            "rustc_index",
+            "rustc_log",
+            "rustc_middle",
+            "rustc_session",
+            "rustc_span",
+            "rustc_symbol_mangling",
+            "rustc_target",
+        ]
     )
-    hd_new = (
-        '#[cfg(target_os = "cranos")]\n'
-        'mod imp {\n'
-        '    use std::path::Path;\n'
-        '    use rustc_proc_macro::bridge::client::Client as ProcMacroClient;\n'
-        '    use rustc_session::StableCrateId;\n'
-        '    use crate::locator::CrateError;\n\n'
-        '    pub enum DylibError {\n'
-        '        DlOpen(String, String),\n'
-        '        DlSym(String, String),\n'
-        '    }\n\n'
-        '    impl From<DylibError> for CrateError {\n'
-        '        fn from(err: DylibError) -> CrateError {\n'
-        '            match err {\n'
-        '                DylibError::DlOpen(path, err) => CrateError::DlOpen(path, err),\n'
-        '                DylibError::DlSym(path, err) => CrateError::DlSym(path, err),\n'
-        '            }\n'
-        '        }\n'
-        '    }\n\n'
-        '    pub unsafe fn load_symbol_from_dylib<T: Copy>(\n'
-        '        path: &Path,\n'
-        '        _sym_name: &str,\n'
-        '    ) -> Result<T, DylibError> {\n'
-        '        Err(DylibError::DlOpen(\n'
-        '            path.display().to_string(),\n'
-        '            String::from("dynamic dylib loading unsupported on CranOS Stage 2"),\n'
-        '        ))\n'
-        '    }\n\n'
-        '    pub(crate) fn dlsym_proc_macros(\n'
-        '        path: &Path,\n'
-        '        _stable_crate_id: StableCrateId,\n'
-        '    ) -> Result<&\'static [ProcMacroClient], DylibError> {\n'
-        '        Err(DylibError::DlOpen(\n'
-        '            path.display().to_string(),\n'
-        '            String::from("dynamic proc-macro loading unsupported on CranOS Stage 2"),\n'
-        '        ))\n'
-        '    }\n'
-        '}\n'
-        '#[cfg(not(target_os = "cranos"))]\n'
-        'mod imp {\n' + hd_orig + '\n}\n'
-        'pub use imp::{DylibError, load_symbol_from_dylib};\n'
-        'pub(crate) use imp::dlsym_proc_macros;\n'
+    sub(
+        "compiler/rustc_codegen_cranelift/Cargo.toml",
+        ('crate-type = ["dylib"]', 'crate-type = ["rlib"]'),
+        ('smallvec = "1.8.1"', f'smallvec = "1.8.1"\n{clif_deps}'),
     )
-    write_if_changed(hd, hd_new)
-    clif_toml = rust_dir / "compiler" / "rustc_codegen_cranelift" / "Cargo.toml"
-    replace_once(clif_toml, 'crate-type = ["dylib"]', 'crate-type = ["rlib"]')
-    if "rustc_codegen_ssa = { path =" not in clif_toml.read_text():
-        clif_deps = "\n".join(
-            f'{c} = {{ path = "../{c}" }}'
-            for c in [
-                "rustc_abi",
-                "rustc_ast",
-                "rustc_attr_ir",
-                "rustc_codegen_ssa",
-                "rustc_const_eval",
-                "rustc_data_structures",
-                "rustc_errors",
-                "rustc_hir",
-                "rustc_index",
-                "rustc_log",
-                "rustc_middle",
-                "rustc_session",
-                "rustc_span",
-                "rustc_symbol_mangling",
-                "rustc_target",
-            ]
-        )
-        replace_once(
-            clif_toml,
-            'smallvec = "1.8.1"',
-            f'smallvec = "1.8.1"\n{clif_deps}',
-        )
-    clif_lib = rust_dir / "compiler" / "rustc_codegen_cranelift" / "src" / "lib.rs"
-    clif_lib_orig = subprocess.check_output(
-        ["git", "show", "HEAD:compiler/rustc_codegen_cranelift/src/lib.rs"],
-        cwd=rust_dir,
-        text=True,
-    )
-    clif_lib_new = (
-        clif_lib_orig.replace(
+    sub(
+        "compiler/rustc_codegen_cranelift/src/lib.rs",
+        (
             "extern crate rustc_driver;",
             '#[cfg(not(target_os = "cranos"))]\nextern crate rustc_driver;',
-        )
-        .replace(
+        ),
+        (
             "            Box::new(rustc_codegen_ssa::base::codegen_crate(driver::aot::AotDriver, tcx))",
             '            #[cfg(target_os = "cranos")]\n'
             '            {\n'
@@ -1274,8 +1320,8 @@ def patch_rust_tree(rust_dir: Path, reset: bool = False):
             '            {\n'
             '                Box::new(rustc_codegen_ssa::base::codegen_crate(driver::aot::AotDriver, tcx))\n'
             '            }',
-        )
-        .replace(
+        ),
+        (
             "        ongoing_codegen\n"
             "            .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::aot::AotDriver>>()\n"
             "            .unwrap()\n"
@@ -1292,16 +1338,7 @@ def patch_rust_tree(rust_dir: Path, reset: bool = False):
             '            .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::aot::AotDriver>>()\n'
             '            .unwrap()\n'
             '            .join(sess, incr_comp_session, crate_info)',
-        )
-    )
-    assert "run_aot_sync" in clif_lib_new, "rustc_codegen_cranelift/src/lib.rs patch failed"
-    write_if_changed(clif_lib, clif_lib_new)
-
-    clif_aot = rust_dir / "compiler" / "rustc_codegen_cranelift" / "src" / "driver" / "aot.rs"
-    clif_aot_orig = subprocess.check_output(
-        ["git", "show", "HEAD:compiler/rustc_codegen_cranelift/src/driver/aot.rs"],
-        cwd=rust_dir,
-        text=True,
+        ),
     )
     sync_fn = """
 #[cfg(target_os = "cranos")]
@@ -1355,12 +1392,11 @@ pub(crate) fn run_aot_sync(
     )
 }
 """
-    write_if_changed(clif_aot, clif_aot_orig + sync_fn)
-
-    # Add statically linked cranos_rustc binary crate into the rust workspace (inherits Cargo.lock).
-    cranos_rustc = rust_dir / "compiler" / "cranos_rustc"
-    write_if_changed(
-        cranos_rustc / "Cargo.toml",
+    patch_tracked(
+        "compiler/rustc_codegen_cranelift/src/driver/aot.rs",
+        lambda orig: orig + sync_fn,
+    )
+    planned["compiler/cranos_rustc/Cargo.toml"] = (
         '[package]\n'
         'name = "cranos_rustc"\n'
         'version = "0.1.0"\n'
@@ -1369,11 +1405,9 @@ pub(crate) fn run_aot_sync(
         'getrandom = "0.3"\n'
         'rustc_driver_impl = { path = "../rustc_driver_impl", default-features = false }\n'
         'rustc_interface = { path = "../rustc_interface", default-features = false }\n'
-        'rustc_codegen_cranelift = { path = "../rustc_codegen_cranelift", default-features = false }\n',
+        'rustc_codegen_cranelift = { path = "../rustc_codegen_cranelift", default-features = false }\n'
     )
-    write_if_changed(
-        cranos_rustc / "src" / "main.rs",
-        f"""#![no_main]
+    planned["compiler/cranos_rustc/src/main.rs"] = f"""#![no_main]
 
 #[unsafe(no_mangle)]
 unsafe extern "Rust" fn __getrandom_v03_custom(
@@ -1434,12 +1468,73 @@ pub extern "C" fn _start(version: u64) -> ! {{
     std::process::exit(if code == std::process::ExitCode::SUCCESS {{ 0 }} else {{ 1 }});
 }}
 """
+    sub(
+        "Cargo.toml",
+        (
+            '  "compiler/rustc",',
+            '  "compiler/cranos_rustc",\n  "compiler/rustc",',
+        ),
     )
-    replace_once(
-        rust_dir / "Cargo.toml",
-        '  "compiler/rustc",',
-        '  "compiler/cranos_rustc",\n  "compiler/rustc",',
+    return planned
+
+
+def verify_rust_checkout(
+    rust_dir: Path,
+    expected_commit: str = PINNED_COMMIT,
+    planned: dict[str, str] | None = None,
+) -> Path:
+    """Verify rust_dir is the exact pinned Git root with zero unowned edits before any write."""
+    resolved = rust_dir.resolve()
+    if not resolved.is_dir():
+        raise RuntimeError(f"--rust-dir does not exist or is not a directory: {resolved}")
+    toplevel = Path(_git_output(resolved, "rev-parse", "--show-toplevel").decode().strip()).resolve()
+    if toplevel != resolved:
+        raise RuntimeError(
+            f"--rust-dir must be the Git repository root ({toplevel}), got {resolved}"
+        )
+    head = _git_output(resolved, "rev-parse", "HEAD").decode().strip()
+    if head != expected_commit:
+        raise RuntimeError(
+            f"Refusing to patch {resolved}: HEAD is {head}, expected pinned rust-lang/rust commit {expected_commit}"
+        )
+    dirty_paths = _parse_porcelain_z(
+        _git_output(resolved, "status", "--porcelain=v1", "-z", "-uall")
     )
+    if not dirty_paths:
+        return resolved
+
+    expected_files = planned if planned is not None else plan_patches(resolved)
+    all_already_patched = all(
+        (resolved / rel).is_file()
+        and (resolved / rel).read_bytes() == content.encode("utf-8")
+        for rel, content in expected_files.items()
+    )
+    mismatched: list[str] = []
+    for rel in dirty_paths:
+        if rel == "Cargo.lock" and all_already_patched:
+            continue
+        if rel not in expected_files:
+            mismatched.append(rel)
+            continue
+        disk_path = resolved / rel
+        if not disk_path.is_file() or disk_path.read_bytes() != expected_files[rel].encode("utf-8"):
+            mismatched.append(rel)
+    if mismatched:
+        mismatched = sorted(set(mismatched))
+        preview = ", ".join(mismatched[:10])
+        suffix = f" (+{len(mismatched) - 10} more)" if len(mismatched) > 10 else ""
+        raise RuntimeError(
+            f"Refusing to patch {resolved}: dirty or unowned file(s) differ from exact script patch: {preview}{suffix}"
+        )
+    return resolved
+
+
+def patch_rust_tree(rust_dir: Path):
+    resolved = verify_rust_checkout(rust_dir)
+    planned = plan_patches(resolved)
+    verify_rust_checkout(resolved, planned=planned)
+    for rel, content in planned.items():
+        write_if_changed(resolved / rel, content)
 
 
 def build_rustc(work_dir: Path, rust_dir: Path, out_elf: Path):
@@ -1475,11 +1570,13 @@ def build_rustc(work_dir: Path, rust_dir: Path, out_elf: Path):
     built = rust_dir / "target" / "x86_64-cranos-none-elf" / "release" / "cranos_rustc.elf"
     if not built.exists():
         built = rust_dir / "target" / "x86_64-cranos-none-elf" / "release" / "cranos_rustc"
+    out_elf.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(built, out_elf)
     print(f"Built {out_elf} ({out_elf.stat().st_size} bytes)")
 
 
 def build_smoke(work_dir: Path, rust_dir: Path, out_elf: Path):
+    work_dir.mkdir(parents=True, exist_ok=True)
     spec_path = work_dir / "x86_64-cranos-none-elf.json"
     ld_path = work_dir / "app.ld"
     write_if_changed(spec_path, json.dumps(TARGET_SPEC, indent=2))
@@ -1547,21 +1644,31 @@ pub extern "C" fn _start(version: u64) -> ! {{
     built = crate_dir / "target" / "x86_64-cranos-none-elf" / "release" / "cranos-std-smoke.elf"
     if not built.exists():
         built = crate_dir / "target" / "x86_64-cranos-none-elf" / "release" / "cranos-std-smoke"
+    out_elf.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(built, out_elf)
     print(f"Built {out_elf} ({out_elf.stat().st_size} bytes)")
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rust-dir", type=Path, required=True)
     ap.add_argument("--work-dir", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--mode", choices=["patch", "smoke", "rustc"], default="smoke")
-    ap.add_argument("--reset", action="store_true")
-    args = ap.parse_args()
-    args.work_dir.mkdir(parents=True, exist_ok=True)
-    patch_rust_tree(args.rust_dir, reset=args.reset)
+    args = ap.parse_args(argv)
+
+    rust_dir = args.rust_dir.resolve()
+    work_dir = args.work_dir.resolve()
+    out_elf = args.out.resolve()
+
+    verify_rust_checkout(rust_dir)
+    patch_rust_tree(rust_dir)
     if args.mode == "smoke":
-        build_smoke(args.work_dir, args.rust_dir, args.out)
+        build_smoke(work_dir, rust_dir, out_elf)
     elif args.mode == "rustc":
-        build_rustc(args.work_dir, args.rust_dir, args.out)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        build_rustc(work_dir, rust_dir, out_elf)
+
+
+if __name__ == "__main__":
+    main()

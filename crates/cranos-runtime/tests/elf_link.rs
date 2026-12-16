@@ -6,15 +6,45 @@ use cranos_runtime::elf_link::{LinkConfig, LinkInput, LinkLayout, link};
 use cranos_runtime::interactive::Program;
 use cranos_runtime::worker::worker_image;
 
-fn find_rustc_sysroot_rlibs() -> Option<(&'static str, Vec<PathBuf>)> {
-    let sysroot_out = Command::new("rustc")
-        .args(["+nightly", "--print", "sysroot"])
+fn rustc_bin() -> std::ffi::OsString {
+    std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"))
+}
+
+fn rustc_sysroot() -> Option<PathBuf> {
+    let sysroot_out = Command::new(rustc_bin())
+        .args(["--print", "sysroot"])
         .output()
         .ok()?;
     if !sysroot_out.status.success() {
         return None;
     }
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_out.stdout).trim());
+    Some(PathBuf::from(
+        String::from_utf8_lossy(&sysroot_out.stdout).trim(),
+    ))
+}
+
+fn has_cranelift_backend(sysroot: &Path) -> bool {
+    let Ok(targets) = std::fs::read_dir(sysroot.join("lib/rustlib")) else {
+        return false;
+    };
+    for target in targets.flatten() {
+        let Ok(backends) = std::fs::read_dir(target.path().join("codegen-backends")) else {
+            continue;
+        };
+        if backends.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.contains("cranelift"))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_rustc_sysroot_rlibs() -> Option<(PathBuf, &'static str, Vec<PathBuf>)> {
+    let sysroot = rustc_sysroot()?;
     for target in ["x86_64-unknown-none", "x86_64-unknown-linux-gnu"] {
         let lib_dir = sysroot.join("lib/rustlib").join(target).join("lib");
         let Ok(entries) = std::fs::read_dir(&lib_dir) else {
@@ -32,7 +62,7 @@ fn find_rustc_sysroot_rlibs() -> Option<(&'static str, Vec<PathBuf>)> {
         }
         rlibs.sort();
         if rlibs.len() >= 2 {
-            return Some((target, rlibs));
+            return Some((sysroot, target, rlibs));
         }
     }
     None
@@ -269,10 +299,10 @@ fn links_relocations_got_archive_extraction_and_rejects_errors() {
 
 #[test]
 fn links_real_rustc_object_against_core_and_compiler_builtins_rlibs() {
-    let Some((target, rlibs)) = find_rustc_sysroot_rlibs() else {
+    let Some((sysroot, target, rlibs)) = find_rustc_sysroot_rlibs() else {
         assert!(
             !cfg!(target_os = "linux"),
-            "expected an x86_64 ELF rustc +nightly sysroot (none/linux-gnu) on Linux"
+            "expected an x86_64 ELF rustc sysroot (none/linux-gnu) on Linux"
         );
         eprintln!("skipping real rustc ELF link test: no x86_64 ELF target sysroot installed locally");
         return;
@@ -328,21 +358,17 @@ pub extern "C" fn _start(x: u64) -> u64 {
 
     let backends: Vec<(&str, Vec<&str>)> = {
         let mut b: Vec<(&str, Vec<&str>)> = vec![("llvm", vec![])];
-        let clif_ok = Command::new("rustc")
-            .args(["+nightly", "-Z", "codegen-backend=cranelift", "--version"])
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if clif_ok {
+        if has_cranelift_backend(&sysroot) {
             b.push(("cranelift", vec!["-Z", "codegen-backend=cranelift"]));
         }
         b
     };
 
+    let rustc = rustc_bin();
     for (backend_name, backend_flags) in &backends {
         for (label, src, obj) in [("app", &src_path, &obj_path), ("buttons", &buttons_src, &buttons_obj)] {
-            let status = Command::new("rustc")
+            let status = Command::new(&rustc)
                 .args([
-                    "+nightly",
                     "--edition",
                     "2024",
                     "--target",
@@ -362,7 +388,7 @@ pub extern "C" fn _start(x: u64) -> u64 {
                 .arg("-o")
                 .arg(obj)
                 .status()
-                .expect("run rustc +nightly");
+                .expect("run rustc");
             assert!(
                 status.success(),
                 "rustc ({backend_name}) failed compiling {label} for {target}"

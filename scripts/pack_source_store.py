@@ -72,6 +72,46 @@ def pack(root, store):
     return publish(objects, index)
 
 
+def git_inputs(vendor, graph):
+    """Retain resources shared between packages in a locked Git workspace."""
+    vendor = vendor.resolve()
+    inputs = (graph["metadata"] or {}).get("cranos", {}).get("git-inputs", {})
+    packages = vendor / "crates/packages"
+    occupied = set(packages.iterdir())
+    for name, paths in inputs.items():
+        matches = [p for p in graph["packages"] if p["name"] == name
+                   and (p["source"] or "").startswith("git+")]
+        if len(matches) != 1 or not isinstance(paths, list):
+            raise ValueError(f"expected a single locked Git package for {name}")
+        pkg = matches[0]
+        commit = pkg["source"].split("#")[-1]
+        checkout = Path(pkg["manifest_path"]).parent
+        dest = packages / f'{name}-{pkg["version"]}'
+        if dest not in occupied or len(commit) != 40 or not all(c in "0123456789abcdef" for c in commit):
+            raise ValueError(f"missing vendored package or commit for {name}")
+        for path in paths:
+            target = (dest / path).resolve()
+            if (not path.startswith("../") or not target.is_relative_to(vendor)
+                    or any(p in occupied for p in target.parents)
+                    or target.name == "Cargo.toml"):
+                raise ValueError(f"invalid shared input {name}: {path}")
+            # Read from the locked tree, even if the Cargo cache has local edits.
+            info = subprocess.check_output(
+                ["git", "--literal-pathspecs", "ls-tree", "-lz", commit, "--", path],
+                cwd=checkout)
+            fields = info.partition(b"\t")[0].split()
+            if (info.count(b"\0") != 1 or len(fields) != 4 or fields[0] != b"100644"
+                    or fields[1] != b"blob" or int(fields[3]) > MAX_FILE):
+                raise ValueError(f"missing or invalid shared input {name}: {path}")
+            data = subprocess.check_output(["git", "cat-file", "blob", fields[2]], cwd=checkout)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                if not target.is_file() or target.read_bytes() != data:
+                    raise ValueError(f"conflicting shared input {name}: {path}")
+            else:
+                target.write_bytes(data)
+
+
 def prepare(root, revision, channel, lockfile):
     """Only tracked files at one exact commit enter the workspace snapshot."""
     commit = subprocess.check_output(
@@ -101,19 +141,22 @@ def prepare(root, revision, channel, lockfile):
     library = Path(sysroot.strip()) / "lib/rustlib/src/rust/library"
     shutil.copyfile(library / "Cargo.lock", root / "rust-src.lock")
     cargo = ["cargo", f"+{channel}"]
+    metadata = [*cargo, "metadata", "--all-features", "--format-version", "1"]
+    graph = json.loads(subprocess.check_output([*metadata, "--locked"], cwd=repo))
     config = repo / ".cargo/config.toml"
     config.parent.mkdir(exist_ok=True)
     # Both graphs can lock different releases of the same package. Cargo
     # must see the installed rust-src manifest through an absolute path.
     with config.open("xb") as output:
         subprocess.run([*cargo, "vendor", "--versioned-dirs", "--locked", "--sync",
-                        library / "Cargo.toml", "../vendor"], cwd=repo, stdout=output, check=True)
+                        library / "Cargo.toml", "../vendor/crates/packages"],
+                       cwd=repo, stdout=output, check=True)
+    git_inputs(root / "vendor", graph)
     # Never include Cargo caches or build products in the source index.
     with tempfile.TemporaryDirectory() as scratch:
         env = dict(os.environ, CARGO_HOME=scratch, CARGO_NET_OFFLINE="true",
                    CARGO_TARGET_DIR=str(Path(scratch) / "target"))
-        subprocess.run([*cargo, "metadata", "--all-features", "--format-version", "1",
-                        "--frozen"], cwd=repo, env=env, stdout=subprocess.DEVNULL, check=True)
+        subprocess.run([*metadata, "--frozen"], cwd=repo, env=env, stdout=subprocess.DEVNULL, check=True)
     identity = {"format": 1, "commit": commit, "rustc": rust["commit-hash"]}
     (root / "snapshot.json").write_text(json.dumps(identity, sort_keys=True) + "\n")
 

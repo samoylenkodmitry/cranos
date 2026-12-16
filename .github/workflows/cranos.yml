@@ -6,6 +6,27 @@ on:
 permissions:
   contents: read
 jobs:
+  offline-sources:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Build user applications from a verified snapshot with an empty Cargo cache
+        run: |
+          set -euo pipefail
+          store="$RUNNER_TEMP/source-store"
+          if [ ! -f Cargo.lock ]; then cargo +nightly generate-lockfile; fi
+          pin=$(python3 -B scripts/pack_source_store.py "$store" --lockfile Cargo.lock)
+          cargo +nightly run --locked -p cranos-runtime --example unpack_source_store -- \
+            "$store" "$pin" "$store/tree"
+          cd "$store/tree/cranos"
+          export CARGO_HOME="$(mktemp -d)" CARGO_NET_OFFLINE=true
+          cargo +nightly metadata --all-features --frozen --format-version 1 >/dev/null
+          bash scripts/build_user.sh
+          cmp Cargo.lock "$GITHUB_WORKSPACE/Cargo.lock"
   gpu-service:
     runs-on: ubuntu-latest
     timeout-minutes: 10

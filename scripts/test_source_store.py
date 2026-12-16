@@ -7,10 +7,55 @@ import subprocess
 import tempfile
 import unittest
 
-from pack_source_store import ROOT, pack
+from pack_source_store import ROOT, git_inputs, pack
 
 
 class SourceStore(unittest.TestCase):
+    def test_git_resources_come_from_the_locked_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            checkout = base / "checkout"
+            package = checkout / "apps/editor"
+            package.mkdir(parents=True)
+            vendor = base / "vendor"
+            packages = vendor / "crates/packages"
+            (packages / "editor-1.0.0").mkdir(parents=True)
+            (packages / "other-1.0.0").mkdir()
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "-c", "commit.gpgsign=false", *args], cwd=checkout, text=True).strip()
+
+            git("init", "-q")
+            resource = checkout / "guide.md"
+            resource.write_bytes(b"from commit")
+            (checkout / "link").symlink_to("guide.md")
+            (package / "Cargo.toml").touch()
+            git("add", ".")
+            git("commit", "-qm", "initial")
+            commit = git("rev-parse", "HEAD")
+            resource.write_bytes(b"private cache edit")
+            paths = ["../../guide.md"]
+            graph = {
+                "metadata": {"cranos": {"git-inputs": {"editor": paths}}},
+                "packages": [{"name": "editor", "version": "1.0.0",
+                              "source": f"git+file:///fixture#{commit}",
+                              "manifest_path": str(package / "Cargo.toml")}],
+            }
+            git_inputs(vendor, graph)
+            output = vendor / "crates/guide.md"
+            self.assertEqual(output.read_bytes(), b"from commit")
+            output.write_bytes(b"already in use")
+            with self.assertRaisesRegex(ValueError, "conflicting"):
+                git_inputs(vendor, graph)
+            self.assertEqual(output.read_bytes(), b"already in use")
+            for bad in ["../../link", "../../missing", "../../../../outside",
+                        "../other-1.0.0/file", "../Cargo.toml"]:
+                paths[:] = [bad]
+                with self.assertRaisesRegex(ValueError, "shared input"):
+                    git_inputs(vendor, graph)
+
     def test_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

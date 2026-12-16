@@ -4,6 +4,10 @@ A source store shares file contents across revisions. The publisher exports one 
 
 The publisher uses the installed rust-src manifest as a second input to Cargo. A workspace and its standard library can require different versions of a crate. A workspace-only export of revision `6458bf9` missed the `cfg-if` version required by the standard library. Both versions can coexist in the versioned vendor directory.
 
+Cargo places packages in `vendor/crates/packages`. A package in a Git workspace can read files outside its own directory. Cargo omits those files during vendoring. The workspace declares these inputs under `[workspace.metadata.cranos.git-inputs]` in `Cargo.toml`. Each key selects one Git package. Each path starts at that package's manifest directory. The publisher copies regular data files from the locked Git revision and preserves their relative locations within `vendor/`. It rejects links and conflicting contents.
+
+The application build needs these inputs even when Cargo metadata succeeds. Cranpose reads a guide during its build. A second package embeds shared chat assets. CI restores a snapshot into an empty directory and runs `scripts/build_user.sh` with an empty Cargo home in offline mode. Earlier snapshots without these declarations can still build the default kernel. They may lack application inputs.
+
 ## Publish and restore
 
 The host needs a nightly compiler with rust-src. A publisher can fetch missing packages. The following example uses cached packages. The caller supplies an existing lockfile for a revision without a committed one. A tracked lockfile takes precedence and a conflicting input fails.

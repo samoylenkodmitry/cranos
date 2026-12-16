@@ -14,6 +14,30 @@ members = [
 # builds each member with its own target.
 default-members = ["crates/cranos-boot-info", "crates/cranos-llm"]
 
+# Cargo vendors each Git package separately. These build inputs live outside
+# their package directories. Paths start at the package's Cargo.toml.
+[workspace.metadata.cranos.git-inputs]
+desktop-app = [
+    "../../docs/guide.md",
+    "../liquid-reference/reference-content/account.png",
+    "../liquid-reference/reference-content/browse.png",
+    "../liquid-reference/reference-content/discover.png",
+    "../liquid-reference/reference-content/saved.png",
+    "../player-demo/assets/feed_clip_1.mp4",
+    "../player-demo/assets/feed_clip_2.mp4",
+    "../player-demo/assets/feed_clip_3.mp4",
+]
+perf-data = [
+    "../chat-assets/progress.svg",
+    "../chat-assets/spin.gif",
+    "../fonts/Roboto-Regular.ttf",
+    "../fonts/Roboto-Medium.ttf",
+    "../fonts/Roboto-Bold.ttf",
+]
+perf-compare-cranpose = [
+    "../../../crates/cranpose-ui-graphics/shaders/runtime_shader_prelude.wgsl",
+]
+
 [patch.crates-io]
 web-time = { path = "crates/cranos-web-time" }
 cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "2d181685ba09fb9406a6b6492919324d293aca15" }

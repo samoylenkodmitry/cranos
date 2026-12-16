@@ -1,24 +1,93 @@
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 pub static CLOCK: AtomicU64 = AtomicU64::new(1);
+static HEADLESS: AtomicBool = AtomicBool::new(false);
+
+/// Enables `INT 0x81` hosted worker syscalls for Rust `std` PAL hooks.
+/// GUI binaries leave this disabled so legacy `INT 0x80` framing stays unchanged.
+#[allow(dead_code)]
+pub fn enable_headless() {
+    HEADLESS.store(true, Ordering::Release);
+}
+
+#[inline(always)]
+unsafe fn worker_syscall(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "int 0x81",
+            inlateout("rax") nr => ret,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") a3,
+            clobber_abi("C"),
+        );
+    }
+    ret
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn cranos_clock_nanos() -> u64 {
-    CLOCK.load(Ordering::Relaxed)
+    if HEADLESS.load(Ordering::Acquire) {
+        unsafe { worker_syscall(cranos_runtime::worker::SYS_CLOCK_NANOS, 0, 0, 0, 0) as u64 }
+    } else {
+        CLOCK.load(Ordering::Relaxed)
+    }
 }
+
 #[unsafe(no_mangle)]
-pub extern "C" fn sys_write(_: u32, _: *const u8, _: usize) {}
-#[unsafe(no_mangle)]
-pub extern "C" fn sys_read(_: u32, _: *mut u8, _: usize) -> usize {
-    0
+pub extern "C" fn sys_write(fd: u32, ptr: *const u8, len: usize) {
+    if HEADLESS.load(Ordering::Acquire) && !ptr.is_null() && len > 0 {
+        let _ = unsafe {
+            worker_syscall(
+                cranos_runtime::worker::SYS_WRITE,
+                u64::from(fd),
+                ptr as u64,
+                len as u64,
+                0,
+            )
+        };
+    }
 }
+
 #[unsafe(no_mangle)]
-pub extern "C" fn sys_log(_: *const u8, _: usize) {}
+pub extern "C" fn sys_read(fd: u32, ptr: *mut u8, len: usize) -> usize {
+    if !HEADLESS.load(Ordering::Acquire) || ptr.is_null() || len == 0 {
+        return 0;
+    }
+    let ret = unsafe {
+        worker_syscall(
+            cranos_runtime::worker::SYS_READ,
+            u64::from(fd),
+            ptr as u64,
+            len as u64,
+            0,
+        )
+    };
+    if ret > 0 { ret as usize } else { 0 }
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn sys_panic(_: *const u8, _: usize) -> ! {
+pub extern "C" fn sys_log(ptr: *const u8, len: usize) {
+    sys_write(2, ptr, len);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sys_panic(ptr: *const u8, len: usize) -> ! {
+    sys_write(2, ptr, len);
+    if HEADLESS.load(Ordering::Acquire) {
+        let _ = unsafe { worker_syscall(cranos_runtime::worker::SYS_EXIT, 101, 0, 0, 0) };
+    }
     sys_halt()
 }
+
 #[unsafe(no_mangle)]
 pub extern "C" fn sys_halt() -> ! {
+    if HEADLESS.load(Ordering::Acquire) {
+        let _ = unsafe { worker_syscall(cranos_runtime::worker::SYS_EXIT, 0, 0, 0, 0) };
+    }
     unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }
 #[unsafe(no_mangle)]
@@ -62,22 +131,52 @@ pub unsafe extern "C" fn sys_alloc_words(nwords: usize) -> *mut u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sys_getenv(
-    _recv_buf: *mut u32,
-    _words: usize,
-    _varname: *const u8,
-    _varname_len: usize,
+    recv_buf: *mut u32,
+    words: usize,
+    varname: *const u8,
+    varname_len: usize,
 ) -> usize {
-    usize::MAX
+    if !HEADLESS.load(Ordering::Acquire) || varname.is_null() {
+        return usize::MAX;
+    }
+    let cap = if recv_buf.is_null() { 0 } else { words.saturating_mul(4) };
+    let ret = unsafe {
+        worker_syscall(
+            cranos_runtime::worker::SYS_GETENV,
+            varname as u64,
+            varname_len as u64,
+            recv_buf as u64,
+            cap as u64,
+        )
+    };
+    if ret >= 0 { ret as usize } else { usize::MAX }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sys_argc() -> usize {
-    0
+    if !HEADLESS.load(Ordering::Acquire) {
+        return 0;
+    }
+    let ret = unsafe { worker_syscall(cranos_runtime::worker::SYS_ARGC, 0, 0, 0, 0) };
+    if ret > 0 { ret as usize } else { 0 }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sys_argv(_out_words: *mut u32, _out_nwords: usize, _arg_index: usize) -> usize {
-    0
+pub extern "C" fn sys_argv(out_words: *mut u32, out_nwords: usize, arg_index: usize) -> usize {
+    if !HEADLESS.load(Ordering::Acquire) {
+        return 0;
+    }
+    let cap = if out_words.is_null() { 0 } else { out_nwords.saturating_mul(4) };
+    let ret = unsafe {
+        worker_syscall(
+            cranos_runtime::worker::SYS_ARGV,
+            arg_index as u64,
+            out_words as u64,
+            cap as u64,
+            0,
+        )
+    };
+    if ret >= 0 { ret as usize } else { 0 }
 }
 
 #[unsafe(no_mangle)]

@@ -14,3 +14,10 @@ cp "$ROOT/target/x86_64-cranos/release/schedule" "$ROOT/dist/schedule.elf"
 cp "$ROOT/target/x86_64-cranos/release/input" "$ROOT/dist/input.elf"
 cp "$ROOT/target/x86_64-cranos/release/cadence" "$ROOT/dist/cadence.elf"
 cp "$ROOT/target/x86_64-cranos/release/selected" "$ROOT/dist/selected.elf"
+# Build hosted Ring-3 headless worker against the dedicated hosted user target spec.
+RUSTFLAGS="-C link-arg=-T$ROOT/crates/cranos-user/app.ld --cfg getrandom_backend=\"custom\"" \
+    cargo +nightly build -p cranos-user --bin worker --release \
+    --target "$ROOT/x86_64-unknown-cranos.json" \
+    -Z json-target-spec -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem \
+    --manifest-path "$ROOT/Cargo.toml"
+cp "$ROOT/target/x86_64-unknown-cranos/release/worker" "$ROOT/dist/worker.elf"

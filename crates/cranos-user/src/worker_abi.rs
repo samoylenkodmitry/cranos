@@ -1,0 +1,176 @@
+//! Thin Ring-3 `INT 0x81` syscall wrappers for hosted CranOS workers (`x86_64-unknown-cranos`).
+#![allow(dead_code)]
+
+use core::arch::asm;
+
+pub use cranos_runtime::worker::*;
+
+#[inline(always)]
+pub unsafe fn syscall0(nr: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "int 0x81",
+            inlateout("rax") nr => ret,
+            clobber_abi("C"),
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+pub unsafe fn syscall1(nr: u64, a0: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "int 0x81",
+            inlateout("rax") nr => ret,
+            in("rdi") a0,
+            clobber_abi("C"),
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+pub unsafe fn syscall2(nr: u64, a0: u64, a1: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "int 0x81",
+            inlateout("rax") nr => ret,
+            in("rdi") a0,
+            in("rsi") a1,
+            clobber_abi("C"),
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+pub unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "int 0x81",
+            inlateout("rax") nr => ret,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            clobber_abi("C"),
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+pub unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "int 0x81",
+            inlateout("rax") nr => ret,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") a3,
+            clobber_abi("C"),
+        );
+    }
+    ret
+}
+
+pub fn exit(code: i32) -> ! {
+    unsafe {
+        let _ = syscall1(SYS_EXIT, (code & 0xff) as u64);
+        asm!("ud2", options(noreturn));
+    }
+}
+
+pub fn write(fd: u64, data: &[u8]) -> i64 {
+    unsafe { syscall3(SYS_WRITE, fd, data.as_ptr() as u64, data.len() as u64) }
+}
+
+pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
+    unsafe { syscall3(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64) }
+}
+
+pub fn open(path: &str, flags: u64) -> i64 {
+    unsafe { syscall3(SYS_OPEN, path.as_ptr() as u64, path.len() as u64, flags) }
+}
+
+pub fn close(fd: u64) -> i64 {
+    unsafe { syscall1(SYS_CLOSE, fd) }
+}
+
+pub fn seek(fd: u64, offset: i64, whence: u64) -> i64 {
+    unsafe { syscall3(SYS_SEEK, fd, offset as u64, whence) }
+}
+
+pub fn stat(path: &str) -> i64 {
+    unsafe { syscall2(SYS_STAT, path.as_ptr() as u64, path.len() as u64) }
+}
+
+pub fn remove(path: &str) -> i64 {
+    unsafe { syscall2(SYS_REMOVE, path.as_ptr() as u64, path.len() as u64) }
+}
+
+pub fn list(prefix: &str, buf: &mut [u8]) -> i64 {
+    unsafe {
+        syscall4(
+            SYS_LIST,
+            prefix.as_ptr() as u64,
+            prefix.len() as u64,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+        )
+    }
+}
+
+pub fn argc() -> i64 {
+    unsafe { syscall0(SYS_ARGC) }
+}
+
+pub fn argv(index: usize, buf: &mut [u8]) -> i64 {
+    unsafe { syscall3(SYS_ARGV, index as u64, buf.as_mut_ptr() as u64, buf.len() as u64) }
+}
+
+pub fn getenv(key: &str, buf: &mut [u8]) -> i64 {
+    unsafe {
+        syscall4(
+            SYS_GETENV,
+            key.as_ptr() as u64,
+            key.len() as u64,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+        )
+    }
+}
+
+pub fn clock_nanos() -> u64 {
+    unsafe { syscall0(SYS_CLOCK_NANOS) as u64 }
+}
+
+pub fn mmap(pages: usize) -> i64 {
+    unsafe { syscall1(SYS_MMAP, pages as u64) }
+}
+
+pub fn munmap(va: u64, pages: usize) -> i64 {
+    unsafe { syscall2(SYS_MUNMAP, va, pages as u64) }
+}
+
+pub fn set_tls(va: u64) -> i64 {
+    unsafe { syscall1(SYS_SET_TLS, va) }
+}
+
+pub fn spawn_wait(req: &[u8], out: &mut [u8]) -> i64 {
+    unsafe {
+        syscall4(
+            SYS_SPAWN_WAIT,
+            req.as_ptr() as u64,
+            req.len() as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+        )
+    }
+}

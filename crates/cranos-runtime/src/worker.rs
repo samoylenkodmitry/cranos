@@ -1,0 +1,578 @@
+//! Headless Ring-3 native worker ABI, memory bounds, and scoped workspace VFS (Track F Stage 1).
+//!
+//! Pure `no_std` contract shared between the CranOS kernel process host and hosted Ring-3
+//! user programs (`x86_64-unknown-cranos`). All paths stay strictly scoped to an owned
+//! workspace with zero ambient host filesystem access.
+
+use alloc::{
+    collections::BTreeMap,
+    string::{String, ToString},
+    vec::Vec,
+};
+
+use crate::elf;
+use crate::process::BASE;
+
+/// ABI version passed in `rdi` to headless worker `_start(version)`.
+pub const WORKER_ABI_VERSION: u64 = 0x4352_574B_0001_0001; // "CRWK" v1.1
+
+/// Virtual address layout inside private `PML4[1]` (`0x80_0000_0000 .. 0x100_0000_0000`).
+pub const WORKER_PAGE: usize = 4096;
+pub const WORKER_IMAGE_START: u64 = BASE + (2 << 20);
+pub const WORKER_IMAGE_END: u64 = BASE + (512 << 20);
+pub const WORKER_IMAGE_LIMIT: usize = 256 << 20;
+pub const WORKER_STACK_LEN: usize = 8 << 20;
+pub const WORKER_STACK_BASE: u64 = BASE + (512 << 20) + (8 << 20);
+pub const WORKER_STACK_TOP: u64 = WORKER_STACK_BASE + WORKER_STACK_LEN as u64;
+pub const WORKER_MMAP_BASE: u64 = BASE + (544 << 20);
+pub const WORKER_MMAP_END: u64 = BASE + (4 << 30);
+pub const WORKER_USER_END: u64 = BASE + (512u64 << 30);
+
+/// Default per-process dynamic memory cap (256 MiB) and spawn nesting ceiling.
+pub const DEFAULT_MEMORY_LIMIT: usize = 256 << 20;
+pub const DEFAULT_WORKSPACE_FILES: usize = 1024;
+pub const DEFAULT_WORKSPACE_BYTES: usize = 128 << 20;
+pub const MAX_STDIO_BYTES: usize = 256 * 1024;
+pub const MAX_OPEN_FDS: usize = 64;
+pub const MAX_SPAWN_DEPTH: u8 = 4;
+pub const MAX_SPAWN_ARGS: usize = 64;
+pub const MAX_SPAWN_ENVS: usize = 64;
+
+/// `INT 0x81` syscall numbers (`rax`).
+pub const SYS_EXIT: u64 = 1;
+pub const SYS_WRITE: u64 = 2;
+pub const SYS_READ: u64 = 3;
+pub const SYS_OPEN: u64 = 4;
+pub const SYS_CLOSE: u64 = 5;
+pub const SYS_SEEK: u64 = 6;
+pub const SYS_STAT: u64 = 7;
+pub const SYS_REMOVE: u64 = 8;
+pub const SYS_LIST: u64 = 9;
+pub const SYS_ARGC: u64 = 10;
+pub const SYS_ARGV: u64 = 11;
+pub const SYS_GETENV: u64 = 12;
+pub const SYS_CLOCK_NANOS: u64 = 13;
+pub const SYS_MMAP: u64 = 14;
+pub const SYS_MUNMAP: u64 = 15;
+pub const SYS_SET_TLS: u64 = 16;
+pub const SYS_SPAWN_WAIT: u64 = 17;
+
+/// Open flags (`SYS_OPEN` `rdx`).
+pub const O_RDONLY: u64 = 0;
+pub const O_WRONLY: u64 = 1;
+pub const O_RDWR: u64 = 2;
+pub const O_ACCMODE: u64 = 3;
+pub const O_CREAT: u64 = 0x40;
+pub const O_TRUNC: u64 = 0x200;
+pub const O_APPEND: u64 = 0x400;
+
+/// Seek origins (`SYS_SEEK` `rdx`).
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
+
+/// Reserved stdio descriptors.
+pub const FD_STDIN: u64 = 0;
+pub const FD_STDOUT: u64 = 1;
+pub const FD_STDERR: u64 = 2;
+pub const FD_FIRST_FILE: u64 = 3;
+
+/// Negative errno replies returned in `rax`.
+pub const EPERM: i64 = -1;
+pub const ENOENT: i64 = -2;
+pub const EIO: i64 = -5;
+pub const EBADF: i64 = -9;
+pub const EAGAIN: i64 = -11;
+pub const ENOMEM: i64 = -12;
+pub const EACCES: i64 = -13;
+pub const EFAULT: i64 = -14;
+pub const EEXIST: i64 = -17;
+pub const EINVAL: i64 = -22;
+pub const EMFILE: i64 = -24;
+pub const ENOSPC: i64 = -28;
+pub const ENAMETOOLONG: i64 = -36;
+pub const ENOSYS: i64 = -38;
+pub const ELOOP: i64 = -40;
+
+/// Fixed 16-byte header written at the start of `SYS_SPAWN_WAIT`'s output buffer.
+pub const SPAWN_REPLY_HEADER: usize = 16;
+
+/// Validates a statically linked Ring-3 worker ELF64 image with strict W^X enforcement.
+pub fn worker_image(bytes: &[u8]) -> Result<elf::Image, String> {
+    if bytes.len() > WORKER_IMAGE_LIMIT {
+        return Err(String::from("worker image exceeds 256 MiB"));
+    }
+    let image = elf::parse(bytes)?;
+    if image.dynamic {
+        return Err(String::from("expected a statically linked worker executable"));
+    }
+    let mut next = WORKER_IMAGE_START;
+    let mut found_entry = false;
+    for segment in &image.segments {
+        if segment.writable && segment.executable {
+            return Err(String::from("worker segment violates W^X"));
+        }
+        let end = segment
+            .start
+            .checked_add(segment.len as u64)
+            .ok_or("worker address overflow")?;
+        if segment.start % (WORKER_PAGE as u64) != 0
+            || segment.start < next
+            || end > WORKER_IMAGE_END
+        {
+            return Err(String::from("overlapping, unaligned or out-of-range worker segment"));
+        }
+        if segment.executable
+            && (segment.start..segment.start + segment.file_len as u64).contains(&image.entry)
+        {
+            found_entry = true;
+        }
+        next = end.next_multiple_of(WORKER_PAGE as u64);
+    }
+    if !found_entry {
+        return Err(String::from("worker entry must point into executable file bytes"));
+    }
+    Ok(image)
+}
+
+/// Validates a canonical user-space address allowed for TLS (`FS_BASE`).
+pub const fn is_valid_tls_base(va: u64) -> bool {
+    va == 0 || (va >= BASE && va < WORKER_USER_END)
+}
+
+/// Validates a relative scoped workspace path (no traversal, leading `/`, or control characters).
+pub fn is_valid_rel_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 240
+        && !path.chars().any(char::is_control)
+        && !path.split('/').any(|seg| matches!(seg, "" | "." | ".."))
+}
+
+fn paths_collide(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Owned, quota-enforced workspace file store shared only with the active worker tree.
+#[derive(Clone, Debug)]
+pub struct Workspace {
+    files: BTreeMap<String, Vec<u8>>,
+    total_bytes: usize,
+    max_files: usize,
+    max_bytes: usize,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self::new(DEFAULT_WORKSPACE_FILES, DEFAULT_WORKSPACE_BYTES)
+    }
+}
+
+impl Workspace {
+    pub fn new(max_files: usize, max_bytes: usize) -> Self {
+        Self {
+            files: BTreeMap::new(),
+            total_bytes: 0,
+            max_files,
+            max_bytes,
+        }
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn get(&self, path: &str) -> Option<&[u8]> {
+        self.files.get(path).map(Vec::as_slice)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.files.iter().map(|(k, v)| (k.as_str(), v.as_slice()))
+    }
+
+    pub fn into_files(self) -> Vec<(String, Vec<u8>)> {
+        self.files.into_iter().collect()
+    }
+
+    /// Inserts or replaces a file while enforcing path safety, directory collision checks, and
+    /// file-count / byte quotas.
+    pub fn insert(&mut self, path: &str, data: Vec<u8>) -> Result<(), i64> {
+        if !is_valid_rel_path(path) {
+            return Err(if path.len() > 240 { ENAMETOOLONG } else { EINVAL });
+        }
+        let existing_len = if let Some(prev) = self.files.get(path) {
+            prev.len()
+        } else {
+            if self.files.len() >= self.max_files {
+                return Err(ENOSPC);
+            }
+            if self.files.keys().any(|k| paths_collide(k, path)) {
+                return Err(EEXIST);
+            }
+            0
+        };
+        let next_total = self
+            .total_bytes
+            .saturating_sub(existing_len)
+            .checked_add(data.len())
+            .ok_or(ENOSPC)?;
+        if next_total > self.max_bytes {
+            return Err(ENOSPC);
+        }
+        self.total_bytes = next_total;
+        self.files.insert(path.to_string(), data);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, path: &str) -> Result<(), i64> {
+        if !is_valid_rel_path(path) {
+            return Err(EINVAL);
+        }
+        let Some(removed) = self.files.remove(path) else {
+            return Err(ENOENT);
+        };
+        self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+        Ok(())
+    }
+
+    /// Formats a deterministic sorted newline-separated list of files matching `prefix`.
+    pub fn list_matching(&self, prefix: &str) -> Result<Vec<u8>, i64> {
+        let prefix = prefix.trim_end_matches('/');
+        if !prefix.is_empty() && !is_valid_rel_path(prefix) {
+            return Err(EINVAL);
+        }
+        let mut out = Vec::new();
+        for key in self.files.keys() {
+            let matches = prefix.is_empty()
+                || key == prefix
+                || key
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if matches {
+                out.extend_from_slice(key.as_bytes());
+                out.push(b'\n');
+            }
+        }
+        Ok(out)
+    }
+
+    fn write_at(&mut self, path: &str, offset: usize, data: &[u8]) -> Result<usize, i64> {
+        let Some(existing) = self.files.get_mut(path) else {
+            return Err(ENOENT);
+        };
+        let end = offset.checked_add(data.len()).ok_or(ENOSPC)?;
+        let growth = end.saturating_sub(existing.len());
+        let next_total = self.total_bytes.checked_add(growth).ok_or(ENOSPC)?;
+        if next_total > self.max_bytes {
+            return Err(ENOSPC);
+        }
+        if end > existing.len() {
+            existing.resize(end, 0);
+            self.total_bytes = next_total;
+        }
+        existing[offset..end].copy_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn truncate(&mut self, path: &str) -> Result<(), i64> {
+        let Some(existing) = self.files.get_mut(path) else {
+            return Err(ENOENT);
+        };
+        self.total_bytes = self.total_bytes.saturating_sub(existing.len());
+        existing.clear();
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OpenEntry {
+    path: String,
+    cursor: usize,
+    readable: bool,
+    writable: bool,
+    append: bool,
+}
+
+/// Per-process descriptor table strictly scoped to an attached [`Workspace`].
+#[derive(Clone, Debug)]
+pub struct FdTable {
+    slots: [Option<OpenEntry>; MAX_OPEN_FDS],
+}
+
+impl Default for FdTable {
+    fn default() -> Self {
+        Self {
+            slots: [const { None }; MAX_OPEN_FDS],
+        }
+    }
+}
+
+impl FdTable {
+    pub fn open(&mut self, ws: &mut Workspace, path: &str, flags: u64) -> Result<u64, i64> {
+        if !is_valid_rel_path(path) {
+            return Err(if path.len() > 240 { ENAMETOOLONG } else { EINVAL });
+        }
+        let known_mask = O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND;
+        if flags & !known_mask != 0 {
+            return Err(EINVAL);
+        }
+        let acc = flags & O_ACCMODE;
+        let (readable, writable) = match acc {
+            O_RDONLY => (true, false),
+            O_WRONLY => (false, true),
+            O_RDWR => (true, true),
+            _ => return Err(EINVAL),
+        };
+        let create = flags & O_CREAT != 0;
+        let trunc = flags & O_TRUNC != 0;
+        let append = flags & O_APPEND != 0;
+        if (create || trunc || append) && !writable {
+            return Err(EACCES);
+        }
+        let Some(slot_idx) = self.slots.iter().position(Option::is_none) else {
+            return Err(EMFILE);
+        };
+        if ws.get(path).is_none() {
+            if !create {
+                return Err(ENOENT);
+            }
+            ws.insert(path, Vec::new())?;
+        } else if trunc {
+            ws.truncate(path)?;
+        }
+        let cursor = if append {
+            ws.get(path).map_or(0, <[u8]>::len)
+        } else {
+            0
+        };
+        self.slots[slot_idx] = Some(OpenEntry {
+            path: path.to_string(),
+            cursor,
+            readable,
+            writable,
+            append,
+        });
+        Ok(FD_FIRST_FILE + slot_idx as u64)
+    }
+
+    fn slot_mut(&mut self, fd: u64) -> Result<&mut OpenEntry, i64> {
+        if fd < FD_FIRST_FILE {
+            return Err(EBADF);
+        }
+        let idx = (fd - FD_FIRST_FILE) as usize;
+        self.slots.get_mut(idx).and_then(Option::as_mut).ok_or(EBADF)
+    }
+
+    pub fn close(&mut self, fd: u64) -> Result<(), i64> {
+        if fd < FD_FIRST_FILE {
+            return Err(EBADF);
+        }
+        let idx = (fd - FD_FIRST_FILE) as usize;
+        let slot = self.slots.get_mut(idx).ok_or(EBADF)?;
+        if slot.is_none() {
+            return Err(EBADF);
+        }
+        *slot = None;
+        Ok(())
+    }
+
+    pub fn read(&mut self, ws: &Workspace, fd: u64, out: &mut [u8]) -> Result<usize, i64> {
+        let entry = self.slot_mut(fd)?;
+        if !entry.readable {
+            return Err(EACCES);
+        }
+        let data = ws.get(&entry.path).ok_or(ENOENT)?;
+        if entry.cursor >= data.len() {
+            return Ok(0);
+        }
+        let avail = &data[entry.cursor..];
+        let take = avail.len().min(out.len());
+        out[..take].copy_from_slice(&avail[..take]);
+        entry.cursor += take;
+        Ok(take)
+    }
+
+    pub fn write(&mut self, ws: &mut Workspace, fd: u64, data: &[u8]) -> Result<usize, i64> {
+        let entry = self.slot_mut(fd)?;
+        if !entry.writable {
+            return Err(EACCES);
+        }
+        if entry.append {
+            entry.cursor = ws.get(&entry.path).ok_or(ENOENT)?.len();
+        }
+        let written = ws.write_at(&entry.path, entry.cursor, data)?;
+        entry.cursor += written;
+        Ok(written)
+    }
+
+    pub fn seek(&mut self, ws: &Workspace, fd: u64, offset: i64, whence: u64) -> Result<u64, i64> {
+        let entry = self.slot_mut(fd)?;
+        let len = ws.get(&entry.path).ok_or(ENOENT)?.len() as i64;
+        let base = match whence {
+            SEEK_SET => 0i64,
+            SEEK_CUR => entry.cursor as i64,
+            SEEK_END => len,
+            _ => return Err(EINVAL),
+        };
+        let next = base.checked_add(offset).ok_or(EINVAL)?;
+        if next < 0 {
+            return Err(EINVAL);
+        }
+        entry.cursor = usize::try_from(next).map_err(|_| EINVAL)?;
+        Ok(next as u64)
+    }
+
+    pub fn open_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+}
+
+/// Decoded request passed via `SYS_SPAWN_WAIT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnRequest {
+    pub elf_path: String,
+    pub args: Vec<String>,
+    pub envs: Vec<(String, String)>,
+}
+
+/// Encodes a [`SpawnRequest`] into the flat binary wire format accepted by `SYS_SPAWN_WAIT`.
+pub fn encode_spawn_request(elf_path: &str, args: &[&str], envs: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(elf_path.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(args.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(envs.len() as u32).to_le_bytes());
+    out.extend_from_slice(elf_path.as_bytes());
+    for arg in args {
+        out.extend_from_slice(&(arg.len() as u32).to_le_bytes());
+        out.extend_from_slice(arg.as_bytes());
+    }
+    for (k, v) in envs {
+        let pair_len = k.len() + 1 + v.len();
+        out.extend_from_slice(&(pair_len as u32).to_le_bytes());
+        out.extend_from_slice(k.as_bytes());
+        out.push(b'=');
+        out.extend_from_slice(v.as_bytes());
+    }
+    out
+}
+
+/// Decodes and validates a `SYS_SPAWN_WAIT` wire payload.
+pub fn decode_spawn_request(mut raw: &[u8]) -> Result<SpawnRequest, i64> {
+    fn take<'a>(raw: &mut &'a [u8], len: usize) -> Result<&'a [u8], i64> {
+        let (head, tail) = raw.split_at_checked(len).ok_or(EINVAL)?;
+        *raw = tail;
+        Ok(head)
+    }
+    fn take_u32(raw: &mut &[u8]) -> Result<usize, i64> {
+        let b = take(raw, 4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    }
+    let path_len = take_u32(&mut raw)?;
+    let argc = take_u32(&mut raw)?;
+    let envc = take_u32(&mut raw)?;
+    if argc > MAX_SPAWN_ARGS || envc > MAX_SPAWN_ENVS {
+        return Err(EINVAL);
+    }
+    let elf_path = core::str::from_utf8(take(&mut raw, path_len)?)
+        .map_err(|_| EINVAL)?
+        .to_string();
+    if !is_valid_rel_path(&elf_path) {
+        return Err(EINVAL);
+    }
+    let mut args = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        let len = take_u32(&mut raw)?;
+        let s = core::str::from_utf8(take(&mut raw, len)?).map_err(|_| EINVAL)?;
+        args.push(s.to_string());
+    }
+    let mut envs = Vec::with_capacity(envc);
+    for _ in 0..envc {
+        let len = take_u32(&mut raw)?;
+        let s = core::str::from_utf8(take(&mut raw, len)?).map_err(|_| EINVAL)?;
+        let Some((k, v)) = s.split_once('=') else {
+            return Err(EINVAL);
+        };
+        if k.is_empty() {
+            return Err(EINVAL);
+        }
+        envs.push((k.to_string(), v.to_string()));
+    }
+    if !raw.is_empty() {
+        return Err(EINVAL);
+    }
+    Ok(SpawnRequest {
+        elf_path,
+        args,
+        envs,
+    })
+}
+
+/// Structured child completion summary returned in `SYS_SPAWN_WAIT`'s output buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnReply {
+    pub exit_code: i32,
+    pub fault_vector: u32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Serializes a child worker's status + captured stdout/stderr into `out` (bounded to `out.len()`).
+pub fn encode_spawn_reply(
+    exit_code: i32,
+    fault_vector: u32,
+    stdout: &[u8],
+    stderr: &[u8],
+    out: &mut [u8],
+) -> Result<usize, i64> {
+    if out.len() < SPAWN_REPLY_HEADER {
+        return Err(ENOSPC);
+    }
+    let body_cap = out.len() - SPAWN_REPLY_HEADER;
+    let out_take = stdout.len().min(body_cap);
+    let err_take = stderr.len().min(body_cap - out_take);
+    out[0..4].copy_from_slice(&exit_code.to_le_bytes());
+    out[4..8].copy_from_slice(&fault_vector.to_le_bytes());
+    out[8..12].copy_from_slice(&(out_take as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&(err_take as u32).to_le_bytes());
+    out[16..16 + out_take].copy_from_slice(&stdout[..out_take]);
+    out[16 + out_take..16 + out_take + err_take].copy_from_slice(&stderr[..err_take]);
+    Ok(SPAWN_REPLY_HEADER + out_take + err_take)
+}
+
+/// Decodes a `SYS_SPAWN_WAIT` reply buffer written by the kernel.
+pub fn decode_spawn_reply(raw: &[u8]) -> Result<SpawnReply, i64> {
+    if raw.len() < SPAWN_REPLY_HEADER {
+        return Err(EINVAL);
+    }
+    let exit_code = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let fault_vector = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let out_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    let err_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+    let total = SPAWN_REPLY_HEADER
+        .checked_add(out_len)
+        .and_then(|n| n.checked_add(err_len))
+        .ok_or(EINVAL)?;
+    if total > raw.len() {
+        return Err(EINVAL);
+    }
+    Ok(SpawnReply {
+        exit_code,
+        fault_vector,
+        stdout: raw[16..16 + out_len].to_vec(),
+        stderr: raw[16 + out_len..total].to_vec(),
+    })
+}
+
+/// Appends `data` to a bounded stdio capture buffer without exceeding `limit`.
+pub fn append_bounded_stdio(buf: &mut Vec<u8>, data: &[u8], limit: usize) -> usize {
+    let remaining = limit.saturating_sub(buf.len());
+    let keep = data.len().min(remaining);
+    buf.extend_from_slice(&data[..keep]);
+    // Report full byte count written so verbose workers never spin retrying truncated stdout writes.
+    data.len()
+}

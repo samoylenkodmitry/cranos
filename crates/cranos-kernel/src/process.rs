@@ -15,19 +15,19 @@ pub fn allocated() -> usize {
     ALLOCATED.load(Ordering::Relaxed)
 }
 
-const PAGE: usize = 4096;
+pub(crate) const PAGE: usize = 4096;
 const STACK: u64 = BASE + (66 << 20);
 const STACK_LEN: usize = 2 << 20;
 const EXCHANGE: u64 = BASE + (70 << 20);
 const EXIT: u64 = BASE + PAGE as u64;
 const USER: u64 = 4;
-const WRITE: u64 = 2;
+pub(crate) const WRITE: u64 = 2;
 const PRESENT: u64 = 1;
-const NX: u64 = 1 << 63;
+pub(crate) const NX: u64 = 1 << 63;
 const TABLE: u64 = PRESENT | USER | WRITE;
 const MASK: u64 = 0x000f_ffff_ffff_f000;
 
-struct Pages {
+pub(crate) struct Pages {
     address: usize,
     len: usize,
 }
@@ -46,10 +46,13 @@ impl Pages {
             len,
         })
     }
-    fn bytes(&mut self) -> &mut [u8] {
+    pub(crate) fn bytes(&mut self) -> &mut [u8] {
         // The allocator returns page-aligned identity-mapped kernel memory.
         // A user entry never runs while a slice into these pages is live.
         unsafe { core::slice::from_raw_parts_mut(self.address as *mut u8, self.len) }
+    }
+    fn bytes_ref(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.address as *const u8, self.len) }
     }
     fn page(&mut self) -> &mut [u64; 512] {
         debug_assert_eq!(self.len, PAGE);
@@ -67,15 +70,22 @@ impl Drop for Pages {
     }
 }
 
-struct Space {
-    root: Pages,
-    _directory: Pages,
-    middle: Pages,
-    tables: Vec<Pages>,
-    regions: Vec<Pages>,
+struct Region {
+    va: u64,
+    writable: bool,
+    dynamic: bool,
+    pages: Pages,
 }
 
-fn current_root() -> u64 {
+pub(crate) struct Space {
+    root: Pages,
+    directory: Pages,
+    pds: Vec<Pages>,
+    tables: Vec<Pages>,
+    regions: Vec<Region>,
+}
+
+pub(crate) fn current_root() -> u64 {
     let root: u64;
     unsafe {
         asm!("mov {}, cr3",out(reg) root,options(nostack,preserves_flags));
@@ -84,10 +94,10 @@ fn current_root() -> u64 {
 }
 
 impl Space {
-    fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         let mut root = Pages::new(PAGE)?;
         let mut directory = Pages::new(PAGE)?;
-        let middle = Pages::new(PAGE)?;
+        let pd0 = Pages::new(PAGE)?;
         // Share supervisor mappings only. The process cannot address the
         // bootstrap sandbox or any other process.
         let host = (current_root() & MASK) as *const u64;
@@ -95,42 +105,211 @@ impl Space {
             *entry = unsafe { host.add(i).read_volatile() } & !USER;
         }
         root.page()[1] = directory.address as u64 | TABLE;
-        directory.page()[0] = middle.address as u64 | TABLE;
+        directory.page()[0] = pd0.address as u64 | TABLE;
         Ok(Self {
             root,
-            _directory: directory,
-            middle,
+            directory,
+            pds: alloc::vec![pd0],
             tables: Vec::new(),
             regions: Vec::new(),
         })
     }
 
-    fn map(&mut self, va: u64, len: usize, flags: u64) -> Result<usize, String> {
+    pub(crate) fn root_address(&self) -> usize {
+        self.root.address
+    }
+
+    fn pte_slot(&mut self, va: u64, allocate: bool) -> Result<Option<*mut u64>, String> {
+        let rel = va
+            .checked_sub(BASE)
+            .ok_or_else(|| String::from("outside application region"))?;
+        let pdpt_idx = (rel >> 30) as usize;
+        let pd_idx = ((rel >> 21) & 511) as usize;
+        let pt_idx = ((rel >> 12) & 511) as usize;
+        if pdpt_idx >= 512 {
+            return Err("outside application region".into());
+        }
+        let pd_entry = &mut self.directory.page()[pdpt_idx];
+        if *pd_entry == 0 {
+            if !allocate {
+                return Ok(None);
+            }
+            let pd = Pages::new(PAGE)?;
+            *pd_entry = pd.address as u64 | TABLE;
+            self.pds.push(pd);
+        }
+        // Only this root's private page directories are reachable through directory.
+        let pd_link = unsafe { &mut *((*pd_entry & MASK) as *mut u64).add(pd_idx) };
+        if *pd_link == 0 {
+            if !allocate {
+                return Ok(None);
+            }
+            let table = Pages::new(PAGE)?;
+            *pd_link = table.address as u64 | TABLE;
+            self.tables.push(table);
+        }
+        let pt_slot = unsafe { ((*pd_link & MASK) as *mut u64).add(pt_idx) };
+        Ok(Some(pt_slot))
+    }
+
+    pub(crate) fn map(&mut self, va: u64, len: usize, flags: u64) -> Result<usize, String> {
+        self.map_inner(va, len, flags, false)
+    }
+
+    fn map_inner(&mut self, va: u64, len: usize, flags: u64, dynamic: bool) -> Result<usize, String> {
+        if va % PAGE as u64 != 0 || len == 0 {
+            return Err("invalid mapping alignment or length".into());
+        }
         let region = Pages::new(len)?;
+        // Validate the entire range is free before installing any PTEs so partial failures never leak mappings.
         for offset in (0..region.len).step_by(PAGE) {
-            let addr = (va - BASE) as usize + offset;
-            let index = addr >> 21;
-            if index >= 512 {
-                return Err("outside application region".into());
-            }
-            let link = &mut self.middle.page()[index];
-            if *link == 0 {
-                let table = Pages::new(PAGE)?;
-                *link = table.address as u64 | TABLE;
-                self.tables.push(table);
-            }
-            // Only this root's private tables are reachable through middle.
-            let slot = unsafe { &mut *((*link & MASK) as *mut u64).add((addr >> 12) & 511) };
-            if *slot != 0 {
+            let page_va = va
+                .checked_add(offset as u64)
+                .ok_or_else(|| String::from("application address overflow"))?;
+            if let Some(slot) = self.pte_slot(page_va, false)?
+                && unsafe { *slot } != 0
+            {
                 return Err("duplicate application mapping".into());
             }
-            *slot = (region.address + offset) as u64 | flags | PRESENT | USER;
         }
-        self.regions.push(region);
+        for offset in (0..region.len).step_by(PAGE) {
+            let page_va = va + offset as u64;
+            let slot = match self.pte_slot(page_va, true) {
+                Ok(Some(slot)) => slot,
+                err => {
+                    // Roll back any PTEs already installed for this region before dropping `region`.
+                    for undo in (0..offset).step_by(PAGE) {
+                        if let Ok(Some(prev)) = self.pte_slot(va + undo as u64, false) {
+                            unsafe {
+                                *prev = 0;
+                            }
+                        }
+                    }
+                    return Err(err.err().unwrap_or_else(|| String::from("allocated PTE slot")));
+                }
+            };
+            unsafe {
+                *slot = (region.address + offset) as u64 | flags | PRESENT | USER;
+            }
+        }
+        self.regions.push(Region {
+            va,
+            writable: flags & WRITE != 0,
+            dynamic,
+            pages: region,
+        });
         Ok(self.regions.len() - 1)
     }
-    fn bytes(&self) -> usize {
-        (self.tables.len() + 3) * PAGE + self.regions.iter().map(|p| p.len).sum::<usize>()
+
+    pub(crate) fn region_bytes_mut(&mut self, index: usize) -> &mut [u8] {
+        self.regions[index].pages.bytes()
+    }
+
+    /// Allocates and maps `pages` zeroed RW+NX dynamic pages at `va`, enforcing `memory_limit`.
+    pub(crate) fn map_dynamic(
+        &mut self,
+        va: u64,
+        pages: usize,
+        memory_limit: usize,
+    ) -> Result<(), String> {
+        let len = pages
+            .checked_mul(PAGE)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| String::from("invalid page count"))?;
+        if self.bytes().saturating_add(len) > memory_limit {
+            return Err("process memory limit exceeded".into());
+        }
+        self.map_inner(va, len, WRITE | NX, true)?;
+        Ok(())
+    }
+
+    /// Unmaps and frees an exact dynamic mapping created via [`Self::map_dynamic`].
+    pub(crate) fn unmap_dynamic(&mut self, va: u64, pages: usize) -> Result<(), ()> {
+        let len = pages.checked_mul(PAGE).filter(|&n| n > 0).ok_or(())?;
+        let Some(pos) = self
+            .regions
+            .iter()
+            .position(|r| r.dynamic && r.va == va && r.pages.len == len)
+        else {
+            return Err(());
+        };
+        for offset in (0..len).step_by(PAGE) {
+            if let Ok(Some(slot)) = self.pte_slot(va + offset as u64, false) {
+                unsafe {
+                    *slot = 0;
+                }
+            }
+        }
+        self.regions.swap_remove(pos);
+        Ok(())
+    }
+
+    /// Copies bytes out of mapped user virtual memory safely without switching CR3.
+    pub(crate) fn read_user(&self, va: u64, len: usize) -> Option<Vec<u8>> {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let end = va.checked_add(len as u64)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).ok()?;
+        let mut cur = va;
+        while cur < end {
+            let region = self
+                .regions
+                .iter()
+                .find(|r| cur >= r.va && cur < r.va + r.pages.len as u64)?;
+            let reg_off = (cur - region.va) as usize;
+            let avail = region.pages.len - reg_off;
+            let take = avail.min((end - cur) as usize);
+            out.extend_from_slice(&region.pages.bytes_ref()[reg_off..reg_off + take]);
+            cur += take as u64;
+        }
+        Some(out)
+    }
+
+    /// Copies bytes into mapped writable user virtual memory safely without switching CR3.
+    pub(crate) fn write_user(&mut self, va: u64, src: &[u8]) -> bool {
+        if src.is_empty() {
+            return true;
+        }
+        let Some(end) = va.checked_add(src.len() as u64) else {
+            return false;
+        };
+        // Pre-validate every segment is mapped and writable so failed writes never partially mutate user memory.
+        let mut cur = va;
+        while cur < end {
+            let Some(region) = self
+                .regions
+                .iter()
+                .find(|r| r.writable && cur >= r.va && cur < r.va + r.pages.len as u64)
+            else {
+                return false;
+            };
+            let take = (region.va + region.pages.len as u64 - cur).min(end - cur);
+            cur += take;
+        }
+        let mut cur = va;
+        let mut off = 0usize;
+        while cur < end {
+            let idx = self
+                .regions
+                .iter()
+                .position(|r| r.writable && cur >= r.va && cur < r.va + r.pages.len as u64)
+                .expect("validated writable region");
+            let reg_off = (cur - self.regions[idx].va) as usize;
+            let avail = self.regions[idx].pages.len - reg_off;
+            let take = avail.min(src.len() - off);
+            self.regions[idx].pages.bytes()[reg_off..reg_off + take]
+                .copy_from_slice(&src[off..off + take]);
+            cur += take as u64;
+            off += take;
+        }
+        true
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        (self.tables.len() + self.pds.len() + 2) * PAGE
+            + self.regions.iter().map(|r| r.pages.len).sum::<usize>()
     }
 }
 
@@ -217,7 +396,7 @@ impl Process {
         let image = abi::image(bytes)?;
         let mut space = Space::new()?;
         let exit = space.map(EXIT, PAGE, 0)?;
-        space.regions[exit].bytes()[..4].copy_from_slice(&[0xcd, 0x80, 0x0f, 0x0b]);
+        space.region_bytes_mut(exit)[..4].copy_from_slice(&[0xcd, 0x80, 0x0f, 0x0b]);
         for s in &image.segments {
             let protection = if s.executable {
                 0
@@ -227,7 +406,7 @@ impl Process {
                 NX
             };
             let i = space.map(s.start, s.len, protection)?;
-            space.regions[i].bytes()[..s.file_len]
+            space.region_bytes_mut(i)[..s.file_len]
                 .copy_from_slice(&bytes[s.file..s.file + s.file_len]);
         }
         let stack = space.map(STACK, STACK_LEN, WRITE | NX)?;
@@ -292,7 +471,7 @@ impl Process {
                 work.io = None;
                 work.event = match reply {
                     Ok((event, data)) => {
-                        self.space.regions[self.output].bytes()[..files::FRAME]
+                        self.space.region_bytes_mut(self.output)[..files::FRAME]
                             .copy_from_slice(&data);
                         event
                     }
@@ -303,7 +482,7 @@ impl Process {
         }
         let _owner = sandbox::Invocation::acquire().map_err(|_| "runner unavailable")?;
         let context = work.context.get_or_insert_with(|| {
-            let stack = self.space.regions[self.stack].bytes();
+            let stack = self.space.region_bytes_mut(self.stack);
             stack[STACK_LEN - 8..].copy_from_slice(&EXIT.to_ne_bytes());
             Box::new(idt::UserContext::new(
                 self.entry,
@@ -350,7 +529,7 @@ impl Process {
         };
         work.context = None;
         let op = reply & !service::LENGTH;
-        let buffer = self.space.regions[self.output].bytes();
+        let buffer = self.space.region_bytes_mut(self.output);
         if matches!(
             op,
             files::READ | files::WRITE | files::READ_SELECTED | audio::PLAY | audio::STOP

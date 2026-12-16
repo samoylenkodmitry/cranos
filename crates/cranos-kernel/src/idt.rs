@@ -275,7 +275,51 @@ static mut RING3_FAULTED: bool = false;
 static ACTIVE_SLICE: core::sync::atomic::AtomicPtr<UserContext> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 static PAUSED: AtomicBool = AtomicBool::new(false);
+static SYSCALL_ENABLED: AtomicBool = AtomicBool::new(false);
+static SYSCALL_PENDING: AtomicBool = AtomicBool::new(false);
 static USE_XSAVE: AtomicBool = AtomicBool::new(false);
+
+const MSR_FS_BASE: u32 = 0xC000_0100;
+
+unsafe fn read_fs_base() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") MSR_FS_BASE,
+            out("eax") lo,
+            out("edx") hi,
+            options(nostack, preserves_flags),
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+unsafe fn write_fs_base(val: u64) {
+    let lo = val as u32;
+    let hi = (val >> 32) as u32;
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") MSR_FS_BASE,
+            in("eax") lo,
+            in("edx") hi,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Outcome of one preemptible Ring-3 worker execution slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceStop {
+    /// LAPIC preemption timer fired; resume via `step_worker`.
+    Preempted,
+    /// Ring-3 invoked `INT 0x81`; inspect `regs()`, set `rax`, and resume via `step_worker`.
+    Syscall,
+    /// Ring-3 exited cleanly through the `INT 0x80` exit gate with `rax`.
+    Exited(u64),
+}
 
 /// Call on the desktop core after enabling SIMD. The standard save area
 /// covers the x87, SSE and AVX components enabled by this kernel.
@@ -307,6 +351,7 @@ static KERNEL_FX: FxState = CLEAN;
 pub struct UserContext {
     regs: ExceptionFrame,
     fx: FxState,
+    fs_base: u64,
 }
 
 impl UserContext {
@@ -328,15 +373,33 @@ impl UserContext {
                 ..Default::default()
             },
             fx: CLEAN,
+            fs_base: 0,
         }
     }
     pub fn instruction(&self) -> u64 {
         self.regs.rip
     }
+    pub fn regs(&self) -> &ExceptionFrame {
+        &self.regs
+    }
+    pub fn set_syscall_return(&mut self, value: i64) {
+        self.regs.rax = value as u64;
+    }
+    pub fn set_fs_base(&mut self, va: u64) {
+        self.fs_base = va;
+    }
     /// The caller owns the runner, the stack and the active address space.
     /// A yield copies the live interrupt frame back into this object.
     pub unsafe fn slice(&mut self) -> Result<Option<u64>, FaultInfo> {
-        unsafe { enter(self, 1, true) }
+        match unsafe { enter(self, 1, true, false) }? {
+            SliceStop::Preempted => Ok(None),
+            SliceStop::Exited(v) => Ok(Some(v)),
+            SliceStop::Syscall => unreachable!("syscalls disabled on GUI slices"),
+        }
+    }
+    /// Runs one preemptible slice for a headless native worker with `INT 0x81` syscalls enabled.
+    pub unsafe fn step_worker(&mut self, slice_ms: u64) -> Result<SliceStop, FaultInfo> {
+        unsafe { enter(self, slice_ms.max(1), true, true) }
     }
 }
 
@@ -358,14 +421,18 @@ pub unsafe fn try_call_ring3(
         [a0, a1, a2, a3, scratch_va, scratch_len],
     );
     // The bootstrap ABI reports a timer fault directly. It has no scheduler.
-    unsafe { enter(&mut context, timeout_ms, false) }.map(|v| v.expect("bootstrap cannot yield"))
+    match unsafe { enter(&mut context, timeout_ms, false, false) }? {
+        SliceStop::Exited(v) => Ok(v),
+        SliceStop::Preempted | SliceStop::Syscall => unreachable!("bootstrap cannot yield"),
+    }
 }
 
 unsafe fn enter(
     ctx: &mut UserContext,
     timeout_ms: u64,
     slice: bool,
-) -> Result<Option<u64>, FaultInfo> {
+    allow_syscall: bool,
+) -> Result<SliceStop, FaultInfo> {
     let deadline = if crate::smp::lapic_timer_ready() && timeout_ms > 0 {
         crate::cpu::now_nanos().saturating_add(timeout_ms.saturating_mul(1_000_000))
     } else {
@@ -374,23 +441,38 @@ unsafe fn enter(
     };
     RING3_DEADLINE_NS.store(deadline, Ordering::Release);
     PAUSED.store(false, Ordering::Release);
+    SYSCALL_PENDING.store(false, Ordering::Release);
+    SYSCALL_ENABLED.store(slice && allow_syscall, Ordering::Release);
     let ptr = core::ptr::from_mut(ctx);
     if slice {
         ACTIVE_SLICE.store(ptr, Ordering::Release);
     }
+    let saved_fs = if ctx.fs_base != 0 {
+        let prev = unsafe { read_fs_base() };
+        unsafe { write_fs_base(ctx.fs_base) };
+        Some(prev)
+    } else {
+        None
+    };
     unsafe {
         *(&raw mut RING3_RET_RAX) = 0;
         *(&raw mut RING3_FAULTED) = false;
         try_call_ring3_trampoline(ptr);
     }
+    if let Some(prev) = saved_fs {
+        unsafe { write_fs_base(prev) };
+    }
     ACTIVE_SLICE.store(core::ptr::null_mut(), Ordering::Release);
+    SYSCALL_ENABLED.store(false, Ordering::Release);
     RING3_DEADLINE_NS.store(u64::MAX, Ordering::Release);
-    if PAUSED.load(Ordering::Acquire) {
-        Ok(None)
+    if SYSCALL_PENDING.load(Ordering::Acquire) {
+        Ok(SliceStop::Syscall)
+    } else if PAUSED.load(Ordering::Acquire) {
+        Ok(SliceStop::Preempted)
     } else if unsafe { *(&raw const RING3_FAULTED) } {
         Err(unsafe { *(&raw const LAST_FAULT) })
     } else {
-        Ok(Some(unsafe { *(&raw const RING3_RET_RAX) }))
+        Ok(SliceStop::Exited(unsafe { *(&raw const RING3_RET_RAX) }))
     }
 }
 
@@ -542,9 +624,11 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
             unsafe {
                 let target = ACTIVE_SLICE.load(Ordering::Acquire);
                 if !target.is_null() {
+                    let fs_base = (*target).fs_base;
                     target.write(UserContext {
                         regs: *frame,
                         fx: *state,
+                        fs_base,
                     });
                     PAUSED.store(true, Ordering::Release);
                 } else {
@@ -581,6 +665,48 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
             unsafe {
                 *(&raw mut RING3_RET_RAX) = frame.rax;
                 *(&raw mut RING3_FAULTED) = false;
+                frame.rip = *(&raw const RING3_RESUME_RIP);
+                frame.cs = KERNEL_CS as u64;
+                frame.ss = KERNEL_DS as u64;
+                frame.rsp = *(&raw const RING3_RESUME_RSP);
+                frame.rbp = *(&raw const RING3_RESUME_RBP);
+                frame.rflags = 0x002;
+            }
+            return 1;
+        }
+        return 0;
+    }
+
+    // Headless Ring-3 worker syscall gate (INT 0x81, DPL=3): preserve complete UserContext.
+    if frame.vector == 0x81 {
+        if frame.cs & 3 == 3 && RING3_SANDBOX_ACTIVE.swap(false, Ordering::AcqRel) {
+            unsafe {
+                let target = ACTIVE_SLICE.load(Ordering::Acquire);
+                if !target.is_null() && SYSCALL_ENABLED.load(Ordering::Acquire) {
+                    let fs_base = (*target).fs_base;
+                    target.write(UserContext {
+                        regs: *frame,
+                        fx: *state,
+                        fs_base,
+                    });
+                    SYSCALL_PENDING.store(true, Ordering::Release);
+                    *(&raw mut RING3_FAULTED) = false;
+                } else {
+                    *(&raw mut LAST_FAULT) = FaultInfo {
+                        vector: 0x81,
+                        error_code: 0,
+                        rip: frame.rip,
+                        cr2: 0,
+                        rsp: frame.rsp,
+                        rax: frame.rax,
+                        rbx: frame.rbx,
+                        rcx: frame.rcx,
+                        rdx: frame.rdx,
+                        rsi: frame.rsi,
+                        rdi: frame.rdi,
+                    };
+                    *(&raw mut RING3_FAULTED) = true;
+                }
                 frame.rip = *(&raw const RING3_RESUME_RIP);
                 frame.cs = KERNEL_CS as u64;
                 frame.ss = KERNEL_DS as u64;
@@ -792,6 +918,7 @@ exc_no_err!(isr_mf, 16);
 exc_no_err!(isr_xm, 19);
 exc_no_err!(isr_lapic_timer, 0x40);
 exc_no_err!(isr_ring3_exit, 0x80);
+exc_no_err!(isr_ring3_syscall, 0x81);
 
 #[unsafe(naked)]
 extern "C" fn isr_spurious() {
@@ -951,6 +1078,8 @@ pub fn init() {
         }
         // Clean Ring-3 sandbox exit gate (DPL=3)
         IDT[0x80] = IdtEntry::user_interrupt_gate(isr_ring3_exit as *const () as u64, 0);
+        // Headless Ring-3 worker syscall gate (DPL=3)
+        IDT[0x81] = IdtEntry::user_interrupt_gate(isr_ring3_syscall as *const () as u64, 0);
         IDT[0xFF] = IdtEntry::interrupt_gate(isr_spurious as *const () as u64, 0);
         load();
     }

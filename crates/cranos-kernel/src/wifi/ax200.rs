@@ -1,0 +1,2380 @@
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::mem::size_of;
+use core::sync::atomic::{Ordering, fence};
+
+use cranos_runtime::wifi::frame::{
+    ETH_TYPE_EAPOL, FC_FROM_DS, FC_ORDER, FC_PROTECTED, FC_SUBTYPE_BEACON, FC_SUBTYPE_PROBE_RESP,
+    FC_SUBTYPE_QOS_DATA, FC_TO_DS, FC_TYPE_DATA, FC_TYPE_MGMT, channel_to_freq_mhz,
+    decap_80211_data_to_eth_frames, encap_eth_to_80211_data,
+};
+
+use crate::wifi::firmware::{
+    self, API_SCAN_EXT_CHAN_VER, API_SMART_FIFO_OFFLOAD, API_WIFI_MCC_UPDATE, CAPA_CDB_SUPPORT,
+    CAPA_CT_KILL_BY_FW, CAPA_DQA_SUPPORT, CAPA_DS_PARAM_SET_IE_SUPPORT, CAPA_LAR_MULTI_MCC,
+    CAPA_LAR_SUPPORT, CAPA_ULTRA_HB_CHANNELS, FW_CMD_VER_UNKNOWN, FwCmdVersion, FwSection,
+    ParsedFirmware,
+};
+use crate::wifi::regs::*;
+use crate::{cpu, kprintln, mem, pci};
+
+const BAR0_MAP_SIZE: u64 = 64 * 1024;
+const CMD_TIMEOUT_MS: u64 = 1500;
+const ALIVE_TIMEOUT_MS: u64 = 2000;
+const SCAN_ABORT_TIMEOUT_MS: u64 = 500;
+const TX_SLOT_SIZE: usize = 4096;
+const MAX_DEFERRED_EVENTS: usize = 256;
+
+#[inline]
+fn w8(base: u64, off: usize, v: u8) {
+    unsafe { ((base as usize + off) as *mut u8).write_volatile(v) }
+}
+
+#[inline]
+fn r32(base: u64, off: usize) -> u32 {
+    unsafe { ((base as usize + off) as *const u32).read_volatile() }
+}
+
+#[inline]
+fn w32(base: u64, off: usize, v: u32) {
+    unsafe { ((base as usize + off) as *mut u32).write_volatile(v) }
+}
+
+#[inline]
+fn set_bits(base: u64, off: usize, bits: u32) {
+    let cur = r32(base, off);
+    w32(base, off, cur | bits);
+}
+
+#[inline]
+fn clr_bits(base: u64, off: usize, bits: u32) {
+    let cur = r32(base, off);
+    w32(base, off, cur & !bits);
+}
+
+fn read_mmio_bar0(bus: u8, dev: u8, func: u8) -> u64 {
+    let lo = pci::pci_read32(bus, dev, func, 0x10);
+    if lo == 0 || lo == 0xFFFF_FFFF || (lo & 1) != 0 {
+        return 0;
+    }
+    let is_64 = ((lo >> 1) & 0x3) == 2;
+    let hi = if is_64 {
+        pci::pci_read32(bus, dev, func, 0x14) as u64
+    } else {
+        0
+    };
+    (hi << 32) | ((lo & !0xF) as u64)
+}
+
+// Disables PCI INTx, MSI, and MSI-X delivery in PCI config space so the kernel
+// can safely drive the AX200 in pure polling mode without spurious CPU IRQs.
+fn disable_pci_interrupts(bus: u8, dev: u8, func: u8) {
+    let cmd = pci::pci_read32(bus, dev, func, 0x04) & 0x0000_FFFF;
+    pci::pci_write32(bus, dev, func, 0x04, cmd | 0x0006 | 0x0400);
+
+    let status = pci::pci_read32(bus, dev, func, 0x04) >> 16;
+    if (status & 0x0010) == 0 {
+        return;
+    }
+    let mut cap = (pci::pci_read32(bus, dev, func, 0x34) & 0xFC) as u8;
+    for _ in 0..48 {
+        if cap < 0x40 {
+            break;
+        }
+        let hdr = pci::pci_read32(bus, dev, func, cap);
+        let id = (hdr & 0xFF) as u8;
+        let next = ((hdr >> 8) & 0xFC) as u8;
+        if id == 0x05 {
+            // MSI capability: clear Message Control Enable (bit 16)
+            pci::pci_write32(bus, dev, func, cap, hdr & !(1u32 << 16));
+        } else if id == 0x11 {
+            // MSI-X capability: clear MSI-X Enable (bit 31) and set Function Mask (bit 30)
+            pci::pci_write32(bus, dev, func, cap, (hdr & !(1u32 << 31)) | (1u32 << 30));
+        }
+        if next == 0 || next == cap {
+            break;
+        }
+        cap = next;
+    }
+}
+
+pub enum RxEvent {
+    BeaconOrProbe {
+        frame: Vec<u8>,
+        freq_mhz: u16,
+        rssi_dbm: i8,
+    },
+    Mgmt {
+        frame: Vec<u8>,
+    },
+    Eapol {
+        src_mac: [u8; 6],
+        payload: Vec<u8>,
+    },
+    EthData(Vec<u8>),
+    ScanComplete,
+    BeaconLoss,
+    HwError,
+}
+
+struct TxRing {
+    desc_phys: u64,
+    bc_tbl_phys: u64,
+    slot_bufs_phys: u64,
+    cur: usize,
+    tail: usize,
+    queued: usize,
+    cmd_is_narrow: [bool; TX_RING_COUNT],
+}
+
+impl TxRing {
+    fn alloc(qid: u8) -> Result<Self, String> {
+        let desc_phys = mem::alloc_dma_zeroed(TX_RING_COUNT * size_of::<TfhTfd>(), 4096)
+            .ok_or_else(|| format!("DMA alloc failed for AX200 TXQ {qid} descriptors"))?;
+        let bc_tbl_phys = mem::alloc_dma_zeroed(4096, 4096)
+            .ok_or_else(|| format!("DMA alloc failed for AX200 TXQ {qid} byte-count table"))?;
+        let slot_bufs_phys = mem::alloc_dma_zeroed(TX_RING_COUNT * TX_SLOT_SIZE, 4096)
+            .ok_or_else(|| format!("DMA alloc failed for AX200 TXQ {qid} buffers"))?;
+        Ok(Self {
+            desc_phys,
+            bc_tbl_phys,
+            slot_bufs_phys,
+            cur: 0,
+            tail: 0,
+            queued: 0,
+            cmd_is_narrow: [false; TX_RING_COUNT],
+        })
+    }
+
+    fn reset(&mut self) {
+        unsafe {
+            core::ptr::write_bytes(
+                self.desc_phys as *mut u8,
+                0,
+                TX_RING_COUNT * size_of::<TfhTfd>(),
+            );
+            core::ptr::write_bytes(self.bc_tbl_phys as *mut u8, 0, 4096);
+        }
+        self.cur = 0;
+        self.tail = 0;
+        self.queued = 0;
+        self.cmd_is_narrow = [false; TX_RING_COUNT];
+    }
+
+    fn desc_mut(&self, idx: usize) -> &mut TfhTfd {
+        unsafe { &mut *(self.desc_phys as *mut TfhTfd).add(idx) }
+    }
+
+    fn slot_phys(&self, idx: usize) -> u64 {
+        self.slot_bufs_phys + (idx * TX_SLOT_SIZE) as u64
+    }
+
+    fn slot_bytes_mut(&self, idx: usize) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.slot_phys(idx) as *mut u8, TX_SLOT_SIZE) }
+    }
+
+    fn update_byte_cnt(&self, idx: usize, byte_cnt: u16, num_tbs: u16) {
+        let filled_tfd_size = 2usize + (num_tbs as usize) * size_of::<TfhTb>();
+        let num_fetch_chunks = filled_tfd_size.div_ceil(64).saturating_sub(1) as u16;
+        let dws = byte_cnt.div_ceil(4);
+        let entry = dws | (num_fetch_chunks << 12);
+        unsafe {
+            let tbl = self.bc_tbl_phys as *mut u16;
+            tbl.add(idx).write_volatile(entry.to_le());
+        }
+    }
+
+    fn clear_desc(&self, idx: usize) {
+        let desc = self.desc_mut(idx);
+        let num_tbs = (u16::from_le(desc.num_tbs) & 0x1F) as usize;
+        for i in 1..num_tbs.min(25) {
+            desc.tbs[i] = TfhTb { tb_len: 0, addr: 0 };
+        }
+        desc.num_tbs = 1u16.to_le();
+    }
+}
+
+pub struct Ax200Hw {
+    pci_bus: u8,
+    pci_dev: u8,
+    pci_func: u8,
+    vendor_id: u16,
+    device_id: u16,
+    mmio: u64,
+    hw_rev: u32,
+    mac: [u8; 6],
+
+    fw_version: String,
+    phy_sku: u32,
+    ucode_api: [u32; 4],
+    enabled_capa: [u32; 4],
+    cmd_versions: Vec<FwCmdVersion>,
+    n_scan_channels: u32,
+    rate_n_flags_v2: bool,
+    tx_ant: u8,
+    rx_ant: u8,
+
+    ctxt_info_phys: u64,
+    rx_free_desc_phys: u64,
+    rx_used_desc_phys: u64,
+    rx_stat_phys: u64,
+    rx_bufs_phys: u64,
+    rx_cur: usize,
+    txq: [TxRing; 2],
+
+    nic_locks: u32,
+    alive_ok: bool,
+    init_complete: bool,
+    rfh_primed: bool,
+    fw_scan_active: bool,
+
+    phy_active: bool,
+    mac_active: bool,
+    binding_active: bool,
+    sta_active: bool,
+    mgmt_txq_active: bool,
+    session_prot_active: bool,
+    associated: bool,
+
+    active_channel: u8,
+    active_freq_mhz: u16,
+    active_bssid: [u8; 6],
+    active_beacon_interval: u16,
+
+    ptk_installed: bool,
+    gtk_installed: bool,
+    gtk_key_id: u8,
+    rx_ptk_pn: [u64; 16],
+    rx_gtk_pn: [u64; 4],
+    tx_seq: u16,
+
+    pending_cmd: Option<(u8, u8, u8)>,
+    pending_cmd_reply: Option<(bool, Vec<u8>)>,
+    deferred_events: VecDeque<RxEvent>,
+
+    tx_packets: u64,
+    rx_packets: u64,
+    tx_errors: u64,
+    rx_ccmp_errors: u64,
+    rx_replays: u64,
+}
+
+impl Ax200Hw {
+    pub fn probe_and_init(pml4_phys: u64) -> Result<Option<Self>, String> {
+        let Some(dev) = pci::devices()
+            .iter()
+            .find(|d| d.vendor == INTEL_VENDOR_ID && d.device == AX200_DEVICE_ID)
+            .copied()
+        else {
+            return Ok(None);
+        };
+
+        let mmio = read_mmio_bar0(dev.bus, dev.dev, dev.func);
+        if mmio == 0 || mmio >= (512u64 << 30) {
+            return Err(format!(
+                "AX200 PCI {:02x}:{:02x}.{} has unusable BAR0 {:#x}",
+                dev.bus, dev.dev, dev.func, mmio
+            ));
+        }
+
+        cpu::set_identity_range_cache_attr(pml4_phys, mmio, BAR0_MAP_SIZE, cpu::PAT_UC_BITS);
+        disable_pci_interrupts(dev.bus, dev.dev, dev.func);
+
+        let hw_rev = r32(mmio, CSR_HW_REV);
+        if hw_rev == 0 || hw_rev == 0xFFFF_FFFF {
+            return Err(format!(
+                "AX200 PCI {:02x}:{:02x}.{} returned invalid CSR_HW_REV {:#x}",
+                dev.bus, dev.dev, dev.func, hw_rev
+            ));
+        }
+
+        let fw = firmware::load_ax200_firmware()?;
+        kprintln!(
+            "[wifi] Found Intel AX200 [{:04x}:{:04x}] @ {:02x}:{:02x}.{} BAR0={:#x} hw_rev={:#x} fw={} ({})",
+            dev.vendor,
+            dev.device,
+            dev.bus,
+            dev.dev,
+            dev.func,
+            mmio,
+            hw_rev,
+            fw.source_name,
+            fw.version_str
+        );
+
+        let ctxt_info_phys = mem::alloc_dma_zeroed(4096, 4096)
+            .ok_or_else(|| String::from("DMA alloc failed for AX200 context info"))?;
+        let rx_free_desc_phys = mem::alloc_dma_zeroed(4096, 4096)
+            .ok_or_else(|| String::from("DMA alloc failed for AX200 RX free ring"))?;
+        let rx_used_desc_phys = mem::alloc_dma_zeroed(4096, 4096)
+            .ok_or_else(|| String::from("DMA alloc failed for AX200 RX used ring"))?;
+        let rx_stat_phys = mem::alloc_dma_zeroed(4096, 4096)
+            .ok_or_else(|| String::from("DMA alloc failed for AX200 RX status"))?;
+        let rx_bufs_phys = mem::alloc_dma_zeroed(RX_RING_COUNT * RX_BUF_SIZE, 4096)
+            .ok_or_else(|| String::from("DMA alloc failed for AX200 RX buffers"))?;
+
+        let txq0 = TxRing::alloc(CMD_QUEUE_ID)?;
+        let txq1 = TxRing::alloc(MGMT_DATA_QUEUE_ID)?;
+
+        let tx_ant = (((fw.phy_sku >> FW_PHY_CFG_TX_CHAIN_POS) & 0x0F) as u8).max(1);
+        let rx_ant = (((fw.phy_sku >> FW_PHY_CFG_RX_CHAIN_POS) & 0x0F) as u8).max(1);
+
+        let mut hw = Self {
+            pci_bus: dev.bus,
+            pci_dev: dev.dev,
+            pci_func: dev.func,
+            vendor_id: dev.vendor,
+            device_id: dev.device,
+            mmio,
+            hw_rev,
+            mac: [0; 6],
+
+            fw_version: fw.version_str.clone(),
+            phy_sku: fw.phy_sku,
+            ucode_api: fw.ucode_api,
+            enabled_capa: fw.enabled_capa,
+            cmd_versions: fw.cmd_versions.clone(),
+            n_scan_channels: fw.n_scan_channels,
+            rate_n_flags_v2: false,
+            tx_ant,
+            rx_ant,
+
+            ctxt_info_phys,
+            rx_free_desc_phys,
+            rx_used_desc_phys,
+            rx_stat_phys,
+            rx_bufs_phys,
+            rx_cur: 0,
+            txq: [txq0, txq1],
+
+            nic_locks: 0,
+            alive_ok: false,
+            init_complete: false,
+            rfh_primed: false,
+            fw_scan_active: false,
+
+            phy_active: false,
+            mac_active: false,
+            binding_active: false,
+            sta_active: false,
+            mgmt_txq_active: false,
+            session_prot_active: false,
+            associated: false,
+
+            active_channel: 0,
+            active_freq_mhz: 0,
+            active_bssid: [0; 6],
+            active_beacon_interval: 100,
+
+            ptk_installed: false,
+            gtk_installed: false,
+            gtk_key_id: 1,
+            rx_ptk_pn: [0; 16],
+            rx_gtk_pn: [0; 4],
+            tx_seq: 1,
+
+            pending_cmd: None,
+            pending_cmd_reply: None,
+            deferred_events: VecDeque::new(),
+
+            tx_packets: 0,
+            rx_packets: 0,
+            tx_errors: 0,
+            rx_ccmp_errors: 0,
+            rx_replays: 0,
+        };
+
+        if let Err(err) = hw.boot_hardware(&fw) {
+            hw.shutdown_dma();
+            return Err(err);
+        }
+
+        Ok(Some(hw))
+    }
+
+    pub fn pci_loc(&self) -> (u8, u8, u8) {
+        (self.pci_bus, self.pci_dev, self.pci_func)
+    }
+
+    pub fn pci_ids(&self) -> (u16, u16) {
+        (self.vendor_id, self.device_id)
+    }
+
+    pub fn mmio_base(&self) -> u64 {
+        self.mmio
+    }
+
+    pub fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    pub fn firmware_version(&self) -> &str {
+        &self.fw_version
+    }
+
+    pub fn counters(&self) -> (u64, u64) {
+        (self.tx_packets, self.rx_packets)
+    }
+
+    pub fn error_counters(&self) -> (u64, u64, u64) {
+        (self.tx_errors, self.rx_ccmp_errors, self.rx_replays)
+    }
+
+    pub fn has_active_bss(&self) -> bool {
+        self.phy_active || self.mac_active || self.binding_active || self.sta_active
+    }
+
+    pub fn is_ptk_installed(&self) -> bool {
+        self.ptk_installed
+    }
+
+    fn has_api(&self, bit: usize) -> bool {
+        let word = bit / 32;
+        word < self.ucode_api.len() && (self.ucode_api[word] & (1u32 << (bit % 32))) != 0
+    }
+
+    fn has_capa(&self, bit: usize) -> bool {
+        let word = bit / 32;
+        word < self.enabled_capa.len() && (self.enabled_capa[word] & (1u32 << (bit % 32))) != 0
+    }
+
+    fn lookup_cmd_ver(&self, group: u8, cmd: u8) -> u8 {
+        for entry in &self.cmd_versions {
+            if entry.group == group && entry.cmd == cmd {
+                return entry.cmd_ver;
+            }
+        }
+        FW_CMD_VER_UNKNOWN
+    }
+
+    fn lookup_notif_ver(&self, group: u8, cmd: u8) -> u8 {
+        for entry in &self.cmd_versions {
+            if entry.group == group && entry.cmd == cmd {
+                return entry.notif_ver;
+            }
+        }
+        FW_CMD_VER_UNKNOWN
+    }
+
+    fn poll_bit(&self, reg: usize, bits: u32, mask: u32, timeout_us: u64) -> bool {
+        let start = cpu::now_nanos();
+        let limit = timeout_us.saturating_mul(1000);
+        loop {
+            if (r32(self.mmio, reg) & mask) == (bits & mask) {
+                return true;
+            }
+            if cpu::now_nanos().saturating_sub(start) >= limit {
+                return false;
+            }
+            cpu::busy_wait_us(10);
+        }
+    }
+
+    fn read_prph_unlocked(&self, addr: u32) -> u32 {
+        w32(
+            self.mmio,
+            HBUS_TARG_PRPH_RADDR,
+            (addr & PRPH_ADDR_MASK_GEN2) | (3 << 24),
+        );
+        fence(Ordering::SeqCst);
+        r32(self.mmio, HBUS_TARG_PRPH_RDAT)
+    }
+
+    fn write_prph_unlocked(&self, addr: u32, val: u32) {
+        w32(
+            self.mmio,
+            HBUS_TARG_PRPH_WADDR,
+            (addr & PRPH_ADDR_MASK_GEN2) | (3 << 24),
+        );
+        fence(Ordering::SeqCst);
+        w32(self.mmio, HBUS_TARG_PRPH_WDAT, val);
+    }
+
+    fn nic_lock(&mut self) -> bool {
+        if self.nic_locks > 0 {
+            self.nic_locks += 1;
+            return true;
+        }
+        set_bits(
+            self.mmio,
+            CSR_GP_CNTRL,
+            CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ,
+        );
+        cpu::busy_wait_us(2);
+        let ready = CSR_GP_CNTRL_REG_VAL_MAC_ACCESS_EN;
+        let mask = CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY | CSR_GP_CNTRL_REG_FLAG_GOING_TO_SLEEP;
+        if self.poll_bit(CSR_GP_CNTRL, ready, mask, 150_000) {
+            self.nic_locks = 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn nic_unlock(&mut self) {
+        if self.nic_locks > 0 {
+            self.nic_locks -= 1;
+            if self.nic_locks == 0 {
+                clr_bits(
+                    self.mmio,
+                    CSR_GP_CNTRL,
+                    CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ,
+                );
+            }
+        }
+    }
+
+    fn set_hw_ready(&self) -> bool {
+        set_bits(
+            self.mmio,
+            CSR_HW_IF_CONFIG_REG,
+            CSR_HW_IF_CONFIG_REG_BIT_NIC_READY,
+        );
+        let ready = self.poll_bit(
+            CSR_HW_IF_CONFIG_REG,
+            CSR_HW_IF_CONFIG_REG_BIT_NIC_READY,
+            CSR_HW_IF_CONFIG_REG_BIT_NIC_READY,
+            50_000,
+        );
+        if ready {
+            set_bits(self.mmio, CSR_MBOX_SET_REG, CSR_MBOX_SET_REG_OS_ALIVE);
+        }
+        ready
+    }
+
+    fn prepare_card_hw(&self) -> Result<(), String> {
+        if self.set_hw_ready() {
+            return Ok(());
+        }
+        set_bits(
+            self.mmio,
+            CSR_DBG_LINK_PWR_MGMT_REG,
+            CSR_RESET_LINK_PWR_MGMT_DISABLED,
+        );
+        cpu::busy_wait_us(1000);
+        for _ in 0..10 {
+            set_bits(
+                self.mmio,
+                CSR_HW_IF_CONFIG_REG,
+                CSR_HW_IF_CONFIG_REG_PREPARE,
+            );
+            let mut waited = 0u64;
+            while waited < 150_000 {
+                if self.set_hw_ready() {
+                    return Ok(());
+                }
+                cpu::busy_wait_us(200);
+                waited += 200;
+            }
+            cpu::busy_wait_us(25_000);
+        }
+        Err(String::from("AX200 prepare_card_hw timed out"))
+    }
+
+    fn clear_persistence_bit(&self) -> Result<(), String> {
+        let hpm = self.read_prph_unlocked(HPM_DEBUG);
+        if hpm != 0xA5A5_A5A0 && (hpm & PERSISTENCE_BIT) != 0 {
+            let wprot = self.read_prph_unlocked(PREG_PRPH_WPROT_22000);
+            if (wprot & PREG_WFPM_ACCESS) != 0 {
+                return Err(String::from("AX200 persistence bit write-protected"));
+            }
+            self.write_prph_unlocked(HPM_DEBUG, hpm & !PERSISTENCE_BIT);
+        }
+        Ok(())
+    }
+
+    fn sw_reset(&self) {
+        set_bits(self.mmio, CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
+        cpu::busy_wait_us(5000);
+    }
+
+    fn apm_init(&self) -> Result<(), String> {
+        set_bits(
+            self.mmio,
+            CSR_GIO_CHICKEN_BITS,
+            CSR_GIO_CHICKEN_BITS_L1A_NO_L0S_RX,
+        );
+        set_bits(self.mmio, CSR_DBG_HPET_MEM_REG, CSR_DBG_HPET_MEM_REG_VAL);
+        set_bits(
+            self.mmio,
+            CSR_HW_IF_CONFIG_REG,
+            CSR_HW_IF_CONFIG_REG_BIT_HAP_WAKE_L1A,
+        );
+        set_bits(self.mmio, CSR_GIO_REG, CSR_GIO_REG_VAL_L0S_DISABLED);
+        set_bits(self.mmio, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+        if !self.poll_bit(
+            CSR_GP_CNTRL,
+            CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY,
+            CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY,
+            25_000,
+        ) {
+            return Err(String::from("AX200 APM clock stabilization timed out"));
+        }
+        Ok(())
+    }
+
+    fn nic_config(&self) {
+        let radio_type = (self.phy_sku >> FW_PHY_CFG_RADIO_TYPE_POS) & 0x3;
+        let radio_step = (self.phy_sku >> FW_PHY_CFG_RADIO_STEP_POS) & 0x3;
+        let radio_dash = (self.phy_sku >> FW_PHY_CFG_RADIO_DASH_POS) & 0x3;
+        let mac_dash = self.hw_rev & 0x3;
+        let mac_step = (self.hw_rev >> 2) & 0x3;
+
+        let reg_val = (mac_step << CSR_HW_IF_CONFIG_REG_POS_MAC_STEP)
+            | (mac_dash << CSR_HW_IF_CONFIG_REG_POS_MAC_DASH)
+            | (radio_type << CSR_HW_IF_CONFIG_REG_POS_PHY_TYPE)
+            | (radio_step << CSR_HW_IF_CONFIG_REG_POS_PHY_STEP)
+            | (radio_dash << CSR_HW_IF_CONFIG_REG_POS_PHY_DASH);
+
+        let mask = CSR_HW_IF_CONFIG_REG_MSK_MAC_DASH
+            | CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP
+            | CSR_HW_IF_CONFIG_REG_MSK_PHY_STEP
+            | CSR_HW_IF_CONFIG_REG_MSK_PHY_DASH
+            | CSR_HW_IF_CONFIG_REG_MSK_PHY_TYPE
+            | CSR_HW_IF_CONFIG_REG_BIT_RADIO_SI
+            | CSR_HW_IF_CONFIG_REG_BIT_MAC_SI;
+
+        let cur = r32(self.mmio, CSR_HW_IF_CONFIG_REG);
+        w32(self.mmio, CSR_HW_IF_CONFIG_REG, (cur & !mask) | reg_val);
+    }
+
+    fn read_csr_mac(&self) -> Option<[u8; 6]> {
+        for (reg0, reg1) in [
+            (CSR_MAC_ADDR0_STRAP, CSR_MAC_ADDR1_STRAP),
+            (CSR_MAC_ADDR0_OTP, CSR_MAC_ADDR1_OTP),
+        ] {
+            let w0 = r32(self.mmio, reg0);
+            let w1 = r32(self.mmio, reg1);
+            if (w0 == 0 && w1 == 0) || (w0 == 0xFFFF_FFFF && w1 == 0xFFFF_FFFF) {
+                continue;
+            }
+            let b0 = w0.to_le_bytes();
+            let b1 = w1.to_le_bytes();
+            let mac = [b0[3], b0[2], b0[1], b0[0], b1[1], b1[0]];
+            if mac != [0; 6] && mac != [0xFF; 6] && (mac[0] & 1) == 0 {
+                return Some(mac);
+            }
+        }
+        None
+    }
+
+    fn rx_buf_phys(&self, idx: usize) -> u64 {
+        self.rx_bufs_phys + (idx * RX_BUF_SIZE) as u64
+    }
+
+    fn update_rx_free_desc(&self, idx: usize) {
+        let buf_phys = self.rx_buf_phys(idx);
+        unsafe {
+            // Mark first packet header invalid before handing buffer back to RFH DMA.
+            (buf_phys as *mut u32).write_volatile(FH_RSCSR_FRAME_INVALID.to_le());
+            let free_ring = self.rx_free_desc_phys as *mut u64;
+            free_ring
+                .add(idx)
+                .write_volatile((buf_phys | (idx as u64 & 0x0FFF)).to_le());
+        }
+    }
+
+    fn prime_rx_ring_after_alive(&mut self) {
+        if self.rfh_primed {
+            return;
+        }
+        for i in 0..RX_RING_COUNT {
+            self.update_rx_free_desc(i);
+        }
+        fence(Ordering::SeqCst);
+        w32(self.mmio, RFH_Q0_FRBDCB_WIDX_TRG, 8);
+        self.rfh_primed = true;
+    }
+
+    fn load_fw_sections(
+        sections: &[FwSection],
+        target: &mut [u64; MAX_DRAM_ENTRY],
+    ) -> Result<(), String> {
+        if sections.len() > MAX_DRAM_ENTRY {
+            return Err(format!(
+                "AX200 firmware section count {} exceeds {}",
+                sections.len(),
+                MAX_DRAM_ENTRY
+            ));
+        }
+        for (i, sec) in sections.iter().enumerate() {
+            let alloc_sz = sec.data.len().max(4096);
+            let phys = mem::alloc_dma_zeroed(alloc_sz, 4096)
+                .ok_or_else(|| String::from("DMA alloc failed for AX200 firmware section"))?;
+            if !sec.data.is_empty() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        sec.data.as_ptr(),
+                        phys as *mut u8,
+                        sec.data.len(),
+                    );
+                }
+            }
+            target[i] = phys.to_le();
+        }
+        Ok(())
+    }
+
+    fn boot_hardware(&mut self, fw: &ParsedFirmware) -> Result<(), String> {
+        self.prepare_card_hw()?;
+        self.clear_persistence_bit()?;
+        self.sw_reset();
+        self.apm_init()?;
+
+        // Select legacy MSI CSR status mode (PCI MSI itself remains masked for pure polling).
+        if self.nic_lock() {
+            self.write_prph_unlocked(UREG_CHICK, UREG_CHICK_MSI_ENABLE);
+            self.nic_unlock();
+        }
+
+        if (r32(self.mmio, CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW) == 0 {
+            return Err(String::from(
+                "AX200 radio disabled by hardware RF-kill switch",
+            ));
+        }
+
+        // Prepare rings & start firmware load.
+        w32(self.mmio, CSR_INT, !0);
+        w32(self.mmio, CSR_INT_MASK, 0);
+        w32(
+            self.mmio,
+            CSR_UCODE_DRV_GP1_CLR,
+            CSR_UCODE_SW_BIT_RFKILL | CSR_UCODE_DRV_GP1_BIT_CMD_BLOCKED,
+        );
+        w32(self.mmio, CSR_INT, !0);
+
+        self.apm_init()?;
+        self.nic_config();
+        w8(self.mmio, CSR_INT_COALESCING, HOST_INT_TIMEOUT_DEF);
+        set_bits(self.mmio, CSR_MAC_SHADOW_REG_CTRL, 0x800F_FFFF);
+
+        self.rx_cur = 0;
+        self.rfh_primed = false;
+        self.alive_ok = false;
+        self.init_complete = false;
+        unsafe {
+            core::ptr::write_bytes(self.rx_stat_phys as *mut u8, 0, 4096);
+            core::ptr::write_bytes(self.rx_used_desc_phys as *mut u8, 0, 4096);
+        }
+        self.txq[0].reset();
+        self.txq[1].reset();
+
+        // Populate Gen2 ContextInfo with RX rings, TXQ0 command ring, and firmware sections.
+        let mut ctxt = unsafe { core::mem::zeroed::<ContextInfo>() };
+        ctxt.version = ContextInfoVersion {
+            mac_id: (self.hw_rev as u16).to_le(),
+            version: 0,
+            size_dws: ((size_of::<ContextInfo>() / 4) as u16).to_le(),
+            reserved: 0,
+        };
+        ctxt.control = ContextInfoControl {
+            control_flags: CTXT_INFO_CONTROL_FLAGS_256_4K.to_le(),
+            reserved: 0,
+        };
+        ctxt.rbd_cfg = ContextInfoRbdCfg {
+            free_rbd_addr: self.rx_free_desc_phys.to_le(),
+            used_rbd_addr: self.rx_used_desc_phys.to_le(),
+            status_wr_ptr: self.rx_stat_phys.to_le(),
+        };
+        ctxt.hcmd_cfg = ContextInfoHcmdCfg {
+            cmd_queue_addr: self.txq[0].desc_phys.to_le(),
+            cmd_queue_size: TFD_QUEUE_CB_SIZE_256,
+            reserved: [0; 7],
+        };
+        let mut lmac_img = [0u64; MAX_DRAM_ENTRY];
+        let mut umac_img = [0u64; MAX_DRAM_ENTRY];
+        let mut virtual_img = [0u64; MAX_DRAM_ENTRY];
+        Self::load_fw_sections(&fw.lmac_sections, &mut lmac_img)?;
+        Self::load_fw_sections(&fw.umac_sections, &mut umac_img)?;
+        Self::load_fw_sections(&fw.paging_sections, &mut virtual_img)?;
+        ctxt.dram = ContextInfoDram {
+            umac_img,
+            lmac_img,
+            virtual_img,
+        };
+
+        unsafe {
+            (self.ctxt_info_phys as *mut ContextInfo).write_volatile(ctxt);
+        }
+        fence(Ordering::SeqCst);
+
+        // Enable CSR interrupt status bits (CPU IRQs stay masked in PCI config).
+        w32(self.mmio, CSR_INT_MASK, CSR_INI_SET_MASK);
+        w32(self.mmio, CSR_CTXT_INFO_BA, self.ctxt_info_phys as u32);
+        w32(
+            self.mmio,
+            CSR_CTXT_INFO_BA + 4,
+            (self.ctxt_info_phys >> 32) as u32,
+        );
+
+        if !self.nic_lock() {
+            return Err(String::from("AX200 nic_lock failed before CPU_INIT_RUN"));
+        }
+        w32(self.mmio, CSR_LTR_LONG_VAL_AD, CSR_LTR_LONG_VAL_250US);
+        self.write_prph_unlocked(UREG_CPU_INIT_RUN, 1);
+        self.nic_unlock();
+
+        // Wait for ALIVE interrupt & ALIVE RX notification with status 0xCAFE.
+        let start = cpu::now_nanos();
+        let limit = ALIVE_TIMEOUT_MS * 1_000_000;
+        while !self.alive_ok {
+            self.poll_hw_internal();
+            if self.alive_ok {
+                break;
+            }
+            if cpu::now_nanos().saturating_sub(start) >= limit {
+                let csr_int = r32(self.mmio, CSR_INT);
+                return Err(format!(
+                    "AX200 firmware ALIVE timeout (rfh_primed={} csr_int={:#x})",
+                    self.rfh_primed, csr_int
+                ));
+            }
+            cpu::busy_wait_us(200);
+        }
+
+        let tx_nv = self.lookup_notif_ver(LONG_GROUP, CMD_TX);
+        self.rate_n_flags_v2 = tx_nv != FW_CMD_VER_UNKNOWN && tx_nv > 6;
+
+        // Complete MVM NVM/init handshake.
+        let init_cfg = INIT_NVM_FLAG.to_le_bytes();
+        self.send_cmd_sync(SYSTEM_GROUP, SYS_INIT_EXTENDED_CFG, 0, &init_cfg)?;
+        let nvm_done = [0u8; 4];
+        self.send_cmd_sync(
+            REGULATORY_AND_NVM_GROUP,
+            REG_NVM_ACCESS_COMPLETE,
+            0,
+            &nvm_done,
+        )?;
+
+        let init_start = cpu::now_nanos();
+        while !self.init_complete {
+            self.poll_hw_internal();
+            if self.init_complete {
+                break;
+            }
+            if cpu::now_nanos().saturating_sub(init_start) >= ALIVE_TIMEOUT_MS * 1_000_000 {
+                return Err(String::from("AX200 INIT_COMPLETE_NOTIF timeout"));
+            }
+            cpu::busy_wait_us(200);
+        }
+
+        self.mac = self.read_csr_mac().ok_or_else(|| {
+            String::from("AX200 hardware MAC address unavailable in CSR STRAP/OTP")
+        })?;
+
+        // Run MVM post-init configuration under nic_lock.
+        if !self.nic_lock() {
+            return Err(String::from("AX200 nic_lock failed during MVM init"));
+        }
+        let mvm_res = self.configure_mvm_base();
+        self.nic_unlock();
+        mvm_res?;
+
+        kprintln!(
+            "[wifi] Intel AX200 ALIVE & MVM ready: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} phy_sku={:#x} tx_ant={:#x} rx_ant={:#x} rate_v2={} sec_key_v={} scd_v={}",
+            self.mac[0],
+            self.mac[1],
+            self.mac[2],
+            self.mac[3],
+            self.mac[4],
+            self.mac[5],
+            self.phy_sku,
+            self.tx_ant,
+            self.rx_ant,
+            self.rate_n_flags_v2,
+            self.lookup_cmd_ver(DATA_PATH_GROUP, DP_SEC_KEY),
+            self.lookup_cmd_ver(DATA_PATH_GROUP, DP_SCD_QUEUE_CONFIG)
+        );
+        Ok(())
+    }
+
+    fn configure_mvm_base(&mut self) -> Result<(), String> {
+        let tx_ant_cmd = (self.tx_ant as u32).to_le_bytes();
+        self.send_cmd_sync(LEGACY_GROUP, CMD_TX_ANT_CONFIGURATION, 0, &tx_ant_cmd)?;
+
+        let bt = BtCoexCmd {
+            mode: BT_COEX_WIFI.to_le(),
+            enabled_modules: 0,
+        };
+        self.send_cmd_sync(LEGACY_GROUP, CMD_BT_CONFIG, 0, as_bytes(&bt))?;
+
+        let soc = SocConfigCmd {
+            flags: SOC_CONFIG_CMD_FLAGS_DISCRETE.to_le(),
+            latency: 0,
+        };
+        self.send_cmd_sync(SYSTEM_GROUP, SYS_SOC_CONFIGURATION, 0, as_bytes(&soc))?;
+
+        if self.has_capa(CAPA_DQA_SUPPORT) {
+            let dqa = (CMD_QUEUE_ID as u32).to_le_bytes();
+            self.send_cmd_sync(DATA_PATH_GROUP, DP_DQA_ENABLE, 0, &dqa)?;
+        }
+
+        let ltr = LtrConfigCmd {
+            flags: LTR_CFG_FLAG_FEATURE_ENABLE.to_le(),
+            static_long: 0,
+            static_short: 0,
+            ltr_cfg_values: [0; 4],
+            ltr_short_idle_timeout: 0,
+        };
+        let _ = self.send_cmd_sync(LEGACY_GROUP, CMD_LTR_CONFIG, 0, as_bytes(&ltr));
+
+        if self.has_capa(CAPA_CT_KILL_BY_FW) {
+            let temp = TempReportThsCmd {
+                num_temps: 0,
+                thresholds: [0; 8],
+            };
+            self.send_cmd_sync(
+                PHY_OPS_GROUP,
+                PHY_TEMP_REPORTING_THRESHOLDS,
+                0,
+                as_bytes(&temp),
+            )?;
+        }
+
+        // CAM (Constantly Awake Mode) for minimal latency and jitter.
+        let pwr = DevicePowerCmd {
+            flags: 0,
+            reserved: 0,
+        };
+        self.send_cmd_sync(LEGACY_GROUP, CMD_POWER_TABLE, 0, as_bytes(&pwr))?;
+
+        if self.has_capa(CAPA_LAR_SUPPORT) {
+            let src = if self.has_api(API_WIFI_MCC_UPDATE) || self.has_capa(CAPA_LAR_MULTI_MCC) {
+                MCC_SOURCE_GET_CURRENT
+            } else {
+                MCC_SOURCE_OLD_FW
+            };
+            let mcc = MccUpdateCmd {
+                mcc: u16::from_be_bytes(*b"ZZ").to_le(),
+                source_id: src,
+                reserved: 0,
+                key: 0,
+                reserved2: [0; 5],
+            };
+            let _ = self.send_cmd_sync(LEGACY_GROUP, CMD_MCC_UPDATE, 0, as_bytes(&mcc));
+        }
+
+        let scan_cfg_ver = self.lookup_cmd_ver(LONG_GROUP, CMD_SCAN_CFG);
+        let bcast_sta_id = if scan_cfg_ver == FW_CMD_VER_UNKNOWN || scan_cfg_ver < 5 {
+            0xFF
+        } else {
+            0
+        };
+        let scan_cfg = ScanConfigV5 {
+            enable_cam_mode: 0,
+            enable_promiscuous_mode: 0,
+            bcast_sta_id,
+            reserved: 0,
+            tx_chains: (self.tx_ant as u32).to_le(),
+            rx_chains: (self.rx_ant as u32).to_le(),
+        };
+        self.send_cmd_sync(LONG_GROUP, CMD_SCAN_CFG, 0, as_bytes(&scan_cfg))?;
+
+        let bf = BeaconFilterCmd { words: [0; 15] };
+        self.send_cmd_sync(LEGACY_GROUP, CMD_BEACON_FILTER, 0, as_bytes(&bf))?;
+        Ok(())
+    }
+
+    fn send_cmd_inner(
+        &mut self,
+        group: u8,
+        opcode: u8,
+        version: u8,
+        payload: &[u8],
+        wait_resp: bool,
+    ) -> Result<Vec<u8>, String> {
+        let hdr_len = size_of::<CmdHeaderWide>();
+        let total = hdr_len + payload.len();
+        if total > TX_SLOT_SIZE {
+            return Err(format!(
+                "AX200 host command ({group:#x}:{opcode:#x}) exceeds slot size ({total} B)"
+            ));
+        }
+
+        // Firmware API >= 50 rejects group 0; route legacy commands via LONG_GROUP (1).
+        let (wire_group, is_narrow) = if group == LEGACY_GROUP {
+            (LONG_GROUP, true)
+        } else {
+            (group, false)
+        };
+
+        let idx = self.txq[0].cur;
+        let slot_phys = self.txq[0].slot_phys(idx);
+        {
+            let buf = self.txq[0].slot_bytes_mut(idx);
+            buf[..total].fill(0);
+            let hdr = CmdHeaderWide {
+                opcode,
+                group_id: wire_group,
+                idx: idx as u8,
+                qid: CMD_QUEUE_ID,
+                length: (payload.len() as u16).to_le(),
+                reserved: 0,
+                version,
+            };
+            buf[..hdr_len].copy_from_slice(as_bytes(&hdr));
+            buf[hdr_len..total].copy_from_slice(payload);
+        }
+        self.txq[0].cmd_is_narrow[idx] = is_narrow;
+
+        let desc = self.txq[0].desc_mut(idx);
+        *desc = unsafe { core::mem::zeroed() };
+        let tb0_len = total.min(FIRST_TB_SIZE);
+        desc.tbs[0] = TfhTb {
+            tb_len: (tb0_len as u16).to_le(),
+            addr: slot_phys.to_le(),
+        };
+        if total > FIRST_TB_SIZE {
+            desc.tbs[1] = TfhTb {
+                tb_len: ((total - FIRST_TB_SIZE) as u16).to_le(),
+                addr: (slot_phys + FIRST_TB_SIZE as u64).to_le(),
+            };
+            desc.num_tbs = 2u16.to_le();
+        } else {
+            desc.num_tbs = 1u16.to_le();
+        }
+
+        if wait_resp {
+            self.pending_cmd = Some((group, opcode, idx as u8));
+            self.pending_cmd_reply = None;
+        }
+
+        fence(Ordering::SeqCst);
+        self.txq[0].cur = (self.txq[0].cur + 1) % TX_RING_COUNT;
+        self.txq[0].queued = self.txq[0].queued.saturating_add(1);
+        let wrptr = ((CMD_QUEUE_ID as u32) << 16) | (self.txq[0].cur as u32);
+        w32(self.mmio, HBUS_TARG_WRPTR, wrptr);
+
+        if !wait_resp {
+            return Ok(Vec::new());
+        }
+
+        let start = cpu::now_nanos();
+        let limit = CMD_TIMEOUT_MS * 1_000_000;
+        loop {
+            self.poll_hw_internal();
+            if let Some((failed, resp_payload)) = self.pending_cmd_reply.take() {
+                self.pending_cmd = None;
+                if failed {
+                    return Err(format!(
+                        "AX200 firmware rejected cmd ({group:#x}:{opcode:#x})"
+                    ));
+                }
+                return Ok(resp_payload);
+            }
+            if cpu::now_nanos().saturating_sub(start) >= limit {
+                self.pending_cmd = None;
+                return Err(format!("AX200 host cmd ({group:#x}:{opcode:#x}) timed out"));
+            }
+            cpu::busy_wait_us(100);
+        }
+    }
+
+    fn send_cmd_sync(
+        &mut self,
+        group: u8,
+        opcode: u8,
+        version: u8,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.send_cmd_inner(group, opcode, version, payload, true)
+    }
+
+    fn send_cmd_async(
+        &mut self,
+        group: u8,
+        opcode: u8,
+        version: u8,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        self.send_cmd_inner(group, opcode, version, payload, false)
+            .map(|_| ())
+    }
+
+    // ========================================================================
+    // MVM Control Operations (Scan, BSS Bringup, Keys, Teardown)
+    // ========================================================================
+
+    pub fn abort_scan_if_active(&mut self) {
+        if !self.fw_scan_active {
+            return;
+        }
+        let abort = [0u8; 4];
+        let _ = self.send_cmd_sync(LONG_GROUP, CMD_SCAN_ABORT_UMAC, 0, &abort);
+        let start = cpu::now_nanos();
+        let limit = SCAN_ABORT_TIMEOUT_MS * 1_000_000;
+        while self.fw_scan_active && cpu::now_nanos().saturating_sub(start) < limit {
+            self.poll_hw_internal();
+            cpu::busy_wait_us(200);
+        }
+        self.fw_scan_active = false;
+    }
+
+    pub fn start_scan(&mut self, channels: &[u8]) -> Result<(), String> {
+        // Never overlap firmware UMAC scans; cleanly abort any stale/timed-out scan first.
+        self.abort_scan_if_active();
+
+        let mut cmd = unsafe { core::mem::zeroed::<ScanReqUmacV14>() };
+        cmd.uid = 0;
+        cmd.ooc_priority = SCAN_PRIORITY_EXT_6.to_le();
+
+        let bgscan = self.associated;
+        let gen_flags = UMAC_SCAN_GEN_V2_PASS_ALL
+            | UMAC_SCAN_GEN_V2_NTFY_ITER_COMPLETE
+            | UMAC_SCAN_GEN_V2_ADAPTIVE_DWELL
+            | UMAC_SCAN_GEN_V2_FORCE_PASSIVE;
+        cmd.general_params.flags = gen_flags.to_le();
+        cmd.general_params.scan_start_mac_id = 0;
+        cmd.general_params.active_dwell = [10, 10];
+        cmd.general_params.passive_dwell = [120, 120];
+        cmd.general_params.adwell_default_2g = 2;
+        cmd.general_params.adwell_default_5g = 8;
+        cmd.general_params.adwell_default_social_chn = 10;
+        cmd.general_params.adwell_max_budget = if bgscan { 100u16 } else { 300u16 }.to_le();
+        cmd.general_params.scan_priority = SCAN_PRIORITY_EXT_6.to_le();
+        if bgscan {
+            cmd.general_params.max_out_of_time = [120u32.to_le(), 120u32.to_le()];
+            cmd.general_params.suspend_time = [120u32.to_le(), 120u32.to_le()];
+        }
+
+        cmd.periodic_params.schedule[0].interval = 0;
+        cmd.periodic_params.schedule[0].iter_count = 1;
+
+        self.fill_probe_req(&mut cmd.probe_params.preq);
+
+        cmd.channel_params.flags = SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER;
+        cmd.channel_params.n_aps_override = [10, 2];
+        let ext_chan = self.has_api(API_SCAN_EXT_CHAN_VER);
+        let max_ch = (self.n_scan_channels as usize).min(67);
+        let mut count = 0usize;
+        for &ch in channels {
+            if count >= max_ch {
+                break;
+            }
+            let Some(freq) = channel_to_freq_mhz(ch) else {
+                continue;
+            };
+            let band = if freq < 5000 { PHY_BAND_24 } else { PHY_BAND_5 };
+            let entry = &mut cmd.channel_params.channel_config[count];
+            // Passive scan dwell covers DFS channels (e.g., 5 GHz UNII-2e ch 100).
+            entry.flags = 0;
+            entry.channel_num = ch;
+            if ext_chan {
+                entry.band = band;
+                entry.iter_count = 1;
+                entry.iter_interval = 0;
+            } else {
+                entry.band = 1; // v1 layout puts iter_count in byte 5
+                entry.iter_count = 0;
+                entry.iter_interval = 0;
+            }
+            count += 1;
+        }
+        cmd.channel_params.count = count as u8;
+
+        self.send_cmd_sync(LONG_GROUP, CMD_SCAN_REQ_UMAC, 0, as_bytes(&cmd))?;
+        self.fw_scan_active = true;
+        Ok(())
+    }
+
+    fn fill_probe_req(&self, preq: &mut ScanProbeReq) {
+        // 24-byte 802.11 Probe Request MAC header
+        preq.buf[0] = 0x40; // Probe Request
+        preq.buf[1] = 0x00;
+        preq.buf[4..10].fill(0xFF);
+        preq.buf[10..16].copy_from_slice(&self.mac);
+        preq.buf[16..22].fill(0xFF);
+        let mut off = 24usize;
+        // Empty wildcard SSID IE (firmware inserts SSID if directed)
+        preq.buf[off] = 0;
+        preq.buf[off + 1] = 0;
+        off += 2;
+        preq.mac_header = ScanProbeSegment {
+            offset: 0,
+            len: (off as u16).to_le(),
+        };
+
+        // 2.4 GHz band IEs
+        let b0_start = off;
+        let rates_2g: &[u8] = &[0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24];
+        preq.buf[off] = 1;
+        preq.buf[off + 1] = rates_2g.len() as u8;
+        preq.buf[off + 2..off + 2 + rates_2g.len()].copy_from_slice(rates_2g);
+        off += 2 + rates_2g.len();
+        let xrates_2g: &[u8] = &[0x30, 0x48, 0x60, 0x6C];
+        preq.buf[off] = 50;
+        preq.buf[off + 1] = xrates_2g.len() as u8;
+        preq.buf[off + 2..off + 2 + xrates_2g.len()].copy_from_slice(xrates_2g);
+        off += 2 + xrates_2g.len();
+        if self.has_capa(CAPA_DS_PARAM_SET_IE_SUPPORT) {
+            preq.buf[off] = 3;
+            preq.buf[off + 1] = 1;
+            preq.buf[off + 2] = 0;
+            off += 3;
+        }
+        preq.band_data[0] = ScanProbeSegment {
+            offset: (b0_start as u16).to_le(),
+            len: ((off - b0_start) as u16).to_le(),
+        };
+
+        // 5 GHz band IEs
+        let b1_start = off;
+        let rates_5g: &[u8] = &[0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C];
+        preq.buf[off] = 1;
+        preq.buf[off + 1] = rates_5g.len() as u8;
+        preq.buf[off + 2..off + 2 + rates_5g.len()].copy_from_slice(rates_5g);
+        off += 2 + rates_5g.len();
+        preq.band_data[1] = ScanProbeSegment {
+            offset: (b1_start as u16).to_le(),
+            len: ((off - b1_start) as u16).to_le(),
+        };
+
+        preq.common_data = ScanProbeSegment {
+            offset: (off as u16).to_le(),
+            len: 0,
+        };
+    }
+
+    fn send_phy_context(&mut self, channel: u8, freq_mhz: u16, action: u32) -> Result<(), String> {
+        let is_2g = freq_mhz < 5000;
+        let band = if is_2g { PHY_BAND_24 } else { PHY_BAND_5 };
+        let lmac_id: u32 = if is_2g || !self.has_capa(CAPA_CDB_SUPPORT) {
+            0
+        } else {
+            1
+        };
+        let use_rlc_v2 = self.lookup_cmd_ver(DATA_PATH_GROUP, DP_RLC_CONFIG) == 2;
+        let rxchain_info = if use_rlc_v2 {
+            0
+        } else {
+            ((self.rx_ant as u32) << PHY_RX_CHAIN_VALID_POS)
+                | (1u32 << PHY_RX_CHAIN_CNT_POS)
+                | (1u32 << PHY_RX_CHAIN_MIMO_CNT_POS)
+        };
+
+        if self.has_capa(CAPA_ULTRA_HB_CHANNELS) {
+            let cmd = PhyContextCmdUhb {
+                id_and_color: 0,
+                action: action.to_le(),
+                channel: (channel as u32).to_le(),
+                band,
+                width: 0, // 20 MHz
+                ctrl_pos: 0,
+                ci_reserved: 0,
+                lmac_id: lmac_id.to_le(),
+                rxchain_info: rxchain_info.to_le(),
+                dsp_cfg_flags: 0,
+                reserved: 0,
+            };
+            self.send_cmd_sync(LEGACY_GROUP, CMD_PHY_CONTEXT, 0, as_bytes(&cmd))?;
+        } else {
+            let cmd = PhyContextCmdV1Chan {
+                id_and_color: 0,
+                action: action.to_le(),
+                band,
+                channel,
+                width: 0,
+                ctrl_pos: 0,
+                lmac_id: lmac_id.to_le(),
+                rxchain_info: rxchain_info.to_le(),
+                dsp_cfg_flags: 0,
+                reserved: 0,
+            };
+            self.send_cmd_sync(LEGACY_GROUP, CMD_PHY_CONTEXT, 0, as_bytes(&cmd))?;
+        }
+
+        if action != FW_CTXT_ACTION_REMOVE && use_rlc_v2 {
+            let rlc = RlcConfigCmd {
+                phy_id: 0,
+                rx_chain_info: (((self.rx_ant as u32) << PHY_RX_CHAIN_VALID_POS)
+                    | (1u32 << PHY_RX_CHAIN_CNT_POS)
+                    | (1u32 << PHY_RX_CHAIN_MIMO_CNT_POS))
+                    .to_le(),
+                rlc_reserved: 0,
+                chain_a_sad_mode: 0,
+                chain_b_sad_mode: 0,
+                mac_id: 0,
+                sad_reserved: 0,
+                flags: 0,
+                reserved: [0; 3],
+            };
+            self.send_cmd_sync(DATA_PATH_GROUP, DP_RLC_CONFIG, 2, as_bytes(&rlc))?;
+        }
+        Ok(())
+    }
+
+    fn build_mac_ctx(
+        &self,
+        bssid: [u8; 6],
+        action: u32,
+        assoc: bool,
+        aid: u16,
+        beacon_interval: u16,
+    ) -> MacCtxCmdSta {
+        let mut cmd = unsafe { core::mem::zeroed::<MacCtxCmdSta>() };
+        cmd.id_and_color = 0;
+        cmd.action = action.to_le();
+        if action == FW_CTXT_ACTION_REMOVE {
+            return cmd;
+        }
+        cmd.mac_type = FW_MAC_TYPE_BSS_STA.to_le();
+        cmd.tsf_id = 0;
+        cmd.node_addr = self.mac;
+        cmd.bssid_addr = bssid;
+        cmd.cck_rates = if self.active_freq_mhz < 5000 {
+            0x0Fu32.to_le()
+        } else {
+            0
+        };
+        cmd.ofdm_rates = 0x15u32.to_le();
+        cmd.short_slot = MAC_FLG_SHORT_SLOT.to_le();
+        cmd.filter_flags =
+            (MAC_FILTER_ACCEPT_GRP | if !assoc { MAC_FILTER_IN_BEACON } else { 0 }).to_le();
+
+        // Standard IEEE 802.11 EDCA parameters mapped to Gen2 FIFOs (BK=0, BE=1, VI=2, VO=3)
+        let ac_params: [(u16, u16, u8, u16); 4] = [
+            (15, 1023, 7, 0), // BK
+            (15, 1023, 3, 0), // BE
+            (7, 15, 2, 3008), // VI
+            (3, 7, 2, 1504),  // VO
+        ];
+        for (fifo, &(cw_min, cw_max, aifsn, txop)) in ac_params.iter().enumerate() {
+            cmd.ac[fifo] = AcQos {
+                cw_min: cw_min.to_le(),
+                cw_max: cw_max.to_le(),
+                aifsn,
+                fifos_mask: 1u8 << fifo,
+                edca_txop: txop.to_le(),
+            };
+        }
+
+        let bi = beacon_interval.max(100) as u32;
+        cmd.sta = MacDataSta {
+            is_assoc: (if assoc { 1u32 } else { 0u32 }).to_le(),
+            dtim_time: 0,
+            dtim_tsf: 0,
+            bi: bi.to_le(),
+            reserved1: 0,
+            dtim_interval: bi.to_le(),
+            data_policy: 0,
+            listen_interval: 10u32.to_le(),
+            assoc_id: ((aid & 0x3FFF) as u32).to_le(),
+            assoc_beacon_arrive_time: 0,
+        };
+        cmd
+    }
+
+    fn send_binding(&mut self, action: u32) -> Result<(), String> {
+        let lmac_id: u32 = if self.active_freq_mhz < 5000 || !self.has_capa(CAPA_CDB_SUPPORT) {
+            0
+        } else {
+            1
+        };
+        let cmd = BindingCmd {
+            id_and_color: 0,
+            action: action.to_le(),
+            macs: [0, FW_CTXT_INVALID.to_le(), FW_CTXT_INVALID.to_le()],
+            phy: 0,
+            lmac_id: lmac_id.to_le(),
+        };
+        let resp = self.send_cmd_sync(LEGACY_GROUP, CMD_BINDING_CONTEXT, 0, as_bytes(&cmd))?;
+        if resp.len() >= 4 {
+            let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+            if status != 0 {
+                return Err(format!("AX200 BINDING_CONTEXT failed status={status}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn send_add_sta(&mut self, bssid: [u8; 6], update: bool) -> Result<(), String> {
+        let mut cmd = unsafe { core::mem::zeroed::<AddStaCmd>() };
+        cmd.sta_id = AP_STA_ID;
+        cmd.station_type = STA_TYPE_LINK;
+        cmd.mac_id_n_color = 0;
+        if !update {
+            cmd.addr = bssid;
+        }
+        cmd.add_modify = u8::from(update);
+        cmd.station_flags_msk = (STA_FLG_FAT_EN_MSK | STA_FLG_MIMO_EN_MSK).to_le();
+        let resp = self.send_cmd_sync(LEGACY_GROUP, CMD_ADD_STA, 0, as_bytes(&cmd))?;
+        if resp.len() >= 4 {
+            let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+            if (status & ADD_STA_STATUS_MASK) != ADD_STA_SUCCESS {
+                return Err(format!("AX200 ADD_STA failed status={status:#x}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn enable_mgmt_txq(&mut self) -> Result<(), String> {
+        self.txq[1].reset();
+        let scd_ver = self.lookup_cmd_ver(DATA_PATH_GROUP, DP_SCD_QUEUE_CONFIG);
+        let resp = if scd_ver != 0 && scd_ver != FW_CMD_VER_UNKNOWN {
+            let cmd = ScdQueueCfgV3Add {
+                operation: SCD_QUEUE_ADD.to_le(),
+                sta_mask: (1u32 << AP_STA_ID).to_le(),
+                tid: MGMT_TID,
+                reserved: [0; 3],
+                flags: 0,
+                cb_size: (TFD_QUEUE_CB_SIZE_256 as u32).to_le(),
+                bc_dram_addr: self.txq[1].bc_tbl_phys.to_le(),
+                tfdq_dram_addr: self.txq[1].desc_phys.to_le(),
+            };
+            self.send_cmd_sync(DATA_PATH_GROUP, DP_SCD_QUEUE_CONFIG, 0, as_bytes(&cmd))?
+        } else {
+            let cmd = TxQueueCfgV0 {
+                sta_id: AP_STA_ID,
+                tid: MGMT_TID,
+                flags: TX_QUEUE_CFG_ENABLE_QUEUE.to_le(),
+                cb_size: (TFD_QUEUE_CB_SIZE_256 as u32).to_le(),
+                byte_cnt_addr: self.txq[1].bc_tbl_phys.to_le(),
+                tfdq_addr: self.txq[1].desc_phys.to_le(),
+            };
+            self.send_cmd_sync(LEGACY_GROUP, CMD_SCD_QUEUE_CFG_LEGACY, 0, as_bytes(&cmd))?
+        };
+        if resp.len() >= size_of::<TxQueueCfgRsp>() {
+            let fw_qid = u16::from_le_bytes([resp[0], resp[1]]);
+            if fw_qid != MGMT_DATA_QUEUE_ID as u16 {
+                return Err(format!(
+                    "AX200 SCD_QUEUE_CONFIG returned unexpected qid={fw_qid}"
+                ));
+            }
+        }
+        self.mgmt_txq_active = true;
+        Ok(())
+    }
+
+    fn disable_mgmt_txq(&mut self) {
+        if !self.mgmt_txq_active {
+            return;
+        }
+        let scd_ver = self.lookup_cmd_ver(DATA_PATH_GROUP, DP_SCD_QUEUE_CONFIG);
+        if scd_ver != 0 && scd_ver != FW_CMD_VER_UNKNOWN {
+            let cmd = ScdQueueCfgV3Remove {
+                operation: SCD_QUEUE_REMOVE.to_le(),
+                sta_mask: (1u32 << AP_STA_ID).to_le(),
+                tid: MGMT_TID,
+                reserved: [0; 27],
+            };
+            let _ = self.send_cmd_sync(DATA_PATH_GROUP, DP_SCD_QUEUE_CONFIG, 0, as_bytes(&cmd));
+        } else {
+            let cmd = TxQueueCfgV0 {
+                sta_id: AP_STA_ID,
+                tid: MGMT_TID,
+                flags: 0,
+                cb_size: 0,
+                byte_cnt_addr: 0,
+                tfdq_addr: 0,
+            };
+            let _ = self.send_cmd_sync(LEGACY_GROUP, CMD_SCD_QUEUE_CFG_LEGACY, 0, as_bytes(&cmd));
+        }
+        self.txq[1].reset();
+        self.mgmt_txq_active = false;
+    }
+
+    pub fn tune_and_prepare_bss(
+        &mut self,
+        bssid: [u8; 6],
+        channel: u8,
+        freq_mhz: u16,
+        beacon_interval: u16,
+    ) -> Result<(), String> {
+        self.abort_scan_if_active();
+        if self.has_active_bss() {
+            self.teardown_bss();
+        }
+        self.active_bssid = bssid;
+        self.active_channel = channel;
+        self.active_freq_mhz = freq_mhz;
+        self.active_beacon_interval = beacon_interval.max(100);
+
+        let setup = (|| -> Result<(), String> {
+            self.send_phy_context(channel, freq_mhz, FW_CTXT_ACTION_ADD)?;
+            self.phy_active = true;
+
+            let mac_cmd = self.build_mac_ctx(bssid, FW_CTXT_ACTION_ADD, false, 0, beacon_interval);
+            self.send_cmd_sync(LEGACY_GROUP, CMD_MAC_CONTEXT, 0, as_bytes(&mac_cmd))?;
+            self.mac_active = true;
+
+            self.send_binding(FW_CTXT_ACTION_ADD)?;
+            self.binding_active = true;
+
+            self.send_add_sta(bssid, false)?;
+            self.sta_active = true;
+
+            self.enable_mgmt_txq()?;
+
+            // Protect auth/assoc/4-way handshake from firmware off-channel drift.
+            let duration_tu = (self.active_beacon_interval as u32)
+                .saturating_mul(9)
+                .clamp(900, 3000);
+            let sp = SessionProtCmd {
+                id_and_color: 0,
+                action: FW_CTXT_ACTION_ADD.to_le(),
+                conf_id: SESSION_PROTECT_CONF_ASSOC.to_le(),
+                duration_tu: duration_tu.to_le(),
+                repetition_count: 0,
+                interval: 0,
+            };
+            self.send_cmd_sync(MAC_CONF_GROUP, MAC_SESSION_PROTECTION, 0, as_bytes(&sp))?;
+            self.session_prot_active = true;
+            Ok(())
+        })();
+
+        if let Err(err) = setup {
+            self.teardown_bss();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn configure_associated(
+        &mut self,
+        bssid: [u8; 6],
+        aid: u16,
+        beacon_interval: u16,
+    ) -> Result<(), String> {
+        if !self.sta_active || !self.mac_active {
+            return Err(String::from(
+                "AX200 configure_associated called without active BSS context",
+            ));
+        }
+        self.active_bssid = bssid;
+        self.active_beacon_interval = beacon_interval.max(100);
+
+        self.send_add_sta(bssid, true)?;
+
+        let mac_cmd = self.build_mac_ctx(bssid, FW_CTXT_ACTION_MODIFY, true, aid, beacon_interval);
+        self.send_cmd_sync(LEGACY_GROUP, CMD_MAC_CONTEXT, 0, as_bytes(&mac_cmd))?;
+
+        if !self.has_api(API_SMART_FIFO_OFFLOAD) {
+            let mut sf = unsafe { core::mem::zeroed::<SfCfgCmd>() };
+            sf.state = SF_FULL_ON.to_le();
+            sf.watermark = [SF_W_MARK_SCAN.to_le(), SF_W_MARK_LEGACY.to_le()];
+            sf.long_delay_timeouts = [[SF_LONG_DELAY_AGING_TIMER.to_le(); 2]; 5];
+            sf.full_on_timeouts = [
+                [2016u32.to_le(), 320u32.to_le()],
+                [2016u32.to_le(), 320u32.to_le()],
+                [10016u32.to_le(), 2016u32.to_le()],
+                [2016u32.to_le(), 320u32.to_le()],
+                [2016u32.to_le(), 320u32.to_le()],
+            ];
+            let _ = self.send_cmd_async(LEGACY_GROUP, CMD_SF_CFG, 0, as_bytes(&sf));
+        }
+
+        // Allow broadcast/multicast reception (ARP, DHCP, LAN discovery) from the AP.
+        let mcast = McastFilterCmd {
+            filter_own: 1,
+            port_id: 0,
+            count: 0,
+            pass_all: 1,
+            bssid,
+            reserved: [0; 2],
+        };
+        let _ = self.send_cmd_sync(LEGACY_GROUP, CMD_MCAST_FILTER, 0, as_bytes(&mcast));
+
+        // Enable firmware TLC rate scaling on the AP station (legacy OFDM/CCK rates).
+        let mut tlc = unsafe { core::mem::zeroed::<TlcConfigCmdV4>() };
+        tlc.sta_id = AP_STA_ID;
+        tlc.max_ch_width = TLC_MNG_CH_WIDTH_20MHZ;
+        tlc.mode = TLC_MNG_MODE_NON_HT;
+        tlc.chains = TLC_MNG_CHAIN_A_MSK;
+        tlc.non_ht_rates = if self.active_freq_mhz >= 5000 {
+            0x0FF0u16.to_le() // 6..54 Mbps OFDM (bits 4..11)
+        } else {
+            0x0FFFu16.to_le() // CCK + OFDM (bits 0..11)
+        };
+        tlc.max_mpdu_len = 2346u16.to_le();
+        let _ = self.send_cmd_async(DATA_PATH_GROUP, DP_TLC_MNG_CONFIG, 0, as_bytes(&tlc));
+
+        self.associated = true;
+        Ok(())
+    }
+
+    fn uses_sec_key_cmd(&self) -> bool {
+        let ver = self.lookup_cmd_ver(DATA_PATH_GROUP, DP_SEC_KEY);
+        ver != 0 && ver != FW_CMD_VER_UNKNOWN
+    }
+
+    pub fn install_pairwise_key(&mut self, tk: [u8; 16]) -> Result<(), String> {
+        if !self.sta_active {
+            return Err(String::from(
+                "AX200 install_pairwise_key without active STA",
+            ));
+        }
+        if self.uses_sec_key_cmd() {
+            let mut cmd = unsafe { core::mem::zeroed::<SecKeyCmd>() };
+            cmd.action = FW_CTXT_ACTION_ADD.to_le();
+            cmd.sta_mask = (1u32 << AP_STA_ID).to_le();
+            cmd.key_id = 0;
+            cmd.key_flags = SEC_KEY_FLAG_CIPHER_CCMP.to_le();
+            cmd.key[..16].copy_from_slice(&tk);
+            self.send_cmd_sync(DATA_PATH_GROUP, DP_SEC_KEY, 0, as_bytes(&cmd))?;
+        } else {
+            let mut cmd = unsafe { core::mem::zeroed::<AddStaKeyCmd>() };
+            cmd.sta_id = AP_STA_ID;
+            cmd.key_offset = 0;
+            cmd.key_flags = (STA_KEY_FLG_CCM | STA_KEY_FLG_WEP_KEY_MAP).to_le();
+            cmd.key[..16].copy_from_slice(&tk);
+            let resp = self.send_cmd_sync(LEGACY_GROUP, CMD_ADD_STA_KEY, 0, as_bytes(&cmd))?;
+            if resp.len() >= 4 {
+                let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+                if (status & ADD_STA_STATUS_MASK) != ADD_STA_SUCCESS {
+                    return Err(format!("AX200 ADD_STA_KEY (PTK) failed status={status:#x}"));
+                }
+            }
+        }
+        self.rx_ptk_pn = [0; 16];
+        self.ptk_installed = true;
+        Ok(())
+    }
+
+    pub fn install_group_key(&mut self, key_id: u8, gtk: [u8; 16]) -> Result<(), String> {
+        if !self.sta_active {
+            return Err(String::from("AX200 install_group_key without active STA"));
+        }
+        if self.uses_sec_key_cmd() {
+            let mut cmd = unsafe { core::mem::zeroed::<SecKeyCmd>() };
+            cmd.action = FW_CTXT_ACTION_ADD.to_le();
+            cmd.sta_mask = (1u32 << AP_STA_ID).to_le();
+            cmd.key_id = (key_id as u32).to_le();
+            cmd.key_flags = (SEC_KEY_FLAG_CIPHER_CCMP | SEC_KEY_FLAG_MCAST_KEY).to_le();
+            cmd.key[..16].copy_from_slice(&gtk);
+            self.send_cmd_sync(DATA_PATH_GROUP, DP_SEC_KEY, 0, as_bytes(&cmd))?;
+        } else {
+            let mut cmd = unsafe { core::mem::zeroed::<AddStaKeyCmd>() };
+            cmd.sta_id = AP_STA_ID;
+            cmd.key_offset = 1;
+            let kid = ((key_id as u16) << STA_KEY_FLG_KEYID_POS) & STA_KEY_FLG_KEYID_MSK;
+            cmd.key_flags =
+                (STA_KEY_FLG_CCM | STA_KEY_FLG_WEP_KEY_MAP | STA_KEY_MULTICAST | kid).to_le();
+            cmd.key[..16].copy_from_slice(&gtk);
+            let resp = self.send_cmd_sync(LEGACY_GROUP, CMD_ADD_STA_KEY, 0, as_bytes(&cmd))?;
+            if resp.len() >= 4 {
+                let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+                if (status & ADD_STA_STATUS_MASK) != ADD_STA_SUCCESS {
+                    return Err(format!("AX200 ADD_STA_KEY (GTK) failed status={status:#x}"));
+                }
+            }
+        }
+        self.gtk_key_id = key_id;
+        self.rx_gtk_pn[(key_id & 3) as usize] = 0;
+        self.gtk_installed = true;
+        Ok(())
+    }
+
+    pub fn clear_keys(&mut self) {
+        if self.sta_active && (self.ptk_installed || self.gtk_installed) {
+            if self.uses_sec_key_cmd() {
+                if self.ptk_installed {
+                    let mut cmd = unsafe { core::mem::zeroed::<SecKeyCmd>() };
+                    cmd.action = FW_CTXT_ACTION_REMOVE.to_le();
+                    cmd.sta_mask = (1u32 << AP_STA_ID).to_le();
+                    cmd.key_id = 0;
+                    cmd.key_flags = SEC_KEY_FLAG_CIPHER_CCMP.to_le();
+                    let _ = self.send_cmd_async(DATA_PATH_GROUP, DP_SEC_KEY, 0, as_bytes(&cmd));
+                }
+                if self.gtk_installed {
+                    let mut cmd = unsafe { core::mem::zeroed::<SecKeyCmd>() };
+                    cmd.action = FW_CTXT_ACTION_REMOVE.to_le();
+                    cmd.sta_mask = (1u32 << AP_STA_ID).to_le();
+                    cmd.key_id = (self.gtk_key_id as u32).to_le();
+                    cmd.key_flags = (SEC_KEY_FLAG_CIPHER_CCMP | SEC_KEY_FLAG_MCAST_KEY).to_le();
+                    let _ = self.send_cmd_async(DATA_PATH_GROUP, DP_SEC_KEY, 0, as_bytes(&cmd));
+                }
+            } else {
+                for offset in [0u8, 1u8] {
+                    let mut cmd = unsafe { core::mem::zeroed::<AddStaKeyCmd>() };
+                    cmd.sta_id = AP_STA_ID;
+                    cmd.key_offset = offset;
+                    cmd.key_flags =
+                        (STA_KEY_NOT_VALID | STA_KEY_FLG_NO_ENC | STA_KEY_FLG_WEP_KEY_MAP).to_le();
+                    let _ = self.send_cmd_async(LEGACY_GROUP, CMD_ADD_STA_KEY, 0, as_bytes(&cmd));
+                }
+            }
+        }
+        self.ptk_installed = false;
+        self.gtk_installed = false;
+        self.rx_ptk_pn = [0; 16];
+        self.rx_gtk_pn = [0; 4];
+    }
+
+    pub fn teardown_bss(&mut self) {
+        self.clear_keys();
+
+        if self.session_prot_active {
+            let sp = SessionProtCmd {
+                id_and_color: 0,
+                action: FW_CTXT_ACTION_REMOVE.to_le(),
+                conf_id: SESSION_PROTECT_CONF_ASSOC.to_le(),
+                duration_tu: 0,
+                repetition_count: 0,
+                interval: 0,
+            };
+            let _ = self.send_cmd_sync(MAC_CONF_GROUP, MAC_SESSION_PROTECTION, 0, as_bytes(&sp));
+            self.session_prot_active = false;
+        }
+
+        if self.associated {
+            if !self.has_api(API_SMART_FIFO_OFFLOAD) {
+                let mut sf = unsafe { core::mem::zeroed::<SfCfgCmd>() };
+                sf.state = SF_INIT_OFF.to_le();
+                let _ = self.send_cmd_async(LEGACY_GROUP, CMD_SF_CFG, 0, as_bytes(&sf));
+            }
+            if self.mac_active {
+                let mac_cmd = self.build_mac_ctx(
+                    self.active_bssid,
+                    FW_CTXT_ACTION_MODIFY,
+                    false,
+                    0,
+                    self.active_beacon_interval,
+                );
+                let _ = self.send_cmd_sync(LEGACY_GROUP, CMD_MAC_CONTEXT, 0, as_bytes(&mac_cmd));
+            }
+            self.associated = false;
+        }
+
+        if self.sta_active {
+            let flush = TxPathFlushCmd {
+                sta_id: (AP_STA_ID as u32).to_le(),
+                tid_mask: 0xFFFFu16.to_le(),
+                reserved: 0,
+            };
+            let _ = self.send_cmd_sync(LEGACY_GROUP, CMD_TXPATH_FLUSH, 0, as_bytes(&flush));
+            self.disable_mgmt_txq();
+
+            let rm = RemoveStaCmd {
+                sta_id: AP_STA_ID,
+                reserved: [0; 3],
+            };
+            let _ = self.send_cmd_sync(LEGACY_GROUP, CMD_REMOVE_STA, 0, as_bytes(&rm));
+            self.sta_active = false;
+        } else if self.mgmt_txq_active {
+            self.disable_mgmt_txq();
+        }
+
+        if self.binding_active {
+            let _ = self.send_binding(FW_CTXT_ACTION_REMOVE);
+            self.binding_active = false;
+        }
+
+        if self.mac_active {
+            let mac_cmd =
+                self.build_mac_ctx(self.active_bssid, FW_CTXT_ACTION_REMOVE, false, 0, 100);
+            let _ = self.send_cmd_sync(LEGACY_GROUP, CMD_MAC_CONTEXT, 0, as_bytes(&mac_cmd));
+            self.mac_active = false;
+        }
+
+        if self.phy_active {
+            let _ = self.send_phy_context(
+                self.active_channel,
+                self.active_freq_mhz,
+                FW_CTXT_ACTION_REMOVE,
+            );
+            self.phy_active = false;
+        }
+    }
+
+    // ========================================================================
+    // Frame Transmit Path (Management, EAPOL, and Data Frames)
+    // ========================================================================
+
+    fn legacy_basic_rate(&self) -> u32 {
+        let is_5g = self.active_freq_mhz >= 5000;
+        if self.rate_n_flags_v2 {
+            if is_5g {
+                RATE_MCS_ANT_A_MSK | RATE_MCS_LEGACY_OFDM_MSK_V2
+            } else {
+                RATE_MCS_ANT_A_MSK | RATE_MCS_CCK_MSK_V2
+            }
+        } else if is_5g {
+            RATE_MCS_ANT_A_MSK | 0x0D // 6 Mbps OFDM PLCP
+        } else {
+            RATE_MCS_ANT_A_MSK | RATE_MCS_CCK_MSK_V1 | 10 // 1 Mbps CCK PLCP
+        }
+    }
+
+    fn send_80211_frame(&mut self, frame: &[u8], flags: u32, rate_n_flags: u32) -> bool {
+        if !self.mgmt_txq_active || frame.len() < 24 {
+            return false;
+        }
+        // Drain completed TX slots if ring is approaching capacity.
+        if self.txq[1].queued >= TX_RING_COUNT - 16 {
+            self.poll_hw_internal();
+            if self.txq[1].queued >= TX_RING_COUNT - 4 {
+                self.tx_errors = self.tx_errors.saturating_add(1);
+                return false;
+            }
+        }
+
+        let hdr_len = 24usize;
+        let payload_len = frame.len() - hdr_len;
+        let prefix_len = size_of::<CmdHeader>() + size_of::<TxCmdGen2>() + hdr_len;
+        if prefix_len + payload_len > TX_SLOT_SIZE {
+            return false;
+        }
+
+        let idx = self.txq[1].cur;
+        let slot_phys = self.txq[1].slot_phys(idx);
+        let offload_assist = tx_cmd_offld_mh_size((hdr_len / 2) as u16);
+
+        {
+            let buf = self.txq[1].slot_bytes_mut(idx);
+            let cmd_hdr = CmdHeader {
+                code: CMD_TX,
+                flags: 0,
+                idx: idx as u8,
+                qid: MGMT_DATA_QUEUE_ID,
+            };
+            let tx_cmd = TxCmdGen2 {
+                len: (frame.len() as u16).to_le(),
+                offload_assist: offload_assist.to_le(),
+                flags: flags.to_le(),
+                pn_low: 0,
+                pn_high: 0,
+                aux_info: 0,
+                rate_n_flags: rate_n_flags.to_le(),
+            };
+            buf[0..4].copy_from_slice(as_bytes(&cmd_hdr));
+            buf[4..24].copy_from_slice(as_bytes(&tx_cmd));
+            buf[24..48].copy_from_slice(&frame[..hdr_len]);
+            if payload_len > 0 {
+                buf[48..48 + payload_len].copy_from_slice(&frame[hdr_len..]);
+            }
+        }
+
+        let desc = self.txq[1].desc_mut(idx);
+        *desc = unsafe { core::mem::zeroed() };
+        desc.tbs[0] = TfhTb {
+            tb_len: (FIRST_TB_SIZE as u16).to_le(),
+            addr: slot_phys.to_le(),
+        };
+        desc.tbs[1] = TfhTb {
+            tb_len: ((prefix_len - FIRST_TB_SIZE) as u16).to_le(),
+            addr: (slot_phys + FIRST_TB_SIZE as u64).to_le(),
+        };
+        let num_tbs: u16 = if payload_len > 0 {
+            desc.tbs[2] = TfhTb {
+                tb_len: (payload_len as u16).to_le(),
+                addr: (slot_phys + prefix_len as u64).to_le(),
+            };
+            3
+        } else {
+            2
+        };
+        desc.num_tbs = num_tbs.to_le();
+
+        self.txq[1].update_byte_cnt(idx, frame.len() as u16, num_tbs);
+        fence(Ordering::SeqCst);
+
+        self.txq[1].cur = (self.txq[1].cur + 1) % TX_RING_COUNT;
+        self.txq[1].queued = self.txq[1].queued.saturating_add(1);
+        let wrptr = ((MGMT_DATA_QUEUE_ID as u32) << 16) | (self.txq[1].cur as u32);
+        w32(self.mmio, HBUS_TARG_WRPTR, wrptr);
+        self.tx_packets = self.tx_packets.saturating_add(1);
+        true
+    }
+
+    pub fn send_mgmt(&mut self, frame: &[u8]) -> bool {
+        let rate = self.legacy_basic_rate();
+        self.send_80211_frame(frame, TX_FLAGS_CMD_RATE | TX_FLAGS_ENCRYPT_DIS, rate)
+    }
+
+    pub fn send_eapol(&mut self, dst_mac: [u8; 6], payload: &[u8], protected: bool) -> bool {
+        let mut eth = Vec::with_capacity(14 + payload.len());
+        eth.extend_from_slice(&dst_mac);
+        eth.extend_from_slice(&self.mac);
+        eth.extend_from_slice(&ETH_TYPE_EAPOL.to_be_bytes());
+        eth.extend_from_slice(payload);
+        let seq = self.next_tx_seq();
+        let Some(frame) = encap_eth_to_80211_data(self.active_bssid, &eth, seq, protected) else {
+            return false;
+        };
+        let rate = self.legacy_basic_rate();
+        let mut flags = TX_FLAGS_HIGH_PRI | TX_FLAGS_CMD_RATE;
+        if !protected {
+            flags |= TX_FLAGS_ENCRYPT_DIS;
+        }
+        self.send_80211_frame(&frame, flags, rate)
+    }
+
+    pub fn send_eth_frame(&mut self, eth_frame: &[u8], protected: bool) -> bool {
+        if !self.associated {
+            return false;
+        }
+        let seq = self.next_tx_seq();
+        let Some(frame) = encap_eth_to_80211_data(self.active_bssid, eth_frame, seq, protected)
+        else {
+            return false;
+        };
+        let flags = if protected { 0 } else { TX_FLAGS_ENCRYPT_DIS };
+        self.send_80211_frame(&frame, flags, 0)
+    }
+
+    fn next_tx_seq(&mut self) -> u16 {
+        let s = self.tx_seq;
+        self.tx_seq = (self.tx_seq + 1) & 0x0FFF;
+        s
+    }
+
+    // ========================================================================
+    // Hardware Polling, RX Ring Processing & Hardware CCMP Decrypt
+    // ========================================================================
+
+    pub fn poll_events(&mut self, out: &mut Vec<RxEvent>) {
+        self.poll_hw_internal();
+        while let Some(ev) = self.deferred_events.pop_front() {
+            out.push(ev);
+        }
+    }
+
+    fn push_event(&mut self, ev: RxEvent) {
+        if self.deferred_events.len() < MAX_DEFERRED_EVENTS {
+            self.deferred_events.push_back(ev);
+        }
+    }
+
+    fn poll_hw_internal(&mut self) {
+        let csr_int = r32(self.mmio, CSR_INT);
+        if csr_int != 0 && csr_int != 0xFFFF_FFFF && (csr_int & 0xFFFF_FFF0) != 0xA5A5_A5A0 {
+            w32(self.mmio, CSR_INT, csr_int);
+            if (csr_int & CSR_INT_BIT_ALIVE) != 0 {
+                self.prime_rx_ring_after_alive();
+            }
+            if (csr_int & (CSR_INT_BIT_HW_ERR | CSR_INT_BIT_SW_ERR)) != 0 {
+                kprintln!(
+                    "[wifi] AX200 firmware error interrupt csr_int={:#x}",
+                    csr_int
+                );
+                self.push_event(RxEvent::HwError);
+            }
+        }
+        let fh_int = r32(self.mmio, CSR_FH_INT_STATUS);
+        if fh_int != 0 && fh_int != 0xFFFF_FFFF {
+            w32(self.mmio, CSR_FH_INT_STATUS, fh_int);
+        }
+
+        if !self.rfh_primed {
+            return;
+        }
+
+        fence(Ordering::Acquire);
+        let closed_rb = unsafe {
+            let stat = &*(self.rx_stat_phys as *const RbStatus);
+            u16::from_le(core::ptr::read_volatile(core::ptr::addr_of!(
+                stat.closed_rb_num
+            )))
+        };
+        let hw_idx = ((closed_rb & 0x0FFF) as usize) & (RX_RING_COUNT - 1);
+        if self.rx_cur == hw_idx {
+            return;
+        }
+
+        while self.rx_cur != hw_idx {
+            let slot = self.rx_cur;
+            self.process_rx_buffer(slot);
+            self.update_rx_free_desc(slot);
+            self.rx_cur = (self.rx_cur + 1) % RX_RING_COUNT;
+        }
+
+        fence(Ordering::SeqCst);
+        let widx = if hw_idx == 0 {
+            RX_RING_COUNT - 1
+        } else {
+            hw_idx - 1
+        };
+        w32(self.mmio, RFH_Q0_FRBDCB_WIDX_TRG, (widx & !7) as u32);
+    }
+
+    fn process_rx_buffer(&mut self, slot: usize) {
+        let buf_phys = self.rx_buf_phys(slot);
+        let mut offset = 0usize;
+        while offset + 8 <= RX_BUF_SIZE {
+            let (len_n_flags, code, flags, idx, qid) = unsafe {
+                let p = (buf_phys as usize + offset) as *const u8;
+                let lnf = u32::from_le((p as *const u32).read_volatile());
+                let code = p.add(4).read_volatile();
+                let flags = p.add(5).read_volatile();
+                let idx = p.add(6).read_volatile();
+                let qid = p.add(7).read_volatile();
+                (lnf, code, flags, idx, qid)
+            };
+
+            if ((qid & !0x80) == 0 && idx == 0 && code == 0 && flags == 0)
+                || len_n_flags == FH_RSCSR_FRAME_INVALID
+            {
+                break;
+            }
+
+            let pkt_len = (len_n_flags & FH_RSCSR_FRAME_SIZE_MSK) as usize;
+            let total_len = 4 + pkt_len;
+            if total_len < 8 || offset + total_len > RX_BUF_SIZE {
+                break;
+            }
+
+            let payload_len = total_len - 8;
+            let mut payload = vec![0u8; payload_len];
+            if payload_len > 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (buf_phys as usize + offset + 8) as *const u8,
+                        payload.as_mut_ptr(),
+                        payload_len,
+                    );
+                }
+            }
+
+            self.dispatch_rx_packet(qid, idx, flags, code, &payload);
+
+            let step = (total_len + (FH_RSCSR_FRAME_ALIGN - 1)) & !(FH_RSCSR_FRAME_ALIGN - 1);
+            offset = offset.saturating_add(step);
+        }
+    }
+
+    fn dispatch_rx_packet(&mut self, raw_qid: u8, idx: u8, flags: u8, code: u8, payload: &[u8]) {
+        let is_unsolicited = (raw_qid & 0x80) != 0;
+        let qid = raw_qid & !0x80;
+
+        // Translate LONG_GROUP replies for commands originally sent as narrow legacy commands.
+        let mut group = flags & !CMD_FAILED_MSK;
+        if !is_unsolicited
+            && qid == CMD_QUEUE_ID
+            && group == LONG_GROUP
+            && self.txq[0].cmd_is_narrow[idx as usize]
+        {
+            group = LEGACY_GROUP;
+        }
+
+        // Complete pending host command if this is a command response on Q0.
+        if !is_unsolicited && qid == CMD_QUEUE_ID {
+            self.txq[0].clear_desc(idx as usize);
+            self.txq[0].queued = self.txq[0].queued.saturating_sub(1);
+            if let Some((exp_group, exp_code, exp_idx)) = self.pending_cmd
+                && idx == exp_idx
+                && code == exp_code
+                && (group == exp_group || (exp_group == LEGACY_GROUP && group == LONG_GROUP))
+            {
+                let failed = (flags & CMD_FAILED_MSK) != 0;
+                self.pending_cmd_reply = Some((failed, payload.to_vec()));
+                return;
+            }
+        }
+
+        match (group, code) {
+            (LEGACY_GROUP | LONG_GROUP, CMD_ALIVE) if is_unsolicited => {
+                if payload.len() >= 2 {
+                    let status = u16::from_le_bytes([payload[0], payload[1]]);
+                    if status == ALIVE_STATUS_OK {
+                        self.alive_ok = true;
+                    } else {
+                        kprintln!("[wifi] AX200 ALIVE reported bad status {:#x}", status);
+                    }
+                }
+            }
+            (LEGACY_GROUP | LONG_GROUP, CMD_INIT_COMPLETE_NOTIF) if is_unsolicited => {
+                self.init_complete = true;
+            }
+            (LEGACY_GROUP | LONG_GROUP, CMD_SCAN_COMPLETE_UMAC | CMD_SCAN_ITER_COMPLETE_UMAC)
+                if is_unsolicited =>
+            {
+                self.fw_scan_active = false;
+                self.push_event(RxEvent::ScanComplete);
+            }
+            (LEGACY_GROUP | LONG_GROUP, CMD_MISSED_BEACONS_NOTIF)
+            | (MAC_CONF_GROUP, MAC_MISSED_BEACONS_NOTIF)
+                if is_unsolicited =>
+            {
+                // Missed beacons notification: check consecutive missed count (>= 7 -> beacon loss).
+                if payload.len() >= 12 {
+                    let missed =
+                        u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                    if missed >= 7 {
+                        self.push_event(RxEvent::BeaconLoss);
+                    }
+                }
+            }
+            (LEGACY_GROUP | LONG_GROUP, CMD_TX) if qid == MGMT_DATA_QUEUE_ID => {
+                self.handle_tx_resp(payload);
+            }
+            (LEGACY_GROUP | LONG_GROUP, CMD_REPLY_RX_MPDU) if is_unsolicited => {
+                self.handle_rx_mpdu(payload);
+            }
+            (LEGACY_GROUP | LONG_GROUP, CMD_REPLY_ERROR) => {
+                kprintln!("[wifi] AX200 firmware REPLY_ERROR (len={})", payload.len());
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_tx_resp(&mut self, payload: &[u8]) {
+        if payload.len() < 48 {
+            return;
+        }
+        let frame_count = payload[0];
+        if frame_count != 1 {
+            return;
+        }
+        let status = u16::from_le_bytes([payload[40], payload[41]]) & TX_STATUS_MSK;
+        if status != TX_STATUS_SUCCESS && status != TX_STATUS_DIRECT_DONE {
+            self.tx_errors = self.tx_errors.saturating_add(1);
+        }
+        let ssn = u32::from_le_bytes([payload[44], payload[45], payload[46], payload[47]]) as usize;
+        if ssn < TX_RING_COUNT {
+            while self.txq[1].tail != ssn {
+                let t = self.txq[1].tail;
+                self.txq[1].clear_desc(t);
+                self.txq[1].update_byte_cnt(t, 0, 0);
+                self.txq[1].queued = self.txq[1].queued.saturating_sub(1);
+                self.txq[1].tail = (t + 1) % TX_RING_COUNT;
+            }
+        }
+    }
+
+    fn handle_rx_mpdu(&mut self, payload: &[u8]) {
+        let desc_len = size_of::<RxMpduDescV1>();
+        if payload.len() < desc_len + 24 {
+            return;
+        }
+        let desc = unsafe { core::ptr::read_unaligned(payload.as_ptr() as *const RxMpduDescV1) };
+        let status = u32::from_le(desc.status);
+        if (status & RX_MPDU_STATUS_CRC_OK) == 0 || (status & RX_MPDU_STATUS_OVERRUN_OK) == 0 {
+            return;
+        }
+        let mpdu_len = u16::from_le(desc.mpdu_len) as usize;
+        if mpdu_len < 24 || desc_len + mpdu_len > payload.len() {
+            return;
+        }
+
+        let mut mpdu = payload[desc_len..desc_len + mpdu_len].to_vec();
+        let fc = u16::from_le_bytes([mpdu[0], mpdu[1]]);
+        let ftype = fc & 0x000C;
+        let subtype = fc & 0x00F0;
+
+        let hdr_len = match ftype {
+            FC_TYPE_MGMT => 24usize,
+            FC_TYPE_DATA => {
+                let mut h = 24usize;
+                if (fc & (FC_TO_DS | FC_FROM_DS)) == (FC_TO_DS | FC_FROM_DS) {
+                    h += 6;
+                }
+                if (subtype & FC_SUBTYPE_QOS_DATA) != 0 {
+                    h += 2;
+                    if (fc & FC_ORDER) != 0 {
+                        h += 4;
+                    }
+                }
+                h
+            }
+            _ => return,
+        };
+        if mpdu.len() < hdr_len {
+            return;
+        }
+
+        // Remove hardware 2-byte alignment padding inserted after the MAC header (or after CCMP IV).
+        if (desc.mac_flags2 & RX_MPDU_MFLG2_PAD) != 0 {
+            let pad_pos = hdr_len
+                + if (status & RX_MPDU_STATUS_SEC_ENC_MSK) == RX_MPDU_STATUS_SEC_CCM_ENC {
+                    8
+                } else {
+                    0
+                };
+            if pad_pos + 2 > mpdu.len() {
+                return;
+            }
+            mpdu.drain(pad_pos..pad_pos + 2);
+        }
+
+        // Hardware de-aggregates A-MSDUs; clear the A-MSDU-present QoS bit and allow shared PN
+        // across subframes of the same A-MSDU.
+        let mut same_pn_allowed = false;
+        let is_qos = ftype == FC_TYPE_DATA && (subtype & FC_SUBTYPE_QOS_DATA) != 0;
+        if (desc.mac_flags2 & RX_MPDU_MFLG2_AMSDU) != 0 {
+            if (desc.amsdu_info & RX_MPDU_AMSDU_SUBFRAME_IDX_MASK) > 0 {
+                same_pn_allowed = true;
+            }
+            if is_qos {
+                let qos_off = if (fc & (FC_TO_DS | FC_FROM_DS)) == (FC_TO_DS | FC_FROM_DS) {
+                    30
+                } else {
+                    24
+                };
+                if qos_off + 2 <= mpdu.len() {
+                    mpdu[qos_off] &= !0x80;
+                }
+            }
+        }
+
+        // Compute signal strength in dBm from energy_a / energy_b.
+        let rssi_a = if desc.energy_a != 0 {
+            -(desc.energy_a as i16)
+        } else {
+            -127
+        };
+        let rssi_b = if desc.energy_b != 0 {
+            -(desc.energy_b as i16)
+        } else {
+            -127
+        };
+        let rssi_dbm = rssi_a.max(rssi_b).clamp(-127, 0) as i8;
+        let freq_mhz = channel_to_freq_mhz(desc.channel).unwrap_or(self.active_freq_mhz);
+
+        if ftype == FC_TYPE_MGMT {
+            if subtype == FC_SUBTYPE_BEACON || subtype == FC_SUBTYPE_PROBE_RESP {
+                self.push_event(RxEvent::BeaconOrProbe {
+                    frame: mpdu,
+                    freq_mhz,
+                    rssi_dbm,
+                });
+            } else {
+                self.push_event(RxEvent::Mgmt { frame: mpdu });
+            }
+            return;
+        }
+
+        // Ignore Null Data frames.
+        if (subtype & 0x0040) != 0 {
+            return;
+        }
+
+        // Verify hardware CCMP-128 decryption and enforce 48-bit PN replay protection.
+        if (fc & FC_PROTECTED) != 0 {
+            let is_mcast = (mpdu[4] & 1) != 0;
+            let key_ready = if is_mcast {
+                self.gtk_installed
+            } else {
+                self.ptk_installed
+            };
+            if !key_ready {
+                return;
+            }
+            if (status & RX_MPDU_STATUS_SEC_ENC_MSK) != RX_MPDU_STATUS_SEC_CCM_ENC
+                || (status & (RX_MPDU_STATUS_DEC_DONE | RX_MPDU_STATUS_MIC_OK))
+                    != (RX_MPDU_STATUS_DEC_DONE | RX_MPDU_STATUS_MIC_OK)
+            {
+                self.rx_ccmp_errors = self.rx_ccmp_errors.saturating_add(1);
+                return;
+            }
+            if mpdu.len() < hdr_len + 8 {
+                self.rx_ccmp_errors = self.rx_ccmp_errors.saturating_add(1);
+                return;
+            }
+            let iv = &mpdu[hdr_len..hdr_len + 8];
+            if (iv[3] & 0x20) == 0 {
+                // ExtIV bit must be set for CCMP.
+                self.rx_ccmp_errors = self.rx_ccmp_errors.saturating_add(1);
+                return;
+            }
+            let pn: u64 = (iv[0] as u64)
+                | ((iv[1] as u64) << 8)
+                | ((iv[4] as u64) << 16)
+                | ((iv[5] as u64) << 24)
+                | ((iv[6] as u64) << 32)
+                | ((iv[7] as u64) << 40);
+            let replay_slot = if is_mcast {
+                let kid = ((iv[3] >> 6) & 3) as usize;
+                &mut self.rx_gtk_pn[kid]
+            } else {
+                let tid = if is_qos {
+                    (mpdu[24] & 0x0F) as usize
+                } else {
+                    0
+                };
+                &mut self.rx_ptk_pn[tid]
+            };
+            let is_replay = if same_pn_allowed {
+                pn < *replay_slot
+            } else {
+                pn <= *replay_slot
+            };
+            if is_replay {
+                self.rx_replays = self.rx_replays.saturating_add(1);
+                return;
+            }
+            *replay_slot = pn;
+
+            // Strip the 8-byte CCMP IV header and clear the Protected bit.
+            mpdu.drain(hdr_len..hdr_len + 8);
+            mpdu[1] &= !0x40;
+        }
+
+        for eth in decap_80211_data_to_eth_frames(&mpdu) {
+            if eth.len() < 14 {
+                continue;
+            }
+            let eth_type = u16::from_be_bytes([eth[12], eth[13]]);
+            if eth_type == ETH_TYPE_EAPOL {
+                let mut src_mac = [0u8; 6];
+                src_mac.copy_from_slice(&eth[6..12]);
+                self.push_event(RxEvent::Eapol {
+                    src_mac,
+                    payload: eth[14..].to_vec(),
+                });
+            } else {
+                self.rx_packets = self.rx_packets.saturating_add(1);
+                self.push_event(RxEvent::EthData(eth));
+            }
+        }
+    }
+
+    // ========================================================================
+    // Clean DMA Teardown for Reboot / Halt
+    // ========================================================================
+
+    pub fn shutdown_dma(&mut self) {
+        w32(self.mmio, CSR_INT_MASK, 0);
+        w32(self.mmio, CSR_INT, !0);
+
+        if self.nic_lock() {
+            self.write_prph_unlocked(RFH_RXF_DMA_CFG, 0);
+            for _ in 0..1000 {
+                if (self.read_prph_unlocked(RFH_GEN_STATUS) & RFH_RXF_DMA_IDLE) != 0 {
+                    break;
+                }
+                cpu::busy_wait_us(10);
+            }
+            self.nic_unlock();
+        }
+
+        clr_bits(
+            self.mmio,
+            CSR_GP_CNTRL,
+            CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ,
+        );
+        self.nic_locks = 0;
+
+        set_bits(
+            self.mmio,
+            CSR_DBG_LINK_PWR_MGMT_REG,
+            CSR_RESET_LINK_PWR_MGMT_DISABLED,
+        );
+        set_bits(
+            self.mmio,
+            CSR_HW_IF_CONFIG_REG,
+            CSR_HW_IF_CONFIG_REG_PREPARE | CSR_HW_IF_CONFIG_REG_ENABLE_PME,
+        );
+        cpu::busy_wait_us(1000);
+        clr_bits(
+            self.mmio,
+            CSR_DBG_LINK_PWR_MGMT_REG,
+            CSR_RESET_LINK_PWR_MGMT_DISABLED,
+        );
+        cpu::busy_wait_us(5000);
+        set_bits(self.mmio, CSR_RESET, CSR_RESET_REG_FLAG_STOP_MASTER);
+        let _ = self.poll_bit(
+            CSR_RESET,
+            CSR_RESET_REG_FLAG_MASTER_DISABLED,
+            CSR_RESET_REG_FLAG_MASTER_DISABLED,
+            2000,
+        );
+        clr_bits(self.mmio, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+        self.sw_reset();
+        w32(self.mmio, CSR_INT_MASK, 0);
+        pci::pci_disable_bus_master(self.pci_bus, self.pci_dev, self.pci_func);
+        self.rfh_primed = false;
+    }
+}

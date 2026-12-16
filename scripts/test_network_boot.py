@@ -6,6 +6,7 @@ from pathlib import Path
 import socket
 import tempfile
 import time
+import urllib.error
 
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
@@ -91,7 +92,36 @@ def run(efi, mode):
                 by_name3 = {i["name"]: i for i in ha3["interfaces"]}
                 assert by_name3[eth_a_name]["link_up"] and by_name3[eth_a_name]["ip"] == "10.0.3.15", by_name3
                 assert by_name3[eth_b_name]["link_up"] and by_name3[eth_b_name]["ip"] == "10.0.2.15", by_name3
-                print("PASS multi dual-NIC concurrent DHCP + link-down isolation + recovery", flush=True)
+                # Verify Wi-Fi API fails cleanly without hardware and private WIFI.KEY store is inaccessible.
+                wstatus = json.loads(client_b.get("/wifi/status")[0].decode())
+                assert wstatus["available"] is False and wstatus["state"] == "unavailable", wstatus
+                sc_code, _ = client_b.post_json("/wifi/scan", {})
+                assert sc_code == 503, sc_code
+                for secret_url in (
+                    "/esp/read?path=/esp/EFI/cranos/WIFI.KEY",
+                    "/esp/read?path=/EFI/cranos/WIFI.KEY.BAK",
+                    "/fs?path=/esp/EFI/cranos/WIFI.KEY",
+                ):
+                    try:
+                        client_b.get(secret_url)
+                        raise AssertionError(f"expected 403 for {secret_url}")
+                    except urllib.error.HTTPError as e:
+                        assert e.code == 403, (secret_url, e.code)
+                wr_code, _ = client_b.post_json(
+                    "/esp/write",
+                    {"path": "/esp/EFI/cranos/WIFI.KEY", "content": "x", "confirm": True},
+                )
+                assert wr_code == 403, wr_code
+                t_code, t_body = client_b.post_json(
+                    "/tool",
+                    {"name": "esp_rescue", "action": "read", "path": "/esp/EFI/cranos/WIFI.KEY"},
+                )
+                assert t_code == 200 and "access denied" in t_body, (t_code, t_body)
+                w_code, w_body = client_b.post_json("/tool", {"name": "wifi", "action": "status"})
+                w_tool = json.loads(w_body)
+                w_inner = json.loads(w_tool["result"])
+                assert w_code == 200 and w_tool["ok"] is True and w_inner["available"] is False, (w_code, w_body)
+                print("PASS multi dual-NIC concurrent DHCP + link-down isolation + Wi-Fi/secret gates", flush=True)
                 return
 
             boot = record(wait("[BOOT_US]"), "BOOT_US")

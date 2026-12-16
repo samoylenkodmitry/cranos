@@ -96,6 +96,7 @@ mod remote_window;
 #[cfg(feature = "wgpu-custom")]
 mod render_bench;
 mod virtio_gpu;
+mod wifi;
 mod vr_captures;
 mod vr_host;
 mod vr_runtime;
@@ -3260,6 +3261,10 @@ fn kernel_main(
                                     desktop::InputTarget::EditorName => Some(&mut s.editor.filename),
                                     desktop::InputTarget::WebQuery => Some(&mut s.web.query),
                                     desktop::InputTarget::TerminalCmd => Some(&mut s.terminal.input),
+                                    desktop::InputTarget::WifiSsid => Some(&mut s.wifi.ssid_input),
+                                    desktop::InputTarget::WifiPassphrase => {
+                                        Some(&mut s.wifi.passphrase_input)
+                                    }
                                     desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
                                 };
                                 if let Some(b) = buf
@@ -3286,6 +3291,10 @@ fn kernel_main(
                                     desktop::InputTarget::EditorName => Some(&mut s.editor.filename),
                                     desktop::InputTarget::WebQuery => Some(&mut s.web.query),
                                     desktop::InputTarget::TerminalCmd => Some(&mut s.terminal.input),
+                                    desktop::InputTarget::WifiSsid => Some(&mut s.wifi.ssid_input),
+                                    desktop::InputTarget::WifiPassphrase => {
+                                        Some(&mut s.wifi.passphrase_input)
+                                    }
                                     desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
                                 };
                                 if let Some(b) = buf
@@ -3326,6 +3335,10 @@ fn kernel_main(
                                 if !cmd.trim().is_empty() {
                                     shared.borrow_mut().actions.push(UiAction::TerminalExec(cmd));
                                 }
+                            }
+                            desktop::InputTarget::WifiSsid
+                            | desktop::InputTarget::WifiPassphrase => {
+                                shared.borrow_mut().actions.push(UiAction::WifiConnect);
                             }
                             desktop::InputTarget::None => {}
                         },
@@ -3682,6 +3695,82 @@ fn kernel_main(
                     let storage = system_config::discover_storage_snapshot();
                     let mut s = shared.borrow_mut();
                     s.storage_snapshot = storage;
+                    s.notify();
+                }
+                UiAction::NetworkDhcpRefresh => {
+                    let msg = match net::run_dhcp_refresh() {
+                        Ok(ok) => ok,
+                        Err(err) => format!("DHCP refresh failed: {err}"),
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.wifi.status_msg = msg.clone();
+                    s.desktop.show_toast(msg, cpu::now_nanos());
+                    s.notify();
+                }
+                UiAction::WifiScan => {
+                    let msg = match wifi::request_scan() {
+                        Ok(()) => String::from("Wi-Fi scan started"),
+                        Err(err) => format!("Wi-Fi scan failed: {err}"),
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.wifi.status_msg = msg;
+                    s.notify();
+                }
+                UiAction::WifiConnect => {
+                    let (ssid, pass, open, save, auto_connect) = {
+                        let mut s = shared.borrow_mut();
+                        let pass = core::mem::take(&mut s.wifi.passphrase_input);
+                        (
+                            s.wifi.ssid_input.trim().to_string(),
+                            pass,
+                            s.wifi.open_network,
+                            s.wifi.save_profile,
+                            s.wifi.auto_connect,
+                        )
+                    };
+                    let res = if open {
+                        wifi::connect_open(&ssid, save, auto_connect)
+                    } else {
+                        wifi::connect_wpa2(&ssid, &pass, save, auto_connect)
+                    };
+                    let msg = match res {
+                        Ok(()) => format!("Connecting to '{ssid}'..."),
+                        Err(err) => format!("Wi-Fi connect failed: {err}"),
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.wifi.status_msg = msg.clone();
+                    s.desktop.show_toast(msg, cpu::now_nanos());
+                    s.notify();
+                }
+                UiAction::WifiConnectSaved(ssid) => {
+                    let msg = match wifi::connect_saved(&ssid) {
+                        Ok(()) => format!("Connecting to saved profile '{ssid}'..."),
+                        Err(err) => format!("Wi-Fi connect failed: {err}"),
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.wifi.status_msg = msg.clone();
+                    s.desktop.show_toast(msg, cpu::now_nanos());
+                    s.notify();
+                }
+                UiAction::WifiDisconnect => {
+                    let msg = match wifi::disconnect() {
+                        Ok(()) => String::from("Wi-Fi disconnected"),
+                        Err(err) => format!("Wi-Fi disconnect failed: {err}"),
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.wifi.status_msg = msg.clone();
+                    s.desktop.show_toast(msg, cpu::now_nanos());
+                    s.notify();
+                }
+                UiAction::WifiForget(ssid) => {
+                    let msg = match wifi::forget_profile(&ssid) {
+                        Ok(true) => format!("Removed saved Wi-Fi profile '{ssid}'"),
+                        Ok(false) => format!("Saved profile '{ssid}' not found"),
+                        Err(err) => format!("Forget failed: {err}"),
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.wifi.status_msg = msg.clone();
+                    s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();
                 }
                 UiAction::UpdateConfig(change) => {

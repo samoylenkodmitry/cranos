@@ -6,6 +6,7 @@
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranpose::prelude::*;
@@ -16,14 +17,18 @@ use cranos_runtime::system_config::{
 use cranos_runtime::vr_bus::Codec;
 use cranos_runtime::vr_presentation::{BITRATE_PRESETS_MBPS, REFRESH_PRESETS, SCALE_PRESETS};
 
+use crate::desktop::InputTarget;
 use crate::desktop_apps::{DeBtn, DeChip, de_txt};
+use crate::net::InterfaceUiSummary;
 use crate::system_config::{ConfigChange, StorageSnapshot};
-use crate::ui::{UiAction, UiShared};
+use crate::ui::{UiAction, UiShared, WifiUiState};
+use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SystemTab {
     #[default]
     Storage,
+    Network,
     Vr,
     Triage,
 }
@@ -38,6 +43,12 @@ pub struct SystemViewProps {
     pub power_label: String,
     pub ring0_unlocked: bool,
     pub vr_connected: bool,
+    pub interfaces: Vec<InterfaceUiSummary>,
+    pub wifi_info: WifiInterfaceInfo,
+    pub wifi_scans: Vec<WifiScanEntry>,
+    pub wifi_saved: Vec<WifiSavedProfileSummary>,
+    pub wifi_ui: WifiUiState,
+    pub active_input: InputTarget,
 }
 
 #[composable(no_skip)]
@@ -55,6 +66,12 @@ pub fn SystemWindowView(
         power_label,
         ring0_unlocked,
         vr_connected,
+        interfaces,
+        wifi_info,
+        wifi_scans,
+        wifi_saved,
+        wifi_ui,
+        active_input,
     } = props;
     let accent_cyan = Color::from_rgb_u8(56, 189, 248);
     let accent_green = Color::from_rgb_u8(74, 222, 128);
@@ -82,6 +99,7 @@ pub fn SystemWindowView(
                         move || {
                             for (t, label) in [
                                 (SystemTab::Storage, "Storage & Containers"),
+                                (SystemTab::Network, "Network & Wi-Fi"),
                                 (SystemTab::Vr, "VR & Display"),
                                 (SystemTab::Triage, "Hardware Triage"),
                             ] {
@@ -417,6 +435,432 @@ pub fn SystemWindowView(
                                             );
                                         },
                                     );
+                                }
+                            }
+                        },
+                    );
+                }
+                SystemTab::Network => {
+                    let ifaces_n = interfaces.clone();
+                    let winfo = wifi_info.clone();
+                    let wscans = wifi_scans.clone();
+                    let wsaved = wifi_saved.clone();
+                    let wui = wifi_ui.clone();
+                    let sh_n = Rc::clone(&shared);
+                    Column(
+                        body_card,
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(10.0)),
+                        move || {
+                            let s_dhcp = Rc::clone(&sh_n);
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    Text(
+                                        "Network Interfaces",
+                                        Modifier::empty(),
+                                        de_txt(text_primary, 15.0),
+                                    );
+                                    let sd = Rc::clone(&s_dhcp);
+                                    DeBtn(
+                                        String::from("Refresh DHCP"),
+                                        Color::from_rgb_u8(24, 34, 52),
+                                        accent_cyan,
+                                        move || {
+                                            sd.borrow_mut()
+                                                .actions
+                                                .push(UiAction::NetworkDhcpRefresh);
+                                        },
+                                    );
+                                },
+                            );
+                            if ifaces_n.is_empty() {
+                                Text(
+                                    "No active network interfaces registered.",
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 12.0),
+                                );
+                            } else {
+                                for iface in &ifaces_n {
+                                    let line = format!(
+                                        "{} [{}] {} | {} ({} Mbps) | IPv4 {} gw {} | MAC {}",
+                                        iface.name,
+                                        iface.kind,
+                                        iface.driver,
+                                        if iface.link_up { "UP" } else { "DOWN" },
+                                        iface.speed_mbps,
+                                        iface.ip,
+                                        iface.gw,
+                                        iface.mac
+                                    );
+                                    let col = if iface.link_up {
+                                        accent_green
+                                    } else {
+                                        text_muted
+                                    };
+                                    Text(line, Modifier::empty(), de_txt(col, 12.0));
+                                }
+                            }
+
+                            Text(
+                                "Wi-Fi (Bare-Metal 802.11)",
+                                Modifier::empty(),
+                                de_txt(text_primary, 15.0),
+                            );
+                            if winfo.airgap_blocked {
+                                Text(
+                                    "Air-gap mode active: wireless hardware probe is disabled.",
+                                    Modifier::empty(),
+                                    de_txt(accent_amber, 12.5),
+                                );
+                            } else if !winfo.available {
+                                let msg = winfo.last_error.as_deref().unwrap_or(
+                                    "No supported Intel AX200 wireless adapter detected.",
+                                );
+                                Text(
+                                    format!("Unavailable: {msg}"),
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 12.0),
+                                );
+                            } else {
+                                let mac_s = format!(
+                                    "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                                    winfo.mac[0],
+                                    winfo.mac[1],
+                                    winfo.mac[2],
+                                    winfo.mac[3],
+                                    winfo.mac[4],
+                                    winfo.mac[5]
+                                );
+                                let link_desc = match winfo.ssid.as_deref() {
+                                    Some(ssid) if winfo.data_port_open => format!(
+                                        "Connected to '{}' | ch {} ({} MHz) | {} dBm | {}",
+                                        ssid,
+                                        winfo.channel,
+                                        winfo.freq_mhz,
+                                        winfo.rssi_dbm,
+                                        winfo.security.unwrap_or("unknown")
+                                    ),
+                                    Some(ssid) => format!("State: {} (target '{}')", winfo.state, ssid),
+                                    None => format!("State: {}", winfo.state),
+                                };
+                                Text(
+                                    link_desc,
+                                    Modifier::empty(),
+                                    de_txt(
+                                        if winfo.data_port_open {
+                                            accent_green
+                                        } else {
+                                            accent_cyan
+                                        },
+                                        12.5,
+                                    ),
+                                );
+                                Text(
+                                    format!(
+                                        "MAC {} | FW {} | TX {} RX {} (err {} ccmp {} replay {})",
+                                        mac_s,
+                                        winfo.fw_version,
+                                        winfo.tx_packets,
+                                        winfo.rx_packets,
+                                        winfo.tx_errors,
+                                        winfo.rx_ccmp_errors,
+                                        winfo.rx_replays
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 11.5),
+                                );
+                                if let Some(err) = winfo.last_error.as_deref() {
+                                    Text(
+                                        format!("Last status: {err}"),
+                                        Modifier::empty(),
+                                        de_txt(accent_amber, 11.5),
+                                    );
+                                }
+                                if !wui.status_msg.is_empty() {
+                                    Text(
+                                        wui.status_msg.clone(),
+                                        Modifier::empty(),
+                                        de_txt(accent_cyan, 11.5),
+                                    );
+                                }
+
+                                let s_btn = Rc::clone(&sh_n);
+                                let can_disc = winfo.state != "idle";
+                                Row(
+                                    Modifier::empty(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(8.0)),
+                                    move || {
+                                        let sc = Rc::clone(&s_btn);
+                                        DeBtn(
+                                            String::from("Scan Networks"),
+                                            Color::from_rgb_u8(20, 56, 82),
+                                            accent_cyan,
+                                            move || {
+                                                sc.borrow_mut().actions.push(UiAction::WifiScan);
+                                            },
+                                        );
+                                        if can_disc {
+                                            let sd = Rc::clone(&s_btn);
+                                            DeBtn(
+                                                String::from("Disconnect"),
+                                                Color::from_rgb_u8(74, 26, 36),
+                                                accent_rose,
+                                                move || {
+                                                    sd.borrow_mut()
+                                                        .actions
+                                                        .push(UiAction::WifiDisconnect);
+                                                },
+                                            );
+                                        }
+                                    },
+                                );
+
+                                // Connect form (passphrase is strictly masked in UI rendering)
+                                let s_form = Rc::clone(&sh_n);
+                                let ssid_val = wui.ssid_input.clone();
+                                let pass_masked: String = wui
+                                    .passphrase_input
+                                    .chars()
+                                    .map(|_| '*')
+                                    .collect();
+                                let ssid_foc = active_input == InputTarget::WifiSsid;
+                                let pass_foc = active_input == InputTarget::WifiPassphrase;
+                                let is_open = wui.open_network;
+                                let save_on = wui.save_profile;
+                                let auto_on = wui.auto_connect;
+
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        let s1 = Rc::clone(&s_form);
+                                        let ssid_label = if ssid_val.is_empty() {
+                                            String::from("SSID: <click or pick below>")
+                                        } else {
+                                            format!("SSID: {ssid_val}")
+                                        };
+                                        DeChip(ssid_label, ssid_foc, accent_cyan, move || {
+                                            let mut sh = s1.borrow_mut();
+                                            sh.desktop.active_input = InputTarget::WifiSsid;
+                                            sh.notify();
+                                        });
+                                        if !is_open {
+                                            let s2 = Rc::clone(&s_form);
+                                            let pass_label = if pass_masked.is_empty() {
+                                                String::from("Passphrase: <click to type>")
+                                            } else {
+                                                format!("Passphrase: {pass_masked}")
+                                            };
+                                            DeChip(pass_label, pass_foc, accent_amber, move || {
+                                                let mut sh = s2.borrow_mut();
+                                                sh.desktop.active_input =
+                                                    InputTarget::WifiPassphrase;
+                                                sh.notify();
+                                            });
+                                        }
+                                    },
+                                );
+
+                                let s_opt = Rc::clone(&sh_n);
+                                Row(
+                                    Modifier::empty(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        let so = Rc::clone(&s_opt);
+                                        DeChip(
+                                            if is_open {
+                                                String::from("Security: Open")
+                                            } else {
+                                                String::from("Security: WPA2-PSK")
+                                            },
+                                            is_open,
+                                            accent_cyan,
+                                            move || {
+                                                let mut sh = so.borrow_mut();
+                                                sh.wifi.open_network = !sh.wifi.open_network;
+                                                sh.notify();
+                                            },
+                                        );
+                                        let ss = Rc::clone(&s_opt);
+                                        DeChip(
+                                            if save_on {
+                                                String::from("Save: Private Store")
+                                            } else {
+                                                String::from("Save: RAM Only")
+                                            },
+                                            save_on,
+                                            accent_green,
+                                            move || {
+                                                let mut sh = ss.borrow_mut();
+                                                sh.wifi.save_profile = !sh.wifi.save_profile;
+                                                if !sh.wifi.save_profile {
+                                                    sh.wifi.auto_connect = false;
+                                                }
+                                                sh.notify();
+                                            },
+                                        );
+                                        if save_on {
+                                            let sa = Rc::clone(&s_opt);
+                                            DeChip(
+                                                String::from("Auto-connect"),
+                                                auto_on,
+                                                accent_green,
+                                                move || {
+                                                    let mut sh = sa.borrow_mut();
+                                                    sh.wifi.auto_connect = !sh.wifi.auto_connect;
+                                                    sh.notify();
+                                                },
+                                            );
+                                        }
+                                        let sc = Rc::clone(&s_opt);
+                                        DeBtn(
+                                            String::from("Connect"),
+                                            Color::from_rgb_u8(16, 78, 52),
+                                            accent_green,
+                                            move || {
+                                                sc.borrow_mut().actions.push(UiAction::WifiConnect);
+                                            },
+                                        );
+                                    },
+                                );
+
+                                Text(
+                                    format!("Scanned Networks ({})", wscans.len()),
+                                    Modifier::empty(),
+                                    de_txt(accent_cyan, 12.5),
+                                );
+                                for entry in &wscans {
+                                    let band = if entry.freq_mhz >= 5000 { "5 GHz" } else { "2.4 GHz" };
+                                    let name = if entry.ssid.is_empty() {
+                                        String::from("<hidden>")
+                                    } else {
+                                        entry.ssid.clone()
+                                    };
+                                    let row_txt = format!(
+                                        "{} | ch {} ({}) | {} dBm | {}",
+                                        name, entry.channel, band, entry.rssi_dbm, entry.security
+                                    );
+                                    let sel_ssid = entry.ssid.clone();
+                                    let sel_open = entry.security == "open";
+                                    let joinable = entry.joinable && !entry.ssid.is_empty();
+                                    let s_pick = Rc::clone(&sh_n);
+                                    Row(
+                                        Modifier::empty().fill_max_width(),
+                                        RowSpec::default()
+                                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                                        move || {
+                                            Text(
+                                                row_txt.clone(),
+                                                Modifier::empty(),
+                                                de_txt(
+                                                    if joinable { text_primary } else { text_muted },
+                                                    12.0,
+                                                ),
+                                            );
+                                            if joinable {
+                                                let sp = Rc::clone(&s_pick);
+                                                let ss = sel_ssid.clone();
+                                                DeBtn(
+                                                    String::from("Select"),
+                                                    Color::from_rgb_u8(24, 34, 52),
+                                                    accent_cyan,
+                                                    move || {
+                                                        let mut sh = sp.borrow_mut();
+                                                        sh.wifi.ssid_input = ss.clone();
+                                                        sh.wifi.open_network = sel_open;
+                                                        sh.desktop.active_input = if sel_open {
+                                                            InputTarget::WifiSsid
+                                                        } else {
+                                                            InputTarget::WifiPassphrase
+                                                        };
+                                                        sh.notify();
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    );
+                                }
+
+                                if !wsaved.is_empty() {
+                                    Text(
+                                        format!("Saved Profiles ({})", wsaved.len()),
+                                        Modifier::empty(),
+                                        de_txt(accent_green, 12.5),
+                                    );
+                                    for prof in &wsaved {
+                                        let label = format!(
+                                            "{} ({}{})",
+                                            prof.ssid,
+                                            prof.security,
+                                            if prof.auto_connect { ", auto" } else { "" }
+                                        );
+                                        let p_ssid = prof.ssid.clone();
+                                        let s_prof = Rc::clone(&sh_n);
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(
+                                                    LinearArrangement::SpaceBetween,
+                                                )
+                                                .vertical_alignment(
+                                                    VerticalAlignment::CenterVertically,
+                                                ),
+                                            move || {
+                                                Text(
+                                                    label.clone(),
+                                                    Modifier::empty(),
+                                                    de_txt(text_primary, 12.0),
+                                                );
+                                                let sp2 = Rc::clone(&s_prof);
+                                                let ps2 = p_ssid.clone();
+                                                Row(
+                                                    Modifier::empty(),
+                                                    RowSpec::default().horizontal_arrangement(
+                                                        LinearArrangement::spaced_by(6.0),
+                                                    ),
+                                                    move || {
+                                                        let sc = Rc::clone(&sp2);
+                                                        let ss1 = ps2.clone();
+                                                        DeBtn(
+                                                            String::from("Connect"),
+                                                            Color::from_rgb_u8(16, 78, 52),
+                                                            accent_green,
+                                                            move || {
+                                                                sc.borrow_mut().actions.push(
+                                                                    UiAction::WifiConnectSaved(
+                                                                        ss1.clone(),
+                                                                    ),
+                                                                );
+                                                            },
+                                                        );
+                                                        let sf = Rc::clone(&sp2);
+                                                        let ss2 = ps2.clone();
+                                                        DeBtn(
+                                                            String::from("Forget"),
+                                                            Color::from_rgb_u8(74, 26, 36),
+                                                            accent_rose,
+                                                            move || {
+                                                                sf.borrow_mut().actions.push(
+                                                                    UiAction::WifiForget(
+                                                                        ss2.clone(),
+                                                                    ),
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         },

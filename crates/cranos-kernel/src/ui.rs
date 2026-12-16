@@ -103,6 +103,12 @@ pub enum UiAction {
     RefreshStorage,
     UpdateConfig(crate::system_config::ConfigChange),
     DiagnoseTriageWithLlm,
+    NetworkDhcpRefresh,
+    WifiScan,
+    WifiConnect,
+    WifiConnectSaved(String),
+    WifiDisconnect,
+    WifiForget(String),
     WinOpen(AppId),
     WinDockClick(AppId),
     WinClose(AppId),
@@ -152,6 +158,16 @@ pub enum UiAction {
     Reboot,
 }
 
+#[derive(Clone, Default)]
+pub struct WifiUiState {
+    pub ssid_input: String,
+    pub passphrase_input: String,
+    pub open_network: bool,
+    pub save_profile: bool,
+    pub auto_connect: bool,
+    pub status_msg: String,
+}
+
 pub struct UiShared {
     pub sys: SystemSummary,
     pub discovered_models: Vec<DiscoveredModel>,
@@ -164,6 +180,7 @@ pub struct UiShared {
     pub triage_report: String,
     pub system_tab: crate::system_ui::SystemTab,
     pub storage_snapshot: crate::system_config::StorageSnapshot,
+    pub wifi: WifiUiState,
     pub airgap_mode: bool,
     pub loading_progress: Option<ModelLoadProgress>,
     pub load_error: Option<String>,
@@ -226,6 +243,7 @@ impl UiShared {
             triage_report: String::new(),
             system_tab: crate::system_ui::SystemTab::default(),
             storage_snapshot: crate::system_config::StorageSnapshot::default(),
+            wifi: WifiUiState::default(),
             airgap_mode: false,
             loading_progress: None,
             load_error: None,
@@ -2044,9 +2062,14 @@ pub fn CranosApp(handle: UiHandle) {
                                 let tr = tri_ws.clone();
                                 let hm = sys_ws.has_model;
                                 let pl = pwr_ws.clone();
-                                let (sys_tab, stor_snap) = {
+                                let (sys_tab, stor_snap, wifi_ui, cur_input) = {
                                     let sh_b = s_ws.borrow();
-                                    (sh_b.system_tab, sh_b.storage_snapshot.clone())
+                                    (
+                                        sh_b.system_tab,
+                                        sh_b.storage_snapshot.clone(),
+                                        sh_b.wifi.clone(),
+                                        sh_b.desktop.active_input,
+                                    )
                                 };
                                 let props = crate::system_ui::SystemViewProps {
                                     tab: sys_tab,
@@ -2057,6 +2080,12 @@ pub fn CranosApp(handle: UiHandle) {
                                     power_label: pl,
                                     ring0_unlocked,
                                     vr_connected: crate::vr_runtime::is_connected(),
+                                    interfaces: crate::net::interface_summaries(),
+                                    wifi_info: crate::wifi::status_info(),
+                                    wifi_scans: crate::wifi::scan_results(),
+                                    wifi_saved: crate::wifi::saved_profiles(),
+                                    wifi_ui,
+                                    active_input: cur_input,
                                 };
                                 let sh = Rc::clone(&s_ws);
                                 WindowFrame(

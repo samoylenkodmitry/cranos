@@ -205,8 +205,8 @@ def exercise_desktop(client, log_path, capture):
     app("stop", two)
 
 
-def dock_overflow_button_center(screen_w, screen_h, dyn_apps, run_native):
-    """Mirror ui.rs::compute_dock_layout to locate the rightmost +N More button."""
+def dock_overflow_layout(screen_w, dyn_apps, run_native):
+    """Mirror ui.rs::compute_dock_layout for overflow layouts."""
     anchors = 4
     total_dyn = dyn_apps + run_native
     inner_w = max(screen_w - 24.0, 320.0) - 24.0
@@ -223,7 +223,7 @@ def dock_overflow_button_center(screen_w, screen_h, dyn_apps, run_native):
     assert total_w <= screen_w, (total_w, screen_w)
     left = (screen_w - total_w) / 2.0 + 12.0
     right_btn_x = left + total_w - 24.0 - btn_w / 2.0
-    return int(round(right_btn_x)), int(screen_h - 33)
+    return max_btns, vis_slots, int(round(right_btn_x))
 
 
 def exercise_narrow(client, log_path, capture):
@@ -247,6 +247,8 @@ def exercise_narrow(client, log_path, capture):
     _, _, width, height = struct.unpack_from("<IIii", bmp, 10)
     height = abs(height)
     assert width <= 1024 and height <= 768, (width, height)
+    max_btns, vis_slots, ov_x_all = dock_overflow_layout(width, 7, 2)
+    assert 4 + 7 + 2 > max_btns, (width, max_btns)
 
     # 1. Stress-test all 7 dynamic built-in windows + 2 running native processes (13 total) on narrow screen.
     for name in ("guest", "triage", "terminal", "editor", "kiwix", "web", "apps"):
@@ -257,9 +259,14 @@ def exercise_narrow(client, log_path, capture):
     presented(one)
     presented(two)
     d.post("/desktop", {"action": "open", "app": "files"})
-    wait_host(log_path, lambda _, ws: (top_normal(ws) or {}).get("title") == "Files & Search", "Files on top (narrow)")
+    wait_host(
+        log_path,
+        lambda _, ws: (top_normal(ws) or {}).get("title") == "Files & Search"
+        and sum(1 for w in ws if w["title"] == "Example" and w["v"] == 1) == 2,
+        "Files on top (narrow)",
+    )
 
-    d.click(dock_overflow_button_center(width, height, 7, 2))
+    d.click((ov_x_all, int(height - 33)))
     _, wins = wait_host(
         log_path,
         lambda _, ws: any(w["title"] == "__dock_overflow" and w["v"] == 1 for w in ws),
@@ -270,20 +277,32 @@ def exercise_narrow(client, log_path, capture):
     assert 0 <= ov["y"] and ov["y"] + ov["h"] <= height, (ov, height)
     d.screen("narrow-overflow-13")
 
-    # Close 3 built-in windows so the overflow list holds exactly [ONE.ELF, TWO.ELF] at rows 0 & 1.
-    for name in ("kiwix", "web", "apps"):
-        d.post("/desktop", {"action": "close", "app": name})
-    d.post("/desktop", {"action": "open", "app": "files"})
-    wait_host(log_path, lambda _, ws: (top_normal(ws) or {}).get("title") == "Files & Search", "Files on top (narrow 10)")
-
-    d.click(dock_overflow_button_center(width, height, 4, 2))
-    _, wins = wait_host(
-        log_path,
-        lambda _, ws: any(w["title"] == "__dock_overflow" and w["v"] == 1 for w in ws),
-        "dock overflow popover open (native overflow)",
-    )
-    ov = next(w for w in wins if w["title"] == "__dock_overflow" and w["v"] == 1)
-    d.screen("narrow-overflow-native")
+    # Keep min(7, vis_slots) dynamic built-ins so overflow holds exactly [ONE.ELF, TWO.ELF] at rows 0 & 1.
+    # At 1024px (vis_slots == 7) the open popover already holds only both native rows; at 800px close 3 built-ins.
+    keep_dyn = min(7, vis_slots)
+    close_count = 7 - keep_dyn
+    if close_count > 0:
+        before_norm = len([w for w in wins if w["v"] == 1 and w["title"] not in POPOVER_TITLES])
+        for name in ("kiwix", "web", "apps", "editor", "terminal", "triage", "guest")[:close_count]:
+            d.post("/desktop", {"action": "close", "app": name})
+        d.post("/desktop", {"action": "open", "app": "files"})
+        expected_norm = before_norm - close_count
+        wait_host(
+            log_path,
+            lambda _, ws: len([w for w in ws if w["v"] == 1 and w["title"] not in POPOVER_TITLES]) == expected_norm
+            and (top_normal(ws) or {}).get("title") == "Files & Search"
+            and not any(w["title"] == "__dock_overflow" and w["v"] == 1 for w in ws),
+            f"Files on top after closing {close_count} built-ins (narrow)",
+        )
+        _, _, ov_x_native = dock_overflow_layout(width, keep_dyn, 2)
+        d.click((ov_x_native, int(height - 33)))
+        _, wins = wait_host(
+            log_path,
+            lambda _, ws: any(w["title"] == "__dock_overflow" and w["v"] == 1 for w in ws),
+            "dock overflow popover open (native overflow)",
+        )
+        ov = next(w for w in wins if w["title"] == "__dock_overflow" and w["v"] == 1)
+        d.screen("narrow-overflow-native")
 
     # Click the first overflowed native process row inside __dock_overflow -> raises obscured ONE.ELF!
     d.click((ov["x"] + ov["w"] // 2, ov["y"] + 46))

@@ -83,6 +83,26 @@ emulation belong in separate reports. Physical cold starts and warm
 restarts each need a separate set of samples. The desktop must also work
 when a configured service is unavailable.
 
+## Processor startup
+
+The bootstrap processor sends INIT to each selected processor. It waits
+10 ms after the last INIT. Each target then receives its startup vector
+in turn. Only one target can read the shared stack pointer at a time.
+The bootstrap processor assigns a worker slot only after a primary
+thread has sampled the dispatch epoch and reported readiness. A timeout
+after the second attempt closes the mailbox and ends startup of further
+processors. A late arrival parks without joining a dispatch.
+
+The following test checks the logical processor count and the participation
+mask across 200 barriers. The `processor_start` sample covers the interval
+between the memory and SMP milestones. It includes platform setup and
+timer calibration. The KVM default uses two processors. The default
+software emulation run uses one processor and an instruction clock.
+
+```sh
+python3 scripts/test_boot_timing.py --efi dist/cranos.efi --app dist/cadence.elf --cpus 8 --runs 5
+```
+
 ## Desktop startup
 
 A manual boot mounts the NVMe ESP and restores application manifests before

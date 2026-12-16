@@ -143,7 +143,7 @@ def check_tool_turns(request, log):
 
 
 def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *,
-          exercise=None, memory_mib=4096, volumes=(), virtual_clock=False,
+          exercise=None, memory_mib=4096, volumes=(), virtual_clock=False, cpus=2,
           audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False,
           console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
           before_start=None, extra_devices=(), esp_device="nvme"):
@@ -169,7 +169,6 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                 vnc_port = vnc.getsockname()[1]
                 extra = f",hostfwd=tcp:127.0.0.1:{vnc_port}-:5900"
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.R_OK | os.W_OK) else ["-cpu", "max"]
-    cpus = 2
     if virtual_clock and "-enable-kvm" not in accel:
         # Charge emulated instruction time instead of host translation time
         # against a user-mode deadline. KVM always uses its native clock.

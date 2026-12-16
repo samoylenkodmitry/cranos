@@ -4020,20 +4020,26 @@ impl NetStack {
         }
     }
 
+    fn sync_interface_link(&mut self, idx: usize, now: u64) -> bool {
+        let id = self.ifaces[idx].id;
+        let (up, mbps, full) = self.ifaces[idx].hw.link_status();
+        let was_up = self.router.interface(id).is_some_and(|i| i.link_up);
+        let went_down = self.router.set_link(id, up, mbps, full);
+        if went_down {
+            self.on_interface_down(idx, id, now);
+        } else if !was_up && up {
+            self.ifaces[idx].next_probe = now;
+        }
+        up
+    }
+
     // One transition per interface per poll. Normal RX handles replies between
     // deadlines, so no timer holds the desktop or the network lock.
     fn poll_interfaces(&mut self, now: u64) {
         for idx in 0..self.ifaces.len() {
             let id = self.ifaces[idx].id;
             if now >= self.ifaces[idx].next_link_check {
-                let (up, mbps, full) = self.ifaces[idx].hw.link_status();
-                let was_up = self.router.interface(id).is_some_and(|i| i.link_up);
-                let went_down = self.router.set_link(id, up, mbps, full);
-                if went_down {
-                    self.on_interface_down(idx, id, now);
-                } else if !was_up && up {
-                    self.ifaces[idx].next_probe = now;
-                }
+                self.sync_interface_link(idx, now);
                 if self.ifaces[idx].link_deadline != 0 && now >= self.ifaces[idx].link_deadline {
                     self.ifaces[idx].link_deadline = 0;
                 }
@@ -5073,10 +5079,7 @@ pub fn run_dhcp_refresh() -> Result<String, &'static str> {
         let mut started = 0usize;
         let mut already = 0usize;
         for idx in 0..st.ifaces.len() {
-            let id = st.ifaces[idx].id;
-            let (up, mbps, full) = st.ifaces[idx].hw.link_status();
-            let _ = st.router.set_link(id, up, mbps, full);
-            if !up {
+            if !st.sync_interface_link(idx, now) {
                 continue;
             }
             up_count += 1;

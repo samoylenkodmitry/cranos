@@ -54,8 +54,14 @@ impl Ipv4Lease {
         self.gw[0] != 0 || self.gw[1] != 0 || self.gw[2] != 0 || self.gw[3] != 0
     }
 
+    pub const fn prefix_len(&self) -> u32 {
+        let mask = u32::from_be_bytes(self.mask);
+        let ones = mask.leading_ones();
+        if mask.count_ones() == ones { ones } else { 0 }
+    }
+
     pub const fn same_subnet(&self, dst: [u8; 4]) -> bool {
-        if !self.is_configured() {
+        if !self.is_configured() || self.prefix_len() == 0 {
             return false;
         }
         (dst[0] & self.mask[0]) == (self.ip[0] & self.mask[0])
@@ -246,13 +252,20 @@ const BROADCAST_DEDUP_SLOTS: usize = 32;
 pub const BROADCAST_DEDUP_WINDOW_NS: u64 = 50_000_000;
 const MAX_UDP_SUBSCRIPTIONS: usize = 64;
 
-#[derive(Clone, Copy, Debug, Default)]
-struct DedupEntry {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BroadcastKey {
+    src_mac: [u8; 6],
     src_ip: [u8; 4],
+    dst_ip: [u8; 4],
     src_port: u16,
     dst_port: u16,
     payload_len: u16,
     payload_hash: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DedupEntry {
+    key: BroadcastKey,
     first_iface: IfaceId,
     seen_ns: u64,
     valid: bool,
@@ -293,11 +306,15 @@ impl NetRouter {
             udp_subs: Vec::new(),
             next_sub_id: 1,
             dedup: [DedupEntry {
-                src_ip: [0; 4],
-                src_port: 0,
-                dst_port: 0,
-                payload_len: 0,
-                payload_hash: 0,
+                key: BroadcastKey {
+                    src_mac: [0; 6],
+                    src_ip: [0; 4],
+                    dst_ip: [0; 4],
+                    src_port: 0,
+                    dst_port: 0,
+                    payload_len: 0,
+                    payload_hash: 0,
+                },
                 first_iface: IfaceId(0),
                 seen_ns: 0,
                 valid: false,
@@ -314,8 +331,11 @@ impl NetRouter {
         mac: [u8; 6],
         priority: Option<u8>,
     ) -> IfaceId {
-        let id = IfaceId(self.next_iface_id);
-        self.next_iface_id = self.next_iface_id.wrapping_add(1).max(1);
+        let mut id = IfaceId(self.next_iface_id);
+        while id.0 == 0 || self.interfaces.iter().any(|i| i.id == id) {
+            id.0 = id.0.wrapping_add(1).max(1);
+        }
+        self.next_iface_id = id.0.wrapping_add(1).max(1);
         self.interfaces.push(InterfaceState {
             id,
             name,
@@ -408,8 +428,11 @@ impl NetRouter {
         if self.udp_subs.len() >= MAX_UDP_SUBSCRIPTIONS {
             return Err("UDP subscription table full");
         }
-        let id = UdpSubId(self.next_sub_id);
-        self.next_sub_id = self.next_sub_id.wrapping_add(1).max(1);
+        let mut id = UdpSubId(self.next_sub_id);
+        while id.0 == 0 || self.udp_subs.iter().any(|s| s.id == id) {
+            id.0 = id.0.wrapping_add(1).max(1);
+        }
+        self.next_sub_id = id.0.wrapping_add(1).max(1);
         self.udp_subs.push(UdpSubscription {
             id,
             port,
@@ -437,8 +460,9 @@ impl NetRouter {
     /// Resolves the outbound interface, source IP/MAC, and next-hop MAC for `dst_ip`.
     ///
     /// - When `pinned_iface` is `Some(id)`, routing is strictly confined to that interface and
-    ///   fails closed (`None`) if that interface is down or unconfigured.
-    /// - Otherwise prefers a connected same-subnet interface (by lowest priority), then a
+    ///   fails closed (`None`) if that interface is down, unconfigured, or has no route (neither
+    ///   broadcast, same-subnet, nor default gateway) to `dst_ip`.
+    /// - Otherwise prefers the longest matching connected prefix (then lowest priority), then a
     ///   connected interface with a default gateway (by lowest priority).
     pub fn select_egress(
         &self,
@@ -456,7 +480,10 @@ impl NetRouter {
                 .interfaces
                 .iter()
                 .filter(|i| i.is_routable() && i.ipv4.is_some_and(|l| l.same_subnet(dst_ip)))
-                .min_by_key(|i| (i.priority, i.id));
+                .min_by_key(|i| {
+                    let plen = i.ipv4.map_or(0, |l| l.prefix_len());
+                    (core::cmp::Reverse(plen), i.priority, i.id)
+                });
             match direct {
                 Some(i) => i,
                 None => self
@@ -475,12 +502,16 @@ impl NetRouter {
         };
 
         let lease = iface.ipv4?;
-        let next_hop = if lease.matches_broadcast(dst_ip) {
+        let is_bcast = lease.matches_broadcast(dst_ip);
+        if !is_bcast && !lease.same_subnet(dst_ip) && !lease.has_gateway() {
+            return None;
+        }
+        let next_hop = if is_bcast {
             dst_ip
         } else {
             lease.next_hop(dst_ip)
         };
-        let next_hop_mac = if lease.matches_broadcast(dst_ip) {
+        let next_hop_mac = if is_bcast {
             Some([0xFF; 6])
         } else {
             iface.neighbors.lookup(next_hop)
@@ -497,14 +528,9 @@ impl NetRouter {
     fn is_cross_iface_duplicate_broadcast(
         &mut self,
         iface: IfaceId,
-        src_ip: [u8; 4],
-        src_port: u16,
-        dst_port: u16,
-        payload: &[u8],
+        key: BroadcastKey,
         now_ns: u64,
     ) -> bool {
-        let hash = fnv1a64(payload);
-        let len = payload.len().min(u16::MAX as usize) as u16;
         for entry in &mut self.dedup {
             if !entry.valid {
                 continue;
@@ -513,12 +539,7 @@ impl NetRouter {
                 entry.valid = false;
                 continue;
             }
-            if entry.src_ip == src_ip
-                && entry.src_port == src_port
-                && entry.dst_port == dst_port
-                && entry.payload_len == len
-                && entry.payload_hash == hash
-            {
+            if entry.key == key {
                 if entry.first_iface != iface {
                     return true;
                 }
@@ -528,11 +549,7 @@ impl NetRouter {
             }
         }
         self.dedup[self.dedup_cursor] = DedupEntry {
-            src_ip,
-            src_port,
-            dst_port,
-            payload_len: len,
-            payload_hash: hash,
+            key,
             first_iface: iface,
             seen_ns: now_ns,
             valid: true,
@@ -587,12 +604,19 @@ impl NetRouter {
             return Vec::new();
         }
 
-        if is_broadcast
-            && self.is_cross_iface_duplicate_broadcast(
-                iface, src_ip, src_port, dst_port, payload, now_ns,
-            )
-        {
-            return Vec::new();
+        if is_broadcast {
+            let key = BroadcastKey {
+                src_mac,
+                src_ip,
+                dst_ip,
+                src_port,
+                dst_port,
+                payload_len: payload.len().min(u16::MAX as usize) as u16,
+                payload_hash: fnv1a64(payload),
+            };
+            if self.is_cross_iface_duplicate_broadcast(iface, key, now_ns) {
+                return Vec::new();
+            }
         }
 
         let mut out = Vec::with_capacity(matching.len());

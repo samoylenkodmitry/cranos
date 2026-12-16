@@ -2550,6 +2550,27 @@ impl NetStack {
         } else if method == "GET" && path_base == "/vm/status" {
             let body = crate::svm::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/worker/stats" {
+            let body = crate::worker::stats_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/worker/status" {
+            let id = query_param(path, "id")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let body = crate::worker::status_json(id);
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/worker/start" {
+            match crate::worker::start_json(body_part) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/worker/cancel" {
+            let id = crate::tools::extract_json_u64(body_part, "id").unwrap_or(0);
+            let body = crate::worker::cancel_json(id);
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/vm/probe" {
             match crate::svm::run_vmrun_probe() {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),

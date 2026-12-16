@@ -1,0 +1,191 @@
+use cranos_runtime::elf;
+use cranos_runtime::worker::{
+    EACCES, EBADF, EEXIST, EINVAL, EMFILE, ENOENT, ENOSPC, FdTable, MAX_OPEN_FDS, MAX_STDIO_BYTES,
+    O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
+    WORKER_IMAGE_START, WORKER_PAGE, WORKER_STACK_LEN, Workspace, append_bounded_stdio,
+    decode_spawn_reply, decode_spawn_request, encode_spawn_reply, encode_spawn_request,
+    is_valid_rel_path, is_valid_tls_base, worker_image, worker_image_min_bytes,
+};
+
+#[test]
+fn workspace_enforces_path_safety_collisions_quotas_and_fd_lifecycle() {
+    let mut ws = Workspace::new(4, 16);
+    assert!(is_valid_rel_path("src/main.rs"));
+    for bad in ["", "/abs", "../escape", "a//b", "a/./b", "bad\nname"] {
+        assert!(!is_valid_rel_path(bad), "expected invalid path: {bad}");
+        assert_eq!(ws.insert(bad, vec![1]), Err(EINVAL));
+    }
+
+    ws.insert("src/main.rs", b"fn main".to_vec()).unwrap();
+    // Directory/file collision in either direction is rejected.
+    assert_eq!(ws.insert("src", b"x".to_vec()), Err(EEXIST));
+    assert_eq!(ws.insert("src/main.rs/child", b"x".to_vec()), Err(EEXIST));
+
+    let mut fds = FdTable::default();
+    assert_eq!(fds.open(&mut ws, "missing.txt", O_RDONLY), Err(ENOENT));
+    assert_eq!(
+        fds.open(&mut ws, "new.txt", O_RDONLY | O_CREAT),
+        Err(EACCES)
+    );
+
+    let fd = fds
+        .open(&mut ws, "out/data.bin", O_RDWR | O_CREAT | O_TRUNC)
+        .unwrap();
+    assert_eq!(fds.write(&mut ws, fd, b"123456"), Ok(6));
+    // Exceeding the 16-byte total workspace quota fails without partial corruption (7 + 6 + 4 = 17).
+    assert_eq!(fds.write(&mut ws, fd, b"7890"), Err(ENOSPC));
+    assert_eq!(ws.total_bytes(), 13);
+
+    assert_eq!(fds.seek(&ws, fd, 2, SEEK_SET), Ok(2));
+    let mut buf = [0u8; 4];
+    assert_eq!(fds.read(&ws, fd, &mut buf), Ok(4));
+    assert_eq!(&buf, b"3456");
+    assert_eq!(fds.seek(&ws, fd, -3, SEEK_END), Ok(3));
+    assert_eq!(fds.seek(&ws, fd, -10, SEEK_CUR), Err(EINVAL));
+    assert_eq!(fds.close(fd), Ok(()));
+    assert_eq!(fds.close(fd), Err(EBADF));
+
+    // O_APPEND always appends to end of file, and O_TRUNC clears prior bytes.
+    let afd = fds
+        .open(&mut ws, "out/data.bin", O_WRONLY | O_APPEND)
+        .unwrap();
+    assert_eq!(fds.write(&mut ws, afd, b"!"), Ok(1));
+    assert_eq!(ws.get("out/data.bin"), Some(&b"123456!"[..]));
+    fds.close(afd).unwrap();
+
+    let listed = String::from_utf8(ws.list_matching("out").unwrap()).unwrap();
+    assert_eq!(listed, "out/data.bin\n");
+    let all = String::from_utf8(ws.list_matching("").unwrap()).unwrap();
+    assert_eq!(all, "out/data.bin\nsrc/main.rs\n");
+
+    let tfd = fds
+        .open(&mut ws, "out/data.bin", O_WRONLY | O_TRUNC)
+        .unwrap();
+    assert_eq!(ws.get("out/data.bin"), Some(&b""[..]));
+    fds.close(tfd).unwrap();
+
+    assert_eq!(ws.remove("out/data.bin"), Ok(()));
+    assert_eq!(ws.remove("out/data.bin"), Err(ENOENT));
+    assert_eq!(fds.open_count(), 0);
+}
+
+#[test]
+fn fd_table_caps_open_handles_and_reclaims_closed_slots() {
+    let mut ws = Workspace::new(8, 4096);
+    ws.insert("f.txt", b"ok".to_vec()).unwrap();
+    let mut fds = FdTable::default();
+    let mut opened = Vec::new();
+    for _ in 0..MAX_OPEN_FDS {
+        opened.push(fds.open(&mut ws, "f.txt", O_RDONLY).unwrap());
+    }
+    assert_eq!(fds.open(&mut ws, "f.txt", O_RDONLY), Err(EMFILE));
+    fds.close(opened[7]).unwrap();
+    let reused = fds.open(&mut ws, "f.txt", O_RDONLY).unwrap();
+    assert_eq!(reused, opened[7]);
+}
+
+#[test]
+fn spawn_request_and_reply_roundtrip_and_reject_malformed_inputs() {
+    let wire = encode_spawn_request(
+        "bin/child.elf",
+        &["child", "--emit", "out/res.txt"],
+        &[("RUSTC_STAGE", "1"), ("EMPTY", "")],
+    );
+    let req = decode_spawn_request(&wire).unwrap();
+    assert_eq!(req.elf_path, "bin/child.elf");
+    assert_eq!(req.args, vec!["child", "--emit", "out/res.txt"]);
+    assert_eq!(
+        req.envs,
+        vec![
+            (String::from("RUSTC_STAGE"), String::from("1")),
+            (String::from("EMPTY"), String::new()),
+        ]
+    );
+
+    // Traversal path or truncated buffer must fail.
+    let bad_path = encode_spawn_request("../evil.elf", &[], &[]);
+    assert_eq!(decode_spawn_request(&bad_path), Err(EINVAL));
+    assert_eq!(decode_spawn_request(&wire[..wire.len() - 1]), Err(EINVAL));
+
+    let mut reply_buf = [0u8; 64];
+    let n = encode_spawn_reply(42, 0, b"hello stdout", b"warn stderr", &mut reply_buf).unwrap();
+    let decoded = decode_spawn_reply(&reply_buf[..n]).unwrap();
+    assert_eq!(decoded.exit_code, 42);
+    assert_eq!(decoded.fault_vector, 0);
+    assert_eq!(decoded.stdout, b"hello stdout");
+    assert_eq!(decoded.stderr, b"warn stderr");
+
+    // Faulting child carries its CPU vector cleanly; tiny output buffer truncates body safely.
+    let mut tiny = [0u8; 20];
+    let n = encode_spawn_reply(-1, 14, b"abcdef", b"xyz", &mut tiny).unwrap();
+    let decoded = decode_spawn_reply(&tiny[..n]).unwrap();
+    assert_eq!(decoded.fault_vector, 14);
+    assert_eq!(decoded.stdout, b"abcd");
+    assert!(decoded.stderr.is_empty());
+    assert_eq!(encode_spawn_reply(0, 0, b"", b"", &mut [0u8; 8]), Err(ENOSPC));
+}
+
+#[test]
+fn tls_bounds_stdio_cap_and_worker_image_validation() {
+    assert!(is_valid_tls_base(0));
+    assert!(is_valid_tls_base(0x80_0020_0000));
+    assert!(!is_valid_tls_base(0x1000));
+    assert!(!is_valid_tls_base(0xFFFF_FFFF_8000_0000));
+
+    let mut cap_buf = Vec::new();
+    let big = vec![b'a'; MAX_STDIO_BYTES + 128];
+    assert_eq!(append_bounded_stdio(&mut cap_buf, &big, MAX_STDIO_BYTES), big.len());
+    assert_eq!(cap_buf.len(), MAX_STDIO_BYTES);
+
+    // Invalid ELF fails worker_image validation cleanly.
+    assert!(worker_image(b"not-an-elf").is_err());
+}
+
+#[test]
+fn worker_image_min_bytes_accounts_segments_stack_trampoline_and_tables() {
+    let img = elf::Image {
+        entry: WORKER_IMAGE_START,
+        dynamic: false,
+        segments: vec![
+            elf::Segment {
+                index: 0,
+                file: 0x1000,
+                start: WORKER_IMAGE_START,
+                file_len: 12_000,
+                len: 12_000,
+                executable: true,
+                writable: false,
+            },
+            elf::Segment {
+                index: 1,
+                file: 0x4000,
+                start: WORKER_IMAGE_START + (4 << 20),
+                file_len: 4096,
+                len: 3 << 20,
+                executable: false,
+                writable: true,
+            },
+        ],
+    };
+    let required = worker_image_min_bytes(&img).expect("exact preflight bytes");
+    // Regions: trampoline (4 KiB) + code (12 KiB) + data (3 MiB) + stack (8 MiB).
+    let expected_regions = WORKER_PAGE + 12_288 + (3 << 20) + WORKER_STACK_LEN;
+    // Page tables: PML4 + PDPT + PD0 (3) + PTs: trampoline (1) + code (1) + data (2) + stack (4) = 11.
+    assert_eq!(required, expected_regions + 11 * WORKER_PAGE);
+
+    // Overflowing segment length is rejected before mapping.
+    let overflow = elf::Image {
+        entry: WORKER_IMAGE_START,
+        dynamic: false,
+        segments: vec![elf::Segment {
+            index: 0,
+            file: 0,
+            start: WORKER_IMAGE_START,
+            file_len: 0,
+            len: usize::MAX,
+            executable: true,
+            writable: false,
+        }],
+    };
+    assert_eq!(worker_image_min_bytes(&overflow), None);
+}

@@ -50,6 +50,7 @@ pub mod usb_adb;
 pub mod usb_ipv6;
 pub mod usb_ncm;
 pub mod vlapic;
+pub mod worker;
 pub mod xhci_quirks;
 
 /// The caller must deliver the completed effects even when continuation is impossible.

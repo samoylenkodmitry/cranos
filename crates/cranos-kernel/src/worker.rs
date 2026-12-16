@@ -1,0 +1,831 @@
+//! Headless isolated Ring-3 worker process runner (Track F Stage 1, extends #2).
+//!
+//! Shares `process::Space` private PML4 page tables and LAPIC preemption with GUI processes,
+//! adding `INT 0x81` host syscalls, dynamic anonymous `mmap`/`munmap`, `FS_BASE` TLS,
+//! scoped workspace file I/O, bounded recursive child spawning, and leak-free drop cancellation.
+
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use core::arch::asm;
+
+use cranos_runtime::process::BASE;
+use cranos_runtime::worker::{
+    DEFAULT_MEMORY_LIMIT, EACCES, EBADF, EFAULT, EINVAL, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM,
+    ENOSPC, ENOSYS, FD_STDERR, FD_STDIN, FD_STDOUT, FdTable, MAX_SPAWN_DEPTH, MAX_STDIO_BYTES,
+    SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_EXIT, SYS_GETENV,
+    SYS_LIST, SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_READ, SYS_REMOVE, SYS_SEEK, SYS_SET_TLS,
+    SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION, WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE,
+    WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_BASE, WORKER_STACK_LEN, WORKER_STACK_TOP,
+    Workspace, append_bounded_stdio, decode_spawn_request, encode_spawn_reply, is_valid_rel_path,
+    is_valid_tls_base, worker_image, worker_image_min_bytes,
+};
+
+use crate::idt::{self, SliceStop};
+use crate::process::{self, NX, PAGE, Space, WRITE};
+use crate::{cpu, sandbox, smp};
+
+const EXIT_TRAMPOLINE_VA: u64 = BASE + PAGE as u64;
+const MAX_IO_CHUNK: usize = 1024 * 1024;
+const MAX_SPAWN_REQ_BYTES: usize = 64 * 1024;
+const DEFAULT_TIME_BUDGET_NS: u64 = 15_000_000_000;
+const WORKER_SLICE_MS: u64 = 2;
+const MAX_SYSCALLS_PER_SLICE: usize = 256;
+
+fn write_sized_reply(space: &mut Space, data: &[u8], out_ptr: u64, out_cap: u64) -> i64 {
+    if out_ptr == 0 && out_cap == 0 {
+        return data.len() as i64;
+    }
+    let Ok(cap) = usize::try_from(out_cap) else {
+        return EINVAL;
+    };
+    if cap < data.len() {
+        return ENOSPC;
+    }
+    if !space.write_user(out_ptr, data) {
+        return EFAULT;
+    }
+    data.len() as i64
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkerConfig {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub stdin: Vec<u8>,
+    pub memory_limit: usize,
+    pub time_budget_ns: u64,
+    pub depth: u8,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            args: Vec::new(),
+            env: Vec::new(),
+            stdin: Vec::new(),
+            memory_limit: DEFAULT_MEMORY_LIMIT,
+            time_budget_ns: DEFAULT_TIME_BUDGET_NS,
+            depth: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkerOutcome {
+    pub exit_code: i32,
+    pub fault_vector: Option<u64>,
+    pub fault_rip: u64,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub cpu_ns: u64,
+    pub slices: u64,
+    pub syscalls: u64,
+    pub peak_bytes: usize,
+}
+
+struct PendingChild {
+    process: Box<HeadlessProcess>,
+    out_ptr: u64,
+    out_cap: usize,
+}
+
+pub struct HeadlessProcess {
+    space: Space,
+    context: idt::UserContext,
+    fds: FdTable,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    stdin: Vec<u8>,
+    stdin_cursor: usize,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    next_mmap_va: u64,
+    memory_limit: usize,
+    time_budget_ns: u64,
+    depth: u8,
+    cpu_ns: u64,
+    slices: u64,
+    syscalls: u64,
+    peak_bytes: usize,
+    child: Option<PendingChild>,
+}
+
+impl HeadlessProcess {
+    pub fn load(elf: &[u8], cfg: WorkerConfig) -> Result<Self, String> {
+        if !smp::lapic_timer_ready() || !sandbox::process_ready() {
+            return Err("worker requires NX and the preemption timer".into());
+        }
+        if cfg.depth >= MAX_SPAWN_DEPTH {
+            return Err("worker spawn depth limit exceeded".into());
+        }
+        let image = worker_image(elf)?;
+        let required = worker_image_min_bytes(&image)
+            .ok_or_else(|| String::from("worker initial image size overflow"))?;
+        if required > cfg.memory_limit {
+            return Err(format!(
+                "worker initial image ({required} bytes) exceeds memory limit ({} bytes)",
+                cfg.memory_limit
+            ));
+        }
+        let mut space = Space::new()?;
+        let exit = space.map(EXIT_TRAMPOLINE_VA, PAGE, 0)?;
+        space.region_bytes_mut(exit)[..4].copy_from_slice(&[0xcd, 0x80, 0x0f, 0x0b]);
+        for s in &image.segments {
+            let protection = if s.executable {
+                0
+            } else if s.writable {
+                WRITE | NX
+            } else {
+                NX
+            };
+            let idx = space.map(s.start, s.len, protection)?;
+            space.region_bytes_mut(idx)[..s.file_len]
+                .copy_from_slice(&elf[s.file..s.file + s.file_len]);
+        }
+        let stack = space.map(WORKER_STACK_BASE, WORKER_STACK_LEN, WRITE | NX)?;
+        space.region_bytes_mut(stack)[WORKER_STACK_LEN - 8..]
+            .copy_from_slice(&EXIT_TRAMPOLINE_VA.to_ne_bytes());
+        let peak_bytes = space.bytes();
+        if peak_bytes > cfg.memory_limit {
+            return Err("worker initial image exceeds memory limit".into());
+        }
+        let context = idt::UserContext::new(
+            image.entry,
+            WORKER_STACK_TOP - 8,
+            [WORKER_ABI_VERSION, 0, 0, 0, 0, 0],
+        );
+        Ok(Self {
+            space,
+            context,
+            fds: FdTable::default(),
+            args: cfg.args,
+            env: cfg.env,
+            stdin: cfg.stdin,
+            stdin_cursor: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            next_mmap_va: WORKER_MMAP_BASE,
+            memory_limit: cfg.memory_limit,
+            time_budget_ns: cfg.time_budget_ns,
+            depth: cfg.depth,
+            cpu_ns: 0,
+            slices: 0,
+            syscalls: 0,
+            peak_bytes,
+            child: None,
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.space.bytes() + self.child.as_ref().map_or(0, |c| c.process.bytes())
+    }
+
+    fn finish(self, exit_code: i32, fault_vector: Option<u64>, fault_rip: u64) -> WorkerOutcome {
+        WorkerOutcome {
+            exit_code,
+            fault_vector,
+            fault_rip,
+            stdout: self.stdout,
+            stderr: self.stderr,
+            cpu_ns: self.cpu_ns,
+            slices: self.slices,
+            syscalls: self.syscalls,
+            peak_bytes: self.peak_bytes,
+        }
+    }
+
+    fn read_path(&self, ptr: u64, len: u64) -> Result<String, i64> {
+        let len = usize::try_from(len).map_err(|_| ENAMETOOLONG)?;
+        if len > 240 {
+            return Err(ENAMETOOLONG);
+        }
+        let raw = self.space.read_user(ptr, len).ok_or(EFAULT)?;
+        let text = core::str::from_utf8(&raw).map_err(|_| EINVAL)?;
+        Ok(text.to_string())
+    }
+
+    /// Runs one bounded slice of the worker (or its active child). Fast syscalls batch inside the
+    /// slice deadline so syscall-heavy tools do not stall one desktop frame per syscall. Returns
+    /// `Some(outcome)` on exit, fault, or time-budget exhaustion; `None` yields back to the desktop.
+    pub fn step(
+        &mut self,
+        workspace: &mut Workspace,
+        slice_ms: u64,
+    ) -> Result<Option<(i32, Option<u64>, u64)>, String> {
+        if let Some(child_state) = self.child.as_mut() {
+            let child_step = child_state.process.step(workspace, slice_ms)?;
+            if let Some((exit_code, fault_vector, fault_rip)) = child_step {
+                let completed = self.child.take().expect("active child");
+                let child_out = completed.process.finish(exit_code, fault_vector, fault_rip);
+                self.cpu_ns = self.cpu_ns.saturating_add(child_out.cpu_ns);
+                self.slices = self.slices.saturating_add(child_out.slices);
+                self.syscalls = self.syscalls.saturating_add(child_out.syscalls);
+                self.peak_bytes = self
+                    .peak_bytes
+                    .max(self.space.bytes().saturating_add(child_out.peak_bytes));
+                let reply = if completed.out_cap < SPAWN_REPLY_HEADER {
+                    ENOSPC
+                } else {
+                    let mut buf = vec![0u8; completed.out_cap.min(SPAWN_REPLY_HEADER + MAX_STDIO_BYTES * 2)];
+                    match encode_spawn_reply(
+                        child_out.exit_code,
+                        child_out.fault_vector.unwrap_or(0) as u32,
+                        &child_out.stdout,
+                        &child_out.stderr,
+                        &mut buf,
+                    ) {
+                        Ok(n) => {
+                            if self.space.write_user(completed.out_ptr, &buf[..n]) {
+                                n as i64
+                            } else {
+                                EFAULT
+                            }
+                        }
+                        Err(e) => e,
+                    }
+                };
+                self.context.set_syscall_return(reply);
+            }
+            return Ok(None);
+        }
+
+        let _owner = sandbox::Invocation::acquire().map_err(|_| "runner unavailable")?;
+        let host_root = process::current_root();
+        let slice_deadline = cpu::now_nanos().saturating_add(slice_ms.saturating_mul(1_000_000));
+        self.slices += 1;
+
+        for _ in 0..MAX_SYSCALLS_PER_SLICE {
+            let start = cpu::now_nanos();
+            let rem_ms = slice_deadline
+                .saturating_sub(start)
+                .div_ceil(1_000_000)
+                .max(1);
+            let stop = unsafe {
+                asm!("mov cr3, {}", in(reg) self.space.root_address(), options(nostack, preserves_flags));
+                let res = self.context.step_worker(rem_ms);
+                asm!("mov cr3, {}", in(reg) host_root, options(nostack, preserves_flags));
+                res
+            };
+            let now = cpu::now_nanos();
+            self.cpu_ns = self.cpu_ns.saturating_add(now.saturating_sub(start));
+
+            match stop {
+                Err(fault) => return Ok(Some((-1, Some(fault.vector), fault.rip))),
+                Ok(SliceStop::Exited(code)) => return Ok(Some(((code & 0xff) as i32, None, 0))),
+                Ok(SliceStop::Preempted) => {
+                    return if self.cpu_ns >= self.time_budget_ns {
+                        Ok(Some((-1, Some(0x40), self.context.instruction())))
+                    } else {
+                        Ok(None)
+                    };
+                }
+                Ok(SliceStop::Syscall) => {
+                    self.syscalls += 1;
+                    if let Some(code) = self.handle_syscall(workspace) {
+                        return Ok(Some((code, None, 0)));
+                    }
+                    if self.cpu_ns >= self.time_budget_ns {
+                        return Ok(Some((-1, Some(0x40), self.context.instruction())));
+                    }
+                    if self.child.is_some() || cpu::now_nanos() >= slice_deadline {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn handle_syscall(&mut self, workspace: &mut Workspace) -> Option<i32> {
+        let regs = *self.context.regs();
+        let nr = regs.rax;
+        let a0 = regs.rdi;
+        let a1 = regs.rsi;
+        let a2 = regs.rdx;
+        let a3 = regs.r10;
+
+        let reply: i64 = match nr {
+            SYS_EXIT => return Some((a0 & 0xff) as i32),
+            SYS_WRITE => {
+                let len = match usize::try_from(a2) {
+                    Ok(n) => n.min(MAX_IO_CHUNK),
+                    Err(_) => {
+                        self.context.set_syscall_return(EINVAL);
+                        return None;
+                    }
+                };
+                match self.space.read_user(a1, len) {
+                    None => EFAULT,
+                    Some(data) => match a0 {
+                        FD_STDOUT => append_bounded_stdio(&mut self.stdout, &data, MAX_STDIO_BYTES) as i64,
+                        FD_STDERR => append_bounded_stdio(&mut self.stderr, &data, MAX_STDIO_BYTES) as i64,
+                        FD_STDIN => EBADF,
+                        fd => match self.fds.write(workspace, fd, &data) {
+                            Ok(n) => n as i64,
+                            Err(e) => e,
+                        },
+                    },
+                }
+            }
+            SYS_READ => {
+                let cap = match usize::try_from(a2) {
+                    Ok(n) => n.min(MAX_IO_CHUNK),
+                    Err(_) => {
+                        self.context.set_syscall_return(EINVAL);
+                        return None;
+                    }
+                };
+                match a0 {
+                    FD_STDIN => {
+                        let avail = self.stdin.get(self.stdin_cursor..).unwrap_or(&[]);
+                        let take = avail.len().min(cap);
+                        if self.space.write_user(a1, &avail[..take]) {
+                            self.stdin_cursor += take;
+                            take as i64
+                        } else {
+                            EFAULT
+                        }
+                    }
+                    FD_STDOUT | FD_STDERR => EBADF,
+                    fd => {
+                        let mut tmp = vec![0u8; cap];
+                        match self.fds.read(workspace, fd, &mut tmp) {
+                            Ok(n) => {
+                                if self.space.write_user(a1, &tmp[..n]) {
+                                    n as i64
+                                } else {
+                                    EFAULT
+                                }
+                            }
+                            Err(e) => e,
+                        }
+                    }
+                }
+            }
+            SYS_OPEN => match self.read_path(a0, a1) {
+                Ok(path) => match self.fds.open(workspace, &path, a2) {
+                    Ok(fd) => fd as i64,
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            },
+            SYS_CLOSE => match self.fds.close(a0) {
+                Ok(()) => 0,
+                Err(e) => e,
+            },
+            SYS_SEEK => match self.fds.seek(workspace, a0, a1 as i64, a2) {
+                Ok(pos) => pos as i64,
+                Err(e) => e,
+            },
+            SYS_STAT => match self.read_path(a0, a1) {
+                Ok(path) if is_valid_rel_path(&path) => match workspace.get(&path) {
+                    Some(data) => data.len() as i64,
+                    None => ENOENT,
+                },
+                Ok(_) => EINVAL,
+                Err(e) => e,
+            },
+            SYS_REMOVE => match self.read_path(a0, a1) {
+                Ok(path) => match workspace.remove(&path) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            },
+            SYS_LIST => match self.read_path(a0, a1) {
+                Ok(prefix) => match workspace.list_matching(&prefix) {
+                    Ok(list) => write_sized_reply(&mut self.space, &list, a2, a3),
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            },
+            SYS_ARGC => self.args.len() as i64,
+            SYS_ARGV => match usize::try_from(a0).ok().and_then(|i| self.args.get(i)) {
+                Some(arg) => write_sized_reply(&mut self.space, arg.as_bytes(), a1, a2),
+                None => ENOENT,
+            },
+            SYS_GETENV => match self.read_path(a0, a1) {
+                Ok(key) => match self.env.iter().find(|(k, _)| k == &key) {
+                    Some((_, val)) => write_sized_reply(&mut self.space, val.as_bytes(), a2, a3),
+                    None => ENOENT,
+                },
+                Err(e) => e,
+            },
+            SYS_CLOCK_NANOS => cpu::now_nanos() as i64,
+            SYS_MMAP => self.handle_mmap(a0),
+            SYS_MUNMAP => match usize::try_from(a1) {
+                Ok(pages) => match self.space.unmap_dynamic(a0, pages) {
+                    Ok(()) => {
+                        if let Some(end) = pages
+                            .checked_mul(WORKER_PAGE)
+                            .and_then(|len| a0.checked_add(len as u64))
+                            && end == self.next_mmap_va
+                        {
+                            self.next_mmap_va = a0;
+                        }
+                        0
+                    }
+                    Err(()) => EINVAL,
+                },
+                Err(_) => EINVAL,
+            },
+            SYS_SET_TLS => {
+                if is_valid_tls_base(a0) {
+                    self.context.set_fs_base(a0);
+                    0
+                } else {
+                    EINVAL
+                }
+            }
+            SYS_SPAWN_WAIT => {
+                if let Some(err) = self.start_child(workspace, a0, a1, a2, a3) {
+                    err
+                } else {
+                    // Child is now active; parent `rax` will be populated when child completes.
+                    return None;
+                }
+            }
+            _ => ENOSYS,
+        };
+        self.context.set_syscall_return(reply);
+        None
+    }
+
+    fn handle_mmap(&mut self, pages: u64) -> i64 {
+        let Ok(pages) = usize::try_from(pages) else {
+            return EINVAL;
+        };
+        let Some(len) = pages.checked_mul(WORKER_PAGE).filter(|&n| n > 0) else {
+            return EINVAL;
+        };
+        let va = self.next_mmap_va;
+        let Some(next) = va.checked_add(len as u64) else {
+            return ENOMEM;
+        };
+        if next > WORKER_MMAP_END {
+            return ENOMEM;
+        }
+        match self.space.map_dynamic(va, pages, self.memory_limit) {
+            Ok(()) => {
+                self.next_mmap_va = next;
+                self.peak_bytes = self.peak_bytes.max(self.bytes());
+                va as i64
+            }
+            Err(_) => ENOMEM,
+        }
+    }
+
+    fn start_child(
+        &mut self,
+        workspace: &Workspace,
+        req_ptr: u64,
+        req_len: u64,
+        out_ptr: u64,
+        out_cap: u64,
+    ) -> Option<i64> {
+        let Ok(req_len) = usize::try_from(req_len) else {
+            return Some(EINVAL);
+        };
+        if req_len == 0 || req_len > MAX_SPAWN_REQ_BYTES {
+            return Some(EINVAL);
+        }
+        let Ok(out_cap) = usize::try_from(out_cap) else {
+            return Some(EINVAL);
+        };
+        if out_cap < SPAWN_REPLY_HEADER {
+            return Some(ENOSPC);
+        }
+        let Some(raw) = self.space.read_user(req_ptr, req_len) else {
+            return Some(EFAULT);
+        };
+        let req = match decode_spawn_request(&raw) {
+            Ok(req) => req,
+            Err(e) => return Some(e),
+        };
+        if self.depth + 1 >= MAX_SPAWN_DEPTH {
+            return Some(ELOOP);
+        }
+        let Some(elf_bytes) = workspace.get(&req.elf_path) else {
+            return Some(ENOENT);
+        };
+        let remaining_mem = self.memory_limit.saturating_sub(self.space.bytes());
+        let remaining_time = self.time_budget_ns.saturating_sub(self.cpu_ns);
+        if remaining_time == 0 {
+            return Some(EACCES);
+        }
+        let child_cfg = WorkerConfig {
+            args: req.args,
+            env: req.envs,
+            stdin: Vec::new(),
+            memory_limit: remaining_mem,
+            time_budget_ns: remaining_time,
+            depth: self.depth + 1,
+        };
+        let child = match HeadlessProcess::load(elf_bytes, child_cfg) {
+            Ok(proc) => proc,
+            Err(msg) => {
+                crate::kprintln!("[worker] child load '{}' failed: {msg}", req.elf_path);
+                return Some(if msg.contains("memory") { ENOMEM } else { EINVAL });
+            }
+        };
+        self.peak_bytes = self
+            .peak_bytes
+            .max(self.space.bytes().saturating_add(child.bytes()));
+        self.child = Some(PendingChild {
+            process: Box::new(child),
+            out_ptr,
+            out_cap,
+        });
+        None
+    }
+}
+
+/// Runs an already-loaded headless native worker asynchronously, yielding between bounded
+/// CPU slices so the desktop stays responsive. Dropping the future frees the entire tree.
+pub async fn run_loaded_worker(
+    mut proc: HeadlessProcess,
+    mut workspace: Workspace,
+) -> Result<(WorkerOutcome, Workspace), String> {
+    loop {
+        if let Some((exit_code, fault_vector, fault_rip)) =
+            proc.step(&mut workspace, WORKER_SLICE_MS)?
+        {
+            let outcome = proc.finish(exit_code, fault_vector, fault_rip);
+            return Ok((outcome, workspace));
+        }
+        cranos_runtime::checkpoint().await;
+    }
+}
+
+struct WorkerJobReport {
+    cancelled: bool,
+    error: Option<String>,
+    outcome: Option<WorkerOutcome>,
+    workspace_files: Vec<(String, usize)>,
+    child_preview: Option<String>,
+}
+
+static WORKER_SLOT: std::sync::Mutex<crate::build_job::Slot<WorkerJobReport>> =
+    std::sync::Mutex::new(crate::build_job::Slot::new());
+static NEXT_WORKER_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn worker_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<WorkerJobReport>> {
+    WORKER_SLOT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Polls the active headless worker slot for one bounded CPU slice between desktop frames.
+pub fn poll_worker() -> bool {
+    crate::nvme::background::poll();
+    let mut slot = worker_slot();
+    if !slot.busy() {
+        return false;
+    }
+    slot.tick(cpu::now_nanos);
+    true
+}
+
+pub fn stats_json() -> String {
+    let slot = worker_slot();
+    format!(
+        "{{\"busy\":{},\"running_id\":{},\"allocated_bytes\":{},\"page_allocs\":{}}}\n",
+        slot.busy(),
+        slot.running_id()
+            .map_or_else(|| String::from("null"), |id| format!("{id}")),
+        process::allocated(),
+        process::page_alloc_count()
+    )
+}
+
+async fn read_worker_elf(elf_name: &str) -> Result<Vec<u8>, String> {
+    use crate::fat32;
+    for _ in 0..3 {
+        let revision = fat32::revision();
+        let result = async {
+            let mut dir = fat32::Snapshot::open("/esp/EFI/cranos").await?;
+            dir.file(elf_name, WORKER_IMAGE_LIMIT).await
+        }
+        .await;
+        if revision != fat32::revision() {
+            continue;
+        }
+        return result.map_err(|e| format!("cannot read /esp/EFI/cranos/{elf_name}: {e}"));
+    }
+    Err(format!(
+        "cannot read /esp/EFI/cranos/{elf_name}: FAT revision changed during load"
+    ))
+}
+
+pub fn start_json(body: &str) -> Result<String, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| String::from("invalid worker JSON payload"))?;
+    let elf_name = parsed
+        .get("elf")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("WORKER.ELF");
+    if !cranos_runtime::service::valid_filename(elf_name) {
+        return Err(String::from("invalid worker ELF filename"));
+    }
+    let args: Vec<String> = parsed
+        .get("args")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let env: Vec<(String, String)> = parsed
+        .get("env")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let pair = item.as_array()?;
+                    Some((
+                        String::from(pair.first()?.as_str()?),
+                        String::from(pair.get(1)?.as_str()?),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let input_bytes = parsed
+        .get("input_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+        .min(16 * 1024 * 1024) as usize;
+    let seed_self = parsed
+        .get("seed_self")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let memory_limit = parsed
+        .get("memory_limit")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(DEFAULT_MEMORY_LIMIT, |n| (n as usize).clamp(1 << 20, DEFAULT_MEMORY_LIMIT));
+    let time_budget_ns = parsed
+        .get("time_budget_ms")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(DEFAULT_TIME_BUDGET_NS, |ms| ms.clamp(50, 60_000) * 1_000_000);
+
+    let mut slot = worker_slot();
+    if slot.busy() {
+        return Err(String::from("worker slot busy"));
+    }
+    let elf_name = String::from(elf_name);
+    let id = NEXT_WORKER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let receipt = slot
+        .start(|| {
+            (id, async move {
+                let run_result: Result<(WorkerOutcome, Workspace), String> = async {
+                    let elf = read_worker_elf(&elf_name).await?;
+                    let mut workspace = Workspace::default();
+                    if seed_self {
+                        workspace
+                            .insert("bin/worker.elf", elf.clone())
+                            .map_err(|e| format!("seed bin/worker.elf failed: {e}"))?;
+                    }
+                    if input_bytes > 0 {
+                        let mut buf = vec![0u8; input_bytes];
+                        for (i, b) in buf.iter_mut().enumerate() {
+                            *b = (i.wrapping_mul(31).wrapping_add(7) & 0xff) as u8;
+                        }
+                        workspace
+                            .insert("input.bin", buf)
+                            .map_err(|e| format!("seed input.bin failed: {e}"))?;
+                    }
+                    let cfg = WorkerConfig {
+                        args,
+                        env,
+                        stdin: Vec::new(),
+                        memory_limit,
+                        time_budget_ns,
+                        depth: 0,
+                    };
+                    let proc = HeadlessProcess::load(&elf, cfg)?;
+                    run_loaded_worker(proc, workspace).await
+                }
+                .await;
+                match run_result {
+                    Ok((outcome, ws)) => {
+                        let child_preview = ws
+                            .get("out/child.txt")
+                            .and_then(|b| core::str::from_utf8(b).ok())
+                            .map(String::from);
+                        let workspace_files = ws
+                            .iter()
+                            .map(|(p, b)| (String::from(p), b.len()))
+                            .collect();
+                        WorkerJobReport {
+                            cancelled: false,
+                            error: None,
+                            outcome: Some(outcome),
+                            workspace_files,
+                            child_preview,
+                        }
+                    }
+                    Err(err) => WorkerJobReport {
+                        cancelled: false,
+                        error: Some(err),
+                        outcome: None,
+                        workspace_files: Vec::new(),
+                        child_preview: None,
+                    },
+                }
+            })
+        })
+        .map_err(String::from)?;
+    Ok(format!(
+        "{{\"ok\":true,\"id\":{},\"allocated_bytes\":{}}}\n",
+        receipt.id,
+        process::allocated()
+    ))
+}
+
+pub fn cancel_json(id: u64) -> String {
+    let mut slot = worker_slot();
+    let cancelled = slot.cancel(id, || WorkerJobReport {
+        cancelled: true,
+        error: None,
+        outcome: None,
+        workspace_files: Vec::new(),
+        child_preview: None,
+    });
+    format!(
+        "{{\"ok\":true,\"id\":{},\"cancelled\":{},\"allocated_bytes\":{}}}\n",
+        id,
+        cancelled,
+        process::allocated()
+    )
+}
+
+pub fn status_json(id: u64) -> String {
+    let slot = worker_slot();
+    let Some(ticket) = slot.lookup(id) else {
+        return format!(
+            "{{\"ok\":false,\"error\":\"unknown worker id\",\"allocated_bytes\":{}}}\n",
+            process::allocated()
+        );
+    };
+    let Some(report) = ticket.result() else {
+        return format!(
+            "{{\"ok\":true,\"id\":{},\"running\":true,\"polls\":{},\"longest_us\":{},\"allocated_bytes\":{}}}\n",
+            id,
+            slot.polls,
+            slot.longest_ns / 1000,
+            process::allocated()
+        );
+    };
+    let esc = crate::tools::json_escape;
+    let files_json: Vec<String> = report
+        .workspace_files
+        .iter()
+        .map(|(p, n)| format!("[\"{}\",{}]", esc(p), n))
+        .collect();
+    let child_json = match report.child_preview.as_deref() {
+        Some(s) => format!("\"{}\"", esc(s)),
+        None => String::from("null"),
+    };
+    if let Some(err) = report.error.as_deref() {
+        return format!(
+            "{{\"ok\":false,\"id\":{},\"running\":false,\"cancelled\":false,\"error\":\"{}\",\"allocated_bytes\":{}}}\n",
+            id,
+            esc(err),
+            process::allocated()
+        );
+    }
+    if report.cancelled {
+        return format!(
+            "{{\"ok\":true,\"id\":{},\"running\":false,\"cancelled\":true,\"allocated_bytes\":{}}}\n",
+            id,
+            process::allocated()
+        );
+    }
+    let out = report.outcome.as_ref().expect("completed worker outcome");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let fault = out
+        .fault_vector
+        .map_or_else(|| String::from("null"), |v| format!("{v}"));
+    format!(
+        "{{\"ok\":true,\"id\":{},\"running\":false,\"cancelled\":false,\"exit_code\":{},\"fault_vector\":{},\"fault_rip\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"cpu_ns\":{},\"slices\":{},\"syscalls\":{},\"peak_bytes\":{},\"workspace_files\":[{}],\"child_preview\":{},\"allocated_bytes\":{}}}\n",
+        id,
+        out.exit_code,
+        fault,
+        out.fault_rip,
+        esc(&stdout),
+        esc(&stderr),
+        out.cpu_ns,
+        out.slices,
+        out.syscalls,
+        out.peak_bytes,
+        files_json.join(","),
+        child_json,
+        process::allocated()
+    )
+}

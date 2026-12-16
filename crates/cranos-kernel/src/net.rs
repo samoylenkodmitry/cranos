@@ -1896,6 +1896,21 @@ impl NetStack {
         } else if method == "GET" && path_base == "/boot/entries" {
             let body = crate::forensics::uefi_boot_entries_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if matches!((method, path_base),
+            ("POST", "/build/toolchain/verify" | "/build/toolchain/cancel") |
+            ("GET", "/build/toolchain/status"))
+        {
+            let result = if path_base == "/build/toolchain/verify" {
+                crate::toolchain::start(body_part)
+            } else {
+                let id = query_param(path, "id").and_then(|s| s.parse().ok()).unwrap_or(0);
+                crate::toolchain::status(id, method == "POST")
+            };
+            let (code, body) = match result {
+                Ok(body) => ("200 OK", body),
+                Err(error) => ("422 Unprocessable Entity", serde_json::json!({"error":error}).to_string()),
+            };
+            self.send_api_http_response(conn_idx, code, "application/json", &body);
         } else if method == "GET" && path_base == "/models" {
             let models = crate::ext4::discover_models();
             let mut body = format!(

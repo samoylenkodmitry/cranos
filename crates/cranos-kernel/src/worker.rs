@@ -580,7 +580,6 @@ fn worker_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<Worker
 
 /// Polls the active headless worker slot for one bounded CPU slice between desktop frames.
 pub fn poll_worker() -> bool {
-    crate::nvme::background::poll();
     let mut slot = worker_slot();
     if !slot.busy() {
         return false;
@@ -627,7 +626,12 @@ pub fn start_json(body: &str) -> Result<String, String> {
         .get("elf")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("WORKER.ELF");
-    if !cranos_runtime::service::valid_filename(elf_name) {
+    let inputs = parsed
+        .get("toolchain")
+        .map(crate::toolchain::Selection::parse)
+        .transpose()?;
+    let from_volume = inputs.is_some() && matches!(elf_name, "bin/ld" | "bin/rustc");
+    if !from_volume && !cranos_runtime::service::valid_filename(elf_name) {
         return Err(String::from("invalid worker ELF filename"));
     }
     let args: Vec<String> = parsed
@@ -683,11 +687,22 @@ pub fn start_json(body: &str) -> Result<String, String> {
         .start(|| {
             (id, async move {
                 let run_result: Result<(WorkerOutcome, Workspace), String> = async {
-                    let elf = read_worker_elf(&elf_name).await?;
                     let mut workspace = Workspace::default();
+                    if let Some(inputs) = inputs {
+                        workspace = inputs.grant(workspace).await?;
+                    }
+                    // A tool on the volume must have an explicit grant. It
+                    // cannot fall back to a similarly named file on the ESP.
+                    let esp = if from_volume {
+                        None
+                    } else {
+                        Some(read_worker_elf(&elf_name).await?)
+                    };
                     if seed_self {
+                        let seed = esp.as_deref().or_else(|| workspace.get(&elf_name))
+                            .ok_or("missing worker executable")?.to_vec();
                         workspace
-                            .insert("bin/worker.elf", elf.clone())
+                            .insert("bin/worker.elf", seed)
                             .map_err(|e| format!("seed bin/worker.elf failed: {e}"))?;
                     }
                     if input_bytes > 0 {
@@ -699,6 +714,8 @@ pub fn start_json(body: &str) -> Result<String, String> {
                             .insert("input.bin", buf)
                             .map_err(|e| format!("seed input.bin failed: {e}"))?;
                     }
+                    let elf = esp.as_deref().or_else(|| workspace.get(&elf_name))
+                        .ok_or("missing toolchain executable grant")?;
                     let cfg = WorkerConfig {
                         args,
                         env,
@@ -707,7 +724,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
                         time_budget_ns,
                         depth: 0,
                     };
-                    let proc = HeadlessProcess::load(&elf, cfg)?;
+                    let proc = HeadlessProcess::load(elf, cfg)?;
                     run_loaded_worker(proc, workspace).await
                 }
                 .await;

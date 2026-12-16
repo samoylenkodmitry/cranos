@@ -89,6 +89,7 @@ mod guest_volume;
 mod services;
 mod process;
 mod worker;
+mod toolchain;
 mod tools;
 mod ui;
 mod remote_window;
@@ -2078,6 +2079,12 @@ fn kernel_main(
             s.kiwix.catalog = list;
             s.notify();
         }
+
+        // Reap completions before every client gets its turn. In particular,
+        // a later client must not consume the wakeup for an earlier one just
+        // before idle. ready_before_idle checks any new transfers below.
+        nvme::background::poll();
+        toolchain::poll();
 
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.

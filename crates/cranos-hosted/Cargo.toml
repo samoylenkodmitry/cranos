@@ -1,0 +1,10 @@
+[package]
+name = "cranos-hosted"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cranos-runtime = { path = "../cranos-runtime" }
+getrandom = { version = "0.4.4" }
+linked_list_allocator = "0.10.6"

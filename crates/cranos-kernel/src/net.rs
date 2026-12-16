@@ -2223,6 +2223,15 @@ impl NetStack {
                     None => Err("file not found in /ram"),
                 }
             } else if fpath.starts_with("/esp/") {
+                if crate::wifi::is_restricted_secret_path(&fpath) {
+                    self.send_api_http_response(
+                        conn_idx,
+                        "403 Forbidden",
+                        "application/json",
+                        "{\"error\":\"access denied: reserved credential file\"}\n",
+                    );
+                    return;
+                }
                 crate::fat32::read_file(&fpath, 4 * 1024 * 1024).map(|b| {
                     let tot = b.len() as u64;
                     let st = (offset as usize).min(b.len());
@@ -2313,10 +2322,15 @@ impl NetStack {
             match crate::fat32::list_dir(&p) {
                 Ok(items) => {
                     let mut body = format!("{{\"path\":\"{}\",\"entries\":[", json_escape(&p));
-                    for (i, (name, is_dir, size)) in items.iter().enumerate() {
-                        if i > 0 {
+                    let mut emitted = 0usize;
+                    for (name, is_dir, size) in items.iter() {
+                        if crate::wifi::is_restricted_secret_path(name) {
+                            continue;
+                        }
+                        if emitted > 0 {
                             body.push(',');
                         }
+                        emitted += 1;
                         body.push_str(&format!(
                             "{{\"name\":\"{}\",\"is_dir\":{},\"size\":{}}}",
                             json_escape(name),
@@ -2342,6 +2356,15 @@ impl NetStack {
                 );
                 return;
             };
+            if crate::wifi::is_restricted_secret_path(&p) {
+                self.send_api_http_response(
+                    conn_idx,
+                    "403 Forbidden",
+                    "application/json",
+                    "{\"error\":\"access denied: reserved credential file\"}\n",
+                );
+                return;
+            }
             match crate::fat32::read_file(&p, 512 * 1024) {
                 Ok(data) => {
                     self.send_api_http_bytes(conn_idx, "200 OK", "application/octet-stream", &data);
@@ -2363,6 +2386,15 @@ impl NetStack {
                 return;
             }
             let p = crate::tools::extract_json_str(body_part, "path").unwrap_or_default();
+            if crate::wifi::is_restricted_secret_write_path(&p) {
+                self.send_api_http_response(
+                    conn_idx,
+                    "403 Forbidden",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"access denied: reserved credential file\"}\n",
+                );
+                return;
+            }
             let content = crate::tools::extract_json_str(body_part, "content").unwrap_or_default();
             match crate::fat32::write_file_safe(&p, content.as_bytes()) {
                 Ok(msg) => {
@@ -2371,6 +2403,87 @@ impl NetStack {
                 }
                 Err(e) => {
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", e);
+                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/wifi/status" {
+            let mut body = crate::wifi::status_json();
+            body.push('\n');
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/wifi/scan" {
+            match crate::wifi::request_scan() {
+                Ok(()) => {
+                    let body = format!("{{\"ok\":true,\"wifi\":{}}}\n", crate::wifi::status_json());
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(e) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&e));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "503 Service Unavailable",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
+        } else if method == "POST" && path_base == "/wifi/connect" {
+            let ssid = crate::tools::extract_json_str(body_part, "ssid").unwrap_or_default();
+            let saved = crate::tools::extract_json_bool(body_part, "saved").unwrap_or(false);
+            let open = crate::tools::extract_json_bool(body_part, "open").unwrap_or(false);
+            let save = crate::tools::extract_json_bool(body_part, "save").unwrap_or(false);
+            let auto_connect =
+                crate::tools::extract_json_bool(body_part, "auto_connect").unwrap_or(false);
+            let op = if saved {
+                crate::wifi::connect_saved(&ssid)
+            } else if open {
+                crate::wifi::connect_open(&ssid, save, auto_connect)
+            } else if let Some(passphrase) = crate::tools::extract_json_str(body_part, "passphrase")
+            {
+                crate::wifi::connect_wpa2(&ssid, &passphrase, save, auto_connect)
+            } else {
+                Err(String::from(
+                    "specify passphrase, open:true, or saved:true",
+                ))
+            };
+            match op {
+                Ok(()) => {
+                    let body = format!("{{\"ok\":true,\"wifi\":{}}}\n", crate::wifi::status_json());
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(e) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&e));
+                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/wifi/disconnect" {
+            match crate::wifi::disconnect() {
+                Ok(()) => {
+                    let body = format!("{{\"ok\":true,\"wifi\":{}}}\n", crate::wifi::status_json());
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(e) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&e));
+                    self.send_api_http_response(
+                        conn_idx,
+                        "503 Service Unavailable",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
+        } else if method == "POST" && path_base == "/wifi/forget" {
+            let ssid = crate::tools::extract_json_str(body_part, "ssid").unwrap_or_default();
+            match crate::wifi::forget_profile(&ssid) {
+                Ok(removed) => {
+                    let body = format!(
+                        "{{\"ok\":true,\"removed\":{},\"wifi\":{}}}\n",
+                        removed,
+                        crate::wifi::status_json()
+                    );
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(e) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&e));
                     self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
                 }
             }
@@ -3758,7 +3871,7 @@ impl NetStack {
                 conn_idx,
                 "404 Not Found",
                 "application/json",
-                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
+                "{\"endpoints\":[\"/health\",\"/kvm\",\"/screen.bmp\",\"/logs\",\"/sys\",\"/triage\",\"/bundle.json\",\"/tools\",\"POST /tool\",\"POST /script\",\"POST /sandbox\",\"/gpu/probe\",\"POST /gpu/init\",\"POST /gpu/config\",\"POST /gpu/bench\",\"POST /gpu/ui_bench\",\"POST /gpu/unload\",\"/adb/status\",\"POST /adb/connect\",\"POST /adb/shell\",\"POST /adb/push\",\"POST /adb/cmd\",\"POST /adb/key\",\"/wifi/status\",\"POST /wifi/scan\",\"POST /wifi/connect\",\"POST /wifi/disconnect\",\"POST /wifi/forget\",\"/capture.pcap\",\"/boot/entries\",\"/models\",\"POST /models/load\",\"POST /models/unload\",\"/fs\",\"/disk/raw\",\"/ntfs/list\",\"/esp/list\",\"/esp/read\",\"POST /esp/write\",\"/bench.bin\",\"POST /input\",\"POST /reboot\",\"/search/web\",\"/search/fetch\",\"/search/config\",\"POST /search/config\",\"POST /search/index\",\"/search/files\",\"/search/status\",\"/zim/list\",\"/zim/search\",\"/zim/read\",\"/zim/browse\",\"/desktop\",\"POST /desktop\",\"/v1/models\",\"POST /v1/chat/completions\"]}\n",
             );
         }
     }
@@ -4581,6 +4694,7 @@ pub fn poll_nonblocking_progress() -> bool {
 
 /// Polls the NIC RX ring for ARP, incoming ICMP ping, HTTP/KVM/OpenAI API, and VNC (:5900).
 pub fn poll() {
+    crate::wifi::poll_tick();
     if !is_ready() {
         return;
     }
@@ -5028,12 +5142,51 @@ pub fn finish_api_json(conn_idx: usize, body: &str) {
     st.send_api_http_response(conn_idx, "200 OK", "application/json", body);
 }
 
+#[derive(Clone, Debug)]
+pub struct InterfaceUiSummary {
+    pub name: String,
+    pub driver: String,
+    pub kind: &'static str,
+    pub link_up: bool,
+    pub speed_mbps: u32,
+    pub ip: String,
+    pub gw: String,
+    pub mac: String,
+}
+
+pub fn interface_summaries() -> Vec<InterfaceUiSummary> {
+    let guard = NET_STATE.lock();
+    let Some(st) = guard.as_ref() else {
+        return Vec::new();
+    };
+    st.router
+        .interfaces()
+        .iter()
+        .map(|iface| {
+            let driver = st
+                .iface_by_id(iface.id)
+                .map_or("unknown", |ki| ki.hw.driver_name());
+            let lease = iface.ipv4;
+            InterfaceUiSummary {
+                name: iface.name.clone(),
+                driver: String::from(driver),
+                kind: iface.kind.as_str(),
+                link_up: iface.link_up,
+                speed_mbps: iface.speed_mbps,
+                ip: format_ip(lease.map_or([0; 4], |l| l.ip)),
+                gw: format_ip(lease.map_or([0; 4], |l| l.gw)),
+                mac: format_mac(iface.mac),
+            }
+        })
+        .collect()
+}
+
 pub fn info_report() -> String {
     if is_airgap() {
-        return String::from("AIR-GAP MODE active (\\EFI\\cranos\\airgap): Ethernet hardware disabled");
+        return String::from("AIR-GAP MODE active (\\EFI\\cranos\\airgap): network hardware disabled");
     }
     if !is_ready() {
-        return String::from("no bare-metal Ethernet NIC initialized");
+        return String::from("no bare-metal network interface initialized");
     }
     let guard = NET_STATE.lock();
     let Some(st) = guard.as_ref() else {

@@ -70,7 +70,10 @@ pub fn detect_features() -> CpuFeatures {
     let mut brand = [0u8; 48];
     let mut brand_len = 0usize;
     if max_ext >= 0x8000_0004 {
-        for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].iter().enumerate() {
+        for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004]
+            .iter()
+            .enumerate()
+        {
             let r = __cpuid(*leaf);
             brand[i * 16..i * 16 + 4].copy_from_slice(&r.eax.to_le_bytes());
             brand[i * 16 + 4..i * 16 + 8].copy_from_slice(&r.ebx.to_le_bytes());
@@ -344,6 +347,7 @@ pub fn calibrate_tsc() -> (u64, &'static str) {
 pub fn reboot() -> ! {
     // Guard against re-entrancy if a fault triggers reboot mid-teardown.
     if !REBOOTING.swap(true, Ordering::AcqRel) {
+        crate::wifi::shutdown_for_reboot();
         crate::net::shutdown_for_reboot();
         crate::hda::shutdown();
         crate::nvgpu::shutdown_if_active();

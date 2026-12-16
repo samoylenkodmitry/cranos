@@ -6,6 +6,7 @@ from pathlib import Path
 import socket
 import tempfile
 import time
+import urllib.error
 
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
@@ -91,7 +92,76 @@ def run(efi, mode):
                 by_name3 = {i["name"]: i for i in ha3["interfaces"]}
                 assert by_name3[eth_a_name]["link_up"] and by_name3[eth_a_name]["ip"] == "10.0.3.15", by_name3
                 assert by_name3[eth_b_name]["link_up"] and by_name3[eth_b_name]["ip"] == "10.0.2.15", by_name3
-                print("PASS multi dual-NIC concurrent DHCP + link-down isolation + recovery", flush=True)
+                # Verify Wi-Fi API fails cleanly without hardware and private WIFI.KEY / WIFI.BAK /
+                # implicit-backup-colliding paths are inaccessible across HTTP and tools.
+                wstatus = json.loads(client_b.get("/wifi/status")[0].decode())
+                assert wstatus["available"] is False and wstatus["state"] == "unavailable", wstatus
+                sc_code, _ = client_b.post_json("/wifi/scan", {})
+                assert sc_code == 503, sc_code
+                for secret_url in (
+                    "/esp/read?path=/esp/EFI/cranos/WIFI.KEY",
+                    "/esp/read?path=/esp/EFI/cranos/WIFI.BAK",
+                    "/esp/read?path=/EFI/cranos/wifi.bak",
+                    "/esp/read?path=/EFI/cranos/WIFI.KEY.BAK",
+                    "/fs?path=/esp/EFI/cranos/WIFI.KEY",
+                    "/fs?path=/esp/EFI/cranos/WIFI.BAK",
+                ):
+                    try:
+                        client_b.get(secret_url)
+                        raise AssertionError(f"expected 403 for {secret_url}")
+                    except urllib.error.HTTPError as e:
+                        assert e.code == 403, (secret_url, e.code)
+                for write_path in (
+                    "/esp/EFI/cranos/WIFI.KEY",
+                    "/esp/EFI/cranos/WIFI.BAK",
+                    "/esp/EFI/cranos/WIFI.TXT",
+                    "/esp/EFI/cranos/sub/../WIFI.TXT",
+                ):
+                    wr_code, _ = client_b.post_json(
+                        "/esp/write",
+                        {"path": write_path, "content": "x", "confirm": True},
+                    )
+                    assert wr_code == 403, (write_path, wr_code)
+                # Unrelated WIFI.TXT outside /esp/EFI/cranos must NOT be blocked as a secret path.
+                try:
+                    client_b.get("/esp/read?path=/esp/docs/WIFI.TXT")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 404, ("/esp/docs/WIFI.TXT read", e.code)
+                wr_ok_code, _ = client_b.post_json(
+                    "/esp/write",
+                    {"path": "/esp/docs/WIFI.TXT", "content": "x", "confirm": True},
+                )
+                assert wr_ok_code != 403, ("/esp/docs/WIFI.TXT write", wr_ok_code)
+                for tool_req in (
+                    {"name": "esp_rescue", "action": "read", "path": "/esp/EFI/cranos/WIFI.KEY"},
+                    {"name": "esp_rescue", "action": "read", "path": "/esp/EFI/cranos/WIFI.BAK"},
+                    {"name": "esp_rescue", "action": "write", "path": "/esp/EFI/cranos/WIFI.TXT", "content": "x"},
+                ):
+                    t_code, t_body = client_b.post_json("/tool", tool_req)
+                    assert t_code == 200 and "access denied" in t_body, (tool_req, t_code, t_body)
+                w_code, w_body = client_b.post_json("/tool", {"name": "wifi", "action": "status"})
+                w_tool = json.loads(w_body)
+                w_inner = json.loads(w_tool["result"])
+                assert w_code == 200 and w_tool["ok"] is True and w_inner["available"] is False, (w_code, w_body)
+                # Ensure synthetic passphrase passed to LLM wifi tool is rejected and never echoed.
+                synthetic_secret = "SYNTHETIC-TEST-SECRET-9999"
+                wp_code, wp_body = client_b.post_json(
+                    "/tool",
+                    {
+                        "name": "wifi",
+                        "action": "connect",
+                        "ssid": "TestNet",
+                        "passphrase": synthetic_secret,
+                    },
+                )
+                assert wp_code == 200 and synthetic_secret not in wp_body and "model transcripts" in wp_body, (wp_code, wp_body)
+                # Ensure synthetic passphrase passed to POST /wifi/connect is never echoed back on error.
+                wc_code, wc_body = client_b.post_json(
+                    "/wifi/connect",
+                    {"ssid": "TestNet", "passphrase": synthetic_secret},
+                )
+                assert wc_code == 400 and synthetic_secret not in wc_body, (wc_code, wc_body)
+                print("PASS multi dual-NIC concurrent DHCP + link-down isolation + Wi-Fi/secret gates", flush=True)
                 return
 
             boot = record(wait("[BOOT_US]"), "BOOT_US")

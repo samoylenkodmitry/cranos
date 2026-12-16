@@ -263,6 +263,8 @@ pub enum InputTarget {
     EditorName,
     WebQuery,
     TerminalCmd,
+    WifiSsid,
+    WifiPassphrase,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1137,6 +1139,7 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
         let list = crate::fat32::list_dir(rel).map_err(String::from)?;
         return Ok(list
             .into_iter()
+            .filter(|(name, _, _)| !crate::wifi::is_restricted_secret_path(name))
             .map(|(name, is_dir, sz)| FsDirEntry {
                 name,
                 inode: 0,
@@ -1186,6 +1189,9 @@ pub fn read_any_text(path: &str) -> Result<String, String> {
             .strip_prefix("/esp0")
             .or_else(|| p.strip_prefix("/esp"))
             .unwrap_or("/");
+        if crate::wifi::is_restricted_secret_path(rel) {
+            return Err(String::from("access denied: reserved credential file"));
+        }
         let bytes = crate::fat32::read_file(rel, 12_000).map_err(String::from)?;
         return core::str::from_utf8(&bytes)
             .map(String::from)

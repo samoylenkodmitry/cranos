@@ -69,7 +69,9 @@ impl Startup {
             }
             Probe::Network => {
                 // No remote clients see a partially mounted catalog.
-                self.network = net::init(info.pml4_phys_addr, info);
+                let wired = net::init(info.pml4_phys_addr, info);
+                let wireless = crate::wifi::init(info.pml4_phys_addr, info.airgap_mode != 0);
+                self.network = wired || wireless;
                 trace.mark("network");
                 Probe::Done
             }

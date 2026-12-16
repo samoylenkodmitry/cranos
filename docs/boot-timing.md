@@ -93,7 +93,10 @@ configuration registers for operations that depend on current state.
 The following test puts one xHCI controller on function one of a shared
 slot. A bridge leads to the second controller. The test checks the USB
 keyboard binding and the NVMe boot volume. It queries the inventory over
-Ethernet. A regular timing boot also covers a machine without xHCI.
+Ethernet. A second boot replaces NVMe with a SATA disk and checks that
+the same USB and network devices work. The SATA check covers AHCI disk
+detection. The FAT32 driver still mounts EFI partitions only on NVMe.
+A regular timing boot also covers a machine without xHCI.
 
 ```sh
 python3 scripts/test_pci_boot.py --efi dist/cranos.efi

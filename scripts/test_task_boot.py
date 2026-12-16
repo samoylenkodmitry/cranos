@@ -22,9 +22,14 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL = "vol0:/cranos/absent.gguf"
 NAME = "qemu_heat"
 SOURCE = "gpu_c 250 60 1 line"
+# The loader polls input and HTTP between disk reads. Give both clients
+# enough read boundaries for enqueue and cancellation, even when a TCP
+# exchange spans several callbacks. Keep the overall I/O budget constant.
+STREAMED_MIB = 4
+MODEL_BPS = STREAMED_MIB * 48 * 1024
 
 
-def fixture_gguf(tool=False):
+def fixture_gguf(tool=False, *, size_mib=1):
     """One small deterministic transformer. Exercises real GGUF, prefill and
     decoding without fetching model weights or testing model intelligence."""
     def string(value):
@@ -89,7 +94,7 @@ def fixture_gguf(tool=False):
     # Discovery ignores files smaller than one MiB. Use non-zero trailing padding
     # past the declared tensors so mkfs.ext4 -d allocates real disk blocks instead
     # of punching a sparse hole that bypasses QMP NVMe read throttling.
-    return (header + bytes(-len(header) % 32) + data).ljust(1 << 20, b"\x5a")
+    return (header + bytes(-len(header) % 32) + data).ljust(size_mib << 20, b"\x5a")
 
 
 def check_tool_turns(request, log):
@@ -137,7 +142,11 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, memory_mib=4096, volumes=(), virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None, no_vnc=False, nvme_monitor=None, netdev=None, before_start=None, extra_devices=()):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *,
+          exercise=None, memory_mib=4096, volumes=(), virtual_clock=False,
+          audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False,
+          console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
+          before_start=None, extra_devices=(), esp_device="nvme"):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -176,7 +185,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
         "-drive", f"if=pflash,format=raw,file={variables}",
         "-drive", f"id=esp,if=none,format=raw,file={image}{esp_limit}",
-        "-device", "nvme,drive=esp,serial=TASKTEST",
+        "-device", f"{esp_device},drive=esp,serial=TASKTEST",
         *extra_devices,
         "-netdev", netdev or f"user,id=n,restrict={'off' if allow_web else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080{extra}",
         "-device", "e1000,netdev=n,id=ethernet", "-vga", "std", "-display", "none",
@@ -316,7 +325,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             assert (isinstance(ms["model_ready_ms"], int) and ms["model_ready_ms"] >= ms["desktop_interactive_ms"]) == bool(name), ms
             summary = request("/tool", {"name": "sys_info", "args": {}})["result"]
             # UEFI owns preloaded weights. Only streamed weights use the arena.
-            expected_mib = (1 if preloaded else 2) if name else 0
+            expected_mib = (1 if preloaded else 1 + STREAMED_MIB) if name else 0
             assert f"arena={expected_mib}/" in summary, summary
 
         check_model("CranOS-Probe" if model_disk or preloaded else "")
@@ -426,7 +435,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                             before_done = done_count()
                             request("/desktop", {"action": "close", "app": "chat"})
                             assert request("/desktop")["focused"] != "Chat"
-                            set_throttle(48 * 1024)
+                            set_throttle(MODEL_BPS)
                             t0, box0 = start_load_thread()
                             wait_health(lambda h: h["loading"], "loading=true (headless negative leg)")
                             request("/input", {"type": "text", "text": "not_a_prompt\n"})
@@ -445,7 +454,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                             request("/tool", {"name": "os_tune", "args": {"max_tokens": 64}})
                             request("/desktop", {"action": "open", "app": "chat"})
                             assert request("/desktop")["focused"] == "Chat"
-                            set_throttle(48 * 1024)
+                            set_throttle(MODEL_BPS)
                             t1, box1 = start_load_thread()
                             wait_health(lambda h: h["loading"], "loading=true (enqueue leg)")
                             request("/input", {"type": "text", "text": "queued\n"})
@@ -467,7 +476,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
 
                             # 3) Second throttled load with focused Chat + API prompt -> cancelled mid-stream -> no replay.
                             request("/desktop", {"action": "open", "app": "chat"})
-                            set_throttle(48 * 1024)
+                            set_throttle(MODEL_BPS)
                             t2, box2 = start_load_thread()
                             wait_health(lambda h: h["loading"], "loading=true (cancel leg)")
                             request("/input", {"type": "text", "text": "cancelled\n"})
@@ -661,12 +670,13 @@ if __name__ == "__main__":
         for token, no_vnc in [(secrets.token_hex(32), False), ("", True), (secrets.token_hex(32), True)]:
             check_console(tmp, ROOT / "dist/cranos.efi", token, no_vnc)
         gguf = tmp / "probe.gguf"
-        gguf.write_bytes(fixture_gguf())
+        gguf.write_bytes(fixture_gguf(size_mib=STREAMED_MIB))
         disk = tmp / "models.img"
         build_gpt_ext4_disk(str(gguf), str(disk), str(tmp / "tree"))
         configured = tmp / "configured.img"
         build_image(str(ROOT / "dist/cranos.efi"), str(configured), None,
                     boot_model="vol0:/cranos/probe.gguf")
+        gguf.write_bytes(fixture_gguf())
         preloaded = tmp / "preload.img"
         build_image(str(ROOT / "dist/cranos.efi"), str(preloaded), str(gguf))
         errors = []

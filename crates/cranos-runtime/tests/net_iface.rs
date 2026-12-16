@@ -242,3 +242,57 @@ fn udp_subscription_id_wrap_skips_live_subscriptions() {
     let after_wrap = router.subscribe_udp(1001, false).unwrap();
     assert_ne!(after_wrap, long_lived);
 }
+
+#[test]
+fn no_interface_yet_then_first_wireless_arrives_and_airgap_refuses_registration() {
+    let mut router = NetRouter::new();
+    // 1. Before any wired or wireless interface arrives, stack exists but is not ready.
+    assert!(!router.is_airgap());
+    assert!(!router.has_interfaces());
+    assert!(!router.is_ready());
+    assert!(router.primary_interface().is_none());
+    assert!(router.select_egress(None, [198, 51, 100, 1]).is_none());
+    // Services may still subscribe before the first interface registers.
+    let sub = router.subscribe_udp(5353, true).unwrap();
+
+    // 2. First interface arrives as Wi-Fi on a machine with zero Ethernet NICs.
+    let wlan0 = router
+        .try_register_interface("wlan0".into(), LinkKind::Wifi, [0x02, 0, 0, 0, 0, 9], None)
+        .unwrap();
+    assert!(router.has_interfaces());
+    assert!(router.is_ready());
+    assert_eq!(router.primary_interface().unwrap().id, wlan0);
+
+    router.set_link(wlan0, true, 866, true);
+    router.set_ipv4(wlan0, Some(lease([198, 51, 100, 40], [198, 51, 100, 1])));
+    let pkt = build_udp(5353, 5353, b"mdns-wifi-first");
+    let got = router.dispatch_udp(
+        wlan0,
+        [0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x09],
+        [198, 51, 100, 77],
+        [255, 255, 255, 255],
+        &pkt,
+        5_000,
+    );
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, sub);
+    assert_eq!(got[0].1.iface, wlan0);
+    assert_eq!(
+        router.select_egress(None, [198, 51, 100, 77]).unwrap().iface,
+        wlan0
+    );
+
+    // 3. Air-gap mode refuses first/subsequent interface registrations and UDP subscriptions.
+    let mut airgapped = NetRouter::new();
+    airgapped.set_airgap(true);
+    assert!(airgapped.is_airgap());
+    assert!(!airgapped.is_ready());
+    assert!(
+        airgapped
+            .try_register_interface("wlan0".into(), LinkKind::Wifi, [0x02, 0, 0, 0, 0, 9], None)
+            .is_err()
+    );
+    assert!(airgapped.subscribe_udp(5353, true).is_err());
+    assert!(!airgapped.has_interfaces());
+    assert!(!airgapped.is_ready());
+}

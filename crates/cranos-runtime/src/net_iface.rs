@@ -284,6 +284,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// generic UDP port subscription registry.
 #[derive(Clone, Debug)]
 pub struct NetRouter {
+    airgap: bool,
     interfaces: Vec<InterfaceState>,
     next_iface_id: u16,
     udp_subs: Vec<UdpSubscription>,
@@ -301,6 +302,7 @@ impl Default for NetRouter {
 impl NetRouter {
     pub const fn new() -> Self {
         Self {
+            airgap: false,
             interfaces: Vec::new(),
             next_iface_id: 1,
             udp_subs: Vec::new(),
@@ -323,14 +325,37 @@ impl NetRouter {
         }
     }
 
-    /// Registers a new physical or logical L2 interface with independent IP/ARP state.
-    pub fn register_interface(
+    pub fn set_airgap(&mut self, enabled: bool) {
+        self.airgap = enabled;
+        if enabled {
+            self.interfaces.clear();
+            self.udp_subs.clear();
+        }
+    }
+
+    pub const fn is_airgap(&self) -> bool {
+        self.airgap
+    }
+
+    pub fn has_interfaces(&self) -> bool {
+        !self.interfaces.is_empty()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        !self.airgap && !self.interfaces.is_empty()
+    }
+
+    /// Registers a new physical or logical L2 interface, refusing when air-gap mode is active.
+    pub fn try_register_interface(
         &mut self,
         name: String,
         kind: LinkKind,
         mac: [u8; 6],
         priority: Option<u8>,
-    ) -> IfaceId {
+    ) -> Result<IfaceId, &'static str> {
+        if self.airgap {
+            return Err("airgap mode active");
+        }
         let mut id = IfaceId(self.next_iface_id);
         while id.0 == 0 || self.interfaces.iter().any(|i| i.id == id) {
             id.0 = id.0.wrapping_add(1).max(1);
@@ -348,7 +373,19 @@ impl NetRouter {
             ipv4: None,
             neighbors: NeighborTable::new(),
         });
-        id
+        Ok(id)
+    }
+
+    /// Registers a new physical or logical L2 interface with independent IP/ARP state.
+    pub fn register_interface(
+        &mut self,
+        name: String,
+        kind: LinkKind,
+        mac: [u8; 6],
+        priority: Option<u8>,
+    ) -> IfaceId {
+        self.try_register_interface(name, kind, mac, priority)
+            .expect("register_interface called while airgap mode is active")
     }
 
     pub fn interfaces(&self) -> &[InterfaceState] {
@@ -422,6 +459,9 @@ impl NetRouter {
         port: u16,
         allow_broadcast: bool,
     ) -> Result<UdpSubId, &'static str> {
+        if self.airgap {
+            return Err("airgap mode active");
+        }
         if port == 0 {
             return Err("invalid UDP port 0");
         }
@@ -469,6 +509,9 @@ impl NetRouter {
         pinned_iface: Option<IfaceId>,
         dst_ip: [u8; 4],
     ) -> Option<EgressRoute> {
+        if self.airgap || self.interfaces.is_empty() {
+            return None;
+        }
         let iface = if let Some(id) = pinned_iface {
             let i = self.interface(id)?;
             if !i.is_routable() {
@@ -569,7 +612,7 @@ impl NetRouter {
         udp: &[u8],
         now_ns: u64,
     ) -> Vec<(UdpSubId, UdpDatagram)> {
-        if udp.len() < 8 || self.is_local_mac(src_mac) {
+        if self.airgap || udp.len() < 8 || self.is_local_mac(src_mac) {
             return Vec::new();
         }
         let Some(lease) = self.interface(iface).filter(|i| i.link_up).and_then(|i| i.ipv4) else {

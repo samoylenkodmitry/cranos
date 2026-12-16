@@ -1343,7 +1343,7 @@ fn l4_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> u16 {
 }
 
 impl NetStack {
-    fn register_device(&mut self, hw: Box<dyn NetDevice>, now: u64) -> IfaceId {
+    fn register_device(&mut self, hw: Box<dyn NetDevice>, now: u64) -> Option<IfaceId> {
         let kind = hw.link_kind();
         let ordinal = self
             .router
@@ -1357,7 +1357,7 @@ impl NetStack {
         };
         let name = format!("{prefix}{ordinal}");
         let mac = hw.mac();
-        let id = self.router.register_interface(name, kind, mac, None);
+        let id = self.router.try_register_interface(name, kind, mac, None).ok()?;
         let (up, mbps, full) = hw.link_status();
         self.router.set_link(id, up, mbps, full);
         self.ifaces.push(KernelIface {
@@ -1369,7 +1369,48 @@ impl NetStack {
             acquiring: None,
             last_beacon_ns: 0,
         });
-        id
+        Some(id)
+    }
+
+    fn log_interface_ready(&self, id: IfaceId) {
+        let Some(ki) = self.iface_by_id(id) else {
+            return;
+        };
+        let Some(iface) = self.router.interface(id) else {
+            return;
+        };
+        let pci = ki.hw.pci_loc();
+        let ip = iface.ip();
+        let gw = iface.ipv4.map_or([0; 4], |l| l.gw);
+        kprintln!(
+            "[net] Ready {} ({}) {:02x}:{:02x}.{} MAC={} link={} ({}Mbps {}) IP={} GW={} auth={} API=:{}(http) VNC=:{}(rfb)",
+            ki.hw.driver_name(),
+            iface.name,
+            pci.0,
+            pci.1,
+            pci.2,
+            format_mac(iface.mac),
+            if iface.link_up { "UP" } else { "DOWN" },
+            iface.speed_mbps,
+            if iface.full_duplex { "FD" } else { "HD" },
+            if ip != [0; 4] {
+                format_ip(ip)
+            } else {
+                String::from("unassigned")
+            },
+            if gw != [0; 4] {
+                format_ip(gw)
+            } else {
+                String::from("-")
+            },
+            if self.auth_token.is_empty() {
+                "open"
+            } else {
+                "bearer"
+            },
+            API_PORT,
+            self.vnc_port()
+        );
     }
 
     fn iface_idx(&self, id: IfaceId) -> Option<usize> {
@@ -4201,26 +4242,83 @@ fn parse_dhcp_reply(
 // Public Kernel API (Boot Init, Polling, HTTP Server, Raw Specialist Tools)
 // ============================================================================
 
-/// Discovers PCIe Ethernet controllers (RTL8168 / Intel e1000), enables DMA, and runs DHCP
-/// (with optional static IPv4 fallback from `\EFI\cranos\net.cfg`, Bearer token from
-/// `\EFI\cranos\token`, and air-gap lock from `\EFI\cranos\airgap`).
-pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
+/// Initializes the hardware-agnostic network stack state from boot configuration
+/// (`\EFI\cranos\airgap`, `\EFI\cranos\token`, `\EFI\cranos\no_vnc`, `\EFI\cranos\net.cfg`).
+///
+/// Separate from wired NIC discovery so machines with no supported Ethernet NIC still have an
+/// initialized stack preserving auth, VNC, and static fallback settings when a wireless or
+/// dynamic network driver registers the first interface later.
+pub fn init_stack(boot_info: &cranos_boot_info::BootInfo) -> bool {
     if boot_info.airgap_mode != 0 {
         AIRGAP_MODE.store(true, Ordering::Release);
-        kprintln!("[net] AIR-GAP MODE active (\\EFI\\cranos\\airgap) — Ethernet hardware disabled");
+        NET_READY.store(false, Ordering::Release);
+        *NET_STATE.lock() = None;
+        kprintln!("[net] AIR-GAP MODE active (\\EFI\\cranos\\airgap) — network hardware disabled");
+        return false;
+    }
+
+    AIRGAP_MODE.store(false, Ordering::Release);
+    let mut guard = NET_STATE.lock();
+    if guard.is_none() {
+        let auth_token = String::from(boot_info.auth_token_str());
+        *guard = Some(NetStack {
+            router: NetRouter::new(),
+            ifaces: Vec::new(),
+            rx_rr: 0,
+            static_fallback: (boot_info.has_static_net != 0 && boot_info.static_ip != [0; 4])
+                .then_some(dhcp::Lease {
+                    ip: boot_info.static_ip,
+                    mask: if boot_info.static_mask != [0; 4] {
+                        boot_info.static_mask
+                    } else {
+                        [255, 255, 255, 0]
+                    },
+                    gw: boot_info.static_gw,
+                    dns: boot_info.static_dns,
+                }),
+            udp_queues: Vec::new(),
+            auth_token,
+            vnc_disabled: boot_info.vnc_disabled != 0,
+            ip_id: 1,
+            ephemeral_port: 49152,
+            api_conns: core::array::from_fn(|_| ApiConn::new()),
+            pending_api_prompt: None,
+            pending_http_actions: Vec::new(),
+            active_model_name: String::new(),
+            inference: None,
+            api_requests_served: 0,
+            receive: listener::ReceiveStats::default(),
+            pending_reboot_at_ns: 0,
+            pending_reboot_entry: None,
+            deferred_host_rx: DeferredHostRx::new(),
+            next_vr_conn_id: 1,
+            vr_events: VecDeque::new(),
+        });
+    }
+    let ready = guard.as_ref().is_some_and(|st| st.router.is_ready());
+    NET_READY.store(ready, Ordering::Release);
+    true
+}
+
+/// Initializes the network stack and probes PCIe Ethernet controllers (RTL8168 / Intel e1000).
+/// Returns `true` when at least one network interface is registered and ready; when no wired NIC
+/// is present (and air-gap mode is off), the stack remains initialized for later wireless or
+/// dynamic interface registration via `register_device`.
+pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
+    if !init_stack(boot_info) {
         return false;
     }
 
     let devs = pci::devices().iter().filter(|d| d.class == 0x02 && d.subclass == 0x00);
     let count = devs.clone().count();
     if count == 0 {
-        kprintln!("[net] No PCIe Ethernet NIC detected");
-        return false;
+        kprintln!("[net] No PCIe Ethernet NIC detected (stack initialized; awaiting interface)");
+        return is_ready();
     }
 
     // Probe ALL matching Ethernet NICs so multi-NIC machines register every interface
     // concurrently under independent L2/L3 state (zero early-break on first active link).
-    let mut devices: Vec<Box<dyn NetDevice>> = Vec::new();
+    let mut matched = 0usize;
     for d in devs {
         let probed = if d.vendor == 0x10EC
             && matches!(d.device, 0x8168 | 0x8169 | 0x8161 | 0x8162 | 0x8136 | 0x8125 | 0x8126)
@@ -4233,111 +4331,38 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         } else {
             None
         };
-        if let Some(n) = probed {
-            devices.push(Box::new(n));
+        if let Some(n) = probed
+            && register_device(Box::new(n)).is_some()
+        {
+            matched += 1;
         }
     }
 
-    if devices.is_empty() {
-        kprintln!("[net] Found {} Ethernet NIC(s), none matched RTL8168/e1000", count);
-        return false;
+    if matched == 0 {
+        kprintln!(
+            "[net] Found {} Ethernet NIC(s), none matched RTL8168/e1000 (stack initialized; awaiting interface)",
+            count
+        );
     }
 
-    let now = cpu::now_nanos();
-    let auth_token = String::from(boot_info.auth_token_str());
-    let mut stack = NetStack {
-        router: NetRouter::new(),
-        ifaces: Vec::with_capacity(devices.len()),
-        rx_rr: 0,
-        static_fallback: (boot_info.has_static_net != 0 && boot_info.static_ip != [0; 4])
-            .then_some(dhcp::Lease {
-                ip: boot_info.static_ip,
-                mask: if boot_info.static_mask != [0; 4] {
-                    boot_info.static_mask
-                } else {
-                    [255, 255, 255, 0]
-                },
-                gw: boot_info.static_gw,
-                dns: boot_info.static_dns,
-            }),
-        udp_queues: Vec::new(),
-        auth_token,
-        vnc_disabled: boot_info.vnc_disabled != 0,
-        ip_id: 1,
-        ephemeral_port: 49152,
-        api_conns: core::array::from_fn(|_| ApiConn::new()),
-        pending_api_prompt: None,
-        pending_http_actions: Vec::new(),
-        active_model_name: String::new(),
-        inference: None,
-        api_requests_served: 0,
-        receive: listener::ReceiveStats::default(),
-        pending_reboot_at_ns: 0,
-        pending_reboot_entry: None,
-        deferred_host_rx: DeferredHostRx::new(),
-        next_vr_conn_id: 1,
-        vr_events: VecDeque::new(),
-    };
-
-    for dev in devices {
-        stack.register_device(dev, now);
-    }
-
-    stack.poll_interfaces(cpu::now_nanos());
-    for ki in &stack.ifaces {
-        if let Some(iface) = stack.router.interface(ki.id) {
-            let pci = ki.hw.pci_loc();
-            let ip = iface.ip();
-            let gw = iface.ipv4.map_or([0; 4], |l| l.gw);
-            kprintln!(
-                "[net] Ready {} ({}) {:02x}:{:02x}.{} MAC={} link={} ({}Mbps {}) IP={} GW={} auth={} API=:{}(http) VNC=:{}(rfb)",
-                ki.hw.driver_name(),
-                iface.name,
-                pci.0,
-                pci.1,
-                pci.2,
-                format_mac(iface.mac),
-                if iface.link_up { "UP" } else { "DOWN" },
-                iface.speed_mbps,
-                if iface.full_duplex { "FD" } else { "HD" },
-                if ip != [0; 4] {
-                    format_ip(ip)
-                } else {
-                    String::from("unassigned")
-                },
-                if gw != [0; 4] {
-                    format_ip(gw)
-                } else {
-                    String::from("-")
-                },
-                if stack.auth_token.is_empty() {
-                    "open"
-                } else {
-                    "bearer"
-                },
-                API_PORT,
-                stack.vnc_port()
-            );
-        }
-    }
-
-    *NET_STATE.lock() = Some(stack);
-    NET_READY.store(true, Ordering::Release);
-    true
+    is_ready()
 }
 
-/// Registers an additional L2 network device (such as a bare-metal Wi-Fi driver) into the active
-/// multi-interface router so it participates in standard DHCP, ARP, ICMP, TCP, and UDP routing.
-#[allow(dead_code)]
+/// Registers an L2 network device (wired Ethernet, bare-metal Wi-Fi, or future userspace driver)
+/// into the network stack. Succeeds even when it is the first interface on a machine with no
+/// wired Ethernet NIC, transitioning `is_ready()` from `false` to `true`, and fails closed in
+/// air-gap mode.
 pub(crate) fn register_device(dev: Box<dyn NetDevice>) -> Option<IfaceId> {
-    if is_airgap() || !is_ready() {
+    if is_airgap() {
         return None;
     }
     let mut guard = NET_STATE.lock();
     let st = guard.as_mut()?;
     let now = cpu::now_nanos();
-    let id = st.register_device(dev, now);
+    let id = st.register_device(dev, now)?;
     st.poll_interfaces(now);
+    st.log_interface_ready(id);
+    NET_READY.store(st.router.is_ready(), Ordering::Release);
     Some(id)
 }
 
@@ -4430,7 +4455,7 @@ pub fn inference_json(info: Option<crate::llm_session::InferenceInfo>) -> String
 }
 
 pub fn set_active_model(session: Option<&crate::llm_session::LlmSession>) {
-    if !is_ready() {
+    if is_airgap() {
         return;
     }
     if let Some(st) = NET_STATE.lock().as_mut() {
@@ -4647,8 +4672,8 @@ pub fn shutdown_for_reboot() {
 
 /// Registers an independent UDP consumer on `port` across all active network interfaces.
 pub fn subscribe_udp(port: u16, allow_broadcast: bool) -> Result<UdpSubId, &'static str> {
-    if !is_ready() {
-        return Err("network stack not ready");
+    if is_airgap() {
+        return Err("airgap mode active");
     }
     let mut guard = NET_STATE.lock();
     let st = guard.as_mut().ok_or("network stack unavailable")?;
@@ -4659,7 +4684,7 @@ pub fn subscribe_udp(port: u16, allow_broadcast: bool) -> Result<UdpSubId, &'sta
 
 #[allow(dead_code)]
 pub fn unsubscribe_udp(id: UdpSubId) -> bool {
-    if !is_ready() {
+    if is_airgap() {
         return false;
     }
     let mut guard = NET_STATE.lock();

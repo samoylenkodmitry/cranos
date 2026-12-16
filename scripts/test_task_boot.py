@@ -157,13 +157,19 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                 vnc_port = vnc.getsockname()[1]
                 extra = f",hostfwd=tcp:127.0.0.1:{vnc_port}-:5900"
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.R_OK | os.W_OK) else ["-cpu", "max"]
+    cpus = 2
     if virtual_clock and "-enable-kvm" not in accel:
         # Charge emulated instruction time instead of host translation time
         # against a user-mode deadline. KVM always uses its native clock.
+        # The secondary CPU spins while the bootstrap CPU sleeps. Under
+        # instruction counting that can cost more than 90 host seconds
+        # per guest second before a DHCP retry. Let QEMU advance to the
+        # next timer when the guest halts. Regular TCG and KVM keep SMP.
+        cpus = 1
         accel.extend(["-icount", "shift=0,sleep=off"])
     esp_limit = f",throttling.bps-read={int(esp_read_bps)}" if esp_read_bps else ""
     cmd = [
-        "qemu-system-x86_64", "-machine", "q35", *accel, "-m", str(memory_mib), "-smp", "2",
+        "qemu-system-x86_64", "-machine", "q35", *accel, "-m", str(memory_mib), "-smp", str(cpus),
         "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
         "-drive", f"if=pflash,format=raw,file={variables}",
         "-drive", f"id=esp,if=none,format=raw,file={image}{esp_limit}",

@@ -53,6 +53,7 @@ pub mod usb_adb;
 pub mod usb_ipv6;
 pub mod usb_ncm;
 pub mod vlapic;
+pub mod wifi;
 pub mod worker;
 pub mod xhci_quirks;
 

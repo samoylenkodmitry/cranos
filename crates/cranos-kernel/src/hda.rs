@@ -64,7 +64,7 @@ const SD_BDPU: usize = 0x1C;
 const SAMPLE_RATE: usize = 48_000;
 const FMT_48KHZ_16BIT_STEREO: u16 = 0x0011;
 const STREAM_TAG: u32 = 1;
-const PCM_BUF_BYTES: usize = 512 * 1024; // 512 KiB (~2.73 s continuous 48 kHz stereo PCM)
+const PCM_BUF_BYTES: usize = cranos_runtime::audio::PLAYBACK_BYTES;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -428,6 +428,7 @@ impl HdaController {
             core::hint::spin_loop();
         }
         mmio_w8(sd, SD_STS, 0x1C);
+        crate::vr_runtime::stop_host_pcm();
         OWNER.store(0, Ordering::Release);
         ASYNC_STOP_NS.store(0, Ordering::Release);
         true
@@ -1203,11 +1204,11 @@ pub fn play_pcm_f32_stereo(samples: &[f32]) -> bool {
         let frames = (count / 2) as u64;
         let actual_ms = (frames * 1000) / 48_000;
         let pcm_slice = core::slice::from_raw_parts(c.pcm_phys as *const u8, bytes);
-        let now = cpu::now_nanos();
-        crate::vr_runtime::push_host_pcm_s16le(pcm_slice, now);
         if !c.reset_and_start_stream(bytes) {
             return false;
         }
+        let now = cpu::now_nanos();
+        crate::vr_runtime::push_host_pcm_s16le(pcm_slice, now);
         ASYNC_STOP_NS.store(now + (actual_ms + 8) * 1_000_000, Ordering::Release);
         true
     }
@@ -1252,11 +1253,11 @@ fn play_event_async(ev: StepEvent) -> bool {
         }
         let (bytes, actual_ms) = render_events_into_pcm(c.pcm_phys, &[ev], 0.70);
         let pcm_slice = core::slice::from_raw_parts(c.pcm_phys as *const u8, bytes);
-        let now = cpu::now_nanos();
-        crate::vr_runtime::push_host_pcm_s16le(pcm_slice, now);
         if !c.reset_and_start_stream(bytes) {
             return false;
         }
+        let now = cpu::now_nanos();
+        crate::vr_runtime::push_host_pcm_s16le(pcm_slice, now);
         ASYNC_STOP_NS.store(now + (actual_ms + 15) * 1_000_000, Ordering::Release);
     }
     true
@@ -1295,11 +1296,12 @@ fn play_events_blocking(events: &[StepEvent]) -> Result<(usize, u64), &'static s
             }
             let (bytes, dur_ms) = render_events_into_pcm(c.pcm_phys, slice, 0.74);
             let pcm_slice = core::slice::from_raw_parts(c.pcm_phys as *const u8, bytes);
-            crate::vr_runtime::push_host_pcm_s16le(pcm_slice, cpu::now_nanos());
             if !c.reset_and_start_stream(bytes) {
                 return Err("HDA start timed out");
             }
-            let deadline = cpu::now_nanos() + (dur_ms + 18) * 1_000_000;
+            let now = cpu::now_nanos();
+            crate::vr_runtime::push_host_pcm_s16le(pcm_slice, now);
+            let deadline = now + (dur_ms + 18) * 1_000_000;
             let mut aborted = false;
             while cpu::now_nanos() < deadline {
                 ps2::poll();
@@ -1314,6 +1316,10 @@ fn play_events_blocking(events: &[StepEvent]) -> Result<(usize, u64), &'static s
                     break;
                 }
                 fb::pump_live_mid_inference();
+                // The desktop loop cannot service the headset during a blocking tone.
+                if crate::vr_runtime::is_connected() {
+                    crate::vr_host::poll();
+                }
                 cpu::busy_wait_us(2_000);
             }
             c.stop_stream();

@@ -34,3 +34,11 @@ The process writes interleaved signed 16-bit little-endian stereo frames into it
 The host gives each authorized process its own output handle. The Intel HDA driver copies the clip into a driver-owned buffer and clears the remaining samples. A second process receives a busy result while the owner plays. The owner can replace its clip. A closed window leaves its process running. Process exit releases its output. The driver checks ownership before stopping the device. A reset by a legacy system sound clears the previous owner.
 
 The current implementation supports a single short clip. A timer poll stops DMA. A host stall longer than the DMA buffer can repeat audio. The existing system sounds can take the device. Continuous music requires refill scheduling and mixing. Physical audio quality and latency still need hardware tests.
+
+## Headset playback
+
+The headset receives a copy of the current stereo clip after the HDA controller starts. The driver accepts up to 512 KiB for native playback. The process limit remains 60000 frames. A replacement clears the previous clip. A successful stop cancels any samples still on the host. The game has an independent audio queue.
+
+The host timestamps each packet from its first sample at 48 kHz. Each poll sends up to four packets of five milliseconds each. A late poll skips older samples to keep pace with the local device. The final packet can contain fewer samples. Blocking tone playback services the headset during each wait.
+
+The `vr_runtime` object at `/vr/status` reports two counters since boot. The `host_audio_skipped_frames` counter counts stereo frames skipped after a late poll. The `game_audio_queue_overflows` counter counts packets evicted from the game queue before transmission. The receiver measures its own buffer underruns separately.

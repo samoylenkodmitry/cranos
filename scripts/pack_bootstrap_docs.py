@@ -69,8 +69,8 @@ def main() -> int:
         "# CranOS Offline Self-Bootstrap Reference Pack\n",
         "Architecture: pure bare-metal Type-1 UEFI host (no always-on Linux).\n",
         "Hardware discovery: find_tools exposes core + deferred tools (hw, storage, net, web, zim, system, ui, vm, audio, boot, custom). Built-ins include pci_list (dynamic pci.ids + bdf BAR/cap dump), usb_list (all xHCI root devices + HID ring counters via usb.ids), acpi_tables (audit + hex dump), hw_lookup (pci.ids/usb.ids). Raw self-authored bus tools run via CranScript (`run_script(arg='hw_docs')`) and persist to /esp/CRANOS.DAT via `register_tool`.\n",
-        "Build/run/verify loop: write_file (/ram, up to 128 files x 256 KiB) -> vm_exec (disposable AMD SVM Linux micro-VM with rw CRWS0001 workspace disk at 0xD000_2000 IRQ 6; inputs in /work, outputs from /work/out) -> sandbox_elf (Ring-3 W^X ELF64) or boot_slots (A/B UEFI slots + /esp/EFI/cranos/LASTCRASH.TXT rollback log).\n",
-        "Self-update safety: A/B UEFI slots (/esp/EFI/cranos/SLOTB.MET + CRANOS_B.ELF, SHA-256 + trial decrement + watchdog rollback).\n\n",
+        "Build/run/verify loop: write_file (/ram, up to 128 files x 256 KiB) -> vm_exec (disposable AMD SVM Linux micro-VM with rw CRWS0001 workspace disk at 0xD000_2000 IRQ 6; inputs in /work, outputs from /work/out) -> sandbox_elf (Ring-3 W^X ELF64) or boot_slots (UEFI kernel updates + /esp/EFI/cranos/LASTCRASH.TXT rollback log).\n",
+        "Kernel updates preserve Recovery A. The loader debits each B trial on the boot ESP. Only a healthy matching trial can publish a new Stable copy.\n\n",
     ]
     compose_rt = repo / "crates" / "cranos-kernel" / "src" / "compose_rt.rs"
     if compose_rt.is_file():

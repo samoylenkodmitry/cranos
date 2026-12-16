@@ -142,6 +142,7 @@ pub fn boot(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         boot_info_ptr,
         external_app,
         boot_trace::Trace::new(0, 0, 0),
+        false,
         None,
     )
 }
@@ -158,6 +159,7 @@ pub fn boot_desktop(
         boot_info_ptr,
         None,
         boot_trace::Trace::new(tag, loader, exit),
+        tag == cranos_boot_info::timing::TIMING_V2,
         roots,
     )
 }
@@ -1579,6 +1581,7 @@ fn kernel_main(
     boot_info_ptr: u64,
     external_app: Option<ExternalApp>,
     mut trace: boot_trace::Trace,
+    has_update: bool,
     roots: Option<[u8; 8]>,
 ) -> ! {
     serial::init();
@@ -1597,7 +1600,13 @@ fn kernel_main(
         }
     }
 
-    boot_slots::init(boot_info.active_slot, boot_info.watchdog_secs);
+    // Old loaders only provide the BootInfo prefix. The V2 entry tag
+    // explicitly grants access to the initialized tail in the same page.
+    let extended = has_update.then(|| unsafe {
+        &*(boot_info_ptr as *const cranos_boot_info::slots::BootInfoV2)
+    });
+    let update = extended.map(|b| b.update);
+    boot_slots::init(boot_info.active_slot, boot_info.watchdog_secs, extended);
     kprintln!(
         "[boot] Active slot={} watchdog={}s",
         boot_slots::active_slot_label(),
@@ -1981,6 +1990,7 @@ fn kernel_main(
         }
         Err(err) => Some(String::from(err)),
     };
+    let model_ok = boot_error.is_none();
     if let Some(err) = boot_error {
         net::record_boot_recovery(&err, err == "Model load cancelled");
         kprintln!("[MODEL_RECOVERY] {}", err);
@@ -1992,6 +2002,10 @@ fn kernel_main(
     if defer_zims {
         repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
     }
+    let mut certify_trial = update.is_some_and(|u| u.trial_boot == 1)
+        && model_ok
+        && boot_slots::mounted()
+        && worker_mask.load(Ordering::Relaxed).count_ones() as usize == smp::physical_cores();
     let mark_ready = |trace: &mut boot_trace::Trace, loaded: bool| {
         kprintln!(
             "[CRANOS_READY] boot={}ms model_loaded={}",
@@ -4721,6 +4735,11 @@ fn kernel_main(
             watchdog_activity_ns = cpu::now_nanos();
         }
 
+        // Only a completed input pass after startup may certify this boot.
+        if certify_trial && deferred.is_none() {
+            certify_trial = false;
+            boot_slots::record_health();
+        }
         trace.report(tsc_hz, tsc_source, pci_buses);
 
         // Hard thermal safety yield only above emergency limits (CPU >= 97 C or GPU >= 91 C).

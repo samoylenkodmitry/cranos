@@ -794,51 +794,22 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         collect_ventoy_os_param(bs, st);
 
     let model = try_load_fat_model(bs, st);
-    let slot_b = slot_ab::try_load_slot_b(bs, st);
-    let (kernel, active_slot) = if let Some(ref sb) = slot_b {
-        match elf::load_kernel_elf(bs, sb.as_slice()) {
-            Ok(k) => {
-                if sb.trial_boot && esp_cfg.watchdog_secs == 0 {
-                    esp_cfg.watchdog_secs = 120;
-                    print_ascii(st, "[cranos-boot] Slot B trial safety watchdog armed: 120s\n");
-                }
-                (k, 1u8)
-            }
-            Err(msg) => {
-                print_ascii(st, "[cranos-boot] Slot B ELF failed (");
-                print_ascii(st, msg);
-                print_ascii(st, "); rolling back to Slot A\n");
-                let _ = (bs.free_pages)(sb.phys_addr, sb.pages);
-                match elf::load_kernel_elf(bs, KERNEL_ELF) {
-                    Ok(k) => (k, 0u8),
-                    Err(amsg) => {
-                        print_ascii(st, "[cranos-boot] FATAL ELF: ");
-                        print_ascii(st, amsg);
-                        print_ascii(st, "\n");
-                        loop {
-                            unsafe { asm!("hlt") };
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        match elf::load_kernel_elf(bs, KERNEL_ELF) {
-            Ok(k) => (k, 0u8),
-            Err(msg) => {
-                print_ascii(st, "[cranos-boot] FATAL ELF: ");
-                print_ascii(st, msg);
-                print_ascii(st, "\n");
-                loop {
-                    unsafe { asm!("hlt") };
-                }
-            }
-        }
-    };
-    if let Some(sb) = slot_b
-        && active_slot == 1
-    {
-        let _ = (bs.free_pages)(sb.phys_addr, sb.pages);
+    use cranos_boot_info::slots::{BootInfoV2, BootUpdate, RECOVERY};
+    let device = slot_ab::boot_device(bs, image_handle);
+    let esp_guid = device.and_then(|d| slot_ab::esp_guid(bs, d)).unwrap_or_default();
+    let selected = device.and_then(|d| slot_ab::select(bs, st, d));
+    let (kernel, active_slot, update) = selected.unwrap_or_else(|| {
+        let kernel = elf::load_kernel_elf(bs, KERNEL_ELF).unwrap_or_else(|msg| {
+            print_ascii(st, "[cranos-boot] FATAL ELF: ");
+            print_ascii(st, msg);
+            loop { unsafe { asm!("hlt") }; }
+        });
+        let hash = *include_bytes!(concat!(env!("OUT_DIR"), "/recovery.sha256"));
+        (kernel, RECOVERY, BootUpdate::verified(0, hash))
+    });
+    if update.trial_boot != 0 && esp_cfg.watchdog_secs == 0 {
+        esp_cfg.watchdog_secs = 120;
+        print_ascii(st, "[cranos-boot] Slot B trial safety watchdog armed: 120s\n");
     }
     let (pci_tag, pci_roots) = pci::roots(bs);
 
@@ -988,7 +959,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     };
 
     unsafe {
-        *(boot_info_phys as *mut BootInfo) = BootInfo {
+        let prefix = BootInfo {
             magic: BOOT_INFO_MAGIC,
             fb,
             memory_map_ptr: regions_phys,
@@ -1024,6 +995,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             ventoy_img_loc_len,
             ventoy_img_loc_addr,
         };
+        (boot_info_phys as *mut BootInfoV2).write(BootInfoV2 { prefix, update, esp_guid });
     }
 
     enable_sse_avx();
@@ -1043,7 +1015,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             stack = in(reg) KERNEL_STACK_TOP - 8,
             in("rax") kernel.entry_virt,
             in("rdi") boot_info_phys,
-            in("rsi") cranos_boot_info::timing::TIMING_V1,
+            in("rsi") cranos_boot_info::timing::TIMING_V2,
             in("rdx") loader,
             in("rcx") exit,
             in("r8") pci_tag,

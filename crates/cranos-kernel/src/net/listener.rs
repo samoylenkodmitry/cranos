@@ -7,6 +7,17 @@ use super::{
 };
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use cranos_runtime::net_iface::IfaceId;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TcpTuple {
+    pub(super) iface: IfaceId,
+    pub(super) local_ip: [u8; 4],
+    pub(super) local_port: u16,
+    pub(super) peer_mac: [u8; 6],
+    pub(super) peer_ip: [u8; 4],
+    pub(super) peer_port: u16,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConnKind {
@@ -29,10 +40,7 @@ pub(super) struct ApiConn {
     pub(super) build: Option<crate::tools::BuildReceipt>,
     pub(super) kind: ConnKind,
     pub(super) state: ApiConnState,
-    pub(super) local_port: u16,
-    pub(super) peer_ip: [u8; 4],
-    pub(super) peer_mac: [u8; 6],
-    pub(super) peer_port: u16,
+    pub(super) tuple: TcpTuple,
     pub(super) our_una: u32,
     pub(super) tx_acked: usize,
     pub(super) tx_sent: usize,
@@ -55,10 +63,10 @@ impl ApiConn {
             build: None,
             kind: ConnKind::Http,
             state: ApiConnState::Free,
-            local_port: API_PORT,
-            peer_ip: [0; 4],
-            peer_mac: [0; 6],
-            peer_port: 0,
+            tuple: TcpTuple {
+                local_port: API_PORT,
+                ..TcpTuple::default()
+            },
             our_una: 0x4352_0001,
             tx_acked: 0,
             tx_sent: 0,
@@ -79,6 +87,7 @@ impl ApiConn {
     pub(super) fn reset(&mut self) {
         self.build = None;
         self.state = ApiConnState::Free;
+        self.tuple = TcpTuple::default();
         self.rx_buf.clear();
         self.tx_buf.clear();
         self.tx_acked = 0;
@@ -134,11 +143,8 @@ impl NetStack {
         } else {
             &[2, 4, 0x05, 0xb4]
         };
-        self.send_tcp_opts(
-            c.peer_mac,
-            c.peer_ip,
-            c.local_port,
-            c.peer_port,
+        self.send_tcp_opts_on(
+            c.tuple,
             c.our_una.wrapping_sub(1),
             c.peer_seq,
             TCP_SYN | TCP_ACK,
@@ -149,16 +155,7 @@ impl NetStack {
 
     fn ack_received(&mut self, idx: usize) {
         let c = &self.api_conns[idx];
-        self.send_tcp(
-            c.peer_mac,
-            c.peer_ip,
-            c.local_port,
-            c.peer_port,
-            c.our_nxt(),
-            c.peer_seq,
-            TCP_ACK,
-            &[],
-        );
+        self.send_tcp_on(c.tuple, c.our_nxt(), c.peer_seq, TCP_ACK, &[]);
     }
 
     fn dispatch_received(&mut self, idx: usize) {
@@ -185,7 +182,14 @@ impl NetStack {
         }
     }
 
-    pub(super) fn handle_api_tcp(&mut self, src_mac: [u8; 6], src_ip: [u8; 4], tcp: &[u8]) {
+    pub(super) fn handle_api_tcp(
+        &mut self,
+        iface: IfaceId,
+        local_ip: [u8; 4],
+        src_mac: [u8; 6],
+        src_ip: [u8; 4],
+        tcp: &[u8],
+    ) {
         if tcp.len() < 20 {
             return;
         }
@@ -208,13 +212,23 @@ impl NetStack {
         let payload = &tcp[data_off..];
         let now = cpu::now_nanos();
         LAST_REMOTE_ACTIVITY_NS.store(now, Ordering::Release);
+        let tuple = TcpTuple {
+            iface,
+            local_ip,
+            local_port: dst_port,
+            peer_mac: src_mac,
+            peer_ip: src_ip,
+            peer_port: src_port,
+        };
 
         let mut slot = None;
         for (i, c) in self.api_conns.iter().enumerate() {
             if c.state != ApiConnState::Free
-                && c.local_port == dst_port
-                && c.peer_ip == src_ip
-                && c.peer_port == src_port
+                && c.tuple.iface == iface
+                && c.tuple.local_ip == local_ip
+                && c.tuple.local_port == dst_port
+                && c.tuple.peer_ip == src_ip
+                && c.tuple.peer_port == src_port
             {
                 slot = Some(i);
                 break;
@@ -299,10 +313,7 @@ impl NetStack {
                 build: None,
                 kind,
                 state: ApiConnState::SynRecvd,
-                local_port: dst_port,
-                peer_ip: src_ip,
-                peer_mac: src_mac,
-                peer_port: src_port,
+                tuple,
                 our_una: isn.wrapping_add(1),
                 tx_acked: 0,
                 tx_sent: 0,
@@ -364,16 +375,8 @@ impl NetStack {
                     if (flags & TCP_FIN) != 0 {
                         let fin_ack = seq.wrapping_add(payload.len() as u32).wrapping_add(1);
                         let our_seq = c.our_una;
-                        self.send_tcp(
-                            src_mac,
-                            src_ip,
-                            dst_port,
-                            src_port,
-                            our_seq,
-                            fin_ack,
-                            TCP_ACK,
-                            &[],
-                        );
+                        let reply_tuple = c.tuple;
+                        self.send_tcp_on(reply_tuple, our_seq, fin_ack, TCP_ACK, &[]);
                     }
                     self.on_vr_close(idx);
                     self.api_conns[idx].reset();
@@ -419,18 +422,10 @@ impl NetStack {
                 // No more room for this message. Do not acknowledge discarded bytes.
                 let our_seq = c.our_nxt();
                 let peer_seq = c.peer_seq;
+                let reply_tuple = c.tuple;
                 self.on_vr_close(idx);
                 self.api_conns[idx].reset();
-                self.send_tcp(
-                    src_mac,
-                    src_ip,
-                    dst_port,
-                    src_port,
-                    our_seq,
-                    peer_seq,
-                    TCP_RST | TCP_ACK,
-                    &[],
-                );
+                self.send_tcp_on(reply_tuple, our_seq, peer_seq, TCP_RST | TCP_ACK, &[]);
                 return;
             }
             c.rx_buf.extend_from_slice(fresh);
@@ -451,18 +446,10 @@ impl NetStack {
             }
             let fin_peer_seq = end.wrapping_add(1);
             self.api_conns[idx].peer_seq = fin_peer_seq;
+            let reply_tuple = self.api_conns[idx].tuple;
             if self.api_conns[idx].state == ApiConnState::FinWait {
                 let our_seq = self.api_conns[idx].our_una;
-                self.send_tcp(
-                    src_mac,
-                    src_ip,
-                    dst_port,
-                    src_port,
-                    our_seq,
-                    fin_peer_seq,
-                    TCP_ACK,
-                    &[],
-                );
+                self.send_tcp_on(reply_tuple, our_seq, fin_peer_seq, TCP_ACK, &[]);
                 self.on_vr_close(idx);
                 self.api_conns[idx].reset();
             } else if !matches!(
@@ -471,30 +458,12 @@ impl NetStack {
             ) && self.api_conns[idx].tx_acked >= self.api_conns[idx].tx_buf.len()
             {
                 let our_seq = self.api_conns[idx].our_una;
-                self.send_tcp(
-                    src_mac,
-                    src_ip,
-                    dst_port,
-                    src_port,
-                    our_seq,
-                    fin_peer_seq,
-                    TCP_ACK | TCP_FIN,
-                    &[],
-                );
+                self.send_tcp_on(reply_tuple, our_seq, fin_peer_seq, TCP_ACK | TCP_FIN, &[]);
                 self.on_vr_close(idx);
                 self.api_conns[idx].reset();
             } else {
                 let our_seq = self.api_conns[idx].our_nxt();
-                self.send_tcp(
-                    src_mac,
-                    src_ip,
-                    dst_port,
-                    src_port,
-                    our_seq,
-                    fin_peer_seq,
-                    TCP_ACK,
-                    &[],
-                );
+                self.send_tcp_on(reply_tuple, our_seq, fin_peer_seq, TCP_ACK, &[]);
                 self.on_vr_close(idx);
                 self.api_conns[idx].close_after_tx = true;
             }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Probe disconnected boot, DHCP retries and late link recovery under KVM."""
+"""Probe disconnected boot, DHCP retries, late link recovery and multi-NIC isolation under KVM."""
 import argparse
+import json
 from pathlib import Path
 import socket
 import tempfile
@@ -20,6 +21,11 @@ def run(efi, mode):
         fallback = "ip=10.0.2.42 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3"
         build_image(str(efi), str(image), None, net_cfg=fallback if mode in ("static", "late") else None)
         isolated = mode in ("static", "retry", "early")
+        port_a = None
+        if mode == "multi":
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port_a = s.getsockname()[1]
         monitor = None
 
         def start(path):
@@ -36,7 +42,7 @@ def run(efi, mode):
             monitor = Monitor(sock, sock.makefile("rb"))
             if mode == "late":
                 monitor.call("set_link", name="first", up=False)
-            if not isolated:
+            if not isolated and mode != "multi":
                 monitor.call("set_link", name="ethernet", up=False)
             monitor.call("cont")
             if mode == "early":
@@ -55,6 +61,39 @@ def run(efi, mode):
                 time.sleep(interval)
 
         def check(port):
+            if mode == "multi":
+                wait("DHCP lease IP=10.0.3.15", timeout=20)
+                wait("DHCP lease IP=10.0.2.15", timeout=20)
+                client_a = CranosClient("127.0.0.1", port_a)
+                client_b = CranosClient("127.0.0.1", port)
+                ha = json.loads(client_a.get("/health")[0].decode())
+                hb = json.loads(client_b.get("/health")[0].decode())
+                assert ha["status"] == "ok" and hb["status"] == "ok", (ha, hb)
+                by_ip = {i["ip"]: i for i in hb["interfaces"]}
+                assert "10.0.3.15" in by_ip and "10.0.2.15" in by_ip, hb["interfaces"]
+                eth_a_name = by_ip["10.0.3.15"]["name"]
+                eth_b_name = by_ip["10.0.2.15"]["name"]
+                assert eth_a_name != eth_b_name, hb["interfaces"]
+                # Drop link on first NIC; second NIC must keep its IP and serve HTTP + ICMP.
+                monitor.call("set_link", name="first", up=False)
+                wait(f"Interface {eth_a_name} link DOWN", timeout=10)
+                hb2 = json.loads(client_b.get("/health")[0].decode())
+                by_name = {i["name"]: i for i in hb2["interfaces"]}
+                assert not by_name[eth_a_name]["link_up"] and by_name[eth_a_name]["ip"] == "0.0.0.0", by_name
+                assert by_name[eth_b_name]["link_up"] and by_name[eth_b_name]["ip"] == "10.0.2.15", by_name
+                status, body = client_b.post_json("/tool", {"name": "net_diag", "action": "ping",
+                                                            "target": "10.0.2.2"})
+                assert status == 200 and "/4 replies" in body and "0/4 replies" not in body, body
+                # Bring first NIC back up; DHCP must rebind it independently.
+                monitor.call("set_link", name="first", up=True)
+                wait("DHCP lease IP=10.0.3.15", count=2, timeout=20)
+                ha3 = json.loads(client_a.get("/health")[0].decode())
+                by_name3 = {i["name"]: i for i in ha3["interfaces"]}
+                assert by_name3[eth_a_name]["link_up"] and by_name3[eth_a_name]["ip"] == "10.0.3.15", by_name3
+                assert by_name3[eth_b_name]["link_up"] and by_name3[eth_b_name]["ip"] == "10.0.2.15", by_name3
+                print("PASS multi dual-NIC concurrent DHCP + link-down isolation + recovery", flush=True)
+                return
+
             boot = record(wait("[BOOT_US]"), "BOOT_US")
             elapsed = int(boot["network"]) - int(boot["audio"])
             assert 0 <= elapsed < 500_000, (mode, elapsed)
@@ -90,16 +129,31 @@ def run(efi, mode):
                 assert status == 200 and "/4 replies" in body and "0/4 replies" not in body, body
             print("PASS", mode, "network_us", elapsed, "max_dispatch_gap_us", gap, flush=True)
 
-        extra = ("-netdev", "hubport,id=h,hubid=1", "-device",
-                 "e1000,id=first,netdev=h,mac=52:54:00:12:34:21,romfile=")
+        if mode == "multi":
+            extra = (
+                "-netdev",
+                f"user,id=na,restrict=on,net=10.0.3.0/24,dhcpstart=10.0.3.15,hostfwd=tcp:127.0.0.1:{port_a}-:8080",
+                "-device",
+                "e1000,id=first,netdev=na,mac=52:54:00:12:34:31,romfile=",
+            )
+        elif mode == "late":
+            extra = (
+                "-netdev",
+                "hubport,id=h,hubid=1",
+                "-device",
+                "e1000,id=first,netdev=h,mac=52:54:00:12:34:21,romfile=",
+            )
+        else:
+            extra = ()
         probe(tmp, image, exercise=check, before_start=start,
-              extra_devices=extra if mode == "late" else (),
+              extra_devices=extra,
               netdev="hubport,id=n,hubid=0" if isolated else None)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", required=True, type=Path)
+    parser.add_argument("--cases", nargs="*", default=["early", "late", "link", "retry", "static", "multi"])
     args = parser.parse_args()
-    for case in ("early", "late", "link", "retry", "static"):
+    for case in args.cases:
         run(args.efi, case)

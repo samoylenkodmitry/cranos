@@ -15,6 +15,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU16, Ordering};
 use core::task::{Context, Poll, Waker};
 use std::sync::{Mutex, MutexGuard};
 
@@ -55,7 +56,7 @@ use cranvr_proto::wire::{Codec, Motion, Pose, Rect};
 
 use crate::desktop_bridge::{self, DesktopStateView};
 use crate::gpu_bridge::{self, HostVrServiceLease};
-use crate::net::{self, CRANVR_MEDIA_PORT, CRANVR_PORT, VrNetEvent};
+use crate::net::{self, CRANVR_MEDIA_PORT, CRANVR_PORT, IfaceId, LinkKind, UdpSubId, VrNetEvent};
 use crate::vr_captures::{
     self, ActiveMp4Recording, BareMetalClientCaptureReceiver, ClientCaptureNotice, ParameterSets,
     RecordingTarget, cut_desktop_polygon, encode_desktop_screenshot_png, inspect_annex_b,
@@ -88,6 +89,7 @@ enum Ipv4Outbound {
         conn_id: u32,
     },
     UdpSend {
+        iface: IfaceId,
         dst_ip: [u8; 4],
         dst_mac: Option<[u8; 6]>,
         src_port: u16,
@@ -95,6 +97,7 @@ enum Ipv4Outbound {
         payload: Vec<u8>,
     },
     UdpSendBatch {
+        iface: IfaceId,
         dst_ip: [u8; 4],
         dst_mac: Option<[u8; 6]>,
         src_port: u16,
@@ -106,6 +109,8 @@ enum Ipv4Outbound {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PeerTransport {
     Ipv4 {
+        iface: IfaceId,
+        link_kind: LinkKind,
         conn_id: u32,
         peer_ip: [u8; 4],
         peer_mac: [u8; 6],
@@ -126,7 +131,7 @@ impl PeerTransport {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Ipv4 { .. } => "ethernet",
+            Self::Ipv4 { link_kind, .. } => link_kind.as_str(),
             Self::UsbIpv6 { .. } => "usb-ipv6",
         }
     }
@@ -549,12 +554,14 @@ impl VrHostState {
     ) {
         match transport {
             PeerTransport::Ipv4 {
+                iface,
                 peer_ip,
                 peer_mac,
                 udp_port: Some(port),
                 ..
             } => {
                 outbox.push(Ipv4Outbound::UdpSend {
+                    iface,
                     dst_ip: peer_ip,
                     dst_mac: Some(peer_mac),
                     src_port: CRANVR_MEDIA_PORT,
@@ -585,12 +592,14 @@ impl VrHostState {
         }
         match transport {
             PeerTransport::Ipv4 {
+                iface,
                 peer_ip,
                 peer_mac,
                 udp_port: Some(port),
                 ..
             } => {
                 outbox.push(Ipv4Outbound::UdpSendBatch {
+                    iface,
                     dst_ip: peer_ip,
                     dst_mac: Some(peer_mac),
                     src_port: CRANVR_MEDIA_PORT,
@@ -707,6 +716,7 @@ impl VrHostState {
 
     fn handle_discovery_udp_ipv4(
         &mut self,
+        iface: IfaceId,
         src_ip: [u8; 4],
         src_mac: [u8; 6],
         src_port: u16,
@@ -726,6 +736,7 @@ impl VrHostState {
             sess.discovery_replies_session = sess.discovery_replies_session.wrapping_add(1);
         }
         outbox.push(Ipv4Outbound::UdpSend {
+            iface,
             dst_ip: src_ip,
             dst_mac: Some(src_mac),
             src_port: CRANVR_PORT,
@@ -814,6 +825,7 @@ impl VrHostState {
 
     fn feed_session_udp_ipv4(
         &mut self,
+        iface: IfaceId,
         src_ip: [u8; 4],
         src_mac: [u8; 6],
         src_port: u16,
@@ -824,10 +836,15 @@ impl VrHostState {
         let Some(sess) = self.session.as_mut() else {
             return;
         };
-        let PeerTransport::Ipv4 { peer_ip, .. } = sess.transport else {
+        let PeerTransport::Ipv4 {
+            iface: sess_iface,
+            peer_ip,
+            ..
+        } = sess.transport
+        else {
             return;
         };
-        if peer_ip != src_ip {
+        if sess_iface != iface || peer_ip != src_ip {
             return;
         }
         let mut out_tcp = Vec::new();
@@ -3143,6 +3160,7 @@ fn flush_ipv4_outbox(outbox: Vec<Ipv4Outbound>) {
                 net::vr_tcp_close(conn_id);
             }
             Ipv4Outbound::UdpSend {
+                iface,
                 dst_ip,
                 dst_mac,
                 src_port,
@@ -3150,6 +3168,7 @@ fn flush_ipv4_outbox(outbox: Vec<Ipv4Outbound>) {
                 payload,
             } => {
                 net::vr_udp_send_batch(
+                    iface,
                     dst_ip,
                     dst_mac,
                     src_port,
@@ -3158,21 +3177,47 @@ fn flush_ipv4_outbox(outbox: Vec<Ipv4Outbound>) {
                 );
             }
             Ipv4Outbound::UdpSendBatch {
+                iface,
                 dst_ip,
                 dst_mac,
                 src_port,
                 dst_port,
                 payloads,
             } => {
-                net::vr_udp_send_batch(dst_ip, dst_mac, src_port, dst_port, &payloads);
+                net::vr_udp_send_batch(iface, dst_ip, dst_mac, src_port, dst_port, &payloads);
             }
         }
     }
 }
 
-/// Polls bare-metal CranVR transports (Ethernet IPv4 + USB 3.0 IPv6), Protocol v26 session logic,
-/// on-demand GPU-service NVENC channels, separate cursor updates, and universal VR bus queues.
+static VR_DISC_SUB_ID: AtomicU16 = AtomicU16::new(0);
+static VR_MEDIA_SUB_ID: AtomicU16 = AtomicU16::new(0);
+
+/// Polls bare-metal CranVR transports (Ethernet/Wi-Fi IPv4 + USB 3.0 IPv6), Protocol v26 session
+/// logic, on-demand GPU-service NVENC channels, separate cursor updates, and universal VR bus queues.
 pub fn poll() {
+    if net::is_ready() {
+        if VR_DISC_SUB_ID.load(Ordering::Acquire) == 0
+            && let Ok(id) = net::subscribe_udp(CRANVR_PORT, true)
+        {
+            VR_DISC_SUB_ID.store(id.0, Ordering::Release);
+        }
+        if VR_MEDIA_SUB_ID.load(Ordering::Acquire) == 0
+            && let Ok(id) = net::subscribe_udp(CRANVR_MEDIA_PORT, false)
+        {
+            VR_MEDIA_SUB_ID.store(id.0, Ordering::Release);
+        }
+    }
+    let mut ipv4_disc_udp = Vec::new();
+    let disc_sub = VR_DISC_SUB_ID.load(Ordering::Acquire);
+    if disc_sub != 0 {
+        net::drain_udp(UdpSubId(disc_sub), &mut ipv4_disc_udp);
+    }
+    let mut ipv4_media_udp = Vec::new();
+    let media_sub = VR_MEDIA_SUB_ID.load(Ordering::Acquire);
+    if media_sub != 0 {
+        net::drain_udp(UdpSubId(media_sub), &mut ipv4_media_udp);
+    }
     let mut ipv4_events = Vec::new();
     net::drain_vr_events(&mut ipv4_events);
 
@@ -3186,32 +3231,40 @@ pub fn poll() {
         if st.session.as_ref().is_some_and(|s| s.tcp_failed) {
             st.teardown_session("TCP transmit rejected", now_ns, &mut outbox);
         }
+        for dgram in ipv4_disc_udp {
+            st.handle_discovery_udp_ipv4(
+                dgram.iface,
+                dgram.src_ip,
+                dgram.src_mac,
+                dgram.src_port,
+                &dgram.payload,
+                &mut outbox,
+            );
+        }
+        for dgram in ipv4_media_udp {
+            st.feed_session_udp_ipv4(
+                dgram.iface,
+                dgram.src_ip,
+                dgram.src_mac,
+                dgram.src_port,
+                dgram.payload,
+                now_ns,
+                &mut outbox,
+            );
+        }
         for ev in ipv4_events {
             match ev {
-                VrNetEvent::Udp {
-                    src_ip,
-                    src_mac,
-                    src_port,
-                    dst_port,
-                    payload,
-                } => {
-                    if dst_port == CRANVR_PORT {
-                        st.handle_discovery_udp_ipv4(
-                            src_ip, src_mac, src_port, &payload, &mut outbox,
-                        );
-                    } else if dst_port == CRANVR_MEDIA_PORT {
-                        st.feed_session_udp_ipv4(
-                            src_ip, src_mac, src_port, payload, now_ns, &mut outbox,
-                        );
-                    }
-                }
                 VrNetEvent::TcpAccepted {
+                    iface,
+                    link_kind,
                     conn_id,
                     peer_ip,
                     peer_mac,
                 } => {
                     st.accept_transport_conn(
                         PeerTransport::Ipv4 {
+                            iface,
+                            link_kind,
                             conn_id,
                             peer_ip,
                             peer_mac,
@@ -3230,12 +3283,14 @@ pub fn poll() {
                     );
                 }
                 VrNetEvent::TcpClosed { conn_id } => {
-                    if st
+                    if let Some(label) = st
                         .session
                         .as_ref()
-                        .is_some_and(|s| s.transport.matches_ipv4_conn(conn_id))
+                        .filter(|s| s.transport.matches_ipv4_conn(conn_id))
+                        .map(|s| s.transport.label())
                     {
-                        st.teardown_session("Ethernet TCP closed", now_ns, &mut outbox);
+                        let reason = format!("{label} TCP closed");
+                        st.teardown_session(&reason, now_ns, &mut outbox);
                     }
                 }
             }

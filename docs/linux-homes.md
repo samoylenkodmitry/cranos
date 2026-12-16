@@ -81,3 +81,15 @@ The following test uses a disposable CranOS boot disk under KVM with nested AMD 
 python3 scripts/test_guest_clock.py --efi dist/cranos.efi \
   --image "$BUNDLE/desktop.img" --initrd "$INITRD" --kernel /boot/vmlinuz-linux-lts
 ```
+
+## Persisted system configuration and volume inventory
+
+The **System & Triage** window organizes live storage visibility, per-container persistence defaults, CranVR streaming/floor settings, and hardware triage into three tabs (**Storage & Containers**, **VR & Display**, **Hardware Triage**).
+
+- **Storage & Containers** lists all detected NVMe namespaces alongside verified primary+backup GPT and raw `CRANVOL1` home volumes (UUID, size, duplicate warnings, and bound `LINUX.CFG` apps). For any container with a bound `CRANVOL1` volume, users can persist its default launch mode (`Saved` or `Temporary`), reflected in both the desktop `GuestView` and the headset CranVR lobby.
+- **VR & Display** persists the preferred OpenVR runtime (`Direct OpenXR` or `SteamVR`), stream refresh rate (`72`/`90`/`120` Hz), render scale (`60`/`70`/`85`/`100`%), bitrate preset (`Auto` or `40`–`150` Mbps), codec (`HEVC`/`H.264`), pose prediction toggle, and standing floor height offset (`-1000`..`+1000` mm).
+- Settings persist atomically to `/esp/CRANCFG.DAT` via copy-on-write ESP writes with `.BAK` backup, readback verification, and an IEEE CRC32 integrity check; a missing or corrupted file falls back cleanly to defaults. The same settings and live volume inventory are exposed over `GET /config` and `POST /config`.
+
+```sh
+python3 scripts/test_system_config_boot.py --efi dist/cranos.efi
+```

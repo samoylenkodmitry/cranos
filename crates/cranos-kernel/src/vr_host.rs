@@ -273,6 +273,7 @@ struct ActiveSession {
     timing: FrameTimingStats,
     game_horizon: GameHorizon,
     game_predictor: GamePredictor,
+    last_raw_floor_y: Option<f32>,
     discovery_replies_session: u64,
 }
 
@@ -315,6 +316,7 @@ impl ActiveSession {
             timing: FrameTimingStats::new(),
             game_horizon: GameHorizon::new(),
             game_predictor: GamePredictor::new(),
+            last_raw_floor_y: None,
             discovery_replies_session: 0,
         }
     }
@@ -427,6 +429,7 @@ impl VrHostState {
             return;
         }
         self.initialized = true;
+        self.stream_prefs = crate::system_config::snapshot().vr.stream;
         let id = vr_captures::load_or_create_identity();
         let fp = fingerprint(&id.public_key());
         self.paired_keys = vr_captures::load_paired_keys();
@@ -1128,7 +1131,12 @@ impl VrHostState {
             }
             ClientMsg::Views(v) => vr_runtime::push_views(v),
             ClientMsg::Recenter(r) => vr_runtime::push_recenter(r),
-            ClientMsg::Floor(y) => vr_runtime::push_floor(y),
+            ClientMsg::Floor(y) => {
+                if let Some(sess) = self.session.as_mut() {
+                    sess.last_raw_floor_y = Some(y);
+                }
+                vr_runtime::push_floor(crate::system_config::apply_vr_floor(y));
+            }
             ClientMsg::TrackingOffer(f) => vr_runtime::push_tracking_offer(f),
             ClientMsg::Focus(focus) => {
                 vr_runtime::push_focus(focus);
@@ -1663,7 +1671,17 @@ impl VrHostState {
                     let prev = self.stream_prefs;
                     match self.stream_prefs.apply_setting(&id, &value) {
                         Ok(true) => match self.apply_stream_prefs() {
-                            Ok(msg) => notice = Some(msg),
+                            Ok(msg) => {
+                                let save_res = crate::system_config::save_vr_stream(self.stream_prefs);
+                                let outcome = cranos_runtime::system_config::stream_save_outcome(
+                                    &msg,
+                                    save_res.as_ref().map(|&()| ()).map_err(String::as_str),
+                                );
+                                if let Some(ref warn) = outcome.warning {
+                                    kprintln!("[vr] Stream config applied for session only ({warn})");
+                                }
+                                notice = Some(outcome.message);
+                            }
                             Err(err) => {
                                 self.stream_prefs = prev;
                                 notice = Some(err);
@@ -3478,8 +3496,18 @@ pub fn update_stream_config(payload: &str) -> Result<String, String> {
         }
         let prev = st.stream_prefs;
         st.stream_prefs = next;
-        let msg = match st.apply_stream_prefs() {
-            Ok(msg) => msg,
+        let outcome = match st.apply_stream_prefs() {
+            Ok(msg) => {
+                let save_res = crate::system_config::save_vr_stream(st.stream_prefs);
+                let out = cranos_runtime::system_config::stream_save_outcome(
+                    &msg,
+                    save_res.as_ref().map(|&()| ()).map_err(String::as_str),
+                );
+                if let Some(ref warn) = out.warning {
+                    kprintln!("[vr] Stream config applied for session only ({warn})");
+                }
+                out
+            }
             Err(err) => {
                 st.stream_prefs = prev;
                 return Err(err);
@@ -3488,7 +3516,7 @@ pub fn update_stream_config(payload: &str) -> Result<String, String> {
         if let Some(sess) = st.session.as_mut()
             && sess.core.is_running()
         {
-            sess.menu_notice = Some(msg.clone());
+            sess.menu_notice = Some(outcome.message.clone());
             let catalog = sess
                 .desktop_grant_id
                 .and_then(|g| desktop_bridge::state_snapshot(g).ok())
@@ -3508,7 +3536,9 @@ pub fn update_stream_config(payload: &str) -> Result<String, String> {
         st.flush_usb_tx();
         Ok(serde_json::json!({
             "ok": true,
-            "message": msg,
+            "persisted": outcome.persisted,
+            "persistence_warning": outcome.warning,
+            "message": outcome.message,
             "stream_prefs": stream_prefs_json(st.stream_prefs),
             "active_stream": st.session.as_ref().and_then(|s| s.stream.as_ref()).map(stream_params_json),
         })
@@ -3516,6 +3546,52 @@ pub fn update_stream_config(payload: &str) -> Result<String, String> {
     });
     flush_ipv4_outbox(outbox);
     res
+}
+
+/// Applies persisted VR stream and floor preferences from `system_config` to any live session.
+pub fn sync_from_system_config(vr: &cranos_runtime::system_config::VrConfig) {
+    let mut outbox = Vec::new();
+    let now_ns = cpu::now_nanos();
+    {
+        let mut guard = host_lock();
+        let Some(st) = guard.as_mut().filter(|st| st.initialized) else {
+            return;
+        };
+        let stream_changed = st.stream_prefs != vr.stream;
+        st.stream_prefs = vr.stream;
+        let notice = if stream_changed {
+            st.apply_stream_prefs().ok()
+        } else {
+            None
+        };
+        if let Some(sess) = st.session.as_mut() {
+            if let Some(raw_y) = sess.last_raw_floor_y {
+                vr_runtime::push_floor(vr.apply_floor_offset(raw_y));
+            }
+            if sess.core.is_running() {
+                if let Some(msg) = notice {
+                    sess.menu_notice = Some(msg);
+                }
+                let catalog = sess
+                    .desktop_grant_id
+                    .and_then(|g| desktop_bridge::state_snapshot(g).ok())
+                    .map(|s| s.catalog)
+                    .unwrap_or_default();
+                let menu = build_menu_json(sess, st.stream_prefs, &catalog);
+                sess.last_menu_json = menu.clone();
+                let status = build_menu_status_json(sess);
+                let mut out_tcp = Vec::new();
+                let _ = sess.core.send_control(&HostMsg::Menu(menu), &mut out_tcp);
+                let _ = sess
+                    .core
+                    .send_control(&HostMsg::MenuStatus(status), &mut out_tcp);
+                let transport = sess.transport;
+                st.emit_tcp_to_peer(transport, out_tcp, now_ns, &mut outbox);
+            }
+        }
+        st.flush_usb_tx();
+    }
+    flush_ipv4_outbox(outbox);
 }
 
 // ============================================================================
@@ -3694,10 +3770,26 @@ fn build_menu_json(
     }));
 
     if !container_items.is_empty() {
+        let sys_cfg = crate::system_config::snapshot();
+        let live_catalog = crate::live_window::catalog();
+        let preferred_vr_idx = sys_cfg.preferred_vr_entry(live_catalog);
+        let mut ordered = container_items;
+        if let Some(pref_idx) = preferred_vr_idx {
+            let pref_id = format!("container:{pref_idx}");
+            if let Some(pos) = ordered.iter().position(|(item, _, _)| item.id == pref_id) {
+                let entry = ordered.remove(pos);
+                ordered.insert(0, entry);
+            }
+        }
         app_items.push(Item::Heading {
             text: String::from("Container Apps & Games"),
         });
-        for (item, persistence, running) in container_items {
+        for (item, persistence, running) in ordered {
+            let entry_idx = item
+                .id
+                .strip_prefix("container:")
+                .and_then(|s| s.parse::<usize>().ok());
+            let is_preferred_vr = preferred_vr_idx.is_some() && entry_idx == preferred_vr_idx;
             let btns = match (running, persistence) {
                 (Some(live), ContainerPersistence::SavedAvailable) => {
                     let target = CatalogItem::format_binding_subject(live.binding);
@@ -3724,14 +3816,30 @@ fn build_menu_json(
                             .styled(Style::Danger),
                     ]
                 }
-                (None, ContainerPersistence::SavedAvailable) => vec![
-                    Button::run("Launch (Saved)", "cranos.open")
-                        .of(item.id.clone())
-                        .styled(Style::Primary),
-                    Button::run("Temporary", "cranos.open_temp")
-                        .of(item.id.clone())
-                        .styled(Style::Normal),
-                ],
+                (None, ContainerPersistence::SavedAvailable) => {
+                    let prefer_temp = entry_idx
+                        .and_then(|idx| live_catalog.get(idx))
+                        .is_some_and(|e| sys_cfg.default_temporary(e));
+                    if prefer_temp {
+                        vec![
+                            Button::run("Launch (Temporary)", "cranos.open_temp")
+                                .of(item.id.clone())
+                                .styled(Style::Primary),
+                            Button::run("Saved", "cranos.open")
+                                .of(item.id.clone())
+                                .styled(Style::Normal),
+                        ]
+                    } else {
+                        vec![
+                            Button::run("Launch (Saved)", "cranos.open")
+                                .of(item.id.clone())
+                                .styled(Style::Primary),
+                            Button::run("Temporary", "cranos.open_temp")
+                                .of(item.id.clone())
+                                .styled(Style::Normal),
+                        ]
+                    }
+                }
                 (None, ContainerPersistence::SavedInUse | ContainerPersistence::TemporaryOnly) => {
                     vec![
                         Button::run("Launch (Temporary)", "cranos.open_temp")
@@ -3740,9 +3848,18 @@ fn build_menu_json(
                     ]
                 }
             };
+            let detail = if is_preferred_vr {
+                if item.detail.is_empty() {
+                    format!("Preferred ({})", sys_cfg.vr.runtime.label())
+                } else {
+                    format!("Preferred ({}) · {}", sys_cfg.vr.runtime.label(), item.detail)
+                }
+            } else {
+                item.detail.clone()
+            };
             app_items.push(Item::Buttons(Buttons {
                 title: item.title.clone(),
-                detail: item.detail.clone(),
+                detail,
                 hint: String::new(),
                 buttons: btns,
             }));

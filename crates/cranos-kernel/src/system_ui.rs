@@ -1,0 +1,718 @@
+//! Structured System Configuration, Storage/Container Persistence, VR & Hardware Triage view.
+//!
+//! Keeps all system-wide hardware storage visibility, per-container persistence defaults,
+//! CranVR runtime/stream/floor settings, and bare-metal hardware triage in one clean surface.
+
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use core::cell::RefCell;
+
+use cranpose::prelude::*;
+use cranos_runtime::system_config::{
+    LaunchPersistence, MAX_FLOOR_OFFSET_MM, MIN_FLOOR_OFFSET_MM, STORE_PATH, SystemConfig,
+    VrRuntimePref, container_key,
+};
+use cranos_runtime::vr_bus::Codec;
+use cranos_runtime::vr_presentation::{BITRATE_PRESETS_MBPS, REFRESH_PRESETS, SCALE_PRESETS};
+
+use crate::desktop_apps::{DeBtn, DeChip, de_txt};
+use crate::system_config::{ConfigChange, StorageSnapshot};
+use crate::ui::{UiAction, UiShared};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SystemTab {
+    #[default]
+    Storage,
+    Vr,
+    Triage,
+}
+
+#[derive(Clone)]
+pub struct SystemViewProps {
+    pub tab: SystemTab,
+    pub cfg: SystemConfig,
+    pub storage: StorageSnapshot,
+    pub report: String,
+    pub has_model: bool,
+    pub power_label: String,
+    pub ring0_unlocked: bool,
+    pub vr_connected: bool,
+}
+
+#[composable(no_skip)]
+pub fn SystemWindowView(
+    props: SystemViewProps,
+    scroll: ScrollState,
+    shared: Rc<RefCell<UiShared>>,
+) {
+    let SystemViewProps {
+        tab,
+        cfg,
+        storage,
+        report,
+        has_model,
+        power_label,
+        ring0_unlocked,
+        vr_connected,
+    } = props;
+    let accent_cyan = Color::from_rgb_u8(56, 189, 248);
+    let accent_green = Color::from_rgb_u8(74, 222, 128);
+    let accent_amber = Color::from_rgb_u8(251, 191, 36);
+    let accent_rose = Color::from_rgb_u8(251, 113, 133);
+    let text_primary = Color::from_rgb_u8(238, 244, 252);
+    let text_muted = Color::from_rgb_u8(142, 158, 184);
+
+    Column(
+        Modifier::empty().fill_max_size().padding(12.0),
+        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+        move || {
+            let s_bar = Rc::clone(&shared);
+            let pl = power_label.clone();
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    let s_tabs = Rc::clone(&s_bar);
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                        move || {
+                            for (t, label) in [
+                                (SystemTab::Storage, "Storage & Containers"),
+                                (SystemTab::Vr, "VR & Display"),
+                                (SystemTab::Triage, "Hardware Triage"),
+                            ] {
+                                let st = Rc::clone(&s_tabs);
+                                DeChip(String::from(label), tab == t, accent_cyan, move || {
+                                    let mut sh = st.borrow_mut();
+                                    sh.system_tab = t;
+                                    if t == SystemTab::Storage {
+                                        sh.actions.push(UiAction::RefreshStorage);
+                                    } else if t == SystemTab::Triage && sh.triage_report.is_empty()
+                                    {
+                                        sh.actions.push(UiAction::RefreshTriage);
+                                    }
+                                    sh.notify();
+                                });
+                            }
+                        },
+                    );
+                    let s_sys = Rc::clone(&s_bar);
+                    let plc = pl.clone();
+                    Row(
+                        Modifier::empty(),
+                        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                        move || {
+                            let sp = Rc::clone(&s_sys);
+                            DeChip(format!("Power: {}", plc), false, accent_amber, move || {
+                                sp.borrow_mut().actions.push(UiAction::CyclePowerProfile);
+                            });
+                            let s0 = Rc::clone(&s_sys);
+                            DeChip(
+                                if ring0_unlocked {
+                                    String::from("Ring-0: ON")
+                                } else {
+                                    String::from("Ring-0: Locked")
+                                },
+                                ring0_unlocked,
+                                accent_rose,
+                                move || {
+                                    s0.borrow_mut().actions.push(UiAction::ToggleRing0);
+                                },
+                            );
+                        },
+                    );
+                },
+            );
+
+            let body_card = Modifier::empty()
+                .fill_max_width()
+                .weight(1.0)
+                .background(Color::from_rgb_u8(13, 20, 33))
+                .rounded_corners(8.0)
+                .border(
+                    1.0,
+                    Color::from_rgb_u8(30, 42, 64),
+                    RoundedCornerShape::uniform(8.0),
+                )
+                .vertical_scroll(scroll, false)
+                .padding(12.0);
+
+            match tab {
+                SystemTab::Storage => {
+                    let cfg_s = cfg.clone();
+                    let stor_s = storage.clone();
+                    let sh_s = Rc::clone(&shared);
+                    Column(
+                        body_card,
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+                        move || {
+                            let sr = Rc::clone(&sh_s);
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    Text(
+                                        format!("Persisted config: {} (atomic CoW + CRC32)", STORE_PATH),
+                                        Modifier::empty(),
+                                        de_txt(text_muted, 11.5),
+                                    );
+                                    let sref = Rc::clone(&sr);
+                                    DeBtn(
+                                        String::from("Rescan Volumes"),
+                                        Color::from_rgb_u8(24, 34, 52),
+                                        accent_cyan,
+                                        move || {
+                                            sref.borrow_mut().actions.push(UiAction::RefreshStorage);
+                                        },
+                                    );
+                                },
+                            );
+
+                            Text(
+                                format!("NVMe Storage ({} namespace(s))", stor_s.disks.len()),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 13.0),
+                            );
+                            if stor_s.disks.is_empty() {
+                                Text(
+                                    String::from("No NVMe namespaces detected."),
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 11.5),
+                                );
+                            } else {
+                                for d in &stor_s.disks {
+                                    Text(
+                                        format!(
+                                            "nvme{} nsid={}  {}  |  {} MiB  |  {} B/sector  |  PCI {:02x}:{:02x}.{}",
+                                            d.disk_idx,
+                                            d.nsid,
+                                            d.model,
+                                            d.size_mib,
+                                            d.sector_size,
+                                            d.pci_loc.0,
+                                            d.pci_loc.1,
+                                            d.pci_loc.2
+                                        ),
+                                        Modifier::empty(),
+                                        de_txt(text_primary, 11.5),
+                                    );
+                                }
+                            }
+
+                            Text(
+                                format!(
+                                    "Verified CRANVOL1 Home Volumes ({})",
+                                    stor_s.volumes.len()
+                                ),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 13.0),
+                            );
+                            if stor_s.volumes.is_empty() {
+                                Text(
+                                    String::from(
+                                        "No verified GPT or raw CRANVOL1 home partitions detected.",
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 11.5),
+                                );
+                            } else {
+                                for v in &stor_s.volumes {
+                                    let loc = match v.gpt_part {
+                                        Some(p) => format!("nvme{}p{} (GPT)", v.disk_idx, p),
+                                        None => format!("nvme{} (raw)", v.disk_idx),
+                                    };
+                                    let bound = if v.bound_apps.is_empty() {
+                                        String::from("unbound")
+                                    } else {
+                                        v.bound_apps.join(", ")
+                                    };
+                                    let warn = if v.duplicate { " [DUPLICATE UUID]" } else { "" };
+                                    Text(
+                                        format!(
+                                            "{}  |  {} MiB  |  uuid={}  |  bound: {}{}",
+                                            loc, v.size_mib, v.id_hex, bound, warn
+                                        ),
+                                        Modifier::empty(),
+                                        de_txt(
+                                            if v.duplicate { accent_rose } else { accent_green },
+                                            11.5,
+                                        ),
+                                    );
+                                }
+                            }
+
+                            let catalog = crate::live_window::catalog();
+                            Text(
+                                format!("Container Launch Persistence ({} app(s))", catalog.len()),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 13.0),
+                            );
+                            if catalog.is_empty() {
+                                Text(
+                                    String::from("No Linux containers listed in LINUX.CFG."),
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 11.5),
+                                );
+                            } else {
+                                for entry in catalog {
+                                    let key = container_key(entry);
+                                    let label = entry.label.clone();
+                                    let has_home = entry.home.is_some();
+                                    let def_temp = cfg_s.default_temporary(entry);
+                                    let has_override = cfg_s.container_persistence(&key).is_some();
+                                    let sh_row = Rc::clone(&sh_s);
+                                    let mem = entry.memory_mib;
+                                    let vcpus = entry.vcpus;
+                                    Row(
+                                        Modifier::empty().fill_max_width(),
+                                        RowSpec::default()
+                                            .horizontal_arrangement(
+                                                LinearArrangement::SpaceBetween,
+                                            )
+                                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                                        move || {
+                                            Text(
+                                                format!(
+                                                    "{}  ({} MiB, {} vCPU{})",
+                                                    label,
+                                                    mem,
+                                                    vcpus,
+                                                    if has_home { ", CRANVOL1" } else { ", no volume" }
+                                                ),
+                                                Modifier::empty(),
+                                                de_txt(text_primary, 11.5),
+                                            );
+                                            if has_home {
+                                                let k_saved = key.clone();
+                                                let k_temp = key.clone();
+                                                let k_clear = key.clone();
+                                                let s1 = Rc::clone(&sh_row);
+                                                let s2 = Rc::clone(&sh_row);
+                                                let s3 = Rc::clone(&sh_row);
+                                                Row(
+                                                    Modifier::empty(),
+                                                    RowSpec::default().horizontal_arrangement(
+                                                        LinearArrangement::spaced_by(6.0),
+                                                    ),
+                                                    move || {
+                                                        let ks = k_saved.clone();
+                                                        let s_a = Rc::clone(&s1);
+                                                        DeChip(
+                                                            String::from("Default: Saved"),
+                                                            !def_temp,
+                                                            accent_green,
+                                                            move || {
+                                                                s_a.borrow_mut().actions.push(
+                                                                    UiAction::UpdateConfig(
+                                                                        ConfigChange::ContainerPersistence {
+                                                                            key: ks.clone(),
+                                                                            persistence: LaunchPersistence::Saved,
+                                                                        },
+                                                                    ),
+                                                                );
+                                                            },
+                                                        );
+                                                        let kt = k_temp.clone();
+                                                        let s_b = Rc::clone(&s2);
+                                                        DeChip(
+                                                            String::from("Default: Temporary"),
+                                                            def_temp,
+                                                            accent_amber,
+                                                            move || {
+                                                                s_b.borrow_mut().actions.push(
+                                                                    UiAction::UpdateConfig(
+                                                                        ConfigChange::ContainerPersistence {
+                                                                            key: kt.clone(),
+                                                                            persistence: LaunchPersistence::Temporary,
+                                                                        },
+                                                                    ),
+                                                                );
+                                                            },
+                                                        );
+                                                        if has_override {
+                                                            let kc = k_clear.clone();
+                                                            let s_c = Rc::clone(&s3);
+                                                            DeBtn(
+                                                                String::from("Reset"),
+                                                                Color::from_rgb_u8(36, 46, 66),
+                                                                text_muted,
+                                                                move || {
+                                                                    s_c.borrow_mut().actions.push(
+                                                                        UiAction::UpdateConfig(
+                                                                            ConfigChange::ClearContainerPersistence {
+                                                                                key: kc.clone(),
+                                                                            },
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            } else {
+                                                Text(
+                                                    String::from("Temporary only"),
+                                                    Modifier::empty(),
+                                                    de_txt(text_muted, 11.0),
+                                                );
+                                            }
+                                        },
+                                    );
+                                }
+                            }
+
+                            let stale_prefs: alloc::vec::Vec<_> = cfg_s
+                                .containers
+                                .iter()
+                                .filter(|p| !catalog.iter().any(|e| container_key(e) == p.key))
+                                .cloned()
+                                .collect();
+                            if !stale_prefs.is_empty() {
+                                Text(
+                                    format!(
+                                        "Saved Overrides for Unloaded Containers ({})",
+                                        stale_prefs.len()
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(accent_amber, 12.5),
+                                );
+                                for pref in stale_prefs {
+                                    let pkey = pref.key.clone();
+                                    let pmode = pref.persistence.as_str();
+                                    let s_clr = Rc::clone(&sh_s);
+                                    Row(
+                                        Modifier::empty().fill_max_width(),
+                                        RowSpec::default()
+                                            .horizontal_arrangement(
+                                                LinearArrangement::SpaceBetween,
+                                            )
+                                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                                        move || {
+                                            Text(
+                                                format!("{}  (override: {})", pkey, pmode),
+                                                Modifier::empty(),
+                                                de_txt(text_muted, 11.5),
+                                            );
+                                            let kc = pkey.clone();
+                                            let sc = Rc::clone(&s_clr);
+                                            DeBtn(
+                                                String::from("Clear"),
+                                                Color::from_rgb_u8(54, 28, 38),
+                                                accent_rose,
+                                                move || {
+                                                    sc.borrow_mut().actions.push(
+                                                        UiAction::UpdateConfig(
+                                                            ConfigChange::ClearContainerPersistence {
+                                                                key: kc.clone(),
+                                                            },
+                                                        ),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+                            }
+                        },
+                    );
+                }
+                SystemTab::Vr => {
+                    let vr = cfg.vr;
+                    let sh_v = Rc::clone(&shared);
+                    Column(
+                        body_card,
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(10.0)),
+                        move || {
+                            Text(
+                                if vr_connected {
+                                    String::from("CranVR Headset: Connected (changes apply live and persist on ESP)")
+                                } else {
+                                    String::from("CranVR Headset: Waiting for Quest 3 (settings persist on ESP)")
+                                },
+                                Modifier::empty(),
+                                de_txt(if vr_connected { accent_green } else { text_muted }, 12.0),
+                            );
+
+                            Text(
+                                String::from("Preferred OpenVR Runtime"),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 12.5),
+                            );
+                            let sh_rt = Rc::clone(&sh_v);
+                            Row(
+                                Modifier::empty(),
+                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                move || {
+                                    for rt in [VrRuntimePref::OpenXrDirect, VrRuntimePref::SteamVr] {
+                                        let s = Rc::clone(&sh_rt);
+                                        DeChip(
+                                            String::from(rt.label()),
+                                            vr.runtime == rt,
+                                            accent_green,
+                                            move || {
+                                                s.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                    ConfigChange::VrRuntime(rt),
+                                                ));
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+
+                            Text(
+                                String::from("Refresh Rate"),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 12.5),
+                            );
+                            let sh_fps = Rc::clone(&sh_v);
+                            Row(
+                                Modifier::empty(),
+                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                move || {
+                                    for hz in REFRESH_PRESETS {
+                                        let s = Rc::clone(&sh_fps);
+                                        DeChip(
+                                            format!("{hz} Hz"),
+                                            vr.stream.refresh_hz == hz,
+                                            accent_cyan,
+                                            move || {
+                                                s.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                    ConfigChange::VrFps(hz),
+                                                ));
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+
+                            Text(
+                                String::from("Eye Render Scale"),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 12.5),
+                            );
+                            let sh_sc = Rc::clone(&sh_v);
+                            Row(
+                                Modifier::empty(),
+                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                move || {
+                                    for pct in SCALE_PRESETS {
+                                        let s = Rc::clone(&sh_sc);
+                                        DeChip(
+                                            format!("{pct}%"),
+                                            vr.stream.scale_pct == pct,
+                                            accent_cyan,
+                                            move || {
+                                                s.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                    ConfigChange::VrScale(pct),
+                                                ));
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+
+                            Text(
+                                String::from("Stream Bitrate & Codec"),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 12.5),
+                            );
+                            let sh_br = Rc::clone(&sh_v);
+                            Row(
+                                Modifier::empty(),
+                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                move || {
+                                    let s_auto = Rc::clone(&sh_br);
+                                    DeChip(
+                                        String::from("Auto"),
+                                        vr.stream.bitrate_mbps.is_none(),
+                                        accent_cyan,
+                                        move || {
+                                            s_auto.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                ConfigChange::VrBitrate(None),
+                                            ));
+                                        },
+                                    );
+                                    for mbps in BITRATE_PRESETS_MBPS {
+                                        let s = Rc::clone(&sh_br);
+                                        DeChip(
+                                            format!("{mbps}M"),
+                                            vr.stream.bitrate_mbps == Some(mbps),
+                                            accent_cyan,
+                                            move || {
+                                                s.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                    ConfigChange::VrBitrate(Some(mbps)),
+                                                ));
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+
+                            let sh_cc = Rc::clone(&sh_v);
+                            Row(
+                                Modifier::empty(),
+                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                move || {
+                                    for (codec, label) in
+                                        [(Codec::Hevc, "HEVC"), (Codec::H264, "H.264")]
+                                    {
+                                        let s = Rc::clone(&sh_cc);
+                                        DeChip(
+                                            String::from(label),
+                                            vr.stream.preferred_codec == codec,
+                                            accent_cyan,
+                                            move || {
+                                                s.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                    ConfigChange::VrCodec(codec),
+                                                ));
+                                            },
+                                        );
+                                    }
+                                    let s_p = Rc::clone(&sh_cc);
+                                    DeChip(
+                                        if vr.stream.predict_poses {
+                                            String::from("Pose Prediction: ON")
+                                        } else {
+                                            String::from("Pose Prediction: OFF")
+                                        },
+                                        vr.stream.predict_poses,
+                                        accent_amber,
+                                        move || {
+                                            s_p.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                ConfigChange::VrPredictPoses(
+                                                    !vr.stream.predict_poses,
+                                                ),
+                                            ));
+                                        },
+                                    );
+                                },
+                            );
+
+                            Text(
+                                format!(
+                                    "Standing Floor Height Offset: {:+} mm ({:+.2} m)",
+                                    vr.floor_offset_mm,
+                                    vr.floor_offset_meters()
+                                ),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 12.5),
+                            );
+                            let sh_fl = Rc::clone(&sh_v);
+                            Row(
+                                Modifier::empty(),
+                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                move || {
+                                    for (delta, lbl) in [
+                                        (-100i16, "-10 cm"),
+                                        (-20i16, "-2 cm"),
+                                        (20i16, "+2 cm"),
+                                        (100i16, "+10 cm"),
+                                    ] {
+                                        let next = vr
+                                            .floor_offset_mm
+                                            .saturating_add(delta)
+                                            .clamp(MIN_FLOOR_OFFSET_MM, MAX_FLOOR_OFFSET_MM);
+                                        let s = Rc::clone(&sh_fl);
+                                        DeBtn(
+                                            String::from(lbl),
+                                            Color::from_rgb_u8(24, 34, 52),
+                                            text_primary,
+                                            move || {
+                                                s.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                    ConfigChange::VrFloorOffsetMm(next),
+                                                ));
+                                            },
+                                        );
+                                    }
+                                    let s0 = Rc::clone(&sh_fl);
+                                    DeBtn(
+                                        String::from("Reset 0"),
+                                        Color::from_rgb_u8(36, 46, 66),
+                                        accent_amber,
+                                        move || {
+                                            s0.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                ConfigChange::VrFloorOffsetMm(0),
+                                            ));
+                                        },
+                                    );
+                                },
+                            );
+                        },
+                    );
+                }
+                SystemTab::Triage => {
+                    let rep = report.clone();
+                    let sh_t = Rc::clone(&shared);
+                    Column(
+                        body_card,
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(6.0)),
+                        move || {
+                            let s_act = Rc::clone(&sh_t);
+                            Row(
+                                Modifier::empty(),
+                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                move || {
+                                    let sr = Rc::clone(&s_act);
+                                    DeBtn(
+                                        String::from("Refresh Audit"),
+                                        Color::from_rgb_u8(24, 34, 52),
+                                        accent_cyan,
+                                        move || {
+                                            sr.borrow_mut().actions.push(UiAction::RefreshTriage);
+                                        },
+                                    );
+                                    if has_model {
+                                        let sa = Rc::clone(&s_act);
+                                        DeBtn(
+                                            String::from("Diagnose with AI"),
+                                            Color::from_rgb_u8(16, 66, 42),
+                                            accent_green,
+                                            move || {
+                                                sa.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::DiagnoseTriageWithLlm);
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+                            for line in rep.lines() {
+                                let trimmed = line.trim_start();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let color = if trimmed.starts_with("[CRITICAL]") {
+                                    accent_rose
+                                } else if trimmed.starts_with("[WARN]") {
+                                    accent_amber
+                                } else if trimmed.starts_with("[OK]") {
+                                    accent_green
+                                } else if trimmed.ends_with(':') && !line.starts_with(' ') {
+                                    accent_cyan
+                                } else if trimmed.starts_with("sata") {
+                                    text_primary
+                                } else {
+                                    text_muted
+                                };
+                                let sz = if trimmed.starts_with('[')
+                                    || (trimmed.ends_with(':') && !line.starts_with(' '))
+                                {
+                                    13.0
+                                } else {
+                                    11.5
+                                };
+                                Text(String::from(line), Modifier::empty(), de_txt(color, sz));
+                            }
+                        },
+                    );
+                }
+            }
+        },
+    );
+}

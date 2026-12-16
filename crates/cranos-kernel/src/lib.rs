@@ -76,6 +76,8 @@ mod search_index;
 mod serial;
 mod smp;
 mod sync;
+mod system_config;
+mod system_ui;
 mod tls;
 mod tasks;
 mod interactive;
@@ -1697,6 +1699,7 @@ fn kernel_main(
     trace.mark("sandbox");
     if esp_vols > 0 {
         persist::auto_load_if_present();
+        system_config::restore();
         tasks::restore();
         interactive::restore();
         native::restore();
@@ -2537,11 +2540,13 @@ fn kernel_main(
                         match act.as_str() {
                             "open" | "focus" => {
                                 if let Some(id) = app_opt {
-                                    if id == desktop::AppId::Triage
-                                        && shared.borrow().triage_report.is_empty()
-                                    {
-                                        shared.borrow_mut().triage_report =
-                                            forensics::triage_report();
+                                    if id == desktop::AppId::Triage {
+                                        if shared.borrow().triage_report.is_empty() {
+                                            shared.borrow_mut().triage_report =
+                                                forensics::triage_report();
+                                        }
+                                        shared.borrow_mut().storage_snapshot =
+                                            system_config::discover_storage_snapshot();
                                     }
                                     let mut s = shared.borrow_mut();
                                     s.desktop.open_or_focus(id);
@@ -2805,6 +2810,32 @@ fn kernel_main(
                 net::PendingHttpAction::VrSetStream { conn_idx, payload } => {
                     match vr_host::update_stream_config(&payload) {
                         Ok(json_body) => {
+                            let body = format!("{json_body}\n");
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                        Err(err) => {
+                            let body = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&err)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "400 Bad Request",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                net::PendingHttpAction::SystemConfig { conn_idx, payload } => {
+                    match system_config::apply_json_patch(&payload) {
+                        Ok(json_body) => {
+                            shared.borrow_mut().notify();
                             let body = format!("{json_body}\n");
                             net::finish_http_response(
                                 conn_idx,
@@ -3601,9 +3632,11 @@ fn kernel_main(
                     let opening = !shared.borrow().desktop.is_visible(desktop::AppId::Triage);
                     if opening {
                         let rep = forensics::triage_report();
+                        let storage = system_config::discover_storage_snapshot();
                         {
                             let mut s = shared.borrow_mut();
                             s.triage_report = rep;
+                            s.storage_snapshot = storage;
                             s.desktop.open_or_focus(desktop::AppId::Triage);
                             s.scroll_app_to_top(desktop::AppId::Triage);
                             s.notify();
@@ -3621,6 +3654,32 @@ fn kernel_main(
                     s.triage_report = rep;
                     s.scroll_app_to_top(desktop::AppId::Triage);
                     s.notify();
+                }
+                UiAction::RefreshStorage => {
+                    let storage = system_config::discover_storage_snapshot();
+                    let mut s = shared.borrow_mut();
+                    s.storage_snapshot = storage;
+                    s.notify();
+                }
+                UiAction::UpdateConfig(change) => {
+                    match system_config::apply_change(change) {
+                        Ok(_) => {
+                            let storage = system_config::discover_storage_snapshot();
+                            let mut s = shared.borrow_mut();
+                            s.storage_snapshot = storage;
+                            s.desktop.show_toast(
+                                String::from("System configuration saved to ESP"),
+                                cpu::now_nanos(),
+                            );
+                            s.notify();
+                        }
+                        Err(err) => {
+                            let mut s = shared.borrow_mut();
+                            s.desktop
+                                .show_toast(format!("Config save failed: {err}"), cpu::now_nanos());
+                            s.notify();
+                        }
+                    }
                 }
                 UiAction::DiagnoseTriageWithLlm => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) && session.is_some() {
@@ -3661,8 +3720,12 @@ fn kernel_main(
                     }
                 }
                 UiAction::WinOpen(id) => {
-                    if id == desktop::AppId::Triage && shared.borrow().triage_report.is_empty() {
-                        shared.borrow_mut().triage_report = forensics::triage_report();
+                    if id == desktop::AppId::Triage {
+                        if shared.borrow().triage_report.is_empty() {
+                            shared.borrow_mut().triage_report = forensics::triage_report();
+                        }
+                        shared.borrow_mut().storage_snapshot =
+                            system_config::discover_storage_snapshot();
                     }
                     {
                         let mut s = shared.borrow_mut();
@@ -3672,8 +3735,12 @@ fn kernel_main(
                     let _ = raise_builtin_window(&mut ui, id);
                 }
                 UiAction::WinDockClick(id) => {
-                    if id == desktop::AppId::Triage && shared.borrow().triage_report.is_empty() {
-                        shared.borrow_mut().triage_report = forensics::triage_report();
+                    if id == desktop::AppId::Triage {
+                        if shared.borrow().triage_report.is_empty() {
+                            shared.borrow_mut().triage_report = forensics::triage_report();
+                        }
+                        shared.borrow_mut().storage_snapshot =
+                            system_config::discover_storage_snapshot();
                     }
                     let top_builtin = ui
                         .top_normal_window()

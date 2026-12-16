@@ -928,21 +928,35 @@ pub fn GuestView(
                         );
                         continue;
                     }
+                    let prefer_temp = saved && crate::system_config::default_temporary(entry);
                     Row(
                         Modifier::empty(),
                         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(10.)),
                         move || {
                             let open = launch.clone();
+                            let primary_label = if saved {
+                                if prefer_temp {
+                                    format!("{label}    Temporary")
+                                } else {
+                                    format!("{label}    Saved")
+                                }
+                            } else {
+                                label.clone()
+                            };
                             DeBtn(
-                                if saved { format!("{label}    Saved") } else { label.clone() },
+                                primary_label,
                                 Color::from_rgb_u8(33, 88, 149),
                                 ink,
-                                move || open(Some(index), false),
+                                move || open(Some(index), if saved { prefer_temp } else { false }),
                             );
                             if saved {
-                                let scratch = launch.clone();
-                                DeBtn("Temporary".into(), Color::from_rgb_u8(67, 78, 98), ink,
-                                    move || scratch(Some(index), true));
+                                let alt = launch.clone();
+                                DeBtn(
+                                    if prefer_temp { "Saved".into() } else { "Temporary".into() },
+                                    Color::from_rgb_u8(67, 78, 98),
+                                    ink,
+                                    move || alt(Some(index), !prefer_temp),
+                                );
                             }
                         },
                     );

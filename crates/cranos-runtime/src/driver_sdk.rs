@@ -13,6 +13,7 @@ use alloc::{
     vec::Vec,
 };
 
+use crate::block_volume::crc32_ieee;
 use crate::worker::{EACCES, EINVAL, ENOENT, ENOSPC};
 
 /// Driver ABI version ("CRDR" v1.1).
@@ -23,6 +24,124 @@ pub const MAX_DRIVER_DMA_BYTES: usize = 16 << 20;
 pub const MAX_DRIVER_GRANTS: usize = 16;
 /// Maximum queued mediated HID reports per device queue.
 pub const MAX_HID_QUEUE: usize = 64;
+/// Fixed wire size of a serialized [`HidReport`] returned by `DRV_OP_HID_POLL`.
+pub const HID_REPORT_WIRE_LEN: usize = 22;
+/// Fixed wire size of a serialized [`GrantInfoEntry`] returned by `DRV_OP_INFO`.
+pub const GRANT_INFO_WIRE_LEN: usize = 24;
+
+/// `DRV_OP_INFO` capability kind discriminators.
+pub const GRANT_KIND_SIM: u8 = 1;
+pub const GRANT_KIND_USB_HID: u8 = 2;
+pub const GRANT_KIND_PCI_DMA: u8 = 3;
+pub const GRANT_KIND_IRQ: u8 = 4;
+
+/// Persistent driver registry store paths and limits on the EFI System Partition.
+pub const DRIVER_STORE_PATH: &str = "/esp/CRANDRV.DAT";
+pub const DRIVER_STORE_BACKUP_PATH: &str = "/esp/CRANDRV.BAK";
+pub const DRIVER_STORE_MAGIC: &[u8; 8] = b"CRNDRV01";
+pub const MAX_DRIVER_STORE_BYTES: usize = 256 * 1024;
+pub const MAX_INSTALLED_DRIVERS: usize = 32;
+pub const MAX_DRIVER_RECEIPTS: usize = 128;
+
+/// Returns a strict FAT32 8.3 filename (`<8HEX>.DRV`) derived from `elf_sha256`.
+/// Callers always verify the full 256-bit digest after reading the file back.
+pub fn driver_elf_filename(elf_sha256: &[u8; 32]) -> String {
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}.DRV",
+        elf_sha256[0], elf_sha256[1], elf_sha256[2], elf_sha256[3]
+    )
+}
+
+/// Fixed 24-byte wire descriptor of one active capability grant returned by `DRV_OP_INFO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantInfoEntry {
+    pub handle: GrantHandle,
+    pub kind: u8,
+    pub flags: u8,
+    pub param0: u16,
+    pub param1: u16,
+    pub param2: u64,
+}
+
+impl GrantInfoEntry {
+    pub fn from_capability(handle: GrantHandle, cap: DriverCapability) -> Self {
+        match cap {
+            DriverCapability::SimDevice {
+                device_id,
+                max_regs,
+                allow_write,
+            } => Self {
+                handle,
+                kind: GRANT_KIND_SIM,
+                flags: u8::from(allow_write),
+                param0: max_regs,
+                param1: 0,
+                param2: u64::from(device_id),
+            },
+            DriverCapability::UsbHid {
+                vendor_id,
+                product_id,
+                interface,
+            } => Self {
+                handle,
+                kind: GRANT_KIND_USB_HID,
+                flags: interface,
+                param0: vendor_id,
+                param1: product_id,
+                param2: 0,
+            },
+            DriverCapability::PciDma {
+                bus,
+                dev,
+                func,
+                max_dma_bytes,
+                iommu_required,
+            } => Self {
+                handle,
+                kind: GRANT_KIND_PCI_DMA,
+                flags: u8::from(iommu_required),
+                param0: ((u16::from(bus)) << 8)
+                    | (u16::from(dev & 0x1f) << 3)
+                    | u16::from(func & 7),
+                param1: 0,
+                param2: max_dma_bytes as u64,
+            },
+            DriverCapability::IrqNotify { device_id } => Self {
+                handle,
+                kind: GRANT_KIND_IRQ,
+                flags: 0,
+                param0: 0,
+                param1: 0,
+                param2: u64::from(device_id),
+            },
+        }
+    }
+
+    pub fn encode(self) -> [u8; GRANT_INFO_WIRE_LEN] {
+        let mut out = [0u8; GRANT_INFO_WIRE_LEN];
+        out[0..8].copy_from_slice(&self.handle.0.to_le_bytes());
+        out[8] = self.kind;
+        out[9] = self.flags;
+        out[10..12].copy_from_slice(&self.param0.to_le_bytes());
+        out[12..14].copy_from_slice(&self.param1.to_le_bytes());
+        out[16..24].copy_from_slice(&self.param2.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < GRANT_INFO_WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            handle: GrantHandle(u64::from_le_bytes(raw[0..8].try_into().ok()?)),
+            kind: raw[8],
+            flags: raw[9],
+            param0: u16::from_le_bytes(raw[10..12].try_into().ok()?),
+            param1: u16::from_le_bytes(raw[12..14].try_into().ok()?),
+            param2: u64::from_le_bytes(raw[16..24].try_into().ok()?),
+        })
+    }
+}
 
 /// `INT 0x81` `SYS_DRV_OP` sub-operations (`rsi`).
 pub const DRV_OP_INFO: u64 = 1;
@@ -71,9 +190,18 @@ impl GrantHandle {
 /// Hardware target matched by a native driver manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceMatch {
-    Sim { device_id: u32 },
-    UsbHid { vendor_id: u16, product_id: u16, interface: u8 },
-    Pci { vendor_id: u16, device_id: u16 },
+    Sim {
+        device_id: u32,
+    },
+    UsbHid {
+        vendor_id: u16,
+        product_id: u16,
+        interface: u8,
+    },
+    Pci {
+        vendor_id: u16,
+        device_id: u16,
+    },
 }
 
 /// Explicit capability requested by a driver manifest and enforced by the kernel grant table.
@@ -111,6 +239,7 @@ pub enum DriverPolicyError {
     NoCapabilities,
     TooManyCapabilities,
     DuplicateCapability,
+    CapabilityDeviceMismatch,
     InvalidRegisterBounds,
     IommuRequiredForDma,
     DmaBudgetExceeded,
@@ -132,8 +261,8 @@ pub struct DriverManifest {
 }
 
 impl DriverManifest {
-    /// Validates manifest invariants and enforces mandatory IOMMU isolation before any DMA grant.
-    pub fn validate(&self, iommu_available: bool) -> Result<(), DriverPolicyError> {
+    /// Validates structural manifest invariants independent of live IOMMU hardware state.
+    pub fn validate_structural(&self) -> Result<(), DriverPolicyError> {
         if self.name.is_empty()
             || self.name.len() > 64
             || !self
@@ -172,18 +301,66 @@ impl DriverManifest {
             if self.capabilities[..i].contains(cap) {
                 return Err(DriverPolicyError::DuplicateCapability);
             }
-            match *cap {
-                DriverCapability::SimDevice { max_regs, .. } => {
+            match (self.device, *cap) {
+                (
+                    DeviceMatch::Sim { device_id },
+                    DriverCapability::SimDevice {
+                        device_id: cap_id,
+                        max_regs,
+                        ..
+                    },
+                ) => {
+                    if cap_id != device_id {
+                        return Err(DriverPolicyError::CapabilityDeviceMismatch);
+                    }
                     if max_regs == 0 || max_regs > SIM_REG_COUNT {
                         return Err(DriverPolicyError::InvalidRegisterBounds);
                     }
                 }
-                DriverCapability::PciDma {
-                    max_dma_bytes,
-                    iommu_required,
-                    ..
-                } => {
-                    if !iommu_required || !iommu_available {
+                (
+                    DeviceMatch::Sim { device_id },
+                    DriverCapability::IrqNotify { device_id: cap_id },
+                ) => {
+                    if cap_id != device_id {
+                        return Err(DriverPolicyError::CapabilityDeviceMismatch);
+                    }
+                }
+                (
+                    DeviceMatch::UsbHid {
+                        vendor_id,
+                        product_id,
+                        interface,
+                    },
+                    DriverCapability::UsbHid {
+                        vendor_id: cv,
+                        product_id: cp,
+                        interface: ci,
+                    },
+                ) => {
+                    if vendor_id == 0
+                        || product_id == 0
+                        || cv != vendor_id
+                        || cp != product_id
+                        || ci != interface
+                    {
+                        return Err(DriverPolicyError::CapabilityDeviceMismatch);
+                    }
+                }
+                (
+                    DeviceMatch::Pci {
+                        vendor_id,
+                        device_id,
+                    },
+                    DriverCapability::PciDma {
+                        max_dma_bytes,
+                        iommu_required,
+                        ..
+                    },
+                ) => {
+                    if vendor_id == 0 || device_id == 0 {
+                        return Err(DriverPolicyError::CapabilityDeviceMismatch);
+                    }
+                    if !iommu_required {
                         return Err(DriverPolicyError::IommuRequiredForDma);
                     }
                     if max_dma_bytes == 0 || max_dma_bytes > MAX_DRIVER_DMA_BYTES {
@@ -193,13 +370,35 @@ impl DriverManifest {
                         .checked_add(max_dma_bytes)
                         .ok_or(DriverPolicyError::DmaBudgetExceeded)?;
                 }
-                DriverCapability::UsbHid { .. } | DriverCapability::IrqNotify { .. } => {}
+                (
+                    DeviceMatch::Pci {
+                        vendor_id,
+                        device_id,
+                    },
+                    DriverCapability::IrqNotify { .. },
+                ) => {
+                    if vendor_id == 0 || device_id == 0 {
+                        return Err(DriverPolicyError::CapabilityDeviceMismatch);
+                    }
+                }
+                _ => return Err(DriverPolicyError::CapabilityDeviceMismatch),
             }
         }
         if total_dma > self.dma_budget_bytes {
             return Err(DriverPolicyError::DmaBudgetMismatch);
         }
-        if self.dma_budget_bytes > 0 && !iommu_available {
+        Ok(())
+    }
+
+    /// Validates manifest invariants and enforces mandatory IOMMU isolation before any DMA grant.
+    pub fn validate(&self, iommu_available: bool) -> Result<(), DriverPolicyError> {
+        self.validate_structural()?;
+        let requests_dma = self.dma_budget_bytes > 0
+            || self
+                .capabilities
+                .iter()
+                .any(|c| matches!(c, DriverCapability::PciDma { .. }));
+        if requests_dma && !iommu_available {
             return Err(DriverPolicyError::IommuRequiredForDma);
         }
         Ok(())
@@ -368,14 +567,34 @@ impl HidReport {
     }
 
     /// Serializes into a compact 22-byte little-endian wire packet for `DRV_OP_HID_POLL`.
-    pub fn encode(&self) -> [u8; 22] {
-        let mut out = [0u8; 22];
+    pub fn encode(&self) -> [u8; HID_REPORT_WIRE_LEN] {
+        let mut out = [0u8; HID_REPORT_WIRE_LEN];
         out[0..2].copy_from_slice(&self.vendor_id.to_le_bytes());
         out[2..4].copy_from_slice(&self.product_id.to_le_bytes());
         out[4] = self.interface;
         out[5] = self.len;
         out[6..22].copy_from_slice(&self.bytes);
         out
+    }
+
+    /// Decodes a 22-byte little-endian wire packet produced by [`Self::encode`].
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < HID_REPORT_WIRE_LEN {
+            return None;
+        }
+        let len = raw[5];
+        if usize::from(len) > 16 {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&raw[6..22]);
+        Some(Self {
+            vendor_id: u16::from_le_bytes([raw[0], raw[1]]),
+            product_id: u16::from_le_bytes([raw[2], raw[3]]),
+            interface: raw[4],
+            len,
+            bytes,
+        })
     }
 }
 
@@ -387,6 +606,13 @@ pub struct HidQueue {
 }
 
 impl HidQueue {
+    pub const fn new() -> Self {
+        Self {
+            reports: VecDeque::new(),
+            dropped: 0,
+        }
+    }
+
     pub fn push(&mut self, report: HidReport) {
         if self.reports.len() >= MAX_HID_QUEUE {
             self.reports.pop_front();
@@ -395,9 +621,32 @@ impl HidQueue {
         self.reports.push_back(report);
     }
 
+    /// Peeks the oldest report matching the granted `(vendor_id, product_id, interface)` without
+    /// removing it from the queue.
+    pub fn peek_matching(
+        &self,
+        vendor_id: u16,
+        product_id: u16,
+        interface: u8,
+    ) -> Option<HidReport> {
+        self.reports
+            .iter()
+            .find(|r| {
+                (vendor_id == 0 || r.vendor_id == vendor_id)
+                    && (product_id == 0 || r.product_id == product_id)
+                    && r.interface == interface
+            })
+            .copied()
+    }
+
     /// Pops the oldest report matching the granted `(vendor_id, product_id, interface)`.
     /// `0` in `vendor_id` or `product_id` acts as a wildcard only when explicitly granted.
-    pub fn pop_matching(&mut self, vendor_id: u16, product_id: u16, interface: u8) -> Option<HidReport> {
+    pub fn pop_matching(
+        &mut self,
+        vendor_id: u16,
+        product_id: u16,
+        interface: u8,
+    ) -> Option<HidReport> {
         let pos = self.reports.iter().position(|r| {
             (vendor_id == 0 || r.vendor_id == vendor_id)
                 && (product_id == 0 || r.product_id == product_id)
@@ -445,6 +694,41 @@ impl Default for GrantTable {
 }
 
 impl GrantTable {
+    /// Validates `manifest` against `iommu_available` and populates a fresh grant table with every
+    /// declared capability.
+    pub fn from_manifest(
+        manifest: &DriverManifest,
+        iommu_available: bool,
+    ) -> Result<Self, DriverPolicyError> {
+        manifest.validate(iommu_available)?;
+        let mut table = Self::default();
+        for &cap in &manifest.capabilities {
+            table
+                .grant(cap)
+                .map_err(|_| DriverPolicyError::TooManyCapabilities)?;
+        }
+        Ok(table)
+    }
+
+    pub fn record_unauthorized(&mut self) {
+        self.unauthorized_attempts += 1;
+    }
+
+    /// Encodes all active (non-revoked) capability grants into packed [`GrantInfoEntry`] records
+    /// returned by `DRV_OP_INFO`.
+    pub fn encode_active_grants(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (slot, entry) in self.slots.iter().enumerate() {
+            if let Some(entry) = entry
+                && !entry.revoked
+            {
+                let handle = GrantHandle::new(slot as u16, entry.generation);
+                out.extend_from_slice(&GrantInfoEntry::from_capability(handle, entry.cap).encode());
+            }
+        }
+        out
+    }
+
     pub fn grant(&mut self, cap: DriverCapability) -> Result<GrantHandle, i64> {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.is_none() || slot.is_some_and(|e| e.revoked) {
@@ -516,7 +800,9 @@ impl GrantTable {
     pub fn authorize_sim_read(&mut self, handle: GrantHandle, reg: u16) -> Result<u32, i64> {
         match self.lookup(handle)? {
             DriverCapability::SimDevice {
-                device_id, max_regs, ..
+                device_id,
+                max_regs,
+                ..
             } if reg < max_regs => {
                 self.granted_ops += 1;
                 Ok(device_id)
@@ -632,6 +918,22 @@ pub struct DriverRegistry {
 }
 
 impl DriverRegistry {
+    pub const fn new() -> Self {
+        Self {
+            installed: BTreeMap::new(),
+            trial_passed: BTreeMap::new(),
+            receipts: Vec::new(),
+        }
+    }
+
+    fn push_receipt(&mut self, receipt: DriverReceipt) {
+        if self.receipts.len() >= MAX_DRIVER_RECEIPTS {
+            let overflow = self.receipts.len() + 1 - MAX_DRIVER_RECEIPTS;
+            self.receipts.drain(..overflow);
+        }
+        self.receipts.push(receipt);
+    }
+
     pub fn record_trial(
         &mut self,
         manifest: &DriverManifest,
@@ -642,12 +944,14 @@ impl DriverRegistry {
     ) -> Result<(), DriverPolicyError> {
         manifest.validate(iommu_available)?;
         if passed && fault_vector.is_none() {
-            self.trial_passed
-                .insert(manifest.name.clone(), (manifest.revision, manifest.elf_sha256));
+            self.trial_passed.insert(
+                manifest.name.clone(),
+                (manifest.revision, manifest.elf_sha256),
+            );
         } else {
             self.trial_passed.remove(&manifest.name);
         }
-        self.receipts.push(DriverReceipt {
+        self.push_receipt(DriverReceipt {
             action: String::from("trial"),
             driver: manifest.name.clone(),
             revision: manifest.revision,
@@ -657,6 +961,26 @@ impl DriverRegistry {
             detail,
         });
         Ok(())
+    }
+
+    /// Records a kernel-observed lifecycle or recovery receipt (e.g., `boot_restore`, `fault_recovery`).
+    pub fn record_runtime_receipt(
+        &mut self,
+        action: &str,
+        manifest: &DriverManifest,
+        ok: bool,
+        fault_vector: Option<u64>,
+        detail: String,
+    ) {
+        self.push_receipt(DriverReceipt {
+            action: String::from(action),
+            driver: manifest.name.clone(),
+            revision: manifest.revision,
+            elf_sha256: manifest.elf_sha256,
+            ok,
+            fault_vector,
+            detail,
+        });
     }
 
     /// Promotes a driver to installed ONLY if an independent trial receipt passed for the exact
@@ -669,8 +993,16 @@ impl DriverRegistry {
         manifest
             .validate(iommu_available)
             .map_err(|e| format!("manifest policy rejected: {e:?}"))?;
+        if !self.installed.contains_key(&manifest.name)
+            && self.installed.len() >= MAX_INSTALLED_DRIVERS
+        {
+            return Err(String::from("installed driver registry full"));
+        }
         let Some(&(rev, hash)) = self.trial_passed.get(&manifest.name) else {
-            return Err(format!("driver '{}' has no passing trial receipt", manifest.name));
+            return Err(format!(
+                "driver '{}' has no passing trial receipt",
+                manifest.name
+            ));
         };
         if rev != manifest.revision || hash != manifest.elf_sha256 {
             return Err(format!(
@@ -678,7 +1010,19 @@ impl DriverRegistry {
                 manifest.name, manifest.revision
             ));
         }
-        let prev = self.installed.get(&manifest.name).map(|e| e.current.clone());
+        if let Some(existing) = self.installed.get(&manifest.name)
+            && existing.current.revision == manifest.revision
+            && existing.current.elf_sha256 == manifest.elf_sha256
+        {
+            return Err(format!(
+                "driver '{}' revision {} is already installed",
+                manifest.name, manifest.revision
+            ));
+        }
+        let prev = self
+            .installed
+            .get(&manifest.name)
+            .map(|e| e.current.clone());
         let receipt = DriverReceipt {
             action: String::from("install"),
             driver: manifest.name.clone(),
@@ -688,6 +1032,7 @@ impl DriverRegistry {
             fault_vector: None,
             detail: String::from("promoted after verified trial"),
         };
+        self.trial_passed.remove(&manifest.name);
         self.installed.insert(
             manifest.name.clone(),
             InstalledDriver {
@@ -695,7 +1040,7 @@ impl DriverRegistry {
                 previous: prev,
             },
         );
-        self.receipts.push(receipt);
+        self.push_receipt(receipt);
         Ok(())
     }
 
@@ -709,7 +1054,7 @@ impl DriverRegistry {
         let rev = prev.revision;
         let hash = prev.elf_sha256;
         entry.current = prev;
-        self.receipts.push(DriverReceipt {
+        self.push_receipt(DriverReceipt {
             action: String::from("rollback"),
             driver: String::from(name),
             revision: rev,
@@ -721,11 +1066,388 @@ impl DriverRegistry {
         Ok(rev)
     }
 
+    pub fn uninstall(&mut self, name: &str) -> Result<DriverManifest, String> {
+        let Some(removed) = self.installed.remove(name) else {
+            return Err(format!("driver '{name}' is not installed"));
+        };
+        self.trial_passed.remove(name);
+        self.push_receipt(DriverReceipt {
+            action: String::from("uninstall"),
+            driver: String::from(name),
+            revision: removed.current.revision,
+            elf_sha256: removed.current.elf_sha256,
+            ok: true,
+            fault_vector: None,
+            detail: String::from("removed installed driver"),
+        });
+        Ok(removed.current)
+    }
+
     pub fn installed(&self, name: &str) -> Option<&DriverManifest> {
         self.installed.get(name).map(|e| &e.current)
+    }
+
+    pub fn installed_entries(&self) -> Vec<(&DriverManifest, Option<&DriverManifest>)> {
+        self.installed
+            .values()
+            .map(|e| (&e.current, e.previous.as_ref()))
+            .collect()
     }
 
     pub fn receipts(&self) -> &[DriverReceipt] {
         &self.receipts
     }
+
+    /// Serializes installed drivers (with rollback revision) and durable receipts into a
+    /// versioned CRC32-protected binary blob for `/esp/CRANDRV.DAT`.
+    /// Unpromoted trial authorizations are intentionally NOT persisted across reboots.
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        let mut payload = Vec::with_capacity(1024);
+        payload.extend_from_slice(&(self.installed.len() as u32).to_le_bytes());
+        for entry in self.installed.values() {
+            encode_manifest(&mut payload, &entry.current)?;
+            match &entry.previous {
+                Some(prev) => {
+                    payload.push(1);
+                    encode_manifest(&mut payload, prev)?;
+                }
+                None => payload.push(0),
+            }
+        }
+        payload.extend_from_slice(&(self.receipts.len() as u32).to_le_bytes());
+        for r in &self.receipts {
+            push_str(&mut payload, &r.action)?;
+            push_str(&mut payload, &r.driver)?;
+            payload.extend_from_slice(&r.revision.to_le_bytes());
+            payload.extend_from_slice(&r.elf_sha256);
+            payload.push(u8::from(r.ok));
+            match r.fault_vector {
+                Some(v) => {
+                    payload.push(1);
+                    payload.extend_from_slice(&v.to_le_bytes());
+                }
+                None => payload.push(0),
+            }
+            push_str(&mut payload, &r.detail)?;
+        }
+        if 12 + payload.len() > MAX_DRIVER_STORE_BYTES {
+            return Err("driver registry exceeds 256 KiB store limit");
+        }
+        let crc = crc32_ieee(&payload);
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(DRIVER_STORE_MAGIC);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&payload);
+        Ok(out)
+    }
+
+    /// Decodes and validates a persisted driver registry blob.
+    pub fn decode(raw: &[u8]) -> Result<Self, &'static str> {
+        if raw.len() < 12 || raw.len() > MAX_DRIVER_STORE_BYTES {
+            return Err("invalid driver store size");
+        }
+        if &raw[0..8] != DRIVER_STORE_MAGIC {
+            return Err("driver store magic mismatch");
+        }
+        let expected_crc = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let payload = &raw[12..];
+        if crc32_ieee(payload) != expected_crc {
+            return Err("driver store CRC32 mismatch");
+        }
+        let mut pos = 0usize;
+        let installed_count = read_u32(payload, &mut pos)? as usize;
+        if installed_count > MAX_INSTALLED_DRIVERS {
+            return Err("too many installed drivers in store");
+        }
+        let mut installed = BTreeMap::new();
+        for _ in 0..installed_count {
+            let current = decode_manifest(payload, &mut pos)?;
+            current
+                .validate_structural()
+                .map_err(|_| "corrupt installed driver manifest")?;
+            let has_prev = read_u8(payload, &mut pos)?;
+            let previous = match has_prev {
+                0 => None,
+                1 => {
+                    let prev = decode_manifest(payload, &mut pos)?;
+                    prev.validate_structural()
+                        .map_err(|_| "corrupt rollback driver manifest")?;
+                    if prev.name != current.name {
+                        return Err("rollback manifest name mismatch");
+                    }
+                    Some(prev)
+                }
+                _ => return Err("invalid rollback presence flag"),
+            };
+            if installed.contains_key(&current.name) {
+                return Err("duplicate installed driver name in store");
+            }
+            installed.insert(current.name.clone(), InstalledDriver { current, previous });
+        }
+        let receipt_count = read_u32(payload, &mut pos)? as usize;
+        if receipt_count > MAX_DRIVER_RECEIPTS {
+            return Err("too many receipts in driver store");
+        }
+        let mut receipts = Vec::with_capacity(receipt_count);
+        for _ in 0..receipt_count {
+            let action = read_str(payload, &mut pos)?;
+            let driver = read_str(payload, &mut pos)?;
+            let revision = read_u32(payload, &mut pos)?;
+            let elf_sha256 = read_hash(payload, &mut pos)?;
+            let ok = match read_u8(payload, &mut pos)? {
+                0 => false,
+                1 => true,
+                _ => return Err("invalid receipt ok flag"),
+            };
+            let fault_vector = match read_u8(payload, &mut pos)? {
+                0 => None,
+                1 => Some(read_u64(payload, &mut pos)?),
+                _ => return Err("invalid receipt fault flag"),
+            };
+            let detail = read_str(payload, &mut pos)?;
+            receipts.push(DriverReceipt {
+                action,
+                driver,
+                revision,
+                elf_sha256,
+                ok,
+                fault_vector,
+                detail,
+            });
+        }
+        if pos != payload.len() {
+            return Err("trailing bytes in driver store");
+        }
+        Ok(Self {
+            installed,
+            trial_passed: BTreeMap::new(),
+            receipts,
+        })
+    }
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), &'static str> {
+    let len = u16::try_from(s.len()).map_err(|_| "driver store string too long")?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    if out.len() > MAX_DRIVER_STORE_BYTES {
+        return Err("driver registry exceeds 256 KiB store limit");
+    }
+    Ok(())
+}
+
+fn read_u8(data: &[u8], pos: &mut usize) -> Result<u8, &'static str> {
+    let b = *data.get(*pos).ok_or("truncated driver store")?;
+    *pos += 1;
+    Ok(b)
+}
+
+fn read_u16(data: &[u8], pos: &mut usize) -> Result<u16, &'static str> {
+    let end = pos.checked_add(2).ok_or("truncated driver store")?;
+    let slice = data.get(*pos..end).ok_or("truncated driver store")?;
+    *pos = end;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32(data: &[u8], pos: &mut usize) -> Result<u32, &'static str> {
+    let end = pos.checked_add(4).ok_or("truncated driver store")?;
+    let slice = data.get(*pos..end).ok_or("truncated driver store")?;
+    *pos = end;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64(data: &[u8], pos: &mut usize) -> Result<u64, &'static str> {
+    let end = pos.checked_add(8).ok_or("truncated driver store")?;
+    let slice = data.get(*pos..end).ok_or("truncated driver store")?;
+    *pos = end;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_hash(data: &[u8], pos: &mut usize) -> Result<[u8; 32], &'static str> {
+    let end = pos.checked_add(32).ok_or("truncated driver store")?;
+    let slice = data.get(*pos..end).ok_or("truncated driver store")?;
+    *pos = end;
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(slice);
+    Ok(hash)
+}
+
+fn read_str(data: &[u8], pos: &mut usize) -> Result<String, &'static str> {
+    let len = usize::from(read_u16(data, pos)?);
+    let end = pos
+        .checked_add(len)
+        .ok_or("truncated driver store string")?;
+    let slice = data.get(*pos..end).ok_or("truncated driver store string")?;
+    *pos = end;
+    core::str::from_utf8(slice)
+        .map(String::from)
+        .map_err(|_| "invalid UTF-8 in driver store")
+}
+
+fn encode_manifest(out: &mut Vec<u8>, m: &DriverManifest) -> Result<(), &'static str> {
+    push_str(out, &m.name)?;
+    out.extend_from_slice(&m.abi_version.to_le_bytes());
+    out.extend_from_slice(&m.revision.to_le_bytes());
+    match m.rollback_revision {
+        Some(r) => {
+            out.push(1);
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&m.source_sha256);
+    out.extend_from_slice(&m.elf_sha256);
+    match m.device {
+        DeviceMatch::Sim { device_id } => {
+            out.push(1);
+            out.extend_from_slice(&device_id.to_le_bytes());
+        }
+        DeviceMatch::UsbHid {
+            vendor_id,
+            product_id,
+            interface,
+        } => {
+            out.push(2);
+            out.extend_from_slice(&vendor_id.to_le_bytes());
+            out.extend_from_slice(&product_id.to_le_bytes());
+            out.push(interface);
+        }
+        DeviceMatch::Pci {
+            vendor_id,
+            device_id,
+        } => {
+            out.push(3);
+            out.extend_from_slice(&vendor_id.to_le_bytes());
+            out.extend_from_slice(&device_id.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&(m.dma_budget_bytes as u64).to_le_bytes());
+    let cap_count = u8::try_from(m.capabilities.len()).map_err(|_| "too many capabilities")?;
+    out.push(cap_count);
+    for cap in &m.capabilities {
+        match *cap {
+            DriverCapability::SimDevice {
+                device_id,
+                max_regs,
+                allow_write,
+            } => {
+                out.push(GRANT_KIND_SIM);
+                out.extend_from_slice(&device_id.to_le_bytes());
+                out.extend_from_slice(&max_regs.to_le_bytes());
+                out.push(u8::from(allow_write));
+            }
+            DriverCapability::UsbHid {
+                vendor_id,
+                product_id,
+                interface,
+            } => {
+                out.push(GRANT_KIND_USB_HID);
+                out.extend_from_slice(&vendor_id.to_le_bytes());
+                out.extend_from_slice(&product_id.to_le_bytes());
+                out.push(interface);
+            }
+            DriverCapability::PciDma {
+                bus,
+                dev,
+                func,
+                max_dma_bytes,
+                iommu_required,
+            } => {
+                out.push(GRANT_KIND_PCI_DMA);
+                out.push(bus);
+                out.push(dev);
+                out.push(func);
+                out.extend_from_slice(&(max_dma_bytes as u64).to_le_bytes());
+                out.push(u8::from(iommu_required));
+            }
+            DriverCapability::IrqNotify { device_id } => {
+                out.push(GRANT_KIND_IRQ);
+                out.extend_from_slice(&device_id.to_le_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_manifest(data: &[u8], pos: &mut usize) -> Result<DriverManifest, &'static str> {
+    let name = read_str(data, pos)?;
+    let abi_version = read_u64(data, pos)?;
+    let revision = read_u32(data, pos)?;
+    let rollback_revision = match read_u8(data, pos)? {
+        0 => None,
+        1 => Some(read_u32(data, pos)?),
+        _ => return Err("invalid rollback flag"),
+    };
+    let source_sha256 = read_hash(data, pos)?;
+    let elf_sha256 = read_hash(data, pos)?;
+    let device = match read_u8(data, pos)? {
+        1 => DeviceMatch::Sim {
+            device_id: read_u32(data, pos)?,
+        },
+        2 => DeviceMatch::UsbHid {
+            vendor_id: read_u16(data, pos)?,
+            product_id: read_u16(data, pos)?,
+            interface: read_u8(data, pos)?,
+        },
+        3 => DeviceMatch::Pci {
+            vendor_id: read_u16(data, pos)?,
+            device_id: read_u16(data, pos)?,
+        },
+        _ => return Err("invalid device match tag"),
+    };
+    let dma_budget_bytes =
+        usize::try_from(read_u64(data, pos)?).map_err(|_| "dma budget overflow")?;
+    let cap_count = usize::from(read_u8(data, pos)?);
+    if cap_count > MAX_DRIVER_GRANTS {
+        return Err("too many capabilities in manifest");
+    }
+    let mut capabilities = Vec::with_capacity(cap_count);
+    for _ in 0..cap_count {
+        let cap = match read_u8(data, pos)? {
+            GRANT_KIND_SIM => DriverCapability::SimDevice {
+                device_id: read_u32(data, pos)?,
+                max_regs: read_u16(data, pos)?,
+                allow_write: match read_u8(data, pos)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err("invalid allow_write flag"),
+                },
+            },
+            GRANT_KIND_USB_HID => DriverCapability::UsbHid {
+                vendor_id: read_u16(data, pos)?,
+                product_id: read_u16(data, pos)?,
+                interface: read_u8(data, pos)?,
+            },
+            GRANT_KIND_PCI_DMA => DriverCapability::PciDma {
+                bus: read_u8(data, pos)?,
+                dev: read_u8(data, pos)?,
+                func: read_u8(data, pos)?,
+                max_dma_bytes: usize::try_from(read_u64(data, pos)?)
+                    .map_err(|_| "pci dma size overflow")?,
+                iommu_required: match read_u8(data, pos)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err("invalid iommu_required flag"),
+                },
+            },
+            GRANT_KIND_IRQ => DriverCapability::IrqNotify {
+                device_id: read_u32(data, pos)?,
+            },
+            _ => return Err("invalid capability tag"),
+        };
+        capabilities.push(cap);
+    }
+    Ok(DriverManifest {
+        name,
+        abi_version,
+        revision,
+        rollback_revision,
+        source_sha256,
+        elf_sha256,
+        device,
+        capabilities,
+        dma_budget_bytes,
+    })
 }

@@ -2926,6 +2926,62 @@ impl NetStack {
             let id = crate::tools::extract_json_u64(body_part, "id").unwrap_or(0);
             let body = crate::worker::cancel_json(id);
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/drivers" {
+            let body = crate::driver_host::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/drivers/receipts" {
+            let body = crate::driver_host::receipts_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/drivers/status" {
+            let id = query_param(path, "id")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let body = crate::driver_host::job_status_json(id);
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/drivers/trial" {
+            match crate::driver_host::trial_json(body_part) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/drivers/cancel" {
+            let id = crate::tools::extract_json_u64(body_part, "id").unwrap_or(0);
+            let body = crate::driver_host::cancel_json(id);
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/drivers/install" {
+            match crate::driver_host::install_json(body_part) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/drivers/rollback" {
+            match crate::driver_host::rollback_json(body_part) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/drivers/uninstall" {
+            match crate::driver_host::uninstall_json(body_part) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/drivers/fault" {
+            match crate::driver_host::fault_json(body_part) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "POST" && path_base == "/vm/probe" {
             match crate::svm::run_vmrun_probe() {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),

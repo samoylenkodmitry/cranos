@@ -133,7 +133,14 @@ pub fn argc() -> i64 {
 }
 
 pub fn argv(index: usize, buf: &mut [u8]) -> i64 {
-    unsafe { syscall3(SYS_ARGV, index as u64, buf.as_mut_ptr() as u64, buf.len() as u64) }
+    unsafe {
+        syscall3(
+            SYS_ARGV,
+            index as u64,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+        )
+    }
 }
 
 pub fn getenv(key: &str, buf: &mut [u8]) -> i64 {
@@ -174,4 +181,57 @@ pub fn spawn_wait(req: &[u8], out: &mut [u8]) -> i64 {
             out.len() as u64,
         )
     }
+}
+
+pub fn drv_op(handle: u64, op: u64, arg0: u64, arg1: u64) -> i64 {
+    unsafe { syscall4(SYS_DRV_OP, handle, op, arg0, arg1) }
+}
+
+pub fn drv_info(out: &mut [u8]) -> i64 {
+    drv_op(
+        0,
+        cranos_runtime::driver_sdk::DRV_OP_INFO,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+    )
+}
+
+pub fn drv_reg_read(handle: u64, reg: u16) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_REG_READ,
+        u64::from(reg),
+        0,
+    )
+}
+
+pub fn drv_reg_write(handle: u64, reg: u16, value: u32) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_REG_WRITE,
+        u64::from(reg),
+        u64::from(value),
+    )
+}
+
+pub fn drv_irq_poll(handle: u64) -> i64 {
+    drv_op(handle, cranos_runtime::driver_sdk::DRV_OP_IRQ_POLL, 0, 0)
+}
+
+pub fn drv_dma_request(handle: u64, bytes: usize) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_DMA_REQUEST,
+        bytes as u64,
+        0,
+    )
+}
+
+pub fn drv_hid_poll(handle: u64, out: &mut [u8]) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_HID_POLL,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+    )
 }

@@ -89,6 +89,7 @@ mod guest_volume;
 mod services;
 mod process;
 mod worker;
+mod driver_host;
 mod toolchain;
 mod tools;
 mod ui;
@@ -1716,6 +1717,7 @@ fn kernel_main(
         tasks::restore();
         interactive::restore();
         native::restore();
+        driver_host::restore();
         live_window::restore_catalog();
     }
     trace.mark("catalog");
@@ -2090,7 +2092,7 @@ fn kernel_main(
 
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
-        let guest_busy = tools::poll_guest() | worker::poll_worker();
+        let guest_busy = tools::poll_guest() | worker::poll_worker() | driver_host::poll();
         if terminal_build.as_ref().is_some_and(tools::is_build_complete)
             && let Some((inv, outcome)) = terminal_build.take().and_then(tools::take_completed_build)
         {

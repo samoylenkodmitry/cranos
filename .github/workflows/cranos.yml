@@ -130,7 +130,7 @@ jobs:
           "$RUNNER_TEMP/wl-late-test"
           bash -n scripts/venus_test/queue_launch.sh
           cc -Wall -Wextra -Werror scripts/venus_test/wl_observer.c -o "$RUNNER_TEMP/cranos-wl-observer"
-          python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_linux_homes.py scripts/test_venus_guest.py scripts/venus_test/stage_scroll.py scripts/build_native_rustc.py scripts/test_build_native_rustc.py scripts/test_native_linker_boot.py scripts/test_native_compiler_boot.py scripts/test_native_offline_boot.py
+          python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_linux_homes.py scripts/test_venus_guest.py scripts/venus_test/stage_scroll.py scripts/build_native_rustc.py scripts/test_build_native_rustc.py scripts/test_native_linker_boot.py scripts/test_native_compiler_boot.py scripts/test_native_offline_boot.py scripts/test_driver_boot.py
           python3 scripts/test_build_native_rustc.py
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"
@@ -202,6 +202,7 @@ jobs:
             python3 scripts/test_scheduler_boot.py --efi dist/cranos.efi --app dist/schedule.elf \
               --stalled dist/stalled.elf --capture "$RUNNER_TEMP/scheduling"
             python3 scripts/test_worker_boot.py --efi dist/cranos.efi --worker dist/worker.elf
+            python3 scripts/test_driver_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf
             volume="$RUNNER_TEMP/toolchain.img"
             worker="$RUNNER_TEMP/toolchain.elf"
             pin=$(python3 scripts/pack_toolchain.py "$volume")
@@ -214,6 +215,8 @@ jobs:
           else
             python3 scripts/test_worker_boot.py --efi dist/cranos.efi --worker dist/worker.elf \
               --cancel-rounds 10 --skip-timing
+            python3 scripts/test_driver_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf \
+              --fault-rounds 10 --skip-timing
             echo "The timing and input boot tests run with KVM" >> "$GITHUB_STEP_SUMMARY"
           fi
       - run: CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh

@@ -601,6 +601,9 @@ def main() -> None:
         st, body = post_json("/tool", {"name": "hw_diag", "memtest_mb": 16})
         assert st == 200 and "PASS (0 errors)" in body and "SMBIOS" in body, f"POST /tool hw_diag failed: {st} {body}"
 
+        st, body = post_json("/tool", {"name": "net_diag", "action": "ping", "target": "10.0.2.2"})
+        assert st == 200 and "/4 replies" in body and "0/4 replies" not in body, body
+
         st, body = post_json("/tool", {"name": "net_diag", "action": "wol", "target": "aa:bb:cc:dd:ee:ff"})
         assert st == 200 and "WoL magic packet sent" in body, f"POST /tool wol failed: {st} {body}"
 
@@ -980,7 +983,7 @@ def main() -> None:
         assert "[ntfs] Mounted ntfs0" in full, "kernel NTFS driver did not mount WINRESCUE partition"
         assert "[net] Ready Intel e1000" in full and "IP=10.0.2.15" in full, "bare-metal Ethernet e1000 or DHCP failed"
         assert "[selftest] CranScript + list_files(/cranos)=" in full, "CranScript or list_files self-test failed"
-        assert "[selftest] Rescue+Forensics+Net verified (SMART+ErrLog+MCA+PCIe+SMBIOS+ACPI+grep+ICMP)" in full, "v0.9 rescue+forensics self-test failed"
+        assert "[selftest] Rescue+Forensics verified (SMART+ErrLog+MCA+PCIe+SMBIOS+ACPI+grep)" in full, "v0.9 rescue+forensics self-test failed"
         assert "[selftest] 3D/canvas/HDA primitives verified" in full, "3D/canvas/HDA primitive self-test failed"
         assert "[ext4] Discovered 1 .gguf model(s)" in full, "kernel ext4 did not discover GGUF model"
         assert "[CRANOS_READY]" in full and "model_loaded=false" in full, "CranOS did not fast-boot into Model Chooser"

@@ -53,3 +53,29 @@ The script prints the median and nearest-rank p95. KVM and software
 emulation belong in separate reports. Physical cold starts and warm
 restarts each need a separate set of samples. The desktop must also work
 when a configured service is unavailable.
+
+## Network readiness
+
+The desktop starts while Ethernet negotiates a link. The network service
+checks candidate controllers for up to 4.2 seconds. Each desktop poll can
+advance the address exchange. A DHCP offer alone cannot assign an address.
+The client applies the existing static fallback after a timeout or rejection.
+A machine without a fallback retries acquisition in the background.
+
+The first NIC log line describes the driver. The IP field can still read
+`unassigned`. Remote clients need the address from the DHCP lease or the
+static fallback. The `net_diag` renewal command now returns the start status
+of the exchange. The old address remains active until a new ACK arrives.
+The `info` command reports the current address.
+
+The KVM check uses virtual Ethernet devices and boots from disposable media.
+
+```sh
+python3 scripts/test_network_boot.py --efi dist/cranos.efi
+```
+
+The test sends a virtual key press through QEMU while the link is down.
+The desktop must open System and Triage. The test reconnects the link,
+checks HTTP access and renews the lease. A separate boot uses an isolated
+Ethernet hub with no DHCP server. The test checks the longest gap across a
+retry. Another boot verifies the configured fallback.

@@ -134,7 +134,7 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, memory_mib=4096, volumes=(), virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None, no_vnc=False, nvme_monitor=None):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, memory_mib=4096, volumes=(), virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None, no_vnc=False, nvme_monitor=None, netdev=None, before_start=None):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -168,8 +168,8 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         "-drive", f"if=pflash,format=raw,file={variables}",
         "-drive", f"id=esp,if=none,format=raw,file={image}{esp_limit}",
         "-device", "nvme,drive=esp,serial=TASKTEST",
-        "-netdev", f"user,id=n,restrict={'off' if allow_web else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080{extra}",
-        "-device", "e1000,netdev=n", "-vga", "std", "-display", "none",
+        "-netdev", netdev or f"user,id=n,restrict={'off' if allow_web else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080{extra}",
+        "-device", "e1000,netdev=n,id=ethernet", "-vga", "std", "-display", "none",
         "-serial", f"file:{log}", "-monitor", "none", "-no-reboot",
     ]
     if model_disk is not None:
@@ -188,6 +188,8 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
     if audio_capture is not None:
         cmd.extend(["-audiodev", f"wav,id=record,out.frequency=48000,path={audio_capture}",
                     "-device", "intel-hda", "-device", "hda-output,audiodev=record"])
+    if before_start:
+        cmd.extend(["-S", "-qmp", f"unix:{tmp}/boot.qmp,server=on,wait=off"])
     proc = subprocess.Popen(cmd)
 
     def wait_for(condition, timeout=35):
@@ -223,8 +225,15 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         wait_for(matches)
 
     try:
+        if before_start:
+            before_start(tmp / "boot.qmp")
         text = wait_for(lambda t: "[CRANOS_READY]" in t, 180)
         ready = re.search(r"\[CRANOS_READY\].*model_loaded=(\w+)", text)
+        if before_start is None:
+            # Network clients require an address. The desktop now starts even
+            # when the NIC has no link. Older images log the IP at NIC init.
+            wait_for(lambda t: any(line.startswith("[net] ") and "IP=10.0.2.15" in line
+                                   for line in t.splitlines()), timeout=90)
         if console_token is not None:
             # User networking can accept TCP even when CranOS drops the SYN.
             # Complete the RFB 3.8 exchange through ServerInit on enabled boots.

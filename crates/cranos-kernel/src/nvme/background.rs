@@ -15,7 +15,6 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
 pub(super) struct Slot {
     command: Option<Command>,
-    failed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -35,9 +34,6 @@ struct Command {
 
 impl Slot {
     pub(super) fn check_idle(&self) -> Result<()> {
-        if self.failed {
-            return Err("NVMe queue retired");
-        }
         if self.command.is_some() {
             return Err("NVMe queue busy");
         }
@@ -56,23 +52,14 @@ impl NvmeController {
         reply: Reply,
     ) -> Result<()> {
         self.background.check_idle()?;
-        let mut cmd = NvmeCmd::ZERO;
-        cmd.cdw0 = if write { 1 } else { 2 };
-        cmd.nsid = nsid;
-        cmd.cdw10 = (offset / sector) as u32;
-        cmd.cdw11 = ((offset / sector) as u64 >> 32) as u32;
-        cmd.cdw12 = (data.len() / sector - 1) as u32;
-        cmd.prp1 = self.bounce_phys;
-        let pages = data.len() / PAGE;
-        if pages == 2 {
-            cmd.prp2 = cmd.prp1 + PAGE as u64;
-        } else if pages > 2 {
-            let list = self.prp_list_phys as *mut u64;
-            for i in 1..pages {
-                unsafe { list.add(i - 1).write_volatile(cmd.prp1 + (i * PAGE) as u64) };
-            }
-            cmd.prp2 = self.prp_list_phys;
-        }
+        self.io_q.prepare()?;
+        let cmd = self.transfer_command(
+            nsid,
+            sector,
+            (offset / sector) as u64,
+            data.len() / sector,
+            write,
+        )?;
         if write {
             unsafe {
                 core::ptr::copy_nonoverlapping(data.as_ptr(), cmd.prp1 as *mut u8, data.len())
@@ -100,7 +87,8 @@ impl NvmeController {
         while self.progress_io() {
             core::hint::spin_loop();
         }
-        self.background.check_idle()
+        self.background.check_idle()?;
+        self.io_q.prepare()
     }
 
     fn progress_io(&mut self) -> bool {
@@ -110,13 +98,12 @@ impl NvmeController {
         let result = match self.io_q.completion(command.cid) {
             None if cpu::now_nanos() < command.deadline => return true,
             None => {
-                // A timed-out command may still own the DMA buffer. Keep the
-                // queue and buffer out of circulation until controller reset.
-                self.background.failed = true;
+                self.io_q
+                    .timeout(command.cid, matches!(command.op, Operation::Read(_)));
                 Err("NVMe command timeout")
             }
             Some(Err(error)) => {
-                self.background.failed = true;
+                self.io_q.retire();
                 Err(error)
             }
             Some(Ok(_)) => match command.op {

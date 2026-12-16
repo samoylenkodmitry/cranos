@@ -1,5 +1,5 @@
 //! Pure `no_std + alloc` IEEE 802.11 Wi-Fi protocol, WPA2-PSK/CCMP cryptography,
-//! STA MLME state machine, and crash-safe redacted Wi-Fi profile storage.
+//! STA MLME state machine, and CRC-checked redacted Wi-Fi profile codec.
 
 pub mod crypto;
 pub mod eapol;

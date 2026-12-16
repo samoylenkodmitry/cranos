@@ -5,6 +5,32 @@ The 50 ms experiment starts when the firmware returns success from
 The earlier power-on interval needs a firmware record or an external
 measurement. CranOS cannot infer that interval from the kernel uptime.
 
+## Loader work
+
+The loader keeps a linear 1920 by 1080 console when it already has one.
+Otherwise it stops the mode search at the first suitable 1920 by 1080
+candidate. The firmware owns the active mode. The loader releases each
+temporary result of [GOP QueryMode](https://github.com/tianocore/edk2/blob/master/MdePkg/Include/Protocol/GraphicsOutput.h).
+The console retains failure reports and the trial slot messages.
+
+The embedded kernel and Slot B use the same ELF reader. The reader checks
+the load ranges and entry address before it requests pages. It copies
+ordered segments directly into those pages and clears every gap including
+the last page tail. It clears the whole allocation first when segments
+overlap or appear out of order.
+
+The slot test needs the default release kernel and the cadence application
+from the build commands below.
+
+```sh
+python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel
+```
+
+The first boot verifies the trial watchdog and application presentation.
+The second boot supplies an incomplete ELF with matching size and checksum
+metadata. The loader must fall back to the embedded kernel. The test opens
+the launcher and runs the application again.
+
 ## Clock and compatibility
 
 The loader keeps the existing `BootInfo` layout and passes its address in

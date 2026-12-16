@@ -23,7 +23,7 @@ use uefi::{
     EFI_MEMORY_MAPPED_IO, EFI_SUCCESS, FILE_INFO_ID, FILE_MODE_READ, FileInfoHeader, FileProtocol,
     GRAPHICS_OUTPUT_PROTOCOL_GUID, GraphicsOutputProtocol, Handle, MemoryDescriptor,
     SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, SMBIOS3_TABLE_GUID, SMBIOS_TABLE_GUID,
-    SimpleFileSystemProtocol, Status, SystemTable, print_ascii, print_hex, print_u64,
+    SimpleFileSystemProtocol, Status, SystemTable, print_ascii, print_u64,
 };
 
 // Embedded higher-half bare-metal kernel ELF (set by scripts/build.sh).
@@ -70,7 +70,20 @@ fn find_smbios_table(st: &SystemTable) -> u64 {
     0
 }
 
-fn init_gop(bs: &BootServices, st: &SystemTable) -> Result<FramebufferInfo, &'static str> {
+fn linear_format(info: &uefi::GraphicsOutputModeInformation) -> Option<PixelFormat> {
+    match info.pixel_format {
+        0 => Some(PixelFormat::Rgbx8),
+        1 => Some(PixelFormat::Bgrx8),
+        2 => match info.pixel_information {
+            [0xff, 0xff00, 0xff0000, _] => Some(PixelFormat::Rgbx8),
+            [0xff0000, 0xff00, 0xff, _] => Some(PixelFormat::Bgrx8),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn init_gop(bs: &BootServices) -> Result<FramebufferInfo, &'static str> {
     let mut gop_ptr: *mut c_void = core::ptr::null_mut();
     let status = (bs.locate_protocol)(
         &GRAPHICS_OUTPUT_PROTOCOL_GUID,
@@ -81,33 +94,48 @@ fn init_gop(bs: &BootServices, st: &SystemTable) -> Result<FramebufferInfo, &'st
         return Err("GOP protocol not found");
     }
     let gop = gop_ptr as *mut GraphicsOutputProtocol;
-    let mode_ptr = unsafe { (*gop).mode };
-    let max_mode = unsafe { (*mode_ptr).max_mode };
-
-    // Choose best 32-bit linear mode: prefer 1280x800 or 1280x720 or 1920x1080
-    // (1280x800/1280x720/1920x1080 gives crisp UI and fast CPU blitting).
+    // Preserve the current mode if it already has the highest score.
+    let current = unsafe { (*gop).mode.as_ref() }.ok_or("missing GOP mode")?;
+    let preferred = !current.info.is_null()
+        && current.size_of_info >= size_of::<uefi::GraphicsOutputModeInformation>()
+        && unsafe {
+            let info = &*current.info;
+            linear_format(info).is_some()
+                && (info.horizontal_resolution, info.vertical_resolution) == (1920, 1080)
+        };
     let mut best_mode: Option<u32> = None;
     let mut best_score: i64 = -1;
 
-    for m in 0..max_mode {
+    let queries = if preferred { 0 } else { current.max_mode };
+    for m in 0..queries {
         let mut info_size = 0usize;
         let mut info_ptr: *const uefi::GraphicsOutputModeInformation = core::ptr::null();
         let qs = unsafe { ((*gop).query_mode)(gop, m, &mut info_size, &mut info_ptr) };
         if qs != EFI_SUCCESS || info_ptr.is_null() {
             continue;
         }
-        let info = unsafe { &*info_ptr };
-        if info.pixel_format != 0 && info.pixel_format != 1 {
+        // QueryMode returns a separate pool allocation even for modes
+        // we cannot use. The current mode above belongs to the firmware.
+        let candidate = (info_size >= size_of::<uefi::GraphicsOutputModeInformation>()).then(|| {
+            let info = unsafe { &*info_ptr };
+            (
+                info.horizontal_resolution,
+                info.vertical_resolution,
+                linear_format(info),
+            )
+        });
+        (bs.free_pool)(info_ptr.cast_mut().cast());
+        let Some((w, h, Some(_))) = candidate else {
             continue;
-        }
-        let w = info.horizontal_resolution;
-        let h = info.vertical_resolution;
+        };
         if w < 800 || h < 600 || w > 3840 || h > 2160 {
             continue;
         }
-        let score: i64 = if (w, h) == (1920, 1080) {
-            10_500_000
-        } else if (w, h) == (1280, 800) || (w, h) == (1280, 720) {
+        if (w, h) == (1920, 1080) {
+            best_mode = Some(m);
+            break;
+        }
+        let score: i64 = if (w, h) == (1280, 800) || (w, h) == (1280, 720) {
             10_000_000
         } else if (w, h) == (1280, 1024) {
             9_000_000
@@ -132,20 +160,12 @@ fn init_gop(bs: &BootServices, st: &SystemTable) -> Result<FramebufferInfo, &'st
         }
     }
 
-    let mode = unsafe { &*(*gop).mode };
+    let mode = unsafe { (*gop).mode.as_ref() }.ok_or("missing active GOP mode")?;
+    if mode.info.is_null() || mode.size_of_info < size_of::<uefi::GraphicsOutputModeInformation>() {
+        return Err("missing active GOP information");
+    }
     let info = unsafe { &*mode.info };
-    let format = match info.pixel_format {
-        0 => PixelFormat::Rgbx8,
-        _ => PixelFormat::Bgrx8,
-    };
-
-    print_ascii(st, "[cranos-boot] GOP ");
-    print_u64(st, info.horizontal_resolution as u64);
-    print_ascii(st, "x");
-    print_u64(st, info.vertical_resolution as u64);
-    print_ascii(st, " fb=");
-    print_hex(st, mode.frame_buffer_base);
-    print_ascii(st, "\n");
+    let format = linear_format(info).ok_or("no linear RGB or BGR framebuffer")?;
 
     Ok(FramebufferInfo {
         phys_addr: mode.frame_buffer_base,
@@ -748,9 +768,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
 
     // Disable the 5-minute UEFI watchdog immediately.
     let _ = (bs.set_watchdog_timer)(0, 0, 0, core::ptr::null());
-    print_ascii(st, "\n[cranos-boot] CranOS UEFI Stage 1\n");
+    print_ascii(st, "[cranos-boot]\n");
 
-    let fb = match init_gop(bs, st) {
+    let fb = match init_gop(bs) {
         Ok(fb) => fb,
         Err(msg) => {
             print_ascii(st, "[cranos-boot] FATAL GOP: ");
@@ -765,12 +785,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     let acpi_rsdp = find_acpi_rsdp(st);
     let smbios_addr = find_smbios_table(st);
     let uefi_rt_addr = st.runtime_services as u64;
-    print_ascii(st, "[cranos-boot] ACPI RSDP=");
-    print_hex(st, acpi_rsdp);
-    print_ascii(st, " SMBIOS=");
-    print_hex(st, smbios_addr);
-    print_ascii(st, "\n");
-
     // Keep FAT32 USB `/model.gguf` support for standalone USB boot sticks;
     // NVMe ext4 models are discovered & loaded on demand by cranos-kernel's
     // bare-metal PCIe NVMe driver and Model Chooser UI so boot completes in < 1s!
@@ -780,13 +794,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         collect_ventoy_os_param(bs, st);
 
     let model = try_load_fat_model(bs, st);
-    if model.is_none() {
-        print_ascii(
-            st,
-            "[cranos-boot] Fast boot: deferring SSD model discovery to kernel Model Chooser\n",
-        );
-    }
-
     let slot_b = slot_ab::try_load_slot_b(bs, st);
     let (kernel, active_slot) = if let Some(ref sb) = slot_b {
         match elf::load_kernel_elf(bs, sb.as_slice()) {
@@ -833,14 +840,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     {
         let _ = (bs.free_pages)(sb.phys_addr, sb.pages);
     }
-    print_ascii(st, "[cranos-boot] Kernel ELF entry=");
-    print_hex(st, kernel.entry_virt);
-    print_ascii(st, " phys=");
-    print_hex(st, kernel.phys_base);
-    print_ascii(st, " size=");
-    print_u64(st, kernel.size);
-    print_ascii(st, "\n");
-
     let (pci_tag, pci_roots) = pci::roots(bs);
 
     // Pre-allocate BootInfo, copied MemoryRegion table, and UEFI memory map scratch
@@ -920,8 +919,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             }
         }
     };
-
-    print_ascii(st, "[cranos-boot] Exiting UEFI Boot Services...\n");
 
     // Final GetMemoryMap + ExitBootServices retry loop (no allocations inside!).
     let mut region_count: usize;

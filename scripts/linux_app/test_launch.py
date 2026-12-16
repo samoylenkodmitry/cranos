@@ -1154,10 +1154,43 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             self.assertIn("DXVK_CONFIG=dxvk.enableDebugUtils=True", lines[1])
             self.assertNotIn("[vrserver.exe]", lines[1])
 
-            # 2. Cached ActiveRuntime in system.reg skips redundant wine reg add (without grep in PATH).
+            # 2. Unrelated or 32-bit sections in system.reg must NOT match the 64-bit Khronos key.
+            for decoy_reg in (
+                '[Software\\\\Unrelated] 12345\n'
+                '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
+                '[Software\\\\Wow6432Node\\\\Khronos\\\\OpenXR\\\\1] 12345\n'
+                '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
+                '[Software\\\\Khronos\\\\OpenXR\\\\1] 12345\n'
+                '#arch=win32\n'
+                '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
+            ):
+                wine_log.unlink(missing_ok=True)
+                (prefix / "system.reg").write_text(decoy_reg, encoding="utf-8")
+                # Direct mode must still run wine reg add for the 64-bit Khronos key.
+                res_decoy_oxr = subprocess.run(
+                    ["bash", str(script)], text=True, capture_output=True,
+                    env=dict(base_env, CRANVR_OPENVR="opencomposite"), timeout=8,
+                )
+                self.assertEqual(res_decoy_oxr.returncode, 0, res_decoy_oxr.stderr)
+                decoy_oxr_lines = wine_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(decoy_oxr_lines), 2, (decoy_reg, decoy_oxr_lines))
+                self.assertIn(r"reg add HKLM\SOFTWARE\Khronos\OpenXR\1", decoy_oxr_lines[0])
+                # SteamVR mode must NOT overwrite an unrelated 64-bit Khronos key.
+                wine_log.unlink()
+                res_decoy_svr = subprocess.run(
+                    ["bash", str(script)], text=True, capture_output=True,
+                    env=dict(base_env, CRANVR_OPENVR="steamvr"), timeout=8,
+                )
+                self.assertEqual(res_decoy_svr.returncode, 0, res_decoy_svr.stderr)
+                decoy_svr_lines = wine_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(decoy_svr_lines), 1, (decoy_reg, decoy_svr_lines))
+                self.assertIn("explorer.exe", decoy_svr_lines[0])
+
+            # 3. Cached 64-bit ActiveRuntime in system.reg skips redundant wine reg add (without grep in PATH).
             wine_log.unlink()
             (prefix / "system.reg").write_text(
-                '[Software\\\\Khronos\\\\OpenXR\\\\1]\n'
+                '[Software\\\\Khronos\\\\OpenXR\\\\1] 1734340000\n'
+                '#arch=win64\n'
                 '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
                 encoding="utf-8",
             )
@@ -1167,7 +1200,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             self.assertEqual(len(lines2), 1, lines2)
             self.assertIn("explorer.exe", lines2[0])
 
-            # 3. CRANVR_OPENVR=steamvr selects SteamVR explicitly and restores OpenXR ActiveRuntime.
+            # 4. CRANVR_OPENVR=steamvr selects SteamVR explicitly and restores OpenXR ActiveRuntime.
             wine_log.unlink()
             steamvr_env = dict(base_env, CRANVR_OPENVR="steamvr")
             res3 = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=steamvr_env, timeout=8)
@@ -1185,7 +1218,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             self.assertIn("XR_JSON=|", lines3[1])
             self.assertIn("DXVK_CONFIG=[vrserver.exe];dxvk.enableDebugUtils=True", lines3[1])
 
-            # 4. If steamxr_win64.json is absent, SteamVR mode deletes stale basalt ActiveRuntime.
+            # 5. If steamxr_win64.json is absent, SteamVR mode deletes stale basalt ActiveRuntime and propagates failure.
             wine_log.unlink()
             (steam_dir / "steamapps/common/SteamVR/steamxr_win64.json").unlink()
             res3b = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=steamvr_env, timeout=8)
@@ -1194,7 +1227,53 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             self.assertEqual(len(lines3b), 2, lines3b)
             self.assertIn(r"reg delete HKLM\SOFTWARE\Khronos\OpenXR\1 /v ActiveRuntime /f", lines3b[0])
 
-            # 5. Invalid CRANVR_OPENVR and missing explicit runtimes fail closed (78).
+            wine_log.unlink()
+            fake_wine.write_text(
+                f"#!/bin/bash\n"
+                f"printf 'ARGS=%s\\n' \"$*\" >> '{wine_log}'\n"
+                f"if [[ $1 == reg && $2 == delete ]]; then exit 42; fi\n"
+                f"exit 0\n",
+                encoding="utf-8",
+            )
+            res3c = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=steamvr_env, timeout=8)
+            self.assertEqual(res3c.returncode, 42, (res3c.stdout, res3c.stderr))
+            lines3c = wine_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines3c), 1, lines3c)
+            fake_wine.write_text(
+                f"#!/bin/bash\n"
+                f"printf 'ARGS=%s|DXVK_SLOTS=%s|XR_JSON=%s|DXVK_CONFIG=%s\\n' \"$*\" \"${{CRANVR_DXVK_SLOTS:-}}\" \"${{XR_RUNTIME_JSON:-}}\" \"${{DXVK_CONFIG:-}}\" >> '{wine_log}'\n"
+                f"exit 0\n",
+                encoding="utf-8",
+            )
+
+            # 6. Explicit CRANVR_OPENVR without valid encoder/transport/host fails closed (78),
+            #    while ordinary non-VR Steam launch (CRANVR_OPENVR unset) still succeeds.
+            for bad_transport in (
+                dict(base_env, CRANOS_NVENC_DEVICE="", CRANVR_OPENVR="steamvr"),
+                dict(base_env, CRANOS_VR_PORT="", CRANVR_OPENVR="opencomposite"),
+            ):
+                wine_log.unlink(missing_ok=True)
+                res_notrans = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=bad_transport, timeout=8)
+                self.assertEqual(res_notrans.returncode, 78, (bad_transport, res_notrans.stdout, res_notrans.stderr))
+                self.assertFalse(wine_log.exists())
+            fake_host.chmod(0o644)
+            try:
+                wine_log.unlink(missing_ok=True)
+                res_nohost = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=steamvr_env, timeout=8)
+                self.assertEqual(res_nohost.returncode, 78, (res_nohost.stdout, res_nohost.stderr))
+                self.assertFalse(wine_log.exists())
+            finally:
+                fake_host.chmod(0o755)
+            non_vr_env = {
+                "PATH": self._packaged_path(bin_dir),
+                "WINEPREFIX": str(prefix),
+            }
+            wine_log.unlink(missing_ok=True)
+            res_plain = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=non_vr_env, timeout=8)
+            self.assertEqual(res_plain.returncode, 0, res_plain.stderr)
+            self.assertIn("explorer.exe", wine_log.read_text(encoding="utf-8"))
+
+            # 7. Invalid CRANVR_OPENVR and missing explicit runtimes fail closed (78).
             wine_log.unlink()
             bad_env = dict(base_env, CRANVR_OPENVR="bogus")
             res4 = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=bad_env, timeout=8)

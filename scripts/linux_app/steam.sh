@@ -99,21 +99,42 @@ write_vrpath_if_changed() {
     fi
 }
 
-OPENXR_DIRECT_REG_NEEDLE='"ActiveRuntime"="C:\\cranvr\\basalt\\basalt_openxr.json"'
+OPENXR_DIRECT_REG_VALUE='"ActiveRuntime"="C:\\cranvr\\basalt\\basalt_openxr.json"'
 
-system_reg_contains() {
-    local sys_reg="$1" needle="$2"
+system_reg_active_runtime_is_basalt() {
+    local sys_reg="$1"
     [[ -f $sys_reg ]] || return 1
-    local text
-    text=$(<"$sys_reg")
-    [[ $text == *"$needle"* ]]
+    local in_section=0
+    local line
+    local sec_re='^\[[Ss][Oo][Ff][Tt][Ww][Aa][Rr][Ee]\\\\[Kk][Hh][Rr][Oo][Nn][Oo][Ss]\\\\[Oo][Pp][Ee][Nn][Xx][Rr]\\\\1\]([[:space:]]|$)'
+    while IFS= read -r line || [[ -n $line ]]; do
+        line="${line%$'\r'}"
+        if [[ $line == '['* ]]; then
+            if [[ $line =~ $sec_re ]]; then
+                in_section=1
+            else
+                in_section=0
+            fi
+            continue
+        fi
+        if (( in_section )); then
+            if [[ $line == '#arch=win32'* ]]; then
+                in_section=0
+                continue
+            fi
+            if [[ $line == "$OPENXR_DIRECT_REG_VALUE" ]]; then
+                return 0
+            fi
+        fi
+    done < "$sys_reg"
+    return 1
 }
 
 register_openxr_direct_runtime() {
     local expected='{"jsonid": "vrpathreg", "runtime": ["C:\\cranvr\\opencomposite"], "version": 1}'
     write_vrpath_if_changed "$expected"
     local sys_reg="$WINEPREFIX/system.reg"
-    if ! system_reg_contains "$sys_reg" "$OPENXR_DIRECT_REG_NEEDLE"; then
+    if ! system_reg_active_runtime_is_basalt "$sys_reg"; then
         wine reg add 'HKLM\SOFTWARE\Khronos\OpenXR\1' /v ActiveRuntime /t REG_SZ \
             /d 'C:\cranvr\basalt\basalt_openxr.json' /f >/dev/null
     fi
@@ -127,12 +148,12 @@ register_steamvr_driver() {
         local expected='{"config": ["C:\\Program Files (x86)\\Steam\\config"], "external_drivers": ["C:\\cranvr\\steamvr"], "jsonid": "vrpathreg", "log": ["C:\\Program Files (x86)\\Steam\\logs"], "runtime": ["C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR"], "version": 1}'
         write_vrpath_if_changed "$expected"
         local sys_reg="$WINEPREFIX/system.reg"
-        if system_reg_contains "$sys_reg" "$OPENXR_DIRECT_REG_NEEDLE"; then
+        if system_reg_active_runtime_is_basalt "$sys_reg"; then
             if [[ -f "$steamvr_dir/steamxr_win64.json" ]]; then
                 wine reg add 'HKLM\SOFTWARE\Khronos\OpenXR\1' /v ActiveRuntime /t REG_SZ \
                     /d 'C:\Program Files (x86)\Steam\steamapps\common\SteamVR\steamxr_win64.json' /f >/dev/null
             else
-                wine reg delete 'HKLM\SOFTWARE\Khronos\OpenXR\1' /v ActiveRuntime /f >/dev/null || true
+                wine reg delete 'HKLM\SOFTWARE\Khronos\OpenXR\1' /v ActiveRuntime /f >/dev/null
             fi
         fi
     fi
@@ -201,6 +222,10 @@ if [[ ${CRANOS_VR_BUS:-0} == 1 || -n ${CRANOS_VR_BUS_DEVICE:-} ]]; then
     vr_transport=(--cranos-vr-bus "$CRANOS_VR_BUS_DEVICE")
 elif [[ ${#vr_backend_args[@]} -gt 0 && -n ${CRANOS_VR_PORT:-} && -x /usr/bin/cranvr-nvenc-host ]]; then
     vr_transport=(--port "$CRANOS_VR_PORT")
+fi
+if [[ ${#vr_transport[@]} -eq 0 && -n ${CRANVR_OPENVR:-} ]]; then
+    echo "steam.sh: CRANVR_OPENVR='${CRANVR_OPENVR}' requires a valid VR encoder, transport, and cranvr-nvenc-host" >&2
+    exit 78
 fi
 if [[ ${#vr_transport[@]} -gt 0 ]]; then
     vr_runtime=$(select_vr_runtime)

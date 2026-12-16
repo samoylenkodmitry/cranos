@@ -164,6 +164,24 @@ fn selection_errors_precede_io_and_cancellation_drops_partial_grants() {
 }
 
 #[test]
+fn grant_preflights_workspace_capacity_and_namespace_before_io() {
+    let mut store = Memory::default();
+    let index = manifest(&mut store);
+    let mut full = Workspace::new(1, 10);
+    full.insert("existing", vec![]).unwrap();
+    assert!(run(index.grant(&mut store, full, &["empty"])).is_err());
+    for path in ["crate", "crate/lib.rs", "crate/lib.rs/child"] {
+        let mut ws = Workspace::default();
+        ws.insert(path, vec![]).unwrap();
+        assert!(run(index.grant(&mut store, ws, &["crate/lib.rs"])).is_err());
+    }
+    let mut ws = Workspace::default();
+    ws.mkdir("crate/lib.rs").unwrap();
+    assert!(run(index.grant(&mut store, ws, &["crate/lib.rs"])).is_err());
+    assert_eq!(store.reads, 1, "only the index should have been loaded");
+}
+
+#[test]
 fn cached_grants_allow_cancellation_before_and_during_io() {
     let mut store = Memory {
         cached: true,

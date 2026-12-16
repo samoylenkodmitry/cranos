@@ -165,6 +165,9 @@ impl Index {
         if paths.is_empty() || paths.len() > self.files.len() {
             return Err("invalid source selection");
         }
+        if paths.len() > workspace.remaining_files() {
+            return Err("source file count exceeds quota");
+        }
         let mut selected = BTreeSet::new();
         let mut remaining = workspace.remaining_bytes();
         for (i, &path) in paths.iter().enumerate() {
@@ -174,6 +177,13 @@ impl Index {
             let file = self.find(path).ok_or("unknown source path")?;
             if !selected.insert(path) || workspace.get(path).is_some() {
                 return Err("duplicate source selection");
+            }
+            if workspace.is_dir(path)
+                || path
+                    .match_indices('/')
+                    .any(|(n, _)| workspace.get(&path[..n]).is_some())
+            {
+                return Err("source path conflicts with workspace");
             }
             remaining = remaining
                 .checked_sub(file.size)

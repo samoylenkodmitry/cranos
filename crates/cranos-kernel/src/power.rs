@@ -14,12 +14,12 @@
 
 use alloc::format;
 use alloc::string::String;
-use core::arch::asm;
 use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::cpu;
 use crate::kprintln;
+use crate::pci::{pci_read32, pci_write32};
 use crate::serial::{inb, outb};
 use crate::smp;
 use cranos_runtime::power_policy::{
@@ -27,9 +27,6 @@ use cranos_runtime::power_policy::{
     select_fan_curves, select_pstate,
 };
 pub use cranos_runtime::power_policy::PowerProfile;
-
-const PCI_CONFIG_ADDR: u16 = 0xCF8;
-const PCI_CONFIG_DATA: u16 = 0xCFC;
 
 // AMD Zen hardware P-state & boost MSRs
 const MSR_AMD_HWCR: u32 = 0xC001_0015;
@@ -140,44 +137,6 @@ static LAST_GPU_POLL_NS: AtomicU64 = AtomicU64::new(0);
 static FORCE_TICK: AtomicBool = AtomicBool::new(false);
 // 0 = P0+boost, 1 = P0 no-boost, 2 = P1 no-boost, 3 = P2 no-boost
 static THERMAL_TIER: AtomicU8 = AtomicU8::new(0);
-
-#[inline]
-unsafe fn outl(port: u16, val: u32) {
-    unsafe { asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags)) };
-}
-
-#[inline]
-unsafe fn inl(port: u16) -> u32 {
-    let val: u32;
-    unsafe { asm!("in eax, dx", in("dx") port, out("eax") val, options(nomem, nostack, preserves_flags)) };
-    val
-}
-
-fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    let _guard = crate::sync::PCI_CF8_LOCK.lock();
-    let addr = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        inl(PCI_CONFIG_DATA)
-    }
-}
-
-fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
-    let _guard = crate::sync::PCI_CF8_LOCK.lock();
-    let addr = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        outl(PCI_CONFIG_DATA, val);
-    }
-}
 
 fn ec_wait_ibf_clear() -> bool {
     for _ in 0..40_000 {

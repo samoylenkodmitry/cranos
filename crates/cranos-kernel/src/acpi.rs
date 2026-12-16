@@ -186,9 +186,9 @@ pub fn try_fadt_reset() -> bool {
                 let func = ((addr >> 16) & 0x07) as u8;
                 let reg = (addr & 0xFF) as u8;
                 let shift = ((reg & 3) as u32) * 8;
-                let cur = crate::nvme::pci_read32(0, dev, func, reg & 0xFC);
+                let cur = crate::pci::pci_read32(0, dev, func, reg & 0xFC);
                 let next = (cur & !(0xFFu32 << shift)) | ((value as u32) << shift);
-                crate::nvme::pci_write32(0, dev, func, reg & 0xFC, next);
+                crate::pci::pci_write32(0, dev, func, reg & 0xFC, next);
             }
             _ => return false,
         }

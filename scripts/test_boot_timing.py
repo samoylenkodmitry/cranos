@@ -15,7 +15,7 @@ from make_usb_image import build_image
 from test_rust_app import Desktop
 from test_task_boot import probe
 
-PHASES = ("entry cpu memory smp barriers ps2 i2c usb nvme sata sandbox audio "
+PHASES = ("entry cpu memory smp barriers ps2 i2c pci usb nvme sata sandbox audio "
           "catalog volumes network discovery diagnostics ui ui_tests frame ready dispatch").split()
 
 

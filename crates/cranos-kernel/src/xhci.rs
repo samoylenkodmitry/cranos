@@ -1,5 +1,4 @@
 use alloc::vec::Vec;
-use core::arch::asm;
 use core::sync::atomic::{Ordering, fence};
 
 use cranos_runtime::hid_mouse::MouseReport;
@@ -9,47 +8,7 @@ use crate::cpu;
 use crate::input::{self, InputEvent};
 use crate::kprintln;
 use crate::mem;
-
-const PCI_CONFIG_ADDR: u16 = 0xCF8;
-const PCI_CONFIG_DATA: u16 = 0xCFC;
-
-#[inline]
-unsafe fn outl(port: u16, val: u32) {
-    unsafe { asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags)) };
-}
-
-#[inline]
-unsafe fn inl(port: u16) -> u32 {
-    let val: u32;
-    unsafe { asm!("in eax, dx", in("dx") port, out("eax") val, options(nomem, nostack, preserves_flags)) };
-    val
-}
-
-fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    let _guard = crate::sync::PCI_CF8_LOCK.lock();
-    let addr = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        inl(PCI_CONFIG_DATA)
-    }
-}
-
-fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
-    let _guard = crate::sync::PCI_CF8_LOCK.lock();
-    let addr = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        outl(PCI_CONFIG_DATA, val);
-    }
-}
+use crate::pci::{self, pci_read32, pci_write32};
 
 const INTEL_XHCI_USB2PR: u8 = 0xD0;
 const INTEL_XHCI_USB2PRM: u8 = 0xD4;
@@ -84,68 +43,35 @@ struct PciXhci {
     bar0: u64,
 }
 
-fn find_all_xhci_pci() -> (Vec<PciXhci>, bool) {
+fn find_all_xhci_pci(devices: &[pci::Device]) -> (Vec<PciXhci>, bool) {
     let mut found = Vec::new();
     let mut has_intel_ehci = false;
-    for bus in 0..=255u8 {
-        for dev in 0..32u8 {
-            for func in 0..8u8 {
-                let id = pci_read32(bus, dev, func, 0x00);
-                if id == 0xFFFF_FFFF || id == 0 {
-                    if func == 0 {
-                        break;
-                    }
-                    continue;
-                }
-                let class_reg = pci_read32(bus, dev, func, 0x08);
-                let class = (class_reg >> 24) as u8;
-                let subclass = ((class_reg >> 16) & 0xFF) as u8;
-                let prog_if = ((class_reg >> 8) & 0xFF) as u8;
-                let vendor = (id & 0xFFFF) as u16;
-                if class == 0x0C && subclass == 0x03 && prog_if == 0x20 && vendor == PCI_VENDOR_INTEL {
-                    has_intel_ehci = true;
-                }
-                if class == 0x0C && subclass == 0x03 && prog_if == 0x30 {
-                    let device = (id >> 16) as u16;
-                    let subsys = pci_read32(bus, dev, func, 0x2C);
-                    let subsystem_vendor = (subsys & 0xFFFF) as u16;
-                    let subsystem_device = (subsys >> 16) as u16;
-
-                    // Enable Memory Space + Bus Master
-                    let cmd = pci_read32(bus, dev, func, 0x04);
-                    pci_write32(bus, dev, func, 0x04, cmd | 0x06);
-
-                    let bar0_lo = pci_read32(bus, dev, func, 0x10);
-                    let is_64 = ((bar0_lo >> 1) & 0x3) == 2;
-                    let bar0_hi = if is_64 {
-                        pci_read32(bus, dev, func, 0x14)
-                    } else {
-                        0
-                    };
-                    let bar0 = ((bar0_hi as u64) << 32) | ((bar0_lo & !0xF) as u64);
-                    if bar0 != 0 {
-                        found.push(PciXhci {
-                            bus,
-                            dev,
-                            func,
-                            id: XhciPciId {
-                                vendor,
-                                device,
-                                subsystem_vendor,
-                                subsystem_device,
-                            },
-                            bar0,
-                        });
-                    }
-                }
-                if func == 0 {
-                    let hdr = (pci_read32(bus, dev, 0, 0x0C) >> 16) as u8;
-                    if (hdr & 0x80) == 0 {
-                        break;
-                    }
-                }
-            }
+    for d in devices {
+        if d.class != 0x0C || d.subclass != 0x03 {
+            continue;
         }
+        if d.prog_if == 0x20 && d.vendor == PCI_VENDOR_INTEL {
+            has_intel_ehci = true;
+        }
+        if d.prog_if != 0x30 || d.bar0_is_io || d.bar0 == 0 {
+            continue;
+        }
+        let subsys = pci_read32(d.bus, d.dev, d.func, 0x2C);
+        let cmd = pci_read32(d.bus, d.dev, d.func, 0x04);
+        // Enable memory space and bus mastering without clearing status bits.
+        pci_write32(d.bus, d.dev, d.func, 0x04, (cmd & 0xFFFF) | 0x06);
+        found.push(PciXhci {
+            bus: d.bus,
+            dev: d.dev,
+            func: d.func,
+            id: XhciPciId {
+                vendor: d.vendor,
+                device: d.device,
+                subsystem_vendor: subsys as u16,
+                subsystem_device: (subsys >> 16) as u16,
+            },
+            bar0: d.bar0,
+        });
     }
     (found, has_intel_ehci)
 }
@@ -3645,8 +3571,8 @@ fn init_one(pci: PciXhci, has_intel_ehci: bool, pml4_phys: u64) -> Option<XhciCo
     Some(ctrl)
 }
 
-pub fn init(pml4_phys: u64) -> (usize, usize) {
-    let (controllers, has_intel_ehci) = find_all_xhci_pci();
+pub fn init(pml4_phys: u64, devices: &[pci::Device]) -> (usize, usize) {
+    let (controllers, has_intel_ehci) = find_all_xhci_pci(devices);
     if controllers.is_empty() {
         kprintln!("[xhci] No xHCI controller found on PCI");
         return (0, 0);
@@ -3692,7 +3618,7 @@ pub fn shutdown() {
                 }
                 core::hint::spin_loop();
             }
-            crate::nvme::pci_disable_bus_master(ctrl.pci_loc.0, ctrl.pci_loc.1, ctrl.pci_loc.2);
+            pci::pci_disable_bus_master(ctrl.pci_loc.0, ctrl.pci_loc.1, ctrl.pci_loc.2);
         }
     }
 }

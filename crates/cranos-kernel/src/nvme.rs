@@ -1,58 +1,21 @@
 //! Pure bare-metal PCIe NVMe Express 1.4 driver for CranOS.
 //!
-//! Enumerates all PCIe devices (also exposed to the `pci_list` LLM tool), initializes
-//! every NVMe controller in polling mode with Admin + I/O queues, and streams blocks
-//! through controller-owned DMA buffers.
+//! Each NVMe controller uses polling mode for its admin and I/O queues.
+//! Blocks stream through controller-owned DMA buffers.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::arch::asm;
 
 use crate::cpu;
 use crate::kprintln;
 use crate::mem;
+use crate::pci::{Device, pci_disable_bus_master, pci_read32, pci_write32};
 pub(crate) mod background;
 mod io;
 mod queue;
 use queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
-
-const PCI_CONFIG_ADDR: u16 = 0xCF8;
-const PCI_CONFIG_DATA: u16 = 0xCFC;
-
-#[derive(Clone, Debug)]
-pub struct PciDeviceInfo {
-    pub bus: u8,
-    pub dev: u8,
-    pub func: u8,
-    pub vendor: u16,
-    pub device: u16,
-    pub class: u8,
-    pub subclass: u8,
-    pub prog_if: u8,
-    pub bar0: u64,
-}
-
-impl PciDeviceInfo {
-    pub fn class_name(&self) -> &'static str {
-        match (self.class, self.subclass, self.prog_if) {
-            (0x01, 0x08, 0x02) => "NVMe SSD",
-            (0x01, 0x06, _) => "SATA AHCI",
-            (0x02, 0x00, _) => "Ethernet NIC",
-            (0x02, 0x80, _) => "Wi-Fi Controller",
-            (0x03, 0x00, _) => "VGA / GPU",
-            (0x03, 0x02, _) => "3D GPU",
-            (0x04, 0x03, _) => "HD Audio",
-            (0x06, 0x00, _) => "Host Bridge",
-            (0x06, 0x01, _) => "ISA/LPC Bridge",
-            (0x06, 0x04, _) => "PCIe Bridge",
-            (0x0C, 0x03, 0x30) => "USB xHCI",
-            (0x0C, 0x05, _) => "SMBus",
-            _ => "PCI Device",
-        }
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct NvmeDiskInfo {
@@ -86,54 +49,8 @@ struct NvmeNamespace {
     total_sectors: u64,
 }
 
-static mut PCI_DEVICES: Vec<PciDeviceInfo> = Vec::new();
 static mut NVME_CTRLS: Vec<NvmeController> = Vec::new();
 static mut NVME_DISKS: Vec<NvmeNamespace> = Vec::new();
-
-#[inline]
-unsafe fn outl(port: u16, val: u32) {
-    unsafe { asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags)) };
-}
-
-#[inline]
-unsafe fn inl(port: u16) -> u32 {
-    let val: u32;
-    unsafe { asm!("in eax, dx", in("dx") port, out("eax") val, options(nomem, nostack, preserves_flags)) };
-    val
-}
-
-pub(crate) fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    let _guard = crate::sync::PCI_CF8_LOCK.lock();
-    let addr = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        inl(PCI_CONFIG_DATA)
-    }
-}
-
-pub(crate) fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
-    let _guard = crate::sync::PCI_CF8_LOCK.lock();
-    let addr = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        outl(PCI_CONFIG_DATA, val);
-    }
-}
-
-/// Clears PCI Bus Master Enable (`bit 2`) and sets Interrupt Disable (`bit 10`)
-/// without writing `1` to upper-16 W1C PCI Status bits.
-pub(crate) fn pci_disable_bus_master(bus: u8, dev: u8, func: u8) {
-    let cmd = pci_read32(bus, dev, func, 0x04) & 0x0000_FFFF;
-    pci_write32(bus, dev, func, 0x04, (cmd & !0x0004) | 0x0400);
-}
 
 /// Sends NVMe normal shutdown notification (`CC.SHN = 0b01`) to every active controller,
 /// waits bounded for `CSTS.SHST == 0b10`, and disables PCI bus-master DMA before reboot.
@@ -182,66 +99,11 @@ fn wr64(addr: u64, val: u64) {
     wr32(addr + 4, (val >> 32) as u32);
 }
 
-fn scan_pci_bus() -> Vec<PciDeviceInfo> {
-    let mut list = Vec::new();
-    for bus in 0..=255u8 {
-        for dev in 0..32u8 {
-            for func in 0..8u8 {
-                let id = pci_read32(bus, dev, func, 0x00);
-                if id == 0xFFFF_FFFF || id == 0 {
-                    if func == 0 {
-                        break;
-                    }
-                    continue;
-                }
-                let class_reg = pci_read32(bus, dev, func, 0x08);
-                let class = (class_reg >> 24) as u8;
-                let subclass = ((class_reg >> 16) & 0xFF) as u8;
-                let prog_if = ((class_reg >> 8) & 0xFF) as u8;
-
-                let bar0_lo = pci_read32(bus, dev, func, 0x10);
-                let is_io = (bar0_lo & 1) != 0;
-                let bar0 = if is_io {
-                    (bar0_lo & !0x3) as u64
-                } else {
-                    let is_64 = ((bar0_lo >> 1) & 0x3) == 2;
-                    let bar0_hi = if is_64 {
-                        pci_read32(bus, dev, func, 0x14)
-                    } else {
-                        0
-                    };
-                    ((bar0_hi as u64) << 32) | ((bar0_lo & !0xF) as u64)
-                };
-
-                list.push(PciDeviceInfo {
-                    bus,
-                    dev,
-                    func,
-                    vendor: (id & 0xFFFF) as u16,
-                    device: (id >> 16) as u16,
-                    class,
-                    subclass,
-                    prog_if,
-                    bar0,
-                });
-
-                if func == 0 {
-                    let hdr = (pci_read32(bus, dev, 0, 0x0C) >> 16) as u8;
-                    if (hdr & 0x80) == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    list
-}
-
 fn init_one_nvme(
-    pci: &PciDeviceInfo,
+    pci: &Device,
     pml4_phys: u64,
 ) -> Option<(NvmeController, Vec<(u32, usize, u64)>)> {
-    if pci.bar0 == 0 {
+    if pci.bar0_is_io || pci.bar0 == 0 {
         return None;
     }
     // Enable Memory Space (bit 1), Bus Master (bit 2), Interrupt Disable (bit 10)
@@ -462,14 +324,13 @@ fn init_one_nvme(
     ))
 }
 
-/// Enumerates all PCI devices and initializes every PCIe NVMe SSD controller.
+/// Initializes every PCIe NVMe SSD controller in the boot inventory.
 /// Returns the number of active NVMe disk namespaces discovered.
-pub fn init(pml4_phys: u64) -> usize {
-    let all_pci = scan_pci_bus();
+pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
     let mut ctrls = Vec::new();
     let mut disks = Vec::new();
 
-    for dev in &all_pci {
+    for dev in all_pci {
         if dev.class == 0x01 && dev.subclass == 0x08 && dev.prog_if == 0x02 {
             if let Some((ctrl, nss)) = init_one_nvme(dev, pml4_phys) {
                 let ctrl_idx = ctrls.len();
@@ -495,15 +356,10 @@ pub fn init(pml4_phys: u64) -> usize {
     );
 
     unsafe {
-        PCI_DEVICES = all_pci;
         NVME_CTRLS = ctrls;
         NVME_DISKS = disks;
     }
     disk_count
-}
-
-pub fn pci_devices() -> Vec<PciDeviceInfo> {
-    unsafe { (*(&raw const PCI_DEVICES)).clone() }
 }
 
 pub fn disk_count() -> usize {

@@ -346,7 +346,7 @@ fn ensure_init() -> Result<&'static mut VirtioGpuState, String> {
         .first()
         .ok_or_else(|| String::from("no virtio-gpu-pci (0x1AF4:0x1050) device detected"))?;
     let cmd = ring0::pci_read32(bus, dev, func, 0x04);
-    crate::nvme::pci_write32(bus, dev, func, 0x04, cmd | 0x0406);
+    crate::pci::pci_write32(bus, dev, func, 0x04, cmd | 0x0406);
     let (c_pa, c_len, n_pa, n_len, n_mult) = find_modern_caps(bus, dev, func)?;
     ring0::map_mmio_uc(c_pa & !0xFFFu64, ((c_pa & 0xFFF) + c_len + 0xFFF) & !0xFFFu64)
         .map_err(String::from)?;

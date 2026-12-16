@@ -27,6 +27,7 @@ claim. QEMU instruction counting provides a virtual clock.
 | `BOOT_US loader` | Loader entry through the successful firmware exit, including retries |
 | `BOOT_US entry` | Firmware exit to the kernel entry sample |
 | `BOOT_US cpu` through `ui_tests` | Cumulative completion times from the same origin. Subtract adjacent fields to isolate each phase. |
+| `BOOT_US pci` | End of shared PCI discovery. Subtract `i2c` to isolate the inventory scan. The `usb` and `nvme` intervals now measure driver setup on that inventory. |
 | `BOOT_US frame` | First full desktop framebuffer update |
 | `BOOT_US ready` | End of startup work after the first frame, including configured model loading |
 | `BOOT_US dispatch` | Start of the first regular desktop input dispatch |
@@ -82,3 +83,25 @@ checks HTTP access and renews the lease. A second case connects only the
 second controller after the fast polling window expires. A separate boot uses an isolated
 Ethernet hub with no DHCP server. The test checks the longest gap across a
 retry. Another boot verifies the configured fallback.
+
+## Verify PCI discovery
+
+The kernel scans all 256 buses of segment zero once before it starts USB
+and NVMe. The inventory records the boot addresses. Drivers read live
+configuration registers for operations that depend on current state.
+
+The following test puts one xHCI controller on function one of a shared
+slot. A bridge leads to the second controller. The test checks the USB
+keyboard binding and the NVMe boot volume. It queries the inventory over
+Ethernet. A second boot replaces NVMe with a SATA disk and checks that
+the same USB and network devices work. The SATA check covers AHCI disk
+detection. The FAT32 driver still mounts EFI partitions only on NVMe.
+A regular timing boot also covers a machine without xHCI.
+
+```sh
+python3 scripts/test_pci_boot.py --efi dist/cranos.efi
+```
+
+QEMU builds with the `pci_cfg_read` log backend can also count accesses
+to the last empty slot. The additional `--trace-reads` option expects
+one read there with the Q35 test topology and OVMF.

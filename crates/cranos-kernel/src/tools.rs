@@ -1664,7 +1664,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 };
             }
             let show_all = extract_json_bool(json_payload, "all").unwrap_or(false);
-            let devs = nvme::pci_devices();
+            let devs = crate::pci::devices();
             let filtered: Vec<_> = devs
                 .iter()
                 .filter(|d| show_all || d.class != 0x06)

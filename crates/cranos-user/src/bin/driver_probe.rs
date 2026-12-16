@@ -13,10 +13,13 @@ use core::arch::asm;
 
 use cranos_runtime::driver_sdk::{
     DRV_OP_DMA_REQUEST, DRV_OP_HID_POLL, DRV_OP_INFO, DRV_OP_IRQ_POLL, DRV_OP_REG_READ,
-    DRV_OP_REG_WRITE, GRANT_INFO_WIRE_LEN, GRANT_KIND_SIM, GRANT_KIND_USB_HID, GrantHandle,
+    DRV_OP_REG_WRITE, DRV_OP_USB_BULK_IN, DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL, DRV_OP_USB_DESC,
+    GRANT_INFO_WIRE_LEN, GRANT_KIND_SIM, GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle,
     GrantInfoEntry, HID_REPORT_WIRE_LEN, HidReport, MAX_DRIVER_GRANTS, SIM_CMD_XOR_MASK,
     SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_CTRL, SIM_REG_DATA0, SIM_REG_STATUS, SIM_REG_VENDOR,
-    SIM_STATUS_IRQ_PENDING, SIM_STATUS_READY, SIM_VENDOR_ID,
+    SIM_STATUS_IRQ_PENDING, SIM_STATUS_READY, SIM_VENDOR_ID, USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN,
+    USB_EP_DESC_WIRE_LEN, USB_FLAG_ALLOW_BULK, USB_FLAG_ALLOW_CONTROL, USB_IFACE_DESC_HDR_LEN,
+    USB_MAX_IFACE_EPS, UsbBulkReqHeader, UsbControlReqHeader, UsbInterfaceDesc,
 };
 
 fn read_arg(index: usize) -> Option<String> {
@@ -247,6 +250,376 @@ fn run_hid_poll(expect_min: usize) -> i32 {
     0
 }
 
+fn usb_control_req(
+    handle: u64,
+    bm_req: u8,
+    b_req: u8,
+    w_val: u16,
+    w_idx: u16,
+    data: &mut [u8],
+    timeout_ms: u32,
+) -> i64 {
+    let hdr = UsbControlReqHeader::new(bm_req, b_req, w_val, w_idx, data.len() as u16, timeout_ms);
+    let mut buf = vec![0u8; USB_CONTROL_HDR_LEN + data.len()];
+    buf[..USB_CONTROL_HDR_LEN].copy_from_slice(&hdr.encode());
+    if (bm_req & 0x80) == 0 && !data.is_empty() {
+        buf[USB_CONTROL_HDR_LEN..].copy_from_slice(data);
+    }
+    let ret = sys::drv_usb_control(handle, &mut buf);
+    if ret > 0 && (bm_req & 0x80) != 0 {
+        let n = (ret as usize).min(data.len());
+        data[..n].copy_from_slice(&buf[USB_CONTROL_HDR_LEN..USB_CONTROL_HDR_LEN + n]);
+    }
+    ret
+}
+
+fn usb_bulk_out_req(handle: u64, ep_addr: u8, payload: &[u8], timeout_ms: u32) -> i64 {
+    let hdr = UsbBulkReqHeader {
+        ep_addr,
+        timeout_ms,
+    };
+    let mut buf = vec![0u8; USB_BULK_HDR_LEN + payload.len()];
+    buf[..USB_BULK_HDR_LEN].copy_from_slice(&hdr.encode());
+    buf[USB_BULK_HDR_LEN..].copy_from_slice(payload);
+    sys::drv_usb_bulk_out(handle, &buf)
+}
+
+fn usb_bulk_in_req(handle: u64, ep_addr: u8, dst: &mut [u8], timeout_ms: u32) -> i64 {
+    let hdr = UsbBulkReqHeader {
+        ep_addr,
+        timeout_ms,
+    };
+    let mut buf = vec![0u8; USB_BULK_HDR_LEN + dst.len()];
+    buf[..USB_BULK_HDR_LEN].copy_from_slice(&hdr.encode());
+    let ret = sys::drv_usb_bulk_in(handle, &mut buf);
+    if ret > 0 {
+        let n = (ret as usize).min(dst.len());
+        dst[..n].copy_from_slice(&buf[USB_BULK_HDR_LEN..USB_BULK_HDR_LEN + n]);
+    }
+    ret
+}
+
+fn load_usb_desc(handle: u64) -> Result<UsbInterfaceDesc, i32> {
+    let mut raw = [0u8; USB_IFACE_DESC_HDR_LEN + USB_MAX_IFACE_EPS * USB_EP_DESC_WIRE_LEN];
+    let n = sys::drv_usb_desc(handle, &mut raw);
+    if n <= 0 {
+        eprintln!("drv_usb_desc failed: {n}");
+        return Err(60);
+    }
+    UsbInterfaceDesc::decode(&raw[..n as usize]).ok_or_else(|| {
+        eprintln!("corrupt UsbInterfaceDesc wire bytes");
+        61
+    })
+}
+
+fn verify_device_descriptor(handle: u64, vid: u16, pid: u16) -> Result<(), i32> {
+    let mut dd = [0u8; 18];
+    let n = usb_control_req(handle, 0x80, 6, 0x0100, 0, &mut dd, 25);
+    if n != 18 || dd[1] != 1 {
+        eprintln!("GET_DESCRIPTOR(Device) failed: n={n} type={}", dd[1]);
+        return Err(62);
+    }
+    let got_vid = u16::from_le_bytes([dd[8], dd[9]]);
+    let got_pid = u16::from_le_bytes([dd[10], dd[11]]);
+    if got_vid != vid || got_pid != pid {
+        eprintln!("device descriptor mismatch: got {got_vid:04x}:{got_pid:04x}, expected {vid:04x}:{pid:04x}");
+        return Err(63);
+    }
+    Ok(())
+}
+
+fn ftdi_echo_roundtrip(
+    handle: u64,
+    in_ep: u8,
+    out_ep: u8,
+    in_mps: usize,
+    payload: &[u8],
+) -> Result<usize, i32> {
+    let sent = usb_bulk_out_req(handle, out_ep, payload, 25);
+    if sent != payload.len() as i64 {
+        eprintln!("usb_bulk_out failed: sent={sent} expected={}", payload.len());
+        return Err(70);
+    }
+    let pkt_mps = in_mps.clamp(8, 512);
+    let mut rx = vec![0u8; pkt_mps];
+    let mut collected = Vec::with_capacity(payload.len());
+    for _ in 0..120 {
+        let got = usb_bulk_in_req(handle, in_ep, &mut rx, 15);
+        if got == sys::EAGAIN || got == 0 {
+            continue;
+        }
+        if got < 0 {
+            eprintln!("usb_bulk_in failed: {got}");
+            return Err(71);
+        }
+        let n = got as usize;
+        // FTDI FT232BM prepends a 2-byte modem/line status header to each USB Bulk IN packet.
+        for pkt in rx[..n].chunks(pkt_mps) {
+            if pkt.len() > 2 {
+                collected.extend_from_slice(&pkt[2..]);
+            }
+        }
+        if collected.len() >= payload.len() {
+            break;
+        }
+    }
+    if collected != payload {
+        eprintln!(
+            "FTDI echo mismatch: got={} ({:?}), expected={} ({:?})",
+            collected.len(),
+            String::from_utf8_lossy(&collected),
+            payload.len(),
+            String::from_utf8_lossy(payload)
+        );
+        return Err(72);
+    }
+    Ok(collected.len())
+}
+
+fn run_usb_control_only() -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let Some(usb) = grants.iter().find(|g| g.kind == GRANT_KIND_USB_INTERFACE) else {
+        eprintln!("no UsbInterface grant");
+        return 64;
+    };
+    let h = usb.handle.0;
+    let vid = usb.param0;
+    let pid = usb.param1;
+    let iface = usb.param2 as u8;
+    if (usb.flags & USB_FLAG_ALLOW_CONTROL) == 0 || (usb.flags & USB_FLAG_ALLOW_BULK) != 0 {
+        eprintln!("unexpected flags for usb_control_only: {:#x}", usb.flags);
+        return 65;
+    }
+    let desc = match load_usb_desc(h) {
+        Ok(d) => d,
+        Err(rc) => return rc,
+    };
+    if desc.vendor_id != vid || desc.product_id != pid || desc.interface != iface {
+        eprintln!("usb desc identity mismatch");
+        return 66;
+    }
+    if let Err(rc) = verify_device_descriptor(h, vid, pid) {
+        return rc;
+    }
+    let mut rx = [0u8; 64];
+    if usb_bulk_out_req(h, 0x02, b"nope", 20) != sys::EACCES
+        || usb_bulk_in_req(h, 0x81, &mut rx, 10) != sys::EACCES
+        || sys::drv_usb_reset_ep(h, 0x81) != sys::EACCES
+    {
+        eprintln!("control-only UsbInterface grant leaked bulk authority");
+        return 67;
+    }
+    println!("DRV_USB_CTRL_ONLY_OK vid={vid:04x} pid={pid:04x} iface={iface}");
+    0
+}
+
+fn run_usb_serial() -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let Some(usb) = grants.iter().find(|g| g.kind == GRANT_KIND_USB_INTERFACE) else {
+        eprintln!("no UsbInterface grant");
+        return 68;
+    };
+    let h = usb.handle.0;
+    let vid = usb.param0;
+    let pid = usb.param1;
+    let iface = usb.param2 as u8;
+    if (usb.flags & (USB_FLAG_ALLOW_CONTROL | USB_FLAG_ALLOW_BULK))
+        != (USB_FLAG_ALLOW_CONTROL | USB_FLAG_ALLOW_BULK)
+    {
+        eprintln!("usb_serial requires allow_control + allow_bulk");
+        return 69;
+    }
+
+    // Cross-capability and forged-handle isolation checks.
+    let mut hid_buf = [0u8; HID_REPORT_WIRE_LEN];
+    let mut desc_buf = [0u8; USB_IFACE_DESC_HDR_LEN + USB_MAX_IFACE_EPS * USB_EP_DESC_WIRE_LEN];
+    if sys::drv_reg_read(h, 0) != sys::EACCES
+        || sys::drv_dma_request(h, 4096) != sys::EACCES
+        || sys::drv_hid_poll(h, &mut hid_buf) != sys::EACCES
+        || sys::drv_usb_desc(0, &mut desc_buf) != sys::EACCES
+        || usb_control_req(0, 0x80, 6, 0x0100, 0, &mut [], 20) != sys::EACCES
+        || usb_bulk_out_req(0, 0x02, b"x", 20) != sys::EACCES
+        || usb_bulk_in_req(0, 0x81, &mut hid_buf, 10) != sys::EACCES
+    {
+        eprintln!("UsbInterface cross-capability or forged-handle check failed");
+        return 73;
+    }
+
+    let desc = match load_usb_desc(h) {
+        Ok(d) => d,
+        Err(rc) => return rc,
+    };
+    if desc.vendor_id != vid || desc.product_id != pid || desc.interface != iface {
+        eprintln!("usb desc identity mismatch");
+        return 74;
+    }
+    let Some(in_ep) = desc.endpoints.iter().find(|e| e.is_bulk() && e.is_in()).copied() else {
+        eprintln!("no Bulk IN endpoint in descriptor");
+        return 75;
+    };
+    let Some(out_ep) = desc.endpoints.iter().find(|e| e.is_bulk() && !e.is_in()).copied() else {
+        eprintln!("no Bulk OUT endpoint in descriptor");
+        return 76;
+    };
+
+    // Forbidden USB control requests, unowned endpoints, wrong direction, reserved fields, and kernel pointers.
+    let mut empty = [];
+    if usb_control_req(h, 0x00, 5, 2, 0, &mut empty, 20) != sys::EACCES
+        || usb_control_req(h, 0x00, 9, 1, 0, &mut empty, 20) != sys::EACCES
+        || usb_control_req(h, 0x00, 3, 1, 0, &mut empty, 20) != sys::EACCES
+        || usb_control_req(h, 0x02, 1, 0, u16::from(in_ep.ep_addr), &mut empty, 20) != sys::EACCES
+        || usb_control_req(h, 0x41, 0, 0, u16::from(iface.wrapping_add(1)), &mut empty, 20)
+            != sys::EACCES
+    {
+        eprintln!("forbidden USB control transfer was not rejected with EACCES");
+        return 77;
+    }
+    let mut scratch = [0u8; 16];
+    if usb_bulk_out_req(h, 0x07, b"bad", 20) != sys::EACCES
+        || usb_bulk_in_req(h, 0x87, &mut scratch, 10) != sys::EACCES
+        || sys::drv_usb_reset_ep(h, 0x07) != sys::EACCES
+        || usb_bulk_out_req(h, in_ep.ep_addr, b"bad", 20) != sys::EINVAL
+        || usb_bulk_in_req(h, out_ep.ep_addr, &mut scratch, 10) != sys::EINVAL
+    {
+        eprintln!("unowned or wrong-direction USB endpoint check failed");
+        return 78;
+    }
+    if sys::drv_op(h, DRV_OP_USB_DESC, 0xFFFF_FFFF_8000_0000, 64) != sys::EFAULT
+        || sys::drv_op(
+            h,
+            DRV_OP_USB_CONTROL,
+            0xFFFF_FFFF_8000_0000,
+            USB_CONTROL_HDR_LEN as u64,
+        ) != sys::EFAULT
+        || sys::drv_op(
+            h,
+            DRV_OP_USB_BULK_OUT,
+            0xFFFF_FFFF_8000_0000,
+            (USB_BULK_HDR_LEN + 4) as u64,
+        ) != sys::EFAULT
+        || sys::drv_op(
+            h,
+            DRV_OP_USB_BULK_IN,
+            0xFFFF_FFFF_8000_0000,
+            (USB_BULK_HDR_LEN + 16) as u64,
+        ) != sys::EFAULT
+    {
+        eprintln!("kernel-pointer USB op was not rejected with EFAULT");
+        return 79;
+    }
+    let mut bad_hdr = [0u8; USB_BULK_HDR_LEN + 4];
+    bad_hdr[0] = out_ep.ep_addr;
+    bad_hdr[1] = 1; // non-zero reserved byte
+    if sys::drv_usb_bulk_out(h, &bad_hdr) != sys::EINVAL {
+        eprintln!("non-zero reserved bulk header byte was not rejected");
+        return 80;
+    }
+
+    // Live hardware descriptor + Ring-3 FTDI FT232BM init (SIO_RESET, 115200 baud, 8N1).
+    if let Err(rc) = verify_device_descriptor(h, vid, pid) {
+        return rc;
+    }
+    if usb_control_req(h, 0x40, 0x00, 0x0000, 0, &mut empty, 25) != 0
+        || usb_control_req(h, 0x40, 0x03, 0x001A, 0, &mut empty, 25) != 0
+        || usb_control_req(h, 0x40, 0x04, 0x0008, 0, &mut empty, 25) != 0
+    {
+        eprintln!("FTDI vendor control init failed");
+        return 81;
+    }
+
+    let echoed1 = match ftdi_echo_roundtrip(
+        h,
+        in_ep.ep_addr,
+        out_ep.ep_addr,
+        usize::from(in_ep.mps),
+        b"CRANOS-RING3-FTDI-SERIAL-ECHO-1\n",
+    ) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+
+    if sys::drv_usb_reset_ep(h, in_ep.ep_addr) != 0
+        || sys::drv_usb_reset_ep(h, out_ep.ep_addr) != 0
+    {
+        eprintln!("drv_usb_reset_ep failed");
+        return 82;
+    }
+
+    let echoed2 = match ftdi_echo_roundtrip(
+        h,
+        in_ep.ep_addr,
+        out_ep.ep_addr,
+        usize::from(in_ep.mps),
+        b"CRANOS-POST-RESET-ECHO-2\n",
+    ) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+
+    println!(
+        "DRV_USB_SERIAL_OK vid={vid:04x} pid={pid:04x} iface={iface} in_ep={:#04x} out_ep={:#04x} mps={} echoed1={echoed1} echoed2={echoed2}",
+        in_ep.ep_addr, out_ep.ep_addr, in_ep.mps
+    );
+    0
+}
+
+fn run_usb_poll_spin() -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let Some(usb) = grants.iter().find(|g| g.kind == GRANT_KIND_USB_INTERFACE) else {
+        return 84;
+    };
+    let h = usb.handle.0;
+    let desc = match load_usb_desc(h) {
+        Ok(d) => d,
+        Err(rc) => return rc,
+    };
+    let Some(in_ep) = desc.endpoints.iter().find(|e| e.is_bulk() && e.is_in()).copied() else {
+        return 85;
+    };
+    let mut rx = [0u8; 64];
+    loop {
+        let _ = usb_bulk_in_req(h, in_ep.ep_addr, &mut rx, 5);
+    }
+}
+
+fn run_usb_autostart(usb: GrantInfoEntry) -> i32 {
+    let h = usb.handle.0;
+    let vid = usb.param0;
+    let pid = usb.param1;
+    let iface = usb.param2 as u8;
+    let desc = match load_usb_desc(h) {
+        Ok(d) => d,
+        Err(rc) => return rc,
+    };
+    if desc.vendor_id != vid
+        || desc.product_id != pid
+        || desc.interface != iface
+        || desc.endpoints.is_empty()
+    {
+        eprintln!("usb autostart descriptor check failed");
+        return 83;
+    }
+    if (usb.flags & USB_FLAG_ALLOW_CONTROL) != 0
+        && let Err(rc) = verify_device_descriptor(h, vid, pid)
+    {
+        return rc;
+    }
+    println!(
+        "DRV_USB_AUTOSTART_OK vid={vid:04x} pid={pid:04x} iface={iface} eps={}",
+        desc.endpoints.len()
+    );
+    0
+}
+
 fn run_autostart() -> i32 {
     let grants = match load_grants() {
         Ok(g) => g,
@@ -257,6 +630,13 @@ fn run_autostart() -> i32 {
     }
     if grants.iter().any(|g| g.kind == GRANT_KIND_USB_HID) {
         return run_hid_poll(0);
+    }
+    if let Some(usb) = grants
+        .iter()
+        .find(|g| g.kind == GRANT_KIND_USB_INTERFACE)
+        .copied()
+    {
+        return run_usb_autostart(usb);
     }
     eprintln!("no supported grant for autostart");
     50
@@ -285,6 +665,9 @@ unsafe extern "C" fn _start(version: u64) -> ! {
                 .unwrap_or(1);
             run_hid_poll(min)
         }
+        "usb_control_only" => run_usb_control_only(),
+        "usb_serial" => run_usb_serial(),
+        "usb_poll_spin" => run_usb_poll_spin(),
         "fault_crash" => {
             let _ = load_grants();
             unsafe {

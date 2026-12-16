@@ -34,6 +34,21 @@ pub const GRANT_KIND_SIM: u8 = 1;
 pub const GRANT_KIND_USB_HID: u8 = 2;
 pub const GRANT_KIND_PCI_DMA: u8 = 3;
 pub const GRANT_KIND_IRQ: u8 = 4;
+pub const GRANT_KIND_USB_INTERFACE: u8 = 5;
+
+/// `GrantInfoEntry::flags` bitmask for [`DriverCapability::UsbInterface`].
+pub const USB_FLAG_ALLOW_CONTROL: u8 = 1 << 0;
+pub const USB_FLAG_ALLOW_BULK: u8 = 1 << 1;
+
+/// Wire sizes and bounds for mediated generic USB interface operations (`DRV_OP_USB_*`).
+pub const USB_MAX_CONTROL_LEN: usize = 1024;
+pub const USB_MAX_BULK_LEN: usize = 4096;
+pub const USB_CONTROL_HDR_LEN: usize = 16;
+pub const USB_BULK_HDR_LEN: usize = 8;
+pub const USB_IFACE_DESC_HDR_LEN: usize = 12;
+pub const USB_EP_DESC_WIRE_LEN: usize = 6;
+pub const USB_MAX_IFACE_EPS: usize = 8;
+pub const USB_MAX_SYSCALL_TIMEOUT_MS: u32 = 25;
 
 /// Persistent two-bank driver registry store paths and limits on the EFI System Partition.
 ///
@@ -131,6 +146,21 @@ impl GrantInfoEntry {
                 param1: 0,
                 param2: u64::from(device_id),
             },
+            DriverCapability::UsbInterface {
+                vendor_id,
+                product_id,
+                interface,
+                allow_control,
+                allow_bulk,
+            } => Self {
+                handle,
+                kind: GRANT_KIND_USB_INTERFACE,
+                flags: (if allow_control { USB_FLAG_ALLOW_CONTROL } else { 0 })
+                    | (if allow_bulk { USB_FLAG_ALLOW_BULK } else { 0 }),
+                param0: vendor_id,
+                param1: product_id,
+                param2: u64::from(interface),
+            },
         }
     }
 
@@ -167,6 +197,11 @@ pub const DRV_OP_REG_WRITE: u64 = 3;
 pub const DRV_OP_IRQ_POLL: u64 = 4;
 pub const DRV_OP_DMA_REQUEST: u64 = 5;
 pub const DRV_OP_HID_POLL: u64 = 6;
+pub const DRV_OP_USB_DESC: u64 = 7;
+pub const DRV_OP_USB_CONTROL: u64 = 8;
+pub const DRV_OP_USB_BULK_OUT: u64 = 9;
+pub const DRV_OP_USB_BULK_IN: u64 = 10;
+pub const DRV_OP_USB_RESET_EP: u64 = 11;
 
 /// Simulated fault-injectable peripheral register map.
 pub const SIM_VENDOR_ID: u32 = 0x4352_5349; // "CRSI"
@@ -215,6 +250,11 @@ pub enum DeviceMatch {
         product_id: u16,
         interface: u8,
     },
+    UsbInterface {
+        vendor_id: u16,
+        product_id: u16,
+        interface: u8,
+    },
     Pci {
         vendor_id: u16,
         device_id: u16,
@@ -233,6 +273,13 @@ pub enum DriverCapability {
         vendor_id: u16,
         product_id: u16,
         interface: u8,
+    },
+    UsbInterface {
+        vendor_id: u16,
+        product_id: u16,
+        interface: u8,
+        allow_control: bool,
+        allow_bulk: bool,
     },
     PciDma {
         bus: u8,
@@ -362,6 +409,30 @@ impl DriverManifest {
                         || cv != vendor_id
                         || cp != product_id
                         || ci != interface
+                    {
+                        return Err(DriverPolicyError::CapabilityDeviceMismatch);
+                    }
+                }
+                (
+                    DeviceMatch::UsbInterface {
+                        vendor_id,
+                        product_id,
+                        interface,
+                    },
+                    DriverCapability::UsbInterface {
+                        vendor_id: cv,
+                        product_id: cp,
+                        interface: ci,
+                        allow_control,
+                        allow_bulk,
+                    },
+                ) => {
+                    if vendor_id == 0
+                        || product_id == 0
+                        || cv != vendor_id
+                        || cp != product_id
+                        || ci != interface
+                        || (!allow_control && !allow_bulk)
                     {
                         return Err(DriverPolicyError::CapabilityDeviceMismatch);
                     }
@@ -686,10 +757,267 @@ impl HidQueue {
     }
 }
 
+/// Endpoint descriptor summary returned inside [`UsbInterfaceDesc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbEndpointDesc {
+    pub ep_addr: u8,
+    pub attrs: u8,
+    pub mps: u16,
+    pub burst: u8,
+    pub interval: u8,
+}
+
+impl UsbEndpointDesc {
+    pub const fn is_bulk(self) -> bool {
+        (self.attrs & 0x03) == 2
+    }
+
+    pub const fn is_in(self) -> bool {
+        (self.ep_addr & 0x80) != 0
+    }
+
+    pub fn encode(self) -> [u8; USB_EP_DESC_WIRE_LEN] {
+        let mut out = [0u8; USB_EP_DESC_WIRE_LEN];
+        out[0] = self.ep_addr;
+        out[1] = self.attrs;
+        out[2..4].copy_from_slice(&self.mps.to_le_bytes());
+        out[4] = self.burst;
+        out[5] = self.interval;
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < USB_EP_DESC_WIRE_LEN {
+            return None;
+        }
+        Some(Self {
+            ep_addr: raw[0],
+            attrs: raw[1],
+            mps: u16::from_le_bytes([raw[2], raw[3]]),
+            burst: raw[4],
+            interval: raw[5],
+        })
+    }
+}
+
+/// Mediated USB interface descriptor returned by `DRV_OP_USB_DESC` so Ring-3 drivers discover
+/// endpoints dynamically without hardcoded addresses or direct xHCI access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsbInterfaceDesc {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub interface: u8,
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+    pub speed: u8,
+    pub device_interface_count: u8,
+    pub endpoints: Vec<UsbEndpointDesc>,
+}
+
+impl UsbInterfaceDesc {
+    pub fn encode(&self) -> Vec<u8> {
+        let ep_count = self.endpoints.len().min(USB_MAX_IFACE_EPS);
+        let mut out = Vec::with_capacity(USB_IFACE_DESC_HDR_LEN + ep_count * USB_EP_DESC_WIRE_LEN);
+        out.extend_from_slice(&self.vendor_id.to_le_bytes());
+        out.extend_from_slice(&self.product_id.to_le_bytes());
+        out.push(self.interface);
+        out.push(self.class);
+        out.push(self.subclass);
+        out.push(self.protocol);
+        out.push(self.speed);
+        out.push(self.device_interface_count);
+        out.push(ep_count as u8);
+        out.push(0);
+        for ep in &self.endpoints[..ep_count] {
+            out.extend_from_slice(&ep.encode());
+        }
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < USB_IFACE_DESC_HDR_LEN || raw[11] != 0 {
+            return None;
+        }
+        let ep_count = usize::from(raw[10]);
+        if ep_count > USB_MAX_IFACE_EPS {
+            return None;
+        }
+        let expected_len = USB_IFACE_DESC_HDR_LEN + ep_count * USB_EP_DESC_WIRE_LEN;
+        if raw.len() != expected_len {
+            return None;
+        }
+        let mut endpoints = Vec::with_capacity(ep_count);
+        for chunk in raw[USB_IFACE_DESC_HDR_LEN..].chunks_exact(USB_EP_DESC_WIRE_LEN) {
+            endpoints.push(UsbEndpointDesc::decode(chunk)?);
+        }
+        Some(Self {
+            vendor_id: u16::from_le_bytes([raw[0], raw[1]]),
+            product_id: u16::from_le_bytes([raw[2], raw[3]]),
+            interface: raw[4],
+            class: raw[5],
+            subclass: raw[6],
+            protocol: raw[7],
+            speed: raw[8],
+            device_interface_count: raw[9],
+            endpoints,
+        })
+    }
+}
+
+/// 16-byte wire header for `DRV_OP_USB_CONTROL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbControlReqHeader {
+    pub setup: [u8; 8],
+    pub timeout_ms: u32,
+}
+
+impl UsbControlReqHeader {
+    pub const fn new(
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        w_length: u16,
+        timeout_ms: u32,
+    ) -> Self {
+        let val = w_value.to_le_bytes();
+        let idx = w_index.to_le_bytes();
+        let len = w_length.to_le_bytes();
+        Self {
+            setup: [
+                bm_request_type,
+                b_request,
+                val[0],
+                val[1],
+                idx[0],
+                idx[1],
+                len[0],
+                len[1],
+            ],
+            timeout_ms,
+        }
+    }
+
+    pub const fn dir_in(self) -> bool {
+        (self.setup[0] & 0x80) != 0
+    }
+
+    pub const fn w_length(self) -> u16 {
+        u16::from_le_bytes([self.setup[6], self.setup[7]])
+    }
+
+    pub fn encode(self) -> [u8; USB_CONTROL_HDR_LEN] {
+        let mut out = [0u8; USB_CONTROL_HDR_LEN];
+        out[0..8].copy_from_slice(&self.setup);
+        out[8..12].copy_from_slice(&self.timeout_ms.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < USB_CONTROL_HDR_LEN || raw[12..16] != [0, 0, 0, 0] {
+            return None;
+        }
+        let mut setup = [0u8; 8];
+        setup.copy_from_slice(&raw[0..8]);
+        let timeout_ms = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        Some(Self { setup, timeout_ms })
+    }
+}
+
+/// 8-byte wire header for `DRV_OP_USB_BULK_OUT` and `DRV_OP_USB_BULK_IN`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbBulkReqHeader {
+    pub ep_addr: u8,
+    pub timeout_ms: u32,
+}
+
+impl UsbBulkReqHeader {
+    pub fn encode(self) -> [u8; USB_BULK_HDR_LEN] {
+        let mut out = [0u8; USB_BULK_HDR_LEN];
+        out[0] = self.ep_addr;
+        out[4..8].copy_from_slice(&self.timeout_ms.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < USB_BULK_HDR_LEN || raw[1..4] != [0, 0, 0] {
+            return None;
+        }
+        let timeout_ms = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        Some(Self {
+            ep_addr: raw[0],
+            timeout_ms,
+        })
+    }
+}
+
+/// Validated USB control setup packet cleared by [`validate_usb_control_setup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatedUsbControl {
+    pub dir_in: bool,
+    pub w_length: usize,
+    pub setup_u64: u64,
+}
+
+/// Validates a Ring-3 USB EP0 `SETUP` packet against the driver's granted interface scope.
+///
+/// Always denies state-mutating standard requests (`SET_ADDRESS`, `SET_CONFIGURATION`,
+/// `SET_FEATURE`, `CLEAR_FEATURE`, `SET_INTERFACE`, `SET_DESCRIPTOR`), cross-interface or
+/// cross-endpoint requests, reserved request types, and device-scoped vendor requests on
+/// multi-interface devices.
+pub fn validate_usb_control_setup(
+    setup: [u8; 8],
+    granted_iface: u8,
+    iface_endpoints: &[u8],
+    device_iface_count: u8,
+) -> Result<ValidatedUsbControl, i64> {
+    let bm_req = setup[0];
+    let b_req = setup[1];
+    let w_idx = u16::from_le_bytes([setup[4], setup[5]]);
+    let w_len = usize::from(u16::from_le_bytes([setup[6], setup[7]]));
+    if w_len > USB_MAX_CONTROL_LEN {
+        return Err(EINVAL);
+    }
+    let dir_in = (bm_req & 0x80) != 0;
+    let req_type = (bm_req >> 5) & 0x03;
+    let recipient = bm_req & 0x1F;
+    let allowed = match (req_type, recipient) {
+        // Standard Device: read-only GET_DESCRIPTOR only.
+        (0, 0) => dir_in && b_req == 6,
+        // Standard Interface: read-only GET_STATUS / GET_DESCRIPTOR / GET_INTERFACE for granted iface.
+        (0, 1) => dir_in && matches!(b_req, 0 | 6 | 10) && w_idx == u16::from(granted_iface),
+        // Standard Endpoint: read-only GET_STATUS for an endpoint owned by the granted iface.
+        (0, 2) => {
+            dir_in
+                && b_req == 0
+                && (w_idx >> 8) == 0
+                && iface_endpoints.contains(&((w_idx & 0xFF) as u8))
+        }
+        // Class / Vendor Interface: low byte of wIndex must target the granted interface.
+        (1 | 2, 1) => (w_idx & 0xFF) as u8 == granted_iface,
+        // Class / Vendor Endpoint: low byte of wIndex must target an owned endpoint.
+        (1 | 2, 2) => iface_endpoints.contains(&((w_idx & 0xFF) as u8)),
+        // Vendor Device (e.g. FTDI SIO_RESET / SIO_SET_BAUD_RATE): allowed ONLY on exclusive
+        // single-interface unclaimed devices so no sibling interface can be affected.
+        (2, 0) => device_iface_count == 1,
+        _ => false,
+    };
+    if !allowed {
+        return Err(EACCES);
+    }
+    Ok(ValidatedUsbControl {
+        dir_in,
+        w_length: w_len,
+        setup_u64: u64::from_le_bytes(setup),
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 struct GrantEntry {
     generation: u32,
     cap: DriverCapability,
+    usb_instance: Option<u64>,
     revoked: bool,
 }
 
@@ -732,8 +1060,56 @@ impl GrantTable {
         Ok(table)
     }
 
+    /// Validates `manifest`, resolves each declared `UsbInterface` capability to a unique live
+    /// hardware `instance_id` via `resolve_usb`, and populates a fresh grant table. Fails closed
+    /// on ambiguous duplicate USB devices without minting partial grants.
+    pub fn from_manifest_with_usb_resolver(
+        manifest: &DriverManifest,
+        iommu_available: bool,
+        mut resolve_usb: impl FnMut(u16, u16, u8) -> Result<Option<u64>, String>,
+    ) -> Result<Self, String> {
+        manifest
+            .validate(iommu_available)
+            .map_err(|e| format!("manifest policy rejected: {e:?}"))?;
+        let mut table = Self::default();
+        for &cap in &manifest.capabilities {
+            let instance_id = match cap {
+                DriverCapability::UsbInterface {
+                    vendor_id,
+                    product_id,
+                    interface,
+                    ..
+                } => resolve_usb(vendor_id, product_id, interface)?,
+                _ => None,
+            };
+            table
+                .grant_with_instance(cap, instance_id)
+                .map_err(|_| String::from("too many capabilities"))?;
+        }
+        Ok(table)
+    }
+
+    /// Returns every distinct pinned live USB `(instance_id, interface)` owned by this grant table.
+    pub fn pinned_usb_interfaces(&self) -> Vec<(u64, u8)> {
+        let mut out = Vec::new();
+        for entry in self.slots.iter().flatten() {
+            if !entry.revoked
+                && let DriverCapability::UsbInterface { interface, .. } = entry.cap
+                && let Some(id) = entry.usb_instance
+                && !out.contains(&(id, interface))
+            {
+                out.push((id, interface));
+            }
+        }
+        out
+    }
+
     pub fn record_unauthorized(&mut self) {
         self.unauthorized_attempts += 1;
+    }
+
+    pub fn record_granted(&mut self) {
+        self.granted_ops += 1;
     }
 
     /// Encodes all active (non-revoked) capability grants into packed [`GrantInfoEntry`] records
@@ -752,6 +1128,14 @@ impl GrantTable {
     }
 
     pub fn grant(&mut self, cap: DriverCapability) -> Result<GrantHandle, i64> {
+        self.grant_with_instance(cap, None)
+    }
+
+    pub fn grant_with_instance(
+        &mut self,
+        cap: DriverCapability,
+        usb_instance: Option<u64>,
+    ) -> Result<GrantHandle, i64> {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.is_none() || slot.is_some_and(|e| e.revoked) {
                 let generation = self.next_gen;
@@ -759,6 +1143,7 @@ impl GrantTable {
                 *slot = Some(GrantEntry {
                     generation,
                     cap,
+                    usb_instance,
                     revoked: false,
                 });
                 return Ok(GrantHandle::new(i as u16, generation));
@@ -774,7 +1159,7 @@ impl GrantTable {
             .count()
     }
 
-    fn lookup(&mut self, handle: GrantHandle) -> Result<DriverCapability, i64> {
+    fn lookup_entry(&mut self, handle: GrantHandle) -> Result<GrantEntry, i64> {
         let slot = handle.slot();
         let generation = handle.generation();
         if generation == 0 || slot >= MAX_DRIVER_GRANTS {
@@ -782,12 +1167,16 @@ impl GrantTable {
             return Err(EACCES);
         }
         match self.slots[slot] {
-            Some(entry) if !entry.revoked && entry.generation == generation => Ok(entry.cap),
+            Some(entry) if !entry.revoked && entry.generation == generation => Ok(entry),
             _ => {
                 self.unauthorized_attempts += 1;
                 Err(EACCES)
             }
         }
+    }
+
+    fn lookup(&mut self, handle: GrantHandle) -> Result<DriverCapability, i64> {
+        Ok(self.lookup_entry(handle)?.cap)
     }
 
     pub fn revoke(&mut self, handle: GrantHandle) -> bool {
@@ -877,6 +1266,59 @@ impl GrantTable {
                 self.granted_ops += 1;
                 Ok((vendor_id, product_id, interface))
             }
+            _ => {
+                self.unauthorized_attempts += 1;
+                Err(EACCES)
+            }
+        }
+    }
+
+    pub fn check_usb_desc(&mut self, handle: GrantHandle) -> Result<(Option<u64>, u16, u16, u8), i64> {
+        let entry = self.lookup_entry(handle)?;
+        match entry.cap {
+            DriverCapability::UsbInterface {
+                vendor_id,
+                product_id,
+                interface,
+                ..
+            } => Ok((entry.usb_instance, vendor_id, product_id, interface)),
+            _ => {
+                self.unauthorized_attempts += 1;
+                Err(EACCES)
+            }
+        }
+    }
+
+    pub fn check_usb_control(
+        &mut self,
+        handle: GrantHandle,
+    ) -> Result<(Option<u64>, u16, u16, u8), i64> {
+        let entry = self.lookup_entry(handle)?;
+        match entry.cap {
+            DriverCapability::UsbInterface {
+                vendor_id,
+                product_id,
+                interface,
+                allow_control: true,
+                ..
+            } => Ok((entry.usb_instance, vendor_id, product_id, interface)),
+            _ => {
+                self.unauthorized_attempts += 1;
+                Err(EACCES)
+            }
+        }
+    }
+
+    pub fn check_usb_bulk(&mut self, handle: GrantHandle) -> Result<(Option<u64>, u16, u16, u8), i64> {
+        let entry = self.lookup_entry(handle)?;
+        match entry.cap {
+            DriverCapability::UsbInterface {
+                vendor_id,
+                product_id,
+                interface,
+                allow_bulk: true,
+                ..
+            } => Ok((entry.usb_instance, vendor_id, product_id, interface)),
             _ => {
                 self.unauthorized_attempts += 1;
                 Err(EACCES)
@@ -1491,6 +1933,16 @@ fn encode_manifest(out: &mut Vec<u8>, m: &DriverManifest) -> Result<(), &'static
             out.extend_from_slice(&vendor_id.to_le_bytes());
             out.extend_from_slice(&device_id.to_le_bytes());
         }
+        DeviceMatch::UsbInterface {
+            vendor_id,
+            product_id,
+            interface,
+        } => {
+            out.push(4);
+            out.extend_from_slice(&vendor_id.to_le_bytes());
+            out.extend_from_slice(&product_id.to_le_bytes());
+            out.push(interface);
+        }
     }
     out.extend_from_slice(&(m.dma_budget_bytes as u64).to_le_bytes());
     let cap_count = u8::try_from(m.capabilities.len()).map_err(|_| "too many capabilities")?;
@@ -1535,6 +1987,20 @@ fn encode_manifest(out: &mut Vec<u8>, m: &DriverManifest) -> Result<(), &'static
                 out.push(GRANT_KIND_IRQ);
                 out.extend_from_slice(&device_id.to_le_bytes());
             }
+            DriverCapability::UsbInterface {
+                vendor_id,
+                product_id,
+                interface,
+                allow_control,
+                allow_bulk,
+            } => {
+                out.push(GRANT_KIND_USB_INTERFACE);
+                out.extend_from_slice(&vendor_id.to_le_bytes());
+                out.extend_from_slice(&product_id.to_le_bytes());
+                out.push(interface);
+                out.push(u8::from(allow_control));
+                out.push(u8::from(allow_bulk));
+            }
         }
     }
     Ok(())
@@ -1567,6 +2033,11 @@ fn decode_manifest(data: &[u8], pos: &mut usize) -> Result<DriverManifest, &'sta
         3 => DeviceMatch::Pci {
             vendor_id: read_u16(data, pos)?,
             device_id: read_u16(data, pos)?,
+        },
+        4 => DeviceMatch::UsbInterface {
+            vendor_id: read_u16(data, pos)?,
+            product_id: read_u16(data, pos)?,
+            interface: read_u8(data, pos)?,
         },
         _ => return Err("invalid device match tag"),
     };
@@ -1607,6 +2078,21 @@ fn decode_manifest(data: &[u8], pos: &mut usize) -> Result<DriverManifest, &'sta
             },
             GRANT_KIND_IRQ => DriverCapability::IrqNotify {
                 device_id: read_u32(data, pos)?,
+            },
+            GRANT_KIND_USB_INTERFACE => DriverCapability::UsbInterface {
+                vendor_id: read_u16(data, pos)?,
+                product_id: read_u16(data, pos)?,
+                interface: read_u8(data, pos)?,
+                allow_control: match read_u8(data, pos)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err("invalid allow_control flag"),
+                },
+                allow_bulk: match read_u8(data, pos)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err("invalid allow_bulk flag"),
+                },
             },
             _ => return Err("invalid capability tag"),
         };

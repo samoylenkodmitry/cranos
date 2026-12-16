@@ -147,14 +147,30 @@ fn hub_never_evicts_undelivered_effects_and_never_allows_replay() {
     assert_eq!(hub.pending_count(), 0);
     assert_eq!(hub.outstanding_count(), 0);
 
-    // Tickets from another hub cannot commit into this hub (unknown outstanding ID).
-    let mut foreign_hub = ToolCompletionHub::new();
-    let foreign_ticket = foreign_hub.try_begin_invocation().unwrap();
+    // Tickets from another hub cannot commit or cancel into this hub even when both hubs hold
+    // overlapping live reservations at the exact same slot index.
+    let mut hub_a = ToolCompletionHub::new();
+    let mut hub_b = ToolCompletionHub::new();
+    let ticket_a1 = hub_a.try_begin_invocation().unwrap();
+    let ticket_b1 = hub_b.try_begin_invocation().unwrap();
+    assert_ne!(ticket_a1.id(), ticket_b1.id());
     assert_eq!(
-        hub.commit(foreign_ticket, "compose_app", vec![ToolUiEffect::OpenComposeApp]),
+        hub_a.commit(ticket_b1, "compose_app", vec![ToolUiEffect::OpenComposeApp]),
         Err(HubError::UnknownInvocation)
     );
-    assert!(hub.drain_events().is_empty());
+    assert_eq!(hub_a.outstanding_count(), 1);
+    assert!(hub_a.drain_events().is_empty());
+    hub_a
+        .commit(ticket_a1, "compose_app", vec![ToolUiEffect::OpenComposeApp])
+        .unwrap();
+    assert_eq!(hub_a.drain_events().len(), 1);
+
+    let ticket_a2 = hub_a.try_begin_invocation().unwrap();
+    let ticket_b2 = hub_b.try_begin_invocation().unwrap();
+    assert!(!hub_a.cancel_invocation(ticket_b2));
+    assert_eq!(hub_a.outstanding_count(), 1);
+    assert!(hub_a.cancel_invocation(ticket_a2));
+    assert_eq!(hub_a.outstanding_count(), 0);
 }
 
 #[test]

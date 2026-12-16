@@ -10,6 +10,9 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_INVOCATION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Default maximum number of stored oversized tool results in the ring.
 pub const DEFAULT_MAX_STORED_RESULTS: usize = 16;
@@ -321,7 +324,6 @@ where
 /// Shared registry owning monotonic invocation tickets, once-only non-evicting desktop effect
 /// delivery, and bounded oversized-result storage.
 pub struct ToolCompletionHub {
-    next_invocation_id: u64,
     outstanding: Vec<u64>,
     pending_events: VecDeque<ToolCompletionEvent>,
     results: ToolResultStore,
@@ -337,7 +339,6 @@ impl ToolCompletionHub {
     /// Creates an empty tool completion hub.
     pub const fn new() -> Self {
         Self {
-            next_invocation_id: 0,
             outstanding: Vec::new(),
             pending_events: VecDeque::new(),
             results: ToolResultStore::new(),
@@ -351,8 +352,7 @@ impl ToolCompletionHub {
         if self.pending_events.len().saturating_add(self.outstanding.len()) >= MAX_PENDING_EVENTS {
             return Err(HubError::EventQueueFull);
         }
-        self.next_invocation_id = self.next_invocation_id.saturating_add(1);
-        let id = self.next_invocation_id;
+        let id = NEXT_INVOCATION_ID.fetch_add(1, Ordering::Relaxed);
         self.outstanding.push(id);
         Ok(InvocationTicket { id })
     }

@@ -639,13 +639,12 @@ impl Ax200Hw {
         self.rx_bufs_phys + (idx * RX_BUF_SIZE) as u64
     }
 
-    fn write_rx_free_slot(&self, free_slot: usize, rbid: usize) {
-        let buf_phys = self.rx_buf_phys(rbid);
+    fn write_rx_free_desc(free_base: *mut u64, rx_bufs_phys: u64, free_slot: usize, rbid: usize) {
+        let buf_phys = rx_bufs_phys + (rbid as u64) * (RX_BUF_SIZE as u64);
         unsafe {
             // Mark first packet header invalid before handing buffer back to RFH DMA.
             (buf_phys as *mut u32).write_volatile(FH_RSCSR_FRAME_INVALID.to_le());
-            let free_ring = self.rx_free_desc_phys as *mut u64;
-            free_ring
+            free_base
                 .add(free_slot)
                 .write_volatile((buf_phys | (rbid as u64 & 0x0FFF)).to_le());
         }
@@ -655,12 +654,13 @@ impl Ax200Hw {
         if self.rfh_primed {
             return;
         }
-        for i in 0..RX_RING_COUNT {
-            self.write_rx_free_slot(i, i);
-        }
-        self.rx_ring.init_all_in_hw();
+        let free_base = self.rx_free_desc_phys as *mut u64;
+        let rx_bufs_phys = self.rx_bufs_phys;
+        let trg = self.rx_ring.prime(|free_slot, rbid| {
+            Self::write_rx_free_desc(free_base, rx_bufs_phys, free_slot, rbid);
+        });
         fence(Ordering::SeqCst);
-        w32(self.mmio, RFH_Q0_FRBDCB_WIDX_TRG, 8);
+        w32(self.mmio, RFH_Q0_FRBDCB_WIDX_TRG, trg);
         self.rfh_primed = true;
     }
 
@@ -2018,25 +2018,20 @@ impl Ax200Hw {
 
         let used_base = self.rx_used_desc_phys as *const u32;
         let free_base = self.rx_free_desc_phys as *mut u64;
-        let mut last_widx_trg = None;
+        let rx_bufs_phys = self.rx_bufs_phys;
         while let Some(rbid) = self.rx_ring.pop_used(hw_idx, |used_slot| unsafe {
             u32::from_le(used_base.add(used_slot).read_volatile())
         }) {
             self.process_rx_buffer(rbid);
-            let buf_phys = self.rx_buf_phys(rbid);
-            let trg = self.rx_ring.repost_free(rbid, |free_slot, id| unsafe {
-                (buf_phys as *mut u32).write_volatile(FH_RSCSR_FRAME_INVALID.to_le());
-                free_base
-                    .add(free_slot)
-                    .write_volatile((buf_phys | (id as u64 & 0x0FFF)).to_le());
+            self.rx_ring.stage_repost(rbid, |free_slot, id| {
+                Self::write_rx_free_desc(free_base, rx_bufs_phys, free_slot, id);
             });
-            last_widx_trg = Some(trg);
         }
 
-        if let Some(trg) = last_widx_trg {
+        self.rx_ring.publish_pending(|trg| {
             fence(Ordering::SeqCst);
             w32(self.mmio, RFH_Q0_FRBDCB_WIDX_TRG, trg);
-        }
+        });
     }
 
     fn process_rx_buffer(&mut self, slot: usize) {

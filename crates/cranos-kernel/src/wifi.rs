@@ -13,4 +13,4 @@ pub use service::{
     connect_wpa2, disconnect, forget_profile, init, poll_tick, request_scan, saved_profiles,
     scan_results, shutdown_for_reboot, status_info, status_json,
 };
-pub use store::is_restricted_secret_path;
+pub use store::{is_restricted_secret_path, is_restricted_secret_write_path};

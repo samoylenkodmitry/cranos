@@ -115,12 +115,23 @@ def run(efi, mode):
                     "/esp/EFI/cranos/WIFI.KEY",
                     "/esp/EFI/cranos/WIFI.BAK",
                     "/esp/EFI/cranos/WIFI.TXT",
+                    "/esp/EFI/cranos/sub/../WIFI.TXT",
                 ):
                     wr_code, _ = client_b.post_json(
                         "/esp/write",
                         {"path": write_path, "content": "x", "confirm": True},
                     )
                     assert wr_code == 403, (write_path, wr_code)
+                # Unrelated WIFI.TXT outside /esp/EFI/cranos must NOT be blocked as a secret path.
+                try:
+                    client_b.get("/esp/read?path=/esp/docs/WIFI.TXT")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 404, ("/esp/docs/WIFI.TXT read", e.code)
+                wr_ok_code, _ = client_b.post_json(
+                    "/esp/write",
+                    {"path": "/esp/docs/WIFI.TXT", "content": "x", "confirm": True},
+                )
+                assert wr_ok_code != 403, ("/esp/docs/WIFI.TXT write", wr_ok_code)
                 for tool_req in (
                     {"name": "esp_rescue", "action": "read", "path": "/esp/EFI/cranos/WIFI.KEY"},
                     {"name": "esp_rescue", "action": "read", "path": "/esp/EFI/cranos/WIFI.BAK"},

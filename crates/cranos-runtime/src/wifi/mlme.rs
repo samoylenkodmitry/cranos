@@ -190,6 +190,14 @@ impl WifiMlme {
         self.data_port_open
     }
 
+    /// Returns `true` when the MLME is in `Backoff`, its retry deadline has elapsed,
+    /// and a target profile is still configured.
+    pub const fn backoff_retry_due(&self, now_ns: u64) -> bool {
+        matches!(self.state, MlmeState::Backoff)
+            && now_ns >= self.deadline_ns
+            && self.target.is_some()
+    }
+
     /// Returns `true` when the active or target connection requires WPA2/RSN link-layer protection
     /// on ordinary data frames (both TX and RX). Never derived solely from hardware key presence.
     pub fn requires_encryption(&self) -> bool {

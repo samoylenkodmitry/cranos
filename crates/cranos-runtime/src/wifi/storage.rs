@@ -46,9 +46,64 @@ pub fn wifi_backup_path() -> String {
     format!("{WIFI_STORE_DIR}/{}", wifi_backup_file_name())
 }
 
-/// Returns `true` if `path` refers to the private Wi-Fi credential store, its canonical backup
-/// (`WIFI.BAK`), legacy/reserved credential filenames (`WIFI.KEY.*`, `WIFI.DAT*`), OR any
-/// filename whose implicit safe-write backup (`backup_file_name(seg)`) collides with `WIFI.BAK`.
+fn is_real_credential_segment(seg: &str, canonical_bak: &str) -> bool {
+    let upper = seg.to_ascii_uppercase();
+    upper == WIFI_STORE_FILE_NAME
+        || upper == canonical_bak
+        || upper.starts_with("WIFI.KEY.")
+        || upper == "WIFI.DAT"
+        || upper.starts_with("WIFI.DAT.")
+}
+
+/// Normalizes an ESP-relative or `/esp*`-prefixed path into canonical path components,
+/// matching `fat32::resolve_esp` prefix stripping and `.` / `..` resolution.
+fn normalize_esp_components(path: &str) -> Vec<&str> {
+    let mut trimmed = path.trim().trim_end_matches(['/', '\\']);
+    let mut stripped_colon_prefix = false;
+    // Strip `esp:` / `esp<digits>:` prefix (case-insensitive), matching `fat32::resolve_esp`.
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let lower = prefix.to_ascii_lowercase();
+        if let Some(digits) = lower.strip_prefix("esp")
+            && (digits.is_empty() || digits.bytes().all(|b| b.is_ascii_digit()))
+        {
+            trimmed = rest;
+            stripped_colon_prefix = true;
+        }
+    }
+    let had_leading_sep = trimmed.starts_with(['/', '\\']);
+    let mut raw_parts: Vec<&str> = trimmed
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    // Strip leading `/esp` or `/esp<digits>` mount prefix only when no `esp*:` prefix was stripped.
+    if !stripped_colon_prefix
+        && had_leading_sep
+        && let Some(first) = raw_parts.first()
+    {
+        let lower = first.to_ascii_lowercase();
+        if let Some(digits) = lower.strip_prefix("esp")
+            && (digits.is_empty() || digits.bytes().all(|b| b.is_ascii_digit()))
+        {
+            raw_parts.remove(0);
+        }
+    }
+    let mut stack: Vec<&str> = Vec::with_capacity(raw_parts.len());
+    for seg in raw_parts {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    stack
+}
+
+/// Returns `true` if `path` refers to a private Wi-Fi credential store file (`WIFI.KEY`,
+/// canonical backup `WIFI.BAK`, or legacy `WIFI.KEY.*` / `WIFI.DAT*`).
+///
+/// Used on reads, directory listings, and writes across all public file surfaces.
 pub fn is_restricted_secret_path(path: &str) -> bool {
     let trimmed = path.trim().trim_end_matches(['/', '\\']);
     let canonical_bak = wifi_backup_file_name();
@@ -56,16 +111,28 @@ pub fn is_restricted_secret_path(path: &str) -> bool {
         if seg.is_empty() || seg == "." || seg == ".." {
             continue;
         }
-        let upper = seg.to_ascii_uppercase();
-        if upper == WIFI_STORE_FILE_NAME
-            || upper == canonical_bak
-            || upper.starts_with("WIFI.KEY.")
-            || upper == "WIFI.DAT"
-            || upper.starts_with("WIFI.DAT.")
-            || backup_file_name(seg) == canonical_bak
-        {
+        if is_real_credential_segment(seg, &canonical_bak) {
             return true;
         }
+    }
+    false
+}
+
+/// Returns `true` if writing to `path` would touch a private credential file directly OR create
+/// an implicit FAT32 `<STEM>.BAK` backup colliding with `/esp/EFI/cranos/WIFI.BAK`.
+///
+/// Unrelated files outside `/esp/EFI/cranos` (for example `/esp/docs/WIFI.TXT`) are allowed.
+pub fn is_restricted_secret_write_path(path: &str) -> bool {
+    if is_restricted_secret_path(path) {
+        return true;
+    }
+    let parts = normalize_esp_components(path);
+    if parts.len() == 3
+        && parts[0].eq_ignore_ascii_case("EFI")
+        && parts[1].eq_ignore_ascii_case("cranos")
+        && backup_file_name(parts[2]) == wifi_backup_file_name()
+    {
+        return true;
     }
     false
 }
@@ -148,19 +215,44 @@ pub fn stage_upsert(
     Ok(())
 }
 
-/// Stages a removal on a cloned store, persists and scrubs the canonical backup so the forgotten
-/// profile cannot resurrect on fallback, and commits `store` only after persistence succeeds.
+/// Stages a removal on a cloned store, commits `*store` as soon as the primary `WIFI.KEY` write
+/// succeeds so RAM stays consistent with disk, and scrubs the canonical backup (`WIFI.BAK`) so
+/// the forgotten profile cannot resurrect on fallback.
+///
+/// If the primary write succeeds and the backup scrub fails, `*store` is updated to match the
+/// committed primary and an explicit partial-failure error is returned. Retrying `stage_forget`
+/// (even after a restart when `ssid` is already absent from `store`) inspects `WIFI.BAK` and
+/// idempotently completes the backup scrub if `ssid` is still present there.
 pub fn stage_forget(
     store: &mut WifiProfileStore,
     io: &mut impl WifiStoreIo,
     ssid: &str,
 ) -> Result<bool, String> {
+    let bak_path = wifi_backup_path();
     let mut staged = store.clone();
     let removed = staged.remove(ssid);
     if !removed {
+        // Idempotent retry path: if `ssid` was already removed from primary (e.g. after a prior
+        // partial backup-scrub failure and restart), scrub `WIFI.BAK` if it still holds `ssid`.
+        if let Ok(raw_bak) = io.read_complete(&bak_path, MAX_WIFI_STORE_BYTES)
+            && let Ok(bak_store) = WifiProfileStore::decode(&raw_bak)
+            && bak_store.find(ssid).is_some()
+        {
+            let encoded = store.encode().map_err(String::from)?;
+            io.write_safe(&bak_path, &encoded).map_err(|err| {
+                format!("profile already absent from primary, but backup scrub ({bak_path}) failed: {err}")
+            })?;
+            return Ok(true);
+        }
         return Ok(false);
     }
-    persist_profiles_to(io, &staged, true)?;
+    let encoded = staged.encode().map_err(String::from)?;
+    io.write_safe(WIFI_STORE_PATH, &encoded)?;
+    // Primary commit is now durable on disk; update in-memory state to match primary before
+    // attempting the backup scrub so RAM never diverges from what restart would restore.
     *store = staged;
+    io.write_safe(&bak_path, &encoded).map_err(|err| {
+        format!("removed profile from primary store, but backup scrub ({bak_path}) failed: {err}")
+    })?;
     Ok(true)
 }

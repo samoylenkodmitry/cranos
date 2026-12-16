@@ -6,7 +6,9 @@ use cranos_runtime::wifi::storage::{self, WifiStoreIo};
 
 use crate::{fat32, kprintln};
 
-pub use cranos_runtime::wifi::storage::is_restricted_secret_path;
+pub use cranos_runtime::wifi::storage::{
+    is_restricted_secret_path, is_restricted_secret_write_path,
+};
 
 struct Fat32StoreIo;
 

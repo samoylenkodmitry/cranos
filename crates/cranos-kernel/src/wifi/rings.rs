@@ -18,13 +18,28 @@ pub const fn qos_control_offset(fc: u16) -> usize {
     }
 }
 
-/// Tracks Intel Gen2 RFH RX buffer ownership across `rx_used_desc` (device -> host) and
-/// `rx_free_desc` (host -> device), supporting arbitrary out-of-order returns and rejecting
-/// invalid or duplicate buffer IDs before parsing or reposting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RxBufOwner {
+    /// Currently published past `published_widx` and owned by RFH DMA hardware.
+    InHw,
+    /// Popped from `rx_used_desc` (or unprimed reserve) and owned by the host CPU.
+    HostOwned,
+    /// Written into `rx_free_desc` beyond `published_widx`, awaiting an 8-aligned doorbell.
+    PendingPublish,
+}
+
+/// Tracks Intel Gen2 RFH RX buffer ownership across `rx_used_desc` (device -> host),
+/// `rx_free_desc` (host -> device), and 8-aligned `RFH_Q0_FRBDCB_WIDX_TRG` publication.
+///
+/// Returned buffer IDs stay non-`InHw` through the entire drain snapshot and across pending
+/// unaligned suffixes until an 8-aligned doorbell actually covers their free-ring slot.
 pub struct RxRingState<const N: usize> {
     used_cur: usize,
     free_wr: usize,
-    in_hw: [bool; N],
+    published_widx: usize,
+    pending_count: usize,
+    owner: [RxBufOwner; N],
+    pending_rbid: [Option<u16>; N],
     pub invalid_returns: u64,
 }
 
@@ -33,21 +48,42 @@ impl<const N: usize> RxRingState<N> {
         Self {
             used_cur: 0,
             free_wr: 0,
-            in_hw: [false; N],
+            published_widx: 0,
+            pending_count: 0,
+            owner: [RxBufOwner::HostOwned; N],
+            pending_rbid: [None; N],
             invalid_returns: 0,
         }
     }
 
-    pub fn init_all_in_hw(&mut self) {
-        self.used_cur = 0;
-        self.free_wr = 0;
-        self.in_hw = [true; N];
+    /// Primes the Gen2 RFH free ring after ALIVE with `N - 8` buffers (`0..N-8`, 248 for a
+    /// 256-slot ring and 8 for a 16-slot ring), leaving an 8-slot guard band so `WIDX` never
+    /// collides with `RIDX` and every `InHw` buffer matches the published aligned write index.
+    ///
+    /// Returns the exact 8-aligned `RFH_Q0_FRBDCB_WIDX_TRG` doorbell value to write.
+    pub fn prime<W>(&mut self, mut write_free: W) -> u32
+    where
+        W: FnMut(usize, usize),
+    {
+        assert!(N >= 16 && N.is_multiple_of(8));
+        self.reset_empty();
+        let initial_count = N - 8;
+        for i in 0..initial_count {
+            write_free(i, i);
+            self.owner[i] = RxBufOwner::InHw;
+        }
+        self.free_wr = initial_count;
+        self.published_widx = initial_count;
+        initial_count as u32
     }
 
     pub fn reset_empty(&mut self) {
         self.used_cur = 0;
         self.free_wr = 0;
-        self.in_hw = [false; N];
+        self.published_widx = 0;
+        self.pending_count = 0;
+        self.owner = [RxBufOwner::HostOwned; N];
+        self.pending_rbid = [None; N];
     }
 
     pub const fn used_cur(&self) -> usize {
@@ -58,13 +94,26 @@ impl<const N: usize> RxRingState<N> {
         self.free_wr
     }
 
+    pub const fn published_widx(&self) -> usize {
+        self.published_widx
+    }
+
+    pub const fn pending_count(&self) -> usize {
+        self.pending_count
+    }
+
+    pub fn owner(&self, rbid: usize) -> Option<RxBufOwner> {
+        self.owner.get(rbid).copied()
+    }
+
     pub fn is_in_hw(&self, rbid: usize) -> bool {
-        rbid < N && self.in_hw[rbid]
+        rbid < N && self.owner[rbid] == RxBufOwner::InHw
     }
 
     /// Pops the next validated completed buffer ID from `used_cur..hw_idx`, transferring
-    /// ownership from hardware (`in_hw[rbid] = false`) before returning `Some(rbid)`.
-    /// Invalid or duplicate buffer IDs increment `invalid_returns` and are skipped.
+    /// ownership from hardware (`InHw` -> `HostOwned`) before returning `Some(rbid)`.
+    /// Invalid, unprimed, pending-publish, or duplicate buffer IDs increment `invalid_returns`
+    /// and are skipped.
     pub fn pop_used<R>(&mut self, hw_idx: usize, mut read_used: R) -> Option<usize>
     where
         R: FnMut(usize) -> u32,
@@ -77,50 +126,85 @@ impl<const N: usize> RxRingState<N> {
             self.used_cur = (self.used_cur + 1) % N;
 
             let rbid = (read_used(used_slot) & 0x0FFF) as usize;
-            if rbid >= N || !self.in_hw[rbid] {
+            if rbid >= N || self.owner[rbid] != RxBufOwner::InHw {
                 self.invalid_returns = self.invalid_returns.saturating_add(1);
                 continue;
             }
-            self.in_hw[rbid] = false;
+            self.owner[rbid] = RxBufOwner::HostOwned;
             return Some(rbid);
         }
         None
     }
 
-    /// Reposts a host-owned buffer `rbid` into `free_desc[free_wr]`, restores hardware ownership,
-    /// advances `free_wr`, and returns the 8-aligned `RFH_Q0_FRBDCB_WIDX_TRG` value.
-    pub fn repost_free<W>(&mut self, rbid: usize, write_free: W) -> u32
+    /// Stages a host-owned buffer `rbid` into `free_desc[free_wr]` and marks it `PendingPublish`.
+    /// Ownership does NOT return to `InHw` until `publish_pending` covers this slot with an
+    /// 8-aligned `RFH_Q0_FRBDCB_WIDX_TRG` doorbell.
+    pub fn stage_repost<W>(&mut self, rbid: usize, write_free: W)
     where
         W: FnOnce(usize, usize),
     {
+        if rbid >= N || self.owner[rbid] != RxBufOwner::HostOwned || self.pending_count >= N {
+            debug_assert!(
+                false,
+                "stage_repost requires HostOwned buffer and ring space"
+            );
+            return;
+        }
         let free_slot = self.free_wr;
         write_free(free_slot, rbid);
-        self.in_hw[rbid] = true;
+        self.pending_rbid[free_slot] = Some(rbid as u16);
+        self.owner[rbid] = RxBufOwner::PendingPublish;
         self.free_wr = (self.free_wr + 1) % N;
-        let last_written = (self.free_wr + N - 1) % N;
-        (last_written & !7) as u32
+        self.pending_count += 1;
     }
 
-    /// Consumes completed entries from `used_cur` up to `hw_idx` (caller must issue an `Acquire`
-    /// memory fence AFTER reading `closed_rb_num` and BEFORE calling this method).
-    pub fn consume_used<R, P, W>(
+    /// Publishes only the largest multiple-of-8 prefix of staged free descriptors (`pending & !7`).
+    /// Moves ONLY the buffer IDs covered by the new aligned write index from `PendingPublish` to
+    /// `InHw`, preserving any trailing `pending_count % 8` suffix as `PendingPublish` until its
+    /// own aligned publication.
+    pub fn publish_pending<D>(&mut self, write_doorbell: D) -> Option<u32>
+    where
+        D: FnOnce(u32),
+    {
+        let publish_count = self.pending_count & !7;
+        if publish_count == 0 {
+            return None;
+        }
+        let new_widx = (self.published_widx + publish_count) % N;
+        write_doorbell(new_widx as u32);
+        for _ in 0..publish_count {
+            let slot = self.published_widx;
+            if let Some(rbid) = self.pending_rbid[slot].take() {
+                self.owner[rbid as usize] = RxBufOwner::InHw;
+            }
+            self.published_widx = (self.published_widx + 1) % N;
+        }
+        self.pending_count -= publish_count;
+        Some(new_widx as u32)
+    }
+
+    /// Drains completed entries from `used_cur` up to `hw_idx`, stages reposts without
+    /// prematurely restoring `InHw`, and publishes any complete 8-slot groups afterward.
+    /// Caller must issue an `Acquire` fence AFTER reading `closed_rb_num` and BEFORE calling.
+    pub fn consume_used<R, P, W, D>(
         &mut self,
         hw_idx: usize,
         mut read_used: R,
         mut on_buf: P,
         mut write_free: W,
+        write_doorbell: D,
     ) -> Option<u32>
     where
         R: FnMut(usize) -> u32,
         P: FnMut(usize),
         W: FnMut(usize, usize),
+        D: FnOnce(u32),
     {
-        let mut last_trg = None;
         while let Some(rbid) = self.pop_used(hw_idx, &mut read_used) {
             on_buf(rbid);
-            last_trg = Some(self.repost_free(rbid, |slot, id| write_free(slot, id)));
+            self.stage_repost(rbid, &mut write_free);
         }
-        last_trg
+        self.publish_pending(write_doorbell)
     }
 }
 
@@ -478,72 +562,171 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rx_ring_out_of_order_wrap_and_invalid_returns() {
+    fn rx_ring_prime_same_batch_duplicate_short_batches_and_aligned_suffix() {
+        // 1. Prime on N=16 publishes exactly 8 buffers (0..8) with initial trigger 8;
+        //    unprimed reserve IDs (8..16) remain HostOwned and cannot be accepted.
         let mut ring = RxRingState::<16>::new();
-        ring.init_all_in_hw();
+        let mut primed = Vec::new();
+        let init_trg = ring.prime(|slot, id| primed.push((slot, id)));
+        assert_eq!(init_trg, 8);
+        assert_eq!(primed.len(), 8);
+        assert_eq!(ring.published_widx(), 8);
+        assert_eq!(ring.free_wr(), 8);
+        assert_eq!(ring.pending_count(), 0);
+        for id in 0..8 {
+            assert_eq!(ring.owner(id), Some(RxBufOwner::InHw));
+        }
+        for id in 8..16 {
+            assert_eq!(ring.owner(id), Some(RxBufOwner::HostOwned));
+        }
 
-        // Simulate out-of-order returns in slots 0..4: rbid 5, 2, 0, 7
+        // 2. Duplicate rbid inside the SAME batch ([3, 1, 3]) must execute only [3, 1] once,
+        //    count 1 invalid return, NOT ring doorbell (< 8 pending), and keep [3, 1] PendingPublish.
         let mut used = [0u32; 16];
-        used[0] = 5 | (1 << 16);
-        used[1] = 2;
-        used[2] = 0;
-        used[3] = 7;
-
-        let mut parsed = Vec::new();
-        let mut reposted = Vec::new();
-        let trg = ring.consume_used(
-            4,
-            |slot| used[slot],
-            |rbid| parsed.push(rbid),
-            |free_slot, rbid| reposted.push((free_slot, rbid)),
-        );
-        assert_eq!(parsed, [5, 2, 0, 7]);
-        assert_eq!(reposted, [(0, 5), (1, 2), (2, 0), (3, 7)]);
-        assert_eq!(trg, Some(0));
-        assert_eq!(ring.used_cur(), 4);
-        assert_eq!(ring.free_wr(), 4);
-        for id in 0..16 {
-            assert!(ring.is_in_hw(id));
-        }
-
-        // Advance across wraparound (4 -> 2) with one out-of-range rbid and one valid wrap
-        for s in 4..16 {
-            used[s] = s as u32;
-        }
-        used[0] = 0x0FFF; // out of range (>= 16) -> must be rejected
+        used[0] = 3 | (1 << 16);
         used[1] = 1;
-        parsed.clear();
-        reposted.clear();
-        let trg2 = ring.consume_used(
-            2,
-            |slot| used[slot],
-            |rbid| parsed.push(rbid),
-            |free_slot, rbid| reposted.push((free_slot, rbid)),
-        );
-        assert_eq!(ring.invalid_returns, 1);
-        assert_eq!(parsed.len(), 13); // 12 (4..16) + 1 (rbid 1)
-        assert_eq!(parsed[0], 4);
-        assert_eq!(parsed[12], 1);
-        assert_eq!(ring.used_cur(), 2);
-        assert_eq!(ring.free_wr(), 1); // advanced by 13 mod 16: (4 + 13) % 16 == 1
-        assert_eq!(trg2, Some(0));
-
-        // Duplicate rbid in a single batch when already owned by host is impossible because
-        // reposting happens per buffer, so simulate a host-owned buffer by marking it manually.
-        ring.in_hw[9] = false;
-        used[2] = 9;
-        parsed.clear();
-        reposted.clear();
-        let trg3 = ring.consume_used(
+        used[2] = 3;
+        let mut parsed = Vec::new();
+        let mut staged = Vec::new();
+        let mut doorbells = Vec::new();
+        let trg = ring.consume_used(
             3,
             |slot| used[slot],
             |rbid| parsed.push(rbid),
-            |free_slot, rbid| reposted.push((free_slot, rbid)),
+            |free_slot, rbid| staged.push((free_slot, rbid)),
+            |widx| doorbells.push(widx),
         );
-        assert!(parsed.is_empty());
-        assert!(reposted.is_empty());
-        assert_eq!(trg3, None);
-        assert_eq!(ring.invalid_returns, 2);
+        assert_eq!(parsed, [3, 1]);
+        assert_eq!(staged, [(8, 3), (9, 1)]);
+        assert_eq!(ring.invalid_returns, 1);
+        assert_eq!(trg, None);
+        assert!(doorbells.is_empty());
+        assert_eq!(ring.published_widx(), 8);
+        assert_eq!(ring.free_wr(), 10);
+        assert_eq!(ring.pending_count(), 2);
+        assert_eq!(ring.owner(3), Some(RxBufOwner::PendingPublish));
+        assert_eq!(ring.owner(1), Some(RxBufOwner::PendingPublish));
+
+        // 3. Cross-batch duplicate across pending publication + unprimed ID (9) + out-of-range ID
+        //    must all be rejected while valid IDs accumulate toward the 8-aligned boundary.
+        used[3] = 3; // still PendingPublish -> rejected
+        used[4] = 9; // unprimed HostOwned -> rejected
+        used[5] = 0x0FFF; // out of range -> rejected
+        used[6] = 5; // valid
+        used[7] = 0; // valid
+        parsed.clear();
+        staged.clear();
+        let trg2 = ring.consume_used(
+            8,
+            |slot| used[slot],
+            |rbid| parsed.push(rbid),
+            |free_slot, rbid| staged.push((free_slot, rbid)),
+            |widx| doorbells.push(widx),
+        );
+        assert_eq!(parsed, [5, 0]);
+        assert_eq!(staged, [(10, 5), (11, 0)]);
+        assert_eq!(ring.invalid_returns, 4);
+        assert_eq!(trg2, None);
+        assert_eq!(ring.pending_count(), 4);
+
+        // 4. Complete the remaining 4 primed IDs [2, 4, 6, 7] -> pending reaches 8 -> publishes
+        //    doorbell 0 (wrapping 8 + 8 -> 0) and moves all 8 back to InHw.
+        used[8] = 2;
+        used[9] = 4;
+        used[10] = 6;
+        used[11] = 7;
+        parsed.clear();
+        staged.clear();
+        let trg3 = ring.consume_used(
+            12,
+            |slot| used[slot],
+            |rbid| parsed.push(rbid),
+            |free_slot, rbid| staged.push((free_slot, rbid)),
+            |widx| doorbells.push(widx),
+        );
+        assert_eq!(parsed, [2, 4, 6, 7]);
+        assert_eq!(staged, [(12, 2), (13, 4), (14, 6), (15, 7)]);
+        assert_eq!(trg3, Some(0));
+        assert_eq!(doorbells, [0]);
+        assert_eq!(ring.published_widx(), 0);
+        assert_eq!(ring.free_wr(), 0);
+        assert_eq!(ring.pending_count(), 0);
+        for id in 0..8 {
+            assert_eq!(ring.owner(id), Some(RxBufOwner::InHw));
+        }
+
+        // 5. Larger ring (N=32, primed 0..24, published_widx=24): a single batch of 11 valid
+        //    buffers + 1 same-batch duplicate of buffer 0 AFTER 8 staged entries must reject the
+        //    same-batch duplicate, publish ONLY the first 8 (0..8) at doorbell 0, and keep the
+        //    trailing 3-buffer suffix (8, 9, 10) PendingPublish until their own aligned publish.
+        let mut big = RxRingState::<32>::new();
+        assert_eq!(big.prime(|_, _| {}), 24);
+        let mut used32 = [0u32; 32];
+        for i in 0..8 {
+            used32[i] = i as u32;
+        }
+        used32[8] = 0; // same-batch duplicate after 8 staged entries (still not published!)
+        used32[9] = 8;
+        used32[10] = 9;
+        used32[11] = 10;
+        parsed.clear();
+        doorbells.clear();
+        let trg_big = big.consume_used(
+            12,
+            |slot| used32[slot],
+            |rbid| parsed.push(rbid),
+            |_, _| {},
+            |widx| doorbells.push(widx),
+        );
+        assert_eq!(parsed, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(big.invalid_returns, 1);
+        assert_eq!(trg_big, Some(0));
+        assert_eq!(doorbells, [0]);
+        assert_eq!(big.published_widx(), 0);
+        assert_eq!(big.free_wr(), 3);
+        assert_eq!(big.pending_count(), 3);
+        for id in 0..8 {
+            assert_eq!(big.owner(id), Some(RxBufOwner::InHw));
+        }
+        for id in 8..11 {
+            assert_eq!(big.owner(id), Some(RxBufOwner::PendingPublish));
+        }
+
+        // Returning buffer 7 (published) succeeds while returning suffix buffer 8 (still pending)
+        // is rejected until 5 more buffers advance free_wr past 8.
+        used32[12] = 7;
+        used32[13] = 8; // still PendingPublish -> rejected
+        used32[14] = 11;
+        used32[15] = 12;
+        used32[16] = 13;
+        used32[17] = 14;
+        parsed.clear();
+        doorbells.clear();
+        let trg_big2 = big.consume_used(
+            18,
+            |slot| used32[slot],
+            |rbid| parsed.push(rbid),
+            |_, _| {},
+            |widx| doorbells.push(widx),
+        );
+        assert_eq!(parsed, [7, 11, 12, 13, 14]);
+        assert_eq!(big.invalid_returns, 2);
+        assert_eq!(trg_big2, Some(8));
+        assert_eq!(doorbells, [8]);
+        assert_eq!(big.published_widx(), 8);
+        assert_eq!(big.free_wr(), 8);
+        assert_eq!(big.pending_count(), 0);
+        for id in [8, 9, 10, 7, 11, 12, 13, 14] {
+            assert_eq!(big.owner(id), Some(RxBufOwner::InHw));
+        }
+
+        // 6. Production ring size N=256 primes 248 descriptors (0..248) with initial trigger 248.
+        let mut prod = RxRingState::<256>::new();
+        assert_eq!(prod.prime(|_, _| {}), 248);
+        assert_eq!(prod.published_widx(), 248);
+        assert_eq!(prod.free_wr(), 248);
+        assert!(prod.is_in_hw(247));
+        assert!(!prod.is_in_hw(248));
     }
 
     #[test]

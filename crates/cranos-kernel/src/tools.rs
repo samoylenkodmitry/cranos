@@ -1056,7 +1056,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     }
                 }
                 "write" | "repair" => {
-                    if crate::wifi::is_restricted_secret_path(&path) {
+                    if crate::wifi::is_restricted_secret_write_path(&path) {
                         Err("access denied: reserved credential file")
                     } else if !ring0::is_write_unlocked() {
                         Err("ESP write locked (press F8 to unlock Ring-0 writes, or use POST /esp/write with confirm:true)")

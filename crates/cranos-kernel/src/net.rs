@@ -2386,7 +2386,7 @@ impl NetStack {
                 return;
             }
             let p = crate::tools::extract_json_str(body_part, "path").unwrap_or_default();
-            if crate::wifi::is_restricted_secret_path(&p) {
+            if crate::wifi::is_restricted_secret_write_path(&p) {
                 self.send_api_http_response(
                     conn_idx,
                     "403 Forbidden",

@@ -912,13 +912,15 @@ fn mlme_rescan_eviction_roaming_and_rekey_timeout_and_debug_redaction() {
 fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
     use cranos_runtime::wifi::storage::{
         WIFI_STORE_PATH, WifiStoreIo, backup_file_name, is_restricted_secret_path,
-        restore_profiles_from, stage_forget, stage_upsert, wifi_backup_path,
+        is_restricted_secret_write_path, restore_profiles_from, stage_forget, stage_upsert,
+        wifi_backup_path,
     };
     use std::collections::BTreeMap;
 
     struct SyntheticFat32Io {
         files: BTreeMap<String, Vec<u8>>,
         fail_writes: bool,
+        fail_backup_only: bool,
     }
 
     impl SyntheticFat32Io {
@@ -926,6 +928,7 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
             Self {
                 files: BTreeMap::new(),
                 fail_writes: false,
+                fail_backup_only: false,
             }
         }
     }
@@ -943,7 +946,7 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
         }
 
         fn write_safe(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
-            if self.fail_writes {
+            if self.fail_writes || (self.fail_backup_only && path == wifi_backup_path()) {
                 return Err(String::from("simulated ESP write failure"));
             }
             // Mirrors fat32::write_file_safe canonical <STEM>.BAK backup creation.
@@ -964,25 +967,47 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
         }
     }
 
-    // 1. Canonical backup name matches fat32 <STEM>.BAK rule and access gates protect primary,
-    //    canonical backup, legacy names, and implicit backup-colliding filenames.
+    // 1. Canonical backup name matches fat32 <STEM>.BAK rule.
+    //    - Real credential files are restricted on ALL surfaces (reads, listings, writes).
+    //    - Implicit backup-colliding names are restricted ONLY for writes in /esp/EFI/cranos.
+    //    - Unrelated paths like /esp/docs/WIFI.TXT are never hidden or blocked.
     assert_eq!(backup_file_name("WIFI.KEY"), "WIFI.BAK");
     assert_eq!(wifi_backup_path(), "/esp/EFI/cranos/WIFI.BAK");
-    for blocked in [
+    for blocked_all in [
         "/esp/EFI/cranos/WIFI.KEY",
         "/esp/EFI/cranos/WIFI.BAK",
         "/EFI/cranos/wifi.bak",
         "/esp/EFI/cranos/WIFI.KEY/",
         "/esp/EFI/cranos/WIFI.KEY.BAK",
         "/esp/EFI/cranos/WIFI.DAT",
-        "/esp/EFI/cranos/WIFI.TXT",
-        "/esp/EFI/cranos/wifi",
-        "/esp/EFI/cranos/w!i!f!i.cfg",
+        "/esp/docs/WIFI.KEY",
+        "/esp/docs/WIFI.BAK",
         "WIFI.BAK",
     ] {
         assert!(
-            is_restricted_secret_path(blocked),
-            "expected restricted path: {blocked}"
+            is_restricted_secret_path(blocked_all),
+            "expected restricted path: {blocked_all}"
+        );
+        assert!(
+            is_restricted_secret_write_path(blocked_all),
+            "expected restricted write path: {blocked_all}"
+        );
+    }
+    for blocked_write_only in [
+        "/esp/EFI/cranos/WIFI.TXT",
+        "/EFI/cranos/wifi",
+        "/esp0/efi/CRANOS/w!i!f!i.cfg",
+        "esp0:/EFI/cranos/WIFI.TXT",
+        "/esp/EFI/cranos/sub/../WIFI.TXT",
+        "/esp/EFI/./cranos//WIFI.TXT/",
+    ] {
+        assert!(
+            !is_restricted_secret_path(blocked_write_only),
+            "read/list should not treat non-credential file as secret: {blocked_write_only}"
+        );
+        assert!(
+            is_restricted_secret_write_path(blocked_write_only),
+            "expected write block for implicit backup collision: {blocked_write_only}"
         );
     }
     for allowed in [
@@ -990,10 +1015,17 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
         "/esp/EFI/cranos/SYSTEM.CFG",
         "/esp/EFI/cranos/CRANVR.ID",
         "/esp/EFI/cranos/WIFI2.CFG",
+        "/esp/docs/WIFI.TXT",
+        "/esp/WIFI.TXT",
+        "/esp/EFI/cranos/sub/WIFI.TXT",
     ] {
         assert!(
             !is_restricted_secret_path(allowed),
             "unexpectedly blocked legitimate path: {allowed}"
+        );
+        assert!(
+            !is_restricted_secret_write_path(allowed),
+            "unexpectedly blocked legitimate write path: {allowed}"
         );
     }
 
@@ -1036,9 +1068,47 @@ fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
         "forgotten profile resurrected from backup!"
     );
 
-    // 6. Forget last profile NetA, corrupt primary WIFI.KEY -> restored store MUST stay empty!
+    // 6. Backup-only failure during stage_forget: primary succeeds, RAM matches committed primary,
+    //    partial failure is reported, and retry succeeds idempotently even after simulated restart.
     let mut staged2 = after_forget_b;
-    assert!(stage_forget(&mut staged2, &mut io, "NetA").unwrap());
+    stage_upsert(&mut staged2, &mut io, p_b.clone()).unwrap();
+    io.fail_backup_only = true;
+    let partial_err = stage_forget(&mut staged2, &mut io, "NetB").unwrap_err();
+    assert!(
+        partial_err.contains("backup scrub"),
+        "expected partial backup scrub error, got: {partial_err}"
+    );
+    assert!(
+        staged2.find("NetB").is_none(),
+        "in-memory store must reflect committed primary after primary write succeeded"
+    );
+    let (mut restarted, _) = restore_profiles_from(&io);
+    assert_eq!(
+        staged2.find("NetB").is_some(),
+        restarted.find("NetB").is_some(),
+        "RAM and restarted primary state must match"
+    );
+    // Retrying while backup writes still fail must still report Err rather than silent Ok(false).
+    assert!(stage_forget(&mut restarted, &mut io, "NetB").is_err());
+    // Re-enable backup writes: retry after restart scrubs WIFI.BAK, then becomes idempotent no-op.
+    io.fail_backup_only = false;
+    assert_eq!(stage_forget(&mut restarted, &mut io, "NetB").unwrap(), true);
+    assert_eq!(
+        stage_forget(&mut restarted, &mut io, "NetB").unwrap(),
+        false
+    );
+    // Corrupt primary WIFI.KEY -> restored fallback MUST contain only NetA (never resurrect NetB).
+    io.files.get_mut(WIFI_STORE_PATH).unwrap()[8] ^= 0x33;
+    let (after_retry_corrupt, _) = restore_profiles_from(&io);
+    assert!(after_retry_corrupt.find("NetA").is_some());
+    assert!(
+        after_retry_corrupt.find("NetB").is_none(),
+        "forgotten profile resurrected after backup scrub retry!"
+    );
+
+    // 7. Forget last profile NetA, corrupt primary WIFI.KEY -> restored store MUST stay empty!
+    let mut staged3 = after_retry_corrupt;
+    assert!(stage_forget(&mut staged3, &mut io, "NetA").unwrap());
     io.files.get_mut(WIFI_STORE_PATH).unwrap()[8] ^= 0x55;
     let (after_forget_all, _) = restore_profiles_from(&io);
     assert!(
@@ -1364,4 +1434,209 @@ fn controller_failed_key_install_aborts_fail_closed_and_enforces_wpa2_tx_rx() {
     );
     assert!(!ctrl3.send_eth_frame(&[0xBB; 60]));
     assert_eq!(ctrl3.hw().tx_eth_frames.len(), 1);
+}
+
+#[test]
+fn controller_rng_scoped_to_wpa2_and_deferred_until_backoff_deadline() {
+    use cranos_runtime::wifi::controller::{WifiController, WifiHardware, WifiRxEvent};
+
+    struct MinimalHw {
+        mac: [u8; 6],
+        active_bss: bool,
+        rx_events: Vec<WifiRxEvent>,
+    }
+
+    impl WifiHardware for MinimalHw {
+        fn mac(&self) -> [u8; 6] {
+            self.mac
+        }
+        fn start_scan(&mut self, _channels: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn tune_and_prepare_bss(
+            &mut self,
+            _bssid: [u8; 6],
+            _channel: u8,
+            _freq_mhz: u16,
+            _beacon_interval: u16,
+        ) -> Result<(), String> {
+            self.active_bss = true;
+            Ok(())
+        }
+        fn configure_associated(
+            &mut self,
+            _bssid: [u8; 6],
+            _aid: u16,
+            _beacon_interval: u16,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_mgmt(&mut self, _frame: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_eapol(
+            &mut self,
+            _dst_mac: [u8; 6],
+            _payload: &[u8],
+            _protected: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_eth_frame(&mut self, _eth_frame: &[u8], _protected: bool) -> bool {
+            true
+        }
+        fn install_pairwise_key(&mut self, _tk: [u8; 16]) -> Result<(), String> {
+            Ok(())
+        }
+        fn install_group_key(
+            &mut self,
+            _key_id: u8,
+            _gtk: [u8; 16],
+            _rsc: [u8; 6],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn clear_keys(&mut self) {}
+        fn teardown_bss(&mut self) {
+            self.active_bss = false;
+        }
+        fn has_active_bss(&self) -> bool {
+            self.active_bss
+        }
+        fn is_ptk_installed(&self) -> bool {
+            false
+        }
+        fn is_gtk_installed(&self) -> bool {
+            false
+        }
+        fn poll_events(&mut self, out: &mut Vec<WifiRxEvent>) {
+            out.append(&mut self.rx_events);
+        }
+    }
+
+    let bssid = [0xAA, 0xBB, 0xCC, 0x77, 0x88, 0x99];
+    let sta_mac = [0x02, 0x22, 0x33, 0x44, 0x55, 0x66];
+
+    // 1. Open network: backoff polls and retry must NEVER invoke hardware RNG and must succeed
+    //    even if the RNG callback always fails.
+    let mut open_ctrl = WifiController::new(MinimalHw {
+        mac: sta_mac,
+        active_bss: false,
+        rx_events: Vec::new(),
+    });
+    let open_profile = WifiProfile::open("OpenCafe", false).unwrap();
+    open_ctrl.connect(open_profile, [0; 32], 100);
+    // Empty scan completes -> enters Backoff (deadline = 200 + INITIAL_BACKOFF_NS).
+    open_ctrl.hw_mut().rx_events.push(WifiRxEvent::ScanComplete);
+    let mut open_rng_calls = 0usize;
+    open_ctrl.poll_once(200, || {
+        open_rng_calls += 1;
+        Err(String::from("hardware RNG unavailable"))
+    });
+    assert_eq!(open_ctrl.mlme().state(), MlmeState::Backoff);
+    assert_eq!(open_rng_calls, 0);
+
+    // Poll before deadline AND at/after deadline: Open retry never calls RNG and transitions to Scanning.
+    for t in [500, 1_000_000, 200 + INITIAL_BACKOFF_NS - 1] {
+        open_ctrl.poll_once(t, || {
+            open_rng_calls += 1;
+            Err(String::from("hardware RNG unavailable"))
+        });
+        assert_eq!(open_ctrl.mlme().state(), MlmeState::Backoff);
+    }
+    open_ctrl.poll_once(200 + INITIAL_BACKOFF_NS, || {
+        open_rng_calls += 1;
+        Err(String::from("hardware RNG unavailable"))
+    });
+    assert_eq!(open_rng_calls, 0);
+    assert_eq!(open_ctrl.mlme().state(), MlmeState::Scanning);
+
+    // Complete Open association and confirm data port opens without hardware RNG.
+    open_ctrl
+        .hw_mut()
+        .rx_events
+        .push(WifiRxEvent::BeaconOrProbe {
+            frame: build_test_beacon(bssid, "OpenCafe", 6, false, None),
+            freq_mhz: 2437,
+            rssi_dbm: -45,
+        });
+    open_ctrl.hw_mut().rx_events.push(WifiRxEvent::ScanComplete);
+    open_ctrl.poll_once(200 + INITIAL_BACKOFF_NS + 10, || {
+        open_rng_calls += 1;
+        Err(String::from("hardware RNG unavailable"))
+    });
+    open_ctrl.hw_mut().rx_events.push(WifiRxEvent::Mgmt {
+        frame: build_mgmt_resp(FC_SUBTYPE_AUTH, bssid, sta_mac, &[0, 0, 2, 0, 0, 0]),
+    });
+    open_ctrl.hw_mut().rx_events.push(WifiRxEvent::Mgmt {
+        frame: build_mgmt_resp(
+            FC_SUBTYPE_ASSOC_RESP,
+            bssid,
+            sta_mac,
+            &[0x01, 0x00, 0x00, 0x00, 0x02, 0xC0],
+        ),
+    });
+    open_ctrl.poll_once(200 + INITIAL_BACKOFF_NS + 20, || {
+        open_rng_calls += 1;
+        Err(String::from("hardware RNG unavailable"))
+    });
+    assert_eq!(open_rng_calls, 0);
+    assert!(open_ctrl.is_data_port_open());
+
+    // 2. WPA2 network: polls before backoff deadline must NOT consume RNG entropy;
+    //    at deadline RNG failure fails closed (stays in Backoff, retains error), and once RNG
+    //    succeeds it consumes exactly one fresh SNonce and starts rescan.
+    let mut wpa2_ctrl = WifiController::new(MinimalHw {
+        mac: sta_mac,
+        active_bss: false,
+        rx_events: Vec::new(),
+    });
+    let wpa2_profile =
+        WifiProfile::from_passphrase("SecureLab", "SYNTHETIC-TEST-SECRET-1111", false).unwrap();
+    wpa2_ctrl.connect(wpa2_profile, [0x11; 32], 100);
+    wpa2_ctrl.hw_mut().rx_events.push(WifiRxEvent::ScanComplete);
+    let mut wpa2_rng_calls = 0usize;
+    wpa2_ctrl.poll_once(200, || {
+        wpa2_rng_calls += 1;
+        Ok([0x22; 32])
+    });
+    assert_eq!(wpa2_ctrl.mlme().state(), MlmeState::Backoff);
+    assert_eq!(wpa2_rng_calls, 0);
+
+    // 5 polls before deadline -> 0 RNG calls.
+    for step in 1..=5 {
+        wpa2_ctrl.poll_once(200 + step * 100_000_000, || {
+            wpa2_rng_calls += 1;
+            Ok([0x33; 32])
+        });
+        assert_eq!(wpa2_ctrl.mlme().state(), MlmeState::Backoff);
+    }
+    assert_eq!(
+        wpa2_rng_calls, 0,
+        "Backoff polls before deadline must not consume hardware RNG entropy"
+    );
+
+    // At deadline with failing RNG -> 1 RNG call, fail closed in Backoff with retained error.
+    let due_ns = 200 + INITIAL_BACKOFF_NS;
+    wpa2_ctrl.poll_once(due_ns, || {
+        wpa2_rng_calls += 1;
+        Err(String::from("RDSEED/RDRAND unavailable"))
+    });
+    assert_eq!(wpa2_rng_calls, 1);
+    assert_eq!(wpa2_ctrl.mlme().state(), MlmeState::Backoff);
+    assert!(!wpa2_ctrl.is_data_port_open());
+    assert!(
+        wpa2_ctrl
+            .last_error()
+            .as_deref()
+            .is_some_and(|e| e.contains("RDSEED/RDRAND unavailable"))
+    );
+
+    // Next poll with working RNG -> 1 more RNG call, advances cleanly into Scanning.
+    wpa2_ctrl.poll_once(due_ns + 1, || {
+        wpa2_rng_calls += 1;
+        Ok([0x44; 32])
+    });
+    assert_eq!(wpa2_rng_calls, 2);
+    assert_eq!(wpa2_ctrl.mlme().state(), MlmeState::Scanning);
 }

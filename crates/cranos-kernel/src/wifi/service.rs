@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::net_iface::LinkKind;
 use cranos_runtime::wifi::controller::WifiController;
 use cranos_runtime::wifi::crypto::hmac_sha1;
-use cranos_runtime::wifi::profile::{WifiProfile, WifiProfileStore};
+use cranos_runtime::wifi::profile::{WifiCredentials, WifiProfile, WifiProfileStore};
 
 use crate::net::{self, NetDevice};
 use crate::sync::SpinMutex;
@@ -223,6 +223,13 @@ fn generate_snonce(sta_mac: [u8; 6]) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+fn snonce_for_profile(profile: &WifiProfile, sta_mac: [u8; 6]) -> Result<[u8; 32], String> {
+    match profile.credentials {
+        WifiCredentials::Open => Ok([0u8; 32]),
+        WifiCredentials::Wpa2Psk(_) => generate_snonce(sta_mac),
+    }
+}
+
 impl WifiService {
     fn poll_once(&mut self, now_ns: u64) {
         let mac = self.ctrl.hw().mac();
@@ -244,7 +251,7 @@ impl WifiService {
         let Some(profile) = self.store.best_match_for_ssids(ssids).cloned() else {
             return;
         };
-        let snonce = match generate_snonce(self.ctrl.hw().mac()) {
+        let snonce = match snonce_for_profile(&profile, self.ctrl.hw().mac()) {
             Ok(n) => n,
             Err(err) => {
                 kprintln!("[wifi] Auto-connect aborted: {err}");
@@ -460,7 +467,7 @@ pub fn connect_saved(ssid: &str) -> Result<(), String> {
         .find(ssid)
         .cloned()
         .ok_or_else(|| String::from("saved Wi-Fi profile not found"))?;
-    let snonce = generate_snonce(svc.ctrl.hw().mac())?;
+    let snonce = snonce_for_profile(&profile, svc.ctrl.hw().mac())?;
     svc.pending_autoconnect = false;
     kprintln!(
         "[wifi] Connecting saved profile: {}",
@@ -478,7 +485,7 @@ fn connect_profile(profile: WifiProfile, save: bool) -> Result<(), String> {
     let svc = guard
         .as_mut()
         .ok_or_else(|| String::from("Wi-Fi interface not available"))?;
-    let snonce = generate_snonce(svc.ctrl.hw().mac())?;
+    let snonce = snonce_for_profile(&profile, svc.ctrl.hw().mac())?;
     if save {
         store::stage_upsert(&mut svc.store, profile.clone())?;
     }

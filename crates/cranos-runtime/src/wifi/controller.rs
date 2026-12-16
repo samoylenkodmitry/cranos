@@ -119,17 +119,16 @@ impl<H: WifiHardware> WifiController<H> {
     }
 
     pub fn last_error(&self) -> Option<String> {
-        self.mlme
-            .status()
-            .last_error
-            .or_else(|| self.last_hw_error.clone())
+        self.last_hw_error
+            .clone()
+            .or_else(|| self.mlme.status().last_error)
     }
 
     pub fn status(&self) -> WifiStatusSnapshot {
         let mut snap = self.mlme.status();
         snap.data_port_open = self.is_data_port_open();
-        if snap.last_error.is_none() {
-            snap.last_error = self.last_hw_error.clone();
+        if let Some(hw_err) = self.last_hw_error.clone() {
+            snap.last_error = Some(hw_err);
         }
         snap
     }
@@ -161,6 +160,7 @@ impl<H: WifiHardware> WifiController<H> {
 
     pub fn connect(&mut self, profile: WifiProfile, snonce: [u8; 32], now_ns: u64) {
         self.rx_eth_queue.clear();
+        self.last_hw_error = None;
         let actions = self.mlme.connect(profile, snonce, now_ns);
         self.execute_actions(actions, now_ns);
     }
@@ -363,13 +363,21 @@ impl<H: WifiHardware> WifiController<H> {
             }
         }
 
-        let snonce_opt = if self.mlme.state() == MlmeState::Backoff {
-            match next_snonce() {
-                Ok(n) => Some(n),
-                Err(err) => {
-                    self.last_hw_error = Some(err);
-                    return scan_completed_idle;
+        let snonce_opt = if self.mlme.backoff_retry_due(now_ns) {
+            if self.mlme.requires_encryption() {
+                match next_snonce() {
+                    Ok(n) => {
+                        self.last_hw_error = None;
+                        Some(n)
+                    }
+                    Err(err) => {
+                        self.last_hw_error = Some(err);
+                        return scan_completed_idle;
+                    }
                 }
+            } else {
+                self.last_hw_error = None;
+                Some([0u8; 32])
             }
         } else {
             None

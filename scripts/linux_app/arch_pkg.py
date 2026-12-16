@@ -331,48 +331,103 @@ def format_catalog_entry(
     return f"{image} {spec} {label}\n"
 
 
-def _entry_identity(row: str) -> tuple[str, str, str | None, str | None, str, str | None]:
-    image, spec, label = row.strip().split(" ", 2)
+def _split_catalog_row(row: str) -> tuple[str, str, str]:
+    """Split a LINUX.CFG row matching cranos-runtime's ASCII space + trim_start parsing."""
+    line = row.strip()
+    if " " not in line:
+        raise ValueError(f"malformed catalog row: {row!r}")
+    image, rest = line.split(" ", 1)
+    rest = rest.lstrip()
+    if " " not in rest:
+        raise ValueError(f"malformed catalog row: {row!r}")
+    spec, label = rest.split(" ", 1)
+    label = label.strip()
+    if not image or not spec or not label:
+        raise ValueError(f"malformed catalog row: {row!r}")
+    return image, spec, label
+
+
+def _entry_identity(row: str) -> tuple[str, str, str | None, bool, str | None, str, str | None]:
+    image, spec, label = _split_catalog_row(row)
     parts = spec.split("+")
     program = parts[0]
     render = None
+    vrbus = False
     openvr = None
     home = None
     for part in parts[1:]:
-        if part.startswith("render="):
+        if part == "vrbus":
+            vrbus = True
+        elif part.startswith("render="):
             render = part.split("=", 1)[1]
         elif part.startswith("openvr="):
             openvr = part.split("=", 1)[1]
         elif part.startswith("home="):
             home = part.split("=", 1)[1].lower()
-    return image, program, render, openvr, label.strip(), home
+    return image, program, render, vrbus, openvr, label, home
 
 
-def merge_catalog(existing_text: str, new_row: str, *, replace: bool = False) -> str:
+def _append_home_to_row(row: str, home: str) -> str:
+    image, spec, label = _split_catalog_row(row)
+    return f"{image} {spec}+home={home} {label}"
+
+
+def merge_catalog(
+    existing_text: str,
+    new_row: str,
+    *,
+    replace: bool = False,
+    clear_home: bool = False,
+) -> str:
     """Append (or replace) a container entry in a LINUX.CFG catalog, enforcing runtime invariants."""
-    new_row = new_row.strip()
-    n_img, n_prog, n_ren, n_ovr, n_lbl, n_home = _entry_identity(new_row)
-    rows: list[str] = []
-    replaced = False
+    n_img, n_prog, n_ren, n_vrbus, n_ovr, n_lbl, n_home = _entry_identity(new_row)
+    n_target = (n_img, n_prog, n_ren, n_vrbus, n_ovr)
+    if clear_home and n_home is not None:
+        raise ValueError("clear_home cannot be combined with an explicit home binding")
+
+    parsed_existing: list[tuple[str, tuple[str, str, str | None, bool, str | None, str, str | None]]] = []
     for raw in existing_text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        e_img, e_prog, e_ren, e_ovr, e_lbl, e_home = _entry_identity(line)
-        same_target = (e_img, e_prog, e_ren, e_ovr) == (n_img, n_prog, n_ren, n_ovr)
-        if same_target:
-            if replace:
-                rows.append(new_row)
-                replaced = True
-                continue
-            raise ValueError(f"catalog already contains {(n_img, n_prog, n_ren, n_ovr)} (pass --replace to update)")
+        parsed_existing.append((line, _entry_identity(line)))
+
+    effective_row = " ".join(_split_catalog_row(new_row))
+    effective_home = n_home
+    replaced_index: int | None = None
+    for idx, (_line, ident) in enumerate(parsed_existing):
+        e_img, e_prog, e_ren, e_vrbus, e_ovr, _e_lbl, e_home = ident
+        if (e_img, e_prog, e_ren, e_vrbus, e_ovr) == n_target:
+            if not replace:
+                raise ValueError(
+                    f"catalog already contains {n_target} (pass --replace to update)"
+                )
+            if replaced_index is not None:
+                raise ValueError(f"existing catalog has duplicate target {n_target}")
+            replaced_index = idx
+            if effective_home is None and e_home is not None and not clear_home:
+                effective_home = e_home
+                effective_row = _append_home_to_row(effective_row, e_home)
+
+    rows: list[str] = []
+    for idx, (line, ident) in enumerate(parsed_existing):
+        if idx == replaced_index:
+            rows.append(effective_row)
+            continue
+        e_img, e_prog, _e_ren, _e_vrbus, _e_ovr, e_lbl, e_home = ident
+        if e_img == n_img:
+            raise ValueError(
+                f"image {n_img!r} is already used by catalog entry {e_img}/{e_prog}; "
+                "pass a distinct --image for a standalone container"
+            )
         if e_lbl == n_lbl:
             raise ValueError(f"duplicate container label in catalog: {n_lbl!r}")
-        if n_home and e_home == n_home and (e_img, e_prog) != (n_img, n_prog):
-            raise ValueError(f"home volume {n_home} is already bound to {e_img}/{e_prog}")
+        if effective_home and e_home == effective_home and (e_img, e_prog) != (n_img, n_prog):
+            raise ValueError(f"home volume {effective_home} is already bound to {e_img}/{e_prog}")
         rows.append(line)
-    if not replaced:
-        rows.append(new_row)
+
+    if replaced_index is None:
+        rows.append(effective_row)
     if len(rows) > linux_build.MAX_CATALOG_ENTRIES:
         raise ValueError(f"Linux catalog exceeds {linux_build.MAX_CATALOG_ENTRIES} entries")
     merged = "".join(r + "\n" for r in rows)
@@ -531,7 +586,9 @@ def parse_args(argv=None):
     parser.add_argument("--merge-catalog", type=Path,
                         help="existing LINUX.CFG to merge the new container entry into")
     parser.add_argument("--replace", action="store_true",
-                        help="replace an existing catalog row matching (image, program, render)")
+                        help="replace an existing catalog row matching (image, program, render, vrbus, openvr)")
+    parser.add_argument("--clear-home", action="store_true",
+                        help="explicitly remove an existing saved home binding when used with --replace")
     args = parser.parse_args(argv)
     if args.venus_core_driver and not args.venus:
         parser.error("--venus-core-driver needs --venus")
@@ -539,6 +596,12 @@ def parse_args(argv=None):
         parser.error("--ram needs an even MiB value from 256 through 8192")
     if args.home and (not HOME_ID_RE.fullmatch(args.home) or int(args.home, 16) == 0):
         parser.error("--home needs a nonzero 32-digit hex volume ID")
+    if args.clear_home and args.home:
+        parser.error("--clear-home cannot be combined with --home")
+    if args.clear_home and not args.replace:
+        parser.error("--clear-home requires --replace")
+    if args.merge_catalog is not None and not args.merge_catalog.is_file():
+        parser.error(f"--merge-catalog file not found: {args.merge_catalog}")
     return args
 
 
@@ -574,8 +637,15 @@ def build_container(args) -> tuple[Path, str]:
         ram=args.ram,
         vcpus=args.vcpus,
     )
-    if args.merge_catalog and args.merge_catalog.is_file():
-        catalog_text = merge_catalog(args.merge_catalog.read_text(encoding="utf-8"), row, replace=args.replace)
+    if args.merge_catalog is not None:
+        if not args.merge_catalog.is_file():
+            raise SystemExit(f"--merge-catalog file not found: {args.merge_catalog}")
+        catalog_text = merge_catalog(
+            args.merge_catalog.read_text(encoding="utf-8"),
+            row,
+            replace=args.replace,
+            clear_home=args.clear_home,
+        )
     else:
         catalog_text = row
 

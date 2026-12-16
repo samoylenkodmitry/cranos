@@ -271,11 +271,66 @@ def test_catalog_merge_and_runtime_roundtrip():
     assert "exec bash /mnt/launch.sh app32\n" in scripts[31], scripts[31]
 
 
+def test_merge_catalog_hardening_and_cli_validation():
+    home_id = "0123456789abcdef0123456789abcdef"
+    other_home = "fedcba9876543210fedcba9876543210"
+
+    # 1. Extra spaces between image and spec mirror cranos-runtime's trim_start parsing.
+    assert_raises(ValueError, arch_pkg.merge_catalog, "music    play Music\n", "music play Again\n")
+    replaced_ws = arch_pkg.merge_catalog("music    play Music\n", "music play Again\n", replace=True)
+    assert replaced_ws == "music play Again\n", replaced_ws
+
+    # 2. vrbus is part of target identity (cannot silently match a non-vrbus row).
+    vr_existing = f"vrimg steam+web+render=venus+nvenc+vrbus+home={home_id} Steam VR Bus\n"
+    vr_legacy = f"vrimg steam+web+render=venus Steam Legacy\n"
+    assert_raises(ValueError, arch_pkg.merge_catalog, vr_existing, vr_legacy, replace=True)
+
+    # 3. Replacing a saved-home entry without --home preserves the existing saved home;
+    #    explicit --home updates it and clear_home=True explicitly removes it.
+    saved_existing = f"music play+home={home_id} Music\n"
+    preserved = arch_pkg.merge_catalog(saved_existing, "music play+ram=2048 Music 2\n", replace=True)
+    assert preserved == f"music play+ram=2048+home={home_id} Music 2\n", preserved
+    updated_home = arch_pkg.merge_catalog(
+        saved_existing, f"music play+home={other_home} Music 2\n", replace=True
+    )
+    assert updated_home == f"music play+home={other_home} Music 2\n", updated_home
+    cleared = arch_pkg.merge_catalog(saved_existing, "music play Music Temp\n", replace=True, clear_home=True)
+    assert cleared == "music play Music Temp\n", cleared
+    assert_raises(
+        ValueError,
+        arch_pkg.merge_catalog,
+        saved_existing,
+        f"music play+home={other_home} Music Bad\n",
+        replace=True,
+        clear_home=True,
+    )
+
+    # 4. Standalone image reuse across different programs or sibling variants is refused.
+    assert_raises(ValueError, arch_pkg.merge_catalog, "media play Play\n", "media rip Rip\n")
+    assert_raises(ValueError, arch_pkg.merge_catalog, "media play Play\n", "media rip Rip\n", replace=True)
+    assert_raises(
+        ValueError,
+        arch_pkg.merge_catalog,
+        "media play+render=venus Play GPU\n",
+        "media play Play CPU\n",
+        replace=True,
+    )
+
+    # 5. Missing --merge-catalog fails closed in CLI parsing, and --clear-home requires --replace.
+    for bad_args in (
+        ["--pkg", "audacious", "--out", "/tmp/unused-out", "--merge-catalog", "/nonexistent/LINUX.CFG"],
+        ["--pkg", "audacious", "--out", "/tmp/unused-out", "--clear-home"],
+        ["--pkg", "audacious", "--out", "/tmp/unused-out", "--replace", "--clear-home", "--home", home_id],
+    ):
+        assert_raises(SystemExit, arch_pkg.parse_args, bad_args)
+
+
 def main():
     test_desktop_discovery_and_exec_parsing()
     test_path_and_symlink_isolation()
     test_pacman_closure_with_virtual_provides()
     test_catalog_merge_and_runtime_roundtrip()
+    test_merge_catalog_hardening_and_cli_validation()
     print("PASS test_arch_pkg")
 
 

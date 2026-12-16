@@ -3,6 +3,7 @@
 
 mod elf;
 mod paging;
+mod pci;
 mod slot_ab;
 mod uefi;
 
@@ -840,6 +841,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     print_u64(st, kernel.size);
     print_ascii(st, "\n");
 
+    let (pci_tag, pci_roots) = pci::roots(bs);
+
     // Pre-allocate BootInfo, copied MemoryRegion table, and UEFI memory map scratch
     // BEFORE building page tables so everything lives in known physical memory.
     let mut boot_info_phys = 0u64;
@@ -1036,14 +1039,18 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             "mov cr3, {cr3}",
             "mov rsp, {stack}",
             "xor rbp, rbp",
-            "jmp {entry}",
+            // The compiler can put an unconstrained entry operand in RBP,
+            // which we have just cleared. Reserve the jump register explicitly.
+            "jmp rax",
             cr3 = in(reg) pt.pml4_phys,
             stack = in(reg) KERNEL_STACK_TOP - 8,
-            entry = in(reg) kernel.entry_virt,
+            in("rax") kernel.entry_virt,
             in("rdi") boot_info_phys,
             in("rsi") cranos_boot_info::timing::TIMING_V1,
             in("rdx") loader,
             in("rcx") exit,
+            in("r8") pci_tag,
+            in("r9") pci_roots,
             options(noreturn)
         );
     }

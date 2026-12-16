@@ -134,12 +134,28 @@ pub struct ExternalApp {
 /// Boots the CranOS bare-metal kernel, optionally running `external_app` fullscreen
 /// through Cranpose's native `AppShell` (`CranposeWgpuHost` on supported GPU, or CPU `CranposeHost`).
 pub fn boot(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
-    kernel_main(boot_info_ptr, external_app, boot_trace::Trace::new(0, 0, 0))
+    kernel_main(
+        boot_info_ptr,
+        external_app,
+        boot_trace::Trace::new(0, 0, 0),
+        None,
+    )
 }
 
 /// Entry from the standard loader. Legacy launchers still use `boot`.
-pub fn boot_desktop(boot_info_ptr: u64, tag: u64, loader: u64, exit: u64) -> ! {
-    kernel_main(boot_info_ptr, None, boot_trace::Trace::new(tag, loader, exit))
+pub fn boot_desktop(
+    boot_info_ptr: u64,
+    tag: u64,
+    loader: u64,
+    exit: u64,
+    roots: Option<[u8; 8]>,
+) -> ! {
+    kernel_main(
+        boot_info_ptr,
+        None,
+        boot_trace::Trace::new(tag, loader, exit),
+        roots,
+    )
 }
 
 trait InteractiveHost {
@@ -1551,6 +1567,7 @@ fn kernel_main(
     boot_info_ptr: u64,
     external_app: Option<ExternalApp>,
     mut trace: boot_trace::Trace,
+    roots: Option<[u8; 8]>,
 ) -> ! {
     serial::init();
     kprintln!("\n======================================================");
@@ -1654,7 +1671,7 @@ fn kernel_main(
     trace.mark("ps2");
     i2c_hid::init(boot_info.pml4_phys_addr);
     trace.mark("i2c");
-    let devices = pci::devices();
+    let (devices, pci_buses) = pci::discover(roots);
     trace.mark("pci");
     let (xhci_ctrls, xhci_hids) = xhci::init(boot_info.pml4_phys_addr, devices);
     trace.mark("usb");
@@ -4572,7 +4589,7 @@ fn kernel_main(
             }
         }
 
-        trace.report(tsc_hz, tsc_source);
+        trace.report(tsc_hz, tsc_source, pci_buses);
 
         // Hard thermal safety yield only above emergency limits (CPU >= 97 C or GPU >= 91 C).
         if busy_streaming {

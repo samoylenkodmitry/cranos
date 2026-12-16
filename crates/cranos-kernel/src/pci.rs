@@ -1,26 +1,13 @@
 //! The boot inventory covers segment zero in bus, device and function order.
 //! Drivers can still read live configuration registers after discovery.
-use alloc::vec::Vec;
+mod scan;
 use core::arch::asm;
+pub use scan::Device;
 
 use crate::sync::SpinMutex;
 
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
-
-#[derive(Clone, Copy, Debug)]
-pub struct Device {
-    pub bus: u8,
-    pub dev: u8,
-    pub func: u8,
-    pub vendor: u16,
-    pub device: u16,
-    pub class: u8,
-    pub subclass: u8,
-    pub prog_if: u8,
-    pub bar0: u64,
-    pub bar0_is_io: bool,
-}
 
 impl Device {
     pub fn class_name(&self) -> &'static str {
@@ -95,64 +82,14 @@ pub(crate) fn pci_disable_bus_master(bus: u8, dev: u8, func: u8) {
 /// and lookup. No driver holds it while accessing a device. An empty scan is
 /// also a completed scan.
 pub(crate) fn devices() -> &'static [Device] {
-    static INVENTORY: SpinMutex<Option<&'static [Device]>> = SpinMutex::new(None);
-    *INVENTORY
-        .lock()
-        .get_or_insert_with(|| scan_pci_bus().leak())
+    discover(None).0
 }
 
-fn scan_pci_bus() -> Vec<Device> {
-    let mut list = Vec::new();
-    for bus in 0..=255u8 {
-        for dev in 0..32u8 {
-            for func in 0..8u8 {
-                let id = pci_read32(bus, dev, func, 0x00);
-                if id == 0xFFFF_FFFF || id == 0 {
-                    if func == 0 {
-                        break;
-                    }
-                    continue;
-                }
-                let class_reg = pci_read32(bus, dev, func, 0x08);
-                let class = (class_reg >> 24) as u8;
-                let subclass = ((class_reg >> 16) & 0xFF) as u8;
-                let prog_if = ((class_reg >> 8) & 0xFF) as u8;
-
-                let bar0_lo = pci_read32(bus, dev, func, 0x10);
-                let is_io = (bar0_lo & 1) != 0;
-                let bar0 = if is_io {
-                    (bar0_lo & !0x3) as u64
-                } else {
-                    let is_64 = ((bar0_lo >> 1) & 0x3) == 2;
-                    let bar0_hi = if is_64 {
-                        pci_read32(bus, dev, func, 0x14)
-                    } else {
-                        0
-                    };
-                    ((bar0_hi as u64) << 32) | ((bar0_lo & !0xF) as u64)
-                };
-
-                list.push(Device {
-                    bus,
-                    dev,
-                    func,
-                    vendor: (id & 0xFFFF) as u16,
-                    device: (id >> 16) as u16,
-                    class,
-                    subclass,
-                    prog_if,
-                    bar0,
-                    bar0_is_io: is_io,
-                });
-
-                if func == 0 {
-                    let hdr = (pci_read32(bus, dev, 0, 0x0C) >> 16) as u8;
-                    if (hdr & 0x80) == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    list
+pub(crate) fn discover(roots: Option<[u8; 8]>) -> (&'static [Device], usize) {
+    type Inventory = (&'static [Device], usize);
+    static INVENTORY: SpinMutex<Option<Inventory>> = SpinMutex::new(None);
+    *INVENTORY.lock().get_or_insert_with(|| {
+        let (devices, buses) = scan::enumerate(roots, pci_read32);
+        (devices.leak(), buses)
+    })
 }

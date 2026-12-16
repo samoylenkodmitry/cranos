@@ -28,6 +28,7 @@ claim. QEMU instruction counting provides a virtual clock.
 | `BOOT_US entry` | Firmware exit to the kernel entry sample |
 | `BOOT_US cpu` through `ui_tests` | Cumulative completion times from the same origin. Subtract adjacent fields to isolate each phase. |
 | `BOOT_US pci` | End of shared PCI discovery. Subtract `i2c` to isolate the inventory scan. The `usb` and `nvme` intervals now measure driver setup on that inventory. |
+| `BOOT_US pci_buses` | Number of buses probed. A full scan visits 256 buses. |
 | `BOOT_US frame` | First full desktop framebuffer update |
 | `BOOT_US ready` | End of startup work after the first frame, including configured model loading |
 | `BOOT_US dispatch` | Start of the first regular desktop input dispatch |
@@ -86,22 +87,35 @@ retry. Another boot verifies the configured fallback.
 
 ## Verify PCI discovery
 
-The kernel scans all 256 buses of segment zero once before it starts USB
-and NVMe. The inventory records the boot addresses. Drivers read live
-configuration registers for operations that depend on current state.
+The loader queries the [UEFI root bridge protocol](https://github.com/tianocore/edk2/blob/master/MdePkg/Include/Protocol/PciRootBridgeIo.h)
+before firmware exit. It passes the little-endian tag `CRANPCI1` in R8.
+R9 holds up to eight segment-zero root bus numbers in ascending byte order
+from the least significant byte. Zero padding precedes the required bus zero.
+The loader passes no PCI tag when a bridge lacks a usable bus descriptor,
+the ranges overlap or the list exceeds eight entries.
 
-The following test puts one xHCI controller on function one of a shared
-slot. A bridge leads to the second controller. The test checks the USB
-keyboard binding and the NVMe boot volume. It queries the inventory over
-Ethernet. A second boot replaces NVMe with a SATA disk and checks that
-the same USB and network devices work. The SATA check covers AHCI disk
-detection. The FAT32 driver still mounts EFI partitions only on NVMe.
-A regular timing boot also covers a machine without xHCI.
+The kernel visits each root and follows the secondary bus of each configured
+bridge. It probes additional functions only when function zero advertises
+them. The inventory keeps bus, device and function order. USB and NVMe share
+this inventory. Drivers can still read live configuration registers.
+
+An older loader or an invalid handoff selects the full segment-zero scan.
+Inconsistent bridge windows also trigger the full scan. This path fills in
+the remaining buses without probing any bus twice. Firmware must describe
+every independent root for the shorter scan to cover the whole machine.
+The current configuration ports address segment zero only.
 
 ```sh
 python3 scripts/test_pci_boot.py --efi dist/cranos.efi
 ```
 
-QEMU builds with the `pci_cfg_read` log backend can also count accesses
-to the last empty slot. The additional `--trace-reads` option expects
-one read there with the Q35 test topology and OVMF.
+The first boot tests two buses. One xHCI controller shares a slot with
+a bridge. The second controller sits behind that bridge. The test checks
+the USB keyboard and the NVMe boot volume through the network console.
+The SATA case adds an independent root at bus 80 hex with a third xHCI
+controller on bus 81 hex. The test expects four buses. It checks AHCI
+disk detection. The FAT32 driver still mounts EFI partitions only on NVMe.
+
+The optional `--trace-reads` check requires the QEMU `pci_cfg_read` log
+backend. It checks for a probe on the first secondary bus and rejects
+a probe of the last empty slot on bus ff hex in these two configurations.

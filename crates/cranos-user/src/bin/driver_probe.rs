@@ -298,6 +298,7 @@ unsafe extern "C" fn _start(version: u64) -> ! {
                 core::hint::black_box(acc);
             }
         }
+        "noop" => 0,
         _ => 3,
     };
     sys::exit(code);

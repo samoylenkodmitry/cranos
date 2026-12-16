@@ -1,5 +1,5 @@
-//! Kernel Ring-3 driver host, capability mediation, fault recovery, and persistent registry
-//! (Track F Stage 4, extends #2).
+//! Kernel Ring-3 driver host, capability mediation, fault recovery, and persistent two-bank
+//! registry (Track F Stage 4, extends #2).
 //!
 //! Drivers execute inside isolated Ring-3 `HeadlessProcess` address spaces with private PML4 page
 //! tables and LAPIC preemption. Device authority is mediated exclusively through `INT 0x81`
@@ -18,11 +18,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_boot_info::digest::sha256;
 use cranos_runtime::driver_sdk::{
-    DRIVER_ABI_VERSION, DRIVER_STORE_BACKUP_PATH, DRIVER_STORE_PATH, DRV_OP_DMA_REQUEST,
-    DRV_OP_HID_POLL, DRV_OP_INFO, DRV_OP_IRQ_POLL, DRV_OP_REG_READ, DRV_OP_REG_WRITE, DeviceMatch,
-    DriverCapability, DriverManifest, DriverRegistry, GrantHandle, GrantTable, HID_REPORT_WIRE_LEN,
-    HidQueue, HidReport, MAX_DRIVER_STORE_BYTES, SIM_REG_COUNT, SimDevice, SimFaultMode,
-    driver_elf_filename,
+    DRIVER_ABI_VERSION, DRV_OP_DMA_REQUEST, DRV_OP_HID_POLL, DRV_OP_INFO, DRV_OP_IRQ_POLL,
+    DRV_OP_REG_READ, DRV_OP_REG_WRITE, DeviceMatch, DriverCapability, DriverManifest,
+    DriverRegistry, DriverStoreIo, GrantHandle, GrantTable, HID_REPORT_WIRE_LEN, HidQueue,
+    HidReport, MAX_RECEIPT_DETAIL_BYTES, SIM_REG_COUNT, SimDevice, SimFaultMode,
+    driver_elf_filename, persist_registry_to, restore_registry_from, truncate_utf8_bytes,
 };
 use cranos_runtime::worker::{
     DEFAULT_MEMORY_LIMIT, EACCES, EFAULT, EINVAL, ENOENT, ENOSPC, WORKER_IMAGE_LIMIT, Workspace,
@@ -34,6 +34,8 @@ use crate::worker::{DriverRunOutcome, HeadlessProcess, WorkerConfig};
 use crate::{build_service, cpu, fat32, iommu, kprintln, xhci};
 
 const MAX_DRIVER_ELF_BYTES: usize = 16 << 20;
+const MAX_PENDING_TRIALS: usize = 8;
+const MAX_PENDING_TRIAL_BYTES: usize = 32 << 20;
 const DEFAULT_DRIVER_TIME_BUDGET_NS: u64 = 15_000_000_000;
 const MAX_FAULT_ROUNDS: u32 = 200;
 
@@ -44,7 +46,14 @@ struct PendingTrial {
 }
 
 #[derive(Clone, Debug)]
-struct BootRestored {
+struct BootProbeTarget {
+    name: String,
+    revision: u32,
+    elf_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+struct BootProbeResult {
     name: String,
     revision: u32,
     elf_sha256: String,
@@ -56,7 +65,7 @@ struct BootRestored {
     detail: String,
 }
 
-impl BootRestored {
+impl BootProbeResult {
     fn failed(manifest: &DriverManifest, elf_sha256: String, detail: String) -> Self {
         Self {
             name: manifest.name.clone(),
@@ -67,32 +76,81 @@ impl BootRestored {
             fault_vector: None,
             granted_ops: 0,
             active_grants_after: 0,
-            detail,
+            detail: truncate_utf8_bytes(&detail, MAX_RECEIPT_DETAIL_BYTES),
         }
     }
 }
 
-fn record_boot_failure(
-    registry: &mut DriverRegistry,
-    failed: &mut Vec<BootRestored>,
-    manifest: &DriverManifest,
-    detail: String,
-) {
-    registry.record_runtime_receipt("boot_restore", manifest, false, None, detail.clone());
-    failed.push(BootRestored::failed(
-        manifest,
-        hex_encode(&manifest.elf_sha256),
-        detail,
-    ));
+struct Fat32DriverStoreIo;
+
+impl DriverStoreIo for Fat32DriverStoreIo {
+    fn read_bank(&self, path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+        match fat32::read_complete(path, max_bytes) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(fat32::NOT_FOUND) => Ok(None),
+            Err(err) => Err(String::from(err)),
+        }
+    }
+
+    fn write_bank(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        fat32::write_file_safe(path, data)
+            .map(|_| ())
+            .map_err(String::from)
+    }
+}
+
+/// RAII guard guaranteeing a fault-injected [`SimDevice`] is always reset on early error, loop
+/// exit, or async cancellation drop.
+struct SimFaultResetGuard {
+    device_id: u32,
+    armed: bool,
+}
+
+impl SimFaultResetGuard {
+    fn inject(device_id: u32, mode: SimFaultMode) -> Self {
+        let mut host = HOST.lock();
+        host.ensure_default_sim();
+        host.sim_devices
+            .entry(device_id)
+            .or_insert_with(|| SimDevice::new(device_id))
+            .inject_fault(mode);
+        Self {
+            device_id,
+            armed: true,
+        }
+    }
+
+    fn reset_now(mut self) {
+        self.do_reset();
+    }
+
+    fn do_reset(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let mut host = HOST.lock();
+            if let Some(dev) = host.sim_devices.get_mut(&self.device_id) {
+                dev.reset();
+            }
+        }
+    }
+}
+
+impl Drop for SimFaultResetGuard {
+    fn drop(&mut self) {
+        self.do_reset();
+    }
 }
 
 struct DriverHostState {
     sim_devices: BTreeMap<u32, SimDevice>,
     hid_queue: HidQueue,
     registry: DriverRegistry,
+    active_bank: Option<usize>,
     pending_trials: BTreeMap<String, PendingTrial>,
-    boot_restored: Vec<BootRestored>,
-    autostart_queue: VecDeque<(DriverManifest, Vec<u8>)>,
+    pending_trial_order: VecDeque<String>,
+    pending_trial_bytes: usize,
+    boot_restored: Vec<BootProbeResult>,
+    boot_probe_queue: VecDeque<BootProbeTarget>,
     sim_initialized: bool,
 }
 
@@ -102,9 +160,12 @@ impl DriverHostState {
             sim_devices: BTreeMap::new(),
             hid_queue: HidQueue::new(),
             registry: DriverRegistry::new(),
+            active_bank: None,
             pending_trials: BTreeMap::new(),
+            pending_trial_order: VecDeque::new(),
+            pending_trial_bytes: 0,
             boot_restored: Vec::new(),
-            autostart_queue: VecDeque::new(),
+            boot_probe_queue: VecDeque::new(),
             sim_initialized: false,
         }
     }
@@ -116,6 +177,56 @@ impl DriverHostState {
                 .entry(1)
                 .or_insert_with(|| SimDevice::new(1));
         }
+    }
+
+    fn remove_pending_trial(&mut self, name: &str) {
+        if let Some(old) = self.pending_trials.remove(name) {
+            self.pending_trial_bytes = self.pending_trial_bytes.saturating_sub(old.elf.len());
+        }
+        self.pending_trial_order.retain(|n| n != name);
+        self.registry.clear_trial(name);
+    }
+
+    fn record_trial_outcome(
+        &mut self,
+        manifest: &DriverManifest,
+        elf: Vec<u8>,
+        iommu_ok: bool,
+        passed: bool,
+        fault_vector: Option<u64>,
+        detail: String,
+    ) {
+        self.remove_pending_trial(&manifest.name);
+        let accepted = self
+            .registry
+            .record_trial(manifest, iommu_ok, passed, fault_vector, detail)
+            .is_ok()
+            && passed
+            && fault_vector.is_none();
+        if !accepted {
+            return;
+        }
+        if elf.len() > MAX_PENDING_TRIAL_BYTES {
+            self.registry.clear_trial(&manifest.name);
+            return;
+        }
+        while self.pending_trials.len() >= MAX_PENDING_TRIALS
+            || self.pending_trial_bytes.saturating_add(elf.len()) > MAX_PENDING_TRIAL_BYTES
+        {
+            let Some(evicted) = self.pending_trial_order.pop_front() else {
+                break;
+            };
+            self.remove_pending_trial(&evicted);
+        }
+        self.pending_trial_bytes = self.pending_trial_bytes.saturating_add(elf.len());
+        self.pending_trial_order.push_back(manifest.name.clone());
+        self.pending_trials.insert(
+            manifest.name.clone(),
+            PendingTrial {
+                manifest: manifest.clone(),
+                elf,
+            },
+        );
     }
 }
 
@@ -134,6 +245,7 @@ struct DriverJobReport {
     unauthorized_attempts: u64,
     total_revoked: u64,
     active_grants_after: usize,
+    leaked_bytes: usize,
     fault_rounds_completed: u32,
     crash_recoveries: u32,
     sim_resets: u64,
@@ -183,6 +295,7 @@ impl DriverJobReport {
             unauthorized_attempts: out.unauthorized_attempts,
             total_revoked: out.total_revoked,
             active_grants_after: out.active_grants_after,
+            leaked_bytes: out.leaked_bytes,
             stdout,
             stderr: String::from_utf8_lossy(&out.worker.stderr).into_owned(),
             cpu_ns: out.worker.cpu_ns,
@@ -270,6 +383,22 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
         b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => Err(String::from("invalid hex digit in SHA-256 digest")),
     }
+}
+
+fn persist_staged_registry(
+    mut staged_registry: DriverRegistry,
+    clear_pending_for: Option<&str>,
+) -> Result<(), String> {
+    let active_bank = HOST.lock().active_bank;
+    let mut io = Fat32DriverStoreIo;
+    let new_bank = persist_registry_to(&mut io, active_bank, &mut staged_registry)?;
+    let mut host = HOST.lock();
+    host.registry = staged_registry;
+    host.active_bank = Some(new_bank);
+    if let Some(name) = clear_pending_for {
+        host.remove_pending_trial(name);
+    }
+    Ok(())
 }
 
 /// Handles `INT 0x81` `SYS_DRV_OP` for an isolated Ring-3 driver process.
@@ -385,133 +514,122 @@ pub fn handle_syscall(
     }
 }
 
-/// Restores persisted installed drivers from `/esp/CRANDRV.DAT` (falling back to `.BAK`) on boot
-/// and queues SHA-256-verified drivers for automatic Ring-3 startup without needing the LLM.
+/// Restores the persistent two-bank driver registry on boot and queues driver identities for lazy,
+/// one-shot Ring-3 verification probes without loading driver ELFs before the first desktop frame.
 pub fn restore() {
-    let mut host = HOST.lock();
-    host.ensure_default_sim();
-    let decoded = match fat32::read_complete(DRIVER_STORE_PATH, MAX_DRIVER_STORE_BYTES) {
-        Ok(raw) => match DriverRegistry::decode(&raw) {
-            Ok(reg) => Some((reg, "primary")),
-            Err(err) => {
-                kprintln!("[driver] Primary {DRIVER_STORE_PATH} invalid ({err}); trying backup");
-                None
-            }
-        },
-        Err(_) => None,
+    let io = Fat32DriverStoreIo;
+    let restored = restore_registry_from(&io);
+    for warn in &restored.warnings {
+        kprintln!("[driver] Store warning: {warn}");
     }
-    .or_else(|| {
-        fat32::read_complete(DRIVER_STORE_BACKUP_PATH, MAX_DRIVER_STORE_BYTES)
-            .ok()
-            .and_then(|raw| DriverRegistry::decode(&raw).ok().map(|reg| (reg, "backup")))
-    });
-
-    let Some((mut registry, source)) = decoded else {
-        return;
-    };
-
-    let iommu_ok = iommu_driver_domain_active();
-    let installed: Vec<DriverManifest> = registry
+    let targets: VecDeque<BootProbeTarget> = restored
+        .registry
         .installed_entries()
         .into_iter()
-        .map(|(cur, _)| cur.clone())
+        .map(|(cur, _)| BootProbeTarget {
+            name: cur.name.clone(),
+            revision: cur.revision,
+            elf_sha256: cur.elf_sha256,
+        })
         .collect();
-    let mut queued = VecDeque::new();
-    let mut failed = Vec::new();
-
-    for manifest in &installed {
-        if let Err(err) = manifest.validate(iommu_ok) {
-            record_boot_failure(
-                &mut registry,
-                &mut failed,
-                manifest,
-                format!("policy rejected at boot: {err:?}"),
-            );
-            continue;
-        }
-        let elf_path = format!(
-            "/esp/EFI/cranos/{}",
-            driver_elf_filename(&manifest.elf_sha256)
+    if let Some(bank) = restored.active_bank {
+        kprintln!(
+            "[driver] Restored {} installed driver(s) from bank {bank} gen={} ({} queued for one-shot boot probe)",
+            targets.len(),
+            restored.registry.generation(),
+            targets.len()
         );
-        match fat32::read_complete(&elf_path, MAX_DRIVER_ELF_BYTES) {
-            Ok(elf) if sha256(&elf) != manifest.elf_sha256 => {
-                record_boot_failure(
-                    &mut registry,
-                    &mut failed,
-                    manifest,
-                    format!("SHA-256 mismatch on {elf_path}"),
-                );
-            }
-            Ok(elf) => queued.push_back((manifest.clone(), elf)),
-            Err(err) => {
-                record_boot_failure(
-                    &mut registry,
-                    &mut failed,
-                    manifest,
-                    format!("missing driver binary {elf_path}: {err}"),
-                );
-            }
-        }
     }
-
-    kprintln!(
-        "[driver] Restored {} installed driver(s) from {source} store ({} queued for boot start, {} failed)",
-        installed.len(),
-        queued.len(),
-        failed.len()
-    );
-    host.registry = registry;
-    host.autostart_queue = queued;
-    host.boot_restored = failed;
+    let mut host = HOST.lock();
+    host.ensure_default_sim();
+    host.registry = restored.registry;
+    host.active_bank = restored.active_bank;
+    host.boot_probe_queue = targets;
+    host.boot_restored.clear();
 }
 
-/// Polls the active driver slot and drains boot-restored installed drivers asynchronously so cold
-/// boot and desktop responsiveness stay unaffected.
+/// Polls the active driver slot and drains queued one-shot boot probes lazily (one verified ELF
+/// loaded per launch, rechecking current installed identity on dequeue so stale probes after
+/// rollback or uninstall never execute).
 pub fn poll() -> bool {
     let mut slot = driver_slot();
     if slot.busy() {
         slot.tick(cpu::now_nanos);
         return true;
     }
-    let next_auto = HOST.lock().autostart_queue.pop_front();
-    let Some((manifest, elf)) = next_auto else {
-        return false;
+
+    let current_manifest = loop {
+        let mut host = HOST.lock();
+        let Some(target) = host.boot_probe_queue.pop_front() else {
+            return false;
+        };
+        match host.registry.installed(&target.name) {
+            Some(cur) if cur.revision == target.revision && cur.elf_sha256 == target.elf_sha256 => {
+                break cur.clone();
+            }
+            _ => {
+                // Driver was uninstalled, upgraded, or rolled back before this probe started.
+                continue;
+            }
+        }
     };
+
     let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
     let _ = slot.start(|| {
         (id, async move {
+            let manifest = current_manifest;
             let iommu_ok = iommu_driver_domain_active();
             let elf_hex = hex_encode(&manifest.elf_sha256);
-            let run_res = run_driver_once(
-                &manifest,
-                &elf,
-                vec![String::from("drvprobe"), String::from("autostart")],
-                DEFAULT_DRIVER_TIME_BUDGET_NS,
-                iommu_ok,
-            )
+            let run_res: Result<DriverRunOutcome, String> = async {
+                manifest
+                    .validate(iommu_ok)
+                    .map_err(|e| format!("policy rejected at boot: {e:?}"))?;
+                let elf_path = format!(
+                    "/esp/EFI/cranos/{}",
+                    driver_elf_filename(&manifest.elf_sha256)
+                );
+                let elf = fat32::read_complete(&elf_path, MAX_DRIVER_ELF_BYTES)
+                    .map_err(|e| format!("driver binary {elf_path} unreadable: {e}"))?;
+                if sha256(&elf) != manifest.elf_sha256 {
+                    return Err(format!("SHA-256 mismatch on {elf_path}"));
+                }
+                run_driver_once(
+                    &manifest,
+                    &elf,
+                    vec![String::from("drvprobe"), String::from("autostart")],
+                    DEFAULT_DRIVER_TIME_BUDGET_NS,
+                    iommu_ok,
+                )
+                .await
+            }
             .await;
 
             match run_res {
                 Ok(out) => {
                     let ok = out.worker.exit_code == 0
                         && out.worker.fault_vector.is_none()
-                        && out.active_grants_after == 0;
-                    let stdout: String = String::from_utf8_lossy(&out.worker.stdout).trim().into();
+                        && out.active_grants_after == 0
+                        && out.leaked_bytes == 0;
+                    let stdout_raw: String =
+                        String::from_utf8_lossy(&out.worker.stdout).trim().into();
+                    let stdout_brief =
+                        truncate_utf8_bytes(&stdout_raw, MAX_RECEIPT_DETAIL_BYTES.saturating_sub(32));
                     let detail = if ok {
-                        format!("boot autostart ok ({stdout})")
+                        format!("one-shot boot probe ok ({stdout_brief})")
                     } else {
                         format!(
-                            "boot autostart exit={} fault={:?}",
-                            out.worker.exit_code, out.worker.fault_vector
+                            "one-shot boot probe exit={} fault={:?} leaked={}",
+                            out.worker.exit_code, out.worker.fault_vector, out.leaked_bytes
                         )
                     };
                     kprintln!(
-                        "[driver] Boot autostart '{}' rev={} ok={} ops={} active_grants_after={}",
+                        "[driver] One-shot boot probe '{}' rev={} ok={} ops={} active_grants_after={} leaked={}",
                         manifest.name,
                         manifest.revision,
                         ok,
                         out.granted_ops,
-                        out.active_grants_after
+                        out.active_grants_after,
+                        out.leaked_bytes
                     );
                     let mut host = HOST.lock();
                     host.registry.record_runtime_receipt(
@@ -521,7 +639,7 @@ pub fn poll() -> bool {
                         out.worker.fault_vector,
                         detail.clone(),
                     );
-                    host.boot_restored.push(BootRestored {
+                    host.boot_restored.push(BootProbeResult {
                         name: manifest.name.clone(),
                         revision: manifest.revision,
                         elf_sha256: elf_hex.clone(),
@@ -530,9 +648,9 @@ pub fn poll() -> bool {
                         fault_vector: out.worker.fault_vector,
                         granted_ops: out.granted_ops,
                         active_grants_after: out.active_grants_after,
-                        detail,
+                        detail: truncate_utf8_bytes(&detail, MAX_RECEIPT_DETAIL_BYTES),
                     });
-                    DriverJobReport::from_outcome(manifest, elf_hex, ok, out, stdout)
+                    DriverJobReport::from_outcome(manifest, elf_hex, ok, out, stdout_raw)
                 }
                 Err(err) => {
                     let mut host = HOST.lock();
@@ -543,7 +661,7 @@ pub fn poll() -> bool {
                         None,
                         err.clone(),
                     );
-                    host.boot_restored.push(BootRestored::failed(
+                    host.boot_restored.push(BootProbeResult::failed(
                         &manifest,
                         elf_hex.clone(),
                         err.clone(),
@@ -557,127 +675,168 @@ pub fn poll() -> bool {
     true
 }
 
-fn parse_device_match(val: &serde_json::Value) -> Result<DeviceMatch, String> {
-    let kind = val
-        .get("kind")
+// Strict checked JSON field extractors: apply defaults ONLY when a key is absent, and reject
+// wrong JSON types or out-of-range integers instead of silently truncating.
+
+fn req_str<'a>(val: &'a serde_json::Value, key: &str) -> Result<&'a str, String> {
+    val.get(key)
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| String::from("device.kind required ('sim', 'usb_hid', or 'pci')"))?;
+        .ok_or_else(|| format!("'{key}' string required"))
+}
+
+fn opt_str<'a>(val: &'a serde_json::Value, key: &str) -> Result<Option<&'a str>, String> {
+    match val.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a string")),
+    }
+}
+
+fn req_u64(val: &serde_json::Value, key: &str) -> Result<u64, String> {
+    val.get(key)
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| format!("'{key}' unsigned integer required"))
+}
+
+fn opt_u64_absent_only(val: &serde_json::Value, key: &str) -> Result<Option<u64>, String> {
+    match val.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be an unsigned integer")),
+    }
+}
+
+fn opt_u64_nullable(val: &serde_json::Value, key: &str) -> Result<Option<u64>, String> {
+    match val.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be an unsigned integer")),
+    }
+}
+
+fn opt_u8(val: &serde_json::Value, key: &str, default: u8) -> Result<u8, String> {
+    match opt_u64_absent_only(val, key)? {
+        None => Ok(default),
+        Some(n) => u8::try_from(n).map_err(|_| format!("'{key}' out of u8 range ({n})")),
+    }
+}
+
+fn req_u16(val: &serde_json::Value, key: &str) -> Result<u16, String> {
+    let n = req_u64(val, key)?;
+    u16::try_from(n).map_err(|_| format!("'{key}' out of u16 range ({n})"))
+}
+
+fn opt_u16(val: &serde_json::Value, key: &str, default: u16) -> Result<u16, String> {
+    match opt_u64_absent_only(val, key)? {
+        None => Ok(default),
+        Some(n) => u16::try_from(n).map_err(|_| format!("'{key}' out of u16 range ({n})")),
+    }
+}
+
+fn opt_u32(val: &serde_json::Value, key: &str, default: u32) -> Result<u32, String> {
+    match opt_u64_absent_only(val, key)? {
+        None => Ok(default),
+        Some(n) => u32::try_from(n).map_err(|_| format!("'{key}' out of u32 range ({n})")),
+    }
+}
+
+fn opt_u32_none(val: &serde_json::Value, key: &str) -> Result<Option<u32>, String> {
+    match opt_u64_nullable(val, key)? {
+        None => Ok(None),
+        Some(n) => u32::try_from(n)
+            .map(Some)
+            .map_err(|_| format!("'{key}' out of u32 range ({n})")),
+    }
+}
+
+fn opt_usize(val: &serde_json::Value, key: &str, default: usize) -> Result<usize, String> {
+    match opt_u64_absent_only(val, key)? {
+        None => Ok(default),
+        Some(n) => usize::try_from(n).map_err(|_| format!("'{key}' out of usize range ({n})")),
+    }
+}
+
+fn opt_bool(val: &serde_json::Value, key: &str, default: bool) -> Result<bool, String> {
+    match val.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("'{key}' must be a boolean")),
+    }
+}
+
+fn opt_string_array(val: &serde_json::Value, key: &str) -> Result<Option<Vec<String>>, String> {
+    match val.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| format!("'{key}' must be an array of strings"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("'{key}' entries must be strings"))?;
+                out.push(String::from(s));
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+fn parse_device_match(val: &serde_json::Value) -> Result<DeviceMatch, String> {
+    if !val.is_object() {
+        return Err(String::from("'device' must be a JSON object"));
+    }
+    let kind = req_str(val, "kind")?;
     match kind {
         "sim" => Ok(DeviceMatch::Sim {
-            device_id: val
-                .get("device_id")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(1) as u32,
+            device_id: opt_u32(val, "device_id", 1)?,
         }),
-        "usb_hid" => {
-            let vendor_id = val
-                .get("vendor_id")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| String::from("device.vendor_id required"))?
-                as u16;
-            let product_id = val
-                .get("product_id")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| String::from("device.product_id required"))?
-                as u16;
-            let interface = val
-                .get("interface")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as u8;
-            Ok(DeviceMatch::UsbHid {
-                vendor_id,
-                product_id,
-                interface,
-            })
-        }
-        "pci" => {
-            let vendor_id = val
-                .get("vendor_id")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| String::from("device.vendor_id required"))?
-                as u16;
-            let device_id = val
-                .get("device_id")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| String::from("device.device_id required"))?
-                as u16;
-            Ok(DeviceMatch::Pci {
-                vendor_id,
-                device_id,
-            })
-        }
+        "usb_hid" => Ok(DeviceMatch::UsbHid {
+            vendor_id: req_u16(val, "vendor_id")?,
+            product_id: req_u16(val, "product_id")?,
+            interface: opt_u8(val, "interface", 0)?,
+        }),
+        "pci" => Ok(DeviceMatch::Pci {
+            vendor_id: req_u16(val, "vendor_id")?,
+            device_id: req_u16(val, "device_id")?,
+        }),
         _ => Err(format!("unsupported device.kind '{kind}'")),
     }
 }
 
 fn parse_capability(val: &serde_json::Value) -> Result<DriverCapability, String> {
-    let kind = val
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| String::from("capability.kind required"))?;
+    if !val.is_object() {
+        return Err(String::from("each capability must be a JSON object"));
+    }
+    let kind = req_str(val, "kind")?;
     match kind {
         "sim_device" => Ok(DriverCapability::SimDevice {
-            device_id: val
-                .get("device_id")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(1) as u32,
-            max_regs: val
-                .get("max_regs")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(u64::from(SIM_REG_COUNT)) as u16,
-            allow_write: val
-                .get("allow_write")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(true),
+            device_id: opt_u32(val, "device_id", 1)?,
+            max_regs: opt_u16(val, "max_regs", SIM_REG_COUNT)?,
+            allow_write: opt_bool(val, "allow_write", true)?,
         }),
-        "usb_hid" => {
-            let vendor_id = val
-                .get("vendor_id")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| String::from("usb_hid capability requires vendor_id"))?
-                as u16;
-            let product_id = val
-                .get("product_id")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| String::from("usb_hid capability requires product_id"))?
-                as u16;
-            let interface = val
-                .get("interface")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as u8;
-            Ok(DriverCapability::UsbHid {
-                vendor_id,
-                product_id,
-                interface,
-            })
-        }
+        "usb_hid" => Ok(DriverCapability::UsbHid {
+            vendor_id: req_u16(val, "vendor_id")?,
+            product_id: req_u16(val, "product_id")?,
+            interface: opt_u8(val, "interface", 0)?,
+        }),
         "pci_dma" => Ok(DriverCapability::PciDma {
-            bus: val
-                .get("bus")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as u8,
-            dev: val
-                .get("dev")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as u8,
-            func: val
-                .get("func")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as u8,
-            max_dma_bytes: val
-                .get("max_dma_bytes")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(4096) as usize,
-            iommu_required: val
-                .get("iommu_required")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(true),
+            bus: opt_u8(val, "bus", 0)?,
+            dev: opt_u8(val, "dev", 0)?,
+            func: opt_u8(val, "func", 0)?,
+            max_dma_bytes: opt_usize(val, "max_dma_bytes", 4096)?,
+            iommu_required: opt_bool(val, "iommu_required", true)?,
         }),
         "irq_notify" => Ok(DriverCapability::IrqNotify {
-            device_id: val
-                .get("device_id")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(1) as u32,
+            device_id: opt_u32(val, "device_id", 1)?,
         }),
         _ => Err(format!("unsupported capability.kind '{kind}'")),
     }
@@ -709,22 +868,13 @@ fn load_driver_elf_sync(
 pub fn trial_json(body: &str) -> Result<String, String> {
     let parsed: serde_json::Value =
         serde_json::from_str(body).map_err(|_| String::from("invalid driver trial JSON"))?;
-    let name = parsed
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| String::from("driver name required"))?;
-    let abi_version = parsed
-        .get("abi_version")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(DRIVER_ABI_VERSION);
-    let revision = parsed
-        .get("revision")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1) as u32;
-    let rollback_revision = parsed
-        .get("rollback_revision")
-        .and_then(serde_json::Value::as_u64)
-        .map(|v| v as u32);
+    if !parsed.is_object() {
+        return Err(String::from("driver trial payload must be a JSON object"));
+    }
+    let name = req_str(&parsed, "name")?;
+    let abi_version = opt_u64_absent_only(&parsed, "abi_version")?.unwrap_or(DRIVER_ABI_VERSION);
+    let revision = opt_u32(&parsed, "revision", 1)?;
+    let rollback_revision = opt_u32_none(&parsed, "rollback_revision")?;
     let device_val = parsed
         .get("device")
         .ok_or_else(|| String::from("device object required"))?;
@@ -737,16 +887,13 @@ pub fn trial_json(body: &str) -> Result<String, String> {
     for item in caps_arr {
         capabilities.push(parse_capability(item)?);
     }
-    let dma_budget_bytes = parsed
-        .get("dma_budget_bytes")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as usize;
-    let elf_name = parsed.get("elf").and_then(serde_json::Value::as_str);
-    let build_id = parsed.get("build_id").and_then(serde_json::Value::as_u64);
-    let artifact = parsed.get("artifact").and_then(serde_json::Value::as_str);
+    let dma_budget_bytes = opt_usize(&parsed, "dma_budget_bytes", 0)?;
+    let elf_name = opt_str(&parsed, "elf")?;
+    let build_id = opt_u64_nullable(&parsed, "build_id")?;
+    let artifact = opt_str(&parsed, "artifact")?;
     let elf = load_driver_elf_sync(elf_name, build_id, artifact)?;
     let actual_elf_sha256 = sha256(&elf);
-    if let Some(expected_hex) = parsed.get("elf_sha256").and_then(serde_json::Value::as_str) {
+    if let Some(expected_hex) = opt_str(&parsed, "elf_sha256")? {
         let expected = hex_decode_32(expected_hex)?;
         if expected != actual_elf_sha256 {
             return Err(String::from(
@@ -754,34 +901,23 @@ pub fn trial_json(body: &str) -> Result<String, String> {
             ));
         }
     }
-    let source_sha256 = match parsed
-        .get("source_sha256")
-        .and_then(serde_json::Value::as_str)
-    {
-        Some(hex) => hex_decode_32(hex)?,
-        None => actual_elf_sha256,
-    };
-    let args: Vec<String> = parsed
-        .get("args")
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(String::from)
-                .collect()
-        })
+    let source_sha256 = opt_str(&parsed, "source_sha256")?
+        .map(hex_decode_32)
+        .transpose()?;
+    let explicit_args = opt_string_array(&parsed, "args")?;
+    let args = explicit_args
+        .clone()
         .unwrap_or_else(|| vec![String::from("drvprobe"), String::from("autostart")]);
-    let fault_rounds = parsed
-        .get("fault_rounds")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0)
-        .min(u64::from(MAX_FAULT_ROUNDS)) as u32;
-    let time_budget_ns = parsed
-        .get("time_budget_ms")
-        .and_then(serde_json::Value::as_u64)
-        .map_or(DEFAULT_DRIVER_TIME_BUDGET_NS, |ms| {
-            ms.clamp(50, 60_000) * 1_000_000
-        });
+    let fault_rounds = opt_u32(&parsed, "fault_rounds", 0)?;
+    if fault_rounds > MAX_FAULT_ROUNDS {
+        return Err(format!(
+            "'fault_rounds' ({fault_rounds}) exceeds max ({MAX_FAULT_ROUNDS})"
+        ));
+    }
+    let time_budget_ns = match opt_u64_absent_only(&parsed, "time_budget_ms")? {
+        None => DEFAULT_DRIVER_TIME_BUDGET_NS,
+        Some(ms) => ms.clamp(50, 60_000) * 1_000_000,
+    };
 
     let manifest = DriverManifest {
         name: String::from(name),
@@ -815,8 +951,15 @@ pub fn trial_json(body: &str) -> Result<String, String> {
         .start(|| {
             (id, async move {
                 if fault_rounds > 0 {
-                    run_fault_recovery_trial(manifest, elf, elf_hex, fault_rounds, time_budget_ns)
-                        .await
+                    run_fault_recovery_trial(
+                        manifest,
+                        elf,
+                        elf_hex,
+                        fault_rounds,
+                        explicit_args,
+                        time_budget_ns,
+                    )
+                    .await
                 } else {
                     run_single_trial(manifest, elf, elf_hex, args, time_budget_ns).await
                 }
@@ -843,45 +986,37 @@ async fn run_single_trial(
         Ok(out) => {
             let passed = out.worker.exit_code == 0
                 && out.worker.fault_vector.is_none()
-                && out.active_grants_after == 0;
+                && out.active_grants_after == 0
+                && out.leaked_bytes == 0;
             let stdout = String::from_utf8_lossy(&out.worker.stdout).into_owned();
             let detail = format!(
-                "exit={} fault={:?} ops={} denied={} revoked={}",
+                "exit={} fault={:?} ops={} denied={} revoked={} leaked={}",
                 out.worker.exit_code,
                 out.worker.fault_vector,
                 out.granted_ops,
                 out.unauthorized_attempts,
-                out.total_revoked
+                out.total_revoked,
+                out.leaked_bytes
             );
-            {
-                let mut host = HOST.lock();
-                let _ = host.registry.record_trial(
-                    &manifest,
-                    iommu_ok,
-                    passed,
-                    out.worker.fault_vector,
-                    detail,
-                );
-                if passed {
-                    host.pending_trials.insert(
-                        manifest.name.clone(),
-                        PendingTrial {
-                            manifest: manifest.clone(),
-                            elf,
-                        },
-                    );
-                } else {
-                    host.pending_trials.remove(&manifest.name);
-                }
-            }
+            HOST.lock().record_trial_outcome(
+                &manifest,
+                elf,
+                iommu_ok,
+                passed,
+                out.worker.fault_vector,
+                detail,
+            );
             DriverJobReport::from_outcome(manifest, elf_hex, passed, out, stdout)
         }
         Err(err) => {
-            let mut host = HOST.lock();
-            let _ = host
-                .registry
-                .record_trial(&manifest, iommu_ok, false, None, err.clone());
-            host.pending_trials.remove(&manifest.name);
+            HOST.lock().record_trial_outcome(
+                &manifest,
+                Vec::new(),
+                iommu_ok,
+                false,
+                None,
+                err.clone(),
+            );
             DriverJobReport::failed(manifest.name, manifest.revision, elf_hex, err)
         }
     }
@@ -892,6 +1027,7 @@ async fn run_fault_recovery_trial(
     elf: Vec<u8>,
     elf_hex: String,
     fault_rounds: u32,
+    custom_fault_args: Option<Vec<String>>,
     time_budget_ns: u64,
 ) -> DriverJobReport {
     let iommu_ok = iommu_driver_domain_active();
@@ -912,6 +1048,7 @@ async fn run_fault_recovery_trial(
     let mut granted_ops = 0u64;
     let mut unauthorized_attempts = 0u64;
     let mut total_revoked = 0u64;
+    let mut leaked_bytes = 0usize;
     let mut cpu_ns = 0u64;
     let mut syscalls = 0u64;
     let mut peak_bytes = 0usize;
@@ -922,17 +1059,13 @@ async fn run_fault_recovery_trial(
     for round in 0..fault_rounds {
         let mode = modes[(round as usize) % modes.len()];
         let inject_crash = round % 10 == 9;
-        {
-            let mut host = HOST.lock();
-            host.ensure_default_sim();
-            host.sim_devices
-                .entry(device_id)
-                .or_insert_with(|| SimDevice::new(device_id))
-                .inject_fault(mode);
-        }
+        // RAII guard ensures `SimDevice` resets even if this future is cancelled or exits early.
+        let reset_guard = SimFaultResetGuard::inject(device_id, mode);
 
         // 1. Run Ring-3 driver against faulted device (or crash-faulting Ring-3 driver).
-        let fault_args = if inject_crash {
+        let fault_args = if let Some(ref custom) = custom_fault_args {
+            custom.clone()
+        } else if inject_crash {
             vec![String::from("drvprobe"), String::from("fault_crash")]
         } else {
             vec![
@@ -953,15 +1086,15 @@ async fn run_fault_recovery_trial(
         unauthorized_attempts =
             unauthorized_attempts.saturating_add(fault_out.unauthorized_attempts);
         total_revoked = total_revoked.saturating_add(fault_out.total_revoked);
+        leaked_bytes = leaked_bytes.saturating_add(fault_out.leaked_bytes);
         cpu_ns = cpu_ns.saturating_add(fault_out.worker.cpu_ns);
         syscalls = syscalls.saturating_add(fault_out.worker.syscalls);
         peak_bytes = peak_bytes.max(fault_out.worker.peak_bytes);
 
-        if fault_out.active_grants_after != 0 || process::allocated() != 0 {
+        if fault_out.active_grants_after != 0 || fault_out.leaked_bytes != 0 {
             failure = Some(format!(
-                "round {round} detach leak: grants={} bytes={}",
-                fault_out.active_grants_after,
-                process::allocated()
+                "round {round} detach leak: grants={} leaked_bytes={}",
+                fault_out.active_grants_after, fault_out.leaked_bytes
             ));
             break;
         }
@@ -982,12 +1115,7 @@ async fn run_fault_recovery_trial(
         }
 
         // 2. Kernel resets the faulted device after detaching & revoking all grants.
-        {
-            let mut host = HOST.lock();
-            if let Some(dev) = host.sim_devices.get_mut(&device_id) {
-                dev.reset();
-            }
-        }
+        reset_guard.reset_now();
 
         // 3. Restart fresh Ring-3 driver instance with fresh capability grants and verify recovery.
         let rec_args = vec![
@@ -1006,6 +1134,7 @@ async fn run_fault_recovery_trial(
         granted_ops = granted_ops.saturating_add(rec_out.granted_ops);
         unauthorized_attempts = unauthorized_attempts.saturating_add(rec_out.unauthorized_attempts);
         total_revoked = total_revoked.saturating_add(rec_out.total_revoked);
+        leaked_bytes = leaked_bytes.saturating_add(rec_out.leaked_bytes);
         cpu_ns = cpu_ns.saturating_add(rec_out.worker.cpu_ns);
         syscalls = syscalls.saturating_add(rec_out.worker.syscalls);
         peak_bytes = peak_bytes.max(rec_out.worker.peak_bytes);
@@ -1013,14 +1142,14 @@ async fn run_fault_recovery_trial(
         if rec_out.worker.exit_code != 0
             || rec_out.worker.fault_vector.is_some()
             || rec_out.active_grants_after != 0
-            || process::allocated() != 0
+            || rec_out.leaked_bytes != 0
         {
             failure = Some(format!(
-                "round {round} restart failed: rc={} fault={:?} grants={} bytes={}",
+                "round {round} restart failed: rc={} fault={:?} grants={} leaked_bytes={}",
                 rec_out.worker.exit_code,
                 rec_out.worker.fault_vector,
                 rec_out.active_grants_after,
-                process::allocated()
+                rec_out.leaked_bytes
             ));
             break;
         }
@@ -1031,7 +1160,7 @@ async fn run_fault_recovery_trial(
         let host = HOST.lock();
         host.sim_devices.get(&device_id).map_or(0, |d| d.resets)
     };
-    let passed = failure.is_none() && completed == fault_rounds;
+    let passed = failure.is_none() && completed == fault_rounds && leaked_bytes == 0;
     let detail = if let Some(err) = failure.as_ref() {
         err.clone()
     } else {
@@ -1039,23 +1168,8 @@ async fn run_fault_recovery_trial(
             "recovered {completed}/{fault_rounds} faults ({crash_recoveries} Ring-3 #UD crashes), resets={sim_resets}, revoked={total_revoked}"
         )
     };
-    {
-        let mut host = HOST.lock();
-        let _ = host
-            .registry
-            .record_trial(&manifest, iommu_ok, passed, None, detail.clone());
-        if passed {
-            host.pending_trials.insert(
-                manifest.name.clone(),
-                PendingTrial {
-                    manifest: manifest.clone(),
-                    elf,
-                },
-            );
-        } else {
-            host.pending_trials.remove(&manifest.name);
-        }
-    }
+    HOST.lock()
+        .record_trial_outcome(&manifest, elf, iommu_ok, passed, None, detail.clone());
 
     DriverJobReport {
         error: failure,
@@ -1067,6 +1181,7 @@ async fn run_fault_recovery_trial(
         granted_ops,
         unauthorized_attempts,
         total_revoked,
+        leaked_bytes,
         fault_rounds_completed: completed,
         crash_recoveries,
         sim_resets,
@@ -1089,21 +1204,19 @@ pub fn cancel_json(id: u64) -> String {
     )
 }
 
-/// Promotes a trial-verified driver to persistent ESP storage atomically.
+/// Promotes a trial-verified driver to persistent two-bank ESP storage atomically.
 pub fn install_json(body: &str) -> Result<String, String> {
     let parsed: serde_json::Value =
         serde_json::from_str(body).map_err(|_| String::from("invalid install JSON"))?;
-    let name = parsed
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| String::from("driver name required"))?;
-    let expected_rev = parsed
-        .get("revision")
-        .and_then(serde_json::Value::as_u64)
-        .map(|v| v as u32);
-    let expected_sha = parsed
-        .get("elf_sha256")
-        .and_then(serde_json::Value::as_str)
+    if !parsed.is_object() {
+        return Err(String::from("install payload must be a JSON object"));
+    }
+    let name = req_str(&parsed, "name")?;
+    let expected_rev = opt_u32_none(&parsed, "revision")?;
+    let expected_sha = opt_str(&parsed, "elf_sha256")?
+        .map(hex_decode_32)
+        .transpose()?;
+    let expected_source_sha = opt_str(&parsed, "source_sha256")?
         .map(hex_decode_32)
         .transpose()?;
 
@@ -1128,11 +1241,16 @@ pub fn install_json(body: &str) -> Result<String, String> {
     {
         return Err(format!("trial receipt elf_sha256 mismatch for '{name}'"));
     }
+    if let Some(src_sha) = expected_source_sha
+        && pending.manifest.source_sha256 != Some(src_sha)
+    {
+        return Err(format!("trial receipt source_sha256 mismatch for '{name}'"));
+    }
 
     staged_registry.install(pending.manifest.clone(), iommu_ok)?;
-    let encoded_registry = staged_registry.encode().map_err(String::from)?;
 
     // Persist verified driver ELF first so the registry never points at a missing binary.
+    // Create ONLY when absent (`fat32::NOT_FOUND`); any other read error aborts fail-closed.
     let elf_name = driver_elf_filename(&pending.manifest.elf_sha256);
     let elf_path = format!("/esp/EFI/cranos/{elf_name}");
     match fat32::read_complete(&elf_path, MAX_DRIVER_ELF_BYTES) {
@@ -1143,19 +1261,15 @@ pub fn install_json(body: &str) -> Result<String, String> {
                 ));
             }
         }
-        Err(_) => {
+        Err(fat32::NOT_FOUND) => {
             fat32::replace_verified(&elf_path, &pending.elf, MAX_DRIVER_ELF_BYTES)
                 .map_err(|e| format!("persist driver ELF {elf_path} failed: {e}"))?;
         }
+        Err(err) => {
+            return Err(format!("read existing driver ELF {elf_path} failed: {err}"));
+        }
     }
-    fat32::write_file_safe(DRIVER_STORE_PATH, &encoded_registry)
-        .map_err(|e| format!("persist {DRIVER_STORE_PATH} failed: {e}"))?;
-
-    {
-        let mut host = HOST.lock();
-        host.registry = staged_registry;
-        host.pending_trials.remove(name);
-    }
+    persist_staged_registry(staged_registry, Some(name))?;
 
     let esc = crate::tools::json_escape;
     Ok(format!(
@@ -1167,14 +1281,14 @@ pub fn install_json(body: &str) -> Result<String, String> {
     ))
 }
 
-/// Rolls back an installed driver to its previous revision and persists the registry atomically.
+/// Rolls back an installed driver to its previous revision and persists the inactive bank.
 pub fn rollback_json(body: &str) -> Result<String, String> {
     let parsed: serde_json::Value =
         serde_json::from_str(body).map_err(|_| String::from("invalid rollback JSON"))?;
-    let name = parsed
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| String::from("driver name required"))?;
+    if !parsed.is_object() {
+        return Err(String::from("rollback payload must be a JSON object"));
+    }
+    let name = req_str(&parsed, "name")?;
 
     let mut staged_registry = HOST.lock().registry.clone();
     let rev = staged_registry.rollback(name)?;
@@ -1197,15 +1311,7 @@ pub fn rollback_json(body: &str) -> Result<String, String> {
         ));
     }
 
-    let encoded_registry = staged_registry.encode().map_err(String::from)?;
-    fat32::write_file_safe(DRIVER_STORE_PATH, &encoded_registry)
-        .map_err(|e| format!("persist {DRIVER_STORE_PATH} failed: {e}"))?;
-
-    {
-        let mut host = HOST.lock();
-        host.registry = staged_registry;
-        host.pending_trials.remove(name);
-    }
+    persist_staged_registry(staged_registry, Some(name))?;
 
     let esc = crate::tools::json_escape;
     Ok(format!(
@@ -1216,25 +1322,19 @@ pub fn rollback_json(body: &str) -> Result<String, String> {
     ))
 }
 
-/// Removes an installed driver from the persistent registry.
+/// Removes an installed driver from the persistent two-bank registry.
 pub fn uninstall_json(body: &str) -> Result<String, String> {
     let parsed: serde_json::Value =
         serde_json::from_str(body).map_err(|_| String::from("invalid uninstall JSON"))?;
-    let name = parsed
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| String::from("driver name required"))?;
+    if !parsed.is_object() {
+        return Err(String::from("uninstall payload must be a JSON object"));
+    }
+    let name = req_str(&parsed, "name")?;
 
     let mut staged_registry = HOST.lock().registry.clone();
     let removed = staged_registry.uninstall(name)?;
-    let encoded_registry = staged_registry.encode().map_err(String::from)?;
-    fat32::write_file_safe(DRIVER_STORE_PATH, &encoded_registry)
-        .map_err(|e| format!("persist {DRIVER_STORE_PATH} failed: {e}"))?;
-    {
-        let mut host = HOST.lock();
-        host.registry = staged_registry;
-        host.pending_trials.remove(name);
-    }
+    persist_staged_registry(staged_registry, Some(name))?;
+
     let esc = crate::tools::json_escape;
     Ok(format!(
         "{{\"ok\":true,\"name\":\"{}\",\"removed_revision\":{}}}\n",
@@ -1247,20 +1347,19 @@ pub fn uninstall_json(body: &str) -> Result<String, String> {
 pub fn fault_json(body: &str) -> Result<String, String> {
     let parsed: serde_json::Value =
         serde_json::from_str(body).map_err(|_| String::from("invalid fault JSON"))?;
-    let device_id = parsed
-        .get("device_id")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1) as u32;
-    let action = parsed
-        .get("fault_action")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| {
-            parsed
-                .get("action")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| matches!(*s, "inject" | "reset"))
-        })
-        .unwrap_or("inject");
+    if !parsed.is_object() {
+        return Err(String::from("fault payload must be a JSON object"));
+    }
+    let device_id = opt_u32(&parsed, "device_id", 1)?;
+    let action = match opt_str(&parsed, "fault_action")? {
+        Some(a) => a,
+        None => match opt_str(&parsed, "action")? {
+            Some(a @ ("inject" | "reset")) => a,
+            Some("fault") | None => "inject",
+            Some(other) => return Err(format!("unknown fault action '{other}'")),
+        },
+    };
+    let mode_str = opt_str(&parsed, "mode")?;
     let mut host = HOST.lock();
     host.ensure_default_sim();
     let dev = host
@@ -1270,11 +1369,7 @@ pub fn fault_json(body: &str) -> Result<String, String> {
     match action {
         "reset" => dev.reset(),
         "inject" => {
-            let mode = match parsed
-                .get("mode")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("busy")
-            {
+            let mode = match mode_str.unwrap_or("busy") {
                 "none" => SimFaultMode::None,
                 "busy" => SimFaultMode::BusyTimeout,
                 "corrupt" => SimFaultMode::CorruptStatus,
@@ -1319,7 +1414,7 @@ pub fn job_status_json(id: u64) -> String {
         .fault_vector
         .map_or_else(|| String::from("null"), |v| format!("{v}"));
     format!(
-        "{{\"ok\":{},\"id\":{},\"running\":false,\"cancelled\":{},\"passed\":{},\"name\":\"{}\",\"revision\":{},\"elf_sha256\":\"{}\",\"exit_code\":{},\"fault_vector\":{},\"fault_rip\":{},\"granted_ops\":{},\"unauthorized_attempts\":{},\"total_revoked\":{},\"active_grants_after\":{},\"fault_rounds_completed\":{},\"crash_recoveries\":{},\"sim_resets\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"error\":{},\"cpu_ns\":{},\"syscalls\":{},\"peak_bytes\":{},\"allocated_bytes\":{}}}\n",
+        "{{\"ok\":{},\"id\":{},\"running\":false,\"cancelled\":{},\"passed\":{},\"name\":\"{}\",\"revision\":{},\"elf_sha256\":\"{}\",\"exit_code\":{},\"fault_vector\":{},\"fault_rip\":{},\"granted_ops\":{},\"unauthorized_attempts\":{},\"total_revoked\":{},\"active_grants_after\":{},\"leaked_bytes\":{},\"fault_rounds_completed\":{},\"crash_recoveries\":{},\"sim_resets\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"error\":{},\"cpu_ns\":{},\"syscalls\":{},\"peak_bytes\":{},\"allocated_bytes\":{}}}\n",
         report.error.is_none(),
         id,
         report.cancelled,
@@ -1334,6 +1429,7 @@ pub fn job_status_json(id: u64) -> String {
         report.unauthorized_attempts,
         report.total_revoked,
         report.active_grants_after,
+        report.leaked_bytes,
         report.fault_rounds_completed,
         report.crash_recoveries,
         report.sim_resets,
@@ -1413,6 +1509,9 @@ pub fn status_json() -> String {
         .into_iter()
         .map(|(cur, prev)| {
             let prev_rev = prev.map_or_else(|| String::from("null"), |p| format!("{}", p.revision));
+            let src_json = cur
+                .source_sha256
+                .map_or_else(|| String::from("null"), |h| format!("\"{}\"", hex_encode(&h)));
             let dev_kind = match cur.device {
                 DeviceMatch::Sim { device_id } => format!("sim:{device_id}"),
                 DeviceMatch::UsbHid {
@@ -1426,13 +1525,14 @@ pub fn status_json() -> String {
                 } => format!("pci:{vendor_id:04x}:{device_id:04x}"),
             };
             format!(
-                "{{\"name\":\"{}\",\"revision\":{},\"previous_revision\":{},\"device\":\"{}\",\"elf_file\":\"{}\",\"elf_sha256\":\"{}\"}}",
+                "{{\"name\":\"{}\",\"revision\":{},\"previous_revision\":{},\"device\":\"{}\",\"elf_file\":\"{}\",\"elf_sha256\":\"{}\",\"source_sha256\":{}}}",
                 esc(&cur.name),
                 cur.revision,
                 prev_rev,
                 esc(&dev_kind),
                 esc(&driver_elf_filename(&cur.elf_sha256)),
-                hex_encode(&cur.elf_sha256)
+                hex_encode(&cur.elf_sha256),
+                src_json
             )
         })
         .collect();
@@ -1459,12 +1559,16 @@ pub fn status_json() -> String {
         .collect();
     let hid_queue_len = host.hid_queue.len();
     let hid_queue_dropped = host.hid_queue.dropped;
-    let autostart_pending = host.autostart_queue.len();
+    let autostart_pending = host.boot_probe_queue.len();
     let receipts_count = host.registry.receipts().len();
+    let store_generation = host.registry.generation();
+    let active_bank = host
+        .active_bank
+        .map_or_else(|| String::from("null"), |b| format!("{b}"));
     drop(host);
 
     format!(
-        "{{\"ok\":true,\"abi_version\":{},\"iommu_hw_present\":{},\"iommu_driver_domain_active\":{},\"busy\":{},\"running_id\":{},\"autostart_pending\":{},\"allocated_bytes\":{},\"hid_queue_len\":{},\"hid_queue_dropped\":{},\"sim_devices\":[{}],\"usb_hid_devices\":[{}],\"installed\":[{}],\"boot_restored\":[{}],\"receipts_count\":{}}}\n",
+        "{{\"ok\":true,\"abi_version\":{},\"iommu_hw_present\":{},\"iommu_driver_domain_active\":{},\"busy\":{},\"running_id\":{},\"autostart_pending\":{},\"allocated_bytes\":{},\"store_generation\":{},\"active_bank\":{},\"hid_queue_len\":{},\"hid_queue_dropped\":{},\"sim_devices\":[{}],\"usb_hid_devices\":[{}],\"installed\":[{}],\"boot_restored\":[{}],\"receipts_count\":{}}}\n",
         DRIVER_ABI_VERSION,
         iommu_hw_present(),
         iommu_driver_domain_active(),
@@ -1472,6 +1576,8 @@ pub fn status_json() -> String {
         running_id,
         autostart_pending,
         process::allocated(),
+        store_generation,
+        active_bank,
         hid_queue_len,
         hid_queue_dropped,
         sims.join(","),

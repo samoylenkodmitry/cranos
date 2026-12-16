@@ -143,7 +143,59 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
         expected=422,
     )
     assert "CapabilityDeviceMismatch" in mismatch["error"], mismatch
-    print("PASS mandatory IOMMU & capability-device policy gates", flush=True)
+
+    # Strict checked parser rejects silent integer truncations, wrong types, and zero source hashes.
+    for label, bad_payload in [
+        (
+            "interface=256",
+            {
+                "name": "bad-iface",
+                "elf": "DRVPROBE.ELF",
+                "device": {"kind": "usb_hid", "vendor_id": 0x0627, "product_id": 0x0001, "interface": 256},
+                "capabilities": [{"kind": "usb_hid", "vendor_id": 0x0627, "product_id": 0x0001, "interface": 0}],
+            },
+        ),
+        (
+            "max_regs=70000",
+            {
+                "name": "bad-regs",
+                "elf": "DRVPROBE.ELF",
+                "device": {"kind": "sim", "device_id": 1},
+                "capabilities": [{"kind": "sim_device", "device_id": 1, "max_regs": 70000, "allow_write": False}],
+            },
+        ),
+        (
+            "device_id>u32",
+            {
+                "name": "bad-devid",
+                "elf": "DRVPROBE.ELF",
+                "device": {"kind": "sim", "device_id": 1 << 33},
+                "capabilities": [{"kind": "sim_device", "device_id": 1, "max_regs": 4, "allow_write": False}],
+            },
+        ),
+        (
+            "allow_write=string",
+            {
+                "name": "bad-bool",
+                "elf": "DRVPROBE.ELF",
+                "device": {"kind": "sim", "device_id": 1},
+                "capabilities": [{"kind": "sim_device", "device_id": 1, "max_regs": 4, "allow_write": "false"}],
+            },
+        ),
+        (
+            "zero source_sha256",
+            {
+                "name": "bad-src",
+                "elf": "DRVPROBE.ELF",
+                "source_sha256": "0" * 64,
+                "device": {"kind": "sim", "device_id": 1},
+                "capabilities": [{"kind": "sim_device", "device_id": 1, "max_regs": 4, "allow_write": False}],
+            },
+        ),
+    ]:
+        rej = post_json(client, "/drivers/trial", bad_payload, expected=422)
+        assert not rej.get("ok"), (label, rej)
+    print("PASS mandatory IOMMU, capability-device, and strict checked parser gates", flush=True)
 
     # 2. 1,050+ real Ring-3 INT 0x81 SYS_DRV_OP invalid requests -> 0 unauthorized accesses.
     inv_start = post_json(
@@ -223,7 +275,80 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
     assert cancelled["cancelled"] and cancelled["allocated_bytes"] == 0, cancelled
     if check_timing:
         assert cancel_ms < 100.0, f"driver cancel took {cancel_ms:.1f} ms (>= 100 ms)"
-    print(f"PASS mid-execution driver cancel freed all pages/grants ({cancel_ms:.2f} ms)", flush=True)
+
+    # Both early fault-loop failure (break while faulted) and mid-fault async cancellation MUST
+    # trigger the RAII SimDevice reset guard so an immediate healthy probe on sim:1 succeeds.
+    fault_fail = post_json(
+        client,
+        "/drivers/trial",
+        {
+            "name": "sim-fault-early-fail",
+            "revision": 1,
+            "elf": "DRVPROBE.ELF",
+            "device": {"kind": "sim", "device_id": 1},
+            "capabilities": [
+                {"kind": "sim_device", "device_id": 1, "max_regs": 16, "allow_write": True}
+            ],
+            "fault_rounds": 1,
+            "args": ["drvprobe", "noop"],
+        },
+    )
+    ff_res = wait_job(client, fault_fail["id"])
+    assert not ff_res["passed"] and "did not detect injected device fault" in ff_res.get("error", ""), ff_res
+    post_fail_probe = post_json(
+        client,
+        "/drivers/trial",
+        {
+            "name": "sim-post-fail",
+            "revision": 1,
+            "elf": "DRVPROBE.ELF",
+            "device": {"kind": "sim", "device_id": 1},
+            "capabilities": [
+                {"kind": "sim_device", "device_id": 1, "max_regs": 16, "allow_write": True}
+            ],
+            "args": ["drvprobe", "sim_probe", "6"],
+        },
+    )
+    post_fail_res = wait_job(client, post_fail_probe["id"])
+    assert post_fail_res["ok"] and post_fail_res["passed"], post_fail_res
+
+    fault_cancel = post_json(
+        client,
+        "/drivers/trial",
+        {
+            "name": "sim-fault-cancel",
+            "revision": 1,
+            "elf": "DRVPROBE.ELF",
+            "device": {"kind": "sim", "device_id": 1},
+            "capabilities": [
+                {"kind": "sim_device", "device_id": 1, "max_regs": 16, "allow_write": True}
+            ],
+            "fault_rounds": 1,
+            "args": ["drvprobe", "spin"],
+            "time_budget_ms": 30000,
+        },
+    )
+    wait_allocated(client, fault_cancel["id"])
+    fc = post_json(client, "/drivers/cancel", {"id": fault_cancel["id"]})
+    assert fc["cancelled"] and fc["allocated_bytes"] == 0, fc
+    post_cancel_probe = post_json(
+        client,
+        "/drivers/trial",
+        {
+            "name": "sim-post-cancel",
+            "revision": 1,
+            "elf": "DRVPROBE.ELF",
+            "device": {"kind": "sim", "device_id": 1},
+            "capabilities": [
+                {"kind": "sim_device", "device_id": 1, "max_regs": 16, "allow_write": True}
+            ],
+            "args": ["drvprobe", "sim_probe", "7"],
+        },
+    )
+    post_cancel_res = wait_job(client, post_cancel_probe["id"])
+    assert post_cancel_res["ok"] and post_cancel_res["passed"], post_cancel_res
+    assert post_cancel_res["leaked_bytes"] == 0 and post_cancel_res["allocated_bytes"] == 0, post_cancel_res
+    print(f"PASS mid-execution cancel + RAII fault-reset guard ({cancel_ms:.2f} ms)", flush=True)
 
     # 5. Mediated real xHCI USB HID (QEMU usb-tablet) + boot keyboard isolation + VID:PID isolation.
     # Boot keyboard events MUST NOT enter the Ring-3 driver HidQueue.
@@ -327,7 +452,14 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
         expected=422,
     )
 
-    # Install trial-verified usb-tablet-drv (rev 1) and sim-drv (rev 1 -> rev 2).
+    # Install trial-verified usb-tablet-drv (rev 1, unknown source_sha256=None) and sim-drv (rev 1 -> rev 2 pinned source).
+    # Claiming a source_sha256 for a prebuilt trial with source_sha256=None MUST be rejected.
+    post_json(
+        client,
+        "/drivers/install",
+        {"name": "usb-tablet-drv", "revision": 1, "source_sha256": "aa" * 32},
+        expected=422,
+    )
     inst_hid = post_json(
         client,
         "/drivers/install",
@@ -338,6 +470,7 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
     inst_sim1 = post_json(client, "/drivers/install", {"name": "sim-drv", "revision": 1})
     assert inst_sim1["ok"] and inst_sim1["revision"] == 1, inst_sim1
 
+    pinned_src = "ab" * 32
     sim2_trial = post_json(
         client,
         "/drivers/trial",
@@ -345,6 +478,7 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
             "name": "sim-drv",
             "revision": 2,
             "rollback_revision": 1,
+            "source_sha256": pinned_src,
             "elf": "DRVPROBE.ELF",
             "device": {"kind": "sim", "device_id": 1},
             "capabilities": [
@@ -355,12 +489,18 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
     )
     sim2_res = wait_job(client, sim2_trial["id"])
     assert sim2_res["ok"] and sim2_res["passed"], sim2_res
-    inst_sim2 = post_json(client, "/drivers/install", {"name": "sim-drv", "revision": 2})
+    inst_sim2 = post_json(
+        client,
+        "/drivers/install",
+        {"name": "sim-drv", "revision": 2, "source_sha256": pinned_src},
+    )
     assert inst_sim2["ok"] and inst_sim2["revision"] == 2, inst_sim2
     # Duplicate install of already-installed rev 2 must fail and never clobber previous_revision=1.
     post_json(client, "/drivers/install", {"name": "sim-drv", "revision": 2}, expected=422)
-    cur_sim = next(d for d in get_json(client, "/drivers")["installed"] if d["name"] == "sim-drv")
-    assert cur_sim["revision"] == 2 and cur_sim["previous_revision"] == 1, cur_sim
+    installed_map = {d["name"]: d for d in get_json(client, "/drivers")["installed"]}
+    assert installed_map["usb-tablet-drv"]["source_sha256"] is None, installed_map
+    assert installed_map["sim-drv"]["source_sha256"] == pinned_src, installed_map
+    assert installed_map["sim-drv"]["revision"] == 2 and installed_map["sim-drv"]["previous_revision"] == 1, installed_map
 
     receipts = get_json(client, "/drivers/receipts")["receipts"]
     assert any(r["action"] == "install" and r["driver"] == "usb-tablet-drv" and r["ok"] for r in receipts), receipts

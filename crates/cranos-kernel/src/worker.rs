@@ -129,7 +129,7 @@ impl Drop for HeadlessProcess {
 }
 
 /// Aggregated outcome of an isolated Ring-3 driver execution, including final grant-table telemetry
-/// sampled after mandatory grant revocation.
+/// and driver-owned page teardown verification sampled after mandatory grant revocation.
 #[derive(Clone, Debug)]
 pub struct DriverRunOutcome {
     pub worker: WorkerOutcome,
@@ -137,6 +137,7 @@ pub struct DriverRunOutcome {
     pub unauthorized_attempts: u64,
     pub total_revoked: u64,
     pub active_grants_after: usize,
+    pub leaked_bytes: usize,
 }
 
 impl HeadlessProcess {
@@ -263,13 +264,18 @@ impl HeadlessProcess {
                     g.active_count(),
                 )
             });
+        let owned_bytes = self.bytes();
+        let global_before = process::allocated();
         let worker = self.finish(exit_code, fault_vector, fault_rip);
+        let released_bytes = global_before.saturating_sub(process::allocated());
+        let leaked_bytes = owned_bytes.saturating_sub(released_bytes);
         DriverRunOutcome {
             worker,
             granted_ops,
             unauthorized_attempts,
             total_revoked,
             active_grants_after,
+            leaked_bytes,
         }
     }
 

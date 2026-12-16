@@ -35,13 +35,30 @@ pub const GRANT_KIND_USB_HID: u8 = 2;
 pub const GRANT_KIND_PCI_DMA: u8 = 3;
 pub const GRANT_KIND_IRQ: u8 = 4;
 
-/// Persistent driver registry store paths and limits on the EFI System Partition.
-pub const DRIVER_STORE_PATH: &str = "/esp/CRANDRV.DAT";
-pub const DRIVER_STORE_BACKUP_PATH: &str = "/esp/CRANDRV.BAK";
-pub const DRIVER_STORE_MAGIC: &[u8; 8] = b"CRNDRV01";
+/// Persistent two-bank driver registry store paths and limits on the EFI System Partition.
+///
+/// Each bank uses a distinct 8.3 stem so `fat32::write_file_safe` on the inactive target bank can
+/// never overwrite or back up over the active known-good generation.
+pub const DRIVER_STORE_BANKS: [&str; 2] = ["/esp/CRANDRV0.DAT", "/esp/CRANDRV1.DAT"];
+pub const DRIVER_STORE_MAGIC: &[u8; 8] = b"CRNDRV02";
 pub const MAX_DRIVER_STORE_BYTES: usize = 256 * 1024;
 pub const MAX_INSTALLED_DRIVERS: usize = 32;
 pub const MAX_DRIVER_RECEIPTS: usize = 128;
+pub const MAX_RECEIPT_ACTION_BYTES: usize = 64;
+pub const MAX_RECEIPT_DETAIL_BYTES: usize = 512;
+pub const MAX_RECEIPT_HISTORY_BYTES: usize = 64 * 1024;
+
+/// Truncates `s` to at most `max_bytes` bytes without splitting a multibyte UTF-8 scalar.
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return String::from(s);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    String::from(&s[..end])
+}
 
 /// Returns a strict FAT32 8.3 filename (`<8HEX>.DRV`) derived from `elf_sha256`.
 /// Callers always verify the full 256-bit digest after reading the file back.
@@ -247,13 +264,16 @@ pub enum DriverPolicyError {
 }
 
 /// Declarative driver package metadata required before trial or installation.
+///
+/// `source_sha256` is `Some(digest)` when source provenance is pinned, and `None` when trialing or
+/// installing an external/prebuilt binary whose source tree digest is unknown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriverManifest {
     pub name: String,
     pub abi_version: u64,
     pub revision: u32,
     pub rollback_revision: Option<u32>,
-    pub source_sha256: [u8; 32],
+    pub source_sha256: Option<[u8; 32]>,
     pub elf_sha256: [u8; 32],
     pub device: DeviceMatch,
     pub capabilities: Vec<DriverCapability>,
@@ -275,7 +295,7 @@ impl DriverManifest {
         if self.abi_version != DRIVER_ABI_VERSION {
             return Err(DriverPolicyError::UnsupportedAbi(self.abi_version));
         }
-        if self.source_sha256 == [0u8; 32] || self.elf_sha256 == [0u8; 32] {
+        if self.elf_sha256 == [0u8; 32] || self.source_sha256 == Some([0u8; 32]) {
             return Err(DriverPolicyError::MissingHash);
         }
         if self.revision == 0 {
@@ -352,12 +372,14 @@ impl DriverManifest {
                         device_id,
                     },
                     DriverCapability::PciDma {
+                        dev,
+                        func,
                         max_dma_bytes,
                         iommu_required,
                         ..
                     },
                 ) => {
-                    if vendor_id == 0 || device_id == 0 {
+                    if vendor_id == 0 || device_id == 0 || dev >= 32 || func >= 8 {
                         return Err(DriverPolicyError::CapabilityDeviceMismatch);
                     }
                     if !iommu_required {
@@ -912,26 +934,57 @@ struct InstalledDriver {
 /// Persistent driver registry supporting trial validation, promotion to installed, and rollback.
 #[derive(Clone, Debug, Default)]
 pub struct DriverRegistry {
+    generation: u64,
     installed: BTreeMap<String, InstalledDriver>,
-    trial_passed: BTreeMap<String, (u32, [u8; 32])>,
+    trial_passed: BTreeMap<String, DriverManifest>,
     receipts: Vec<DriverReceipt>,
+}
+
+fn receipt_encoded_len(r: &DriverReceipt) -> usize {
+    2 + r.action.len()
+        + 2
+        + r.driver.len()
+        + 4
+        + 32
+        + 1
+        + if r.fault_vector.is_some() { 9 } else { 1 }
+        + 2
+        + r.detail.len()
 }
 
 impl DriverRegistry {
     pub const fn new() -> Self {
         Self {
+            generation: 0,
             installed: BTreeMap::new(),
             trial_passed: BTreeMap::new(),
             receipts: Vec::new(),
         }
     }
 
-    fn push_receipt(&mut self, receipt: DriverReceipt) {
-        if self.receipts.len() >= MAX_DRIVER_RECEIPTS {
-            let overflow = self.receipts.len() + 1 - MAX_DRIVER_RECEIPTS;
-            self.receipts.drain(..overflow);
-        }
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    fn push_receipt(&mut self, mut receipt: DriverReceipt) {
+        receipt.action = truncate_utf8_bytes(&receipt.action, MAX_RECEIPT_ACTION_BYTES);
+        receipt.detail = truncate_utf8_bytes(&receipt.detail, MAX_RECEIPT_DETAIL_BYTES);
         self.receipts.push(receipt);
+        let mut total_bytes: usize = self.receipts.iter().map(receipt_encoded_len).sum();
+        while self.receipts.len() > MAX_DRIVER_RECEIPTS
+            || (self.receipts.len() > 1 && total_bytes > MAX_RECEIPT_HISTORY_BYTES)
+        {
+            let removed = self.receipts.remove(0);
+            total_bytes = total_bytes.saturating_sub(receipt_encoded_len(&removed));
+        }
+    }
+
+    pub fn clear_trial(&mut self, name: &str) {
+        self.trial_passed.remove(name);
     }
 
     pub fn record_trial(
@@ -944,10 +997,8 @@ impl DriverRegistry {
     ) -> Result<(), DriverPolicyError> {
         manifest.validate(iommu_available)?;
         if passed && fault_vector.is_none() {
-            self.trial_passed.insert(
-                manifest.name.clone(),
-                (manifest.revision, manifest.elf_sha256),
-            );
+            self.trial_passed
+                .insert(manifest.name.clone(), manifest.clone());
         } else {
             self.trial_passed.remove(&manifest.name);
         }
@@ -984,7 +1035,7 @@ impl DriverRegistry {
     }
 
     /// Promotes a driver to installed ONLY if an independent trial receipt passed for the exact
-    /// `(revision, elf_sha256)` pair.
+    /// tested [`DriverManifest`].
     pub fn install(
         &mut self,
         manifest: DriverManifest,
@@ -998,16 +1049,16 @@ impl DriverRegistry {
         {
             return Err(String::from("installed driver registry full"));
         }
-        let Some(&(rev, hash)) = self.trial_passed.get(&manifest.name) else {
+        let Some(tested) = self.trial_passed.get(&manifest.name) else {
             return Err(format!(
                 "driver '{}' has no passing trial receipt",
                 manifest.name
             ));
         };
-        if rev != manifest.revision || hash != manifest.elf_sha256 {
+        if tested != &manifest {
             return Err(format!(
-                "trial receipt mismatch for '{}' (expected rev {} matching elf_sha256)",
-                manifest.name, manifest.revision
+                "trial receipt mismatch for '{}' (manifest differs from verified trial)",
+                manifest.name
             ));
         }
         if let Some(existing) = self.installed.get(&manifest.name)
@@ -1098,11 +1149,12 @@ impl DriverRegistry {
         &self.receipts
     }
 
-    /// Serializes installed drivers (with rollback revision) and durable receipts into a
-    /// versioned CRC32-protected binary blob for `/esp/CRANDRV.DAT`.
+    /// Serializes installed drivers (with rollback revision), generation number, and bounded
+    /// durable receipts into a versioned CRC32-protected binary blob.
     /// Unpromoted trial authorizations are intentionally NOT persisted across reboots.
     pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
         let mut payload = Vec::with_capacity(1024);
+        payload.extend_from_slice(&self.generation.to_le_bytes());
         payload.extend_from_slice(&(self.installed.len() as u32).to_le_bytes());
         for entry in self.installed.values() {
             encode_manifest(&mut payload, &entry.current)?;
@@ -1155,6 +1207,7 @@ impl DriverRegistry {
             return Err("driver store CRC32 mismatch");
         }
         let mut pos = 0usize;
+        let generation = read_u64(payload, &mut pos)?;
         let installed_count = read_u32(payload, &mut pos)? as usize;
         if installed_count > MAX_INSTALLED_DRIVERS {
             return Err("too many installed drivers in store");
@@ -1205,6 +1258,9 @@ impl DriverRegistry {
                 _ => return Err("invalid receipt fault flag"),
             };
             let detail = read_str(payload, &mut pos)?;
+            if action.len() > MAX_RECEIPT_ACTION_BYTES || detail.len() > MAX_RECEIPT_DETAIL_BYTES {
+                return Err("oversized receipt string in driver store");
+            }
             receipts.push(DriverReceipt {
                 action,
                 driver,
@@ -1219,11 +1275,118 @@ impl DriverRegistry {
             return Err("trailing bytes in driver store");
         }
         Ok(Self {
+            generation,
             installed,
             trial_passed: BTreeMap::new(),
             receipts,
         })
     }
+}
+
+/// Abstract ESP storage interface for crash-safe two-bank generational driver registry persistence.
+pub trait DriverStoreIo {
+    /// Reads `path` up to `max_bytes`. Returns `Ok(None)` ONLY when the file does not exist.
+    fn read_bank(&self, path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, String>;
+    /// Persists `data` atomically with readback verification to `path`.
+    fn write_bank(&mut self, path: &str, data: &[u8]) -> Result<(), String>;
+}
+
+/// Result of restoring the persistent two-bank driver registry on boot.
+#[derive(Clone, Debug)]
+pub struct RestoredRegistry {
+    pub registry: DriverRegistry,
+    pub active_bank: Option<usize>,
+    pub warnings: Vec<String>,
+}
+
+/// Reads both persistent driver registry banks and selects the valid bank with the highest
+/// generation number, preserving recovery even if one bank is missing or corrupted.
+pub fn restore_registry_from(io: &dyn DriverStoreIo) -> RestoredRegistry {
+    let mut best: Option<(usize, DriverRegistry)> = None;
+    let mut warnings = Vec::new();
+    for (idx, path) in DRIVER_STORE_BANKS.iter().enumerate() {
+        match io.read_bank(path, MAX_DRIVER_STORE_BYTES) {
+            Ok(None) => {}
+            Ok(Some(raw)) => match DriverRegistry::decode(&raw) {
+                Ok(reg) => {
+                    let take = match &best {
+                        None => true,
+                        Some((_, cur)) => reg.generation() > cur.generation(),
+                    };
+                    if take {
+                        best = Some((idx, reg));
+                    }
+                }
+                Err(err) => warnings.push(format!("{path} invalid ({err})")),
+            },
+            Err(err) => warnings.push(format!("{path} read failed ({err})")),
+        }
+    }
+    match best {
+        Some((idx, registry)) => RestoredRegistry {
+            registry,
+            active_bank: Some(idx),
+            warnings,
+        },
+        None => RestoredRegistry {
+            registry: DriverRegistry::new(),
+            active_bank: None,
+            warnings,
+        },
+    }
+}
+
+/// Writes `next` with `generation + 1` exclusively to the inactive bank (`1 - active_bank`),
+/// re-reading the destination bank first so an unreadable bank or a valid generation newer than
+/// `next.generation()` is never clobbered. Missing or verified-corrupt destination banks remain
+/// valid repair targets, and `next.generation()` is restored if persistence fails.
+pub fn persist_registry_to(
+    io: &mut dyn DriverStoreIo,
+    active_bank: Option<usize>,
+    next: &mut DriverRegistry,
+) -> Result<usize, String> {
+    let target_bank = match active_bank {
+        Some(0) => 1,
+        _ => 0,
+    };
+    let target_path = DRIVER_STORE_BANKS[target_bank];
+    let base_gen = next.generation();
+    let next_gen = base_gen
+        .checked_add(1)
+        .ok_or_else(|| String::from("driver store generation overflow"))?;
+
+    match io.read_bank(target_path, MAX_DRIVER_STORE_BYTES) {
+        Ok(None) => {}
+        Ok(Some(raw)) => {
+            if let Ok(existing) = DriverRegistry::decode(&raw)
+                && existing.generation() > base_gen
+            {
+                return Err(format!(
+                    "refusing to overwrite newer driver store generation {} on {target_path} (base gen {base_gen})",
+                    existing.generation()
+                ));
+            }
+        }
+        Err(err) => {
+            return Err(format!(
+                "refusing to overwrite unreadable driver store bank {target_path}: {err}"
+            ));
+        }
+    }
+
+    next.set_generation(next_gen);
+    let encoded = match next.encode() {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            next.set_generation(base_gen);
+            return Err(String::from(err));
+        }
+    };
+    if let Err(err) = io.write_bank(target_path, &encoded) {
+        next.set_generation(base_gen);
+        return Err(err);
+    }
+    Ok(target_bank)
 }
 
 fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), &'static str> {
@@ -1297,7 +1460,13 @@ fn encode_manifest(out: &mut Vec<u8>, m: &DriverManifest) -> Result<(), &'static
         }
         None => out.push(0),
     }
-    out.extend_from_slice(&m.source_sha256);
+    match m.source_sha256 {
+        Some(hash) => {
+            out.push(1);
+            out.extend_from_slice(&hash);
+        }
+        None => out.push(0),
+    }
     out.extend_from_slice(&m.elf_sha256);
     match m.device {
         DeviceMatch::Sim { device_id } => {
@@ -1380,7 +1549,11 @@ fn decode_manifest(data: &[u8], pos: &mut usize) -> Result<DriverManifest, &'sta
         1 => Some(read_u32(data, pos)?),
         _ => return Err("invalid rollback flag"),
     };
-    let source_sha256 = read_hash(data, pos)?;
+    let source_sha256 = match read_u8(data, pos)? {
+        0 => None,
+        1 => Some(read_hash(data, pos)?),
+        _ => return Err("invalid source_sha256 flag"),
+    };
     let elf_sha256 = read_hash(data, pos)?;
     let device = match read_u8(data, pos)? {
         1 => DeviceMatch::Sim {

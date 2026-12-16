@@ -151,6 +151,39 @@ pub fn build_output(id: Option<u64>, name: Option<&str>, kernel: bool) -> Result
     builds.select(id, name, kernel).cloned().map_err(String::from)
 }
 
+pub fn pin_build(id: u64) -> Result<usize, String> {
+    BUILDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pin(id)
+        .map_err(String::from)
+}
+
+pub fn unpin_build(id: u64) -> Result<(), String> {
+    BUILDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unpin(id)
+        .map_err(String::from)
+}
+
+pub fn pinned_builds_report() -> String {
+    let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+    let list = builds.pinned_summary();
+    if list.is_empty() {
+        return String::from("pinned_builds=0");
+    }
+    let mut out = format!("pinned_builds={}", list.len());
+    for (id, items) in list {
+        out.push_str(&format!("\n  build_id={id}:"));
+        for (name, bytes, is_kernel) in items {
+            let kind = if is_kernel { "kernel" } else { "elf" };
+            out.push_str(&format!(" {name}({bytes}B,kind={kind})"));
+        }
+    }
+    out
+}
+
 pub(crate) unsafe fn handle_gpu_svc_send(
     gbase: u64,
     ram_size: usize,
@@ -4342,6 +4375,7 @@ async fn workspace_job_ex(
     let out_files = cranos_runtime::builder::decode_output(&ws_disk, res.shutdown).map_err(|e| {
         let serial_s = res.serial_out.len().saturating_sub(512);
         let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);
+        let trimmed_serial = serial_tail.trim();
         crate::kprintln!(
             "[guest-vm] decode_output err='{e}' exit={:#x} info1={:#x} info2={:#x} rip={:#x} exits={} serial_tail='{}'",
             res.exit_code,
@@ -4351,7 +4385,12 @@ async fn workspace_job_ex(
             res.total_exits,
             serial_tail.trim_end(),
         );
-        format!("{e} arena_bytes_after={}", mem::vm_arena_used_bytes())
+        let arena_after = mem::vm_arena_used_bytes();
+        if e.contains('\n') || trimmed_serial.is_empty() {
+            format!("{e} arena_bytes_after={arena_after}")
+        } else {
+            format!("{e} arena_bytes_after={arena_after}\nserial_tail:\n{trimmed_serial}")
+        }
     })?;
     let arena_bytes_after = mem::vm_arena_used_bytes();
     Ok(VmExecOutput {

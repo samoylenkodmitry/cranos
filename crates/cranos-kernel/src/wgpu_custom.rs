@@ -320,11 +320,8 @@ pub fn compile_spirv_in_builder_guest(
         6_000_000,
         &files,
     )?;
-    let (_, crnv) = output
-        .out_files
-        .iter()
-        .find(|(rel, _)| rel == "stage.crnv")
-        .ok_or_else(|| String::from("builder guest did not emit stage.crnv"))?;
+    let crnv = cranos_runtime::builder::select_named_output(&output.out_files, "stage.crnv")
+        .map_err(|_| String::from("builder guest did not emit stage.crnv"))?;
     let parsed = nvgpu_3d::parse_crnv(crnv)
         .ok_or_else(|| String::from("builder guest emitted malformed CRNV binary"))?;
     if parsed.sm != target_sm {

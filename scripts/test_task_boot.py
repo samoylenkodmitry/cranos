@@ -362,6 +362,22 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         def vm(**args):
             return request("/tool", {"name": "vm_exec", "args": args})["result"]
         assert vm(cmd="true").startswith("error:")
+        assert vm(action="pinned") == "pinned_builds=0"
+        assert vm(action="pin", build_id=999).startswith("error: stale build_id")
+        missing_in = vm(action="run", inputs="missing_source.rs", cmd="true")
+        assert "declared input not found" in missing_in and "arena_bytes_after=0" in missing_in, missing_in
+        bad_in = vm(action="run", inputs="../escape.rs", cmd="true")
+        assert "invalid declared input path" in bad_in and "arena_bytes_after=0" in bad_in, bad_in
+        bad_type_in = vm(action="run", inputs=123, cmd="true")
+        assert "invalid 'inputs' parameter" in bad_type_in, bad_type_in
+        try:
+            request("/script", {"code": "return elf_run_build(999, 'app.elf');"})
+        except HTTPError as err:
+            assert err.code == 400, err.code
+            script_stale = json.loads(err.read().decode())
+            assert not script_stale["ok"] and "stale build_id" in script_stale["error"], script_stale
+        else:
+            raise AssertionError("Expected HTTP 400 from stale elf_run_build")
         ticket = vm(action="start", cmd="true")
         build_id = int(re.search(r"build_id=(\d+)", ticket)[1])
         assert vm(action="status", build_id=build_id).startswith("error:")

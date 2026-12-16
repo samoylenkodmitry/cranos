@@ -1,5 +1,8 @@
 use cranos_runtime::{
-    builder::{Builds, decode_output},
+    builder::{
+        Builds, MAX_PINNED_BUILDS, OutputKind, RAM_MAX_FILE_BYTES, RAM_MAX_FILES, classify_output,
+        decode_output, preflight_ram_writes, select_named_output, select_workspace_inputs,
+    },
     continuation_fits, dense_kv_range,
 };
 
@@ -107,6 +110,226 @@ fn explicit_artifacts_separate_kernels_from_apps() {
     assert!(builds.select(Some(id), Some("kernel"), false).is_err());
     assert!(builds.select(Some(id), Some("kernel"), true).is_ok());
     assert!(builds.select(Some(id + 1), Some("app"), false).is_err());
+}
+
+#[test]
+fn pinned_known_good_build_survives_failures_without_becoming_implicit_default() {
+    let mut builds = Builds::new();
+
+    // Control files (.vm_log.txt, .vm_status.txt) are never published, pinned, or selectable even
+    // if their contents begin with the ELF magic header.
+    let id_ctrl = builds.begin();
+    let elf_log = disk(&[
+        (".vm_status.txt", b"0"),
+        (".vm_log.txt", b"\x7fELF pretending to be binary"),
+    ]);
+    builds
+        .publish(id_ctrl, decode_output(&elf_log, Some(0)).unwrap(), None)
+        .unwrap();
+    assert!(builds.select(None, None, false).is_err());
+    assert!(builds.select(Some(id_ctrl), Some(".vm_log.txt"), false).is_err());
+    assert!(builds.pin(id_ctrl).is_err());
+    assert!(
+        builds
+            .publish(
+                id_ctrl,
+                decode_output(&elf_log, Some(0)).unwrap(),
+                Some(".vm_log.txt".into()),
+            )
+            .is_err()
+    );
+
+    // Build 1 succeeds with an app ELF and a kernel ELF; deliberately pin build 1.
+    let id1 = builds.begin();
+    let v1 = disk(&[
+        (".vm_status.txt", b"0"),
+        ("app.elf", b"\x7fELF-v1"),
+        ("kernel.elf", b"\x7fELF-k1"),
+    ]);
+    builds
+        .publish(id1, decode_output(&v1, Some(0)).unwrap(), Some("kernel.elf".into()))
+        .unwrap();
+    assert_eq!(builds.pin(id1), Ok(2));
+    assert_eq!(builds.pin(id1), Ok(2)); // idempotent
+
+    // Build 2 starts and fails with partial ELF + diagnostics: implicit default must fail,
+    // pinned build 1 requires an explicit (build_id, artifact) pair (even when only one app ELF
+    // exists), and strict app/kernel separation holds on pinned builds.
+    let id2 = builds.begin();
+    let bad = disk(&[
+        (".vm_status.txt", b"1"),
+        (".vm_log.txt", b"compile error at line 7"),
+        ("app.elf", b"\x7fELF-partial"),
+    ]);
+    assert!(decode_output(&bad, Some(0)).unwrap_err().contains("line 7"));
+    assert!(builds.select(None, None, false).is_err());
+    assert!(builds.select(Some(id1), None, false).is_err());
+    assert!(builds.select(Some(id2), Some("app.elf"), false).is_err());
+    assert_eq!(
+        builds.select(Some(id1), Some("app.elf"), false).unwrap().1,
+        b"\x7fELF-v1"
+    );
+    assert_eq!(
+        builds.select(Some(id1), Some("kernel.elf"), true).unwrap().1,
+        b"\x7fELF-k1"
+    );
+    assert!(builds.select(Some(id1), Some("kernel.elf"), false).is_err());
+    assert!(builds.select(Some(id1), Some("app.elf"), true).is_err());
+
+    // Build 3 succeeds as log-only (no ELFs): implicit default fails, pinning fails,
+    // pinned build 1 remains explicitly launchable until unpinned.
+    let id3 = builds.begin();
+    let log_only = disk(&[(".vm_status.txt", b"0"), (".vm_log.txt", b"just logs")]);
+    builds
+        .publish(id3, decode_output(&log_only, Some(0)).unwrap(), None)
+        .unwrap();
+    assert!(builds.select(None, None, false).is_err());
+    assert!(builds.pin(id3).is_err());
+    assert_eq!(builds.pinned_summary().len(), 1);
+    assert_eq!(
+        builds.select(Some(id1), Some("app.elf"), false).unwrap().1,
+        b"\x7fELF-v1"
+    );
+    assert_eq!(builds.unpin(id1), Ok(()));
+    assert!(builds.select(Some(id1), Some("app.elf"), false).is_err());
+
+    // Pinning enforces the MAX_PINNED_BUILDS cap cleanly.
+    for _ in 0..MAX_PINNED_BUILDS {
+        let id = builds.begin();
+        let ok = disk(&[(".vm_status.txt", b"0"), ("a.elf", b"\x7fELF")]);
+        builds
+            .publish(id, decode_output(&ok, Some(0)).unwrap(), None)
+            .unwrap();
+        builds.pin(id).unwrap();
+    }
+    let extra = builds.begin();
+    let ok = disk(&[(".vm_status.txt", b"0"), ("a.elf", b"\x7fELF")]);
+    builds
+        .publish(extra, decode_output(&ok, Some(0)).unwrap(), None)
+        .unwrap();
+    assert!(builds.pin(extra).is_err());
+}
+
+#[test]
+fn timeout_and_missing_status_preserve_diagnostics_and_reject_outputs() {
+    let timed_out = disk(&[
+        (".vm_status.txt", b"0"),
+        (".vm_log.txt", b"step 1 ok\nhung on link"),
+        ("app.elf", b"\x7fELF"),
+    ]);
+    let err = decode_output(&timed_out, None).unwrap_err();
+    assert!(err.contains("interrupted before shutdown"), "{err}");
+    assert!(err.contains("hung on link"), "{err}");
+
+    let missing_status = disk(&[
+        (".vm_log.txt", b"crashed before status write"),
+        ("app.elf", b"\x7fELF"),
+    ]);
+    let err = decode_output(&missing_status, Some(0)).unwrap_err();
+    assert!(err.contains("missing or invalid builder status"), "{err}");
+    assert!(err.contains("crashed before status write"), "{err}");
+}
+
+#[test]
+fn workspace_inputs_and_output_classification_are_strictly_scoped() {
+    let snap = vec![
+        ("/ram/src/main.rs".into(), "fn main() {}".into()),
+        ("/ram/helper.rs".into(), "pub fn f() {}".into()),
+        ("/ram/apps/watch.cp.cs".into(), "fn App() {}".into()),
+        ("/ram/out/stale.txt".into(), "old".into()),
+        ("/ram/.cmd.sh".into(), "evil".into()),
+    ];
+
+    // Interactive shell default imports no /ram files.
+    assert!(select_workspace_inputs(&snap, None, true, &[]).unwrap().is_empty());
+
+    // Non-interactive default excludes apps/, out/, and .cmd.sh.
+    let def = select_workspace_inputs(&snap, None, false, &[]).unwrap();
+    let def_names: Vec<&str> = def.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(def_names, vec!["src/main.rs", "helper.rs"]);
+
+    // Explicit empty string imports nothing.
+    assert!(select_workspace_inputs(&snap, Some(""), false, &[]).unwrap().is_empty());
+
+    // Explicit declared list scopes strictly to declared files and normalizes /ram/ prefix.
+    let scoped = select_workspace_inputs(&snap, Some("/ram/src/main.rs\nsrc/main.rs\n"), false, &[]).unwrap();
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].0, "src/main.rs");
+
+    // Missing, traversal, control, reserved files/descendants/ancestors, or output collisions are rejected.
+    let collide_snap = vec![
+        ("/ram/src/main.rs".into(), "fn main() {}".into()),
+        ("/ram/out".into(), "clash".into()),
+        ("/ram/.cmd.sh/child".into(), "clash".into()),
+        ("/ram/linux_sketch.rs/child".into(), "clash".into()),
+        ("/ram/src".into(), "dir-vs-file".into()),
+    ];
+    for bad in [
+        "missing.rs",
+        "../escape.rs",
+        "out",
+        "out/stale.txt",
+        ".cmd.sh",
+        ".cmd.sh/child",
+        "linux_sketch.rs",
+        "linux_sketch.rs/child",
+        "src\nsrc/main.rs",
+    ] {
+        assert!(
+            select_workspace_inputs(&collide_snap, Some(bad), false, &["linux_sketch.rs"]).is_err(),
+            "expected error for declared input {bad}"
+        );
+    }
+
+    // Atomic /ram/out preflight enforces normalized paths, 256 KiB cap, and 128-file limit.
+    let existing: Vec<String> = (0..(RAM_MAX_FILES - 1))
+        .map(|i| format!("/ram/f{i}.txt"))
+        .collect();
+    // Overwriting an existing normalized file + adding 1 new file fits at 128 exactly.
+    let ok_batch = vec![
+        ("ram/f0.txt".into(), "updated".into()),
+        ("/ram/out/new.txt".into(), "ok".into()),
+    ];
+    assert_eq!(preflight_ram_writes(&existing, &ok_batch).unwrap().len(), 2);
+    // Adding 2 new files exceeds 128 and rejects the entire batch atomically.
+    let full_batch = vec![
+        ("/ram/out/a.txt".into(), "a".into()),
+        ("/ram/out/b.txt".into(), "b".into()),
+    ];
+    assert!(preflight_ram_writes(&existing, &full_batch).is_err());
+    // Oversized text file (> 256 KiB) rejects the entire batch atomically.
+    let big_batch = vec![
+        ("/ram/out/small.txt".into(), "ok".into()),
+        ("/ram/out/huge.txt".into(), "x".repeat(RAM_MAX_FILE_BYTES + 1)),
+    ];
+    assert!(preflight_ram_writes(&[], &big_batch).is_err());
+
+    // Output classification and shared named extraction (used by NAK shader & rust_app builders).
+    assert_eq!(
+        classify_output(".vm_log.txt", b"\x7fELF log", Some(".vm_log.txt")),
+        OutputKind::Text
+    );
+    assert_eq!(
+        classify_output("kernel.elf", b"\x7fELF", Some("kernel.elf")),
+        OutputKind::Kernel
+    );
+    assert_eq!(
+        classify_output("app.elf", b"\x7fELF", Some("kernel.elf")),
+        OutputKind::Elf
+    );
+    assert_eq!(classify_output("notes.txt", b"hello", None), OutputKind::Text);
+    assert_eq!(
+        classify_output("stage.crnv", b"\x00\x01\x02\x03", None),
+        OutputKind::Binary
+    );
+    let out = decode_output(
+        &disk(&[(".vm_status.txt", b"0"), ("stage.crnv", b"CRNV1234")]),
+        Some(0),
+    )
+    .unwrap();
+    assert_eq!(select_named_output(&out, "stage.crnv"), Ok(&b"CRNV1234"[..]));
+    assert!(select_named_output(&out, ".vm_status.txt").is_err());
+    assert!(select_named_output(&out, "missing.crnv").is_err());
 }
 #[test]
 fn tool_result_context_boundary() {

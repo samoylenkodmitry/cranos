@@ -12,6 +12,35 @@ from linux_app.build import Image, bind_homes
 
 
 class Volume(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("debugfs") and shutil.which("mkfs.ext4"), "requires e2fsprogs")
+    def test_home_fixture_permissions_inside_ext4(self):
+        from test_linux_homes import fixture
+
+        with tempfile.TemporaryDirectory() as folder:
+            private = Path(folder)
+            apps = private / "tree/apps"
+            apps.mkdir(parents=True, mode=0o755)
+            for name in ("wine.sh", "chrome.sh", "calc.sh"):
+                (apps / name).touch()
+            source = private / "source.img"
+            subprocess.run(["mkfs.ext4", "-q", "-F", "-d", apps.parent, source, "16M"], check=True)
+            for wine, expected in (
+                (True, {"/apps/wine.sh": "0644"}),
+                (False, {"/apps/chrome.sh": "0644", "/apps/calc.sh": "0644",
+                         "/storage.html": "0644", "/origin": "0755"}),
+            ):
+                with self.subTest(wine=wine), tempfile.TemporaryDirectory(dir=private) as stage:
+                    old = os.umask(0o077)
+                    try:
+                        disk = fixture(Path(stage), source, wine)
+                    finally:
+                        os.umask(old)
+                    self.assertEqual(disk.stat().st_mode & 0o077, 0)
+                    for path, mode in expected.items():
+                        report = subprocess.check_output(["debugfs", "-R", f"stat {path}", disk],
+                                                         text=True, env={**os.environ, "LC_ALL": "C"})
+                        self.assertRegex(report, rf"Mode:\s+{mode}\b", path)
+
     def test_private_host_umask_does_not_hide_guest_configuration(self):
         with tempfile.TemporaryDirectory() as folder:
             private = Path(folder)

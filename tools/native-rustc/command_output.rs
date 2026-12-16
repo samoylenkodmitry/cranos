@@ -59,7 +59,9 @@ pub fn output(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     })?;
     let mut child = decode_spawn_reply(reply.get(..size).ok_or(io::ErrorKind::InvalidData)?)
         .map_err(|_| io::ErrorKind::InvalidData)?;
-    if child.fault_vector != 0 {
+    // The worker ABI uses zero for both no exception and x86 divide error.
+    // Normal exits are eight-bit values. Faults always carry exit code -1.
+    if child.fault_vector != 0 || child.exit_code < 0 {
         return Err(io::Error::other(format!(
             "worker fault {}",
             child.fault_vector

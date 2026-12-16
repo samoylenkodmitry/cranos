@@ -68,7 +68,9 @@ python3 scripts/test_native_compiler_boot.py --efi dist/cranos.efi --volume "$wo
 ```
 
 The test checks the child environment and both output streams with a worker
-that exits 17. It then checks the denial of an ungranted compiler. A second
+that exits 17. A second child raises a divide error. The parent must detect
+the fault even though x86 assigns it vector zero. The test also checks that
+both version and target queries reject an unsupported backend. It then checks the denial of an ungranted compiler. A second
 worker receives the compiler grant and must match the direct version query
 with a successful exit. The linker stays unavailable to that worker. A version
 prefix alone can survive an error later in the compiler's startup.

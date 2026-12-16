@@ -5,6 +5,11 @@ use std::process::Command;
 use std::time::Instant;
 
 fn command_checks(granted: bool) {
+    let fault = Command::new("/bin/worker.elf")
+        .arg("divide")
+        .output()
+        .unwrap_err();
+    assert_eq!(fault.kind(), std::io::ErrorKind::Other);
     let mut command = Command::new("/bin/worker.elf");
     command.arg("child").env_clear().env("CHILD_VALUE", "a=b");
     let child = command.output().unwrap();
@@ -43,6 +48,11 @@ pub extern "C" fn _start(version: u64) -> ! {
     let t0 = Instant::now();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("divide") => {
+            // A hardware divide error has vector zero. The parent must still see a fault.
+            unsafe { core::arch::asm!("div ecx", in("ecx") 0u32, out("eax") _, out("edx") _) }
+            std::process::exit(99);
+        }
         Some("child") => {
             assert!(std::env::var_os("CRANOS_TEST").is_none());
             println!("{}", std::env::var("CHILD_VALUE").unwrap());

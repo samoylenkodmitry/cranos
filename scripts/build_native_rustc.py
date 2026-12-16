@@ -1234,16 +1234,18 @@ use rustc_interface::util::get_codegen_backend;
 #[cfg(not(target_os = "cranos"))]
 use rustc_session::config::{Sysroot, parse_target_triple};
 #[cfg(target_os = "cranos")]
-pub use rustc_codegen_cranelift::__rustc_codegen_backend as cranos_codegen_backend;""",
+pub fn cranos_codegen_backend(name: Option<&str>) -> Result<Box<dyn CodegenBackend>, String> {
+    if let Some(name) = name && name != "cranelift" {
+        return Err(format!("unsupported codegen backend: {name}"));
+    }
+    Ok(rustc_codegen_cranelift::__rustc_codegen_backend())
+}""",
         )
         start = text.index("    let unstable_options =", text.index("fn get_backend_from_raw_matches("))
         end = text.index("\n}", start)
         static = """    #[cfg(target_os = "cranos")]
     {
-        if let Some(name) = backend_name && name != "cranelift" {
-            early_dcx.early_fatal(format!("unsupported codegen backend: {name}"));
-        }
-        cranos_codegen_backend()
+        cranos_codegen_backend(backend_name).unwrap_or_else(|msg| early_dcx.early_fatal(msg))
     }
     #[cfg(not(target_os = "cranos"))]
     {
@@ -1502,8 +1504,9 @@ struct CranosCallbacks;
 
 impl rustc_driver_impl::Callbacks for CranosCallbacks {{
     fn config(&mut self, config: &mut rustc_interface::interface::Config) {{
-        config.make_codegen_backend = Some(Box::new(|_| {{
-            rustc_driver_impl::cranos_codegen_backend()
+        config.make_codegen_backend = Some(Box::new(|session| {{
+            rustc_driver_impl::cranos_codegen_backend(session.opts.unstable_opts.codegen_backend.as_deref())
+                .unwrap_or_else(|msg| session.dcx().fatal(msg))
         }}));
     }}
 }}

@@ -349,7 +349,6 @@ fn bind_window(id: Binding, window: WindowState) {
 
 // Give the compositor a turn between user slices, including on startup.
 pub fn poll() -> bool {
-    crate::nvme::background::poll();
     let mut list = apps();
     documents::poll(&mut list);
     let next = CURSOR

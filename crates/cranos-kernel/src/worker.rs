@@ -580,7 +580,6 @@ fn worker_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<Worker
 
 /// Polls the active headless worker slot for one bounded CPU slice between desktop frames.
 pub fn poll_worker() -> bool {
-    crate::nvme::background::poll();
     let mut slot = worker_slot();
     if !slot.busy() {
         return false;

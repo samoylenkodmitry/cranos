@@ -188,7 +188,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         "-device", f"{esp_device},drive=esp,serial=TASKTEST",
         *extra_devices,
         "-netdev", netdev or f"user,id=n,restrict={'off' if allow_web else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080{extra}",
-        "-device", "e1000,netdev=n,id=ethernet", "-vga", "std", "-display", "none",
+        "-device", "e1000,netdev=n,id=ethernet,bus=pcie.0", "-vga", "std", "-display", "none",
         "-serial", f"file:{log}", "-monitor", "none", "-no-reboot",
     ]
     if model_disk is not None:

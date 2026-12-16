@@ -48,6 +48,8 @@ jobs:
       - run: |
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/net/dhcp.rs -o "$RUNNER_TEMP/dhcp"
           "$RUNNER_TEMP/dhcp"
+          rustc +nightly --edition 2024 --test crates/cranos-kernel/src/pci/scan.rs -o "$RUNNER_TEMP/pci"
+          "$RUNNER_TEMP/pci"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/build_job.rs -o "$RUNNER_TEMP/build_job"
           "$RUNNER_TEMP/build_job"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/gpu_status.rs -o "$RUNNER_TEMP/gpu_status"

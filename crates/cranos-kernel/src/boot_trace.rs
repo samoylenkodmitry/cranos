@@ -48,7 +48,7 @@ impl Trace {
         self.last_dispatch = now;
     }
 
-    pub fn report(&mut self, hz: u64, source: &str) {
+    pub fn report(&mut self, hz: u64, source: &str, pci_buses: usize) {
         if self.len == 0 {
             return;
         }
@@ -69,7 +69,7 @@ impl Trace {
         for &(name, end) in &self.marks[..self.len] {
             field(name, base, end);
         }
-        kprintln!("{}", line);
+        kprintln!("{} pci_buses={}", line, pci_buses);
         self.len = 0;
     }
 

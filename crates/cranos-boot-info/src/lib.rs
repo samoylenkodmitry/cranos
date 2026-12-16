@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod pci;
 pub mod timing;
 
 pub const BOOT_INFO_MAGIC: u64 = 0x4352_414E_4F53_3031; // "CRANOS01"

@@ -25,6 +25,14 @@ def run(efi, trace_reads, sata):
             "-device", "usb-kbd,bus=usb.0",
             "-device", "qemu-xhci,id=second,bus=extra",
         ]
+        if sata:
+            # This host bridge starts at 0x80. No PCI-to-PCI bridge on bus
+            # zero leads to that root or the controller below it.
+            devices.extend([
+                "-device", "pxb-pcie,id=more,bus_nr=128,bus=pcie.0,addr=9",
+                "-device", "pcie-root-port,id=down,bus=more,chassis=2,addr=0",
+                "-device", "qemu-xhci,id=third,bus=down",
+            ])
         log = tmp / "pci.trace"
         if trace_reads:
             devices.extend(["-trace", f"enable=pci_cfg_read,file={log}"])
@@ -35,9 +43,14 @@ def run(efi, trace_reads, sata):
             serial = (tmp / "serial.log").read_text(errors="replace")
             rows = re.findall(r"^  ([0-9a-f]{2}:[0-9a-f]{2}\.\d) ", report, re.MULTILINE)
             assert rows and len(set(rows)) == len(rows), report
-            for address in ("00:08.1", "01:00.0"):
+            assert rows == sorted(rows), report
+            controllers = ["00:08.1", "01:00.0"]
+            if sata:
+                assert "80:00.0" in rows, report
+                controllers.append("81:00.0")
+            for address in controllers:
                 assert address in rows and f"[xhci] Running {address} " in serial, report
-            assert "[xhci] 2 active controller(s), 1 total HID device(s)" in serial
+            assert f"[xhci] {len(controllers)} active controller(s), 1 total HID device(s)" in serial, serial[-3000:]
             assert "[xhci] Bound USB HID Keyboard" in serial
             assert "[Ethernet NIC]" in report, report
             if sata:
@@ -47,14 +60,18 @@ def run(efi, trace_reads, sata):
                 assert "[NVMe SSD]" in report, report
                 assert "[fat32] Mounted esp0 (nvme0" in serial
             boot = record(serial, "BOOT_US")
+            assert int(boot.get("pci_buses", 256)) == (4 if sata else 2), boot
             if trace_reads:
                 # QEMU builds with the log trace backend report reads of absent
-                # slots. Count the final slot of a complete segment-zero walk.
-                reads = sum("empty ff:1f.0 @0x0 " in row for row in log.read_text().splitlines())
-                assert reads == 1, f"expected one full PCI scan, observed {reads}"
+                # slots. The previous exhaustive scan visited ff:1f.0.
+                trace = log.read_text()
+                assert "empty 01:1f.0 @0x0 " in trace, "missing PCI configuration trace"
+                reads = trace.count("empty ff:1f.0 @0x0 ")
+                assert reads == 0, f"unexpected full PCI scan, observed {reads}"
             phases = [int(boot[name]) for name in ("i2c", "pci", "usb", "nvme")]
             assert phases == sorted(phases), boot
-            print("PASS", "SATA" if sata else "NVMe", len(rows), "devices, two xHCI controllers, one keyboard and HTTP")
+            print("PASS", "SATA" if sata else "NVMe", len(rows), "devices,", len(controllers), "xHCI controllers, one keyboard and HTTP",
+                  phases[1] - phases[0], "us for PCI")
 
         probe(tmp, image, virtual_clock=True, exercise=check, extra_devices=devices,
               esp_device="ide-hd,bus=ide.0" if sata else "nvme")
@@ -64,7 +81,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", required=True, type=Path)
     parser.add_argument("--trace-reads", action="store_true",
-                        help="check the full scan count with QEMU's pci_cfg_read log backend")
+                        help="detect unexpected full scans with QEMU's pci_cfg_read log backend")
     args = parser.parse_args()
     # Removing NVMe must not remove other devices from the boot inventory.
     run(args.efi, args.trace_reads, sata=False)

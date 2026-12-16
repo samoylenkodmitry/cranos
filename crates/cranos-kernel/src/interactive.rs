@@ -423,12 +423,9 @@ pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
     .await?;
     // The SVM runner has verified this guest's lease. Other applications
     // may still hold independent arena reservations.
-    let bytes = result
-        .out_files
-        .into_iter()
-        .find(|(name, _)| name == "app.elf")
-        .ok_or("missing app.elf")?
-        .1;
+    let bytes = cranos_runtime::builder::select_named_output(&result.out_files, "app.elf")
+        .map_err(|_| "missing app.elf")?
+        .to_vec();
     if bytes.len() > ELF_MAX {
         return Err("app ELF exceeds 128 KiB".into());
     }

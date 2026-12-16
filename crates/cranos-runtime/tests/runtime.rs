@@ -1,5 +1,8 @@
 use cranos_runtime::{
-    builder::{Builds, decode_output},
+    builder::{
+        Builds, MAX_PINNED_BUILDS, OutputKind, classify_output, decode_output,
+        select_named_output, select_workspace_inputs,
+    },
     continuation_fits, dense_kv_range,
 };
 
@@ -107,6 +110,162 @@ fn explicit_artifacts_separate_kernels_from_apps() {
     assert!(builds.select(Some(id), Some("kernel"), false).is_err());
     assert!(builds.select(Some(id), Some("kernel"), true).is_ok());
     assert!(builds.select(Some(id + 1), Some("app"), false).is_err());
+}
+
+#[test]
+fn pinned_known_good_build_survives_failures_without_becoming_implicit_default() {
+    let mut builds = Builds::new();
+
+    // Build 1 succeeds with an app ELF and a kernel ELF; deliberately pin build 1.
+    let id1 = builds.begin();
+    let v1 = disk(&[
+        (".vm_status.txt", b"0"),
+        ("app.elf", b"\x7fELF-v1"),
+        ("kernel.elf", b"\x7fELF-k1"),
+    ]);
+    builds
+        .publish(id1, decode_output(&v1, Some(0)).unwrap(), Some("kernel.elf".into()))
+        .unwrap();
+    assert_eq!(builds.pin(id1), Ok(2));
+    assert_eq!(builds.pin(id1), Ok(2)); // idempotent
+
+    // Build 2 starts and fails with partial ELF + diagnostics: implicit default must fail,
+    // while explicitly referencing pinned build 1 by ID still works (with strict app/kernel split).
+    let id2 = builds.begin();
+    let bad = disk(&[
+        (".vm_status.txt", b"1"),
+        (".vm_log.txt", b"compile error at line 7"),
+        ("app.elf", b"\x7fELF-partial"),
+    ]);
+    assert!(decode_output(&bad, Some(0)).unwrap_err().contains("line 7"));
+    assert!(builds.select(None, None, false).is_err());
+    assert!(builds.select(Some(id2), Some("app.elf"), false).is_err());
+    assert_eq!(
+        builds.select(Some(id1), Some("app.elf"), false).unwrap().1,
+        b"\x7fELF-v1"
+    );
+    assert_eq!(
+        builds.select(Some(id1), Some("kernel.elf"), true).unwrap().1,
+        b"\x7fELF-k1"
+    );
+    assert!(builds.select(Some(id1), Some("kernel.elf"), false).is_err());
+    assert!(builds.select(Some(id1), Some("app.elf"), true).is_err());
+
+    // Build 3 succeeds as log-only (no ELFs): implicit default fails, pinning fails,
+    // pinned build 1 remains explicitly launchable until unpinned.
+    let id3 = builds.begin();
+    let log_only = disk(&[(".vm_status.txt", b"0"), (".vm_log.txt", b"just logs")]);
+    builds
+        .publish(id3, decode_output(&log_only, Some(0)).unwrap(), None)
+        .unwrap();
+    assert!(builds.select(None, None, false).is_err());
+    assert!(builds.pin(id3).is_err());
+    assert_eq!(builds.pinned_summary().len(), 1);
+    assert_eq!(
+        builds.select(Some(id1), Some("app.elf"), false).unwrap().1,
+        b"\x7fELF-v1"
+    );
+    assert_eq!(builds.unpin(id1), Ok(()));
+    assert!(builds.select(Some(id1), Some("app.elf"), false).is_err());
+
+    // Pinning enforces the MAX_PINNED_BUILDS cap cleanly.
+    for _ in 0..MAX_PINNED_BUILDS {
+        let id = builds.begin();
+        let ok = disk(&[(".vm_status.txt", b"0"), ("a.elf", b"\x7fELF")]);
+        builds
+            .publish(id, decode_output(&ok, Some(0)).unwrap(), None)
+            .unwrap();
+        builds.pin(id).unwrap();
+    }
+    let extra = builds.begin();
+    let ok = disk(&[(".vm_status.txt", b"0"), ("a.elf", b"\x7fELF")]);
+    builds
+        .publish(extra, decode_output(&ok, Some(0)).unwrap(), None)
+        .unwrap();
+    assert!(builds.pin(extra).is_err());
+}
+
+#[test]
+fn timeout_and_missing_status_preserve_diagnostics_and_reject_outputs() {
+    let timed_out = disk(&[
+        (".vm_status.txt", b"0"),
+        (".vm_log.txt", b"step 1 ok\nhung on link"),
+        ("app.elf", b"\x7fELF"),
+    ]);
+    let err = decode_output(&timed_out, None).unwrap_err();
+    assert!(err.contains("interrupted before shutdown"), "{err}");
+    assert!(err.contains("hung on link"), "{err}");
+
+    let missing_status = disk(&[
+        (".vm_log.txt", b"crashed before status write"),
+        ("app.elf", b"\x7fELF"),
+    ]);
+    let err = decode_output(&missing_status, Some(0)).unwrap_err();
+    assert!(err.contains("missing or invalid builder status"), "{err}");
+    assert!(err.contains("crashed before status write"), "{err}");
+}
+
+#[test]
+fn workspace_inputs_and_output_classification_are_strictly_scoped() {
+    let snap = vec![
+        ("/ram/src/main.rs".into(), "fn main() {}".into()),
+        ("/ram/helper.rs".into(), "pub fn f() {}".into()),
+        ("/ram/apps/watch.cp.cs".into(), "fn App() {}".into()),
+        ("/ram/out/stale.txt".into(), "old".into()),
+        ("/ram/.cmd.sh".into(), "evil".into()),
+    ];
+
+    // Interactive shell default imports no /ram files.
+    assert!(select_workspace_inputs(&snap, None, true, &[]).unwrap().is_empty());
+
+    // Non-interactive default excludes apps/, out/, and .cmd.sh.
+    let def = select_workspace_inputs(&snap, None, false, &[]).unwrap();
+    let def_names: Vec<&str> = def.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(def_names, vec!["src/main.rs", "helper.rs"]);
+
+    // Explicit empty string imports nothing.
+    assert!(select_workspace_inputs(&snap, Some(""), false, &[]).unwrap().is_empty());
+
+    // Explicit declared list scopes strictly to declared files and normalizes /ram/ prefix.
+    let scoped = select_workspace_inputs(&snap, Some("/ram/src/main.rs\nsrc/main.rs\n"), false, &[]).unwrap();
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].0, "src/main.rs");
+
+    // Missing, traversal, control, output, or reserved declared paths are rejected.
+    for bad in [
+        "missing.rs",
+        "../escape.rs",
+        "out/stale.txt",
+        ".cmd.sh",
+        "linux_sketch.rs",
+    ] {
+        assert!(
+            select_workspace_inputs(&snap, Some(bad), false, &["linux_sketch.rs"]).is_err(),
+            "expected error for declared input {bad}"
+        );
+    }
+
+    // Output classification and shared named extraction (used by NAK shader & rust_app builders).
+    assert_eq!(
+        classify_output("kernel.elf", b"\x7fELF", Some("kernel.elf")),
+        OutputKind::Kernel
+    );
+    assert_eq!(
+        classify_output("app.elf", b"\x7fELF", Some("kernel.elf")),
+        OutputKind::Elf
+    );
+    assert_eq!(classify_output("notes.txt", b"hello", None), OutputKind::Text);
+    assert_eq!(
+        classify_output("stage.crnv", b"\x00\x01\x02\x03", None),
+        OutputKind::Binary
+    );
+    let out = decode_output(
+        &disk(&[(".vm_status.txt", b"0"), ("stage.crnv", b"CRNV1234")]),
+        Some(0),
+    )
+    .unwrap();
+    assert_eq!(select_named_output(&out, "stage.crnv"), Ok(&b"CRNV1234"[..]));
+    assert!(select_named_output(&out, "missing.crnv").is_err());
 }
 #[test]
 fn tool_result_context_boundary() {

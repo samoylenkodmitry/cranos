@@ -267,7 +267,8 @@ pub const HW_PRIMITIVES_DOCS: &str = r##"CranScript Low-Level Hardware, Storage,
   usb_control_out(ctrl_idx, port, bm_req, b_req, w_val, w_idx, [byte, ...]) -> bool  (F8 unlock required)
 - Ring-3 ELF64 Modules & Raw/Filesystem Storage:
   elf_run(name, a0=0, a1=0) -> json_str  (installed module in /esp/CRANOS.MOD)
-  elf_run_last(a0=0, a1=0, a2=0, a3=0) -> rax  (latest artifact from vm_exec)
+  elf_run_last(a0=0, a1=0, a2=0, a3=0) -> rax  (unambiguous app ELF from latest successful vm_exec)
+  elf_run_build(build_id, artifact, a0=0, a1=0, a2=0, a3=0) -> rax  (named app ELF from current or pinned vm_exec build)
   block_disks() -> [[idx, name, sector_size, total_sectors], ...]  (NVMe + SATA + USB BOT)
   block_read(disk_idx, byte_offset, len) -> [byte, ...]  (raw bytes, len <= 16384)
   usb_disks() -> [[idx, bus, dev, func, port, label, sector_size, total_sectors], ...]
@@ -2114,6 +2115,27 @@ impl Vm {
                 let a2 = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let a3 = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
                 let (_, bytes) = crate::svm::build_output(None, None, false)?;
+                let run = crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok(Val::Int(run.rax as i64))
+            }
+            "elf_run_build" => {
+                let build_id = args
+                    .first()
+                    .ok_or("elf_run_build(build_id, artifact, a0?, a1?, a2?, a3?)")?
+                    .as_i64()?;
+                if build_id <= 0 {
+                    return Err(String::from("elf_run_build requires positive build_id"));
+                }
+                let artifact = args
+                    .get(1)
+                    .ok_or("elf_run_build(build_id, artifact, a0?, a1?, a2?, a3?)")?
+                    .to_display();
+                let a0 = args.get(2).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let a1 = args.get(3).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let a2 = args.get(4).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let a3 = args.get(5).and_then(|v| v.as_i64().ok()).unwrap_or(0) as u64;
+                let (_, bytes) = crate::svm::build_output(Some(build_id as u64), Some(&artifact), false)?;
                 let run = crate::elf_loader::exec_elf64(&bytes, a0, a1, a2, a3, 250)
                     .map_err(|e| format!("{e:?}"))?;
                 Ok(Val::Int(run.rax as i64))

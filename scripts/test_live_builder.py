@@ -50,7 +50,7 @@ def check(client: CranosClient, max_startup_ms=None):
     def successful(report):
         released(report)
         match = re.match(r"build_id=(\d+) exit_status=0 ", report)
-        assert match and re.search(r"probe\.elf .*sha256=[0-9a-f]{64}\b", report), report
+        assert match and re.search(r"probe\.elf .*kind=elf.*sha256=[0-9a-f]{64}\b", report), report
         return int(match[1])
 
     initial = status()
@@ -103,12 +103,27 @@ def check(client: CranosClient, max_startup_ms=None):
         result = json.loads(launch(build_id=retry, artifact=name))
         assert result["artifact"] == name and result["rax"] == expected
 
-    empty = build("echo log-only")
-    released(empty)
-    assert "exit_status=0 " in empty and "log-only" in empty
-    assert launch().startswith("error: no matching")
+    # Deliberately pin the known-good multi-output build; it must stay launchable
+    # by explicit build_id (including from CranScript) after a log-only build,
+    # while implicit default launch still fails.
+    assert tool("vm_exec", action="pin", build_id=retry) == f"build_id={retry} pinned outputs=2"
+    try:
+        empty = build("echo log-only")
+        released(empty)
+        assert "exit_status=0 " in empty and "log-only" in empty
+        assert launch().startswith("error: no matching")
+        assert json.loads(launch(build_id=retry, artifact="probe.elf"))["rax"] == 42
+        code, body = client.post_json(
+            "/script",
+            {"code": f"return elf_run_build({retry}, 'other.elf', 6, 6);"},
+            timeout=30,
+        )
+        assert code == 200 and json.loads(body)["return"] == "12", (code, body)
+    finally:
+        assert tool("vm_exec", action="unpin", build_id=retry) == f"build_id={retry} unpinned"
+    assert launch(build_id=retry, artifact="probe.elf") == "error: stale build_id"
     assert json.loads(client.get("/health")[0])["model"] == model
-    print("PASS live compiler cancellation, failed output rejection and named retry")
+    print("PASS live compiler cancellation, failed output rejection, pinning and named retry")
 
 
 if __name__ == "__main__":

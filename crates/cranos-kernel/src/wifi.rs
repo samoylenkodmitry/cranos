@@ -4,6 +4,7 @@
 mod ax200;
 mod firmware;
 mod regs;
+mod rings;
 mod service;
 mod store;
 

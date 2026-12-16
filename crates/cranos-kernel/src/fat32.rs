@@ -572,20 +572,7 @@ fn build_lfn_entries(name: &str, short11: &[u8; 11]) -> Vec<[u8; 32]> {
 }
 
 fn make_backup_name(file_name: &str) -> String {
-    let stem = match file_name.rsplit_once('.') {
-        Some((s, _)) if !s.is_empty() => s,
-        _ => file_name,
-    };
-    let clean: String = stem
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(8)
-        .collect();
-    if clean.is_empty() {
-        String::from("RESCUE.BAK")
-    } else {
-        format!("{}.BAK", clean.to_ascii_uppercase())
-    }
+    cranos_runtime::wifi::storage::backup_file_name(file_name)
 }
 
 /// Discovers and mounts all FAT32 EFI System Partitions across NVMe disks.

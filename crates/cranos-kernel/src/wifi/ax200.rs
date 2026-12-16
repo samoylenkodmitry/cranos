@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{Ordering, fence};
 
+use cranos_runtime::wifi::controller::{WifiHardware, WifiRxEvent};
 use cranos_runtime::wifi::frame::{
     ETH_TYPE_EAPOL, FC_FROM_DS, FC_ORDER, FC_PROTECTED, FC_SUBTYPE_BEACON, FC_SUBTYPE_PROBE_RESP,
     FC_SUBTYPE_QOS_DATA, FC_TO_DS, FC_TYPE_DATA, FC_TYPE_MGMT, channel_to_freq_mhz,
@@ -19,6 +20,10 @@ use crate::wifi::firmware::{
     ParsedFirmware,
 };
 use crate::wifi::regs::*;
+use crate::wifi::rings::{
+    CcmpReplayError, CcmpReplayState, CmdComplete, CmdRingState, RxRingState, TxRingState,
+    qos_control_offset,
+};
 use crate::{cpu, kprintln, mem, pci};
 
 const BAR0_MAP_SIZE: u64 = 64 * 1024;
@@ -101,33 +106,10 @@ fn disable_pci_interrupts(bus: u8, dev: u8, func: u8) {
     }
 }
 
-pub enum RxEvent {
-    BeaconOrProbe {
-        frame: Vec<u8>,
-        freq_mhz: u16,
-        rssi_dbm: i8,
-    },
-    Mgmt {
-        frame: Vec<u8>,
-    },
-    Eapol {
-        src_mac: [u8; 6],
-        payload: Vec<u8>,
-    },
-    EthData(Vec<u8>),
-    ScanComplete,
-    BeaconLoss,
-    HwError,
-}
-
 struct TxRing {
     desc_phys: u64,
     bc_tbl_phys: u64,
     slot_bufs_phys: u64,
-    cur: usize,
-    tail: usize,
-    queued: usize,
-    cmd_is_narrow: [bool; TX_RING_COUNT],
 }
 
 impl TxRing {
@@ -142,10 +124,6 @@ impl TxRing {
             desc_phys,
             bc_tbl_phys,
             slot_bufs_phys,
-            cur: 0,
-            tail: 0,
-            queued: 0,
-            cmd_is_narrow: [false; TX_RING_COUNT],
         })
     }
 
@@ -158,10 +136,6 @@ impl TxRing {
             );
             core::ptr::write_bytes(self.bc_tbl_phys as *mut u8, 0, 4096);
         }
-        self.cur = 0;
-        self.tail = 0;
-        self.queued = 0;
-        self.cmd_is_narrow = [false; TX_RING_COUNT];
     }
 
     fn desc_mut(&self, idx: usize) -> &mut TfhTfd {
@@ -222,7 +196,9 @@ pub struct Ax200Hw {
     rx_used_desc_phys: u64,
     rx_stat_phys: u64,
     rx_bufs_phys: u64,
-    rx_cur: usize,
+    rx_ring: RxRingState<RX_RING_COUNT>,
+    cmd_ring: CmdRingState<TX_RING_COUNT>,
+    tx_ring: TxRingState<TX_RING_COUNT>,
     txq: [TxRing; 2],
 
     nic_locks: u32,
@@ -244,16 +220,12 @@ pub struct Ax200Hw {
     active_bssid: [u8; 6],
     active_beacon_interval: u16,
 
-    ptk_installed: bool,
-    gtk_installed: bool,
-    gtk_key_id: u8,
-    rx_ptk_pn: [u64; 16],
-    rx_gtk_pn: [u64; 4],
+    ccmp_replay: CcmpReplayState,
     tx_seq: u16,
 
     pending_cmd: Option<(u8, u8, u8)>,
     pending_cmd_reply: Option<(bool, Vec<u8>)>,
-    deferred_events: VecDeque<RxEvent>,
+    deferred_events: VecDeque<WifiRxEvent>,
 
     tx_packets: u64,
     rx_packets: u64,
@@ -347,7 +319,9 @@ impl Ax200Hw {
             rx_used_desc_phys,
             rx_stat_phys,
             rx_bufs_phys,
-            rx_cur: 0,
+            rx_ring: RxRingState::new(),
+            cmd_ring: CmdRingState::new(),
+            tx_ring: TxRingState::new(),
             txq: [txq0, txq1],
 
             nic_locks: 0,
@@ -369,11 +343,7 @@ impl Ax200Hw {
             active_bssid: [0; 6],
             active_beacon_interval: 100,
 
-            ptk_installed: false,
-            gtk_installed: false,
-            gtk_key_id: 1,
-            rx_ptk_pn: [0; 16],
-            rx_gtk_pn: [0; 4],
+            ccmp_replay: CcmpReplayState::new(),
             tx_seq: 1,
 
             pending_cmd: None,
@@ -428,7 +398,11 @@ impl Ax200Hw {
     }
 
     pub fn is_ptk_installed(&self) -> bool {
-        self.ptk_installed
+        self.ccmp_replay.is_ptk_installed()
+    }
+
+    pub fn is_gtk_installed(&self) -> bool {
+        self.ccmp_replay.is_gtk_installed()
     }
 
     fn has_api(&self, bit: usize) -> bool {
@@ -665,15 +639,15 @@ impl Ax200Hw {
         self.rx_bufs_phys + (idx * RX_BUF_SIZE) as u64
     }
 
-    fn update_rx_free_desc(&self, idx: usize) {
-        let buf_phys = self.rx_buf_phys(idx);
+    fn write_rx_free_slot(&self, free_slot: usize, rbid: usize) {
+        let buf_phys = self.rx_buf_phys(rbid);
         unsafe {
             // Mark first packet header invalid before handing buffer back to RFH DMA.
             (buf_phys as *mut u32).write_volatile(FH_RSCSR_FRAME_INVALID.to_le());
             let free_ring = self.rx_free_desc_phys as *mut u64;
             free_ring
-                .add(idx)
-                .write_volatile((buf_phys | (idx as u64 & 0x0FFF)).to_le());
+                .add(free_slot)
+                .write_volatile((buf_phys | (rbid as u64 & 0x0FFF)).to_le());
         }
     }
 
@@ -682,8 +656,9 @@ impl Ax200Hw {
             return;
         }
         for i in 0..RX_RING_COUNT {
-            self.update_rx_free_desc(i);
+            self.write_rx_free_slot(i, i);
         }
+        self.rx_ring.init_all_in_hw();
         fence(Ordering::SeqCst);
         w32(self.mmio, RFH_Q0_FRBDCB_WIDX_TRG, 8);
         self.rfh_primed = true;
@@ -751,7 +726,9 @@ impl Ax200Hw {
         w8(self.mmio, CSR_INT_COALESCING, HOST_INT_TIMEOUT_DEF);
         set_bits(self.mmio, CSR_MAC_SHADOW_REG_CTRL, 0x800F_FFFF);
 
-        self.rx_cur = 0;
+        self.rx_ring.reset_empty();
+        self.cmd_ring.reset();
+        self.tx_ring.reset();
         self.rfh_primed = false;
         self.alive_ok = false;
         self.init_complete = false;
@@ -995,13 +972,20 @@ impl Ax200Hw {
         }
 
         // Firmware API >= 50 rejects group 0; route legacy commands via LONG_GROUP (1).
-        let (wire_group, is_narrow) = if group == LEGACY_GROUP {
-            (LONG_GROUP, true)
+        let wire_group = if group == LEGACY_GROUP {
+            LONG_GROUP
         } else {
-            (group, false)
+            group
         };
 
-        let idx = self.txq[0].cur;
+        // Drain any pending completions before checking Q0 slot availability.
+        if self.cmd_ring.queued() > 0 || self.cmd_ring.quarantined() > 0 {
+            self.poll_hw_internal();
+        }
+        let idx = self
+            .cmd_ring
+            .alloc_slot(wire_group, opcode, wait_resp)
+            .map_err(String::from)?;
         let slot_phys = self.txq[0].slot_phys(idx);
         {
             let buf = self.txq[0].slot_bytes_mut(idx);
@@ -1018,7 +1002,6 @@ impl Ax200Hw {
             buf[..hdr_len].copy_from_slice(as_bytes(&hdr));
             buf[hdr_len..total].copy_from_slice(payload);
         }
-        self.txq[0].cmd_is_narrow[idx] = is_narrow;
 
         let desc = self.txq[0].desc_mut(idx);
         *desc = unsafe { core::mem::zeroed() };
@@ -1038,14 +1021,12 @@ impl Ax200Hw {
         }
 
         if wait_resp {
-            self.pending_cmd = Some((group, opcode, idx as u8));
+            self.pending_cmd = Some((wire_group, opcode, idx as u8));
             self.pending_cmd_reply = None;
         }
 
         fence(Ordering::SeqCst);
-        self.txq[0].cur = (self.txq[0].cur + 1) % TX_RING_COUNT;
-        self.txq[0].queued = self.txq[0].queued.saturating_add(1);
-        let wrptr = ((CMD_QUEUE_ID as u32) << 16) | (self.txq[0].cur as u32);
+        let wrptr = ((CMD_QUEUE_ID as u32) << 16) | (self.cmd_ring.cur() as u32);
         w32(self.mmio, HBUS_TARG_WRPTR, wrptr);
 
         if !wait_resp {
@@ -1060,14 +1041,19 @@ impl Ax200Hw {
                 self.pending_cmd = None;
                 if failed {
                     return Err(format!(
-                        "AX200 firmware rejected cmd ({group:#x}:{opcode:#x})"
+                        "AX200 firmware rejected cmd ({wire_group:#x}:{opcode:#x})"
                     ));
                 }
                 return Ok(resp_payload);
             }
             if cpu::now_nanos().saturating_sub(start) >= limit {
                 self.pending_cmd = None;
-                return Err(format!("AX200 host cmd ({group:#x}:{opcode:#x}) timed out"));
+                // Quarantine the timed-out slot so its DMA buffer is never overwritten until
+                // firmware delivers its late completion or the device resets.
+                self.cmd_ring.quarantine(idx);
+                return Err(format!(
+                    "AX200 host cmd ({wire_group:#x}:{opcode:#x}) timed out"
+                ));
             }
             cpu::busy_wait_us(100);
         }
@@ -1412,6 +1398,7 @@ impl Ax200Hw {
 
     fn enable_mgmt_txq(&mut self) -> Result<(), String> {
         self.txq[1].reset();
+        self.tx_ring.reset();
         let scd_ver = self.lookup_cmd_ver(DATA_PATH_GROUP, DP_SCD_QUEUE_CONFIG);
         let resp = if scd_ver != 0 && scd_ver != FW_CMD_VER_UNKNOWN {
             let cmd = ScdQueueCfgV3Add {
@@ -1473,6 +1460,7 @@ impl Ax200Hw {
             let _ = self.send_cmd_sync(LEGACY_GROUP, CMD_SCD_QUEUE_CFG_LEGACY, 0, as_bytes(&cmd));
         }
         self.txq[1].reset();
+        self.tx_ring.reset();
         self.mgmt_txq_active = false;
     }
 
@@ -1606,6 +1594,8 @@ impl Ax200Hw {
                 "AX200 install_pairwise_key without active STA",
             ));
         }
+        // On Gen2 (22000 / AX200), firmware owns TX CCMP PN incrementing and IV insertion
+        // starting from tx_seq=0 (verified against OpenBSD if_iwx.c iwx_tx / Linux iwlwifi).
         if self.uses_sec_key_cmd() {
             let mut cmd = unsafe { core::mem::zeroed::<SecKeyCmd>() };
             cmd.action = FW_CTXT_ACTION_ADD.to_le();
@@ -1613,7 +1603,13 @@ impl Ax200Hw {
             cmd.key_id = 0;
             cmd.key_flags = SEC_KEY_FLAG_CIPHER_CCMP.to_le();
             cmd.key[..16].copy_from_slice(&tk);
-            self.send_cmd_sync(DATA_PATH_GROUP, DP_SEC_KEY, 0, as_bytes(&cmd))?;
+            let resp = self.send_cmd_sync(DATA_PATH_GROUP, DP_SEC_KEY, 0, as_bytes(&cmd))?;
+            if resp.len() >= 4 {
+                let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+                if status != 0 {
+                    return Err(format!("AX200 SEC_KEY_CMD (PTK) failed status={status:#x}"));
+                }
+            }
         } else {
             let mut cmd = unsafe { core::mem::zeroed::<AddStaKeyCmd>() };
             cmd.sta_id = AP_STA_ID;
@@ -1621,56 +1617,77 @@ impl Ax200Hw {
             cmd.key_flags = (STA_KEY_FLG_CCM | STA_KEY_FLG_WEP_KEY_MAP).to_le();
             cmd.key[..16].copy_from_slice(&tk);
             let resp = self.send_cmd_sync(LEGACY_GROUP, CMD_ADD_STA_KEY, 0, as_bytes(&cmd))?;
-            if resp.len() >= 4 {
-                let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-                if (status & ADD_STA_STATUS_MASK) != ADD_STA_SUCCESS {
-                    return Err(format!("AX200 ADD_STA_KEY (PTK) failed status={status:#x}"));
-                }
+            if resp.len() < 4 {
+                return Err(format!(
+                    "AX200 ADD_STA_KEY (PTK) returned truncated status payload ({} B)",
+                    resp.len()
+                ));
+            }
+            let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+            if (status & ADD_STA_STATUS_MASK) != ADD_STA_SUCCESS {
+                return Err(format!("AX200 ADD_STA_KEY (PTK) failed status={status:#x}"));
             }
         }
-        self.rx_ptk_pn = [0; 16];
-        self.ptk_installed = true;
+        self.ccmp_replay.install_ptk();
         Ok(())
     }
 
-    pub fn install_group_key(&mut self, key_id: u8, gtk: [u8; 16]) -> Result<(), String> {
+    pub fn install_group_key(
+        &mut self,
+        key_id: u8,
+        gtk: [u8; 16],
+        rsc: [u8; 6],
+    ) -> Result<(), String> {
         if !self.sta_active {
             return Err(String::from("AX200 install_group_key without active STA"));
         }
+        let kid = key_id & 3;
+        let rx_seq_u64 = u64::from_le_bytes([rsc[0], rsc[1], rsc[2], rsc[3], rsc[4], rsc[5], 0, 0]);
         if self.uses_sec_key_cmd() {
             let mut cmd = unsafe { core::mem::zeroed::<SecKeyCmd>() };
             cmd.action = FW_CTXT_ACTION_ADD.to_le();
             cmd.sta_mask = (1u32 << AP_STA_ID).to_le();
-            cmd.key_id = (key_id as u32).to_le();
+            cmd.key_id = (kid as u32).to_le();
             cmd.key_flags = (SEC_KEY_FLAG_CIPHER_CCMP | SEC_KEY_FLAG_MCAST_KEY).to_le();
             cmd.key[..16].copy_from_slice(&gtk);
-            self.send_cmd_sync(DATA_PATH_GROUP, DP_SEC_KEY, 0, as_bytes(&cmd))?;
+            cmd.rx_seq = rx_seq_u64.to_le();
+            let resp = self.send_cmd_sync(DATA_PATH_GROUP, DP_SEC_KEY, 0, as_bytes(&cmd))?;
+            if resp.len() >= 4 {
+                let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+                if status != 0 {
+                    return Err(format!("AX200 SEC_KEY_CMD (GTK) failed status={status:#x}"));
+                }
+            }
         } else {
             let mut cmd = unsafe { core::mem::zeroed::<AddStaKeyCmd>() };
             cmd.sta_id = AP_STA_ID;
             cmd.key_offset = 1;
-            let kid = ((key_id as u16) << STA_KEY_FLG_KEYID_POS) & STA_KEY_FLG_KEYID_MSK;
+            let kid_bits = ((kid as u16) << STA_KEY_FLG_KEYID_POS) & STA_KEY_FLG_KEYID_MSK;
             cmd.key_flags =
-                (STA_KEY_FLG_CCM | STA_KEY_FLG_WEP_KEY_MAP | STA_KEY_MULTICAST | kid).to_le();
+                (STA_KEY_FLG_CCM | STA_KEY_FLG_WEP_KEY_MAP | STA_KEY_MULTICAST | kid_bits).to_le();
             cmd.key[..16].copy_from_slice(&gtk);
             let resp = self.send_cmd_sync(LEGACY_GROUP, CMD_ADD_STA_KEY, 0, as_bytes(&cmd))?;
-            if resp.len() >= 4 {
-                let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-                if (status & ADD_STA_STATUS_MASK) != ADD_STA_SUCCESS {
-                    return Err(format!("AX200 ADD_STA_KEY (GTK) failed status={status:#x}"));
-                }
+            if resp.len() < 4 {
+                return Err(format!(
+                    "AX200 ADD_STA_KEY (GTK) returned truncated status payload ({} B)",
+                    resp.len()
+                ));
+            }
+            let status = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
+            if (status & ADD_STA_STATUS_MASK) != ADD_STA_SUCCESS {
+                return Err(format!("AX200 ADD_STA_KEY (GTK) failed status={status:#x}"));
             }
         }
-        self.gtk_key_id = key_id;
-        self.rx_gtk_pn[(key_id & 3) as usize] = 0;
-        self.gtk_installed = true;
+        self.ccmp_replay.install_gtk(kid, rsc);
         Ok(())
     }
 
     pub fn clear_keys(&mut self) {
-        if self.sta_active && (self.ptk_installed || self.gtk_installed) {
+        if self.sta_active
+            && (self.ccmp_replay.is_ptk_installed() || self.ccmp_replay.is_gtk_installed())
+        {
             if self.uses_sec_key_cmd() {
-                if self.ptk_installed {
+                if self.ccmp_replay.is_ptk_installed() {
                     let mut cmd = unsafe { core::mem::zeroed::<SecKeyCmd>() };
                     cmd.action = FW_CTXT_ACTION_REMOVE.to_le();
                     cmd.sta_mask = (1u32 << AP_STA_ID).to_le();
@@ -1678,13 +1695,15 @@ impl Ax200Hw {
                     cmd.key_flags = SEC_KEY_FLAG_CIPHER_CCMP.to_le();
                     let _ = self.send_cmd_async(DATA_PATH_GROUP, DP_SEC_KEY, 0, as_bytes(&cmd));
                 }
-                if self.gtk_installed {
-                    let mut cmd = unsafe { core::mem::zeroed::<SecKeyCmd>() };
-                    cmd.action = FW_CTXT_ACTION_REMOVE.to_le();
-                    cmd.sta_mask = (1u32 << AP_STA_ID).to_le();
-                    cmd.key_id = (self.gtk_key_id as u32).to_le();
-                    cmd.key_flags = (SEC_KEY_FLAG_CIPHER_CCMP | SEC_KEY_FLAG_MCAST_KEY).to_le();
-                    let _ = self.send_cmd_async(DATA_PATH_GROUP, DP_SEC_KEY, 0, as_bytes(&cmd));
+                for kid in 0u8..4 {
+                    if self.ccmp_replay.is_gtk_key_id_installed(kid) {
+                        let mut cmd = unsafe { core::mem::zeroed::<SecKeyCmd>() };
+                        cmd.action = FW_CTXT_ACTION_REMOVE.to_le();
+                        cmd.sta_mask = (1u32 << AP_STA_ID).to_le();
+                        cmd.key_id = (kid as u32).to_le();
+                        cmd.key_flags = (SEC_KEY_FLAG_CIPHER_CCMP | SEC_KEY_FLAG_MCAST_KEY).to_le();
+                        let _ = self.send_cmd_async(DATA_PATH_GROUP, DP_SEC_KEY, 0, as_bytes(&cmd));
+                    }
                 }
             } else {
                 for offset in [0u8, 1u8] {
@@ -1697,10 +1716,7 @@ impl Ax200Hw {
                 }
             }
         }
-        self.ptk_installed = false;
-        self.gtk_installed = false;
-        self.rx_ptk_pn = [0; 16];
-        self.rx_gtk_pn = [0; 4];
+        self.ccmp_replay.clear();
     }
 
     pub fn teardown_bss(&mut self) {
@@ -1803,9 +1819,9 @@ impl Ax200Hw {
             return false;
         }
         // Drain completed TX slots if ring is approaching capacity.
-        if self.txq[1].queued >= TX_RING_COUNT - 16 {
+        if !self.tx_ring.has_space(16) {
             self.poll_hw_internal();
-            if self.txq[1].queued >= TX_RING_COUNT - 4 {
+            if !self.tx_ring.has_space(4) {
                 self.tx_errors = self.tx_errors.saturating_add(1);
                 return false;
             }
@@ -1818,7 +1834,10 @@ impl Ax200Hw {
             return false;
         }
 
-        let idx = self.txq[1].cur;
+        let Ok(idx) = self.tx_ring.enqueue() else {
+            self.tx_errors = self.tx_errors.saturating_add(1);
+            return false;
+        };
         let slot_phys = self.txq[1].slot_phys(idx);
         let offload_assist = tx_cmd_offld_mh_size((hdr_len / 2) as u16);
 
@@ -1830,6 +1849,8 @@ impl Ax200Hw {
                 idx: idx as u8,
                 qid: MGMT_DATA_QUEUE_ID,
             };
+            // Gen2 hardware maintains the CCMP transmit PN counter and inserts the 8-byte IV
+            // internally when TX_FLAGS_ENCRYPT_DIS is clear, so pn_low/pn_high stay 0.
             let tx_cmd = TxCmdGen2 {
                 len: (frame.len() as u16).to_le(),
                 offload_assist: offload_assist.to_le(),
@@ -1871,39 +1892,55 @@ impl Ax200Hw {
         self.txq[1].update_byte_cnt(idx, frame.len() as u16, num_tbs);
         fence(Ordering::SeqCst);
 
-        self.txq[1].cur = (self.txq[1].cur + 1) % TX_RING_COUNT;
-        self.txq[1].queued = self.txq[1].queued.saturating_add(1);
-        let wrptr = ((MGMT_DATA_QUEUE_ID as u32) << 16) | (self.txq[1].cur as u32);
+        let wrptr = ((MGMT_DATA_QUEUE_ID as u32) << 16) | (self.tx_ring.cur() as u32);
         w32(self.mmio, HBUS_TARG_WRPTR, wrptr);
         self.tx_packets = self.tx_packets.saturating_add(1);
         true
     }
 
-    pub fn send_mgmt(&mut self, frame: &[u8]) -> bool {
+    pub fn send_mgmt(&mut self, frame: &[u8]) -> Result<(), String> {
         let rate = self.legacy_basic_rate();
-        self.send_80211_frame(frame, TX_FLAGS_CMD_RATE | TX_FLAGS_ENCRYPT_DIS, rate)
+        if self.send_80211_frame(frame, TX_FLAGS_CMD_RATE | TX_FLAGS_ENCRYPT_DIS, rate) {
+            Ok(())
+        } else {
+            Err(String::from("AX200 management frame transmit failed"))
+        }
     }
 
-    pub fn send_eapol(&mut self, dst_mac: [u8; 6], payload: &[u8], protected: bool) -> bool {
+    pub fn send_eapol(
+        &mut self,
+        dst_mac: [u8; 6],
+        payload: &[u8],
+        protected: bool,
+    ) -> Result<(), String> {
+        if protected && !self.ccmp_replay.is_ptk_installed() {
+            return Err(String::from("AX200 refused protected EAPOL TX without PTK"));
+        }
         let mut eth = Vec::with_capacity(14 + payload.len());
         eth.extend_from_slice(&dst_mac);
         eth.extend_from_slice(&self.mac);
         eth.extend_from_slice(&ETH_TYPE_EAPOL.to_be_bytes());
         eth.extend_from_slice(payload);
         let seq = self.next_tx_seq();
-        let Some(frame) = encap_eth_to_80211_data(self.active_bssid, &eth, seq, protected) else {
-            return false;
-        };
+        let frame = encap_eth_to_80211_data(self.active_bssid, &eth, seq, protected)
+            .ok_or_else(|| String::from("AX200 EAPOL 802.11 encapsulation failed"))?;
         let rate = self.legacy_basic_rate();
         let mut flags = TX_FLAGS_HIGH_PRI | TX_FLAGS_CMD_RATE;
         if !protected {
             flags |= TX_FLAGS_ENCRYPT_DIS;
         }
-        self.send_80211_frame(&frame, flags, rate)
+        if self.send_80211_frame(&frame, flags, rate) {
+            Ok(())
+        } else {
+            Err(String::from("AX200 EAPOL frame transmit failed"))
+        }
     }
 
     pub fn send_eth_frame(&mut self, eth_frame: &[u8], protected: bool) -> bool {
         if !self.associated {
+            return false;
+        }
+        if protected && !self.ccmp_replay.is_ptk_installed() {
             return false;
         }
         let seq = self.next_tx_seq();
@@ -1925,14 +1962,14 @@ impl Ax200Hw {
     // Hardware Polling, RX Ring Processing & Hardware CCMP Decrypt
     // ========================================================================
 
-    pub fn poll_events(&mut self, out: &mut Vec<RxEvent>) {
+    pub fn poll_events(&mut self, out: &mut Vec<WifiRxEvent>) {
         self.poll_hw_internal();
         while let Some(ev) = self.deferred_events.pop_front() {
             out.push(ev);
         }
     }
 
-    fn push_event(&mut self, ev: RxEvent) {
+    fn push_event(&mut self, ev: WifiRxEvent) {
         if self.deferred_events.len() < MAX_DEFERRED_EVENTS {
             self.deferred_events.push_back(ev);
         }
@@ -1950,7 +1987,9 @@ impl Ax200Hw {
                     "[wifi] AX200 firmware error interrupt csr_int={:#x}",
                     csr_int
                 );
-                self.push_event(RxEvent::HwError);
+                self.push_event(WifiRxEvent::HwError(format!(
+                    "AX200 firmware error interrupt csr_int={csr_int:#x}"
+                )));
             }
         }
         let fh_int = r32(self.mmio, CSR_FH_INT_STATUS);
@@ -1962,32 +2001,42 @@ impl Ax200Hw {
             return;
         }
 
-        fence(Ordering::Acquire);
         let closed_rb = unsafe {
             let stat = &*(self.rx_stat_phys as *const RbStatus);
             u16::from_le(core::ptr::read_volatile(core::ptr::addr_of!(
                 stat.closed_rb_num
             )))
         };
+        // Acquire fence AFTER observing producer closed_rb_num and BEFORE reading used_desc
+        // descriptors or RX buffer payloads written by RFH DMA.
+        fence(Ordering::Acquire);
+
         let hw_idx = ((closed_rb & 0x0FFF) as usize) & (RX_RING_COUNT - 1);
-        if self.rx_cur == hw_idx {
+        if self.rx_ring.used_cur() == hw_idx {
             return;
         }
 
-        while self.rx_cur != hw_idx {
-            let slot = self.rx_cur;
-            self.process_rx_buffer(slot);
-            self.update_rx_free_desc(slot);
-            self.rx_cur = (self.rx_cur + 1) % RX_RING_COUNT;
+        let used_base = self.rx_used_desc_phys as *const u32;
+        let free_base = self.rx_free_desc_phys as *mut u64;
+        let mut last_widx_trg = None;
+        while let Some(rbid) = self.rx_ring.pop_used(hw_idx, |used_slot| unsafe {
+            u32::from_le(used_base.add(used_slot).read_volatile())
+        }) {
+            self.process_rx_buffer(rbid);
+            let buf_phys = self.rx_buf_phys(rbid);
+            let trg = self.rx_ring.repost_free(rbid, |free_slot, id| unsafe {
+                (buf_phys as *mut u32).write_volatile(FH_RSCSR_FRAME_INVALID.to_le());
+                free_base
+                    .add(free_slot)
+                    .write_volatile((buf_phys | (id as u64 & 0x0FFF)).to_le());
+            });
+            last_widx_trg = Some(trg);
         }
 
-        fence(Ordering::SeqCst);
-        let widx = if hw_idx == 0 {
-            RX_RING_COUNT - 1
-        } else {
-            hw_idx - 1
-        };
-        w32(self.mmio, RFH_Q0_FRBDCB_WIDX_TRG, (widx & !7) as u32);
+        if let Some(trg) = last_widx_trg {
+            fence(Ordering::SeqCst);
+            w32(self.mmio, RFH_Q0_FRBDCB_WIDX_TRG, trg);
+        }
     }
 
     fn process_rx_buffer(&mut self, slot: usize) {
@@ -2038,30 +2087,34 @@ impl Ax200Hw {
     fn dispatch_rx_packet(&mut self, raw_qid: u8, idx: u8, flags: u8, code: u8, payload: &[u8]) {
         let is_unsolicited = (raw_qid & 0x80) != 0;
         let qid = raw_qid & !0x80;
+        let group = flags & !CMD_FAILED_MSK;
 
-        // Translate LONG_GROUP replies for commands originally sent as narrow legacy commands.
-        let mut group = flags & !CMD_FAILED_MSK;
-        if !is_unsolicited
-            && qid == CMD_QUEUE_ID
-            && group == LONG_GROUP
-            && self.txq[0].cmd_is_narrow[idx as usize]
-        {
-            group = LEGACY_GROUP;
-        }
-
-        // Complete pending host command if this is a command response on Q0.
+        // Validate and reclaim Q0 host command completions strictly against live/quarantined slots.
         if !is_unsolicited && qid == CMD_QUEUE_ID {
-            self.txq[0].clear_desc(idx as usize);
-            self.txq[0].queued = self.txq[0].queued.saturating_sub(1);
-            if let Some((exp_group, exp_code, exp_idx)) = self.pending_cmd
-                && idx == exp_idx
-                && code == exp_code
-                && (group == exp_group || (exp_group == LEGACY_GROUP && group == LONG_GROUP))
-            {
-                let failed = (flags & CMD_FAILED_MSK) != 0;
-                self.pending_cmd_reply = Some((failed, payload.to_vec()));
-                return;
+            let wire_group = if group == LEGACY_GROUP {
+                LONG_GROUP
+            } else {
+                group
+            };
+            match self.cmd_ring.complete(idx as usize, wire_group, code) {
+                CmdComplete::Matched { sync } => {
+                    self.txq[0].clear_desc(idx as usize);
+                    if sync
+                        && let Some((exp_group, exp_code, exp_idx)) = self.pending_cmd
+                        && idx == exp_idx
+                        && code == exp_code
+                        && wire_group == exp_group
+                    {
+                        let failed = (flags & CMD_FAILED_MSK) != 0;
+                        self.pending_cmd_reply = Some((failed, payload.to_vec()));
+                    }
+                }
+                CmdComplete::ReleasedQuarantined => {
+                    self.txq[0].clear_desc(idx as usize);
+                }
+                CmdComplete::Unexpected => {}
             }
+            return;
         }
 
         match (group, code) {
@@ -2082,7 +2135,7 @@ impl Ax200Hw {
                 if is_unsolicited =>
             {
                 self.fw_scan_active = false;
-                self.push_event(RxEvent::ScanComplete);
+                self.push_event(WifiRxEvent::ScanComplete);
             }
             (LEGACY_GROUP | LONG_GROUP, CMD_MISSED_BEACONS_NOTIF)
             | (MAC_CONF_GROUP, MAC_MISSED_BEACONS_NOTIF)
@@ -2093,7 +2146,7 @@ impl Ax200Hw {
                     let missed =
                         u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
                     if missed >= 7 {
-                        self.push_event(RxEvent::BeaconLoss);
+                        self.push_event(WifiRxEvent::BeaconLoss);
                     }
                 }
             }
@@ -2122,16 +2175,12 @@ impl Ax200Hw {
         if status != TX_STATUS_SUCCESS && status != TX_STATUS_DIRECT_DONE {
             self.tx_errors = self.tx_errors.saturating_add(1);
         }
-        let ssn = u32::from_le_bytes([payload[44], payload[45], payload[46], payload[47]]) as usize;
-        if ssn < TX_RING_COUNT {
-            while self.txq[1].tail != ssn {
-                let t = self.txq[1].tail;
-                self.txq[1].clear_desc(t);
-                self.txq[1].update_byte_cnt(t, 0, 0);
-                self.txq[1].queued = self.txq[1].queued.saturating_sub(1);
-                self.txq[1].tail = (t + 1) % TX_RING_COUNT;
-            }
-        }
+        let raw_ssn = u32::from_le_bytes([payload[44], payload[45], payload[46], payload[47]]);
+        let txq1 = &self.txq[1];
+        let _ = self.tx_ring.complete_to_ssn(raw_ssn, |slot| {
+            txq1.clear_desc(slot);
+            txq1.update_byte_cnt(slot, 0, 0);
+        });
     }
 
     fn handle_rx_mpdu(&mut self, payload: &[u8]) {
@@ -2189,25 +2238,17 @@ impl Ax200Hw {
             mpdu.drain(pad_pos..pad_pos + 2);
         }
 
-        // Hardware de-aggregates A-MSDUs; clear the A-MSDU-present QoS bit and allow shared PN
-        // across subframes of the same A-MSDU.
-        let mut same_pn_allowed = false;
+        // Compute QoS Control offset once and reuse consistently for A-MSDU bit clearing and TID.
         let is_qos = ftype == FC_TYPE_DATA && (subtype & FC_SUBTYPE_QOS_DATA) != 0;
-        if (desc.mac_flags2 & RX_MPDU_MFLG2_AMSDU) != 0 {
-            if (desc.amsdu_info & RX_MPDU_AMSDU_SUBFRAME_IDX_MASK) > 0 {
-                same_pn_allowed = true;
+        let qos_off = qos_control_offset(fc);
+        let amsdu_subframe = if (desc.mac_flags2 & RX_MPDU_MFLG2_AMSDU) != 0 {
+            if is_qos && qos_off + 2 <= mpdu.len() {
+                mpdu[qos_off] &= !0x80;
             }
-            if is_qos {
-                let qos_off = if (fc & (FC_TO_DS | FC_FROM_DS)) == (FC_TO_DS | FC_FROM_DS) {
-                    30
-                } else {
-                    24
-                };
-                if qos_off + 2 <= mpdu.len() {
-                    mpdu[qos_off] &= !0x80;
-                }
-            }
-        }
+            Some(desc.amsdu_info & RX_MPDU_AMSDU_SUBFRAME_IDX_MASK)
+        } else {
+            None
+        };
 
         // Compute signal strength in dBm from energy_a / energy_b.
         let rssi_a = if desc.energy_a != 0 {
@@ -2225,13 +2266,13 @@ impl Ax200Hw {
 
         if ftype == FC_TYPE_MGMT {
             if subtype == FC_SUBTYPE_BEACON || subtype == FC_SUBTYPE_PROBE_RESP {
-                self.push_event(RxEvent::BeaconOrProbe {
+                self.push_event(WifiRxEvent::BeaconOrProbe {
                     frame: mpdu,
                     freq_mhz,
                     rssi_dbm,
                 });
             } else {
-                self.push_event(RxEvent::Mgmt { frame: mpdu });
+                self.push_event(WifiRxEvent::Mgmt { frame: mpdu });
             }
             return;
         }
@@ -2241,65 +2282,68 @@ impl Ax200Hw {
             return;
         }
 
-        // Verify hardware CCMP-128 decryption and enforce 48-bit PN replay protection.
-        if (fc & FC_PROTECTED) != 0 {
-            let is_mcast = (mpdu[4] & 1) != 0;
-            let key_ready = if is_mcast {
-                self.gtk_installed
-            } else {
-                self.ptk_installed
-            };
-            if !key_ready {
-                return;
-            }
+        // Verify hardware CCMP-128 decryption and enforce per-key-ID, per-TID 48-bit PN replay
+        // protection (allowing repeated PN strictly for verified A-MSDU continuations).
+        let was_protected = (fc & FC_PROTECTED) != 0;
+        if was_protected {
             if (status & RX_MPDU_STATUS_SEC_ENC_MSK) != RX_MPDU_STATUS_SEC_CCM_ENC
                 || (status & (RX_MPDU_STATUS_DEC_DONE | RX_MPDU_STATUS_MIC_OK))
                     != (RX_MPDU_STATUS_DEC_DONE | RX_MPDU_STATUS_MIC_OK)
             {
+                self.ccmp_replay.break_amsdu_chain();
                 self.rx_ccmp_errors = self.rx_ccmp_errors.saturating_add(1);
                 return;
             }
             if mpdu.len() < hdr_len + 8 {
+                self.ccmp_replay.break_amsdu_chain();
                 self.rx_ccmp_errors = self.rx_ccmp_errors.saturating_add(1);
                 return;
             }
             let iv = &mpdu[hdr_len..hdr_len + 8];
             if (iv[3] & 0x20) == 0 {
                 // ExtIV bit must be set for CCMP.
+                self.ccmp_replay.break_amsdu_chain();
                 self.rx_ccmp_errors = self.rx_ccmp_errors.saturating_add(1);
                 return;
             }
+            let is_mcast = (mpdu[4] & 1) != 0;
+            let kid = (iv[3] >> 6) & 3;
+            let tid = if is_qos && qos_off < mpdu.len() {
+                mpdu[qos_off] & 0x0F
+            } else {
+                0
+            };
+            let seq_num = u16::from_le_bytes([mpdu[22], mpdu[23]]) >> 4;
             let pn: u64 = (iv[0] as u64)
                 | ((iv[1] as u64) << 8)
                 | ((iv[4] as u64) << 16)
                 | ((iv[5] as u64) << 24)
                 | ((iv[6] as u64) << 32)
                 | ((iv[7] as u64) << 40);
-            let replay_slot = if is_mcast {
-                let kid = ((iv[3] >> 6) & 3) as usize;
-                &mut self.rx_gtk_pn[kid]
-            } else {
-                let tid = if is_qos {
-                    (mpdu[24] & 0x0F) as usize
-                } else {
-                    0
-                };
-                &mut self.rx_ptk_pn[tid]
-            };
-            let is_replay = if same_pn_allowed {
-                pn < *replay_slot
-            } else {
-                pn <= *replay_slot
-            };
-            if is_replay {
-                self.rx_replays = self.rx_replays.saturating_add(1);
-                return;
+            match self.ccmp_replay.check_and_advance(
+                is_mcast,
+                kid,
+                tid,
+                pn,
+                seq_num,
+                amsdu_subframe,
+            ) {
+                Ok(()) => {}
+                Err(CcmpReplayError::UninstalledKey) => {
+                    self.rx_ccmp_errors = self.rx_ccmp_errors.saturating_add(1);
+                    return;
+                }
+                Err(CcmpReplayError::Replay) => {
+                    self.rx_replays = self.rx_replays.saturating_add(1);
+                    return;
+                }
             }
-            *replay_slot = pn;
 
             // Strip the 8-byte CCMP IV header and clear the Protected bit.
             mpdu.drain(hdr_len..hdr_len + 8);
             mpdu[1] &= !0x40;
+        } else {
+            self.ccmp_replay.break_amsdu_chain();
         }
 
         for eth in decap_80211_data_to_eth_frames(&mpdu) {
@@ -2310,13 +2354,17 @@ impl Ax200Hw {
             if eth_type == ETH_TYPE_EAPOL {
                 let mut src_mac = [0u8; 6];
                 src_mac.copy_from_slice(&eth[6..12]);
-                self.push_event(RxEvent::Eapol {
+                self.push_event(WifiRxEvent::Eapol {
                     src_mac,
                     payload: eth[14..].to_vec(),
+                    was_protected,
                 });
             } else {
                 self.rx_packets = self.rx_packets.saturating_add(1);
-                self.push_event(RxEvent::EthData(eth));
+                self.push_event(WifiRxEvent::EthData {
+                    frame: eth,
+                    was_protected,
+                });
             }
         }
     }
@@ -2375,6 +2423,87 @@ impl Ax200Hw {
         self.sw_reset();
         w32(self.mmio, CSR_INT_MASK, 0);
         pci::pci_disable_bus_master(self.pci_bus, self.pci_dev, self.pci_func);
+        self.rx_ring.reset_empty();
+        self.cmd_ring.reset();
+        self.tx_ring.reset();
         self.rfh_primed = false;
+    }
+}
+
+impl WifiHardware for Ax200Hw {
+    fn mac(&self) -> [u8; 6] {
+        self.mac()
+    }
+
+    fn start_scan(&mut self, channels: &[u8]) -> Result<(), String> {
+        Ax200Hw::start_scan(self, channels)
+    }
+
+    fn tune_and_prepare_bss(
+        &mut self,
+        bssid: [u8; 6],
+        channel: u8,
+        freq_mhz: u16,
+        beacon_interval: u16,
+    ) -> Result<(), String> {
+        Ax200Hw::tune_and_prepare_bss(self, bssid, channel, freq_mhz, beacon_interval)
+    }
+
+    fn configure_associated(
+        &mut self,
+        bssid: [u8; 6],
+        aid: u16,
+        beacon_interval: u16,
+    ) -> Result<(), String> {
+        Ax200Hw::configure_associated(self, bssid, aid, beacon_interval)
+    }
+
+    fn send_mgmt(&mut self, frame: &[u8]) -> Result<(), String> {
+        Ax200Hw::send_mgmt(self, frame)
+    }
+
+    fn send_eapol(
+        &mut self,
+        dst_mac: [u8; 6],
+        payload: &[u8],
+        protected: bool,
+    ) -> Result<(), String> {
+        Ax200Hw::send_eapol(self, dst_mac, payload, protected)
+    }
+
+    fn send_eth_frame(&mut self, eth_frame: &[u8], protected: bool) -> bool {
+        Ax200Hw::send_eth_frame(self, eth_frame, protected)
+    }
+
+    fn install_pairwise_key(&mut self, tk: [u8; 16]) -> Result<(), String> {
+        Ax200Hw::install_pairwise_key(self, tk)
+    }
+
+    fn install_group_key(&mut self, key_id: u8, gtk: [u8; 16], rsc: [u8; 6]) -> Result<(), String> {
+        Ax200Hw::install_group_key(self, key_id, gtk, rsc)
+    }
+
+    fn clear_keys(&mut self) {
+        Ax200Hw::clear_keys(self);
+    }
+
+    fn teardown_bss(&mut self) {
+        Ax200Hw::teardown_bss(self);
+    }
+
+    fn has_active_bss(&self) -> bool {
+        Ax200Hw::has_active_bss(self)
+    }
+
+    fn is_ptk_installed(&self) -> bool {
+        Ax200Hw::is_ptk_installed(self)
+    }
+
+    fn is_gtk_installed(&self) -> bool {
+        Ax200Hw::is_gtk_installed(self)
+    }
+
+    fn poll_events(&mut self, out: &mut Vec<WifiRxEvent>) {
+        Ax200Hw::poll_events(self, out);
     }
 }

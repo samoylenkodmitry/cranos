@@ -135,17 +135,20 @@ impl EapolKeyFrame {
     }
 }
 
-/// Extracted Group Temporal Key (GTK) from decrypted RSN Key Data KDEs.
+/// Extracted Group Temporal Key (GTK) from decrypted RSN Key Data KDEs plus its
+/// authenticated 48-bit little-endian Receive Sequence Counter (Key RSC from EAPOL).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct GtkKey {
     pub key_id: u8,
     pub key: [u8; 16],
+    pub rsc: [u8; 6],
 }
 
 impl core::fmt::Debug for GtkKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("GtkKey")
             .field("key_id", &self.key_id)
+            .field("rsc", &self.rsc)
             .field("key", &"[REDACTED]")
             .finish()
     }
@@ -173,7 +176,11 @@ pub fn parse_gtk_kde(key_data: &[u8]) -> Option<GtkKey> {
             let key_id = body[4] & 0x03;
             let mut key = [0u8; 16];
             key.copy_from_slice(&body[6..22]);
-            return Some(GtkKey { key_id, key });
+            return Some(GtkKey {
+                key_id,
+                key,
+                rsc: [0; 6],
+            });
         }
         off += 2 + len;
     }
@@ -387,7 +394,9 @@ impl FourWayHandshake {
         {
             return Err(HandshakeError::RsnIeMismatch);
         }
-        parse_gtk_kde(&unwrapped).ok_or(HandshakeError::MissingGtk)
+        let mut gtk = parse_gtk_kde(&unwrapped).ok_or(HandshakeError::MissingGtk)?;
+        gtk.rsc.copy_from_slice(&frame.key_rsc[..6]);
+        Ok(gtk)
     }
 
     pub fn on_eapol_frame(&mut self, raw: &[u8]) -> Result<HandshakeOutput, HandshakeError> {
@@ -536,7 +545,8 @@ impl FourWayHandshake {
             }
             let unwrapped = aes_key_unwrap(&ptk.kek, &frame.key_data)
                 .map_err(|_| HandshakeError::KeyUnwrapFailed)?;
-            let gtk = parse_gtk_kde(&unwrapped).ok_or(HandshakeError::MissingGtk)?;
+            let mut gtk = parse_gtk_kde(&unwrapped).ok_or(HandshakeError::MissingGtk)?;
+            gtk.rsc.copy_from_slice(&frame.key_rsc[..6]);
             self.last_replay = Some(frame.replay_counter);
 
             let m2 = EapolKeyFrame {
@@ -552,7 +562,10 @@ impl FourWayHandshake {
                 key_data: Vec::new(),
             }
             .serialize(Some(&ptk.kck));
-            if self.installed_gtk == Some(gtk) {
+            if self
+                .installed_gtk
+                .is_some_and(|cur| cur.key_id == gtk.key_id && cur.key == gtk.key)
+            {
                 return Ok(HandshakeOutput::RetransmitGroupM2(m2));
             }
             self.installed_gtk = Some(gtk);

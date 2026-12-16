@@ -1,75 +1,55 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::wifi::profile::{MAX_WIFI_STORE_BYTES, WifiProfile, WifiProfileStore};
+use cranos_runtime::wifi::profile::{WifiProfile, WifiProfileStore};
+use cranos_runtime::wifi::storage::{self, WifiStoreIo};
 
 use crate::{fat32, kprintln};
 
-/// Kernel-reserved private Wi-Fi credential store path.
-///
-/// Public file APIs (HTTP `/fs`, `/esp/*`, LLM `esp` tool, and desktop Files app)
-/// explicitly deny reads/writes and strip this filename from listings via
-/// [`is_restricted_secret_path`]. Connections default to RAM-only unless the user
-/// explicitly opts in to saving credentials (`save = true`).
-const WIFI_KEY_PATH: &str = "/esp/EFI/cranos/WIFI.KEY";
-const WIFI_KEY_BAK_PATH: &str = "/esp/EFI/cranos/WIFI.KEY.BAK";
+pub use cranos_runtime::wifi::storage::is_restricted_secret_path;
 
-/// Returns `true` if `path` refers to a kernel-reserved Wi-Fi credential file (or backup).
-/// Used to enforce access denial across all public file listing/read/write endpoints.
-pub fn is_restricted_secret_path(path: &str) -> bool {
-    let trimmed = path.trim().trim_end_matches('/');
-    let mut saw_sensitive = false;
-    for seg in trimmed.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        let upper = seg.to_ascii_uppercase();
-        if upper == "WIFI.KEY"
-            || upper == "WIFI.KEY.BAK"
-            || upper == "WIFI.DAT"
-            || upper == "WIFI.DAT.BAK"
-            || upper.starts_with("WIFI.KEY.")
-            || upper.starts_with("WIFI.DAT.")
-        {
-            saw_sensitive = true;
-            break;
-        }
+struct Fat32StoreIo;
+
+impl WifiStoreIo for Fat32StoreIo {
+    fn read_complete(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        fat32::read_complete(path, max_bytes).map_err(String::from)
     }
-    saw_sensitive
+
+    fn write_safe(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        fat32::write_file_safe(path, data)
+            .map(|_| ())
+            .map_err(String::from)
+    }
 }
 
 /// Restores persisted pre-derived Wi-Fi profiles (never raw passphrases).
-/// Falls back automatically to `.BAK` if the primary file is missing or fails CRC32 verification.
+/// Falls back automatically to the canonical backup (`WIFI.BAK`) if the primary file
+/// (`WIFI.KEY`) is missing or fails CRC32 verification.
 pub fn restore_profiles() -> WifiProfileStore {
-    for path in [WIFI_KEY_PATH, WIFI_KEY_BAK_PATH] {
-        let Ok(raw) = fat32::read_file(path, MAX_WIFI_STORE_BYTES + 1) else {
-            continue;
-        };
-        match WifiProfileStore::decode(&raw) {
-            Ok(store) => {
-                if !store.profiles().is_empty() {
-                    kprintln!(
-                        "[wifi] Restored {} saved profile(s) from private store",
-                        store.profiles().len()
-                    );
-                }
-                return store;
-            }
-            Err(err) => {
-                kprintln!("[wifi] Ignoring corrupt profile store ({err}); checking backup");
-            }
-        }
+    let io = Fat32StoreIo;
+    let (store, note) = storage::restore_profiles_from(&io);
+    if let Some(msg) = note {
+        kprintln!("[wifi] Profile store: {msg}");
+    } else if !store.profiles().is_empty() {
+        kprintln!(
+            "[wifi] Restored {} saved profile(s) from private store",
+            store.profiles().len()
+        );
     }
-    WifiProfileStore::new()
+    store
 }
 
-/// Atomically persists the CRC32-protected profile store via `fat32::write_file_safe`
-/// (CoW temp write + `.BAK` retention + readback verification).
-pub fn persist_profiles(store: &WifiProfileStore) -> Result<(), String> {
-    let encoded = store.encode().map_err(String::from)?;
-    fat32::write_file_safe(WIFI_KEY_PATH, &encoded)
-        .map(|_| ())
-        .map_err(String::from)
+/// Stages an upsert and commits `store` only after durable ESP persistence succeeds.
+pub fn stage_upsert(store: &mut WifiProfileStore, profile: WifiProfile) -> Result<(), String> {
+    let mut io = Fat32StoreIo;
+    storage::stage_upsert(store, &mut io, profile)
+}
+
+/// Stages a removal, scrubs the canonical backup so forgotten profiles cannot resurrect on
+/// fallback, and commits `store` only after durable ESP persistence succeeds.
+pub fn stage_forget(store: &mut WifiProfileStore, ssid: &str) -> Result<bool, String> {
+    let mut io = Fat32StoreIo;
+    storage::stage_forget(store, &mut io, ssid)
 }
 
 /// Helper returning redacted summaries `(ssid, security_str, auto_connect)` without exposing PSKs.

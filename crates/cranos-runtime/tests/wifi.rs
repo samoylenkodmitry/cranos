@@ -593,8 +593,8 @@ fn mlme_full_connect_deauth_backoff_reconnect_and_rejection_flows() {
     }
     .serialize(Some(&ap_ptk.kck));
     let acts = mlme.on_eapol_frame(bssid, &m3, t);
-    assert_eq!(mlme.state(), MlmeState::Connected);
-    assert!(mlme.is_data_port_open());
+    // Data port must stay closed until prerequisite hardware key actions complete.
+    assert!(!mlme.is_data_port_open());
     assert!(
         acts.iter()
             .any(|a| matches!(a, MlmeAction::InstallPairwiseKey { tk, .. } if *tk == ap_ptk.tk))
@@ -608,6 +608,9 @@ fn mlme_full_connect_deauth_backoff_reconnect_and_rejection_flows() {
         acts.iter()
             .any(|a| matches!(a, MlmeAction::SetDataPortOpen(true)))
     );
+    mlme.confirm_data_port_open();
+    assert_eq!(mlme.state(), MlmeState::Connected);
+    assert!(mlme.is_data_port_open());
 
     // Zero secret leakage (both hex and decimal byte formatting) in successful install actions!
     let install_acts_dbg = format!("{acts:?}");
@@ -806,6 +809,8 @@ fn mlme_rescan_eviction_roaming_and_rekey_timeout_and_debug_redaction() {
         key_data: aes_key_wrap(&ptk1.kek, &pad_key_data_for_aes_kw(m3_plain)).unwrap(),
     };
     let _ = w.on_eapol_frame(old_ap, &m3.serialize(Some(&ptk1.kck)), t);
+    assert!(!w.is_data_port_open());
+    w.confirm_data_port_open();
     assert_eq!(w.state(), MlmeState::Connected);
     assert!(w.is_data_port_open());
 
@@ -868,6 +873,8 @@ fn mlme_rescan_eviction_roaming_and_rekey_timeout_and_debug_redaction() {
         ),
         2,
     );
+    assert!(!bg.is_data_port_open());
+    bg.confirm_data_port_open();
     assert!(bg.is_data_port_open());
     assert!(matches!(
         bg.start_scan(3).as_slice(),
@@ -899,4 +906,462 @@ fn mlme_rescan_eviction_roaming_and_rekey_timeout_and_debug_redaction() {
     assert!(coal.on_beacon_or_probe(&b_old, 2412, -20, 3));
     let _ = coal.on_scan_complete(4);
     assert_eq!(coal.state(), MlmeState::Authenticating);
+}
+
+#[test]
+fn synthetic_store_canonical_backup_corrupt_restore_forget_and_access_gates() {
+    use cranos_runtime::wifi::storage::{
+        WIFI_STORE_PATH, WifiStoreIo, backup_file_name, is_restricted_secret_path,
+        restore_profiles_from, stage_forget, stage_upsert, wifi_backup_path,
+    };
+    use std::collections::BTreeMap;
+
+    struct SyntheticFat32Io {
+        files: BTreeMap<String, Vec<u8>>,
+        fail_writes: bool,
+    }
+
+    impl SyntheticFat32Io {
+        fn new() -> Self {
+            Self {
+                files: BTreeMap::new(),
+                fail_writes: false,
+            }
+        }
+    }
+
+    impl WifiStoreIo for SyntheticFat32Io {
+        fn read_complete(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+            let bytes = self
+                .files
+                .get(path)
+                .ok_or_else(|| String::from("not found"))?;
+            if bytes.len() > max_bytes {
+                return Err(String::from("exceeds limit"));
+            }
+            Ok(bytes.clone())
+        }
+
+        fn write_safe(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+            if self.fail_writes {
+                return Err(String::from("simulated ESP write failure"));
+            }
+            // Mirrors fat32::write_file_safe canonical <STEM>.BAK backup creation.
+            if let Some(old) = self.files.get(path).cloned() {
+                let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+                let bak_name = backup_file_name(name);
+                if !bak_name.eq_ignore_ascii_case(name) {
+                    let bak_path = if dir.is_empty() {
+                        bak_name
+                    } else {
+                        format!("{dir}/{bak_name}")
+                    };
+                    self.files.insert(bak_path, old);
+                }
+            }
+            self.files.insert(String::from(path), data.to_vec());
+            Ok(())
+        }
+    }
+
+    // 1. Canonical backup name matches fat32 <STEM>.BAK rule and access gates protect primary,
+    //    canonical backup, legacy names, and implicit backup-colliding filenames.
+    assert_eq!(backup_file_name("WIFI.KEY"), "WIFI.BAK");
+    assert_eq!(wifi_backup_path(), "/esp/EFI/cranos/WIFI.BAK");
+    for blocked in [
+        "/esp/EFI/cranos/WIFI.KEY",
+        "/esp/EFI/cranos/WIFI.BAK",
+        "/EFI/cranos/wifi.bak",
+        "/esp/EFI/cranos/WIFI.KEY/",
+        "/esp/EFI/cranos/WIFI.KEY.BAK",
+        "/esp/EFI/cranos/WIFI.DAT",
+        "/esp/EFI/cranos/WIFI.TXT",
+        "/esp/EFI/cranos/wifi",
+        "/esp/EFI/cranos/w!i!f!i.cfg",
+        "WIFI.BAK",
+    ] {
+        assert!(
+            is_restricted_secret_path(blocked),
+            "expected restricted path: {blocked}"
+        );
+    }
+    for allowed in [
+        "/esp/EFI/cranos/NET.CFG",
+        "/esp/EFI/cranos/SYSTEM.CFG",
+        "/esp/EFI/cranos/CRANVR.ID",
+        "/esp/EFI/cranos/WIFI2.CFG",
+    ] {
+        assert!(
+            !is_restricted_secret_path(allowed),
+            "unexpectedly blocked legitimate path: {allowed}"
+        );
+    }
+
+    let mut io = SyntheticFat32Io::new();
+    let mut store = WifiProfileStore::new();
+    let p_a = WifiProfile::from_passphrase("NetA", "SYNTHETIC-SECRET-AAAA", true).unwrap();
+    let p_b = WifiProfile::from_passphrase("NetB", "SYNTHETIC-SECRET-BBBB", false).unwrap();
+
+    // 2. Save NetA, then overwrite with NetA + NetB -> WIFI.BAK holds NetA.
+    stage_upsert(&mut store, &mut io, p_a.clone()).unwrap();
+    stage_upsert(&mut store, &mut io, p_b.clone()).unwrap();
+    assert!(io.files.contains_key(WIFI_STORE_PATH));
+    assert!(io.files.contains_key(&wifi_backup_path()));
+
+    // 3. Corrupt primary WIFI.KEY -> restore falls back to canonical WIFI.BAK and recovers NetA.
+    io.files.get_mut(WIFI_STORE_PATH).unwrap()[8] ^= 0xFF;
+    let (restored, note) = restore_profiles_from(&io);
+    assert!(note.is_some(), "expected fallback diagnostic note");
+    assert!(restored.find("NetA").is_some());
+    assert!(restored.find("NetB").is_none());
+
+    // 4. Failed persistence leaves staged in-memory store untouched.
+    let mut staged = restored.clone();
+    io.fail_writes = true;
+    assert!(stage_upsert(&mut staged, &mut io, p_b.clone()).is_err());
+    assert!(staged.find("NetB").is_none());
+    assert!(stage_forget(&mut staged, &mut io, "NetA").is_err());
+    assert!(staged.find("NetA").is_some());
+    io.fail_writes = false;
+
+    // 5. Save NetA + NetB, then Forget NetB, then corrupt primary WIFI.KEY -> NetB MUST NOT resurrect!
+    stage_upsert(&mut staged, &mut io, p_b.clone()).unwrap();
+    assert!(stage_forget(&mut staged, &mut io, "NetB").unwrap());
+    assert!(staged.find("NetB").is_none());
+    io.files.get_mut(WIFI_STORE_PATH).unwrap()[8] ^= 0xAA;
+    let (after_forget_b, _) = restore_profiles_from(&io);
+    assert!(after_forget_b.find("NetA").is_some());
+    assert!(
+        after_forget_b.find("NetB").is_none(),
+        "forgotten profile resurrected from backup!"
+    );
+
+    // 6. Forget last profile NetA, corrupt primary WIFI.KEY -> restored store MUST stay empty!
+    let mut staged2 = after_forget_b;
+    assert!(stage_forget(&mut staged2, &mut io, "NetA").unwrap());
+    io.files.get_mut(WIFI_STORE_PATH).unwrap()[8] ^= 0x55;
+    let (after_forget_all, _) = restore_profiles_from(&io);
+    assert!(
+        after_forget_all.profiles().is_empty(),
+        "forgotten last profile resurrected from backup!"
+    );
+}
+
+#[test]
+fn controller_failed_key_install_aborts_fail_closed_and_enforces_wpa2_tx_rx() {
+    use cranos_runtime::wifi::controller::{WifiController, WifiHardware, WifiRxEvent};
+
+    struct FakeWifiHw {
+        mac: [u8; 6],
+        fail_ptk: bool,
+        fail_gtk: bool,
+        active_bss: bool,
+        ptk_installed: bool,
+        gtk_installed: bool,
+        installed_gtk_rsc: Option<[u8; 6]>,
+        clear_keys_calls: usize,
+        teardown_calls: usize,
+        tx_eth_frames: Vec<(Vec<u8>, bool)>,
+        rx_events: Vec<WifiRxEvent>,
+    }
+
+    impl FakeWifiHw {
+        fn new(mac: [u8; 6]) -> Self {
+            Self {
+                mac,
+                fail_ptk: false,
+                fail_gtk: false,
+                active_bss: false,
+                ptk_installed: false,
+                gtk_installed: false,
+                installed_gtk_rsc: None,
+                clear_keys_calls: 0,
+                teardown_calls: 0,
+                tx_eth_frames: Vec::new(),
+                rx_events: Vec::new(),
+            }
+        }
+    }
+
+    impl WifiHardware for FakeWifiHw {
+        fn mac(&self) -> [u8; 6] {
+            self.mac
+        }
+        fn start_scan(&mut self, _channels: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn tune_and_prepare_bss(
+            &mut self,
+            _bssid: [u8; 6],
+            _channel: u8,
+            _freq_mhz: u16,
+            _beacon_interval: u16,
+        ) -> Result<(), String> {
+            self.active_bss = true;
+            Ok(())
+        }
+        fn configure_associated(
+            &mut self,
+            _bssid: [u8; 6],
+            _aid: u16,
+            _beacon_interval: u16,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_mgmt(&mut self, _frame: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_eapol(
+            &mut self,
+            _dst_mac: [u8; 6],
+            _payload: &[u8],
+            _protected: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_eth_frame(&mut self, eth_frame: &[u8], protected: bool) -> bool {
+            self.tx_eth_frames.push((eth_frame.to_vec(), protected));
+            true
+        }
+        fn install_pairwise_key(&mut self, _tk: [u8; 16]) -> Result<(), String> {
+            if self.fail_ptk {
+                return Err(String::from("simulated PTK firmware rejection"));
+            }
+            self.ptk_installed = true;
+            Ok(())
+        }
+        fn install_group_key(
+            &mut self,
+            _key_id: u8,
+            _gtk: [u8; 16],
+            rsc: [u8; 6],
+        ) -> Result<(), String> {
+            if self.fail_gtk {
+                return Err(String::from("simulated GTK firmware rejection"));
+            }
+            self.gtk_installed = true;
+            self.installed_gtk_rsc = Some(rsc);
+            Ok(())
+        }
+        fn clear_keys(&mut self) {
+            self.clear_keys_calls += 1;
+            self.ptk_installed = false;
+            self.gtk_installed = false;
+        }
+        fn teardown_bss(&mut self) {
+            self.teardown_calls += 1;
+            self.active_bss = false;
+            self.clear_keys();
+        }
+        fn has_active_bss(&self) -> bool {
+            self.active_bss
+        }
+        fn is_ptk_installed(&self) -> bool {
+            self.ptk_installed
+        }
+        fn is_gtk_installed(&self) -> bool {
+            self.gtk_installed
+        }
+        fn poll_events(&mut self, out: &mut Vec<WifiRxEvent>) {
+            out.append(&mut self.rx_events);
+        }
+    }
+
+    let bssid = [0xAA, 0xBB, 0xCC, 0x44, 0x55, 0x66];
+    let sta_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let anonce = [0x12u8; 32];
+    let snonce = [0x34u8; 32];
+    let gtk = [0x77u8; 16];
+    let expected_rsc = [0x2A, 0x01, 0x00, 0x00, 0x00, 0x00];
+    let rsn = RsnInfo::build_sta_wpa2_ie(CIPHER_CCMP_128);
+    let profile =
+        WifiProfile::from_passphrase("FailCloseLab", "SYNTHETIC-TEST-SECRET-9999", false).unwrap();
+    let pmk = *profile.credentials.psk().unwrap();
+    let ap_ptk = derive_ptk(&pmk, bssid, sta_mac, &anonce, &snonce);
+
+    let drive_to_m3 = |ctrl: &mut WifiController<FakeWifiHw>| {
+        ctrl.connect(profile.clone(), snonce, 100);
+        ctrl.hw_mut().rx_events.push(WifiRxEvent::BeaconOrProbe {
+            frame: build_test_beacon(bssid, "FailCloseLab", 100, true, Some(&rsn)),
+            freq_mhz: 5500,
+            rssi_dbm: -48,
+        });
+        ctrl.hw_mut().rx_events.push(WifiRxEvent::ScanComplete);
+        ctrl.poll_once(200, || Ok(snonce));
+        ctrl.hw_mut().rx_events.push(WifiRxEvent::Mgmt {
+            frame: build_mgmt_resp(FC_SUBTYPE_AUTH, bssid, sta_mac, &[0, 0, 2, 0, 0, 0]),
+        });
+        ctrl.hw_mut().rx_events.push(WifiRxEvent::Mgmt {
+            frame: build_mgmt_resp(
+                FC_SUBTYPE_ASSOC_RESP,
+                bssid,
+                sta_mac,
+                &[0x01, 0x04, 0x00, 0x00, 0x03, 0xC0],
+            ),
+        });
+        let m1 = EapolKeyFrame {
+            version: 2,
+            desc_type: EAPOL_DESC_TYPE_RSN,
+            key_info: KEY_INFO_VERSION_HMAC_SHA1_AES | KEY_INFO_PAIRWISE | KEY_INFO_ACK,
+            key_len: 16,
+            replay_counter: 1,
+            nonce: anonce,
+            key_iv: [0; 16],
+            key_rsc: [0; 8],
+            key_mic: [0; 16],
+            key_data: Vec::new(),
+        };
+        let mut m3_plain = rsn.clone();
+        m3_plain.extend_from_slice(&build_gtk_kde(2, &gtk));
+        let mut rsc8 = [0u8; 8];
+        rsc8[..6].copy_from_slice(&expected_rsc);
+        let m3 = EapolKeyFrame {
+            version: 2,
+            desc_type: EAPOL_DESC_TYPE_RSN,
+            key_info: KEY_INFO_VERSION_HMAC_SHA1_AES
+                | KEY_INFO_PAIRWISE
+                | KEY_INFO_INSTALL
+                | KEY_INFO_ACK
+                | KEY_INFO_MIC
+                | KEY_INFO_SECURE
+                | KEY_INFO_ENC_KEY_DATA,
+            key_len: 16,
+            replay_counter: 2,
+            nonce: anonce,
+            key_iv: [0; 16],
+            key_rsc: rsc8,
+            key_mic: [0; 16],
+            key_data: aes_key_wrap(&ap_ptk.kek, &pad_key_data_for_aes_kw(m3_plain)).unwrap(),
+        };
+        ctrl.hw_mut().rx_events.push(WifiRxEvent::Eapol {
+            src_mac: bssid,
+            payload: m1.serialize(None),
+            was_protected: false,
+        });
+        ctrl.hw_mut().rx_events.push(WifiRxEvent::Eapol {
+            src_mac: bssid,
+            payload: m3.serialize(Some(&ap_ptk.kck)),
+            was_protected: false,
+        });
+        ctrl.poll_once(300, || Ok(snonce));
+    };
+
+    // Case 1: PTK install fails -> batch aborts before GTK/SetDataPortOpen, port stays closed,
+    // error is retained, BSS/keys torn down, and TX/RX refuse data.
+    let mut hw1 = FakeWifiHw::new(sta_mac);
+    hw1.fail_ptk = true;
+    let mut ctrl1 = WifiController::new(hw1);
+    drive_to_m3(&mut ctrl1);
+    assert!(!ctrl1.is_data_port_open());
+    assert!(!ctrl1.mlme().is_data_port_open());
+    assert_eq!(ctrl1.mlme().state(), MlmeState::Backoff);
+    assert!(
+        ctrl1
+            .last_error()
+            .as_deref()
+            .is_some_and(|e| e.contains("simulated PTK firmware rejection")),
+        "expected retained PTK failure error, got {:?}",
+        ctrl1.last_error()
+    );
+    assert!(ctrl1.hw().installed_gtk_rsc.is_none());
+    assert!(!ctrl1.hw().has_active_bss());
+    assert!(ctrl1.hw().teardown_calls >= 1);
+    assert!(!ctrl1.send_eth_frame(&[0xFF; 60]));
+    assert!(ctrl1.hw().tx_eth_frames.is_empty());
+
+    // Case 2: GTK install fails -> PTK cleared, port stays closed, error retained, no plaintext TX.
+    let mut hw2 = FakeWifiHw::new(sta_mac);
+    hw2.fail_gtk = true;
+    let mut ctrl2 = WifiController::new(hw2);
+    drive_to_m3(&mut ctrl2);
+    assert!(!ctrl2.is_data_port_open());
+    assert!(!ctrl2.hw().is_ptk_installed());
+    assert!(!ctrl2.hw().is_gtk_installed());
+    assert!(
+        ctrl2
+            .last_error()
+            .as_deref()
+            .is_some_and(|e| e.contains("simulated GTK firmware rejection"))
+    );
+    assert!(!ctrl2.send_eth_frame(&[0xFF; 60]));
+    assert!(ctrl2.hw().tx_eth_frames.is_empty());
+
+    // Case 3: Successful WPA2 join preserves authenticated GTK RSC, opens port only after keys,
+    // transmits strictly protected data, and drops unprotected RX ordinary data frames.
+    let mut ctrl3 = WifiController::new(FakeWifiHw::new(sta_mac));
+    drive_to_m3(&mut ctrl3);
+    assert!(ctrl3.is_data_port_open());
+    assert_eq!(ctrl3.hw().installed_gtk_rsc, Some(expected_rsc));
+    assert_eq!(ctrl3.last_error(), None);
+    assert!(ctrl3.send_eth_frame(&[0xAA; 60]));
+    assert_eq!(ctrl3.hw().tx_eth_frames.len(), 1);
+    assert!(
+        ctrl3.hw().tx_eth_frames[0].1,
+        "WPA2 TX data must be protected"
+    );
+
+    // Unprotected RX ordinary data frame MUST be dropped; protected RX frame accepted.
+    ctrl3.hw_mut().rx_events.push(WifiRxEvent::EthData {
+        frame: vec![0x11; 60],
+        was_protected: false,
+    });
+    ctrl3.hw_mut().rx_events.push(WifiRxEvent::EthData {
+        frame: vec![0x22; 60],
+        was_protected: true,
+    });
+    ctrl3.poll_once(400, || Ok(snonce));
+    assert_eq!(ctrl3.rx_unprotected_drops(), 1);
+    assert_eq!(ctrl3.pop_rx_eth(), Some(vec![0x22; 60]));
+    assert_eq!(ctrl3.pop_rx_eth(), None);
+
+    // Queue a valid RX frame, then fail a Group Key rotation -> stale RX queue MUST be cleared,
+    // data port closed, and hardware error retained.
+    ctrl3.hw_mut().rx_events.push(WifiRxEvent::EthData {
+        frame: vec![0x33; 60],
+        was_protected: true,
+    });
+    ctrl3.poll_once(450, || Ok(snonce));
+    assert_eq!(ctrl3.rx_queue_len(), 1);
+    ctrl3.hw_mut().fail_gtk = true;
+    let new_gtk = [0x99u8; 16];
+    let g1 = EapolKeyFrame {
+        version: 2,
+        desc_type: EAPOL_DESC_TYPE_RSN,
+        key_info: KEY_INFO_VERSION_HMAC_SHA1_AES
+            | KEY_INFO_ACK
+            | KEY_INFO_MIC
+            | KEY_INFO_SECURE
+            | KEY_INFO_ENC_KEY_DATA,
+        key_len: 16,
+        replay_counter: 5,
+        nonce: [0; 32],
+        key_iv: [0; 16],
+        key_rsc: [0x05, 0, 0, 0, 0, 0, 0, 0],
+        key_mic: [0; 16],
+        key_data: aes_key_wrap(
+            &ap_ptk.kek,
+            &pad_key_data_for_aes_kw(build_gtk_kde(3, &new_gtk)),
+        )
+        .unwrap(),
+    };
+    ctrl3.hw_mut().rx_events.push(WifiRxEvent::Eapol {
+        src_mac: bssid,
+        payload: g1.serialize(Some(&ap_ptk.kck)),
+        was_protected: true,
+    });
+    ctrl3.poll_once(500, || Ok(snonce));
+    assert_eq!(
+        ctrl3.rx_queue_len(),
+        0,
+        "stale RX frames must be cleared on key failure"
+    );
+    assert!(!ctrl3.is_data_port_open());
+    assert!(
+        ctrl3
+            .last_error()
+            .as_deref()
+            .is_some_and(|e| e.contains("simulated GTK firmware rejection"))
+    );
+    assert!(!ctrl3.send_eth_frame(&[0xBB; 60]));
+    assert_eq!(ctrl3.hw().tx_eth_frames.len(), 1);
 }

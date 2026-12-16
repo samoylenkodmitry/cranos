@@ -21,7 +21,7 @@ use crate::desktop::InputTarget;
 use crate::desktop_apps::{DeBtn, DeChip, de_txt};
 use crate::net::InterfaceUiSummary;
 use crate::system_config::{ConfigChange, StorageSnapshot};
-use crate::ui::{UiAction, UiShared, WifiUiState};
+use crate::ui::{UiAction, UiShared, WifiUiSnapshot};
 use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,7 +47,7 @@ pub struct SystemViewProps {
     pub wifi_info: WifiInterfaceInfo,
     pub wifi_scans: Vec<WifiScanEntry>,
     pub wifi_saved: Vec<WifiSavedProfileSummary>,
-    pub wifi_ui: WifiUiState,
+    pub wifi_ui: WifiUiSnapshot,
     pub active_input: InputTarget,
 }
 
@@ -619,14 +619,10 @@ pub fn SystemWindowView(
                                     },
                                 );
 
-                                // Connect form (passphrase is strictly masked in UI rendering)
+                                // Connect form (snapshot carries only passphrase_len, never plaintext)
                                 let s_form = Rc::clone(&sh_n);
                                 let ssid_val = wui.ssid_input.clone();
-                                let pass_masked: String = wui
-                                    .passphrase_input
-                                    .chars()
-                                    .map(|_| '*')
-                                    .collect();
+                                let pass_masked: String = "*".repeat(wui.passphrase_len);
                                 let ssid_foc = active_input == InputTarget::WifiSsid;
                                 let pass_foc = active_input == InputTarget::WifiPassphrase;
                                 let is_open = wui.open_network;
@@ -686,6 +682,13 @@ pub fn SystemWindowView(
                                             move || {
                                                 let mut sh = so.borrow_mut();
                                                 sh.wifi.open_network = !sh.wifi.open_network;
+                                                sh.wifi.clear_passphrase();
+                                                if sh.wifi.open_network
+                                                    && sh.desktop.active_input
+                                                        == InputTarget::WifiPassphrase
+                                                {
+                                                    sh.desktop.active_input = InputTarget::WifiSsid;
+                                                }
                                                 sh.notify();
                                             },
                                         );
@@ -776,6 +779,7 @@ pub fn SystemWindowView(
                                                     move || {
                                                         let mut sh = sp.borrow_mut();
                                                         sh.wifi.ssid_input = ss.clone();
+                                                        sh.wifi.clear_passphrase();
                                                         sh.wifi.open_network = sel_open;
                                                         sh.desktop.active_input = if sel_open {
                                                             InputTarget::WifiSsid

@@ -76,6 +76,7 @@ pub enum MlmeAction {
         bssid: [u8; 6],
         key_id: u8,
         gtk: [u8; 16],
+        rsc: [u8; 6],
     },
     ClearKeys,
     SetDataPortOpen(bool),
@@ -109,10 +110,13 @@ impl core::fmt::Debug for MlmeAction {
                 .field("bssid", bssid)
                 .field("tk", &"[REDACTED]")
                 .finish(),
-            Self::InstallGroupKey { bssid, key_id, .. } => f
+            Self::InstallGroupKey {
+                bssid, key_id, rsc, ..
+            } => f
                 .debug_struct("InstallGroupKey")
                 .field("bssid", bssid)
                 .field("key_id", key_id)
+                .field("rsc", rsc)
                 .field("gtk", &"[REDACTED]")
                 .finish(),
             Self::ClearKeys => f.write_str("ClearKeys"),
@@ -154,6 +158,7 @@ pub struct WifiMlme {
     retry_attempts: u32,
     last_error: Option<String>,
     data_port_open: bool,
+    pending_port_open: bool,
 }
 
 impl WifiMlme {
@@ -173,6 +178,7 @@ impl WifiMlme {
             retry_attempts: 0,
             last_error: None,
             data_port_open: false,
+            pending_port_open: false,
         }
     }
 
@@ -182,6 +188,48 @@ impl WifiMlme {
 
     pub const fn is_data_port_open(&self) -> bool {
         self.data_port_open
+    }
+
+    /// Returns `true` when the active or target connection requires WPA2/RSN link-layer protection
+    /// on ordinary data frames (both TX and RX). Never derived solely from hardware key presence.
+    pub fn requires_encryption(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|p| matches!(p.credentials, WifiCredentials::Wpa2Psk(_)))
+            || self.handshake.is_some()
+            || self
+                .active_bss
+                .as_ref()
+                .is_some_and(|b| b.security != SecurityKind::Open)
+    }
+
+    /// Commits a pending `SetDataPortOpen(true)` transition after all prerequisite hardware
+    /// actions (BSS setup, key installation) have succeeded.
+    pub fn confirm_data_port_open(&mut self) {
+        if self.pending_port_open && self.active_bss.is_some() {
+            self.pending_port_open = false;
+            self.data_port_open = true;
+            self.state = MlmeState::Connected;
+            self.retry_attempts = 0;
+            self.last_error = None;
+        }
+    }
+
+    /// Fails closed after a required hardware action fails (scan start, channel tune, BSS
+    /// configuration, key installation, or frame TX), closing the data port and retaining `reason`.
+    pub fn on_hardware_failure(&mut self, reason: &str, now_ns: u64) {
+        self.pending_port_open = false;
+        self.data_port_open = false;
+        self.rekey_deadline_ns = None;
+        self.scan_deadline_ns = None;
+        self.handshake = None;
+        self.active_bss = None;
+        if self.target.is_some() {
+            let _ = self.enter_backoff(reason, now_ns);
+        } else {
+            self.last_error = Some(String::from(reason));
+            self.state = MlmeState::Idle;
+        }
     }
 
     pub fn scan_results(&self) -> &[BssInfo] {
@@ -398,10 +446,7 @@ impl WifiMlme {
                         self.deadline_ns = now_ns.saturating_add(HANDSHAKE_TIMEOUT_NS);
                     }
                     None => {
-                        self.state = MlmeState::Connected;
-                        self.retry_attempts = 0;
-                        self.last_error = None;
-                        self.data_port_open = true;
+                        self.pending_port_open = true;
                         actions.push(MlmeAction::SetDataPortOpen(true));
                     }
                 }
@@ -477,14 +522,12 @@ impl WifiMlme {
                         bssid,
                         key_id: gtk.key_id,
                         gtk: gtk.key,
+                        rsc: gtk.rsc,
                     });
                 }
                 self.rekey_deadline_ns = None;
-                self.state = MlmeState::Connected;
-                self.retry_attempts = 0;
-                self.last_error = None;
                 if !self.data_port_open {
-                    self.data_port_open = true;
+                    self.pending_port_open = true;
                     actions.push(MlmeAction::SetDataPortOpen(true));
                 }
                 actions
@@ -505,6 +548,7 @@ impl WifiMlme {
                         bssid,
                         key_id: gtk.key_id,
                         gtk: gtk.key,
+                        rsc: gtk.rsc,
                     },
                 ]
             }
@@ -648,6 +692,7 @@ impl WifiMlme {
     fn teardown_active(&mut self, send_deauth: bool, reason: Option<&str>) -> Vec<MlmeAction> {
         let mut actions = Vec::new();
         self.rekey_deadline_ns = None;
+        self.pending_port_open = false;
         if self.data_port_open {
             self.data_port_open = false;
             actions.push(MlmeAction::SetDataPortOpen(false));

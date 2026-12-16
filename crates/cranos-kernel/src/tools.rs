@@ -72,7 +72,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Run a workspace build or disposable Linux guest. action=run waits, start detaches, window opens an interactive Linux guest (omit cmd for Linux sketch pad). status/cancel/pin/unpin require build_id; pinned lists pinned builds; backends lists available build backends. Optional backend: auto (default), linux_guest, or native_process (cmd: 'build', 'build --exec', 'build --sandbox', or 'build --frozen SHA256 [--exec]' with no RAM inputs). inputs: newline-separated relative /ram paths (default non-app /ram files; empty string imports none). Returns build_id and /work/out files with size, kind, and SHA256. Declare kernel_output only for an explicit kernel build.","name":"vm_exec","parameters":{"properties":{"action":{"type":"string","enum":["run","start","window","status","cancel","pin","unpin","pinned","backends"]},"backend":{"type":"string","enum":["auto","linux_guest","native_process"]},"build_id":{"type":"integer"},"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"inputs":{"type":"string"},"kernel":{"type":"string"},"kernel_output":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Fetch an http:// or https:// URL over bare-metal TLS 1.3 (Mozilla root CA verified) and extract clean Markdown text.","name":"web_fetch","parameters":{"properties":{"max_chars":{"type":"integer"},"url":{"type":"string"}},"required":["url"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Search the live web over bare-metal TLS 1.3. engine: auto (default), ddg, wikipedia, github, or searxng.","name":"web_search","parameters":{"properties":{"engine":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Manage bare-metal Wi-Fi interface (Intel AX200). action: status (default), scan, connect (ssid + optional passphrase/open/saved/save/auto_connect), disconnect, forget (ssid). Strictly redacted; never returns passphrases or keys.","name":"wifi","parameters":{"properties":{"action":{"type":"string","enum":["status","scan","connect","disconnect","forget"]},"auto_connect":{"type":"boolean"},"open":{"type":"boolean"},"passphrase":{"type":"string"},"save":{"type":"boolean"},"saved":{"type":"boolean"},"ssid":{"type":"string"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Manage bare-metal Wi-Fi interface (Intel AX200). action: status (default), scan, connect (ssid with saved=true or open=true; WPA2 passphrases are entered via the masked Network Settings UI or POST /wifi/connect, never in LLM transcripts), disconnect, forget (ssid). Strictly redacted; never returns passphrases or keys.","name":"wifi","parameters":{"properties":{"action":{"type":"string","enum":["status","scan","connect","disconnect","forget"]},"auto_connect":{"type":"boolean"},"open":{"type":"boolean"},"save":{"type":"boolean"},"saved":{"type":"boolean"},"ssid":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
     r#"{"description":"List all offline Kiwix .zim archives discovered on mounted NVMe/SATA ext4 and NTFS disks.","name":"zim_list","parameters":{"properties":{"rescan":{"type":"boolean"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Read an article from an offline Kiwix .zim archive as clean Markdown (supports offset pagination, Zstd and XZ/LZMA2 decompression).","name":"zim_read","parameters":{"properties":{"archive":{"type":"string"},"max_chars":{"type":"integer"},"offset":{"type":"integer"},"path":{"type":"string"}},"required":["archive","path"],"type":"object"},"type":"function"}"#,
@@ -1093,15 +1093,17 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     let save = extract_json_bool(json_payload, "save").unwrap_or(false);
                     let auto_connect =
                         extract_json_bool(json_payload, "auto_connect").unwrap_or(false);
-                    let op = if saved {
+                    let op = if extract_json_str(json_payload, "passphrase").is_some() {
+                        Err(String::from(
+                            "WPA2 passphrases are not accepted via the LLM wifi tool to avoid retaining secrets in model transcripts; use System Settings -> Network & Wi-Fi or POST /wifi/connect",
+                        ))
+                    } else if saved {
                         crate::wifi::connect_saved(&ssid)
                     } else if open {
                         crate::wifi::connect_open(&ssid, save, auto_connect)
-                    } else if let Some(pass) = extract_json_str(json_payload, "passphrase") {
-                        crate::wifi::connect_wpa2(&ssid, &pass, save, auto_connect)
                     } else {
                         Err(String::from(
-                            "missing passphrase, open=true, or saved=true for wifi connect",
+                            "specify saved=true or open=true for wifi tool connect (use System Settings UI or POST /wifi/connect for WPA2 passphrases)",
                         ))
                     };
                     op.map(|()| crate::wifi::status_json())

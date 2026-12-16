@@ -3343,7 +3343,14 @@ fn kernel_main(
                             desktop::InputTarget::None => {}
                         },
                         KeyCode::Escape => {
-                            shared.borrow_mut().actions.push(UiAction::StopGeneration);
+                            let mut s = shared.borrow_mut();
+                            if s.desktop.active_input == desktop::InputTarget::WifiPassphrase {
+                                s.wifi.clear_passphrase();
+                                s.desktop.active_input = desktop::InputTarget::None;
+                                s.notify();
+                            } else {
+                                s.actions.push(UiAction::StopGeneration);
+                            }
                         }
                         KeyCode::F1 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleThinking);
@@ -3717,11 +3724,12 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::WifiConnect => {
-                    let (ssid, pass, open, save, auto_connect) = {
+                    let (ssid, mut pass, open, save, auto_connect) = {
                         let mut s = shared.borrow_mut();
-                        let pass = core::mem::take(&mut s.wifi.passphrase_input);
+                        let pass = s.wifi.take_passphrase();
                         (
-                            s.wifi.ssid_input.trim().to_string(),
+                            // Preserve exact IEEE 802.11 SSID (spaces may be significant).
+                            s.wifi.ssid_input.clone(),
                             pass,
                             s.wifi.open_network,
                             s.wifi.save_profile,
@@ -3733,6 +3741,12 @@ fn kernel_main(
                     } else {
                         wifi::connect_wpa2(&ssid, &pass, save, auto_connect)
                     };
+                    unsafe {
+                        for b in pass.as_bytes_mut() {
+                            core::ptr::write_volatile(b, 0);
+                        }
+                    }
+                    drop(pass);
                     let msg = match res {
                         Ok(()) => format!("Connecting to '{ssid}'..."),
                         Err(err) => format!("Wi-Fi connect failed: {err}"),
@@ -3748,6 +3762,7 @@ fn kernel_main(
                         Err(err) => format!("Wi-Fi connect failed: {err}"),
                     };
                     let mut s = shared.borrow_mut();
+                    s.wifi.clear_passphrase();
                     s.wifi.status_msg = msg.clone();
                     s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();
@@ -3758,6 +3773,7 @@ fn kernel_main(
                         Err(err) => format!("Wi-Fi disconnect failed: {err}"),
                     };
                     let mut s = shared.borrow_mut();
+                    s.wifi.clear_passphrase();
                     s.wifi.status_msg = msg.clone();
                     s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();

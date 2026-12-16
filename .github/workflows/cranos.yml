@@ -89,6 +89,8 @@ jobs:
           "$RUNNER_TEMP/build_job"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/gpu_status.rs -o "$RUNNER_TEMP/gpu_status"
           "$RUNNER_TEMP/gpu_status"
+          rustc +nightly --edition 2024 --test crates/cranos-kernel/src/wifi/rings.rs -o "$RUNNER_TEMP/wifi_rings"
+          "$RUNNER_TEMP/wifi_rings"
       - run: cargo +nightly test -p cranos-llm --test quant_simd_parity
       - run: clang --target=x86_64-unknown-linux-gnu -ffreestanding -fsyntax-only scripts/cranos_builder_init.c
       - run: bash scripts/build.sh

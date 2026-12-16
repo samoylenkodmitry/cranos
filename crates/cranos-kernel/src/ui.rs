@@ -158,7 +158,19 @@ pub enum UiAction {
     Reboot,
 }
 
-#[derive(Clone, Default)]
+/// Redacted UI snapshot of the Network & Wi-Fi form. Holds only `passphrase_len` (never the
+/// plaintext passphrase) so render/layout snapshots cannot retain secret material.
+#[derive(Clone, Default, Debug)]
+pub struct WifiUiSnapshot {
+    pub ssid_input: String,
+    pub passphrase_len: usize,
+    pub open_network: bool,
+    pub save_profile: bool,
+    pub auto_connect: bool,
+    pub status_msg: String,
+}
+
+#[derive(Default)]
 pub struct WifiUiState {
     pub ssid_input: String,
     pub passphrase_input: String,
@@ -166,6 +178,46 @@ pub struct WifiUiState {
     pub save_profile: bool,
     pub auto_connect: bool,
     pub status_msg: String,
+}
+
+impl core::fmt::Debug for WifiUiState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WifiUiState")
+            .field("ssid_input", &self.ssid_input)
+            .field("passphrase_len", &self.passphrase_input.chars().count())
+            .field("open_network", &self.open_network)
+            .field("save_profile", &self.save_profile)
+            .field("auto_connect", &self.auto_connect)
+            .field("status_msg", &self.status_msg)
+            .finish()
+    }
+}
+
+impl WifiUiState {
+    pub fn clear_passphrase(&mut self) {
+        // Zeroize live bytes before clearing so prior keystrokes do not linger in the buffer.
+        unsafe {
+            for b in self.passphrase_input.as_bytes_mut() {
+                core::ptr::write_volatile(b, 0);
+            }
+        }
+        self.passphrase_input.clear();
+    }
+
+    pub fn take_passphrase(&mut self) -> String {
+        core::mem::take(&mut self.passphrase_input)
+    }
+
+    pub fn redacted_snapshot(&self) -> WifiUiSnapshot {
+        WifiUiSnapshot {
+            ssid_input: self.ssid_input.clone(),
+            passphrase_len: self.passphrase_input.chars().count(),
+            open_network: self.open_network,
+            save_profile: self.save_profile,
+            auto_connect: self.auto_connect,
+            status_msg: self.status_msg.clone(),
+        }
+    }
 }
 
 pub struct UiShared {
@@ -2067,7 +2119,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     (
                                         sh_b.system_tab,
                                         sh_b.storage_snapshot.clone(),
-                                        sh_b.wifi.clone(),
+                                        sh_b.wifi.redacted_snapshot(),
                                         sh_b.desktop.active_input,
                                     )
                                 };

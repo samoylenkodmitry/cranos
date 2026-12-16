@@ -1,23 +1,20 @@
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_runtime::net_iface::LinkKind;
+use cranos_runtime::wifi::controller::WifiController;
 use cranos_runtime::wifi::crypto::hmac_sha1;
-use cranos_runtime::wifi::mlme::{MlmeAction, MlmeState, WifiMlme};
 use cranos_runtime::wifi::profile::{WifiProfile, WifiProfileStore};
 
 use crate::net::{self, NetDevice};
 use crate::sync::SpinMutex;
-use crate::wifi::ax200::{Ax200Hw, RxEvent};
+use crate::wifi::ax200::Ax200Hw;
 use crate::wifi::store;
 use crate::{cpu, kprintln};
-
-const MAX_RX_ETH_QUEUE: usize = 128;
 
 #[derive(Clone, Debug)]
 pub struct WifiScanEntry {
@@ -65,11 +62,7 @@ impl WifiInterfaceInfo {
         Self {
             available: false,
             airgap_blocked,
-            state: if airgap_blocked {
-                "airgap"
-            } else {
-                "unavailable"
-            },
+            state: "unavailable",
             data_port_open: false,
             mac: [0; 6],
             fw_version: String::new(),
@@ -91,18 +84,16 @@ impl WifiInterfaceInfo {
 }
 
 struct WifiService {
-    hw: Ax200Hw,
-    mlme: WifiMlme,
+    ctrl: WifiController<Ax200Hw>,
     store: WifiProfileStore,
-    rx_eth_queue: VecDeque<Vec<u8>>,
     pending_autoconnect: bool,
-    last_hw_error: Option<String>,
 }
 
 static WIFI_STATE: SpinMutex<Option<WifiService>> = SpinMutex::new(None);
 static WIFI_INIT_ERROR: SpinMutex<Option<String>> = SpinMutex::new(None);
-static WIFI_AIRGAP_BLOCKED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static WIFI_AIRGAP_BLOCKED: AtomicBool = AtomicBool::new(false);
+static WIFI_STOPPED: AtomicBool = AtomicBool::new(false);
+static WIFI_DMA_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn cpu_has_rdrand() -> bool {
@@ -122,11 +113,71 @@ fn cpu_has_rdrand() -> bool {
     (ecx & (1 << 30)) != 0
 }
 
+fn cpu_has_rdseed() -> bool {
+    let max_leaf: u32;
+    unsafe {
+        asm!(
+            "push rbx",
+            "xor eax, eax",
+            "cpuid",
+            "pop rbx",
+            out("eax") max_leaf,
+            out("ecx") _,
+            out("edx") _,
+            options(nomem)
+        );
+    }
+    if max_leaf < 7 {
+        return false;
+    }
+    let ebx: u32;
+    unsafe {
+        asm!(
+            "push rbx",
+            "mov eax, 7",
+            "xor ecx, ecx",
+            "cpuid",
+            "mov {ebx_out:e}, ebx",
+            "pop rbx",
+            ebx_out = out(reg) ebx,
+            out("eax") _,
+            out("ecx") _,
+            out("edx") _,
+            options(nomem)
+        );
+    }
+    (ebx & (1 << 18)) != 0
+}
+
+fn read_rdseed64() -> Option<u64> {
+    if !cpu_has_rdseed() {
+        return None;
+    }
+    for _ in 0..32 {
+        let mut val: u64;
+        let ok: u8;
+        unsafe {
+            asm!(
+                "rdseed {val}",
+                "setc {ok}",
+                val = out(reg) val,
+                ok = out(reg_byte) ok,
+                options(nomem, nostack)
+            );
+        }
+        if ok != 0 {
+            return Some(val);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
 fn read_rdrand64() -> Option<u64> {
     if !cpu_has_rdrand() {
         return None;
     }
-    for _ in 0..16 {
+    for _ in 0..32 {
         let mut val: u64;
         let ok: u8;
         unsafe {
@@ -141,17 +192,24 @@ fn read_rdrand64() -> Option<u64> {
         if ok != 0 {
             return Some(val);
         }
+        core::hint::spin_loop();
     }
     None
 }
 
-// Mixes hardware RDRAND (when available), RDTSC monotonic time, STA MAC, and an atomic
-// counter through HMAC-SHA1 to produce a fresh 32-byte WPA2 SNonce.
-fn generate_snonce(sta_mac: [u8; 6]) -> [u8; 32] {
+fn read_hw_rng64() -> Option<u64> {
+    read_rdseed64().or_else(read_rdrand64)
+}
+
+/// Generates a 32-byte WPA2 SNonce strictly from hardware entropy (`RDSEED` / `RDRAND`) mixed
+/// through HMAC-SHA1 with STA MAC, monotonic counter, and timestamp. Fails closed if hardware
+/// randomness is unavailable (never falls back to predictable time-only nonces).
+fn generate_snonce(sta_mac: [u8; 6]) -> Result<[u8; 32], String> {
     let mut seed = [0u8; 64];
     for chunk in seed[..32].chunks_exact_mut(8) {
-        let v =
-            read_rdrand64().unwrap_or_else(|| cpu::now_nanos().wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let v = read_hw_rng64().ok_or_else(|| {
+            String::from("hardware RNG (RDSEED/RDRAND) unavailable for WPA2 SNonce")
+        })?;
         chunk.copy_from_slice(&v.to_le_bytes());
     }
     seed[32..40].copy_from_slice(&cpu::now_nanos().to_le_bytes());
@@ -162,157 +220,23 @@ fn generate_snonce(sta_mac: [u8; 6]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out[..20].copy_from_slice(&d1);
     out[20..32].copy_from_slice(&d2[..12]);
-    out
+    Ok(out)
 }
 
 impl WifiService {
-    fn execute_actions(&mut self, actions: Vec<MlmeAction>) {
-        for action in actions {
-            match action {
-                MlmeAction::StartScan { channels } => {
-                    if let Err(err) = self.hw.start_scan(&channels) {
-                        kprintln!("[wifi] start_scan failed: {err}");
-                        self.last_hw_error = Some(err);
-                    }
-                }
-                MlmeAction::TuneChannel { channel, freq_mhz } => {
-                    if let Some(bss) = self.mlme.active_bss().cloned() {
-                        if let Err(err) = self.hw.tune_and_prepare_bss(
-                            bss.bssid,
-                            channel,
-                            freq_mhz,
-                            bss.beacon_interval,
-                        ) {
-                            kprintln!("[wifi] tune_and_prepare_bss failed: {err}");
-                            self.last_hw_error = Some(err);
-                        }
-                    }
-                }
-                MlmeAction::ConfigureBss { bssid, aid } => {
-                    let bi = self.mlme.active_bss().map_or(100, |b| b.beacon_interval);
-                    if let Err(err) = self.hw.configure_associated(bssid, aid, bi) {
-                        kprintln!("[wifi] configure_associated failed: {err}");
-                        self.last_hw_error = Some(err);
-                    }
-                }
-                MlmeAction::SendMgmt(frame) => {
-                    let _ = self.hw.send_mgmt(&frame);
-                }
-                MlmeAction::SendEapol { dst_mac, payload } => {
-                    let protected = self.hw.is_ptk_installed();
-                    let _ = self.hw.send_eapol(dst_mac, &payload, protected);
-                }
-                MlmeAction::InstallPairwiseKey { tk, .. } => {
-                    if let Err(err) = self.hw.install_pairwise_key(tk) {
-                        kprintln!("[wifi] install_pairwise_key failed: {err}");
-                        self.last_hw_error = Some(err);
-                    }
-                }
-                MlmeAction::InstallGroupKey { key_id, gtk, .. } => {
-                    if let Err(err) = self.hw.install_group_key(key_id, gtk) {
-                        kprintln!("[wifi] install_group_key failed: {err}");
-                        self.last_hw_error = Some(err);
-                    }
-                }
-                MlmeAction::ClearKeys => {
-                    self.hw.clear_keys();
-                }
-                MlmeAction::SetDataPortOpen(open) => {
-                    if open {
-                        self.last_hw_error = None;
-                        if let Some(bss) = self.mlme.active_bss() {
-                            kprintln!(
-                                "[wifi] Data port OPEN: ssid='{}' ch={} ({} MHz) rssi={} dBm sec={}",
-                                bss.ssid,
-                                bss.channel,
-                                bss.freq_mhz,
-                                bss.rssi_dbm,
-                                bss.security.as_str()
-                            );
-                        }
-                    } else {
-                        kprintln!("[wifi] Data port CLOSED");
-                    }
-                }
-            }
-        }
-
-        // Tear down firmware PHY/MAC/STA contexts only after any polite Deauth has been sent.
-        if self.mlme.active_bss().is_none() && self.hw.has_active_bss() {
-            self.hw.teardown_bss();
-        }
-    }
-
     fn poll_once(&mut self, now_ns: u64) {
-        let mut events = Vec::new();
-        self.hw.poll_events(&mut events);
-        for ev in events {
-            match ev {
-                RxEvent::BeaconOrProbe {
-                    frame,
-                    freq_mhz,
-                    rssi_dbm,
-                } => {
-                    self.mlme
-                        .on_beacon_or_probe(&frame, freq_mhz, rssi_dbm, now_ns);
-                }
-                RxEvent::Mgmt { frame } => {
-                    let actions = self.mlme.on_mgmt_frame(&frame, now_ns);
-                    if !actions.is_empty() {
-                        self.execute_actions(actions);
-                    }
-                }
-                RxEvent::Eapol { src_mac, payload } => {
-                    let actions = self.mlme.on_eapol_frame(src_mac, &payload, now_ns);
-                    if !actions.is_empty() {
-                        self.execute_actions(actions);
-                    }
-                }
-                RxEvent::EthData(eth) => {
-                    if self.mlme.is_data_port_open() && self.rx_eth_queue.len() < MAX_RX_ETH_QUEUE {
-                        self.rx_eth_queue.push_back(eth);
-                    }
-                }
-                RxEvent::ScanComplete => {
-                    let actions = self.mlme.on_scan_complete(now_ns);
-                    if !actions.is_empty() {
-                        self.execute_actions(actions);
-                    }
-                    if self.pending_autoconnect && self.mlme.state() == MlmeState::Idle {
-                        self.pending_autoconnect = false;
-                        self.try_autoconnect_from_scan(now_ns);
-                    }
-                }
-                RxEvent::BeaconLoss => {
-                    let actions = self.mlme.on_beacon_loss(now_ns);
-                    if !actions.is_empty() {
-                        self.execute_actions(actions);
-                    }
-                }
-                RxEvent::HwError => {
-                    self.last_hw_error = Some(String::from("AX200 firmware error interrupt"));
-                    let actions = self.mlme.on_beacon_loss(now_ns);
-                    if !actions.is_empty() {
-                        self.execute_actions(actions);
-                    }
-                }
-            }
-        }
-
-        let next_nonce = if self.mlme.state() == MlmeState::Backoff {
-            Some(generate_snonce(self.hw.mac()))
-        } else {
-            None
-        };
-        let tick_actions = self.mlme.tick(now_ns, next_nonce);
-        if !tick_actions.is_empty() {
-            self.execute_actions(tick_actions);
+        let mac = self.ctrl.hw().mac();
+        let scan_done_idle = self.ctrl.poll_once(now_ns, || generate_snonce(mac));
+        if scan_done_idle && self.pending_autoconnect {
+            self.pending_autoconnect = false;
+            self.try_autoconnect_from_scan(now_ns);
         }
     }
 
     fn try_autoconnect_from_scan(&mut self, now_ns: u64) {
         let ssids: Vec<&str> = self
-            .mlme
+            .ctrl
+            .mlme()
             .scan_results()
             .iter()
             .map(|b| b.ssid.as_str())
@@ -320,17 +244,18 @@ impl WifiService {
         let Some(profile) = self.store.best_match_for_ssids(ssids).cloned() else {
             return;
         };
+        let snonce = match generate_snonce(self.ctrl.hw().mac()) {
+            Ok(n) => n,
+            Err(err) => {
+                kprintln!("[wifi] Auto-connect aborted: {err}");
+                return;
+            }
+        };
         kprintln!(
             "[wifi] Auto-connecting saved profile: {}",
             profile.redacted_summary()
         );
-        let snonce = generate_snonce(self.hw.mac());
-        let actions = self.mlme.connect(profile, snonce, now_ns);
-        self.execute_actions(actions);
-    }
-
-    fn is_encrypted_link(&self) -> bool {
-        self.hw.is_ptk_installed()
+        self.ctrl.connect(profile, snonce, now_ns);
     }
 }
 
@@ -367,54 +292,64 @@ impl NetDevice for Ax200NetDevice {
     }
 
     fn link_status(&self) -> (bool, u32, bool) {
+        if WIFI_STOPPED.load(Ordering::Acquire) {
+            return (false, 0, false);
+        }
         let guard = WIFI_STATE.lock();
         let Some(svc) = guard.as_ref() else {
             return (false, 0, false);
         };
-        let open = svc.mlme.is_data_port_open();
+        let open = svc.ctrl.is_data_port_open();
         (open, if open { 54 } else { 0 }, true)
     }
 
     fn set_promisc(&self, _enable: bool) {}
 
     fn send_frame(&mut self, frame: &[u8]) -> bool {
+        if WIFI_STOPPED.load(Ordering::Acquire) {
+            return false;
+        }
         let mut guard = WIFI_STATE.lock();
         let Some(svc) = guard.as_mut() else {
             return false;
         };
-        if !svc.mlme.is_data_port_open() {
-            return false;
-        }
-        let encrypted = svc.is_encrypted_link();
-        svc.hw.send_eth_frame(frame, encrypted)
+        svc.ctrl.send_eth_frame(frame)
     }
 
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize> {
+        if WIFI_STOPPED.load(Ordering::Acquire) {
+            return None;
+        }
         let mut guard = WIFI_STATE.lock();
         let svc = guard.as_mut()?;
-        if svc.rx_eth_queue.is_empty() {
+        if svc.ctrl.rx_queue_len() == 0 {
             svc.poll_once(cpu::now_nanos());
         }
-        let frame = svc.rx_eth_queue.pop_front()?;
+        let frame = svc.ctrl.pop_rx_eth()?;
         let n = frame.len().min(out.len());
         out[..n].copy_from_slice(&frame[..n]);
         Some(n)
     }
 
     fn counters(&self) -> (u64, u64) {
+        if WIFI_STOPPED.load(Ordering::Acquire) {
+            return (0, 0);
+        }
         let guard = WIFI_STATE.lock();
-        guard.as_ref().map_or((0, 0), |svc| svc.hw.counters())
+        guard
+            .as_ref()
+            .map_or((0, 0), |svc| svc.ctrl.hw().counters())
     }
 
     fn shutdown_dma(&self) {
-        let mut guard = WIFI_STATE.lock();
-        if let Some(svc) = guard.as_mut() {
-            svc.hw.shutdown_dma();
-        }
+        // Delegates to the single idempotent, non-blocking shutdown path shared with cpu::reboot().
+        shutdown_for_reboot();
     }
 }
 
 pub fn init(pml4_phys: u64, airgap_mode: bool) -> bool {
+    WIFI_STOPPED.store(false, Ordering::Release);
+    WIFI_DMA_SHUTDOWN.store(false, Ordering::Release);
     if airgap_mode {
         WIFI_AIRGAP_BLOCKED.store(true, Ordering::Release);
         kprintln!("[wifi] Airgap mode active — wireless hardware probe disabled");
@@ -437,21 +372,16 @@ pub fn init(pml4_phys: u64, airgap_mode: bool) -> bool {
         mmio_base: hw.mmio_base(),
         mac: hw.mac(),
     };
-    let mac = hw.mac();
     let profile_store = store::restore_profiles();
     let has_autoconnect = profile_store.profiles().iter().any(|p| p.auto_connect);
     let mut svc = WifiService {
-        hw,
-        mlme: WifiMlme::new(mac),
+        ctrl: WifiController::new(hw),
         store: profile_store,
-        rx_eth_queue: VecDeque::new(),
         pending_autoconnect: has_autoconnect,
-        last_hw_error: None,
     };
 
     if has_autoconnect {
-        let actions = svc.mlme.start_scan(cpu::now_nanos());
-        svc.execute_actions(actions);
+        svc.ctrl.start_scan(cpu::now_nanos());
     }
 
     // Store WifiService and drop WIFI_STATE lock BEFORE registering into net::NET_STATE
@@ -465,12 +395,24 @@ pub fn init(pml4_phys: u64, airgap_mode: bool) -> bool {
         );
         true
     } else {
-        kprintln!("[wifi] Failed to register AX200 with network stack");
+        // Roll back live hardware cleanly so no orphan DMA device remains in WIFI_STATE.
+        WIFI_STOPPED.store(true, Ordering::Release);
+        if let Some(mut rolled_back) = WIFI_STATE.lock().take() {
+            rolled_back.ctrl.hw_mut().teardown_bss();
+            rolled_back.ctrl.hw_mut().shutdown_dma();
+            WIFI_DMA_SHUTDOWN.store(true, Ordering::Release);
+        }
+        let err = String::from("failed to register AX200 with network stack");
+        kprintln!("[wifi] {err}; rolled back DMA state");
+        *WIFI_INIT_ERROR.lock() = Some(err);
         false
     }
 }
 
 pub fn poll_tick() {
+    if WIFI_STOPPED.load(Ordering::Acquire) {
+        return;
+    }
     let mut guard = WIFI_STATE.lock();
     if let Some(svc) = guard.as_mut() {
         svc.poll_once(cpu::now_nanos());
@@ -478,12 +420,14 @@ pub fn poll_tick() {
 }
 
 pub fn request_scan() -> Result<(), String> {
+    if WIFI_STOPPED.load(Ordering::Acquire) {
+        return Err(String::from("Wi-Fi device is stopped"));
+    }
     let mut guard = WIFI_STATE.lock();
     let svc = guard
         .as_mut()
         .ok_or_else(|| String::from("Wi-Fi interface not available"))?;
-    let actions = svc.mlme.start_scan(cpu::now_nanos());
-    svc.execute_actions(actions);
+    svc.ctrl.start_scan(cpu::now_nanos());
     Ok(())
 }
 
@@ -504,6 +448,9 @@ pub fn connect_open(ssid: &str, save: bool, auto_connect: bool) -> Result<(), St
 }
 
 pub fn connect_saved(ssid: &str) -> Result<(), String> {
+    if WIFI_STOPPED.load(Ordering::Acquire) {
+        return Err(String::from("Wi-Fi device is stopped"));
+    }
     let mut guard = WIFI_STATE.lock();
     let svc = guard
         .as_mut()
@@ -513,75 +460,78 @@ pub fn connect_saved(ssid: &str) -> Result<(), String> {
         .find(ssid)
         .cloned()
         .ok_or_else(|| String::from("saved Wi-Fi profile not found"))?;
+    let snonce = generate_snonce(svc.ctrl.hw().mac())?;
     svc.pending_autoconnect = false;
-    let snonce = generate_snonce(svc.hw.mac());
     kprintln!(
         "[wifi] Connecting saved profile: {}",
         profile.redacted_summary()
     );
-    let actions = svc.mlme.connect(profile, snonce, cpu::now_nanos());
-    svc.execute_actions(actions);
+    svc.ctrl.connect(profile, snonce, cpu::now_nanos());
     Ok(())
 }
 
 fn connect_profile(profile: WifiProfile, save: bool) -> Result<(), String> {
+    if WIFI_STOPPED.load(Ordering::Acquire) {
+        return Err(String::from("Wi-Fi device is stopped"));
+    }
     let mut guard = WIFI_STATE.lock();
     let svc = guard
         .as_mut()
         .ok_or_else(|| String::from("Wi-Fi interface not available"))?;
+    let snonce = generate_snonce(svc.ctrl.hw().mac())?;
     if save {
-        svc.store.upsert(profile.clone()).map_err(String::from)?;
-        store::persist_profiles(&svc.store)?;
+        store::stage_upsert(&mut svc.store, profile.clone())?;
     }
     svc.pending_autoconnect = false;
-    let snonce = generate_snonce(svc.hw.mac());
     kprintln!("[wifi] Connecting: {}", profile.redacted_summary());
-    let actions = svc.mlme.connect(profile, snonce, cpu::now_nanos());
-    svc.execute_actions(actions);
+    svc.ctrl.connect(profile, snonce, cpu::now_nanos());
     Ok(())
 }
 
 pub fn disconnect() -> Result<(), String> {
+    if WIFI_STOPPED.load(Ordering::Acquire) {
+        return Err(String::from("Wi-Fi device is stopped"));
+    }
     let mut guard = WIFI_STATE.lock();
     let svc = guard
         .as_mut()
         .ok_or_else(|| String::from("Wi-Fi interface not available"))?;
     svc.pending_autoconnect = false;
-    svc.rx_eth_queue.clear();
-    let actions = svc.mlme.disconnect();
-    svc.execute_actions(actions);
+    svc.ctrl.disconnect(cpu::now_nanos());
     Ok(())
 }
 
 pub fn forget_profile(ssid: &str) -> Result<bool, String> {
+    if WIFI_STOPPED.load(Ordering::Acquire) {
+        return Err(String::from("Wi-Fi device is stopped"));
+    }
     let mut guard = WIFI_STATE.lock();
     let svc = guard
         .as_mut()
         .ok_or_else(|| String::from("Wi-Fi interface not available"))?;
-    let removed = svc.store.remove(ssid);
-    if removed {
-        store::persist_profiles(&svc.store)?;
-    }
-    Ok(removed)
+    store::stage_forget(&mut svc.store, ssid)
 }
 
 pub fn status_info() -> WifiInterfaceInfo {
+    if WIFI_STOPPED.load(Ordering::Acquire) {
+        return WifiInterfaceInfo::unavailable(false, Some(String::from("Wi-Fi device stopped")));
+    }
     let guard = WIFI_STATE.lock();
     let Some(svc) = guard.as_ref() else {
         let airgap = WIFI_AIRGAP_BLOCKED.load(Ordering::Acquire);
         let init_err = WIFI_INIT_ERROR.lock().clone();
         return WifiInterfaceInfo::unavailable(airgap, init_err);
     };
-    let snap = svc.mlme.status();
-    let (tx_packets, rx_packets) = svc.hw.counters();
-    let (tx_errors, rx_ccmp_errors, rx_replays) = svc.hw.error_counters();
+    let snap = svc.ctrl.status();
+    let (tx_packets, rx_packets) = svc.ctrl.hw().counters();
+    let (tx_errors, rx_ccmp_errors, rx_replays) = svc.ctrl.hw().error_counters();
     WifiInterfaceInfo {
         available: true,
         airgap_blocked: false,
         state: snap.state.as_str(),
         data_port_open: snap.data_port_open,
-        mac: svc.hw.mac(),
-        fw_version: String::from(svc.hw.firmware_version()),
+        mac: svc.ctrl.hw().mac(),
+        fw_version: String::from(svc.ctrl.hw().firmware_version()),
         ssid: snap.ssid,
         bssid: snap.bssid,
         channel: snap.channel,
@@ -589,7 +539,7 @@ pub fn status_info() -> WifiInterfaceInfo {
         rssi_dbm: snap.rssi_dbm,
         security: snap.security.map(|s| s.as_str()),
         retry_attempts: snap.retry_attempts,
-        last_error: snap.last_error.or_else(|| svc.last_hw_error.clone()),
+        last_error: snap.last_error,
         tx_packets,
         rx_packets,
         tx_errors,
@@ -599,11 +549,15 @@ pub fn status_info() -> WifiInterfaceInfo {
 }
 
 pub fn scan_results() -> Vec<WifiScanEntry> {
+    if WIFI_STOPPED.load(Ordering::Acquire) {
+        return Vec::new();
+    }
     let guard = WIFI_STATE.lock();
     let Some(svc) = guard.as_ref() else {
         return Vec::new();
     };
-    svc.mlme
+    svc.ctrl
+        .mlme()
         .scan_results()
         .iter()
         .map(|b| WifiScanEntry {
@@ -620,6 +574,9 @@ pub fn scan_results() -> Vec<WifiScanEntry> {
 }
 
 pub fn saved_profiles() -> Vec<WifiSavedProfileSummary> {
+    if WIFI_STOPPED.load(Ordering::Acquire) {
+        return Vec::new();
+    }
     let guard = WIFI_STATE.lock();
     let Some(svc) = guard.as_ref() else {
         return Vec::new();
@@ -735,11 +692,21 @@ pub fn status_json() -> String {
     )
 }
 
+/// Single idempotent, bounded, non-blocking shutdown path for AX200 DMA quiesce.
+/// Marks the Wi-Fi device stopped first so `poll_tick` and `Ax200NetDevice` can never touch
+/// hardware afterward, and uses `try_lock` so a panic/fault reboot can never deadlock.
 pub fn shutdown_for_reboot() {
-    if let Some(mut guard) = WIFI_STATE.try_lock()
-        && let Some(svc) = guard.as_mut()
-    {
-        svc.hw.teardown_bss();
-        svc.hw.shutdown_dma();
+    WIFI_STOPPED.store(true, Ordering::Release);
+    if WIFI_DMA_SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(mut guard) = WIFI_STATE.try_lock() {
+        if WIFI_DMA_SHUTDOWN.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(mut svc) = guard.take() {
+            svc.ctrl.hw_mut().teardown_bss();
+            svc.ctrl.hw_mut().shutdown_dma();
+        }
     }
 }

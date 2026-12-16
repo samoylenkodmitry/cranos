@@ -46,6 +46,7 @@ pub struct UiVramSlice {
 }
 
 static LLM_MODEL_LOADED: AtomicBool = AtomicBool::new(false);
+static LLM_GPU_ATTACHED: AtomicBool = AtomicBool::new(false);
 static LLM_COMPUTE_BUSY: AtomicBool = AtomicBool::new(false);
 static OPT_IN_UI_POOL_MIB: AtomicU32 = AtomicU32::new(0);
 static GOP_BUMP_OFF: AtomicU64 = AtomicU64::new(0);
@@ -53,9 +54,24 @@ static ARENA_UI_USED_BYTES: AtomicU64 = AtomicU64::new(0);
 static YIELDS_DURING_LLM: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_llm_loaded(loaded: bool) {
+    set_llm_loaded_with_backend(loaded, loaded);
+}
+
+pub fn set_llm_loaded_with_backend(loaded: bool, gpu_attached: bool) {
     LLM_MODEL_LOADED.store(loaded, Ordering::Release);
+    LLM_GPU_ATTACHED.store(loaded && gpu_attached, Ordering::Release);
     if !loaded {
         ARENA_UI_USED_BYTES.store(0, Ordering::Release);
+    }
+}
+
+pub fn llm_backend_str() -> &'static str {
+    if !LLM_MODEL_LOADED.load(Ordering::Acquire) {
+        "none"
+    } else if LLM_GPU_ATTACHED.load(Ordering::Acquire) {
+        "gpu"
+    } else {
+        "cpu"
     }
 }
 
@@ -205,9 +221,11 @@ pub fn status_json() -> String {
         0
     };
     format!(
-        "{{\"mode\":\"{}\",\"llm_loaded\":{},\"llm_compute_busy\":{},\"gop_scratch_va\":\"{:#x}\",\"gop_scratch_kib\":{},\"gop_scratch_used_kib\":{},\"opt_in_ui_pool_mib\":{},\"arena_ui_used_kib\":{},\"arena_free_mib\":{},\"yields_during_llm\":{}}}\n",
+        "{{\"mode\":\"{}\",\"llm_loaded\":{},\"gpu_attached\":{},\"backend\":\"{}\",\"llm_compute_busy\":{},\"gop_scratch_va\":\"{:#x}\",\"gop_scratch_kib\":{},\"gop_scratch_used_kib\":{},\"opt_in_ui_pool_mib\":{},\"arena_ui_used_kib\":{},\"arena_free_mib\":{},\"yields_during_llm\":{}}}\n",
         mode().as_str(),
         LLM_MODEL_LOADED.load(Ordering::Acquire),
+        LLM_GPU_ATTACHED.load(Ordering::Acquire),
+        llm_backend_str(),
         LLM_COMPUTE_BUSY.load(Ordering::Acquire),
         gop_va,
         gop_bytes >> 10,

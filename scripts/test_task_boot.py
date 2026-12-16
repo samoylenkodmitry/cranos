@@ -271,23 +271,30 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             return exercise(port)
         assert ready and ready.group(1) == ("true" if model_disk or preloaded else "false"), text[-1200:]
         assert ("[MODEL_RECOVERY] Configured model unavailable" in text) == second
+        if second:
+            assert request("/health")["milestones"]["recovery_reason"] == "Configured model unavailable"
         if tool:
             assert request("/health")["inference"]["supports_tools"]
             check_tool_turns(request, log)
             return
 
-        def check_model(name):
+        def check_model(name, expected_backend="cpu", expected_reason="gpu_compute_unavailable"):
             health = request("/health")
             models = request("/models")
+            arbiter = request("/gpu/vram_arbiter")
             assert health["status"] == "ok"
             assert models["active"] == health["model"] == name
             expected = {
-                "backend": "cpu",
+                "backend": expected_backend,
                 "supports_tools": False,
-                "fallback_reason": "gpu_compute_unavailable",
+                "fallback_reason": expected_reason,
             } if name else None
-            assert models["inference"] == health["inference"] == expected
-            assert request("/gpu/vram_arbiter")["llm_loaded"] == bool(name)
+            assert models["inference"] == health["inference"] == expected, (models, health)
+            assert arbiter["llm_loaded"] == bool(name), arbiter
+            assert arbiter["backend"] == (expected_backend if name else "none"), arbiter
+            ms = health["milestones"]
+            assert isinstance(ms["desktop_interactive_ms"], int), ms
+            assert (isinstance(ms["model_ready_ms"], int) and ms["model_ready_ms"] >= ms["desktop_interactive_ms"]) == bool(name), ms
             summary = request("/tool", {"name": "sys_info", "args": {}})["result"]
             # UEFI owns preloaded weights. Only streamed weights use the arena.
             expected_mib = (1 if preloaded else 2) if name else 0
@@ -305,13 +312,29 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             })
             assert answer["choices"][0]["message"]["content"] == "READY", answer
             wait_for(lambda t: "[FIRST_TOKEN]" in t)
+            assert isinstance(request("/health")["milestones"]["first_token_ms"], int)
             original = task("run", SOURCE)
             request("/models/unload", {})
             check_model("")
             if model_disk:
-                loaded = request("/models/load?index=0", {})
-                check_model("CranOS-Probe")
+                # Strict fallback=fail on GPU-only profile must refuse silent CPU fallback.
+                try:
+                    request("/models/load?index=0&backend=gpu&fallback=fail", {})
+                except HTTPError as err:
+                    assert err.code == 500
+                else:
+                    raise AssertionError("Expected backend=gpu&fallback=fail to reject CPU fallback")
+                check_model("")
+                assert request("/health")["milestones"]["recovery_reason"] == "gpu_compute_unavailable"
+                # Headless HTTP load keeps Chat separate (does not force Chat focus).
+                request("/desktop", {"action": "close", "app": "chat"})
+                loaded = request("/models/load?index=0&backend=cpu", {})
+                check_model("CranOS-Probe", expected_backend="cpu", expected_reason="configured_cpu_backend")
                 assert loaded["inference"] == request("/models")["inference"]
+                assert request("/desktop")["focused"] != "Chat"
+                # Cancel endpoint reports idle cleanly without poisoning future turns.
+                cancel_res = request("/models/cancel", {})
+                assert cancel_res["ok"] and not cancel_res["loading"] and not cancel_res["cancel_requested"], cancel_res
                 request("/models/unload", {})
                 check_model("")
             assert re.search(r"instance=(\d+)", original).group() in task("open")

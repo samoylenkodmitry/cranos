@@ -214,6 +214,10 @@ pub fn has_pending() -> bool {
     PENDING_EVENTS.load(Ordering::Acquire) > 0
 }
 
+pub fn request_live_cancel() {
+    LIVE_CANCEL_REQUESTED.store(true, Ordering::Release);
+}
+
 pub fn take_live_cancel() -> bool {
     LIVE_CANCEL_REQUESTED.swap(false, Ordering::AcqRel)
 }

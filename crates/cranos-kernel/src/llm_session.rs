@@ -154,7 +154,7 @@ pub struct InferenceInfo {
 }
 
 impl InferenceInfo {
-    fn gpu_attached(self) -> bool {
+    pub(crate) fn gpu_attached(self) -> bool {
         self.cpu_reason.is_none()
     }
 
@@ -225,10 +225,11 @@ impl LlmSession {
     ///
     /// # Safety
     /// `phys_addr..phys_addr+size` must remain mapped and immutable for `'static`.
-    pub unsafe fn load_from_phys(
+    pub unsafe fn load_from_phys_with_profile(
         phys_addr: u64,
         size: u64,
         max_seq_len: usize,
+        profile: cranos_runtime::boot_profile::BootProfile,
     ) -> Result<Self, &'static str> {
         let t0 = cpu::now_nanos();
         let bytes: &'static [u8] =
@@ -266,7 +267,9 @@ impl LlmSession {
             None
         };
 
-        let cpu_reason = if crate::nvgpu_exec::is_compute_ready() {
+        let cpu_reason = if profile.backend == cranos_runtime::boot_profile::PreferredBackend::Cpu {
+            Some("configured_cpu_backend")
+        } else if crate::nvgpu_exec::is_compute_ready() {
             match crate::nvgpu_llm::try_load_model(&model) {
                 Ok(true) => None,
                 Ok(false) => Some("unsupported_model"),
@@ -283,6 +286,7 @@ impl LlmSession {
             cpu_reason,
         };
         let gpu_active = inference.gpu_attached();
+        cranos_runtime::boot_profile::enforce_fallback_policy(profile, gpu_active, cpu_reason)?;
 
         // In hybrid GPU+CPU MoE offload (qwen4exp), CPU runs at ~45% duty cycle on cold routed
         // experts; engaging both Zen 2 CCDs (16 cores) unlocks both Infinity Fabric read links.
@@ -1427,8 +1431,10 @@ impl LlmSession {
                 self.metrics.total_tokens_ever += 1;
                 if self.generated_tokens.len() == 1 {
                     let now = cpu::now_nanos();
+                    let boot_ms = now / 1_000_000;
+                    crate::net::record_first_token(boot_ms);
                     kprintln!("[FIRST_TOKEN] boot_ms={} request_ms={} backend={}",
-                        now / 1_000_000, now.saturating_sub(self.t_start_ns) / 1_000_000, self.backend());
+                        boot_ms, now.saturating_sub(self.t_start_ns) / 1_000_000, self.backend());
                 }
 
                 let mut piece = String::new();

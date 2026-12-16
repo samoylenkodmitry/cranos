@@ -5,6 +5,7 @@ pub mod application;
 pub mod audio;
 pub mod bar1_console;
 pub mod block_volume;
+pub mod boot_profile;
 pub mod builder;
 pub mod elf;
 pub mod files;
@@ -73,24 +74,11 @@ pub fn boot_model(
     config: Option<&[u8]>,
     paths: impl Iterator<Item = impl AsRef<str>>,
 ) -> Result<BootModel, &'static str> {
-    if preloaded {
-        return Ok(BootModel::Preloaded);
+    match boot_profile::resolve_boot_config(preloaded, config, paths)? {
+        boot_profile::BootModelPlan::Manual => Ok(BootModel::Manual),
+        boot_profile::BootModelPlan::Preloaded(_) => Ok(BootModel::Preloaded),
+        boot_profile::BootModelPlan::Discovered { index, .. } => Ok(BootModel::Discovered(index)),
     }
-    let Some(bytes) = config else {
-        return Ok(BootModel::Manual);
-    };
-    let path = core::str::from_utf8(bytes)
-        .map_err(|_| "Invalid UTF-8 in MODEL.CFG")?
-        .trim();
-    if bytes.len() > 1024 || path.is_empty() || path.chars().any(char::is_control) {
-        return Err("Expected one model path in MODEL.CFG");
-    }
-    let mut matches = paths.enumerate().filter(|(_, p)| p.as_ref() == path);
-    let (idx, _) = matches.next().ok_or("Configured model unavailable")?;
-    if matches.next().is_some() {
-        return Err("Ambiguous configured model");
-    }
-    Ok(BootModel::Discovered(idx))
 }
 
 /// Place both F16 banks after the GGUF and below a running guest's reservation.

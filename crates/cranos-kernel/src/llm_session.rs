@@ -132,14 +132,6 @@ pub struct PerfMetrics {
 pub struct StepResult {
     pub piece: Option<String>,
     pub finished: bool,
-    pub power_changed: bool,
-    pub loopcd_changed: Option<LoopCdMode>,
-    pub accent_rgb_changed: Option<(u8, u8, u8)>,
-    pub max_tokens_changed: Option<usize>,
-    pub canvas_dirty: bool,
-    pub interactive_canvas: bool,
-    pub open_demo: Option<(Option<String>, bool)>,
-    pub open_compose_app: bool,
 }
 
 impl StepResult {
@@ -147,14 +139,6 @@ impl StepResult {
         Self {
             piece: None,
             finished: false,
-            power_changed: false,
-            loopcd_changed: None,
-            accent_rgb_changed: None,
-            max_tokens_changed: None,
-            canvas_dirty: false,
-            interactive_canvas: false,
-            open_demo: None,
-            open_compose_app: false,
         }
     }
 }
@@ -208,7 +192,7 @@ pub struct LlmSession {
     tool_name: String,
     tool_json_buf: String,
     pending_tool_call: Option<(String, String)>,
-    pending_build: Option<tools::BuildReceipt>,
+    pending_build: Option<(u64, tools::BuildReceipt)>,
     external_tools: bool,
     emitted_tool_calls: Vec<crate::openai::EmittedToolCall>,
     emitted_tc_count: usize,
@@ -525,7 +509,7 @@ impl LlmSession {
     }
 
     pub fn stop(&mut self) {
-        if let Some(ticket) = self.pending_build.take() {
+        if let Some((_, ticket)) = self.pending_build.take() {
             tools::cancel_build(ticket.inner.id);
         }
         self.phase = SessionPhase::Idle;
@@ -533,6 +517,9 @@ impl LlmSession {
     }
 
     pub fn clear_context(&mut self) {
+        if let Some((_, ticket)) = self.pending_build.take() {
+            tools::cancel_build(ticket.inner.id);
+        }
         self.phase = SessionPhase::Idle;
         self.state.reset();
         if self.inference.gpu_attached() {
@@ -1110,6 +1097,7 @@ impl LlmSession {
             return None;
         }
         let (name, json) = self.pending_tool_call.take()?;
+        let invocation_id = tools::allocate_invocation();
         let ctx = ToolContext {
             model_name: &self.model.config.name,
             model_size_mib: self.model_size_mib(),
@@ -1122,7 +1110,7 @@ impl LlmSession {
         };
         let mut outcome = tools::execute_tool(&name, &json, &ctx);
         if let Some(receipt) = outcome.wait_for_build.take() {
-            self.pending_build = Some(receipt);
+            self.pending_build = Some((invocation_id, receipt));
             let mut step = StepResult::empty();
             piece.push_str(&outcome.display_line);
             piece.push('\n');
@@ -1130,10 +1118,15 @@ impl LlmSession {
             return Some(step);
         }
         kprintln!("[tool] {}({}) -> {}", outcome.resolved_name, json, outcome.result_text);
-        self.complete_tool(piece, outcome)
+        self.complete_tool(piece, invocation_id, outcome)
     }
 
-    fn complete_tool(&mut self, piece: &mut String, outcome: tools::ToolOutcome) -> Option<StepResult> {
+    fn complete_tool(
+        &mut self,
+        piece: &mut String,
+        invocation_id: u64,
+        outcome: tools::ToolOutcome,
+    ) -> Option<StepResult> {
         if let Some(new_lcd) = outcome.loopcd_changed {
             self.state.set_loopcd_mode(new_lcd);
             self.active_loopcd = new_lcd;
@@ -1154,21 +1147,56 @@ impl LlmSession {
         piece.push_str(&outcome.display_line);
         piece.push('\n');
 
-        let delta = self.model.tokenizer.encode_tool_result_delta(
-            self.kv_tokens.last().copied(),
+        // Commit authoritative completion, accounting, and UI effects exactly once before
+        // deciding how the model continues in its remaining KV budget.
+        let _ = tools::commit_outcome(invocation_id, &outcome);
+        self.metrics.tool_calls += 1;
+
+        let last_tok = self.kv_tokens.last().copied();
+        let full_delta = self.model.tokenizer.encode_tool_result_delta(
+            last_tok,
             &outcome.resolved_name,
             &outcome.result_text,
             self.active_thinking,
         );
-        // Commit an executed tool exactly once, even when its result cannot
-        // be fed back into this turn. All decode paths consume this completion.
-        self.metrics.tool_calls += 1;
-        let fits = cranos_runtime::continuation_fits(
+        let action = tools::plan_model_continuation(
             self.model.config.max_seq_len,
             self.kv_tokens.len(),
-            delta.len(),
+            full_delta.len(),
+            &outcome,
+            |receipt| {
+                self.model
+                    .tokenizer
+                    .encode_tool_result_delta(
+                        last_tok,
+                        &outcome.resolved_name,
+                        receipt,
+                        self.active_thinking,
+                    )
+                    .len()
+            },
         );
-        if fits {
+        let next_delta = match action {
+            cranos_runtime::tool_completion::ContinuationAction::FeedFull => Some(full_delta),
+            cranos_runtime::tool_completion::ContinuationAction::FeedReceipt { receipt, .. } => {
+                Some(self.model.tokenizer.encode_tool_result_delta(
+                    last_tok,
+                    &outcome.resolved_name,
+                    &receipt,
+                    self.active_thinking,
+                ))
+            }
+            cranos_runtime::tool_completion::ContinuationAction::EndTurnContextFull {
+                handle_id,
+                ..
+            } => {
+                piece.push_str(&format!(
+                    "[Tool completed. Full result stored as #{handle_id}; context full. Turn ended.]\n"
+                ));
+                None
+            }
+        };
+        let finished = if let Some(delta) = next_delta {
             if let Some(rc) = &mut self.routecrack {
                 rc.observe_tokens(&delta);
             }
@@ -1188,28 +1216,21 @@ impl LlmSession {
                 kv_base: self.prefill_kv_base,
                 is_tool: true,
             };
+            false
         } else {
-            piece.push_str("[Tool completed. Context full. Turn ended.]\n");
             self.hit_length = true;
             self.finish_generation();
             // A prefix ending inside a tool exchange is invalid on the next turn.
             self.kv_tokens.clear();
-        }
+            true
+        };
         Some(StepResult {
             piece: if piece.is_empty() {
                 None
             } else {
                 Some(core::mem::take(piece))
             },
-            finished: !fits,
-            power_changed: outcome.power_changed,
-            loopcd_changed: outcome.loopcd_changed,
-            accent_rgb_changed: outcome.accent_rgb_changed,
-            max_tokens_changed: outcome.max_tokens_changed,
-            canvas_dirty: outcome.canvas_dirty,
-            interactive_canvas: outcome.interactive_canvas,
-            open_demo: outcome.open_demo,
-            open_compose_app: outcome.open_compose_app,
+            finished,
         })
     }
 
@@ -1217,12 +1238,15 @@ impl LlmSession {
     /// direct/RouteCrack 2.0 speculative decode round) so Core 0 keeps input polling
     /// and Cranpose UI rendering live and responsive at all times.
     pub fn step(&mut self) -> StepResult {
-        if let Some(ticket) = &self.pending_build {
+        if let Some((invocation_id, ticket)) = self.pending_build.as_ref() {
             let Some(result) = tools::completed_build(ticket) else {
                 return StepResult::empty();
             };
+            let inv = *invocation_id;
             self.pending_build = None;
-            return self.complete_tool(&mut String::new(), result).unwrap_or_else(StepResult::empty);
+            return self
+                .complete_tool(&mut String::new(), inv, result)
+                .unwrap_or_else(StepResult::empty);
         }
         match self.phase {
             SessionPhase::Idle => StepResult::empty(),
@@ -1626,10 +1650,25 @@ impl LlmSession {
                         self.df2_win_accepted = 0;
                     }
 
-                    if hit_tool
-                        && let Some(res) = self.dispatch_pending_tool(&mut piece)
-                    {
-                        return res;
+                    if hit_tool {
+                        if let Some(res) = self.dispatch_pending_tool(&mut piece) {
+                            return res;
+                        }
+                        // Hop limit rejected the tool call before execution: sample the real
+                        // continuation token from `accepted` instead of leaving `final_next == 0`.
+                        final_next = if greedy_only {
+                            greedy_out[accepted]
+                        } else if self.use_greedy_sampling() {
+                            self.sampler.sample_greedy(
+                                &self.qwen4_spec_logits[accepted * vocab..(accepted + 1) * vocab],
+                            )
+                        } else {
+                            self.sampler.sample(
+                                &mut self.qwen4_spec_logits
+                                    [accepted * vocab..(accepted + 1) * vocab],
+                                &self.generated_tokens,
+                            )
+                        };
                     }
 
                     self.next_token = final_next;
@@ -1727,6 +1766,9 @@ impl LlmSession {
                         if let Some(res) = self.dispatch_pending_tool(&mut piece) {
                             return res;
                         }
+                        // Hop limit rejected the tool call before execution: sample the real
+                        // continuation token from the rolled-back logits instead of leaving `0`.
+                        final_next = self.sample_next_token();
                     }
 
                     self.next_token = final_next;

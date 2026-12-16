@@ -9,6 +9,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use cranos_llm::LoopCdMode;
+use cranos_runtime::tool_completion::{
+    ContinuationAction, ToolCompletionEvent, ToolCompletionHub, ToolUiEffect, plan_continuation,
+};
 
 use crate::acpi;
 use crate::cpu;
@@ -60,6 +63,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Test and persist Ring-3 W^X ELF64 binaries compiled by vm_exec. action: list, run_last(a0..a3), install_last(name,a0,a1,expect_rax), run(name,a0,a1), remove(name). Specify build_id and artifact for multiple outputs.","name":"sandbox_elf","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"action":{"type":"string"},"artifact":{"type":"string"},"build_id":{"type":"integer"},"expect_rax":{"type":"integer"},"name":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Query the RAM-resident NVMe search index built by index_files. mode: bm25 (default ranked words) or substr (trigram exact substring).","name":"search_index","parameters":{"properties":{"limit":{"type":"integer"},"mode":{"type":"string"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Read live CPU/GPU temps, fans, P-state, RAM/arena, NVMe, ESP, USB, HDA audio, Ethernet IP/API, Ring-0 lock, model info.","name":"sys_info","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Read a character slice from a stored oversized tool result by handle id (id, optional offset, optional limit<=8192) without rerunning the tool.","name":"tool_result","parameters":{"properties":{"id":{"type":"integer"},"limit":{"type":"integer"},"offset":{"type":"integer"}},"required":["id"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Run a full non-destructive bare-metal triage sweep (NVMe SMART + Error Logs, CPU MCA, PCIe links/AER, SMBIOS DIMMs, ACPI, GPU, Network, UEFI Boot Entries).","name":"triage","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"List all USB devices detected across active xHCI root ports with VID:PID, class/subclass/protocol, interface descriptors, and endpoints resolved dynamically from usb.ids.","name":"usb_list","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect bare-metal USB ADB connection status (attached Android/Quest headset VID:PID, serial, composite NCM state, RSA key source, and session banner).","name":"adb_status","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
@@ -99,6 +103,7 @@ const CORE_TOOL_NAMES: &[&str] = &[
     "register_tool",
     "run_script",
     "sandbox_elf",
+    "tool_result",
     "vm_exec",
     "write_file",
 ];
@@ -113,7 +118,7 @@ fn tool_category(name: &str) -> &'static str {
         "web_fetch" | "web_search" => "web",
         "zim_list" | "zim_read" | "zim_search" => "zim",
         "calc" | "exec_sandbox" | "find_tools" | "get_time" | "os_tune" | "register_tool"
-        | "run_script" | "sandbox_elf" | "sys_info" => "system",
+        | "run_script" | "sandbox_elf" | "sys_info" | "tool_result" => "system",
         "application" | "compose_app" | "rust_app" | "task" | "open_demo" => "ui",
         "run_linux_vm" | "vm_exec" => "vm",
         "audio_play" => "audio",
@@ -339,6 +344,76 @@ pub fn close_guest(id: u64, application: bool) {
 fn cancelled(id: u64) -> (String, String) {
     (format!("[vm_exec {id} cancelled]"),
      format!("error: build_id={id} cancelled arena_bytes_after={}", mem::vm_arena_used_bytes()))
+}
+
+static TOOL_COMPLETION_HUB: std::sync::Mutex<ToolCompletionHub> =
+    std::sync::Mutex::new(ToolCompletionHub::new());
+
+fn completion_hub() -> std::sync::MutexGuard<'static, ToolCompletionHub> {
+    TOOL_COMPLETION_HUB.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Allocates a unique monotonic invocation ID for an about-to-execute tool call.
+pub fn allocate_invocation() -> u64 {
+    completion_hub().allocate_invocation()
+}
+
+/// Commits an executed tool outcome's authoritative UI/desktop effects once under `invocation_id`.
+pub fn commit_outcome(invocation_id: u64, outcome: &ToolOutcome) -> bool {
+    let mut effects = Vec::new();
+    if outcome.power_changed {
+        effects.push(ToolUiEffect::PowerChanged);
+    }
+    if let Some(lcd) = outcome.loopcd_changed {
+        effects.push(ToolUiEffect::LoopCdChanged { label: lcd.label() });
+    }
+    if let Some((r, g, b)) = outcome.accent_rgb_changed {
+        effects.push(ToolUiEffect::AccentRgbChanged([r, g, b]));
+    }
+    if let Some(mt) = outcome.max_tokens_changed {
+        effects.push(ToolUiEffect::MaxTokensChanged(mt));
+    }
+    if let Some((tab, gpu)) = outcome.open_demo.clone() {
+        effects.push(ToolUiEffect::OpenDemo { tab, gpu });
+    }
+    if outcome.open_compose_app {
+        effects.push(ToolUiEffect::OpenComposeApp);
+    }
+    if outcome.canvas_dirty {
+        effects.push(ToolUiEffect::CanvasDirty {
+            interactive: outcome.interactive_canvas,
+        });
+    }
+    completion_hub().commit(invocation_id, &outcome.resolved_name, effects)
+}
+
+/// Plans model-context continuation for a committed tool outcome, storing oversized outputs in
+/// the bounded result-handle ring so the model can inspect slices via `tool_result`.
+pub fn plan_model_continuation<F>(
+    max_seq_len: usize,
+    kv_len: usize,
+    full_delta_len: usize,
+    outcome: &ToolOutcome,
+    encode_receipt_len: F,
+) -> ContinuationAction
+where
+    F: FnOnce(&str) -> usize,
+{
+    let mut hub = completion_hub();
+    plan_continuation(
+        max_seq_len,
+        kv_len,
+        full_delta_len,
+        hub.results_mut(),
+        &outcome.resolved_name,
+        &outcome.result_text,
+        encode_receipt_len,
+    )
+}
+
+/// Drains committed once-only tool completion events for the desktop event loop.
+pub fn drain_completions() -> Vec<ToolCompletionEvent> {
+    completion_hub().drain_events()
 }
 
 pub fn completed_build(receipt: &BuildReceipt) -> Option<ToolOutcome> {
@@ -2382,6 +2457,44 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     String::from("[tool open_demo -> unavailable]"),
                     String::from("This EFI was built without desktop-demo,wgpu-custom features."),
                 )
+            }
+        }
+        "tool_result" => {
+            let Some(id) = extract_json_u64(json_payload, "id") else {
+                return ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool tool_result -> missing id]"),
+                    String::from("error: required integer parameter 'id' missing"),
+                );
+            };
+            let offset = extract_json_usize(json_payload, "offset").unwrap_or(0);
+            let limit = extract_json_usize(json_payload, "limit").unwrap_or(1_200);
+            match completion_hub().results().read_slice(id, offset, limit) {
+                Ok(slice) => ToolOutcome::plain(
+                    resolved,
+                    format!(
+                        "[tool tool_result(#{}, {}..{}/{})]",
+                        slice.id,
+                        slice.offset,
+                        slice.offset + slice.returned_chars,
+                        slice.total_chars
+                    ),
+                    format!(
+                        "id={} tool={} offset={} returned={} total={} has_more={}\n{}",
+                        slice.id,
+                        slice.tool_name,
+                        slice.offset,
+                        slice.returned_chars,
+                        slice.total_chars,
+                        slice.has_more,
+                        slice.text
+                    ),
+                ),
+                Err(err) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool tool_result(#{id}) -> {err}]"),
+                    format!("error: {err}"),
+                ),
             }
         }
         "run_linux_vm" => {

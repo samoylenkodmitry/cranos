@@ -18,6 +18,10 @@ The [roadmap](https://github.com/samoylenkodmitry/cranos/issues/1) tracks delive
 
 Kernel-linked code is a bootstrap technique. A native program must eventually run as a separately installed process. Rust objects, callbacks and raw pointers stay inside their owning process. The portable interface uses bounded messages with explicit versions. A request names an instance, an operation and any required resource handles. The receiver validates lengths and rights. Identity comes from the caller's execution context. A display label conveys no authority.
 
+## Desktop readiness
+
+The [boot trace](boot-timing.md) separates the first desktop paint from the first regular input dispatch. A desktop readiness test opens and closes the launcher. A native launch has its own measurement through the first composited application frame.
+
 ## Ordered work and evidence
 
 ### 1. Independent applications

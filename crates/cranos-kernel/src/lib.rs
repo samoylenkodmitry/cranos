@@ -7,6 +7,7 @@ mod adb;
 mod ahci;
 mod block;
 mod boot_slots;
+mod boot_trace;
 mod build_job;
 mod live_window;
 mod compose_rt;
@@ -132,7 +133,12 @@ pub struct ExternalApp {
 /// Boots the CranOS bare-metal kernel, optionally running `external_app` fullscreen
 /// through Cranpose's native `AppShell` (`CranposeWgpuHost` on supported GPU, or CPU `CranposeHost`).
 pub fn boot(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
-    kernel_main(boot_info_ptr, external_app)
+    kernel_main(boot_info_ptr, external_app, boot_trace::Trace::new(0, 0, 0))
+}
+
+/// Entry from the standard loader. Legacy launchers still use `boot`.
+pub fn boot_desktop(boot_info_ptr: u64, tag: u64, loader: u64, exit: u64) -> ! {
+    kernel_main(boot_info_ptr, None, boot_trace::Trace::new(tag, loader, exit))
 }
 
 trait InteractiveHost {
@@ -312,12 +318,16 @@ fn route_host_input<H: InteractiveHost>(
     }
 }
 
-fn render_cranpose_frame(ui: &mut CranposeHost, hw_fb: &mut fb::Framebuffer, show_cursor: bool) {
-    if ui.tick_and_present(cpu::now_nanos(), hw_fb, false, show_cursor)
-        && ui.active_window_is(desktop::AppId::Guest.title())
-    {
+fn render_cranpose_frame(
+    ui: &mut CranposeHost,
+    hw_fb: &mut fb::Framebuffer,
+    show_cursor: bool,
+) -> bool {
+    let painted = ui.tick_and_present(cpu::now_nanos(), hw_fb, false, show_cursor);
+    if painted && ui.active_window_is(desktop::AppId::Guest.title()) {
         live_window::presented();
     }
+    painted
 }
 
 fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
@@ -370,8 +380,12 @@ fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
     }
 }
 
-fn repaint_full_cranpose(ui: &mut CranposeHost, hw_fb: &mut fb::Framebuffer, show_cursor: bool) {
-    let _ = ui.tick_and_present(cpu::now_nanos(), hw_fb, true, show_cursor);
+fn repaint_full_cranpose(
+    ui: &mut CranposeHost,
+    hw_fb: &mut fb::Framebuffer,
+    show_cursor: bool,
+) -> bool {
+    ui.tick_and_present(cpu::now_nanos(), hw_fb, true, show_cursor)
 }
 
 fn run_cranpose_host_selftest(hw_fb: &mut fb::Framebuffer) {
@@ -1370,7 +1384,11 @@ fn run_external_app(
     }
 }
 
-fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
+fn kernel_main(
+    boot_info_ptr: u64,
+    external_app: Option<ExternalApp>,
+    mut trace: boot_trace::Trace,
+) -> ! {
     serial::init();
     kprintln!("\n======================================================");
     kprintln!("  CranOS v0.22 — Bare-Metal Desktop, RTX 2070 LLM+UI & Kiwix");
@@ -1401,8 +1419,10 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
     cpu::enable_nxe_on_current_core();
     cpu::configure_pat_wc();
     let feats = cpu::detect_features();
-    let tsc_hz = cpu::calibrate_tsc();
+    let (tsc_hz, tsc_source) = cpu::calibrate_tsc();
+    trace.mark("cpu");
     let mem_stats = mem::init(boot_info);
+    trace.mark("memory");
     fb::diag_strip(2, 0x0038_BDF8, 6);
 
     std::panic::set_hook(std::boxed::Box::new(|info| {
@@ -1447,6 +1467,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
     forensics::init(boot_info);
     smp::init(boot_info.acpi_rsdp_addr, boot_info.pml4_phys_addr);
     power::init();
+    trace.mark("smp");
     fb::diag_strip(4, 0x0038_BDF8, 6);
 
     let worker_mask = AtomicU64::new(0);
@@ -1465,14 +1486,22 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         worker_mask.load(Ordering::Relaxed)
     );
 
+    trace.mark("barriers");
     ps2::init();
+    trace.mark("ps2");
     i2c_hid::init(boot_info.pml4_phys_addr);
+    trace.mark("i2c");
     let (xhci_ctrls, xhci_hids) = xhci::init(boot_info.pml4_phys_addr);
+    trace.mark("usb");
     let nvme_disks = nvme::init(boot_info.pml4_phys_addr);
+    trace.mark("nvme");
     let _sata_disks = ahci::init(boot_info.pml4_phys_addr);
+    trace.mark("sata");
     ring0::init(boot_info.pml4_phys_addr);
     sandbox::init(boot_info.pml4_phys_addr);
+    trace.mark("sandbox");
     let hda_ok = hda::init(boot_info.pml4_phys_addr);
+    trace.mark("audio");
     let esp_vols = fat32::init();
     if esp_vols > 0 {
         persist::auto_load_if_present();
@@ -1481,10 +1510,12 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         native::restore();
         live_window::restore_catalog();
     }
+    trace.mark("catalog");
     let ntfs_vols = ntfs::init();
     let ext4_vols = ext4::init();
     let exfat_vols = exfat::init();
     let iso_vols = iso9660::init(boot_info);
+    trace.mark("volumes");
     kprintln!(
         "[storage] usb_disks={} exfat={} iso={} ventoy={}",
         xhci::disk_count(),
@@ -1493,6 +1524,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         iso9660::ventoy_status()
     );
     let net_ok = net::init(boot_info.pml4_phys_addr, boot_info);
+    trace.mark("network");
     let discovered_models = ext4::discover_models();
     let model_cfg = fat32::read_file("/esp/EFI/cranos/MODEL.CFG", 1025).ok();
     let selection = cranos_runtime::boot_model(
@@ -1503,6 +1535,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
     // Keep optional archive scanning out of the configured cold-start path.
     let mut defer_zims = !matches!(selection, Ok(cranos_runtime::BootModel::Manual));
     let discovered_zims = if defer_zims { Vec::new() } else { zim::discover(false) };
+    trace.mark("discovery");
     if ext4_vols > 0 {
         let list_ok = ext4::list_dir("/cranos").map(|v| v.len()).unwrap_or(0);
         let script_ok = cranscript::run_script(
@@ -1566,6 +1599,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         }
     }
     fb::diag_strip(6, 0x0038_BDF8, 6);
+    trace.mark("diagnostics");
 
     let ram_mib = mem_stats.total_bytes / (1024 * 1024);
     let arena_mib = mem_stats.model_arena_cap / (1024 * 1024);
@@ -1695,6 +1729,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
     let mut cursor_moved = xhci_hids > 0;
     let mut last_usb_hids = xhci_hids;
     fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
+    trace.mark("ui");
     if power::snapshot().is_hypervisor {
         let prim_ok = cranscript::run_script(
             "fb_begin(); clear(0x0A1020); fill_tri(10,10,80,20,40,90,0x38BDF8); raycast(1.5,1.5,0.0,'11111..11..11111',4,4,0,0,320,200); fb_present(); return audio_ready();",
@@ -1710,7 +1745,9 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         render_bench::log_default();
     }
 
+    trace.mark("ui_tests");
     repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
+    trace.mark("frame");
     if power::snapshot().is_hypervisor {
         kprintln!("[cranpose-host] desktop {}", ui.debug_summary());
     }
@@ -1759,6 +1796,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         session.is_some()
     );
 
+    trace.mark("ready");
     let watchdog_secs = boot_info.watchdog_secs;
     if watchdog_secs > 0 {
         kprintln!("[watchdog] Unattended failsafe armed: {}s idle -> auto-reboot", watchdog_secs);
@@ -2699,8 +2737,18 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         }
 
         // 1. Process hardware input events (USB xHCI, PS/2, COM1 serial)
+        trace.dispatch();
+        let mut first_action = None;
         let mut pointer_dirty = false;
         while let Some(ev) = input::pop() {
+            if first_action.is_none()
+                && matches!(
+                    ev,
+                    InputEvent::KeyDown { .. } | InputEvent::MouseButton { pressed: true, .. }
+                )
+            {
+                first_action = Some(cranos_boot_info::timing::stamp());
+            }
             watchdog_activity_ns = cpu::now_nanos();
             #[cfg(feature = "desktop-demo")]
             if let Some(ref mut d_ui) = demo_ui {
@@ -3048,6 +3096,7 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
             }
         }
 
+        let response = first_action.filter(|_| input_triggered_render);
         // 2. Apply committed HTTP/async tool effects, then drain UI actions.
         let mut need_full_repaint = false;
         let mut hold_static_canvas = false;
@@ -4296,9 +4345,13 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
             if hold_static_canvas {
                 hold_live_canvas_until_input(&mut hw_fb);
             }
-            repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
+            if repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved) {
+                trace.presented(response, tsc_hz);
+            }
         } else if !busy_streaming || force_render {
-            render_cranpose_frame(&mut ui, &mut hw_fb, cursor_moved);
+            if render_cranpose_frame(&mut ui, &mut hw_fb, cursor_moved) {
+                trace.presented(response, tsc_hz);
+            }
             let need_scroll = {
                 let mut s = shared.borrow_mut();
                 if s.auto_scroll_requested {
@@ -4319,6 +4372,8 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                 }
             }
         }
+
+        trace.report(tsc_hz, tsc_source);
 
         // Hard thermal safety yield only above emergency limits (CPU >= 97 C or GPU >= 91 C).
         if busy_streaming {

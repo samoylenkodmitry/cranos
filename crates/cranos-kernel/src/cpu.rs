@@ -301,7 +301,8 @@ fn calibrate_tsc_pit() -> u64 {
     }
 }
 
-pub fn calibrate_tsc() -> u64 {
+pub fn calibrate_tsc() -> (u64, &'static str) {
+    let mut source = "crystal";
     let max_leaf = __cpuid(0).eax;
     let mut hz = 0u64;
 
@@ -317,6 +318,7 @@ pub fn calibrate_tsc() -> u64 {
         let r = __cpuid(0x16);
         let base_mhz = (r.eax & 0xFFFF) as u64;
         if base_mhz >= 400 && base_mhz <= 10_000 {
+            source = "base_mhz";
             hz = base_mhz * 1_000_000;
         }
     }
@@ -324,15 +326,17 @@ pub fn calibrate_tsc() -> u64 {
     if hz < 400_000_000 || hz > 10_000_000_000 {
         let pit_hz = calibrate_tsc_pit();
         if pit_hz >= 400_000_000 && pit_hz <= 10_000_000_000 {
+            source = "pit";
             hz = pit_hz;
         } else {
+            source = "fallback";
             hz = 3_500_000_000;
         }
     }
 
     TSC_HZ.store(hz, Ordering::Relaxed);
     BOOT_TSC.store(unsafe { _rdtsc() }, Ordering::Relaxed);
-    hz
+    (hz, source)
 }
 
 /// Quiesces all PCIe DMA controllers, restores auto fan control, and triggers

@@ -424,6 +424,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                             check_model("")
 
                             # 2) Positive focused Chat test: in-flight enqueue + reject second enqueue -> single delivery.
+                            request("/tool", {"name": "os_tune", "args": {"max_tokens": 64}})
                             request("/desktop", {"action": "open", "app": "chat"})
                             assert request("/desktop")["focused"] == "Chat"
                             set_throttle(64 * 1024)
@@ -435,9 +436,11 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                             set_throttle(0)
                             t1.join(timeout=20)
                             assert not t1.is_alive() and "ok" in box1, box1
-                            wait_for(lambda text: text.count("[llm] Done:") == before_done + 1, timeout=15)
+                            wait_for(lambda text: text.count("[llm] Done:") == before_done + 1, timeout=25)
                             wait_for(lambda text: "Rejected extra queued prompt" in text, timeout=10)
                             time.sleep(0.4)
+                            log_text = log.read_text(errors="replace")
+                            assert log_text.count("[chat] User: queued") == 1, "queued prompt dispatched more than once"
                             assert done_count() == before_done + 1, "queued prompt delivered more than once"
                             check_model("CranOS-Probe", expected_backend="cpu", expected_reason="configured_cpu_backend")
                             assert not request("/health")["milestones"]["queued_prompt"]

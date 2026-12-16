@@ -52,6 +52,8 @@ jobs:
           "$RUNNER_TEMP/pci"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/smp/bringup.rs -o "$RUNNER_TEMP/bringup"
           "$RUNNER_TEMP/bringup"
+          rustc +nightly --edition 2024 --test crates/cranos-kernel/src/fb/blend.rs -o "$RUNNER_TEMP/blend"
+          "$RUNNER_TEMP/blend"
           rustc +nightly --edition 2024 --test crates/cranos-boot/src/elf.rs -o "$RUNNER_TEMP/elf"
           "$RUNNER_TEMP/elf"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/build_job.rs -o "$RUNNER_TEMP/build_job"

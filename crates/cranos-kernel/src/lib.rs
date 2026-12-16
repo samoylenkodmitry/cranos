@@ -8,6 +8,7 @@ mod ahci;
 mod block;
 mod boot_slots;
 mod boot_trace;
+mod startup;
 mod build_job;
 mod live_window;
 mod compose_rt;
@@ -1677,14 +1678,15 @@ fn kernel_main(
     trace.mark("usb");
     let nvme_disks = nvme::init(boot_info.pml4_phys_addr, devices);
     trace.mark("nvme");
-    let _sata_disks = ahci::init(boot_info.pml4_phys_addr);
-    trace.mark("sata");
     ring0::init(boot_info.pml4_phys_addr);
-    sandbox::init(boot_info.pml4_phys_addr);
-    trace.mark("sandbox");
-    let hda_ok = hda::init(boot_info.pml4_phys_addr);
-    trace.mark("audio");
     let esp_vols = fat32::init();
+    // Read one byte beyond the expected value. An invalid or truncated
+    // diagnostic request must not start benchmarks on an ordinary boot.
+    let diagnostics = esp_vols > 0
+        && matches!(fat32::read_file("/esp/EFI/cranos/SELFTEST", 3).as_deref(), Ok(b"1\n"));
+    trace.mark("esp");
+    sandbox::init(boot_info.pml4_phys_addr, diagnostics);
+    trace.mark("sandbox");
     if esp_vols > 0 {
         persist::auto_load_if_present();
         tasks::restore();
@@ -1693,22 +1695,24 @@ fn kernel_main(
         live_window::restore_catalog();
     }
     trace.mark("catalog");
-    let ntfs_vols = ntfs::init();
-    let ext4_vols = ext4::init();
-    let exfat_vols = exfat::init();
-    let iso_vols = iso9660::init(boot_info);
-    trace.mark("volumes");
-    kprintln!(
-        "[storage] usb_disks={} exfat={} iso={} ventoy={}",
-        xhci::disk_count(),
-        exfat_vols,
-        iso_vols,
-        iso9660::ventoy_status()
-    );
-    let net_ok = net::init(boot_info.pml4_phys_addr, boot_info);
-    trace.mark("network");
-    let discovered_models = ext4::discover_models();
+    // The ESP and its application manifests use NVMe directly. Only a
+    // configured boot, an external app or diagnostics need other devices
+    // before the first desktop pass. Apply a requested air gap immediately.
     let model_cfg = fat32::read_file("/esp/EFI/cranos/MODEL.CFG", 1025).ok();
+    let mut startup = startup::Startup::default();
+    if diagnostics
+        || external_app.is_some()
+        || boot_info.model_size != 0
+        || model_cfg.is_some()
+        || boot_info.airgap_mode != 0
+    {
+        while startup.pending() {
+            startup.step(boot_info, &mut trace);
+        }
+    }
+    let ext4_vols = startup.ext4;
+    let ntfs_vols = startup.ntfs;
+    let discovered_models = core::mem::take(&mut startup.models);
     let selection = cranos_runtime::boot_profile::resolve_boot_config(
         boot_info.model_phys_addr != 0 && boot_info.model_size != 0,
         model_cfg.as_deref(),
@@ -1716,9 +1720,12 @@ fn kernel_main(
     );
     // Keep optional archive scanning out of the configured cold-start path.
     let mut defer_zims = !matches!(selection, Ok(cranos_runtime::boot_profile::BootModelPlan::Manual));
-    let discovered_zims = if defer_zims { Vec::new() } else { zim::discover(false) };
-    trace.mark("discovery");
-    if ext4_vols > 0 {
+    let discovered_zims = if defer_zims || startup.pending() {
+        Vec::new()
+    } else {
+        zim::discover(false)
+    };
+    if diagnostics && ext4_vols > 0 {
         let list_ok = ext4::list_dir("/cranos").map(|v| v.len()).unwrap_or(0);
         let script_ok = cranscript::run_script(
             "fn sq(x) { return x * x; } let s = 0; let arr = zeros(3); for i in 1..5 { s += sq(i); } arr = push(arr, s); return arr[3];",
@@ -1730,14 +1737,14 @@ fn kernel_main(
             kprintln!(
                 "[selftest] CranScript + list_files(/cranos)={} verified (hda={} net={} esp={} ntfs={})",
                 list_ok,
-                hda_ok,
-                net_ok,
+                startup.audio,
+                startup.network,
                 esp_vols,
                 ntfs_vols
             );
         }
     }
-    if power::snapshot().is_hypervisor {
+    if diagnostics && power::snapshot().is_hypervisor {
         let smart_s = nvme::smart_and_gpt_report();
         let err_s = nvme::error_log_report(None);
         let (mca_s, _, _) = forensics::mca_report();
@@ -1809,16 +1816,13 @@ fn kernel_main(
         barrier_ns,
         gop_res: format!("{}x{}", boot_info.fb.width, boot_info.fb.height),
         input_summary: format!("{} xHCI ctrl / {} USB HID + PS/2", xhci_ctrls, xhci_hids),
-        storage_summary: format!(
-            "{} NVMe / {} ext4 / {} NTFS / {} ESP",
-            nvme_disks, ext4_vols, ntfs_vols, esp_vols
-        ),
-        audio_summary: if hda_ok {
-            format!("Intel HDA ({})", hda::summary_line())
+        storage_summary: startup.storage_summary(nvme_disks, esp_vols),
+        audio_summary: startup.audio_summary(),
+        net_summary: if startup.pending() {
+            String::from("Starting network")
         } else {
-            String::from("No HDA audio")
+            net::summary_line()
         },
-        net_summary: net::summary_line(),
         model_name: String::new(),
         model_detail: String::new(),
         has_model: false,
@@ -1852,9 +1856,8 @@ fn kernel_main(
         s.thermal_pill = power::format_header_pill();
         s.airgap_mode = net::is_airgap();
         s.desktop.clock_text = desktop::format_clock_utc();
-        if let Ok(ents) = desktop::list_any_dir("vol0:/") {
-            s.files.entries = ents;
-            s.files.status = format!("{} item(s)", s.files.entries.len());
+        if !startup.pending() {
+            startup::Startup::load_root(&mut s);
         }
     }
     let shared_for_ui = Rc::clone(&shared);
@@ -1903,7 +1906,7 @@ fn kernel_main(
     let mut last_usb_hids = xhci_hids;
     fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
     trace.mark("ui");
-    if power::snapshot().is_hypervisor {
+    if diagnostics && power::snapshot().is_hypervisor {
         let prim_ok = cranscript::run_script(
             "fb_begin(); clear(0x0A1020); fill_tri(10,10,80,20,40,90,0x38BDF8); raycast(1.5,1.5,0.0,'11111..11..11111',4,4,0,0,320,200); fb_present(); return audio_ready();",
             None,
@@ -1927,8 +1930,15 @@ fn kernel_main(
     let desktop_ms = cpu::now_nanos() / 1_000_000;
     net::record_desktop_interactive(desktop_ms);
     kprintln!("[DESKTOP_FRAME] boot_ms={}", desktop_ms);
-    if !power::snapshot().is_hypervisor && nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
+    // A configured session chooses its GPU at construction. The manual
+    // desktop can dispatch input before waiting for GPU firmware.
+    let mut start_gpu = !power::snapshot().is_hypervisor
+        && nvgpu::has_supported_gpu()
+        && !nvgpu::is_ready();
+    if !startup.pending() && start_gpu {
         init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
+        trace.mark("gpu");
+        start_gpu = false;
     }
     use cranos_runtime::boot_profile::BootModelPlan;
     let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
@@ -1973,13 +1983,20 @@ fn kernel_main(
     if defer_zims {
         repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
     }
-    kprintln!(
-        "[CRANOS_READY] boot={}ms model_loaded={}",
-        cpu::now_nanos() / 1_000_000,
-        session.is_some()
-    );
-
-    trace.mark("ready");
+    let mark_ready = |trace: &mut boot_trace::Trace, loaded: bool| {
+        kprintln!(
+            "[CRANOS_READY] boot={}ms model_loaded={}",
+            cpu::now_nanos() / 1_000_000,
+            loaded
+        );
+        trace.mark("ready");
+    };
+    let mut deferred = if startup.pending() {
+        Some(startup)
+    } else {
+        mark_ready(&mut trace, session.is_some());
+        None
+    };
     let watchdog_secs = boot_info.watchdog_secs;
     if watchdog_secs > 0 {
         kprintln!("[watchdog] Unattended failsafe armed: {}s idle -> auto-reboot", watchdog_secs);
@@ -2022,8 +2039,12 @@ fn kernel_main(
         xhci::poll();
         i2c_hid::poll();
         input::poll_serial();
-        net::poll();
-        vr_host::poll();
+        // The VR host needs the network configuration and can create
+        // its persistent identity on the first poll.
+        if deferred.is_none() {
+            net::poll();
+            vr_host::poll();
+        }
 
         if defer_zims && shared.borrow().desktop.is_visible(desktop::AppId::Kiwix) {
             defer_zims = false;
@@ -3453,6 +3474,7 @@ fn kernel_main(
                     }
                 }
                 UiAction::GpuInit => {
+                    start_gpu = false;
                     gpu_user_unloaded = false;
                     init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, true);
                 }
@@ -4587,6 +4609,45 @@ fn kernel_main(
                     last_host_diag = diag;
                 }
             }
+        }
+
+        // Always drain real input and present its effects before another
+        // device probe. Never sleep between startup passes. Report readiness
+        // only after the full catalog is available to clients.
+        if let Some(startup) = deferred.as_mut() {
+            if startup.pending() {
+                startup.step(boot_info, &mut trace);
+                // Even the last NIC probe must yield before catalog
+                // publication, the timing report and the first VR poll.
+                continue;
+            }
+            if start_gpu && !gpu_user_unloaded && !nvgpu::is_ready() {
+                start_gpu = false;
+                init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
+                trace.mark("gpu");
+                continue;
+            }
+            // An early local scan may have cached an empty inventory.
+            let archives = desktop::KiwixUiState::new(zim::discover(true));
+            trace.mark("archives");
+            {
+                let mut s = shared.borrow_mut();
+                s.ext4_count = startup.ext4;
+                s.ntfs_count = startup.ntfs;
+                s.sys.storage_summary = startup.storage_summary(nvme_disks, esp_vols);
+                s.sys.audio_summary = startup.audio_summary();
+                s.sys.net_summary = net::summary_line();
+                s.discovered_models = core::mem::take(&mut startup.models);
+                if s.kiwix.catalog.is_empty() {
+                    s.kiwix.selected_archive = archives.selected_archive;
+                }
+                s.kiwix.catalog = archives.catalog;
+                startup::Startup::load_root(&mut s);
+                s.notify();
+            }
+            deferred = None;
+            mark_ready(&mut trace, session.is_some());
+            watchdog_activity_ns = cpu::now_nanos();
         }
 
         trace.report(tsc_hz, tsc_source, pci_buses);

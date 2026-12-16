@@ -15,8 +15,8 @@ from make_usb_image import build_image
 from test_rust_app import Desktop
 from test_task_boot import probe
 
-PHASES = ("entry cpu memory smp barriers ps2 i2c pci usb nvme sata sandbox audio "
-          "catalog volumes network discovery diagnostics ui ui_tests frame ready dispatch").split()
+PHASES = ("entry cpu memory smp barriers ps2 i2c pci usb nvme esp sandbox catalog "
+          "diagnostics ui ui_tests frame dispatch sata volumes discovery audio network archives ready").split()
 
 
 def record(text, name):
@@ -41,6 +41,9 @@ def check(port, log):
     d = Desktop(CranosClient("127.0.0.1", port), None)
     initial = launcher_pixels(d.screen("desktop"))
     text = log.read_text(errors="replace")
+    assert "[sandbox] exchange verified owner=exclusive fault=discarded pages=clean" in text
+    assert "[sandbox] Ring-3 W^X hardware isolation verified" not in text
+    assert "[selftest]" not in text
     boot = record(text, "BOOT_US")
     assert boot["clock"] in ("pit", "crystal", "base_mhz"), boot
     assert int(boot["loader"]) > 0 and int(boot["hz"]) > 0

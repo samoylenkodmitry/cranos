@@ -6,7 +6,7 @@ use cranos_boot_info::timing::{Handoff, elapsed_us, stamp};
 pub struct Trace {
     handoff: Option<Handoff>,
     entry: u64,
-    marks: [(&'static str, u64); 24],
+    marks: [(&'static str, u64); 28],
     len: usize,
     last_dispatch: u64,
     max_gap: u64,
@@ -19,7 +19,7 @@ impl Trace {
         Self {
             handoff: Handoff::decode(tag, loader, exit, entry),
             entry,
-            marks: [("", 0); 24],
+            marks: [("", 0); 28],
             len: 0,
             last_dispatch: 0,
             max_gap: 0,

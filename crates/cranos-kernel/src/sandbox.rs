@@ -247,9 +247,10 @@ fn format_bytes_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Initializes dedicated `PML4[1].PDPT[0]` Ring-3 `W^X` + `NX` + guard-page memory and runs a 5-point
-/// bare-metal hardware isolation self-test (valid exec, W^X, NX, kernel/priv isolation, timeout).
-pub fn init(pml4_phys: u64) {
+/// Set up the same protected mappings on every boot. Exercise the invocation
+/// boundary before running applications. Diagnostic boots also run the
+/// hardware fault suite, including a deliberate timer overrun.
+pub fn init(pml4_phys: u64, diagnostics: bool) {
     if pml4_phys == 0 {
         return;
     }
@@ -336,6 +337,21 @@ pub fn init(pml4_phys: u64) {
     STACK_PHYS.store(stack_phys, Ordering::Release);
     SANDBOX_READY.store(true, Ordering::Release);
 
+    let ok_exchange = check_exchange();
+    if ok_exchange {
+        kprintln!("[sandbox] exchange verified owner=exclusive fault=discarded pages=clean");
+    } else {
+        kprintln!("[sandbox] exchange verification failed");
+    }
+    if diagnostics {
+        verify_isolation(nx_ok, ok_exchange);
+    }
+    // User telemetry starts after all boot checks.
+    SANDBOX_RUNS.store(0, Ordering::Release);
+    SANDBOX_FAULTS.store(0, Ordering::Release);
+}
+
+fn verify_isolation(nx_ok: bool, ok_exchange: bool) {
     // 5-point hardware verification on live silicon (QEMU/KVM + real bare-metal CPU):
     // 1. Valid Ring-3 computation + scratch write via r8 + clean ret -> INT 0x80
     let ok_exec = matches!(
@@ -383,14 +399,6 @@ pub fn init(pml4_phys: u64) {
     } else {
         true
     };
-
-    let ok_exchange = check_exchange();
-    if ok_exchange {
-        kprintln!("[sandbox] exchange verified owner=exclusive fault=discarded pages=clean");
-    }
-    // Reset counters after boot self-tests so user/agent telemetry starts clean at 0.
-    SANDBOX_RUNS.store(0, Ordering::Release);
-    SANDBOX_FAULTS.store(0, Ordering::Release);
 
     let all_ok = ok_exec && ok_wx && ok_nx && ok_kern && ok_priv && ok_preempt && ok_exchange;
     if all_ok {

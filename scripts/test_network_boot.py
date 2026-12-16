@@ -19,7 +19,7 @@ def run(efi, mode):
         image = tmp / "desktop.img"
         fallback = "ip=10.0.2.42 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3"
         build_image(str(efi), str(image), None, net_cfg=fallback if mode in ("static", "late") else None)
-        isolated = mode in ("static", "retry")
+        isolated = mode in ("static", "retry", "early")
         monitor = None
 
         def start(path):
@@ -39,19 +39,24 @@ def run(efi, mode):
             if not isolated:
                 monitor.call("set_link", name="ethernet", up=False)
             monitor.call("cont")
+            if mode == "early":
+                # The kernel has configured PS/2. Queue a real key during
+                # first paint, before the guest can accept remote input.
+                wait("[sandbox] exchange verified", timeout=90, interval=.002)
+                monitor.call("send-key", keys=[{"type": "qcode", "data": "f9"}])
 
-        def wait(marker, count=1, timeout=10):
+        def wait(marker, count=1, timeout=10, interval=.025):
             end = time.monotonic() + timeout
             while True:
                 text = (tmp / "serial.log").read_text(errors="replace")
                 if text.count(marker) >= count and text.endswith("\n"):
                     return text
                 assert time.monotonic() < end, (marker, text[-500:])
-                time.sleep(.025)
+                time.sleep(interval)
 
         def check(port):
             boot = record(wait("[BOOT_US]"), "BOOT_US")
-            elapsed = int(boot["network"]) - int(boot["volumes"])
+            elapsed = int(boot["network"]) - int(boot["audio"])
             assert 0 <= elapsed < 500_000, (mode, elapsed)
             if mode == "static":
                 wait("Static IPv4 fallback active IP=10.0.2.42")
@@ -63,8 +68,12 @@ def run(efi, mode):
             if mode == "retry":
                 # Include the first background retry and both reply deadlines.
                 time.sleep(5.2)
-            monitor.call("send-key", keys=[{"type": "qcode", "data": "f9"}])
+            if mode != "early":
+                monitor.call("send-key", keys=[{"type": "qcode", "data": "f9"}])
             text = wait('"System & Triage"@(')
+            if mode == "early":
+                assert text.index("[DESKTOP_FRAME]") < text.index("[BOOT_INPUT_US]") < text.index("[ahci] Ready")
+                assert text.index('"System & Triage"@(') < text.index("[ahci] Ready")
             gap = int(record(text, "BOOT_INPUT_US")["max_dispatch_gap"])
             assert 0 < gap < 500_000, (mode, gap)
             assert "DHCP lease IP=" not in text
@@ -92,5 +101,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", required=True, type=Path)
     args = parser.parse_args()
-    for case in ("late", "link", "retry", "static"):
+    for case in ("early", "late", "link", "retry", "static"):
         run(args.efi, case)

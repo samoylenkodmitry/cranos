@@ -102,6 +102,7 @@ def build_image(
     *,
     airgap: bool = False,
     no_vnc: bool = False,
+    self_test: bool = False,
     token: str | None = None,
     net_cfg: str | None = None,
     watchdog: int | None = None,
@@ -169,6 +170,8 @@ def build_image(
     cfg_files: list[tuple[bytes, bytes]] = []
     if airgap:
         cfg_files.append((b"AIRGAP     ", b"1\n"))
+    if self_test:
+        cfg_files.append((b"SELFTEST   ", b"1\n"))
     if no_vnc:
         cfg_files.append((b"NO_VNC     ", b"1\n"))
     if token:
@@ -491,6 +494,7 @@ if __name__ == "__main__":
     p.add_argument("efi", help="Path to cranos.efi")
     p.add_argument("out", help="Output raw USB disk image path")
     p.add_argument("model", nargs="?", default=None, help="Optional GGUF model to embed as /model.gguf")
+    p.add_argument("--self-test", action="store_true", help="Run boot diagnostics from the NVMe ESP")
     p.add_argument("--airgap", action="store_true", help="Hardened offline bastion mode (disables NIC hardware)")
     p.add_argument("--token", default=None, help="Protect HTTP with a bearer token. VNC remains unauthenticated.")
     p.add_argument("--no-vnc", action="store_true", help="Disable VNC on port 5900 (/EFI/cranos/no_vnc)")
@@ -506,6 +510,7 @@ if __name__ == "__main__":
         args.model,
         airgap=args.airgap,
         no_vnc=args.no_vnc,
+        self_test=args.self_test,
         token=args.token,
         net_cfg=args.net,
         watchdog=args.watchdog,

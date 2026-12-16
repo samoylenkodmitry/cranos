@@ -114,6 +114,41 @@ class ImageCatalogTests(unittest.TestCase):
                 self.assertEqual("+web" in spec, online and spec.startswith(("steam+", "chrome+")))
                 self.assertNotIn("+vr=", spec)
 
+    def test_openxr_direct_and_steamvr_share_home_in_catalog_roundtrip(self):
+        # 1. --vr-peer path via self.catalog() (already passes --vr-peer and --home steam=...).
+        rows, scripts = self.catalog(
+            "--venus", ".", "--no-chrome",
+            extra=("--openxr-direct", ".", "--steamvr-driver", "."),
+        )
+        steam_rows = [r for r in rows if r.split()[1].startswith("steam+")]
+        self.assertEqual(len(steam_rows), 2, rows)
+        self.assertTrue(any("+openvr=opencomposite" in r and "+home=" + self.HOME in r for r in steam_rows), steam_rows)
+        self.assertTrue(any("+openvr=steamvr" in r and "+home=" + self.HOME in r for r in steam_rows), steam_rows)
+        self.assertEqual(len(scripts), 2, scripts)
+        self.assertTrue(any("export CRANVR_OPENVR=opencomposite\n" in s for s in scripts), scripts)
+        self.assertTrue(any("export CRANVR_OPENVR=steamvr\n" in s for s in scripts), scripts)
+
+        # 2. --vr-bus path with shared --home steam=... also roundtrips through cranos-runtime.
+        sys.path.insert(0, str(HERE))
+        try:
+            from build import parse_args
+        finally:
+            sys.path.pop(0)
+        _, vrbus_text = parse_args([
+            "--out", "unused", "--web", "test", "--steam", ".", "--venus", ".", "--no-chrome",
+            "--vcpus", "6", "--ram", "6144", "--vr-bus",
+            "--cranvr-nvenc-host", sys.executable, "--cranvr-vk-layer", ".",
+            "--openxr-direct", ".", "--steamvr-driver", ".", "--home", "steam=" + self.HOME,
+        ])
+        parsed = subprocess.run(
+            ["cargo", "+nightly", "run", "-q", "-p", "cranos-runtime", "--example", "linux_catalog"],
+            cwd=HERE.parents[1], input=vrbus_text, text=True, capture_output=True, check=True,
+        )
+        bus_scripts = [s for s in parsed.stdout.split("#!/usr/bin/bash\n") if s.endswith("/mnt/launch.sh steam\n")]
+        self.assertEqual(len(bus_scripts), 2, bus_scripts)
+        self.assertTrue(any("export CRANOS_VR_BUS=1\n" in s and "export CRANVR_OPENVR=opencomposite\n" in s for s in bus_scripts))
+        self.assertTrue(any("export CRANOS_VR_BUS=1\n" in s and "export CRANVR_OPENVR=steamvr\n" in s for s in bus_scripts))
+
     def test_invalid_image_options_fail_before_staging(self):
         for flags, message in (
             (["--vr-bus"], "--vr-bus needs --venus"),
@@ -1043,6 +1078,164 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             vrpath = prefix / "drive_c/users/app/AppData/Local/openvr/openvrpaths.vrpath"
             self.assertFalse(vrpath.exists(), "must not register missing SteamVR runtime")
+
+    def test_steam_sh_selects_openxr_direct_or_steamvr_and_fails_closed(self) -> None:
+        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            prefix = root / "prefix"
+            steam_dir = prefix / "drive_c/Program Files (x86)/Steam"
+            (steam_dir / "steamapps/common/SteamVR").mkdir(parents=True)
+            (steam_dir / "steamapps/common/SteamVR/steamxr_win64.json").write_text("{}", encoding="utf-8")
+            (steam_dir / "config").mkdir(parents=True)
+            (prefix / "drive_c/cranvr/steamvr").mkdir(parents=True)
+            (prefix / "drive_c/cranvr/steamvr/driver.vrdrivermanifest").write_text("{}", encoding="utf-8")
+            (prefix / "drive_c/cranvr/opencomposite/bin").mkdir(parents=True)
+            (prefix / "drive_c/cranvr/opencomposite/bin/vrclient_x64.dll").write_bytes(b"MZ")
+            (prefix / "drive_c/cranvr/basalt").mkdir(parents=True)
+            (prefix / "drive_c/cranvr/basalt/basalt_openxr.dll").write_bytes(b"MZ")
+            (prefix / "drive_c/cranvr/basalt/basalt_openxr.json").write_text("{}", encoding="utf-8")
+            (prefix / "drive_c/users/app").mkdir(parents=True)
+
+            sock_file = root / "slots.sock"
+            ctrl_file = root / "control.txt"
+            wine_log = root / "wine.log"
+            fake_host = bin_dir / "cranvr-nvenc-host"
+            fake_host.write_text(
+                f"#!/bin/bash\n"
+                f"exec '{sys.executable}' -c 'import os,socket,sys,time\n"
+                f"if os.path.exists(sys.argv[1]): os.unlink(sys.argv[1])\n"
+                f"s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)\n"
+                f"open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
+                encoding="utf-8",
+            )
+            fake_host.chmod(0o755)
+            fake_wine = bin_dir / "wine"
+            fake_wine.write_text(
+                f"#!/bin/bash\n"
+                f"printf 'ARGS=%s|DXVK_SLOTS=%s|XR_JSON=%s|DXVK_CONFIG=%s\\n' \"$*\" \"${{CRANVR_DXVK_SLOTS:-}}\" \"${{XR_RUNTIME_JSON:-}}\" \"${{DXVK_CONFIG:-}}\" >> '{wine_log}'\n"
+                f"exit 0\n",
+                encoding="utf-8",
+            )
+            fake_wine.chmod(0o755)
+            fake_ws = bin_dir / "wineserver"
+            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            fake_ws.chmod(0o755)
+
+            script = root / "steam.sh"
+            script.write_text(steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)), encoding="utf-8")
+            script.chmod(0o755)
+
+            base_env = {
+                "PATH": self._packaged_path(bin_dir),
+                "WINEPREFIX": str(prefix),
+                "CRANOS_VENUS": "1",
+                "CRANOS_NVENC_DEVICE": "/dev/null",
+                "CRANOS_VR_PORT": "9950",
+                "CRANVR_SLOT_SOCKET": str(sock_file),
+                "CRANVR_CONTROL_FILE": str(ctrl_file),
+            }
+
+            # 1. Default auto selects Direct OpenXR / OpenComposite when installed.
+            res = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=base_env, timeout=8)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            vrpath = prefix / "drive_c/users/app/AppData/Local/openvr/openvrpaths.vrpath"
+            parsed = json.loads(vrpath.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["runtime"], [r"C:\cranvr\opencomposite"])
+            self.assertNotIn("external_drivers", parsed)
+            lines = wine_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2, lines)
+            self.assertIn(r"reg add HKLM\SOFTWARE\Khronos\OpenXR\1", lines[0])
+            self.assertIn(r"C:\cranvr\basalt\basalt_openxr.json", lines[0])
+            self.assertIn("DXVK_SLOTS=1", lines[1])
+            self.assertIn(r"XR_JSON=C:\cranvr\basalt\basalt_openxr.json", lines[1])
+            self.assertIn("DXVK_CONFIG=dxvk.enableDebugUtils=True", lines[1])
+            self.assertNotIn("[vrserver.exe]", lines[1])
+
+            # 2. Cached ActiveRuntime in system.reg skips redundant wine reg add (without grep in PATH).
+            wine_log.unlink()
+            (prefix / "system.reg").write_text(
+                '[Software\\\\Khronos\\\\OpenXR\\\\1]\n'
+                '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
+                encoding="utf-8",
+            )
+            res2 = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=base_env, timeout=8)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            lines2 = wine_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines2), 1, lines2)
+            self.assertIn("explorer.exe", lines2[0])
+
+            # 3. CRANVR_OPENVR=steamvr selects SteamVR explicitly and restores OpenXR ActiveRuntime.
+            wine_log.unlink()
+            steamvr_env = dict(base_env, CRANVR_OPENVR="steamvr")
+            res3 = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=steamvr_env, timeout=8)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            parsed3 = json.loads(vrpath.read_text(encoding="utf-8"))
+            self.assertEqual(
+                parsed3["runtime"],
+                [r"C:\Program Files (x86)\Steam\steamapps\common\SteamVR"],
+            )
+            self.assertEqual(parsed3["external_drivers"], [r"C:\cranvr\steamvr"])
+            lines3 = wine_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines3), 2, lines3)
+            self.assertIn("steamxr_win64.json", lines3[0])
+            self.assertIn("DXVK_SLOTS=|", lines3[1])
+            self.assertIn("XR_JSON=|", lines3[1])
+            self.assertIn("DXVK_CONFIG=[vrserver.exe];dxvk.enableDebugUtils=True", lines3[1])
+
+            # 4. If steamxr_win64.json is absent, SteamVR mode deletes stale basalt ActiveRuntime.
+            wine_log.unlink()
+            (steam_dir / "steamapps/common/SteamVR/steamxr_win64.json").unlink()
+            res3b = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=steamvr_env, timeout=8)
+            self.assertEqual(res3b.returncode, 0, res3b.stderr)
+            lines3b = wine_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines3b), 2, lines3b)
+            self.assertIn(r"reg delete HKLM\SOFTWARE\Khronos\OpenXR\1 /v ActiveRuntime /f", lines3b[0])
+
+            # 5. Invalid CRANVR_OPENVR and missing explicit runtimes fail closed (78).
+            wine_log.unlink()
+            bad_env = dict(base_env, CRANVR_OPENVR="bogus")
+            res4 = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=bad_env, timeout=8)
+            self.assertEqual(res4.returncode, 78, (res4.stdout, res4.stderr))
+            self.assertFalse(wine_log.exists())
+
+            (prefix / "drive_c/cranvr/basalt/basalt_openxr.dll").unlink()
+            strict_env = dict(base_env, CRANVR_OPENVR="opencomposite")
+            res5 = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=strict_env, timeout=8)
+            self.assertEqual(res5.returncode, 78, (res5.stdout, res5.stderr))
+            self.assertFalse(wine_log.exists())
+
+            (prefix / "drive_c/cranvr/steamvr/driver.vrdrivermanifest").unlink()
+            res6 = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=steamvr_env, timeout=8)
+            self.assertEqual(res6.returncode, 78, (res6.stdout, res6.stderr))
+            self.assertFalse(wine_log.exists())
+
+    def test_build_py_install_openxr_direct_lays_out_basalt_and_opencomposite(self) -> None:
+        sys.path.insert(0, str(HERE))
+        try:
+            import build as build_mod
+        finally:
+            sys.path.remove(str(HERE))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            src.mkdir()
+            (src / "basalt_openxr.dll").write_bytes(b"MZbasalt")
+            (src / "basalt_openxr.json").write_text('{"runtime":{"library_path":"./basalt_openxr.dll"}}', encoding="utf-8")
+            (src / "vrclient_x64.dll").write_bytes(b"MZoc")
+            img_root = root / "img"
+            img_root.mkdir()
+            image = build_mod.Image(img_root)
+            image.install_openxr_direct(src)
+            self.assertEqual((img_root / "prefix/drive_c/cranvr/basalt/basalt_openxr.dll").read_bytes(), b"MZbasalt")
+            self.assertTrue((img_root / "prefix/drive_c/cranvr/basalt/basalt_openxr.json").is_file())
+            self.assertEqual((img_root / "prefix/drive_c/cranvr/opencomposite/bin/vrclient_x64.dll").read_bytes(), b"MZoc")
+            self.assertEqual((img_root / "prefix/drive_c/cranvr/opencomposite/bin/version.txt").read_text(encoding="utf-8"), "")
+            (src / "vrclient_x64.dll").unlink()
+            with self.assertRaises(ValueError):
+                image.install_openxr_direct(src)
 
     def test_steam_sh_fails_closed_when_cranvr_nvenc_host_exits_or_stalls(self) -> None:
         steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")

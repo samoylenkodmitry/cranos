@@ -61,42 +61,127 @@ unblock_steamvr_driver() {
     fi
 }
 
+resolve_vr_user_dir() {
+    local users_dir="$WINEPREFIX/drive_c/users"
+    local user_dir=""
+    local cand
+    for cand in "${USER:-}" "${LOGNAME:-}"; do
+        if [[ -n $cand && -d "$users_dir/$cand" ]]; then
+            user_dir="$users_dir/$cand"
+            break
+        fi
+    done
+    if [[ -z $user_dir && -d $users_dir ]]; then
+        for cand in "$users_dir"/*; do
+            if [[ -d $cand && ${cand##*/} != Public && ${cand##*/} != Default ]]; then
+                user_dir="$cand"
+                break
+            fi
+        done
+    fi
+    if [[ -z $user_dir ]]; then
+        user_dir="$users_dir/${USER:-${LOGNAME:-app}}"
+    fi
+    printf '%s' "$user_dir"
+}
+
+write_vrpath_if_changed() {
+    local expected="$1"
+    local user_dir
+    user_dir=$(resolve_vr_user_dir)
+    if [[ -n $user_dir ]]; then
+        local openvr_dir="$user_dir/AppData/Local/openvr"
+        local vrpath="$openvr_dir/openvrpaths.vrpath"
+        mkdir -p "$openvr_dir"
+        if [[ ! -f $vrpath || $(<"$vrpath") != "$expected" ]]; then
+            printf '%s' "$expected" > "$vrpath"
+        fi
+    fi
+}
+
+OPENXR_DIRECT_REG_NEEDLE='"ActiveRuntime"="C:\\cranvr\\basalt\\basalt_openxr.json"'
+
+system_reg_contains() {
+    local sys_reg="$1" needle="$2"
+    [[ -f $sys_reg ]] || return 1
+    local text
+    text=$(<"$sys_reg")
+    [[ $text == *"$needle"* ]]
+}
+
+register_openxr_direct_runtime() {
+    local expected='{"jsonid": "vrpathreg", "runtime": ["C:\\cranvr\\opencomposite"], "version": 1}'
+    write_vrpath_if_changed "$expected"
+    local sys_reg="$WINEPREFIX/system.reg"
+    if ! system_reg_contains "$sys_reg" "$OPENXR_DIRECT_REG_NEEDLE"; then
+        wine reg add 'HKLM\SOFTWARE\Khronos\OpenXR\1' /v ActiveRuntime /t REG_SZ \
+            /d 'C:\cranvr\basalt\basalt_openxr.json' /f >/dev/null
+    fi
+}
+
 register_steamvr_driver() {
     local steam_dir="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
     local driver_manifest="$WINEPREFIX/drive_c/cranvr/steamvr/driver.vrdrivermanifest"
     local steamvr_dir="$steam_dir/steamapps/common/SteamVR"
     if [[ -f $driver_manifest && -d $steamvr_dir ]]; then
-        local users_dir="$WINEPREFIX/drive_c/users"
-        local user_dir=""
-        local cand
-        for cand in "${USER:-}" "${LOGNAME:-}"; do
-            if [[ -n $cand && -d "$users_dir/$cand" ]]; then
-                user_dir="$users_dir/$cand"
-                break
-            fi
-        done
-        if [[ -z $user_dir && -d $users_dir ]]; then
-            for cand in "$users_dir"/*; do
-                if [[ -d $cand && ${cand##*/} != Public && ${cand##*/} != Default ]]; then
-                    user_dir="$cand"
-                    break
-                fi
-            done
-        fi
-        if [[ -z $user_dir ]]; then
-            user_dir="$users_dir/${USER:-${LOGNAME:-app}}"
-        fi
-        if [[ -n $user_dir ]]; then
-            local openvr_dir="$user_dir/AppData/Local/openvr"
-            local vrpath="$openvr_dir/openvrpaths.vrpath"
-            local expected='{"config": ["C:\\Program Files (x86)\\Steam\\config"], "external_drivers": ["C:\\cranvr\\steamvr"], "jsonid": "vrpathreg", "log": ["C:\\Program Files (x86)\\Steam\\logs"], "runtime": ["C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR"], "version": 1}'
-            mkdir -p "$openvr_dir"
-            if [[ ! -f $vrpath || $(<"$vrpath") != "$expected" ]]; then
-                printf '%s' "$expected" > "$vrpath"
+        local expected='{"config": ["C:\\Program Files (x86)\\Steam\\config"], "external_drivers": ["C:\\cranvr\\steamvr"], "jsonid": "vrpathreg", "log": ["C:\\Program Files (x86)\\Steam\\logs"], "runtime": ["C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR"], "version": 1}'
+        write_vrpath_if_changed "$expected"
+        local sys_reg="$WINEPREFIX/system.reg"
+        if system_reg_contains "$sys_reg" "$OPENXR_DIRECT_REG_NEEDLE"; then
+            if [[ -f "$steamvr_dir/steamxr_win64.json" ]]; then
+                wine reg add 'HKLM\SOFTWARE\Khronos\OpenXR\1' /v ActiveRuntime /t REG_SZ \
+                    /d 'C:\Program Files (x86)\Steam\steamapps\common\SteamVR\steamxr_win64.json' /f >/dev/null
+            else
+                wine reg delete 'HKLM\SOFTWARE\Khronos\OpenXR\1' /v ActiveRuntime /f >/dev/null || true
             fi
         fi
     fi
     unblock_steamvr_driver "$steam_dir/config/steamvr.vrsettings"
+}
+
+select_vr_runtime() {
+    local requested="${CRANVR_OPENVR:-auto}"
+    local steam_dir="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
+    local has_direct=0
+    local has_steamvr=0
+    if [[ -f "$WINEPREFIX/drive_c/cranvr/opencomposite/bin/vrclient_x64.dll" &&
+          -f "$WINEPREFIX/drive_c/cranvr/basalt/basalt_openxr.json" &&
+          -f "$WINEPREFIX/drive_c/cranvr/basalt/basalt_openxr.dll" ]]; then
+        has_direct=1
+    fi
+    if [[ -f "$WINEPREFIX/drive_c/cranvr/steamvr/driver.vrdrivermanifest" &&
+          -d "$steam_dir/steamapps/common/SteamVR" ]]; then
+        has_steamvr=1
+    fi
+    case "$requested" in
+        auto)
+            if (( has_direct )); then
+                printf 'opencomposite'
+            elif (( has_steamvr )); then
+                printf 'steamvr'
+            else
+                printf 'none'
+            fi
+            ;;
+        opencomposite)
+            if (( ! has_direct )); then
+                echo "steam.sh: CRANVR_OPENVR=opencomposite requires C:\\cranvr\\opencomposite and C:\\cranvr\\basalt" >&2
+                exit 78
+            fi
+            printf 'opencomposite'
+            ;;
+        steamvr)
+            if (( ! has_steamvr )); then
+                echo "steam.sh: CRANVR_OPENVR=steamvr requires SteamVR and C:\\cranvr\\steamvr" >&2
+                exit 78
+            fi
+            printf 'steamvr'
+            ;;
+        *)
+            echo "steam.sh: invalid CRANVR_OPENVR='$requested' (expected auto, opencomposite, or steamvr)" >&2
+            exit 78
+            ;;
+    esac
 }
 
 vr_backend_args=()
@@ -118,6 +203,7 @@ elif [[ ${#vr_backend_args[@]} -gt 0 && -n ${CRANOS_VR_PORT:-} && -x /usr/bin/cr
     vr_transport=(--port "$CRANOS_VR_PORT")
 fi
 if [[ ${#vr_transport[@]} -gt 0 ]]; then
+    vr_runtime=$(select_vr_runtime)
     slot_sock="${CRANVR_SLOT_SOCKET:-/tmp/cranvr-slots.sock}"
     ctrl_file="${CRANVR_CONTROL_FILE:-/tmp/cranvr-control.txt}"
     ready_polls="${CRANVR_READY_POLLS:-50}"
@@ -175,13 +261,27 @@ if [[ ${#vr_transport[@]} -gt 0 ]]; then
         "$vr_audio_bin" "$audio_sock" "${CRANVR_AUDIO_ALSA_DEV:-hw:Loopback,1,0}" &
         vr_audio_pid=$!
     fi
-    register_steamvr_driver
     export CRANVR_VK_LAYER=1
     export CRANVR_SLOT_SOCKET="$slot_sock"
     export BASALT_CONTROL="Z:${ctrl_file//\//\\}"
-    # The SteamVR driver names the stereo textures in vrserver. DXVK 3.2.1
-    # forwards those names with Capture alone. Leave game annotations off.
-    vr_config="${DXVK_CONFIG:+$DXVK_CONFIG;}[vrserver.exe];dxvk.enableDebugUtils=True"
+    if [[ $vr_runtime == opencomposite ]]; then
+        register_openxr_direct_runtime
+        export CRANVR_DXVK_SLOTS=1
+        export XR_RUNTIME_JSON='C:\cranvr\basalt\basalt_openxr.json'
+        # Direct OpenXR runs inside the game process itself, so DXVK must
+        # forward WKPDID_D3DDebugObjectName for the game rather than vrserver.exe.
+        vr_config="${DXVK_CONFIG:+$DXVK_CONFIG;}dxvk.enableDebugUtils=True"
+    else
+        unset CRANVR_DXVK_SLOTS XR_RUNTIME_JSON
+        if [[ $vr_runtime == steamvr ]]; then
+            register_steamvr_driver
+        else
+            unblock_steamvr_driver "$WINEPREFIX/drive_c/Program Files (x86)/Steam/config/steamvr.vrsettings"
+        fi
+        # The SteamVR driver names the stereo textures in vrserver. DXVK 3.2.1
+        # forwards those names with Capture alone. Leave game annotations off.
+        vr_config="${DXVK_CONFIG:+$DXVK_CONFIG;}[vrserver.exe];dxvk.enableDebugUtils=True"
+    fi
     # Windows DXVK drops the entire variable at MAX_PATH. Preserve a long
     # caller configuration and keep the previous capture path in that case.
     if (( ${#vr_config} < 260 )); then

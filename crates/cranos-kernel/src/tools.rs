@@ -10,7 +10,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use cranos_llm::LoopCdMode;
 use cranos_runtime::tool_completion::{
-    ContinuationAction, ToolCompletionEvent, ToolCompletionHub, ToolUiEffect, plan_continuation,
+    ContinuationAction, HubError, InvocationTicket, ToolCompletionEvent, ToolCompletionHub,
+    ToolUiEffect, plan_continuation,
 };
 
 use crate::acpi;
@@ -185,9 +186,32 @@ pub struct ToolContext<'a> {
     pub decode_cores: usize,
 }
 
+pub struct PendingInvocation(Option<InvocationTicket>);
+
+impl PendingInvocation {
+    fn take(&mut self) -> Option<InvocationTicket> {
+        self.0.take()
+    }
+}
+
+impl Drop for PendingInvocation {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.0.take() {
+            let _ = completion_hub().cancel_invocation(ticket);
+        }
+    }
+}
+
 pub struct BuildReceipt {
     pub inner: crate::build_job::Receipt<(String, String)>,
     tool: &'static str,
+    invocation: Option<PendingInvocation>,
+}
+
+impl BuildReceipt {
+    pub fn attach_invocation(&mut self, inv: PendingInvocation) {
+        self.invocation = Some(inv);
+    }
 }
 type BuildSlot = crate::build_job::Slot<(String, String)>;
 // Two interactive application slots leave space for a compiler and GPU service.
@@ -353,13 +377,19 @@ fn completion_hub() -> std::sync::MutexGuard<'static, ToolCompletionHub> {
     TOOL_COMPLETION_HUB.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Allocates a unique monotonic invocation ID for an about-to-execute tool call.
-pub fn allocate_invocation() -> u64 {
-    completion_hub().allocate_invocation()
+/// Reserves an invocation ticket before executing a tool so its completion effects cannot be
+/// silently evicted or replayed.
+pub fn try_begin_invocation() -> Result<PendingInvocation, HubError> {
+    completion_hub()
+        .try_begin_invocation()
+        .map(|ticket| PendingInvocation(Some(ticket)))
 }
 
-/// Commits an executed tool outcome's authoritative UI/desktop effects once under `invocation_id`.
-pub fn commit_outcome(invocation_id: u64, outcome: &ToolOutcome) -> bool {
+/// Commits an executed tool outcome's authoritative UI/desktop effects once under `inv`.
+pub fn commit_outcome(mut inv: PendingInvocation, outcome: &ToolOutcome) -> Result<(), HubError> {
+    let Some(ticket) = inv.take() else {
+        return Err(HubError::UnknownInvocation);
+    };
     let mut effects = Vec::new();
     if outcome.power_changed {
         effects.push(ToolUiEffect::PowerChanged);
@@ -384,7 +414,7 @@ pub fn commit_outcome(invocation_id: u64, outcome: &ToolOutcome) -> bool {
             interactive: outcome.interactive_canvas,
         });
     }
-    completion_hub().commit(invocation_id, &outcome.resolved_name, effects)
+    completion_hub().commit(ticket, &outcome.resolved_name, effects)
 }
 
 /// Plans model-context continuation for a committed tool outcome, storing oversized outputs in
@@ -416,9 +446,20 @@ pub fn drain_completions() -> Vec<ToolCompletionEvent> {
     completion_hub().drain_events()
 }
 
-pub fn completed_build(receipt: &BuildReceipt) -> Option<ToolOutcome> {
+pub fn is_build_complete(receipt: &BuildReceipt) -> bool {
+    receipt.inner.result().is_some()
+}
+
+pub fn take_completed_build(mut receipt: BuildReceipt) -> Option<(PendingInvocation, ToolOutcome)> {
     let (display, body) = receipt.inner.result()?;
-    Some(ToolOutcome::plain(receipt.tool.into(), display.clone(), body.clone()))
+    let outcome = ToolOutcome::plain(receipt.tool.into(), display.clone(), body.clone());
+    let inv = receipt.invocation.take()?;
+    Some((inv, outcome))
+}
+
+fn completed_build(tool: &'static str, inner: &crate::build_job::Receipt<(String, String)>) -> Option<ToolOutcome> {
+    let (display, body) = inner.result()?;
+    Some(ToolOutcome::plain(tool.into(), display.clone(), body.clone()))
 }
 
 pub struct ToolOutcome {
@@ -2480,12 +2521,14 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         slice.total_chars
                     ),
                     format!(
-                        "id={} tool={} offset={} returned={} total={} has_more={}\n{}",
+                        "id={} tool={} offset={} returned={} total={} original={} truncated={} has_more={}\n{}",
                         slice.id,
                         slice.tool_name,
                         slice.offset,
                         slice.returned_chars,
                         slice.total_chars,
+                        slice.original_chars,
+                        slice.truncated,
                         slice.has_more,
                         slice.text
                     ),
@@ -2617,7 +2660,11 @@ fn rust_app(json: &str) -> ToolOutcome {
     };
     crate::kprintln!("[tool] rust_app({}) -> queued build_id={}", json, receipt.id);
     let mut out = ToolOutcome::plain("rust_app".into(), format!("[rust_app {} compiling]", receipt.id), String::new());
-    out.wait_for_build = Some(BuildReceipt { tool: "rust_app", inner: receipt });
+    out.wait_for_build = Some(BuildReceipt {
+        tool: "rust_app",
+        inner: receipt,
+        invocation: None,
+    });
     out
 }
 
@@ -2668,7 +2715,7 @@ fn submit_build(json: &str) -> ToolOutcome {
             let Some(ticket) = slot.lookup(id) else {
                 return error("unknown or expired build_id");
             };
-            completed_build(&BuildReceipt { tool: "vm_exec", inner: ticket.clone() }).unwrap_or_else(|| ToolOutcome::plain(
+            completed_build("vm_exec", ticket).unwrap_or_else(|| ToolOutcome::plain(
                 "vm_exec".into(), format!("[vm_exec {id} running]"),
                 format!("build_id={id} running polls={} longest_us={}", slot.polls, slot.longest_ns / 1000),
             ))
@@ -2713,7 +2760,11 @@ fn submit_build(json: &str) -> ToolOutcome {
                 accepted.result_text.push_str(&format!(" surface_id={}", crate::live_window::surface()));
             }
             if action == "run" {
-                accepted.wait_for_build = Some(BuildReceipt { tool: "vm_exec", inner: receipt });
+                accepted.wait_for_build = Some(BuildReceipt {
+                    tool: "vm_exec",
+                    inner: receipt,
+                    invocation: None,
+                });
             }
             accepted
         }

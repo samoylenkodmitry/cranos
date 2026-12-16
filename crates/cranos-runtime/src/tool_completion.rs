@@ -1,18 +1,22 @@
-//! Authoritative once-only tool completion events and bounded result-handle storage.
+//! Authoritative once-only tool completion events, bounded result-handle storage,
+//! and turn-level tool dispatch/continuation decisions.
 //!
 //! Decouples tool side effects and UI events from model tokenization and context-window
 //! continuation so both local chat and HTTP tool execution deliver each invocation's effects
-//! exactly once, even when a large tool output exceeds remaining KV capacity.
+//! exactly once without silent eviction, replay, or silent output truncation.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-const MAX_STORED_RESULTS: usize = 16;
-const MAX_STORE_BYTES: usize = 256 * 1024;
-const MAX_PENDING_EVENTS: usize = 64;
-const MAX_RECENT_COMMITTED: usize = 128;
+/// Default maximum number of stored oversized tool results in the ring.
+pub const DEFAULT_MAX_STORED_RESULTS: usize = 16;
+/// Default byte budget for retained oversized tool outputs (1 MiB covers all CranOS tools).
+pub const DEFAULT_MAX_STORE_BYTES: usize = 1024 * 1024;
+/// Maximum number of undelivered UI effect events (plus reserved in-flight invocations).
+pub const MAX_PENDING_EVENTS: usize = 64;
 const DEFAULT_SLICE_LIMIT: usize = 1_200;
 const MAX_SLICE_LIMIT: usize = 8_192;
 
@@ -35,10 +39,33 @@ pub enum ToolUiEffect {
     OpenComposeApp,
 }
 
+/// Errors returned by [`ToolCompletionHub`] when reserving or committing an invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubError {
+    /// Undelivered completion events plus in-flight reservations reached [`MAX_PENDING_EVENTS`].
+    EventQueueFull,
+    /// Ticket does not correspond to an active outstanding invocation on this hub.
+    UnknownInvocation,
+}
+
+/// Linear, non-`Clone` capability ticket proving an invocation has reserved capacity on a
+/// [`ToolCompletionHub`] and can commit or cancel its effects at most once.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InvocationTicket {
+    id: u64,
+}
+
+impl InvocationTicket {
+    /// Returns the unique monotonic invocation ID owned by this ticket.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
 /// Authoritative completion event keyed by monotonic `invocation_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCompletionEvent {
-    /// Unique monotonic invocation identifier allocated when execution commits.
+    /// Unique monotonic invocation identifier allocated when execution began.
     pub invocation_id: u64,
     /// Resolved tool name that produced these effects.
     pub tool_name: String,
@@ -53,13 +80,17 @@ pub struct ResultSlice {
     pub id: u64,
     /// Tool name that produced the result.
     pub tool_name: String,
-    /// Total character count of the full stored result.
+    /// Total character count of the original unclipped tool output.
+    pub original_chars: usize,
+    /// Total character count actually retained in the store (`<= original_chars`).
     pub total_chars: usize,
+    /// True when the single tool output alone exceeded the store's hard byte cap.
+    pub truncated: bool,
     /// Starting character offset of `text`.
     pub offset: usize,
     /// Character count returned in `text`.
     pub returned_chars: usize,
-    /// True when more characters remain beyond `offset + returned_chars`.
+    /// True when more retained characters remain beyond `offset + returned_chars`.
     pub has_more: bool,
     /// Sliced UTF-8 text.
     pub text: String,
@@ -68,42 +99,72 @@ pub struct ResultSlice {
 struct StoredResult {
     id: u64,
     tool_name: String,
-    text: String,
-    total_chars: usize,
+    text: Box<str>,
+    original_chars: usize,
+    stored_chars: usize,
+    truncated: bool,
 }
 
 /// Bounded ring holding full tool outputs keyed by monotonic handle ID so oversized tool results
 /// can be retrieved in slices without re-executing the tool.
-#[derive(Default)]
+///
+/// Each entry is stored as an exact-capacity `Box<str>` so oversized temporary strings never
+/// retain extra heap capacity after trimming. Any output exceeding `max_bytes` is explicitly
+/// marked `truncated` in both the receipt and [`ResultSlice`].
 pub struct ToolResultStore {
     next_id: u64,
+    max_entries: usize,
+    max_bytes: usize,
     total_bytes: usize,
     entries: VecDeque<StoredResult>,
 }
 
+impl Default for ToolResultStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ToolResultStore {
-    /// Creates an empty result store.
+    /// Creates an empty result store with default entry and byte budgets.
     pub const fn new() -> Self {
+        Self::with_limits(DEFAULT_MAX_STORED_RESULTS, DEFAULT_MAX_STORE_BYTES)
+    }
+
+    /// Creates an empty result store with explicit entry and byte limits.
+    pub const fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             next_id: 0,
+            max_entries,
+            max_bytes,
             total_bytes: 0,
             entries: VecDeque::new(),
         }
     }
 
-    /// Stores `full_text` (truncated cleanly at a UTF-8 boundary only if a single result alone
-    /// exceeds the entire store byte cap) and returns `(handle_id, compact_receipt)`.
-    pub fn store(&mut self, tool_name: &str, mut full_text: String) -> (u64, String) {
-        if full_text.len() > MAX_STORE_BYTES {
-            let mut end = MAX_STORE_BYTES;
-            while end > 0 && !full_text.is_char_boundary(end) {
-                end -= 1;
-            }
-            full_text.truncate(end);
-        }
+    /// Stores `full_text` in an exact-capacity `Box<str>`, evicting oldest prior results as
+    /// needed to honor `max_entries` and `max_bytes`, and returns `(handle_id, compact_receipt)`.
+    pub fn store(&mut self, tool_name: &str, full_text: String) -> (u64, String) {
+        let original_chars = full_text.chars().count();
+        let (stored, stored_chars, truncated): (Box<str>, usize, bool) =
+            if full_text.len() > self.max_bytes {
+                let mut end = self.max_bytes;
+                while end > 0 && !full_text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let prefix = &full_text[..end];
+                let boxed = Box::<str>::from(prefix);
+                let chars = boxed.chars().count();
+                drop(full_text);
+                (boxed, chars, true)
+            } else {
+                let boxed = full_text.into_boxed_str();
+                (boxed, original_chars, false)
+            };
+
         while !self.entries.is_empty()
-            && (self.entries.len() >= MAX_STORED_RESULTS
-                || self.total_bytes.saturating_add(full_text.len()) > MAX_STORE_BYTES)
+            && (self.entries.len() >= self.max_entries.max(1)
+                || self.total_bytes.saturating_add(stored.len()) > self.max_bytes)
         {
             if let Some(evicted) = self.entries.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.text.len());
@@ -111,15 +172,23 @@ impl ToolResultStore {
         }
         self.next_id = self.next_id.saturating_add(1);
         let id = self.next_id;
-        let total_chars = full_text.chars().count();
-        self.total_bytes = self.total_bytes.saturating_add(full_text.len());
+        self.total_bytes = self.total_bytes.saturating_add(stored.len());
         self.entries.push_back(StoredResult {
             id,
             tool_name: String::from(tool_name),
-            text: full_text,
-            total_chars,
+            text: stored,
+            original_chars,
+            stored_chars,
+            truncated,
         });
-        let receipt = compact_receipt(id, tool_name, total_chars);
+        let receipt = compact_receipt(
+            id,
+            tool_name,
+            stored_chars,
+            original_chars,
+            truncated,
+            self.max_bytes,
+        );
         (id, receipt)
     }
 
@@ -140,12 +209,14 @@ impl ToolResultStore {
         } else {
             limit.min(MAX_SLICE_LIMIT)
         };
-        if offset >= entry.total_chars {
+        if offset >= entry.stored_chars {
             return Ok(ResultSlice {
                 id: entry.id,
                 tool_name: entry.tool_name.clone(),
-                total_chars: entry.total_chars,
-                offset: entry.total_chars,
+                original_chars: entry.original_chars,
+                total_chars: entry.stored_chars,
+                truncated: entry.truncated,
+                offset: entry.stored_chars,
                 returned_chars: 0,
                 has_more: false,
                 text: String::new(),
@@ -153,27 +224,28 @@ impl ToolResultStore {
         }
         let mut iter = entry.text.char_indices().skip(offset);
         let start_byte = iter.next().map_or(entry.text.len(), |(b, _)| b);
-        let mut count = 1usize;
-        let mut end_byte = entry.text.len();
-        for (b, _) in iter {
-            if count >= eff_limit {
-                end_byte = b;
-                break;
-            }
-            count += 1;
-        }
+        let end_byte = iter
+            .nth(eff_limit.saturating_sub(1))
+            .map_or(entry.text.len(), |(b, _)| b);
         let text = String::from(&entry.text[start_byte..end_byte]);
         let actual_chars = text.chars().count();
-        let has_more = offset.saturating_add(actual_chars) < entry.total_chars;
+        let has_more = offset.saturating_add(actual_chars) < entry.stored_chars;
         Ok(ResultSlice {
             id: entry.id,
             tool_name: entry.tool_name.clone(),
-            total_chars: entry.total_chars,
+            original_chars: entry.original_chars,
+            total_chars: entry.stored_chars,
+            truncated: entry.truncated,
             offset,
             returned_chars: actual_chars,
             has_more,
             text,
         })
+    }
+
+    /// Total UTF-8 bytes currently retained across all stored entries.
+    pub fn retained_bytes(&self) -> usize {
+        self.total_bytes
     }
 
     /// Number of results currently retained in the ring.
@@ -188,10 +260,23 @@ impl ToolResultStore {
 }
 
 /// Formats the compact continuation receipt pointing the model at `tool_result`.
-pub fn compact_receipt(id: u64, tool_name: &str, total_chars: usize) -> String {
-    format!(
-        "[result #{id} from {tool_name} stored ({total_chars} chars); call tool_result({{\"id\":{id},\"offset\":0,\"limit\":{DEFAULT_SLICE_LIMIT}}}) to inspect without rerunning]"
-    )
+pub fn compact_receipt(
+    id: u64,
+    tool_name: &str,
+    stored_chars: usize,
+    original_chars: usize,
+    truncated: bool,
+    max_bytes: usize,
+) -> String {
+    if truncated {
+        format!(
+            "[result #{id} from {tool_name} stored ({stored_chars}/{original_chars} chars, truncated to {max_bytes}B cap); call tool_result({{\"id\":{id},\"offset\":0,\"limit\":{DEFAULT_SLICE_LIMIT}}}) to inspect stored prefix without rerunning]"
+        )
+    } else {
+        format!(
+            "[result #{id} from {tool_name} stored ({stored_chars} chars, complete); call tool_result({{\"id\":{id},\"offset\":0,\"limit\":{DEFAULT_SLICE_LIMIT}}}) to inspect without rerunning]"
+        )
+    }
 }
 
 /// How an executed tool result should continue in the active model turn.
@@ -199,10 +284,10 @@ pub fn compact_receipt(id: u64, tool_name: &str, total_chars: usize) -> String {
 pub enum ContinuationAction {
     /// The full tool result fits inside remaining KV context with reply reserve.
     FeedFull,
-    /// The full result exceeded context; full output was stored under `handle_id` and the compact
+    /// The full result exceeded context; output was stored under `handle_id` and the compact
     /// `receipt` fits so the turn continues without rerunning the tool.
     FeedReceipt { handle_id: u64, receipt: String },
-    /// Even the compact receipt exceeded remaining context; full output was stored under
+    /// Even the compact receipt exceeded remaining context; output was stored under
     /// `handle_id`, effects/accounting are still committed once, and the turn ends explicitly.
     EndTurnContextFull { handle_id: u64, receipt: String },
 }
@@ -233,14 +318,19 @@ where
     }
 }
 
-/// Shared registry owning monotonic invocation IDs, once-only desktop effect delivery, and
-/// oversized tool result storage.
-#[derive(Default)]
+/// Shared registry owning monotonic invocation tickets, once-only non-evicting desktop effect
+/// delivery, and bounded oversized-result storage.
 pub struct ToolCompletionHub {
     next_invocation_id: u64,
-    recent_committed: VecDeque<u64>,
+    outstanding: Vec<u64>,
     pending_events: VecDeque<ToolCompletionEvent>,
     results: ToolResultStore,
+}
+
+impl Default for ToolCompletionHub {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ToolCompletionHub {
@@ -248,51 +338,72 @@ impl ToolCompletionHub {
     pub const fn new() -> Self {
         Self {
             next_invocation_id: 0,
-            recent_committed: VecDeque::new(),
+            outstanding: Vec::new(),
             pending_events: VecDeque::new(),
             results: ToolResultStore::new(),
         }
     }
 
-    /// Allocates a fresh monotonic invocation ID before committing effects.
-    pub fn allocate_invocation(&mut self) -> u64 {
+    /// Reserves an invocation slot before executing a tool so committed UI effects can never be
+    /// silently evicted. Returns [`HubError::EventQueueFull`] if `MAX_PENDING_EVENTS` slots are
+    /// already occupied by undelivered events plus active in-flight invocations.
+    pub fn try_begin_invocation(&mut self) -> Result<InvocationTicket, HubError> {
+        if self.pending_events.len().saturating_add(self.outstanding.len()) >= MAX_PENDING_EVENTS {
+            return Err(HubError::EventQueueFull);
+        }
         self.next_invocation_id = self.next_invocation_id.saturating_add(1);
-        self.next_invocation_id
+        let id = self.next_invocation_id;
+        self.outstanding.push(id);
+        Ok(InvocationTicket { id })
     }
 
-    /// Commits an executed tool invocation's UI effects exactly once.
+    /// Consumes `ticket` and commits its UI effects exactly once.
     ///
-    /// Allows out-of-order completion of concurrent async builds while rejecting `0` or any
-    /// duplicate commit of an already-committed invocation ID.
+    /// Never evicts an undelivered event (capacity was reserved by [`Self::try_begin_invocation`])
+    /// and never accepts an unknown, cancelled, or already-committed ticket.
     pub fn commit(
         &mut self,
-        invocation_id: u64,
+        ticket: InvocationTicket,
         tool_name: &str,
         effects: Vec<ToolUiEffect>,
-    ) -> bool {
-        if invocation_id == 0 || self.recent_committed.contains(&invocation_id) {
-            return false;
-        }
-        if self.recent_committed.len() >= MAX_RECENT_COMMITTED {
-            self.recent_committed.pop_front();
-        }
-        self.recent_committed.push_back(invocation_id);
+    ) -> Result<(), HubError> {
+        let Some(pos) = self.outstanding.iter().position(|&id| id == ticket.id) else {
+            return Err(HubError::UnknownInvocation);
+        };
+        self.outstanding.swap_remove(pos);
         if !effects.is_empty() {
-            if self.pending_events.len() >= MAX_PENDING_EVENTS {
-                self.pending_events.pop_front();
-            }
             self.pending_events.push_back(ToolCompletionEvent {
-                invocation_id,
+                invocation_id: ticket.id,
                 tool_name: String::from(tool_name),
                 effects,
             });
         }
-        true
+        Ok(())
+    }
+
+    /// Cancels an uncommitted invocation, releasing its reserved slot and emitting zero events.
+    pub fn cancel_invocation(&mut self, ticket: InvocationTicket) -> bool {
+        if let Some(pos) = self.outstanding.iter().position(|&id| id == ticket.id) {
+            self.outstanding.swap_remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     /// Drains all committed UI effect events for the desktop loop to consume once.
     pub fn drain_events(&mut self) -> Vec<ToolCompletionEvent> {
         self.pending_events.drain(..).collect()
+    }
+
+    /// Number of undelivered effect events currently queued.
+    pub fn pending_count(&self) -> usize {
+        self.pending_events.len()
+    }
+
+    /// Number of active uncommitted invocations currently holding reservations.
+    pub fn outstanding_count(&self) -> usize {
+        self.outstanding.len()
     }
 
     /// Mutable access to the bounded oversized-result store.
@@ -303,5 +414,96 @@ impl ToolCompletionHub {
     /// Read-only access to the bounded oversized-result store.
     pub fn results(&self) -> &ToolResultStore {
         &self.results
+    }
+}
+
+/// Result of running a tool executor inside [`dispatch_turn_tool`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum DispatchedTool<P, C> {
+    /// Tool started an asynchronous job whose completion will later consume the ticket.
+    PendingAsync(P),
+    /// Tool completed synchronously with outcome `C`.
+    Completed(C),
+}
+
+/// Outcome of turn-level tool dispatch after enforcing hop limits and hub capacity.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TurnDispatchOutcome<T, P, C> {
+    /// Rejected before execution because `tool_calls >= max_tool_hops`.
+    RejectedHopLimit,
+    /// Rejected before execution because undelivered effects reached [`MAX_PENDING_EVENTS`].
+    RejectedQueueFull,
+    /// Async job queued while retaining its reserved ticket `T`.
+    PendingAsync { ticket: T, pending: P },
+    /// Tool executed synchronously and returned `completed` alongside its reserved ticket `T`.
+    Completed { ticket: T, completed: C },
+}
+
+/// Authoritative turn-level tool dispatch gate shared by `LlmSession` and host tests.
+///
+/// Enforces the per-turn tool hop limit and completion-hub queue reservation *before* invoking
+/// `execute`, guaranteeing rejected calls never execute, never mutate `tool_calls`, and never emit
+/// UI effects.
+pub fn dispatch_turn_tool<T, P, C, B, E>(
+    tool_calls: u32,
+    max_tool_hops: u32,
+    try_begin: B,
+    execute: E,
+) -> TurnDispatchOutcome<T, P, C>
+where
+    B: FnOnce() -> Result<T, HubError>,
+    E: FnOnce() -> DispatchedTool<P, C>,
+{
+    if tool_calls >= max_tool_hops {
+        return TurnDispatchOutcome::RejectedHopLimit;
+    }
+    let Ok(ticket) = try_begin() else {
+        return TurnDispatchOutcome::RejectedQueueFull;
+    };
+    match execute() {
+        DispatchedTool::PendingAsync(pending) => {
+            TurnDispatchOutcome::PendingAsync { ticket, pending }
+        }
+        DispatchedTool::Completed(completed) => {
+            TurnDispatchOutcome::Completed { ticket, completed }
+        }
+    }
+}
+
+/// Resolution of a speculative verification step that may have encountered a tool-call delimiter.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpeculativeToolStep<S> {
+    /// Tool call executed or queued asynchronously; return this step result immediately.
+    Return(S),
+    /// Continue decoding with the resolved next token (sampled from `accepted` when rejected).
+    Continue(u32),
+}
+
+/// Resolves a speculative verification step (`DFlash2` or `RouteCrack 2.0`) when `hit_tool` is
+/// observed at accepted prefix length `accepted`.
+///
+/// If `dispatch_tool` accepts the tool call (`Some(step)`), returns [`SpeculativeToolStep::Return`].
+/// If the tool call is rejected (e.g., hop limit or queue full -> `None`), samples the continuation
+/// token from `sample_at_accepted(accepted)` instead of leaving `final_next == 0` or reading a
+/// stale/final logits row.
+pub fn resolve_speculative_tool_step<C, S, D, F>(
+    hit_tool: bool,
+    accepted: usize,
+    final_next: u32,
+    ctx: &mut C,
+    dispatch_tool: D,
+    sample_at_accepted: F,
+) -> SpeculativeToolStep<S>
+where
+    D: FnOnce(&mut C) -> Option<S>,
+    F: FnOnce(&mut C, usize) -> u32,
+{
+    if !hit_tool {
+        return SpeculativeToolStep::Continue(final_next);
+    }
+    if let Some(step) = dispatch_tool(ctx) {
+        SpeculativeToolStep::Return(step)
+    } else {
+        SpeculativeToolStep::Continue(sample_at_accepted(ctx, accepted))
     }
 }

@@ -192,7 +192,7 @@ pub struct LlmSession {
     tool_name: String,
     tool_json_buf: String,
     pending_tool_call: Option<(String, String)>,
-    pending_build: Option<(u64, tools::BuildReceipt)>,
+    pending_build: Option<tools::BuildReceipt>,
     external_tools: bool,
     emitted_tool_calls: Vec<crate::openai::EmittedToolCall>,
     emitted_tc_count: usize,
@@ -508,18 +508,20 @@ impl LlmSession {
             && !self.active_thinking
     }
 
-    pub fn stop(&mut self) {
-        if let Some((_, ticket)) = self.pending_build.take() {
+    fn cancel_pending_build(&mut self) {
+        if let Some(ticket) = self.pending_build.take() {
             tools::cancel_build(ticket.inner.id);
         }
+    }
+
+    pub fn stop(&mut self) {
+        self.cancel_pending_build();
         self.phase = SessionPhase::Idle;
         self.pending_tool_call = None;
     }
 
     pub fn clear_context(&mut self) {
-        if let Some((_, ticket)) = self.pending_build.take() {
-            tools::cancel_build(ticket.inner.id);
-        }
+        self.cancel_pending_build();
         self.phase = SessionPhase::Idle;
         self.state.reset();
         if self.inference.gpu_attached() {
@@ -536,7 +538,6 @@ impl LlmSession {
         self.tool_name.clear();
         self.tool_json_buf.clear();
         self.pending_tool_call = None;
-        self.pending_build = None;
         self.external_tools = false;
         self.emitted_tool_calls.clear();
         self.emitted_tc_count = 0;
@@ -583,7 +584,7 @@ impl LlmSession {
         self.tool_name.clear();
         self.tool_json_buf.clear();
         self.pending_tool_call = None;
-        self.pending_build = None;
+        self.cancel_pending_build();
         self.emitted_tool_calls.clear();
         self.emitted_tc_count = 0;
         self.hit_length = false;
@@ -796,7 +797,7 @@ impl LlmSession {
         self.tool_name.clear();
         self.tool_json_buf.clear();
         self.pending_tool_call = None;
-        self.pending_build = None;
+        self.cancel_pending_build();
         self.external_tools = false;
         self.emitted_tool_calls.clear();
         self.emitted_tc_count = 0;
@@ -1092,12 +1093,7 @@ impl LlmSession {
     }
 
     fn dispatch_pending_tool(&mut self, piece: &mut String) -> Option<StepResult> {
-        if self.metrics.tool_calls >= MAX_TOOL_HOPS_PER_TURN {
-            self.pending_tool_call = None;
-            return None;
-        }
         let (name, json) = self.pending_tool_call.take()?;
-        let invocation_id = tools::allocate_invocation();
         let ctx = ToolContext {
             model_name: &self.model.config.name,
             model_size_mib: self.model_size_mib(),
@@ -1108,23 +1104,55 @@ impl LlmSession {
             prefill_cores: self.prefill_runner.worker_count(),
             decode_cores: self.decode_runner.worker_count(),
         };
-        let mut outcome = tools::execute_tool(&name, &json, &ctx);
-        if let Some(receipt) = outcome.wait_for_build.take() {
-            self.pending_build = Some((invocation_id, receipt));
-            let mut step = StepResult::empty();
-            piece.push_str(&outcome.display_line);
-            piece.push('\n');
-            step.piece = Some(core::mem::take(piece));
-            return Some(step);
+        match cranos_runtime::tool_completion::dispatch_turn_tool(
+            self.metrics.tool_calls,
+            MAX_TOOL_HOPS_PER_TURN,
+            tools::try_begin_invocation,
+            || {
+                let mut outcome = tools::execute_tool(&name, &json, &ctx);
+                if let Some(receipt) = outcome.wait_for_build.take() {
+                    cranos_runtime::tool_completion::DispatchedTool::PendingAsync((
+                        receipt,
+                        outcome.display_line,
+                    ))
+                } else {
+                    cranos_runtime::tool_completion::DispatchedTool::Completed(outcome)
+                }
+            },
+        ) {
+            cranos_runtime::tool_completion::TurnDispatchOutcome::RejectedHopLimit
+            | cranos_runtime::tool_completion::TurnDispatchOutcome::RejectedQueueFull => None,
+            cranos_runtime::tool_completion::TurnDispatchOutcome::PendingAsync {
+                ticket,
+                pending: (mut receipt, display_line),
+            } => {
+                receipt.attach_invocation(ticket);
+                self.pending_build = Some(receipt);
+                let mut step = StepResult::empty();
+                piece.push_str(&display_line);
+                piece.push('\n');
+                step.piece = Some(core::mem::take(piece));
+                Some(step)
+            }
+            cranos_runtime::tool_completion::TurnDispatchOutcome::Completed {
+                ticket,
+                completed: outcome,
+            } => {
+                kprintln!(
+                    "[tool] {}({}) -> {}",
+                    outcome.resolved_name,
+                    json,
+                    outcome.result_text
+                );
+                self.complete_tool(piece, ticket, outcome)
+            }
         }
-        kprintln!("[tool] {}({}) -> {}", outcome.resolved_name, json, outcome.result_text);
-        self.complete_tool(piece, invocation_id, outcome)
     }
 
     fn complete_tool(
         &mut self,
         piece: &mut String,
-        invocation_id: u64,
+        invocation: tools::PendingInvocation,
         outcome: tools::ToolOutcome,
     ) -> Option<StepResult> {
         if let Some(new_lcd) = outcome.loopcd_changed {
@@ -1149,7 +1177,7 @@ impl LlmSession {
 
         // Commit authoritative completion, accounting, and UI effects exactly once before
         // deciding how the model continues in its remaining KV budget.
-        let _ = tools::commit_outcome(invocation_id, &outcome);
+        let _ = tools::commit_outcome(invocation, &outcome);
         self.metrics.tool_calls += 1;
 
         let last_tok = self.kv_tokens.last().copied();
@@ -1238,15 +1266,17 @@ impl LlmSession {
     /// direct/RouteCrack 2.0 speculative decode round) so Core 0 keeps input polling
     /// and Cranpose UI rendering live and responsive at all times.
     pub fn step(&mut self) -> StepResult {
-        if let Some((invocation_id, ticket)) = self.pending_build.as_ref() {
-            let Some(result) = tools::completed_build(ticket) else {
-                return StepResult::empty();
-            };
-            let inv = *invocation_id;
-            self.pending_build = None;
-            return self
-                .complete_tool(&mut String::new(), inv, result)
-                .unwrap_or_else(StepResult::empty);
+        if self.pending_build.as_ref().is_some_and(tools::is_build_complete) {
+            let receipt = self.pending_build.take().unwrap();
+            if let Some((invocation, result)) = tools::take_completed_build(receipt) {
+                return self
+                    .complete_tool(&mut String::new(), invocation, result)
+                    .unwrap_or_else(StepResult::empty);
+            }
+            return StepResult::empty();
+        }
+        if self.pending_build.is_some() {
+            return StepResult::empty();
         }
         match self.phase {
             SessionPhase::Idle => StepResult::empty(),
@@ -1650,25 +1680,33 @@ impl LlmSession {
                         self.df2_win_accepted = 0;
                     }
 
-                    if hit_tool {
-                        if let Some(res) = self.dispatch_pending_tool(&mut piece) {
+                    match cranos_runtime::tool_completion::resolve_speculative_tool_step(
+                        hit_tool,
+                        accepted,
+                        final_next,
+                        &mut (&mut *self, &mut piece),
+                        |(sess, piece)| sess.dispatch_pending_tool(piece),
+                        |(sess, _), idx| {
+                            if greedy_only {
+                                greedy_out[idx]
+                            } else if sess.use_greedy_sampling() {
+                                sess.sampler.sample_greedy(
+                                    &sess.qwen4_spec_logits[idx * vocab..(idx + 1) * vocab],
+                                )
+                            } else {
+                                sess.sampler.sample(
+                                    &mut sess.qwen4_spec_logits[idx * vocab..(idx + 1) * vocab],
+                                    &sess.generated_tokens,
+                                )
+                            }
+                        },
+                    ) {
+                        cranos_runtime::tool_completion::SpeculativeToolStep::Return(res) => {
                             return res;
                         }
-                        // Hop limit rejected the tool call before execution: sample the real
-                        // continuation token from `accepted` instead of leaving `final_next == 0`.
-                        final_next = if greedy_only {
-                            greedy_out[accepted]
-                        } else if self.use_greedy_sampling() {
-                            self.sampler.sample_greedy(
-                                &self.qwen4_spec_logits[accepted * vocab..(accepted + 1) * vocab],
-                            )
-                        } else {
-                            self.sampler.sample(
-                                &mut self.qwen4_spec_logits
-                                    [accepted * vocab..(accepted + 1) * vocab],
-                                &self.generated_tokens,
-                            )
-                        };
+                        cranos_runtime::tool_completion::SpeculativeToolStep::Continue(tok) => {
+                            final_next = tok;
+                        }
                     }
 
                     self.next_token = final_next;
@@ -1762,13 +1800,28 @@ impl LlmSession {
                         self.metrics.spec_accept_pct = rc.stats.accept_pct();
                     }
 
-                    if hit_tool {
-                        if let Some(res) = self.dispatch_pending_tool(&mut piece) {
+                    match cranos_runtime::tool_completion::resolve_speculative_tool_step(
+                        hit_tool,
+                        accepted,
+                        final_next,
+                        &mut (&mut *self, &mut piece),
+                        |(sess, piece)| sess.dispatch_pending_tool(piece),
+                        |(sess, _), idx| {
+                            let greedy = sess.use_greedy_sampling();
+                            let logits = sess.state.batch_logits_mut(idx);
+                            if greedy {
+                                sess.sampler.sample_greedy(logits)
+                            } else {
+                                sess.sampler.sample(logits, &sess.generated_tokens)
+                            }
+                        },
+                    ) {
+                        cranos_runtime::tool_completion::SpeculativeToolStep::Return(res) => {
                             return res;
                         }
-                        // Hop limit rejected the tool call before execution: sample the real
-                        // continuation token from the rolled-back logits instead of leaving `0`.
-                        final_next = self.sample_next_token();
+                        cranos_runtime::tool_completion::SpeculativeToolStep::Continue(tok) => {
+                            final_next = tok;
+                        }
                     }
 
                     self.next_token = final_next;
@@ -1906,6 +1959,7 @@ impl LlmSession {
 
 impl Drop for LlmSession {
     fn drop(&mut self) {
+        self.cancel_pending_build();
         if self.inference.gpu_attached() {
             crate::nvgpu_llm::unload_active();
         }

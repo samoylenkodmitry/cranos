@@ -1816,8 +1816,8 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
         let guest_busy = tools::poll_guest();
-        while let Some((conn_idx, outcome)) = net::take_completed_build() {
-            let _ = tools::commit_outcome(tools::allocate_invocation(), &outcome);
+        while let Some((conn_idx, inv, outcome)) = net::take_completed_build() {
+            let _ = tools::commit_outcome(inv, &outcome);
             finish_tool_http(conn_idx, &outcome);
         }
 
@@ -1894,13 +1894,23 @@ fn kernel_main(boot_info_ptr: u64, external_app: Option<ExternalApp>) -> ! {
                         prefill_cores,
                         decode_cores,
                     };
-                    let invocation_id = tools::allocate_invocation();
+                    let Ok(invocation) = tools::try_begin_invocation() else {
+                        let body = b"{\"ok\":false,\"error\":\"pending tool completion queue full; retry shortly\"}\n";
+                        net::finish_http_response(
+                            conn_idx,
+                            "503 Service Unavailable",
+                            "application/json",
+                            body,
+                        );
+                        continue;
+                    };
                     let mut outcome = tools::execute_tool(&name, &payload, &ctx);
-                    if let Some(ticket) = outcome.wait_for_build.take() {
+                    if let Some(mut ticket) = outcome.wait_for_build.take() {
+                        ticket.attach_invocation(invocation);
                         net::await_build(conn_idx, ticket);
                         continue;
                     }
-                    let _ = tools::commit_outcome(invocation_id, &outcome);
+                    let _ = tools::commit_outcome(invocation, &outcome);
                     finish_tool_http(conn_idx, &outcome);
                 }
                 net::PendingHttpAction::Script { conn_idx, code, arg } => {

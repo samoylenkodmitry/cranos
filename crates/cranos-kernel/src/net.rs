@@ -4292,15 +4292,17 @@ pub fn await_build(idx: usize, receipt: crate::tools::BuildReceipt) {
     }
 }
 
-pub fn take_completed_build() -> Option<(usize, crate::tools::ToolOutcome)> {
+pub fn take_completed_build() -> Option<(usize, crate::tools::PendingInvocation, crate::tools::ToolOutcome)> {
     let mut guard = NET_STATE.lock();
     let st = guard.as_mut()?;
     for (idx, conn) in st.api_conns.iter_mut().enumerate() {
         if conn.state == ApiConnState::WaitingLlm
-            && let Some(outcome) = conn.build.as_ref().and_then(crate::tools::completed_build)
+            && conn.build.as_ref().is_some_and(crate::tools::is_build_complete)
         {
-            conn.build = None;
-            return Some((idx, outcome));
+            let receipt = conn.build.take()?;
+            if let Some((inv, outcome)) = crate::tools::take_completed_build(receipt) {
+                return Some((idx, inv, outcome));
+            }
         }
     }
     None

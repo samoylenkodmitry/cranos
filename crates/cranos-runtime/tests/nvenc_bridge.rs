@@ -1467,8 +1467,8 @@ mod vr_delivery {
         );
         let frame = b.pop_vr_eye_frame(g).unwrap();
         assert_eq!(
-            (frame.frame_index, frame.pose_seq, frame.target_display_ns),
-            (91, 12345678, 87654321)
+            (frame.frame_index, frame.width, frame.height, frame.pose_seq, frame.target_display_ns),
+            (91, 2048, 1094, 12345678, 87654321)
         );
         assert_eq!(frame.eye_poses, Some(EYES));
         assert_eq!((frame.encode_us, frame.picture_type), (853, 3));

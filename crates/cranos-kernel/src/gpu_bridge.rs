@@ -64,6 +64,7 @@ struct VrBusPeerState {
     grant: ClientGrant,
     hello_seen: bool,
     attached_codec: Option<BusCodec>,
+    attached_eye_size: Option<[u32; 2]>,
     last_session_epoch: u64,
     last_tracking_epoch: u64,
     last_input_hold_epoch: u64,
@@ -80,6 +81,7 @@ impl VrBusPeerState {
             grant,
             hello_seen: false,
             attached_codec: None,
+            attached_eye_size: None,
             last_session_epoch: 0,
             last_tracking_epoch: 0,
             last_input_hold_epoch: 0,
@@ -2003,6 +2005,7 @@ enum HostVrAction {
     GameDetach,
     EyeConfig(cranvr_proto::wire::Codec, Vec<u8>),
     EyeFrame(SubmittedEyeFrame),
+    RequestEyeIdr,
     GameAudio(Vec<u8>),
     Haptic(cranvr_proto::message::Haptics),
     GameScreen(Option<cranvr_proto::message::GameScreen>),
@@ -2073,6 +2076,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                 for peer in &mut svc.vr_bus_peers {
                     if peer.grant == active {
                         peer.attached_codec = None;
+                        peer.attached_eye_size = None;
                     }
                     peer.last_session_epoch = 0;
                 }
@@ -2142,6 +2146,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                                     svc.vr_bus_attached = Some(grant);
                                     let peer = &mut svc.vr_bus_peers[peer_idx];
                                     peer.attached_codec = Some(attach.codec);
+                                    peer.attached_eye_size = Some([attach.eye_w, attach.eye_h]);
                                     peer.annex_b_params = ParameterSets::default();
                                     peer.last_session_epoch = snap.session_epoch;
                                     peer.last_tracking_epoch = 0;
@@ -2183,6 +2188,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                         BusGuestEvent::GameDetach => {
                             let _ = svc.nvenc.set_vr_bus_enabled(grant, false);
                             svc.vr_bus_peers[peer_idx].attached_codec = None;
+                            svc.vr_bus_peers[peer_idx].attached_eye_size = None;
                             if svc.vr_bus_attached == Some(grant) {
                                 svc.vr_bus_attached = None;
                                 // Wake any waiting peers with the live SessionState on release.
@@ -2384,16 +2390,29 @@ pub fn pump_vr_bus(now_ns: u64) {
                         Some([l, r]) => [pose_from_bus(l), pose_from_bus(r)],
                         None => [cranvr_proto::wire::Pose::IDENTITY; 2],
                     };
+                    let (w, h) = if frame.width > 0 && frame.height > 0 {
+                        (frame.width, frame.height)
+                    } else if let Some([ew, eh]) = peer.attached_eye_size
+                        && ew > 0
+                        && eh > 0
+                    {
+                        (ew.saturating_mul(2), eh)
+                    } else {
+                        actions.push(HostVrAction::RequestEyeIdr);
+                        continue;
+                    };
                     let meta = cranvr_proto::media::FrameMeta {
                         stream: 0,
                         frame: frame.frame_index as u32,
                         slice: 0,
                         key: is_key,
                         tracking_sample: frame.pose_seq,
-                        target_display: frame.target_display_ns,
+                        // Game-paced frames are not scheduled by DisplayLock; setting target_display
+                        // to an older headset display timestamp makes the compositor flag them late.
+                        target_display: 0,
                         sent: now_ns,
                         eye_poses,
-                        slices: Vec::new(),
+                        slices: alloc::vec![cranvr_proto::wire::Rect { x: 0, y: 0, w, h }],
                     };
                     actions.push(HostVrAction::EyeFrame(SubmittedEyeFrame {
                         meta,
@@ -2427,6 +2446,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                 vr_runtime::submit_eye_config_if_changed(codec, cfg);
             }
             HostVrAction::EyeFrame(eye) => vr_runtime::submit_eye_frame(eye.meta, eye.bitstream),
+            HostVrAction::RequestEyeIdr => vr_runtime::request_eye_keyframe(),
             HostVrAction::GameAudio(pcm) => vr_runtime::submit_game_audio_pcm(pcm, now_ns),
             HostVrAction::Haptic(h) => vr_runtime::submit_haptics(h),
             HostVrAction::GameScreen(s) => vr_runtime::set_game_screen(s),

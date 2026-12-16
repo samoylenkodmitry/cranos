@@ -584,11 +584,12 @@ pub fn submit_eye_config_if_changed(codec: Codec, config: Vec<u8>) {
     st.pending_eye_config = Some((codec, config));
 }
 
-pub fn submit_eye_frame(meta: FrameMeta, bitstream: Vec<u8>) {
+pub fn submit_eye_frame(mut meta: FrameMeta, bitstream: Vec<u8>) {
     let mut st = state();
     if !st.connected {
         return;
     }
+    meta.frame = st.eye_frames_submitted as u32;
     if st.pending_eye_frames.len() >= MAX_PENDING_EYE_FRAMES {
         st.pending_eye_frames.pop_front();
         st.eye_queue_overflows = st.eye_queue_overflows.saturating_add(1);

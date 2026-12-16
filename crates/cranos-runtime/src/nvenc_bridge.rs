@@ -113,6 +113,8 @@ struct ActiveSession {
 #[derive(Debug)]
 pub struct CompletedVrEyeFrame {
     pub frame_index: u64,
+    pub width: u32,
+    pub height: u32,
     pub pose_seq: u64,
     pub target_display_ns: u64,
     pub eye_poses: Option<[[f32; 7]; 2]>,
@@ -1747,9 +1749,12 @@ impl NvencBridge {
 
         self.clients[idx].tx_buf.extend(hdr);
         self.clients[idx].tx_buf.extend(meta);
-        if let Some(session) = self.clients[idx].session.as_mut() {
+        let (width, height) = if let Some(session) = self.clients[idx].session.as_mut() {
             session.last_encode_op = Some(target.opcode());
-        }
+            (session.width, session.height)
+        } else {
+            (0, 0)
+        };
         match target {
             EncodeTarget::Guest => self.clients[idx].tx_buf.extend(bitstream),
             EncodeTarget::Vr {
@@ -1758,6 +1763,8 @@ impl NvencBridge {
                 eye_poses,
             } => self.clients[idx].vr_frames.push_back(CompletedVrEyeFrame {
                 frame_index,
+                width,
+                height,
                 pose_seq,
                 target_display_ns,
                 eye_poses,

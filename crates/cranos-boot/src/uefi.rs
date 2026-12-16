@@ -405,17 +405,3 @@ pub fn print_u64(st: &SystemTable, mut val: u64) {
         print_ascii(st, s);
     }
 }
-
-pub fn print_hex(st: &SystemTable, val: u64) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 18];
-    out[0] = b'0';
-    out[1] = b'x';
-    for i in 0..16 {
-        let shift = (15 - i) * 4;
-        out[2 + i] = HEX[((val >> shift) & 0xF) as usize];
-    }
-    if let Ok(s) = core::str::from_utf8(&out) {
-        print_ascii(st, s);
-    }
-}

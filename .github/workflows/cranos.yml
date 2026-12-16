@@ -50,6 +50,8 @@ jobs:
           "$RUNNER_TEMP/dhcp"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/pci/scan.rs -o "$RUNNER_TEMP/pci"
           "$RUNNER_TEMP/pci"
+          rustc +nightly --edition 2024 --test crates/cranos-boot/src/elf.rs -o "$RUNNER_TEMP/elf"
+          "$RUNNER_TEMP/elf"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/build_job.rs -o "$RUNNER_TEMP/build_job"
           "$RUNNER_TEMP/build_job"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/gpu_status.rs -o "$RUNNER_TEMP/gpu_status"
@@ -137,6 +139,7 @@ jobs:
           bash scripts/build_user.sh
           python3 scripts/test_boot_timing.py --efi dist/cranos.efi --app dist/cadence.elf
           python3 scripts/test_pci_boot.py --efi dist/cranos.efi
+          python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel
           python3 scripts/test_process_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"
       - name: Exercise private files with disposable NVMe storage

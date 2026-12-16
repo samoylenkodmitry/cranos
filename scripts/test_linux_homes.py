@@ -25,12 +25,15 @@ def fixture(tmp, source, wine):
     # Never edit the original installation.
     image = tmp / "desktop.img"
     shutil.copyfile(source, image)
+    # debugfs copies host modes into root-owned files. The guest runs these
+    # programs as an unprivileged user. Keep the host directory private.
     if wine:
         # The second marker requires cmd.exe to see its own first file.
         (tmp / "windows").write_text(r"""set -eu
 wine cmd.exe /c 'if exist C:\saved.txt (echo cran-reopened>C:\again.txt) else (echo cran-written>C:\saved.txt)'
 exec wine winecfg.exe
 """)
+        (tmp / "windows").chmod(0o644)
         subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=tmp, text=True, check=True,
                        input="rm /apps/wine.sh\nwrite windows /apps/wine.sh\n")
         return image
@@ -77,6 +80,9 @@ test ! -e "$HOME/profile"
 echo test > "$HOME/calculator"
 exec /usr/bin/xcalc -geometry 540x580+285+60
 """)
+    (tmp / "origin").chmod(0o755)
+    for name in ("storage.html", "browser", "calculator"):
+        (tmp / name).chmod(0o644)
     commands = ("write origin /origin\nwrite storage.html /storage.html\nrm /apps/chrome.sh\nwrite browser /apps/chrome.sh\n"
                 "rm /apps/calc.sh\nwrite calculator /apps/calc.sh\n")
     subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=tmp, input=commands, text=True, check=True)

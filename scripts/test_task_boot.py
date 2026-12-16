@@ -132,7 +132,7 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, memory_mib=4096, volumes=(), virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None, no_vnc=False):
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *, exercise=None, memory_mib=4096, volumes=(), virtual_clock=False, audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False, console_token=None, no_vnc=False, nvme_monitor=None):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -172,8 +172,14 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
     ]
     if model_disk is not None:
         throttle = f",throttling.bps-total={int(disk_bps)}" if disk_bps else ""
-        cmd.extend(["-drive", f"id=models,if=none,format=raw,file={model_disk}{throttle}",
-                    "-device", "nvme,drive=models,serial=MODELS"])
+        cmd.extend(["-drive", f"id=models,if=none,format=raw,file={model_disk}{throttle}"])
+        if nvme_monitor is None:
+            cmd.extend(["-device", "nvme,drive=models,serial=MODELS"])
+        else:
+            # Keep the controller on the bus while the test swaps its namespace.
+            cmd.extend(["-qmp", f"unix:{nvme_monitor},server=on,wait=off",
+                        "-device", "nvme,id=files,serial=MODELS",
+                        "-device", "nvme-ns,id=volume,bus=files,drive=models,nsid=1"])
     for index, volume in enumerate(volumes):
         cmd.extend(["-drive", f"id=home{index},if=none,format=raw,file={volume}",
                     "-device", f"nvme,drive=home{index},serial=HOME{index}"])

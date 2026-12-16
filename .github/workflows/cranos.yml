@@ -150,6 +150,7 @@ jobs:
             --capture "$RUNNER_TEMP/private"
           python3 scripts/test_shared_boot.py --efi dist/cranos.efi --app dist/private.elf \
             --reader dist/selected.elf --capture "$RUNNER_TEMP/shared"
+          python3 scripts/test_system_config_boot.py --efi dist/cranos.efi
       - name: Check native input, scheduling, frame delivery and process audio with KVM
         run: |
           if test -r /dev/kvm && test -w /dev/kvm; then

@@ -968,6 +968,10 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    SystemConfig {
+        conn_idx: usize,
+        payload: String,
+    },
 }
 
 mod dhcp;
@@ -3374,6 +3378,15 @@ impl NetStack {
                 } else {
                     String::new()
                 },
+            });
+        } else if method == "GET" && path_base == "/config" {
+            let body = format!("{}\n", crate::system_config::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/config" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::SystemConfig {
+                conn_idx,
+                payload: String::from(body_part),
             });
         } else if method == "GET" && path_base == "/vr/status" {
             let body = format!("{}\n", crate::vr_host::status_json());

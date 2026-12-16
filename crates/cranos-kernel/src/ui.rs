@@ -100,6 +100,8 @@ pub enum UiAction {
     },
     ToggleTriage,
     RefreshTriage,
+    RefreshStorage,
+    UpdateConfig(crate::system_config::ConfigChange),
     DiagnoseTriageWithLlm,
     WinOpen(AppId),
     WinDockClick(AppId),
@@ -160,6 +162,8 @@ pub struct UiShared {
     pub ntfs_count: usize,
     pub esp_count: usize,
     pub triage_report: String,
+    pub system_tab: crate::system_ui::SystemTab,
+    pub storage_snapshot: crate::system_config::StorageSnapshot,
     pub airgap_mode: bool,
     pub loading_progress: Option<ModelLoadProgress>,
     pub load_error: Option<String>,
@@ -220,6 +224,8 @@ impl UiShared {
             ntfs_count,
             esp_count,
             triage_report: String::new(),
+            system_tab: crate::system_ui::SystemTab::default(),
+            storage_snapshot: crate::system_config::StorageSnapshot::default(),
             airgap_mode: false,
             loading_progress: None,
             load_error: None,
@@ -1058,133 +1064,6 @@ fn ModelsWindowView(
     );
 }
 
-#[composable(no_skip)]
-fn TriageWindowView(
-    report: String,
-    has_model: bool,
-    power_label: String,
-    ring0_unlocked: bool,
-    scroll: ScrollState,
-    shared: Rc<RefCell<UiShared>>,
-) {
-    let accent_cyan = Color::from_rgb_u8(56, 189, 248);
-    let accent_green = Color::from_rgb_u8(74, 222, 128);
-    let accent_amber = Color::from_rgb_u8(251, 191, 36);
-    let accent_rose = Color::from_rgb_u8(251, 113, 133);
-    let text_primary = Color::from_rgb_u8(238, 244, 252);
-    let text_muted = Color::from_rgb_u8(142, 158, 184);
-
-    Column(
-        Modifier::empty().fill_max_size().padding(12.0),
-        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
-        move || {
-            let s_top = Rc::clone(&shared);
-            let pl = power_label.clone();
-            Row(
-                Modifier::empty().fill_max_width(),
-                RowSpec::default()
-                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                    .vertical_alignment(VerticalAlignment::CenterVertically),
-                move || {
-                    let s_l = Rc::clone(&s_top);
-                    let plc = pl.clone();
-                    Row(
-                        Modifier::empty(),
-                        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
-                        move || {
-                            let sr = Rc::clone(&s_l);
-                            DeBtn(
-                                String::from("Refresh Audit"),
-                                Color::from_rgb_u8(24, 34, 52),
-                                accent_cyan,
-                                move || {
-                                    sr.borrow_mut().actions.push(UiAction::RefreshTriage);
-                                },
-                            );
-                            if has_model {
-                                let sa = Rc::clone(&s_l);
-                                DeBtn(
-                                    String::from("Diagnose with AI"),
-                                    Color::from_rgb_u8(16, 66, 42),
-                                    accent_green,
-                                    move || {
-                                        sa.borrow_mut()
-                                            .actions
-                                            .push(UiAction::DiagnoseTriageWithLlm);
-                                    },
-                                );
-                            }
-                            let sp = Rc::clone(&s_l);
-                            DeChip(format!("Power: {}", plc), false, accent_amber, move || {
-                                sp.borrow_mut().actions.push(UiAction::CyclePowerProfile);
-                            });
-                            let s0 = Rc::clone(&s_l);
-                            DeChip(
-                                if ring0_unlocked {
-                                    String::from("Ring-0: ON")
-                                } else {
-                                    String::from("Ring-0: Locked")
-                                },
-                                ring0_unlocked,
-                                accent_rose,
-                                move || {
-                                    s0.borrow_mut().actions.push(UiAction::ToggleRing0);
-                                },
-                            );
-                        },
-                    );
-                },
-            );
-
-            let rep = report.clone();
-            Column(
-                Modifier::empty()
-                    .fill_max_width()
-                    .weight(1.0)
-                    .background(Color::from_rgb_u8(13, 20, 33))
-                    .rounded_corners(8.0)
-                    .border(
-                        1.0,
-                        Color::from_rgb_u8(30, 42, 64),
-                        RoundedCornerShape::uniform(8.0),
-                    )
-                    .vertical_scroll(scroll, false)
-                    .padding(12.0),
-                ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(3.0)),
-                move || {
-                    for line in rep.lines() {
-                        let trimmed = line.trim_start();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let color = if trimmed.starts_with("[CRITICAL]") {
-                            accent_rose
-                        } else if trimmed.starts_with("[WARN]") {
-                            accent_amber
-                        } else if trimmed.starts_with("[OK]") {
-                            accent_green
-                        } else if trimmed.ends_with(':') && !line.starts_with(' ') {
-                            accent_cyan
-                        } else if trimmed.starts_with("sata") {
-                            text_primary
-                        } else {
-                            text_muted
-                        };
-                        let sz = if trimmed.starts_with('[')
-                            || (trimmed.ends_with(':') && !line.starts_with(' '))
-                        {
-                            13.0
-                        } else {
-                            11.5
-                        };
-                        Text(String::from(line), Modifier::empty(), de_txt(color, sz));
-                    }
-                },
-            );
-        },
-    );
-}
-
 fn truncate_label(name: &str, max_chars: usize) -> String {
     if name.chars().count() <= max_chars {
         return String::from(name);
@@ -1960,7 +1839,7 @@ pub fn CranosApp(handle: UiHandle) {
                             AppId::Models => {
                                 format!("{} GGUF | {}", models_ws.len(), gstat_ws)
                             }
-                            AppId::Triage => String::from("NVMe + SATA SMART & Forensics"),
+                            AppId::Triage => String::from("Storage, Containers, VR & Hardware"),
                             AppId::Terminal => String::from("CranScript & Ring-3 Sandbox"),
                             AppId::Guest => crate::live_window::subtitle(),
                             AppId::ComposeApp => crate::compose_rt::active_app_name(),
@@ -2165,6 +2044,20 @@ pub fn CranosApp(handle: UiHandle) {
                                 let tr = tri_ws.clone();
                                 let hm = sys_ws.has_model;
                                 let pl = pwr_ws.clone();
+                                let (sys_tab, stor_snap) = {
+                                    let sh_b = s_ws.borrow();
+                                    (sh_b.system_tab, sh_b.storage_snapshot.clone())
+                                };
+                                let props = crate::system_ui::SystemViewProps {
+                                    tab: sys_tab,
+                                    cfg: crate::system_config::snapshot(),
+                                    storage: stor_snap,
+                                    report: tr,
+                                    has_model: hm,
+                                    power_label: pl,
+                                    ring0_unlocked,
+                                    vr_connected: crate::vr_runtime::is_connected(),
+                                };
                                 let sh = Rc::clone(&s_ws);
                                 WindowFrame(
                                     id,
@@ -2175,11 +2068,8 @@ pub fn CranosApp(handle: UiHandle) {
                                     is_max,
                                     s_win,
                                     move || {
-                                        TriageWindowView(
-                                            tr.clone(),
-                                            hm,
-                                            pl.clone(),
-                                            ring0_unlocked,
+                                        crate::system_ui::SystemWindowView(
+                                            props.clone(),
                                             sc,
                                             Rc::clone(&sh),
                                         );

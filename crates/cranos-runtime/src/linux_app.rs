@@ -35,6 +35,14 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub fn image(&self) -> &str {
+        &self.image
+    }
+
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
     pub fn disk(&self) -> String {
         format!("vol0:/cranos/{}.img", self.image)
     }

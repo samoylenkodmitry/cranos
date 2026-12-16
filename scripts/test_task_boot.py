@@ -146,7 +146,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
           exercise=None, memory_mib=4096, volumes=(), virtual_clock=False,
           audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False,
           console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
-          before_start=None, extra_devices=(), esp_device="nvme", vga="std"):
+          before_start=None, extra_devices=(), esp_device="nvme", vga="std", esp_readonly=False):
     code, template = next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
@@ -180,11 +180,12 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         cpus = 1
         accel.extend(["-icount", "shift=0,sleep=off"])
     esp_limit = f",throttling.bps-read={int(esp_read_bps)}" if esp_read_bps else ""
+    esp_ro = ",readonly=on" if esp_readonly else ""
     cmd = [
         "qemu-system-x86_64", "-machine", "q35", *accel, "-m", str(memory_mib), "-smp", str(cpus),
         "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
         "-drive", f"if=pflash,format=raw,file={variables}",
-        "-drive", f"id=esp,if=none,format=raw,file={image}{esp_limit}",
+        "-drive", f"id=esp,if=none,format=raw,file={image}{esp_limit}{esp_ro}",
         "-device", f"{esp_device},drive=esp,serial=TASKTEST",
         *extra_devices,
         "-netdev", netdev or f"user,id=n,restrict={'off' if allow_web else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080{extra}",

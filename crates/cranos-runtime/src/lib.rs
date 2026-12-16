@@ -41,6 +41,7 @@ pub mod service;
 pub mod surface;
 pub mod svm_msrpm;
 pub mod svm_xstate;
+pub mod system_config;
 pub mod tasks;
 pub mod tcp;
 pub mod tool_completion;

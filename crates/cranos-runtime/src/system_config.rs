@@ -1,0 +1,395 @@
+//! Crash-safe persistent CranOS system configuration (`/esp/CRANCFG.DAT`).
+//!
+//! Stores per-container launch persistence defaults and CranVR runtime/stream/floor
+//! preferences in a CRC32-protected, versioned format validated before application.
+use crate::block_volume::crc32_ieee;
+use crate::linux_app::{Entry, OpenVrRuntime};
+use crate::render::Backend;
+use crate::vr_bus::Codec;
+use crate::vr_presentation::{
+    BITRATE_PRESETS_MBPS, REFRESH_PRESETS, SCALE_PRESETS, StreamPreferences,
+};
+use alloc::{format, string::String, vec::Vec};
+
+/// Result of applying a live VR stream change alongside attempting ESP persistence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamSaveOutcome {
+    pub message: String,
+    pub persisted: bool,
+    pub warning: Option<String>,
+}
+
+/// Formats a live VR stream update notice without hiding ESP persistence failures.
+pub fn stream_save_outcome(applied_msg: &str, save: Result<(), &str>) -> StreamSaveOutcome {
+    match save {
+        Ok(()) => StreamSaveOutcome {
+            message: String::from(applied_msg),
+            persisted: true,
+            warning: None,
+        },
+        Err(err) => StreamSaveOutcome {
+            message: format!("{applied_msg} (session only: {err})"),
+            persisted: false,
+            warning: Some(String::from(err)),
+        },
+    }
+}
+
+pub const STORE_PATH: &str = "/esp/CRANCFG.DAT";
+pub const MAGIC: &[u8; 8] = b"CRNCFG01";
+pub const MAX_BYTES: usize = 8192;
+pub const MAX_CONTAINER_PREFS: usize = 32;
+pub const MAX_KEY_BYTES: usize = 128;
+pub const MIN_FLOOR_OFFSET_MM: i16 = -1000;
+pub const MAX_FLOOR_OFFSET_MM: i16 = 1000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VrRuntimePref {
+    OpenXrDirect,
+    SteamVr,
+}
+
+impl VrRuntimePref {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenXrDirect => "openxr",
+            Self::SteamVr => "steamvr",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenXrDirect => "Direct OpenXR",
+            Self::SteamVr => "SteamVR",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "openxr" | "opencomposite" => Some(Self::OpenXrDirect),
+            "steamvr" => Some(Self::SteamVr),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchPersistence {
+    Saved,
+    Temporary,
+}
+
+impl LaunchPersistence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Saved => "saved",
+            Self::Temporary => "temporary",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "saved" => Some(Self::Saved),
+            "temporary" => Some(Self::Temporary),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerPref {
+    pub key: String,
+    pub persistence: LaunchPersistence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VrConfig {
+    pub runtime: VrRuntimePref,
+    pub stream: StreamPreferences,
+    pub floor_offset_mm: i16,
+}
+
+impl Default for VrConfig {
+    fn default() -> Self {
+        Self {
+            runtime: VrRuntimePref::OpenXrDirect,
+            stream: StreamPreferences::new(),
+            floor_offset_mm: 0,
+        }
+    }
+}
+
+impl VrConfig {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !SCALE_PRESETS.contains(&self.stream.scale_pct) {
+            return Err("VR scale_pct must be 60, 70, 85, or 100");
+        }
+        if !REFRESH_PRESETS.contains(&self.stream.refresh_hz) {
+            return Err("VR refresh_hz must be 72, 90, or 120");
+        }
+        if let Some(mbps) = self.stream.bitrate_mbps
+            && !BITRATE_PRESETS_MBPS.contains(&mbps)
+        {
+            return Err("VR bitrate_mbps must be auto or a supported preset (40..=150)");
+        }
+        if !(MIN_FLOOR_OFFSET_MM..=MAX_FLOOR_OFFSET_MM).contains(&self.floor_offset_mm) {
+            return Err("VR floor offset out of range (-1000..=1000 mm)");
+        }
+        Ok(())
+    }
+
+    pub fn floor_offset_meters(&self) -> f32 {
+        f32::from(self.floor_offset_mm) / 1000.0
+    }
+
+    /// Applies the persisted floor calibration offset to a headset-reported floor height.
+    pub fn apply_floor_offset(&self, raw_floor_y: f32) -> f32 {
+        if raw_floor_y.is_finite() {
+            raw_floor_y + self.floor_offset_meters()
+        } else {
+            raw_floor_y
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemConfig {
+    pub vr: VrConfig,
+    pub containers: Vec<ContainerPref>,
+}
+
+/// Canonical container identity key matching `linux_app::Entry` uniqueness semantics.
+pub fn container_key(entry: &Entry) -> String {
+    let mut key = format!("{}/{}", entry.image(), entry.program());
+    match entry.render {
+        Some(Backend::Venus) => key.push_str("+venus"),
+        Some(Backend::DirectGpu) => key.push_str("+direct"),
+        Some(Backend::Hardware) => key.push_str("+hardware"),
+        Some(Backend::Reference) => key.push_str("+reference"),
+        None => {}
+    }
+    if entry.vrbus {
+        key.push_str("+vrbus");
+    }
+    match entry.openvr {
+        Some(OpenVrRuntime::OpenComposite) => key.push_str("+opencomposite"),
+        Some(OpenVrRuntime::SteamVr) => key.push_str("+steamvr"),
+        None => {}
+    }
+    key
+}
+
+pub fn valid_container_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_KEY_BYTES
+        && key.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'-' | b'_' | b'.')
+        })
+        && key.contains('/')
+}
+
+pub fn codec_as_str(codec: Codec) -> &'static str {
+    match codec {
+        Codec::Hevc => "hevc",
+        Codec::H264 => "h264",
+    }
+}
+
+pub fn parse_codec(s: &str) -> Option<Codec> {
+    match s {
+        "hevc" | "h265" => Some(Codec::Hevc),
+        "h264" => Some(Codec::H264),
+        _ => None,
+    }
+}
+
+impl SystemConfig {
+    /// Returns whether a catalog entry should default to a temporary launch.
+    ///
+    /// Entries without a bound `CRANVOL1` home volume always launch temporary.
+    /// Entries with a bound home default to `Saved` unless overridden to `Temporary`.
+    pub fn default_temporary(&self, entry: &Entry) -> bool {
+        if entry.home.is_none() {
+            return true;
+        }
+        let key = container_key(entry);
+        matches!(
+            self.container_persistence(&key),
+            Some(LaunchPersistence::Temporary)
+        )
+    }
+
+    pub fn container_persistence(&self, key: &str) -> Option<LaunchPersistence> {
+        self.containers
+            .iter()
+            .find(|c| c.key == key)
+            .map(|c| c.persistence)
+    }
+
+    pub fn set_container_persistence(
+        &mut self,
+        key: &str,
+        persistence: LaunchPersistence,
+    ) -> Result<(), &'static str> {
+        if !valid_container_key(key) {
+            return Err("invalid container config key");
+        }
+        if let Some(existing) = self.containers.iter_mut().find(|c| c.key == key) {
+            existing.persistence = persistence;
+            return Ok(());
+        }
+        if self.containers.len() >= MAX_CONTAINER_PREFS {
+            return Err("too many container preferences");
+        }
+        self.containers.push(ContainerPref {
+            key: String::from(key),
+            persistence,
+        });
+        Ok(())
+    }
+
+    /// Explicitly removes a stored container preference (including stale/absent keys),
+    /// returning `true` when an entry was present and removed.
+    pub fn clear_container_persistence(&mut self, key: &str) -> Result<bool, &'static str> {
+        if !valid_container_key(key) {
+            return Err("invalid container config key");
+        }
+        let before = self.containers.len();
+        self.containers.retain(|c| c.key != key);
+        Ok(self.containers.len() != before)
+    }
+
+    /// Selects the catalog index matching the user's preferred VR runtime among VR-bus entries.
+    pub fn preferred_vr_entry(&self, catalog: &[Entry]) -> Option<usize> {
+        let want = match self.vr.runtime {
+            VrRuntimePref::OpenXrDirect => OpenVrRuntime::OpenComposite,
+            VrRuntimePref::SteamVr => OpenVrRuntime::SteamVr,
+        };
+        catalog
+            .iter()
+            .position(|e| e.vrbus && e.openvr == Some(want))
+            .or_else(|| catalog.iter().position(|e| e.vrbus))
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        self.vr.validate()?;
+        if self.containers.len() > MAX_CONTAINER_PREFS {
+            return Err("too many container preferences");
+        }
+        let bitrate = match self.vr.stream.bitrate_mbps {
+            Some(mbps) => format!("{mbps}"),
+            None => String::from("auto"),
+        };
+        let mut body = format!(
+            "vr.runtime={}\nvr.scale_pct={}\nvr.fps={}\nvr.bitrate_mbps={}\nvr.codec={}\nvr.predict_poses={}\nvr.floor_offset_mm={}\n",
+            self.vr.runtime.as_str(),
+            self.vr.stream.scale_pct,
+            self.vr.stream.refresh_hz,
+            bitrate,
+            codec_as_str(self.vr.stream.preferred_codec),
+            if self.vr.stream.predict_poses { "on" } else { "off" },
+            self.vr.floor_offset_mm,
+        );
+        for (i, pref) in self.containers.iter().enumerate() {
+            if !valid_container_key(&pref.key) {
+                return Err("invalid container config key");
+            }
+            if self.containers[..i].iter().any(|prev| prev.key == pref.key) {
+                return Err("duplicate container config key");
+            }
+            body.push_str(&format!(
+                "container.{}={}\n",
+                pref.key,
+                pref.persistence.as_str()
+            ));
+        }
+        let payload = body.as_bytes();
+        if 12 + payload.len() > MAX_BYTES {
+            return Err("system config exceeds ESP size limit");
+        }
+        let crc = crc32_ieee(payload);
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(payload);
+        Ok(out)
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, &'static str> {
+        if raw.len() < 12 || raw.len() > MAX_BYTES {
+            return Err("system config size out of bounds");
+        }
+        if &raw[0..8] != MAGIC {
+            return Err("system config magic mismatch");
+        }
+        let expected_crc = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let payload = &raw[12..];
+        if crc32_ieee(payload) != expected_crc {
+            return Err("system config CRC32 mismatch");
+        }
+        let text = core::str::from_utf8(payload).map_err(|_| "system config invalid UTF-8")?;
+        let mut cfg = Self::default();
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (key, value) = line.split_once('=').ok_or("malformed system config line")?;
+            match key {
+                "vr.runtime" => {
+                    cfg.vr.runtime = VrRuntimePref::parse(value).ok_or("invalid vr.runtime")?;
+                }
+                "vr.scale_pct" => {
+                    cfg.vr.stream.scale_pct =
+                        value.parse().map_err(|_| "invalid vr.scale_pct")?;
+                }
+                "vr.fps" => {
+                    cfg.vr.stream.refresh_hz = value.parse().map_err(|_| "invalid vr.fps")?;
+                }
+                "vr.bitrate_mbps" => {
+                    cfg.vr.stream.bitrate_mbps = if value == "auto" {
+                        None
+                    } else {
+                        Some(value.parse().map_err(|_| "invalid vr.bitrate_mbps")?)
+                    };
+                }
+                "vr.codec" => {
+                    cfg.vr.stream.preferred_codec =
+                        parse_codec(value).ok_or("invalid vr.codec")?;
+                }
+                "vr.predict_poses" => {
+                    cfg.vr.stream.predict_poses = match value {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err("invalid vr.predict_poses"),
+                    };
+                }
+                "vr.floor_offset_mm" => {
+                    cfg.vr.floor_offset_mm =
+                        value.parse().map_err(|_| "invalid vr.floor_offset_mm")?;
+                }
+                _ if key.starts_with("container.") => {
+                    let ckey = &key["container.".len()..];
+                    let mode =
+                        LaunchPersistence::parse(value).ok_or("invalid container persistence")?;
+                    if !valid_container_key(ckey) {
+                        return Err("invalid container config key");
+                    }
+                    if cfg.containers.iter().any(|c| c.key == ckey) {
+                        return Err("duplicate container config key");
+                    }
+                    if cfg.containers.len() >= MAX_CONTAINER_PREFS {
+                        return Err("too many container preferences");
+                    }
+                    cfg.containers.push(ContainerPref {
+                        key: String::from(ckey),
+                        persistence: mode,
+                    });
+                }
+                _ => return Err("unknown system config key"),
+            }
+        }
+        cfg.vr.validate()?;
+        Ok(cfg)
+    }
+}

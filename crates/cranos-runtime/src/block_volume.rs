@@ -1,5 +1,6 @@
 //! A trusted installation selects an opaque block volume by ID. The guest
 //! sees sector zero of its filesystem and cannot address the identity header.
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -41,6 +42,30 @@ impl Id {
         page[24..32].copy_from_slice(&len.to_le_bytes());
         page
     }
+
+    pub fn to_hex(self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(32);
+        for b in self.0 {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+}
+
+/// Validates any well-formed `CRANVOL1` header block and returns `(id, capacity_bytes)`.
+pub fn parse_header(header: &[u8; HEADER], total: u64) -> Option<(Id, u64)> {
+    if &header[..8] != b"CRANVOL1" {
+        return None;
+    }
+    let id_bytes: [u8; 16] = header[8..24].try_into().ok()?;
+    if id_bytes == [0; 16] {
+        return None;
+    }
+    let id = Id(id_bytes);
+    let len = capacity(id, header, total)?;
+    Some((id, len))
 }
 
 /// A larger namespace or partition can contain a smaller provisioned volume. Its
@@ -424,6 +449,129 @@ pub fn verify_gpt_volume_partitions(
     Some(volumes)
 }
 
+/// Metadata for one discovered verified `CRANVOL1` home volume on an NVMe disk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DiscoveredVolume {
+    pub id: Id,
+    pub range: VolumeRange,
+    /// `None` for a raw whole-namespace volume; `Some(1..)` for a verified GPT partition.
+    pub gpt_part: Option<usize>,
+    /// `true` when another discovered volume on any disk carries the same `Id`.
+    pub duplicate: bool,
+}
+
+fn scan_disk_volumes<F>(
+    disk: usize,
+    sector_size: usize,
+    total_sectors: u64,
+    read_bytes: &mut F,
+    out: &mut Vec<DiscoveredVolume>,
+) -> Result<(), &'static str>
+where
+    F: FnMut(usize, u64, &mut [u8]) -> Result<(), &'static str>,
+{
+    if !matches!(sector_size, 512 | 4096) {
+        return Ok(());
+    }
+    let Some(bytes) = total_sectors.checked_mul(sector_size as u64) else {
+        return Ok(());
+    };
+    if bytes < HEADER as u64 {
+        return Ok(());
+    }
+    let mut header = [0u8; HEADER];
+    read_bytes(disk, 0, &mut header)?;
+    if let Some((id, len)) = parse_header(&header, bytes)
+        && let Some(range) = VolumeRange::new(disk, 0, bytes, len, sector_size)
+    {
+        out.push(DiscoveredVolume {
+            id,
+            range,
+            gpt_part: None,
+            duplicate: false,
+        });
+    }
+    if total_sectors < 6 || !has_protective_mbr(&header[..sector_size], total_sectors) {
+        return Ok(());
+    }
+    let ss = sector_size as u64;
+    let last_lba = total_sectors - 1;
+    let mut pri_sec = vec![0u8; sector_size];
+    let mut bak_sec = vec![0u8; sector_size];
+    read_bytes(disk, ss, &mut pri_sec)?;
+    read_bytes(disk, last_lba.saturating_mul(ss), &mut bak_sec)?;
+    let Some(pri_hdr) = parse_gpt_header(&pri_sec, 1, last_lba, sector_size, total_sectors) else {
+        return Ok(());
+    };
+    let Some(bak_hdr) = parse_gpt_header(&bak_sec, last_lba, 1, sector_size, total_sectors) else {
+        return Ok(());
+    };
+    let table_bytes = pri_hdr.table_bytes();
+    if bak_hdr.table_bytes() != table_bytes {
+        return Ok(());
+    }
+    let mut pri_entries = vec![0u8; table_bytes];
+    let mut bak_entries = vec![0u8; table_bytes];
+    read_bytes(disk, pri_hdr.entries_lba.saturating_mul(ss), &mut pri_entries)?;
+    read_bytes(disk, bak_hdr.entries_lba.saturating_mul(ss), &mut bak_entries)?;
+    let Some(parts) = verify_gpt_volume_partitions(
+        &pri_hdr,
+        &bak_hdr,
+        &pri_entries,
+        &bak_entries,
+        sector_size,
+        total_sectors,
+    ) else {
+        return Ok(());
+    };
+    for part in parts {
+        let mut part_hdr = [0u8; HEADER];
+        read_bytes(disk, part.byte_start, &mut part_hdr)?;
+        let Some((id, len)) = parse_header(&part_hdr, part.byte_len) else {
+            continue;
+        };
+        let Some(range) =
+            VolumeRange::new(disk, part.byte_start, part.byte_len, len, sector_size)
+        else {
+            continue;
+        };
+        out.push(DiscoveredVolume {
+            id,
+            range,
+            gpt_part: Some(part.part_num),
+            duplicate: false,
+        });
+    }
+    Ok(())
+}
+
+/// Lists every verified raw or GPT `CRANVOL1` home volume across all readable disks.
+///
+/// Unreadable disks are skipped for display purposes; duplicate IDs across disks/partitions
+/// are marked with `duplicate = true` so management UIs can flag conflicts.
+pub fn discover_all_volumes<F>(disks: &[(usize, u64)], mut read_bytes: F) -> Vec<DiscoveredVolume>
+where
+    F: FnMut(usize, u64, &mut [u8]) -> Result<(), &'static str>,
+{
+    let mut found = Vec::new();
+    for (disk, &(sector_size, total_sectors)) in disks.iter().enumerate() {
+        let before = found.len();
+        if scan_disk_volumes(disk, sector_size, total_sectors, &mut read_bytes, &mut found).is_err()
+        {
+            found.truncate(before);
+        }
+    }
+    for i in 0..found.len() {
+        for j in (i + 1)..found.len() {
+            if found[i].id == found[j].id {
+                found[i].duplicate = true;
+                found[j].duplicate = true;
+            }
+        }
+    }
+    found
+}
+
 /// Scans all raw namespaces and verified primary+backup GPT `GPT_VOLUME_TYPE_GUID` partitions
 /// across all NVMe disks, returning the unique `VolumeRange` matching `id` or failing closed on
 /// missing/ambiguous/duplicate volumes or I/O errors inside candidate disks/partitions.
@@ -435,74 +583,14 @@ pub fn discover_unique_volume<F>(
 where
     F: FnMut(usize, u64, &mut [u8]) -> Result<(), &'static str>,
 {
-    let mut selected: Option<VolumeRange> = None;
+    let mut found = Vec::new();
     for (disk, &(sector_size, total_sectors)) in disks.iter().enumerate() {
-        if !matches!(sector_size, 512 | 4096) {
-            continue;
-        }
-        let Some(bytes) = total_sectors.checked_mul(sector_size as u64) else {
-            continue;
-        };
-        if bytes < HEADER as u64 {
-            continue;
-        }
-        let mut header = [0u8; HEADER];
-        read_bytes(disk, 0, &mut header)?;
-        if let Some(len) = capacity(id, &header, bytes)
-            && let Some(range) = VolumeRange::new(disk, 0, bytes, len, sector_size)
-            && selected.replace(range).is_some()
-        {
+        scan_disk_volumes(disk, sector_size, total_sectors, &mut read_bytes, &mut found)?;
+    }
+    let mut selected: Option<VolumeRange> = None;
+    for vol in found {
+        if vol.id == id && selected.replace(vol.range).is_some() {
             return Err("duplicate Linux home volume");
-        }
-        if total_sectors < 6 || !has_protective_mbr(&header[..sector_size], total_sectors) {
-            continue;
-        }
-        let ss = sector_size as u64;
-        let last_lba = total_sectors - 1;
-        let mut pri_sec = vec![0u8; sector_size];
-        let mut bak_sec = vec![0u8; sector_size];
-        read_bytes(disk, ss, &mut pri_sec)?;
-        read_bytes(disk, last_lba.saturating_mul(ss), &mut bak_sec)?;
-        let Some(pri_hdr) = parse_gpt_header(&pri_sec, 1, last_lba, sector_size, total_sectors)
-        else {
-            continue;
-        };
-        let Some(bak_hdr) = parse_gpt_header(&bak_sec, last_lba, 1, sector_size, total_sectors)
-        else {
-            continue;
-        };
-        let table_bytes = pri_hdr.table_bytes();
-        if bak_hdr.table_bytes() != table_bytes {
-            continue;
-        }
-        let mut pri_entries = vec![0u8; table_bytes];
-        let mut bak_entries = vec![0u8; table_bytes];
-        read_bytes(disk, pri_hdr.entries_lba.saturating_mul(ss), &mut pri_entries)?;
-        read_bytes(disk, bak_hdr.entries_lba.saturating_mul(ss), &mut bak_entries)?;
-        let Some(parts) = verify_gpt_volume_partitions(
-            &pri_hdr,
-            &bak_hdr,
-            &pri_entries,
-            &bak_entries,
-            sector_size,
-            total_sectors,
-        ) else {
-            continue;
-        };
-        for part in parts {
-            let mut part_hdr = [0u8; HEADER];
-            read_bytes(disk, part.byte_start, &mut part_hdr)?;
-            let Some(len) = capacity(id, &part_hdr, part.byte_len) else {
-                continue;
-            };
-            let Some(range) =
-                VolumeRange::new(disk, part.byte_start, part.byte_len, len, sector_size)
-            else {
-                continue;
-            };
-            if selected.replace(range).is_some() {
-                return Err("duplicate Linux home volume");
-            }
         }
     }
     selected.ok_or("Linux home volume unavailable")

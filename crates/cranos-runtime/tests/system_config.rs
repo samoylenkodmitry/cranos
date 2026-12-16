@@ -1,0 +1,243 @@
+use cranos_runtime::block_volume::{
+    GPT_VOLUME_TYPE_GUID, HEADER, Id, crc32_ieee, discover_all_volumes,
+};
+use cranos_runtime::linux_app;
+use cranos_runtime::system_config::{
+    LaunchPersistence, MAX_CONTAINER_PREFS, SystemConfig, VrConfig, VrRuntimePref, container_key,
+    stream_save_outcome,
+};
+use cranos_runtime::vr_bus::Codec;
+use cranos_runtime::vr_presentation::StreamPreferences;
+
+#[test]
+fn system_config_roundtrip_and_corruption_rejection() {
+    let mut cfg = SystemConfig {
+        vr: VrConfig {
+            runtime: VrRuntimePref::SteamVr,
+            stream: StreamPreferences {
+                scale_pct: 85,
+                refresh_hz: 120,
+                bitrate_mbps: Some(150),
+                preferred_codec: Codec::H264,
+                predict_poses: true,
+            },
+            floor_offset_mm: -140,
+        },
+        containers: Vec::new(),
+    };
+    cfg.set_container_persistence("chrome/chrome", LaunchPersistence::Temporary)
+        .unwrap();
+    cfg.set_container_persistence(
+        "vrsteam/steam+venus+vrbus+opencomposite",
+        LaunchPersistence::Saved,
+    )
+    .unwrap();
+
+    let encoded = cfg.encode().unwrap();
+    let decoded = SystemConfig::decode(&encoded).unwrap();
+    assert_eq!(decoded, cfg);
+    assert!((decoded.vr.apply_floor_offset(-1.60) - (-1.74)).abs() < 1e-5);
+
+    // Flipping any byte in header or payload must fail closed on CRC32 / magic.
+    for idx in [0usize, 7, 8, 12, encoded.len() - 1] {
+        let mut bad = encoded.clone();
+        bad[idx] ^= 0x55;
+        assert!(SystemConfig::decode(&bad).is_err(), "byte {idx} must fail");
+    }
+
+    // Out-of-range VR knobs are rejected both on encode and decode.
+    let mut bad_fps = cfg.clone();
+    bad_fps.vr.stream.refresh_hz = 60;
+    assert!(bad_fps.encode().is_err());
+
+    let mut bad_scale = cfg.clone();
+    bad_scale.vr.stream.scale_pct = 75;
+    assert!(bad_scale.encode().is_err());
+
+    let mut bad_floor = cfg.clone();
+    bad_floor.vr.floor_offset_mm = 1500;
+    assert!(bad_floor.encode().is_err());
+}
+
+#[test]
+fn container_persistence_defaults_and_vr_runtime_selection() {
+    let catalog = linux_app::parse(
+        b"chrome chrome+web+home=0123456789abcdef0123456789abcdef Google Chrome\n\
+          calc calc Calculator\n\
+          vr vr+web+render=venus+nvenc+vrbus+openvr=opencomposite+home=fedcba9876543210fedcba9876543210 Steam Direct\n\
+          vr vr+web+render=venus+nvenc+vrbus+openvr=steamvr+home=fedcba9876543210fedcba9876543210 SteamVR\n",
+    )
+    .unwrap();
+
+    let mut cfg = SystemConfig::default();
+    // Bound home defaults to Saved; unbound container always defaults to Temporary.
+    assert!(!cfg.default_temporary(&catalog[0]));
+    assert!(cfg.default_temporary(&catalog[1]));
+    // Default VR runtime prefers OpenComposite/Direct OpenXR entry.
+    assert_eq!(cfg.preferred_vr_entry(&catalog), Some(2));
+
+    // User override switches Chrome's default launch to Temporary and VR to SteamVR.
+    cfg.set_container_persistence(&container_key(&catalog[0]), LaunchPersistence::Temporary)
+        .unwrap();
+    cfg.vr.runtime = VrRuntimePref::SteamVr;
+    assert!(cfg.default_temporary(&catalog[0]));
+    assert_eq!(cfg.preferred_vr_entry(&catalog), Some(3));
+}
+
+#[test]
+fn container_table_capacity_clear_stale_and_preserve_absent() {
+    let mut cfg = SystemConfig::default();
+    for i in 0..MAX_CONTAINER_PREFS {
+        cfg.set_container_persistence(&format!("pkg{i}/app"), LaunchPersistence::Temporary)
+            .unwrap();
+    }
+    assert_eq!(
+        cfg.set_container_persistence("overflow/app", LaunchPersistence::Temporary),
+        Err("too many container preferences")
+    );
+
+    // Absent/unloaded container keys remain preserved across encode/decode until explicitly cleared.
+    let encoded = cfg.encode().unwrap();
+    let mut decoded = SystemConfig::decode(&encoded).unwrap();
+    assert_eq!(decoded.containers.len(), MAX_CONTAINER_PREFS);
+    assert_eq!(
+        decoded.container_persistence("pkg7/app"),
+        Some(LaunchPersistence::Temporary)
+    );
+
+    // Explicitly clearing one stale key frees its slot for a replacement app.
+    assert_eq!(decoded.clear_container_persistence("pkg7/app"), Ok(true));
+    assert_eq!(decoded.clear_container_persistence("pkg7/app"), Ok(false));
+    assert_eq!(decoded.container_persistence("pkg7/app"), None);
+    assert!(decoded.clear_container_persistence("bad key").is_err());
+
+    decoded
+        .set_container_persistence("replacement/app", LaunchPersistence::Saved)
+        .unwrap();
+    let reencoded = decoded.encode().unwrap();
+    let final_cfg = SystemConfig::decode(&reencoded).unwrap();
+    assert_eq!(final_cfg.containers.len(), MAX_CONTAINER_PREFS);
+    assert_eq!(final_cfg.container_persistence("pkg7/app"), None);
+    assert_eq!(
+        final_cfg.container_persistence("replacement/app"),
+        Some(LaunchPersistence::Saved)
+    );
+}
+
+#[test]
+fn stream_save_outcome_surfaces_unavailable_store_warning() {
+    let ok = stream_save_outcome("Refresh rate 120 Hz.", Ok(()));
+    assert!(ok.persisted);
+    assert_eq!(ok.warning, None);
+    assert_eq!(ok.message, "Refresh rate 120 Hz.");
+
+    let warn = stream_save_outcome(
+        "Refresh rate 120 Hz.",
+        Err("ESP config write failed: read-only"),
+    );
+    assert!(!warn.persisted);
+    assert_eq!(
+        warn.warning.as_deref(),
+        Some("ESP config write failed: read-only")
+    );
+    assert!(warn.message.contains("session only"), "{}", warn.message);
+    assert!(warn.message.contains("read-only"), "{}", warn.message);
+}
+
+#[test]
+fn discover_all_volumes_lists_raw_gpt_and_flags_duplicates() {
+    let id_raw = Id::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let id_gpt = Id::parse("fedcba9876543210fedcba9876543210").unwrap();
+    assert_eq!(id_raw.to_hex(), "0123456789abcdef0123456789abcdef");
+
+    let sector_size = 512usize;
+    let total_sectors = (256u64 << 20) / sector_size as u64;
+    let part_start_lba = 2048u64;
+    let part_sectors = ((64u64 << 20) + HEADER as u64) / sector_size as u64;
+    let part_end_lba = part_start_lba + part_sectors - 1;
+    let num_entries = 128usize;
+    let entry_size = 128usize;
+    let table_bytes = num_entries * entry_size;
+    let table_sectors = (table_bytes / sector_size) as u64;
+
+    let mut mbr = vec![0u8; sector_size];
+    mbr[446 + 4] = 0xEE;
+    mbr[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&((total_sectors - 1) as u32).to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+
+    let mut entries = vec![0u8; table_bytes];
+    entries[0..16].copy_from_slice(&GPT_VOLUME_TYPE_GUID);
+    entries[16..32].copy_from_slice(&[7u8; 16]);
+    entries[32..40].copy_from_slice(&part_start_lba.to_le_bytes());
+    entries[40..48].copy_from_slice(&part_end_lba.to_le_bytes());
+    let entries_crc = crc32_ieee(&entries);
+
+    let make_hdr = |my_lba: u64, alt_lba: u64, entries_lba: u64| {
+        let mut h = vec![0u8; sector_size];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&my_lba.to_le_bytes());
+        h[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+        h[40..48].copy_from_slice(&(2 + table_sectors).to_le_bytes());
+        h[48..56].copy_from_slice(&(total_sectors - 2 - table_sectors).to_le_bytes());
+        h[56..72].copy_from_slice(&[0x42u8; 16]);
+        h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+        h[80..84].copy_from_slice(&(num_entries as u32).to_le_bytes());
+        h[84..88].copy_from_slice(&(entry_size as u32).to_le_bytes());
+        h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let crc = crc32_ieee(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        h
+    };
+    let pri_hdr = make_hdr(1, total_sectors - 1, 2);
+    let bak_hdr = make_hdr(total_sectors - 1, 1, total_sectors - 1 - table_sectors);
+
+    let raw_hdr = id_raw.header(64 << 20);
+    let gpt_hdr = id_gpt.header(64 << 20);
+
+    // Disk 0: raw id_raw; Disk 1: GPT part 1 with id_gpt; Disk 2: duplicate raw id_raw.
+    let disks = [
+        (sector_size, total_sectors),
+        (sector_size, total_sectors),
+        (sector_size, total_sectors),
+    ];
+    let vols = discover_all_volumes(&disks, |disk, off, dst| {
+        dst.fill(0);
+        match disk {
+            0 | 2 => {
+                if off == 0 && dst.len() == HEADER {
+                    dst.copy_from_slice(&raw_hdr);
+                }
+            }
+            1 => {
+                let ss = sector_size as u64;
+                if off == 0 && dst.len() == HEADER {
+                    dst[..sector_size].copy_from_slice(&mbr);
+                } else if off == ss {
+                    dst.copy_from_slice(&pri_hdr);
+                } else if off == (total_sectors - 1) * ss {
+                    dst.copy_from_slice(&bak_hdr);
+                } else if off == 2 * ss || off == (total_sectors - 1 - table_sectors) * ss {
+                    dst.copy_from_slice(&entries);
+                } else if off == part_start_lba * ss && dst.len() == HEADER {
+                    dst.copy_from_slice(&gpt_hdr);
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    });
+
+    assert_eq!(vols.len(), 3);
+    assert_eq!(vols[0].id, id_raw);
+    assert_eq!(vols[0].gpt_part, None);
+    assert!(vols[0].duplicate);
+    assert_eq!(vols[1].id, id_gpt);
+    assert_eq!(vols[1].gpt_part, Some(1));
+    assert!(!vols[1].duplicate);
+    assert_eq!(vols[2].id, id_raw);
+    assert!(vols[2].duplicate);
+}

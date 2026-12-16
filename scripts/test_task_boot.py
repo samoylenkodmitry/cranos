@@ -578,7 +578,18 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         def vm(**args):
             return request("/tool", {"name": "vm_exec", "args": args})["result"]
         assert vm(cmd="true").startswith("error:")
-        assert vm(action="backends") == "default=linux_guest backends=linux_guest(available),native_process(unavailable)"
+        svm_ready = request("/vm/status")["ready_for_vmrun"]
+        expected_linux = "available" if svm_ready else "unsupported"
+        assert vm(action="backends") == f"default=linux_guest backends=linux_guest({expected_linux}),native_process(not_installed)"
+        schemas_raw = request("/tool", {"name": "find_tools", "args": {"names": "rust_app,vm_exec"}})["result"]
+        for tool_name in ("rust_app", "vm_exec"):
+            match = re.search(rf'\{{[^\n]*"name":"{tool_name}"[^\n]*\}}', schemas_raw)
+            assert match, (tool_name, schemas_raw)
+            schema = json.loads(match[0])
+            props = schema["parameters"]["properties"]
+            assert props["backend"]["enum"] == ["auto", "linux_guest", "native_process"], (tool_name, props)
+            if tool_name == "vm_exec":
+                assert "backends" in props["action"]["enum"], props
         assert vm(action="pinned") == "pinned_builds=0"
         assert vm(action="pin", build_id=999).startswith("error: stale build_id")
         bad_backend = vm(action="run", backend="bogus", cmd="true")

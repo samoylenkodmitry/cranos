@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use std::sync::Mutex;
 
 use cranos_runtime::builder::{
-    BuildBackend, BuildExecution, Builds, format_backends_report,
+    BackendStatus, BuildBackend, BuildExecution, Builds, format_backends_report,
 };
 use cranos_runtime::guest::Window;
 
@@ -71,18 +71,24 @@ pub const fn default_backend() -> BuildBackend {
     BuildBackend::LinuxGuest
 }
 
-pub fn is_backend_available(backend: BuildBackend) -> bool {
+pub fn backend_status(backend: BuildBackend) -> BackendStatus {
     match backend {
-        BuildBackend::LinuxGuest => true,
-        BuildBackend::NativeProcess => false,
+        BuildBackend::LinuxGuest => {
+            if svm::is_supported() {
+                BackendStatus::Available
+            } else {
+                BackendStatus::Unsupported
+            }
+        }
+        BuildBackend::NativeProcess => BackendStatus::NotInstalled,
     }
 }
 
 pub fn backends_report() -> String {
     format_backends_report(
         default_backend(),
-        is_backend_available(BuildBackend::LinuxGuest),
-        is_backend_available(BuildBackend::NativeProcess),
+        backend_status(BuildBackend::LinuxGuest),
+        backend_status(BuildBackend::NativeProcess),
     )
 }
 

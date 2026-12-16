@@ -1143,6 +1143,10 @@ fn get_or_alloc_pages(slot: usize) -> Result<&'static SvmProbePages, String> {
     Ok(cell.get().expect("SVM control pages initialized"))
 }
 
+pub fn is_supported() -> bool {
+    require_svm_caps().is_ok()
+}
+
 fn require_svm_caps() -> Result<SvmCaps, String> {
     let caps = probe();
     if !caps.svm_supported {

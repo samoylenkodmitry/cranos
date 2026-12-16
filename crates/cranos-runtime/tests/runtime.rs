@@ -1,8 +1,8 @@
 use cranos_runtime::{
     builder::{
-        BuildBackend, Builds, MAX_PINNED_BUILDS, OutputKind, RAM_MAX_FILE_BYTES, RAM_MAX_FILES,
-        classify_output, decode_output, format_backends_report, preflight_ram_writes,
-        prepare_build_outputs, select_named_output, select_workspace_inputs,
+        BackendStatus, BuildBackend, Builds, MAX_PINNED_BUILDS, OutputKind, RAM_MAX_FILE_BYTES,
+        RAM_MAX_FILES, classify_output, decode_output, format_backends_report,
+        preflight_ram_writes, prepare_build_outputs, select_named_output, select_workspace_inputs,
     },
     continuation_fits, dense_kv_range,
 };
@@ -363,8 +363,20 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
     assert!(BuildBackend::NativeProcess.validate_mode(true).is_err());
     assert!(BuildBackend::NativeProcess.unavailable_error().contains("not installed"));
     assert_eq!(
-        format_backends_report(BuildBackend::LinuxGuest, true, false),
-        "default=linux_guest backends=linux_guest(available),native_process(unavailable)"
+        format_backends_report(
+            BuildBackend::LinuxGuest,
+            BackendStatus::Available,
+            BackendStatus::NotInstalled,
+        ),
+        "default=linux_guest backends=linux_guest(available),native_process(not_installed)"
+    );
+    assert_eq!(
+        format_backends_report(
+            BuildBackend::LinuxGuest,
+            BackendStatus::Unsupported,
+            BackendStatus::NotInstalled,
+        ),
+        "default=linux_guest backends=linux_guest(unsupported),native_process(not_installed)"
     );
 
     // Output preparation produces identical SHA-256 digests, classifications, and /ram/out writes

@@ -62,18 +62,39 @@ impl BuildBackend {
     }
 }
 
+/// Runtime availability of a build backend on the active machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendStatus {
+    /// Compiled into this kernel and supported by the current CPU/runtime.
+    Available,
+    /// Compiled into this kernel, but unsupported on the current CPU (e.g. no AMD SVM/NPT).
+    Unsupported,
+    /// Not yet installed in this kernel (Track F Stages 1–2).
+    NotInstalled,
+}
+
+impl BackendStatus {
+    /// Stable lowercase status tag reported by build backend discovery.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Unsupported => "unsupported",
+            Self::NotInstalled => "not_installed",
+        }
+    }
+}
+
 /// Formats the canonical backend availability summary reported by build discovery actions.
 pub fn format_backends_report(
     default: BuildBackend,
-    linux_available: bool,
-    native_available: bool,
+    linux_status: BackendStatus,
+    native_status: BackendStatus,
 ) -> String {
-    let status = |ok: bool| if ok { "available" } else { "unavailable" };
     format!(
         "default={} backends=linux_guest({}),native_process({})",
         default.as_str(),
-        status(linux_available),
-        status(native_available),
+        linux_status.as_str(),
+        native_status.as_str(),
     )
 }
 

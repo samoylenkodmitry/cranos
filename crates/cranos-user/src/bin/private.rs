@@ -33,6 +33,9 @@ unsafe extern "C" fn _start(
         buf[..5].copy_from_slice(b"state");
         return READ;
     }
+    if event == SELECTION_CHANGED {
+        return READ_SELECTED;
+    }
     let color = match event {
         MISSING => {
             buf[KEY..KEY + VALUE.len()].copy_from_slice(VALUE);

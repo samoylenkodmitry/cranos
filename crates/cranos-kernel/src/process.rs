@@ -164,7 +164,7 @@ pub struct Process {
     stack: usize,
     output: usize,
     first: bool,
-    services: Services,
+    pub(crate) services: Services,
 }
 
 impl Process {
@@ -179,7 +179,8 @@ impl Process {
                 let data = directory.file(&file, abi::IMAGE_LIMIT).await?;
                 let files = directory.file("DATA.CFG", 4096).await.unwrap_or_default();
                 let audio = directory.file("AUDIO.CFG", 4096).await.unwrap_or_default();
-                Ok::<_, &'static str>((data, files, audio))
+                let backup = directory.file("BACKUP.ID", 64).await.unwrap_or_default();
+                Ok::<_, &'static str>((data, files, audio, backup))
             }
             .await;
             if revision != fat32::revision() {
@@ -190,8 +191,8 @@ impl Process {
                 );
                 continue;
             }
-            let (data, files, audio) = result?;
-            let process = Self::load(&file, &data, &files, &audio)?;
+            let (data, files, audio, backup) = result?;
+            let process = Self::load(&file, &data, &files, &audio, &backup)?;
             crate::kprintln!(
                 "[process] {} loaded bytes={} private={}",
                 file,
@@ -208,6 +209,7 @@ impl Process {
         bytes: &[u8],
         data_policy: &[u8],
         audio_policy: &[u8],
+        backup: &[u8],
     ) -> Result<Self, String> {
         if !smp::lapic_timer_ready() || !sandbox::process_ready() {
             return Err("process requires NX and the preemption timer".into());
@@ -236,7 +238,7 @@ impl Process {
             stack,
             output,
             first: true,
-            services: Services::open(file, bytes, data_policy, audio_policy),
+            services: Services::open(file, bytes, data_policy, audio_policy, backup),
             work: None,
             stats: Stats::default(),
             adaptive: false,
@@ -349,13 +351,16 @@ impl Process {
         work.context = None;
         let op = reply & !service::LENGTH;
         let buffer = self.space.regions[self.output].bytes();
-        if matches!(op, files::READ | files::WRITE | audio::PLAY | audio::STOP) {
+        if matches!(
+            op,
+            files::READ | files::WRITE | files::READ_SELECTED | audio::PLAY | audio::STOP
+        ) {
             if !work.budget.request() {
                 return Err("too many service requests in one frame".into());
             }
             let start = cpu::now_nanos();
             let len = (reply & service::LENGTH) as usize;
-            if matches!(op, files::READ | files::WRITE) {
+            if matches!(op, files::READ | files::WRITE | files::READ_SELECTED) {
                 match self.services.file_request(op, len, buffer) {
                     Ok(request) => work.io = Some((start, request)),
                     Err(error) => work.event = error,

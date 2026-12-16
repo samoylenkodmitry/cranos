@@ -1,6 +1,12 @@
 //! A small, dedicated data volume for private application files. Each namespace
 //! owns two complete snapshots. The operator provisions slots outside the OS.
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{
+    string::String,
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicBool, Ordering};
 use sha2::{Digest, Sha256};
 
 pub const SLOTS: u8 = 16;
@@ -15,6 +21,12 @@ pub const FRAME: usize = KEY + MAX_FILE;
 const MAGIC: &[u8; 8] = b"CRDIR001";
 pub const READ: u64 = 0x4352_4649_0001_0000;
 pub const WRITE: u64 = 0x4352_4649_0002_0000;
+/// The desktop selects the name. The caller supplies no path, slot or payload.
+pub const READ_SELECTED: u64 = 0x4352_4649_0003_0000;
+/// A new desktop grant or a revocation prompts a fresh service request.
+pub const SELECTION_CHANGED: u64 = 0x4352_4649_0004_0000;
+pub const EXISTS: u64 = 0x4653_0009_0000_0000;
+pub const BUSY: u64 = 0x4653_0008_0000_0000;
 pub use crate::service::{
     DENIED, FULL, INVALID, IO, LENGTH, MAX_REQUESTS, MISSING, OK, Result, UNAVAILABLE,
 };
@@ -121,6 +133,7 @@ impl Config {
         Some(Namespace {
             volume: self.volume,
             slot: grant.slot,
+            writing: Arc::new(AtomicBool::new(false)),
             owner,
         })
     }
@@ -131,6 +144,14 @@ pub struct Namespace {
     owner: [u8; 12],
     volume: [u8; 16],
     slot: u8,
+    writing: Arc<AtomicBool>,
+}
+
+struct Writer<'a>(&'a AtomicBool);
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 struct File {
@@ -307,6 +328,7 @@ impl Namespace {
             return Err(INVALID);
         }
         let key = name(&raw[..n])?;
+        let _writer = (op == WRITE).then(|| self.writer()).transpose()?;
         let mut dir = self.load(disk).await?;
         if op == READ {
             let entry = dir.entries.iter().find(|e| e.name == key).ok_or(MISSING)?;
@@ -315,6 +337,18 @@ impl Namespace {
             return Ok(n);
         }
         dir.put(key, &payload[..len])?;
+        self.commit(disk, dir).await?;
+        Ok(len)
+    }
+
+    fn writer(&self) -> Result<Writer<'_>> {
+        self.writing
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| BUSY)?;
+        Ok(Writer(&self.writing))
+    }
+
+    async fn commit(&self, disk: &mut impl AsyncVolume, mut dir: Directory) -> Result<()> {
         dir.generation = dir.generation.checked_add(1).ok_or(FULL)?;
         let offset = self.offset((dir.generation % 2) as u8);
         let bytes = self.encode(&dir);
@@ -324,6 +358,144 @@ impl Namespace {
         if verify != bytes {
             return Err(IO);
         }
-        Ok(len)
+        Ok(())
+    }
+
+    pub fn volume_id(&self) -> [u8; 16] {
+        self.volume
+    }
+
+    /// Bind the same installation and slot on a separate, provisioned volume.
+    /// The trusted loader reads this ID from BACKUP.ID in the launch snapshot.
+    pub fn backup(&self, raw: &[u8]) -> Option<Self> {
+        let id = hex::<16>(core::str::from_utf8(raw).ok()?.trim())?;
+        if id == self.volume || id == [0; 16] {
+            return None;
+        }
+        Some(Self {
+            volume: id,
+            ..self.clone()
+        })
+    }
+
+    pub async fn names(&self, disk: &mut impl AsyncVolume) -> Result<Vec<String>> {
+        Ok(self
+            .load(disk)
+            .await?
+            .entries
+            .into_iter()
+            .map(|e| e.name)
+            .collect())
+    }
+
+    /// The desktop can copy in either direction. Refuse replacement of a
+    /// different document. A retry after uncertain completion is idempotent.
+    pub async fn copy_new(
+        &self,
+        src: &mut impl AsyncVolume,
+        key: &str,
+        target: &Self,
+        dst: &mut impl AsyncVolume,
+    ) -> Result<usize> {
+        if self.volume == target.volume || self.slot != target.slot || self.owner != target.owner {
+            return Err(DENIED);
+        }
+        let _writer = target.writer()?;
+        let data = self
+            .load(src)
+            .await?
+            .entries
+            .into_iter()
+            .find(|e| e.name == key)
+            .ok_or(MISSING)?
+            .bytes;
+        let mut directory = target.load(dst).await?;
+        match directory.entries.iter().find(|e| e.name == key) {
+            Some(e) if e.bytes != data => return Err(EXISTS),
+            Some(_) => return Ok(data.len()),
+            None => directory.put(key, &data)?,
+        }
+        target.commit(dst, directory).await?;
+        // Reopen via the normal recovery path. A block comparison alone does
+        // not prove the new bank wins on the next mount.
+        let verified = target
+            .load(dst)
+            .await?
+            .entries
+            .into_iter()
+            .find(|e| e.name == key)
+            .ok_or(IO)?;
+        if verified.bytes != data {
+            return Err(IO);
+        }
+        Ok(data.len())
+    }
+}
+
+/// Owned by the receiver's service set. Only the trusted desktop creates a
+/// selection. Dropping either the source run or this grant cuts off requests.
+pub struct Selection {
+    owner: Weak<Namespace>,
+    key: String,
+    live: Arc<()>,
+}
+
+impl Selection {
+    pub fn new(owner: &Arc<Namespace>, key: &str) -> Result<Self> {
+        name(key.as_bytes())?;
+        Ok(Self {
+            owner: Arc::downgrade(owner),
+            key: key.into(),
+            live: Arc::new(()),
+        })
+    }
+
+    pub fn from_owner(&self, owner: &Arc<Namespace>) -> bool {
+        self.owner.ptr_eq(&Arc::downgrade(owner))
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn request(&self) -> Result<SelectedRead> {
+        let source = (*self.owner.upgrade().ok_or(DENIED)?).clone();
+        Ok(SelectedRead {
+            source,
+            key: self.key.clone(),
+            owner: self.owner.clone(),
+            live: Arc::downgrade(&self.live),
+        })
+    }
+}
+
+/// No strong reference keeps the source process or the grant alive across I/O.
+pub struct SelectedRead {
+    source: Namespace,
+    key: String,
+    owner: Weak<Namespace>,
+    live: Weak<()>,
+}
+
+impl SelectedRead {
+    pub fn volume_id(&self) -> [u8; 16] {
+        self.source.volume
+    }
+
+    pub async fn read(&self, disk: &mut impl AsyncVolume) -> Result<(u64, Vec<u8>)> {
+        use core::task::Poll;
+        let mut frame = vec![0; FRAME];
+        frame[..self.key.len()].copy_from_slice(self.key.as_bytes());
+        let size = {
+            let mut io = core::pin::pin!(self.source.access_async(disk, READ, 0, &mut frame));
+            core::future::poll_fn(|cx| {
+                if self.live.strong_count() == 0 || self.owner.strong_count() == 0 {
+                    return Poll::Ready(Err(DENIED));
+                }
+                io.as_mut().poll(cx)
+            })
+            .await?
+        };
+        Ok((OK | size as u64, frame))
     }
 }

@@ -30,6 +30,30 @@ fn main() -> i32 {
     {
         return 4;
     }
+    let size = sys::stat(meta) as usize;
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(size).is_err() {
+        return 5;
+    }
+    bytes.resize(size, 0);
+    let fd = sys::open(meta, sys::O_RDONLY);
+    let mut pos = 0;
+    while pos < size {
+        let n = sys::read(fd as u64, &mut bytes[pos..]);
+        if n <= 0 {
+            return 6;
+        }
+        pos += n as usize;
+    }
+    if sys::close(fd as u64) != 0 {
+        return 7;
+    }
+    println!(
+        "metadata read {} first {} last {}",
+        pos,
+        bytes[0],
+        bytes[pos - 1]
+    );
     println!(
         "read-only archive {} metadata {}",
         sys::stat(rlib),

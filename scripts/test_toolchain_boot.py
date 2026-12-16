@@ -77,9 +77,14 @@ def run(tmp, args):
         worker = post_json(client, "/worker/start", request)
         cancelled = post_json(client, "/worker/cancel", {"id": worker["id"]})
         assert cancelled["cancelled"] and cancelled["allocated_bytes"] == 0, cancelled
+        limited = post_json(client, "/worker/start", dict(request, memory_limit=16 << 20))
+        denied = wait_worker(client, limited["id"], timeout_s=120)
+        assert denied["exit_code"] == 5 and denied["allocated_bytes"] == 0, denied
         worker = post_json(client, "/worker/start", request)
         finished = wait_worker(client, worker["id"], timeout_s=120)
         assert finished["exit_code"] == 23 and "read-only archive" in finished["stdout"], finished
+        assert f"metadata read {files[metadata]} " in finished["stdout"], finished
+        assert finished["peak_bytes"] > files[metadata], finished
         assert dict(finished["workspace_files"]) == {archive: files[archive], metadata: files[metadata]}
         print("PASS scoped worker inputs", finished["stdout"].strip(), flush=True)
         assert finished["allocated_bytes"] == 0

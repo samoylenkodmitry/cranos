@@ -148,29 +148,46 @@ def run(tmp: Path, args):
         assert "native_process(available)" in after_backends, after_backends
         print(f"PASS backends discovery: {after_backends}", flush=True)
 
-        # 3. Direct bin/rustc --version + diagnostics sanity check.
-        t0 = time.monotonic()
-        job = post_json(
-            client,
-            "/worker/start",
-            {
-                "elf": "bin/rustc",
-                "args": ["/bin/rustc", "--version"],
-                "toolchain": {"sha256": args.pin, "commit": commit, "files": ["bin/rustc"]},
-                "memory_limit": 512 << 20,
-                "time_budget_ms": 60_000,
-            },
-        )
-        ver = wait_worker(client, job["id"], timeout_s=120)
-        dt = time.monotonic() - t0
-        assert ver.get("ok") and ver["exit_code"] == 0 and ver["fault_vector"] is None, ver
-        assert f"({commit[:9]}" in ver["stdout"], ver
-        assert ver["allocated_bytes"] == 0, ver
-        print(
-            f"PASS native bin/rustc --version ({dt:.2f}s): {ver['stdout'].strip()} "
-            f"(slices={ver['slices']} syscalls={ver['syscalls']} peak={ver['peak_bytes'] >> 20} MiB)",
-            flush=True,
-        )
+        compiler_only = {"sha256": args.pin, "commit": commit, "files": ["bin/rustc"]}
+
+        def query(elf, argv, *, grant=True, **options):
+            request = {
+                "elf": elf, "args": argv, "memory_limit": 512 << 20,
+                "time_budget_ms": 60_000, **options,
+            }
+            if grant:
+                request["toolchain"] = compiler_only
+            started = time.monotonic()
+            job = post_json(client, "/worker/start", request)
+            result = wait_worker(client, job["id"], timeout_s=120)
+            assert result["exit_code"] == 0 and result["fault_vector"] is None, result
+            assert result["allocated_bytes"] == 0, result
+            print(
+                f"PASS {argv} ({time.monotonic() - started:.2f}s) "
+                f"slices={result['slices']} syscalls={result['syscalls']} "
+                f"peak={result['peak_bytes'] >> 20} MiB",
+                flush=True,
+            )
+            return result["stdout"]
+
+        # No sysroot, target JSON or dynamic codegen library is in the grant.
+        if args.smoke:
+            smoke_options = dict(seed_self=True, env=[["CRANOS_TEST", "1"]])
+            denied = query("SMOKE.ELF", ["smoke", "denied"], grant=False, **smoke_options)
+            assert "CRANOS_COMMAND_OK granted=false" in denied, denied
+            print("PASS Command::output child status, streams, env and grant denial", flush=True)
+
+        short = query("bin/rustc", ["/bin/rustc", "--version"])
+        assert f"({commit[:9]}" in short, short
+        verbose = query("bin/rustc", ["/bin/rustc", "-vV"])
+        assert verbose.startswith(short) and f"commit-hash: {commit}\n" in verbose, verbose
+        assert "host: x86_64-unknown-cranos\n" in verbose, verbose
+        assert re.search(r"^Cranelift version: [0-9]+\.", verbose, re.MULTILINE), verbose
+        print("PASS native rustc --version and -vV with executable-only grant", flush=True)
+        if args.smoke:
+            child = query("SMOKE.ELF", ["smoke", "granted"], **smoke_options)
+            assert child == verbose + "CRANOS_COMMAND_OK granted=true\n", child
+            print("PASS Command::output rustc --verbose --version matches -vV", flush=True)
 
         # 4. Typed NativeBuildSpec rejection checks: no substring parsing, no reserved path shadowing.
         bad_cmd = call_tool(

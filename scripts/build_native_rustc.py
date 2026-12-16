@@ -14,6 +14,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from textwrap import indent
 
 PINNED_COMMIT = "0abfedbc7cd4e725f126913880c95800394f7c37"
 PINNED_TOOLCHAIN = "nightly-2026-10-03"
@@ -1132,13 +1133,38 @@ def plan_patches(rust_dir: Path) -> dict[str, str]:
             '        target_os = "cranos" => crate::sys::pal::abi::exit(code),\n        target_os = "motor" => moto_rt::process::exit(code),',
         ),
     )
+    # Keep the standard library's Command builder and unsupported asynchronous
+    # Process implementation. Only the synchronous output operation maps to
+    # SYS_SPAWN_WAIT. Other targets keep their original implementation.
+    root = Path(__file__).resolve().parent.parent
+    process = "library/std/src/sys/process"
     sub(
-        "library/std/src/sys/process/unsupported.rs",
+        f"{process}/mod.rs",
         (
-            'pub fn getpid() -> u32 {\n    panic!("no pids on this platform")\n}',
-            'pub fn getpid() -> u32 {\n    #[cfg(target_os = "cranos")]\n    {\n        return 1;\n    }\n    #[cfg(not(target_os = "cranos"))]\n    panic!("no pids on this platform")\n}',
+            '    target_os = "motor" => {',
+            '    target_os = "cranos" => {\n        mod cranos;\n        use cranos as imp;\n    }\n'
+            '    target_os = "motor" => {',
         ),
     )
+    template = f"{process}/unsupported.rs"
+    proc = _git_show_head(rust_dir, template)
+    proc = _replace_once_str(
+        template, proc,
+        'pub fn getpid() -> u32 {\n    panic!("no pids on this platform")\n}',
+        'pub fn getpid() -> u32 { 1 }',
+    )
+    proc = _replace_once_str(
+        template, proc,
+        "pub fn output(_cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {\n"
+        "    unsupported()\n}",
+        (root / "tools/native-rustc/command_output.rs").read_text().rstrip(),
+    )
+    start = proc.index("#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]\npub struct ExitStatus();")
+    end = proc.index("#[derive(PartialEq, Eq, Clone, Copy, Debug)]\npub struct ExitCode(", start)
+    planned[f"{process}/cranos.rs"] = proc[:start] + proc[end:]
+    planned[f"{process}/spawn_client.rs"] = (
+        root / "crates/cranos-runtime/src/spawn_client.rs"
+    ).read_text()
     sub(
         "library/std/src/sys/thread/unsupported.rs",
         (
@@ -1180,19 +1206,51 @@ def plan_patches(rust_dir: Path) -> dict[str, str]:
         "compiler/rustc_driver_impl/Cargo.toml",
         (
             '[target.\'cfg(not(target_family = "wasm"))\'.dependencies]',
+            '[target.\'cfg(target_os = "cranos")\'.dependencies]\n'
+            'rustc_codegen_cranelift = { path = "../rustc_codegen_cranelift", default-features = false }\n\n'
             '[target.\'cfg(not(any(target_family = "wasm", target_os = "cranos")))\'.dependencies]',
         ),
     )
-    patch_tracked(
-        "compiler/rustc_driver_impl/src/lib.rs",
-        lambda t: t.replace(
+    # Early queries (-vV and -Cpasses=list) run before Callbacks::config.
+    # A worker with only the compiler grant has neither a target JSON file
+    # nor a codegen library. Both paths must use the same linked factory.
+    driver = "compiler/rustc_driver_impl/src/lib.rs"
+
+    def patch_driver(text: str) -> str:
+        text = text.replace(
             '#[cfg(not(target_family = "wasm"))]',
             '#[cfg(not(any(target_family = "wasm", target_os = "cranos")))]',
         ).replace(
             '#[cfg(all(not(miri), not(target_family = "wasm")))]',
             '#[cfg(all(not(miri), not(target_family = "wasm"), not(target_os = "cranos")))]',
-        ),
-    )
+        )
+        text = _replace_once_str(driver, text, "OutputType, Sysroot,", "OutputType,")
+        text = _replace_once_str(driver, text, "nightly_options, parse_target_triple,", "nightly_options,")
+        text = _replace_once_str(
+            driver, text, "use rustc_interface::util::{self, get_codegen_backend};",
+            """use rustc_interface::util;
+#[cfg(not(target_os = "cranos"))]
+use rustc_interface::util::get_codegen_backend;
+#[cfg(not(target_os = "cranos"))]
+use rustc_session::config::{Sysroot, parse_target_triple};
+#[cfg(target_os = "cranos")]
+pub use rustc_codegen_cranelift::__rustc_codegen_backend as cranos_codegen_backend;""",
+        )
+        start = text.index("    let unstable_options =", text.index("fn get_backend_from_raw_matches("))
+        end = text.index("\n}", start)
+        static = """    #[cfg(target_os = "cranos")]
+    {
+        if let Some(name) = backend_name && name != "cranelift" {
+            early_dcx.early_fatal(format!("unsupported codegen backend: {name}"));
+        }
+        cranos_codegen_backend()
+    }
+    #[cfg(not(target_os = "cranos"))]
+    {
+"""
+        return text[:start] + static + indent(text[start:end], "    ") + "\n    }" + text[end:]
+
+    patch_tracked(driver, patch_driver)
     sub(
         "compiler/rustc_interface/src/util.rs",
         (
@@ -1405,7 +1463,6 @@ pub(crate) fn run_aot_sync(
         'getrandom = "0.3"\n'
         'rustc_driver_impl = { path = "../rustc_driver_impl", default-features = false }\n'
         'rustc_interface = { path = "../rustc_interface", default-features = false }\n'
-        'rustc_codegen_cranelift = { path = "../rustc_codegen_cranelift", default-features = false }\n'
     )
     planned["compiler/cranos_rustc/src/main.rs"] = f"""#![no_main]
 
@@ -1446,7 +1503,7 @@ struct CranosCallbacks;
 impl rustc_driver_impl::Callbacks for CranosCallbacks {{
     fn config(&mut self, config: &mut rustc_interface::interface::Config) {{
         config.make_codegen_backend = Some(Box::new(|_| {{
-            rustc_codegen_cranelift::__rustc_codegen_backend()
+            rustc_driver_impl::cranos_codegen_backend()
         }}));
     }}
 }}
@@ -1587,46 +1644,11 @@ def build_smoke(work_dir: Path, rust_dir: Path, out_elf: Path):
     (crate_dir / "Cargo.toml").write_text(
         '[package]\nname = "cranos-std-smoke"\nversion = "0.1.0"\nedition = "2024"\n'
     )
-    (crate_dir / "src" / "main.rs").write_text(
-        f"""#![no_main]
-use std::collections::HashMap;
-use std::fs;
-use std::io::{{Read, Write}};
-use std::time::Instant;
-
-#[unsafe(no_mangle)]
-#[unsafe(link_section = ".text.boot")]
-pub extern "C" fn _start(version: u64) -> ! {{
-    if version != {WORKER_ABI_VERSION} {{
-        std::process::exit(2);
-    }}
-    let t0 = Instant::now();
-    let args: Vec<String> = std::env::args().collect();
-    let mut map = HashMap::new();
-    map.insert("stage", "2b");
-    fs::create_dir_all("/work/sub").unwrap();
-    {{
-        let mut f = fs::File::create("/work/sub/hello.txt").unwrap();
-        f.write_all(b"cranos-std-ok").unwrap();
-    }}
-    fs::rename("/work/sub/hello.txt", "/work/final.txt").unwrap();
-    let mut text = String::new();
-    fs::File::open("/work/final.txt").unwrap().read_to_string(&mut text).unwrap();
-    let entries: Vec<String> = fs::read_dir("/work")
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    println!(
-        "CRANOS_STD_SMOKE_OK args={{}} text={{}} entries={{:?}} map={{}} elapsed_us={{}}",
-        args.len(),
-        text,
-        entries,
-        map["stage"],
-        t0.elapsed().as_micros(),
-    );
-    std::process::exit(0);
-}}
-"""
+    smoke = Path(__file__).resolve().parents[1] / "tools/native-rustc/smoke.rs"
+    write_if_changed(
+        crate_dir / "src" / "main.rs",
+        f"#![no_main]\nconst WORKER_ABI_VERSION: u64 = {WORKER_ABI_VERSION};\n"
+        + smoke.read_text(),
     )
     env = dict(os.environ)
     env["__CARGO_TESTS_ONLY_SRC_ROOT"] = str(rust_dir / "library")

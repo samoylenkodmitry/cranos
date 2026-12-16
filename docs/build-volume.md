@@ -25,6 +25,54 @@ The boot test attaches disposable NVMe images to QEMU. The test uses a restricte
 
 The packer accepts optional native executables via `--compiler` and `--linker`. It adds each `--object name.o` as `link/name.o`. The loader checks each executable against the worker ELF contract before launch. The boot test accepts `--link-and-run link/name.o --expect "expected child output"` for a volume with a native `cranos-ld` and a standalone object. A package can carry files before the corresponding programs work on CranOS. The [native compilation gate](https://github.com/samoylenkodmitry/cranos/issues/173) requires compilation and execution under CranOS with networking disabled.
 
+## Compiler queries from a hosted worker
+
+A build script can ask the compiler for its version through `Command::output`. The
+compiler answers `-vV` and `--verbose --version` with its linked Cranelift backend.
+Those queries run before the ordinary compiler callbacks. They need only a grant
+for `bin/rustc`. A compile still needs its target specification and libraries.
+
+The compiler's hosted standard library uses the existing synchronous
+`SYS_SPAWN_WAIT` call. The worker supplies an explicit workspace path such as
+`/bin/rustc` in `RUSTC`. The child shares the worker's workspace and remaining
+resource budget. The kernel checks the executable in that workspace. The call
+does not search the host or grant any extra files. The parent receives the exit
+code and up to 256 KiB per output stream. A missing executable returns
+`ENOENT`. The child starts at the workspace root with empty input. The adapter
+rejects other working directories and unsupported stream redirections.
+Asynchronous process creation remains unsupported. The application sysroot
+packaged by `pack_toolchain.py` still uses its existing standard library.
+
+The following test uses a fresh disposable Rust checkout at
+`0abfedbc7cd4e725f126913880c95800394f7c37` with its library sources available.
+The patcher checks that revision and refuses unrelated changes. Run the
+commands from the CranOS checkout with `RUST_TREE` set to the disposable
+checkout. The example needs the cached dependencies and rust-src for the
+pinned nightly.
+
+```sh
+set -eu
+work=$(mktemp -d)
+export CARGO_NET_OFFLINE=true
+bash scripts/build.sh
+bash scripts/build_user.sh
+for mode in smoke rustc; do
+    python3 scripts/build_native_rustc.py --mode "$mode" --rust-dir "$RUST_TREE" \
+        --work-dir "$work" --out "$work/$mode.elf"
+done
+llvm-strip -o "$work/compiler.elf" "$work/rustc.elf"
+pin=$(python3 scripts/pack_toolchain.py "$work/tools.img" --toolchain nightly-2026-10-03 \
+    --compiler "$work/compiler.elf" --linker dist/cranos-ld.elf)
+python3 scripts/test_native_compiler_boot.py --efi dist/cranos.efi --volume "$work/tools.img" \
+    --pin "$pin" --smoke "$work/smoke.elf"
+```
+
+The test checks the child environment and both output streams with a worker
+that exits 17. It then checks the denial of an ungranted compiler. A second
+worker receives the compiler grant and must match the direct version query
+with a successful exit. The linker stays unavailable to that worker. A version
+prefix alone can survive an error later in the compiler's startup.
+
 ## Native builds without networking
 
 Ctrl+Alt+T opens Terminal. COM1 accepts Ctrl+T for the same shortcut. Terminal uses the existing toolchain scanner and build queue. A local build needs no model or network connection. The compiler volume must include the native compiler and linker.
